@@ -3832,21 +3832,34 @@ def episode_unit_counts(episodes, decision_weight, decision_cap=8.):
             for key, (tokens, calls, decisions) in episodes.items()}
 
 
-def loss_scales(episodes, norm, decision_weight, decision_cap=8.):
+def loss_scales(episodes, norm, decision_weight, decision_cap=8., *, floor_keys=(), unit_floor=None):
     """Per-episode loss scale factors: ``episodes`` {key: (trained tokens, trained calls, trained decisions)} ->
     {key: (factor of each token term, factor of each decision term)}. An episode's units are its tokens plus its
     decisions times ``decision_unit``. ``episode``: every episode with units weighs 1 / episodes and its terms share
     that weight by units (A_i times the mean over its units, averaged over episodes; a chain's factor is
-    1 / (episode units * episodes), so accumulating chain by chain is exact). ``token``: one factor 1 / all units."""
+    1 / (episode units * episodes), so accumulating chain by chain is exact). ``token``: one factor 1 / all units.
+
+    For ratio-free auxiliary episodes whose think blocks were masked to zero-weight context (``sd_teacher``, ``replay``:
+    passed in ``floor_keys``), dividing by only their action-token count (~400-800) amplifies per-action-token weight
+    5x-30x over full student episodes (~10k tokens). Flooring their denominator to ``unit_floor`` (default: mean units
+    of the step's trained non-floor episodes) keeps ``--sd-teacher-weight`` at its intended scale per action token."""
     units = episode_unit_counts(episodes, decision_weight, decision_cap)
     trained = sum(1 for total, _ in units.values() if total > 0)
     total_units = sum(total for total, _ in units.values())
+    floor_set = set(floor_keys) if floor_keys else ()
+    if norm == 'episode' and floor_set:
+        if unit_floor is None:
+            base = [total for k, (total, _) in units.items() if total > 0 and k not in floor_set]
+            unit_floor = (sum(base) / len(base)) if base else 0.
+    else:
+        unit_floor = 0.
     scales = {}
     for key, (total, unit) in units.items():
         if total <= 0:
             scales[key] = (0., 0.)
         elif norm == 'episode':
-            scales[key] = (1. / (total * trained), unit / (total * trained))
+            denom = max(total, unit_floor) if key in floor_set else total
+            scales[key] = (1. / (denom * trained), unit / (denom * trained))
         else:
             scales[key] = (1. / total_units, unit / total_units)
     return scales
@@ -5515,7 +5528,10 @@ def train(args):
         # Loss normalization (loss_scales; --loss-norm token by default: one sum over the step's units / its units, a
         # sampled decision counting decision_unit units). spread_data counts each group with spread by its units.
         loss_tokens = sum(length for c in chains for _, length, _ in c['segs'])
-        scales = loss_scales(episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap)
+        aux_floor_keys = ({c['episode'] for c in chains if c.get('role') in RATIO_FREE_ROLES}
+                          if args.aux_episode_unit_floor else ())
+        scales = loss_scales(episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap,
+                             floor_keys=aux_floor_keys)
         unit_counts = episode_unit_counts(episode_units, args.decision_weight, args.decision_unit_cap)
         step_data = spread_data([sum(unit_counts[k][0] for k in keys) for keys in spread_keys],
                                 args.lr_reference_group_units)
@@ -6482,6 +6498,10 @@ def build_parser():
                    help='episode (default): each trained episode contributes A_i * (mean over its trained units of w * logp), '
                         'averaged over the step\'s episodes so sum(A_i)=0 cancels cleanly without length bias; token: legacy '
                         'one sum over all units / all units (1.7x negative length bias because failures are longer)')
+    t.add_argument('--no-aux-episode-unit-floor', dest='aux_episode_unit_floor', action='store_false',
+                   help='disable flooring think-masked ratio-free auxiliary episodes (sd_teacher, replay) to the step\'s '
+                        'mean student episode units under --loss-norm episode (without the floor, short action-only '
+                        'teacher episodes get 5x-30x higher per-token scale than student episodes)')
     t.add_argument('--top-p', type=float, default=RL_TOP_P,
                    help='nucleus of the sampling law at temperature 1, for collection, the held evals and the learner alike '
                         '(common.sampling.RL_TOP_P; 1.0: untruncated). The policy term scores the sampled token under the '

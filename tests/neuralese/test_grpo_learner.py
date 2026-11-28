@@ -234,6 +234,26 @@ def test_token_loss_scales_are_the_old_sum_over_all_units():
     assert scales[0] == pytest.approx((1 / 39, 3 / 39))
 
 
+def test_episode_loss_scales_floor_think_masked_aux_episodes_to_student_mean():
+    # Student episodes 0 & 1 have 9000 and 11000 tokens (mean 10000); short think-masked sd_teacher episode 2 has 500
+    # action tokens; long aux episode 3 has 15000 tokens.
+    episodes = {0: [9000, 12, 0], 1: [11000, 14, 0], 2: [500, 4, 0], 3: [15000, 10, 0]}
+    floored = grpo.loss_scales(episodes, "episode", "call", floor_keys={2, 3})
+    # Student episodes keep their exact 1 / (total * 4) scale
+    assert floored[0][0] == pytest.approx(1 / (9000 * 4))
+    assert floored[1][0] == pytest.approx(1 / (11000 * 4))
+    # Short aux episode 2 is floored to mean student units (10000), preventing 20x per-action-token amplification
+    assert floored[2][0] == pytest.approx(1 / (10000 * 4))
+    # Long aux episode 3 exceeds the floor and keeps its own 15000 denominator
+    assert floored[3][0] == pytest.approx(1 / (15000 * 4))
+    # Opt-out (empty floor_keys) restores the unfloored legacy 1 / (500 * 4) scale
+    unfloored = grpo.loss_scales(episodes, "episode", "call")
+    assert unfloored[2][0] == pytest.approx(1 / (500 * 4))
+    # Token norm ignores floor_keys
+    tok = grpo.loss_scales(episodes, "token", "call", floor_keys={2, 3})
+    assert tok[2][0] == pytest.approx(1 / (9000 + 11000 + 500 + 15000))
+
+
 def test_k2_kl_gradient_stays_linear_on_tail_tokens():
     import torch
     logp = torch.tensor([-.5, -11., -1.], requires_grad=True)
