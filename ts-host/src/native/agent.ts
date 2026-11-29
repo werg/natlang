@@ -1851,6 +1851,7 @@ export class NativeToolAgent {
           const fwdReq: DecisionRequest = {
             messages: [...prefixMessages, { role: 'user', content: labelDecisionPrompt(replies, labels) }],
             options: [...labels],
+            open_reply: true,
             ...baseMeta,
           };
           if (compiledDecision.orderSymmetric) {
@@ -1858,6 +1859,7 @@ export class NativeToolAgent {
             const revReq: DecisionRequest = {
               messages: [...prefixMessages, { role: 'user', content: labelDecisionPrompt(revReplies, labels) }],
               options: [...labels],
+              open_reply: true,
               ...baseMeta,
             };
             const [fwdSettled, revSettled] = await runInFrame(session.runtime.frame, () =>

@@ -774,9 +774,16 @@ def _row_to_label_chain(
         rng.shuffle(perm)
     messages, _used_codes, perm = render_label_decision_prompt(row['messages'], options, alphabet, perm=perm)
     if hasattr(tokenizer, 'apply_chat_template'):
-        prompt_text = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
+        try:
+            prompt_text = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:
+            prompt_text = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+        if prompt_text.endswith('<think>'):
+            prompt_text += '</think>'
     else:
         prompt_text = '\n'.join(f"{m['role']}: {m['content']}" for m in messages) + '\nassistant: '
     prompt_ids = _encode_single_text(tokenizer, prompt_text)
@@ -844,6 +851,7 @@ def _evaluate_calibration_logits(
     device = model.lm_head.weight.device
     logits_list: list[torch.Tensor] = []
     targets_list: list[int] = []
+    is_fast = getattr(model, '_lfm3_fast', None) is not None
     with torch.no_grad():
         for row in rows:
             chain = _row_to_label_chain(
@@ -852,7 +860,7 @@ def _evaluate_calibration_logits(
             )
             prompt_len = chain['segs'][0][0]
             prompt_ids = torch.from_numpy(chain['ids'][:prompt_len]).to(device)
-            h = forward(model, prompt_ids)
+            h = forward(model, prompt_ids, [prompt_len]) if is_fast else forward(model, prompt_ids)
             last_h = h[prompt_len - 1:prompt_len]
             row_logits = (last_h.float() @ model.lm_head.weight.float().T)[0]
             opt_ids = torch.tensor([ids[0] for ids in chain['decision']['options']], dtype=torch.long, device=device)
@@ -923,7 +931,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         if not train_rows:
             raise ValueError('not enough rows after calibration split')
 
-    model, tokenizer, _ = exp0_sft.load_model(args.checkpoint, args.base, dtype=torch.bfloat16)
+    from safetensors.torch import save_file
+    from transformers import AutoTokenizer
+
+    model, state, _special = exp0_sft.load_model(args.checkpoint, args.base, dtype=torch.bfloat16)
+    tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=True)
     alphabet = build_label_alphabet(tokenizer, max_options=args.max_options)
     max_k = max(len(r['options']) for r in train_rows + cal_rows)
     if len(alphabet) < max_k:
@@ -934,7 +946,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         alpha=args.lora_alpha,
         trainable_rows=False,
     )
-    learner = Lfm3Learner.from_model(model, spec, tokenizer=tokenizer, seed=args.seed)
+    learner = Lfm3Learner.from_model(
+        model,
+        spec,
+        state=state,
+        base_checkpoint_path=str(args.checkpoint),
+        tokenizer=tokenizer,
+        seed=args.seed,
+    )
 
     svd_init_report: dict[str, Any] | None = None
     if args.init_lora_from_diff:
@@ -1017,7 +1036,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    learner.save_state(out_dir / 'learner_state', optimizer=optimizer, step=step)
+    factors, scales = learner.factor_tensors()
+    save_file({k: v.detach().cpu().contiguous() for k, v in factors.items()}, str(out_dir / 'decision_lora.safetensors'))
+    (out_dir / 'decision_lora_meta.json').write_text(
+        json.dumps({'spec': spec.to_dict(), 'scales': scales, 'step': step, 'adapter_name': args.adapter_name}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    torch.save(
+        {
+            'step': step,
+            'spec': spec.to_dict(),
+            'trainable': {k: v.detach().cpu() for k, v in learner.named_trainable_tensors().items()},
+        },
+        out_dir / 'learner_state.pt',
+    )
     cal_metrics: dict[str, Any] = {
         'temperatures': temp_report,
         'conformal': conformal,

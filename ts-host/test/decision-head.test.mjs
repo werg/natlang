@@ -99,6 +99,7 @@ test('label mode fast-path settles with 1-token label options, bucketed temperat
   const answer = await runtime.run(() => fn('Please refund my invoice.'));
   assert.equal(answer, 'refund');
   assert.equal(scoreRequests.length, 1);
+  assert.equal(scoreRequests[0].open_reply, true);
   assert.deepEqual(scoreRequests[0].options, ['A', 'B', 'C']);
   assert.match(String(scoreRequests[0].messages.at(-1).content), /A: "billing"\nB: "refund"\nC: "spam"/);
 

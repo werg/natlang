@@ -107,7 +107,7 @@ export function framedDecision<T extends { messages: unknown[]; options: string[
   if (last?.role !== 'user' || last.content !== decisionPrompt(request.options)) return request;
   if (frame === 'label') {
     const labels = DECISION_LABEL_CODES.slice(0, request.options.length);
-    return { ...request, messages: [...request.messages.slice(0, -1), { ...last, content: labelDecisionPrompt(request.options, labels) }],
+    return { ...request, open_reply: true, messages: [...request.messages.slice(0, -1), { ...last, content: labelDecisionPrompt(request.options, labels) }],
       options: [...labels] };
   }
   return { ...request, messages: [...request.messages.slice(0, -1), { ...last, content: decisionPrompt(request.options, frame) }],
