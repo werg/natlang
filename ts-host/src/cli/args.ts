@@ -34,7 +34,7 @@ const BOOLEAN = new Set(['--idiom', '--idiom-strict', '--json', '--plain', '--no
   '--manifest']);
 const VALUED = new Set(['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state',
   '--traces', '--store', '--adaptation', '--inputs', '--trace', '--returns', '--files', '--jobs', '--out', '--fusion-planner', '--program',
-  '--native', '--device', '--port', '--gguf', '--dir', '--host', '--root', '--template', '--compile-site-url']);
+  '--native', '--device', '--port', '--gguf', '--dir', '--host', '--root', '--template', '--compile-site-url', '--decision-head']);
 
 const unknownOption = (name: string, known: Iterable<string>, command?: string) => {
   const near = closestName(name, known);

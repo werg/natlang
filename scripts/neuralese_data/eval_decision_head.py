@@ -298,6 +298,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--eval-jsonl', action='append', required=True, help='NAME=PATH evaluation JSONL split (repeatable)')
     p.add_argument('--d1-dir', default=None, help='Optional local LiquidAI/d1-2B directory')
     p.add_argument('--d1-batch-size', type=int, default=16)
+    p.add_argument('--skip-base', action='store_true', help='Skip base_v12 evaluation (reuse prior baseline)')
     p.add_argument('--pack-tokens', type=int, default=24576)
     p.add_argument('--out-json', required=True, help='Output JSON path for full evaluation report')
     return p.parse_args(argv)
@@ -370,17 +371,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         'lfm3_fast': getattr(model, '_lfm3_fast', None) is not None,
     }), flush=True)
 
-    for name, rows in splits.items():
-        ts = time.time()
-        base_logits = _score_lfm3_packed(model, forward, encoded_fwd[name], pack_tokens=args.pack_tokens)
-        # Quick parity check on first 3 rows vs unbatched
-        unbatched_logits = _score_lfm3_packed(model, forward, encoded_fwd[name][:3], pack_tokens=1)
-        max_pack_diff = max(float((base_logits[i] - unbatched_logits[i]).abs().max().item()) for i in range(min(3, len(rows))))
-        metrics = _compute_metrics(rows, base_logits, targets[name], temperatures_by_options=None, margin_threshold=None)
-        metrics['sec'] = round(time.time() - ts, 2)
-        metrics['max_pack_diff'] = round(max_pack_diff, 6)
-        report['splits'][name]['base_v12'] = metrics
-        print(json.dumps({'event': 'eval_done', 'model': 'base_v12', 'split': name, 'overall': metrics['overall'], 'sec': metrics['sec'], 'max_pack_diff': metrics['max_pack_diff']}), flush=True)
+    if not args.skip_base:
+        for name, rows in splits.items():
+            ts = time.time()
+            base_logits = _score_lfm3_packed(model, forward, encoded_fwd[name], pack_tokens=args.pack_tokens)
+            # Quick parity check on first 3 rows vs unbatched
+            unbatched_logits = _score_lfm3_packed(model, forward, encoded_fwd[name][:3], pack_tokens=1)
+            max_pack_diff = max(float((base_logits[i] - unbatched_logits[i]).abs().max().item()) for i in range(min(3, len(rows))))
+            metrics = _compute_metrics(rows, base_logits, targets[name], temperatures_by_options=None, margin_threshold=None)
+            metrics['sec'] = round(time.time() - ts, 2)
+            metrics['max_pack_diff'] = round(max_pack_diff, 6)
+            report['splits'][name]['base_v12'] = metrics
+            print(json.dumps({'event': 'eval_done', 'model': 'base_v12', 'split': name, 'overall': metrics['overall'], 'sec': metrics['sec'], 'max_pack_diff': metrics['max_pack_diff']}), flush=True)
 
     # 2. Load trained Decision LoRA weights and evaluate 1-pass + order-symmetric 2-pass
     src_map = learner_ckpt['trainable']

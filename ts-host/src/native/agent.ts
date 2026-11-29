@@ -1738,11 +1738,43 @@ export class NativeToolAgent {
     return bounded ? undefined : decisionScorer(this.driver);
   }
 
+  /** Whether an implicit `decisionReadout: 'finite-returns'` call is pure & self-contained (plain data and Neuralese
+   * refs only: no folders/files, functions, live services, or helper codebase that require the `eval` tool loop). */
+  private isPureDecisionCall(session: NativeSession): boolean {
+    const lam = session.lam;
+    if (lam.projectTransaction) return false;
+    if (lam.codebase && Object.keys(lam.codebase).length > 0) return false;
+    const seen = new Set<unknown>();
+    const hasLiveOrHandle = (value: unknown, depth: number): boolean => {
+      if (value === null || value === undefined || typeof value !== 'object' && typeof value !== 'function') return false;
+      if (isNeuraleseRef(value) || isNativeAdapterRef(value)) return false;
+      if (typeof value === 'function' || value instanceof FileHandle || value instanceof FolderHandle || isLive(value)) return true;
+      // Also guard Folder instances (non-plain objects whose constructor is Folder)
+      const proto = Object.getPrototypeOf(value);
+      if (!Array.isArray(value) && proto !== null && proto !== Object.prototype) return true;
+      if (depth > 8 || seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) return value.some(item => hasLiveOrHandle(item, depth + 1));
+      for (const item of Object.values(value as Record<string, unknown>)) {
+        if (hasLiveOrHandle(item, depth + 1)) return true;
+      }
+      return false;
+    };
+    for (const val of Object.values(lam.args ?? {})) if (hasLiveOrHandle(val, 0)) return false;
+    for (const cell of Object.values(lam.captures ?? {})) {
+      const val = capturedValue(cell);
+      if (!isAdapterValue(val) && hasLiveOrHandle(val, 0)) return false;
+    }
+    for (const val of Object.values(lam.let ?? {})) if (hasLiveOrHandle(val, 0)) return false;
+    return true;
+  }
+
   /** Whether `decisionReadout` answers this call (no tools: it cannot read its eval scope). Mirrors its conditions. */
   private answeredByReadout(session: NativeSession): boolean {
     const lam = session.lam;
-    const wanted = lam.readout === 'decision' || lam.readout === 'instant' || this.options.decisionReadout === 'finite-returns';
-    if (!wanted || this.options.fallbacks?.length || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
+    const explicit = lam.readout === 'decision' || lam.readout === 'instant';
+    const implicit = !explicit && this.options.decisionReadout === 'finite-returns' && this.isPureDecisionCall(session);
+    if ((!explicit && !implicit) || this.options.fallbacks?.length || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
     let domain: DecisionDomain | null;
     try { domain = decisionDomain(lam.type.returns, session.env); } catch { return false; }
     return !!domain && domain.size >= 2 && (!!this.readoutScorer() || this.options.decisionGeneration !== 'tool-loop');
@@ -1776,8 +1808,9 @@ export class NativeToolAgent {
    */
   private async decisionReadout(session: NativeSession, opening: Record<string, unknown>[]): Promise<false | string | void> {
     const lam = session.lam;
-    const wanted = lam.readout === 'decision' || lam.readout === 'instant' || this.options.decisionReadout === 'finite-returns';
-    if (!wanted || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
+    const explicit = lam.readout === 'decision' || lam.readout === 'instant';
+    const implicit = !explicit && this.options.decisionReadout === 'finite-returns' && this.isPureDecisionCall(session);
+    if ((!explicit && !implicit) || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
     const domain = decisionDomain(lam.type.returns, session.env);
     if (domain?.size === 0) return 'decision-empty-domain: the result type has no possible value.';
     const callId = session.runtime.currentCallId ?? null;

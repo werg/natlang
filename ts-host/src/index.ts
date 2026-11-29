@@ -100,3 +100,5 @@ export {sourceTypeContextMatches} from './runtime/source-type-context.js';
 export type {SourceTypeContext} from './runtime/source-type-context.js';
 export { CompiledSiteCache, createHttpJitCompiler, createHttpJitConfig, parseCompileSiteEnv, resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 export type { CompileSiteEnvConfig, HttpJitCompilerOptions, HttpJitConfigOptions, JitCompilerConfig } from './runtime/jit.js';
+export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './runtime/decision-head.js';
+export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './runtime/decision-head.js';

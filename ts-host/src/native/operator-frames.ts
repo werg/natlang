@@ -118,6 +118,23 @@ export function viewSiteMessages(value: string, instructions?: string): { role: 
     { role: 'user', content: `${instructions ? `instructions:\n${instructions}\n\n` : ''}value:\n${value}` }];
 }
 
+/**
+ * The system prompt of the `extract` operator (must equal `learned_operators.py::EXTRACT_PROMPT`).
+ * Writes Neuralese holding what the stated task needs from a document for a parent call.
+ */
+export const EXTRACT_PROMPT =
+  'Write Neuralese holding what the stated task needs from the document in the next message. A parent call ' +
+  'combines this from several documents to complete its task and never sees the documents. Keep the facts the ' +
+  'task needs exactly, and nothing else.';
+
+/** The write site of `extract`: matches `learned_operators.py::operator_site_messages('extract', ...)`. */
+export function extractSiteMessages(document: string, instructions?: string): { role: 'system' | 'user'; content: string }[] {
+  return [
+    { role: 'system', content: EXTRACT_PROMPT },
+    { role: 'user', content: instructions ? `${instructions}\n\n${document}` : document },
+  ];
+}
+
 /** The purpose of a compact-value site: a cut-off tool or service output read for the calling function's purpose. */
 export function valueInstructions(tool: string, purpose: string): string {
   return `Read this ${tool} result for: ${purpose}`;

@@ -208,7 +208,8 @@ const selectionOptions = (parsed: Parsed) => ({ profile: option(parsed, '--profi
   model: option(parsed, '--model') });
 const compileSiteOptions = (parsed: Parsed) => {
   const url = option(parsed, '--compile-site-url');
-  return url ? { compileSiteUrl: url } : {};
+  const decisionHead = option(parsed, '--decision-head');
+  return { ...(url ? { compileSiteUrl: url } : {}), ...(decisionHead ? { decisionHead } : {}) };
 };
 function modelSelection(parsed: Parsed): LoadedModelConfiguration { return selectModel(selectionOptions(parsed)); }
 /** `--escalate PROFILE`, or `none` to turn a profile's escalation off. */
@@ -553,7 +554,7 @@ async function launch(parsed: Parsed, spec: Launch): Promise<number> {
 
 async function runTarget(parsed: Parsed, value = '.'): Promise<number> {
   acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store',
-    '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url']);
+    '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url', '--decision-head']);
   const path = resolve(value);
   if (existsSync(path) && statSync(path).isFile() && /\.(?:m?ts|m?js)$/.test(path)) {
     const root = projectRoot(path);
@@ -813,7 +814,7 @@ const pipelineValue = (value: unknown, json = false) =>
 const callRoot = (name: string) => existsSync(resolve(name)) ? projectRoot(resolve(name)) : projectRoot(process.cwd());
 
 async function callCommand(parsed: Parsed, name: string, words: string[] = []): Promise<number> {
-  acceptOptions(parsed, ['--progress', '--inputs', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--lines', '--jsonl', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url']);
+  acceptOptions(parsed, ['--progress', '--inputs', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--lines', '--jsonl', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url', '--decision-head']);
   if (words.length || parsed.rest.length) return callWithArguments(parsed, name, [...words, ...parsed.rest]);
   if (parsed.options.has('--lines') && parsed.options.has('--jsonl')) throw usageError('--lines and --jsonl are mutually exclusive');
   if (option(parsed, '--inputs') && (parsed.options.has('--lines') || parsed.options.has('--jsonl')))
@@ -899,7 +900,7 @@ function skillsCommand(parsed: Parsed, action: string): number {
 }
 
 async function applyCommand(parsed: Parsed, name: string, directory: string): Promise<number> {
-  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url']); noTrailingArguments(parsed);
+  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url', '--decision-head']); noTrailingArguments(parsed);
   const fn = commandCallable(name, option(parsed, '--adaptation') || tunedProject(parsed) ? process.cwd() : undefined), definition = fn[Symbol.for('natlang.callable')]!.definition;
   if (definition.subtype !== 'directory-reducer') throw usageError(`${name} is not a directory reducer`);
   if (definition.params.length) throw usageError(`${name} needs parameters; natlang apply accepts a folder-only reducer`);
@@ -913,7 +914,7 @@ async function applyCommand(parsed: Parsed, name: string, directory: string): Pr
 async function askCommand(parsed: Parsed, instruction: string): Promise<number> {
   if (parsed.options.has('--adaptation') || parsed.options.has('--no-adaptation')) throw usageError('ad hoc ask functions are not registered persistent adaptation components');
   acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--yes', '--lines', '--jsonl', '--filter', '--escalate',
-    '--returns', '--files', '--jobs', '--compile-site-url']); noTrailingArguments(parsed);
+    '--returns', '--files', '--jobs', '--compile-site-url', '--decision-head']); noTrailingArguments(parsed);
   const context = applicationContextRecords(process.cwd());
   const folder = openFolder(process.cwd());
   const stdin = option(parsed, '--files') ? '' : await pipedStdin(parsed.options.has('--lines') || parsed.options.has('--jsonl'));
@@ -1093,13 +1094,13 @@ export async function runCommand(command: string, words: string[], parsed: Parse
     return 0;
   }
   if (command === 'dev') {
-    acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store', '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url']);
+    acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store', '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url', '--decision-head']);
     if (words.length > 1) throw usageError('usage: natlang dev [SOURCE] [OPTIONS] [-- ARGS]');
     const args = [words[0] ?? '.', ...[...parsed.options].flatMap(([key, value]) => value === true ? [key] : [key, value]), ...(parsed.rest.length ? ['--', ...parsed.rest] : [])];
     return (await import('./dev.js')).develop(words[0] ?? '.', args);
   }
   if (command === 'test') {
-    acceptOptions(parsed, ['--profile', '--provider', '--model', '--yes', '--progress', '--json', '--compile-site-url']); noTrailingArguments(parsed);
+    acceptOptions(parsed, ['--profile', '--provider', '--model', '--yes', '--progress', '--json', '--compile-site-url', '--decision-head']); noTrailingArguments(parsed);
     if (words.length > 1) throw usageError('usage: natlang test [DIRECTORY]');
     const root = existingPath(words[0] ?? '.'), saved = readExamples(root);
     // An entry without `expected` is an input for natlang tune (an escalation, say): nothing to compare, so not a test.

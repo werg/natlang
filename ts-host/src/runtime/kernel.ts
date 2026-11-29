@@ -871,7 +871,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           ?? binding.manifest.decisionCalibration?.[definition.name];
         if (hit) { fromManifest = hit; break; }
       }
-      const cal = fromOpts ?? fromManifest;
+      const cal = fromOpts ?? fromManifest ?? model.compiledDecision;
       return cal ? { compiledDecision: cal } : {};
     })(),
     ...(compilerOpts?.branchSearch ? { branchSearch: compilerOpts.branchSearch } : {}),

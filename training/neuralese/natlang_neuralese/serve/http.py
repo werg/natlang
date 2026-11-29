@@ -76,7 +76,7 @@ def _grad_request(run):
         raise RequestError('neuralese-native-grad-invalid', str(error)) from error
 
 
-def make_handler(engine: Engine, *, compile_site_service=None):
+def make_handler(engine: Engine, *, compile_site_service=None, decision_head: dict | None = None):
     import threading
 
     grad_lock = threading.Lock()
@@ -172,6 +172,10 @@ def make_handler(engine: Engine, *, compile_site_service=None):
                 if compile_site_service is None:
                     return self._error(404, "not-found", self.path)
                 return self._json(200, compile_site_service.health_payload())
+            if self.path == "/v1/natlang/decision-head":
+                if decision_head is None:
+                    return self._error(404, "not-found", self.path)
+                return self._json(200, decision_head)
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [{"id": engine.model_name, "object": "model"}]})
             if self.path == "/v1/neuralese/info":
@@ -210,9 +214,12 @@ def make_handler(engine: Engine, *, compile_site_service=None):
                                         "serving_config_identity_sha256": (getattr(engine, "serving_config", None) or {}).get("identity_sha256"),
                                         "capabilities": [c for c in NATIVE_CAPABILITIES
                                                          if c != "store.owners" or hasattr(engine.store, "hold")]
-                                                        + (["compiler.compile-site"] if compile_site_service is not None else []),
+                                                        + (["compiler.compile-site"] if compile_site_service is not None else [])
+                                                        + (["decision.head"] if decision_head is not None else []),
                                         **({"compile_site": compile_site_service.health_payload()}
-                                           if compile_site_service is not None else {})})
+                                           if compile_site_service is not None else {}),
+                                        **({"decision_head": decision_head}
+                                           if decision_head is not None else {})})
             native = _NATIVE_STATE.match(self.path)
             if native and native.group(2) in (None, "/meta"):
                 try:
@@ -785,8 +792,8 @@ class _Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def serve(engine: Engine, host: str = "127.0.0.1", port: int = 0, *, compile_site_service=None) -> ThreadingHTTPServer:
+def serve(engine: Engine, host: str = "127.0.0.1", port: int = 0, *, compile_site_service=None, decision_head: dict | None = None) -> ThreadingHTTPServer:
     # two sockets per stream (the client's and, on the SGLang front, its backend request): not the unit's soft 1024
     from ..common.open_files import raise_open_files_limit
     raise_open_files_limit()
-    return _Server((host, port), make_handler(engine, compile_site_service=compile_site_service))
+    return _Server((host, port), make_handler(engine, compile_site_service=compile_site_service, decision_head=decision_head))

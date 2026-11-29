@@ -46,3 +46,5 @@ export { SelectedEventQueue, foldSelectedEvents, mapSelectedEvents } from './sel
 export type { SelectedEvent, EventReceipt, EventQueueSnapshot } from './selected-events.js';
 export { CompiledSiteCache, createHttpJitCompiler, createHttpJitConfig, parseCompileSiteEnv, resolveHttpJitConfigFromEnv } from './jit.js';
 export type { CompileSiteEnvConfig, HttpJitCompilerOptions, HttpJitConfigOptions, JitCompilerConfig } from './jit.js';
+export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './decision-head.js';
+export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './decision-head.js';

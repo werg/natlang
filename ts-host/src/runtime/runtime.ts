@@ -58,6 +58,9 @@ export type ModelConfig = { driver: ModelDriver;
   /** Reasoning samples per `readout: decision` call before its values are scored (default 4, NATLANG_DECISION_SAMPLES;
    * 1 at temperature 0); 0 reads every decision out without reasoning, as `readout: instant` does. */
   decisionSamples?: number;
+  /** Default calibrated System-1 Decision Head policy applied to any finite-return readout (per-binding
+   * `compiler.compiledDecisions` and tuned manifest calibrations take precedence). */
+  compiledDecision?: import('../adaptation/weights/manifest.js').DecisionCalibration;
   /** Guided generation (the `guidance` request field) on natlang's reference server and the llama.cpp fork (managed and in
    * the page). A configured runtime (`natlang run`, natlangRuntime()) turns it on for those backends unless the profile's
    * `runtime.guidance` says otherwise; set directly, it is off unless given. Other backends ignore the field. */

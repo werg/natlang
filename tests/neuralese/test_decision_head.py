@@ -502,3 +502,108 @@ def test_export_decision_lora_formats_peft(tmp_path):
             'base_model.model.model.layers.2.self_attn.q_proj.lora_B.weight',
         }
 
+
+def test_http_decision_head_endpoint_and_server_loader(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+    from safetensors.torch import save_file
+    from natlang_neuralese.serve.http import serve
+    from natlang_neuralese.serve.store import TensorStore
+    import serve_native_checkpoint as snc
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = torch.nn.Module()
+            self.self_attn.q_proj = torch.nn.Linear(16, 16, bias=False)
+
+    class _FakeSharedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.port = torch.nn.Module()
+            self.port.hf = torch.nn.Module()
+            self.port.hf.model = torch.nn.Module()
+            self.port.hf.model.layers = torch.nn.ModuleList([_FakeLayer()])
+
+    class _FakeEngine:
+        dialect = 'test-dialect'
+        width = 16
+        max_block = 64
+        context = 512
+        model_name = 'test-lfm3'
+        checkpoint_sha256 = 'a' * 64
+        embedding_weight_sha256 = 'b' * 64
+        prompt_rendering = 'full'
+        model_config = {'architecture': 'lfm3', 'tokenizer_fingerprint': 'c' * 64}
+        native_identity = {
+            'architecture': 'lfm3',
+            'checkpoint_sha256': 'a' * 64,
+            'tokenizer_fingerprint': 'c' * 64,
+            'embedding_weight_sha256': 'b' * 64,
+        }
+        role_tokens = type('R', (), {'ids': [1, 2, 3]})()
+        backbone = type('B', (), {'embedding_weight': torch.zeros(4, 16, dtype=torch.bfloat16)})()
+        def __init__(self, store_dir):
+            self.store = TensorStore(store_dir)
+            self.shared_model = _FakeSharedModel()
+        def progress_metrics(self):
+            return {}
+
+    run_dir = tmp_path / 'dh-run'
+    run_dir.mkdir()
+    save_file(
+        {
+            'lora_A.model.layers.0.self_attn.q_proj.weight': torch.randn(4, 16),
+            'lora_B.model.layers.0.self_attn.q_proj.weight': torch.randn(16, 4),
+        },
+        str(run_dir / 'decision_lora.safetensors'),
+    )
+    (run_dir / 'decision_lora_meta.json').write_text(json.dumps({'spec': {'rank': 4, 'alpha': 8.0}}))
+    (run_dir / 'decision_head.json').write_text(json.dumps({
+        'schema': 'natlang.decision-head/1',
+        'mode': 'label',
+        'adapter': 'decision-head-test',
+        'marginThreshold': 0.55,
+        'fastThreshold': 0.85,
+        'temperaturesByOptions': {'2': 1.1},
+    }))
+
+    engine = _FakeEngine(tmp_path / 'store')
+    loaded = snc.load_decision_head_for_engine(engine, run_dir)
+    assert loaded['adapter'].startswith('nnt1_')
+    assert loaded['adapterName'] == 'decision-head-test'
+    rec = engine.store.get_native_tensor_artifact(loaded['adapter'])
+    assert rec is not None and rec.artifact.kind == 'adapter-coefficients'
+
+    srv = serve(engine, '127.0.0.1', 0, decision_head=loaded)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/v1/natlang/decision-head') as resp:
+            dh = json.loads(resp.read().decode('utf-8'))
+        assert dh['adapter'] == loaded['adapter']
+        assert dh['marginThreshold'] == pytest.approx(0.55)
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/v1/neuralese/info') as resp:
+            info = json.loads(resp.read().decode('utf-8'))
+        assert 'decision.head' in info['capabilities']
+        assert info['decision_head']['adapter'] == loaded['adapter']
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Without decision_head configured, /v1/natlang/decision-head returns 404
+    srv_none = serve(engine, '127.0.0.1', 0)
+    port_none = srv_none.server_address[1]
+    t2 = threading.Thread(target=srv_none.serve_forever, daemon=True)
+    t2.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f'http://127.0.0.1:{port_none}/v1/natlang/decision-head')
+        assert exc.value.code == 404
+    finally:
+        srv_none.shutdown()
+        srv_none.server_close()
+
+

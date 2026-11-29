@@ -11,8 +11,8 @@
  * wires a profile's `escalate` chain into live invocation handoffs, and reports each on `log` in one line.
  */
 import type { LocalModelRelease } from './model-catalog.js';
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { ProgramDescriptor } from './adaptation/types.js';
 import { currentRelease } from './adaptation/weights/release.js';
 import { bindAdaptation } from './adaptation/compatibility.js';
@@ -35,14 +35,17 @@ import { recordEscalation } from './calls/feedback.js';
 import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
 import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
+import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
 
 export type NatlangRuntimeConfiguration = {
   /** Model selection: a profile name, or a Pi provider / model override (as `--profile`, `--provider`, `--model`). */
   profile?: string; provider?: string; model?: string;
-  /** Optional live Mode-P T3 compile-site endpoint (`--compile-site-url` or `NATLANG_COMPILE_SITE_URL`); off by default. */
+  /** Optional live Mode-P T3 compile-site endpoint (`--compile-site-url` or `NATLANG_COMPILE_SITE_URL`); auto-discovered on compile-capable model servers (`NATLANG_COMPILE_SITE=0` opts out). */
   compileSiteUrl?: string;
   compileSiteScopes?: readonly string[];
   compileSiteExcludeTasks?: readonly string[];
+  /** Optional calibrated System-1 Decision Head path/dir/URL (`--decision-head` or `NATLANG_DECISION_HEAD_PATH`); auto-discovered on servers advertising `/v1/natlang/decision-head` (`NATLANG_DECISION_HEAD=0` opts out). */
+  decisionHead?: string;
   /** The program's own model (natlang.json `model`), used when nothing above or in the environment selects one. */
   programModel?: import('./package/manifest.js').ProgramModel;
   /** A tuned program's root: its active release is served, on the checkpoint it was tuned on. */
@@ -236,9 +239,40 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   if (release && choice.kind === 'external' && choice.managedNative) await ensureNativeServer(choice.managedNative, environment, log);
   const tuned = release ? await tunedServing(root!, program, choice, environment) : {};
   if (tuned.notice) log.write(tuned.notice + '\n');
+  const modelEndpoint = choice.kind === 'external' ? choice.endpoint : undefined;
+  let localDecisionHeadGguf: { id: string; path: string } | undefined;
+  const loadLocalDecisionHead = (pathOrDir: string): unknown => {
+    const abs = resolve(pathOrDir);
+    const isDir = existsSync(abs) && statSync(abs).isDirectory();
+    const cfgPath = isDir ? join(abs, 'decision_head.json') : abs;
+    if (!existsSync(cfgPath)) throw new Error(`decision_head.json not found at ${cfgPath}`);
+    const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    const ggufPath = join(dirname(cfgPath), 'decision_lora.gguf');
+    const adapterId = typeof parsed.adapter === 'string' && parsed.adapter.trim() ? parsed.adapter.trim() : undefined;
+    if (adapterId && existsSync(ggufPath)) localDecisionHeadGguf = { id: adapterId, path: ggufPath };
+    return parsed;
+  };
+  const explicitDecisionSource = configuration.decisionHead?.trim() || environment.NATLANG_DECISION_HEAD_URL?.trim() || environment.NATLANG_DECISION_HEAD_PATH?.trim();
+  let resolvedDecisionHead: ResolvedDecisionHead | undefined;
+  if (explicitDecisionSource && !/^https?:\/\//i.test(explicitDecisionSource)) {
+    resolvedDecisionHead = await resolveDecisionHeadFromEnv(environment, {
+      source: explicitDecisionSource,
+      loadLocalFile: loadLocalDecisionHead,
+    });
+  }
+  const mergedLoraAdapters = (() => {
+    const baseFn = tuned.loraAdapters;
+    const extra = localDecisionHeadGguf;
+    if (!baseFn && !extra) return undefined;
+    return () => {
+      const items = baseFn ? [...baseFn()] : [];
+      if (extra && !items.some(item => item.id === extra.id)) items.push(extra);
+      return items;
+    };
+  })();
   const session = createResolvedModelSession(choice, environment, log, { ...(configuration.ensureRuntime ? { ensureRuntime: configuration.ensureRuntime } : {}),
     ...(configuration.ensureModel ? { ensureModel: configuration.ensureModel } : {}),
-    ...(tuned.loraAdapters ? { loraAdapters: tuned.loraAdapters } : {}), ...(tuned.nativeStates ? { nativeStates: tuned.nativeStates } : {}),
+    ...(mergedLoraAdapters ? { loraAdapters: mergedLoraAdapters } : {}), ...(tuned.nativeStates ? { nativeStates: tuned.nativeStates } : {}),
   });
   const closers: (() => Promise<void>)[] = [() => session.close()];
   try {
@@ -250,7 +284,24 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     const adaptation = configuration.adaptation && program ? bindAdaptation(configuration.adaptation, program, executorIdentity) : null;
     // An explicit environment chooses the call store too (NATLANG_CALL_STORE), not this process's.
     const calls = configuration.runtime?.calls !== undefined || !configuration.environment ? undefined : machineStoreRoot(environment);
-    const modelEndpoint = choice.kind === 'external' ? choice.endpoint : undefined;
+    if (!resolvedDecisionHead) {
+      resolvedDecisionHead = await resolveDecisionHeadFromEnv(environment, {
+        ...(configuration.decisionHead ? { source: configuration.decisionHead } : {}),
+        ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
+        loadLocalFile: loadLocalDecisionHead,
+      });
+    }
+    if (resolvedDecisionHead && student.model && typeof student.model !== 'function') {
+      const policy = resolvedDecisionHead.policy;
+      student.model = {
+        ...student.model,
+        ...(student.model.compiledDecision === undefined ? { compiledDecision: policy } : {}),
+        ...(student.model.decisionReadout === undefined ? { decisionReadout: 'finite-returns' as const } : {}),
+      };
+      log.write(`natlang: System-1 decision head enabled (${resolvedDecisionHead.source}, mode=${policy.mode ?? 'continuation'}` +
+        `${policy.adapter ? `, adapter=${policy.adapter}` : ''}` +
+        `${policy.marginThreshold !== undefined ? `, margin=${policy.marginThreshold.toFixed(3)}` : ''})\n`);
+    }
     const resolvedJit = configuration.runtime?.compiler?.jit ? undefined : await resolveHttpJitConfigFromEnv(environment, {
       ...(configuration.compileSiteUrl ? { endpoint: configuration.compileSiteUrl } : {}),
       ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),

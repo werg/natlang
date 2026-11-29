@@ -155,6 +155,10 @@ def build_parser():
     parser.add_argument('--t3-device', default=None,
                         help='device for co-hosted T3 compiler (default: cpu with --engine sglang so it does not '
                              'compete for SGLang VRAM; --device with --engine native to share the loaded engine)')
+    parser.add_argument('--decision-head', type=Path, default=None,
+                        help='optional trained Decision Head run dir (containing decision_head.json + '
+                             'decision_lora.safetensors) or decision_head.json file; registers the switchable '
+                             'Decision LoRA into engine.store and advertises GET /v1/natlang/decision-head')
     return parser
 
 
@@ -229,10 +233,11 @@ def main() -> None:
             **{key: view_options[key] for key in ('actor_view', 'transported_actor') if key in view_options}})
     if args.adapter_release is not None:
         bind_adapter_release(engine, args.adapter_release, args.adapter_scale)
+    decision_head = load_decision_head_for_engine(engine, getattr(args, 'decision_head', None))
     if args.actor_export_format:
         engine.set_actor_export({'kind': 'exact', 'format': args.actor_export_format, 'sha256': args.checkpoint_sha256})
     engine.start()
-    server = serve(engine, args.host, args.port, compile_site_service=compile_site_service)
+    server = serve(engine, args.host, args.port, compile_site_service=compile_site_service, decision_head=decision_head)
     print(json.dumps({'event': 'native_training_checkpoint_serving',
         'native_state': True,
         'checkpoint_sha256': args.training_source_sha256 if args.transport_receipt else args.checkpoint_sha256,
@@ -241,6 +246,7 @@ def main() -> None:
         'serving_config': engine.serving_config,
         'prompt_rendering': args.prompt_rendering,
         **({'compile_site': compile_site_service.health_payload()} if compile_site_service is not None else {}),
+        **({'decision_head': {k: v for k, v in decision_head.items() if k != 'labels'}} if decision_head is not None else {}),
         'listening': f'http://{server.server_address[0]}:{server.server_address[1]}'}), flush=True)
     try:
         server.serve_forever()
@@ -331,6 +337,93 @@ def bind_adapter_release(engine, release, scale=1.0):
     engine.rl_policy_binding['adapters'] = {'stack': entries, 'release': str(release.resolve()),
                                             'result_sha256': sha256_file_hex_cached(release / 'result.json')}
     return entries
+
+
+def load_decision_head_for_engine(engine, decision_head_path):
+    """Load a calibrated ``decision_head.json`` (and register its sibling ``decision_lora.safetensors`` into
+    ``engine.store`` as a switchable ``free-lora`` adapter) for advertisement on ``GET /v1/natlang/decision-head``.
+
+    The Decision LoRA is NOT added to ``engine.native_default_adapters``: it is applied strictly per-request on
+    System-1 decision scoring calls so System-2 reasoning and tool loops stay on the base policy weights.
+    """
+    if decision_head_path is None:
+        return None
+    p = Path(decision_head_path).resolve(strict=True)
+    cfg_path = (p / 'decision_head.json') if p.is_dir() else p
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f'decision_head.json not found at {cfg_path}')
+    config = json.loads(cfg_path.read_text(encoding='utf-8'))
+    if not isinstance(config, dict):
+        raise ValueError(f'{cfg_path}: expected JSON object')
+    run_dir = cfg_path.parent
+    lora_path = run_dir / 'decision_lora.safetensors'
+    meta_path = run_dir / 'decision_lora_meta.json'
+    if lora_path.is_file():
+        import torch
+        from safetensors import safe_open
+        from natlang_neuralese.model.native_adapters import SCHEMA as ADAPTER_SCHEMA, target_parameters
+        from natlang_neuralese.model.native_artifact import NativeTensorArtifact
+
+        meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
+        spec_meta = meta.get('spec') or {}
+        available = target_parameters(engine.shared_model)
+
+        def _resolve_target(raw_name: str) -> str:
+            if raw_name in available:
+                return raw_name
+            for prefix in ('port.hf.', 'model.', ''):
+                cand = prefix + raw_name
+                if cand in available:
+                    return cand
+            stripped = raw_name[len('model.'):] if raw_name.startswith('model.') else raw_name
+            for cand in available:
+                if cand.endswith('.' + stripped) or cand == stripped:
+                    return cand
+            raise ValueError(f'decision LoRA target {raw_name!r} not found in live engine parameters')
+
+        factors: dict[str, torch.Tensor] = {}
+        param_names: set[str] = set()
+        inferred_rank: int | None = None
+        with safe_open(str(lora_path), framework='pt', device='cpu') as f:
+            for key in f.keys():
+                if key.startswith('lora_A.'):
+                    target = _resolve_target(key[len('lora_A.'):])
+                    tensor = f.get_tensor(key).detach().float().contiguous()
+                    factors['lora_A.' + target] = tensor
+                    param_names.add(target)
+                    inferred_rank = int(tensor.shape[-2])
+                elif key.startswith('lora_B.'):
+                    target = _resolve_target(key[len('lora_B.'):])
+                    tensor = f.get_tensor(key).detach().float().contiguous()
+                    factors['lora_B.' + target] = tensor
+                    param_names.add(target)
+        rank = int(spec_meta.get('rank') or inferred_rank or 16)
+        alpha = float(spec_meta.get('alpha') if spec_meta.get('alpha') is not None else rank)
+        adapter_spec = {
+            'schema': ADAPTER_SCHEMA,
+            'kind': 'free-lora',
+            'rank': rank,
+            'seed': 0,
+            'alpha': alpha,
+            'parameter_names': sorted(param_names),
+            'bases': 'free-lora-v1',
+        }
+        record = engine.store.put_native_tensor_artifact(
+            NativeTensorArtifact(
+                'adapter-coefficients',
+                engine.native_identity,
+                factors,
+                None,
+                {'adapter_spec': adapter_spec, 'decision_head': str(cfg_path)},
+            )
+        )
+        original_name = config.get('adapter')
+        config = {
+            **config,
+            'adapter': record.id,
+            **({'adapterName': original_name} if original_name else {}),
+        }
+    return config
 
 
 ENGINE_DIED_EXIT = 70   # the SGLang engine exited under a live actor (2026-11-10: the wrapper kept answering /v1/models)

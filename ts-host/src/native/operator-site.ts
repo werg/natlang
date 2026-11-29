@@ -7,15 +7,15 @@
  */
 import { listingLine, renderValue } from './agent.js';
 import { SCOPE_VALUE_CHARS, sealedValuesChars } from './cutoff.js';
-import { compactionPageChars, framedState, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, argumentInstructions, operatorPurpose, valueInstructions, viewSiteMessages,
+import { compactionPageChars, extractSiteMessages, framedState, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, argumentInstructions, operatorPurpose, valueInstructions, viewSiteMessages,
   type ValueOperator } from './operator-frames.js';
 import { PageStore } from './pages.js';
 import { viewNote } from './prompt.js';
 import { neuraleseRefSentinel, type NeuraleseRef } from './neuralese.js';
 
 export type OperatorSiteRequest = {
-  operator: Exclude<ValueOperator, 'extract'>;
-  /** compact-value: the whole tool output; compact-params: the argument value (any JSON value). */
+  operator: ValueOperator;
+  /** compact-value / extract: the whole text output or document; compact-params: the argument value (any JSON value). */
   value: unknown;
   /** The calling function's instructions (the call body). */
   purpose: string;
@@ -55,6 +55,14 @@ export function operatorSite(request: OperatorSiteRequest) {
     return { operator: request.operator, messages: viewSiteMessages(value, valueInstructions(tool, purpose)), tools: [],
       compacted: shown !== value && value.length >= OPERATOR_MIN_CHARS, text: shown,
       state: split(shown + '\n\n' + framedState('compact-value', ref).trimEnd()) };
+  }
+  if (request.operator === 'extract') {
+    if (typeof request.value !== 'string') throw new TypeError('extract reads a text document');
+    const value = request.value;
+    const shown = new PageStore().show(value, `transcript.entry(${request.entry ?? 0}).output`, budget);
+    return { operator: request.operator, messages: extractSiteMessages(value, purpose), tools: [],
+      compacted: value.length >= OPERATOR_MIN_CHARS, text: shown,
+      state: split(framedState('extract', ref).trimEnd()) };
   }
   if (request.operator !== 'compact-params') throw new TypeError(`no runtime site for operator ${String(request.operator)}`);
   const { name, type } = request.argument ?? { name: 'value', type: 'string' };
