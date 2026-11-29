@@ -882,6 +882,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--init-lora-from-diff', nargs=2, metavar=('BASE_DIR', 'D1_DIR'), default=None,
                    help='Warm-start Decision LoRA via FP32 SVD of (W_d1 - W_base) from BASE_DIR and D1_DIR')
     p.add_argument('--lr', type=float, default=1e-4, help='Peak learning rate (default 1e-4)')
+    p.add_argument('--lr-schedule', choices=('cosine', 'constant'), default='cosine',
+                   help='Learning-rate schedule across steps (default: cosine)')
+    p.add_argument('--warmup-ratio', type=float, default=0.05,
+                   help='Linear warmup fraction of total steps (default 0.05)')
+    p.add_argument('--min-lr-ratio', type=float, default=0.05,
+                   help='Cosine decay floor as fraction of peak LR (default 0.05)')
+    p.add_argument('--weight-decay', type=float, default=0.0,
+                   help='AdamW weight decay on LoRA parameters (default 0.0)')
     p.add_argument('--epochs', type=int, default=2, help='Training epochs (default 2)')
     p.add_argument('--max-steps', type=int, default=0, help='Optional max optimizer steps (0 = full epochs)')
     p.add_argument('--batch-size', type=int, default=8, help='Decisions per optimizer step (default 8)')
@@ -975,8 +983,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         }), flush=True)
 
     from natlang_neuralese.train import lfm3_fast
-    optimizer = learner.build_optimizer(lr=args.lr)
+    optimizer = learner.build_optimizer(lr=args.lr, weight_decay=float(args.weight_decay))
     forward = lfm3_fast.hidden if getattr(model, '_lfm3_fast', None) is not None else exp0_sft.hidden
+
+    steps_per_epoch = max(1, math.ceil(len(train_rows) / max(1, args.batch_size)))
+    total_steps = steps_per_epoch * max(1, args.epochs)
+    if args.max_steps:
+        total_steps = min(total_steps, int(args.max_steps))
+    warmup_steps = max(1, int(round(total_steps * float(args.warmup_ratio)))) if args.warmup_ratio > 0 else 0
+
+    def _lr_for_step(step_idx: int) -> float:
+        peak = float(args.lr)
+        if args.lr_schedule == 'constant' or total_steps <= 1:
+            return peak
+        if warmup_steps > 0 and step_idx < warmup_steps:
+            return peak * float(step_idx + 1) / float(warmup_steps)
+        progress = float(step_idx - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        floor = float(args.min_lr_ratio)
+        return peak * (floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
     step = 0
     model.train()
@@ -993,6 +1018,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 )
                 for row in batch_rows
             ]
+            cur_lr = _lr_for_step(step)
+            for pg in optimizer.param_groups:
+                pg['lr'] = cur_lr
             optimizer.zero_grad(set_to_none=True)
             total, _computed, report = exp0_sft.decision_backward(
                 model, forward, chains, float(len(chains)),
@@ -1011,6 +1039,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'event': 'decision_head_step',
                 'epoch': epoch,
                 'step': step,
+                'lr': cur_lr,
                 'loss': total / max(1, len(chains)),
                 'ce': report['ce'] / max(1, report['decisions']),
                 'margin': report['margin'] / max(1, report['decisions']),
