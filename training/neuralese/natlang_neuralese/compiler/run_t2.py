@@ -919,6 +919,20 @@ def train(args):
     _write_json(run / ('receipt.json' if not resumed else f'receipt-resume-{step}.json'), receipt)
     log = (run / 'train.jsonl').open('a', encoding='utf-8')
     abl = (run / 'ablation.jsonl').open('a', encoding='utf-8')
+    best_state_path = run / 'best-compiler-state.pt'
+    best_dev_ce = float('inf')
+    best_dev_step: int | None = None
+    no_improve_evals = 0
+    if best_state_path.exists():
+        try:
+            prev_best = torch.load(best_state_path, map_location='cpu', weights_only=False)
+            if prev_best.get('dev_ce') is not None:
+                best_dev_ce = float(prev_best['dev_ce'])
+                best_dev_step = prev_best.get('step')
+        except Exception:
+            pass
+    early_stop_patience = int(getattr(args, 'early_stop_patience', 3) or 0)
+    kb_warmup_steps = int(getattr(args, 'kb_warmup_steps', 0) or 0)
 
     # the writer's keys of the train pool: positives are filled by similarity from it (rebuilt on a resume from the
     # restored writer, refreshed every --kb-index-every steps)
@@ -1128,19 +1142,72 @@ def train(args):
             index = abl_args['index'] = KbIndex(engine, writer, train_rows)
         if dev_rows and (step % args.eval_every == 0 or step == args.steps):
             result = ablation(engine, head, sites, dev_rows, adapter_id, step, dev_rows, **abl_args)
+            dev_ce = _dev_selection_ce(result)
+            if dev_ce is not None and step > kb_warmup_steps:
+                improved = dev_ce < best_dev_ce - 1e-6
+                if improved:
+                    best_dev_ce = dev_ce
+                    best_dev_step = step
+                    no_improve_evals = 0
+                    _atomic_save({
+                        'head': head.state_dict(),
+                        'basis': None if basis_module is None else basis_module.state_dict(),
+                        'writer': None if writer is None else writer.state_dict(),
+                        'step': step,
+                        'dev_ce': dev_ce,
+                        'config': config.to_dict(),
+                        'adapter_id': adapter_id,
+                        'learn_basis': learn_basis,
+                        'objective': OBJECTIVE,
+                    }, best_state_path)
+                else:
+                    no_improve_evals += 1
+                result['dev_selection'] = {
+                    'dev_ce': dev_ce,
+                    'best_dev_ce': best_dev_ce,
+                    'best_dev_step': best_dev_step,
+                    'improved': improved,
+                    'no_improve_evals': no_improve_evals,
+                }
             abl.write(json.dumps(result) + '\n'); abl.flush()
+            if early_stop_patience > 0 and step > kb_warmup_steps and no_improve_evals >= early_stop_patience:
+                break
+
+    release_step = step
+    if getattr(args, 'export_best', True) and best_state_path.exists():
+        best_saved = torch.load(best_state_path, map_location='cpu', weights_only=False)
+        head.load_state_dict(best_saved['head'])
+        if basis_module is not None and best_saved.get('basis') is not None:
+            basis_module.load_state_dict(best_saved['basis'])
+        if writer is not None and best_saved.get('writer') is not None:
+            writer.load_state_dict(best_saved['writer'])
+        release_step = int(best_saved.get('step', step))
 
     release_row = next((row for row in dev_rows if row['split'] == 'dev-seen'), dev_rows[0] if dev_rows else train_rows[0])
     compile_release(
         engine, head, adapter_id=adapter_id, init_block=sites.block(release_row),
         basis_module=basis_module, out=run / 'release',
         site_id=release_row['site'],
-        provenance={'receipt': receipt['code'], 'step': step, 'row': release_row['key'], 'header': release_row['header']},
+        provenance={'receipt': receipt['code'], 'step': release_step, 'row': release_row['key'], 'header': release_row['header']},
     )
     (run / 'release' / 'site-row.json').write_text(json.dumps(release_row))
     if em_kb is not None:
         em_kb.close()
     return 0
+
+
+def _dev_selection_ce(result: dict) -> float | None:
+    """Dev CE metric for best-checkpoint selection and early stopping.
+
+    Prefers real ``rollout`` rows when present so memorizing smaller synthetic ``call_level_teacher``
+    rows cannot mask held-out rollout overfitting (DECISIONS 2026-11-29).
+    """
+    by_src = result.get('mean_ce_by_source') or {}
+    rollout = by_src.get('rollout')
+    if isinstance(rollout, dict) and rollout.get('joint') is not None:
+        return float(rollout['joint'])
+    mean_ce = result.get('mean_ce') or {}
+    return None if mean_ce.get('joint') is None else float(mean_ce['joint'])
 
 
 def export_release(args):
@@ -1300,6 +1367,10 @@ def main(argv=None):
     t.add_argument('--em-repro-key-weight', type=float, default=0.5)
     t.add_argument('--dev-rows', type=int, default=24)
     t.add_argument('--eval-every', type=int, default=50)
+    t.add_argument('--early-stop-patience', type=int, default=3,
+                   help='stop after N consecutive non-improving dev evals post-kb-warmup (0: disable)')
+    t.add_argument('--export-best', action=argparse.BooleanOptionalAction, default=True,
+                   help='export release/ from best-compiler-state.pt (best held-out rollout/joint dev CE) instead of final step')
     t.add_argument('--state-every', type=int, default=100)
     t.add_argument('--seed', type=int, default=0)
     t.set_defaults(func=train)

@@ -15369,3 +15369,18 @@ a `/proc` (cmdline, environ, cwd, exe, fds, maps) plus user-unit reference scan 
   - Resuming `t2-v12-dgx-warmup` from Step 200 → 2,000 directly on local DGX Spark (`reusing 22 GB site store`, `--distill-adapters distill-adapters-w2-w4b.json`, `--em-every 16 --eval-every 200 --state-every 50 --kb-index-every 250`, `budget_gb=35`, ~4–5h overnight at `$0.00`), preserving all `63.20` Colab A100 units for general-backbone `grpo-v12-2`.
 
 
+## 2026-11-29 05:33 CET — Stop T2 at Step 638 on Adapter Rollout Overfitting; Add Best-Dev Retention & Early Stop to `run_t2.py`; Launch General-Backbone `grpo-v12-2` on DGX + Pop (`held-v3`, `$0.00` Cloud)
+
+- **Immediate diagnosis of `t2-v12-dgx-full` Step 600 ablation (stopped at Step 638; Step 200 `release/` preserved intact):**
+  - Held-out dev ablation (`24` rows) split by source revealed classic high-epoch Mode-P adapter overfitting on the small `rows-v0009-cl.jsonl` train split (`586` train rows = only `146` steps/epoch; Step 600 = `4.1` epochs):
+    - **`rollout` rows:** `base=0.47072` → Step 200 `joint=0.46641` (`-0.00431`) → Step 400 `0.47438` → Step 600 **`0.54481` (`+0.0741` worse than base!)**, while **`kv_only` (HKB path) stayed rock-solid with zero overfitting**: `0.46729` (Step 200) → `0.46743` (Step 400) → **`0.46736` (Step 600, `-0.00336` vs base)**!
+    - **`call_level_teacher` rows:** memorized `0.08223 -> 0.00950` (`8.6x` drop), masking `rollout` overfitting in the aggregate mean CE at Step 400 (`0.28068`).
+    - Mode-2 EM accepted `12/27` live cycles (`>200`), confirming healthy HKB/EM dynamics while the Mode-P adapter needs a 10x larger multi-collection dataset (`v0008..v0013`) plus best-dev early stopping.
+- **First-principles fix shipped in `training/neuralese/natlang_neuralese/compiler/run_t2.py`:**
+  - Added `_dev_selection_ce` (prefers real `rollout` `joint` CE over synthetic `call_level_teacher` when present), lightweight `best-compiler-state.pt` saving (~300 MB weights only), `--early-stop-patience` (default `3` post-`kb_warmup_steps`, `0` opts out), and `--export-best` (default `True`, opt-out `--no-export-best`) so `release/` always exports the best held-out dev checkpoint rather than an overfit late step. Targeted test added in `tests/neuralese/test_compiler_compiled_site.py`.
+- **Launched General-Backbone `grpo-v12-2` (`grpo-v12-2.service`, DGX + Pop `held-v3`, `$0.00` Cloud):**
+  - Bundles every verified fix from the proof wave: `aux_episode_unit_floor=True` (`548af66cb`), 54-task JS reserved-word errata (`natcode-js-reserved-arg-20261128.jsonl`), `--reward bounded-graded`, balanced `--kl-beta 0.02 --concise-pass-bonus 0.01` (between W3's `0.05` overshoot and W4b's `0.00` collapse), `--sd-weight 0.1 --sd-teacher-weight 0.05`, `--neuralese-variants runs/natlang-rl-neuralese-variants-20261113/cases.jsonl --neuralese-variant-share 0.25`, `--lr 1e-4 --lora-rank 32 --slots 96 --min-groups 24 --max-groups 48 --max-steps 40`, evaluated on canonical **`held-v3`** (`256` tasks × `4` samples on Pop, strict series).
+  - **Success / stop bars:** Beat `v12` `held-v3` baseline (`p < 0.05` or consistent `+>= 3 pts` trajectory at Steps 10/20); stop early if `close_ratio < 0.25` or `> 2.5` or `kl > 0.20` or significant held-v3 regression (`p < 0.05`). All `63.20` Colab A100 units remain preserved (`$0.00/hr`).
+
+
+

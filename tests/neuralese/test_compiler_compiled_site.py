@@ -633,3 +633,22 @@ def test_t3_mode_p_http_server_serves_compiled_site(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_t2_dev_selection_prefers_rollout_ce_over_call_level_teacher():
+    from natlang_neuralese.compiler.run_t2 import _dev_selection_ce
+    # When rollout dev rows exist, memorizing call_level_teacher down to 0.01 must NOT mask rollout overfitting (0.54)
+    res_overfit = {
+        'mean_ce': {'joint': 0.28},
+        'mean_ce_by_source': {'call_level_teacher': {'joint': 0.01}, 'rollout': {'joint': 0.54}},
+    }
+    res_clean = {
+        'mean_ce': {'joint': 0.30},
+        'mean_ce_by_source': {'call_level_teacher': {'joint': 0.07}, 'rollout': {'joint': 0.466}},
+    }
+    assert _dev_selection_ce(res_clean) == pytest.approx(0.466)
+    assert _dev_selection_ce(res_overfit) == pytest.approx(0.54)
+    assert _dev_selection_ce(res_clean) < _dev_selection_ce(res_overfit)
+    # Fallback to overall mean_ce['joint'] when no rollout rows are present
+    assert _dev_selection_ce({'mean_ce': {'joint': 0.31}}) == pytest.approx(0.31)
+    assert _dev_selection_ce({}) is None
