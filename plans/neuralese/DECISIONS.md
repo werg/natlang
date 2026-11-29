@@ -15352,3 +15352,20 @@ a `/proc` (cmdline, environ, cwd, exe, fds, maps) plus user-unit reference scan 
      - Swept all `.nl` frontmatter `args:` (inline + YAML block) across `grpo-pool`: found **54 broken tasks** (`0` previously in errata) across 6 files (`analyzeCampaignRelations.nl` `arguments`, `designAccessibleVisitorPath.nl` `arguments`, `judgeFailureBranch.nl` `case`, `room_note.nl` `case`, `change_kind.nl` `new`, `credit_for_case.nl` `case`; `0` in `held-v3`), written to `ops/pool-errata/natcode-js-reserved-arg-20261128.jsonl`.
 - **Course action (per AGENTS.md "correctness bug invalidates affected steps"):** Stopped corrupted W4 (`grpo-w4`, Steps 1–8) and restarted clean **W4b (`grpo-w4b`, `pin-548af66cb`)** from `v12` with `aux_episode_unit_floor=True`, 54-task errata active, clean 100%-scored `dev25-clean/manifest.json` (`25` valid tasks / `50` episodes), `98` `sealed-fanin` Neuralese variants (`share=0.25`, verified `pdoc=5.2k–10.1k` on W4), and `--concise-pass-bonus 0.0`.
 
+
+## 2026-11-29 03:12 CET — W4b Positive Verdict (`+6.0 pts` Step 5 / `+4.0 pts` Step 10); T3 SGLang CUDA-Graph Parity Verified; Launch Overnight 2,000-Step T2 HKB+EM Scale-Up on DGX (`$0.00` Cloud)
+
+- **Experiment W4b (`grpo-w4b`, `pin-548af66cb`, `aux_episode_unit_floor=True`, `98` `sealed-fanin` Neuralese variants):**
+  - Live `step-00002.pkl.zst` confirmed `548af66cb` cut `sd_teacher` `max_scale` by **`29x`** (`5.34e-5 -> 1.83e-6`, `max_eff=9.13e-8`, exact `0.50x` of own-SD).
+  - Strict-series Pop `dev25-clean` (`50/50` scored, `0` unresolved, `warnings=[]`, `infra_lost=0`):
+    - `step-00000`: **`15/50` (`30.0%`, `843s`, `loop=4.0%`, `ran_out=4.0%`)**
+    - `step-00005` (`cr=1.13`, `shift=False`): **`18/50` (`36.0%`, `+6.0 pts`, `4 up / 2 down`, `p=0.565`)** — an **+18 pt swing** vs pre-fix `grpo-w4` Step 5 (`-12.0 pts` scored).
+    - `step-00010` (`cr=0.18`, `pdoc=17,534`): **`17/50` (`34.0%`, `+4.0 pts`, `4 up / 3 down`, `p=0.776`, `1030s`, `loop=4.0%`, `ran_out=4.0%`)**.
+  - Stopped cleanly at Step 11 when `close_ratio` reached `0.089` (`close_push:student = -120.6` over Steps 6–11 vs `close_push:kl = +5.9` under `--kl-beta 0.01 --concise-pass-bonus 0.0`). Combined with W3 (`--kl-beta 0.01 --concise-pass-bonus 0.05` overshooting to `cr=2.46`), this pins down the balanced general-GRPO recipe: **`--kl-beta 0.02 --concise-pass-bonus 0.01`**.
+  - Extracted clean 10-component multi-workflow `FactorSubspaceBasis` (`subspace-basis-w2-w4b`) and donor adapter manifest (`distill-adapters-w2-w4b.json`) from positive W2 (`step-00015`, `+27.1 pts`) + W4b (`step-00005`, `+6.0 pts`).
+- **T3 SGLang CUDA-Graph Adapter Parity Verified (`FALLOW_REGISTER.md` row T3 closed):**
+  - Ran `check_sglang_adapter_parity.py` on updated DGX `sglang-natlang` (`bd8745ced5`) with `t2-v12-dgx-warmup/release` (`slot_rank=48`, `concurrency=4`, `cuda graph: True`, `142 tok/s`, 32 requests, **0 crashes, 0 fallbacks**): adapted `mean |Δlogprob| = 0.0093`, `top1_agreement = 98.44%` (vs unadapted `0.0066` / `99.22%`, control `0.0204`).
+- **Launched Overnight 2,000-Step T2 HKB + Mode-P + Mode-2 EM Scale-Up (`t2-v12-dgx-full.service`, DGX, `$0.00` Cloud):**
+  - Resuming `t2-v12-dgx-warmup` from Step 200 → 2,000 directly on local DGX Spark (`reusing 22 GB site store`, `--distill-adapters distill-adapters-w2-w4b.json`, `--em-every 16 --eval-every 200 --state-every 50 --kb-index-every 250`, `budget_gb=35`, ~4–5h overnight at `$0.00`), preserving all `63.20` Colab A100 units for general-backbone `grpo-v12-2`.
+
+
