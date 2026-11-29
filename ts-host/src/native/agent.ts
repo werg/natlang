@@ -11,7 +11,7 @@ import { MISSING, Reject, coerce, isLive, liveId, liveLabel, problems } from './
 import type { Value } from './values.js';
 import { COMPACTION_NOTE_CHARS, runSeedKey, type NativeResult, type NativeSession } from './runtime.js';
 import { undeclaredServiceType } from './introspection.js';
-import type { DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
 import { deriveSeed } from './trace.js';
 import { AUTOMATIC_NOTE, COMPACTION_NOTICE, directoryReducerPrompt, scopedFileToolNames, FUNCTION_TOOLS_PROMPT, HANDOVER_NOTE_CLOSE, HANDOVER_NOTE_OPEN,
   functionResultNote, LAST_TURN_NOTICE, NL_DEPTH_LIMIT_NOTICE, SYSTEM_PROMPT, type FileToolSurface } from './prompt.js';
@@ -53,8 +53,8 @@ import { blockInput, graphNode, hasProducerOccurrence, invocationNodeId, produce
 import { failureFeedback, type RefinementChecker, type RefinementFailure, type RefinementJudge } from './refinement.js';
 import { containsRefinement } from './types.js';
 import { DECISION_SYSTEM_PROMPT, armForm, decisionDomain, decisionPrompt, decisionReasoningTemperature, decisionSamples, decisionScorer, declineScorer, domainMatch, domainValues,
-  pathValue, scoredJointly, softmax, stepCandidates, type DecisionDomain, type DecisionPath } from './decision.js';
-import { decisionFieldsPrompt } from '../decision-frame.js';
+  pathValue, scoreMany, scoredJointly, softmax, stepCandidates, type DecisionDomain, type DecisionPath } from './decision.js';
+import { DECISION_LABEL_CODES, decisionFieldsPrompt, decisionOptionBucket, labelDecisionPrompt } from '../decision-frame.js';
 import type { NeuraleseBlockMeta } from './neuralese-store.js';
 import {activeRecorder, activeNativeAdapters, activeNativeStates} from './model-recording.js';
 import { hexDigest } from './hash.js';
@@ -671,8 +671,8 @@ export class NativeToolAgent {
       compactionChars?: number;
       /** Program guidance states: `call` (default) primes them at their real position, `text` writes them from text alone. */
       guidancePriming?: 'call' | 'text';
-      /** Calibrated single-pass `readout: decision` settlement policy (`plans/NATLANG_COMPILER.md` §6.1). */
-      compiledDecision?: { temperature: number; fastThreshold: number; riskThresholds?: Readonly<Record<string, number>> };
+      /** Calibrated single-pass `readout: decision` settlement policy (`plans/NATLANG_COMPILER.md` §6.1 & `MODERN_DECISION_HEAD_20261129.md`). */
+      compiledDecision?: import('../adaptation/weights/manifest.js').DecisionCalibration;
       /** Prefix-shared `branch@N` search with crisp-first + StepVerifierHead ranking (`plans/NATLANG_COMPILER.md` §6.2).
        * The kept turn is a selection over samples, not one policy sample: never set it for on-policy collection. */
       branchSearch?: BranchSearchOptions;
@@ -1814,51 +1814,151 @@ export class NativeToolAgent {
     // A reasoned readout (`readout: decision`, the default) first samples the model's own reasoning on the readout's
     // messages, `samples` times, and scores the options after each; `readout: instant` scores them right away.
     const reasoningTemperature = decisionReasoningTemperature(this.options.temperature);
-    // Compiled decision fast path (plans/NATLANG_COMPILER.md §6.1): one calibrated scoring pass (no decoded tokens)
-    // settles a confident choice; a borderline or risk-floor input takes the reasoned readout below. A failed scoring
-    // request fails the readout as the reasoned path's own scoring would (no silent fallback).
+    // Compiled decision fast path (plans/NATLANG_COMPILER.md §6.1 & plans/neuralese/MODERN_DECISION_HEAD_20261129.md):
+    // one calibrated scoring pass (optionally in 1-token label mode with Decision LoRA + order-symmetric averaging)
+    // settles a confident choice clearing conformal margin and risk floors; otherwise escalates to System-2 reasoning
+    // (dropping the Decision LoRA so System-2 runs on the base/program weights).
     const compiledDecision = this.options.compiledDecision;
     let fastPrefill: Awaited<ReturnType<typeof decide>> | undefined;
     if (compiledDecision && joint && replies && replies.length >= 2) {
-      const scoredFast = await runInFrame(session.runtime.frame, () => decide({
-        messages: encoded.messages, options: replies, cache_messages: cacheMessages,
+      const fastMode: 'continuation' | 'label' = compiledDecision.mode ?? 'continuation';
+      const bucket = decisionOptionBucket(replies.length);
+      const bucketTemp = compiledDecision.temperaturesByOptions?.[bucket];
+      const temp = Math.max(1e-6, (typeof bucketTemp === 'number' && Number.isFinite(bucketTemp) && bucketTemp > 0)
+        ? bucketTemp : compiledDecision.temperature);
+      // Granite-Switch Decision LoRA is scoped strictly to the System-1 fast pass (never carried into System-2).
+      const fastAdapters = compiledDecision.adapter
+        ? [...adapters, { id: compiledDecision.adapter, scale: 1 }]
+        : adapters;
+      const baseMeta = {
+        cache_messages: cacheMessages,
         ...(callId ? { invocation_id: callId, invocation_role: session.runtime.options.parentCallId ? 'child' as const : 'root' as const } : {}),
         ...(capturedGuidance ? { x_natlang_privileged_context: capturedGuidance } : {}),
-        ...(adapters.length ? { adapters } : {}),
-      }, session.runtime.signal));
-      const fast = scoredFast.log_probs.length === replies.length && scoredFast.log_probs.every(v => Number.isFinite(v))
-        ? scoredFast : undefined;
-      if (fast) {
-        fastPrefill = fast;
-        const temp = Math.max(1e-6, compiledDecision.temperature);
-        const scaled = fast.log_probs.map(lp => lp / temp);
-        const probs = softmax(scaled);
+        ...(fastAdapters.length ? { adapters: fastAdapters } : {}),
+      };
+      let rawLogProbs: number[] | undefined;
+      let probs: number[] | undefined;
+      let fastTokens: number[] | undefined;
+      let fastPromptTokens: number | undefined;
+      const isValidScore = (s: Awaited<ReturnType<typeof decide>> | undefined) =>
+        !!s && s.log_probs.length === replies.length && s.log_probs.every(v => Number.isFinite(v));
+
+      if (fastMode === 'label') {
+        const labelPool = compiledDecision.labels ?? DECISION_LABEL_CODES;
+        if (replies.length <= labelPool.length) {
+          const labels = labelPool.slice(0, replies.length);
+          const prefixMessages = encoded.messages.slice(0, -1);
+          const fwdReq: DecisionRequest = {
+            messages: [...prefixMessages, { role: 'user', content: labelDecisionPrompt(replies, labels) }],
+            options: [...labels],
+            ...baseMeta,
+          };
+          if (compiledDecision.orderSymmetric) {
+            const revReplies = [...replies].reverse();
+            const revReq: DecisionRequest = {
+              messages: [...prefixMessages, { role: 'user', content: labelDecisionPrompt(revReplies, labels) }],
+              options: [...labels],
+              ...baseMeta,
+            };
+            const [fwdSettled, revSettled] = await runInFrame(session.runtime.frame, () =>
+              scoreMany(decide, [fwdReq, revReq], session.runtime.signal));
+            if (fwdSettled?.status === 'rejected') throw fwdSettled.reason;
+            if (revSettled?.status === 'rejected') throw revSettled.reason;
+            const fwd = fwdSettled?.status === 'fulfilled' ? fwdSettled.value : undefined;
+            const rev = revSettled?.status === 'fulfilled' ? revSettled.value : undefined;
+            if (isValidScore(fwd) && isValidScore(rev)) {
+              const k = replies.length;
+              const probsFwd = softmax(fwd!.log_probs.map(lp => lp / temp));
+              const probsRev = softmax(rev!.log_probs.map(lp => lp / temp));
+              probs = Array.from({ length: k }, (_, i) => 0.5 * (probsFwd[i]! + probsRev[k - 1 - i]!));
+              rawLogProbs = Array.from({ length: k }, (_, i) => 0.5 * (fwd!.log_probs[i]! + rev!.log_probs[k - 1 - i]!));
+              fastTokens = fwd!.tokens;
+              fastPromptTokens = (fwd!.prompt_tokens !== undefined && rev!.prompt_tokens !== undefined)
+                ? fwd!.prompt_tokens + rev!.prompt_tokens : fwd!.prompt_tokens;
+            }
+          } else {
+            const scoredFast = await runInFrame(session.runtime.frame, () => decide(fwdReq, session.runtime.signal));
+            if (isValidScore(scoredFast)) {
+              rawLogProbs = scoredFast.log_probs;
+              probs = softmax(rawLogProbs.map(lp => lp / temp));
+              fastTokens = scoredFast.tokens;
+              fastPromptTokens = scoredFast.prompt_tokens;
+            }
+          }
+        }
+      } else {
+        const scoredFast = await runInFrame(session.runtime.frame, () => decide({
+          messages: encoded.messages, options: replies, ...baseMeta,
+        }, session.runtime.signal));
+        if (isValidScore(scoredFast)) {
+          // Only reuse fastPrefill on System-2 instant fallback when no System-1-only adapter was attached.
+          if (!compiledDecision.adapter) fastPrefill = scoredFast;
+          rawLogProbs = scoredFast.log_probs;
+          probs = softmax(rawLogProbs.map(lp => lp / temp));
+          fastTokens = scoredFast.tokens;
+          fastPromptTokens = scoredFast.prompt_tokens;
+        }
+      }
+
+      if (probs && rawLogProbs) {
         let bestIdx = 0;
-        for (let i = 1; i < probs.length; i++) if (probs[i]! > probs[bestIdx]!) bestIdx = i;
+        let secondIdx = 1;
+        if (probs[1]! > probs[0]!) { bestIdx = 1; secondIdx = 0; }
+        for (let i = 2; i < probs.length; i++) {
+          if (probs[i]! > probs[bestIdx]!) { secondIdx = bestIdx; bestIdx = i; }
+          else if (probs[i]! > probs[secondIdx]!) { secondIdx = i; }
+        }
         const maxProb = probs[bestIdx]!;
+        const probMargin = maxProb - probs[secondIdx]!;
+        const logitMargin = (rawLogProbs[bestIdx]! - rawLogProbs[secondIdx]!) / temp;
+        const entropy = -probs.reduce((sum, p) => sum + (p > 0 ? p * Math.log(p) : 0), 0);
+        const confidence = Math.max(0, Math.min(1, 1 - entropy / Math.log(probs.length)));
         let riskTripped = false;
+        let riskLabel: string | undefined;
         if (compiledDecision.riskThresholds) {
           for (let i = 0; i < replies.length; i++) {
             const rawLabel = (() => { try { const p = JSON.parse(replies[i]!); return typeof p === 'string' ? p : replies[i]!; } catch { return replies[i]!; } })();
             const floor = compiledDecision.riskThresholds[rawLabel] ?? compiledDecision.riskThresholds[replies[i]!];
-            if (floor !== undefined && probs[i]! >= floor && i !== bestIdx) { riskTripped = true; break; }
+            if (floor !== undefined && probs[i]! >= floor && i !== bestIdx) { riskTripped = true; riskLabel = rawLabel; break; }
           }
         }
-        if (!riskTripped && maxProb >= compiledDecision.fastThreshold) {
+        const minMargin = compiledDecision.marginThreshold ?? 0;
+        const minLogitMargin = compiledDecision.logitMarginThreshold ?? -Infinity;
+        if (!riskTripped && maxProb >= compiledDecision.fastThreshold
+            && probMargin >= minMargin && logitMargin >= minLogitMargin) {
           const fields = recordMarginals(joint.map(item => item.value), probs);
           session.runtime.trace.emit('decision_readout', {
-            call_id: callId, phase: 'scored', fast_path: 'compiled-decision', temperature: temp,
-            options: replies, log_probs: fast.log_probs, probabilities: probs, tokens: fast.tokens ?? null, chosen: bestIdx,
+            call_id: callId, phase: 'scored', fast_path: 'compiled-decision', fast_path_mode: fastMode,
+            temperature: temp, bucket,
+            prob_margin: probMargin, logit_margin: logitMargin, confidence,
+            ...(compiledDecision.adapter ? { fast_path_adapter: compiledDecision.adapter } : {}),
+            ...(compiledDecision.orderSymmetric ? { order_symmetric: true } : {}),
+            options: replies, log_probs: rawLogProbs, probabilities: probs, tokens: fastTokens ?? null, chosen: bestIdx,
             ...(fields ? { fields } : {}),
-            ...(fast.prompt_tokens !== undefined ? { prompt_tokens: fast.prompt_tokens } : {}),
+            ...(fastPromptTokens !== undefined ? { prompt_tokens: fastPromptTokens } : {}),
             duration_ms: Math.round(performance.now() - started),
           });
           lam.return = joint[bestIdx]!.value as Value;
-          lam.note = JSON.stringify({ readout: 'decision', fastPath: 'compiled-decision', temperature: temp,
+          lam.note = JSON.stringify({ readout: 'decision', fastPath: 'compiled-decision', fastPathMode: fastMode,
+            temperature: temp, probMargin, logitMargin, confidence,
             probabilities: Object.fromEntries(replies.map((reply, index) => [reply, probs[index]])) });
           if (!session.finish()) return 'decision readout chose a value the declared type rejects';
           return;
         }
+        const escalationReason = riskTripped
+          ? `risk-floor:${riskLabel ?? 'unknown'}`
+          : maxProb < compiledDecision.fastThreshold
+            ? 'below-fast-threshold'
+            : probMargin < minMargin
+              ? 'below-margin-threshold'
+              : 'below-logit-margin-threshold';
+        session.runtime.trace.emit('decision_readout', {
+          call_id: callId, phase: 'fast_path_escalated', fast_path_escalated: escalationReason,
+          fast_path_mode: fastMode, temperature: temp, bucket,
+          max_prob: maxProb, prob_margin: probMargin, logit_margin: logitMargin, confidence,
+          chosen: bestIdx, options: replies, probabilities: probs,
+          ...(compiledDecision.adapter ? { fast_path_adapter: compiledDecision.adapter } : {}),
+        });
       }
     }
     const samples = lam.readout === 'instant' || reasoningRefused.has(this.driver) ? 0 :

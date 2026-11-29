@@ -1746,8 +1746,22 @@ class SglangEngine(Engine):
                 raise RequestError('sglang-actor-backend', 'SGLang returned the wrong number of continuation logprobs')
             return float(sum(logps)), len(continuation)
         # The first option puts the shared prompt into the radix cache; the others then score from it in parallel.
+        # When every sequence is a single token, one prefill + output token_ids_logprob scores all options in 1 request.
         sequences = decision_sequence_list(continuations, alternatives)
-        results = [score(sequences[0]), *self._map_threads(score, sequences[1:])] if sequences else []
+        results = None
+        if (sequences and all(len(s) == 1 for s in sequences)
+                and os.environ.get('NATLANG_SGLANG_SINGLE_PASS_SCORE', '1') != '0'):
+            unique_tokens = list(dict.fromkeys(int(s[0]) for s in sequences))
+            resp = self._sglang_generate({'input_ids': ids, 'sampling_params': params,
+                                          'return_logprob': True, 'token_ids_logprob': unique_tokens})
+            out_logprobs = (resp.get('meta_info') or {}).get('output_token_ids_logprobs')
+            if isinstance(out_logprobs, list) and out_logprobs and out_logprobs[0]:
+                by_token = {int(entry[1]): float(entry[0]) for entry in out_logprobs[0]
+                            if isinstance(entry, (list, tuple)) and len(entry) >= 2 and entry[0] is not None}
+                if all(tok in by_token for tok in unique_tokens):
+                    results = [(by_token[int(s[0])], 1) for s in sequences]
+        if results is None:
+            results = [score(sequences[0]), *self._map_threads(score, sequences[1:])] if sequences else []
         with self._sglang_lock:
             self.sglang_requests += 1
         return decision_response(item, seq, continuations, results, alternatives)

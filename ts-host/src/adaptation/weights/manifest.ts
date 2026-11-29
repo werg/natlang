@@ -55,12 +55,20 @@ export type SoftState = { readonly binding: string; readonly kind: 'instructions
  * the llama.cpp fork with `--native-state`, the in-page engine as `native_states`, native servers by upload. */
 export const softStateFile = (state: Pick<SoftState, 'state'>): string => `states/${state.state}.nzs`;
 
-/** Per-binding single-pass decision calibration (`program_tune.py calibrate-decisions`), enabling 0-decode-token
- * fast-path settlement when calibrated max option probability clears `fastThreshold` and every `riskThresholds` floor. */
+/** Per-binding single-pass decision calibration (`program_tune.py calibrate-decisions` / `train_decision_head.py`),
+ * enabling 0-decode-token fast-path settlement when calibrated probabilities clear `fastThreshold`, conformal margin
+ * thresholds, and every `riskThresholds` floor. */
 export type DecisionCalibration = {
   readonly temperature: number;
   readonly fastThreshold: number;
   readonly riskThresholds?: Readonly<Record<string, number>>;
+  readonly mode?: 'continuation' | 'label';
+  readonly adapter?: string;
+  readonly marginThreshold?: number;
+  readonly logitMarginThreshold?: number;
+  readonly temperaturesByOptions?: Readonly<Record<string, number>>;
+  readonly orderSymmetric?: boolean;
+  readonly labels?: readonly string[];
 };
 
 export type WeightManifest = {
@@ -202,6 +210,24 @@ export function validateManifest(value: unknown): asserts value is WeightManifes
             fail(`decisionCalibration[${key}].riskThresholds[${label}] must be in [0, 1]`);
         }
       }
+      if (entry.mode !== undefined && entry.mode !== 'continuation' && entry.mode !== 'label')
+        fail(`decisionCalibration[${key}].mode must be "continuation" or "label"`);
+      if (entry.adapter !== undefined && (!isString(entry.adapter) || !entry.adapter))
+        fail(`decisionCalibration[${key}].adapter must be a non-empty string`);
+      if (entry.marginThreshold !== undefined && (!Number.isFinite(entry.marginThreshold) || entry.marginThreshold < 0 || entry.marginThreshold > 1))
+        fail(`decisionCalibration[${key}].marginThreshold must be in [0, 1]`);
+      if (entry.logitMarginThreshold !== undefined && !Number.isFinite(entry.logitMarginThreshold))
+        fail(`decisionCalibration[${key}].logitMarginThreshold must be finite`);
+      if (entry.temperaturesByOptions !== undefined) {
+        if (!entry.temperaturesByOptions || typeof entry.temperaturesByOptions !== 'object' || Array.isArray(entry.temperaturesByOptions))
+          fail(`decisionCalibration[${key}].temperaturesByOptions must be a record`);
+        for (const [bucket, t] of Object.entries(entry.temperaturesByOptions)) {
+          if (!isString(bucket) || !Number.isFinite(t) || t <= 0)
+            fail(`decisionCalibration[${key}].temperaturesByOptions[${bucket}] must be finite and > 0`);
+        }
+      }
+      if (entry.orderSymmetric !== undefined && typeof entry.orderSymmetric !== 'boolean')
+        fail(`decisionCalibration[${key}].orderSymmetric must be a boolean`);
     }
   }
   if (manifest.fallback !== 'base') fail('fallback must be base');

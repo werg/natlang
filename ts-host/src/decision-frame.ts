@@ -12,8 +12,38 @@
  *     each is listed and how its first token is merged (plans/MODEL_FACING_CHANGES.md, 2026-11-12). Scoring the form
  *     the model writes puts the choice at the token where the options differ.
  */
-export type DecisionReply = 'value' | 'result-object';
-export const DECISION_REPLIES: readonly DecisionReply[] = ['value', 'result-object'];
+export type DecisionReply = 'value' | 'result-object' | 'label';
+export const DECISION_REPLIES: readonly DecisionReply[] = ['value', 'result-object', 'label'];
+const AUTO_FRAMED_REPLIES: readonly ('value' | 'result-object')[] = ['value', 'result-object'];
+
+/** Single-token label codes matching llama.cpp OPENJEV / GRANITE_SWITCH / PPLX_DECIDER: A..Z, then AA..ZZ. */
+export const DECISION_LABEL_CODES: readonly string[] = (() => {
+  const letters = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i));
+  const out: string[] = [...letters];
+  for (const a of letters) for (const b of letters) out.push(a + b);
+  return out;
+})();
+
+/** Option-count calibration bucket matching Python `train_decision_head.option_bucket`. */
+export type DecisionOptionBucket = '2' | '3_5' | '6_10' | '11';
+export function decisionOptionBucket(k: number): DecisionOptionBucket {
+  if (k <= 2) return '2';
+  if (k <= 5) return '3_5';
+  if (k <= 10) return '6_10';
+  return '11';
+}
+
+/** Prompt asking for the single label token identifying one of `replies`. */
+export function labelDecisionPrompt(
+  replies: readonly string[],
+  labels: readonly string[] = DECISION_LABEL_CODES,
+): string {
+  if (replies.length > labels.length) {
+    throw new Error(`labelDecisionPrompt: ${replies.length} options exceed ${labels.length} available labels`);
+  }
+  const lines = replies.map((reply, index) => `${labels[index]}: ${reply}`);
+  return 'Answer this call now, without tools. Reply with ONLY the single option label and nothing else:\n' + lines.join('\n');
+}
 /**
  * A profile's `decisionReply`: one form, or `auto` (the default except for a managed stock model): a readout without
  * reasoning is read in the form the model puts more probability on (`autoFramedScores`). Whether a checkpoint answers a
@@ -28,10 +58,12 @@ export type DecisionReplySetting = DecisionReply | 'auto';
 export const DECISION_REPLY_SETTINGS: readonly DecisionReplySetting[] = [...DECISION_REPLIES, 'auto'];
 
 /** The prompt that asks for one of `replies` (JSON texts) in `frame`. */
-export const decisionPrompt = (replies: readonly string[], frame: DecisionReply = 'value') => frame === 'result-object' ?
-  'Answer this call now, without tools. Reply with exactly one JSON object {"result": VALUE} and nothing else, where VALUE is one of ' +
-  'these JSON values: ' + replies.join(', ') + '.' :
-  'Answer this call now, without tools. Reply with exactly one of these JSON values and nothing else: ' + replies.join(', ') + '.';
+export const decisionPrompt = (replies: readonly string[], frame: DecisionReply = 'value') =>
+  frame === 'label' ? labelDecisionPrompt(replies) :
+  frame === 'result-object' ?
+    'Answer this call now, without tools. Reply with exactly one JSON object {"result": VALUE} and nothing else, where VALUE is one of ' +
+    'these JSON values: ' + replies.join(', ') + '.' :
+    'Answer this call now, without tools. Reply with exactly one of these JSON values and nothing else: ' + replies.join(', ') + '.';
 
 /** The reply text of one value (its JSON) in `frame`; `open` is the start of a reply (a field-by-field step), not closed. */
 export const decisionReply = (json: string, frame: DecisionReply = 'value', open = false) =>
@@ -65,6 +97,7 @@ export function framedDecision<T extends { messages: unknown[]; options: string[
   if (frame === undefined || frame === 'value') return request;
   const last = request.messages.at(-1) as { role?: unknown; content?: unknown } | undefined;
   if (request.open_reply) {
+    if (frame === 'label') return request;
     const forms = last?.role === 'user' && typeof last.content === 'string' ? fieldsForms(last.content) : undefined;
     if (forms === undefined) return request;
     const lead = last!.content as string;
@@ -72,6 +105,11 @@ export function framedDecision<T extends { messages: unknown[]; options: string[
       options: request.options.map(option => decisionReply(option, frame, true)) };
   }
   if (last?.role !== 'user' || last.content !== decisionPrompt(request.options)) return request;
+  if (frame === 'label') {
+    const labels = DECISION_LABEL_CODES.slice(0, request.options.length);
+    return { ...request, messages: [...request.messages.slice(0, -1), { ...last, content: labelDecisionPrompt(request.options, labels) }],
+      options: [...labels] };
+  }
   return { ...request, messages: [...request.messages.slice(0, -1), { ...last, content: decisionPrompt(request.options, frame) }],
     options: request.options.map(option => decisionReply(option, frame)) };
 }
@@ -103,18 +141,18 @@ const logSumExp = (values: readonly number[]) => {
  */
 export async function autoFramedScores<T extends { messages: unknown[]; options: string[]; open_reply?: boolean; reasoning?: string },
   S extends { log_probs: number[] }>(request: T, reply: DecisionReplySetting | undefined, scoreAll: (items: T[]) => Promise<S[]>):
-    Promise<S & { reply_frame?: DecisionReply; reply_masses?: Record<DecisionReply, number> }> {
+    Promise<S & { reply_frame?: 'value' | 'result-object'; reply_masses?: Record<'value' | 'result-object', number> }> {
   const last = request.messages.at(-1) as { role?: unknown; content?: unknown } | undefined;
   const readout = last?.role === 'user' && last.content === decisionPrompt(request.options);
   if (reply !== 'auto' || !readout || request.open_reply || typeof request.reasoning === 'string' || request.options.length < 2)
     return (await scoreAll([framedDecision(request, reply === 'auto' ? 'value' : reply)]))[0]!;
-  const frames = DECISION_REPLIES.map(frame => framedDecision(request, frame));
+  const frames = AUTO_FRAMED_REPLIES.map(frame => framedDecision(request, frame));
   const alone = frames.flatMap(item => item.options.map(option => ({ ...item, options: [option] })));
   const scored = await scoreAll([...frames, ...alone]);
   const k = request.options.length;
-  const masses = DECISION_REPLIES.map((_, index) => logSumExp(scored.slice(frames.length + index * k, frames.length + (index + 1) * k)
+  const masses = AUTO_FRAMED_REPLIES.map((_, index) => logSumExp(scored.slice(frames.length + index * k, frames.length + (index + 1) * k)
     .map(scores => scores.log_probs[0]!)));
   const pick = masses[1]! > masses[0]! ? 1 : 0;
-  return { ...scored[pick]!, reply_frame: DECISION_REPLIES[pick]!,
-    reply_masses: Object.fromEntries(DECISION_REPLIES.map((frame, index) => [frame, masses[index]!])) as Record<DecisionReply, number> };
+  return { ...scored[pick]!, reply_frame: AUTO_FRAMED_REPLIES[pick]!,
+    reply_masses: Object.fromEntries(AUTO_FRAMED_REPLIES.map((frame, index) => [frame, masses[index]!])) as Record<'value' | 'result-object', number> };
 }

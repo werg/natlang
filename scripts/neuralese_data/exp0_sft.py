@@ -38,6 +38,7 @@ import argparse
 import collections
 import json
 import math
+import os
 import pickle
 import random
 import sys
@@ -633,29 +634,43 @@ def decision_reasoning_span(chain):
     return start, stop
 
 
-def decision_tokens(chain):
+def decision_tokens(chain, single_pass=None):
     prompt, options, _ = decision_parts(chain)
-    return sum(len(prompt) + len(ids) for ids in options + [a for alts in decision_alternatives(chain) for a in alts])
+    seqs = options + [a for alts in decision_alternatives(chain) for a in alts]
+    use_single = (os.environ.get('NATLANG_SFT_SINGLE_PASS_DECISION', '1') != '0'
+                  if single_pass is None else bool(single_pass))
+    if use_single and len(prompt) > 0 and all(len(ids) == 1 for ids in seqs):
+        return len(prompt)
+    return sum(len(prompt) + len(ids) for ids in seqs)
 
 
 def decision_backward(model, forward, chains, denominator, pack_tokens, activation_gb, fast=True, mark=None,
-                      backward=True, student_top_p=1.):
+                      backward=True, student_top_p=1., *, margin_weight=0.0, margin_target=2.0, brier_weight=0.0,
+                      single_pass=None):
     """Forward and backward of the decision objective over ``chains`` (decision chains), the loss
-    sum(DECISION_MASS * CE + reasoning NLL) / ``denominator``. Every option is its prompt followed by its closed
+    sum(DECISION_MASS * objective + reasoning NLL) / ``denominator``. Every option is its prompt followed by its closed
     continuation; a decision's options (and, on the fast path, several decisions up to ``pack_tokens``) run as packed
-    documents of one forward, so its option scores share one graph. Scores use the full softmax, as the readout does.
+    documents of one forward, so its option scores share one graph. When all options (and alternatives) of a decision
+    are single tokens, the prompt runs ONCE and all option log-probabilities are gathered at position ``len(prompt) - 1``
+    (exact same scores and gradients as K packed copies; ``NATLANG_SFT_SINGLE_PASS_DECISION=0`` opts out). Scores use
+    the full softmax, as the readout does.
     A reasoned readout's chain (``decision_reasoning`` > 0, ``mark_decision_objective``) also takes the token NLL of
     its reasoning span (under ``student_top_p`` nucleus NLL when < 1 on the fast path, matching ``targets_nll``).
-    Returns (sum of the weighted loss, tokens computed, {'decisions', 'ce', 'correct', 'reasoning_tokens', 'reasoning_nll'});
-    ``backward`` False: no backward (validation, under ``torch.no_grad``)."""
-    from natlang_neuralese.common.decision_objective import decision_loss, option_sequence_scores, sequence_owner
+    Returns (sum of the weighted loss, tokens computed, {'decisions', 'ce', 'margin', 'brier', 'correct',
+    'reasoning_tokens', 'reasoning_nll'}); ``backward`` False: no backward (validation, under ``torch.no_grad``)."""
+    from natlang_neuralese.common.decision_objective import (
+        decision_loss, decision_metrics, option_sequence_scores, sequence_owner,
+    )
+    use_single = (os.environ.get('NATLANG_SFT_SINGLE_PASS_DECISION', '1') != '0'
+                  if single_pass is None else bool(single_pass))
     mark = mark or (lambda name, since: time.time())
     device = model.lm_head.weight.device
     total, computed = 0., 0
-    report = {'decisions': 0, 'ce': 0., 'correct': 0, 'reasoning_tokens': 0, 'reasoning_nll': 0.}
+    report = {'decisions': 0, 'ce': 0., 'margin': 0., 'brier': 0., 'correct': 0,
+              'reasoning_tokens': 0, 'reasoning_nll': 0.}
     groups, group, size = [], [], 0
     for chain in chains:
-        n = decision_tokens(chain)
+        n = decision_tokens(chain, single_pass=use_single)
         if group and (not fast or not pack_tokens or size + n > pack_tokens):
             groups.append(group)
             group, size = [], 0
@@ -677,6 +692,22 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
         for (prompt, _, _), options, span in zip(parts, sequences, reasoning):
             if span is not None and span[1] > len(prompt):
                 raise ValueError('a decision reasoning span lies in its prompt')
+            if use_single and len(prompt) > 0 and all(len(ids) == 1 for ids in options):
+                at_rows, at_ids = [], []
+                if span is not None:
+                    at_rows.append(np.arange(span[0] - 1, span[1] - 1))
+                    at_ids.append(prompt[span[0]:span[1]])
+                    spans.append(span[1] - span[0])
+                    span_is_reasoning.append(True)
+                at_rows.append(np.full(len(options), len(prompt) - 1, dtype=np.int64))
+                at_ids.append(np.array([int(ids[0]) for ids in options], dtype=np.int64))
+                for _ in options:
+                    spans.append(1)
+                    span_is_reasoning.append(False)
+                documents.append(prompt)
+                local.append(np.concatenate(at_rows))
+                targets.append(np.concatenate(at_ids))
+                continue
             for k, ids in enumerate(options):
                 at_rows, at_ids = [], []
                 if k == 0 and span is not None:
@@ -720,10 +751,15 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                 at += 1
             scores = option_sequence_scores(sums[at:at + len(owner)], owner, len(options))
             at += len(owner)
-            ce = decision_loss(scores, rule=DECISION_RULE, probabilities=target)
-            loss = loss + DECISION_MASS * ce
-            report['ce'] += float(ce.detach())
-            report['correct'] += int(int(scores.detach().argmax()) == max(range(len(target)), key=target.__getitem__))
+            obj = decision_loss(scores, rule=DECISION_RULE, probabilities=target,
+                                margin_weight=margin_weight, margin_target=margin_target,
+                                brier_weight=brier_weight)
+            loss = loss + DECISION_MASS * obj
+            metrics = decision_metrics(scores, target)
+            report['ce'] += metrics['ce']
+            report['margin'] += metrics['margin']
+            report['brier'] += metrics['brier']
+            report['correct'] += metrics['correct']
             report['decisions'] += 1
         if backward:
             (loss / denominator).backward()
@@ -1411,11 +1447,16 @@ def train(args):
         is_clean = ambient_clean(args.seed, step, args.ambient_p_clean)
 
         def run_step_body(cur_pack_tokens, cur_act_gib):
-            ambient, decided = None, (0., 0, {'decisions': 0, 'ce': 0., 'correct': 0, 'reasoning_tokens': 0,
-                                              'reasoning_nll': 0.})
+            ambient, decided = None, (0., 0, {'decisions': 0, 'ce': 0., 'margin': 0., 'brier': 0., 'correct': 0,
+                                              'reasoning_tokens': 0, 'reasoning_nll': 0.})
             if step_decisions:
-                decided = decision_backward(model, forward, step_decisions, denominator, cur_pack_tokens, cur_act_gib,
-                                            mark=mark, student_top_p=student_top_p)
+                decided = decision_backward(
+                    model, forward, step_decisions, denominator, cur_pack_tokens, cur_act_gib,
+                    mark=mark, student_top_p=student_top_p,
+                    margin_weight=getattr(args, 'decision_margin_weight', 0.25),
+                    margin_target=getattr(args, 'decision_margin_target', 2.0),
+                    brier_weight=getattr(args, 'decision_brier_weight', 0.10),
+                )
             if not step_chains:
                 return decided[0], decided[1], ambient, decided[2]
             if not is_clean:
@@ -1718,6 +1759,12 @@ def main():
                    help='with the decision objective: do not train a reasoned readout\'s sampled reasoning as token CE '
                    '(its options are still scored after it; default: the reasoning span trains, '
                    'exp0_sft.mark_decision_objective)')
+    p.add_argument('--decision-margin-weight', type=float, default=0.25,
+                   help='hinge logit-margin loss weight on decision chains (default 0.25; 0 opts out)')
+    p.add_argument('--decision-margin-target', type=float, default=2.0,
+                   help='hinge logit-margin target in nats for decision chains (default 2.0)')
+    p.add_argument('--decision-brier-weight', type=float, default=0.10,
+                   help='Brier calibration loss weight on decision chains (default 0.10; 0 opts out)')
     p.add_argument('--context-masks', choices=('on', 'off'), default='on',
                    help='on (default): at load, a target row\'s leading empty think block and anything after its end '
                         'token are context in the training and validation chains (exp0_sft.context_masks); off: the '

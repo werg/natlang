@@ -7,6 +7,8 @@ through legacy PortHeads or converts an imported state to a flat vector.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from ..common import stable_softmax
@@ -376,8 +378,17 @@ def _score_rendered(engine, item, plan, continuations, bindings, alternatives=No
     sequence = Sequence(request, None, prompt_plan=plan, native_actor_export=engine.actor_export_default)
     engine._native_prefill(sequence)
     base_cache, base_logits = sequence.cache, sequence.logits
-    results = [_score_from_cache(engine, base_cache, base_logits, own)
-               for own in decision_sequence_list(continuations, alternatives)]
+    sequences = decision_sequence_list(continuations, alternatives)
+    if (sequences and all(len(own) == 1 for own in sequences)
+            and os.environ.get('NATLANG_NATIVE_SINGLE_PASS_SCORE', '1') != '0'):
+        unique_tokens = list(dict.fromkeys(int(own[0]) for own in sequences))
+        with torch.no_grad():
+            ids_tensor = torch.tensor([unique_tokens], dtype=torch.long, device=base_logits.device)
+            logps = stable_softmax.selected_log_softmax(base_logits[:1], ids_tensor)[0]
+            by_token = {tok: float(lp) for tok, lp in zip(unique_tokens, logps.tolist())}
+        results = [(by_token[int(own[0])], 1) for own in sequences]
+    else:
+        results = [_score_from_cache(engine, base_cache, base_logits, own) for own in sequences]
     return decision_response(item, sequence, continuations, results, alternatives)
 
 

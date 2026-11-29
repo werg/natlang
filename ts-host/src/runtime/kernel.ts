@@ -865,7 +865,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     guidance: model.guidance, promptRendering: model.promptRendering,
     ...(() => {
       const fromOpts = compilerOpts?.compiledDecisions?.get(definition.id) ?? compilerOpts?.compiledDecisions?.get(definition.name);
-      let fromManifest: { temperature: number; fastThreshold: number; riskThresholds?: Readonly<Record<string, number>> } | undefined;
+      let fromManifest: import('../adaptation/weights/manifest.js').DecisionCalibration | undefined;
       for (const binding of task.weights ?? []) {
         const hit = binding.manifest.decisionCalibration?.[definition.id]
           ?? binding.manifest.decisionCalibration?.[definition.name];

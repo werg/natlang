@@ -224,7 +224,7 @@ export type NatlangRuntimeOptions = {
    * Promoted crisp fast paths emit standard `cases.ts` modules for `runCrispCase` (`tune/crisp-promote.ts`).
    */
   compiler?: {
-    compiledDecisions?: ReadonlyMap<string, { temperature: number; fastThreshold: number; riskThresholds?: Readonly<Record<string, number>> }>;
+    compiledDecisions?: ReadonlyMap<string, import('../adaptation/weights/manifest.js').DecisionCalibration>;
     branchSearch?: import('../native/branch-search.js').BranchSearchOptions;
     hoistContracts?: boolean;
     jit?: import('./jit.js').JitCompilerConfig;

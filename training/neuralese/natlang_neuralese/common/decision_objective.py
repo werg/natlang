@@ -2,7 +2,8 @@
 import math
 
 
-def decision_loss(scores, *, rule, probabilities=None, rewards=None):
+def decision_loss(scores, *, rule, probabilities=None, rewards=None,
+                  margin_weight=0.0, margin_target=2.0, brier_weight=0.0):
     """One finite-decision equation shared by native and legacy readouts."""
     if rule == 'expectedReward':
         if not isinstance(rewards, list) or len(rewards) != scores.numel() or any(
@@ -14,34 +15,82 @@ def decision_loss(scores, *, rule, probabilities=None, rewards=None):
             type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in probabilities
             ) or sum(probabilities) <= 0:
         raise ValueError('decision needs nonnegative finite target probabilities with positive total mass')
-    return _proper_decision_score(scores, scores.new_tensor(probabilities), rule)
+    return _proper_decision_score(scores, scores.new_tensor(probabilities), rule,
+                                  margin_weight=margin_weight, margin_target=margin_target,
+                                  brier_weight=brier_weight)
 
 
-def decision_loss_to_goal(scores, goal, *, rule):
+def decision_loss_to_goal(scores, goal, *, rule,
+                          margin_weight=0.0, margin_target=2.0, brier_weight=0.0):
     """Same proper score with an already computed, stopped teacher target."""
     import torch
     if (not torch.is_tensor(goal) or goal.shape != scores.shape or not torch.isfinite(goal).all()
             or (goal < 0).any() or not (goal.sum() > 0)):
         raise ValueError('decision teacher needs finite nonnegative aligned probabilities with positive mass')
-    return _proper_decision_score(scores,goal,rule)
+    return _proper_decision_score(scores, goal, rule,
+                                  margin_weight=margin_weight, margin_target=margin_target,
+                                  brier_weight=brier_weight)
 
 
-def _proper_decision_score(scores,goal,rule):
+def _proper_decision_score(scores, goal, rule, *,
+                           margin_weight=0.0, margin_target=2.0, brier_weight=0.0):
     # Static public probabilities are already validated on CPU; do not add GPU
     # synchronization to that existing path for the dynamic-teacher mechanism.
+    import torch
     from . import stable_softmax
+    if margin_weight < 0 or not math.isfinite(margin_weight):
+        raise ValueError('margin_weight must be finite and nonnegative')
+    if brier_weight < 0 or not math.isfinite(brier_weight):
+        raise ValueError('brier_weight must be finite and nonnegative')
+    if not math.isfinite(margin_target):
+        raise ValueError('margin_target must be finite')
     goal = goal / goal.sum()
     if rule == 'logLoss':
         if goal.requires_grad or stable_softmax.active_policy() != stable_softmax.POLICY:
-            return -(goal * scores.log_softmax(0)).sum()
-        # Soft-target CE with the cancellation-free gradient (teacher goals near agreement).
-        return stable_softmax.soft_cross_entropy(scores[None], goal.log()[None])[0].to(scores.dtype)
-    logp = stable_softmax.log_softmax(scores, 0).to(scores.dtype)
-    if rule == 'brier':
-        return ((logp.exp() - goal) ** 2).sum()
-    if rule == 'rps':
-        return ((logp.exp().cumsum(0) - goal.cumsum(0))[:-1] ** 2).sum() / max(1, scores.numel()-1)
-    raise ValueError('decision rule must be logLoss, brier, rps or expectedReward')
+            loss = -(goal * scores.log_softmax(0)).sum()
+        else:
+            # Soft-target CE with the cancellation-free gradient (teacher goals near agreement).
+            loss = stable_softmax.soft_cross_entropy(scores[None], goal.log()[None])[0].to(scores.dtype)
+    else:
+        logp = stable_softmax.log_softmax(scores, 0).to(scores.dtype)
+        if rule == 'brier':
+            loss = ((logp.exp() - goal) ** 2).sum()
+        elif rule == 'rps':
+            loss = ((logp.exp().cumsum(0) - goal.cumsum(0))[:-1] ** 2).sum() / max(1, scores.numel() - 1)
+        else:
+            raise ValueError('decision rule must be logLoss, brier, rps or expectedReward')
+    if margin_weight > 0.0 and scores.numel() >= 2:
+        true_idx = int(goal.detach().argmax().item())
+        other_mask = torch.arange(scores.numel(), device=scores.device) != true_idx
+        margin = scores[true_idx] - scores[other_mask].max()
+        loss = loss + float(margin_weight) * torch.relu(scores.new_tensor(float(margin_target)) - margin)
+    if brier_weight > 0.0:
+        probs = stable_softmax.softmax(scores, 0).to(scores.dtype)
+        loss = loss + float(brier_weight) * ((probs - goal) ** 2).sum()
+    return loss
+
+
+def decision_metrics(scores, goal):
+    """Detached decision quality & calibration metrics: CE, logit margin, Brier score, and top-1 correctness."""
+    import torch
+    from . import stable_softmax
+    with torch.no_grad():
+        s = scores.detach().float()
+        g = (goal.detach().to(device=s.device, dtype=torch.float32) if torch.is_tensor(goal)
+             else torch.as_tensor(goal, dtype=torch.float32, device=s.device))
+        g = g / g.sum()
+        logp = stable_softmax.log_softmax(s, 0)
+        probs = logp.exp()
+        ce = float(-(g * logp).sum().item())
+        brier = float(((probs - g) ** 2).sum().item())
+        true_idx = int(g.argmax().item())
+        if s.numel() >= 2:
+            other_max = float(s[torch.arange(s.numel(), device=s.device) != true_idx].max().item())
+            margin = float(s[true_idx].item() - other_max)
+        else:
+            margin = 0.0
+        correct = int(int(s.argmax().item()) == true_idx)
+        return {'ce': ce, 'margin': margin, 'brier': brier, 'correct': correct}
 
 
 

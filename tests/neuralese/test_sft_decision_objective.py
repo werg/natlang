@@ -116,7 +116,12 @@ def test_a_decision_row_renders_the_scorers_tokens_and_trains_its_softmax_cross_
     expected = float(-torch.log_softmax(torch.tensor(served['log_probs'], dtype=torch.float64), 0)[label])
     assert report['decisions'] == 1 and abs(report['ce'] - expected) < 1e-4 and abs(total - expected) < 1e-4
     assert report['correct'] == int(int(np.argmax(served['log_probs'])) == label)
-    assert computed == sum(len(prompt) + len(o) for o in decision['options'])
+    assert computed == exp0_sft.decision_tokens(chains[0])
+    with torch.no_grad():
+        total_multi, computed_multi, _ = exp0_sft.decision_backward(
+            hf, exp0_sft.hidden, chains, 1., 0, 0., fast=False, backward=False, single_pass=False)
+    assert abs(total_multi - total) < 1e-5
+    assert computed_multi == sum(len(prompt) + len(o) for o in decision['options'])
 
 
 def test_calls_that_are_not_decisions_or_answer_no_option_stay_plain_rows(engine):
