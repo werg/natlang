@@ -76,7 +76,7 @@ def _grad_request(run):
         raise RequestError('neuralese-native-grad-invalid', str(error)) from error
 
 
-def make_handler(engine: Engine):
+def make_handler(engine: Engine, *, compile_site_service=None):
     import threading
 
     grad_lock = threading.Lock()
@@ -168,6 +168,10 @@ def make_handler(engine: Engine):
                 return self._send(200, body.encode(), "text/plain; version=0.0.4")
             if self.path in ("/health", "/v1/health"):
                 return self._json(200, {"status": "ok"})
+            if self.path == "/v1/natlang/compile-site/health":
+                if compile_site_service is None:
+                    return self._error(404, "not-found", self.path)
+                return self._json(200, compile_site_service.health_payload())
             if self.path == "/v1/models":
                 return self._json(200, {"object": "list", "data": [{"id": engine.model_name, "object": "model"}]})
             if self.path == "/v1/neuralese/info":
@@ -205,7 +209,10 @@ def make_handler(engine: Engine):
                                         "serving_config": getattr(engine, "serving_config", None),
                                         "serving_config_identity_sha256": (getattr(engine, "serving_config", None) or {}).get("identity_sha256"),
                                         "capabilities": [c for c in NATIVE_CAPABILITIES
-                                                         if c != "store.owners" or hasattr(engine.store, "hold")]})
+                                                         if c != "store.owners" or hasattr(engine.store, "hold")]
+                                                        + (["compiler.compile-site"] if compile_site_service is not None else []),
+                                        **({"compile_site": compile_site_service.health_payload()}
+                                           if compile_site_service is not None else {})})
             native = _NATIVE_STATE.match(self.path)
             if native and native.group(2) in (None, "/meta"):
                 try:
@@ -387,6 +394,15 @@ def make_handler(engine: Engine):
                     body = self._object()
                     from .native_learning import decide_many_native
                     return self._json(200, decide_many_native(engine, body))
+                if self.path == "/v1/natlang/compile-site":
+                    if compile_site_service is None:
+                        return self._error(404, "not-found", self.path)
+                    body = self._object()
+                    from ..compiler.t3_server import compile_site_from_body
+                    try:
+                        return self._json(200, compile_site_from_body(compile_site_service, body, owner=self._owner))
+                    except ValueError as error:
+                        raise RequestError("natlang-compile-site-invalid", str(error)) from error
                 if self.path == "/v1/neuralese/optim":
                     body = self._object()
                     from .native_optim import native_optimizer_step
@@ -769,8 +785,8 @@ class _Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def serve(engine: Engine, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+def serve(engine: Engine, host: str = "127.0.0.1", port: int = 0, *, compile_site_service=None) -> ThreadingHTTPServer:
     # two sockets per stream (the client's and, on the SGLang front, its backend request): not the unit's soft 1024
     from ..common.open_files import raise_open_files_limit
     raise_open_files_limit()
-    return _Server((host, port), make_handler(engine))
+    return _Server((host, port), make_handler(engine, compile_site_service=compile_site_service))

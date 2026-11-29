@@ -253,6 +253,22 @@ class LearnedBankBasis(nn.Module):
         )
         return basis_rec.id, adapter_rec.id
 
+    @torch.no_grad()
+    def export_sglang_shared_basis(self, path, *, adapter_targets=None, module_rows=None, basis_id=None) -> dict:
+        """Export this basis as FP32 ``{module}.U`` / ``{module}.V`` safetensors matching ``sglang-natlang``'s
+        ``NatlangAdapters`` ``NATLANG_SHARED_BASIS_BCA`` slot convention."""
+        from ..serve.shared_basis_bca import export_sglang_shared_basis
+        left = {name: self.left[name.replace('.', '__')].detach().float().cpu() for name in self.targets}
+        right = {name: self.right[name.replace('.', '__')].detach().float().cpu() for name in self.targets}
+        return export_sglang_shared_basis(
+            left,
+            right,
+            path,
+            adapter_targets=adapter_targets,
+            module_rows=module_rows,
+            basis_id=self.basis_id if basis_id is None else basis_id,
+        )
+
 
 def create_learned_compiler_basis(engine, targets, rank, owner=None) -> LearnedBankBasis:
     """Create a SVD-initialized trainable ``LearnedBankBasis`` and bind its ``bank-basis`` + ``xs`` artifacts."""

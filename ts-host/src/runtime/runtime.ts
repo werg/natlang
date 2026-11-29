@@ -227,17 +227,7 @@ export type NatlangRuntimeOptions = {
     compiledDecisions?: ReadonlyMap<string, { temperature: number; fastThreshold: number; riskThresholds?: Readonly<Record<string, number>> }>;
     branchSearch?: import('../native/branch-search.js').BranchSearchOptions;
     hoistContracts?: boolean;
-    jit?: {
-      cache: import('./jit.js').CompiledSiteCache;
-      compilerSha: string;
-      policySha: string;
-      baseGgufSha256?: string;
-      compile: (args: {
-        siteId: string;
-        resolvedHeaderText: string;
-        partialArgsJson?: string;
-      }) => Promise<{ adapterId: string | null; nativeStateId: string | null }>;
-    };
+    jit?: import('./jit.js').JitCompilerConfig;
   };
 };
 

@@ -17,6 +17,7 @@ import { collectBatch, defaultSystemPrompt, defaultToolSurfaceHash, loadRecords,
   sha256, writeAtomic, type CollectorConfig } from './collector.js';
 import { CollectorRequestTelemetryAccumulator } from './request-telemetry.js';
 import { teacherCollectorCapabilities } from './runtime-capabilities.js';
+import { resolveHttpJitConfigFromEnv } from '../runtime/jit.js';
 
 function fileToolSurface(value: string): FileToolSurface {
   if (!FILE_TOOL_SURFACES.includes(value as FileToolSurface)) throw new Error(`--file-tools must be one of ${FILE_TOOL_SURFACES.join(', ')}`);
@@ -58,6 +59,7 @@ async function main(argv: string[] = process.argv.slice(2), stop?: AbortSignal):
       '         --request-retries N (default 1) repeats the same request; --transport-retries N (default 0) retries the whole case\n' +
       '         --retry-delay-ms N --worker-stagger SECONDS --system-file PATH\n' +
       '         --program-guidance-file PATH  (natlang.memetic-program-guidance/1 binding, or a list of scoped ones; needs --neuralese-server)\n' +
+      '         --compile-site-url URL  (live Mode-P T3 HTTP JIT compile-site server; or NATLANG_COMPILE_SITE_URL)\n' +
       '         --chat-request-config FILE  JSON sampling/template controls retained in provenance\n' +
       '         --provider-request-config FILE  JSON transport controls retained in provenance\n' +
       '         --provider-request-timeout-ms N --provider-action-cycle-timeout-ms N\n' +
@@ -148,6 +150,12 @@ async function main(argv: string[] = process.argv.slice(2), stop?: AbortSignal):
     // Run-level training guidance goes to the agent, never on the wire (native/training-guidance.ts).
     ...(chatControls?.x_natlang_guidance ? { trainingGuidance: chatControls.x_natlang_guidance as GuidanceRun } : {}),
     ...(programGuidance ? { programGuidance } : {}),
+    ...(await (async () => {
+      const jit = await resolveHttpJitConfigFromEnv(process.env, {
+        ...(flags.has('--compile-site-url') ? { endpoint: flags.get('--compile-site-url') } : {}),
+      });
+      return jit ? { compiler: { jit } } : {};
+    })()),
     transportRetries: integer(flags, '--transport-retries', 0),
     requestRetries: integer(flags, '--request-retries', 1),
     ...(flags.has('--worker-stagger') ? { workerStaggerMs: integer(flags, '--worker-stagger', 0) * 1000 } : {}),

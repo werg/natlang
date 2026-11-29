@@ -9,9 +9,11 @@ compiles call sites on demand via `PerCallNeuralHKBCompiler` with exact provenan
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import queue
 import threading
 import torch
 
@@ -33,22 +35,91 @@ class CompiledSiteService:
         self.compiler_sha = str(compiler_sha)
         self.policy_sha = str(policy_sha)
         self._lock = threading.Lock()
+        self._kb_owner_tid = threading.get_ident()
+        self._worker_lock = threading.Lock()
+        self._worker_queue: queue.Queue | None = None
+        self._worker_thread: threading.Thread | None = None
+
+    def _ensure_kb_worker(self) -> queue.Queue:
+        """Dedicated single worker thread owning its own readonly ``ScopedExperienceKB`` connection so
+        multi-threaded HTTP servers (`ThreadingHTTPServer` / `serve/http.py`) never violate SQLite's thread affinity
+        while keeping the KB's in-RAM index warm across requests."""
+        with self._worker_lock:
+            if self._worker_queue is not None:
+                return self._worker_queue
+            kb = self.compiler.scoped_kb
+            kb_spec = (
+                kb.kb.path, kb.admission, kb.key_dim, kb.value_dim, kb.kb.index_kind, bool(getattr(kb.kb, 'immutable', False)),
+            )
+            q: queue.Queue = queue.Queue()
+
+            def loop():
+                from .hkb_bridge import ScopedExperienceKB
+                path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
+                thread_kb = ScopedExperienceKB(
+                    path, admission=admission, key_dim=key_dim, value_dim=value_dim,
+                    index=index_kind, readonly=True, immutable=immutable,
+                )
+                try:
+                    while True:
+                        item = q.get()
+                        if item is None:
+                            return
+                        req, owner, fut = item
+                        try:
+                            with self._lock:
+                                orig_kb = self.compiler.scoped_kb
+                                self.compiler.scoped_kb = thread_kb
+                                try:
+                                    res = self.compiler.compile_call(req, owner=owner)
+                                finally:
+                                    self.compiler.scoped_kb = orig_kb
+                            fut.set_result(res)
+                        except BaseException as exc:
+                            fut.set_exception(exc)
+                finally:
+                    thread_kb.close()
+
+            thread = threading.Thread(target=loop, name='t3-compile-kb-worker', daemon=True)
+            thread.start()
+            self._worker_queue = q
+            self._worker_thread = thread
+            return q
+
+    def close(self) -> None:
+        with self._worker_lock:
+            q, thread = self._worker_queue, self._worker_thread
+            self._worker_queue = None
+            self._worker_thread = None
+        if q is not None:
+            q.put(None)
+        if thread is not None:
+            thread.join(timeout=5.0)
 
     @classmethod
     def from_t2_state(
         cls,
         *,
         state_path: str | Path,
-        checkpoint: str | Path,
-        base: str | Path,
+        checkpoint: str | Path | None = None,
+        base: str | Path | None = None,
         release_root: str | Path,
         actor_store_dir: str | Path | None = None,
+        engine=None,
+        store=None,
+        policy_sha: str | None = None,
         device: str = 'cuda',
-        dtype: str = 'bfloat16',
+        dtype: str | None = 'bfloat16',
         writer=None,
         scoped_kb=None,
         native_query_projector=None,
     ) -> 'CompiledSiteService':
+        """Load a Mode-P T3 service from a T2 ``learner-state.pt`` or ``best-compiler-state.pt``.
+
+        When ``engine`` is supplied (e.g. co-hosted with ``--engine native``), reuses that loaded engine directly
+        without duplicating weights; when ``store`` is supplied, shares that ``TensorStore`` so compiled ``.nzs`` +
+        ``.nnt`` artifacts are immediately visible to the serving actor.
+        """
         from ..serve import load_native_engine
         from ..serve.store import TensorStore
         state_path = Path(state_path)
@@ -56,24 +127,47 @@ class CompiledSiteService:
         release_root.mkdir(parents=True, exist_ok=True)
         saved = torch.load(state_path, map_location='cpu', weights_only=False)
         config = CompiledSiteConfig.from_dict(saved['config'])
-        engine = load_native_engine(
-            str(checkpoint), base=str(base), device=device,
-            dtype=getattr(torch, dtype), training_state=False,
-        )
+        if engine is None:
+            if checkpoint is None:
+                raise ValueError('from_t2_state requires either engine or checkpoint')
+            engine = load_native_engine(
+                str(checkpoint), base=str(base) if base is not None else None, device=device,
+                dtype=getattr(torch, dtype) if dtype else None, training_state=False,
+            )
+            target_device = device
+        else:
+            target_device = (
+                device if device else (getattr(engine, 'device', None)
+                                       or str(next(engine.shared_model.parameters()).device))
+            )
         # Share the serving actor's TensorStore when co-hosted so compiled .nzs + .nnt + basis artifacts are visible immediately.
-        engine.store = TensorStore(Path(actor_store_dir) if actor_store_dir else (release_root / 'store'))
+        if store is not None:
+            engine.store = store
+        elif actor_store_dir is not None:
+            engine.store = TensorStore(Path(actor_store_dir))
+        elif getattr(engine, 'store', None) is None:
+            engine.store = TensorStore(release_root / 'store')
+
         basis_module = None
-        if saved.get('learn_basis') and saved.get('basis') is not None:
+        has_learned_basis = saved.get('basis') is not None and bool(saved.get('learn_basis', True))
+        if has_learned_basis:
             basis_module = create_learned_compiler_basis(engine, config.targets, config.rank)
             basis_module.load_state_dict(saved['basis'])
             basis_id, adapter_id = basis_module.save_artifact(engine)
             basis_module.basis_id, basis_module.adapter_id = basis_id, adapter_id
-            basis_module = basis_module.to(device)
+            basis_module = basis_module.to(target_device)
         else:
             adapter_id = create_compiler_adapter(engine, config.targets, config.rank)
-        head = CompiledSiteHead(config).to(device)
+        head = CompiledSiteHead(config).to(target_device)
         head.load_state_dict(saved['head'])
         head.eval()
+        resolved_policy_sha = (
+            str(policy_sha) if policy_sha
+            else (getattr(engine, 'checkpoint_sha256', None)
+                  or (sha256_file_hex(checkpoint) if checkpoint is not None else ''))
+        )
+        if not resolved_policy_sha:
+            raise ValueError('from_t2_state could not determine policy_sha; pass policy_sha or checkpoint')
         compiler = PerCallNeuralHKBCompiler(
             engine, head, adapter_id=adapter_id, release_root=release_root,
             writer=writer, scoped_kb=scoped_kb, basis_module=basis_module,
@@ -82,7 +176,47 @@ class CompiledSiteService:
         return cls(
             compiler,
             compiler_sha=sha256_file_hex(state_path),
-            policy_sha=sha256_file_hex(checkpoint),
+            policy_sha=resolved_policy_sha,
+        )
+
+    def health_payload(self) -> dict:
+        return {
+            'ok': True,
+            'mode': 'mode-p',
+            'compilerSha': self.compiler_sha,
+            'policySha': self.policy_sha,
+            'hasBasis': self.compiler.basis_module is not None,
+            'hasKb': self.compiler.scoped_kb is not None,
+        }
+
+    def export_sglang_shared_basis(
+        self,
+        path: str | Path,
+        *,
+        adapter_targets: dict[str, dict] | None = None,
+        module_rows: dict[str, int] | None = None,
+    ) -> dict:
+        """Export this compiler's shared ``(U, V)`` basis as FP32 safetensors for ``sglang-natlang``'s
+        ``NATLANG_SHARED_BASIS_BCA`` slots."""
+        if self.compiler.basis_module is not None:
+            return self.compiler.basis_module.export_sglang_shared_basis(
+                path, adapter_targets=adapter_targets, module_rows=module_rows,
+            )
+        from ..serve.shared_basis_bca import export_sglang_shared_basis
+        adapter_rec = self.compiler.engine.store.get_native_tensor_artifact(self.compiler.adapter_id)
+        if adapter_rec is None or not adapter_rec.artifact.source_artifact_id:
+            raise ValueError('compiler adapter has no stored basis artifact to export')
+        basis_rec = self.compiler.engine.store.get_native_tensor_artifact(adapter_rec.artifact.source_artifact_id)
+        if basis_rec is None:
+            raise ValueError(f'missing stored basis artifact {adapter_rec.artifact.source_artifact_id}')
+        basis_spec = (basis_rec.artifact.provenance or {}).get('adapter_spec') or {}
+        names = list(basis_spec.get('parameter_names') or ())
+        left = {n: basis_rec.artifact.tensors['left.' + n] for n in names}
+        right = {n: basis_rec.artifact.tensors['right.' + n] for n in names}
+        return export_sglang_shared_basis(
+            left, right, path,
+            adapter_targets=adapter_targets, module_rows=module_rows,
+            basis_id=basis_rec.id,
         )
 
     def compile_site(
@@ -98,6 +232,7 @@ class CompiledSiteService:
         scope_headers: tuple[str, ...] = (),
         query_text: str | None = None,
         max_kb_slots: int = 8,
+        owner: str | None = None,
     ) -> dict:
         effective_header = (
             f'{header}\n\nBound arguments: {partial_args_json}'
@@ -120,8 +255,15 @@ class CompiledSiteService:
             query_text=query_text,
             max_kb_slots=int(max_kb_slots),
         )
-        with self._lock:
-            compiled = self.compiler.compile_call(req)
+        if (self.compiler.scoped_kb is not None
+                and getattr(self.compiler.scoped_kb, '_readonly', False)
+                and threading.get_ident() != self._kb_owner_tid):
+            fut: Future = Future()
+            self._ensure_kb_worker().put((req, owner, fut))
+            compiled = fut.result()
+        else:
+            with self._lock:
+                compiled = self.compiler.compile_call(req, owner=owner)
         artifacts = compiled.get('artifacts') or []
         adapter_id = artifacts[0]['artifact'] if artifacts else None
         soft = (compiled.get('softStates') or {}).get('soft:instructions') or {}
@@ -134,6 +276,60 @@ class CompiledSiteService:
             'releaseDir': compiled.get('releaseDir'),
             'mode': 'mode-p',
         }
+
+
+def compile_site_from_body(service: CompiledSiteService, body: dict, *, owner: str | None = None) -> dict:
+    """Validate a ``POST /v1/natlang/compile-site`` JSON body and run ``service.compile_site``."""
+    if not isinstance(body, dict) or not body.get('site_id') or not body.get('header'):
+        raise ValueError('site_id and header are required')
+    return service.compile_site(
+        site_id=str(body['site_id']),
+        header=str(body['header']),
+        messages=body.get('messages'),
+        tools=body.get('tools'),
+        partial_args_json=body.get('partial_args_json'),
+        scopes=tuple(body.get('scopes') or ('natlang:global',)),
+        exclude_tasks=tuple(body.get('exclude_tasks') or ()),
+        scope_headers=tuple(body.get('scope_headers') or ()),
+        query_text=body.get('query_text'),
+        max_kb_slots=int(body.get('max_kb_slots') or 8),
+        owner=owner,
+    )
+
+
+def load_t3_kb_and_projector(
+    *,
+    scoped_kb_path: str | Path | None = None,
+    kb_admission_rows: str | Path | None = None,
+    native_query_projector_path: str | Path | None = None,
+    key_dim: int = 128,
+    value_dim: int = 256,
+    device: str = 'cpu',
+):
+    """Load optional fail-closed ``ScopedExperienceKB`` and ``NativeQueryProjector`` for T3 serving."""
+    scoped_kb = None
+    nqp = None
+    if scoped_kb_path is not None:
+        from .hkb_bridge import HeldAdmission, ScopedExperienceKB
+        if kb_admission_rows is None:
+            raise ValueError('--scoped-kb / --t3-kb requires admission rows for fail-closed HeldAdmission')
+        admission = HeldAdmission.from_rows(kb_admission_rows)
+        scoped_kb = ScopedExperienceKB(
+            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True,
+        )
+    if native_query_projector_path is not None:
+        from .native_query import NativeQueryProjector
+        ckpt = torch.load(native_query_projector_path, map_location='cpu', weights_only=True)
+        nqp = NativeQueryProjector(
+            tap_dims=tuple(ckpt['tap_dims']),
+            key_dim=int(ckpt['key_dim']),
+            hidden_dim=int(ckpt['hidden_dim']),
+            tap_source=str(ckpt.get('tap_source', 'state')),
+            tap_names=tuple(ckpt.get('tap_names') or ()),
+        ).to(device)
+        nqp.load_state_dict(ckpt['state_dict'], strict=True)
+        nqp.eval()
+    return scoped_kb, nqp
 
 
 def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port: int = 8775) -> ThreadingHTTPServer:
@@ -150,11 +346,8 @@ def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port
             self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path == '/health':
-                self._send_json(200, {
-                    'ok': True, 'mode': 'mode-p',
-                    'compilerSha': service.compiler_sha, 'policySha': service.policy_sha,
-                })
+            if self.path in ('/health', '/v1/natlang/compile-site/health'):
+                self._send_json(200, service.health_payload())
                 return
             self._send_json(404, {'error': 'not found'})
 
@@ -165,21 +358,11 @@ def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port
             length = int(self.headers.get('Content-Length') or 0)
             try:
                 body = json.loads(self.rfile.read(length).decode('utf-8') if length else '{}')
-                if not isinstance(body, dict) or not body.get('site_id') or not body.get('header'):
-                    self._send_json(400, {'error': 'site_id and header are required'})
+                try:
+                    res = compile_site_from_body(service, body)
+                except ValueError as exc:
+                    self._send_json(400, {'error': str(exc)})
                     return
-                res = service.compile_site(
-                    site_id=str(body['site_id']),
-                    header=str(body['header']),
-                    messages=body.get('messages'),
-                    tools=body.get('tools'),
-                    partial_args_json=body.get('partial_args_json'),
-                    scopes=tuple(body.get('scopes') or ('natlang:global',)),
-                    exclude_tasks=tuple(body.get('exclude_tasks') or ()),
-                    scope_headers=tuple(body.get('scope_headers') or ()),
-                    query_text=body.get('query_text'),
-                    max_kb_slots=int(body.get('max_kb_slots') or 8),
-                )
                 self._send_json(200, res)
             except Exception as exc:
                 self._send_json(500, {'error': str(exc)})
@@ -189,7 +372,7 @@ def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Mode-P T3 compiled-site HTTP server')
-    parser.add_argument('--state', type=Path, required=True, help='T2 learner-state.pt checkpoint')
+    parser.add_argument('--state', type=Path, required=True, help='T2 learner-state.pt or best-compiler-state.pt checkpoint')
     parser.add_argument('--checkpoint', type=Path, required=True, help='Base policy native checkpoint')
     parser.add_argument('--base', type=Path, required=True, help='Base HF model dir')
     parser.add_argument('--release-root', type=Path, required=True, help='Cache directory for compiled releases')
@@ -202,38 +385,30 @@ def main(argv=None):
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--dtype', default='bfloat16')
     args = parser.parse_args(argv)
-    scoped_kb = None
-    nqp = None
-    if args.scoped_kb is not None:
-        from .hkb_bridge import HeldAdmission, ScopedExperienceKB
-        if args.kb_admission_rows is None:
-            raise SystemExit('--scoped-kb requires --kb-admission-rows for fail-closed HeldAdmission')
-        admission = HeldAdmission.from_rows(args.kb_admission_rows)
-        scoped_kb = ScopedExperienceKB(args.scoped_kb, admission=admission, readonly=True)
-    if args.native_query_projector is not None:
-        from .native_query import NativeQueryProjector
-        ckpt = torch.load(args.native_query_projector, map_location='cpu', weights_only=True)
-        nqp = NativeQueryProjector(
-            tap_dims=tuple(ckpt['tap_dims']),
-            key_dim=int(ckpt['key_dim']),
-            hidden_dim=int(ckpt['hidden_dim']),
-            tap_source=str(ckpt.get('tap_source', 'state')),
-            tap_names=tuple(ckpt.get('tap_names') or ()),
-        ).to(args.device)
-        nqp.load_state_dict(ckpt['state_dict'], strict=True)
-        nqp.eval()
+    saved_meta = torch.load(args.state, map_location='cpu', weights_only=False)
+    cfg_meta = CompiledSiteConfig.from_dict(saved_meta['config'])
+    scoped_kb, nqp = load_t3_kb_and_projector(
+        scoped_kb_path=args.scoped_kb,
+        kb_admission_rows=args.kb_admission_rows,
+        native_query_projector_path=args.native_query_projector,
+        key_dim=cfg_meta.key_dim,
+        value_dim=cfg_meta.value_dim,
+        device=args.device,
+    )
     service = CompiledSiteService.from_t2_state(
         state_path=args.state, checkpoint=args.checkpoint, base=args.base,
         release_root=args.release_root, actor_store_dir=args.actor_store_dir,
         device=args.device, dtype=args.dtype, scoped_kb=scoped_kb, native_query_projector=nqp,
     )
     server = make_http_server(service, host=args.host, port=args.port)
-    print(json.dumps({'serving': f'http://{args.host}:{args.port}', 'mode': 'mode-p',
-                      'compilerSha': service.compiler_sha, 'policySha': service.policy_sha}), flush=True)
+    print(json.dumps({'serving': f'http://{args.host}:{args.port}', **service.health_payload()}), flush=True)
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        service.close()
+        if scoped_kb is not None:
+            scoped_kb.close()
 
 
 if __name__ == '__main__':

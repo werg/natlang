@@ -147,7 +147,9 @@ export type ProvenanceOptions = { modelId: string; rootSeed: number; systemPromp
   /** Who answered: a model being taught (student), a teacher, or a case's scripted reference solution. */
   collectionRole?: 'student' | 'teacher' | 'reference';
   /** A separately identified model for rubric-backed `judged` oracles. */
-  judgeModel?: { modelId: string; endpoint?: string; provider?: string; piOptions?: Record<string, unknown> } };
+  judgeModel?: { modelId: string; endpoint?: string; provider?: string; piOptions?: Record<string, unknown> };
+  /** Optional compiler runtime hooks (e.g. live Mode-P T3 HTTP JIT compilation); off unless configured. */
+  compiler?: import('../runtime/runtime.js').NatlangRuntimeOptions['compiler'] };
 export type CollectorConfig = ProvenanceOptions & { jobs: string; output: string; workers: number;
   /** Bounded local durable journal root; completed artifacts are hash-verified into jobs before the spool is retired. */
   journalSpoolRoot?: string;
@@ -323,6 +325,7 @@ export function expectedProvenance(record: ProgramRecord, options: ProvenanceOpt
     tool_surface_sha256: options.toolSurfaceSha256, seed_policy: { mode: 'derived', root: options.rootSeed },
     system_prompt_sha256: sha256(effectiveSystemPrompt(options)), context_tokens: options.contextTokens,
     ...(options.programGuidance ? { program_guidance_sha256: sha256(canonical(programGuidanceIdentity(options.programGuidance))) } : {}),
+    ...(options.compiler?.jit ? { compiler_jit: { compiler_sha: options.compiler.jit.compilerSha, policy_sha: options.compiler.jit.policySha } } : {}),
     ...(options.promptRendering ? { prompt_rendering: options.promptRendering } : {}),
     transport: options.provider ? 'pi-provider' : 'openai-compatible',
     neuralese_server: options.neuraleseServer ?? false,
@@ -1675,6 +1678,8 @@ export type ExecuteOptions = { systemPrompt: string; contextTokens: number;
   trainingGuidance?: GuidanceRun;
   /** Stored native program guidance the run's calls import by scope (see ProvenanceOptions.programGuidance). */
   programGuidance?: ProgramGuidance;
+  /** Optional compiler runtime hooks (e.g. live Mode-P T3 HTTP JIT compilation); off unless configured. */
+  compiler?: import('../runtime/runtime.js').NatlangRuntimeOptions['compiler'];
   /** Persist observed native trace prefixes when execution aborts; snapshots never imply a completed result. */
   onPartialExecution?: (snapshot: PartialExecutionSnapshot) => Promise<void> };
 export type ProgramRun = { outcome: Record<string, unknown> & { accepted: boolean }; trace: Record<string, unknown>[];
@@ -1869,6 +1874,18 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
     specialization: 'off',
     ...(serviceScopes ? { serviceScopes } : {}),
     ...(options.neuralese ? { neuralese: options.neuralese } : {}),
+    ...(options.compiler ? {
+      compiler: options.compiler.jit ? {
+        ...options.compiler,
+        jit: {
+          ...options.compiler.jit,
+          compile: (args) => options.compiler!.jit!.compile({
+            ...args,
+            excludeTasks: [...new Set([...(args.excludeTasks ?? []), record.id])],
+          }),
+        },
+      } : options.compiler,
+    } : {}),
     ...(stepMarkers.length ? { traceStepStates: true } : {}),
     // Host-only provenance: exact portable values, bounded and explicitly incomplete otherwise.
     // Never invent a model return action from an eval-computed value.

@@ -8,6 +8,9 @@ import {
   compiledCacheKey,
   createChooseTierPolicy,
   createHttpJitCompiler,
+  createHttpJitConfig,
+  parseCompileSiteEnv,
+  resolveHttpJitConfigFromEnv,
 } from '../dist/runtime/jit.js';
 import {
   COMPILED_DECISION_SCHEMA,
@@ -340,5 +343,140 @@ test('compiler.jit binds the compiled adapter and instruction state on the frame
       cache: new CompiledSiteCache(8), compilerSha: 'c', policySha: 'p', compile } } });
     assert.equal(await failing.run(() => echo('x')), 'plain', 'a failed compile leaves the call uncompiled');
     assert.ok(traces.flatMap(t => t.events ?? []).some(e => e.kind === 'jit_compile_error' && pattern.test(e.error)));
+  }
+});
+
+test('createHttpJitConfig auto-discovers SHAs from /v1/natlang/compile-site/health or /health fallback and binds end-to-end', async () => {
+  // 1) Co-hosted endpoint: /v1/natlang/compile-site/health answers directly
+  const seenUrls = [];
+  const cohostedFetch = async (url, init) => {
+    seenUrls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (url.endsWith('/v1/natlang/compile-site/health')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'comp-cohosted', policySha: 'pol-cohosted' }) };
+    }
+    if (url.endsWith('/v1/natlang/compile-site')) {
+      const body = JSON.parse(init.body);
+      return {
+        ok: true, status: 200,
+        json: async () => ({ adapterId: 'nnt1_cohosted', nativeStateId: 'nzs1_' + 'b'.repeat(52), echoScopes: body.scopes }),
+      };
+    }
+    return { ok: false, status: 404, text: async () => 'not found' };
+  };
+  const cohostedJit = await createHttpJitConfig('http://127.0.0.1:8097/', {
+    scopes: ['natlang:global', 'group:math'],
+    excludeTasks: ['held-1'],
+    fetchImpl: cohostedFetch,
+  });
+  assert.equal(cohostedJit.compilerSha, 'comp-cohosted');
+  assert.equal(cohostedJit.policySha, 'pol-cohosted');
+  assert.deepEqual(seenUrls, ['GET http://127.0.0.1:8097/v1/natlang/compile-site/health']);
+
+  // 2) Standalone t3_server fallback: /v1/natlang/compile-site/health returns 404, falls back to /health
+  const fallbackUrls = [];
+  const standaloneFetch = async (url, init) => {
+    fallbackUrls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (url.endsWith('/v1/natlang/compile-site/health')) return { ok: false, status: 404 };
+    if (url.endsWith('/health')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'comp-standalone', policySha: 'pol-standalone' }) };
+    }
+    return { ok: false, status: 404 };
+  };
+  const standaloneJit = await createHttpJitConfig('http://127.0.0.1:8775', { fetchImpl: standaloneFetch });
+  assert.equal(standaloneJit.compilerSha, 'comp-standalone');
+  assert.equal(standaloneJit.policySha, 'pol-standalone');
+  assert.deepEqual(fallbackUrls, [
+    'GET http://127.0.0.1:8775/v1/natlang/compile-site/health',
+    'GET http://127.0.0.1:8775/health',
+  ]);
+
+  // 3) Explicit SHAs skip health probe entirely
+  let probeCalled = false;
+  const explicitJit = await createHttpJitConfig('http://127.0.0.1:8775', {
+    compilerSha: 'explicit-c', policySha: 'explicit-p',
+    fetchImpl: async () => { probeCalled = true; return { ok: false, status: 500 }; },
+  });
+  assert.equal(probeCalled, false);
+  assert.equal(explicitJit.compilerSha, 'explicit-c');
+  assert.equal(explicitJit.policySha, 'explicit-p');
+
+  // 4) Unreachable health server with no explicit SHAs fails clearly
+  await assert.rejects(
+    () => createHttpJitConfig('http://127.0.0.1:8775', { fetchImpl: async () => ({ ok: false, status: 503 }) }),
+    /did not provide compilerSha and policySha/,
+  );
+
+  // 5) Env resolution: OFF by default, respects NATLANG_COMPILE_SITE=0 opt-out, parses CSV scopes/excludeTasks
+  assert.equal(parseCompileSiteEnv({}), undefined);
+  assert.equal(await resolveHttpJitConfigFromEnv({}), undefined);
+  assert.equal(parseCompileSiteEnv({ NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8097', NATLANG_COMPILE_SITE: '0' }), undefined);
+  assert.deepEqual(
+    parseCompileSiteEnv({
+      NATLANG_COMPILE_SITE_URL: ' http://127.0.0.1:8097 ',
+      NATLANG_COMPILE_SITE_SCOPES: 'natlang:global, group:sql , ',
+      NATLANG_COMPILE_SITE_EXCLUDE_TASKS: 'task-a,task-b',
+      NATLANG_COMPILE_SITE_TIMEOUT_MS: '5000',
+    }),
+    {
+      endpoint: 'http://127.0.0.1:8097',
+      scopes: ['natlang:global', 'group:sql'],
+      excludeTasks: ['task-a', 'task-b'],
+      timeoutMs: 5000,
+    },
+  );
+
+  const posted = [];
+  const envJit = await resolveHttpJitConfigFromEnv(
+    {
+      NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8097',
+      NATLANG_COMPILE_SITE_SCOPES: 'natlang:global,group:env',
+      NATLANG_COMPILE_SITE_EXCLUDE_TASKS: 'held-99',
+    },
+    {
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/v1/natlang/compile-site/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'env-c', policySha: 'env-p' }) };
+        }
+        posted.push({ url, body: JSON.parse(init.body) });
+        return { ok: true, status: 200, json: async () => ({ adapterId: 'nnt1_env', nativeStateId: 'nzs1_' + 'c'.repeat(52) }) };
+      },
+    },
+  );
+  assert.ok(envJit);
+
+  // 6) End-to-end binding in kernel.ts using the env-resolved createHttpJitConfig object
+  const host = await import('../dist/index.js');
+  const { activeNativeAdapters, activeSoftStates } = await import('../dist/native/model-recording.js');
+  const { parseArgs } = await import('../dist/cli/args.js');
+  const parsed = parseArgs(['run', 'app', '--compile-site-url', 'http://127.0.0.1:8097']);
+  assert.equal(parsed.options.get('--compile-site-url'), 'http://127.0.0.1:8097');
+
+  const app = host.compileVirtualProject({ files: {
+    'greet.nl': '---\nargs: { name: string }\nreturns: string\n---\nGreet name warmly.\n',
+    'main.ts': "import greet from './greet.nl'; export default greet;" } }, host, { target: 'node' });
+  assert.equal(app.ok, true);
+  const actor = { architecture: 'fixture-native', checkpoint_sha256: 'a'.repeat(64),
+    tokenizer_fingerprint: 'b'.repeat(64), embedding_weight_sha256: 'c'.repeat(64), consumption_modes: [] };
+  const ENV_STATE = 'nzs1_' + 'c'.repeat(52);
+  const states = new Map([[ENV_STATE, { id: ENV_STATE, metadata: { schema: 'neuralese.native-state/1', text: 'Greet name warmly.', ...actor } }]]);
+  const neuralese = { store: { async pin() {}, async getNativeState(id) { return states.get(id); } },
+    nativeStateConsumerForCall: async () => actor };
+  const seenCalls = [];
+  const driver = async request => {
+    seenCalls.push({ adapters: activeNativeAdapters().map(a => a.id), states: [...activeSoftStates()], request });
+    return { calls: [['return_result', { status: 'success', value: 'hello!' }]] };
+  };
+  driver.neuralese = true;
+  const runtime = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: envJit } });
+  const greet = app.require('main.ts').default;
+  assert.equal(await runtime.run(() => greet('Ada')), 'hello!');
+  assert.equal(await runtime.run(() => greet('Grace')), 'hello!');
+  assert.equal(posted.length, 1, 'second invocation hits CompiledSiteCache');
+  assert.deepEqual(posted[0].body.scopes, ['natlang:global', 'group:env']);
+  assert.deepEqual(posted[0].body.exclude_tasks, ['held-99']);
+  assert.equal(seenCalls.length, 2);
+  for (const call of seenCalls) {
+    assert.deepEqual(call.adapters, ['nnt1_env']);
+    assert.deepEqual(call.states, [ENV_STATE]);
   }
 });

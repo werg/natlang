@@ -14,7 +14,7 @@ import { runInFrame } from './runtime/context.js';
 
 export type NodeNativeRuntimeOptions = Partial<NativeRuntimeOptions> & Pick<NatlangRuntimeOptions,
   'neuralese' | 'nativeProgramGuidance' | 'program' | 'adaptation' | 'executorIdentity' | 'traceStepStates' | 'specialization' |
-  'agentDriver'> & {
+  'agentDriver' | 'compiler'> & {
   /** The call store the root run is recorded in: the machine's by default, `false` for none (§3.2). */
   calls?: CallStoreLike | false;
   /** The model the agent runs, for the root's call record (its children name their own). */
@@ -45,6 +45,7 @@ export class NodeNativeRuntime extends PlatformRuntime {
       seed: options.seedPolicy,
       nativeProgramGuidance: options.nativeProgramGuidance, program: options.program, adaptation: options.adaptation,
       executorIdentity: options.executorIdentity,
+      ...(options.compiler ? { compiler: options.compiler } : {}),
       ...(options.specialization ? { specialization: options.specialization } : {}),
       ...(options.calls !== undefined ? { calls: options.calls } : {}) }),
       { serviceDeclarations: options.declarations, serviceScopes: options.serviceScopes }).frame;

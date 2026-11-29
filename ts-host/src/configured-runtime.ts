@@ -34,10 +34,15 @@ import { machineStoreRoot, openMachineStore } from './machine-store.js';
 import { recordEscalation } from './calls/feedback.js';
 import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
+import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 
 export type NatlangRuntimeConfiguration = {
   /** Model selection: a profile name, or a Pi provider / model override (as `--profile`, `--provider`, `--model`). */
   profile?: string; provider?: string; model?: string;
+  /** Optional live Mode-P T3 compile-site endpoint (`--compile-site-url` or `NATLANG_COMPILE_SITE_URL`); off by default. */
+  compileSiteUrl?: string;
+  compileSiteScopes?: readonly string[];
+  compileSiteExcludeTasks?: readonly string[];
   /** The program's own model (natlang.json `model`), used when nothing above or in the environment selects one. */
   programModel?: import('./package/manifest.js').ProgramModel;
   /** A tuned program's root: its active release is served, on the checkpoint it was tuned on. */
@@ -245,8 +250,18 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     const adaptation = configuration.adaptation && program ? bindAdaptation(configuration.adaptation, program, executorIdentity) : null;
     // An explicit environment chooses the call store too (NATLANG_CALL_STORE), not this process's.
     const calls = configuration.runtime?.calls !== undefined || !configuration.environment ? undefined : machineStoreRoot(environment);
+    const resolvedJit = configuration.runtime?.compiler?.jit ? undefined : await resolveHttpJitConfigFromEnv(environment, {
+      ...(configuration.compileSiteUrl ? { endpoint: configuration.compileSiteUrl } : {}),
+      ...(configuration.compileSiteScopes ? { scopes: configuration.compileSiteScopes } : {}),
+      ...(configuration.compileSiteExcludeTasks ? { excludeTasks: configuration.compileSiteExcludeTasks } : {}),
+    });
+    if (resolvedJit) {
+      const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? '';
+      log.write(`natlang: live JIT site compilation enabled (${jitUrl}, compiler=${resolvedJit.compilerSha.slice(0, 12)})\n`);
+    }
+    const compiler = resolvedJit ? { ...configuration.runtime?.compiler, jit: resolvedJit } : configuration.runtime?.compiler;
     const runtime = createNatlangRuntime({ ...(calls !== undefined ? { calls: calls === null ? false as const : openMachineStore(calls, environment) } : {}),
-      ...configuration.runtime, ...student, ...(program ? { program } : {}), adaptation, executorIdentity,
+      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...student, ...(program ? { program } : {}), adaptation, executorIdentity,
       ...(root ? { programRoot: configuration.runtime?.programRoot ?? root } : {}),
       ...traceSinks(configuration.runtime?.trace, escalating?.notice), ...escalating?.options,
       ...(tuned.weights ? { weights: tuned.weights } : {}) });

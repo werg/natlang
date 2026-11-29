@@ -140,6 +140,21 @@ def build_parser():
                              'NATLANG_SPECULATIVE_NGRAM serves without it)')
     parser.add_argument('--sglang-arg', action='append', default=[], help='extra sglang.launch_server argument')
     parser.add_argument('--hf-export-dir', type=Path, help='HF export cache (default: <store-dir or checkpoint dir>/sglang-hf/<sha>)')
+    parser.add_argument('--t3-compiler-state', type=Path, default=None,
+                        help='optional T2 learner-state.pt or best-compiler-state.pt to co-host '
+                             'POST /v1/natlang/compile-site and GET /v1/natlang/compile-site/health sharing engine.store')
+    parser.add_argument('--t3-kb', type=Path, default=None,
+                        help='optional ScopedExperienceKB SQLite DB for co-hosted T3 HKB retrieval')
+    parser.add_argument('--t3-kb-admission-rows', type=Path, default=None,
+                        help='pool rows JSONL for fail-closed HeldAdmission when --t3-kb is set')
+    parser.add_argument('--t3-native-query-projector', type=Path, default=None,
+                        help='optional distilled native_query_projector.pt for co-hosted T3 HKB retrieval')
+    parser.add_argument('--t3-release-root', type=Path, default=None,
+                        help='compiled-site release cache dir when --t3-compiler-state is set '
+                             '(default: <store-dir or checkpoint dir>/t3-releases)')
+    parser.add_argument('--t3-device', default=None,
+                        help='device for co-hosted T3 compiler (default: cpu with --engine sglang so it does not '
+                             'compete for SGLang VRAM; --device with --engine native to share the loaded engine)')
     return parser
 
 
@@ -197,6 +212,14 @@ def main() -> None:
         **view_options)
     from natlang_neuralese.serve import configure_native_prefix_cache
     configure_native_prefix_cache(engine, args.prefix_cache_gb, args.prefix_block)
+    if args.store_dir is None and (args.engine == 'sglang' or args.t3_compiler_state is not None):
+        # The SGLang front hands native state to the fork as store files, and a co-hosted T3 compiler shares the store.
+        import tempfile
+        args.store_dir = Path(tempfile.mkdtemp(prefix='sglang-actor-store-'))
+    if args.store_dir is not None:
+        from natlang_neuralese.serve.store import TensorStore
+        engine.store = TensorStore(args.store_dir)
+    compile_site_service = build_t3_compile_site_service(engine, args, checkpoint)
     if args.engine == 'sglang':
         # The native model is loaded again only when a turn SGLang cannot serve arrives (serve/sglang_actor.py); it is
         # released once exported, before the server starts (Pop's 14 GB host held both and was OOM-killed).
@@ -204,19 +227,12 @@ def main() -> None:
             'checkpoint': str(checkpoint), 'base': str(args.base) if args.base else None, 'device': args.device,
             'participant': args.native_participant,
             **{key: view_options[key] for key in ('actor_view', 'transported_actor') if key in view_options}})
-    if args.store_dir is None and args.engine == 'sglang':
-        # The SGLang front hands native state to the fork as store files: without --store-dir, a store for this run.
-        import tempfile
-        args.store_dir = Path(tempfile.mkdtemp(prefix='sglang-actor-store-'))
-    if args.store_dir is not None:
-        from natlang_neuralese.serve.store import TensorStore
-        engine.store = TensorStore(args.store_dir)
     if args.adapter_release is not None:
         bind_adapter_release(engine, args.adapter_release, args.adapter_scale)
     if args.actor_export_format:
         engine.set_actor_export({'kind': 'exact', 'format': args.actor_export_format, 'sha256': args.checkpoint_sha256})
     engine.start()
-    server = serve(engine, args.host, args.port)
+    server = serve(engine, args.host, args.port, compile_site_service=compile_site_service)
     print(json.dumps({'event': 'native_training_checkpoint_serving',
         'native_state': True,
         'checkpoint_sha256': args.training_source_sha256 if args.transport_receipt else args.checkpoint_sha256,
@@ -224,6 +240,7 @@ def main() -> None:
         'rl_policy_binding': engine.rl_policy_binding,
         'serving_config': engine.serving_config,
         'prompt_rendering': args.prompt_rendering,
+        **({'compile_site': compile_site_service.health_payload()} if compile_site_service is not None else {}),
         'listening': f'http://{server.server_address[0]}:{server.server_address[1]}'}), flush=True)
     try:
         server.serve_forever()
@@ -232,6 +249,71 @@ def main() -> None:
     finally:
         server.server_close()
         engine.stop()
+        if compile_site_service is not None:
+            compile_site_service.close()
+            if compile_site_service.compiler.scoped_kb is not None:
+                compile_site_service.compiler.scoped_kb.close()
+
+
+def build_t3_compile_site_service(engine, args, checkpoint):
+    """Instantiate a co-hosted Mode-P T3 ``CompiledSiteService`` sharing ``engine.store`` when
+    ``--t3-compiler-state`` is configured (off by default: returns None).
+
+    - Under ``--engine native`` (with default ``--t3-device`` matching ``--device``), reuses ``engine`` directly so no
+      second model copy is loaded.
+    - Under ``--engine sglang``, defaults ``--t3-device`` to ``cpu`` so T3 compilation does not compete for SGLang's
+      VRAM unless ``--t3-device cuda`` is explicitly requested. When ``--sglang-shared-basis`` is unset and
+      ``--sglang-shared-basis-slots > 0``, auto-exports the basis to ``<release_root>/shared_basis_fp32.safetensors``
+      and binds ``args.sglang_shared_basis`` before SGLang launches.
+    """
+    state_path = getattr(args, 't3_compiler_state', None)
+    if state_path is None:
+        return None
+    import torch
+    from natlang_neuralese.compiler.compiled_site import CompiledSiteConfig
+    from natlang_neuralese.compiler.t3_server import CompiledSiteService, load_t3_kb_and_projector
+
+    state_path = Path(state_path).resolve(strict=True)
+    release_root = Path(
+        getattr(args, 't3_release_root', None)
+        or ((Path(args.store_dir) / 't3-releases') if getattr(args, 'store_dir', None)
+            else (Path(checkpoint).parent / 't3-releases'))
+    )
+    release_root.mkdir(parents=True, exist_ok=True)
+    t3_device = getattr(args, 't3_device', None) or ('cpu' if args.engine == 'sglang' else args.device)
+    saved_meta = torch.load(state_path, map_location='cpu', weights_only=False)
+    cfg_meta = CompiledSiteConfig.from_dict(saved_meta['config'])
+    scoped_kb, nqp = load_t3_kb_and_projector(
+        scoped_kb_path=getattr(args, 't3_kb', None),
+        kb_admission_rows=getattr(args, 't3_kb_admission_rows', None),
+        native_query_projector_path=getattr(args, 't3_native_query_projector', None),
+        key_dim=cfg_meta.key_dim,
+        value_dim=cfg_meta.value_dim,
+        device=t3_device,
+    )
+    reuse_engine = (args.engine == 'native' and str(t3_device) == str(args.device))
+    service = CompiledSiteService.from_t2_state(
+        state_path=state_path,
+        checkpoint=None if reuse_engine else checkpoint,
+        base=None if reuse_engine else getattr(args, 'base', None),
+        release_root=release_root,
+        engine=engine if reuse_engine else None,
+        store=engine.store,
+        policy_sha=engine.checkpoint_sha256,
+        device=t3_device,
+        dtype=None,
+        scoped_kb=scoped_kb,
+        native_query_projector=nqp,
+    )
+    if (args.engine == 'sglang'
+            and not getattr(args, 'sglang_shared_basis', None)
+            and int(getattr(args, 'sglang_shared_basis_slots', 0) or 0) > 0):
+        from natlang_neuralese.export.native_hf import adapter_targets
+        targets = adapter_targets(engine.shared_model)
+        sb_out = release_root / 'shared_basis_fp32.safetensors'
+        exported = service.export_sglang_shared_basis(sb_out, adapter_targets=targets)
+        args.sglang_shared_basis = exported['path']
+    return service
 
 
 def bind_adapter_release(engine, release, scale=1.0):

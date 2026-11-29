@@ -206,6 +206,10 @@ async function prewarmStarter(choice: Extract<LoadedModelConfiguration['choice']
 
 const selectionOptions = (parsed: Parsed) => ({ profile: option(parsed, '--profile'), provider: option(parsed, '--provider'),
   model: option(parsed, '--model') });
+const compileSiteOptions = (parsed: Parsed) => {
+  const url = option(parsed, '--compile-site-url');
+  return url ? { compileSiteUrl: url } : {};
+};
 function modelSelection(parsed: Parsed): LoadedModelConfiguration { return selectModel(selectionOptions(parsed)); }
 /** `--escalate PROFILE`, or `none` to turn a profile's escalation off. */
 const escalateOption = (parsed: Parsed) => { const value = option(parsed, '--escalate'); return value === 'none' ? false as const : value; };
@@ -507,7 +511,7 @@ async function launch(parsed: Parsed, spec: Launch): Promise<number> {
   const progress = progressFor(parsed);
   // The compiled program's own model (natlang.json "model"); the command's selection wins.
   const declared = spec.package ? (() => { try { return readProgramManifest(spec.root); } catch { return undefined; } })() : undefined;
-  const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...(declared?.model ? { programModel: declared.model } : {}),
+  const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...compileSiteOptions(parsed), ...(declared?.model ? { programModel: declared.model } : {}),
     programRoot: spec.root, program: inventory.manifest.adaptation!,
     weights: !parsed.options.has('--no-weights'), escalate: escalateOption(parsed), ...(artifact ? { adaptation: artifact } : {}),
     ensureRuntime: sessionRuntime(parsed.options.has('--yes')), ensureModel: sessionModel(parsed.options.has('--yes')),
@@ -549,7 +553,7 @@ async function launch(parsed: Parsed, spec: Launch): Promise<number> {
 
 async function runTarget(parsed: Parsed, value = '.'): Promise<number> {
   acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store',
-    '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights']);
+    '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url']);
   const path = resolve(value);
   if (existsSync(path) && statSync(path).isFile() && /\.(?:m?ts|m?js)$/.test(path)) {
     const root = projectRoot(path);
@@ -735,7 +739,7 @@ async function withModelRuntime<T>(parsed: Parsed, fn: (runtime: NatlangRuntime)
   if (inventory && !inventory.ok) throw new Error(formatDiagnostics(inventory.diagnostics));
   const progress = progressFor(parsed);
   const manifest = readProgramManifest(sourceRoot);
-  const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...(manifest?.model ? { programModel: manifest.model } : {}), ...(inventory ? { programRoot: process.cwd(), program: inventory.manifest.adaptation } : {}),
+  const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...compileSiteOptions(parsed), ...(manifest?.model ? { programModel: manifest.model } : {}), ...(inventory ? { programRoot: process.cwd(), program: inventory.manifest.adaptation } : {}),
     weights, escalate: escalateOption(parsed), ...(artifact ? { adaptation: artifact } : {}),
     ensureRuntime: sessionRuntime(parsed.options.has('--yes')), ensureModel: sessionModel(parsed.options.has('--yes')),
     runtime: { ...(trace ? { trace: fileTraceSink(resolve(trace)) } : {}), onLive: progress.live,
@@ -809,7 +813,7 @@ const pipelineValue = (value: unknown, json = false) =>
 const callRoot = (name: string) => existsSync(resolve(name)) ? projectRoot(resolve(name)) : projectRoot(process.cwd());
 
 async function callCommand(parsed: Parsed, name: string, words: string[] = []): Promise<number> {
-  acceptOptions(parsed, ['--progress', '--inputs', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--lines', '--jsonl', '--adaptation', '--no-adaptation', '--no-weights', '--escalate']);
+  acceptOptions(parsed, ['--progress', '--inputs', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--lines', '--jsonl', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url']);
   if (words.length || parsed.rest.length) return callWithArguments(parsed, name, [...words, ...parsed.rest]);
   if (parsed.options.has('--lines') && parsed.options.has('--jsonl')) throw usageError('--lines and --jsonl are mutually exclusive');
   if (option(parsed, '--inputs') && (parsed.options.has('--lines') || parsed.options.has('--jsonl')))
@@ -895,7 +899,7 @@ function skillsCommand(parsed: Parsed, action: string): number {
 }
 
 async function applyCommand(parsed: Parsed, name: string, directory: string): Promise<number> {
-  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--escalate']); noTrailingArguments(parsed);
+  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url']); noTrailingArguments(parsed);
   const fn = commandCallable(name, option(parsed, '--adaptation') || tunedProject(parsed) ? process.cwd() : undefined), definition = fn[Symbol.for('natlang.callable')]!.definition;
   if (definition.subtype !== 'directory-reducer') throw usageError(`${name} is not a directory reducer`);
   if (definition.params.length) throw usageError(`${name} needs parameters; natlang apply accepts a folder-only reducer`);
@@ -909,7 +913,7 @@ async function applyCommand(parsed: Parsed, name: string, directory: string): Pr
 async function askCommand(parsed: Parsed, instruction: string): Promise<number> {
   if (parsed.options.has('--adaptation') || parsed.options.has('--no-adaptation')) throw usageError('ad hoc ask functions are not registered persistent adaptation components');
   acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--yes', '--lines', '--jsonl', '--filter', '--escalate',
-    '--returns', '--files', '--jobs']); noTrailingArguments(parsed);
+    '--returns', '--files', '--jobs', '--compile-site-url']); noTrailingArguments(parsed);
   const context = applicationContextRecords(process.cwd());
   const folder = openFolder(process.cwd());
   const stdin = option(parsed, '--files') ? '' : await pipedStdin(parsed.options.has('--lines') || parsed.options.has('--jsonl'));
@@ -1089,13 +1093,13 @@ export async function runCommand(command: string, words: string[], parsed: Parse
     return 0;
   }
   if (command === 'dev') {
-    acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store', '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights']);
+    acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store', '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url']);
     if (words.length > 1) throw usageError('usage: natlang dev [SOURCE] [OPTIONS] [-- ARGS]');
     const args = [words[0] ?? '.', ...[...parsed.options].flatMap(([key, value]) => value === true ? [key] : [key, value]), ...(parsed.rest.length ? ['--', ...parsed.rest] : [])];
     return (await import('./dev.js')).develop(words[0] ?? '.', args);
   }
   if (command === 'test') {
-    acceptOptions(parsed, ['--profile', '--provider', '--model', '--yes', '--progress', '--json']); noTrailingArguments(parsed);
+    acceptOptions(parsed, ['--profile', '--provider', '--model', '--yes', '--progress', '--json', '--compile-site-url']); noTrailingArguments(parsed);
     if (words.length > 1) throw usageError('usage: natlang test [DIRECTORY]');
     const root = existingPath(words[0] ?? '.'), saved = readExamples(root);
     // An entry without `expected` is an input for natlang tune (an escalation, say): nothing to compare, so not a test.
@@ -1110,7 +1114,7 @@ export async function runCommand(command: string, words: string[], parsed: Parse
     }
     // Each example prints its own outcome, so the display leaves root-call failures to it.
     const manifest = readProgramManifest(root), progress = progressFor(parsed, { roots: false });
-    const natlang = await natlangRuntime({ ...selectionOptions(parsed), programRoot: root, programModel: manifest?.model,
+    const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...compileSiteOptions(parsed), programRoot: root, programModel: manifest?.model,
       ensureRuntime: sessionRuntime(parsed.options.has('--yes')), ensureModel: sessionModel(parsed.options.has('--yes')),
       runtime: { onLive: progress.live } });
     let failed = 0;

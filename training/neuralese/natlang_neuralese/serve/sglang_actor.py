@@ -355,6 +355,8 @@ class SglangEngine(Engine):
         self.sglang_shared_basis_slots = int(shared_basis_slots) if shared_basis_path else 0
         self._sb_slot_of, self._sb_slot_users, self._sb_slot_key = {}, {}, {}
         self._sb_files, self._sb_clock = {}, 0
+        self._sb_descriptor_path, self._sb_descriptor = None, None
+        self._sb_verified_bases, self._sb_file_tensors = {}, None
         targets = export_manifest.get('adapter_targets') or {}
         self.native_target_shapes = {name: tuple(target['shape']) for name, target in targets.items()} or None
         self.sglang_adapter_targets = targets
@@ -897,9 +899,15 @@ class SglangEngine(Engine):
         if 'adapters' in names:
             names.remove('adapters')
         if entries:
-            if self._is_shared_basis_entries(entries):
+            sb_mode = self._shared_basis_entries_mode(entries)
+            if sb_mode is not None:
                 if not getattr(self, 'sglang_shared_basis_slots', 0):
                     names.append('adapters')
+                elif sb_mode == 'store':
+                    try:
+                        self._sglang_shared_basis_file(entries)
+                    except Exception:  # an invalid stack fails on the native engine with its exact error
+                        names.append('adapters')
             elif not getattr(self, 'sglang_adapter_slots', 0) or not getattr(self, 'sglang_adapter_targets', None):
                 names.append('adapters')
             else:
@@ -910,30 +918,207 @@ class SglangEngine(Engine):
                     names.append('adapters')
         return ', '.join(names) or None
 
-    @staticmethod
-    def _is_shared_basis_entries(entries) -> bool:
-        return bool(entries) and all(isinstance(e, dict) and e.get('shared_basis_cores') for e in entries)
+    def _shared_basis_descriptor(self):
+        path = getattr(self, 'sglang_shared_basis_path', None)
+        if not path or not os.path.isfile(path):
+            return None
+        if getattr(self, '_sb_descriptor_path', None) == path and getattr(self, '_sb_descriptor', None) is not None:
+            return self._sb_descriptor
+        from .shared_basis_bca import read_sglang_shared_basis_metadata
+        desc = read_sglang_shared_basis_metadata(path)
+        self._sb_descriptor_path = path
+        self._sb_descriptor = desc
+        self._sb_file_tensors = None
+        return desc
+
+    def _shared_basis_file_tensors(self):
+        path = getattr(self, 'sglang_shared_basis_path', None)
+        if not path:
+            return None
+        cached = getattr(self, '_sb_file_tensors', None)
+        if cached is not None and cached[0] == path:
+            return cached[1]
+        from safetensors.torch import load_file
+        tensors = load_file(path)
+        self._sb_file_tensors = (path, tensors)
+        return tensors
+
+    def _match_store_basis_to_shared_basis(self, basis_id: str, spec: dict):
+        """Return the SGLang shared-basis packing layout when ``basis_id`` matches ``sglang_shared_basis_path``, else None."""
+        desc = self._shared_basis_descriptor()
+        if desc is None or not desc.get('modules'):
+            return None
+        names = tuple(spec.get('parameter_names') or ())
+        rank = int(spec.get('rank') or 0)
+        if not names or rank < 1:
+            return None
+        cache = self.__dict__.setdefault('_sb_verified_bases', {})
+        cache_key = (self.sglang_shared_basis_path, str(basis_id), names, rank)
+        if cache_key in cache:
+            return cache[cache_key]
+        basis_rec = self.store.get_native_tensor_artifact(basis_id)
+        if basis_rec is None:
+            cache[cache_key] = None
+            return None
+        basis = basis_rec.artifact
+        basis_spec = (basis.provenance or {}).get('adapter_spec')
+        if (basis.kind != 'adapter-basis' or basis.native_identity != self.native_identity
+                or not isinstance(basis_spec, dict) or not isinstance(basis_spec.get('parameter_names'), list)):
+            cache[cache_key] = None
+            return None
+        basis_names = basis_spec['parameter_names']
+        if not set(names) <= set(basis_names):
+            cache[cache_key] = None
+            return None
+        try:
+            left = {n: basis.tensors['left.' + n] for n in basis_names}
+            right = {n: basis.tensors['right.' + n] for n in basis_names}
+        except KeyError:
+            cache[cache_key] = None
+            return None
+
+        import torch
+        from .shared_basis_bca import pack_sglang_shared_basis_tensors, shared_basis_content_sha256
+
+        layout = desc.get('layout')
+        if layout is not None:
+            by_target = {p['target']: p for parts in layout.values() for p in parts}
+            if not all(n in by_target and rank <= int(by_target[n]['rank']) for n in names):
+                cache[cache_key] = None
+                return None
+            if desc.get('basis_id') == basis_id:
+                cache[cache_key] = layout
+                return layout
+            if desc.get('basis_content_sha256') and desc['basis_content_sha256'] == shared_basis_content_sha256(left, right):
+                cache[cache_key] = layout
+                return layout
+            # Basis artifact may cover a superset or come from a non-indexed export: compare packed tensors once.
+            try:
+                sub_left = {n: left[n][..., :int(by_target[n]['rank'])] for n in by_target if n in left}
+                sub_right = {n: right[n][..., :int(by_target[n]['rank'])] for n in by_target if n in right}
+                if len(sub_left) != len(by_target):
+                    cache[cache_key] = None
+                    return None
+                packed, _ = pack_sglang_shared_basis_tensors(
+                    sub_left, sub_right,
+                    adapter_targets=getattr(self, 'sglang_adapter_targets', None) or None,
+                    module_rows=getattr(self, 'sglang_module_rows', None) or None,
+                )
+                loaded = self._shared_basis_file_tensors()
+                matched = (loaded is not None and all(
+                    k in loaded and tuple(loaded[k].shape) == tuple(v.shape)
+                    and torch.allclose(loaded[k].float(), v.float(), atol=1e-6, rtol=1e-5)
+                    for k, v in packed.items()
+                ))
+                cache[cache_key] = layout if matched else None
+                return cache[cache_key]
+            except Exception:
+                cache[cache_key] = None
+                return None
+
+        # Externally authored shared_basis.safetensors without natlang metadata: pack and verify exact U/V equality.
+        try:
+            packed, inferred_layout = pack_sglang_shared_basis_tensors(
+                left, right,
+                adapter_targets=getattr(self, 'sglang_adapter_targets', None) or None,
+                module_rows=getattr(self, 'sglang_module_rows', None) or None,
+            )
+            by_target = {p['target']: p for parts in inferred_layout.values() for p in parts}
+            if not all(n in by_target and rank <= int(by_target[n]['rank']) for n in names):
+                cache[cache_key] = None
+                return None
+            loaded = self._shared_basis_file_tensors()
+            matched = (loaded is not None and all(
+                k in loaded and tuple(loaded[k].shape) == tuple(v.shape)
+                and torch.allclose(loaded[k].float(), v.float(), atol=1e-6, rtol=1e-5)
+                for k, v in packed.items()
+            ))
+            cache[cache_key] = inferred_layout if matched else None
+            return cache[cache_key]
+        except Exception:
+            cache[cache_key] = None
+            return None
+
+    def _shared_basis_entries_mode(self, entries) -> str | None:
+        """``'file'`` for explicit ``shared_basis_cores`` entries, ``'store'`` for TensorStore ``xs`` adapters matching
+        ``sglang_shared_basis_path`` (opt-out ``NATLANG_SGLANG_SHARED_BASIS_STORE=0``), else None."""
+        if not entries or not isinstance(entries, (list, tuple)):
+            return None
+        if all(isinstance(e, dict) and e.get('shared_basis_cores') for e in entries):
+            return 'file'
+        if (not getattr(self, 'sglang_shared_basis_slots', 0)
+                or not getattr(self, 'sglang_shared_basis_path', None)
+                or getattr(self, 'store', None) is None
+                or os.environ.get('NATLANG_SGLANG_SHARED_BASIS_STORE', '1') == '0'):
+            return None
+        for entry in entries:
+            if isinstance(entry, str):
+                adapter_id = entry
+            elif isinstance(entry, dict) and set(entry) <= {'id', 'scale', 'stop_gradient'} and isinstance(entry.get('id'), str):
+                adapter_id = entry['id']
+            else:
+                return None
+            record = self.store.get_native_tensor_artifact(adapter_id)
+            if record is None:
+                return None
+            artifact = record.artifact
+            spec = (artifact.provenance or {}).get('adapter_spec')
+            if (artifact.kind != 'adapter-coefficients' or artifact.native_identity != self.native_identity
+                    or not isinstance(spec, dict) or spec.get('kind') != 'xs' or not artifact.source_artifact_id):
+                return None
+            if self._match_store_basis_to_shared_basis(artifact.source_artifact_id, spec) is None:
+                return None
+        return 'store'
+
+    def _is_shared_basis_entries(self, entries) -> bool:
+        return self._shared_basis_entries_mode(entries) is not None
 
     def _sglang_shared_basis_file(self, entries):
         """Pack summed shared-basis ``[R, R]`` cores ``{module}.C`` into a tiny safetensors file for SGLang."""
         from ..common.hashing import canonical_json_sha256_hex
-        key = canonical_json_sha256_hex([
-            {'id': e.get('id'), 'path': str(e['shared_basis_cores']), 'scale': float(e.get('scale', 1.0))}
-            for e in entries
-        ])
-        known = self._sb_files.get(key)
-        if known is not None:
-            return known
         import torch
         from safetensors.torch import load_file, save_file
-        summed: dict[str, torch.Tensor] = {}
-        for entry in entries:
-            scale = float(entry.get('scale', 1.0))
-            tensors = load_file(str(entry['shared_basis_cores']))
-            for k, t in tensors.items():
-                if not k.endswith('.C'):
-                    continue
-                summed[k] = (summed[k] + t.float() * scale) if k in summed else (t.float() * scale)
+
+        mode = self._shared_basis_entries_mode(entries)
+        if mode == 'file':
+            key = canonical_json_sha256_hex([
+                {'id': e.get('id'), 'path': str(e['shared_basis_cores']), 'scale': float(e.get('scale', 1.0))}
+                for e in entries
+            ])
+            known = self._sb_files.get(key)
+            if known is not None:
+                return known
+            summed: dict[str, torch.Tensor] = {}
+            for entry in entries:
+                scale = float(entry.get('scale', 1.0))
+                tensors = load_file(str(entry['shared_basis_cores']))
+                for k, t in tensors.items():
+                    if not k.endswith('.C'):
+                        continue
+                    summed[k] = (summed[k] + t.float() * scale) if k in summed else (t.float() * scale)
+        elif mode == 'store':
+            key = canonical_json_sha256_hex({
+                'mode': 'store',
+                'basis': os.path.abspath(self.sglang_shared_basis_path),
+                'entries': entries,
+            })
+            known = self._sb_files.get(key)
+            if known is not None:
+                return known
+            from ..model.native_adapters import bound_execution
+            from .shared_basis_bca import pack_sglang_shared_basis_cores
+            with bound_execution(self, entries) as resolved:
+                first_rec = self.store.get_native_tensor_artifact(resolved[0][0])
+                layout = self._match_store_basis_to_shared_basis(first_rec.artifact.source_artifact_id, resolved[0][2])
+                if layout is None:
+                    raise ValueError('TensorStore xs adapter no longer matches loaded shared basis')
+                summed = pack_sglang_shared_basis_cores(
+                    [(values, scale, int(spec['rank'])) for _, scale, spec, values, _ in resolved],
+                    layout,
+                )
+        else:
+            raise ValueError('entries do not match any shared-basis adapter format')
+
         path = os.path.join(self._sglang_scratch(), f'shared-core-{key}.safetensors')
         if not os.path.exists(path):
             tmp = f'{path}.{uuid.uuid4().hex}.partial'
@@ -1034,12 +1219,21 @@ class SglangEngine(Engine):
         entries = self._adapter_entries(request)
         if not entries:
             return work(None)
-        if self._is_shared_basis_entries(entries):
+        sb_mode = self._shared_basis_entries_mode(entries)
+        if sb_mode == 'file':
             spec = self._shared_basis_acquire(entries)
             try:
                 return work(spec)
             finally:
                 self._shared_basis_release(spec)
+        if sb_mode == 'store':
+            from ..model.native_adapters import bound_execution
+            with bound_execution(self, entries):
+                spec = self._shared_basis_acquire(entries)
+                try:
+                    return work(spec)
+                finally:
+                    self._shared_basis_release(spec)
         from ..model.native_adapters import bound_execution
         with bound_execution(self, entries):
             spec = self._adapter_acquire(entries)

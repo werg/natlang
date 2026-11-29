@@ -236,26 +236,82 @@ export async function compileOnCreateClosure(
   }
 }
 
+export interface HttpJitCompilerOptions {
+  scopes?: readonly string[];
+  excludeTasks?: readonly string[];
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export interface JitCompilerConfig {
+  cache: CompiledSiteCache;
+  compilerSha: string;
+  policySha: string;
+  baseGgufSha256?: string;
+  compile: (args: {
+    siteId: string;
+    resolvedHeaderText: string;
+    partialArgsJson?: string;
+    messages?: readonly unknown[];
+    tools?: readonly unknown[];
+    queryText?: string;
+    excludeTasks?: readonly string[];
+  }) => Promise<{ adapterId: string | null; nativeStateId: string | null }>;
+}
+
+export interface HttpJitConfigOptions extends HttpJitCompilerOptions {
+  compilerSha?: string;
+  policySha?: string;
+  baseGgufSha256?: string;
+  cache?: CompiledSiteCache;
+  cacheMaxEntries?: number;
+}
+
+export interface CompileSiteEnvConfig {
+  endpoint: string;
+  scopes?: readonly string[];
+  excludeTasks?: readonly string[];
+  timeoutMs?: number;
+}
+
+function splitCsvEnv(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const items = raw.split(',').map(part => part.trim()).filter(Boolean);
+  return items.length ? items : undefined;
+}
+
+/**
+ * Parse live HTTP JIT compile-site settings from an environment map (`NATLANG_COMPILE_SITE_URL`,
+ * `NATLANG_COMPILE_SITE_SCOPES`, `NATLANG_COMPILE_SITE_EXCLUDE_TASKS`, `NATLANG_COMPILE_SITE_TIMEOUT_MS`).
+ * Off by default when `NATLANG_COMPILE_SITE_URL` is unset/empty or `NATLANG_COMPILE_SITE=0|off|false`.
+ */
+export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefined>>): CompileSiteEnvConfig | undefined {
+  const toggle = env.NATLANG_COMPILE_SITE?.trim().toLowerCase();
+  if (toggle === '0' || toggle === 'off' || toggle === 'false') return undefined;
+  const endpoint = env.NATLANG_COMPILE_SITE_URL?.trim();
+  if (!endpoint) return undefined;
+  const scopes = splitCsvEnv(env.NATLANG_COMPILE_SITE_SCOPES);
+  const excludeTasks = splitCsvEnv(env.NATLANG_COMPILE_SITE_EXCLUDE_TASKS);
+  const rawTimeout = env.NATLANG_COMPILE_SITE_TIMEOUT_MS?.trim();
+  const parsedTimeout = rawTimeout ? Number(rawTimeout) : undefined;
+  const timeoutMs = parsedTimeout !== undefined && Number.isFinite(parsedTimeout) && parsedTimeout > 0
+    ? parsedTimeout : undefined;
+  return {
+    endpoint,
+    ...(scopes ? { scopes } : {}),
+    ...(excludeTasks ? { excludeTasks } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
 /**
  * Create a live Mode-P T3 HTTP JIT compiler callback backed by `natlang_neuralese.compiler.t3_server`
  * (`POST /v1/natlang/compile-site`). Plugs directly into `NatlangRuntimeOptions.compiler.jit.compile`.
  */
 export function createHttpJitCompiler(
   endpoint: string,
-  options: {
-    scopes?: readonly string[];
-    excludeTasks?: readonly string[];
-    timeoutMs?: number;
-    fetchImpl?: typeof fetch;
-  } = {},
-): (args: {
-  siteId: string;
-  resolvedHeaderText: string;
-  partialArgsJson?: string;
-  messages?: readonly unknown[];
-  tools?: readonly unknown[];
-  queryText?: string;
-}) => Promise<{ adapterId: string | null; nativeStateId: string | null }> {
+  options: HttpJitCompilerOptions = {},
+): JitCompilerConfig['compile'] {
   const baseUrl = endpoint.replace(/\/+$/, '');
   const doFetch = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 15_000;
@@ -263,6 +319,9 @@ export function createHttpJitCompiler(
     const controller = timeoutMs > 0 ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
     try {
+      const mergedExcludeTasks = (options.excludeTasks?.length || args.excludeTasks?.length)
+        ? [...new Set([...(options.excludeTasks ?? []), ...(args.excludeTasks ?? [])])]
+        : undefined;
       const response = await doFetch(`${baseUrl}/v1/natlang/compile-site`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -274,7 +333,7 @@ export function createHttpJitCompiler(
           ...(args.queryText ? { query_text: args.queryText } : {}),
           ...(args.partialArgsJson ? { partial_args_json: args.partialArgsJson } : {}),
           ...(options.scopes ? { scopes: options.scopes } : {}),
-          ...(options.excludeTasks ? { exclude_tasks: options.excludeTasks } : {}),
+          ...(mergedExcludeTasks ? { exclude_tasks: mergedExcludeTasks } : {}),
         }),
         ...(controller ? { signal: controller.signal } : {}),
       });
@@ -294,4 +353,94 @@ export function createHttpJitCompiler(
       if (timer) clearTimeout(timer);
     }
   };
+}
+
+async function probeHealthEndpoint(
+  url: string,
+  doFetch: typeof fetch,
+  timeoutMs: number,
+): Promise<{ compilerSha?: string; policySha?: string } | null> {
+  const controller = timeoutMs > 0 ? new AbortController() : undefined;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  try {
+    const response = await doFetch(url, {
+      method: 'GET',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!response.ok) return null;
+    const payload = await response.json() as { compilerSha?: unknown; policySha?: unknown };
+    const compilerSha = typeof payload?.compilerSha === 'string' && payload.compilerSha ? payload.compilerSha : undefined;
+    const policySha = typeof payload?.policySha === 'string' && payload.policySha ? payload.policySha : undefined;
+    if (!compilerSha && !policySha) return null;
+    return { ...(compilerSha ? { compilerSha } : {}), ...(policySha ? { policySha } : {}) };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Build a complete `NatlangRuntimeOptions.compiler.jit` config for a live Mode-P T3 compile-site server.
+ *
+ * Auto-discovers `compilerSha` and `policySha` by probing `GET ${baseUrl}/v1/natlang/compile-site/health`
+ * (co-hosted on `serve_native_checkpoint.py`) and falling back to `GET ${baseUrl}/health` (standalone
+ * `t3_server.py`), unless both SHAs are explicitly provided in `options`.
+ */
+export async function createHttpJitConfig(
+  endpoint: string,
+  options: HttpJitConfigOptions = {},
+): Promise<JitCompilerConfig> {
+  const baseUrl = endpoint.replace(/\/+$/, '');
+  const doFetch = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  let compilerSha = options.compilerSha;
+  let policySha = options.policySha;
+  if (!compilerSha || !policySha) {
+    const discovered =
+      (await probeHealthEndpoint(`${baseUrl}/v1/natlang/compile-site/health`, doFetch, timeoutMs))
+      ?? (await probeHealthEndpoint(`${baseUrl}/health`, doFetch, timeoutMs));
+    compilerSha ??= discovered?.compilerSha;
+    policySha ??= discovered?.policySha;
+  }
+  if (!compilerSha || !policySha) {
+    throw new Error(
+      `T3 compile-site health discovery at ${baseUrl} did not provide compilerSha and policySha `
+      + '(probed /v1/natlang/compile-site/health and /health)',
+    );
+  }
+  const cache = options.cache ?? new CompiledSiteCache(options.cacheMaxEntries ?? 1024);
+  const compile = createHttpJitCompiler(baseUrl, {
+    ...(options.scopes ? { scopes: options.scopes } : {}),
+    ...(options.excludeTasks ? { excludeTasks: options.excludeTasks } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+  });
+  return {
+    cache,
+    compilerSha,
+    policySha,
+    ...(options.baseGgufSha256 ? { baseGgufSha256: options.baseGgufSha256 } : {}),
+    compile,
+  };
+}
+
+/**
+ * Resolve `NatlangRuntimeOptions.compiler.jit` from environment (`NATLANG_COMPILE_SITE_URL`, etc.) and optional
+ * explicit overrides (e.g. CLI `--compile-site-url`). Returns `undefined` when neither is configured (off by default).
+ */
+export async function resolveHttpJitConfigFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  overrides: HttpJitConfigOptions & { endpoint?: string } = {},
+): Promise<JitCompilerConfig | undefined> {
+  const fromEnv = parseCompileSiteEnv(env);
+  const endpoint = overrides.endpoint?.trim() || fromEnv?.endpoint;
+  if (!endpoint) return undefined;
+  const { endpoint: _ignored, ...rest } = overrides;
+  return createHttpJitConfig(endpoint, {
+    ...(fromEnv?.scopes ? { scopes: fromEnv.scopes } : {}),
+    ...(fromEnv?.excludeTasks ? { excludeTasks: fromEnv.excludeTasks } : {}),
+    ...(fromEnv?.timeoutMs !== undefined ? { timeoutMs: fromEnv.timeoutMs } : {}),
+    ...rest,
+  });
 }
