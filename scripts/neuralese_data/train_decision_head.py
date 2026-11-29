@@ -18,7 +18,7 @@ import os
 import random
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -29,8 +29,26 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO / 'scripts' / 'neurale
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from natlang_neuralese.common.decision_objective import hidden_distillation_loss  # noqa: E402
+
 OPTION_BUCKETS: tuple[str, ...] = ('2', '3_5', '6_10', '11')
 DECISION_PROMPT_PREFIX = 'Answer this call now, without tools.'
+
+_NON_TEXT_KEY_MARKERS: tuple[str, ...] = (
+    'vision_tower.',
+    'visual.',
+    'multi_modal_projector.',
+    'mm_projector.',
+    'vision_model.',
+)
+_TEXT_PREFIXES: tuple[str, ...] = (
+    'port.hf.',
+    'base_model.model.',
+    'model.language_model.',
+    'language_model.model.',
+    'language_model.',
+    'model.',
+)
 
 
 def option_bucket(num_options: int) -> str:
@@ -351,6 +369,365 @@ def export_decision_head_config(
     return payload
 
 
+# --------------------------------------------------------------------------- LiquidAI/d1-2B Transfer & Distillation
+
+
+def normalize_lfm3_weight_key(key: str) -> str | None:
+    """Normalize an LFM3 text-backbone weight key across causal & multimodal wrappers.
+
+    Strips optional wrapper prefixes (``port.hf.``, ``base_model.model.``,
+    ``model.language_model.``, ``language_model.model.``, ``language_model.``, ``model.``)
+    so ``LiquidAI/d1-2B`` (``model.language_model.layers.2.self_attn.q_proj.weight``) and
+    ``Lfm3ForCausalLM`` (``model.layers.2.self_attn.q_proj.weight``) align 1-to-1.
+    Returns ``None`` for vision tower / multimodal projector tensors.
+    """
+    k = str(key).strip()
+    if not k:
+        return None
+    for non_text in _NON_TEXT_KEY_MARKERS:
+        if non_text in k:
+            return None
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _TEXT_PREFIXES:
+            if k.startswith(prefix):
+                k = k[len(prefix):]
+                changed = True
+                break
+    return k or None
+
+
+def _ensure_weight_suffix(name: str) -> str:
+    return name if name.endswith('.weight') else f'{name}.weight'
+
+
+def _match_target_modules(
+    canonical_keys: Sequence[str],
+    target_modules: Sequence[str] | None,
+) -> list[tuple[str, str]]:
+    """Resolve ``target_modules`` against available canonical weight keys.
+
+    Each item in ``target_modules`` may be:
+      - an exact weight/module name (e.g. ``model.layers.2.self_attn.q_proj.weight`` or ``...q_proj``),
+      - a canonical weight/module name (e.g. ``layers.2.self_attn.q_proj.weight``), or
+      - a projection family suffix (e.g. ``self_attn.q_proj``, ``conv.in_proj``, ``feed_forward.w1``).
+
+    Returns ordered ``[(requested_or_canonical_output_key, canonical_key)]``.
+    """
+    canon_set = set(canonical_keys)
+    sorted_canon = sorted(canon_set)
+    if target_modules is None:
+        return [(ck, ck) for ck in sorted_canon]
+
+    resolved: list[tuple[str, str]] = []
+    seen_canon: set[str] = set()
+    for raw_target in target_modules:
+        c_raw = normalize_lfm3_weight_key(raw_target)
+        if c_raw is None:
+            continue
+        c_weight = _ensure_weight_suffix(c_raw)
+        if c_weight in canon_set:
+            if c_weight not in seen_canon:
+                seen_canon.add(c_weight)
+                resolved.append((raw_target, c_weight))
+            continue
+        # Family suffix match: e.g. "self_attn.q_proj" -> "*.self_attn.q_proj.weight"
+        suffix = '.' + c_weight.lstrip('.')
+        matched_any = False
+        for ck in sorted_canon:
+            if ck == c_weight or ck.endswith(suffix):
+                matched_any = True
+                if ck not in seen_canon:
+                    seen_canon.add(ck)
+                    resolved.append((ck, ck))
+        if not matched_any:
+            # Keep unresolved exact target so caller's report flags missing keys explicitly
+            resolved.append((raw_target, c_weight))
+    return resolved
+
+
+def svd_lora_from_weight_diff(
+    base_state_dict: Mapping[str, torch.Tensor],
+    target_state_dict: Mapping[str, torch.Tensor],
+    target_modules: Sequence[str] | None,
+    rank: int,
+    alpha: float | None = None,
+) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], dict[str, Any]]:
+    """Compute FP32 low-rank SVD LoRA factors ``(A, B)`` from ``Delta = W_target - W_base``.
+
+    Matches shared LFM3 text-backbone projections across prefix conventions (stripping
+    ``model.language_model.`` / ``language_model.model.`` / ``model.`` while excluding vision
+    tower weights), computes ``Delta = W_d1 - W_base`` in FP32, and extracts top-``rank``
+    SVD factors scaled so ``(B @ A) * (alpha / rank) ≈ Delta`` with balanced factor norms:
+        ``A[:r, :] = sqrt(S[:r] / scale) * Vh[:r, :]``   shape ``[rank, in_features]``
+        ``B[:, :r] = U[:, :r] * sqrt(S[:r] / scale)``    shape ``[out_features, rank]``
+
+    Returns ``(factors_by_key, report)`` where ``report`` includes per-module variance explained
+    (``fro_ratio = ||Delta_r||_F / ||Delta||_F``, ``energy_ratio = ||Delta_r||_F^2 / ||Delta||_F^2``)
+    and lists any missing keys or shape mismatches safely without crashing.
+    """
+    if int(rank) < 1:
+        raise ValueError(f'rank must be >= 1, got {rank}')
+    r_req = int(rank)
+    eff_alpha = float(r_req if alpha is None else alpha)
+    if not math.isfinite(eff_alpha) or eff_alpha <= 0.0:
+        raise ValueError(f'alpha must be positive and finite, got {eff_alpha}')
+    scale = eff_alpha / float(r_req)
+
+    base_map: dict[str, torch.Tensor] = {}
+    for k, v in base_state_dict.items():
+        ck = normalize_lfm3_weight_key(k)
+        if ck is not None and torch.is_tensor(v):
+            base_map[ck] = v
+
+    target_map: dict[str, torch.Tensor] = {}
+    for k, v in target_state_dict.items():
+        ck = normalize_lfm3_weight_key(k)
+        if ck is not None and torch.is_tensor(v):
+            target_map[ck] = v
+
+    all_keys = sorted(set(base_map.keys()) | set(target_map.keys()))
+    pairs = _match_target_modules(all_keys, target_modules)
+
+    factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    per_module: dict[str, dict[str, Any]] = {}
+    missing_in_base: list[str] = []
+    missing_in_target: list[str] = []
+    shape_mismatches: dict[str, dict[str, Any]] = {}
+
+    total_sq_delta = 0.0
+    total_sq_approx = 0.0
+    fro_ratios: list[float] = []
+
+    with torch.no_grad():
+        for out_key, ck in pairs:
+            w_base = base_map.get(ck)
+            w_target = target_map.get(ck)
+            if w_base is None:
+                missing_in_base.append(out_key)
+                continue
+            if w_target is None:
+                missing_in_target.append(out_key)
+                continue
+            if w_base.ndim != 2 or w_target.ndim != 2 or tuple(w_base.shape) != tuple(w_target.shape):
+                shape_mismatches[out_key] = {
+                    'canonical_key': ck,
+                    'base_shape': list(w_base.shape),
+                    'target_shape': list(w_target.shape),
+                }
+                continue
+
+            out_f, in_f = int(w_base.shape[0]), int(w_base.shape[1])
+            delta = w_target.detach().to(device='cpu', dtype=torch.float32) - w_base.detach().to(device='cpu', dtype=torch.float32)
+            delta_sq = float((delta * delta).sum().item())
+            delta_fro = math.sqrt(delta_sq)
+
+            a_mat = torch.zeros((r_req, in_f), dtype=torch.float32)
+            b_mat = torch.zeros((out_f, r_req), dtype=torch.float32)
+
+            if delta_fro == 0.0:
+                r_used = 0
+                approx_sq = 0.0
+                approx_fro = 0.0
+                residual_fro = 0.0
+                fro_ratio = 1.0
+                energy_ratio = 1.0
+            else:
+                u, s, vh = torch.linalg.svd(delta, full_matrices=False)
+                r_used = min(r_req, int(s.numel()))
+                s_top = s[:r_used].clamp_min(0.0)
+                sqrt_s = torch.sqrt(s_top / scale)
+                b_mat[:, :r_used] = u[:, :r_used] * sqrt_s.unsqueeze(0)
+                a_mat[:r_used, :] = sqrt_s.unsqueeze(1) * vh[:r_used, :]
+                approx_sq = float((s_top * s_top).sum().item())
+                approx_fro = math.sqrt(approx_sq)
+                residual_fro = math.sqrt(max(0.0, delta_sq - approx_sq))
+                fro_ratio = min(1.0, approx_fro / delta_fro)
+                energy_ratio = min(1.0, approx_sq / delta_sq)
+
+            total_sq_delta += delta_sq
+            total_sq_approx += approx_sq
+            fro_ratios.append(fro_ratio)
+            factors[out_key] = (a_mat, b_mat)
+            per_module[out_key] = {
+                'canonical_key': ck,
+                'shape': [out_f, in_f],
+                'rank': r_req,
+                'rank_used': r_used,
+                'delta_fro': delta_fro,
+                'approx_fro': approx_fro,
+                'residual_fro': residual_fro,
+                'fro_ratio': fro_ratio,
+                'energy_ratio': energy_ratio,
+            }
+
+    global_fro_ratio = (
+        math.sqrt(total_sq_approx / total_sq_delta) if total_sq_delta > 0.0 else (1.0 if factors else 0.0)
+    )
+    global_energy_ratio = (
+        (total_sq_approx / total_sq_delta) if total_sq_delta > 0.0 else (1.0 if factors else 0.0)
+    )
+    report: dict[str, Any] = {
+        'rank': r_req,
+        'alpha': eff_alpha,
+        'scale': scale,
+        'matched': len(factors),
+        'total_requested': len(pairs),
+        'missing_in_base': missing_in_base,
+        'missing_in_target': missing_in_target,
+        'shape_mismatches': shape_mismatches,
+        'mean_fro_ratio': (sum(fro_ratios) / len(fro_ratios)) if fro_ratios else 0.0,
+        'global_fro_ratio': min(1.0, global_fro_ratio),
+        'global_energy_ratio': min(1.0, global_energy_ratio),
+        'per_module': per_module,
+    }
+    return factors, report
+
+
+def load_state_dict_from_dir(path: str | os.PathLike[str]) -> dict[str, torch.Tensor]:
+    """Load a checkpoint state dict on CPU from a HF safetensors dir, single safetensors file, or PyTorch checkpoint."""
+    p = Path(path)
+    if p.is_file():
+        if p.suffix == '.safetensors':
+            from safetensors.torch import load_file
+            return dict(load_file(str(p), device='cpu'))
+        obj = torch.load(str(p), map_location='cpu', weights_only=False)
+        if isinstance(obj, dict) and 'backbone_state' in obj and isinstance(obj['backbone_state'], dict):
+            return dict(obj['backbone_state'])
+        if isinstance(obj, dict) and 'state_dict' in obj and isinstance(obj['state_dict'], dict):
+            return dict(obj['state_dict'])
+        if isinstance(obj, dict):
+            return obj
+        raise ValueError(f'unsupported checkpoint object in {p}')
+
+    if not p.is_dir():
+        raise FileNotFoundError(f'checkpoint path does not exist: {p}')
+
+    index_file = p / 'model.safetensors.index.json'
+    if index_file.exists():
+        from safetensors.torch import load_file
+        index_data = json.loads(index_file.read_text(encoding='utf-8'))
+        shard_files = sorted(set(index_data.get('weight_map', {}).values()))
+        merged: dict[str, torch.Tensor] = {}
+        for sf in shard_files:
+            merged.update(load_file(str(p / sf), device='cpu'))
+        return merged
+
+    single_st = p / 'model.safetensors'
+    if single_st.exists():
+        from safetensors.torch import load_file
+        return dict(load_file(str(single_st), device='cpu'))
+
+    st_files = sorted(p.glob('*.safetensors'))
+    if st_files:
+        from safetensors.torch import load_file
+        merged = {}
+        for sf in st_files:
+            merged.update(load_file(str(sf), device='cpu'))
+        return merged
+
+    for candidate in ('checkpoint.pt', 'pytorch_model.bin', 'model.pt'):
+        cand = p / candidate
+        if cand.exists():
+            return load_state_dict_from_dir(cand)
+
+    raise FileNotFoundError(f'no safetensors or PyTorch checkpoint weights found under {p}')
+
+
+def apply_svd_lora_init(
+    learner: Any,
+    base_state_dict: Mapping[str, torch.Tensor],
+    target_state_dict: Mapping[str, torch.Tensor],
+    *,
+    target_modules: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Warm-start ``learner``'s FP32 LoRA leaves directly from SVD of ``W_target - W_base``."""
+    requested = list(target_modules) if target_modules is not None else sorted(learner.target_map.keys())
+    factors, report = svd_lora_from_weight_diff(
+        base_state_dict,
+        target_state_dict,
+        requested,
+        rank=learner.spec.rank,
+        alpha=learner.spec.alpha,
+    )
+    applied = 0
+    with torch.no_grad():
+        for param_name, (layer_idx, _kind, short_name) in learner.target_map.items():
+            pair = factors.get(param_name)
+            if pair is None:
+                ck = normalize_lfm3_weight_key(param_name)
+                if ck is not None:
+                    pair = factors.get(ck)
+            if pair is None:
+                continue
+            a_mat, b_mat = pair
+            leaf = getattr(learner.bundles[layer_idx], short_name)
+            if tuple(leaf.a.shape) != tuple(a_mat.shape) or tuple(leaf.b.shape) != tuple(b_mat.shape):
+                report['shape_mismatches'][param_name] = {
+                    'leaf_a_shape': list(leaf.a.shape),
+                    'svd_a_shape': list(a_mat.shape),
+                    'leaf_b_shape': list(leaf.b.shape),
+                    'svd_b_shape': list(b_mat.shape),
+                }
+                continue
+            leaf.a.copy_(a_mat.to(device=leaf.a.device, dtype=leaf.a.dtype))
+            leaf.b.copy_(b_mat.to(device=leaf.b.device, dtype=leaf.b.dtype))
+            applied += 1
+    report['applied_to_learner'] = applied
+    return report
+
+
+def blend_decision_target(
+    hard_label: int | None,
+    num_options: int,
+    teacher_probs: Sequence[float] | None = None,
+    *,
+    base_probs: Sequence[float] | None = None,
+    alpha: float = 0.5,
+) -> list[float]:
+    """Blend hard/base decision target with soft ``teacher_probabilities``:
+
+        ``target = (1 - alpha) * hard_one_hot + alpha * norm(teacher_probs)``
+
+    When ``teacher_probs`` is absent or ``alpha <= 0``, returns normalized ``base_probs``
+    (if present) else ``hard_one_hot``.
+    """
+    k = int(num_options)
+    if k < 2:
+        raise ValueError(f'num_options must be >= 2, got {k}')
+    if not math.isfinite(alpha) or not (0.0 <= float(alpha) <= 1.0):
+        raise ValueError(f'teacher_distill_alpha must lie in [0, 1], got {alpha}')
+
+    def _norm(vec: Sequence[float]) -> list[float]:
+        vals = [float(x) for x in vec]
+        if len(vals) != k or any(not math.isfinite(x) or x < 0.0 for x in vals) or sum(vals) <= 0.0:
+            raise ValueError(f'invalid probability vector for {k} options: {vals!r}')
+        s = sum(vals)
+        return [x / s for x in vals]
+
+    if hard_label is not None:
+        lbl = int(hard_label)
+        if not 0 <= lbl < k:
+            raise ValueError(f'hard_label {lbl} out of range for {k} options')
+        hard_vec = [1.0 if i == lbl else 0.0 for i in range(k)]
+    else:
+        hard_vec = None
+
+    if teacher_probs is not None and float(alpha) > 0.0:
+        t_vec = _norm(teacher_probs)
+        anchor = hard_vec if hard_vec is not None else (_norm(base_probs) if base_probs is not None else t_vec)
+        a = float(alpha)
+        blended = [(1.0 - a) * h + a * t for h, t in zip(anchor, t_vec)]
+        return _norm(blended)
+
+    if base_probs is not None:
+        return _norm(base_probs)
+    if hard_vec is not None:
+        return hard_vec
+    raise ValueError('blend_decision_target requires hard_label, base_probs, or teacher_probs')
+
+
 # --------------------------------------------------------------------------- CLI training & calibration
 
 
@@ -364,8 +741,8 @@ def _load_decision_rows(jsonl_path: str | os.PathLike[str]) -> list[dict[str, An
             row = json.loads(line)
             if 'messages' not in row or 'options' not in row:
                 raise ValueError('each decision JSONL row must have "messages" and "options"')
-            if 'label' not in row and 'probabilities' not in row:
-                raise ValueError('each decision JSONL row must have "label" or "probabilities"')
+            if 'label' not in row and 'probabilities' not in row and 'teacher_probabilities' not in row:
+                raise ValueError('each decision JSONL row must have "label", "probabilities", or "teacher_probabilities"')
             rows.append(row)
     return rows
 
@@ -377,35 +754,75 @@ def _row_to_label_chain(
     *,
     rng: random.Random | None = None,
     permute: bool = True,
+    teacher_distill_alpha: float = 0.5,
+    include_teacher_hidden: bool = True,
 ) -> dict[str, Any]:
-    """Convert one verified decision row into a single-token label chain for `exp0_sft.decision_backward`."""
+    """Convert one verified decision row into a single-token label chain for ``exp0_sft.decision_backward``.
+
+    When ``row`` carries ``teacher_probabilities`` and ``teacher_distill_alpha > 0``, blends
+    ``(1 - alpha) * hard_one_hot + alpha * teacher_probs`` as the soft CE + Brier target while
+    preserving the permuted ground-truth ``label`` for hinge margin and accuracy metrics.
+    When ``row`` carries ``teacher_hidden`` / ``teacher_hidden_b64`` and ``include_teacher_hidden``,
+    attaches the FP32 teacher vector for single-pass hidden-state feature distillation.
+    """
+    from score_decision_teacher import extract_row_teacher_hidden
+
     options = list(row['options'])
     k = len(options)
     perm = list(range(k))
     if permute and rng is not None:
         rng.shuffle(perm)
     messages, _used_codes, perm = render_label_decision_prompt(row['messages'], options, alphabet, perm=perm)
-    prompt_text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
-    )
-    prompt_ids = _encode_single_text(tokenizer, prompt_text)
-    if 'probabilities' in row:
-        raw_probs = [float(p) for p in row['probabilities']]
-        permuted_probs = [raw_probs[orig_idx] for orig_idx in perm]
-        target_idx = max(range(k), key=permuted_probs.__getitem__)
-        decision_meta: dict[str, Any] = {
-            'options': [[int(alphabet[i][1])] for i in range(k)],
-            'probabilities': permuted_probs,
-            'label': target_idx,
-        }
+    if hasattr(tokenizer, 'apply_chat_template'):
+        prompt_text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
     else:
+        prompt_text = '\n'.join(f"{m['role']}: {m['content']}" for m in messages) + '\nassistant: '
+    prompt_ids = _encode_single_text(tokenizer, prompt_text)
+
+    base_probs_perm = (
+        [float(row['probabilities'][orig_idx]) for orig_idx in perm]
+        if row.get('probabilities') is not None else None
+    )
+    teacher_probs_perm = (
+        [float(row['teacher_probabilities'][orig_idx]) for orig_idx in perm]
+        if row.get('teacher_probabilities') is not None else None
+    )
+
+    if row.get('label') is not None:
         orig_label = int(row['label'])
-        target_idx = perm.index(orig_label)
-        decision_meta = {
-            'options': [[int(alphabet[i][1])] for i in range(k)],
-            'label': target_idx,
-        }
-    chosen_token = int(alphabet[target_idx][1])
+        hard_target_idx: int | None = perm.index(orig_label)
+    elif base_probs_perm is not None:
+        hard_target_idx = max(range(k), key=base_probs_perm.__getitem__)
+    elif teacher_probs_perm is not None:
+        hard_target_idx = max(range(k), key=teacher_probs_perm.__getitem__)
+    else:
+        raise ValueError(f'decision row {row.get("id")!r} has no label or probabilities')
+
+    use_soft_probs = (
+        (teacher_probs_perm is not None and float(teacher_distill_alpha) > 0.0)
+        or (base_probs_perm is not None)
+    )
+    decision_meta: dict[str, Any] = {
+        'options': [[int(alphabet[i][1])] for i in range(k)],
+        'label': int(hard_target_idx),
+    }
+    if use_soft_probs:
+        decision_meta['probabilities'] = blend_decision_target(
+            hard_target_idx,
+            k,
+            teacher_probs=teacher_probs_perm,
+            base_probs=base_probs_perm,
+            alpha=teacher_distill_alpha,
+        )
+
+    if include_teacher_hidden:
+        th = extract_row_teacher_hidden(row)
+        if th is not None:
+            decision_meta['teacher_hidden'] = th
+
+    chosen_token = int(alphabet[int(hard_target_idx)][1])
     full_ids = np.asarray(prompt_ids + [chosen_token], dtype=np.int64)
     return {
         'ids': full_ids,
@@ -423,13 +840,16 @@ def _evaluate_calibration_logits(
     tokenizer: Any,
     alphabet: Sequence[tuple[str, int]],
 ) -> tuple[list[torch.Tensor], list[int]]:
-    """Single-pass forward scoring over calibration rows (no option permutation)."""
+    """Single-pass forward scoring over calibration rows (no option permutation, ground-truth labels)."""
     device = model.lm_head.weight.device
     logits_list: list[torch.Tensor] = []
     targets_list: list[int] = []
     with torch.no_grad():
         for row in rows:
-            chain = _row_to_label_chain(row, tokenizer, alphabet, permute=False)
+            chain = _row_to_label_chain(
+                row, tokenizer, alphabet, permute=False,
+                teacher_distill_alpha=0.0, include_teacher_hidden=False,
+            )
             prompt_len = chain['segs'][0][0]
             prompt_ids = torch.from_numpy(chain['ids'][:prompt_len]).to(device)
             h = forward(model, prompt_ids)
@@ -451,6 +871,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--out-dir', required=True, help='Output directory for LoRA weights and decision_head.json')
     p.add_argument('--lora-rank', type=int, default=16, help='Decision Head LoRA rank (default 16)')
     p.add_argument('--lora-alpha', type=float, default=None, help='Decision Head LoRA alpha (default = rank)')
+    p.add_argument('--init-lora-from-diff', nargs=2, metavar=('BASE_DIR', 'D1_DIR'), default=None,
+                   help='Warm-start Decision LoRA via FP32 SVD of (W_d1 - W_base) from BASE_DIR and D1_DIR')
     p.add_argument('--lr', type=float, default=1e-4, help='Peak learning rate (default 1e-4)')
     p.add_argument('--epochs', type=int, default=2, help='Training epochs (default 2)')
     p.add_argument('--max-steps', type=int, default=0, help='Optional max optimizer steps (0 = full epochs)')
@@ -460,6 +882,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--margin-weight', type=float, default=0.25, help='Hinge logit-margin loss weight (default 0.25; 0 opts out)')
     p.add_argument('--margin-target', type=float, default=2.0, help='Hinge logit-margin target in nats (default 2.0)')
     p.add_argument('--brier-weight', type=float, default=0.10, help='Brier calibration loss weight (default 0.10; 0 opts out)')
+    p.add_argument('--teacher-distill-alpha', type=float, default=0.5,
+                   help='Soft-probability distillation blend weight when row has teacher_probabilities (default 0.5; 0 opts out)')
+    p.add_argument('--hidden-distill-weight', type=float, default=0.0,
+                   help='Opt-in final-layer hidden-state distillation weight when row carries teacher_hidden[_b64] (default 0.0)')
     p.add_argument('--permute-options', action=argparse.BooleanOptionalAction, default=True,
                    help='Randomly permute option order on every training example (default: True)')
     p.add_argument('--alpha', type=float, default=0.02, help='Split-conformal fast-path error bound (default 0.02)')
@@ -472,7 +898,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
-    args = parse_args(argv)
+    arg_list = list(sys.argv[1:] if argv is None else argv)
+    if arg_list and arg_list[0] == 'distill-labels':
+        import score_decision_teacher
+        return score_decision_teacher.main(arg_list[1:])
+
+    args = parse_args(arg_list)
     import exp0_sft
     from natlang_neuralese.train.lfm3_learner import AdapterSpec, Lfm3Learner
 
@@ -504,6 +935,26 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         trainable_rows=False,
     )
     learner = Lfm3Learner.from_model(model, spec, tokenizer=tokenizer, seed=args.seed)
+
+    svd_init_report: dict[str, Any] | None = None
+    if args.init_lora_from_diff:
+        base_dir, d1_dir = args.init_lora_from_diff
+        base_sd = load_state_dict_from_dir(base_dir)
+        d1_sd = load_state_dict_from_dir(d1_dir)
+        svd_init_report = apply_svd_lora_init(learner, base_sd, d1_sd)
+        del base_sd, d1_sd
+        print(json.dumps({
+            'event': 'decision_head_svd_init',
+            'base_dir': str(base_dir),
+            'd1_dir': str(d1_dir),
+            'matched': svd_init_report['matched'],
+            'applied_to_learner': svd_init_report['applied_to_learner'],
+            'mean_fro_ratio': svd_init_report['mean_fro_ratio'],
+            'global_fro_ratio': svd_init_report['global_fro_ratio'],
+            'global_energy_ratio': svd_init_report['global_energy_ratio'],
+            'shape_mismatches': len(svd_init_report['shape_mismatches']),
+        }), flush=True)
+
     optimizer = learner.build_optimizer(lr=args.lr)
     forward = exp0_sft.fast_hidden if getattr(model, '_lfm3_fast', None) is not None else exp0_sft.hidden
 
@@ -515,7 +966,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         for start in range(0, len(order), args.batch_size):
             batch_rows = [train_rows[i] for i in order[start:start + args.batch_size]]
             chains = [
-                _row_to_label_chain(row, tokenizer, alphabet, rng=rng, permute=args.permute_options)
+                _row_to_label_chain(
+                    row, tokenizer, alphabet, rng=rng, permute=args.permute_options,
+                    teacher_distill_alpha=args.teacher_distill_alpha,
+                    include_teacher_hidden=(args.hidden_distill_weight > 0.0),
+                )
                 for row in batch_rows
             ]
             optimizer.zero_grad(set_to_none=True)
@@ -526,12 +981,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 margin_weight=args.margin_weight,
                 margin_target=args.margin_target,
                 brier_weight=args.brier_weight,
+                hidden_distill_weight=args.hidden_distill_weight,
                 single_pass=True,
             )
             torch.nn.utils.clip_grad_norm_(learner.trainable_parameters(), 1.0)
             optimizer.step()
             step += 1
-            print(json.dumps({
+            step_log: dict[str, Any] = {
                 'event': 'decision_head_step',
                 'epoch': epoch,
                 'step': step,
@@ -540,7 +996,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'margin': report['margin'] / max(1, report['decisions']),
                 'brier': report['brier'] / max(1, report['decisions']),
                 'acc': report['correct'] / max(1, report['decisions']),
-            }), flush=True)
+            }
+            if report.get('hidden_count', 0) > 0:
+                step_log['hidden_loss'] = report['hidden_loss'] / report['hidden_count']
+                step_log['hidden_count'] = report['hidden_count']
+            print(json.dumps(step_log), flush=True)
             if args.max_steps and step >= args.max_steps:
                 break
         if args.max_steps and step >= args.max_steps:
@@ -558,6 +1018,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     learner.save_state(out_dir / 'learner_state', optimizer=optimizer, step=step)
+    cal_metrics: dict[str, Any] = {
+        'temperatures': temp_report,
+        'conformal': conformal,
+        'steps': step,
+        'lora_rank': args.lora_rank,
+        'teacher_distill_alpha': float(args.teacher_distill_alpha),
+        'hidden_distill_weight': float(args.hidden_distill_weight),
+    }
+    if svd_init_report is not None:
+        cal_metrics['svd_init'] = {
+            'matched': svd_init_report['matched'],
+            'applied_to_learner': svd_init_report['applied_to_learner'],
+            'mean_fro_ratio': svd_init_report['mean_fro_ratio'],
+            'global_fro_ratio': svd_init_report['global_fro_ratio'],
+            'global_energy_ratio': svd_init_report['global_energy_ratio'],
+        }
     config = export_decision_head_config(
         out_dir / 'decision_head.json',
         temperatures_by_options=temperatures,
@@ -565,12 +1041,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         fast_threshold=args.fast_threshold,
         adapter=args.adapter_name,
         labels=[code for code, _ in alphabet],
-        calibration_metrics={
-            'temperatures': temp_report,
-            'conformal': conformal,
-            'steps': step,
-            'lora_rank': args.lora_rank,
-        },
+        calibration_metrics=cal_metrics,
         mode='label',
         order_symmetric=args.order_symmetric,
     )

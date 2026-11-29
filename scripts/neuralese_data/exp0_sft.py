@@ -646,7 +646,7 @@ def decision_tokens(chain, single_pass=None):
 
 def decision_backward(model, forward, chains, denominator, pack_tokens, activation_gb, fast=True, mark=None,
                       backward=True, student_top_p=1., *, margin_weight=0.0, margin_target=2.0, brier_weight=0.0,
-                      single_pass=None):
+                      hidden_distill_weight=0.0, single_pass=None):
     """Forward and backward of the decision objective over ``chains`` (decision chains), the loss
     sum(DECISION_MASS * objective + reasoning NLL) / ``denominator``. Every option is its prompt followed by its closed
     continuation; a decision's options (and, on the fast path, several decisions up to ``pack_tokens``) run as packed
@@ -656,10 +656,12 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
     the full softmax, as the readout does.
     A reasoned readout's chain (``decision_reasoning`` > 0, ``mark_decision_objective``) also takes the token NLL of
     its reasoning span (under ``student_top_p`` nucleus NLL when < 1 on the fast path, matching ``targets_nll``).
+    When ``hidden_distill_weight > 0`` and a chain carries ``decision['teacher_hidden']``, adds
+    ``DECISION_MASS * hidden_distill_weight * hidden_distillation_loss(last_h, teacher_hidden)`` in the same forward.
     Returns (sum of the weighted loss, tokens computed, {'decisions', 'ce', 'margin', 'brier', 'correct',
-    'reasoning_tokens', 'reasoning_nll'}); ``backward`` False: no backward (validation, under ``torch.no_grad``)."""
+    'reasoning_tokens', 'reasoning_nll', 'hidden_loss', 'hidden_count'}); ``backward`` False: no backward (validation, under ``torch.no_grad``)."""
     from natlang_neuralese.common.decision_objective import (
-        decision_loss, decision_metrics, option_sequence_scores, sequence_owner,
+        decision_loss, decision_metrics, hidden_distillation_loss, option_sequence_scores, sequence_owner,
     )
     use_single = (os.environ.get('NATLANG_SFT_SINGLE_PASS_DECISION', '1') != '0'
                   if single_pass is None else bool(single_pass))
@@ -667,7 +669,7 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
     device = model.lm_head.weight.device
     total, computed = 0., 0
     report = {'decisions': 0, 'ce': 0., 'margin': 0., 'brier': 0., 'correct': 0,
-              'reasoning_tokens': 0, 'reasoning_nll': 0.}
+              'reasoning_tokens': 0, 'reasoning_nll': 0., 'hidden_loss': 0., 'hidden_count': 0}
     groups, group, size = [], [], 0
     for chain in chains:
         n = decision_tokens(chain, single_pass=use_single)
@@ -686,12 +688,22 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
         owners = [sequence_owner(len(options), alts) for (_, options, _), alts in zip(parts, alternatives)]
         sequences = [options + [a for alt in alts for a in alt] for (_, options, _), alts in zip(parts, alternatives)]
         reasoning = [decision_reasoning_span(chain) for chain in group]
+        explicit_labels = [
+            int(chain['decision']['label'])
+            if isinstance(chain['decision'].get('label'), int)
+            and not isinstance(chain['decision'].get('label'), bool)
+            else None
+            for chain in group
+        ]
+        teacher_hiddens = [chain['decision'].get('teacher_hidden') for chain in group]
         # per document: its local target positions and tokens (spans in order: a reasoned decision's reasoning span
         # on its first option's document, then each option's continuation)
         documents, local, targets, spans, span_is_reasoning = [], [], [], [], []
+        decision_doc_pos: list[tuple[int, int]] = []  # (doc_index, prompt_last_pos) per decision in group
         for (prompt, _, _), options, span in zip(parts, sequences, reasoning):
             if span is not None and span[1] > len(prompt):
                 raise ValueError('a decision reasoning span lies in its prompt')
+            decision_doc_pos.append((len(documents), len(prompt) - 1))
             if use_single and len(prompt) > 0 and all(len(ids) == 1 for ids in options):
                 at_rows, at_ids = [], []
                 if span is not None:
@@ -722,12 +734,18 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                 documents.append(np.concatenate([prompt, ids]))
                 local.append(np.concatenate(at_rows))
                 targets.append(np.concatenate(at_ids))
+        need_hidden = hidden_distill_weight > 0.0 and any(th is not None for th in teacher_hiddens)
+        last_hidden_states: list[torch.Tensor | None] = [None] * len(group)
         if fast:
             ids = torch.from_numpy(np.concatenate(documents)).to(device)
             if getattr(model, '_lfm3_fast', None) is not None:
                 set_checkpointing(model, len(ids), activation_gb)
             h = forward(model, ids, [len(d) for d in documents])
             offsets = np.cumsum([0] + [len(d) for d in documents[:-1]])
+            if need_hidden:
+                for idx, (doc_idx, pos_in_doc) in enumerate(decision_doc_pos):
+                    if teacher_hiddens[idx] is not None:
+                        last_hidden_states[idx] = h[int(offsets[doc_idx]) + int(pos_in_doc)]
             pos_t = torch.from_numpy(np.concatenate([o + r for o, r in zip(offsets, local)])).to(device)
             tgt_t = torch.from_numpy(np.concatenate(targets)).to(device)
             if student_top_p < 1. and any(span_is_reasoning) and getattr(model, '_lfm3_fast', None) is not None:
@@ -737,13 +755,20 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
             else:
                 nll = token_nll(model, h, pos_t, tgt_t)
         else:                        # the stock path: one document per forward
-            nll = torch.cat([token_nll(model, forward(model, torch.from_numpy(d).to(device)),
-                                       torch.from_numpy(r).to(device), torch.from_numpy(c).to(device))
-                             for d, r, c in zip(documents, local, targets)])
+            doc_nlls = []
+            doc_to_decision = {doc_idx: (idx, pos_in_doc) for idx, (doc_idx, pos_in_doc) in enumerate(decision_doc_pos)}
+            for doc_idx, (d, r, c) in enumerate(zip(documents, local, targets)):
+                doc_h = forward(model, torch.from_numpy(d).to(device))
+                if need_hidden and doc_idx in doc_to_decision:
+                    dec_idx, pos_in_doc = doc_to_decision[doc_idx]
+                    if teacher_hiddens[dec_idx] is not None:
+                        last_hidden_states[dec_idx] = doc_h[int(pos_in_doc)]
+                doc_nlls.append(token_nll(model, doc_h, torch.from_numpy(r).to(device), torch.from_numpy(c).to(device)))
+            nll = torch.cat(doc_nlls)
         sums = -torch.stack([part.sum() for part in nll.split(spans)])
         t = mark('decision_forward', t)
         loss, at = sums.new_zeros((), dtype=torch.float32), 0
-        for (_, options, target), owner, span in zip(parts, owners, reasoning):
+        for idx, ((_, options, target), owner, span) in enumerate(zip(parts, owners, reasoning)):
             if span is not None:     # the student's own reasoning tokens: token CE, weight 1 each
                 loss = loss - sums[at]
                 report['reasoning_tokens'] += int(span[1] - span[0])
@@ -751,11 +776,17 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                 at += 1
             scores = option_sequence_scores(sums[at:at + len(owner)], owner, len(options))
             at += len(owner)
+            true_label = explicit_labels[idx]
             obj = decision_loss(scores, rule=DECISION_RULE, probabilities=target,
                                 margin_weight=margin_weight, margin_target=margin_target,
-                                brier_weight=brier_weight)
+                                brier_weight=brier_weight, label=true_label)
             loss = loss + DECISION_MASS * obj
-            metrics = decision_metrics(scores, target)
+            if need_hidden and teacher_hiddens[idx] is not None and last_hidden_states[idx] is not None:
+                h_loss = hidden_distillation_loss(last_hidden_states[idx], teacher_hiddens[idx])
+                loss = loss + DECISION_MASS * float(hidden_distill_weight) * h_loss
+                report['hidden_loss'] += float(h_loss.detach())
+                report['hidden_count'] += 1
+            metrics = decision_metrics(scores, target, label=true_label)
             report['ce'] += metrics['ce']
             report['margin'] += metrics['margin']
             report['brier'] += metrics['brier']

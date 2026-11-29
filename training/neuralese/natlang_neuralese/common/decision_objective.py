@@ -3,7 +3,7 @@ import math
 
 
 def decision_loss(scores, *, rule, probabilities=None, rewards=None,
-                  margin_weight=0.0, margin_target=2.0, brier_weight=0.0):
+                  margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None):
     """One finite-decision equation shared by native and legacy readouts."""
     if rule == 'expectedReward':
         if not isinstance(rewards, list) or len(rewards) != scores.numel() or any(
@@ -17,11 +17,11 @@ def decision_loss(scores, *, rule, probabilities=None, rewards=None,
         raise ValueError('decision needs nonnegative finite target probabilities with positive total mass')
     return _proper_decision_score(scores, scores.new_tensor(probabilities), rule,
                                   margin_weight=margin_weight, margin_target=margin_target,
-                                  brier_weight=brier_weight)
+                                  brier_weight=brier_weight, label=label)
 
 
 def decision_loss_to_goal(scores, goal, *, rule,
-                          margin_weight=0.0, margin_target=2.0, brier_weight=0.0):
+                          margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None):
     """Same proper score with an already computed, stopped teacher target."""
     import torch
     if (not torch.is_tensor(goal) or goal.shape != scores.shape or not torch.isfinite(goal).all()
@@ -29,11 +29,20 @@ def decision_loss_to_goal(scores, goal, *, rule,
         raise ValueError('decision teacher needs finite nonnegative aligned probabilities with positive mass')
     return _proper_decision_score(scores, goal, rule,
                                   margin_weight=margin_weight, margin_target=margin_target,
-                                  brier_weight=brier_weight)
+                                  brier_weight=brier_weight, label=label)
+
+
+def _resolve_true_index(goal, num_options: int, label=None) -> int:
+    if label is not None:
+        idx = int(label)
+        if not 0 <= idx < num_options:
+            raise ValueError(f'decision label {idx} out of range for {num_options} options')
+        return idx
+    return int(goal.detach().argmax().item())
 
 
 def _proper_decision_score(scores, goal, rule, *,
-                           margin_weight=0.0, margin_target=2.0, brier_weight=0.0):
+                           margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None):
     # Static public probabilities are already validated on CPU; do not add GPU
     # synchronization to that existing path for the dynamic-teacher mechanism.
     import torch
@@ -60,7 +69,7 @@ def _proper_decision_score(scores, goal, rule, *,
         else:
             raise ValueError('decision rule must be logLoss, brier, rps or expectedReward')
     if margin_weight > 0.0 and scores.numel() >= 2:
-        true_idx = int(goal.detach().argmax().item())
+        true_idx = _resolve_true_index(goal, scores.numel(), label=label)
         other_mask = torch.arange(scores.numel(), device=scores.device) != true_idx
         margin = scores[true_idx] - scores[other_mask].max()
         loss = loss + float(margin_weight) * torch.relu(scores.new_tensor(float(margin_target)) - margin)
@@ -70,7 +79,7 @@ def _proper_decision_score(scores, goal, rule, *,
     return loss
 
 
-def decision_metrics(scores, goal):
+def decision_metrics(scores, goal, *, label=None):
     """Detached decision quality & calibration metrics: CE, logit margin, Brier score, and top-1 correctness."""
     import torch
     from . import stable_softmax
@@ -83,7 +92,7 @@ def decision_metrics(scores, goal):
         probs = logp.exp()
         ce = float(-(g * logp).sum().item())
         brier = float(((probs - g) ** 2).sum().item())
-        true_idx = int(g.argmax().item())
+        true_idx = _resolve_true_index(g, s.numel(), label=label)
         if s.numel() >= 2:
             other_max = float(s[torch.arange(s.numel(), device=s.device) != true_idx].max().item())
             margin = float(s[true_idx].item() - other_max)
@@ -91,6 +100,35 @@ def decision_metrics(scores, goal):
             margin = 0.0
         correct = int(int(s.argmax().item()) == true_idx)
         return {'ce': ce, 'margin': margin, 'brier': brier, 'correct': correct}
+
+
+def hidden_distillation_loss(h_student, h_teacher, *, mse_weight: float = 0.1, eps: float = 1e-8):
+    """FP32 feature distillation loss aligning student and teacher pre-lm_head hidden vectors.
+
+    Computes ``(1 - cosine_similarity(h_student, h_teacher)) + mse_weight * mse(h_student, h_teacher)``
+    in FP32 so both direction and norm match for the shared ``lm_head`` projection.
+    Accepts 1D ``[D]`` or 2D ``[B, D]`` tensors and returns a scalar FP32 tensor.
+    """
+    import torch
+    import torch.nn.functional as F
+    if not torch.is_tensor(h_student):
+        raise TypeError('h_student must be a torch.Tensor')
+    s = h_student.float()
+    t = (h_teacher.detach().to(device=s.device, dtype=torch.float32) if torch.is_tensor(h_teacher)
+         else torch.as_tensor(h_teacher, dtype=torch.float32, device=s.device))
+    if s.shape != t.shape:
+        raise ValueError(f'hidden_distillation_loss shape mismatch: student {tuple(s.shape)} vs teacher {tuple(t.shape)}')
+    if s.ndim == 1:
+        s = s.unsqueeze(0)
+        t = t.unsqueeze(0)
+    elif s.ndim != 2:
+        raise ValueError(f'hidden_distillation_loss expects 1D or 2D tensors, got shape {tuple(s.shape)}')
+    if mse_weight < 0 or not math.isfinite(mse_weight):
+        raise ValueError(f'mse_weight must be finite and nonnegative, got {mse_weight}')
+    cos = F.cosine_similarity(s, t, dim=-1, eps=float(eps))
+    cos_loss = (1.0 - cos).mean()
+    mse_loss = F.mse_loss(s, t, reduction='mean')
+    return cos_loss + float(mse_weight) * mse_loss
 
 
 
