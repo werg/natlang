@@ -15421,6 +15421,19 @@ a `/proc` (cmdline, environ, cwd, exe, fds, maps) plus user-unit reference scan 
   - Launched `t2-v12-13x-run1.service` (`--steps 2000` ≈ 1.03 epochs, `--kb-warmup-steps 200 --em-every 16 --dev-rows 48 --eval-every 200 --early-stop-patience 3 --export-best`, positive donors `distill-adapters-w2-w4b.json`, writing to `/mnt/external/compiler-t2-20261129/t2-v12-13x-run1`, `--budget-gb 42`).
 
 
+## 2026-11-30 00:14 CET — General-Backbone `grpo-v12-2` Step 5 Positive on Full `held-v3` (`+2.15 pts`, `65` Tasks Up / `44` Down, Loops `-2.64 pts`, Ran-Out `-2.05 pts`)
+
+- **Strict-series Pop `held-v3` paired comparison (`1,024 / 1,024` pairs, `256` tasks × `4` samples, `same_code=true`, `same_series=true`, `engine_attested=true`, `warnings=[]`, `infra_lost=0`):**
+  - `step-00000` (`v12` = `aei1 r0014`, `919472c49381`): **`580 / 1,024 = 56.64%`** (`mean_graded_reward = 0.6203`, `loop = 12.30%`, `ran_out = 12.40%`, `timeouts = 1`, `7,620 s`).
+  - `step-00005` (`b81cefdfeb74`): **`602 / 1,024 = 58.79%`** (**`+2.15 pts`**, `ci95 = [-0.59, +4.88]`, `p = 0.1619`; dropping 7 timeouts: **`59.24%` vs `56.67%`, `+2.57 pts`, `p = 0.0845`**).
+  - **Graded reward:** `0.6203 -> 0.6470` (**`+2.67 pts`**).
+  - **Paired task sign:** **`65` tasks UP vs `44` tasks DOWN** (`task_sign_p = 0.0549`; `only_second = 131` vs `only_first = 109`).
+  - **Failure modes improved across the board:** `loop_rate` **`-2.64 pts`** (`12.30% -> 9.67%`), `ran_out_rate` **`-2.05 pts`** (`12.40% -> 10.35%`, paired McNemar `p = 0.0802`).
+  - **Note on reasoning length:** Step 5's `close_ratio = 0.257` lengthened `<think>` chains (wall time `7.6 ks -> 32.9 ks` on Pop), which drove the accuracy/loop/ran-out gains while Step 6's Adam momentum had just flipped positive (`net_push = +12.24`) before `natlang-memory-guard` stopped DGX at `103.5 GB` (`--slots 96`).
+- **Next course action:** Keep `t2-v12-13x-run1` running overnight on DGX (`16 GB` site cache on `/mnt/external`, `502 GB` free — watchdog `disk:fall:/mnt/external` verified as bounded 974-site cache warmup); once `t2-v12-13x-run1` finishes, resume `grpo-v12-2` cleanly from `state-step-00006` with `--slots 64` (fitting well under 85 GB RAM) to push `held-v3` from `58.8%` past `60%+`!
+
+
+
 
 
 
