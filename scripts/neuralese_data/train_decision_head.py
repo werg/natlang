@@ -909,8 +909,112 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--order-symmetric', action='store_true', help='Enable orderSymmetric in exported decision_head.json')
     p.add_argument('--adapter-name', default='decision-head', help='Logical adapter cell ID recorded in decision_head.json')
     p.add_argument('--max-options', type=int, default=255, help='Maximum single-token labels to extract (default 255)')
+    p.add_argument('--export-peft', action=argparse.BooleanOptionalAction, default=True,
+                   help='Also export HF PEFT adapter directory (out-dir/peft) for SGLang/PEFT parity (default: True)')
+    p.add_argument('--export-gguf', action=argparse.BooleanOptionalAction, default=True,
+                   help='Also export GGUF LoRA (out-dir/decision_lora.gguf) for llama-server/wllama parity (default: True)')
+    p.add_argument('--gguf-outtype', default='f16', choices=('f32', 'f16', 'bf16'),
+                   help='GGUF LoRA weight dtype (default: f16)')
     p.add_argument('--seed', type=int, default=42)
     return p.parse_args(argv)
+
+
+def export_decision_lora_formats(
+    out_dir: str | os.PathLike[str],
+    base_dir: str | os.PathLike[str],
+    *,
+    export_peft: bool = True,
+    export_gguf: bool = True,
+    gguf_outtype: str = 'f16',
+) -> dict[str, Any]:
+    """Export trained ``decision_lora.safetensors`` to HF PEFT (SGLang) and GGUF LoRA (llama-server/wllama)."""
+    import subprocess
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    run_dir = Path(out_dir)
+    lora_path = run_dir / 'decision_lora.safetensors'
+    meta_path = run_dir / 'decision_lora_meta.json'
+    if not lora_path.is_file() or not meta_path.is_file():
+        raise FileNotFoundError(f'missing decision_lora.safetensors or decision_lora_meta.json in {run_dir}')
+    meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    spec = meta.get('spec') or {}
+    rank = int(spec['rank'])
+    alpha = float(spec.get('alpha') if spec.get('alpha') is not None else rank)
+
+    result: dict[str, Any] = {'peft_dir': None, 'gguf_path': None}
+    peft_dir = run_dir / 'peft'
+    if export_peft or export_gguf:
+        peft_dir.mkdir(parents=True, exist_ok=True)
+        peft_tensors: dict[str, torch.Tensor] = {}
+        target_modules: set[str] = set()
+        with safe_open(str(lora_path), framework='pt', device='cpu') as f:
+            for k in f.keys():
+                if k.startswith('lora_A.'):
+                    mod = k[len('lora_A.'):]
+                    if mod.endswith('.weight'):
+                        mod = mod[:-len('.weight')]
+                    peft_tensors[f'base_model.model.{mod}.lora_A.weight'] = f.get_tensor(k).contiguous()
+                    target_modules.add(mod)
+                elif k.startswith('lora_B.'):
+                    mod = k[len('lora_B.'):]
+                    if mod.endswith('.weight'):
+                        mod = mod[:-len('.weight')]
+                    peft_tensors[f'base_model.model.{mod}.lora_B.weight'] = f.get_tensor(k).contiguous()
+                    target_modules.add(mod)
+        save_file(peft_tensors, str(peft_dir / 'adapter_model.safetensors'))
+        cfg = {
+            'peft_type': 'LORA',
+            'task_type': 'CAUSAL_LM',
+            'base_model_name_or_path': str(base_dir),
+            'r': rank,
+            'lora_alpha': alpha,
+            'target_modules': sorted(target_modules),
+            'lora_dropout': 0.0,
+            'bias': 'none',
+            'fan_in_fan_out': False,
+            'inference_mode': True,
+        }
+        (peft_dir / 'adapter_config.json').write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
+        result['peft_dir'] = str(peft_dir)
+        result['peft_tensors'] = len(peft_tensors)
+        result['peft_modules'] = len(target_modules)
+
+    if export_gguf:
+        candidates = [
+            REPO / 'vendor' / 'llama.cpp' / 'convert_lora_to_gguf.py',
+            REPO.parent / 'llama.cpp-neuralese' / 'convert_lora_to_gguf.py',
+        ]
+        converter = next((p for p in candidates if p.is_file()), None)
+        if converter is None:
+            result['gguf_skipped'] = 'convert_lora_to_gguf.py not found'
+        else:
+            gguf_out = run_dir / 'decision_lora.gguf'
+            env = {
+                **os.environ,
+                'PYTHONPATH': os.pathsep.join([
+                    str(converter.parent),
+                    str(converter.parent / 'gguf-py'),
+                    os.environ.get('PYTHONPATH', ''),
+                ]),
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable, str(converter),
+                    '--outtype', str(gguf_outtype),
+                    '--outfile', str(gguf_out),
+                    '--base', str(base_dir),
+                    str(peft_dir),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f'GGUF LoRA export failed (rc={proc.returncode}): {proc.stderr[-1000:]}')
+            result['gguf_path'] = str(gguf_out)
+            result['gguf_bytes'] = int(gguf_out.stat().st_size)
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
@@ -1096,6 +1200,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             'global_fro_ratio': svd_init_report['global_fro_ratio'],
             'global_energy_ratio': svd_init_report['global_energy_ratio'],
         }
+    if args.export_peft or args.export_gguf:
+        export_report = export_decision_lora_formats(
+            out_dir,
+            args.base,
+            export_peft=bool(args.export_peft),
+            export_gguf=bool(args.export_gguf),
+            gguf_outtype=str(args.gguf_outtype),
+        )
+        cal_metrics['exports'] = export_report
     config = export_decision_head_config(
         out_dir / 'decision_head.json',
         temperatures_by_options=temperatures,

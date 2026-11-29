@@ -466,3 +466,39 @@ def test_fit_conformal_margin_threshold_and_export(tmp_path):
     assert loaded['temperaturesByOptions']['2'] == 1.2
     assert loaded['labels'] == ['A', 'B', 'C']
     assert loaded['calibration_metrics']['conformal']['n_cal'] == 100
+
+
+def test_export_decision_lora_formats_peft(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    import train_decision_head as tdh
+
+    save_file(
+        {
+            'lora_A.model.layers.0.conv.in_proj.weight': torch.randn(4, 16),
+            'lora_B.model.layers.0.conv.in_proj.weight': torch.randn(16, 4),
+            'lora_A.model.layers.2.self_attn.q_proj.weight': torch.randn(4, 16),
+            'lora_B.model.layers.2.self_attn.q_proj.weight': torch.randn(16, 4),
+        },
+        str(tmp_path / 'decision_lora.safetensors'),
+    )
+    (tmp_path / 'decision_lora_meta.json').write_text(
+        json.dumps({'spec': {'rank': 4, 'alpha': 8.0}}), encoding='utf-8'
+    )
+    rep = tdh.export_decision_lora_formats(
+        tmp_path, '/fake/base', export_peft=True, export_gguf=False
+    )
+    assert rep['peft_tensors'] == 4
+    assert rep['peft_modules'] == 2
+    peft_dir = tmp_path / 'peft'
+    cfg = json.loads((peft_dir / 'adapter_config.json').read_text(encoding='utf-8'))
+    assert cfg['r'] == 4 and cfg['lora_alpha'] == 8.0
+    assert cfg['target_modules'] == ['model.layers.0.conv.in_proj', 'model.layers.2.self_attn.q_proj']
+    with safe_open(str(peft_dir / 'adapter_model.safetensors'), framework='pt') as f:
+        assert set(f.keys()) == {
+            'base_model.model.model.layers.0.conv.in_proj.lora_A.weight',
+            'base_model.model.model.layers.0.conv.in_proj.lora_B.weight',
+            'base_model.model.model.layers.2.self_attn.q_proj.lora_A.weight',
+            'base_model.model.model.layers.2.self_attn.q_proj.lora_B.weight',
+        }
+
