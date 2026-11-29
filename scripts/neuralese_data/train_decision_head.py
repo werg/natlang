@@ -974,8 +974,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             'shape_mismatches': len(svd_init_report['shape_mismatches']),
         }), flush=True)
 
+    from natlang_neuralese.train import lfm3_fast_train
     optimizer = learner.build_optimizer(lr=args.lr)
-    forward = exp0_sft.fast_hidden if getattr(model, '_lfm3_fast', None) is not None else exp0_sft.hidden
+    forward = lfm3_fast_train.hidden if getattr(model, '_lfm3_fast', None) is not None else exp0_sft.hidden
 
     step = 0
     model.train()
