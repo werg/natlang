@@ -176,6 +176,135 @@ def _extract_last_logits_and_hidden(
     return last_logits, last_hidden
 
 
+def _row_to_system_one_request(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Translate a unified decision row into LiquidAI ``D1Model.system_one`` ``(state, questions)``."""
+    parts = []
+    for msg in row.get('messages') or []:
+        role = str(msg.get('role') or 'user').strip()
+        content = msg.get('content')
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        if text:
+            parts.append(f'[{role}]\n{text}')
+    state = '\n\n'.join(parts) if parts else ''
+    if len(state) > 24000:
+        state = state[:12000] + '\n...[truncated]...\n' + state[-12000:]
+    options = [str(o) for o in (row.get('options') or [])]
+    criteria = {f'opt_{i}': opt for i, opt in enumerate(options)}
+    question = {
+        'type': 'choice',
+        'instructions': 'Select the single best option matching the instructions and inputs.',
+        'criteria': criteria,
+    }
+    return state, {'q': question}
+
+
+def _load_d1_system_one_engine(
+    d1_dir: str | os.PathLike[str],
+    *,
+    base_model: str | None = None,
+    device: str = 'cuda',
+    dtype: torch.dtype = torch.bfloat16,
+) -> Any | None:
+    """Load LiquidAI's official ``D1Model`` / ``SystemOne`` engine cleanly for text-only scoring.
+
+    If ``d1_dir`` is an ``lfm3_vl`` multimodal checkpoint (like ``LiquidAI/d1-2B``), loads its 286/286 text-backbone
+    tensors directly into ``Lfm3ForCausalLM`` (flipping the 6 full-attention layers to bidirectional ``is_causal=False``)
+    and wraps it in ``d1_dir/runner.py::SystemOne`` with ``d1_dir/calibration.json`` — avoiding unused vision/torchvision
+    imports. Falls back to ``AutoModel.from_pretrained(..., trust_remote_code=True)`` when available.
+    """
+    import importlib
+    import types
+    from safetensors import safe_open
+    from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+
+    d1_path = Path(d1_dir)
+    if d1_path.is_dir() and (d1_path / 'runner.py').exists() and (d1_path / 'model.safetensors').exists():
+        cfg_file = d1_path / 'config.json'
+        cfg_data = json.loads(cfg_file.read_text(encoding='utf-8')) if cfg_file.exists() else {}
+        if cfg_data.get('model_type') == 'lfm3_vl':
+            base_dir = Path(base_model) if base_model else None
+            if base_dir is None:
+                hub_snaps = Path.home() / '.cache' / 'huggingface' / 'hub' / 'models--LiquidAI--LFM3-1.7B' / 'snapshots'
+                if hub_snaps.exists():
+                    snaps = sorted(hub_snaps.iterdir())
+                    if snaps:
+                        base_dir = snaps[-1]
+            if base_dir is None:
+                raise ValueError('LiquidAI/d1-2B text-only loading needs --base-model pointing to LiquidAI/LFM3-1.7B')
+            pkg_name = f'_natlang_d1pkg_{abs(hash(str(d1_path.resolve()))) % 10**8}'
+            if pkg_name not in sys.modules:
+                pkg = types.ModuleType(pkg_name)
+                pkg.__path__ = [str(d1_path)]
+                sys.modules[pkg_name] = pkg
+            d1_runner = importlib.import_module(f'{pkg_name}.runner')
+            d1_cal = importlib.import_module(f'{pkg_name}.calibration')
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir), dtype=dtype, trust_remote_code=True)
+            sd = {}
+            with safe_open(str(d1_path / 'model.safetensors'), framework='pt', device='cpu') as f:
+                for k in f.keys():
+                    if k.startswith('model.language_model.'):
+                        sd[k.replace('model.language_model.', 'model.')] = f.get_tensor(k)
+            model.load_state_dict(sd, strict=False)
+            if hasattr(model, 'tie_weights'):
+                model.tie_weights()
+            model = model.to(device).eval()
+            for layer in getattr(getattr(model, 'model', model), 'layers', ()):
+                attn = getattr(layer, 'self_attn', None)
+                if attn is not None and not getattr(attn, 'is_sliding', False):
+                    attn.is_causal = False
+            tok = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=True)
+            cal_path = d1_path / 'calibration.json'
+            cal = d1_cal.Calibration.load(str(cal_path)) if cal_path.exists() else None
+            return d1_runner.SystemOne(model=model, tokenizer=tok, calibration=cal)
+
+    try:
+        cand = AutoModel.from_pretrained(str(d1_dir), dtype=dtype, trust_remote_code=True)
+        if hasattr(cand, 'system_one_batch'):
+            return cand.to(device).eval()
+    except Exception:
+        return None
+    return None
+
+
+def score_rows_with_d1_system_one(
+    rows: Sequence[dict[str, Any]],
+    model: Any,
+    *,
+    batch_size: int = 8,
+    teacher_model: str | None = None,
+    only_missing_probs: bool = False,
+) -> list[dict[str, Any]]:
+    """Score prepared decision rows with LiquidAI ``D1Model.system_one_batch`` (bidirectional + calibrated)."""
+    bs = max(1, int(batch_size))
+    out: list[dict[str, Any] | None] = [None] * len(rows)
+    pending_idx: list[int] = []
+    for idx, row in enumerate(rows):
+        if only_missing_probs and isinstance(row.get('probabilities'), list) and len(row['probabilities']) == len(row.get('options') or []):
+            out[idx] = attach_teacher_labels(row, [float(p) for p in row['probabilities']], teacher_model='upstream_soft_probs')
+        else:
+            pending_idx.append(idx)
+
+    total = len(pending_idx)
+    done = 0
+    for start in range(0, total, bs):
+        chunk_indices = pending_idx[start:start + bs]
+        reqs = [_row_to_system_one_request(rows[i]) for i in chunk_indices]
+        responses = model.system_one_batch(reqs)
+        for i, resp in zip(chunk_indices, responses):
+            row = rows[i]
+            k = len(row['options'])
+            ans = (resp.get('answers') or {}).get('q') or {}
+            pmap = ans.get('probabilities') or {}
+            probs = [float(pmap.get(f'opt_{j}', 0.0)) for j in range(k)]
+            if sum(probs) <= 0.0:
+                probs = [1.0 / k] * k
+            out[i] = attach_teacher_labels(row, probs, teacher_model=teacher_model)
+        done += len(chunk_indices)
+        if done == total or (done // bs) % 25 == 0:
+            print(json.dumps({'event': 'd1_teacher_progress', 'scored': done, 'total': total}), flush=True)
+    return [r for r in out if r is not None]
+
+
 def score_rows_with_hf_teacher(
     rows: Sequence[dict[str, Any]],
     model: Any,
@@ -345,6 +474,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--in-jsonl', required=True, help='Input unified decision JSONL')
     p.add_argument('--out-jsonl', required=True, help='Output JSONL with teacher_probabilities (+ optional teacher_hidden_b64)')
     p.add_argument('--teacher-model', default=None, help='Local HF teacher directory/model ID (e.g. LiquidAI/d1-2B)')
+    p.add_argument('--base-model', default=None,
+                   help='Optional base LFM3-1.7B HF directory for text-only LiquidAI/d1-2B loading')
     p.add_argument('--llama-server-url', default=None, help='Local llama-server base URL (e.g. http://127.0.0.1:8080)')
     p.add_argument('--temperature', type=float, default=1.0, help='Teacher softmax temperature (default 1.0)')
     p.add_argument('--save-hidden', action='store_true',
@@ -355,6 +486,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--dtype', default='bfloat16', choices=('bfloat16', 'float16', 'float32'))
     p.add_argument('--max-options', type=int, default=255)
     p.add_argument('--top-logprobs', type=int, default=64)
+    p.add_argument('--batch-size', type=int, default=8, help='Batch size for D1Model.system_one_batch (default 8)')
+    p.add_argument('--only-missing-probs', action='store_true',
+                   help='Copy existing row probabilities as teacher_probabilities and only run teacher on rows lacking them')
     p.add_argument('--trust-remote-code', action='store_true', help='Pass trust_remote_code=True for custom d1 HF models')
     return p.parse_args(argv)
 
@@ -385,23 +519,40 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         dt_map = {'bfloat16': torch.bfloat16, 'float16': torch.float16, 'float32': torch.float32}
-        tokenizer = AutoTokenizer.from_pretrained(args.teacher_model, trust_remote_code=args.trust_remote_code)
-        model = AutoModelForCausalLM.from_pretrained(
-            args.teacher_model,
-            dtype=dt_map[args.dtype],
-            trust_remote_code=args.trust_remote_code,
-        ).to(args.device)
-        model.eval()
-        scored = score_rows_with_hf_teacher(
-            rows,
-            model,
-            tokenizer,
-            temperature=args.temperature,
-            save_hidden=args.save_hidden,
-            hidden_dtype=args.hidden_dtype,
-            teacher_model=args.teacher_model,
-            device=args.device,
-        )
+        d1_engine = None
+        if args.trust_remote_code and not args.save_hidden:
+            d1_engine = _load_d1_system_one_engine(
+                args.teacher_model,
+                base_model=args.base_model,
+                device=args.device,
+                dtype=dt_map[args.dtype],
+            )
+        if d1_engine is not None:
+            scored = score_rows_with_d1_system_one(
+                rows,
+                d1_engine,
+                batch_size=args.batch_size,
+                teacher_model=args.teacher_model,
+                only_missing_probs=bool(args.only_missing_probs),
+            )
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(args.teacher_model, trust_remote_code=args.trust_remote_code)
+            model = AutoModelForCausalLM.from_pretrained(
+                args.teacher_model,
+                dtype=dt_map[args.dtype],
+                trust_remote_code=args.trust_remote_code,
+            ).to(args.device)
+            model.eval()
+            scored = score_rows_with_hf_teacher(
+                rows,
+                model,
+                tokenizer,
+                temperature=args.temperature,
+                save_hidden=args.save_hidden,
+                hidden_dtype=args.hidden_dtype,
+                teacher_model=args.teacher_model,
+                device=args.device,
+            )
 
     out_path = Path(args.out_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)

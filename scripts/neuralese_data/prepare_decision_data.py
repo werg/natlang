@@ -881,6 +881,8 @@ def parse_tasksource_jev_row(row: dict[str, Any]) -> list[dict[str, Any]]:
 
     label = max(range(len(probs)), key=probs.__getitem__)
     sub_src = str(row.get('source') or 'unknown').strip()
+    if any(b in sub_src.lower() for b in BLOCKED_DATASETS):
+        return []
     messages = _build_messages(state=state, question=question)
     return [make_decision_row(
         row_id=str(row.get('id') or 'tasksource-jev'),
@@ -1326,7 +1328,8 @@ def _iter_hf_dataset_rows(
     split: str = 'train',
     max_rows: int = 0,
 ) -> Iterable[dict[str, Any]]:
-    """Stream rows from a Hugging Face dataset via ``datasets`` (preferred) or HF datasets-server API."""
+    """Stream rows from a Hugging Face dataset via ``datasets``, bulk Parquet/JSONL via ``huggingface_hub``+``pyarrow``,
+    or (last resort) the HF datasets-server ``/rows`` API."""
     try:
         from datasets import load_dataset
         ds = load_dataset(dataset_name, config, split=split, streaming=True)
@@ -1335,6 +1338,92 @@ def _iter_hf_dataset_rows(
                 break
             yield dict(row)
         return
+    except ImportError:
+        pass
+
+    # Fast bulk path: download Parquet/JSONL shards directly via huggingface_hub + pyarrow (zero 429 paging limits).
+    try:
+        import pyarrow.parquet as pq
+        from huggingface_hub import HfApi, hf_hub_download
+
+        parquet_urls: list[str] = []
+        try:
+            q_pq = urllib.parse.urlencode({'dataset': dataset_name})
+            req_pq = urllib.request.Request(
+                f'https://datasets-server.huggingface.co/parquet?{q_pq}',
+                headers={'User-Agent': 'natlang-decision-prep/1.0'},
+            )
+            with urllib.request.urlopen(req_pq, timeout=30) as resp:
+                pq_info = json.loads(resp.read().decode('utf-8'))
+            for entry in pq_info.get('parquet_files') or []:
+                if config and entry.get('config') != config:
+                    continue
+                if split and entry.get('split') != split:
+                    continue
+                if entry.get('url'):
+                    parquet_urls.append(str(entry['url']))
+            if not parquet_urls and not config:
+                for entry in pq_info.get('parquet_files') or []:
+                    if split and entry.get('split') != split:
+                        continue
+                    if entry.get('url'):
+                        parquet_urls.append(str(entry['url']))
+        except Exception:
+            parquet_urls = []
+
+        if parquet_urls:
+            import tempfile
+            yielded = 0
+            with tempfile.TemporaryDirectory(prefix='hf_pq_') as tmpdir:
+                for idx_url, url in enumerate(parquet_urls):
+                    local_pq = Path(tmpdir) / f'shard_{idx_url}.parquet'
+                    req_file = urllib.request.Request(url, headers={'User-Agent': 'natlang-decision-prep/1.0'})
+                    with urllib.request.urlopen(req_file, timeout=120) as src, open(local_pq, 'wb') as dst:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                    pf = pq.ParquetFile(local_pq)
+                    for batch in pf.iter_batches(batch_size=1024):
+                        for row in batch.to_pylist():
+                            yield dict(row)
+                            yielded += 1
+                            if max_rows > 0 and yielded >= max_rows:
+                                return
+            return
+
+        # Fallback to direct repo files via HfApi when /parquet doesn't list files for this split
+        api = HfApi()
+        files = api.list_repo_files(repo_id=dataset_name, repo_type='dataset')
+        cand = [f for f in files if f.endswith(('.parquet', '.jsonl', '.jsonl.gz'))]
+        if config:
+            cfg_match = [f for f in cand if config in f]
+            if cfg_match:
+                cand = cfg_match
+        if split:
+            sp_match = [f for f in cand if split in f]
+            if sp_match:
+                cand = sp_match
+        if cand:
+            yielded = 0
+            for rel in sorted(cand):
+                local = Path(hf_hub_download(repo_id=dataset_name, filename=rel, repo_type='dataset'))
+                if rel.endswith('.parquet'):
+                    pf = pq.ParquetFile(local)
+                    for batch in pf.iter_batches(batch_size=1024):
+                        for row in batch.to_pylist():
+                            yield dict(row)
+                            yielded += 1
+                            if max_rows > 0 and yielded >= max_rows:
+                                return
+                else:
+                    for row in _iter_jsonl(local):
+                        yield row
+                        yielded += 1
+                        if max_rows > 0 and yielded >= max_rows:
+                            return
+            return
     except ImportError:
         pass
 
