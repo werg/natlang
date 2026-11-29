@@ -690,3 +690,50 @@ def test_t2_prepare_skips_corrupt_rollout_lines_and_parallel_matches(tmp_path):
     with pytest.raises(json.JSONDecodeError):
         run_t2_main(['prepare', '--collections', str(col), '--out', str(out_strict), '--strict-jsonl'])
 
+
+def test_t2_prepare_and_disambiguate_prevent_cross_site_key_collisions(tmp_path):
+    from natlang_neuralese.compiler.run_t2 import _disambiguate_row_keys, main as run_t2_main
+
+    # Two rounds with identical (task_id, sample, seed, turn_index) reaching two different call sites
+    hdr_a = 'You are inside this call: site_a(x: string): string\n\nInstructions:\nShort.'
+    hdr_b = 'You are inside this call: site_b(x: string): string\n\nInstructions:\nA much longer instruction header body.'
+    for rname, hdr in [('round1', hdr_a), ('round2', hdr_b)]:
+        gdir = tmp_path / rname / 'groups' / 'g000001'
+        gdir.mkdir(parents=True)
+        (gdir / 'cases.jsonl').write_text(json.dumps({'id': 'task-1', 'family': 'test', 'source_groups': []}) + '\n', encoding='utf-8')
+        # Two rollouts per site so min_per_site=2 keeps both sites
+        lines = []
+        for s in (0, 1):
+            lines.append(json.dumps({
+                'task_id': 'task-1', 'sample': s, 'seed': 42, 'outcome': 'task_success', 'family': 'test', 'source_groups': [],
+                'turns': [{
+                    'messages': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': hdr}],
+                    'tools': [], 'target': {'role': 'assistant', 'content': 'ok'},
+                    'sampling': {'prompt': [{'token_ids': [1, 2, 3]}]},
+                }],
+            }))
+        (gdir / 'rollouts.jsonl').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    out = tmp_path / 'rows.jsonl'
+    assert run_t2_main([
+        'prepare', '--collections', str(tmp_path / 'round1'), str(tmp_path / 'round2'),
+        '--out', str(out), '--workers', '2',
+    ]) == 0
+    prepared = [json.loads(line) for line in out.read_text(encoding='utf-8').splitlines() if line.strip()]
+    assert len(prepared) == 4
+    assert len({r['site'] for r in prepared}) == 2
+    assert len({r['key'] for r in prepared}) == 4
+
+    # Legacy rows file with cross-site duplicate keys is deterministically disambiguated while keeping unique keys intact
+    legacy = [
+        {'site': 'site-a', 'key': 'dup-key'},
+        {'site': 'site-b', 'key': 'dup-key'},
+        {'site': 'site-a', 'key': 'unique-key'},
+    ]
+    changed = _disambiguate_row_keys(legacy)
+    assert changed == 2
+    assert len({r['key'] for r in legacy}) == 3
+    assert legacy[2]['key'] == 'unique-key'
+    assert _disambiguate_row_keys(legacy) == 0
+
+

@@ -211,7 +211,9 @@ def _scan_group_rollouts(
                 counts['too_long'] += 1
                 continue
             site = _sha(header)
-            key = _sha(json.dumps([rollout['task_id'], rollout.get('sample'), rollout.get('seed'), index]))
+            # Include site in key so multi-round rollouts of the same (task_id, sample, seed, turn)
+            # that reach different call sites can never collide across sites in Sites.graphs / KbIndex / ablation.
+            key = _sha(json.dumps([site, rollout['task_id'], rollout.get('sample'), rollout.get('seed'), index]))
             sig_hdr, body_hdr = split_compositional_header(header)
             by_site.setdefault(site, []).append({
                 'site': site, 'binding': site_binding(header), 'header': header,
@@ -319,7 +321,7 @@ def prepare(args):
             by_site.setdefault(site, []).append({
                 'site': site, 'binding': site_binding(header), 'header': header,
                 'scope_header': sig_hdr, 'body_header': body_hdr,
-                'key': _sha(json.dumps(['call_level', r['row_id']])), 'source_kind': 'call_level_teacher',
+                'key': _sha(json.dumps(['call_level', site, r['row_id']])), 'source_kind': 'call_level_teacher',
                 'task_id': task, 'family': r.get('family') or 'default', 'source_groups': r.get('source_groups') or [],
                 'policy': None, 'teacher': r.get('teacher'), 'messages': r['messages'], 'tools': r.get('tools') or [],
                 'target': r['target'], 'prompt_tokens': None,   # no sampled prompt ids: the graph length bounds it
@@ -339,6 +341,9 @@ def prepare(args):
         for position, call in enumerate(calls):
             split = 'dev-unseen' if unseen else ('dev-seen' if position == len(calls) - 1 else 'train')
             rows.append({**call, 'split': split})
+
+    if len({row['key'] for row in rows}) != len(rows):
+        raise ValueError('prepared T2 rows contain duplicate keys across sites')
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -426,18 +431,44 @@ class Sites:
 
     def row(self, row):
         from .compiled_site import site_graph
-        if row['key'] not in self.graphs:
+        cache_key = (row['site'], row['key'])
+        if cache_key not in self.graphs:
             state = self.state(row)
             block = self.engine.store.get_native_state(state).block
             # a rollout's reply is the policy's own sample; a call-level row's is the teacher's (its empty think block
             # and the token after it are context: serve.targets.target_context_end)
             graph = site_graph(self.engine, row['messages'], row['tools'], row['target'], row['header'], state,
-                               len(block.token_ids), graph_id='t2:' + row['key'],
+                               len(block.token_ids), graph_id=f"t2:{row['site'][:12]}:{row['key']}",
                                source_groups=row['source_groups'] or [row['task_id']],
                                own=row.get('source_kind') == 'rollout', mask_context=self.mask_context,
                                extra_state_ids=row.get('native_state_refs') or ())
-            self.graphs[row['key']] = {'graph': graph, 'state_id': state}
-        return self.graphs[row['key']]
+            self.graphs[cache_key] = {'graph': graph, 'state_id': state}
+        return self.graphs[cache_key]
+
+
+def _disambiguate_row_keys(rows: list[dict]) -> int:
+    """Guarantee globally unique ``row['key']`` across all sites (even for legacy prepared files whose rollout
+    keys omitted ``site``), while preserving exact row ordering and leaving non-colliding keys untouched."""
+    from collections import Counter
+    counts = Counter(row['key'] for row in rows)
+    if all(v == 1 for v in counts.values()):
+        return 0
+    seen: set[str] = set()
+    changed = 0
+    for row in rows:
+        k = row['key']
+        if counts[k] > 1:
+            cand = _sha(json.dumps([row['site'], k]))
+            idx = 0
+            while cand in seen:
+                idx += 1
+                cand = _sha(json.dumps([row['site'], k, idx]))
+            row['key'] = cand
+            seen.add(cand)
+            changed += 1
+        else:
+            seen.add(k)
+    return changed
 
 
 def _lr_scale(step: int, warmup: int, total_steps: int) -> float:
@@ -654,7 +685,7 @@ def _fo_maml_episode_step(engine, head, sites, site_calls, *, adapter_id, basis_
         for _ in range(int(inner_steps)):
             z.grad = None
             for row in support:
-                site_loss(engine, head, sites.row(row), adapter_id=adapter_id, init_block=block, z_slots=z,
+                site_loss(engine, head, sites.row(row), adapter_id=adapter_id, init_block=sites.block(row), z_slots=z,
                           basis_module=basis_module, apply_dropout=False, backward=True, scale=1. / len(support))
             if prox_lambda > 0.0:
                 (0.5 * float(prox_lambda) * (z - z_ref).pow(2).sum()).backward()
@@ -844,6 +875,7 @@ def train(args):
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     rows = list(_jsonl(args.rows))
+    _disambiguate_row_keys(rows)
     train_rows = [row for row in rows if row['split'] == 'train']
     dev_rows = [row for row in rows if row['split'] != 'train']
     rng = random.Random(args.seed)
