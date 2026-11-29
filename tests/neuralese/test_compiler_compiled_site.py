@@ -652,3 +652,41 @@ def test_t2_dev_selection_prefers_rollout_ce_over_call_level_teacher():
     # Fallback to overall mean_ce['joint'] when no rollout rows are present
     assert _dev_selection_ce({'mean_ce': {'joint': 0.31}}) == pytest.approx(0.31)
     assert _dev_selection_ce({}) is None
+
+
+def test_t2_prepare_skips_corrupt_rollout_lines_and_parallel_matches(tmp_path):
+    from natlang_neuralese.compiler.run_t2 import main as run_t2_main
+
+    col = tmp_path / 'col'
+    header = 'You are inside this call: f(x: string): string\n\nInstructions:\nCheck x.'
+    for gname, tid in [('g000001', 'task-1'), ('g000002', 'task-2')]:
+        gdir = col / 'groups' / gname
+        gdir.mkdir(parents=True)
+        (gdir / 'cases.jsonl').write_text(json.dumps({'id': tid, 'family': 'test', 'source_groups': []}) + '\n', encoding='utf-8')
+        good_rollout = {
+            'task_id': tid, 'sample': 0, 'seed': 1, 'outcome': 'task_success', 'family': 'test', 'source_groups': [],
+            'turns': [{
+                'messages': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': header}],
+                'tools': [], 'target': {'role': 'assistant', 'content': 'ok'},
+                'sampling': {'prompt': [{'token_ids': [1, 2, 3]}]},
+            }],
+        }
+        # Append a truncated JSON line (like a collector stopped mid-write) to g000001
+        raw = json.dumps(good_rollout) + '\n'
+        if gname == 'g000001':
+            raw += '{"task_id": "task-1", "outcome": "task_succ'
+        (gdir / 'rollouts.jsonl').write_text(raw, encoding='utf-8')
+
+    out1 = tmp_path / 'rows1.jsonl'
+    out2 = tmp_path / 'rows2.jsonl'
+    assert run_t2_main(['prepare', '--collections', str(col), '--out', str(out1), '--workers', '1']) == 0
+    assert run_t2_main(['prepare', '--collections', str(col), '--out', str(out2), '--workers', '2']) == 0
+    assert out1.read_text(encoding='utf-8') == out2.read_text(encoding='utf-8')
+    summary = json.loads(out1.with_suffix('.summary.json').read_text(encoding='utf-8'))
+    assert summary['funnel']['corrupt_rollout_lines'] == 1
+    assert summary['rows'] == 2
+
+    out_strict = tmp_path / 'rows_strict.jsonl'
+    with pytest.raises(json.JSONDecodeError):
+        run_t2_main(['prepare', '--collections', str(col), '--out', str(out_strict), '--strict-jsonl'])
+

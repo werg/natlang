@@ -62,21 +62,41 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def _jsonl(path):
+def _jsonl(path, *, skip_corrupt: bool = False, on_corrupt=None):
     p = Path(path)
     if str(p).endswith('.zst'):
         import io
         import zstandard as zstd
         with p.open('rb') as raw:
-            with zstd.ZstdDecompressor().stream_reader(raw) as reader:
-                for line in io.TextIOWrapper(reader, encoding='utf-8'):
-                    if line.strip():
-                        yield json.loads(line)
+            try:
+                with zstd.ZstdDecompressor().stream_reader(raw) as reader:
+                    for line in io.TextIOWrapper(reader, encoding='utf-8', errors='replace' if skip_corrupt else 'strict'):
+                        if not line.strip():
+                            continue
+                        try:
+                            yield json.loads(line)
+                        except json.JSONDecodeError:
+                            if not skip_corrupt:
+                                raise
+                            if on_corrupt is not None:
+                                on_corrupt(str(p))
+            except (zstd.ZstdError, EOFError, UnicodeDecodeError):
+                if not skip_corrupt:
+                    raise
+                if on_corrupt is not None:
+                    on_corrupt(str(p))
     else:
-        with p.open(encoding='utf-8') as handle:
+        with p.open(encoding='utf-8', errors='replace' if skip_corrupt else 'strict') as handle:
             for line in handle:
-                if line.strip():
+                if not line.strip():
+                    continue
+                try:
                     yield json.loads(line)
+                except json.JSONDecodeError:
+                    if not skip_corrupt:
+                        raise
+                    if on_corrupt is not None:
+                        on_corrupt(str(p))
 
 
 def _experience_summary(header: str, target: dict) -> str:
@@ -121,7 +141,96 @@ def _block_file_exists(store_dir: Path, block_id: str) -> bool:
     return (store_dir / 'blocks' / suffix[:2] / f'{block_id}.safetensors').is_file()
 
 
+def _scan_group_rollouts(
+    group: str,
+    valid_cases: set[str],
+    excluded: set[str],
+    max_prompt_tokens: int,
+    store_dir: str | None,
+    admit_native_state: bool,
+    skip_corrupt: bool,
+) -> tuple[dict[str, int], dict[str, list[dict]]]:
+    """Scan one collection group's rollouts file into per-site rows and funnel counts."""
+    from ..rl.episode_files import group_rollouts
+    from .compiled_site import site_binding, site_header, split_compositional_header
+
+    counts = {
+        'rollouts': 0, 'corrupt_rollout_lines': 0, 'held_excluded_rollouts': 0,
+        'unknown_case_rollouts': 0, 'failed_rollouts': 0, 'calls': 0, 'no_header': 0,
+        'imports_native_state': 0, 'admitted_native_state': 0, 'too_long': 0, 'kept_calls': 0,
+    }
+    by_site: dict[str, list[dict]] = {}
+    path = group_rollouts(group)       # raw or compacted (rollouts.jsonl.zst)
+    if path is None:
+        return counts, by_site
+
+    def _on_corrupt(_p: str) -> None:
+        counts['corrupt_rollout_lines'] += 1
+
+    for rollout in _jsonl(path, skip_corrupt=skip_corrupt, on_corrupt=_on_corrupt):
+        if not isinstance(rollout, dict) or 'task_id' not in rollout:
+            counts['corrupt_rollout_lines'] += 1
+            continue
+        counts['rollouts'] += 1
+        task = rollout['task_id']
+        if task not in valid_cases:
+            counts['unknown_case_rollouts'] += 1   # no case row to check its held closure: fail closed
+            continue
+        if task in excluded:
+            counts['held_excluded_rollouts'] += 1
+            continue
+        if rollout.get('outcome') != 'task_success':
+            counts['failed_rollouts'] += 1
+            continue
+        for index, turn in enumerate(rollout.get('turns') or ()):
+            counts['calls'] += 1
+            sampling = turn.get('sampling') or {}
+            header = site_header(turn.get('messages') or [])
+            if header is None or not sampling:
+                counts['no_header'] += 1
+                continue
+            state_refs = native_state_refs(turn['messages'])
+            resolved_store = None
+            if state_refs:
+                # Fix #2: admit Neuralese/compacted calls when every referenced block exists on disk (fail-closed if missing).
+                candidate_stores = []
+                if store_dir:
+                    candidate_stores.append(Path(store_dir))
+                candidate_stores.append(Path(group).parents[1] / 'actor' / 'store')
+                if admit_native_state:
+                    for st in candidate_stores:
+                        if st.is_dir() and all(_block_file_exists(st, bid) for bid in state_refs):
+                            resolved_store = str(st.resolve())
+                            break
+                if resolved_store is None:
+                    counts['imports_native_state'] += 1
+                    continue
+                counts['admitted_native_state'] += 1
+            tokens = sum(len(part.get('token_ids') or ()) for part in sampling.get('prompt') or ())
+            if tokens > max_prompt_tokens:
+                counts['too_long'] += 1
+                continue
+            site = _sha(header)
+            key = _sha(json.dumps([rollout['task_id'], rollout.get('sample'), rollout.get('seed'), index]))
+            sig_hdr, body_hdr = split_compositional_header(header)
+            by_site.setdefault(site, []).append({
+                'site': site, 'binding': site_binding(header), 'header': header,
+                'scope_header': sig_hdr, 'body_header': body_hdr,
+                'key': key, 'source_kind': 'rollout',
+                'task_id': task, 'family': rollout.get('family') or 'default',
+                'source_groups': rollout.get('source_groups') or [],
+                'policy': (rollout.get('policy') or {}).get('checkpoint_sha256'),
+                'messages': turn['messages'], 'tools': turn.get('tools') or [],
+                'target': turn['target'], 'prompt_tokens': tokens,
+                **({'native_state_refs': state_refs, 'store_dir': resolved_store} if state_refs else {}),
+                'experience_text': _experience_summary(header, turn['target']),
+            })
+            counts['kept_calls'] += 1
+    return counts, by_site
+
+
 def prepare(args):
+    from concurrent.futures import ProcessPoolExecutor
     from ..rl.held_eval import training_exclusion_ids
     from .compiled_site import site_binding, site_header, split_compositional_header
 
@@ -144,75 +253,42 @@ def prepare(args):
     excluded = training_exclusion_ids(list(cases.values()))
     funnel = {
         'groups': len(groups), 'cases': len(cases), 'excluded_cases': len(excluded),
-        'rollouts': 0, 'held_excluded_rollouts': 0, 'unknown_case_rollouts': 0, 'failed_rollouts': 0,
+        'rollouts': 0, 'corrupt_rollout_lines': 0, 'held_excluded_rollouts': 0, 'unknown_case_rollouts': 0, 'failed_rollouts': 0,
         'calls': 0, 'no_header': 0, 'imports_native_state': 0, 'admitted_native_state': 0, 'too_long': 0, 'kept_calls': 0,
         'call_level_rows': 0, 'call_level_unverified': 0, 'call_level_unknown_case': 0,
         'call_level_held_excluded': 0, 'call_level_kept': 0,
     }
     by_site: dict[str, list[dict]] = {}
+    skip_corrupt = not bool(getattr(args, 'strict_jsonl', False))
+    workers = max(1, int(getattr(args, 'workers', 1) or 1))
+    valid_cases = set(cases.keys())
+    store_dir_str = str(args.store_dir) if getattr(args, 'store_dir', None) else None
+    admit_native_state = bool(getattr(args, 'admit_native_state', True))
 
-    for group in groups:
-        from ..rl.episode_files import group_rollouts
-        path = group_rollouts(group)       # raw or compacted (rollouts.jsonl.zst)
-        if path is None:
-            continue
-        for rollout in _jsonl(path):
-            funnel['rollouts'] += 1
-            task = rollout['task_id']
-            if task not in cases:
-                funnel['unknown_case_rollouts'] += 1   # no case row to check its held closure: fail closed
-                continue
-            if task in excluded:
-                funnel['held_excluded_rollouts'] += 1
-                continue
-            if rollout.get('outcome') != 'task_success':
-                funnel['failed_rollouts'] += 1
-                continue
-            for index, turn in enumerate(rollout.get('turns') or ()):
-                funnel['calls'] += 1
-                sampling = turn.get('sampling') or {}
-                header = site_header(turn.get('messages') or [])
-                if header is None or not sampling:
-                    funnel['no_header'] += 1
-                    continue
-                state_refs = native_state_refs(turn['messages'])
-                resolved_store = None
-                if state_refs:
-                    # Fix #2: admit Neuralese/compacted calls when every referenced block exists on disk (fail-closed if missing).
-                    candidate_stores = []
-                    if getattr(args, 'store_dir', None):
-                        candidate_stores.append(Path(args.store_dir))
-                    candidate_stores.append(Path(group).parents[1] / 'actor' / 'store')
-                    admit = bool(getattr(args, 'admit_native_state', True))
-                    if admit:
-                        for st in candidate_stores:
-                            if st.is_dir() and all(_block_file_exists(st, bid) for bid in state_refs):
-                                resolved_store = str(st.resolve())
-                                break
-                    if resolved_store is None:
-                        funnel['imports_native_state'] += 1
-                        continue
-                    funnel['admitted_native_state'] += 1
-                tokens = sum(len(part.get('token_ids') or ()) for part in sampling.get('prompt') or ())
-                if tokens > args.max_prompt_tokens:
-                    funnel['too_long'] += 1
-                    continue
-                site = _sha(header)
-                key = _sha(json.dumps([rollout['task_id'], rollout.get('sample'), rollout.get('seed'), index]))
-                sig_hdr, body_hdr = split_compositional_header(header)
-                by_site.setdefault(site, []).append({
-                    'site': site, 'binding': site_binding(header), 'header': header,
-                    'scope_header': sig_hdr, 'body_header': body_hdr,
-                    'key': key, 'source_kind': 'rollout',
-                    'task_id': task, 'family': rollout.get('family') or 'default',
-                    'source_groups': rollout.get('source_groups') or [],
-                    'policy': (rollout.get('policy') or {}).get('checkpoint_sha256'),
-                    'messages': turn['messages'], 'tools': turn.get('tools') or [],
-                    'target': turn['target'], 'prompt_tokens': tokens,
-                    **({'native_state_refs': state_refs, 'store_dir': resolved_store} if state_refs else {}),
-                    'experience_text': _experience_summary(header, turn['target']),
-                })
-                funnel['kept_calls'] += 1
+    if workers > 1 and len(groups) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(
+                    _scan_group_rollouts, group, valid_cases, excluded,
+                    args.max_prompt_tokens, store_dir_str, admit_native_state, skip_corrupt,
+                )
+                for group in groups
+            ]
+            results = [f.result() for f in futs]
+    else:
+        results = [
+            _scan_group_rollouts(
+                group, valid_cases, excluded,
+                args.max_prompt_tokens, store_dir_str, admit_native_state, skip_corrupt,
+            )
+            for group in groups
+        ]
+
+    for counts, group_sites in results:
+        for k, v in counts.items():
+            funnel[k] += v
+        for site, items in group_sites.items():
+            by_site.setdefault(site, []).extend(items)
 
     # Engine A verified call-level teacher answers (the target is the teacher's verified answer, never the policy's)
     for path in (getattr(args, 'call_level', None) or ()):
@@ -1285,6 +1361,10 @@ def main(argv=None):
                    help='actor native block store directory for admitting Neuralese/compacted native_state calls')
     p.add_argument('--admit-native-state', action=argparse.BooleanOptionalAction, default=True,
                    help='admit calls importing native_state when all referenced block files exist on disk (default: on)')
+    p.add_argument('--strict-jsonl', action='store_true', default=False,
+                   help='fail instead of skipping and counting truncated/corrupt rollout JSONL lines (default: skip)')
+    p.add_argument('--workers', type=int, default=1,
+                   help='parallel worker processes for scanning collection groups (default: 1)')
     p.set_defaults(func=prepare)
 
     t = sub.add_parser('train')
