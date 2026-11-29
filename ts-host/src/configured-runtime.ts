@@ -250,13 +250,15 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     const adaptation = configuration.adaptation && program ? bindAdaptation(configuration.adaptation, program, executorIdentity) : null;
     // An explicit environment chooses the call store too (NATLANG_CALL_STORE), not this process's.
     const calls = configuration.runtime?.calls !== undefined || !configuration.environment ? undefined : machineStoreRoot(environment);
+    const modelEndpoint = choice.kind === 'external' ? choice.endpoint : undefined;
     const resolvedJit = configuration.runtime?.compiler?.jit ? undefined : await resolveHttpJitConfigFromEnv(environment, {
       ...(configuration.compileSiteUrl ? { endpoint: configuration.compileSiteUrl } : {}),
+      ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
       ...(configuration.compileSiteScopes ? { scopes: configuration.compileSiteScopes } : {}),
       ...(configuration.compileSiteExcludeTasks ? { excludeTasks: configuration.compileSiteExcludeTasks } : {}),
     });
     if (resolvedJit) {
-      const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? '';
+      const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? modelEndpoint ?? '';
       log.write(`natlang: live JIT site compilation enabled (${jitUrl}, compiler=${resolvedJit.compilerSha.slice(0, 12)})\n`);
     }
     const compiler = resolvedJit ? { ...configuration.runtime?.compiler, jit: resolvedJit } : configuration.runtime?.compiler;

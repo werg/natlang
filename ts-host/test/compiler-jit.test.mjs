@@ -406,10 +406,27 @@ test('createHttpJitConfig auto-discovers SHAs from /v1/natlang/compile-site/heal
     /did not provide compilerSha and policySha/,
   );
 
-  // 5) Env resolution: OFF by default, respects NATLANG_COMPILE_SITE=0 opt-out, parses CSV scopes/excludeTasks
+  // 5) Env resolution & auto-discovery: auto-ON when model server advertises /v1/natlang/compile-site/health,
+  //    quietly absent on plain servers, respects NATLANG_COMPILE_SITE=0 opt-out, parses CSV scopes/excludeTasks
   assert.equal(parseCompileSiteEnv({}), undefined);
   assert.equal(await resolveHttpJitConfigFromEnv({}), undefined);
   assert.equal(parseCompileSiteEnv({ NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8097', NATLANG_COMPILE_SITE: '0' }), undefined);
+  const autoDiscovered = await resolveHttpJitConfigFromEnv({}, {
+    fallbackEndpoint: 'http://127.0.0.1:8097/v1',
+    fetchImpl: async url => url === 'http://127.0.0.1:8097/v1/natlang/compile-site/health'
+      ? { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'auto-c', policySha: 'auto-p' }) }
+      : { ok: false, status: 404 },
+  });
+  assert.equal(autoDiscovered?.compilerSha, 'auto-c');
+  assert.equal(autoDiscovered?.policySha, 'auto-p');
+  assert.equal(await resolveHttpJitConfigFromEnv({ NATLANG_COMPILE_SITE: '0' }, {
+    fallbackEndpoint: 'http://127.0.0.1:8097',
+    fetchImpl: async () => { throw new Error('opt-out should not probe'); },
+  }), undefined);
+  assert.equal(await resolveHttpJitConfigFromEnv({}, {
+    fallbackEndpoint: 'http://127.0.0.1:8097',
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+  }), undefined);
   assert.deepEqual(
     parseCompileSiteEnv({
       NATLANG_COMPILE_SITE_URL: ' http://127.0.0.1:8097 ',

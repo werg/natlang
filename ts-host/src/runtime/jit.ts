@@ -425,22 +425,53 @@ export async function createHttpJitConfig(
   };
 }
 
+function normalizeServerBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+}
+
+function isCompileSiteOptedOut(env: Readonly<Record<string, string | undefined>>): boolean {
+  const toggle = env.NATLANG_COMPILE_SITE?.trim().toLowerCase();
+  return toggle === '0' || toggle === 'off' || toggle === 'false';
+}
+
 /**
- * Resolve `NatlangRuntimeOptions.compiler.jit` from environment (`NATLANG_COMPILE_SITE_URL`, etc.) and optional
- * explicit overrides (e.g. CLI `--compile-site-url`). Returns `undefined` when neither is configured (off by default).
+ * Resolve `NatlangRuntimeOptions.compiler.jit` from environment (`NATLANG_COMPILE_SITE_URL`, etc.), explicit overrides
+ * (e.g. CLI `--compile-site-url`), or automatic discovery on the connected model server (`fallbackEndpoint`).
+ *
+ * Behaviour:
+ * - Explicit opt-out (`NATLANG_COMPILE_SITE=0|off|false`): always returns `undefined`.
+ * - Explicit endpoint (`overrides.endpoint` or `NATLANG_COMPILE_SITE_URL`): connects to it and fails fast if unhealthy.
+ * - Otherwise, if `fallbackEndpoint` (the model server URL) is provided: probes
+ *   `GET ${base}/v1/natlang/compile-site/health` once; when the model server co-hosts a live compiler, compile-on-the-fly
+ *   enables automatically by default, and when absent (plain model server) it quietly returns `undefined`.
  */
 export async function resolveHttpJitConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
-  overrides: HttpJitConfigOptions & { endpoint?: string } = {},
+  overrides: HttpJitConfigOptions & { endpoint?: string; fallbackEndpoint?: string } = {},
 ): Promise<JitCompilerConfig | undefined> {
+  if (isCompileSiteOptedOut(env)) return undefined;
   const fromEnv = parseCompileSiteEnv(env);
-  const endpoint = overrides.endpoint?.trim() || fromEnv?.endpoint;
-  if (!endpoint) return undefined;
-  const { endpoint: _ignored, ...rest } = overrides;
-  return createHttpJitConfig(endpoint, {
+  const explicitEndpoint = overrides.endpoint?.trim() || fromEnv?.endpoint;
+  const { endpoint: _ignored, fallbackEndpoint, ...rest } = overrides;
+  const shared = {
     ...(fromEnv?.scopes ? { scopes: fromEnv.scopes } : {}),
     ...(fromEnv?.excludeTasks ? { excludeTasks: fromEnv.excludeTasks } : {}),
     ...(fromEnv?.timeoutMs !== undefined ? { timeoutMs: fromEnv.timeoutMs } : {}),
     ...rest,
+  };
+  if (explicitEndpoint) {
+    return createHttpJitConfig(normalizeServerBaseUrl(explicitEndpoint), shared);
+  }
+  const candidate = fallbackEndpoint?.trim();
+  if (!candidate) return undefined;
+  const baseUrl = normalizeServerBaseUrl(candidate);
+  const doFetch = shared.fetchImpl ?? globalThis.fetch;
+  const probeTimeoutMs = Math.min(shared.timeoutMs ?? 1_500, 3_000);
+  const discovered = await probeHealthEndpoint(`${baseUrl}/v1/natlang/compile-site/health`, doFetch, probeTimeoutMs);
+  if (!discovered?.compilerSha || !discovered?.policySha) return undefined;
+  return createHttpJitConfig(baseUrl, {
+    ...shared,
+    compilerSha: shared.compilerSha ?? discovered.compilerSha,
+    policySha: shared.policySha ?? discovered.policySha,
   });
 }

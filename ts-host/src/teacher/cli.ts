@@ -153,6 +153,7 @@ async function main(argv: string[] = process.argv.slice(2), stop?: AbortSignal):
     ...(await (async () => {
       const jit = await resolveHttpJitConfigFromEnv(process.env, {
         ...(flags.has('--compile-site-url') ? { endpoint: flags.get('--compile-site-url') } : {}),
+        ...(flags.get('--server') ? { fallbackEndpoint: flags.get('--server') } : {}),
       });
       return jit ? { compiler: { jit } } : {};
     })()),
