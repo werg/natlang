@@ -592,6 +592,27 @@ def iter_shuffled_rows(
     yield from buf
 
 
+def _prune_old_checkpoints(
+    rest_client: Any,
+    history: list[str],
+    keep: int,
+) -> list[str]:
+    """Delete oldest Tinker checkpoint paths in ``history`` beyond ``keep`` (returns deleted paths)."""
+    if keep < 0 or len(history) <= keep:
+        return []
+    deleted: list[str] = []
+    while len(history) > keep:
+        old_path = history.pop(0)
+        try:
+            fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
+            if hasattr(fut, 'result'):
+                fut.result()
+            deleted.append(old_path)
+        except Exception:
+            pass
+    return deleted
+
+
 def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
     import tinker
 
@@ -603,6 +624,7 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
     latest_path = work / 'latest.json'
 
     sc = tinker.ServiceClient()
+    rc = tinker.RestClient()
     if args.resume_state:
         tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
     else:
@@ -627,14 +649,38 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
     skip_counts: dict[str, int] = defaultdict(int)
     render_error_samples: list[str] = []
     batch: list[Any] = []
+    batch_weighted_tokens = 0.0
     step = int(args.start_step)
     total_trained = 0
+    seen_valid = 0
+    skip_examples = max(0, int(args.skip_examples))
+    keep_ckpts = int(args.keep_checkpoints)
+    saved_samplers: list[str] = []
+    saved_states: list[str] = [args.resume_state] if (args.resume_state and args.prune_resume_state) else []
     last_sampler_path: str | None = None
     last_state_path: str | None = None
     t0 = time.monotonic()
 
-    def _run_step(step_batch: list[Any]) -> dict[str, Any]:
-        nonlocal step, total_trained, last_sampler_path, last_state_path
+    def _save_checkpoint(tag: str) -> tuple[str, str, list[str]]:
+        nonlocal last_sampler_path, last_state_path
+        last_sampler_path = tc.save_weights_for_sampler(f'sft-{tag}').result().path
+        last_state_path = tc.save_state(f'sft-state-{tag}').result().path
+        saved_samplers.append(last_sampler_path)
+        saved_states.append(last_state_path)
+        pruned = _prune_old_checkpoints(rc, saved_samplers, keep_ckpts) + _prune_old_checkpoints(rc, saved_states, keep_ckpts)
+        latest_path.write_text(json.dumps({
+            'mode': 'sft',
+            'base_model': args.base_model,
+            'step': step,
+            'sampler_path': last_sampler_path,
+            'state_path': last_state_path,
+            'oai_base_url': TINKER_OAI_BASE_URL,
+            'commit': _git_commit(),
+        }, indent=2, sort_keys=True), encoding='utf-8')
+        return last_sampler_path, last_state_path, pruned
+
+    def _run_step(step_batch: list[Any], weighted_toks: float) -> dict[str, Any]:
+        nonlocal step, total_trained
         step += 1
         step_t0 = time.monotonic()
         # Pipeline forward_backward + optim_step so Tinker executes both in the same clock cycle.
@@ -650,28 +696,24 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         opt_fut.result()
         total_trained += len(step_batch)
         metrics = dict(getattr(fb, 'metrics', None) or {})
+        loss_sum = metrics.get('loss:sum')
+        mean_nll = (float(loss_sum) / weighted_toks) if (loss_sum is not None and weighted_toks > 0.0) else None
         rec: dict[str, Any] = {
             'event': 'tinker_sft_step',
             'step': step,
             'batch_size': len(step_batch),
+            'weighted_tokens': int(round(weighted_toks)),
+            'mean_nll': round(mean_nll, 4) if mean_nll is not None else None,
             'total_examples': total_trained,
             'step_s': round(time.monotonic() - step_t0, 2),
             'metrics': metrics,
         }
         if args.save_every > 0 and step % int(args.save_every) == 0:
-            last_sampler_path = tc.save_weights_for_sampler(f'sft-step-{step:06d}').result().path
-            last_state_path = tc.save_state(f'sft-state-{step:06d}').result().path
-            rec['sampler_path'] = last_sampler_path
-            rec['state_path'] = last_state_path
-            latest_path.write_text(json.dumps({
-                'mode': 'sft',
-                'base_model': args.base_model,
-                'step': step,
-                'sampler_path': last_sampler_path,
-                'state_path': last_state_path,
-                'oai_base_url': TINKER_OAI_BASE_URL,
-                'commit': _git_commit(),
-            }, indent=2, sort_keys=True), encoding='utf-8')
+            sp, stp, pruned = _save_checkpoint(f'step-{step:06d}')
+            rec['sampler_path'] = sp
+            rec['state_path'] = stp
+            if pruned:
+                rec['pruned_checkpoints'] = pruned
         with log_path.open('a', encoding='utf-8') as fh:
             fh.write(json.dumps(rec, sort_keys=True) + '\n')
         print(json.dumps(rec, sort_keys=True), flush=True)
@@ -682,6 +724,9 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
             break
         if row_is_held(row, excluded):
             skip_counts['held_excluded'] += 1
+            continue
+        if seen_valid < skip_examples:
+            seen_valid += 1
             continue
         try:
             datum, status = build_sft_datum(
@@ -701,25 +746,17 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
             skip_counts[status] += 1
             continue
         batch.append(datum)
+        batch_weighted_tokens += float(datum.loss_fn_inputs['weights'].to_torch().sum().item())
         if len(batch) >= int(args.batch_size):
-            _run_step(batch)
+            _run_step(batch, batch_weighted_tokens)
             batch = []
+            batch_weighted_tokens = 0.0
 
     if batch and (args.max_steps <= 0 or step < int(args.max_steps)):
-        _run_step(batch)
+        _run_step(batch, batch_weighted_tokens)
 
-    if step > int(args.start_step):
-        last_sampler_path = tc.save_weights_for_sampler(f'sft-final-step-{step:06d}').result().path
-        last_state_path = tc.save_state(f'sft-final-state-{step:06d}').result().path
-        latest_path.write_text(json.dumps({
-            'mode': 'sft',
-            'base_model': args.base_model,
-            'step': step,
-            'sampler_path': last_sampler_path,
-            'state_path': last_state_path,
-            'oai_base_url': TINKER_OAI_BASE_URL,
-            'commit': _git_commit(),
-        }, indent=2, sort_keys=True), encoding='utf-8')
+    if step > int(args.start_step) and (args.save_every <= 0 or step % int(args.save_every) != 0):
+        _save_checkpoint(f'final-step-{step:06d}')
 
     summary = {
         'event': 'tinker_sft_done',
@@ -915,7 +952,13 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument('--batch-size', type=int, default=16)
     ps.add_argument('--max-steps', type=int, default=0, help='Optional step cap (0 = full pass)')
     ps.add_argument('--start-step', type=int, default=0)
-    ps.add_argument('--save-every', type=int, default=25)
+    ps.add_argument('--skip-examples', type=int, default=0,
+                    help='Skip first N non-held examples from stream (use when resuming on same data)')
+    ps.add_argument('--save-every', type=int, default=50)
+    ps.add_argument('--keep-checkpoints', type=int, default=1,
+                    help='Keep at most N rolling sampler/state checkpoints per run (-1 disables pruning, default 1)')
+    ps.add_argument('--prune-resume-state', action='store_true', default=False,
+                    help='Also prune --resume-state once the next checkpoint saves cleanly')
     ps.add_argument('--max-seq-len', type=int, default=DEFAULT_MAX_SEQ_LEN)
     ps.add_argument('--seed', type=int, default=42)
     ps.add_argument('--shuffle-buffer', type=int, default=512,

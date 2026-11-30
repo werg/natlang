@@ -264,3 +264,18 @@ def test_inkling2_decision_prompt_opens_assistant_text_channel():
         int(r.tokenizer.encode_special('message_model')),
         int(r.tokenizer.encode_special('content_text')),
     ]
+
+
+def test_prune_old_checkpoints_keeps_newest():
+    deleted: list[str] = []
+
+    class _FakeRC:
+        def delete_checkpoint_from_tinker_path(self, path: str):
+            deleted.append(path)
+            return _FakeFuture(None)
+
+    history = ['tinker://r/w/1', 'tinker://r/w/2', 'tinker://r/w/3']
+    out = tn._prune_old_checkpoints(_FakeRC(), history, keep=1)
+    assert out == ['tinker://r/w/1', 'tinker://r/w/2']
+    assert deleted == ['tinker://r/w/1', 'tinker://r/w/2']
+    assert history == ['tinker://r/w/3']
