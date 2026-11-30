@@ -466,17 +466,239 @@ def score_rows_with_llama_server(
     return scored
 
 
+# --------------------------------------------------------------------------- Tinker API Soft-Probability Teacher
+
+TINKER_FREE_MODEL = 'thinkingmachines/Inkling-2-Mini:peft:65536:free'
+
+
+def load_tinker_api_key(key_file: str | os.PathLike[str] | None = None) -> str:
+    """Resolve ``TINKER_API_KEY`` from the environment or a key file (default ``~/tinker``) without logging it."""
+    env_key = os.environ.get('TINKER_API_KEY', '').strip()
+    if env_key:
+        return env_key
+    candidates: list[Path] = []
+    if key_file is not None:
+        candidates.append(Path(key_file).expanduser())
+    else:
+        candidates.extend([
+            Path.home() / 'tinker',
+            Path.home() / '.tinker',
+            Path.home() / '.config' / 'tinker' / 'api_key',
+        ])
+    for path in candidates:
+        if path.is_file():
+            for raw_line in path.read_text(encoding='utf-8').splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if '=' in line and line.split('=', 1)[0].strip().lstrip('export ').strip() == 'TINKER_API_KEY':
+                    val = line.split('=', 1)[1].strip().strip('"\'')
+                    if val:
+                        return val
+                else:
+                    val = line.strip('"\'')
+                    if val:
+                        return val
+    searched = ', '.join(str(p) for p in candidates)
+    raise FileNotFoundError(
+        f'TINKER_API_KEY is not set and no readable key file was found at: {searched}'
+    )
+
+
+def _encode_tinker_text(tokenizer: Any, text: str) -> list[int]:
+    """Encode plain text across HF tokenizers, ``tml_renderers`` ``H200kBaseChatTokenizer``, and stubs."""
+    import train_decision_head as tdh
+
+    if hasattr(tokenizer, 'encode_ordinary'):
+        return [int(t) for t in tokenizer.encode_ordinary(text)]
+    return tdh._encode_single_text(tokenizer, text)
+
+
+def load_tinker_renderer_and_tokenizer(sampling_client: Any, model_name: str | None = None) -> tuple[Any | None, Any]:
+    """Return ``(tml_renderer_or_None, tokenizer)`` for a Tinker client.
+
+    Thinking Machines Inkling models require ``tml_renderers`` (``Inkling2`` / ``Inkling``) rather than
+    ``SamplingClient.get_tokenizer()``. Other open models fall back to ``sampling_client.get_tokenizer()``.
+    """
+    hint = str(model_name or getattr(sampling_client, '_base_model', '') or '').lower()
+    if 'inkling' in hint:
+        from tml_renderers.renderers import Inkling, Inkling2
+
+        renderer = Inkling2() if 'inkling-2' in hint or 'inkling2' in hint else Inkling()
+        return renderer, renderer.tokenizer
+    try:
+        return None, sampling_client.get_tokenizer()
+    except RuntimeError:
+        from tml_renderers.renderers import Inkling2
+
+        renderer = Inkling2()
+        return renderer, renderer.tokenizer
+
+
+def _render_tinker_prompt_ids(
+    messages: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    *,
+    renderer: Any | None = None,
+) -> list[int]:
+    """Tokenize rendered chat messages for Tinker ``ModelInput.from_ints``."""
+    if renderer is not None:
+        from tml_renderers import chat as tr_chat, tinker as tr_tinker
+
+        ml = tr_chat.MessageList.from_openai_chat_dicts(list(messages))
+        spans, _parser = renderer.render_for_completion(ml)
+        mi = tr_tinker.token_spans_to_tinker_model_input(spans)
+        return [int(t) for chunk in mi.chunks for t in chunk.tokens]
+    if hasattr(tokenizer, 'apply_chat_template'):
+        try:
+            rendered = tokenizer.apply_chat_template(
+                list(messages), tokenize=True, add_generation_prompt=True,
+            )
+            if isinstance(rendered, dict):
+                rendered = rendered.get('input_ids', [])
+            if hasattr(rendered, 'tolist'):
+                rendered = rendered.tolist()
+            if isinstance(rendered, list) and rendered and isinstance(rendered[0], list):
+                rendered = rendered[0]
+            if isinstance(rendered, list) and rendered:
+                return [int(t) for t in rendered]
+        except Exception:
+            prompt_text = tokenizer.apply_chat_template(
+                list(messages), tokenize=False, add_generation_prompt=True,
+            )
+            return _encode_tinker_text(tokenizer, str(prompt_text))
+    prompt_text = '\n'.join(f"{m['role']}: {m['content']}" for m in messages) + '\nassistant: '
+    return _encode_tinker_text(tokenizer, prompt_text)
+
+
+def score_rows_with_tinker(
+    rows: Sequence[dict[str, Any]],
+    sampling_client: Any,
+    tokenizer: Any,
+    *,
+    renderer: Any | None = None,
+    labels: Sequence[str] | None = None,
+    temperature: float = 1.0,
+    teacher_model: str = TINKER_FREE_MODEL,
+    max_in_flight: int = 32,
+    only_missing_probs: bool = False,
+    model_input_cls: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Score prepared decision rows with exact option log-likelihoods via Tinker ``SamplingClient.compute_logprobs``.
+
+    Each option label ``code`` is scored by evaluating ``log P(code_ids | prompt_ids)`` with
+    ``prompt_logprobs_last_n=len(code_ids)``. Prefix caching reuses the shared prompt prefill across all ``K``
+    options, and exact logprobs avoid top-k truncation or multi-token label distortion.
+    """
+    import train_decision_head as tdh
+
+    if temperature <= 0.0 or not math.isfinite(temperature):
+        raise ValueError(f'temperature must be positive and finite, got {temperature}')
+    if model_input_cls is None:
+        import tinker
+        model_input_cls = tinker.ModelInput
+
+    max_k = max((len(r['options']) for r in rows), default=2)
+    if labels is not None:
+        code_list = list(labels)
+    else:
+        code_list = []
+        seen_ids: set[int] = set()
+        for code in tdh.candidate_label_codes():
+            cids = _encode_tinker_text(tokenizer, code)
+            if len(cids) == 1 and cids[0] not in seen_ids:
+                seen_ids.add(cids[0])
+                code_list.append(code)
+            if len(code_list) >= max(255, max_k):
+                break
+        if len(code_list) < max_k:
+            code_list = tdh.candidate_label_codes()
+    if len(code_list) < max_k:
+        raise ValueError(f'label list yielded {len(code_list)} codes, need {max_k}')
+
+    out: list[dict[str, Any] | None] = [None] * len(rows)
+    pending_idx: list[int] = []
+    for idx, row in enumerate(rows):
+        if only_missing_probs and isinstance(row.get('probabilities'), list) and len(row['probabilities']) == len(row.get('options') or []):
+            out[idx] = attach_teacher_labels(row, [float(p) for p in row['probabilities']], teacher_model='upstream_soft_probs')
+        else:
+            pending_idx.append(idx)
+
+    # Pre-encode label token sequences once.
+    code_token_cache: dict[str, list[int]] = {}
+    inflight_limit = max(1, int(max_in_flight))
+    # Queue of (row_idx, opt_idx, n_code_tokens, future)
+    queue: list[tuple[int, int, int, Any]] = []
+    row_logprobs: dict[int, list[float | None]] = {}
+    row_remaining: dict[int, int] = {}
+    scored_count = 0
+    total_pending = len(pending_idx)
+
+    def _drain_one() -> None:
+        nonlocal scored_count
+        row_idx, opt_idx, n_toks, fut = queue.pop(0)
+        lp_seq = fut.result() if hasattr(fut, 'result') else fut
+        tail = [float(x) for x in lp_seq[-n_toks:] if x is not None]
+        if len(tail) != n_toks:
+            raise RuntimeError(
+                f'Tinker compute_logprobs returned {len(tail)} finite tail logprobs for {n_toks} option tokens'
+            )
+        row_logprobs[row_idx][opt_idx] = float(sum(tail))
+        row_remaining[row_idx] -= 1
+        if row_remaining[row_idx] == 0:
+            lps = [float(v) for v in row_logprobs.pop(row_idx)]
+            del row_remaining[row_idx]
+            probs = F.softmax(torch.tensor(lps, dtype=torch.float32) / float(temperature), dim=0).tolist()
+            out[row_idx] = attach_teacher_labels(rows[row_idx], probs, teacher_model=teacher_model)
+            scored_count += 1
+            if scored_count == total_pending or scored_count % 50 == 0:
+                print(json.dumps({'event': 'tinker_teacher_progress', 'scored': scored_count, 'total': total_pending}), flush=True)
+
+    for row_idx in pending_idx:
+        row = rows[row_idx]
+        messages, used_codes, _perm = tdh.render_label_decision_prompt(
+            row['messages'], row['options'], code_list, perm=None,
+        )
+        prompt_ids = _render_tinker_prompt_ids(messages, tokenizer, renderer=renderer)
+        k = len(used_codes)
+        row_logprobs[row_idx] = [None] * k
+        row_remaining[row_idx] = k
+        for opt_idx, code in enumerate(used_codes):
+            code_ids = code_token_cache.get(code)
+            if code_ids is None:
+                code_ids = _encode_tinker_text(tokenizer, code)
+                if not code_ids:
+                    raise ValueError(f'label code {code!r} tokenized to empty sequence')
+                code_token_cache[code] = code_ids
+            mi = model_input_cls.from_ints(prompt_ids + code_ids)
+            fut = sampling_client.compute_logprobs(mi, prompt_logprobs_last_n=len(code_ids))
+            queue.append((row_idx, opt_idx, len(code_ids), fut))
+            while len(queue) >= inflight_limit:
+                _drain_one()
+
+    while queue:
+        _drain_one()
+
+    return [r for r in out if r is not None]
+
+
 # --------------------------------------------------------------------------- CLI
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description='Score decision rows with a local LiquidAI/d1-2B HF or llama-server teacher.')
+    p = argparse.ArgumentParser(description='Score decision rows with a local HF, llama-server, or Tinker teacher.')
     p.add_argument('--in-jsonl', required=True, help='Input unified decision JSONL')
     p.add_argument('--out-jsonl', required=True, help='Output JSONL with teacher_probabilities (+ optional teacher_hidden_b64)')
     p.add_argument('--teacher-model', default=None, help='Local HF teacher directory/model ID (e.g. LiquidAI/d1-2B)')
     p.add_argument('--base-model', default=None,
                    help='Optional base LFM3-1.7B HF directory for text-only LiquidAI/d1-2B loading')
     p.add_argument('--llama-server-url', default=None, help='Local llama-server base URL (e.g. http://127.0.0.1:8080)')
+    p.add_argument('--tinker-base-model', default=None,
+                   help=f'Tinker base model ID for soft-prob scoring (e.g. {TINKER_FREE_MODEL})')
+    p.add_argument('--tinker-model-path', default=None,
+                   help='Tinker sampler weights path (tinker://<run>/sampler_weights/<name>) for soft-prob scoring')
+    p.add_argument('--tinker-key-file', default=None, help='Path to Tinker API key file (default: env TINKER_API_KEY or ~/tinker)')
+    p.add_argument('--tinker-concurrency', type=int, default=32, help='Max concurrent Tinker compute_logprobs RPCs (default 32)')
     p.add_argument('--temperature', type=float, default=1.0, help='Teacher softmax temperature (default 1.0)')
     p.add_argument('--save-hidden', action='store_true',
                    help='Save final-token pre-lm_head hidden vector as compact teacher_hidden_b64 (HF backend)')
@@ -495,8 +717,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
-    if bool(args.teacher_model) == bool(args.llama_server_url):
-        raise ValueError('Specify exactly one of --teacher-model (HF) or --llama-server-url')
+    use_tinker = bool(args.tinker_base_model or args.tinker_model_path)
+    backends = int(bool(args.teacher_model)) + int(bool(args.llama_server_url)) + int(use_tinker)
+    if backends != 1:
+        raise ValueError(
+            'Specify exactly one backend: --teacher-model (HF), --llama-server-url, or --tinker-base-model/--tinker-model-path'
+        )
 
     rows: list[dict[str, Any]] = []
     with open(args.in_jsonl, encoding='utf-8') as handle:
@@ -505,7 +731,31 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             if line:
                 rows.append(json.loads(line))
 
-    if args.llama_server_url:
+    if use_tinker:
+        if args.save_hidden:
+            raise ValueError('--save-hidden requires the local HF --teacher-model backend')
+        import tinker
+        os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.tinker_key_file)
+        sc = tinker.ServiceClient()
+        sampler_fut = sc.create_sampling_client(
+            model_path=args.tinker_model_path,
+            base_model=None if args.tinker_model_path else (args.tinker_base_model or TINKER_FREE_MODEL),
+        )
+        sampling_client = sampler_fut.result() if hasattr(sampler_fut, 'result') else sampler_fut
+        teacher_name = str(args.tinker_model_path or args.tinker_base_model or TINKER_FREE_MODEL)
+        renderer, tokenizer = load_tinker_renderer_and_tokenizer(sampling_client, args.tinker_base_model or teacher_name)
+        scored = score_rows_with_tinker(
+            rows,
+            sampling_client,
+            tokenizer,
+            renderer=renderer,
+            temperature=args.temperature,
+            teacher_model=teacher_name,
+            max_in_flight=args.tinker_concurrency,
+            only_missing_probs=bool(args.only_missing_probs),
+        )
+        backend_name = 'tinker'
+    elif args.llama_server_url:
         if args.save_hidden:
             raise ValueError('--save-hidden requires the local HF --teacher-model backend')
         scored = score_rows_with_llama_server(
@@ -515,6 +765,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             top_logprobs=args.top_logprobs,
             teacher_model=args.teacher_model or 'llama-server',
         )
+        backend_name = 'llama-server'
     else:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -553,6 +804,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 teacher_model=args.teacher_model,
                 device=args.device,
             )
+        backend_name = 'hf'
 
     out_path = Path(args.out_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -567,7 +819,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         'rows': len(scored),
         'save_hidden': bool(args.save_hidden),
         'hidden_dtype': args.hidden_dtype if args.save_hidden else None,
-        'backend': 'llama-server' if args.llama_server_url else 'hf',
+        'backend': backend_name,
     }
     print(json.dumps(summary, sort_keys=True), flush=True)
     return summary

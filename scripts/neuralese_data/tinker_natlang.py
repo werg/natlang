@@ -1,0 +1,932 @@
+#!/usr/bin/env python3
+"""Big-sibling Natlang LoRA training, offloaded GRPO, and export on Thinking Machines Tinker ($0.00 free tier).
+
+Drives remote LoRA training on ``thinkingmachines/Inkling-2-Mini:peft:65536:free`` (or any Tinker model) from a
+lightweight local CPU client without consuming local DGX GPU cycles:
+  - ``check``:  Verify Tinker API credentials, available Inkling/free models, and optional logprob smoke test.
+  - ``sft``:    Fine-tune a Natlang LoRA on verified per-call trajectories (e.g. ``aei1/r0014/mix/rows.jsonl.zst``),
+                enforcing fail-closed held-v3 exclusion, action-only loss masking, and zero-weight teacher reasoning.
+  - ``grpo``:   Offloaded RL (``importance_sampling`` / ``gspo`` / ``ppo`` / ``cispo`` / ``stable_reinforce``) over
+                verified rollout groups, scoring timed-out/truncated episodes as 0.0 so runaway thinking gets negative
+                advantage.
+  - ``export``: Export and download Apache-2.0 LoRA adapter files locally via ``save_weights_external`` +
+                ``RestClient.get_external_weights_urls`` for local DGX serving and continuous LFM3<->Inkling bridging.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from score_decision_teacher import (  # noqa: E402
+    TINKER_FREE_MODEL,
+    _encode_tinker_text,
+    load_tinker_api_key,
+    load_tinker_renderer_and_tokenizer,
+)
+
+TINKER_OAI_BASE_URL = 'https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1'
+DEFAULT_MAX_SEQ_LEN = 61440  # Safely below the 65,536-token free-tier context cap.
+_THINK_CLOSE_MARKERS = ('</think>', '<|/think|>', '</thought>')
+
+
+# --------------------------------------------------------------------------- Held Exclusion & Provenance
+
+
+def _git_commit() -> str:
+    try:
+        out = subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], stderr=subprocess.DEVNULL)
+        return out.decode('utf-8').strip()
+    except Exception:
+        return 'unknown'
+
+
+def load_held_exclusions(
+    held_manifest: str | os.PathLike[str] | None = None,
+    *,
+    allow_unverified: bool = False,
+) -> frozenset[str]:
+    """Fail-closed loader for held-v3/v2 task IDs and source-group exclusions."""
+    try:
+        from natlang_neuralese.rl import held_eval
+        if held_manifest is not None:
+            ids = held_eval.exclusion_ids(Path(held_manifest))
+        else:
+            import grpo as grpo_mod
+            default_manifest = grpo_mod.default_held()
+            ids = held_eval.exclusion_ids(default_manifest)
+        return frozenset(str(x) for x in ids)
+    except Exception as exc:
+        if allow_unverified:
+            return frozenset()
+        raise RuntimeError(
+            f'Refusing to train without verified held-eval exclusions ({exc}); pass --held-manifest PATH.'
+        ) from exc
+
+
+def row_is_held(row: Mapping[str, Any], excluded: frozenset[str]) -> bool:
+    """Return True if a row's task ID, episode ID, or any source group intersects the held exclusion set."""
+    if not excluded:
+        return False
+    for key in ('task_id', 'id', 'case_id'):
+        val = row.get(key)
+        if val is not None and str(val) in excluded:
+            return True
+    for list_key in ('source_groups', 'source_ids'):
+        vals = row.get(list_key)
+        if isinstance(vals, (list, tuple, set)):
+            if any(str(v) in excluded for v in vals):
+                return True
+    return False
+
+
+# --------------------------------------------------------------------------- Row Loading (.jsonl / .jsonl.zst)
+
+
+def iter_jsonl_rows(paths: Sequence[str | os.PathLike[str]]) -> Iterator[dict[str, Any]]:
+    """Stream JSON objects from plain ``.jsonl`` or zstd-compressed ``.jsonl.zst`` files."""
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_file():
+            raise FileNotFoundError(f'Input file not found: {path}')
+        if path.suffix == '.zst':
+            try:
+                import zstandard  # type: ignore[import-not-found]
+                with path.open('rb') as fh:
+                    dctx = zstandard.ZstdDecompressor()
+                    with dctx.stream_reader(fh) as reader:
+                        import io
+                        for line in io.TextIOWrapper(reader, encoding='utf-8'):
+                            line = line.strip()
+                            if line:
+                                yield json.loads(line)
+            except ImportError:
+                proc = subprocess.Popen(
+                    ['zstdcat', str(path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding='utf-8',
+                )
+                assert proc.stdout is not None
+                try:
+                    for line in proc.stdout:
+                        line = line.strip()
+                        if line:
+                            yield json.loads(line)
+                finally:
+                    proc.stdout.close()
+                    rc = proc.wait()
+                    if rc != 0:
+                        err = proc.stderr.read() if proc.stderr else ''
+                        raise RuntimeError(f'zstdcat failed on {path} (exit {rc}): {err}')
+        else:
+            with path.open('r', encoding='utf-8') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        yield json.loads(line)
+
+
+# --------------------------------------------------------------------------- Tokenization & Datum Building
+
+
+def _apply_chat_ids(
+    tokenizer: Any,
+    messages: Sequence[dict[str, Any]],
+    *,
+    tools: Sequence[dict[str, Any]] | None = None,
+    add_generation_prompt: bool = False,
+) -> list[int]:
+    """Render ``messages`` (+ optional ``tools``) into token IDs using ``tokenizer``."""
+    if hasattr(tokenizer, 'apply_chat_template'):
+        kwargs: dict[str, Any] = {
+            'tokenize': True,
+            'add_generation_prompt': bool(add_generation_prompt),
+        }
+        if tools:
+            kwargs['tools'] = list(tools)
+        try:
+            out = tokenizer.apply_chat_template(list(messages), **kwargs)
+        except TypeError:
+            kwargs.pop('tools', None)
+            out = tokenizer.apply_chat_template(list(messages), **kwargs)
+        if isinstance(out, dict):
+            out = out.get('input_ids', [])
+        if hasattr(out, 'tolist'):
+            out = out.tolist()
+        if isinstance(out, list) and out and isinstance(out[0], list):
+            out = out[0]
+        return [int(t) for t in out]
+    # Minimal fallback for unit-test stub tokenizers
+    parts = []
+    for m in messages:
+        role = str(m.get('role') or 'user')
+        content = m.get('content') or ''
+        tc = m.get('tool_calls')
+        if tc:
+            content = (str(content) + '\n' + json.dumps(tc, ensure_ascii=False)).strip()
+        parts.append(f'{role}: {content}')
+    if add_generation_prompt:
+        parts.append('assistant: ')
+    text = '\n'.join(parts)
+    if hasattr(tokenizer, 'encode'):
+        try:
+            return [int(t) for t in tokenizer.encode(text, add_special_tokens=False)]
+        except TypeError:
+            return [int(t) for t in tokenizer.encode(text)]
+    return [ord(ch) for ch in text]
+
+
+def _normalize_target_message(target: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a Natlang rollout target dict into a standard assistant message."""
+    msg: dict[str, Any] = {'role': str(target.get('role') or 'assistant')}
+    content = target.get('content')
+    msg['content'] = '' if content is None else str(content)
+    if target.get('tool_calls'):
+        msg['tool_calls'] = list(target['tool_calls'])
+    for rkey in ('reasoning_content', 'reasoning'):
+        if target.get(rkey):
+            msg[rkey] = str(target[rkey])
+            break
+    return msg
+
+
+def _strip_empty_think(content: str) -> str:
+    """Remove empty ``<think></think>`` blocks (never trained as targets)."""
+    stripped = content.lstrip()
+    for open_tag, close_tag in (('<think>', '</think>'), ('<|think|>', '<|/think|>')):
+        if stripped.startswith(open_tag):
+            end = stripped.find(close_tag)
+            if end != -1 and not stripped[len(open_tag):end].strip():
+                return stripped[end + len(close_tag):].lstrip()
+    return content
+
+
+def _find_action_start_token(
+    tokenizer: Any,
+    messages: Sequence[dict[str, Any]],
+    target_msg: Mapping[str, Any],
+    prompt_ids: Sequence[int],
+    full_ids: Sequence[int],
+    *,
+    tools: Sequence[dict[str, Any]] | None = None,
+) -> int:
+    """Locate the token index where post-reasoning action/answer begins in ``full_ids``.
+
+    Used on teacher rows so teacher reasoning stays zero-weight context while the action/tool_call/answer receives
+    weight 1.0 (owner policy 2026-11-24).
+    """
+    prompt_len = len(prompt_ids)
+    # Case 1: Structured reasoning_content field alongside action/tool_calls.
+    reasoning = target_msg.get('reasoning_content') or target_msg.get('reasoning')
+    if reasoning:
+        only_reason = {'role': 'assistant', 'content': '', 'reasoning_content': str(reasoning)}
+        try:
+            prefix_ids = _apply_chat_ids(tokenizer, list(messages) + [only_reason], tools=tools, add_generation_prompt=False)
+            lcp = prompt_len
+            while lcp < min(len(prefix_ids), len(full_ids)) and prefix_ids[lcp] == full_ids[lcp]:
+                lcp += 1
+            if lcp > prompt_len:
+                return lcp
+        except Exception:
+            pass
+
+    # Case 2: Inline <think>...</think> in target content.
+    content = str(target_msg.get('content') or '')
+    for marker in _THINK_CLOSE_MARKERS:
+        pos = content.find(marker)
+        if pos != -1:
+            after = content[pos + len(marker):]
+            if not after.strip() and not target_msg.get('tool_calls'):
+                # Pure-think target with no action/answer: zero weight all of it (caller drops empty-weight rows).
+                return len(full_ids)
+            if hasattr(tokenizer, 'decode'):
+                # Scan completion tokens for the closing marker boundary.
+                for idx in range(prompt_len + 1, len(full_ids) + 1):
+                    decoded = tokenizer.decode(full_ids[prompt_len:idx], skip_special_tokens=False)
+                    if marker in decoded:
+                        return idx
+            # Fallback: encode prefix up to marker.
+            prefix_msg = {'role': 'assistant', 'content': content[:pos + len(marker)]}
+            prefix_ids = _apply_chat_ids(tokenizer, list(messages) + [prefix_msg], tools=tools, add_generation_prompt=False)
+            lcp = prompt_len
+            while lcp < min(len(prefix_ids), len(full_ids)) and prefix_ids[lcp] == full_ids[lcp]:
+                lcp += 1
+            if lcp > prompt_len:
+                return lcp
+    return prompt_len
+
+
+def _encode_special_any(tokenizer: Any, names: Sequence[str]) -> int | None:
+    if not hasattr(tokenizer, 'encode_special'):
+        return None
+    for name in names:
+        try:
+            return int(tokenizer.encode_special(name))
+        except Exception:
+            continue
+    return None
+
+
+def _zero_inkling_thinking_weights(
+    tokens: Sequence[int],
+    weights: list[float],
+    tokenizer: Any,
+    start_pos: int,
+) -> None:
+    """Zero loss weights over Inkling ``<|message_model|><|content_thinking|>...<|end_message|>`` spans."""
+    think_tok = _encode_special_any(tokenizer, ('content_thinking', '<|content_thinking|>'))
+    end_tok = _encode_special_any(tokenizer, ('end_message', '<|end_message|>'))
+    msg_model_tok = _encode_special_any(tokenizer, ('message_model', '<|message_model|>'))
+    if think_tok is None or end_tok is None:
+        return
+    in_think = False
+    for idx in range(start_pos, len(tokens)):
+        tid = int(tokens[idx])
+        if tid == think_tok:
+            in_think = True
+            weights[idx] = 0.0
+            if msg_model_tok is not None and idx > start_pos and int(tokens[idx - 1]) == msg_model_tok:
+                weights[idx - 1] = 0.0
+        elif in_think:
+            weights[idx] = 0.0
+            if tid == end_tok:
+                in_think = False
+
+
+def build_sft_datum(
+    row: Mapping[str, Any],
+    tokenizer: Any,
+    *,
+    renderer: Any | None = None,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    train_teacher_reasoning: bool = False,
+    tinker_mod: Any | None = None,
+) -> tuple[Any | None, str]:
+    """Convert one per-call Natlang row into a shifted Tinker SFT ``Datum`` (or ``(None, reason)``).
+
+    Returns ``(datum, 'ok')`` when valid, or ``(None, skip_reason)`` when skipped.
+    """
+    messages = row.get('messages')
+    target_raw = row.get('target')
+    if not isinstance(messages, list) or not messages or not isinstance(target_raw, Mapping):
+        return None, 'missing_messages_or_target'
+
+    tools = row.get('tools') if isinstance(row.get('tools'), list) else None
+    target_msg = _normalize_target_message(target_raw)
+    target_msg['content'] = _strip_empty_think(str(target_msg.get('content') or ''))
+    if not target_msg['content'].strip() and not target_msg.get('tool_calls'):
+        return None, 'empty_target'
+
+    source = str(row.get('source') or '').strip().lower()
+    is_teacher = source == 'teacher' or bool(row.get('teacher'))
+
+    if tinker_mod is None:
+        import tinker as tinker_mod
+
+    if renderer is not None:
+        from tml_renderers import chat as tr_chat, tinker as tr_tinker
+
+        ml_prompt = tr_chat.MessageList.from_openai_chat_dicts(list(messages), tools=tools)
+        prompt_spans, _parser = renderer.render_for_completion(ml_prompt)
+        prompt_mi = tr_tinker.token_spans_to_tinker_model_input(prompt_spans)
+        prompt_ids = [int(t) for chunk in prompt_mi.chunks for t in chunk.tokens]
+
+        ml_full = tr_chat.MessageList.from_openai_chat_dicts(list(messages) + [target_msg], tools=tools)
+        examples = renderer.render_for_sft(ml_full)
+        if not examples:
+            return None, 'renderer_empty'
+        full_mi, unshifted_weights = tr_tinker.training_example_to_tinker_model_input_and_weights(examples[0])
+        full_ids = [int(t) for chunk in full_mi.chunks for t in chunk.tokens]
+        if len(full_ids) > int(max_seq_len):
+            return None, 'too_long'
+        if len(full_ids) < 2 or len(full_ids) != len(unshifted_weights):
+            return None, 'invalid_rendered_length'
+
+        lcp = 0
+        limit = min(len(prompt_ids), len(full_ids))
+        while lcp < limit and prompt_ids[lcp] == full_ids[lcp]:
+            lcp += 1
+        if lcp < 1 or lcp >= len(full_ids):
+            return None, 'invalid_prompt_boundary'
+
+        # Per-call discipline: zero out all prompt/history tokens before the final target call.
+        w_unshifted = [float(w) for w in unshifted_weights]
+        for idx in range(lcp):
+            w_unshifted[idx] = 0.0
+        if is_teacher and not train_teacher_reasoning:
+            _zero_inkling_thinking_weights(full_ids, w_unshifted, renderer.tokenizer, lcp)
+        input_ids = full_ids[:-1]
+        target_ids = full_ids[1:]
+        weights = w_unshifted[1:]
+        if sum(weights) <= 0.0:
+            return None, 'teacher_reasoning_only' if is_teacher else 'zero_loss_tokens'
+    else:
+        prompt_ids = _apply_chat_ids(tokenizer, messages, tools=tools, add_generation_prompt=True)
+        full_ids = _apply_chat_ids(tokenizer, list(messages) + [target_msg], tools=tools, add_generation_prompt=False)
+
+        if len(full_ids) > int(max_seq_len):
+            return None, 'too_long'
+
+        # Find exact boundary where assistant completion begins.
+        lcp = 0
+        limit = min(len(prompt_ids), len(full_ids))
+        while lcp < limit and prompt_ids[lcp] == full_ids[lcp]:
+            lcp += 1
+        prompt_len = lcp
+        if prompt_len < 1 or prompt_len >= len(full_ids):
+            return None, 'invalid_prompt_boundary'
+
+        loss_start = prompt_len
+        if is_teacher and not train_teacher_reasoning:
+            loss_start = _find_action_start_token(
+                tokenizer, messages, target_msg, full_ids[:prompt_len], full_ids, tools=tools,
+            )
+            if loss_start >= len(full_ids):
+                return None, 'teacher_reasoning_only'
+
+        # Next-token shift: input = full_ids[:-1], target = full_ids[1:].
+        input_ids = full_ids[:-1]
+        target_ids = full_ids[1:]
+        n = len(input_ids)
+        weights = [0.0] * n
+        # Target token full_ids[j] sits at index j - 1 in target_ids.
+        start_idx = max(0, loss_start - 1)
+        for idx in range(start_idx, n):
+            weights[idx] = 1.0
+        if sum(weights) <= 0.0:
+            return None, 'zero_loss_tokens'
+
+    datum = tinker_mod.Datum(
+        model_input=tinker_mod.ModelInput.from_ints(input_ids),
+        loss_fn_inputs={
+            'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
+            'weights': tinker_mod.TensorData.from_torch(torch.tensor(weights, dtype=torch.float32)),
+        },
+    )
+    return datum, 'ok'
+
+
+def build_grpo_datums(
+    rollouts: Sequence[Mapping[str, Any]],
+    *,
+    excluded: frozenset[str] = frozenset(),
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    score_timed_out_zero: bool = True,
+    adv_eps: float = 1e-6,
+    tinker_mod: Any | None = None,
+) -> tuple[list[Any], dict[str, int | float]]:
+    """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
+
+    Timed-out and truncated episodes are scored as ``0.0`` by default (never dropped), ensuring runaway reasoning
+    receives negative advantage signal.
+    """
+    if tinker_mod is None:
+        import tinker as tinker_mod
+
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    stats: dict[str, int | float] = {
+        'total_rollouts': len(rollouts),
+        'skipped_held': 0,
+        'skipped_timed_out': 0,
+        'scored_timed_out_zero': 0,
+        'skipped_invalid': 0,
+        'skipped_too_long': 0,
+        'groups_total': 0,
+        'groups_with_spread': 0,
+        'datums_built': 0,
+        'reward_mean': 0.0,
+    }
+
+    for row in rollouts:
+        if row_is_held(row, excluded):
+            stats['skipped_held'] = int(stats['skipped_held']) + 1
+            continue
+        is_to = bool(row.get('timed_out') or row.get('truncated'))
+        if is_to and not score_timed_out_zero:
+            stats['skipped_timed_out'] = int(stats['skipped_timed_out']) + 1
+            continue
+        prompt_ids = row.get('prompt_ids')
+        comp_ids = row.get('completion_ids')
+        comp_lps = row.get('sampling_logprobs')
+        if (
+            not isinstance(prompt_ids, list)
+            or not prompt_ids
+            or not isinstance(comp_ids, list)
+            or not comp_ids
+            or not isinstance(comp_lps, list)
+            or len(comp_lps) != len(comp_ids)
+        ):
+            stats['skipped_invalid'] = int(stats['skipped_invalid']) + 1
+            continue
+        if len(prompt_ids) + len(comp_ids) > int(max_seq_len):
+            stats['skipped_too_long'] = int(stats['skipped_too_long']) + 1
+            continue
+        reward = 0.0 if is_to else float(row.get('reward', 0.0))
+        if is_to:
+            stats['scored_timed_out_zero'] = int(stats['scored_timed_out_zero']) + 1
+        gkey = (str(row.get('task_id') or ''), str(row.get('group_id') or '0'))
+        groups[gkey].append({
+            'prompt_ids': [int(t) for t in prompt_ids],
+            'completion_ids': [int(t) for t in comp_ids],
+            'sampling_logprobs': [float(lp) for lp in comp_lps],
+            'reward': reward,
+        })
+
+    stats['groups_total'] = len(groups)
+    datums: list[Any] = []
+    all_rewards: list[float] = []
+
+    for items in groups.values():
+        rewards = [x['reward'] for x in items]
+        all_rewards.extend(rewards)
+        if len(items) < 2:
+            continue
+        mean_r = sum(rewards) / len(rewards)
+        var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
+        std_r = math.sqrt(var_r)
+        if std_r <= float(adv_eps):
+            continue
+        stats['groups_with_spread'] = int(stats['groups_with_spread']) + 1
+        for x in items:
+            adv = (x['reward'] - mean_r) / max(std_r, float(adv_eps))
+            full_ids = x['prompt_ids'] + x['completion_ids']
+            input_ids = full_ids[:-1]
+            target_ids = full_ids[1:]
+            pad_len = len(x['prompt_ids']) - 1
+            logprobs = [0.0] * pad_len + x['sampling_logprobs']
+            advantages = [0.0] * pad_len + [float(adv)] * len(x['completion_ids'])
+            datum = tinker_mod.Datum(
+                model_input=tinker_mod.ModelInput.from_ints(input_ids),
+                loss_fn_inputs={
+                    'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
+                    'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(logprobs, dtype=torch.float32)),
+                    'advantages': tinker_mod.TensorData.from_torch(torch.tensor(advantages, dtype=torch.float32)),
+                },
+            )
+            datums.append(datum)
+
+    stats['datums_built'] = len(datums)
+    stats['reward_mean'] = (sum(all_rewards) / len(all_rewards)) if all_rewards else 0.0
+    return datums, stats
+
+
+# --------------------------------------------------------------------------- Subcommands
+
+
+def cmd_check(args: argparse.Namespace) -> dict[str, Any]:
+    import tinker
+
+    os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
+    rc = tinker.RestClient()
+    who = rc.whoami().result()
+    caps = rc.get_server_capabilities().result()
+    models = [getattr(m, 'model_name', str(m)) for m in getattr(caps, 'supported_models', [])]
+    inkling = [m for m in models if 'inkling' in m.lower() or ':free' in m.lower()]
+
+    smoke: dict[str, Any] | None = None
+    if args.smoke:
+        sc = tinker.ServiceClient()
+        sampler = sc.create_sampling_client(base_model=args.base_model).result()
+        renderer, tok = load_tinker_renderer_and_tokenizer(sampler, args.base_model)
+        ids = _encode_tinker_text(tok, 'Hello world')
+        lps = sampler.compute_logprobs(tinker.ModelInput.from_ints(ids), prompt_logprobs_last_n=1).result()
+        smoke = {
+            'base_model': args.base_model,
+            'renderer': type(renderer).__name__ if renderer is not None else None,
+            'tokens': len(ids),
+            'last_logprob': lps[-1] if lps else None,
+        }
+
+    summary = {
+        'event': 'tinker_check',
+        'user_id': getattr(who, 'user_id', None),
+        'total_models': len(models),
+        'inkling_or_free_models': inkling,
+        'oai_base_url': TINKER_OAI_BASE_URL,
+        'smoke': smoke,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+    return summary
+
+
+def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
+    import tinker
+
+    os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
+    excluded = load_held_exclusions(args.held_manifest, allow_unverified=bool(args.allow_unverified_held))
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    log_path = work / 'train.jsonl'
+    latest_path = work / 'latest.json'
+
+    sc = tinker.ServiceClient()
+    if args.resume_state:
+        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+    else:
+        tc = sc.create_lora_training_client(
+            base_model=args.base_model,
+            rank=int(args.lora_rank),
+            seed=int(args.seed),
+            train_attn=True,
+            train_mlp=True,
+            train_unembed=bool(args.train_unembed),
+            user_metadata={'project': 'natlang', 'mode': 'sft', 'commit': _git_commit()},
+        ).result()
+
+    renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
+    rng = random.Random(int(args.seed))
+    rows = [r for r in iter_jsonl_rows(args.data)]
+    if args.shuffle:
+        rng.shuffle(rows)
+
+    skip_counts: dict[str, int] = defaultdict(int)
+    batch: list[Any] = []
+    step = int(args.start_step)
+    total_trained = 0
+    last_sampler_path: str | None = None
+    last_state_path: str | None = None
+    t0 = time.monotonic()
+
+    def _run_step(step_batch: list[Any]) -> dict[str, Any]:
+        nonlocal step, total_trained, last_sampler_path, last_state_path
+        step += 1
+        step_t0 = time.monotonic()
+        fb = tc.forward_backward(step_batch, loss_fn='cross_entropy').result()
+        tc.optim_step(
+            tinker.AdamParams(
+                learning_rate=float(args.lr),
+                weight_decay=float(args.weight_decay),
+                grad_clip_norm=float(args.grad_clip_norm),
+            )
+        ).result()
+        total_trained += len(step_batch)
+        metrics = dict(getattr(fb, 'metrics', None) or {})
+        rec: dict[str, Any] = {
+            'event': 'tinker_sft_step',
+            'step': step,
+            'batch_size': len(step_batch),
+            'total_examples': total_trained,
+            'step_s': round(time.monotonic() - step_t0, 2),
+            'metrics': metrics,
+        }
+        if args.save_every > 0 and step % int(args.save_every) == 0:
+            last_sampler_path = tc.save_weights_for_sampler(f'sft-step-{step:06d}').result().path
+            last_state_path = tc.save_state(f'sft-state-{step:06d}').result().path
+            rec['sampler_path'] = last_sampler_path
+            rec['state_path'] = last_state_path
+            latest_path.write_text(json.dumps({
+                'mode': 'sft',
+                'base_model': args.base_model,
+                'step': step,
+                'sampler_path': last_sampler_path,
+                'state_path': last_state_path,
+                'oai_base_url': TINKER_OAI_BASE_URL,
+                'commit': _git_commit(),
+            }, indent=2, sort_keys=True), encoding='utf-8')
+        with log_path.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + '\n')
+        print(json.dumps(rec, sort_keys=True), flush=True)
+        return rec
+
+    for row in rows:
+        if args.max_steps > 0 and step >= int(args.max_steps):
+            break
+        if row_is_held(row, excluded):
+            skip_counts['held_excluded'] += 1
+            continue
+        datum, status = build_sft_datum(
+            row,
+            tokenizer,
+            renderer=renderer,
+            max_seq_len=int(args.max_seq_len),
+            train_teacher_reasoning=bool(args.train_teacher_reasoning),
+            tinker_mod=tinker,
+        )
+        if datum is None:
+            skip_counts[status] += 1
+            continue
+        batch.append(datum)
+        if len(batch) >= int(args.batch_size):
+            _run_step(batch)
+            batch = []
+
+    if batch and (args.max_steps <= 0 or step < int(args.max_steps)):
+        _run_step(batch)
+
+    if step > int(args.start_step):
+        last_sampler_path = tc.save_weights_for_sampler(f'sft-final-step-{step:06d}').result().path
+        last_state_path = tc.save_state(f'sft-final-state-{step:06d}').result().path
+        latest_path.write_text(json.dumps({
+            'mode': 'sft',
+            'base_model': args.base_model,
+            'step': step,
+            'sampler_path': last_sampler_path,
+            'state_path': last_state_path,
+            'oai_base_url': TINKER_OAI_BASE_URL,
+            'commit': _git_commit(),
+        }, indent=2, sort_keys=True), encoding='utf-8')
+
+    summary = {
+        'event': 'tinker_sft_done',
+        'base_model': args.base_model,
+        'steps': step,
+        'examples_trained': total_trained,
+        'skipped': dict(skip_counts),
+        'sampler_path': last_sampler_path,
+        'state_path': last_state_path,
+        'elapsed_s': round(time.monotonic() - t0, 2),
+    }
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return summary
+
+
+def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
+    import tinker
+
+    os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
+    excluded = load_held_exclusions(args.held_manifest, allow_unverified=bool(args.allow_unverified_held))
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    log_path = work / 'grpo.jsonl'
+    latest_path = work / 'latest.json'
+
+    rollouts = list(iter_jsonl_rows(args.rollouts))
+    datums, stats = build_grpo_datums(
+        rollouts,
+        excluded=excluded,
+        max_seq_len=int(args.max_seq_len),
+        score_timed_out_zero=not bool(args.drop_timed_out),
+        tinker_mod=tinker,
+    )
+    if not datums:
+        summary = {'event': 'tinker_grpo_noop', 'stats': stats}
+        print(json.dumps(summary, sort_keys=True), flush=True)
+        return summary
+
+    sc = tinker.ServiceClient()
+    if args.resume_state:
+        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+    else:
+        tc = sc.create_lora_training_client(
+            base_model=args.base_model,
+            rank=int(args.lora_rank),
+            seed=int(args.seed),
+            train_attn=True,
+            train_mlp=True,
+            train_unembed=bool(args.train_unembed),
+            user_metadata={'project': 'natlang', 'mode': 'grpo', 'commit': _git_commit()},
+        ).result()
+
+    step = int(args.start_step)
+    bs = max(1, int(args.batch_size))
+    last_sampler_path: str | None = None
+    last_state_path: str | None = None
+    for offset in range(0, len(datums), bs):
+        if args.max_steps > 0 and step >= int(args.max_steps):
+            break
+        step += 1
+        chunk = datums[offset:offset + bs]
+        fb = tc.forward_backward(chunk, loss_fn=args.loss_fn).result()
+        tc.optim_step(
+            tinker.AdamParams(
+                learning_rate=float(args.lr),
+                weight_decay=float(args.weight_decay),
+                grad_clip_norm=float(args.grad_clip_norm),
+            )
+        ).result()
+        rec: dict[str, Any] = {
+            'event': 'tinker_grpo_step',
+            'step': step,
+            'loss_fn': args.loss_fn,
+            'batch_size': len(chunk),
+            'metrics': dict(getattr(fb, 'metrics', None) or {}),
+        }
+        with log_path.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + '\n')
+        print(json.dumps(rec, sort_keys=True), flush=True)
+
+    last_sampler_path = tc.save_weights_for_sampler(f'grpo-step-{step:06d}').result().path
+    last_state_path = tc.save_state(f'grpo-state-{step:06d}').result().path
+    latest_path.write_text(json.dumps({
+        'mode': 'grpo',
+        'base_model': args.base_model,
+        'loss_fn': args.loss_fn,
+        'step': step,
+        'sampler_path': last_sampler_path,
+        'state_path': last_state_path,
+        'oai_base_url': TINKER_OAI_BASE_URL,
+        'commit': _git_commit(),
+    }, indent=2, sort_keys=True), encoding='utf-8')
+
+    summary = {
+        'event': 'tinker_grpo_done',
+        'steps': step,
+        'stats': stats,
+        'sampler_path': last_sampler_path,
+        'state_path': last_state_path,
+    }
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return summary
+
+
+def download_external_weights(
+    urls: Mapping[str, str],
+    out_dir: str | os.PathLike[str],
+    *,
+    fetch_fn: Callable[[str], bytes] | None = None,
+) -> list[dict[str, Any]]:
+    """Download signed external LoRA adapter files atomically into ``out_dir``."""
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+
+    def _default_fetch(url: str) -> bytes:
+        with urllib.request.urlopen(url, timeout=120.0) as resp:
+            return resp.read()
+
+    getter = fetch_fn or _default_fetch
+    for rel_name, url in sorted(urls.items()):
+        safe_rel = Path(rel_name)
+        if safe_rel.is_absolute() or '..' in safe_rel.parts:
+            raise ValueError(f'Refusing unsafe external weight filename: {rel_name!r}')
+        target = dest / safe_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = getter(url)
+        tmp = target.with_suffix(target.suffix + '.tmp')
+        tmp.write_bytes(payload)
+        tmp.replace(target)
+        records.append({
+            'file': str(safe_rel),
+            'bytes': len(payload),
+            'sha256': hashlib.sha256(payload).hexdigest(),
+        })
+    return records
+
+
+def cmd_export(args: argparse.Namespace) -> dict[str, Any]:
+    import tinker
+
+    os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
+    rc = tinker.RestClient()
+
+    external_path = args.external_path
+    if not external_path:
+        if not args.state_path:
+            raise ValueError('Specify either --external-path or --state-path')
+        sc = tinker.ServiceClient()
+        tc = sc.create_training_client_from_state(args.state_path).result()
+        external_path = tc.save_weights_external(args.export_name).result().path
+
+    resp = rc.get_external_weights_urls(external_path).result()
+    files = download_external_weights(resp.urls, args.out_dir)
+    manifest = {
+        'event': 'tinker_weights_exported',
+        'external_path': external_path,
+        'out_dir': str(Path(args.out_dir).resolve()),
+        'files': files,
+        'commit': _git_commit(),
+    }
+    (Path(args.out_dir) / 'tinker-export-manifest.json').write_text(
+        json.dumps(manifest, indent=2, sort_keys=True), encoding='utf-8',
+    )
+    print(json.dumps(manifest, indent=2, sort_keys=True), flush=True)
+    return manifest
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description='Natlang Big-Sibling LoRA training & export on Thinking Machines Tinker.')
+    p.add_argument('--key-file', default=None, help='Path to Tinker API key file (default: env TINKER_API_KEY or ~/tinker)')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    pc = sub.add_parser('check', help='Verify API credentials and available Inkling/free models')
+    pc.add_argument('--base-model', default=TINKER_FREE_MODEL)
+    pc.add_argument('--smoke', action='store_true', help='Run a 1-call compute_logprobs smoke test')
+    pc.set_defaults(func=cmd_check)
+
+    ps = sub.add_parser('sft', help='Fine-tune a Natlang LoRA on Inkling-2-Mini from verified per-call JSONL/ZST rows')
+    ps.add_argument('--data', nargs='+', required=True, help='Input .jsonl or .jsonl.zst per-call trajectory files')
+    ps.add_argument('--work', required=True, help='Output directory for logs and checkpoint manifest')
+    ps.add_argument('--base-model', default=TINKER_FREE_MODEL)
+    ps.add_argument('--resume-state', default=None, help='Optional tinker:// state path to resume from')
+    ps.add_argument('--lora-rank', type=int, default=64)
+    ps.add_argument('--no-train-unembed', dest='train_unembed', action='store_false', default=True)
+    ps.add_argument('--lr', type=float, default=5e-5)
+    ps.add_argument('--weight-decay', type=float, default=0.01)
+    ps.add_argument('--grad-clip-norm', type=float, default=1.0)
+    ps.add_argument('--batch-size', type=int, default=16)
+    ps.add_argument('--max-steps', type=int, default=0, help='Optional step cap (0 = full pass)')
+    ps.add_argument('--start-step', type=int, default=0)
+    ps.add_argument('--save-every', type=int, default=25)
+    ps.add_argument('--max-seq-len', type=int, default=DEFAULT_MAX_SEQ_LEN)
+    ps.add_argument('--seed', type=int, default=42)
+    ps.add_argument('--no-shuffle', dest='shuffle', action='store_false', default=True)
+    ps.add_argument('--train-teacher-reasoning', action='store_true', default=False,
+                    help='Opt-in to include teacher reasoning tokens in loss (off by default)')
+    ps.add_argument('--held-manifest', default=None, help='Optional path to held-v3 manifest.json')
+    ps.add_argument('--allow-unverified-held', action='store_true', default=False)
+    ps.set_defaults(func=cmd_sft)
+
+    pg = sub.add_parser('grpo', help='Run offloaded GRPO/GSPO on Tinker from verified rollout groups')
+    pg.add_argument('--rollouts', nargs='+', required=True, help='Input .jsonl or .jsonl.zst rollout group files')
+    pg.add_argument('--work', required=True, help='Output directory for logs and checkpoint manifest')
+    pg.add_argument('--base-model', default=TINKER_FREE_MODEL)
+    pg.add_argument('--resume-state', default=None, help='Optional tinker:// state path to start/resume from')
+    pg.add_argument('--loss-fn', default='importance_sampling',
+                    choices=('importance_sampling', 'gspo', 'ppo', 'cispo', 'stable_reinforce'))
+    pg.add_argument('--lora-rank', type=int, default=64)
+    pg.add_argument('--no-train-unembed', dest='train_unembed', action='store_false', default=True)
+    pg.add_argument('--lr', type=float, default=2e-5)
+    pg.add_argument('--weight-decay', type=float, default=0.01)
+    pg.add_argument('--grad-clip-norm', type=float, default=1.0)
+    pg.add_argument('--batch-size', type=int, default=16)
+    pg.add_argument('--max-steps', type=int, default=0)
+    pg.add_argument('--start-step', type=int, default=0)
+    pg.add_argument('--max-seq-len', type=int, default=DEFAULT_MAX_SEQ_LEN)
+    pg.add_argument('--seed', type=int, default=42)
+    pg.add_argument('--drop-timed-out', action='store_true', default=False,
+                    help='Opt-out of scoring timed-out/truncated episodes as reward=0.0')
+    pg.add_argument('--held-manifest', default=None)
+    pg.add_argument('--allow-unverified-held', action='store_true', default=False)
+    pg.set_defaults(func=cmd_grpo)
+
+    pe = sub.add_parser('export', help='Export and download Tinker LoRA adapter weights to local disk')
+    pe.add_argument('--state-path', default=None, help='Tinker training state path (calls save_weights_external)')
+    pe.add_argument('--external-path', default=None, help='Existing tinker://.../external_weights/... path')
+    pe.add_argument('--export-name', default='natlang-inkling-lora')
+    pe.add_argument('--out-dir', required=True, help='Local directory to save downloaded LoRA adapter files')
+    pe.set_defaults(func=cmd_export)
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == '__main__':
+    main()

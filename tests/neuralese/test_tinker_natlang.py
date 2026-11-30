@@ -1,0 +1,247 @@
+"""Unit tests for Thinking Machines Tinker integration (teacher_gen, score_decision_teacher, tinker_natlang)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO / 'scripts' / 'neuralese_data'
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import score_decision_teacher as sdt  # noqa: E402
+import teacher_gen as tg  # noqa: E402
+import tinker_natlang as tn  # noqa: E402
+
+
+class _FakeFuture:
+    def __init__(self, value):
+        self._value = value
+
+    def result(self):
+        return self._value
+
+
+class _CharTokenizer:
+    """Deterministic character-level tokenizer stub for offline CPU tests."""
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [ord(ch) for ch in text]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        return ''.join(chr(int(i)) for i in ids)
+
+
+class _FakeSamplingClient:
+    def __init__(self, score_by_last_chars: dict[str, list[float]]):
+        self.score_by_last_chars = score_by_last_chars
+        self.calls: list[tuple[list[int], int | None]] = []
+
+    def compute_logprobs(self, model_input, prompt_logprobs_last_n: int | None = None):
+        ints = list(model_input.chunks[0].tokens)
+        self.calls.append((ints, prompt_logprobs_last_n))
+        n = int(prompt_logprobs_last_n or 1)
+        tail_str = ''.join(chr(t) for t in ints[-n:])
+        lps = self.score_by_last_chars[tail_str]
+        return _FakeFuture([None] * (len(ints) - len(lps)) + list(lps))
+
+
+def test_teacher_gen_recognizes_tinker_endpoint():
+    url = tn.TINKER_OAI_BASE_URL
+    assert tg.endpoint_provider(url) == 'tinker'
+    spec = SimpleNamespace(provider=None, endpoint=url, model_id=sdt.TINKER_FREE_MODEL, reasoning=None, chat_config=None)
+    assert tg.reasoning_kind(spec) == 'raw'
+
+
+def test_load_tinker_api_key_env_and_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv('TINKER_API_KEY', raising=False)
+    raw_file = tmp_path / 'tinker_raw'
+    raw_file.write_text('# comment\nsecret-key-123\n', encoding='utf-8')
+    assert sdt.load_tinker_api_key(raw_file) == 'secret-key-123'
+
+    env_file = tmp_path / 'tinker_env'
+    env_file.write_text('export TINKER_API_KEY="secret-key-456"\n', encoding='utf-8')
+    assert sdt.load_tinker_api_key(env_file) == 'secret-key-456'
+
+    monkeypatch.setenv('TINKER_API_KEY', 'env-wins-789')
+    assert sdt.load_tinker_api_key(raw_file) == 'env-wins-789'
+
+    monkeypatch.delenv('TINKER_API_KEY', raising=False)
+    with pytest.raises(FileNotFoundError):
+        sdt.load_tinker_api_key(tmp_path / 'does_not_exist')
+
+
+def test_score_rows_with_tinker_single_and_multitoken_labels():
+    tok = _CharTokenizer()
+    # Option 0 label 'A' -> logprob -0.2; Option 1 label 'BB' (2 tokens!) -> -1.0 + -1.2 = -2.2
+    client = _FakeSamplingClient({'A': [-0.2], 'BB': [-1.0, -1.2]})
+    rows = [
+        {
+            'messages': [{'role': 'user', 'content': 'Pick best action.'}],
+            'options': ['keep', 'replace'],
+        },
+        {
+            'messages': [{'role': 'user', 'content': 'Already scored.'}],
+            'options': ['yes', 'no'],
+            'probabilities': [0.8, 0.2],
+        },
+    ]
+    scored = sdt.score_rows_with_tinker(
+        rows,
+        client,
+        tok,
+        labels=['A', 'BB'],
+        temperature=1.0,
+        max_in_flight=2,
+        only_missing_probs=True,
+    )
+    assert len(scored) == 2
+    expected = torch.softmax(torch.tensor([-0.2, -2.2]), dim=0).tolist()
+    assert scored[0]['teacher_probabilities'] == pytest.approx(expected, rel=1e-5)
+    assert scored[0]['teacher_model'] == sdt.TINKER_FREE_MODEL
+    assert scored[1]['teacher_probabilities'] == pytest.approx([0.8, 0.2], rel=1e-6)
+    assert scored[1]['teacher_model'] == 'upstream_soft_probs'
+    # Only row 0 (2 options) hit Tinker; row 1 reused upstream probs.
+    assert len(client.calls) == 2
+    assert client.calls[0][1] == 1
+    assert client.calls[1][1] == 2
+
+
+def test_build_sft_datum_masks_prompt_and_teacher_reasoning():
+    tok = _CharTokenizer()
+    teacher_row = {
+        'task_id': 'task-1',
+        'source': 'teacher',
+        'messages': [{'role': 'user', 'content': 'Solve X.'}],
+        'target': {'role': 'assistant', 'content': '<think>secret chain</think>FINAL_ACT'},
+    }
+    datum, status = tn.build_sft_datum(teacher_row, tok, max_seq_len=512, train_teacher_reasoning=False)
+    assert status == 'ok' and datum is not None
+    weights = datum.loss_fn_inputs['weights'].to_torch()
+    targets = datum.loss_fn_inputs['target_tokens'].to_torch().tolist()
+    weighted_text = ''.join(chr(t) for t, w in zip(targets, weights.tolist()) if w > 0.0)
+    assert weighted_text == 'FINAL_ACT'
+
+    # Opt-in includes teacher reasoning
+    datum_all, status_all = tn.build_sft_datum(teacher_row, tok, max_seq_len=512, train_teacher_reasoning=True)
+    assert status_all == 'ok' and datum_all is not None
+    w_all = datum_all.loss_fn_inputs['weights'].to_torch()
+    t_all = datum_all.loss_fn_inputs['target_tokens'].to_torch().tolist()
+    weighted_all = ''.join(chr(t) for t, w in zip(t_all, w_all.tolist()) if w > 0.0)
+    assert '<think>secret chain</think>FINAL_ACT' in weighted_all
+
+    # Pure-think teacher row has zero action tokens -> skipped
+    pure_think = dict(teacher_row, target={'role': 'assistant', 'content': '<think>only thoughts</think>'})
+    d_none, st = tn.build_sft_datum(pure_think, tok, max_seq_len=512, train_teacher_reasoning=False)
+    assert d_none is None and st == 'teacher_reasoning_only'
+
+    # Too-long row skipped cleanly
+    d_long, st_long = tn.build_sft_datum(teacher_row, tok, max_seq_len=10)
+    assert d_long is None and st_long == 'too_long'
+
+
+def test_row_is_held_blocks_task_and_source_group():
+    excluded = frozenset({'held-task-42', 'held-group-9'})
+    assert tn.row_is_held({'task_id': 'held-task-42'}, excluded)
+    assert tn.row_is_held({'task_id': 'other', 'source_groups': ['a', 'held-group-9']}, excluded)
+    assert not tn.row_is_held({'task_id': 'train-task-1', 'source_groups': ['a']}, excluded)
+
+
+def test_build_grpo_datums_scores_timed_out_zero_and_excludes_held():
+    rollouts = [
+        # Group 1: one passing rollout, one timed-out rollout (must score 0.0 -> negative advantage!)
+        {
+            'task_id': 'train-1',
+            'group_id': 'g1',
+            'prompt_ids': [10, 11, 12],
+            'completion_ids': [20, 21],
+            'sampling_logprobs': [-0.4, -0.5],
+            'reward': 1.0,
+            'timed_out': False,
+        },
+        {
+            'task_id': 'train-1',
+            'group_id': 'g1',
+            'prompt_ids': [10, 11, 12],
+            'completion_ids': [30, 31, 32],
+            'sampling_logprobs': [-0.6, -0.7, -0.8],
+            'reward': 0.9,  # ignored because timed_out=True
+            'timed_out': True,
+        },
+        # Held rollout must be dropped
+        {
+            'task_id': 'held-99',
+            'group_id': 'g2',
+            'prompt_ids': [10, 11],
+            'completion_ids': [20],
+            'sampling_logprobs': [-0.1],
+            'reward': 1.0,
+            'timed_out': False,
+        },
+    ]
+    datums, stats = tn.build_grpo_datums(
+        rollouts,
+        excluded=frozenset({'held-99'}),
+        score_timed_out_zero=True,
+    )
+    assert stats['skipped_held'] == 1
+    assert stats['scored_timed_out_zero'] == 1
+    assert stats['groups_with_spread'] == 1
+    assert len(datums) == 2
+
+    # Pass rollout gets +1 advantage on completion tokens, 0 on prompt tokens
+    adv_pass = datums[0].loss_fn_inputs['advantages'].to_torch().tolist()
+    assert adv_pass[:2] == [0.0, 0.0]
+    assert adv_pass[2:] == pytest.approx([1.0, 1.0], rel=1e-5)
+
+    # Timed-out rollout gets -1 advantage on completion tokens
+    adv_to = datums[1].loss_fn_inputs['advantages'].to_torch().tolist()
+    assert adv_to[:2] == [0.0, 0.0]
+    assert adv_to[2:] == pytest.approx([-1.0, -1.0, -1.0], rel=1e-5)
+
+
+def test_download_external_weights_atomic_and_safe(tmp_path: Path):
+    urls = {'adapter_config.json': 'https://example/cfg', 'adapter_model.safetensors': 'https://example/w'}
+    blobs = {'https://example/cfg': b'{"r": 64}', 'https://example/w': b'WEIGHTS'}
+    recs = tn.download_external_weights(urls, tmp_path / 'out', fetch_fn=lambda u: blobs[u])
+    assert len(recs) == 2
+    assert (tmp_path / 'out' / 'adapter_config.json').read_bytes() == b'{"r": 64}'
+    assert (tmp_path / 'out' / 'adapter_model.safetensors').read_bytes() == b'WEIGHTS'
+
+    with pytest.raises(ValueError, match='unsafe'):
+        tn.download_external_weights({'../escape.bin': 'https://example/bad'}, tmp_path / 'out', fetch_fn=lambda u: b'x')
+
+
+def test_inkling2_renderer_masks_history_and_teacher_thinking():
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    row = {
+        'task_id': 'train-inkling-1',
+        'source': 'teacher',
+        'messages': [
+            {'role': 'system', 'content': 'Execute the tool.'},
+            {'role': 'user', 'content': 'First step.'},
+            {'role': 'assistant', 'content': 'OLD_ASSISTANT_TURN'},
+            {'role': 'user', 'content': 'Second step.'},
+        ],
+        'target': {
+            'role': 'assistant',
+            'reasoning_content': 'SECRET_TEACHER_THOUGHT',
+            'content': 'FINAL_ACTION_TEXT',
+        },
+    }
+    datum, status = tn.build_sft_datum(row, renderer.tokenizer, renderer=renderer, train_teacher_reasoning=False)
+    assert status == 'ok' and datum is not None
+    targets = datum.loss_fn_inputs['target_tokens'].to_torch().tolist()
+    weights = datum.loss_fn_inputs['weights'].to_torch().tolist()
+    weighted_toks = [t for t, w in zip(targets, weights) if w > 0.0]
+    weighted_text = renderer.tokenizer.decode(weighted_toks)
+    assert 'OLD_ASSISTANT_TURN' not in weighted_text
+    assert 'SECRET_TEACHER_THOUGHT' not in weighted_text
+    assert 'FINAL_ACTION_TEXT' in weighted_text
