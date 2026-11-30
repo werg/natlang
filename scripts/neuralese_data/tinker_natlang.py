@@ -196,11 +196,37 @@ def _apply_chat_ids(
     return [ord(ch) for ch in text]
 
 
+def _normalize_message_for_renderer(msg: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize Natlang custom content parts (e.g. ``{"type": "teacher_text", "text": ...}``) to OpenAI ``text``."""
+    out = dict(msg)
+    content = out.get('content')
+    if isinstance(content, list):
+        norm_parts: list[Any] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                ptype = str(part.get('type') or '')
+                if ptype in ('teacher_text', 'neuralese_text', 'input_text', 'output_text'):
+                    norm_parts.append({'type': 'text', 'text': str(part.get('text') or part.get('content') or '')})
+                else:
+                    norm_parts.append(dict(part))
+            elif isinstance(part, str):
+                norm_parts.append({'type': 'text', 'text': part})
+        out['content'] = norm_parts
+    return out
+
+
 def _normalize_target_message(target: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize a Natlang rollout target dict into a standard assistant message."""
     msg: dict[str, Any] = {'role': str(target.get('role') or 'assistant')}
     content = target.get('content')
-    msg['content'] = '' if content is None else str(content)
+    if isinstance(content, list):
+        chunks = [
+            str(p.get('text') or p.get('content') or '') if isinstance(p, Mapping) else str(p)
+            for p in content
+        ]
+        msg['content'] = ''.join(chunks)
+    else:
+        msg['content'] = '' if content is None else str(content)
     if target.get('tool_calls'):
         msg['tool_calls'] = list(target['tool_calls'])
     for rkey in ('reasoning_content', 'reasoning'):
@@ -346,12 +372,13 @@ def build_sft_datum(
     if renderer is not None:
         from tml_renderers import chat as tr_chat, tinker as tr_tinker
 
-        ml_prompt = tr_chat.MessageList.from_openai_chat_dicts(list(messages), tools=tools)
+        norm_messages = [_normalize_message_for_renderer(m) for m in messages]
+        ml_prompt = tr_chat.MessageList.from_openai_chat_dicts(norm_messages, tools=tools)
         prompt_spans, _parser = renderer.render_for_completion(ml_prompt)
         prompt_mi = tr_tinker.token_spans_to_tinker_model_input(prompt_spans)
         prompt_ids = [int(t) for chunk in prompt_mi.chunks for t in chunk.tokens]
 
-        ml_full = tr_chat.MessageList.from_openai_chat_dicts(list(messages) + [target_msg], tools=tools)
+        ml_full = tr_chat.MessageList.from_openai_chat_dicts(norm_messages + [target_msg], tools=tools)
         examples = renderer.render_for_sft(ml_full)
         if not examples:
             return None, 'renderer_empty'

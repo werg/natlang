@@ -279,3 +279,22 @@ def test_prune_old_checkpoints_keeps_newest():
     assert out == ['tinker://r/w/1', 'tinker://r/w/2']
     assert deleted == ['tinker://r/w/1', 'tinker://r/w/2']
     assert history == ['tinker://r/w/3']
+
+
+def test_inkling2_renderer_normalizes_teacher_text_content_parts():
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    row = {
+        'task_id': 'train-teacher-text-part',
+        'source': 'teacher',
+        'messages': [
+            {
+                'role': 'user',
+                'content': [{'type': 'teacher_text', 'text': 'Context from teacher span.'}],
+            },
+        ],
+        'target': {'role': 'assistant', 'content': 'SOLVED_OK'},
+    }
+    datum, status = tn.build_sft_datum(row, renderer.tokenizer, renderer=renderer)
+    assert status == 'ok' and datum is not None
