@@ -286,11 +286,18 @@ def load_rl_task_queue(
 
     excluded = load_held_exclusions(held_manifest, allow_unverified=False)
     args_stub = SimpleNamespace(
-        pool=list(pool) if pool else None,
-        held_manifest=held_manifest,
+        pool=list(pool) if pool else grpo_mod.default_pools(),
+        held_manifest=held_manifest or grpo_mod.default_held(),
+        exclude_manifest=[],
+        task_ids=None,
         exclude_family_regex=None,
+        errata=None,
+        include_unqualified=False,
+        seed=int(seed),
+        explore_order='family',
     )
-    tasks = [r for r in grpo_mod.load_tasks(args_stub) if not row_is_held(r, excluded)]
+    loaded_tasks, _excluded_count = grpo_mod.load_tasks(args_stub)
+    tasks = [r for r in loaded_tasks if not row_is_held(r, excluded)]
     rates: dict[str, Any] = {}
     if student_rates_path and Path(student_rates_path).is_file():
         rates = json.loads(Path(student_rates_path).read_text(encoding='utf-8'))
