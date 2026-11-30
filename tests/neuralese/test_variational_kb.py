@@ -495,3 +495,152 @@ def test_native_experience_projector_seed_kb_and_librarian_bayesian_merge(tmp_pa
         act_p, nb_p = parse_librarian_choice(cf['label'], nbs)
         assert act_p == 'MERGE' and nb_p is not None
 
+
+def test_empirical_log_sigma_distillation_replace_signal_and_clustered_sleep_inbox(tmp_path):
+    torch.manual_seed(31)
+    from natlang_neuralese.compiler.librarian import (
+        NatlangLibrarian,
+        build_replace_counterfactual_example,
+        format_librarian_decision_prompt,
+    )
+    from natlang_neuralese.compiler.native_query import (
+        NativeExperienceProjector,
+        distill_native_experience_projector,
+        empirical_log_sigma_from_support,
+    )
+    from natlang_neuralese.compiler.sleep_inbox import (
+        DualLearningChunk,
+        SleepInbox,
+        cluster_chunks_by_key,
+        cluster_key_alignment_loss,
+        format_reflection_prompt,
+        make_chunk_id,
+        parse_dual_learning_chunk,
+    )
+
+    # 1. Empirical support + residual log_sigma calibration trains log_sigma_head (not flat!)
+    ls_hi = empirical_log_sigma_from_support(torch.tensor([1000.0]), value_dim=16, prior_sigma=1.0, support_scale=10.0)
+    ls_lo = empirical_log_sigma_from_support(torch.tensor([1.0]), value_dim=16, prior_sigma=1.0, support_scale=10.0)
+    assert float(ls_hi.mean()) < float(ls_lo.mean()) - 1.0
+
+    proj = NativeExperienceProjector((16, 16), value_dim=16, key_dim=8, hidden_dim=32, variational=True)
+    opt = torch.optim.AdamW(proj.parameters(), lr=3e-2)
+    taps = [torch.randn(4, 3, 16), torch.randn(4, 3, 16)]
+    t_mu = torch.randn(4, 16)
+    t_key = torch.nn.functional.normalize(torch.randn(4, 8), dim=-1)
+    supports = torch.tensor([1000.0, 500.0, 2.0, 0.0])
+    s0 = distill_native_experience_projector(proj, opt, taps, t_mu, t_key, teacher_support=supports)
+    for _ in range(25):
+        s_end = distill_native_experience_projector(proj, opt, taps, t_mu, t_key, teacher_support=supports)
+    assert s0['log_sigma_loss'] > 0.0
+    assert s_end['log_sigma_loss'] < s0['log_sigma_loss'] * 0.5
+    _, pred_ls, _ = proj(taps)
+    # High-support item (index 0) must learn strictly tighter sigma than zero-support item (index 3)
+    assert float(pred_ls[0].detach().mean()) < float(pred_ls[3].detach().mean())
+
+    # 2. Live empirical negative lift propagates into Librarian prompt & heuristic REPLACE + counterfactual REPLACE
+    q_a = torch.nn.functional.normalize(torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
+    q_b = torch.nn.functional.normalize(torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
+    kb_path = tmp_path / 'replace-kb.sqlite'
+    known = frozenset({'t_bad', 't_fix', 't_c1', 't_c2', 't_c3', 't_other'})
+    with ScopedExperienceKB(kb_path, admission=HeldAdmission(known=known, excluded=frozenset()), key_dim=8, value_dim=16) as kb:
+        kb.add(ExperienceEntry(
+            record_id='bad_habit', scope='natlang:global', key=q_a, value=-torch.ones(16),
+            text='always ignore return codes from subprocess', task_ids=('t_bad',), log_sigma=torch.full((16,), -1.0),
+        ))
+        # Record 4 harmful retrievals (reward 0.0 vs baseline 0.6 -> negative ema_lift)
+        for _ in range(4):
+            kb.record_outcomes([('natlang:global', 'bad_habit')], reward=0.0, baseline_reward=0.6)
+        nbs, _ = kb.retrieve(q_a, scopes=('natlang:global',), top_k=3, threshold=0.0)
+        assert len(nbs) == 1 and nbs[0].injections == 4 and nbs[0].ema_lift is not None and nbs[0].ema_lift < -0.2
+        prompt, _ = format_librarian_decision_prompt('check subprocess.returncode and raise on failure', nbs)
+        assert 'observed_lift=' in prompt and 'HARMFUL' in prompt
+
+        lib = NatlangLibrarian(
+            kb,
+            encode_query_fn=lambda _txt: q_a,
+            encode_experience_fn=lambda _txt: (torch.ones(16), torch.full((16,), -1.5), q_a),
+            merge_sim_threshold=0.7,
+            skip_sim_threshold=0.95,
+        )
+        # Heuristic sees HARMFUL neighbor -> chooses REPLACE:0 instead of SKIP/MERGE!
+        dec = lib.propose_edit('check subprocess.returncode and raise on failure', scopes=('natlang:global',))
+        assert dec.action == 'REPLACE' and dec.target_record_id == 'bad_habit'
+
+        # Counterfactual REPLACE builder respects both sibling and guardrail scores
+        cf_rep = build_replace_counterfactual_example(
+            'check subprocess.returncode and raise on failure',
+            nbs[0],
+            [],
+            eval_candidate_fn=lambda act, nb: 0.95 if (act == 'REPLACE' and nb is not None) else 0.4,
+            eval_guardrail_fn=lambda act, nb: 0.8 if act != 'ADD_NEW' else 0.7,
+        )
+        assert cf_rep['label'] == 'REPLACE:0' and cf_rep['stale_position'] == 0
+
+        # 3. Dual Learning Chunk reflection prompt/parser + InfoNCE key alignment + Clustered Sleep Inbox
+        ref_prompt = format_reflection_prompt('Student failed test_foo', teacher_fix='Guard empty list before index 0')
+        assert 'CLUSTER_CUE:' in ref_prompt and 'Verified teacher fix' in ref_prompt
+        cue, payload = parse_dual_learning_chunk(
+            'CLUSTER_CUE: python list indexing empty guard\nLEARNING_PAYLOAD: Always check len(xs) > 0 before xs[0].'
+        )
+        assert cue == 'python list indexing empty guard'
+        assert 'len(xs) > 0' in payload
+
+        k_pred = torch.randn(4, 8, requires_grad=True)
+        k_pos = torch.nn.functional.normalize(torch.randn(4, 8), dim=-1)
+        loss_align = cluster_key_alignment_loss(k_pred, k_pos)
+        loss_align.backward()
+        assert k_pred.grad is not None and float(k_pred.grad.abs().sum()) > 0.0
+
+        inbox_path = tmp_path / 'sleep-inbox.sqlite'
+        with SleepInbox(inbox_path, key_dim=8, value_dim=16) as inbox:
+            # 2 chunks near q_a (same cluster) + 1 chunk near q_b (distinct cluster)
+            c1 = DualLearningChunk(
+                chunk_id=make_chunk_id('natlang:global', 't_c1', 'subprocess error check', 'check returncode'),
+                task_id='t_c1', scope='natlang:global', cluster_cue='subprocess error check',
+                learning_payload='always check subprocess returncode', cluster_key=q_a, reward=1.0, kind='repair',
+            )
+            c2 = DualLearningChunk(
+                chunk_id=make_chunk_id('natlang:global', 't_c2', 'subprocess nonzero exit', 'raise CalledProcessError'),
+                task_id='t_c2', scope='natlang:global', cluster_cue='subprocess nonzero exit',
+                learning_payload='pass check=True to subprocess.run',
+                cluster_key=torch.nn.functional.normalize(q_a + 0.05 * q_b, dim=-1), reward=1.0, kind='repair',
+            )
+            c3 = DualLearningChunk(
+                chunk_id=make_chunk_id('natlang:global', 't_c3', 'json schema validation', 'validate required keys'),
+                task_id='t_c3', scope='natlang:global', cluster_cue='json schema validation',
+                learning_payload='validate required keys before parsing payload', cluster_key=q_b, reward=1.0, kind='success',
+            )
+            for ch in (c1, c2, c3):
+                inbox.enqueue(ch)
+            clusters = cluster_chunks_by_key(inbox.pending_chunks(), min_sim=0.7, max_cluster_size=8)
+            assert [len(cl) for cl in clusters] == [2, 1]
+
+            consolidated = inbox.consolidate_pending(lib, scopes=('natlang:global',), min_sim=0.7)
+            assert len(consolidated) == 2
+            assert inbox.pending_chunks() == []
+            # Cluster 1 replaced bad_habit and added both cluster views into experience_views
+            assert consolidated[0]['cluster_size'] == 2 and consolidated[0]['action'] == 'REPLACE'
+            assert len(kb.get_experience_views('natlang:global', 'bad_habit')) >= 2
+
+    # 4. Phase-2 000000002-matched agentic row converter produces valid unique run_t2 rows
+    import importlib.util
+    script_path = Path(__file__).resolve().parents[2] / 'scripts' / 'neuralese_data' / 'prepare_seed_kb_reader_rows.py'
+    spec = importlib.util.spec_from_file_location('prepare_seed_kb_reader_rows', script_path)
+    assert spec and spec.loader
+    prep_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prep_mod)
+    rows = prep_mod.convert_agentic_record({
+        'source_id': 'src_abc',
+        'scope': 'agentic',
+        'group_id': 'coding/python-tools',
+        'roles': ['system', 'user', 'assistant', 'tool', 'assistant'],
+        'blocks': ['You are a coding assistant.', 'Fix foo()', 'call read_file', 'def foo(): pass', 'fixed foo()'],
+        'train_blocks': [False, False, True, False, True],
+    })
+    assert len(rows) == 2
+    assert rows[0]['source_kind'] == 'seed_kb_agentic'
+    assert rows[0]['task_id'] == 'hkb000000002:src_abc'
+    assert (rows[0]['site'], rows[0]['key']) != (rows[1]['site'], rows[1]['key'])
+
+

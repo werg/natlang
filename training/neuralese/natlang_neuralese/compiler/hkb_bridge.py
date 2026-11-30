@@ -83,6 +83,8 @@ class RetrievedExperience:
     key: torch.Tensor
     value: torch.Tensor
     log_sigma: torch.Tensor | None = None
+    injections: int = 0
+    ema_lift: float | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +354,20 @@ class ScopedExperienceKB:
                                            exclude_tasks=tuple(sorted(set(exclude_tasks))), memory_records=top_k)
         return evidence.records, scopes
 
+    def get_entry_outcome(self, scope: str, record_id: str) -> tuple[int, float | None]:
+        """Return ``(injections, ema_lift)`` from ``experience_outcomes``, or ``(0, None)`` if unobserved."""
+        if not self.kb.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='experience_outcomes'"
+        ).fetchone():
+            return 0, None
+        row = self.kb.conn.execute(
+            'SELECT injections, ema_lift FROM experience_outcomes WHERE scope=? AND record_id=?',
+            (check_scope(scope), str(record_id)),
+        ).fetchone()
+        if row is None:
+            return 0, None
+        return int(row[0] or 0), float(row[1])
+
     def retrieve(self, query_key: torch.Tensor, *, scopes, exclude_tasks=(), top_k: int = 16, threshold: float = 0.2,
                  null_mass: float = 0.1) -> tuple[list[RetrievedExperience], float]:
         """Stage A: the top-k records of ``scopes`` (tasks in ``exclude_tasks`` removed before selection) by
@@ -375,12 +391,14 @@ class ScopedExperienceKB:
             rec = found[rid]
             meta = rec.metadata[META]
             var_info = self.get_entry_variational(rec.scope, meta['record_id'])
+            inj, ema_lift = self.get_entry_outcome(rec.scope, meta['record_id'])
             hits.append(RetrievedExperience(
                 record_id=meta['record_id'], scope=rec.scope, text=meta['text'], kind=meta['kind'],
                 task_ids=tuple(rec.metadata.get(TASKS, ())), compacted_state_id=meta.get('compacted_state_id'),
                 similarity=float(q @ F.normalize(rec.key.float(), dim=-1)), weight=float(raw[i]) / denom,
                 key=records.keys[i].detach().float(), value=records.values[i].detach().float(),
-                log_sigma=None if var_info is None else var_info['log_sigma']))
+                log_sigma=None if var_info is None else var_info['log_sigma'],
+                injections=inj, ema_lift=ema_lift))
         return hits, total / denom
 
     def retrieve_unified_slots(self, query_key: torch.Tensor, *, scopes, exclude_tasks=(), max_slots: int = 16,

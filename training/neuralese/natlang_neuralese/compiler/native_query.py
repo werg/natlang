@@ -190,6 +190,37 @@ class NativeExperienceProjector(nn.Module):
         return torch.stack(ks, dim=0), torch.stack(mus, dim=0), torch.stack(lss, dim=0)
 
 
+def empirical_log_sigma_from_support(
+    support: torch.Tensor,
+    *,
+    value_dim: int,
+    prior_sigma: float = 1.0,
+    support_scale: float = 10.0,
+    residual_abs: torch.Tensor | None = None,
+    min_log_sigma: float = -6.0,
+    max_log_sigma: float = 2.0,
+) -> torch.Tensor:
+    """Derive calibrated target ``log_sigma`` from ``000000002`` consolidation ``support`` counts (and optional
+    per-dimension prediction residual), matching ``SeedKnowledgeBase``'s empirical Bayesian uncertainty formula:
+
+      ``sigma_sup = prior_sigma / sqrt(1 + max(0, support) / support_scale)``
+      ``sigma = sqrt(sigma_sup^2 + residual_abs^2)`` (when ``residual_abs`` is provided)
+    """
+    from .variational_kb import clamp_log_sigma
+    sup = support.detach().float().reshape(-1, 1).clamp_min(0.0)
+    scale = max(1e-3, float(support_scale))
+    prior = max(1e-6, float(prior_sigma))
+    var = (prior * prior) / (1.0 + sup / scale)
+    var = var.expand(-1, int(value_dim))
+    if residual_abs is not None:
+        res = residual_abs.detach().float().to(var.device)
+        if res.ndim == 1:
+            res = res.unsqueeze(0)
+        var = var + res.pow(2)
+    log_sigma = 0.5 * torch.log(var.clamp_min(1e-12))
+    return clamp_log_sigma(log_sigma, min_log_sigma=min_log_sigma, max_log_sigma=max_log_sigma)
+
+
 def distill_native_experience_projector(
     projector: NativeExperienceProjector,
     optimizer: torch.optim.Optimizer,
@@ -198,26 +229,50 @@ def distill_native_experience_projector(
     teacher_key: torch.Tensor,
     *,
     teacher_log_sigma: torch.Tensor | None = None,
+    teacher_support: torch.Tensor | None = None,
+    prior_sigma: float = 1.0,
+    support_scale: float = 10.0,
+    include_residual_sigma: bool = True,
+    log_sigma_weight: float = 0.25,
     key_weight: float = 0.5,
     clip_norm: float = 1.0,
 ) -> dict[str, float]:
     """Distill ``NativeExperienceProjector(lfm3_taps)`` directly into ``000000002``'s frozen ``writer_H`` space
-    (preserving exact compatibility with the 1,020,503 pre-embedded spatial KB records)."""
+    (preserving exact compatibility with the 1,020,503 pre-embedded spatial KB records).
+
+    When ``teacher_log_sigma`` is absent (distilling from deterministic ``000000002`` ``writer_H``), passing
+    ``teacher_support`` (consolidation support counts from ``knowledge.sqlite``) calibrates ``log_sigma_head``
+    from empirical support + detached prediction residual instead of leaving uncertainty flat."""
     from .variational_kb import kl_divergence
     optimizer.zero_grad(set_to_none=True)
     pred_mu, pred_ls, pred_key = projector(taps_batch)
     t_mu = teacher_mu.detach().float().to(pred_mu.device)
     t_key = F.normalize(teacher_key.detach().float().to(pred_key.device), dim=-1)
+    ls_loss_val = 0.0
     if teacher_log_sigma is not None and projector.variational:
         t_ls = teacher_log_sigma.detach().float().to(pred_ls.device)
         val_loss = kl_divergence(
             t_mu, t_ls, prior_mu=pred_mu, prior_log_sigma=pred_ls, reduction='mean',
         ) / float(max(1, t_mu.shape[-1]))
+        ls_loss = torch.zeros((), device=pred_mu.device, dtype=pred_mu.dtype)
     else:
         val_loss = (pred_mu - t_mu).pow(2).mean()
+        if teacher_support is not None and projector.variational and projector.log_sigma_head is not None:
+            res_abs = (pred_mu.detach() - t_mu).abs() if include_residual_sigma else None
+            target_ls = empirical_log_sigma_from_support(
+                teacher_support.to(pred_mu.device),
+                value_dim=int(t_mu.shape[-1]),
+                prior_sigma=prior_sigma,
+                support_scale=support_scale,
+                residual_abs=res_abs,
+            )
+            ls_loss = F.smooth_l1_loss(pred_ls, target_ls)
+            ls_loss_val = float(ls_loss.detach().item())
+        else:
+            ls_loss = torch.zeros((), device=pred_mu.device, dtype=pred_mu.dtype)
     cos = (pred_key * t_key).sum(dim=-1)
     key_loss = (1.0 - cos).mean()
-    loss = val_loss + float(key_weight) * key_loss
+    loss = val_loss + float(key_weight) * key_loss + float(log_sigma_weight) * ls_loss
     loss.backward()
     if clip_norm > 0:
         torch.nn.utils.clip_grad_norm_(projector.parameters(), clip_norm)
@@ -225,5 +280,7 @@ def distill_native_experience_projector(
     return {
         'loss': float(loss.detach().item()),
         'val_loss': float(val_loss.detach().item()),
+        'log_sigma_loss': ls_loss_val,
         'mean_cosine': float(cos.detach().mean().item()),
+        'mean_sigma': float(torch.exp(pred_ls.detach()).mean().item()),
     }

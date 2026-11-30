@@ -163,3 +163,19 @@ two-part **Dual Learning Chunk**:
   `SKIP / ADD_NEW / MERGE / REPLACE` updates with Bayesian product-of-Gaussians fusion and rolling `experience_views`.
 - **Catchup:** Sleep M-step updates `NativeExperienceProjector` on changing views + multi-doc superposition + `70/30`
   replay, gated by the held-out zero-shot encoder generalization check.
+
+### D. Parameter Warm-Up & Full-Signal Coverage (Implemented)
+- **Empirical-support `log_sigma` distillation (`native_query.py`):** `empirical_log_sigma_from_support` +
+  `distill_native_experience_projector(..., teacher_support=...)` calibrates `log_sigma_head` directly from
+  `knowledge.sqlite` consolidation `support` counts + detached prediction residual during Phase-2 projector distillation
+  instead of leaving uncertainty flat.
+- **`000000002`-matched Phase-2 reader alignment (`scripts/neuralese_data/prepare_seed_kb_reader_rows.py`):** extracts
+  `2,680` real `scope='agentic'` coding & tool-use rows (`SWE-smith`, `OpenThoughts-Agent`, `APIGen-MT-5k`,
+  `Dolci-Tool-Use`, `Hermes-FC`, `SWE-agent`) whose cross-peer neighbors live inside the `1M`-record `knowledge.sqlite`,
+  giving `CompiledSiteHead.kb_only_parameters()` high-SNR gradient into `000000002`'s 256-d language from Step 0.
+- **Full 4-action Librarian signal (`hkb_bridge.py`, `librarian.py`, `sleep_inbox.py`):** `RetrievedExperience` now
+  carries live `injections` & `ema_lift` from `experience_outcomes` into `format_librarian_decision_prompt` (flagging
+  negative-lift `HARMFUL` neighbors for `REPLACE`), `build_counterfactual_librarian_example` scores held-out siblings
+  plus guardrail tasks, `build_replace_counterfactual_example` adds real failed-student/outdated-entry `REPLACE` cases,
+  and `SleepInbox` (`compiler/sleep_inbox.py`) implements durable runtime `128-d cluster_key` clustering & joint
+  Librarian consolidation.

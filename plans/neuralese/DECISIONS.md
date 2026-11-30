@@ -15495,3 +15495,15 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
     distilling `(mu, log_sigma, key)` from frozen `000000002` `writer_H` into LFM3 taps) and `NatlangLibrarian`
     (`compiler/librarian.py`, `SKIP/ADD_NEW/MERGE/REPLACE` Decision-Head curation with exact Bayesian product-of-Gaussians
     `MERGE` fusion and real counterfactual sibling-lift SFT labeling).
+
+
+## 2026-11-30 11:03 CET — Owner-Approved Switch to Phase 1a (`grpo-v12-2-s64` Resumed from Step 6 on DGX + Pop Freed)
+
+- Stopped superseded `t2-v12-13x-run1.service` cleanly at Step 563 (preserving Step-400 `best-compiler-state.pt` and
+  Step-500 `learner-state.pt` on `/mnt/external/compiler-t2-20261129/t2-v12-13x-run1/`).
+- Stopped stale idle Pop held actor (`popheld-b81cefdfeb74-1795960421.service`, freeing `7.8 GiB` -> `15 MiB / 8188 MiB`
+  on Pop RTX 4060 ahead of Step-10 `held-v3`).
+- Resumed **`grpo-v12-2-s64.service`** from `state-step-00006` on the exact same strict-series pin (`pin-d1418f14d`,
+  `--slots 64`, `--max-steps 20`, `budget_gb=80`, `36.2 GB` ledger headroom, `\$0.00` cloud) to push general Natlang
+  backbone `held-v3` from `58.79%` past `>= 60%` before Phase 1b (Switchable Neuralese + Reflection LoRA) and Phase 2
+  (Frozen-Decoder Variational KB Alignment on the 1M-record `000000002` Spatial KB).

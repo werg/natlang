@@ -80,14 +80,18 @@ def librarian_choice_labels(num_neighbors: int) -> list[str]:
 
 
 def format_librarian_decision_prompt(trajectory_text: str, neighbors: list[RetrievedExperience]) -> tuple[str, list[str]]:
-    """Build a concise pure-decision prompt and candidate choice list for Decision Head v2."""
+    """Build a concise pure-decision prompt and candidate choice list for Decision Head v2.
+
+    Includes live empirical outcome telemetry (``uses``, ``observed_lift``) and Bayesian uncertainty (``sigma``)
+    for each retrieved neighbor so the Librarian has direct runtime signal to ``REPLACE`` harmful/stale entries
+    rather than blindly merging into them."""
     lines = [
         'You are curating a persistent coding Knowledge Base.',
         'Decide how the new verified lesson should update the KB given the nearest existing entries:',
         '- SKIP: redundant with existing knowledge or pure boilerplate.',
         '- ADD_NEW: genuinely new reusable fact/pattern not covered by any neighbor.',
-        '- MERGE:<i>: refines or reinforces neighbor i with complementary evidence.',
-        '- REPLACE:<i>: corrects or supersedes outdated/wrong information in neighbor i.',
+        '- MERGE:<i>: refines or reinforces a healthy neighbor i with complementary evidence.',
+        '- REPLACE:<i>: corrects or supersedes outdated, wrong, or negative-lift information in neighbor i.',
         '',
         f'New lesson:\n{trajectory_text.strip()[:1200]}',
         '',
@@ -97,7 +101,14 @@ def format_librarian_decision_prompt(trajectory_text: str, neighbors: list[Retri
         lines.append('(none)')
     else:
         for i, nb in enumerate(neighbors):
-            lines.append(f'[{i}] (sim={nb.similarity:.3f}, scope={nb.scope}, kind={nb.kind}) {nb.text.strip()[:300]}')
+            tags = [f'sim={nb.similarity:.3f}', f'scope={nb.scope}', f'kind={nb.kind}']
+            if nb.log_sigma is not None:
+                mean_sig = float(torch.exp(nb.log_sigma.detach().float()).mean().item())
+                tags.append(f'sigma={mean_sig:.2f}')
+            if nb.injections > 0 and nb.ema_lift is not None:
+                flag = ', HARMFUL' if (nb.injections >= 3 and nb.ema_lift < -0.02) else ''
+                tags.append(f'uses={nb.injections}, observed_lift={nb.ema_lift:+.3f}{flag}')
+            lines.append(f'[{i}] ({", ".join(tags)}) {nb.text.strip()[:300]}')
     return '\n'.join(lines), librarian_choice_labels(len(neighbors))
 
 
@@ -156,6 +167,9 @@ class NatlangLibrarian:
     def _heuristic_decide(self, neighbors: list[RetrievedExperience]) -> tuple[str, float]:
         if not neighbors:
             return 'ADD_NEW', 1.0
+        for i, nb in enumerate(neighbors):
+            if nb.similarity >= self.merge_sim_threshold and nb.injections >= 3 and nb.ema_lift is not None and nb.ema_lift < -0.02:
+                return f'REPLACE:{i}', float(min(1.0, max(0.5, nb.similarity)))
         top = neighbors[0]
         if top.similarity >= self.skip_sim_threshold:
             return 'SKIP', float(top.similarity)
@@ -291,21 +305,32 @@ def build_counterfactual_librarian_example(
     neighbors: list[RetrievedExperience],
     *,
     eval_candidate_fn: Callable[[str, RetrievedExperience | None], float],
+    eval_guardrail_fn: Callable[[str, RetrievedExperience | None], float] | None = None,
+    guardrail_weight: float = 0.5,
     min_gain: float = 1e-4,
 ) -> dict:
     """Label a real counterfactual Librarian training example from actual held-out sibling lift.
 
     ``eval_candidate_fn(action, neighbor) -> float`` returns held-out sibling score (higher is better, e.g., negative
     sibling CE or pass rate) for applying ``action`` (``SKIP``, ``ADD_NEW``, ``MERGE``, ``REPLACE``) to ``neighbor``.
+    Optional ``eval_guardrail_fn(action, neighbor) -> float`` scores retention on existing tasks relying on
+    ``neighbors`` so ``MERGE``/``REPLACE`` cannot overwrite unrelated useful memories.
     Produces a directly trainable Decision Head SFT row (zero synthetic toy worlds).
     """
     prompt, choices = format_librarian_decision_prompt(trajectory_text, neighbors)
-    baseline = float(eval_candidate_fn('SKIP', None))
+
+    def _combined(action: str, nb: RetrievedExperience | None) -> float:
+        s = float(eval_candidate_fn(action, nb))
+        if eval_guardrail_fn is not None:
+            s = s + float(guardrail_weight) * float(eval_guardrail_fn(action, nb))
+        return s
+
+    baseline = _combined('SKIP', None)
     scores: dict[str, float] = {'SKIP': baseline}
-    scores['ADD_NEW'] = float(eval_candidate_fn('ADD_NEW', None))
+    scores['ADD_NEW'] = _combined('ADD_NEW', None)
     for i, nb in enumerate(neighbors):
-        scores[f'MERGE:{i}'] = float(eval_candidate_fn('MERGE', nb))
-        scores[f'REPLACE:{i}'] = float(eval_candidate_fn('REPLACE', nb))
+        scores[f'MERGE:{i}'] = _combined('MERGE', nb)
+        scores[f'REPLACE:{i}'] = _combined('REPLACE', nb)
 
     best_choice = 'SKIP'
     best_score = baseline
@@ -325,3 +350,34 @@ def build_counterfactual_librarian_example(
         'lift': best_score - baseline,
         'all_scores': scores,
     }
+
+
+def build_replace_counterfactual_example(
+    verified_fix_text: str,
+    stale_neighbor: RetrievedExperience,
+    other_neighbors: list[RetrievedExperience],
+    *,
+    eval_candidate_fn: Callable[[str, RetrievedExperience | None], float],
+    eval_guardrail_fn: Callable[[str, RetrievedExperience | None], float] | None = None,
+    guardrail_weight: float = 0.5,
+    stale_position: int = 0,
+    min_gain: float = 1e-4,
+) -> dict:
+    """Build a real ``REPLACE``-eligible counterfactual example by placing a real failed-student or outdated-commit
+    entry alongside clean neighbors and scoring all 4 actions on held-out siblings + guardrails.
+
+    Unlike synthetic label flipping, the label is STILL chosen strictly by empirical held-out score — ``REPLACE``
+    only wins when deleting the stale/buggy entry genuinely beats both ``MERGE`` and ``ADD_NEW``."""
+    nbs = list(other_neighbors)
+    pos = max(0, min(int(stale_position), len(nbs)))
+    nbs.insert(pos, stale_neighbor)
+    ex = build_counterfactual_librarian_example(
+        verified_fix_text,
+        nbs,
+        eval_candidate_fn=eval_candidate_fn,
+        eval_guardrail_fn=eval_guardrail_fn,
+        guardrail_weight=guardrail_weight,
+        min_gain=min_gain,
+    )
+    ex['stale_position'] = pos
+    return ex
