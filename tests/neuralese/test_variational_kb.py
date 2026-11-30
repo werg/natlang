@@ -342,3 +342,156 @@ def test_variational_modes_1_2_3a_3b_and_cli(tmp_path):
     assert st_a['distill_loss'] == pytest.approx(st_b['distill_loss'], abs=1e-6)
     for p1, p2 in zip(w1.parameters(), w2.parameters()):
         assert torch.allclose(p1, p2, atol=1e-6)
+
+
+def test_wake_sleep_changing_views_superposition_replay_and_zero_shot(tmp_path):
+    torch.manual_seed(17)
+    engine = _dummy_engine(embed_dim=24)
+    writer = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+    opt = torch.optim.AdamW(writer.parameters(), lr=1e-2)
+
+    kb_path = tmp_path / 'sleep-kb.sqlite'
+    known = frozenset({f't{i}' for i in range(12)})
+    with ScopedExperienceKB(
+        kb_path, admission=HeldAdmission(known=known, excluded=frozenset()), key_dim=8, value_dim=16,
+    ) as kb:
+        # Admit 5 drifted entries with multiple distinct views each (cap ring buffer at 4)
+        for i in range(5):
+            k = torch.nn.functional.normalize(torch.randn(8), dim=-1)
+            v = torch.randn(16) * 0.5
+            ls = torch.full((16,), -2.0)
+            rid = f'r{i}'
+            kb.add(ExperienceEntry(
+                record_id=rid, scope='fn:code', key=k, value=v,
+                text=f'base lesson {i} about python dict handling and edge cases',
+                task_ids=(f't{i}',), log_sigma=ls,
+            ))
+            kb.update_entry_payload('fn:code', rid, new_value=v + 0.1, new_log_sigma=ls - 0.1, mark_drifted=True)
+            for j in range(5):
+                kb.add_experience_view(
+                    'fn:code', rid,
+                    f'view {j} for lesson {i} verifying empty input guard and fallback return value',
+                    task_id=f't{i + 5}', lift=0.1 * j, max_views=4,
+                )
+            assert len(kb.get_experience_views('fn:code', rid)) == 4
+
+        # Mark r0 as already reproduced so it enters the replay pool
+        kb.mark_reproduced([('fn:code', 'r0')])
+        assert len(kb.iter_replay_entries(limit=10)) == 1
+
+        from natlang_neuralese.compiler.hkb_em import (
+            ReproductionConfig,
+            eval_encoder_zero_shot_generalization,
+            reproduction_step,
+        )
+        # Run Sleep M-step with changing views, superposition, 70/30 replay, and 25% held-out zero-shot probe
+        stats = reproduction_step(
+            writer, engine, opt, kb,
+            cfg=ReproductionConfig(
+                steps=4, changing_views=True, replay_ratio=0.3, superposition_weight=0.25,
+                held_fraction=0.25, converge_tol=None, mark_after=True, seed=7,
+            ),
+        )
+        assert stats['entries'] == 3.0
+        assert stats['replay_entries'] == 1.0
+        assert stats['held_entries'] == 1.0
+        assert 'held_kl_before' in stats and 'held_kl_after' in stats
+        assert stats['final_loss'] < stats['initial_loss']
+
+        zs = eval_encoder_zero_shot_generalization(writer, engine, kb.iter_drifted_entries(only_unreproduced=False))
+        assert zs['entries'] == 5.0 and zs['held_kl'] >= 0.0
+
+
+def test_native_experience_projector_seed_kb_and_librarian_bayesian_merge(tmp_path):
+    torch.manual_seed(21)
+    from hindsight_kb.kb.base import Record
+    from hindsight_kb.kb.sqlite import SQLiteKB
+    from natlang_neuralese.compiler.hkb_bridge import SeedKnowledgeBase
+    from natlang_neuralese.compiler.librarian import (
+        NatlangLibrarian,
+        bayesian_merge_gaussians,
+        build_counterfactual_librarian_example,
+        parse_librarian_choice,
+    )
+    from natlang_neuralese.compiler.native_query import (
+        NativeExperienceProjector,
+        distill_native_experience_projector,
+    )
+
+    # 1. NativeExperienceProjector distills cleanly into 000000002's (mu, log_sigma, key) space
+    proj = NativeExperienceProjector((16, 16), value_dim=16, key_dim=8, hidden_dim=32, variational=True)
+    opt = torch.optim.AdamW(proj.parameters(), lr=3e-2)
+    taps = [torch.randn(4, 5, 16), torch.randn(4, 5, 16)]
+    t_mu = torch.randn(4, 16)
+    t_key = torch.nn.functional.normalize(torch.randn(4, 8), dim=-1)
+    t_ls = torch.full((4, 16), -1.5)
+    first = distill_native_experience_projector(proj, opt, taps, t_mu, t_key, teacher_log_sigma=t_ls)
+    for _ in range(15):
+        last = distill_native_experience_projector(proj, opt, taps, t_mu, t_key, teacher_log_sigma=t_ls)
+    assert last['loss'] < first['loss'] * 0.5
+    assert last['mean_cosine'] > 0.8
+    ks_b, mus_b, lss_b = proj.forward_blocks([taps[0][:1], taps[1][:1]], max_slots=3)
+    assert ks_b.shape == (3, 8) and mus_b.shape == (3, 16) and lss_b.shape == (3, 16)
+
+    # 2. SeedKnowledgeBase derives tighter empirical uncertainty for high-support 000000002 records
+    seed_path = tmp_path / 'seed-000000002.sqlite'
+    raw_kb = SQLiteKB(seed_path, 8, 16, index='exact')
+    q_dir = torch.nn.functional.normalize(torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
+    raw_kb.upsert([
+        Record(1, q_dir, torch.ones(16), scope='agentic', metadata={'tier': 'consolidated'}),
+        Record(2, torch.nn.functional.normalize(q_dir + 0.05 * torch.randn(8), dim=-1), -torch.ones(16), scope='agentic', metadata={}),
+    ])
+    raw_kb.conn.execute('UPDATE records SET support=1000 WHERE id=1')
+    raw_kb.conn.execute('UPDATE records SET support=1 WHERE id=2')
+    raw_kb.conn.commit()
+    raw_kb.close()
+
+    with SeedKnowledgeBase(seed_path, scopes=('agentic',), key_dim=8, value_dim=16, index='exact') as skb:
+        sz, sk, sw, sv, sls = skb.retrieve_variational_slots(q_dir, max_slots=2, prior_sigma=1.0, support_scale=10.0)
+        assert int(sv.sum()) == 2
+        # High-support record (support=1000) must have strictly tighter sigma than low-support record (support=1)
+        assert float(sls[0, 0].mean()) < float(sls[0, 1].mean()) - 1.0
+
+    # 3. NatlangLibrarian Bayesian MERGE shrinks variance and counterfactual builder labels best edit
+    mu_m, ls_m = bayesian_merge_gaussians(
+        torch.zeros(16), torch.full((16,), -1.0),
+        torch.ones(16), torch.full((16,), -1.0),
+    )
+    assert torch.allclose(mu_m, torch.full((16,), 0.5), atol=1e-5)
+    assert float(ls_m.mean()) < -1.0 - 0.3  # variance halved -> log_sigma drops by 0.5*ln(2) ≈ 0.3466
+
+    lib_kb_path = tmp_path / 'librarian.sqlite'
+    with ScopedExperienceKB(
+        lib_kb_path, admission=HeldAdmission(known=frozenset({'t1', 't2', 't3'}), excluded=frozenset()),
+        key_dim=8, value_dim=16,
+    ) as lkb:
+        lib = NatlangLibrarian(
+            lkb,
+            encode_query_fn=lambda _txt: q_dir,
+            encode_experience_fn=lambda _txt: (torch.ones(16), torch.full((16,), -1.0), q_dir),
+            merge_sim_threshold=0.7,
+            skip_sim_threshold=0.999,
+        )
+        d1 = lib.propose_edit('always close sqlite connections in finally', scopes=('natlang:global',))
+        assert d1.action == 'ADD_NEW'
+        r1 = lib.apply_edit(d1, task_id='t1', scope='natlang:global', lift=0.2)
+        assert r1['action'] == 'ADD_NEW'
+
+        # Second similar lesson triggers MERGE and strictly shrinks posterior sigma
+        d2 = lib.propose_edit('use context manager for sqlite cleanup', scopes=('natlang:global',), decide_fn=lambda _p, _c: ('MERGE:0', 0.9))
+        assert d2.action == 'MERGE' and d2.target_record_id == r1['record_id']
+        r2 = lib.apply_edit(d2, task_id='t2', scope='natlang:global', lift=0.3)
+        assert r2['action'] == 'MERGE'
+        assert r2['mean_sigma'] < math.exp(-1.0)
+        assert len(lkb.get_experience_views('natlang:global', r1['record_id'])) == 2
+
+        # Counterfactual SFT example labels MERGE:0 when it produces the highest held-out sibling score
+        nbs, _ = lkb.retrieve(q_dir, scopes=('natlang:global',), top_k=3, threshold=0.0)
+        cf = build_counterfactual_librarian_example(
+            'another sqlite cleanup tip', nbs,
+            eval_candidate_fn=lambda act, nb: 0.9 if (act == 'MERGE' and nb is not None) else 0.2,
+        )
+        assert cf['label'] == 'MERGE:0' and cf['lift'] == pytest.approx(0.7)
+        act_p, nb_p = parse_librarian_choice(cf['label'], nbs)
+        assert act_p == 'MERGE' and nb_p is not None
+

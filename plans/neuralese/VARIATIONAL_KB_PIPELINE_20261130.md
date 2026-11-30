@@ -69,7 +69,39 @@ Two complementary RL primitives in `hkb_em.py` + `scripts/neuralese_data/train_k
 
 ---
 
-## 3. Revised 4-Pillar Execution Sequence (DGX + Pop, `\$0.00` Cloud)
+## 3. Pre-Embedded `000000002` Spatial KB Reuse, Upgraded Wake-Sleep & Natlang Librarian
+
+- **Direct Reuse of the `7.57 GB`, `1,020,503`-Record `000000002` Spatial KB:**
+  - Extracted and SHA-256 verified to `/mnt/external/hindsight-kb-000000002/knowledge.sqlite` (`1,020,503` pre-embedded
+    `key_dim=128` / `value_dim=256` records across `87,888` sources in scope `agentic`, with pre-built `256`-cell IVF
+    index and consolidation `support` counts, `record_tasks=[]` -> zero Natlang `held-v3/v2` leakage).
+  - `SeedKnowledgeBase` (`hkb_bridge.py`) reads this pre-embedded DB read-only via its IVF index and derives empirical
+    Bayesian uncertainty `sigma(support) = prior_sigma / sqrt(1 + support / support_scale)` directly from consolidation
+    counts.
+  - `run_t2.py train --kb-only --freeze-writer --seed-kb /mnt/external/hindsight-kb-000000002/knowledge.sqlite` locks
+    `000000002`'s decoder-agnostic 256-d value space and aligns LFM3's reader bridge (`CompiledSiteHead.kb_only_parameters()`)
+    directly to all `1,020,503` existing spatial vectors — zero re-encoding, zero cold start.
+- **Native LFM3 Writer & Query Projectors (`native_query.py`):**
+  - `NativeQueryProjector` (`nqp-v12`, already distilled from `000000002` `query_Q.pt`) + mirror
+    `NativeExperienceProjector` (distilled from frozen `000000002` `writer_H.pt` into `(mu, log_sigma, key)`) retire the
+    separate 0.6B `pplx` encoder once distilled, keeping everything inside LFM3-1.7B's own taps.
+- **Upgraded Wake-Sleep M-Step (`hkb_bridge.py`, `hkb_em.py`):**
+  - Rolling `experience_views` ring buffer (up to 8 positive-lift distinct-task views per entry), changing-view &
+    span-crop sampling, multi-doc `superposition_reproduction_loss`, `70/30` replay mix of converged entries, precision-
+    weighted importance, convergence threshold gating, and `eval_encoder_zero_shot_generalization` on held-out drifted
+    entries.
+- **Natlang Librarian Composed with the Mode-P Compiler (`compiler/librarian.py`):**
+  - Couples cleanly with `PerCallNeuralHKBCompiler` via the shared `000000002` variational space `Z = [z_site, z_kb, null]`:
+    1. Fast index retrieves top-5 nearest neighbors; Decision Head v2 chooses `SKIP | ADD_NEW | MERGE:<i> | REPLACE:<i>`
+       (bootstrapped via `build_counterfactual_librarian_example` from real held-out sibling lift).
+    2. `MERGE` applies exact closed-form Bayesian product-of-Gaussians fusion (`bayesian_merge_gaussians`), automatically
+       tightening `sigma` and raising precision-gate confidence as consistent evidence accumulates.
+    3. Runtime chooses either pure local-context KB updates (`adapter=False`, Mode-P `.nzs` state residual only, works
+       across all 4 engines) or full compiled-site + KB specialization (`adapter=True`, `.nzs` + `B·C·A` core).
+
+---
+
+## 4. Revised 4-Pillar Execution Sequence (DGX + Pop, `\$0.00` Cloud)
 
 1. **Finish `t2-v12-13x-run1` diagnostic baseline (running on DGX now):** Reach Step 600–800 (or early-stop), capture
    deterministic baseline numbers & `best-compiler-state.pt`.
@@ -79,12 +111,15 @@ Two complementary RL primitives in `hkb_em.py` + `scripts/neuralese_data/train_k
 3. **Pillar 2 — Switchable Neuralese Extraction/Compaction LoRA (`~64 MB` rank-32):** Train on
    `natlang-operator-rows-20261117-v1` with whole-graph consumer gradients targeting multi-doc `extract` (where `v12`
    lags inline text by `-0.35` to `-0.43` nats) and MCQ `compact-params`, targeting `20/20` sources beating inline.
-4. **Pillar 3 — Frozen-Decoder Variational KB-Only Learning (NEW primary lever for coding know-how):**
-   - **Stage 1:** Launch `t2-v12-var-kb-only-sft1` (`run_t2.py train --kb-only --variational-kb --kb-kl-beta 1e-3
-     --kb-free-bits 0.5`) on the multi-round + teacher-action coding dataset with the Step-10/15 backbone frozen;
-     verify `shuffled_kb - joint > 0` and `base - joint > 0` on unseen coding sites (`ablation.jsonl`).
-   - **Stage 2:** Populate `ScopedExperienceKB` with variational `(mu, log_sigma, key)` entries, run forward-only
-     variational GRPO (`train_kb_only_rl.py`) + variational wake-sleep writer reproduction on coding tasks, and verify
-     paired `held-v3` lift with the decoder 100% frozen.
+4. **Pillar 3 — Frozen-Decoder Variational KB-Only Coding Pipeline (Direct `000000002` 1M-Record Reuse + Librarian):**
+   - **Stage 1A (Reader Alignment on 1M-Record Spatial KB):** `run_t2.py train --kb-only --variational-kb --freeze-writer
+     --seed-kb /mnt/external/hindsight-kb-000000002/knowledge.sqlite` on the frozen Step-10/15 backbone — aligning
+     LFM3's local-context reader directly to all `1,020,503` pre-embedded spatial vectors + distilling
+     `NativeExperienceProjector` from frozen `000000002` `writer_H`.
+   - **Stage 1B (Counterfactual Librarian Warm-Start):** Label real `(top-5 neighbors, trajectory -> SKIP/ADD/MERGE/REPLACE)`
+     edits by sibling CE lift and warm-start Decision Head v2 + `NatlangLibrarian`.
+   - **Stage 2 (Wake-Sleep Variational KB-Only RL):** Run forward-only variational GRPO (`train_kb_only_rl.py`) +
+     Bayesian Librarian merges during Wake, and changing-view + superposition + replay catchup during Sleep, measuring
+     paired `held-v3` lift with the 1.7B decoder 100% frozen.
 5. **Pillar 4 — Switchable Decision Head + 4-Engine Serving Parity:** Already proven (`v2` beats `LiquidAI/d1-2B` in 1
    pass, auto-discovered across all 4 engines); re-calibrate/distill onto the final Step-15 backbone when promoted.

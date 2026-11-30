@@ -551,8 +551,37 @@ def mean_site_cosine(encoded_slots: dict) -> float | None:
     return float(gram[off].mean())
 
 
+def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slots: int = 4, prior_sigma: float = 1.0,
+                         device: torch.device | str = 'cpu') -> dict:
+    """Retrieve pre-embedded 000000002 spatial slots from ``seed_kb`` and prepend them to ``kb_args``."""
+    if seed_kb is None or writer is None or int(max_slots) <= 0:
+        return kb_args
+    query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    with torch.no_grad():
+        q_vec = writer.encode_query_texts(engine, [query_text])[0]
+        sz, sk, sw, sv, sls = seed_kb.retrieve_variational_slots(
+            q_vec, exclude_tasks=(str(row.get('task_id', '')),),
+            max_slots=int(max_slots), device=device, prior_sigma=prior_sigma,
+        )
+    if not bool(sv.any()):
+        return kb_args
+    if not kb_args or kb_args.get('z_kb') is None or kb_args['z_kb'].shape[1] == 0:
+        return {'z_kb': sz, 'k_kb': sk, 'w_kb': sw, 'kb_valid': sv, 'log_sigma_kb': sls}
+    merged = {
+        'z_kb': torch.cat([sz, kb_args['z_kb'].to(device)], dim=1),
+        'k_kb': torch.cat([sk, kb_args['k_kb'].to(device)], dim=1),
+        'w_kb': torch.cat([sw, kb_args['w_kb'].to(device)], dim=1),
+        'kb_valid': torch.cat([sv, kb_args['kb_valid'].to(device)], dim=1),
+    }
+    if kb_args.get('log_sigma_kb') is not None:
+        merged['log_sigma_kb'] = torch.cat([sls, kb_args['log_sigma_kb'].to(device)], dim=1)
+    else:
+        merged['log_sigma_kb'] = torch.cat([sls, torch.full_like(kb_args['z_kb'].to(device), -2.0)], dim=1)
+    return merged
+
+
 def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_module=None, writer=None, peer_pool=(),
-             seed=0, index=None, k_pos=2, k_neg=2):
+             seed=0, index=None, k_pos=2, k_neg=2, seed_kb=None, seed_kb_slots=4):
     """Mean dev CE per arm, overall, by ``source_kind`` and token-weighted.
 
     - ``base``: the text state with a zero core (the uncompiled call); ``joint``: the full compiled stack;
@@ -613,6 +642,14 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                     kb[row['key']] = tup
                     z, k, w, v = tup
                     kb_args_of[row['key']] = {'z_kb': z, 'k_kb': k, 'w_kb': w, 'kb_valid': v}
+                if seed_kb is not None:
+                    dev_kb = next(head.parameters()).device
+                    kb_args_of[row['key']] = _merge_seed_kb_slots(
+                        seed_kb, writer, engine, row, kb_args_of[row['key']],
+                        max_slots=int(seed_kb_slots),
+                        prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
+                        device=dev_kb,
+                    )
                 peers[row['key']] = frozenset(chosen)
         # the site-blind core: adapter-only cores of every dev row, averaged
         cores = [head(init_block_values(sites.block(row)), kv=False, apply_dropout=False,
@@ -909,12 +946,18 @@ def _em_entry_drift_and_repro(
                         new_log_sigma=(None if ls_opt is None else ls_opt.detach().cpu()),
                         mark_drifted=True,
                     )
+                    # Log positive-lift support task views into the rolling changing-view buffer for M-step catchup
+                    for sr in sup_rows:
+                        em_kb.add_experience_view(
+                            scope, rid, _experience_summary(sr['header'], sr['target']),
+                            task_id=str(sr['task_id']), lift=e_query_gain,
+                        )
                     e_accepted = True
                     e_drift_norm = float(upd['drift_norm'])
 
-    # M-step: backprop reproduction loss directly into the single main MasterAdamW step.
+    # M-step: backprop changing-view + replay + superposition reproduction loss directly into the single MasterAdamW.
     r_loss, repro_pairs, r_stats = reproduction_loss(
-        writer, engine, em_kb, key_weight=float(repro_key_weight),
+        writer, engine, em_kb, key_weight=float(repro_key_weight), rng=rng,
     )
     if r_loss is not None and float(repro_weight) > 0.0:
         (float(repro_weight) * r_loss).backward()
@@ -1061,6 +1104,24 @@ def train(args):
     elif kb_only:
         raise ValueError('--kb-only requires --live-kb')
 
+    freeze_writer = bool(getattr(args, 'freeze_writer', False))
+    if writer is not None and freeze_writer:
+        for p in writer.parameters():
+            p.requires_grad_(False)
+        writer.eval()
+
+    seed_kb = None
+    seed_kb_path = getattr(args, 'seed_kb', None)
+    if seed_kb_path is not None:
+        from .hkb_bridge import SeedKnowledgeBase
+        seed_kb = SeedKnowledgeBase(
+            seed_kb_path,
+            scopes=tuple(getattr(args, 'seed_kb_scopes', None) or ('agentic',)),
+            key_dim=config.key_dim,
+            value_dim=config.value_dim,
+            index=str(getattr(args, 'seed_kb_index', 'ivf')),
+        )
+
     # Dual-LR optimizer groups: fresh head/H_val at --lr (2e-4), warm-started 000000002 H_key/Q at --warm-lr (2e-5), basis at --basis-lr
     if kb_only:
         for p in head.parameters():
@@ -1073,7 +1134,7 @@ def train(args):
         param_groups = [{'params': list(head.parameters()), 'lr': args.lr, 'base_lr': args.lr, 'name': 'head'}]
     if basis_module is not None:
         param_groups.append({'params': list(basis_module.parameters()), 'lr': args.basis_lr, 'base_lr': args.basis_lr, 'name': 'basis'})
-    if writer is not None:
+    if writer is not None and not freeze_writer:
         fresh_w = writer.fresh_parameters()
         warm_w = writer.warm_parameters()
         if fresh_w:
@@ -1177,8 +1238,9 @@ def train(args):
     if distill_manifest:
         distill_items = json.loads(Path(distill_manifest).read_text(encoding='utf-8'))
 
+    seed_kb_slots = int(getattr(args, 'seed_kb_slots', 4) or 0)
     abl_args = dict(basis_module=basis_module, writer=writer, peer_pool=train_rows, seed=args.seed, index=index,
-                    k_pos=args.kb_pos, k_neg=args.kb_neg)
+                    k_pos=args.kb_pos, k_neg=args.kb_neg, seed_kb=seed_kb, seed_kb_slots=seed_kb_slots)
     if step == 0 and not resumed and dev_rows:
         result = ablation(engine, head, sites, dev_rows, adapter_id, 0, dev_rows, **abl_args)
         abl.write(json.dumps(result) + '\n'); abl.flush()
@@ -1246,6 +1308,12 @@ def train(args):
                         null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
                     )
                     kb_args = {'z_kb': z_kb, 'k_kb': k_kb, 'w_kb': w_kb, 'kb_valid': v_kb}
+                if seed_kb is not None and not null_step:
+                    kb_args = _merge_seed_kb_slots(
+                        seed_kb, writer, engine, row, kb_args,
+                        max_slots=seed_kb_slots, prior_sigma=float(config.kb_prior_sigma),
+                        device=args.device,
+                    )
             # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader so z_kb -> Mode-P
             # header position state residuals (state_out + H_val) cannot be bypassed by a global adapter shortcut.
             losses.append(site_loss(
@@ -1332,7 +1400,7 @@ def train(args):
 
         em_report = None
         em_repro_pairs: list[tuple[str, str]] = []
-        if em_kb is not None and em_every > 0 and (step + 1) >= em_start_step and (step + 1) % em_every == 0:
+        if em_kb is not None and not freeze_writer and em_every > 0 and (step + 1) >= em_start_step and (step + 1) % em_every == 0:
             em_report, em_repro_pairs = _em_entry_drift_and_repro(
                 engine, head, writer, em_kb, sites, em_peer_clusters,
                 adapter_id=adapter_id, basis_module=basis_module, rng=rng,
@@ -1589,6 +1657,16 @@ def main(argv=None):
                    help='Use Plackett-Luce stochastic top-k retrieval from KbIndex during training/RL exploration')
     t.add_argument('--kb-only', action=argparse.BooleanOptionalAction, default=False,
                    help='Frozen-decoder KB-only learning: freezes HeaderEncoder, AdapterReader, and basis so all gains flow through the variational KB channel')
+    t.add_argument('--freeze-writer', action=argparse.BooleanOptionalAction, default=False,
+                   help='Keep warm-started 000000002 writer_H / value_head / query_Q frozen so LFM3 aligns directly to the 1,020,503 pre-embedded spatial KB records')
+    t.add_argument('--seed-kb', type=Path, default=None,
+                   help='Optional pre-embedded 000000002 Hindsight-KB SQLite database (knowledge.sqlite)')
+    t.add_argument('--seed-kb-scopes', nargs='+', default=['agentic'],
+                   help='Scopes queried from --seed-kb (default: agentic)')
+    t.add_argument('--seed-kb-slots', type=int, default=4,
+                   help='Number of pre-embedded spatial slots retrieved per call from --seed-kb')
+    t.add_argument('--seed-kb-index', choices=('ivf', 'exact'), default='ivf',
+                   help='Index backend used by --seed-kb (default: ivf for the 1M-record 000000002 DB)')
     t.add_argument('--writer-backend', choices=('pplx', 'embed'), default='pplx',
                    help='pplx: hindsight-kb PPLXBlockEncoder H/Q warm-started from 000000002 (Stage C); embed: CPU unit-test stand-in')
     t.add_argument('--warmstart-dir', type=Path, default=None, help='directory containing writer_H.pt and query_Q.pt from extract_lfm3_warmstart.py')

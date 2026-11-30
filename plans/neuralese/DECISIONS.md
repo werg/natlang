@@ -15481,3 +15481,17 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
   2. Resume `grpo-v12-2` (`state-step-00006`, `--slots 64`) -> Steps 10–15 + Pop `held-v3` to lock in a `>= 60%` general Natlang decoder.
   3. Train dedicated ~64 MB Switchable Neuralese Extraction/Compaction LoRA (`20/20` operator sources beating inline text).
   4. Launch **Frozen-Decoder Variational KB-Only SFT (`run_t2.py train --kb-only --variational-kb`)** followed by **Forward-Only Variational KB-Only GRPO (`train_kb_only_rl.py`)** + paired `held-v3` evaluation on the frozen decoder.
+- **Direct Reuse of the `7.57 GB`, `1,020,503`-Record `000000002` Spatial KB + Wake-Sleep M-Step Upgrades + `NativeExperienceProjector` + `NatlangLibrarian`:**
+  - Extracted and SHA-256 verified `/mnt/external/hindsight-kb-000000002/knowledge.sqlite` (`7,574,896,640` bytes,
+    `a5cf6c49...`, `1,020,503` pre-embedded `128-d` key / `256-d` value records across `87,888` sources in scope
+    `agentic`, pre-built `256`-cell IVF index, `record_tasks=[]` -> zero Natlang `held-v3/v2` leakage).
+  - Added `SeedKnowledgeBase` (`hkb_bridge.py`, empirical Bayesian `log_sigma` from consolidation `support` counts),
+    `--seed-kb` + `--freeze-writer` (`run_t2.py`, keeping `000000002`'s decoder-agnostic 256-d value space locked while
+    LFM3's reader bridge aligns directly to all 1M records), and `seed_kb` support in `PerCallNeuralHKBCompiler`.
+  - Upgraded Wake-Sleep M-step (`hkb_bridge.py`, `hkb_em.py`): rolling `experience_views` ring buffer (up to 8 views),
+    changing-view + span-crop sampling, multi-doc `superposition_reproduction_loss`, `70/30` replay mix, precision-weighted
+    importance, convergence tolerance gating, and `eval_encoder_zero_shot_generalization` on held-out drifted entries.
+  - Added `NativeExperienceProjector` + `distill_native_experience_projector` (`native_query.py`, mirror of `nqp-v12`
+    distilling `(mu, log_sigma, key)` from frozen `000000002` `writer_H` into LFM3 taps) and `NatlangLibrarian`
+    (`compiler/librarian.py`, `SKIP/ADD_NEW/MERGE/REPLACE` Decision-Head curation with exact Bayesian product-of-Gaussians
+    `MERGE` fusion and real counterfactual sibling-lift SFT labeling).

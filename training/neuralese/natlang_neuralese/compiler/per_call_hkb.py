@@ -48,9 +48,9 @@ class PerCallNeuralHKBCompiler:
     """One-pass call-entry compiler: header + retrieved experience + scope cores, cached by provenance key."""
 
     def __init__(self, engine, head: CompiledSiteHead, *, adapter_id: str, release_root: str | Path,
-                 writer=None, scoped_kb=None, basis_module: LearnedBankBasis | None = None,
+                 writer=None, scoped_kb=None, seed_kb=None, basis_module: LearnedBankBasis | None = None,
                  native_query_projector=None):
-        if scoped_kb is not None and writer is None and native_query_projector is None:
+        if (scoped_kb is not None or seed_kb is not None) and writer is None and native_query_projector is None:
             raise ValueError('retrieval needs either a writer or a native_query_projector for the experience KB')
         self.engine = engine
         self.head = head.eval()
@@ -60,6 +60,7 @@ class PerCallNeuralHKBCompiler:
         self.writer = writer.eval() if writer is not None else None
         self.native_query_projector = native_query_projector.eval() if native_query_projector is not None else None
         self.scoped_kb = scoped_kb
+        self.seed_kb = seed_kb
         self.basis_module = basis_module
         self._cache: dict[str, dict] = {}
 
@@ -81,7 +82,7 @@ class PerCallNeuralHKBCompiler:
         init_block = self.engine.store.get_native_state(state_id).block
         z_kb = k_kb = w_kb = kb_valid = log_sigma_kb = None
         kb_hits = 0
-        if self.scoped_kb is not None and req.scopes:
+        if (self.scoped_kb is not None and req.scopes) or self.seed_kb is not None:
             if self.native_query_projector is not None:
                 if getattr(self.native_query_projector, 'tap_source', 'state') != 'state':
                     raise ValueError(
@@ -99,16 +100,32 @@ class PerCallNeuralHKBCompiler:
                 q_vec = self.native_query_projector(taps)[0].detach().cpu()
             else:
                 q_vec = self.writer.encode_query_texts(self.engine, [req.query_text or req.header])[0].detach().cpu()
-            if hasattr(self.scoped_kb, 'retrieve_variational_slots') and bool(getattr(self.head.config, 'variational_kb', False)):
-                z_kb, k_kb, w_kb, kb_valid, log_sigma_kb = self.scoped_kb.retrieve_variational_slots(
-                    q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
-                    normalize=False,
+            z_parts, k_parts, w_parts, v_parts, ls_parts = [], [], [], [], []
+            if self.seed_kb is not None:
+                sz, sk, sw, sv, sls = self.seed_kb.retrieve_variational_slots(
+                    q_vec, exclude_tasks=tuple(req.exclude_tasks), max_slots=req.max_kb_slots,
                 )
-            else:
-                z_kb, k_kb, w_kb, kb_valid = self.scoped_kb.retrieve_unified_slots(
-                    q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
-                    normalize=False)
-            kb_hits = int(kb_valid.sum().item())
+                z_parts.append(sz); k_parts.append(sk); w_parts.append(sw); v_parts.append(sv); ls_parts.append(sls)
+            if self.scoped_kb is not None and req.scopes:
+                if hasattr(self.scoped_kb, 'retrieve_variational_slots') and bool(getattr(self.head.config, 'variational_kb', False)):
+                    lz, lk, lw, lv, lls = self.scoped_kb.retrieve_variational_slots(
+                        q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
+                        normalize=False,
+                    )
+                    z_parts.append(lz); k_parts.append(lk); w_parts.append(lw); v_parts.append(lv); ls_parts.append(lls)
+                else:
+                    lz, lk, lw, lv = self.scoped_kb.retrieve_unified_slots(
+                        q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
+                        normalize=False)
+                    z_parts.append(lz); k_parts.append(lk); w_parts.append(lw); v_parts.append(lv)
+                    ls_parts.append(torch.full_like(lz, -2.0))
+            if z_parts:
+                z_kb = torch.cat(z_parts, dim=1)
+                k_kb = torch.cat(k_parts, dim=1)
+                w_kb = torch.cat(w_parts, dim=1)
+                kb_valid = torch.cat(v_parts, dim=1)
+                log_sigma_kb = torch.cat(ls_parts, dim=1) if bool(getattr(self.head.config, 'variational_kb', False)) or self.seed_kb is not None else None
+                kb_hits = int(kb_valid.sum().item())
         extra_cores = None
         scope_writes: list[str] = []
         if req.scope_headers:

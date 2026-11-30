@@ -294,32 +294,123 @@ class ReproductionConfig:
     max_tokens: int = 128
     converge_tol: float | None = None
     mark_after: bool = True
+    changing_views: bool = True
+    span_drop_prob: float = 0.25
+    replay_ratio: float = 0.3
+    superposition_weight: float = 0.25
+    superposition_pairs: int = 2
+    held_fraction: float = 0.0
+    seed: int = 0
 
 
-def reproduction_loss(
+def _sample_changing_view(entry: dict, rng, *, span_drop_prob: float = 0.25) -> str:
+    """Draw a changing view from an entry's rolling ``views`` buffer (with optional span cropping / 2-view mix)."""
+    views = [str(v).strip() for v in (entry.get('views') or ()) if str(v).strip()]
+    if not views:
+        views = [str(entry.get('text') or '').strip()]
+    if len(views) == 1:
+        chosen = views[0]
+    elif rng.random() < 0.35:
+        v1, v2 = rng.sample(views, 2)
+        chosen = f'{v1}\n\n{v2}'
+    else:
+        chosen = rng.choice(views)
+    words = chosen.split()
+    if float(span_drop_prob) > 0.0 and len(words) >= 12 and rng.random() < float(span_drop_prob):
+        keep = max(8, int(len(words) * rng.uniform(0.65, 0.9)))
+        start = rng.randint(0, len(words) - keep)
+        chosen = ' '.join(words[start:start + keep])
+    return chosen
+
+
+def superposition_reproduction_loss(
     writer,
     engine,
-    kb,
+    entries: list[dict],
     *,
-    scope: str | None = None,
-    only_unreproduced: bool = True,
+    rng=None,
+    pairs_count: int = 2,
+    key_weight: float = 0.5,
+    max_tokens: int = 256,
+) -> torch.Tensor | None:
+    """Multi-doc superposition M-step term: concatenate 2 distinct entries' changing views into one combined document,
+    run multi-block encoding, and match each entry's target ``(mu, log_sigma, key)`` to its best-matching output slot.
+
+    Directly trains the encoder to pack multiple facts cleanly into separate/superposed memory blocks from one
+    realistic multi-fact document (code file, PR diff, or multi-turn trace).
+    """
+    import random as _rnd
+    if len(entries) < 2 or int(pairs_count) <= 0:
+        return None
+    if not hasattr(writer, 'encode_experience_blocks_distribution'):
+        return None
+    r = rng if rng is not None else _rnd.Random(0)
+    device = next(writer.parameters()).device
+    has_var = bool(getattr(writer, 'variational', False))
+    from .variational_kb import kl_divergence
+
+    pair_losses = []
+    n_pairs = min(int(pairs_count), len(entries) // 2)
+    idxs = list(range(len(entries)))
+    r.shuffle(idxs)
+    for p_i in range(n_pairs):
+        ea = entries[idxs[2 * p_i]]
+        eb = entries[idxs[2 * p_i + 1]]
+        va = _sample_changing_view(ea, r, span_drop_prob=0.15)
+        vb = _sample_changing_view(eb, r, span_drop_prob=0.15)
+        combined = f'{va}\n\n---\n\n{vb}'
+        blocks = writer.encode_experience_blocks_distribution(engine, [combined], max_tokens=max_tokens, max_slots=8)
+        ks, mus, lss = blocks[0]  # [M, Dk], [M, Dv], [M, Dv]
+        if ks.shape[0] == 0:
+            continue
+        k_norm = F.normalize(ks.float(), dim=-1)
+        for target_e in (ea, eb):
+            tk = F.normalize(target_e['key'].to(device=device, dtype=torch.float32), dim=-1)
+            tz = target_e['value'].to(device=device, dtype=torch.float32)
+            sims = k_norm @ tk  # [M]
+            best_idx = int(torch.argmax(sims).item())
+            key_err = 1.0 - sims[best_idx]
+            if has_var and target_e.get('log_sigma') is not None:
+                tls = target_e['log_sigma'].to(device=device, dtype=torch.float32)
+                val_err = kl_divergence(
+                    tz.unsqueeze(0), tls.unsqueeze(0),
+                    prior_mu=mus[best_idx:best_idx + 1],
+                    prior_log_sigma=lss[best_idx:best_idx + 1],
+                    reduction='none',
+                ).squeeze(0) / float(max(1, tz.shape[-1]))
+            else:
+                val_err = (mus[best_idx] - tz).pow(2).mean()
+            pair_losses.append(val_err + float(key_weight) * key_err)
+    return torch.stack(pair_losses, dim=0).mean() if pair_losses else None
+
+
+def _entry_repro_weights(entries: list[dict], device: torch.device) -> torch.Tensor:
+    """Precision-aware entry weighting: ``strength * mean_precision`` so battle-tested low-variance entries
+    carry higher weight in Wake-Sleep catchup than tentative high-variance entries."""
+    from .variational_kb import precision_confidence
+    vals = []
+    for e in entries:
+        w = max(1e-3, float(e.get('strength', 1.0)))
+        if e.get('log_sigma') is not None:
+            w *= float(precision_confidence(e['log_sigma'].detach().float()).mean().item())
+        vals.append(w)
+    wt = torch.tensor(vals, dtype=torch.float32, device=device)
+    return wt / wt.sum().clamp_min(1e-8)
+
+
+def _eval_repro_batch(
+    writer,
+    engine,
+    entries: list[dict],
+    texts: list[str],
+    *,
     key_weight: float = 0.5,
     max_tokens: int = 128,
-) -> tuple[torch.Tensor | None, list[tuple[str, str]], dict[str, float]]:
-    """Differentiable M-step reproduction loss over unreproduced drifted KB entries.
-
-    Returns ``(loss_tensor, pairs, stats)`` WITHOUT stepping any optimizer so callers like ``run_t2.py`` can
-    backpropagate reproduction directly into their single ``MasterAdamW`` (avoiding dual FP32-master-copy conflicts).
-    """
-    entries = [e for e in kb.iter_drifted_entries(scope=scope, only_unreproduced=only_unreproduced) if e.get('text')]
-    if not entries:
-        return None, [], {'entries': 0.0, 'loss': 0.0}
-    texts = [e['text'] for e in entries]
+) -> tuple[torch.Tensor, bool]:
+    """Return ``(per_item_loss [N], used_variational)`` for a batch of drifted/replay entries."""
     device = next(writer.parameters()).device
     target_z = torch.stack([e['value'].to(device=device, dtype=torch.float32) for e in entries], dim=0)
-    target_k = F.normalize(torch.stack([e['key'].to(device=device, dtype=torch.float32) for e in entries], dim=-1 if False else 0), dim=-1)
-    weights = torch.tensor([max(1e-3, float(e.get('strength', 1.0))) for e in entries], dtype=torch.float32, device=device)
-    weights = weights / weights.sum()
+    target_k = F.normalize(torch.stack([e['key'].to(device=device, dtype=torch.float32) for e in entries], dim=0), dim=-1)
     has_var = (
         hasattr(writer, 'encode_experience_distribution')
         and bool(getattr(writer, 'variational', False))
@@ -332,7 +423,6 @@ def reproduction_loss(
         for idx, e in enumerate(entries):
             if e.get('log_sigma') is not None:
                 t_ls = e['log_sigma'].to(device=device, dtype=torch.float32)
-                # Forward KL(q_entry || q_writer) normalized per dimension so scale aligns with MSE/cosine
                 kl_i = kl_divergence(
                     target_z[idx:idx + 1], t_ls.unsqueeze(0),
                     prior_mu=pred_mu[idx:idx + 1], prior_log_sigma=pred_ls[idx:idx + 1],
@@ -346,9 +436,130 @@ def reproduction_loss(
         pred_z, pred_k = writer.encode_experience_texts(engine, texts, max_tokens=max_tokens)
         val_err = (pred_z - target_z).pow(2).mean(dim=-1)
     key_err = 1.0 - (F.normalize(pred_k, dim=-1) * target_k).sum(dim=-1)
-    loss = (weights * (val_err + float(key_weight) * key_err)).sum()
-    pairs = [(e['scope'], e['record_id']) for e in entries]
-    return loss, pairs, {'entries': float(len(entries)), 'loss': float(loss.detach().item()), 'variational': float(1.0 if has_var else 0.0)}
+    return val_err + float(key_weight) * key_err, has_var
+
+
+@torch.no_grad()
+def eval_encoder_zero_shot_generalization(
+    writer,
+    engine,
+    held_entries: list[dict],
+    *,
+    max_tokens: int = 128,
+) -> dict[str, float]:
+    """Held-out zero-shot M-step generalization probe: measures how accurately the encoder predicts drifted
+    ``(mu*, log_sigma*, key*)`` on entries it was NOT trained to reproduce."""
+    if not held_entries:
+        return {'entries': 0.0, 'held_mse': 0.0, 'held_kl': 0.0, 'held_key_cos': 0.0}
+    was_training = writer.training
+    writer.eval()
+    try:
+        from .variational_kb import kl_divergence
+        device = next(writer.parameters()).device
+        texts = [str((e.get('views') or [e.get('text', '')])[0]) for e in held_entries]
+        target_z = torch.stack([e['value'].to(device=device, dtype=torch.float32) for e in held_entries], dim=0)
+        target_k = F.normalize(torch.stack([e['key'].to(device=device, dtype=torch.float32) for e in held_entries], dim=0), dim=-1)
+        has_var = hasattr(writer, 'encode_experience_distribution') and bool(getattr(writer, 'variational', False))
+        if has_var:
+            pred_mu, pred_ls, pred_k = writer.encode_experience_distribution(engine, texts, max_tokens=max_tokens)
+        else:
+            pred_mu, pred_k = writer.encode_experience_texts(engine, texts, max_tokens=max_tokens)
+            pred_ls = None
+        mse = float((pred_mu - target_z).pow(2).mean().item())
+        key_cos = float((F.normalize(pred_k, dim=-1) * target_k).sum(dim=-1).mean().item())
+        kls = []
+        if has_var and pred_ls is not None:
+            for idx, e in enumerate(held_entries):
+                if e.get('log_sigma') is not None:
+                    tls = e['log_sigma'].to(device=device, dtype=torch.float32)
+                    kls.append(float(kl_divergence(
+                        target_z[idx:idx + 1], tls.unsqueeze(0),
+                        prior_mu=pred_mu[idx:idx + 1], prior_log_sigma=pred_ls[idx:idx + 1],
+                        reduction='none',
+                    ).item()) / float(max(1, target_z.shape[-1])))
+        return {
+            'entries': float(len(held_entries)),
+            'held_mse': mse,
+            'held_kl': (sum(kls) / len(kls)) if kls else mse,
+            'held_key_cos': key_cos,
+        }
+    finally:
+        writer.train(was_training)
+
+
+def reproduction_loss(
+    writer,
+    engine,
+    kb,
+    *,
+    scope: str | None = None,
+    only_unreproduced: bool = True,
+    key_weight: float = 0.5,
+    max_tokens: int = 128,
+    changing_views: bool = True,
+    span_drop_prob: float = 0.25,
+    replay_ratio: float = 0.3,
+    superposition_weight: float = 0.25,
+    superposition_pairs: int = 2,
+    converge_tol: float | None = None,
+    rng=None,
+) -> tuple[torch.Tensor | None, list[tuple[str, str]], dict[str, float]]:
+    """Differentiable Wake-Sleep M-step loss with changing multi-views, replay, and multi-doc superposition.
+
+    Returns ``(loss_tensor, converged_pairs, stats)`` WITHOUT stepping any optimizer so callers like ``run_t2.py`` can
+    backpropagate reproduction directly into their single ``MasterAdamW``.
+    """
+    import random as _rnd
+    r = rng if rng is not None else _rnd.Random(0)
+    drifted = [e for e in kb.iter_drifted_entries(scope=scope, only_unreproduced=only_unreproduced) if e.get('text')]
+    if not drifted:
+        return None, [], {'entries': 0.0, 'replay_entries': 0.0, 'loss': 0.0}
+
+    replay: list[dict] = []
+    if float(replay_ratio) > 0.0 and hasattr(kb, 'iter_replay_entries'):
+        n_rep = max(1, int(round(len(drifted) * float(replay_ratio) / max(1e-3, 1.0 - float(replay_ratio)))))
+        drifted_ids = {(e['scope'], e['record_id']) for e in drifted}
+        replay = [
+            e for e in kb.iter_replay_entries(limit=n_rep, scope=scope)
+            if e.get('text') and (e['scope'], e['record_id']) not in drifted_ids
+        ][:n_rep]
+
+    all_entries = drifted + replay
+    texts = [
+        _sample_changing_view(e, r, span_drop_prob=span_drop_prob) if changing_views else e['text']
+        for e in all_entries
+    ]
+    device = next(writer.parameters()).device
+    weights = _entry_repro_weights(all_entries, device)
+    per_item, has_var = _eval_repro_batch(writer, engine, all_entries, texts, key_weight=key_weight, max_tokens=max_tokens)
+    loss = (weights * per_item).sum()
+
+    sup_val = 0.0
+    if float(superposition_weight) > 0.0 and len(all_entries) >= 2:
+        sup_loss = superposition_reproduction_loss(
+            writer, engine, all_entries, rng=r, pairs_count=superposition_pairs,
+            key_weight=key_weight, max_tokens=max(max_tokens, 256),
+        )
+        if sup_loss is not None:
+            loss = loss + float(superposition_weight) * sup_loss
+            sup_val = float(sup_loss.detach().item())
+
+    drifted_errs = per_item[:len(drifted)].detach().cpu().tolist()
+    if converge_tol is None:
+        pairs = [(e['scope'], e['record_id']) for e in drifted]
+    else:
+        pairs = [
+            (e['scope'], e['record_id'])
+            for e, err in zip(drifted, drifted_errs)
+            if err <= float(converge_tol)
+        ]
+    return loss, pairs, {
+        'entries': float(len(drifted)),
+        'replay_entries': float(len(replay)),
+        'loss': float(loss.detach().item()),
+        'superposition_loss': sup_val,
+        'variational': float(1.0 if has_var else 0.0),
+    }
 
 
 def reproduction_step(
@@ -361,27 +572,57 @@ def reproduction_step(
     only_unreproduced: bool = True,
     cfg: ReproductionConfig = ReproductionConfig(),
 ) -> dict[str, float]:
-    """Mode-2 M-step: train the hindsight encoder to reproduce drifted, execution-learned on-disk KB entries."""
-    entries = [e for e in kb.iter_drifted_entries(scope=scope, only_unreproduced=only_unreproduced) if e.get('text')]
-    if not entries:
+    """Mode-2 Sleep M-step: train the encoder on changing views + replay + multi-doc superposition, with optional
+    held-out zero-shot encoder generalization check and convergence gating."""
+    import random as _rnd
+    r = _rnd.Random(int(cfg.seed))
+    drifted = [e for e in kb.iter_drifted_entries(scope=scope, only_unreproduced=only_unreproduced) if e.get('text')]
+    if not drifted:
         return {'entries': 0.0, 'steps': 0.0, 'initial_loss': 0.0, 'final_loss': 0.0, 'marked': 0.0}
 
-    texts = [e['text'] for e in entries]
-    device = next(writer.parameters()).device
-    target_z = torch.stack([e['value'].to(device=device, dtype=torch.float32) for e in entries], dim=0)
-    target_k = F.normalize(torch.stack([e['key'].to(device=device, dtype=torch.float32) for e in entries], dim=0), dim=-1)
-    weights = torch.tensor([max(1e-3, float(e.get('strength', 1.0))) for e in entries], dtype=torch.float32, device=device)
-    weights = weights / weights.sum()
+    held_entries: list[dict] = []
+    train_drifted = list(drifted)
+    if float(cfg.held_fraction) > 0.0 and len(drifted) >= 3:
+        n_held = max(1, int(round(len(drifted) * float(cfg.held_fraction))))
+        order = list(range(len(drifted)))
+        r.shuffle(order)
+        held_set = set(order[:n_held])
+        held_entries = [drifted[i] for i in sorted(held_set)]
+        train_drifted = [drifted[i] for i in range(len(drifted)) if i not in held_set]
 
+    replay: list[dict] = []
+    if float(cfg.replay_ratio) > 0.0 and hasattr(kb, 'iter_replay_entries'):
+        n_rep = max(1, int(round(len(train_drifted) * float(cfg.replay_ratio) / max(1e-3, 1.0 - float(cfg.replay_ratio)))))
+        taken_ids = {(e['scope'], e['record_id']) for e in drifted}
+        replay = [
+            e for e in kb.iter_replay_entries(limit=n_rep, scope=scope)
+            if e.get('text') and (e['scope'], e['record_id']) not in taken_ids
+        ][:n_rep]
+
+    all_entries = train_drifted + replay
+    device = next(writer.parameters()).device
+    weights = _entry_repro_weights(all_entries, device)
+
+    held_before = eval_encoder_zero_shot_generalization(writer, engine, held_entries, max_tokens=cfg.max_tokens) if held_entries else None
     init_loss = final_loss = 0.0
-    per_item = torch.zeros((len(entries),), dtype=torch.float32, device=device)
+    per_item = torch.zeros((len(all_entries),), dtype=torch.float32, device=device)
     for step in range(1, int(cfg.steps) + 1):
         optimizer.zero_grad(set_to_none=True)
-        pred_z, pred_k = writer.encode_experience_texts(engine, texts, max_tokens=cfg.max_tokens)
-        val_err = (pred_z - target_z).pow(2).mean(dim=-1)
-        key_err = 1.0 - (F.normalize(pred_k, dim=-1) * target_k).sum(dim=-1)
-        per_item = val_err + float(cfg.key_weight) * key_err
+        texts = [
+            _sample_changing_view(e, r, span_drop_prob=cfg.span_drop_prob) if cfg.changing_views else e['text']
+            for e in all_entries
+        ]
+        per_item, _has_var = _eval_repro_batch(
+            writer, engine, all_entries, texts, key_weight=cfg.key_weight, max_tokens=cfg.max_tokens,
+        )
         loss = (weights * per_item).sum()
+        if float(cfg.superposition_weight) > 0.0 and len(all_entries) >= 2:
+            sup_loss = superposition_reproduction_loss(
+                writer, engine, all_entries, rng=r, pairs_count=cfg.superposition_pairs,
+                key_weight=cfg.key_weight, max_tokens=max(cfg.max_tokens, 256),
+            )
+            if sup_loss is not None:
+                loss = loss + float(cfg.superposition_weight) * sup_loss
         if step == 1:
             init_loss = float(loss.detach().item())
         loss.backward()
@@ -390,26 +631,36 @@ def reproduction_step(
         optimizer.step()
         final_loss = float(loss.detach().item())
 
+    held_after = eval_encoder_zero_shot_generalization(writer, engine, held_entries, max_tokens=cfg.max_tokens) if held_entries else None
+
     marked = 0
     if cfg.mark_after:
+        train_errs = per_item[:len(train_drifted)].detach().cpu().tolist()
         if cfg.converge_tol is None:
-            done_pairs = [(e['scope'], e['record_id']) for e in entries]
+            done_pairs = [(e['scope'], e['record_id']) for e in train_drifted]
         else:
             done_pairs = [
                 (e['scope'], e['record_id'])
-                for e, err in zip(entries, per_item.detach().cpu().tolist())
+                for e, err in zip(train_drifted, train_errs)
                 if err <= float(cfg.converge_tol)
             ]
         if done_pairs:
             marked = kb.mark_reproduced(done_pairs)
 
-    return {
-        'entries': float(len(entries)),
+    out = {
+        'entries': float(len(train_drifted)),
+        'replay_entries': float(len(replay)),
+        'held_entries': float(len(held_entries)),
         'steps': float(cfg.steps),
         'initial_loss': init_loss,
         'final_loss': final_loss,
         'marked': float(marked),
     }
+    if held_before is not None and held_after is not None:
+        out['held_kl_before'] = float(held_before['held_kl'])
+        out['held_kl_after'] = float(held_after['held_kl'])
+        out['held_key_cos_after'] = float(held_after['held_key_cos'])
+    return out
 
 
 @dataclass(frozen=True)

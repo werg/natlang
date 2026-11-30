@@ -84,3 +84,146 @@ def distill_native_query_projector(
         'loss': float(loss.detach().item()),
         'mean_cosine': float(cos.detach().mean().item()),
     }
+
+
+class NativeExperienceProjector(nn.Module):
+    """Mirror of ``NativeQueryProjector``: zero-extra-backbone variational experience writer tapping LFM3-1.7B.
+
+    Projects LFM3's tapped hidden/state rows directly into ``000000002``'s 128-d key space and 256-d variational
+    semantic value space ``(mu, log_sigma, key)`` so both KB querying AND KB writing run natively on LFM3-1.7B
+    without keeping a separate 0.6B PPLX encoder in VRAM.
+    """
+
+    def __init__(
+        self,
+        tap_dims: tuple[int, ...],
+        *,
+        value_dim: int = 256,
+        key_dim: int = 128,
+        hidden_dim: int = 512,
+        tap_source: str = 'state',
+        tap_names: tuple[str, ...] = (),
+        variational: bool = True,
+        init_log_sigma: float = -2.0,
+    ):
+        super().__init__()
+        if not tap_dims or any(int(d) <= 0 for d in tap_dims):
+            raise ValueError(f'tap_dims must be non-empty positive ints, got {tap_dims!r}')
+        if tap_source not in ('state', 'hidden'):
+            raise ValueError(f"tap_source must be 'state' or 'hidden', got {tap_source!r}")
+        self.tap_dims = tuple(int(d) for d in tap_dims)
+        self.tap_source = str(tap_source)
+        self.tap_names = tuple(str(n) for n in tap_names)
+        self.value_dim = int(value_dim)
+        self.key_dim = int(key_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.variational = bool(variational)
+        self.init_log_sigma = float(init_log_sigma)
+
+        self.tap_norms = nn.ModuleList([nn.LayerNorm(d) for d in self.tap_dims])
+        self.tap_projs = nn.ModuleList([nn.Linear(d, self.hidden_dim) for d in self.tap_dims])
+        self.in_norm = nn.LayerNorm(self.hidden_dim)
+        self.w_gate = nn.Linear(self.hidden_dim, self.hidden_dim * 2)
+        self.w_up = nn.Linear(self.hidden_dim, self.hidden_dim * 2)
+        self.w_down = nn.Linear(self.hidden_dim * 2, self.hidden_dim)
+        self.out_norm = nn.LayerNorm(self.hidden_dim)
+        self.key_head = nn.Linear(self.hidden_dim, self.key_dim)
+        self.mu_head = nn.Linear(self.hidden_dim, self.value_dim)
+        self.log_sigma_head: nn.Module | None = None
+        if self.variational:
+            self.log_sigma_head = nn.Linear(self.hidden_dim, self.value_dim)
+            nn.init.zeros_(self.log_sigma_head.weight)
+            nn.init.constant_(self.log_sigma_head.bias, self.init_log_sigma)
+        self.float()
+
+    def _pool_taps(self, taps: list[torch.Tensor] | tuple[torch.Tensor, ...]) -> torch.Tensor:
+        if len(taps) != len(self.tap_projs):
+            raise ValueError(f'expected {len(self.tap_projs)} taps, got {len(taps)}')
+        accum = None
+        for t, norm, proj in zip(taps, self.tap_norms, self.tap_projs):
+            x = t.float()
+            if x.ndim == 3:
+                x = x.mean(dim=1)
+            term = proj(norm(x))
+            accum = term if accum is None else (accum + term)
+        h = self.in_norm(accum)
+        return self.out_norm(h + self.w_down(F.silu(self.w_gate(h)) * self.w_up(h)))
+
+    def forward(
+        self,
+        taps: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(mu [B, value_dim], log_sigma [B, value_dim], key [B, key_dim])`` in FP32."""
+        from .variational_kb import clamp_log_sigma
+        h = self._pool_taps(taps)
+        key = F.normalize(self.key_head(h), dim=-1)
+        mu = self.mu_head(h)
+        if self.log_sigma_head is not None:
+            log_sigma = clamp_log_sigma(self.log_sigma_head(h))
+        else:
+            log_sigma = torch.full_like(mu, self.init_log_sigma)
+        return mu, log_sigma, key
+
+    def forward_blocks(
+        self,
+        taps: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        *,
+        max_slots: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Token-chunk multi-block output ``(keys [M, Dk], mu [M, Dv], log_sigma [M, Dv])`` for superposition."""
+        from .variational_kb import clamp_log_sigma
+        if any(t.ndim != 3 for t in taps):
+            mu, ls, k = self.forward(taps)
+            return k, mu, ls
+        seq_len = int(taps[0].shape[1])
+        chunks = min(max(1, int(max_slots)), max(1, seq_len))
+        edges = [round(i * seq_len / chunks) for i in range(chunks + 1)]
+        ks, mus, lss = [], [], []
+        for s, e in zip(edges[:-1], edges[1:]):
+            if e <= s:
+                continue
+            sub_taps = [t[:, s:e, :] for t in taps]
+            mu, ls, k = self.forward(sub_taps)
+            ks.append(k[0])
+            mus.append(mu[0])
+            lss.append(clamp_log_sigma(ls[0]))
+        return torch.stack(ks, dim=0), torch.stack(mus, dim=0), torch.stack(lss, dim=0)
+
+
+def distill_native_experience_projector(
+    projector: NativeExperienceProjector,
+    optimizer: torch.optim.Optimizer,
+    taps_batch: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    teacher_mu: torch.Tensor,
+    teacher_key: torch.Tensor,
+    *,
+    teacher_log_sigma: torch.Tensor | None = None,
+    key_weight: float = 0.5,
+    clip_norm: float = 1.0,
+) -> dict[str, float]:
+    """Distill ``NativeExperienceProjector(lfm3_taps)`` directly into ``000000002``'s frozen ``writer_H`` space
+    (preserving exact compatibility with the 1,020,503 pre-embedded spatial KB records)."""
+    from .variational_kb import kl_divergence
+    optimizer.zero_grad(set_to_none=True)
+    pred_mu, pred_ls, pred_key = projector(taps_batch)
+    t_mu = teacher_mu.detach().float().to(pred_mu.device)
+    t_key = F.normalize(teacher_key.detach().float().to(pred_key.device), dim=-1)
+    if teacher_log_sigma is not None and projector.variational:
+        t_ls = teacher_log_sigma.detach().float().to(pred_ls.device)
+        val_loss = kl_divergence(
+            t_mu, t_ls, prior_mu=pred_mu, prior_log_sigma=pred_ls, reduction='mean',
+        ) / float(max(1, t_mu.shape[-1]))
+    else:
+        val_loss = (pred_mu - t_mu).pow(2).mean()
+    cos = (pred_key * t_key).sum(dim=-1)
+    key_loss = (1.0 - cos).mean()
+    loss = val_loss + float(key_weight) * key_loss
+    loss.backward()
+    if clip_norm > 0:
+        torch.nn.utils.clip_grad_norm_(projector.parameters(), clip_norm)
+    optimizer.step()
+    return {
+        'loss': float(loss.detach().item()),
+        'val_loss': float(val_loss.detach().item()),
+        'mean_cosine': float(cos.detach().mean().item()),
+    }

@@ -149,6 +149,12 @@ class ScopedExperienceKB:
             'prior_mu BLOB, prior_log_sigma BLOB, '
             'PRIMARY KEY (scope, record_id))'
         )
+        self.kb.conn.execute(
+            'CREATE TABLE IF NOT EXISTS experience_views ('
+            'scope TEXT NOT NULL, record_id TEXT NOT NULL, view_index INTEGER NOT NULL, '
+            'task_id TEXT, text TEXT NOT NULL, lift REAL NOT NULL, '
+            'PRIMARY KEY (scope, record_id, view_index))'
+        )
         self.kb.conn.commit()
 
     def _audit(self) -> None:
@@ -225,6 +231,81 @@ class ScopedExperienceKB:
             'prior_mu': self._blob_to_vec(row[1]),
             'prior_log_sigma': self._blob_to_vec(row[2]),
         }
+
+    def _has_views_table(self) -> bool:
+        return bool(self.kb.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='experience_views'"
+        ).fetchone())
+
+    def add_experience_view(
+        self,
+        scope: str,
+        record_id: str,
+        text: str,
+        *,
+        task_id: str | None = None,
+        lift: float = 0.0,
+        max_views: int = 8,
+    ) -> int:
+        """Append a distinct evidence view (e.g., positive-lift episode excerpt) to an entry's rolling view buffer.
+
+        Prevents Wake-Sleep M-step catchup from overfitting to one static string by exposing changing real data.
+        """
+        if self._readonly:
+            raise ValueError('cannot add experience views on a readonly ScopedExperienceKB')
+        scope = check_scope(scope)
+        rid = str(record_id)
+        cleaned = str(text or '').strip()
+        if not cleaned:
+            return 0
+        if task_id is not None:
+            self.admission.check((str(task_id),), what=f'view for ({scope!r}, {rid!r})')
+        existing = self.kb.conn.execute(
+            'SELECT view_index, text, lift FROM experience_views WHERE scope=? AND record_id=? ORDER BY view_index ASC',
+            (scope, rid),
+        ).fetchall()
+        for idx, prev_text, prev_lift in existing:
+            if prev_text == cleaned:
+                if float(lift) > float(prev_lift):
+                    self.kb.conn.execute(
+                        'UPDATE experience_views SET lift=? WHERE scope=? AND record_id=? AND view_index=?',
+                        (float(lift), scope, rid, int(idx)),
+                    )
+                    self.kb.conn.commit()
+                return len(existing)
+        next_idx = (max(int(r[0]) for r in existing) + 1) if existing else 0
+        self.kb.conn.execute(
+            'INSERT INTO experience_views (scope, record_id, view_index, task_id, text, lift) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            (scope, rid, next_idx, None if task_id is None else str(task_id), cleaned, float(lift)),
+        )
+        # Ring-buffer cap: keep top views by (lift, recency) up to max_views
+        cap = max(1, int(max_views))
+        rows = self.kb.conn.execute(
+            'SELECT view_index, lift FROM experience_views WHERE scope=? AND record_id=? ORDER BY lift DESC, view_index DESC',
+            (scope, rid),
+        ).fetchall()
+        if len(rows) > cap:
+            drop_indices = [int(r[0]) for r in rows[cap:]]
+            self.kb.conn.executemany(
+                'DELETE FROM experience_views WHERE scope=? AND record_id=? AND view_index=?',
+                [(scope, rid, i) for i in drop_indices],
+            )
+        self.kb.conn.commit()
+        return min(len(rows), cap)
+
+    def get_experience_views(self, scope: str, record_id: str, *, fallback_text: str = '') -> list[str]:
+        """Return all stored changing evidence views for one entry (falling back to ``fallback_text``)."""
+        views: list[str] = []
+        if self._has_views_table():
+            rows = self.kb.conn.execute(
+                'SELECT text FROM experience_views WHERE scope=? AND record_id=? ORDER BY lift DESC, view_index DESC',
+                (check_scope(scope), str(record_id)),
+            ).fetchall()
+            views = [str(r[0]) for r in rows if r[0]]
+        if not views and fallback_text:
+            views = [str(fallback_text)]
+        return views
 
     def add_many(self, entries) -> int:
         """Admit ``entries`` in one transaction (all or none); a strength of 0 is skipped. Returns the number written."""
@@ -541,6 +622,11 @@ class ScopedExperienceKB:
                 'DELETE FROM experience_variational WHERE scope=? AND record_id=?',
                 removed,
             )
+        if self._has_views_table():
+            self.kb.conn.executemany(
+                'DELETE FROM experience_views WHERE scope=? AND record_id=?',
+                removed,
+            )
         self.kb.conn.commit()
         return removed
 
@@ -642,10 +728,12 @@ class ScopedExperienceKB:
             rec = fetched[0]
             meta = rec.metadata.get(META) or {}
             var_info = self.get_entry_variational(sc, rid)
+            base_text = meta.get('text', '')
             out.append({
                 'scope': sc,
                 'record_id': rid,
-                'text': meta.get('text', ''),
+                'text': base_text,
+                'views': self.get_experience_views(sc, rid, fallback_text=base_text),
                 'kind': meta.get('kind', 'success'),
                 'strength': float(rec.metadata.get(STRENGTH, 1.0)),
                 'key': rec.key.detach().float().cpu(),
@@ -655,6 +743,50 @@ class ScopedExperienceKB:
                 'drift_step': int(d_step),
                 'reproduced_step': int(r_step),
                 'drift_norm': float(d_norm),
+            })
+        return out
+
+    def iter_replay_entries(self, *, limit: int = 16, scope: str | None = None) -> list[dict]:
+        """Return previously converged entries (``reproduced_step >= drift_step > 0``) for M-step replay."""
+        if not self.kb.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='experience_drift'"
+        ).fetchone():
+            return []
+        where = ['drift_step > 0', 'reproduced_step >= drift_step']
+        params: list = []
+        if scope is not None:
+            where.append('scope = ?')
+            params.append(check_scope(scope))
+        params.append(max(1, int(limit)))
+        rows = self.kb.conn.execute(
+            f'SELECT scope, record_id, drift_step, reproduced_step, drift_norm '
+            f'FROM experience_drift WHERE {" AND ".join(where)} ORDER BY reproduced_step DESC LIMIT ?',
+            tuple(params),
+        ).fetchall()
+        out: list[dict] = []
+        for sc, rid, d_step, r_step, d_norm in rows:
+            fetched = self.kb.fetch_records([record_key(sc, rid)], scope=sc)
+            if not fetched:
+                continue
+            rec = fetched[0]
+            meta = rec.metadata.get(META) or {}
+            var_info = self.get_entry_variational(sc, rid)
+            base_text = meta.get('text', '')
+            out.append({
+                'scope': sc,
+                'record_id': rid,
+                'text': base_text,
+                'views': self.get_experience_views(sc, rid, fallback_text=base_text),
+                'kind': meta.get('kind', 'success'),
+                'strength': float(rec.metadata.get(STRENGTH, 1.0)),
+                'key': rec.key.detach().float().cpu(),
+                'value': rec.value.detach().float().cpu(),
+                'log_sigma': None if var_info is None else var_info['log_sigma'],
+                'compacted_state_id': meta.get('compacted_state_id'),
+                'drift_step': int(d_step),
+                'reproduced_step': int(r_step),
+                'drift_norm': float(d_norm),
+                'is_replay': True,
             })
         return out
 
@@ -671,3 +803,91 @@ class ScopedExperienceKB:
             updated += int(cur.rowcount or 0)
         self.kb.conn.commit()
         return updated
+
+
+class SeedKnowledgeBase:
+    """Read-only wrapper over a pre-embedded ``000000002`` Hindsight-KB SQLite database (e.g., the 7.57 GB,
+    1,020,503-record spatial ``knowledge.sqlite``).
+
+    Queries its pre-built IVF/exact index in ``000000002``'s 128-d key space and returns pre-embedded 256-d value
+    vectors with empirical Bayesian uncertainty derived from each record's consolidation ``support`` count:
+      ``sigma(support) = prior_sigma / sqrt(1 + support / support_scale)``
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        scopes: tuple[str, ...] = ('agentic',),
+        key_dim: int = 128,
+        value_dim: int = 256,
+        index: str = 'ivf',
+    ):
+        self.path = Path(path)
+        self.scopes = tuple(str(s) for s in scopes)
+        self.key_dim = int(key_dim)
+        self.value_dim = int(value_dim)
+        self.kb = SQLiteKB(self.path, self.key_dim, self.value_dim, index=index, readonly=True)
+
+    def close(self) -> None:
+        self.kb.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    @torch.no_grad()
+    def retrieve_variational_slots(
+        self,
+        query_key: torch.Tensor,
+        *,
+        scopes: tuple[str, ...] | None = None,
+        exclude_tasks: tuple[str, ...] = (),
+        max_slots: int = 4,
+        threshold: float = 0.0,
+        null_mass: float = 0.1,
+        device: torch.device | str = 'cpu',
+        prior_sigma: float = 1.0,
+        support_scale: float = 10.0,
+    ):
+        """Return ``(z_kb [1, M, Dv], k_kb [1, M, Dk], w_kb [1, M], valid [1, M], log_sigma_kb [1, M, Dv])``."""
+        from .variational_kb import clamp_log_sigma
+        use_scopes = self.scopes if scopes is None else tuple(str(s) for s in scopes)
+        m = int(max_slots)
+        z = torch.zeros((1, m, self.value_dim), dtype=torch.float32, device=device)
+        k = torch.zeros((1, m, self.key_dim), dtype=torch.float32, device=device)
+        w = torch.zeros((1, m), dtype=torch.float32, device=device)
+        valid = torch.zeros((1, m), dtype=torch.bool, device=device)
+        ls = torch.full((1, m, self.value_dim), math.log(max(1e-6, float(prior_sigma))), dtype=torch.float32, device=device)
+        if not use_scopes or m < 1:
+            return z, k, w, valid, ls
+        q = F.normalize(query_key.detach().float().cpu().reshape(-1, self.key_dim)[:1], dim=-1)
+        retriever = Retriever(RetrievalConfig(top_k=m, threshold=float(threshold), null_mass=float(null_mass), slots=1))
+        ev = retriever.search_scopes(
+            q, self.kb, scopes=use_scopes, exclude_tasks=tuple(sorted(set(exclude_tasks))), memory_records=m,
+        )
+        records = ev.records
+        if records is None or not bool(records.valid.any()):
+            return z, k, w, valid, ls
+        n = int(records.valid.sum())
+        z[0] = records.values.float().to(device)
+        k[0] = records.keys.float().to(device)
+        w[0] = (records.weights.float() * records.valid).to(device)
+        valid[0] = records.valid.to(device)
+        # Empirical Bayesian log_sigma from consolidation support count in SQLite
+        ids = records.ids[:n].tolist()
+        placeholders = ','.join('?' for _ in ids)
+        sup_map: dict[int, float] = {}
+        if placeholders:
+            rows = self.kb.conn.execute(
+                f'SELECT id, support FROM records WHERE id IN ({placeholders})',
+                tuple(ids),
+            ).fetchall()
+            sup_map = {int(r[0]): max(0.0, float(r[1] or 0.0)) for r in rows}
+        for i, rid in enumerate(ids):
+            sup = sup_map.get(int(rid), 0.0)
+            sigma = float(prior_sigma) / math.sqrt(1.0 + sup / max(1e-3, float(support_scale)))
+            ls[0, i] = clamp_log_sigma(torch.full((self.value_dim,), math.log(max(1e-6, sigma)), device=device))
+        return z, k, w, valid, ls
