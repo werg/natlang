@@ -8,9 +8,19 @@ from .collapse import COLLAPSE_SCHEMA, provenance_key
 from .compiled_site import (COMPILED_SITE_SCHEMA, CompiledSite, CompiledSiteConfig, CompiledSiteHead,
                             compile_release, site_header, site_loss)
 from .header_encoder import HeaderEncoder, HeaderEncoderConfig, default_lfm3_tap_layers
+from .variational_kb import (
+    VariationalKBConfig,
+    gaussian_log_prob,
+    kl_divergence,
+    plackett_luce_log_prob,
+    precision_confidence,
+    reparameterize,
+    sample_stochastic_retrieval,
+)
 
 __all__ = [
     "COLLAPSE_SCHEMA", "COMPILED_SITE_SCHEMA", "CompiledSite", "CompiledSiteConfig", "CompiledSiteHead",
-    "HeaderEncoder", "HeaderEncoderConfig", "compile_release", "default_lfm3_tap_layers", "provenance_key",
-    "site_header", "site_loss",
+    "HeaderEncoder", "HeaderEncoderConfig", "VariationalKBConfig", "compile_release", "default_lfm3_tap_layers",
+    "gaussian_log_prob", "kl_divergence", "plackett_luce_log_prob", "precision_confidence", "provenance_key",
+    "reparameterize", "sample_stochastic_retrieval", "site_header", "site_loss",
 ]

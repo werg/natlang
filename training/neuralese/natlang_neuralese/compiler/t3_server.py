@@ -187,6 +187,7 @@ class CompiledSiteService:
             'policySha': self.policy_sha,
             'hasBasis': self.compiler.basis_module is not None,
             'hasKb': self.compiler.scoped_kb is not None,
+            'variationalKb': bool(getattr(self.compiler.head.config, 'variational_kb', False)),
         }
 
     def export_sglang_shared_basis(

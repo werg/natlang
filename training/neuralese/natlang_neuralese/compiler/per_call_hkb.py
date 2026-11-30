@@ -79,7 +79,7 @@ class PerCallNeuralHKBCompiler:
             return self._cache[key]
         state_id = init_header_state(self.engine, req.messages, req.tools, req.header)
         init_block = self.engine.store.get_native_state(state_id).block
-        z_kb = k_kb = w_kb = kb_valid = None
+        z_kb = k_kb = w_kb = kb_valid = log_sigma_kb = None
         kb_hits = 0
         if self.scoped_kb is not None and req.scopes:
             if self.native_query_projector is not None:
@@ -99,9 +99,15 @@ class PerCallNeuralHKBCompiler:
                 q_vec = self.native_query_projector(taps)[0].detach().cpu()
             else:
                 q_vec = self.writer.encode_query_texts(self.engine, [req.query_text or req.header])[0].detach().cpu()
-            z_kb, k_kb, w_kb, kb_valid = self.scoped_kb.retrieve_unified_slots(
-                q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
-                normalize=False)
+            if hasattr(self.scoped_kb, 'retrieve_variational_slots') and bool(getattr(self.head.config, 'variational_kb', False)):
+                z_kb, k_kb, w_kb, kb_valid, log_sigma_kb = self.scoped_kb.retrieve_variational_slots(
+                    q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
+                    normalize=False,
+                )
+            else:
+                z_kb, k_kb, w_kb, kb_valid = self.scoped_kb.retrieve_unified_slots(
+                    q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
+                    normalize=False)
             kb_hits = int(kb_valid.sum().item())
         extra_cores = None
         scope_writes: list[str] = []
@@ -123,7 +129,8 @@ class PerCallNeuralHKBCompiler:
         out_dir = self.release_root / key[:16]
         result = compile_release(
             self.engine, self.head, adapter_id=self.adapter_id, init_block=init_block, basis_module=self.basis_module,
-            z_kb=z_kb, k_kb=k_kb, w_kb=w_kb, kb_valid=kb_valid, extra_cores=extra_cores, out=out_dir,
+            z_kb=z_kb, k_kb=k_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
+            extra_cores=extra_cores, out=out_dir,
             site_id=req.site_id, owner=owner,
             provenance={'cache_key': key, 'compiler_sha': req.compiler_sha, 'policy_sha': req.policy_sha,
                         'scopes': list(req.scopes), 'kb_hits': kb_hits, 'kb_generation': self._kb_generation(),

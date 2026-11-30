@@ -15437,3 +15437,47 @@ a `/proc` (cmdline, environ, cwd, exe, fds, maps) plus user-unit reference scan 
 
 
 
+
+
+## 2026-11-30 — Variational Knowledge-Base Bottleneck & Frozen-Decoder KB-Only Training Pipeline
+
+Owner-approved architectural shift (`2026-11-30`): rather than fighting LFM3-1.7B's weight capacity to memorize every
+coding API and repo pattern, focus backbone weight training on **general Natlang execution, Decision Head routing, and
+Neuralese communication**, and absorb coding/domain know-how into a **variational, disk-backed Knowledge Base
+(Hindsight KB)** trained with the decoder **frozen** (see `plans/neuralese/VARIATIONAL_KB_PIPELINE_20261130.md`).
+
+- **Variational KB Bottleneck & Precision Gating (default-on with `--no-variational-kb` / `--no-precision-gate` opt-outs):**
+  - Added `training/neuralese/natlang_neuralese/compiler/variational_kb.py` (`VariationalKBConfig`, `reparameterize`,
+    `gaussian_log_prob`, exact analytical `kl_divergence` with `free_bits`, Bayesian `precision_confidence`, and
+    without-replacement Plackett-Luce `sample_stochastic_retrieval` / `plackett_luce_log_prob`).
+  - Added FP32 `log_sigma_head` (`init_log_sigma=-2.0`, zero-weight init so warm-started `000000002` `writer_H.pt` /
+    `query_Q.pt` load strictly unchanged) to both `PplxWarmstartWriter` and `LiveExperienceWriter`, plus
+    `build_live_kb_slots_variational` in `live_kb_writer.py`.
+  - Added Bayesian precision gating (`w_k *= 1 / (1 + mean(sigma^2) / prior_sigma^2)` before `null_mass`) and
+    `kb_only_parameters()` to `CompiledSiteHead` (`compiled_site.py`). Legacy deterministic checkpoints retain
+    `variational_kb=False` on resume without breaking `t2-v12-13x-run1`.
+  - Added `experience_variational` SQLite storage (`log_sigma`, `prior_mu`, `prior_log_sigma`) and
+    `retrieve_variational_slots` to `ScopedExperienceKB` (`hkb_bridge.py`), wired into `PerCallNeuralHKBCompiler`
+    (`per_call_hkb.py`) and `CompiledSiteService.health_payload` (`t3_server.py`) so all 4 engines automatically serve
+    deterministic-mean, precision-gated Mode-P releases.
+- **Frozen-Decoder Variational KB-Only SFT, Per-Token Action Distillation & Forward-Only GRPO:**
+  - Upgraded `hkb_em.py`: Mode-1 `hindsight_encode_step` (VIB KL bottleneck on cross-peer teacher actions), Mode-2
+    `optimize_kb_entry` + `reproduction_loss` (variational E-step over `(mu, log_sigma, key)` anchored by analytical KL
+    to writer prior; M-step forward KL `KL(q_entry || q_writer)`), NEW Mode-3A `kb_forward_only_grpo_step` (zero
+    backprop through the frozen 1.7B decoder, clipped GRPO on `log q(z) + log p(retrieval)` + KL anchor), and NEW
+    Mode-3B `kb_action_distill_step` (per-token on-policy teacher shaping strictly on `action_mask == 1` code/tool
+    tokens, never `<think>`).
+  - Wired `--variational-kb`, `--precision-gate`, `--kb-kl-beta`, `--kb-free-bits`, `--stochastic-retrieval`, and
+    `--kb-only` (freezes `HeaderEncoder`, `AdapterReader`, and `LearnedBankBasis`) into `run_t2.py`, and added
+    standalone Stage-2 driver `scripts/neuralese_data/train_kb_only_rl.py`.
+- **Also fixed during `t2-v12-13x-run1` (`55517a126`):** Cross-site `row['key']` collisions across multi-round `prepare`
+  (129 colliding keys / 261 rows when different rounds hit different sites at the same `(task_id, sample, seed, turn)`),
+  caught at Step 108 and resumed cleanly from Step 100 in 4.5 min. `t2-v12-13x-run1` passed Step-200 (`0.5986 -> 0.5923`,
+  `z_site_mean_cos 0.943 -> 0.234`, beating all shuffled controls) and Step-400 (`0.5986 -> 0.5906`, `z_site_mean_cos
+  0.186`, `best-compiler-state.pt` saved, `dev-unseen` beating `shuffled` and `shuffled_kb`), confirming the value of
+  enforcing a pure `--kb-only --variational-kb` regime next so the KB cannot be bypassed by a site-blind global adapter.
+- **Updated GPU Queue (DGX + Pop, `\$0.00` Cloud):**
+  1. Complete `t2-v12-13x-run1` Step-600/800 diagnostic baseline.
+  2. Resume `grpo-v12-2` (`state-step-00006`, `--slots 64`) -> Steps 10–15 + Pop `held-v3` to lock in a `>= 60%` general Natlang decoder.
+  3. Train dedicated ~64 MB Switchable Neuralese Extraction/Compaction LoRA (`20/20` operator sources beating inline text).
+  4. Launch **Frozen-Decoder Variational KB-Only SFT (`run_t2.py train --kb-only --variational-kb`)** followed by **Forward-Only Variational KB-Only GRPO (`train_kb_only_rl.py`)** + paired `held-v3` evaluation on the frozen decoder.

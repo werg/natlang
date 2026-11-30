@@ -1,0 +1,344 @@
+"""Targeted CPU unit tests for the Variational Knowledge-Base bottleneck, Bayesian precision gating,
+SQLite variational persistence, Mode-1/2 variational EM, Mode-3A forward-only GRPO, Mode-3B action-only
+per-token distillation, and frozen-decoder KB-only training."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from natlang_neuralese.compiler.compiled_site import CompiledSiteConfig, CompiledSiteHead
+from natlang_neuralese.compiler.hkb_bridge import ExperienceEntry, HeldAdmission, ScopedExperienceKB
+from natlang_neuralese.compiler.hkb_em import (
+    EntryOptConfig,
+    HindsightEncodeConfig,
+    KBActionDistillConfig,
+    KBForwardGRPOConfig,
+    hindsight_encode_step,
+    kb_action_distill_step,
+    kb_forward_only_grpo_step,
+    optimize_kb_entry,
+    reproduction_loss,
+)
+from natlang_neuralese.compiler.live_kb_writer import KbIndex, LiveExperienceWriter, build_live_kb_slots_variational
+from natlang_neuralese.compiler.variational_kb import (
+    VariationalKBConfig,
+    gaussian_log_prob,
+    kl_divergence,
+    plackett_luce_log_prob,
+    precision_confidence,
+    reparameterize,
+    sample_stochastic_retrieval,
+)
+
+
+class _DummyTokenizer:
+    def __call__(self, text: str, add_special_tokens: bool = False):
+        ids = [(ord(ch) % 61) + 1 for ch in (text or 'x')]
+        return {'input_ids': ids}
+
+
+def _dummy_engine(embed_dim: int = 32):
+    emb = torch.randn(64, embed_dim)
+    port = SimpleNamespace(input_embedding_weight=emb)
+    shared = SimpleNamespace(port=port, named_parameters=lambda: [])
+    return SimpleNamespace(shared_model=shared, tokenizer=_DummyTokenizer())
+
+
+def test_variational_primitives_exact_math_and_gradients():
+    torch.manual_seed(0)
+    mu = torch.randn(2, 4, 16, requires_grad=True)
+    ls = torch.full((2, 4, 16), -1.5, requires_grad=True)
+
+    # Eval/serving returns exact deterministic mean mu
+    z_det, eps_det, lp_det = reparameterize(mu, ls, sample=False)
+    assert torch.allclose(z_det, mu)
+    assert torch.allclose(eps_det, torch.zeros_like(mu))
+
+    # Training sample matches exact Normal log_prob and flows gradients to mu and log_sigma
+    gen = torch.Generator().manual_seed(7)
+    z_s, eps_s, lp_s = reparameterize(mu, ls, sample=True, generator=gen)
+    ref_dist = torch.distributions.Normal(mu, torch.exp(ls))
+    assert torch.allclose(lp_s, ref_dist.log_prob(z_s).sum(dim=-1), atol=1e-5)
+    assert not torch.allclose(z_s, mu)
+
+    # Exact analytical KL matches torch.distributions.kl_divergence
+    prior_mu = torch.randn(2, 4, 16)
+    prior_ls = torch.full((2, 4, 16), -0.5)
+    kl = kl_divergence(mu, ls, prior_mu=prior_mu, prior_log_sigma=prior_ls, reduction='none')
+    ref_kl = torch.distributions.kl_divergence(
+        torch.distributions.Normal(mu, torch.exp(ls)),
+        torch.distributions.Normal(prior_mu, torch.exp(prior_ls)),
+    ).sum(dim=-1)
+    assert torch.allclose(kl, ref_kl, atol=1e-5)
+
+    # Free bits clamps from below without zeroing gradients above the budget
+    kl_fb = kl_divergence(mu, ls, prior_sigma=1.0, free_bits=100.0, reduction='mean')
+    assert float(kl_fb.item()) == pytest.approx(100.0)
+
+    # Precision confidence decreases monotonically with uncertainty
+    c_low = precision_confidence(torch.full((1, 2, 16), -4.0), ref_sigma=1.0)
+    c_high = precision_confidence(torch.full((1, 2, 16), 1.5), ref_sigma=1.0)
+    assert float(c_low.mean()) > 0.99
+    assert float(c_high.mean()) < 0.1
+
+    # Gradients flow cleanly into both mu and log_sigma
+    (z_s.pow(2).sum() + kl.mean()).backward()
+    assert mu.grad is not None and float(mu.grad.abs().sum()) > 0.0
+    assert ls.grad is not None and float(ls.grad.abs().sum()) > 0.0
+
+
+def test_stochastic_retrieval_plackett_luce_without_replacement_and_grad():
+    scores = torch.tensor([0.1, 1.5, 0.8, -0.3, 2.0], requires_grad=True)
+    gen = torch.Generator().manual_seed(11)
+    idxs, lp = sample_stochastic_retrieval(scores, k=3, temperature=0.5, sample=True, generator=gen)
+    assert idxs.shape == (3,)
+    assert len(set(idxs.tolist())) == 3
+    lp_re = plackett_luce_log_prob(scores, idxs, temperature=0.5)
+    assert torch.allclose(lp, lp_re, atol=1e-6)
+    lp.backward()
+    assert scores.grad is not None and float(scores.grad.abs().sum()) > 0.0
+
+
+def test_compiled_site_head_precision_gate_and_kb_only_parameters():
+    layout = (('layers.0.gated_inputs', (8,)), ('layers.1.v', (2, 4)))
+    targets = ('layers.0.self_attn.q_proj.weight',)
+    cfg = CompiledSiteConfig(
+        layout=layout, targets=targets, rank=4, num_slots=4, value_dim=16, key_dim=8,
+        num_heads=2, adapter_heads=2, adapter_inner_rank=2,
+        variational_kb=True, precision_gate=True, kb_prior_sigma=1.0,
+    )
+    head = CompiledSiteHead(cfg)
+    # Give state_out non-zero weights so state residuals respond to KB slots
+    for layer in head.state_out.values():
+        torch.nn.init.normal_(layer.weight, std=0.2)
+
+    init_vals = {
+        'layers.0.gated_inputs': torch.randn(3, 8),
+        'layers.1.v': torch.randn(3, 2, 4),
+    }
+    z_kb = torch.randn(1, 2, 16) * 2.0
+    w_kb = torch.ones(1, 2)
+    valid = torch.ones(1, 2, dtype=torch.bool)
+
+    out_confident = head(
+        init_vals, z_kb=z_kb, w_kb=w_kb, kb_valid=valid,
+        log_sigma_kb=torch.full((1, 2, 16), -4.0), adapter=False, apply_dropout=False,
+    )
+    out_uncertain = head(
+        init_vals, z_kb=z_kb, w_kb=w_kb, kb_valid=valid,
+        log_sigma_kb=torch.full((1, 2, 16), 2.0), adapter=False, apply_dropout=False,
+    )
+    out_no_kb = head(init_vals, adapter=False, apply_dropout=False)
+
+    # High-uncertainty KB slots must stay significantly closer to the no-KB (null_slot) baseline
+    diff_conf = (out_confident.state_values['layers.0.gated_inputs'] - out_no_kb.state_values['layers.0.gated_inputs']).abs().mean()
+    diff_unc = (out_uncertain.state_values['layers.0.gated_inputs'] - out_no_kb.state_values['layers.0.gated_inputs']).abs().mean()
+    assert float(diff_unc) < float(diff_conf)
+
+    # Opt-out precision_gate=False ignores log_sigma_kb
+    cfg_no_gate = CompiledSiteConfig.from_dict({**cfg.to_dict(), 'precision_gate': False})
+    head_no_gate = CompiledSiteHead(cfg_no_gate)
+    head_no_gate.load_state_dict(head.state_dict())
+    a = head_no_gate(init_vals, z_kb=z_kb, w_kb=w_kb, kb_valid=valid, log_sigma_kb=torch.full((1, 2, 16), -4.0), adapter=False, apply_dropout=False)
+    b = head_no_gate(init_vals, z_kb=z_kb, w_kb=w_kb, kb_valid=valid, log_sigma_kb=torch.full((1, 2, 16), 2.0), adapter=False, apply_dropout=False)
+    assert torch.allclose(a.state_values['layers.0.gated_inputs'], b.state_values['layers.0.gated_inputs'])
+
+    # Legacy config dict without variational fields defaults to variational_kb=False
+    legacy_dict = cfg.to_dict()
+    for k in ('variational_kb', 'precision_gate', 'kb_kl_beta', 'kb_free_bits', 'kb_prior_sigma'):
+        legacy_dict.pop(k)
+    assert CompiledSiteConfig.from_dict(legacy_dict).variational_kb is False
+
+    # kb_only_parameters excludes HeaderEncoder and AdapterReader
+    kb_ids = {id(p) for p in head.kb_only_parameters()}
+    assert all(id(p) not in kb_ids for p in head.encoder.parameters())
+    assert id(head.family_queries) not in kb_ids
+    assert all(id(p) not in kb_ids for p in head.core_out.parameters())
+    assert all(id(p) in kb_ids for p in head.state_out.parameters())
+    assert id(head.null_slot) in kb_ids
+
+
+def test_writer_variational_slots_and_hkb_sqlite_roundtrip(tmp_path):
+    torch.manual_seed(3)
+    engine = _dummy_engine(embed_dim=24)
+    writer = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+
+    pool = [
+        {'key': 'k1', 'task_id': 't1', 'family': 'code', 'site': 's1', 'source_groups': ['g1'],
+         'header': 'fix parser edge case', 'experience_text': 'check empty input before split'},
+        {'key': 'k2', 'task_id': 't2', 'family': 'code', 'site': 's1', 'source_groups': ['g2'],
+         'header': 'fix parser quoting', 'experience_text': 'handle escaped quotes in csv'},
+        {'key': 'k3', 'task_id': 't3', 'family': 'other', 'site': 's2', 'source_groups': ['g3'],
+         'header': 'sort list', 'experience_text': 'use stable key sort'},
+    ]
+    index = KbIndex(engine, writer, pool)
+    vb_eval = build_live_kb_slots_variational(
+        engine, writer, pool[0], pool, k_pos=1, k_neg=1, index=index, sample=False, stochastic_retrieval=True,
+    )
+    assert torch.allclose(vb_eval['z_kb'], vb_eval['mu_kb'])
+    assert vb_eval['log_sigma_kb'].shape == vb_eval['z_kb'].shape
+    assert float(vb_eval['kl_loss'].item()) >= 0.0
+
+    vb_train = build_live_kb_slots_variational(
+        engine, writer, pool[0], pool, k_pos=1, k_neg=1, index=index, sample=True, stochastic_retrieval=True,
+    )
+    assert not torch.allclose(vb_train['z_kb'], vb_train['mu_kb'])
+
+    # ScopedExperienceKB variational persistence & retrieval
+    mu, ls, key = writer.encode_experience_distribution(engine, ['check empty input before split'])
+    kb_path = tmp_path / 'var-kb.sqlite'
+    with ScopedExperienceKB(
+        kb_path, admission=HeldAdmission(known=frozenset({'t1', 't2'}), excluded=frozenset()),
+        key_dim=8, value_dim=16,
+    ) as kb:
+        kb.add(ExperienceEntry(
+            record_id='rec-1', scope='fn:site1', key=key[0].detach(), value=mu[0].detach(),
+            text='check empty input before split', task_ids=('t1',), log_sigma=ls[0].detach(),
+        ))
+        z_r, k_r, w_r, v_r, ls_r = kb.retrieve_variational_slots(
+            key[0].detach(), scopes=['fn:site1'], exclude_tasks=('t2',), max_slots=4, threshold=-1.0,
+        )
+        assert int(v_r.sum()) == 1
+        assert torch.allclose(ls_r[0, 0], ls[0].detach(), atol=1e-5)
+
+        new_ls = ls[0].detach() - 0.5
+        kb.update_entry_payload('fn:site1', 'rec-1', new_value=mu[0].detach() + 0.2, new_log_sigma=new_ls, mark_drifted=True)
+        drifted = kb.iter_drifted_entries()
+        assert len(drifted) == 1 and drifted[0]['log_sigma'] is not None
+        assert torch.allclose(drifted[0]['log_sigma'], new_ls, atol=1e-5)
+
+        # Variational M-step reproduction_loss backprops into both value_head and log_sigma_head
+        r_loss, pairs, stats = reproduction_loss(writer, engine, kb)
+        assert r_loss is not None and stats['variational'] == 1.0 and pairs == [('fn:site1', 'rec-1')]
+        r_loss.backward()
+        assert writer.log_sigma_head.bias.grad is not None
+        assert float(writer.log_sigma_head.bias.grad.abs().sum()) > 0.0
+
+
+def test_variational_modes_1_2_3a_3b_and_cli(tmp_path):
+    torch.manual_seed(5)
+    engine = _dummy_engine(embed_dim=24)
+    writer = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+    opt = torch.optim.AdamW(writer.parameters(), lr=1e-2)
+
+    # Mode 1: Variational Cross-Peer SFT
+    target_vec = torch.randn(16)
+    s1 = hindsight_encode_step(
+        writer, engine, opt,
+        pairs=[{
+            'source_text': 'use dict.get with default',
+            'query_text': 'avoid KeyError on missing key',
+            'source_task_id': 't1', 'target_task_id': 't2',
+            'target': target_vec,
+        }],
+        decoder_loss_fn=lambda z_kb, _k, tgts: (z_kb[0] - tgts[0]).pow(2).mean(),
+        cfg=HindsightEncodeConfig(mode='cross_peer', variational=True, kl_beta=1e-2, free_bits=0.1),
+    )
+    assert s1['variational'] == 1.0 and s1['kl_loss'] >= 0.1 and s1['mean_sigma'] > 0.0
+
+    # Mode 2: Variational E-step entry optimization on frozen decoder
+    true_dir = torch.nn.functional.normalize(torch.randn(16), dim=-1)
+    init_v = torch.zeros(16)
+    init_k = torch.nn.functional.normalize(torch.randn(8), dim=-1)
+    init_ls = torch.full((16,), -2.0)
+
+    def _score_fn(v_cur, _k_cur, batch):
+        pol = torch.stack([(v_cur * true_dir).sum() * (1.0 if ex['reward'] > 0.5 else -1.0) for ex in batch])
+        ref = torch.zeros_like(pol)
+        return pol, ref
+
+    examples = [
+        {'group': f'g{i // 2}', 'reward': 1.0 if i % 2 == 0 else 0.0}
+        for i in range(8)
+    ]
+    kb_path = tmp_path / 'em.sqlite'
+    with ScopedExperienceKB(
+        kb_path, admission=HeldAdmission(known=frozenset({'t1'}), excluded=frozenset()),
+        key_dim=8, value_dim=16,
+    ) as kb:
+        kb.add(ExperienceEntry(
+            record_id='e1', scope='fn:s1', key=init_k, value=init_v,
+            text='lesson', task_ids=('t1',), log_sigma=init_ls,
+        ))
+        res = optimize_kb_entry(
+            init_v, init_k, _score_fn, examples,
+            cfg=EntryOptConfig(steps=12, lr=0.1, variational=True, min_query_gain=1e-4),
+            init_log_sigma=init_ls, kb=kb, scope='fn:s1', record_id='e1',
+        )
+        assert res.accepted is True and res.log_sigma_best is not None
+        assert float((res.value_best * true_dir).sum()) > 0.2
+
+    # Mode 3A: Pure Forward-Only Variational GRPO (zero decoder backprop!) + train_kb_only_rl.py CLI
+    mu = torch.zeros(16, requires_grad=True)
+    ls = torch.full((16,), -1.0, requires_grad=True)
+    grpo_opt = torch.optim.AdamW([mu, ls], lr=0.1)
+    good_z = true_dir * 0.5
+    bad_z = -true_dir * 0.5
+    rollouts = [
+        {'group': 'task-a', 'reward': 1.0, 'z_sample': good_z, 'old_log_q': float(gaussian_log_prob(good_z, mu.detach(), ls.detach()))},
+        {'group': 'task-a', 'reward': 0.0, 'z_sample': bad_z, 'old_log_q': float(gaussian_log_prob(bad_z, mu.detach(), ls.detach()))},
+    ]
+    for _ in range(5):
+        st = kb_forward_only_grpo_step(
+            mu, ls, grpo_opt, rollouts,
+            prior_mu=torch.zeros(16), prior_log_sigma=torch.full((16,), -1.0),
+            cfg=KBForwardGRPOConfig(kl_beta=0.01),
+        )
+        assert st['skipped_zero_spread'] == 0.0
+    assert float((mu.detach() * true_dir).sum()) > 0.1
+
+    # End-to-end CLI test for scripts/neuralese_data/train_kb_only_rl.py
+    import importlib.util
+    cli_path = Path(__file__).resolve().parents[2] / 'scripts' / 'neuralese_data' / 'train_kb_only_rl.py'
+    spec = importlib.util.spec_from_file_location('train_kb_only_rl', cli_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    rollout_file = tmp_path / 'kb_rollouts.jsonl'
+    rollout_file.write_text('\n'.join([
+        json.dumps({'scope': 'fn:s1', 'record_id': 'e1', 'group': 'task-a', 'reward': 1.0,
+                    'z_sample': good_z.tolist(), 'old_log_q': rollouts[0]['old_log_q']}),
+        json.dumps({'scope': 'fn:s1', 'record_id': 'e1', 'group': 'task-a', 'reward': 0.0,
+                    'z_sample': bad_z.tolist(), 'old_log_q': rollouts[1]['old_log_q']}),
+    ]) + '\n', encoding='utf-8')
+    out_json = tmp_path / 'rl_summary.json'
+    assert mod.main([
+        '--kb', str(kb_path), '--rollouts', str(rollout_file),
+        '--key-dim', '8', '--value-dim', '16', '--steps-per-entry', '3', '--out', str(out_json),
+    ]) == 0
+    cli_summary = json.loads(out_json.read_text(encoding='utf-8'))
+    assert cli_summary['entries_updated'] == 1
+
+    # Mode 3B: Per-token Action-Only Distillation NEVER leaks gradients from masked-out (<think>) positions
+    proj = torch.nn.Linear(16, 6, bias=False)
+    torch.manual_seed(99)
+    w1 = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+    w2 = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+    w2.load_state_dict(w1.state_dict())
+
+    # First 3 tokens are <think> (mask=0), last 3 tokens are code/action tokens (mask=1)
+    action_mask = torch.tensor([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    t_lp_a = torch.tensor([-9.0, -8.0, -7.0, -0.2, -0.3, -0.1])
+    t_lp_b = torch.tensor([+5.0, +4.0, +3.0, -0.2, -0.3, -0.1])  # wildly different on <think>, identical on action!
+
+    def _run_distill(w_mod, t_lp):
+        torch.manual_seed(123)
+        o = torch.optim.SGD(w_mod.parameters(), lr=0.05)
+        return kb_action_distill_step(
+            w_mod, engine, o,
+            batch=[{'source_text': 'coding hint', 'teacher_token_logps': t_lp, 'action_mask': action_mask}],
+            student_action_logps_fn=lambda z_kb, _ls, _k, _b: proj(z_kb),
+            cfg=KBActionDistillConfig(mode='reverse_kl_pg', kl_beta=1e-3),
+        )
+
+    st_a = _run_distill(w1, t_lp_a)
+    st_b = _run_distill(w2, t_lp_b)
+    assert st_a['action_tokens'] == 3.0
+    assert st_a['distill_loss'] == pytest.approx(st_b['distill_loss'], abs=1e-6)
+    for p1, p2 in zip(w1.parameters(), w2.parameters()):
+        assert torch.allclose(p1, p2, atol=1e-6)

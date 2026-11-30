@@ -434,6 +434,11 @@ class CompiledSiteConfig:
     state_residual_scale: float = 0.1  # >0: tanh-bounded KV/conv residual * learnable scale (prevents rollout KV degradation); 0: unbounded legacy
     tap_source: str = 'state'          # 'state': .nzs state rows (default) | 'hidden': LFM3 residual-stream hidden taps
     hidden_tap_dims: tuple = ()        # tap widths when tap_source == 'hidden'
+    variational_kb: bool = False       # True: variational (mu, log_sigma) KB slots + VIB KL; False preserves legacy checkpoints
+    precision_gate: bool = True        # attenuate KB slot evidence weight by Bayesian precision 1/(1 + mean(sigma^2)/prior^2)
+    kb_kl_beta: float = 1e-3           # VIB KL weight on KB slots
+    kb_free_bits: float = 0.5          # per-slot KL free bits (nats)
+    kb_prior_sigma: float = 1.0        # isotropic prior std for VIB KL and precision reference
 
     def to_dict(self):
         return {
@@ -453,6 +458,11 @@ class CompiledSiteConfig:
             'state_residual_scale': self.state_residual_scale,
             'tap_source': self.tap_source,
             'hidden_tap_dims': list(self.hidden_tap_dims),
+            'variational_kb': bool(self.variational_kb),
+            'precision_gate': bool(self.precision_gate),
+            'kb_kl_beta': float(self.kb_kl_beta),
+            'kb_free_bits': float(self.kb_free_bits),
+            'kb_prior_sigma': float(self.kb_prior_sigma),
         }
 
     @classmethod
@@ -467,6 +477,11 @@ class CompiledSiteConfig:
             extra['tap_source'] = 'state'
         if 'hidden_tap_dims' not in extra:
             extra['hidden_tap_dims'] = ()
+        extra.setdefault('variational_kb', False)
+        extra.setdefault('precision_gate', True)
+        extra.setdefault('kb_kl_beta', 1e-3)
+        extra.setdefault('kb_free_bits', 0.5)
+        extra.setdefault('kb_prior_sigma', 1.0)
         return cls(layout=tuple((name, tuple(shape)) for name, shape in data['layout']), targets=tuple(data['targets']),
                    **extra)
 
@@ -560,6 +575,19 @@ class CompiledSiteHead(nn.Module):
         z, k, w = self.encoder.pool(context)
         return z, k, w, context
 
+    def kb_only_parameters(self) -> list[nn.Parameter]:
+        """Parameters of the KB-to-decoder readout bridge only (freezing HeaderEncoder and AdapterReader).
+
+        Used for frozen-decoder KB-only learning so improvements must come through the variational Knowledge Base
+        channel rather than memorizing a site-blind global adapter shortcut."""
+        params: list[nn.Parameter] = [self.null_slot, self.slot_type_emb.weight]
+        params.extend(self.token_query.parameters())
+        params.extend(self.slot_key.parameters())
+        params.extend(self.state_out.parameters())
+        if self.state_scale is not None:
+            params.append(self.state_scale)
+        return params
+
     def _assemble_unified_slots(
         self,
         z_site: torch.Tensor,
@@ -569,8 +597,9 @@ class CompiledSiteHead(nn.Module):
         z_kb: torch.Tensor | None = None,
         w_kb: torch.Tensor | None = None,
         kb_valid: torch.Tensor | None = None,
+        log_sigma_kb: torch.Tensor | None = None,
     ):
-        """Site slots, evidence-gated KB slots and the learned null slot as ``(z_all, log_w, pad_mask)``."""
+        """Site slots, evidence-gated (and precision-weighted when variational) KB slots and the learned null slot."""
         device = z_site.device
         b, m_s, d = z_site.shape
         site_emb = self.slot_type_emb.weight[0].view(1, 1, d)
@@ -593,6 +622,14 @@ class CompiledSiteHead(nn.Module):
                 w_k = v_k.float()
             else:
                 w_k = w_kb.to(device=device, dtype=torch.float32).clamp_min(0.0) * v_k.float()
+            # Bayesian precision gating: high-uncertainty KB slots smoothly attenuate toward the null_slot
+            if log_sigma_kb is not None and bool(getattr(self.config, 'precision_gate', True)):
+                from .variational_kb import precision_confidence
+                prec = precision_confidence(
+                    log_sigma_kb.to(device=device, dtype=torch.float32),
+                    ref_sigma=float(getattr(self.config, 'kb_prior_sigma', 1.0)),
+                )
+                w_k = w_k * prec
             # per-slot evidence gate g_m = w_m / (null_mass + w_m)
             null_m = float(self.config.null_mass)
             g_k = (w_k / (null_m + w_k)) * v_k.float()
@@ -634,6 +671,7 @@ class CompiledSiteHead(nn.Module):
         k_kb=None,
         w_kb=None,
         kb_valid=None,
+        log_sigma_kb=None,
         kv: bool = True,
         adapter: bool = True,
         apply_dropout: bool = True,
@@ -662,7 +700,7 @@ class CompiledSiteHead(nn.Module):
                 adapter = False
 
         z_all, log_w, pad_mask = self._assemble_unified_slots(
-            z_s, w_s, slot_valid=slot_valid, z_kb=z_kb, w_kb=w_kb, kb_valid=kb_valid,
+            z_s, w_s, slot_valid=slot_valid, z_kb=z_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
         )
 
         # header state residual (soft:instructions): each header token attends over the slots
@@ -746,6 +784,7 @@ def site_loss(
     k_kb=None,
     w_kb=None,
     kb_valid=None,
+    log_sigma_kb=None,
     basis_module: LearnedBankBasis | None = None,
     extra_cores: dict[str, torch.Tensor] | None = None,
     kv: bool = True,
@@ -774,6 +813,7 @@ def site_loss(
             k_kb=k_kb,
             w_kb=w_kb,
             kb_valid=kb_valid,
+            log_sigma_kb=log_sigma_kb,
             kv=kv,
             adapter=adapter,
             apply_dropout=apply_dropout,
@@ -839,6 +879,7 @@ def compile_release(
     k_kb=None,
     w_kb=None,
     kb_valid=None,
+    log_sigma_kb=None,
     basis_module: LearnedBankBasis | None = None,
     extra_cores: dict[str, torch.Tensor] | None = None,
 ):
@@ -861,6 +902,7 @@ def compile_release(
             k_kb=k_kb,
             w_kb=w_kb,
             kb_valid=kb_valid,
+            log_sigma_kb=log_sigma_kb,
             apply_dropout=False,
         )
         cores_eff = compiled.cores if extra_cores is None else compose_site_cores(compiled.cores, extra_cores)

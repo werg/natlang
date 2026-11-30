@@ -567,25 +567,53 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
     from shuffled state). Each row's KB is drawn by ``eval_rng`` (its own seeded sample, filled by similarity from
     ``index``)."""
     from .compiled_site import init_block_values, site_loss
-    from .live_kb_writer import build_live_kb_slots
+    from .live_kb_writer import build_live_kb_slots, build_live_kb_slots_variational
     head.eval()
     if writer is not None:
         writer.eval()
+    use_var_kb = (
+        writer is not None
+        and bool(getattr(head.config, 'variational_kb', False))
+        and bool(getattr(writer, 'variational', False))
+    )
     per_row = []
+    kb_sigmas: list[float] = []
+    kb_precs: list[float] = []
     with torch.no_grad():
         encoded = {}
         for row in others:
             if row['site'] not in encoded:
                 z, _, w, _ = head.encode(init_block_values(sites.block(row)))
                 encoded[row['site']] = (z, w)
-        kb, peers = {}, {}
+        kb, peers, kb_args_of = {}, {}, {}
         if writer is not None:
+            from .variational_kb import precision_confidence
             for row in rows:
                 chosen = []
-                kb[row['key']] = build_live_kb_slots(engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
-                                                     rng=eval_rng(seed, row), index=index, chosen=chosen)
+                if use_var_kb:
+                    vb = build_live_kb_slots_variational(
+                        engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
+                        rng=eval_rng(seed, row), index=index, chosen=chosen, sample=False,
+                        prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
+                        free_bits=float(getattr(head.config, 'kb_free_bits', 0.5)),
+                    )
+                    kb[row['key']] = (vb['z_kb'], vb['k_kb'], vb['w_kb'], vb['kb_valid'])
+                    kb_args_of[row['key']] = {
+                        'z_kb': vb['z_kb'], 'k_kb': vb['k_kb'], 'w_kb': vb['w_kb'],
+                        'kb_valid': vb['kb_valid'], 'log_sigma_kb': vb['log_sigma_kb'],
+                    }
+                    if vb['z_kb'].shape[1] > 0:
+                        kb_sigmas.append(float(torch.exp(vb['log_sigma_kb']).mean().item()))
+                        kb_precs.append(float(precision_confidence(
+                            vb['log_sigma_kb'], ref_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
+                        ).mean().item()))
+                else:
+                    tup = build_live_kb_slots(engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
+                                              rng=eval_rng(seed, row), index=index, chosen=chosen)
+                    kb[row['key']] = tup
+                    z, k, w, v = tup
+                    kb_args_of[row['key']] = {'z_kb': z, 'k_kb': k, 'w_kb': w, 'kb_valid': v}
                 peers[row['key']] = frozenset(chosen)
-        kb_args_of = {key: {'z_kb': z, 'k_kb': k, 'w_kb': w, 'kb_valid': v} for key, (z, k, w, v) in kb.items()}
         # the site-blind core: adapter-only cores of every dev row, averaged
         cores = [head(init_block_values(sites.block(row)), kv=False, apply_dropout=False,
                       **kb_args_of.get(row['key'], {})).cores for row in rows]
@@ -636,6 +664,8 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
            'mean_ce_tokens': _token_means(per_row, ABLATION_ARMS),
            'base_minus_joint': None if mean['joint'] is None else mean['base'] - mean['joint'],
            'z_site_mean_cos': mean_site_cosine(encoded),
+           'kb_mean_sigma': (sum(kb_sigmas) / len(kb_sigmas)) if kb_sigmas else None,
+           'kb_mean_precision': (sum(kb_precs) / len(kb_precs)) if kb_precs else None,
            'shuffled_kb_unavailable': unavailable}
     for arm in ('shuffled', 'shuffled_slots', 'shuffled_kb', 'mean_core'):
         rows_, delta = paired(arm)
@@ -742,25 +772,31 @@ def _em_entry_drift_and_repro(
     query_batch: int = 2,
     repro_weight: float = 0.5,
     repro_key_weight: float = 0.5,
+    variational: bool = False,
+    prior_kl_beta: float = 1e-2,
+    adapter: bool = True,
 ) -> tuple[dict, list[tuple[str, str]]]:
     """Mode-2 EM cycle inside ``run_t2`` using the main loop's SINGLE ``MasterAdamW`` (zero dual-master conflict).
 
     1. E-step: pick a peer cluster with >= 3 disjoint tasks (1 source + mini-batch of support peers + held-out query
-       peers), optimize ONLY ``z_entry`` across all support peers with proximal L2 anchor, and persist to ``em_kb``
-       strictly when mean held-out query loss improves.
-    2. M-step: compute differentiable ``reproduction_loss`` over all unreproduced drifted entries and backprop
-       ``repro_weight * loss`` straight into ``writer`` so the main single ``optimizer.step()`` applies the update.
+       peers), optimize ONLY ``z_entry`` (or variational ``(mu, log_sigma)`` when ``variational=True``) across all
+       support peers with proximal/KL anchor, and persist to ``em_kb`` strictly when mean held-out query loss improves.
+    2. M-step: compute differentiable ``reproduction_loss`` (forward KL when variational, else MSE) over all
+       unreproduced drifted entries and backprop ``repro_weight * loss`` straight into ``writer`` so the main single
+       ``optimizer.step()`` applies the update.
     Returns ``(report_dict, pairs_to_mark_reproduced_after_step)``.
     """
     from .compiled_site import site_loss
     from .hkb_bridge import ExperienceEntry, record_key
     from .hkb_em import reproduction_loss
+    from .variational_kb import clamp_log_sigma, kl_divergence, reparameterize
 
     e_accepted = False
     e_query_gain = 0.0
     e_drift_norm = 0.0
     e_sup_n = 0
     e_qry_n = 0
+    use_var = bool(variational) and hasattr(writer, 'encode_experience_distribution') and bool(getattr(writer, 'variational', False))
 
     if peer_clusters:
         from .live_kb_writer import _shares_closure
@@ -785,57 +821,94 @@ def _em_entry_drift_and_repro(
             rid = src_row['key']
             fetched = em_kb.kb.fetch_records([record_key(scope, rid)], scope=scope)
             device = next(head.parameters()).device
+            ls0: torch.Tensor | None = None
             if fetched:
                 z0 = fetched[0].value.detach().float().to(device)
                 k0 = fetched[0].key.detach().float().to(device)
+                if use_var:
+                    var_info = em_kb.get_entry_variational(scope, rid)
+                    if var_info is not None and var_info['log_sigma'] is not None:
+                        ls0 = var_info['log_sigma'].detach().float().to(device)
+                    else:
+                        ls0 = torch.full_like(z0, float(getattr(writer, 'init_log_sigma', -2.0)))
             else:
                 with torch.no_grad():
-                    z_init, k_init = writer.encode_experience_texts(engine, [src_text])
+                    if use_var:
+                        z_init, ls_init, k_init = writer.encode_experience_distribution(engine, [src_text])
+                        ls0 = ls_init[0].detach().float().to(device)
+                    else:
+                        z_init, k_init = writer.encode_experience_texts(engine, [src_text])
                 z0 = z_init[0].detach().float().to(device)
                 k0 = k_init[0].detach().float().to(device)
                 em_kb.add(ExperienceEntry(
                     record_id=rid, scope=scope, key=k0.cpu(), value=z0.cpu(),
                     text=src_text, task_ids=(str(src_row['task_id']),), strength=1.0,
+                    log_sigma=None if ls0 is None else ls0.cpu(),
                 ))
 
-            # E-step: freeze head/basis/writer, disable random kv/adapter dropout, optimize ONLY z_entry across support.
+            # E-step: freeze head/basis/writer, disable random kv/adapter dropout, optimize ONLY KB entry across support.
             with _frozen(head, basis_module, writer):
                 w_kb = torch.ones((1, 1), dtype=torch.float32, device=device)
                 v_kb = torch.ones((1, 1), dtype=torch.bool, device=device)
                 k_fixed = k0.view(1, 1, -1)
 
-                def _mean_query(z_vec: torch.Tensor) -> float:
+                def _mean_query(z_vec: torch.Tensor, ls_vec: torch.Tensor | None) -> float:
                     vals = [
                         site_loss(
                             engine, head, sites.row(qr), adapter_id=adapter_id, init_block=sites.block(qr),
                             basis_module=basis_module, z_kb=z_vec.view(1, 1, -1), k_kb=k_fixed, w_kb=w_kb,
-                            kb_valid=v_kb, apply_dropout=False, backward=False,
+                            kb_valid=v_kb, log_sigma_kb=(None if ls_vec is None else ls_vec.view(1, 1, -1)),
+                            adapter=adapter, apply_dropout=False, backward=False,
                         )
                         for qr in qry_rows
                     ]
                     return sum(vals) / len(vals)
 
                 with torch.no_grad():
-                    base_q = _mean_query(z0)
+                    base_q = _mean_query(z0, ls0)
                 z_opt = z0.clone().requires_grad_(True)
-                z_optim = torch.optim.AdamW([z_opt], lr=entry_lr, weight_decay=0.0)
+                ls_opt = ls0.clone().requires_grad_(True) if (use_var and ls0 is not None) else None
+                opt_params = [z_opt] + ([ls_opt] if ls_opt is not None else [])
+                z_optim = torch.optim.AdamW(opt_params, lr=entry_lr, weight_decay=0.0)
                 inv_sup = 1.0 / len(sup_rows)
                 for _ in range(max(1, int(entry_steps))):
                     z_optim.zero_grad(set_to_none=True)
+                    if use_var and ls_opt is not None:
+                        z_step, _eps, _lq = reparameterize(z_opt, ls_opt, sample=True)
+                    else:
+                        z_step = z_opt
                     for sr in sup_rows:
                         site_loss(
                             engine, head, sites.row(sr), adapter_id=adapter_id, init_block=sites.block(sr),
-                            basis_module=basis_module, z_kb=z_opt.view(1, 1, -1), k_kb=k_fixed, w_kb=w_kb,
-                            kb_valid=v_kb, apply_dropout=False, backward=True, scale=inv_sup,
+                            basis_module=basis_module, z_kb=z_step.view(1, 1, -1), k_kb=k_fixed, w_kb=w_kb,
+                            kb_valid=v_kb, log_sigma_kb=(None if ls_opt is None else ls_opt.view(1, 1, -1)),
+                            adapter=adapter, apply_dropout=False, backward=True, scale=inv_sup,
                         )
+                    anchor = torch.zeros((), dtype=torch.float32, device=device)
                     if prox_lambda > 0.0:
-                        (0.5 * float(prox_lambda) * (z_opt - z0).pow(2).sum()).backward()
+                        anchor = anchor + 0.5 * float(prox_lambda) * (z_opt - z0).pow(2).sum()
+                    if use_var and ls_opt is not None and ls0 is not None and float(prior_kl_beta) > 0.0:
+                        anchor = anchor + float(prior_kl_beta) * kl_divergence(
+                            z_opt.unsqueeze(0), ls_opt.unsqueeze(0),
+                            prior_mu=z0.unsqueeze(0), prior_log_sigma=ls0.unsqueeze(0),
+                            reduction='mean',
+                        )
+                    if anchor.requires_grad:
+                        anchor.backward()
                     z_optim.step()
+                    if ls_opt is not None:
+                        with torch.no_grad():
+                            ls_opt.copy_(clamp_log_sigma(ls_opt))
                 with torch.no_grad():
-                    new_q = _mean_query(z_opt)
+                    new_q = _mean_query(z_opt, ls_opt)
                 e_query_gain = float(base_q - new_q)
                 if e_query_gain > 1e-4:
-                    upd = em_kb.update_entry_payload(scope, rid, new_value=z_opt.detach().cpu(), mark_drifted=True)
+                    upd = em_kb.update_entry_payload(
+                        scope, rid,
+                        new_value=z_opt.detach().cpu(),
+                        new_log_sigma=(None if ls_opt is None else ls_opt.detach().cpu()),
+                        mark_drifted=True,
+                    )
                     e_accepted = True
                     e_drift_norm = float(upd['drift_norm'])
 
@@ -854,6 +927,7 @@ def _em_entry_drift_and_repro(
         'e_drift_norm': round(e_drift_norm, 6),
         'm_entries': int(r_stats['entries']),
         'm_loss': round(float(r_stats['loss']), 6),
+        'variational': use_var,
     }, repro_pairs
 
 
@@ -904,12 +978,15 @@ def train(args):
             'use --tap-source state for run_t2 until LFM3 hidden-tap capture is added to Sites)'
         )
 
+    kb_only = bool(getattr(args, 'kb_only', False))
     if saved is not None:
         config = CompiledSiteConfig.from_dict(saved['config'])
         adapter_id = saved['adapter_id']
         learn_basis = bool(saved.get('learn_basis', False))
+        kb_only = bool(saved.get('kb_only', kb_only))
     else:
         targets = tuple(sorted(target_parameters(engine.shared_model)))
+        use_var_kb = bool(getattr(args, 'variational_kb', True)) and bool(args.live_kb)
         config = CompiledSiteConfig(
             layout=tuple(state_layout(sites.block(train_rows[0]))),
             targets=targets,
@@ -918,8 +995,13 @@ def train(args):
             kv_drop=args.kv_drop,
             adapter_drop=args.adapter_drop,
             state_residual_scale=getattr(args, 'state_residual_scale', 0.1),
+            variational_kb=use_var_kb,
+            precision_gate=bool(getattr(args, 'precision_gate', True)),
+            kb_kl_beta=float(getattr(args, 'kb_kl_beta', 1e-3)),
+            kb_free_bits=float(getattr(args, 'kb_free_bits', 0.5)),
+            kb_prior_sigma=float(getattr(args, 'kb_prior_sigma', 1.0)),
         )
-        learn_basis = bool(args.learn_basis)
+        learn_basis = bool(args.learn_basis) and not kb_only
         adapter_id = None
 
     basis_module = None
@@ -965,16 +1047,30 @@ def train(args):
                 device=args.device,
                 dtype=getattr(torch, args.dtype),
                 use_hf_kernels=getattr(args, 'pplx_hf_kernels', None),
+                variational=bool(config.variational_kb),
             )
         else:
             # owner 2026-11-26: Stage C never trains on the embedding stand-in; it exists for CPU unit tests
             if str(args.device) != 'cpu':
                 raise ValueError('--writer-backend embed is the CPU unit-test stand-in; Stage C trains with --writer-backend pplx')
             embed_dim = int(_engine_embedding_weight(engine).shape[-1])
-            writer = LiveExperienceWriter(embed_dim, value_dim=config.value_dim, key_dim=config.key_dim).to(args.device)
+            writer = LiveExperienceWriter(
+                embed_dim, value_dim=config.value_dim, key_dim=config.key_dim,
+                variational=bool(config.variational_kb),
+            ).to(args.device)
+    elif kb_only:
+        raise ValueError('--kb-only requires --live-kb')
 
     # Dual-LR optimizer groups: fresh head/H_val at --lr (2e-4), warm-started 000000002 H_key/Q at --warm-lr (2e-5), basis at --basis-lr
-    param_groups = [{'params': list(head.parameters()), 'lr': args.lr, 'base_lr': args.lr, 'name': 'head'}]
+    if kb_only:
+        for p in head.parameters():
+            p.requires_grad_(False)
+        kb_head_params = head.kb_only_parameters()
+        for p in kb_head_params:
+            p.requires_grad_(True)
+        param_groups = [{'params': kb_head_params, 'lr': args.lr, 'base_lr': args.lr, 'name': 'head_kb_bridge'}]
+    else:
+        param_groups = [{'params': list(head.parameters()), 'lr': args.lr, 'base_lr': args.lr, 'name': 'head'}]
     if basis_module is not None:
         param_groups.append({'params': list(basis_module.parameters()), 'lr': args.basis_lr, 'base_lr': args.basis_lr, 'name': 'basis'})
     if writer is not None:
@@ -1108,19 +1204,50 @@ def train(args):
             position += 1
         batch_sites = [sites.row(row) for row in batch_rows]
         scales = row_loss_scales([target_tokens(site) for site in batch_sites], args.loss_weighting, args.row_token_cap)
-        kb_warmup_active = writer is not None and step < int(getattr(args, 'kb_warmup_steps', 0) or 0)
+        kb_warmup_active = kb_only or (writer is not None and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
+        use_var_kb = (
+            writer is not None
+            and bool(getattr(config, 'variational_kb', False))
+            and bool(getattr(writer, 'variational', False))
+        )
+        kb_kl_vals: list[float] = []
+        kb_sigma_vals: list[float] = []
+        kb_prec_vals: list[float] = []
         for row, site, row_scale in zip(batch_rows, batch_sites, scales):
             tokens += len(site['graph']['nodes'][0]['token_ids'])
             kb_args = {}
             if writer is not None:
                 null_step = False if kb_warmup_active else (rng.random() < args.null_kb_prob)
-                z_kb, k_kb, w_kb, v_kb = build_live_kb_slots(
-                    engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
-                    null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
-                )
-                kb_args = {'z_kb': z_kb, 'k_kb': k_kb, 'w_kb': w_kb, 'kb_valid': v_kb}
-            # During dedicated KB-to-position warmup, disable AdapterReader so z_kb -> Mode-P header position state
-            # residuals (state_out + H_val) cannot be bypassed and must learn LFM3's pre-RoPE KV + conv geometry first.
+                if use_var_kb:
+                    from .live_kb_writer import build_live_kb_slots_variational
+                    from .variational_kb import precision_confidence
+                    vb = build_live_kb_slots_variational(
+                        engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
+                        sample=True, prior_sigma=float(config.kb_prior_sigma),
+                        free_bits=float(config.kb_free_bits),
+                        stochastic_retrieval=bool(getattr(args, 'stochastic_retrieval', False)),
+                    )
+                    kb_args = {
+                        'z_kb': vb['z_kb'], 'k_kb': vb['k_kb'], 'w_kb': vb['w_kb'],
+                        'kb_valid': vb['kb_valid'], 'log_sigma_kb': vb['log_sigma_kb'],
+                    }
+                    if vb['z_kb'].shape[1] > 0:
+                        if float(config.kb_kl_beta) > 0.0 and vb['kl_loss'].requires_grad:
+                            (float(config.kb_kl_beta) * row_scale * vb['kl_loss']).backward(retain_graph=True)
+                        kb_kl_vals.append(float(vb['kl_loss'].detach().item()))
+                        kb_sigma_vals.append(float(torch.exp(vb['log_sigma_kb'].detach()).mean().item()))
+                        kb_prec_vals.append(float(precision_confidence(
+                            vb['log_sigma_kb'].detach(), ref_sigma=float(config.kb_prior_sigma),
+                        ).mean().item()))
+                else:
+                    z_kb, k_kb, w_kb, v_kb = build_live_kb_slots(
+                        engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
+                    )
+                    kb_args = {'z_kb': z_kb, 'k_kb': k_kb, 'w_kb': w_kb, 'kb_valid': v_kb}
+            # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader so z_kb -> Mode-P
+            # header position state residuals (state_out + H_val) cannot be bypassed by a global adapter shortcut.
             losses.append(site_loss(
                 engine, head, site, adapter_id=adapter_id, init_block=sites.block(row),
                 basis_module=basis_module, **kb_args,
@@ -1128,9 +1255,9 @@ def train(args):
                 backward=True, scale=row_scale,
             ))
 
-        # Site-distinctness regularizer across distinct sites in the batch (forbids z_site collapse to one global adapter)
+        # Site-distinctness regularizer across distinct sites in the batch (skipped in --kb-only where encoder is frozen)
         site_var_loss_val = None
-        site_var_weight = float(getattr(args, 'site_var_weight', 0.05))
+        site_var_weight = 0.0 if kb_only else float(getattr(args, 'site_var_weight', 0.05))
         if site_var_weight > 0.0:
             from .compiled_site import init_block_values
             seen_sites = {}
@@ -1142,8 +1269,8 @@ def train(args):
                 (reg * site_var_weight).backward()
                 site_var_loss_val = float(reg.detach())
 
-        # FO-MAML episode: z_site meta-trained for few-shot Tier-1.5 refinement
-        if args.meta_every > 0 and maml_sites and (step + 1) % args.meta_every == 0:
+        # FO-MAML episode: z_site meta-trained for few-shot Tier-1.5 refinement (skipped in --kb-only)
+        if not kb_only and args.meta_every > 0 and maml_sites and (step + 1) % args.meta_every == 0:
             episode_calls = rng.choice(maml_sites)
             maml_loss_val = _fo_maml_episode_step(
                 engine, head, sites, episode_calls, adapter_id=adapter_id, basis_module=basis_module,
@@ -1152,24 +1279,37 @@ def train(args):
                 scale=args.meta_weight,
             )
 
-        # compositional cores: C_scope + C_body (jointly with Live-KB when active)
-        if args.comp_every > 0 and (step + 1) % args.comp_every == 0:
+        # compositional cores: C_scope + C_body (skipped in --kb-only)
+        if not kb_only and args.comp_every > 0 and (step + 1) % args.comp_every == 0:
             comp_row = rng.choice(train_rows)
             comp_kb = {}
             if writer is not None:
-                cz, ck, cw, cv = build_live_kb_slots(
-                    engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
-                    null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
-                    neg_grad=args.kb_neg_grad,
-                )
-                comp_kb = {'z_kb': cz, 'k_kb': ck, 'w_kb': cw, 'kb_valid': cv}
+                if use_var_kb:
+                    from .live_kb_writer import build_live_kb_slots_variational
+                    cvb = build_live_kb_slots_variational(
+                        engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
+                        neg_grad=args.kb_neg_grad, sample=True,
+                        prior_sigma=float(config.kb_prior_sigma), free_bits=float(config.kb_free_bits),
+                    )
+                    comp_kb = {
+                        'z_kb': cvb['z_kb'], 'k_kb': cvb['k_kb'], 'w_kb': cvb['w_kb'],
+                        'kb_valid': cvb['kb_valid'], 'log_sigma_kb': cvb['log_sigma_kb'],
+                    }
+                else:
+                    cz, ck, cw, cv = build_live_kb_slots(
+                        engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
+                        neg_grad=args.kb_neg_grad,
+                    )
+                    comp_kb = {'z_kb': cz, 'k_kb': ck, 'w_kb': cw, 'kb_valid': cv}
             comp_loss_val = _compositional_step(
                 engine, head, sites, comp_row, adapter_id=adapter_id, basis_module=basis_module,
                 scale=args.comp_weight, kb_args=comp_kb,
             )
 
         distill_loss_val = None
-        distill_every = int(getattr(args, 'distill_adapter_every', 4) or 0)
+        distill_every = 0 if kb_only else int(getattr(args, 'distill_adapter_every', 4) or 0)
         distill_weight = float(getattr(args, 'distill_adapter_weight', 1.0) or 0.0)
         if distill_items and distill_every > 0 and distill_weight > 0.0 and (step + 1) % distill_every == 0:
             from .compiled_site import adapter_distillation_loss, init_block_values, project_factor_cores
@@ -1203,6 +1343,8 @@ def train(args):
                 query_batch=int(getattr(args, 'em_query_batch', 2)),
                 repro_weight=float(getattr(args, 'em_repro_weight', 0.5)),
                 repro_key_weight=float(getattr(args, 'em_repro_key_weight', 0.5)),
+                variational=use_var_kb,
+                adapter=(not kb_only),
             )
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(all_params, args.clip))
@@ -1226,6 +1368,9 @@ def train(args):
             'site_var_loss': site_var_loss_val,
             'maml_loss': maml_loss_val, 'comp_loss': comp_loss_val,
             'distill_adapter_loss': distill_loss_val,
+            'kb_kl_loss': (sum(kb_kl_vals) / len(kb_kl_vals)) if kb_kl_vals else None,
+            'kb_mean_sigma': (sum(kb_sigma_vals) / len(kb_sigma_vals)) if kb_sigma_vals else None,
+            'kb_mean_precision': (sum(kb_prec_vals) / len(kb_prec_vals)) if kb_prec_vals else None,
             'em': em_report,
             'grad_norm': grad_norm, 'encoder_grad_norm': encoder_grad,
             'basis_grad_norm': basis_grad, 'writer_grad_norm': writer_grad,
@@ -1242,7 +1387,7 @@ def train(args):
                 'writer': None if writer is None else writer.state_dict(),
                 'optimizer': optimizer.state_dict(),
                 'step': step, 'order': order, 'position': position,
-                'config': config.to_dict(), 'adapter_id': adapter_id, 'learn_basis': learn_basis,
+                'config': config.to_dict(), 'adapter_id': adapter_id, 'learn_basis': learn_basis, 'kb_only': kb_only,
                 'objective': OBJECTIVE,
                 'rng': {'torch': torch.get_rng_state(), 'python': random.getstate(), 'run': rng.getstate()},
             }, state_path)
@@ -1433,6 +1578,17 @@ def main(argv=None):
     t.add_argument('--tap-source', choices=('state', 'hidden'), default='state',
                    help='HeaderEncoder input taps: .nzs state rows (default) or LFM3 residual-stream hidden states')
     t.add_argument('--live-kb', action=argparse.BooleanOptionalAction, default=True)
+    t.add_argument('--variational-kb', action=argparse.BooleanOptionalAction, default=True,
+                   help='Variational (mu, log_sigma) KB bottleneck + VIB KL + Bayesian precision gating (default: on; --no-variational-kb opts out)')
+    t.add_argument('--precision-gate', action=argparse.BooleanOptionalAction, default=True,
+                   help='Attenuate high-uncertainty KB slots toward null_slot using 1/(1 + mean(sigma^2)/prior^2) (default: on)')
+    t.add_argument('--kb-kl-beta', type=float, default=1e-3, help='VIB KL weight on variational KB slots')
+    t.add_argument('--kb-free-bits', type=float, default=0.5, help='Per-slot KL free bits (nats) preventing posterior collapse')
+    t.add_argument('--kb-prior-sigma', type=float, default=1.0, help='Isotropic prior std for VIB KL and precision reference')
+    t.add_argument('--stochastic-retrieval', action=argparse.BooleanOptionalAction, default=False,
+                   help='Use Plackett-Luce stochastic top-k retrieval from KbIndex during training/RL exploration')
+    t.add_argument('--kb-only', action=argparse.BooleanOptionalAction, default=False,
+                   help='Frozen-decoder KB-only learning: freezes HeaderEncoder, AdapterReader, and basis so all gains flow through the variational KB channel')
     t.add_argument('--writer-backend', choices=('pplx', 'embed'), default='pplx',
                    help='pplx: hindsight-kb PPLXBlockEncoder H/Q warm-started from 000000002 (Stage C); embed: CPU unit-test stand-in')
     t.add_argument('--warmstart-dir', type=Path, default=None, help='directory containing writer_H.pt and query_Q.pt from extract_lfm3_warmstart.py')

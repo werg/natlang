@@ -61,12 +61,13 @@ class ExperienceEntry:
     record_id: str
     scope: str
     key: torch.Tensor                  # [D_k]
-    value: torch.Tensor                # [D_v] (256-d semantic slot)
+    value: torch.Tensor                # [D_v] (256-d semantic slot, posterior mean mu)
     text: str                          # Stage A demonstration / repair lesson
     task_ids: tuple[str, ...]
     strength: float = 1.0              # (0, 1]; 0 is not admitted
     kind: str = 'success'              # 'success' | 'repair' | 'doc' | 'guidance'
     compacted_state_id: str | None = None
+    log_sigma: torch.Tensor | None = None  # optional [D_v] variational posterior log-std
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class RetrievedExperience:
     weight: float                      # raw evidence / (null mass + total kept evidence)
     key: torch.Tensor
     value: torch.Tensor
+    log_sigma: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +143,12 @@ class ScopedExperienceKB:
             'reproduced_step INTEGER NOT NULL, drift_norm REAL NOT NULL, '
             'PRIMARY KEY (scope, record_id))'
         )
+        self.kb.conn.execute(
+            'CREATE TABLE IF NOT EXISTS experience_variational ('
+            'scope TEXT NOT NULL, record_id TEXT NOT NULL, log_sigma BLOB NOT NULL, '
+            'prior_mu BLOB, prior_log_sigma BLOB, '
+            'PRIMARY KEY (scope, record_id))'
+        )
         self.kb.conn.commit()
 
     def _audit(self) -> None:
@@ -186,9 +194,42 @@ class ScopedExperienceKB:
         return Record(record_key(entry.scope, entry.record_id), entry.key.detach().float().cpu(),
                       entry.value.detach().float().cpu(), scope=entry.scope, metadata=metadata)
 
+    def _vec_to_blob(self, vec: torch.Tensor) -> bytes:
+        v = vec.detach().float().cpu().contiguous()
+        if v.shape != (self.value_dim,) or not torch.isfinite(v).all():
+            raise ValueError(f'variational vector must be finite shape ({self.value_dim},), got {tuple(v.shape)}')
+        return v.numpy().tobytes()
+
+    def _blob_to_vec(self, blob: bytes | None) -> torch.Tensor | None:
+        if blob is None:
+            return None
+        return torch.frombuffer(bytearray(blob), dtype=torch.float32).clone()
+
+    def _has_variational_table(self) -> bool:
+        return bool(self.kb.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='experience_variational'"
+        ).fetchone())
+
+    def get_entry_variational(self, scope: str, record_id: str) -> dict[str, torch.Tensor | None] | None:
+        """Return ``{'log_sigma', 'prior_mu', 'prior_log_sigma'}`` for one entry, or None if deterministic."""
+        if not self._has_variational_table():
+            return None
+        row = self.kb.conn.execute(
+            'SELECT log_sigma, prior_mu, prior_log_sigma FROM experience_variational WHERE scope=? AND record_id=?',
+            (check_scope(scope), str(record_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            'log_sigma': self._blob_to_vec(row[0]),
+            'prior_mu': self._blob_to_vec(row[1]),
+            'prior_log_sigma': self._blob_to_vec(row[2]),
+        }
+
     def add_many(self, entries) -> int:
         """Admit ``entries`` in one transaction (all or none); a strength of 0 is skipped. Returns the number written."""
-        records = [self._record(e) for e in entries if float(e.strength) > 0.0]
+        kept_entries = [e for e in entries if float(e.strength) > 0.0]
+        records = [self._record(e) for e in kept_entries]
         for scope in {r.scope for r in records}:
             mine = [r for r in records if r.scope == scope]
             for old in self.kb.fetch_records([r.id for r in mine], scope=scope):
@@ -197,6 +238,19 @@ class ScopedExperienceKB:
                     raise ValueError(f'record id collision in {scope}: {new.metadata[META]["record_id"]!r}')
         if records:
             self.kb.upsert(records)
+            var_rows = []
+            for entry in kept_entries:
+                if entry.log_sigma is not None:
+                    ls_blob = self._vec_to_blob(entry.log_sigma)
+                    mu_blob = self._vec_to_blob(entry.value)
+                    var_rows.append((check_scope(entry.scope), str(entry.record_id), ls_blob, mu_blob, ls_blob))
+            if var_rows:
+                self.kb.conn.executemany(
+                    'INSERT OR REPLACE INTO experience_variational '
+                    '(scope, record_id, log_sigma, prior_mu, prior_log_sigma) VALUES (?, ?, ?, ?, ?)',
+                    var_rows,
+                )
+                self.kb.conn.commit()
         return len(records)
 
     def add(self, entry: ExperienceEntry) -> bool:
@@ -239,11 +293,13 @@ class ScopedExperienceKB:
         for i, rid in enumerate(ids):
             rec = found[rid]
             meta = rec.metadata[META]
+            var_info = self.get_entry_variational(rec.scope, meta['record_id'])
             hits.append(RetrievedExperience(
                 record_id=meta['record_id'], scope=rec.scope, text=meta['text'], kind=meta['kind'],
                 task_ids=tuple(rec.metadata.get(TASKS, ())), compacted_state_id=meta.get('compacted_state_id'),
                 similarity=float(q @ F.normalize(rec.key.float(), dim=-1)), weight=float(raw[i]) / denom,
-                key=records.keys[i].detach().float(), value=records.values[i].detach().float()))
+                key=records.keys[i].detach().float(), value=records.values[i].detach().float(),
+                log_sigma=None if var_info is None else var_info['log_sigma']))
         return hits, total / denom
 
     def retrieve_unified_slots(self, query_key: torch.Tensor, *, scopes, exclude_tasks=(), max_slots: int = 16,
@@ -269,6 +325,61 @@ class ScopedExperienceKB:
         w[0] = ((raw / denom) if normalize else raw).to(device)
         valid[0] = records.valid.to(device)
         return z, k, w, valid
+
+    def retrieve_variational_slots(
+        self,
+        query_key: torch.Tensor,
+        *,
+        scopes,
+        exclude_tasks=(),
+        max_slots: int = 16,
+        threshold: float = 0.2,
+        null_mass: float = 0.1,
+        device: torch.device | str = 'cpu',
+        normalize: bool = False,
+        default_log_sigma: float = -2.0,
+    ):
+        """Variational Stage C retrieval: returns ``(mu_kb, k_kb, w_kb, valid, log_sigma_kb)``.
+
+        Entries with stored variational posteriors supply their learned ``log_sigma`` for precision gating and RL
+        sampling; deterministic legacy entries fall back cleanly to ``default_log_sigma``."""
+        records, checked_scopes = self._search(
+            query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=max_slots,
+            threshold=threshold, null_mass=null_mass,
+        )
+        m = int(max_slots)
+        z = torch.zeros((1, m, self.value_dim), dtype=torch.float32, device=device)
+        k = torch.zeros((1, m, self.key_dim), dtype=torch.float32, device=device)
+        w = torch.zeros((1, m), dtype=torch.float32, device=device)
+        valid = torch.zeros((1, m), dtype=torch.bool, device=device)
+        ls = torch.full((1, m, self.value_dim), float(default_log_sigma), dtype=torch.float32, device=device)
+        if records is None or not bool(records.valid.any()):
+            return z, k, w, valid, ls
+        raw = records.weights.float() * records.valid
+        denom = float(null_mass) + float(raw.sum())
+        z[0] = records.values.float().to(device)
+        k[0] = records.keys.float().to(device)
+        w[0] = ((raw / denom) if normalize else raw).to(device)
+        valid[0] = records.valid.to(device)
+        if self._has_variational_table():
+            n = int(records.valid.sum())
+            ids = records.ids[:n].tolist()
+            found = {}
+            for scope in checked_scopes:
+                for rec in self.kb.fetch_records(ids, scope=scope):
+                    found[rec.id] = rec
+            for i, int_id in enumerate(ids):
+                rec = found.get(int_id)
+                if rec is None:
+                    continue
+                meta = rec.metadata.get(META) or {}
+                rid = meta.get('record_id')
+                if rid is None:
+                    continue
+                var_info = self.get_entry_variational(rec.scope, rid)
+                if var_info is not None and var_info['log_sigma'] is not None:
+                    ls[0, i] = var_info['log_sigma'].to(device=device, dtype=torch.float32)
+        return z, k, w, valid, ls
 
     # ---- Stage-B Neuralese payloads & outcome-driven credit assignment ----------------------------------------------
     def retrieve_neuralese_payloads(
@@ -425,6 +536,11 @@ class ScopedExperienceKB:
             'DELETE FROM experience_drift WHERE scope=? AND record_id=?',
             removed,
         )
+        if self._has_variational_table():
+            self.kb.conn.executemany(
+                'DELETE FROM experience_variational WHERE scope=? AND record_id=?',
+                removed,
+            )
         self.kb.conn.commit()
         return removed
 
@@ -436,10 +552,11 @@ class ScopedExperienceKB:
         *,
         new_value: torch.Tensor | None = None,
         new_key: torch.Tensor | None = None,
+        new_log_sigma: torch.Tensor | None = None,
         new_compacted_state_id: str | None = None,
         mark_drifted: bool = True,
     ) -> dict[str, float]:
-        """Update an admitted KB entry's on-disk value/key/Neuralese state and record its drift for reproduction."""
+        """Update an admitted KB entry's on-disk value/key/log_sigma/Neuralese state and record its drift."""
         if self._readonly:
             raise ValueError('cannot update entry payload on a readonly ScopedExperienceKB')
         scope = check_scope(scope)
@@ -463,7 +580,29 @@ class ScopedExperienceKB:
             inner['compacted_state_id'] = new_compacted_state_id
             meta[META] = inner
         self.kb.upsert([Record(rec.id, key, val, scope=rec.scope, metadata=meta)])
-        drift_norm = float(torch.linalg.vector_norm(val - old_val).item() + torch.linalg.vector_norm(key - old_key).item())
+        ls_drift = 0.0
+        if new_log_sigma is not None:
+            existing_var = self.get_entry_variational(scope, rid)
+            ls_blob = self._vec_to_blob(new_log_sigma)
+            if existing_var is not None and existing_var['log_sigma'] is not None:
+                ls_drift = float(torch.linalg.vector_norm(
+                    new_log_sigma.detach().float().cpu() - existing_var['log_sigma']
+                ).item())
+                prior_mu_blob = None if existing_var['prior_mu'] is None else self._vec_to_blob(existing_var['prior_mu'])
+                prior_ls_blob = None if existing_var['prior_log_sigma'] is None else self._vec_to_blob(existing_var['prior_log_sigma'])
+            else:
+                prior_mu_blob = self._vec_to_blob(old_val)
+                prior_ls_blob = ls_blob
+            self.kb.conn.execute(
+                'INSERT OR REPLACE INTO experience_variational '
+                '(scope, record_id, log_sigma, prior_mu, prior_log_sigma) VALUES (?, ?, ?, ?, ?)',
+                (scope, rid, ls_blob, prior_mu_blob, prior_ls_blob),
+            )
+        drift_norm = float(
+            torch.linalg.vector_norm(val - old_val).item()
+            + torch.linalg.vector_norm(key - old_key).item()
+            + ls_drift
+        )
         row = self.kb.conn.execute(
             'SELECT drift_step, reproduced_step FROM experience_drift WHERE scope=? AND record_id=?',
             (scope, rid),
@@ -502,6 +641,7 @@ class ScopedExperienceKB:
                 continue
             rec = fetched[0]
             meta = rec.metadata.get(META) or {}
+            var_info = self.get_entry_variational(sc, rid)
             out.append({
                 'scope': sc,
                 'record_id': rid,
@@ -510,6 +650,7 @@ class ScopedExperienceKB:
                 'strength': float(rec.metadata.get(STRENGTH, 1.0)),
                 'key': rec.key.detach().float().cpu(),
                 'value': rec.value.detach().float().cpu(),
+                'log_sigma': None if var_info is None else var_info['log_sigma'],
                 'compacted_state_id': meta.get('compacted_state_id'),
                 'drift_step': int(d_step),
                 'reproduced_step': int(r_step),

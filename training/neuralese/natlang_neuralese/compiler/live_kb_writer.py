@@ -36,12 +36,16 @@ class LiveExperienceWriter(nn.Module):
         key_dim: int = 128,
         num_heads: int = 4,
         hidden_dim: int = 256,
+        variational: bool = True,
+        init_log_sigma: float = -2.0,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.value_dim = int(value_dim)
         self.key_dim = int(key_dim)
         self.hidden_dim = int(hidden_dim)
+        self.variational = bool(variational)
+        self.init_log_sigma = float(init_log_sigma)
 
         self.in_norm = nn.LayerNorm(self.embed_dim)
         self.in_proj = nn.Linear(self.embed_dim, self.hidden_dim)
@@ -65,6 +69,11 @@ class LiveExperienceWriter(nn.Module):
         )
         nn.init.normal_(self.value_head[-1].weight, std=0.02)
         nn.init.zeros_(self.value_head[-1].bias)
+        self.log_sigma_head: nn.Module | None = None
+        if self.variational:
+            self.log_sigma_head = nn.Linear(self.hidden_dim, self.value_dim)
+            nn.init.zeros_(self.log_sigma_head.weight)
+            nn.init.constant_(self.log_sigma_head.bias, self.init_log_sigma)
         self.float()
 
     def _encode_trunk(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -84,6 +93,30 @@ class LiveExperienceWriter(nn.Module):
         k = F.normalize(self.key_head(h), dim=-1)
         z = self.value_head(self.value_norm(h))
         return z, k
+
+    def encode_experience_distribution_embeds(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None):
+        """Return ``(mu [B, Dv], log_sigma [B, Dv], k_kb [B, Dk])`` in FP32."""
+        from .variational_kb import clamp_log_sigma
+        h = self._encode_trunk(token_embeds, mask=mask)
+        hn = self.value_norm(h)
+        k = F.normalize(self.key_head(h), dim=-1)
+        mu = self.value_head(hn)
+        if self.log_sigma_head is not None:
+            log_sigma = clamp_log_sigma(self.log_sigma_head(hn))
+        else:
+            log_sigma = torch.full_like(mu, self.init_log_sigma)
+        return mu, log_sigma, k
+
+    def encode_experience_distribution(self, engine, texts: list[str], *, max_tokens: int = 128):
+        embeds, mask = self.embed_texts(engine, texts, max_tokens=max_tokens)
+        return self.encode_experience_distribution_embeds(embeds, mask=mask)
+
+    def encode_experience_blocks_distribution(
+        self, engine, texts: list[str], *, max_tokens: int = 128, max_slots: int = 8,
+    ):
+        """Multi-block variational interface: returns list of ``(keys [M, Dk], mu [M, Dv], log_sigma [M, Dv])``."""
+        mu, log_sigma, k = self.encode_experience_distribution(engine, texts, max_tokens=max_tokens)
+        return [(k[i:i + 1], mu[i:i + 1], log_sigma[i:i + 1]) for i in range(len(texts))]
 
     def encode_query_embeds(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         """Return normalized lookup query ``q [B, Dk]``."""
@@ -140,16 +173,34 @@ class PplxWarmstartWriter(nn.Module):
     - ``fresh_parameters()``: ``writer.value_head`` (re-fit for LFM3-1.7B at ``lr = 2e-4``) + FP32 slot pooler.
     """
 
-    def __init__(self, writer_encoder: nn.Module, query_encoder: nn.Module, *, value_dim: int = 256, key_dim: int = 128):
+    def __init__(
+        self,
+        writer_encoder: nn.Module,
+        query_encoder: nn.Module,
+        *,
+        value_dim: int = 256,
+        key_dim: int = 128,
+        variational: bool = True,
+        init_log_sigma: float = -2.0,
+    ):
         super().__init__()
         self.writer_encoder = writer_encoder
         self.query_encoder = query_encoder
         self.value_dim = int(value_dim)
         self.key_dim = int(key_dim)
+        self.variational = bool(variational)
+        self.init_log_sigma = float(init_log_sigma)
         # Lightweight FP32 learned attention pooler (zero-init residual over L2-norm salience so step 0 preserves
         # 000000002's sharp trained block keys rather than washing them out with a random query vector).
         self.pool_query = nn.Parameter(torch.zeros(1, self.key_dim, dtype=torch.float32))
         self.query_pool = nn.Parameter(torch.zeros(1, self.key_dim, dtype=torch.float32))
+        # Lightweight FP32 variational log-sigma projection off value slots (zero-weight, init_log_sigma bias)
+        # so warm-started writer_H.pt / query_Q.pt load strictly unchanged while enabling variational KB training.
+        self.log_sigma_head: nn.Module | None = None
+        if self.variational:
+            self.log_sigma_head = nn.Linear(self.value_dim, self.value_dim, dtype=torch.float32)
+            nn.init.zeros_(self.log_sigma_head.weight)
+            nn.init.constant_(self.log_sigma_head.bias, self.init_log_sigma)
 
     @classmethod
     def from_warmstart(
@@ -163,6 +214,8 @@ class PplxWarmstartWriter(nn.Module):
         device: str = 'cuda',
         dtype: torch.dtype = torch.bfloat16,
         use_hf_kernels: bool | None = None,
+        variational: bool = True,
+        init_log_sigma: float = -2.0,
     ) -> 'PplxWarmstartWriter':
         """``use_hf_kernels`` (default: on for CUDA): hindsight-kb's differentiable FLA / causal-conv / Liger kernels for
         the Qwen3.5 backbone, the configuration 000000002 was trained with (configs/joint-colab.json); without them
@@ -211,10 +264,15 @@ class PplxWarmstartWriter(nn.Module):
         projection = getattr(writer_enc, 'projection', None)
         if projection is not None and int(projection.out_features) != int(key_dim):
             raise ValueError(f'pplx key projection is {projection.out_features}-d; the compiled-site config needs key_dim={key_dim}')
-        inst = cls(writer_enc, query_enc, value_dim=value_dim, key_dim=key_dim)
+        inst = cls(
+            writer_enc, query_enc, value_dim=value_dim, key_dim=key_dim,
+            variational=variational, init_log_sigma=init_log_sigma,
+        )
         inst.warmstart = None if warmstart_dir is None else _warmstart_manifest(Path(warmstart_dir), writer_path, query_path)
         inst.pool_query.data = inst.pool_query.data.to(device)
         inst.query_pool.data = inst.query_pool.data.to(device)
+        if inst.log_sigma_head is not None:
+            inst.log_sigma_head.to(device)
         return inst
 
     def train(self, mode: bool = True):
@@ -284,11 +342,34 @@ class PplxWarmstartWriter(nn.Module):
             q_list.append(q_one)
         return torch.stack(q_list, dim=0)
 
+    def _predict_log_sigma(self, values: torch.Tensor) -> torch.Tensor:
+        from .variational_kb import clamp_log_sigma
+        vf = values.float()
+        if self.log_sigma_head is not None:
+            return clamp_log_sigma(self.log_sigma_head(vf))
+        return torch.full_like(vf, self.init_log_sigma)
+
+    def encode_experience_blocks_distribution(
+        self, engine, texts: list[str], *, max_tokens: int = 512, max_slots: int = 8,
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Native multi-block variational slots ``(keys [M, Dk], mu [M, Dv], log_sigma [M, Dv])``."""
+        out: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        for ks, vs in self.encode_experience_blocks(engine, texts, max_tokens=max_tokens, max_slots=max_slots):
+            out.append((ks, vs, self._predict_log_sigma(vs)))
+        return out
+
+    def encode_experience_distribution(self, engine, texts: list[str], *, max_tokens: int = 512):
+        """Pooled variational slot distribution ``(mu [B, Dv], log_sigma [B, Dv], k_kb [B, Dk])``."""
+        mu, k = self.encode_experience_texts(engine, texts, max_tokens=max_tokens)
+        return mu, self._predict_log_sigma(mu), k
+
     def fresh_parameters(self) -> list[nn.Parameter]:
-        """Re-fit ``value_head`` and pool vectors at fresh LR (2e-4) for LFM3-1.7B."""
+        """Re-fit ``value_head``, ``log_sigma_head``, and pool vectors at fresh LR (2e-4) for LFM3-1.7B."""
         fresh = [self.pool_query, self.query_pool]
         if getattr(self.writer_encoder, 'value_head', None) is not None:
             fresh.extend(self.writer_encoder.value_head.parameters())
+        if self.log_sigma_head is not None:
+            fresh.extend(self.log_sigma_head.parameters())
         return fresh
 
     def warm_parameters(self) -> list[nn.Parameter]:
@@ -438,3 +519,113 @@ def build_live_kb_slots(
     w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, float(temperature)))
     valid = torch.ones((1, z_all.shape[1]), device=device, dtype=torch.bool)
     return z_all, k_all, w_all, valid
+
+
+def build_live_kb_slots_variational(
+    engine,
+    writer: LiveExperienceWriter,
+    row: dict,
+    peer_pool: list[dict],
+    *,
+    k_pos: int = 2,
+    k_neg: int = 2,
+    max_slots_per_peer: int = 4,
+    temperature: float = 0.25,
+    sim_threshold: float = -0.25,
+    null_restraint: bool = False,
+    rng=None,
+    index: KbIndex | None = None,
+    neg_grad: bool = True,
+    chosen: list | None = None,
+    sample: bool | None = None,
+    prior_sigma: float = 1.0,
+    free_bits: float = 0.5,
+    stochastic_retrieval: bool = False,
+):
+    """Variational Live-KB multi-block slots returning a dict with:
+    ``z_kb``, ``mu_kb``, ``log_sigma_kb``, ``k_kb``, ``w_kb``, ``kb_valid``, ``kl_loss``, ``log_q``, ``ret_log_p``.
+
+    Samples ``z_kb = mu + sigma * eps`` when ``sample`` is True (defaults to ``writer.training``), and returns the
+    deterministic mean ``mu`` during eval/serving while still supplying ``log_sigma_kb`` for precision gating.
+    """
+    from .variational_kb import kl_divergence, reparameterize, sample_stochastic_retrieval
+
+    device = writer.pool_query.device
+    do_sample = bool(writer.training) if sample is None else bool(sample)
+    query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    q_blocks = writer.encode_query_blocks(engine, [query_text])[0]  # [M_q, Dk]
+    usable = [p for p in peer_pool if p.get('experience_text') and not _shares_closure(p, row)]
+    related = [p for p in usable if related_peer(p, row)]
+    unrelated = [p for p in usable if not related_peer(p, row)]
+    pick = (lambda pool, k: rng.sample(pool, min(k, len(pool)))) if rng is not None else (lambda pool, k: pool[:k])
+    ret_log_p = torch.zeros((), dtype=torch.float32, device=device)
+
+    pos_rows = [] if null_restraint else pick(related, k_pos)
+    if not null_restraint and index is not None and len(pos_rows) < k_pos:
+        need = k_pos - len(pos_rows)
+        if stochastic_retrieval and unrelated:
+            cands = [p for p in unrelated if p['key'] in index.keys]
+            if cands:
+                q_det = F.normalize(q_blocks.float().reshape(-1, q_blocks.shape[-1]), dim=-1)
+                scores = torch.stack([
+                    (index.keys[p['key']].to(q_det.device) @ q_det.T).max() for p in cands
+                ])
+                idxs, ret_log_p = sample_stochastic_retrieval(
+                    scores, need, temperature=temperature, sample=do_sample,
+                )
+                pos_rows += [cands[int(i)] for i in idxs.tolist()]
+        else:
+            pos_rows += index.nearest(q_blocks, unrelated, need)
+    taken = {p['key'] for p in pos_rows}
+    neg_rows = pick([p for p in unrelated if p['key'] not in taken], k_neg)
+    if chosen is not None:
+        chosen.extend(p['key'] for p in [*pos_rows, *neg_rows])
+
+    mu_parts, ls_parts, k_parts = [], [], []
+    if pos_rows:
+        for ks, mus, lss in writer.encode_experience_blocks_distribution(
+            engine, [p['experience_text'] for p in pos_rows], max_slots=int(max_slots_per_peer),
+        ):
+            k_parts.append(ks)
+            mu_parts.append(mus)
+            ls_parts.append(lss)
+    if neg_rows:
+        with torch.set_grad_enabled(torch.is_grad_enabled() and neg_grad):
+            for ks, mus, lss in writer.encode_experience_blocks_distribution(
+                engine, [p['experience_text'] for p in neg_rows], max_slots=int(max_slots_per_peer),
+            ):
+                k_parts.append(ks)
+                mu_parts.append(mus)
+                ls_parts.append(lss)
+    if not mu_parts:
+        empty_z = torch.zeros((1, 0, writer.value_dim), device=device)
+        return {
+            'z_kb': empty_z,
+            'mu_kb': empty_z,
+            'log_sigma_kb': empty_z,
+            'k_kb': torch.zeros((1, 0, writer.key_dim), device=device),
+            'w_kb': torch.zeros((1, 0), device=device),
+            'kb_valid': torch.zeros((1, 0), device=device, dtype=torch.bool),
+            'kl_loss': torch.zeros((), dtype=torch.float32, device=device),
+            'log_q': torch.zeros((1, 0), dtype=torch.float32, device=device),
+            'ret_log_p': ret_log_p,
+        }
+    mu_all = torch.cat(mu_parts, dim=0).unsqueeze(0)     # [1, M, Dv]
+    ls_all = torch.cat(ls_parts, dim=0).unsqueeze(0)     # [1, M, Dv]
+    k_all = torch.cat(k_parts, dim=0).unsqueeze(0)       # [1, M, Dk]
+    z_all, _eps, log_q = reparameterize(mu_all, ls_all, sample=do_sample)
+    kl_loss = kl_divergence(mu_all, ls_all, prior_sigma=prior_sigma, free_bits=free_bits, reduction='mean')
+    sims = torch.matmul(k_all, q_blocks.T.unsqueeze(0)).max(dim=-1).values
+    w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, float(temperature)))
+    valid = torch.ones((1, z_all.shape[1]), device=device, dtype=torch.bool)
+    return {
+        'z_kb': z_all,
+        'mu_kb': mu_all,
+        'log_sigma_kb': ls_all,
+        'k_kb': k_all,
+        'w_kb': w_all,
+        'kb_valid': valid,
+        'kl_loss': kl_loss,
+        'log_q': log_q,
+        'ret_log_p': ret_log_p,
+    }
