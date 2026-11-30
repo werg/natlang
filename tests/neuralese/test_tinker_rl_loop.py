@@ -106,3 +106,23 @@ def test_build_grpo_datums_computes_baseline_per_episode_not_per_turn():
     assert len(datums) == 4
     assert datums[0].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(1.0, rel=1e-5)
     assert datums[3].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(-1.0, rel=1e-5)
+
+
+def test_extract_rollout_score_handles_dict_reward_and_budget_exhaustion():
+    # Exact task_rollouts.score dict reward format
+    out_ok, r_ok, p_ok, to_ok = trl.extract_rollout_score(
+        {'sample': 0, 'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0}}
+    )
+    assert (out_ok, r_ok, p_ok, to_ok) == ('task_success', 1.0, True, False)
+
+    # Partial credit capped <= 0.4 on semantic_mismatch
+    out_p, r_p, p_p, to_p = trl.extract_rollout_score(
+        {'sample': 1, 'outcome': 'semantic_mismatch', 'reward': {'quality': 0.0, 'graded': 0.75}}
+    )
+    assert (out_p, r_p, p_p, to_p) == ('semantic_mismatch', 0.4, False, False)
+
+    # Budget exhaustion / truncation ALWAYS scores 0.0
+    out_b, r_b, p_b, to_b = trl.extract_rollout_score(
+        {'sample': 2, 'outcome': 'budget_exhaustion', 'reward': {'quality': 0.0, 'graded': 0.5}}
+    )
+    assert (out_b, r_b, p_b, to_b) == ('budget_exhaustion', 0.0, False, True)

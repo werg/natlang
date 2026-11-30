@@ -321,6 +321,42 @@ def load_rl_task_queue(
     return tasks, excluded
 
 
+def extract_rollout_score(
+    scored_row: Mapping[str, Any] | None,
+    *,
+    any_truncated: bool = False,
+    reward_mode: str = 'bounded-graded',
+    max_partial_credit: float = 0.4,
+) -> tuple[str, float, bool, bool]:
+    """Parse ``task_rollouts.score`` row into ``(outcome, eff_reward, passed, timed_out)``."""
+    sc = scored_row or {}
+    outcome = str(sc.get('outcome') or 'missing')
+    timed_out = bool(
+        sc.get('timed_out')
+        or sc.get('unscored')
+        or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded', 'missing')
+    )
+    raw_r = sc.get('reward')
+    if isinstance(raw_r, Mapping):
+        quality = float(raw_r.get('quality') or 0.0)
+        graded = float(raw_r.get('graded') or quality)
+    elif raw_r is None:
+        quality = 1.0 if outcome == 'task_success' else 0.0
+        graded = quality
+    else:
+        quality = float(raw_r)
+        graded = quality
+
+    if timed_out or any_truncated:
+        return outcome, 0.0, False, True
+    passed = quality >= 1.0 or outcome == 'task_success'
+    if passed:
+        return outcome, 1.0, True, False
+    if reward_mode == 'bounded-graded':
+        return outcome, min(float(max_partial_credit), max(0.0, graded)), False, False
+    return outcome, 0.0, False, False
+
+
 def run_task_group(
     task_row: Mapping[str, Any],
     *,
@@ -408,24 +444,21 @@ def run_task_group(
 
     task_rollouts.score(gdir, gdir / 'rollouts.jsonl', neuralese_bonus=0.0, efficiency_weight=0.0)
     scored_rows = list(read_jsonl(gdir / 'rollouts.jsonl')) if (gdir / 'rollouts.jsonl').exists() else []
-    by_key = {str(r.get('key')): r for r in scored_rows}
+    by_sample = {int(r['sample']): r for r in scored_rows if r.get('sample') is not None}
 
     grpo_turns: list[dict[str, Any]] = []
     episodes_out: list[dict[str, Any]] = []
     task_id = str(task_row.get('id') or '')
     source_groups = task_row.get('source_groups')
 
-    for entry in entries:
+    for idx_e, entry in enumerate(entries):
         ekey = str(entry['key'])
+        sample_idx = int(entry.get('sample', idx_e))
         ep_key = f'{group_id}_{ekey}'
         turns = proxy.pop_captures(ep_key)
-        sc = by_key.get(ekey) or {}
-        outcome = str(sc.get('outcome') or 'missing')
-        timed_out = bool(sc.get('timed_out') or outcome in ('timeout', 'timed_out', 'budget_exceeded', 'missing'))
+        sc = by_sample.get(sample_idx)
         any_trunc = any(bool(t.get('truncated')) for t in turns)
-        raw_reward = float(sc.get('reward') or 0.0)
-        eff_reward = 0.0 if (timed_out or any_trunc) else raw_reward
-        passed = (not timed_out) and (not any_trunc) and (eff_reward >= 1.0 or outcome == 'task_success')
+        outcome, eff_reward, passed, is_to = extract_rollout_score(sc, any_truncated=any_trunc)
 
         episodes_out.append({
             'task_id': task_id,
@@ -435,7 +468,7 @@ def run_task_group(
             'outcome': outcome,
             'reward': eff_reward,
             'passed': passed,
-            'timed_out': timed_out or any_trunc,
+            'timed_out': is_to,
             'turns': [
                 {'messages': t['messages'], 'tools': t['tools'], 'target': t['assistant_message']}
                 for t in turns
@@ -451,7 +484,7 @@ def run_task_group(
                 'completion_ids': t['completion_ids'],
                 'sampling_logprobs': t['sampling_logprobs'],
                 'reward': eff_reward,
-                'timed_out': timed_out or any_trunc,
+                'timed_out': is_to,
                 'truncated': any_trunc,
             })
 
