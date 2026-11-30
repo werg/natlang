@@ -569,6 +569,29 @@ def cmd_check(args: argparse.Namespace) -> dict[str, Any]:
     return summary
 
 
+def iter_shuffled_rows(
+    rows_iter: Iterable[dict[str, Any]],
+    *,
+    buffer_size: int = 512,
+    seed: int = 42,
+) -> Iterator[dict[str, Any]]:
+    """Streaming reservoir shuffle so multi-GB ``.jsonl.zst`` files stay under ~100 MB RAM."""
+    if buffer_size <= 1:
+        yield from rows_iter
+        return
+    rng = random.Random(int(seed))
+    buf: list[dict[str, Any]] = []
+    for row in rows_iter:
+        if len(buf) < buffer_size:
+            buf.append(row)
+        else:
+            idx = rng.randrange(len(buf))
+            yield buf[idx]
+            buf[idx] = row
+    rng.shuffle(buf)
+    yield from buf
+
+
 def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
     import tinker
 
@@ -594,12 +617,15 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         ).result()
 
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
-    rng = random.Random(int(args.seed))
-    rows = [r for r in iter_jsonl_rows(args.data)]
-    if args.shuffle:
-        rng.shuffle(rows)
+    raw_stream = iter_jsonl_rows(args.data)
+    row_stream = (
+        iter_shuffled_rows(raw_stream, buffer_size=int(args.shuffle_buffer), seed=int(args.seed))
+        if args.shuffle
+        else raw_stream
+    )
 
     skip_counts: dict[str, int] = defaultdict(int)
+    render_error_samples: list[str] = []
     batch: list[Any] = []
     step = int(args.start_step)
     total_trained = 0
@@ -611,14 +637,17 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         nonlocal step, total_trained, last_sampler_path, last_state_path
         step += 1
         step_t0 = time.monotonic()
-        fb = tc.forward_backward(step_batch, loss_fn='cross_entropy').result()
-        tc.optim_step(
+        # Pipeline forward_backward + optim_step so Tinker executes both in the same clock cycle.
+        fb_fut = tc.forward_backward(step_batch, loss_fn='cross_entropy')
+        opt_fut = tc.optim_step(
             tinker.AdamParams(
                 learning_rate=float(args.lr),
                 weight_decay=float(args.weight_decay),
                 grad_clip_norm=float(args.grad_clip_norm),
             )
-        ).result()
+        )
+        fb = fb_fut.result()
+        opt_fut.result()
         total_trained += len(step_batch)
         metrics = dict(getattr(fb, 'metrics', None) or {})
         rec: dict[str, Any] = {
@@ -648,20 +677,26 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         print(json.dumps(rec, sort_keys=True), flush=True)
         return rec
 
-    for row in rows:
+    for row in row_stream:
         if args.max_steps > 0 and step >= int(args.max_steps):
             break
         if row_is_held(row, excluded):
             skip_counts['held_excluded'] += 1
             continue
-        datum, status = build_sft_datum(
-            row,
-            tokenizer,
-            renderer=renderer,
-            max_seq_len=int(args.max_seq_len),
-            train_teacher_reasoning=bool(args.train_teacher_reasoning),
-            tinker_mod=tinker,
-        )
+        try:
+            datum, status = build_sft_datum(
+                row,
+                tokenizer,
+                renderer=renderer,
+                max_seq_len=int(args.max_seq_len),
+                train_teacher_reasoning=bool(args.train_teacher_reasoning),
+                tinker_mod=tinker,
+            )
+        except Exception as exc:
+            skip_counts['render_error'] += 1
+            if len(render_error_samples) < 5:
+                render_error_samples.append(f'{type(exc).__name__}: {exc}')
+            continue
         if datum is None:
             skip_counts[status] += 1
             continue
@@ -692,6 +727,7 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         'steps': step,
         'examples_trained': total_trained,
         'skipped': dict(skip_counts),
+        'render_error_samples': render_error_samples,
         'sampler_path': last_sampler_path,
         'state_path': last_state_path,
         'elapsed_s': round(time.monotonic() - t0, 2),
@@ -882,6 +918,8 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument('--save-every', type=int, default=25)
     ps.add_argument('--max-seq-len', type=int, default=DEFAULT_MAX_SEQ_LEN)
     ps.add_argument('--seed', type=int, default=42)
+    ps.add_argument('--shuffle-buffer', type=int, default=512,
+                    help='Streaming reservoir shuffle buffer size (default 512 rows, keeps RAM <150 MB)')
     ps.add_argument('--no-shuffle', dest='shuffle', action='store_false', default=True)
     ps.add_argument('--train-teacher-reasoning', action='store_true', default=False,
                     help='Opt-in to include teacher reasoning tokens in loss (off by default)')

@@ -245,3 +245,11 @@ def test_inkling2_renderer_masks_history_and_teacher_thinking():
     assert 'OLD_ASSISTANT_TURN' not in weighted_text
     assert 'SECRET_TEACHER_THOUGHT' not in weighted_text
     assert 'FINAL_ACTION_TEXT' in weighted_text
+
+
+def test_iter_shuffled_rows_preserves_all_elements():
+    src = [{'i': i} for i in range(100)]
+    out = list(tn.iter_shuffled_rows(src, buffer_size=16, seed=7))
+    assert len(out) == 100
+    assert sorted(r['i'] for r in out) == list(range(100))
+    assert [r['i'] for r in out] != list(range(100))
