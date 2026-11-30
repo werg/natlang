@@ -15536,3 +15536,20 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
      row loop (preventing PyTorch double-backward crashes when `support_batch >= 2`), and our full `reparameterize()`
      inventory also caught & fixed a 3-tuple unpack bug (`z_used, _eps, slot_log_q = reparameterize(...)`) in
      `per_call_hkb.py` when `sample_seed is None`.
+- **Owner-approved showstopper fixes + retention of 1M-record general spatial KB (2026-11-30 13:15 CET):**
+  - Owner confirmed keeping the `1,020,503`-record `000000002` spatial KB as a general-knowledge pre-warmed foundation
+    (like general pretraining before coding specialization; Wikipedia QA overlap is acceptable).
+  - **Variational scale normalization (#20/#19):** Added `rms_normalize_slots` (`variational_kb.py`, unit-RMS scale
+    applied by default in `SeedKnowledgeBase` and variational writers), per-dim `dim_reduction='mean'` VIB KL (so
+    `free_bits=0.5` nats/dim binds cleanly instead of `1,100`-nat shrinkage on norm-47 `000000002` vectors),
+    `init_log_sigma=-1.4` (`sigma ~ 0.25` relative exploration), and per-step `--max-kl-drift` safety gate in
+    `train_kb_only_rl.py`.
+  - **`--kb-only` shortcut prevention (#18):** Frozen `null_slot` in `CompiledSiteHead.kb_only_parameters()` and kept
+    `null_kb_prob` active in `--kb-only` mode (`run_t2.py`).
+  - **Decision Head `AA..ZZ` single-token parity (#13):** Filtered the 89 multi-token LFM3 codes (`AJ`, `BH`, ...) out
+    of `ts-host/src/decision-frame.ts` `DECISION_LABEL_CODES` so TS and Python label indices match 1-for-1 across all
+    `613` verified single-token codes.
+  - **Smaller cleanups (#23/#29):** `REPLACE` now updates `meta[META]['text']` (`hkb_bridge.py`, `librarian.py`),
+    first variational write preserves `default_prior_log_sigma` instead of overwriting prior with drifted `log_sigma`,
+    `SleepInbox.consolidate_pending` checks admission for ALL cluster tasks before mutating the KB, and
+    `ops/current-policy.json` updated from stale `r0001` to verified `r0014` (`v12`).

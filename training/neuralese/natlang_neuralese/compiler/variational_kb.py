@@ -27,7 +27,7 @@ class VariationalKBConfig:
     enabled: bool = True
     kl_beta: float = 1e-3
     free_bits: float = 0.5
-    init_log_sigma: float = -2.0
+    init_log_sigma: float = -1.4
     min_log_sigma: float = -6.0
     max_log_sigma: float = 2.0
     prior_sigma: float = 1.0
@@ -74,6 +74,16 @@ def clamp_log_sigma(
     max_log_sigma: float = 2.0,
 ) -> torch.Tensor:
     return log_sigma.float().clamp(min=float(min_log_sigma), max=float(max_log_sigma))
+
+
+def rms_normalize_slots(z: torch.Tensor, *, eps: float = 1e-6) -> torch.Tensor:
+    """Scale each slot vector along its last dimension to unit RMS (``mean(z_j^2) = 1``).
+
+    Brings high-norm ``000000002`` spatial vectors (L2 norm ~47, per-dim RMS ~2.9) and freshly written vectors onto
+    the exact unit-variance scale assumed by isotropic ``N(0, I)`` VIB priors and ``sigma ~ 0.25`` RL exploration."""
+    zf = z.float()
+    rms = torch.sqrt(zf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return zf / rms
 
 
 def gaussian_log_prob(
@@ -129,11 +139,12 @@ def kl_divergence(
     min_log_sigma: float = -6.0,
     max_log_sigma: float = 2.0,
     reduction: str = 'mean',
+    dim_reduction: str = 'sum',
 ) -> torch.Tensor:
-    """Exact analytical ``KL(N(mu, sigma^2) || N(prior_mu, prior_sigma^2))`` summed over value_dim.
+    """Exact analytical ``KL(N(mu, sigma^2) || N(prior_mu, prior_sigma^2))`` over value_dim.
 
-    When ``free_bits > 0``, clamps each slot's KL from below at ``free_bits`` nats before reducing across slots,
-    preventing posterior collapse while still penalizing slots that exceed the information budget.
+    ``dim_reduction='sum'`` returns total nats per slot (exact analytical KL); ``dim_reduction='mean'`` returns
+    nats per dimension (matching per-dim ``free_bits`` during VIB SFT so 256-d slots are not over-penalized).
     """
     mu_f = mu.float()
     ls_q = clamp_log_sigma(log_sigma, min_log_sigma=min_log_sigma, max_log_sigma=max_log_sigma)
@@ -153,7 +164,10 @@ def kl_divergence(
     var_p = torch.exp(2.0 * ls_p)
     # 0.5 * (var_q / var_p + (mu_p - mu_q)^2 / var_p - 1 + 2*(ls_p - ls_q))
     kl_dim = 0.5 * ((var_q + (mu_f - mu_p).pow(2)) / var_p - 1.0 + 2.0 * (ls_p - ls_q))
-    kl_slot = kl_dim.sum(dim=-1).clamp_min(0.0)
+    if dim_reduction == 'mean':
+        kl_slot = kl_dim.mean(dim=-1).clamp_min(0.0)
+    else:
+        kl_slot = kl_dim.sum(dim=-1).clamp_min(0.0)
     if float(free_bits) > 0.0:
         kl_slot = torch.clamp(kl_slot, min=float(free_bits))
     if reduction == 'none':

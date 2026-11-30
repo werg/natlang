@@ -160,7 +160,7 @@ def test_compiled_site_head_precision_gate_and_kb_only_parameters():
     assert id(head.family_queries) not in kb_ids
     assert all(id(p) not in kb_ids for p in head.core_out.parameters())
     assert all(id(p) in kb_ids for p in head.state_out.parameters())
-    assert id(head.null_slot) in kb_ids
+    assert id(head.null_slot) not in kb_ids
 
 
 def test_writer_variational_slots_and_hkb_sqlite_roundtrip(tmp_path):
@@ -819,6 +819,92 @@ def test_variational_em_multi_support_rows_backward(tmp_path):
             assert report['e_accepted'] is True
     finally:
         cs_mod.site_loss = orig_site_loss
+
+
+def test_variational_rms_scale_kb_only_null_freeze_replace_text_and_sleep_atomic_admission(tmp_path):
+    """Regression tests for:
+      - Unit-RMS normalization of high-norm 000000002 vectors (norm ~47 -> RMS=1.0) & per-dim free_bits VIB KL.
+      - CompiledSiteHead.kb_only_parameters() freezing null_slot so --kb-only cannot shortcut through null_slot.
+      - Librarian REPLACE updating record text + SleepInbox rejecting held tasks BEFORE any KB mutation."""
+    torch.manual_seed(61)
+    from hindsight_kb.kb.base import Record
+    from hindsight_kb.kb.sqlite import SQLiteKB
+    from natlang_neuralese.compiler.compiled_site import CompiledSiteConfig, CompiledSiteHead
+    from natlang_neuralese.compiler.hkb_bridge import SeedKnowledgeBase
+    from natlang_neuralese.compiler.librarian import LibrarianDecision, NatlangLibrarian
+    from natlang_neuralese.compiler.sleep_inbox import DualLearningChunk, SleepInbox, make_chunk_id
+    from natlang_neuralese.compiler.variational_kb import kl_divergence, rms_normalize_slots
+
+    # 1. Unit-RMS normalization brings norm-47 000000002 vectors cleanly onto N(0, I) scale
+    big = torch.randn(1, 256) * 3.0  # L2 norm ~48 (matches 000000002 knowledge.sqlite)
+    normed = rms_normalize_slots(big)
+    assert float(normed.pow(2).mean().sqrt()) == pytest.approx(1.0, abs=1e-4)
+    ls = torch.full_like(normed, -1.4)
+    kl_per_dim = kl_divergence(normed, ls, prior_sigma=1.0, free_bits=0.5, dim_reduction='mean')
+    assert 0.5 <= float(kl_per_dim) < 3.0
+
+    # SeedKnowledgeBase applies unit-RMS normalization by default
+    seed_path = tmp_path / 'seed-norm47.sqlite'
+    raw = SQLiteKB(seed_path, 8, 256, index='exact')
+    q_dir = torch.nn.functional.normalize(torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
+    raw.upsert([Record(1, q_dir, torch.ones(256) * 3.0, scope='agentic', metadata={})])
+    raw.close()
+    with SeedKnowledgeBase(seed_path, scopes=('agentic',), key_dim=8, value_dim=256, index='exact') as skb:
+        sz, _, _, sv, _ = skb.retrieve_variational_slots(q_dir, max_slots=1)
+        assert int(sv.sum()) == 1
+        assert float(sz[0, 0].pow(2).mean().sqrt()) == pytest.approx(1.0, abs=1e-4)
+
+    # 2. kb_only_parameters freezes null_slot
+    cfg = CompiledSiteConfig(
+        layout=(('layers.0.gated_inputs', (4,)), ('layers.0.v', (4,))),
+        targets=('w',), rank=2, num_slots=2, value_dim=16, key_dim=8, num_heads=2,
+        variational_kb=True, precision_gate=True,
+    )
+    head = CompiledSiteHead(cfg)
+    kb_param_ids = {id(p) for p in head.kb_only_parameters()}
+    assert id(head.null_slot) not in kb_param_ids
+
+    # 3. REPLACE updates stored text & first variational write preserves prior_log_sigma != drifted ls
+    kb_path = tmp_path / 'rep-text.sqlite'
+    adm = HeldAdmission(known=frozenset({'t1', 't2'}), excluded=frozenset({'t_held'}))
+    with ScopedExperienceKB(kb_path, admission=adm, key_dim=8, value_dim=16) as kb:
+        kb.add(ExperienceEntry(
+            record_id='r1', scope='natlang:global', key=q_dir, value=torch.ones(16),
+            text='old stale wrong rule', task_ids=('t1',),
+        ))
+        lib = NatlangLibrarian(
+            kb,
+            encode_query_fn=lambda _t: q_dir,
+            encode_experience_fn=lambda _t: (torch.full((16,), -1.0), torch.full((16,), -2.5), q_dir),
+        )
+        rep_dec = LibrarianDecision(
+            action='REPLACE', lesson_text='new verified fixed rule', target_record_id='r1', target_scope='natlang:global',
+        )
+        lib.apply_edit(rep_dec, task_id='t2', scope='natlang:global')
+        hits, _ = kb.retrieve(q_dir, scopes=('natlang:global',), top_k=2, threshold=0.0)
+        assert hits[0].text == 'new verified fixed rule'
+        vi = kb.get_entry_variational('natlang:global', 'r1')
+        assert vi is not None and not torch.allclose(vi['log_sigma'], vi['prior_log_sigma'])
+
+        # 4. SleepInbox rejects a cluster containing a held task BEFORE mutating the KB
+        inbox_path = tmp_path / 'atomic-inbox.sqlite'
+        with SleepInbox(inbox_path, key_dim=8, value_dim=16) as inbox:
+            inbox.enqueue(DualLearningChunk(
+                chunk_id=make_chunk_id('natlang:global', 't1', 'cue', 'ok lesson'),
+                task_id='t1', scope='natlang:global', cluster_cue='cue',
+                learning_payload='ok lesson', cluster_key=q_dir, reward=1.0,
+            ))
+            inbox.enqueue(DualLearningChunk(
+                chunk_id=make_chunk_id('natlang:global', 't_held', 'cue', 'held lesson'),
+                task_id='t_held', scope='natlang:global', cluster_cue='cue',
+                learning_payload='held lesson', cluster_key=q_dir, reward=1.0,
+            ))
+            with pytest.raises(ValueError, match='refusing sleep consolidate'):
+                inbox.consolidate_pending(lib, min_sim=0.5)
+            # Stored text MUST still be 'new verified fixed rule' (not overwritten!)
+            hits_after, _ = kb.retrieve(q_dir, scopes=('natlang:global',), top_k=2, threshold=0.0)
+            assert hits_after[0].text == 'new verified fixed rule'
+
 
 
 

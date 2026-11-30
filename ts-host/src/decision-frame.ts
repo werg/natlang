@@ -16,11 +16,26 @@ export type DecisionReply = 'value' | 'result-object' | 'label';
 export const DECISION_REPLIES: readonly DecisionReply[] = ['value', 'result-object', 'label'];
 const AUTO_FRAMED_REPLIES: readonly ('value' | 'result-object')[] = ['value', 'result-object'];
 
-/** Single-token label codes matching llama.cpp OPENJEV / GRANITE_SWITCH / PPLX_DECIDER: A..Z, then AA..ZZ. */
+/** Two-letter ASCII codes that split into >1 token in LFM3's tokenizer (excluded so TS and Python label indices match). */
+const LFM3_MULTI_TOKEN_CODES = new Set<string>([
+  'AJ', 'BH', 'CJ', 'DZ', 'EH', 'EI', 'EJ', 'EO', 'FG', 'FN', 'FU', 'GJ', 'HG', 'JB', 'JG',
+  'KF', 'KL', 'KU', 'LB', 'LF', 'LH', 'LJ', 'LN', 'MJ', 'PJ', 'QD', 'QE', 'QF', 'QG', 'QI',
+  'QJ', 'QK', 'QM', 'QN', 'QO', 'QP', 'QS', 'QT', 'QW', 'QZ', 'RJ', 'SJ', 'TG', 'TN', 'UH',
+  'UO', 'VB', 'VJ', 'VK', 'VN', 'WI', 'WU', 'XA', 'XC', 'XD', 'XF', 'XH', 'XI', 'XK', 'XO',
+  'XP', 'XS', 'XU', 'XV', 'YA', 'YB', 'YD', 'YE', 'YF', 'YG', 'YH', 'YI', 'YJ', 'YK', 'YL',
+  'YO', 'YU', 'YV', 'YZ', 'ZB', 'ZC', 'ZH', 'ZJ', 'ZL', 'ZM', 'ZN', 'ZP', 'ZR', 'ZV',
+]);
+
+/** Single-token label codes matching Python `train_decision_head.build_label_alphabet` on LFM3: A..Z, then single-token AA..ZZ. */
 export const DECISION_LABEL_CODES: readonly string[] = (() => {
   const letters = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i));
   const out: string[] = [...letters];
-  for (const a of letters) for (const b of letters) out.push(a + b);
+  for (const a of letters) {
+    for (const b of letters) {
+      const code = a + b;
+      if (!LFM3_MULTI_TOKEN_CODES.has(code)) out.push(code);
+    }
+  }
   return out;
 })();
 

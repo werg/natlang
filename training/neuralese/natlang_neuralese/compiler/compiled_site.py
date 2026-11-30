@@ -576,11 +576,11 @@ class CompiledSiteHead(nn.Module):
         return z, k, w, context
 
     def kb_only_parameters(self) -> list[nn.Parameter]:
-        """Parameters of the KB-to-decoder readout bridge only (freezing HeaderEncoder and AdapterReader).
+        """Parameters of the KB-to-decoder readout bridge only (freezing HeaderEncoder, AdapterReader, and null_slot).
 
-        Used for frozen-decoder KB-only learning so improvements must come through the variational Knowledge Base
-        channel rather than memorizing a site-blind global adapter shortcut."""
-        params: list[nn.Parameter] = [self.null_slot, self.slot_type_emb.weight]
+        Freezing ``null_slot`` at 0 alongside ``null_kb_prob > 0`` prevents ``--kb-only`` training from memorizing a
+        KB-free global bias shortcut instead of learning to read retrieved KB slots."""
+        params: list[nn.Parameter] = [self.slot_type_emb.weight]
         params.extend(self.token_query.parameters())
         params.extend(self.slot_key.parameters())
         params.extend(self.state_out.parameters())

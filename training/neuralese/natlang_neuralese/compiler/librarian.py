@@ -292,6 +292,7 @@ class NatlangLibrarian:
 
         upd = self.kb.update_entry_payload(
             t_scope, t_rid, new_value=new_mu, new_key=new_key, new_log_sigma=new_ls,
+            new_text=(decision.lesson_text if decision.lesson_text.strip() else None),
             add_task_ids=(tid,), mark_drifted=True,
         )
         self.kb.add_experience_view(

@@ -1283,6 +1283,7 @@ def train(args):
         batch_sites = [sites.row(row) for row in batch_rows]
         scales = row_loss_scales([target_tokens(site) for site in batch_sites], args.loss_weighting, args.row_token_cap)
         kb_warmup_active = kb_only or (writer is not None and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
+        skip_null_restraint = (not kb_only) and (writer is not None and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
         use_var_kb = (
             writer is not None
             and bool(getattr(config, 'variational_kb', False))
@@ -1295,7 +1296,7 @@ def train(args):
             tokens += len(site['graph']['nodes'][0]['token_ids'])
             kb_args = {}
             if writer is not None:
-                null_step = False if kb_warmup_active else (rng.random() < args.null_kb_prob)
+                null_step = False if skip_null_restraint else (rng.random() < args.null_kb_prob)
                 if use_var_kb:
                     from .live_kb_writer import build_live_kb_slots_variational
                     from .variational_kb import precision_confidence

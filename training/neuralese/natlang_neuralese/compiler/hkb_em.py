@@ -81,7 +81,8 @@ def hindsight_encode_step(
         mu_kb, log_sigma_kb, k_kb = writer.encode_experience_distribution(engine, source_texts, max_tokens=max_tokens)
         z_kb, _eps, _log_q = reparameterize(mu_kb, log_sigma_kb, sample=True)
         kl_loss = kl_divergence(
-            mu_kb, log_sigma_kb, prior_sigma=cfg.prior_sigma, free_bits=cfg.free_bits, reduction='mean',
+            mu_kb, log_sigma_kb, prior_sigma=cfg.prior_sigma, free_bits=cfg.free_bits,
+            reduction='mean', dim_reduction='mean',
         )
         mean_sigma = float(torch.exp(log_sigma_kb.detach()).mean().item())
         mean_prec = float(precision_confidence(log_sigma_kb.detach(), ref_sigma=cfg.prior_sigma).mean().item())
@@ -834,7 +835,8 @@ def kb_action_distill_step(
         mu_kb, log_sigma_kb, k_kb = writer.encode_experience_distribution(engine, source_texts, max_tokens=max_tokens)
         z_kb, _eps, _log_q = reparameterize(mu_kb, log_sigma_kb, sample=True)
         kl_loss = kl_divergence(
-            mu_kb, log_sigma_kb, prior_sigma=cfg.prior_sigma, free_bits=cfg.free_bits, reduction='mean',
+            mu_kb, log_sigma_kb, prior_sigma=cfg.prior_sigma, free_bits=cfg.free_bits,
+            reduction='mean', dim_reduction='mean',
         )
         mean_sigma = float(torch.exp(log_sigma_kb.detach()).mean().item())
         mean_prec = float(precision_confidence(log_sigma_kb.detach(), ref_sigma=cfg.prior_sigma).mean().item())

@@ -56,8 +56,9 @@ def run_kb_only_forward_grpo(
     sigma_lr: float = 0.01,
     key_lr: float = 0.01,
     train_retrieval: bool = True,
+    max_kl_drift: float = 5.0,
     cfg: KBForwardGRPOConfig = KBForwardGRPOConfig(),
-    default_log_sigma: float = -2.0,
+    default_log_sigma: float = -1.4,
 ) -> dict:
     """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on ``(mu, log_sigma, key)``."""
     excluded = kb.admission.excluded
@@ -73,6 +74,7 @@ def run_kb_only_forward_grpo(
     updated = 0
     skipped_missing = 0
     skipped_zero_spread = 0
+    skipped_kl_cap = 0
     entry_reports: list[dict] = []
 
     for (scope, rid), items in sorted(by_entry.items()):
@@ -148,6 +150,16 @@ def run_kb_only_forward_grpo(
         if last_stats.get('skipped_zero_spread', 0.0) > 0.5:
             skipped_zero_spread += 1
             continue
+        if float(max_kl_drift) > 0.0:
+            from natlang_neuralese.compiler.variational_kb import kl_divergence
+            step_kl = float(kl_divergence(
+                mu.detach().unsqueeze(0), ls.detach().unsqueeze(0),
+                prior_mu=mu0.unsqueeze(0), prior_log_sigma=ls0.unsqueeze(0),
+                reduction='mean', dim_reduction='mean',
+            ).item())
+            if step_kl > float(max_kl_drift):
+                skipped_kl_cap += 1
+                continue
 
         upd = kb.update_entry_payload(
             scope, rid,
@@ -171,6 +183,7 @@ def run_kb_only_forward_grpo(
         'entries_updated': updated,
         'skipped_missing': skipped_missing,
         'skipped_zero_spread': skipped_zero_spread,
+        'skipped_kl_cap': skipped_kl_cap,
         'entries': entry_reports,
     }
 
@@ -236,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='Opt-out: disable Plackett-Luce retrieval key RL even when rollouts carry candidate_keys')
     parser.add_argument('--clip-eps', type=float, default=0.2)
     parser.add_argument('--kl-beta', type=float, default=0.02)
+    parser.add_argument('--max-kl-drift', type=float, default=5.0,
+                        help='Reject entry update if posterior KL drift exceeds this cap in nats (<=0: disable)')
     parser.add_argument('--entropy-bonus', type=float, default=1e-4)
     parser.add_argument('--retrieval-temperature', type=float, default=0.2)
     parser.add_argument('--out', type=Path, default=None, help='Optional JSON summary output path')
@@ -269,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             sigma_lr=args.sigma_lr,
             key_lr=args.key_lr,
             train_retrieval=not bool(args.no_train_retrieval),
+            max_kl_drift=args.max_kl_drift,
             cfg=cfg,
         )
     text = json.dumps(summary, indent=2, sort_keys=True)

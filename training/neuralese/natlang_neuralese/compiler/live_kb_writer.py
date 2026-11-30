@@ -95,12 +95,12 @@ class LiveExperienceWriter(nn.Module):
         return z, k
 
     def encode_experience_distribution_embeds(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None):
-        """Return ``(mu [B, Dv], log_sigma [B, Dv], k_kb [B, Dk])`` in FP32."""
-        from .variational_kb import clamp_log_sigma
+        """Return ``(mu [B, Dv], log_sigma [B, Dv], k_kb [B, Dk])`` in FP32 (unit-RMS normalized ``mu``)."""
+        from .variational_kb import clamp_log_sigma, rms_normalize_slots
         h = self._encode_trunk(token_embeds, mask=mask)
         hn = self.value_norm(h)
         k = F.normalize(self.key_head(h), dim=-1)
-        mu = self.value_head(hn)
+        mu = rms_normalize_slots(self.value_head(hn))
         if self.log_sigma_head is not None:
             log_sigma = clamp_log_sigma(self.log_sigma_head(hn))
         else:
@@ -352,16 +352,20 @@ class PplxWarmstartWriter(nn.Module):
     def encode_experience_blocks_distribution(
         self, engine, texts: list[str], *, max_tokens: int = 512, max_slots: int = 8,
     ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Native multi-block variational slots ``(keys [M, Dk], mu [M, Dv], log_sigma [M, Dv])``."""
+        """Native multi-block variational slots ``(keys [M, Dk], mu [M, Dv], log_sigma [M, Dv])`` (unit-RMS ``mu``)."""
+        from .variational_kb import rms_normalize_slots
         out: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         for ks, vs in self.encode_experience_blocks(engine, texts, max_tokens=max_tokens, max_slots=max_slots):
-            out.append((ks, vs, self._predict_log_sigma(vs)))
+            vs_n = rms_normalize_slots(vs)
+            out.append((ks, vs_n, self._predict_log_sigma(vs_n)))
         return out
 
     def encode_experience_distribution(self, engine, texts: list[str], *, max_tokens: int = 512):
-        """Pooled variational slot distribution ``(mu [B, Dv], log_sigma [B, Dv], k_kb [B, Dk])``."""
+        """Pooled variational slot distribution ``(mu [B, Dv], log_sigma [B, Dv], k_kb [B, Dk])`` (unit-RMS ``mu``)."""
+        from .variational_kb import rms_normalize_slots
         mu, k = self.encode_experience_texts(engine, texts, max_tokens=max_tokens)
-        return mu, self._predict_log_sigma(mu), k
+        mu_n = rms_normalize_slots(mu)
+        return mu_n, self._predict_log_sigma(mu_n), k
 
     def fresh_parameters(self) -> list[nn.Parameter]:
         """Re-fit ``value_head``, ``log_sigma_head``, and pool vectors at fresh LR (2e-4) for LFM3-1.7B."""
@@ -614,7 +618,9 @@ def build_live_kb_slots_variational(
     ls_all = torch.cat(ls_parts, dim=0).unsqueeze(0)     # [1, M, Dv]
     k_all = torch.cat(k_parts, dim=0).unsqueeze(0)       # [1, M, Dk]
     z_all, _eps, log_q = reparameterize(mu_all, ls_all, sample=do_sample)
-    kl_loss = kl_divergence(mu_all, ls_all, prior_sigma=prior_sigma, free_bits=free_bits, reduction='mean')
+    kl_loss = kl_divergence(
+        mu_all, ls_all, prior_sigma=prior_sigma, free_bits=free_bits, reduction='mean', dim_reduction='mean',
+    )
     sims = torch.matmul(k_all, q_blocks.T.unsqueeze(0)).max(dim=-1).values
     w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, float(temperature)))
     valid = torch.ones((1, z_all.shape[1]), device=device, dtype=torch.bool)

@@ -333,6 +333,9 @@ class SleepInbox:
             if len(cluster) < int(min_cluster_size):
                 continue
             primary = cluster[0]
+            all_cluster_tasks = tuple(sorted({ch.task_id for ch in cluster if ch.task_id}))
+            if all_cluster_tasks:
+                librarian.kb.admission.check(all_cluster_tasks, what='sleep consolidate')
             cluster_scopes = (primary.scope,) if (partition_by_scope or scopes is None) else tuple(scopes)
             cluster_text = format_cluster_synthesis_text(cluster)
             exclude_tasks = tuple(sorted({ch.task_id for ch in cluster}))

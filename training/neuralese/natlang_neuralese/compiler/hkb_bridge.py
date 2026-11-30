@@ -663,8 +663,10 @@ class ScopedExperienceKB:
         new_value: torch.Tensor | None = None,
         new_key: torch.Tensor | None = None,
         new_log_sigma: torch.Tensor | None = None,
+        new_text: str | None = None,
         new_compacted_state_id: str | None = None,
         add_task_ids: tuple[str, ...] | list[str] = (),
+        default_prior_log_sigma: float = -1.4,
         mark_drifted: bool = True,
     ) -> dict[str, float]:
         """Update an admitted KB entry's on-disk value/key/log_sigma/Neuralese state and record its drift.
@@ -696,9 +698,12 @@ class ScopedExperienceKB:
         if extra_tasks:
             existing_tasks = [str(t) for t in (meta.get(TASKS) or ())]
             meta[TASKS] = sorted(set(existing_tasks) | set(extra_tasks))
-        if new_compacted_state_id is not None:
+        if new_compacted_state_id is not None or new_text is not None:
             inner = dict(meta.get(META) or {})
-            inner['compacted_state_id'] = new_compacted_state_id
+            if new_compacted_state_id is not None:
+                inner['compacted_state_id'] = new_compacted_state_id
+            if new_text is not None:
+                inner['text'] = str(new_text)
             meta[META] = inner
         self.kb.upsert([Record(rec.id, key, val, scope=rec.scope, metadata=meta)])
         ls_drift = 0.0
@@ -713,7 +718,7 @@ class ScopedExperienceKB:
                 prior_ls_blob = None if existing_var['prior_log_sigma'] is None else self._vec_to_blob(existing_var['prior_log_sigma'])
             else:
                 prior_mu_blob = self._vec_to_blob(old_val)
-                prior_ls_blob = ls_blob
+                prior_ls_blob = self._vec_to_blob(torch.full_like(old_val, float(default_prior_log_sigma)))
             self.kb.conn.execute(
                 'INSERT OR REPLACE INTO experience_variational '
                 '(scope, record_id, log_sigma, prior_mu, prior_log_sigma) VALUES (?, ?, ?, ?, ?)',
@@ -886,11 +891,15 @@ class SeedKnowledgeBase:
         device: torch.device | str = 'cpu',
         prior_sigma: float = 1.0,
         support_scale: float = 10.0,
+        rms_normalize: bool = True,
         return_ids: bool = False,
     ):
         """Return ``(z_kb [1, M, Dv], k_kb [1, M, Dk], w_kb [1, M], valid [1, M], log_sigma_kb [1, M, Dv])``
-        (or 6-tuple with ``record_ids: list[int]`` when ``return_ids=True``)."""
-        from .variational_kb import clamp_log_sigma
+        (or 6-tuple with ``record_ids: list[int]`` when ``return_ids=True``).
+
+        By default (``rms_normalize=True``), scales pre-embedded ``000000002`` values (L2 norm ~47) to unit RMS so
+        they match the isotropic ``N(0, I)`` variational bottleneck scale."""
+        from .variational_kb import clamp_log_sigma, rms_normalize_slots
         use_scopes = self.scopes if scopes is None else tuple(str(s) for s in scopes)
         m = int(max_slots)
         z = torch.zeros((1, m, self.value_dim), dtype=torch.float32, device=device)
@@ -909,7 +918,10 @@ class SeedKnowledgeBase:
         if records is None or not bool(records.valid.any()):
             return (z, k, w, valid, ls, []) if return_ids else (z, k, w, valid, ls)
         n = int(records.valid.sum())
-        z[0] = records.values.float().to(device)
+        vals = records.values.float().to(device)
+        if rms_normalize:
+            vals = torch.where(records.valid.to(device).unsqueeze(-1), rms_normalize_slots(vals), torch.zeros_like(vals))
+        z[0] = vals
         k[0] = records.keys.float().to(device)
         w[0] = (records.weights.float() * records.valid).to(device)
         valid[0] = records.valid.to(device)
