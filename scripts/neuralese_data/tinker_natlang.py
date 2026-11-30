@@ -460,6 +460,7 @@ def build_grpo_datums(
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     score_timed_out_zero: bool = True,
     adv_eps: float = 1e-6,
+    loss_fn: str = 'importance_sampling',
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, int | float]]:
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
@@ -550,13 +551,19 @@ def build_grpo_datums(
             pad_len = len(x['prompt_ids']) - 1
             logprobs = [0.0] * pad_len + x['sampling_logprobs']
             advantages = [0.0] * pad_len + [float(adv)] * len(x['completion_ids'])
+            lf_inputs: dict[str, Any] = {
+                'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
+                'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(logprobs, dtype=torch.float32)),
+                'advantages': tinker_mod.TensorData.from_torch(torch.tensor(advantages, dtype=torch.float32)),
+            }
+            if str(loss_fn) == 'gspo':
+                seq_mask = [0.0] * pad_len + [1.0] * len(x['completion_ids'])
+                lf_inputs['sequence_ratio_mask'] = tinker_mod.TensorData.from_torch(
+                    torch.tensor(seq_mask, dtype=torch.float32)
+                )
             datum = tinker_mod.Datum(
                 model_input=tinker_mod.ModelInput.from_ints(input_ids),
-                loss_fn_inputs={
-                    'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
-                    'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(logprobs, dtype=torch.float32)),
-                    'advantages': tinker_mod.TensorData.from_torch(torch.tensor(advantages, dtype=torch.float32)),
-                },
+                loss_fn_inputs=lf_inputs,
             )
             datums.append(datum)
 
@@ -824,6 +831,7 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
         excluded=excluded,
         max_seq_len=int(args.max_seq_len),
         score_timed_out_zero=not bool(args.drop_timed_out),
+        loss_fn=str(args.loss_fn),
         tinker_mod=tinker,
     )
     if not datums:

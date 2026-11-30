@@ -101,11 +101,13 @@ def test_build_grpo_datums_computes_baseline_per_episode_not_per_turn():
         {'task_id': 't1', 'group_id': 'g1', 'episode_id': 'epA', 'prompt_ids': [1, 2], 'completion_ids': [5], 'sampling_logprobs': [-0.3], 'reward': 1.0},
         {'task_id': 't1', 'group_id': 'g1', 'episode_id': 'epB', 'prompt_ids': [1, 2], 'completion_ids': [6], 'sampling_logprobs': [-0.4], 'reward': 0.0},
     ]
-    datums, stats = tn.build_grpo_datums(rollouts)
+    datums, stats = tn.build_grpo_datums(rollouts, loss_fn='gspo')
     assert stats['groups_with_spread'] == 1
     assert len(datums) == 4
     assert datums[0].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(1.0, rel=1e-5)
     assert datums[3].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(-1.0, rel=1e-5)
+    # GSPO requires sequence_ratio_mask = 0 on prompt tokens, 1 on completion tokens
+    assert datums[0].loss_fn_inputs['sequence_ratio_mask'].to_torch().tolist() == [0.0, 1.0]
 
 
 def test_extract_rollout_score_handles_dict_reward_and_budget_exhaustion():

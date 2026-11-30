@@ -649,6 +649,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 excluded=excluded,
                 max_seq_len=DEFAULT_MAX_SEQ_LEN,
                 score_timed_out_zero=True,
+                loss_fn=str(args.loss_fn),
                 tinker_mod=tinker,
             )
 
