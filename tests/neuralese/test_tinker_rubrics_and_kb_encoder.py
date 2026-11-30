@@ -133,8 +133,11 @@ def test_site_loss_student_bridge_exact_gradient_and_detached_ablation():
 
     def fake_site_loss(engine, head, site, *, adapter_id, init_block, z_kb, kb_valid, w_kb, basis_module,
                        apply_dropout, backward=False, scale=1.0):
+        assert z_kb.ndim == 3 and z_kb.shape[0] == 1
+        assert kb_valid.ndim == 2 and kb_valid.shape == (1, z_kb.shape[1])
+        assert w_kb.ndim == 2 and w_kb.shape == (1, z_kb.shape[1])
         calls.append(bool(backward))
-        t = targets[site['idx']]
+        t = targets[site['idx']].unsqueeze(0)
         loss = (z_kb - t).pow(2).mean()
         if backward:
             (loss * scale).backward()

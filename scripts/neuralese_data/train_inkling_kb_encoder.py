@@ -120,8 +120,8 @@ def make_site_loss_student_fn(
     def _student_loss(batch_idx: int, z_slots: torch.Tensor) -> torch.Tensor:
         item = batch_sites[batch_idx]
         m = int(z_slots.shape[0])
-        kb_valid = torch.ones(m, dtype=torch.bool, device=z_slots.device)
-        w_kb = torch.full((m,), 1.0 / float(m), dtype=torch.float32, device=z_slots.device)
+        kb_valid = torch.ones((1, m), dtype=torch.bool, device=z_slots.device)
+        w_kb = torch.full((1, m), 1.0 / float(m), dtype=torch.float32, device=z_slots.device)
 
         if not z_slots.requires_grad or not torch.is_grad_enabled():
             loss_val = float(
@@ -131,7 +131,7 @@ def make_site_loss_student_fn(
                     item['site'],
                     adapter_id=adapter_id,
                     init_block=item['init_block'],
-                    z_kb=z_slots.detach(),
+                    z_kb=z_slots.detach().unsqueeze(0),
                     kb_valid=kb_valid,
                     w_kb=w_kb,
                     basis_module=basis_module,
@@ -141,7 +141,7 @@ def make_site_loss_student_fn(
             )
             return torch.tensor(loss_val, dtype=torch.float32, device=z_slots.device)
 
-        z_leaf = z_slots.detach().clone().requires_grad_(True)
+        z_leaf = z_slots.detach().clone().unsqueeze(0).requires_grad_(True)
         loss_val = float(
             site_loss_fn(
                 engine,
@@ -158,7 +158,7 @@ def make_site_loss_student_fn(
                 scale=1.0 / float(n_batch),
             )
         )
-        grad_z = z_leaf.grad.detach() if z_leaf.grad is not None else torch.zeros_like(z_slots)
+        grad_z = z_leaf.grad[0].detach() if z_leaf.grad is not None else torch.zeros_like(z_slots)
         # Note: make_tinker_steering_loss_fn averages student_losses over n_batch, so scale grad_z by n_batch
         # to cancel the 1/n_batch in site_loss and yield exact d(mean_student_loss)/d(z_slots).
         grad_for_mean = grad_z * float(n_batch)
