@@ -513,6 +513,7 @@ def build_grpo_datums(
             stats['scored_timed_out_zero'] = int(stats['scored_timed_out_zero']) + 1
         gkey = (str(row.get('task_id') or ''), str(row.get('group_id') or '0'))
         groups[gkey].append({
+            'episode_id': str(row.get('episode_id')) if row.get('episode_id') is not None else None,
             'prompt_ids': [int(t) for t in prompt_ids],
             'completion_ids': [int(t) for t in comp_ids],
             'sampling_logprobs': [float(lp) for lp in comp_lps],
@@ -524,9 +525,16 @@ def build_grpo_datums(
     all_rewards: list[float] = []
 
     for items in groups.values():
-        rewards = [x['reward'] for x in items]
+        # Compute group mean/std at episode granularity when episode_id is present (so multi-turn episodes aren't
+        # over-counted in the group baseline).
+        ep_rewards: dict[str, float] = {}
+        for idx_i, x in enumerate(items):
+            ekey = x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
+            if ekey not in ep_rewards:
+                ep_rewards[ekey] = x['reward']
+        rewards = list(ep_rewards.values())
         all_rewards.extend(rewards)
-        if len(items) < 2:
+        if len(rewards) < 2:
             continue
         mean_r = sum(rewards) / len(rewards)
         var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
