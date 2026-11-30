@@ -79,6 +79,9 @@ def convert_agentic_record(
             msgs.append({'role': str(p_role), 'content': content})
         if total_chars > int(max_turn_chars) * 3:
             continue
+        # compiled_site.place_header requires header to occur exactly once across message contents.
+        if sum(str(m.get('content') or '').count(header) for m in msgs) != 1:
+            continue
         row_key = _sha(f'{site_id}\x00{task_id}\x00{idx}')
         exp_text = f'{header[:600]}\nVerified reply: {reply_text[:800]}'
         out.append({
