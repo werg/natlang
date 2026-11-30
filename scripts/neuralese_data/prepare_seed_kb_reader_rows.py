@@ -34,10 +34,21 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()
 
 
+def _split_for_site(site_id: str, default_split: str, dev_fraction: float) -> str:
+    """Deterministically hold out ``dev_fraction`` of sites as ``dev-unseen`` so KB ablation measures seed_kb_agentic."""
+    if default_split != 'train' or dev_fraction <= 0.0:
+        return str(default_split)
+    if dev_fraction >= 1.0:
+        return 'dev-unseen'
+    bucket = int(site_id[:8], 16) / float(0x100000000)
+    return 'dev-unseen' if bucket < float(dev_fraction) else 'train'
+
+
 def convert_agentic_record(
     record: dict,
     *,
     split: str = 'train',
+    dev_fraction: float = 0.0,
     max_header_chars: int = 1800,
     max_turn_chars: int = 6000,
     max_turns_per_record: int = 2,
@@ -61,6 +72,7 @@ def convert_agentic_record(
     if not header:
         return []
     site_id = _sha(f'{scope}\x00{group_id}\x00{header[:512]}')
+    row_split = _split_for_site(site_id, split, dev_fraction)
     task_id = f'hkb000000002:{source_id}'
     family = f'hkb_{_slug(scope)}_{_slug(group_id)}'
 
@@ -101,7 +113,7 @@ def convert_agentic_record(
             'target': {'role': 'assistant', 'content': reply_text},
             'prompt_tokens': max(1, total_chars // 4),
             'experience_text': exp_text,
-            'split': str(split),
+            'split': row_split,
         })
         if len(out) >= int(max_turns_per_record):
             break
@@ -139,7 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--out', required=True, help='Output JSONL path in run_t2.py --rows schema.')
     ap.add_argument('--limit', type=int, default=4000, help='Maximum output rows to write.')
     ap.add_argument('--max-per-group', type=int, default=400, help='Cap rows per group_id for domain diversity.')
-    ap.add_argument('--split', default='train', choices=('train', 'dev'))
+    ap.add_argument('--split', default='train', choices=('train', 'dev', 'dev-unseen'))
+    ap.add_argument(
+        '--dev-fraction',
+        type=float,
+        default=0.1,
+        help='Fraction of sites deterministically held out as dev-unseen when --split train (0.0 opts out).',
+    )
     args = ap.parse_args(argv)
 
     in_path = Path(args.input)
@@ -149,12 +167,13 @@ def main(argv: list[str] | None = None) -> int:
     written = 0
     seen_keys: set[tuple[str, str]] = set()
     by_group: dict[str, int] = {}
+    by_split: dict[str, int] = {}
     with out_path.open('w', encoding='utf-8') as out_fh:
         for rec in _iter_jsonl_from_input(in_path, args.member):
             gid = str(rec.get('group_id') or 'agentic')
             if by_group.get(gid, 0) >= int(args.max_per_group):
                 continue
-            rows = convert_agentic_record(rec, split=args.split)
+            rows = convert_agentic_record(rec, split=args.split, dev_fraction=float(args.dev_fraction))
             for row in rows:
                 pair = (row['site'], row['key'])
                 if pair in seen_keys:
@@ -163,12 +182,15 @@ def main(argv: list[str] | None = None) -> int:
                 out_fh.write(json.dumps(row, ensure_ascii=False) + '\n')
                 written += 1
                 by_group[gid] = by_group.get(gid, 0) + 1
+                sp = str(row.get('split') or 'train')
+                by_split[sp] = by_split.get(sp, 0) + 1
                 if written >= int(args.limit):
                     break
             if written >= int(args.limit):
                 break
     print(json.dumps({
         'written': written,
+        'splits': by_split,
         'groups': len(by_group),
         'top_groups': sorted(by_group.items(), key=lambda kv: -kv[1])[:10],
         'out': str(out_path),

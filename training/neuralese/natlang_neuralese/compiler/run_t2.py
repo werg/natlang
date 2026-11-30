@@ -986,6 +986,39 @@ def _em_entry_drift_and_repro(
     }, repro_pairs
 
 
+def _sample_stratified_dev_rows(dev_rows: list[dict], limit: int, rng: random.Random) -> list[dict]:
+    """Sample up to ``limit`` dev rows with balanced coverage across ``source_kind`` buckets."""
+    if not dev_rows or limit <= 0:
+        return []
+    if len(dev_rows) <= limit:
+        return list(dev_rows)
+    buckets: dict[str, list[dict]] = {}
+    for row in dev_rows:
+        kind = str(row.get('source_kind') or 'unknown')
+        buckets.setdefault(kind, []).append(row)
+    kinds = sorted(buckets.keys())
+    if len(kinds) <= 1:
+        return rng.sample(dev_rows, limit)
+    for kind in kinds:
+        rng.shuffle(buckets[kind])
+    chosen: list[dict] = []
+    # Guarantee round-robin coverage so smaller source_kinds (e.g. seed_kb_agentic) are always evaluated.
+    idx = 0
+    while len(chosen) < limit:
+        progressed = False
+        for kind in kinds:
+            if len(chosen) >= limit:
+                break
+            b = buckets[kind]
+            if idx < len(b):
+                chosen.append(b[idx])
+                progressed = True
+        if not progressed:
+            break
+        idx += 1
+    return chosen
+
+
 def train(args):
     from ..common.code_provenance import code_provenance
     from ..common.hashing import sha256_file_hex
@@ -1008,7 +1041,10 @@ def train(args):
     train_rows = [row for row in rows if row['split'] == 'train']
     dev_rows = [row for row in rows if row['split'] != 'train']
     rng = random.Random(args.seed)
-    dev_rows = rng.sample(dev_rows, min(len(dev_rows), args.dev_rows)) if dev_rows else []
+    if getattr(args, 'stratify_dev', True):
+        dev_rows = _sample_stratified_dev_rows(dev_rows, int(args.dev_rows), rng)
+    else:
+        dev_rows = rng.sample(dev_rows, min(len(dev_rows), args.dev_rows)) if dev_rows else []
 
     # multi-call training sites: the FO-MAML episodes
     train_by_site: dict[str, list[dict]] = {}
@@ -1712,6 +1748,8 @@ def main(argv=None):
     t.add_argument('--mask-non-student-context', action=argparse.BooleanOptionalAction, default=True,
                    help="a teacher reply's think block (empty or not) and lead-in, and an own reply's unsampled empty "
                         'think block, are zero-weight context (serve.targets.target_context_end)')
+    t.add_argument('--stratify-dev', action=argparse.BooleanOptionalAction, default=True,
+                   help='Stratify --dev-rows evenly across source_kind buckets so seed_kb_agentic is always ablated (--no-stratify-dev opts out)')
     t.add_argument('--loss-weighting', choices=('tokens', 'rows'), default='tokens',
                    help='tokens: each row counts by its target tokens (capped by --row-token-cap); rows: equally')
     t.add_argument('--row-token-cap', type=int, default=512,
