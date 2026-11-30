@@ -253,3 +253,14 @@ def test_iter_shuffled_rows_preserves_all_elements():
     assert len(out) == 100
     assert sorted(r['i'] for r in out) == list(range(100))
     assert [r['i'] for r in out] != list(range(100))
+
+
+def test_inkling2_decision_prompt_opens_assistant_text_channel():
+    from tml_renderers.renderers import Inkling2
+
+    r = Inkling2()
+    ids = sdt._render_tinker_prompt_ids([{'role': 'user', 'content': 'Pick A or B.'}], r.tokenizer, renderer=r)
+    assert ids[-2:] == [
+        int(r.tokenizer.encode_special('message_model')),
+        int(r.tokenizer.encode_special('content_text')),
+    ]

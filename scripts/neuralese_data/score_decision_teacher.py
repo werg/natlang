@@ -541,14 +541,25 @@ def _render_tinker_prompt_ids(
     *,
     renderer: Any | None = None,
 ) -> list[int]:
-    """Tokenize rendered chat messages for Tinker ``ModelInput.from_ints``."""
+    """Tokenize rendered chat messages for Tinker ``ModelInput.from_ints`` (ending inside assistant text channel)."""
     if renderer is not None:
         from tml_renderers import chat as tr_chat, tinker as tr_tinker
 
         ml = tr_chat.MessageList.from_openai_chat_dicts(list(messages))
         spans, _parser = renderer.render_for_completion(ml)
         mi = tr_tinker.token_spans_to_tinker_model_input(spans)
-        return [int(t) for chunk in mi.chunks for t in chunk.tokens]
+        prompt_ids = [int(t) for chunk in mi.chunks for t in chunk.tokens]
+        # Inkling2.render_for_completion ends at <|end_message|>; open the assistant text channel
+        # (<|message_model|><|content_text|>) so option label logprobs score the answer, not a malformed header.
+        if hasattr(tokenizer, 'encode_special'):
+            try:
+                msg_tok = int(tokenizer.encode_special('message_model'))
+                txt_tok = int(tokenizer.encode_special('content_text'))
+                if len(prompt_ids) < 2 or prompt_ids[-2:] != [msg_tok, txt_tok]:
+                    prompt_ids.extend([msg_tok, txt_tok])
+            except Exception:
+                pass
+        return prompt_ids
     if hasattr(tokenizer, 'apply_chat_template'):
         try:
             rendered = tokenizer.apply_chat_template(
