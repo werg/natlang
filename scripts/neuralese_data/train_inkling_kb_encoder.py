@@ -80,6 +80,7 @@ def format_kb_encoding_messages(
         row.get('source_text')
         or row.get('lesson')
         or row.get('document')
+        or row.get('experience_text')
         or row.get('header')
         or ''
     ).strip()
@@ -175,10 +176,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--work', required=True, help='Output directory for logs, codebook, and banked z vectors')
     p.add_argument('--t2-state', required=True, help='Path to LFM3 CompiledSiteHead checkpoint (best-compiler-state.pt)')
     p.add_argument('--lfm-checkpoint', required=True, help='Path to LFM3-1.7B policy checkpoint.pt')
+    p.add_argument('--lfm-base', required=True, help='Path to LFM3-1.7B HF base snapshot directory')
     p.add_argument('--base-model', default=TINKER_FREE_MODEL)
-    p.add_argument('--resume-state', default=None, help='Optional Tinker state path (e.g. from tinker-inkling-sft-v1)')
+    p.add_argument('--resume-state', default=None, help='Optional Tinker state path (e.g. from tinker-inkling-sft-v2)')
     p.add_argument('--key-file', default=None, help='Path to Tinker API key file (default: env or ~/tinker)')
-    p.add_argument('--lora-rank', type=int, default=64)
+    p.add_argument('--lora-rank', type=int, default=32)
     p.add_argument('--num-slots', type=int, default=4, help='Number of Neuralese KB slots per encoded document')
     p.add_argument('--codebook-size', type=int, default=64, help='Number of discrete codebook tokens queried per slot')
     p.add_argument('--temperature', type=float, default=1.0)
@@ -206,7 +208,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     import tinker
     from natlang_neuralese.compiler import run_t2
-    from natlang_neuralese.serve.native_engine import NativeEngine
+    from natlang_neuralese.serve import load_native_engine
+    from natlang_neuralese.serve.store import TensorStore
 
     args = parse_args(argv)
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
@@ -221,8 +224,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     # 1. Load local frozen LFM3-1.7B + CompiledSiteHead consumer.
     saved = torch.load(args.t2_state, map_location='cpu', weights_only=False)
     cfg_dict = saved['config']
-    site_cfg = CompiledSiteConfig(**cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
-    engine = NativeEngine.from_checkpoint(args.lfm_checkpoint, device=args.device, dtype=getattr(torch, args.dtype))
+    site_cfg = CompiledSiteConfig.from_dict(cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
+    engine = load_native_engine(
+        str(args.lfm_checkpoint),
+        base=str(args.lfm_base),
+        device=args.device,
+        dtype=getattr(torch, args.dtype),
+        training_state=False,
+    )
+    engine.store = TensorStore(work / 'store')
     head = CompiledSiteHead(site_cfg).to(args.device)
     head.load_state_dict(saved['head'], strict=False)
     if not args.train_head:
@@ -279,8 +289,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
     _cb_codes, cb_token_ids = select_codebook_token_ids(tokenizer, steer_cfg.codebook_size)
 
-    sites_cache = run_t2._SiteCache(engine, site_cfg)
-    raw_stream = iter_jsonl_rows(args.data)
+    sites_cache = run_t2.Sites(engine, work, mask_context=True)
+    raw_stream = (r for r in iter_jsonl_rows(args.data) if str(r.get('split') or 'train') == 'train')
     row_stream = iter_shuffled_rows(raw_stream, buffer_size=int(args.shuffle_buffer), seed=int(args.seed))
 
     saved_samplers: list[str] = []
