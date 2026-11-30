@@ -382,10 +382,12 @@ def run_task_group(
             str(REPO / 'scripts' / 'run_bonsai_queue.py'),
             str(qfile),
             str(jfile),
+            '--runtime', str(REPO / 'ts-host'),
+            '--model-concurrency', '1',
             '--server', f'http://127.0.0.1:{proxy.port}',
             '--chat-completions-url', proxy.episode_url(ep_key),
             '--model-id', model_label,
-            '--chat-config', str(chat_cfg_path),
+            '--chat-request-config', str(chat_cfg_path),
         ]
         with lfile.open('w', encoding='utf-8') as log_fh:
             proc = subprocess.run(cmd, cwd=str(REPO), stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 120)
@@ -584,6 +586,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 for turns, eps in tpool.map(_do_group, enumerate(step_tasks)):
                     all_turns.extend(turns)
                     all_eps.extend(eps)
+
+            if not all_turns:
+                sample_logs = sorted((work / 'groups').glob(f's{step:04d}-*/*.log'))
+                preview = sample_logs[0].read_text(encoding='utf-8', errors='replace')[:400] if sample_logs else ''
+                raise RuntimeError(f'Zero model turns captured at step {step}; check episode log:\n{preview}')
 
             # Archive EVERY scored episode (even mid-training!) for LFM3-1.7B SFT/EI & SleepInbox.
             for ep in all_eps:
