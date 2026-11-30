@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Train 26B Inkling-2-Mini (on Tinker free GPUs) to encode Knowledge Base / Neuralese slots for LFM3-1.7B.
+
+Uses ``TrainingClient.forward_backward_custom`` + ``tinker_steering.py`` + ``compiled_site.site_loss``:
+  1. Inkling (on Tinker's $0.00 GPUs) reads a real source lesson / document / parent context and emits ``[M, K]``
+     soft codebook ``logprobs``.
+  2. Local ``SteeringCodebook`` maps those logprobs to continuous unit-RMS ``z_kb [M, d_lfm]`` slots.
+  3. Local ``LFM3-1.7B`` + ``CompiledSiteHead`` consumes ``z_kb`` via ``site_loss`` on the downstream coding/agentic
+     target call (action-only tokens) and measures detached shuffled-``z`` ablation gain.
+  4. Exact gradients update local ``SteeringCodebook`` (and optional ``CompiledSiteHead``/basis) AND flow back via
+     ``weights = -dLoss/dLogprobs`` into 26B ``Inkling-2-Mini``'s LoRA weights on Tinker's GPUs.
+  5. Winning ``z_kb`` vectors (``ablation_gain >= --min-bank-gain``) are banked to JSONL for offline KB population
+     and ``LFM3`` producer distillation.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from natlang_neuralese.compiler.compiled_site import (  # noqa: E402
+    CompiledSiteConfig,
+    CompiledSiteHead,
+    LearnedBankBasis,
+    create_learned_compiler_basis,
+    site_loss,
+)
+from natlang_neuralese.compiler.tinker_steering import (  # noqa: E402
+    SteeringCodebook,
+    SteeringConfig,
+    bank_steering_vectors,
+    build_steering_datum,
+    make_tinker_steering_loss_fn,
+    select_codebook_token_ids,
+)
+from score_decision_teacher import (  # noqa: E402
+    TINKER_FREE_MODEL,
+    _render_tinker_prompt_ids,
+    load_tinker_api_key,
+    load_tinker_renderer_and_tokenizer,
+)
+from tinker_natlang import (  # noqa: E402
+    TINKER_OAI_BASE_URL,
+    _git_commit,
+    _prune_old_checkpoints,
+    iter_jsonl_rows,
+    iter_shuffled_rows,
+    load_held_exclusions,
+    row_is_held,
+)
+
+
+KB_ENCODER_SYSTEM_PROMPT = (
+    'You are the Natlang Neuralese Knowledge-Base Encoder. '
+    'Read the provided lesson, repository context, or parent reasoning trace and emit compact '
+    'latent steering codes that best help a smaller local executor solve the downstream task.'
+)
+
+
+def format_kb_encoding_messages(
+    row: Mapping[str, Any],
+    *,
+    system_prompt: str = KB_ENCODER_SYSTEM_PROMPT,
+) -> list[dict[str, str]]:
+    """Build the Inkling prompt messages from a KB-encoding training row."""
+    scope = str(row.get('scope') or 'agentic')
+    source_text = str(
+        row.get('source_text')
+        or row.get('lesson')
+        or row.get('document')
+        or row.get('header')
+        or ''
+    ).strip()
+    if not source_text:
+        raise ValueError(f"Row {row.get('task_id')!r} missing source_text/lesson/document/header")
+    task_hint = str(row.get('task_hint') or row.get('family') or '').strip()
+    user_parts = [f'Scope: {scope}']
+    if task_hint:
+        user_parts.append(f'Task family: {task_hint}')
+    user_parts.append('Knowledge / parent context to encode into Neuralese KB slots:')
+    user_parts.append(source_text)
+    return [
+        {'role': 'system', 'content': system_prompt},
+        {'role': 'user', 'content': '\n\n'.join(user_parts)},
+    ]
+
+
+def make_site_loss_student_fn(
+    batch_sites: Sequence[Mapping[str, Any]],
+    *,
+    engine: Any,
+    head: CompiledSiteHead,
+    adapter_id: str,
+    basis_module: LearnedBankBasis | None = None,
+    site_loss_fn: Callable[..., float] = site_loss,
+) -> Callable[[int, torch.Tensor], torch.Tensor]:
+    """Wrap ``compiled_site.site_loss`` in an exact single-pass gradient bridge for ``tinker_steering``.
+
+    When ``z_slots.requires_grad`` is True (training pass), calls ``site_loss(..., z_kb=z_leaf, backward=True)`` to
+    compute exact ``grad_z = d(site_loss)/d(z_kb)`` and immediately frees LFM3's activation graph, returning a
+    surrogate scalar with exact forward value ``loss_val`` and exact gradient ``grad_z`` w.r.t. ``z_slots``.
+    When ``z_slots.requires_grad`` is False (detached shuffled-``z`` ablation check), runs fast forward-only
+    ``site_loss(..., backward=False)``.
+    """
+    n_batch = max(1, len(batch_sites))
+
+    def _student_loss(batch_idx: int, z_slots: torch.Tensor) -> torch.Tensor:
+        item = batch_sites[batch_idx]
+        m = int(z_slots.shape[0])
+        kb_valid = torch.ones(m, dtype=torch.bool, device=z_slots.device)
+        w_kb = torch.full((m,), 1.0 / float(m), dtype=torch.float32, device=z_slots.device)
+
+        if not z_slots.requires_grad or not torch.is_grad_enabled():
+            loss_val = float(
+                site_loss_fn(
+                    engine,
+                    head,
+                    item['site'],
+                    adapter_id=adapter_id,
+                    init_block=item['init_block'],
+                    z_kb=z_slots.detach(),
+                    kb_valid=kb_valid,
+                    w_kb=w_kb,
+                    basis_module=basis_module,
+                    apply_dropout=False,
+                    backward=False,
+                )
+            )
+            return torch.tensor(loss_val, dtype=torch.float32, device=z_slots.device)
+
+        z_leaf = z_slots.detach().clone().requires_grad_(True)
+        loss_val = float(
+            site_loss_fn(
+                engine,
+                head,
+                item['site'],
+                adapter_id=adapter_id,
+                init_block=item['init_block'],
+                z_kb=z_leaf,
+                kb_valid=kb_valid,
+                w_kb=w_kb,
+                basis_module=basis_module,
+                apply_dropout=True,
+                backward=True,
+                scale=1.0 / float(n_batch),
+            )
+        )
+        grad_z = z_leaf.grad.detach() if z_leaf.grad is not None else torch.zeros_like(z_slots)
+        # Note: make_tinker_steering_loss_fn averages student_losses over n_batch, so scale grad_z by n_batch
+        # to cancel the 1/n_batch in site_loss and yield exact d(mean_student_loss)/d(z_slots).
+        grad_for_mean = grad_z * float(n_batch)
+        dot = (z_slots * grad_for_mean).sum()
+        return dot + (loss_val - float(dot.detach().item()))
+
+    return _student_loss
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description='Train Inkling-2-Mini (Tinker GPUs) as a differentiable Neuralese KB encoder for LFM3-1.7B.'
+    )
+    p.add_argument('--data', nargs='+', required=True, help='Input .jsonl or .jsonl.zst KB-encoding rows')
+    p.add_argument('--work', required=True, help='Output directory for logs, codebook, and banked z vectors')
+    p.add_argument('--t2-state', required=True, help='Path to LFM3 CompiledSiteHead checkpoint (best-compiler-state.pt)')
+    p.add_argument('--lfm-checkpoint', required=True, help='Path to LFM3-1.7B policy checkpoint.pt')
+    p.add_argument('--base-model', default=TINKER_FREE_MODEL)
+    p.add_argument('--resume-state', default=None, help='Optional Tinker state path (e.g. from tinker-inkling-sft-v1)')
+    p.add_argument('--key-file', default=None, help='Path to Tinker API key file (default: env or ~/tinker)')
+    p.add_argument('--lora-rank', type=int, default=64)
+    p.add_argument('--num-slots', type=int, default=4, help='Number of Neuralese KB slots per encoded document')
+    p.add_argument('--codebook-size', type=int, default=64, help='Number of discrete codebook tokens queried per slot')
+    p.add_argument('--temperature', type=float, default=1.0)
+    p.add_argument('--kl-uniform-weight', type=float, default=0.01)
+    p.add_argument('--noise-std', type=float, default=0.02)
+    p.add_argument('--inkling-lr', type=float, default=3e-5)
+    p.add_argument('--local-lr', type=float, default=1e-3, help='Learning rate for local SteeringCodebook (+ optional head)')
+    p.add_argument('--train-head', action='store_true', default=False,
+                   help='Also update local CompiledSiteHead alongside SteeringCodebook and Inkling')
+    p.add_argument('--batch-size', type=int, default=4)
+    p.add_argument('--max-steps', type=int, default=100)
+    p.add_argument('--save-every', type=int, default=25)
+    p.add_argument('--keep-checkpoints', type=int, default=1)
+    p.add_argument('--min-bank-gain', type=float, default=0.02,
+                   help='Minimum shuffled-z ablation gain required to bank z into offline KB JSONL')
+    p.add_argument('--device', default='cuda')
+    p.add_argument('--dtype', default='bfloat16', choices=('bfloat16', 'float16', 'float32'))
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--shuffle-buffer', type=int, default=256)
+    p.add_argument('--held-manifest', default=None)
+    p.add_argument('--allow-unverified-held', action='store_true', default=False)
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
+    import tinker
+    from natlang_neuralese.compiler import run_t2
+    from natlang_neuralese.serve.native_engine import NativeEngine
+
+    args = parse_args(argv)
+    os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
+    excluded = load_held_exclusions(args.held_manifest, allow_unverified=bool(args.allow_unverified_held))
+
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    log_path = work / 'train.jsonl'
+    bank_path = work / 'kb-steering-bank.jsonl'
+    latest_path = work / 'latest.json'
+
+    # 1. Load local frozen LFM3-1.7B + CompiledSiteHead consumer.
+    saved = torch.load(args.t2_state, map_location='cpu', weights_only=False)
+    cfg_dict = saved['config']
+    site_cfg = CompiledSiteConfig(**cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
+    engine = NativeEngine.from_checkpoint(args.lfm_checkpoint, device=args.device, dtype=getattr(torch, args.dtype))
+    head = CompiledSiteHead(site_cfg).to(args.device)
+    head.load_state_dict(saved['head'], strict=False)
+    if not args.train_head:
+        for p in head.parameters():
+            p.requires_grad_(False)
+        head.eval()
+
+    basis_module = None
+    if saved.get('basis') is not None:
+        basis_module = create_learned_compiler_basis(engine, site_cfg.targets, site_cfg.rank)
+        basis_module.load_state_dict(saved['basis'])
+        basis_id, adapter_id = basis_module.save_artifact(engine)
+        basis_module.basis_id = basis_id
+        basis_module.adapter_id = adapter_id
+        basis_module = basis_module.to(args.device)
+        if not args.train_head:
+            for p in basis_module.parameters():
+                p.requires_grad_(False)
+    else:
+        adapter_id = str(saved['adapter_id'])
+
+    steer_cfg = SteeringConfig(
+        num_slots=int(args.num_slots),
+        codebook_size=int(args.codebook_size),
+        d_lfm=int(site_cfg.value_dim),
+        temperature=float(args.temperature),
+        kl_uniform_weight=float(args.kl_uniform_weight),
+        noise_std=float(args.noise_std),
+    )
+    codebook = SteeringCodebook(steer_cfg).to(args.device)
+    local_params = list(codebook.parameters())
+    if args.train_head:
+        local_params.extend(p for p in head.parameters() if p.requires_grad)
+        if basis_module is not None:
+            local_params.extend(p for p in basis_module.parameters() if p.requires_grad)
+    local_opt = torch.optim.AdamW(local_params, lr=float(args.local_lr), weight_decay=0.01)
+
+    # 2. Connect to Tinker 26B Inkling-2-Mini training client.
+    sc = tinker.ServiceClient()
+    rc = tinker.RestClient()
+    if args.resume_state:
+        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+    else:
+        tc = sc.create_lora_training_client(
+            base_model=args.base_model,
+            rank=int(args.lora_rank),
+            seed=int(args.seed),
+            train_attn=True,
+            train_mlp=True,
+            train_unembed=True,
+            user_metadata={'project': 'natlang', 'mode': 'inkling_kb_encoder', 'commit': _git_commit()},
+        ).result()
+
+    renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
+    _cb_codes, cb_token_ids = select_codebook_token_ids(tokenizer, steer_cfg.codebook_size)
+
+    sites_cache = run_t2._SiteCache(engine, site_cfg)
+    raw_stream = iter_jsonl_rows(args.data)
+    row_stream = iter_shuffled_rows(raw_stream, buffer_size=int(args.shuffle_buffer), seed=int(args.seed))
+
+    saved_samplers: list[str] = []
+    saved_states: list[str] = []
+    step = 0
+    total_banked = 0
+    batch_rows: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+
+    def _run_batch(rows_chunk: list[dict[str, Any]]) -> None:
+        nonlocal step, total_banked
+        step += 1
+        st0 = time.monotonic()
+        datums = []
+        batch_sites = []
+        for r in rows_chunk:
+            msgs = format_kb_encoding_messages(r)
+            prompt_ids = _render_tinker_prompt_ids(msgs, tokenizer, renderer=renderer)
+            d, _pos = build_steering_datum(prompt_ids, cb_token_ids, num_slots=steer_cfg.num_slots, tinker_mod=tinker)
+            datums.append(d)
+            batch_sites.append({'site': sites_cache.row(r), 'init_block': sites_cache.block(r)})
+
+        bank_records: list[dict[str, Any]] = []
+
+        def _capture(recs: list[dict[str, Any]]) -> None:
+            for rec in recs:
+                src_row = rows_chunk[rec['batch_idx']]
+                rec['task_id'] = src_row.get('task_id') or src_row.get('id')
+                rec['scope'] = src_row.get('scope', 'agentic')
+                bank_records.append(rec)
+
+        local_opt.zero_grad(set_to_none=True)
+        student_fn = make_site_loss_student_fn(
+            batch_sites, engine=engine, head=head, adapter_id=adapter_id, basis_module=basis_module,
+        )
+        custom_loss = make_tinker_steering_loss_fn(
+            codebook, student_fn, device=args.device, on_bank_batch=_capture,
+        )
+        fb_fut = tc.forward_backward_custom(datums, custom_loss)
+        opt_fut = tc.optim_step(tinker.AdamParams(learning_rate=float(args.inkling_lr), grad_clip_norm=1.0))
+        fb = fb_fut.result()
+        opt_fut.result()
+        torch.nn.utils.clip_grad_norm_(local_params, 1.0)
+        local_opt.step()
+
+        banked_now = bank_steering_vectors(bank_records, bank_path, min_ablation_gain=float(args.min_bank_gain))
+        total_banked += banked_now
+
+        rec_log: dict[str, Any] = {
+            'event': 'inkling_kb_encoder_step',
+            'step': step,
+            'batch_size': len(rows_chunk),
+            'banked_now': banked_now,
+            'total_banked': total_banked,
+            'step_s': round(time.monotonic() - st0, 2),
+            'metrics': dict(getattr(fb, 'metrics', None) or {}),
+        }
+        if args.save_every > 0 and step % int(args.save_every) == 0:
+            sp = tc.save_weights_for_sampler(f'kbenc-step-{step:06d}').result().path
+            stp = tc.save_state(f'kbenc-state-{step:06d}').result().path
+            saved_samplers.append(sp)
+            saved_states.append(stp)
+            _prune_old_checkpoints(rc, saved_samplers, int(args.keep_checkpoints))
+            _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
+            torch.save({
+                'step': step,
+                'steering_config': steer_cfg.__dict__,
+                'codebook': codebook.state_dict(),
+                'codebook_token_ids': cb_token_ids,
+                'sampler_path': sp,
+                'state_path': stp,
+            }, work / f'codebook-step-{step:06d}.pt')
+            latest_path.write_text(json.dumps({
+                'mode': 'inkling_kb_encoder',
+                'step': step,
+                'sampler_path': sp,
+                'state_path': stp,
+                'oai_base_url': TINKER_OAI_BASE_URL,
+                'commit': _git_commit(),
+            }, indent=2, sort_keys=True), encoding='utf-8')
+            rec_log['sampler_path'] = sp
+            rec_log['state_path'] = stp
+
+        with log_path.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(rec_log, sort_keys=True) + '\n')
+        print(json.dumps(rec_log, sort_keys=True), flush=True)
+
+    for row in row_stream:
+        if args.max_steps > 0 and step >= int(args.max_steps):
+            break
+        if row_is_held(row, excluded):
+            continue
+        batch_rows.append(row)
+        if len(batch_rows) >= int(args.batch_size):
+            _run_batch(batch_rows)
+            batch_rows = []
+
+    if batch_rows and (args.max_steps <= 0 or step < int(args.max_steps)):
+        _run_batch(batch_rows)
+
+    summary = {
+        'event': 'inkling_kb_encoder_done',
+        'steps': step,
+        'total_banked': total_banked,
+        'elapsed_s': round(time.monotonic() - t0, 2),
+    }
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return summary
+
+
+if __name__ == '__main__':
+    main()
