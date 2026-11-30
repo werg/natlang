@@ -182,7 +182,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--key-file', default=None, help='Path to Tinker API key file (default: env or ~/tinker)')
     p.add_argument('--lora-rank', type=int, default=32)
     p.add_argument('--num-slots', type=int, default=4, help='Number of Neuralese KB slots per encoded document')
-    p.add_argument('--codebook-size', type=int, default=64, help='Number of discrete codebook tokens queried per slot')
+    p.add_argument('--codebook-size', type=int, default=16, help='Number of discrete codebook tokens queried per slot (<=20 for Tinker dense 2D target_tokens)')
     p.add_argument('--temperature', type=float, default=1.0)
     p.add_argument('--kl-uniform-weight', type=float, default=0.01)
     p.add_argument('--noise-std', type=float, default=0.02)
