@@ -289,6 +289,8 @@ def load_rl_task_queue(
         pool=list(pool) if pool else grpo_mod.default_pools(),
         held_manifest=held_manifest or grpo_mod.default_held(),
         exclude_manifest=[],
+        exclude_ids=[],
+        no_default_errata=False,
         task_ids=None,
         exclude_family_regex=None,
         errata=None,
