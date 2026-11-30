@@ -756,4 +756,70 @@ def test_review_fixes_provenance_convergence_scope_isolation_and_seed_kb_ablatio
         assert m1['z_kb'].shape == (1, 1, 16) and m2['z_kb'].shape == (1, 1, 16)
 
 
+def test_variational_em_multi_support_rows_backward(tmp_path):
+    """Regression test: variational EM E-step with >= 2 support rows must reparameterize fresh per support row
+    so multiple site_loss(..., backward=True) calls never raise 'backward through the graph a second time'."""
+    import random as _rnd
+    torch.manual_seed(51)
+    from natlang_neuralese.compiler.compiled_site import CompiledSiteConfig, CompiledSiteHead
+    from natlang_neuralese.compiler.run_t2 import _em_entry_drift_and_repro
+
+    # Minimal stub engine/sites/head where site_loss calls backward() through z_kb & log_sigma_kb
+    engine = _dummy_engine(embed_dim=24)
+    writer = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+    cfg = CompiledSiteConfig(
+        layout=(('layers.0.gated_inputs', (4,)), ('layers.0.v', (4,))),
+        targets=('w',), rank=2, num_slots=2, value_dim=16, key_dim=8, num_heads=2,
+        variational_kb=True, precision_gate=True,
+    )
+    head = CompiledSiteHead(cfg)
+
+    class _StubSites:
+        def row(self, r):
+            return r['key']
+        def block(self, r):
+            return r['key']
+
+    rows = [
+        {'key': f'k{i}', 'site': 'site000000000001', 'task_id': f't{i}', 'source_groups': [f'g{i}'],
+         'header': f'header {i}', 'target': {'content': f'reply {i}'}}
+        for i in range(5)
+    ]
+
+    # Patch site_loss inside compiled_site to execute real autograd backward() on z_kb & log_sigma_kb without retaining graph
+    import natlang_neuralese.compiler.compiled_site as cs_mod
+    orig_site_loss = cs_mod.site_loss
+    backward_calls = 0
+
+    def _fake_site_loss(_eng, _head, _site, *, z_kb=None, log_sigma_kb=None, backward=False, scale=1.0, **_kw):
+        nonlocal backward_calls
+        target = torch.ones_like(z_kb)
+        loss = (z_kb - target).pow(2).mean()
+        if log_sigma_kb is not None:
+            loss = loss + 0.01 * log_sigma_kb.pow(2).mean()
+        if backward:
+            backward_calls += 1
+            (float(scale) * loss).backward()
+        return float(loss.detach().item())
+
+    cs_mod.site_loss = _fake_site_loss
+    try:
+        kb_path = tmp_path / 'em-multi-sup.sqlite'
+        adm = HeldAdmission(known=frozenset({r['task_id'] for r in rows}), excluded=frozenset())
+        with ScopedExperienceKB(kb_path, admission=adm, key_dim=8, value_dim=16) as em_kb:
+            report, _pairs = _em_entry_drift_and_repro(
+                engine, head, writer, em_kb, _StubSites(), [rows],
+                adapter_id='ad0', basis_module=None, rng=_rnd.Random(0),
+                entry_steps=3, entry_lr=0.1, prox_lambda=0.01,
+                support_batch=3, query_batch=1, repro_weight=0.1,
+                variational=True, adapter=False,
+            )
+            assert report['e_support_tasks'] == 3
+            assert backward_calls == 3 * 3  # 3 entry_steps x 3 support rows, zero double-backward error!
+            assert report['e_accepted'] is True
+    finally:
+        cs_mod.site_loss = orig_site_loss
+
+
+
 

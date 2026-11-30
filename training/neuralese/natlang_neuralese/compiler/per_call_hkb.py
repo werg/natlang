@@ -180,7 +180,7 @@ class PerCallNeuralHKBCompiler:
                                 z_used = lz + torch.exp(lls) * eps
                                 slot_log_q = gaussian_log_prob(z_used, lz, lls)
                             else:
-                                z_used, slot_log_q = reparameterize(lz, lls, sample=True)
+                                z_used, _eps, slot_log_q = reparameterize(lz, lls, sample=True)
                         else:
                             z_used = lz
                             slot_log_q = gaussian_log_prob(z_used, lz, lls)

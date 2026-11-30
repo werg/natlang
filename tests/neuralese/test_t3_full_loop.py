@@ -661,7 +661,7 @@ def test_t3_seed_kb_serving_and_variational_rollout_to_kb_grpo_end_to_end(tmp_pa
             res = svc_rl.compile_site(
                 site_id='rl-site', header=header, messages=messages, scopes=('natlang:global',),
                 max_kb_slots=2, sample_variational=True, sample_retrieval=True,
-                retrieval_temperature=0.5, sample_seed=100 + seed_i,
+                retrieval_temperature=0.5, sample_seed=(None if seed_i == 5 else 100 + seed_i),
             )
             vr = res.get('variationalRollout')
             assert vr is not None and len(vr['entries']) == 2

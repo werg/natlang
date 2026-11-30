@@ -15532,3 +15532,7 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
      (`partition_by_scope=True`) and consolidates each cluster within its own scope.
   6. `SeedKnowledgeBase.retrieve_variational_slots(..., return_ids=True)` + `run_t2.py` (`_merge_seed_kb_slots`,
      `ablation`) now register `seed:<id>` IDs and merged seed+live slots before choosing `shuffled_kb` donors.
+  7. Variational EM E-step (`run_t2.py:_em_entry_drift_and_repro`) now calls `reparameterize` inside the per-support
+     row loop (preventing PyTorch double-backward crashes when `support_batch >= 2`), and our full `reparameterize()`
+     inventory also caught & fixed a 3-tuple unpack bug (`z_used, _eps, slot_log_q = reparameterize(...)`) in
+     `per_call_hkb.py` when `sample_seed is None`.

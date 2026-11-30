@@ -918,11 +918,12 @@ def _em_entry_drift_and_repro(
                 inv_sup = 1.0 / len(sup_rows)
                 for _ in range(max(1, int(entry_steps))):
                     z_optim.zero_grad(set_to_none=True)
-                    if use_var and ls_opt is not None:
-                        z_step, _eps, _lq = reparameterize(z_opt, ls_opt, sample=True)
-                    else:
-                        z_step = z_opt
                     for sr in sup_rows:
+                        # Fresh reparameterized sample & autograd graph per support example (each site_loss calls backward)
+                        if use_var and ls_opt is not None:
+                            z_step, _eps, _lq = reparameterize(z_opt, ls_opt, sample=True)
+                        else:
+                            z_step = z_opt
                         site_loss(
                             engine, head, sites.row(sr), adapter_id=adapter_id, init_block=sites.block(sr),
                             basis_module=basis_module, z_kb=z_step.view(1, 1, -1), k_kb=k_fixed, w_kb=w_kb,
