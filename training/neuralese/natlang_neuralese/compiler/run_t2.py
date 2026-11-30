@@ -552,19 +552,22 @@ def mean_site_cosine(encoded_slots: dict) -> float | None:
 
 
 def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slots: int = 4, prior_sigma: float = 1.0,
-                         device: torch.device | str = 'cpu') -> dict:
+                         device: torch.device | str = 'cpu', chosen_out: list | None = None) -> dict:
     """Retrieve pre-embedded 000000002 spatial slots from ``seed_kb`` and prepend them to ``kb_args``."""
     if seed_kb is None or writer is None or int(max_slots) <= 0:
         return kb_args
     query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
     with torch.no_grad():
         q_vec = writer.encode_query_texts(engine, [query_text])[0]
-        sz, sk, sw, sv, sls = seed_kb.retrieve_variational_slots(
+        sz, sk, sw, sv, sls, seed_ids = seed_kb.retrieve_variational_slots(
             q_vec, exclude_tasks=(str(row.get('task_id', '')),),
-            max_slots=int(max_slots), device=device, prior_sigma=prior_sigma,
+            max_slots=int(max_slots), device=device, prior_sigma=prior_sigma, return_ids=True,
         )
     if not bool(sv.any()):
         return kb_args
+    if chosen_out is not None:
+        for sid in seed_ids:
+            chosen_out.append(f'seed:{sid}')
     if not kb_args or kb_args.get('z_kb') is None or kb_args['z_kb'].shape[1] == 0:
         return {'z_kb': sz, 'k_kb': sk, 'w_kb': sw, 'kb_valid': sv, 'log_sigma_kb': sls}
     merged = {
@@ -649,7 +652,11 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                         max_slots=int(seed_kb_slots),
                         prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
                         device=dev_kb,
+                        chosen_out=chosen,
                     )
+                    m_args = kb_args_of[row['key']]
+                    if m_args.get('z_kb') is not None:
+                        kb[row['key']] = (m_args['z_kb'], m_args['k_kb'], m_args['w_kb'], m_args['kb_valid'])
                 peers[row['key']] = frozenset(chosen)
         # the site-blind core: adapter-only cores of every dev row, averaged
         cores = [head(init_block_values(sites.block(row)), kv=False, apply_dropout=False,
@@ -809,6 +816,7 @@ def _em_entry_drift_and_repro(
     query_batch: int = 2,
     repro_weight: float = 0.5,
     repro_key_weight: float = 0.5,
+    repro_converge_tol: float | None = 0.05,
     variational: bool = False,
     prior_kl_beta: float = 1e-2,
     adapter: bool = True,
@@ -956,8 +964,10 @@ def _em_entry_drift_and_repro(
                     e_drift_norm = float(upd['drift_norm'])
 
     # M-step: backprop changing-view + replay + superposition reproduction loss directly into the single MasterAdamW.
+    # Only mark entries reproduced once their per-entry reproduction error falls <= repro_converge_tol.
     r_loss, repro_pairs, r_stats = reproduction_loss(
-        writer, engine, em_kb, key_weight=float(repro_key_weight), rng=rng,
+        writer, engine, em_kb, key_weight=float(repro_key_weight),
+        converge_tol=repro_converge_tol, rng=rng,
     )
     if r_loss is not None and float(repro_weight) > 0.0:
         (float(repro_weight) * r_loss).backward()
@@ -969,6 +979,7 @@ def _em_entry_drift_and_repro(
         'e_query_gain': round(e_query_gain, 6),
         'e_drift_norm': round(e_drift_norm, 6),
         'm_entries': int(r_stats['entries']),
+        'm_converged': int(r_stats.get('converged', len(repro_pairs))),
         'm_loss': round(float(r_stats['loss']), 6),
         'variational': use_var,
     }, repro_pairs
@@ -1157,6 +1168,10 @@ def train(args):
         optimizer.load_state_dict(saved['optimizer'])
         step, order, position = saved['step'], saved['order'], saved['position']
         torch.set_rng_state(saved['rng']['torch'])
+        if torch.cuda.is_available() and saved['rng'].get('cuda') is not None:
+            cuda_rng = saved['rng']['cuda']
+            if isinstance(cuda_rng, list) and len(cuda_rng) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_rng)
         random.setstate(saved['rng']['python'])
         rng.setstate(saved['rng']['run'])   # Live-KB peers, null rows, episode and compositional draws
     else:
@@ -1411,6 +1426,10 @@ def train(args):
                 query_batch=int(getattr(args, 'em_query_batch', 2)),
                 repro_weight=float(getattr(args, 'em_repro_weight', 0.5)),
                 repro_key_weight=float(getattr(args, 'em_repro_key_weight', 0.5)),
+                repro_converge_tol=(
+                    None if float(getattr(args, 'em_repro_converge_tol', 0.05)) <= 0.0
+                    else float(getattr(args, 'em_repro_converge_tol', 0.05))
+                ),
                 variational=use_var_kb,
                 adapter=(not kb_only),
             )
@@ -1457,7 +1476,12 @@ def train(args):
                 'step': step, 'order': order, 'position': position,
                 'config': config.to_dict(), 'adapter_id': adapter_id, 'learn_basis': learn_basis, 'kb_only': kb_only,
                 'objective': OBJECTIVE,
-                'rng': {'torch': torch.get_rng_state(), 'python': random.getstate(), 'run': rng.getstate()},
+                'rng': {
+                    'torch': torch.get_rng_state(),
+                    'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                    'python': random.getstate(),
+                    'run': rng.getstate(),
+                },
             }, state_path)
         if index is not None and step % args.kb_index_every == 0:
             index = abl_args['index'] = KbIndex(engine, writer, train_rows)
@@ -1711,6 +1735,8 @@ def main(argv=None):
     t.add_argument('--em-query-batch', type=int, default=2, help='disjoint held-out query peer tasks per E-step')
     t.add_argument('--em-repro-weight', type=float, default=0.5, help='M-step reproduction loss weight in main MasterAdamW step')
     t.add_argument('--em-repro-key-weight', type=float, default=0.5)
+    t.add_argument('--em-repro-converge-tol', type=float, default=0.05,
+                   help='per-entry reproduction error threshold required before marking a drifted entry reproduced (<=0: mark immediately)')
     t.add_argument('--dev-rows', type=int, default=24)
     t.add_argument('--eval-every', type=int, default=50)
     t.add_argument('--early-stop-patience', type=int, default=3,

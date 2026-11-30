@@ -501,7 +501,7 @@ def reproduction_loss(
     replay_ratio: float = 0.3,
     superposition_weight: float = 0.25,
     superposition_pairs: int = 2,
-    converge_tol: float | None = None,
+    converge_tol: float | None = 0.05,
     rng=None,
 ) -> tuple[torch.Tensor | None, list[tuple[str, str]], dict[str, float]]:
     """Differentiable Wake-Sleep M-step loss with changing multi-views, replay, and multi-doc superposition.

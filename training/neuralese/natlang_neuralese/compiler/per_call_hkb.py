@@ -85,7 +85,14 @@ class PerCallNeuralHKBCompiler:
         exact sampled latents into the release, and returns ``variationalRollout`` containing exact ``z_sample``,
         ``old_log_q``, ``query_key``, ``candidate_keys``, ``retrieved_indices``, and ``old_ret_log_p``."""
         stochastic = bool(req.sample_variational or req.sample_retrieval)
-        identity = {'header': req.header, 'scope_headers': list(req.scope_headers), 'scopes': list(req.scopes),
+        messages_sha = hashlib.sha256(
+            json.dumps(req.messages, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        ).hexdigest()
+        tools_sha = hashlib.sha256(
+            json.dumps(req.tools, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        ).hexdigest()
+        identity = {'header': req.header, 'messages_sha': messages_sha, 'tools_sha': tools_sha,
+                    'scope_headers': list(req.scope_headers), 'scopes': list(req.scopes),
                     'exclude_tasks': sorted(req.exclude_tasks), 'query': req.query_text, 'max_kb_slots': req.max_kb_slots,
                     'kb_generation': self._kb_generation(), 'seed_kb': self._seed_kb_identity(),
                     'base': self.engine.native_identity}

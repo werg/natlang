@@ -664,13 +664,21 @@ class ScopedExperienceKB:
         new_key: torch.Tensor | None = None,
         new_log_sigma: torch.Tensor | None = None,
         new_compacted_state_id: str | None = None,
+        add_task_ids: tuple[str, ...] | list[str] = (),
         mark_drifted: bool = True,
     ) -> dict[str, float]:
-        """Update an admitted KB entry's on-disk value/key/log_sigma/Neuralese state and record its drift."""
+        """Update an admitted KB entry's on-disk value/key/log_sigma/Neuralese state and record its drift.
+
+        When ``add_task_ids`` is non-empty (e.g. Librarian ``MERGE`` / ``REPLACE`` incorporating a new task), checks
+        ``self.admission.check`` BEFORE mutating any state and unions ``add_task_ids`` into the record's ``TASKS``
+        provenance metadata so future ``exclude_tasks`` queries properly exclude the updated record."""
         if self._readonly:
             raise ValueError('cannot update entry payload on a readonly ScopedExperienceKB')
         scope = check_scope(scope)
         rid = str(record_id)
+        extra_tasks = tuple(str(t) for t in add_task_ids if str(t))
+        if extra_tasks:
+            self.admission.check(extra_tasks, what='record update')
         int_id = record_key(scope, rid)
         fetched = self.kb.fetch_records([int_id], scope=scope)
         if not fetched:
@@ -685,6 +693,9 @@ class ScopedExperienceKB:
         if key.shape != (self.key_dim,) or not torch.isfinite(key).all():
             raise ValueError(f'new_key must be finite shape ({self.key_dim},), got {tuple(key.shape)}')
         meta = dict(rec.metadata)
+        if extra_tasks:
+            existing_tasks = [str(t) for t in (meta.get(TASKS) or ())]
+            meta[TASKS] = sorted(set(existing_tasks) | set(extra_tasks))
         if new_compacted_state_id is not None:
             inner = dict(meta.get(META) or {})
             inner['compacted_state_id'] = new_compacted_state_id
@@ -875,8 +886,10 @@ class SeedKnowledgeBase:
         device: torch.device | str = 'cpu',
         prior_sigma: float = 1.0,
         support_scale: float = 10.0,
+        return_ids: bool = False,
     ):
-        """Return ``(z_kb [1, M, Dv], k_kb [1, M, Dk], w_kb [1, M], valid [1, M], log_sigma_kb [1, M, Dv])``."""
+        """Return ``(z_kb [1, M, Dv], k_kb [1, M, Dk], w_kb [1, M], valid [1, M], log_sigma_kb [1, M, Dv])``
+        (or 6-tuple with ``record_ids: list[int]`` when ``return_ids=True``)."""
         from .variational_kb import clamp_log_sigma
         use_scopes = self.scopes if scopes is None else tuple(str(s) for s in scopes)
         m = int(max_slots)
@@ -886,7 +899,7 @@ class SeedKnowledgeBase:
         valid = torch.zeros((1, m), dtype=torch.bool, device=device)
         ls = torch.full((1, m, self.value_dim), math.log(max(1e-6, float(prior_sigma))), dtype=torch.float32, device=device)
         if not use_scopes or m < 1:
-            return z, k, w, valid, ls
+            return (z, k, w, valid, ls, []) if return_ids else (z, k, w, valid, ls)
         q = F.normalize(query_key.detach().float().cpu().reshape(-1, self.key_dim)[:1], dim=-1)
         retriever = Retriever(RetrievalConfig(top_k=m, threshold=float(threshold), null_mass=float(null_mass), slots=1))
         ev = retriever.search_scopes(
@@ -894,7 +907,7 @@ class SeedKnowledgeBase:
         )
         records = ev.records
         if records is None or not bool(records.valid.any()):
-            return z, k, w, valid, ls
+            return (z, k, w, valid, ls, []) if return_ids else (z, k, w, valid, ls)
         n = int(records.valid.sum())
         z[0] = records.values.float().to(device)
         k[0] = records.keys.float().to(device)
@@ -914,4 +927,4 @@ class SeedKnowledgeBase:
             sup = sup_map.get(int(rid), 0.0)
             sigma = float(prior_sigma) / math.sqrt(1.0 + sup / max(1e-3, float(support_scale)))
             ls[0, i] = clamp_log_sigma(torch.full((self.value_dim,), math.log(max(1e-6, sigma)), device=device))
-        return z, k, w, valid, ls
+        return (z, k, w, valid, ls, [int(rid) for rid in ids]) if return_ids else (z, k, w, valid, ls)

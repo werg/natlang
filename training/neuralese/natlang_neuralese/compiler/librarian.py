@@ -234,13 +234,18 @@ class NatlangLibrarian:
         lift: float = 0.0,
         max_views: int = 8,
     ) -> dict:
-        """Execute a proposed curation edit against ``ScopedExperienceKB``."""
+        """Execute a proposed curation edit against ``ScopedExperienceKB``.
+
+        Validates ``task_id`` against ``self.kb.admission`` BEFORE any mutation and propagates ``task_id`` into the
+        record's provenance metadata on ``MERGE`` / ``REPLACE`` so ``exclude_tasks`` stays leak-free."""
+        tid = str(task_id)
+        self.kb.admission.check((tid,), what='librarian edit')
         act = decision.action
         if act == 'SKIP':
             if decision.target_record_id and decision.target_scope and lift > 0.0:
                 self.kb.add_experience_view(
                     decision.target_scope, decision.target_record_id, decision.lesson_text,
-                    task_id=task_id, lift=lift, max_views=max_views,
+                    task_id=tid, lift=lift, max_views=max_views,
                 )
             return {'action': 'SKIP', 'record_id': decision.target_record_id, 'scope': decision.target_scope}
 
@@ -250,14 +255,14 @@ class NatlangLibrarian:
         key_obs = F.normalize(key_obs.detach().float().cpu(), dim=-1)
 
         if act == 'ADD_NEW' or not decision.target_record_id or not decision.target_scope:
-            rid = 'lib_' + hashlib.sha256(f'{scope}\x00{task_id}\x00{decision.lesson_text}'.encode()).hexdigest()[:20]
+            rid = 'lib_' + hashlib.sha256(f'{scope}\x00{tid}\x00{decision.lesson_text}'.encode()).hexdigest()[:20]
             self.kb.add(ExperienceEntry(
                 record_id=rid, scope=scope, key=key_obs, value=mu_obs,
-                text=decision.lesson_text, task_ids=(str(task_id),), strength=1.0, kind=kind,
+                text=decision.lesson_text, task_ids=(tid,), strength=1.0, kind=kind,
                 log_sigma=ls_obs,
             ))
             self.kb.add_experience_view(
-                scope, rid, decision.lesson_text, task_id=task_id, lift=lift, max_views=max_views,
+                scope, rid, decision.lesson_text, task_id=tid, lift=lift, max_views=max_views,
             )
             return {'action': 'ADD_NEW', 'record_id': rid, 'scope': scope}
 
@@ -267,7 +272,7 @@ class NatlangLibrarian:
         if not fetched:
             return self.apply_edit(
                 LibrarianDecision(action='ADD_NEW', lesson_text=decision.lesson_text, confidence=decision.confidence),
-                task_id=task_id, scope=scope, kind=kind, lift=lift, max_views=max_views,
+                task_id=tid, scope=scope, kind=kind, lift=lift, max_views=max_views,
             )
         rec = fetched[0]
         old_mu = rec.value.detach().float().cpu()
@@ -286,10 +291,11 @@ class NatlangLibrarian:
             new_mu, new_ls, new_key = mu_obs, ls_obs, key_obs
 
         upd = self.kb.update_entry_payload(
-            t_scope, t_rid, new_value=new_mu, new_key=new_key, new_log_sigma=new_ls, mark_drifted=True,
+            t_scope, t_rid, new_value=new_mu, new_key=new_key, new_log_sigma=new_ls,
+            add_task_ids=(tid,), mark_drifted=True,
         )
         self.kb.add_experience_view(
-            t_scope, t_rid, decision.lesson_text, task_id=task_id, lift=lift, max_views=max_views,
+            t_scope, t_rid, decision.lesson_text, task_id=tid, lift=lift, max_views=max_views,
         )
         return {
             'action': act,

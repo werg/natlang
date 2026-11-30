@@ -213,8 +213,11 @@ def test_writer_variational_slots_and_hkb_sqlite_roundtrip(tmp_path):
         assert torch.allclose(drifted[0]['log_sigma'], new_ls, atol=1e-5)
 
         # Variational M-step reproduction_loss backprops into both value_head and log_sigma_head
+        # Default converge_tol=0.05 keeps unconverged drifted entries active; converge_tol=None opts out.
         r_loss, pairs, stats = reproduction_loss(writer, engine, kb)
-        assert r_loss is not None and stats['variational'] == 1.0 and pairs == [('fn:site1', 'rec-1')]
+        assert r_loss is not None and stats['variational'] == 1.0 and pairs == []
+        _, opt_out_pairs, _ = reproduction_loss(writer, engine, kb, converge_tol=None)
+        assert opt_out_pairs == [('fn:site1', 'rec-1')]
         r_loss.backward()
         assert writer.log_sigma_head.bias.grad is not None
         assert float(writer.log_sigma_head.bias.grad.abs().sum()) > 0.0
@@ -648,5 +651,109 @@ def test_empirical_log_sigma_distillation_replace_signal_and_clustered_sleep_inb
     assert rows[0]['source_kind'] == 'seed_kb_agentic'
     assert rows[0]['task_id'] == 'hkb000000002:src_abc'
     assert (rows[0]['site'], rows[0]['key']) != (rows[1]['site'], rows[1]['key'])
+
+
+def test_review_fixes_provenance_convergence_scope_isolation_and_seed_kb_ablation(tmp_path):
+    """Regression tests for:
+      - Librarian MERGE/REPLACE provenance propagation + fail-closed admission check BEFORE payload mutation.
+      - Wake-Sleep reproduction_loss NOT marking drifted entries converged after 1 step when error > converge_tol.
+      - SleepInbox scope-isolated clustering (identical keys in different scopes never merge across scopes).
+      - SeedKnowledgeBase return_ids + run_t2._merge_seed_kb_slots chosen_out for seed-backed shuffled_kb controls."""
+    torch.manual_seed(43)
+    from hindsight_kb.kb.base import Record
+    from hindsight_kb.kb.sqlite import SQLiteKB
+    from natlang_neuralese.compiler.hkb_bridge import SeedKnowledgeBase, record_key
+    from natlang_neuralese.compiler.hkb_em import reproduction_loss
+    from natlang_neuralese.compiler.librarian import LibrarianDecision, NatlangLibrarian
+    from natlang_neuralese.compiler.run_t2 import _merge_seed_kb_slots
+    from natlang_neuralese.compiler.sleep_inbox import (
+        DualLearningChunk,
+        SleepInbox,
+        cluster_chunks_by_key,
+        make_chunk_id,
+    )
+
+    q_a = torch.nn.functional.normalize(torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
+    q_b = torch.nn.functional.normalize(torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
+
+    # 1. Librarian MERGE/REPLACE: reject bad/held task BEFORE mutating payload, and add valid task to TASKS provenance
+    kb_path = tmp_path / 'prov.sqlite'
+    adm = HeldAdmission(known=frozenset({'t1', 't2', 't_a', 't_b'}), excluded=frozenset({'t_held'}))
+    with ScopedExperienceKB(kb_path, admission=adm, key_dim=8, value_dim=16) as kb:
+        orig_val = torch.ones(16)
+        kb.add(ExperienceEntry(
+            record_id='rec1', scope='natlang:global', key=q_a, value=orig_val,
+            text='initial lesson', task_ids=('t1',), log_sigma=torch.full((16,), -1.0),
+        ))
+        lib = NatlangLibrarian(
+            kb,
+            encode_query_fn=lambda _t: q_a,
+            encode_experience_fn=lambda _t: (-torch.ones(16), torch.full((16,), -1.0), q_a),
+        )
+        merge_dec = LibrarianDecision(
+            action='MERGE', lesson_text='held task lesson', target_record_id='rec1', target_scope='natlang:global',
+        )
+        with pytest.raises(ValueError, match='refusing librarian edit'):
+            lib.apply_edit(merge_dec, task_id='t_held', scope='natlang:global')
+        # Record payload MUST be 100% untouched after rejected admission!
+        rec_after_reject = kb.kb.fetch_records([record_key('natlang:global', 'rec1')], scope='natlang:global')[0]
+        assert torch.allclose(rec_after_reject.value, orig_val)
+
+        # Valid MERGE adds 't2' to record's TASKS so exclude_tasks=('t2',) excludes rec1!
+        lib.apply_edit(merge_dec, task_id='t2', scope='natlang:global')
+        hits_all, _ = kb.retrieve(q_a, scopes=('natlang:global',), top_k=5, threshold=0.0)
+        hits_excl_t2, _ = kb.retrieve(q_a, scopes=('natlang:global',), exclude_tasks=('t2',), top_k=5, threshold=0.0)
+        assert len(hits_all) == 1 and 't2' in hits_all[0].task_ids
+        assert len(hits_excl_t2) == 0
+
+        # 2. Wake-Sleep reproduction_loss defaults to converge_tol=0.05 (does NOT mark unconverged entries reproduced)
+        engine = _dummy_engine(embed_dim=24)
+        writer = LiveExperienceWriter(24, value_dim=16, key_dim=8, hidden_dim=16, num_heads=2, variational=True)
+        kb.update_entry_payload('natlang:global', 'rec1', new_value=torch.full((16,), 5.0), mark_drifted=True)
+        r_loss, repro_pairs, _ = reproduction_loss(writer, engine, kb, replay_ratio=0.0, superposition_weight=0.0)
+        assert r_loss is not None and float(r_loss.item()) > 0.05
+        assert repro_pairs == []  # must NOT prematurely mark converged after 1 step!
+
+        # 3. SleepInbox isolates scopes even when two chunks have identical 128-d keys (cos=1.0)
+        inbox_path = tmp_path / 'scoped-inbox.sqlite'
+        with SleepInbox(inbox_path, key_dim=8, value_dim=16) as inbox:
+            ch_alpha = DualLearningChunk(
+                chunk_id=make_chunk_id('repo:alpha', 't_a', 'same cue', 'lesson alpha'),
+                task_id='t_a', scope='repo:alpha', cluster_cue='same cue',
+                learning_payload='lesson alpha', cluster_key=q_a, reward=1.0, kind='repair',
+            )
+            ch_beta = DualLearningChunk(
+                chunk_id=make_chunk_id('repo:beta', 't_b', 'same cue', 'lesson beta'),
+                task_id='t_b', scope='repo:beta', cluster_cue='same cue',
+                learning_payload='lesson beta', cluster_key=q_a, reward=1.0, kind='repair',
+            )
+            inbox.enqueue(ch_alpha)
+            inbox.enqueue(ch_beta)
+            clusters = cluster_chunks_by_key(inbox.pending_chunks(), min_sim=0.5, max_cluster_size=8)
+            assert len(clusters) == 2
+            assert {cl[0].scope for cl in clusters} == {'repo:alpha', 'repo:beta'}
+            res = inbox.consolidate_pending(lib, min_sim=0.5)
+            assert {r['scope'] for r in res} == {'repo:alpha', 'repo:beta'}
+
+    # 4. SeedKnowledgeBase return_ids + _merge_seed_kb_slots populates chosen_out for seed-backed shuffled_kb control
+    seed_path = tmp_path / 'seed-ids.sqlite'
+    raw_seed = SQLiteKB(seed_path, 8, 16, index='exact')
+    raw_seed.upsert([
+        Record(10, q_a, torch.ones(16), scope='agentic', metadata={}),
+        Record(20, q_b, -torch.ones(16), scope='agentic', metadata={}),
+    ])
+    raw_seed.close()
+
+    class _StubWriter:
+        def encode_query_texts(self, _engine, texts):
+            return torch.stack([q_a if 'alpha' in t else q_b for t in texts], dim=0)
+
+    with SeedKnowledgeBase(seed_path, scopes=('agentic',), key_dim=8, value_dim=16, index='exact') as skb:
+        c1, c2 = [], []
+        m1 = _merge_seed_kb_slots(skb, _StubWriter(), None, {'header': 'alpha', 'task_id': 't1'}, {}, max_slots=1, chosen_out=c1)
+        m2 = _merge_seed_kb_slots(skb, _StubWriter(), None, {'header': 'beta', 'task_id': 't2'}, {}, max_slots=1, chosen_out=c2)
+        assert c1 == ['seed:10'] and c2 == ['seed:20']
+        assert m1['z_kb'].shape == (1, 1, 16) and m2['z_kb'].shape == (1, 1, 16)
+
 
 

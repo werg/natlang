@@ -15518,3 +15518,17 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
      keeping default serving 100% deterministic), activated per-rollout Plackett-Luce retrieval RL updating `entry.key`
      in `kb_forward_only_grpo_step` + `train_kb_only_rl.py`, and enforced fail-closed `training_exclusion_ids` /
      `HeldAdmission.from_rows` (refusing held rollout tasks).
+- **Validated & fixed 6 additional review findings immediately (CPU-tested while `grpo-v12-2-s64` runs):**
+  1. `PerCallNeuralHKBCompiler.compile_call` (`per_call_hkb.py`) now includes canonical `messages_sha` and `tools_sha`
+     in the compiled-site cache key so identical headers in different call contexts never collide.
+  2. `ScopedExperienceKB.update_entry_payload` (`hkb_bridge.py`) and `NatlangLibrarian.apply_edit` (`librarian.py`) now
+     run `admission.check` BEFORE any mutation and union new `task_id`s into the record's `TASKS` provenance metadata on
+     `MERGE` / `REPLACE` (and multi-chunk `SleepInbox` clusters) so `exclude_tasks` stays leak-free.
+  3. `reproduction_loss` (`hkb_em.py`) now defaults to `converge_tol=0.05` (wired via `--em-repro-converge-tol` in
+     `run_t2.py`, `<= 0` opts out) so drifted Wake-Sleep entries are not prematurely marked reproduced after 1 step.
+  4. `run_t2.py` checkpoint save/resume now persists and restores `torch.cuda.get_rng_state_all()` alongside CPU/Python
+     RNG states for deterministic GPU variational sampling across resumes.
+  5. `SleepInbox` (`sleep_inbox.py`) now partitions `cluster_chunks_by_key` strictly by `scope` by default
+     (`partition_by_scope=True`) and consolidates each cluster within its own scope.
+  6. `SeedKnowledgeBase.retrieve_variational_slots(..., return_ids=True)` + `run_t2.py` (`_merge_seed_kb_slots`,
+     `ablation`) now register `seed:<id>` IDs and merged seed+live slots before choosing `shuffled_kb` donors.

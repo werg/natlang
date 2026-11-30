@@ -145,20 +145,27 @@ def cluster_chunks_by_key(
     *,
     min_sim: float = 0.65,
     max_cluster_size: int = 8,
+    partition_by_scope: bool = True,
 ) -> list[list[DualLearningChunk]]:
-    """Fast greedy centroid cosine clustering purely on emitted 128-d ``cluster_key`` (zero external family labels)."""
+    """Fast greedy centroid cosine clustering purely on emitted 128-d ``cluster_key`` (zero external family labels).
+
+    By default (``partition_by_scope=True``), chunks from different KB scopes are never mixed into one cluster so
+    repo/function-scoped lessons cannot leak across scopes during Sleep consolidation."""
     if not chunks:
         return []
     max_sz = max(1, int(max_cluster_size))
     thr = float(min_sim)
     clusters: list[list[DualLearningChunk]] = []
     centroids: list[torch.Tensor] = []
+    cluster_scopes: list[str] = []
     for ch in chunks:
         k = F.normalize(ch.cluster_key.detach().float().cpu().reshape(-1), dim=-1)
         best_idx = -1
         best_sim = thr
         for idx, c in enumerate(centroids):
             if len(clusters[idx]) >= max_sz:
+                continue
+            if partition_by_scope and cluster_scopes[idx] != ch.scope:
                 continue
             sim = float(torch.dot(k, c).item())
             if sim >= best_sim:
@@ -175,6 +182,7 @@ def cluster_chunks_by_key(
         else:
             clusters.append([ch])
             centroids.append(k)
+            cluster_scopes.append(ch.scope)
     return clusters
 
 
@@ -305,21 +313,27 @@ class SleepInbox:
         self,
         librarian: NatlangLibrarian,
         *,
-        scopes: tuple[str, ...] = ('natlang:global',),
+        scopes: tuple[str, ...] | None = None,
         min_sim: float = 0.65,
         max_cluster_size: int = 8,
         min_cluster_size: int = 1,
         top_k: int = 5,
         threshold: float = 0.0,
         limit: int = 256,
+        partition_by_scope: bool = True,
     ) -> list[dict]:
-        """Cluster pending chunks by emitted 128-d ``cluster_key`` and run joint Librarian KB updates per cluster."""
+        """Cluster pending chunks by emitted 128-d ``cluster_key`` (partitioned by scope by default) and run joint
+        Librarian KB updates per cluster."""
         pending = self.pending_chunks(limit=limit)
-        clusters = cluster_chunks_by_key(pending, min_sim=min_sim, max_cluster_size=max_cluster_size)
+        clusters = cluster_chunks_by_key(
+            pending, min_sim=min_sim, max_cluster_size=max_cluster_size, partition_by_scope=partition_by_scope,
+        )
         results: list[dict] = []
         for cluster in clusters:
             if len(cluster) < int(min_cluster_size):
                 continue
+            primary = cluster[0]
+            cluster_scopes = (primary.scope,) if (partition_by_scope or scopes is None) else tuple(scopes)
             cluster_text = format_cluster_synthesis_text(cluster)
             exclude_tasks = tuple(sorted({ch.task_id for ch in cluster}))
             # Temporarily query with centroid cluster_key (purely runtime-emitted, zero external labels)
@@ -331,12 +345,11 @@ class SleepInbox:
             try:
                 librarian.encode_query_fn = lambda _text, _ck=centroid_key: _ck
                 decision = librarian.propose_edit(
-                    cluster_text, scopes=scopes, exclude_tasks=exclude_tasks,
+                    cluster_text, scopes=cluster_scopes, exclude_tasks=exclude_tasks,
                     top_k=top_k, threshold=threshold,
                 )
             finally:
                 librarian.encode_query_fn = orig_q_fn
-            primary = cluster[0]
             mean_reward = sum(ch.reward for ch in cluster) / max(1, len(cluster))
             apply_res = librarian.apply_edit(
                 decision,
@@ -345,10 +358,15 @@ class SleepInbox:
                 kind=primary.kind,
                 lift=mean_reward,
             )
-            # Register all distinct episode payloads from the cluster into rolling experience_views
+            # Register all distinct episode payloads & task provenance from the cluster
             target_scope = apply_res.get('scope')
             target_rid = apply_res.get('record_id')
             if target_scope and target_rid and len(cluster) > 1:
+                extra_task_ids = tuple(sorted({extra.task_id for extra in cluster[1:] if extra.task_id}))
+                if extra_task_ids and apply_res.get('action') in ('ADD_NEW', 'MERGE', 'REPLACE'):
+                    librarian.kb.update_entry_payload(
+                        target_scope, target_rid, add_task_ids=extra_task_ids, mark_drifted=False,
+                    )
                 for extra in cluster[1:]:
                     if extra.learning_payload.strip():
                         librarian.kb.add_experience_view(

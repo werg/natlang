@@ -724,3 +724,21 @@ def test_t3_seed_kb_serving_and_variational_rollout_to_kb_grpo_end_to_end(tmp_pa
         key_after = kb_chk.kb.fetch_records([record_key('natlang:global', 'e1')], scope='natlang:global')[0].key.clone()
     assert not torch.allclose(key_before, key_after, atol=1e-6)
 
+    # 4. Cache key includes messages and tools (same site_id + header with different context MUST NOT collide!)
+    svc_cache = CompiledSiteService.from_t2_state(
+        state_path=state_path, release_root=tmp_path / 't3-cache-releases', engine=engine, store=engine.store,
+        device='cpu', dtype=None,
+    )
+    try:
+        msgs_a = [{'role': 'system', 'content': 't10 t11'}, {'role': 'user', 'content': header}]
+        msgs_b = [{'role': 'system', 'content': 't12 t13 t14'}, {'role': 'user', 'content': header}]
+        tools_b = [{'type': 'function', 'function': {'name': 't15', 'parameters': {'type': 'object'}}}]
+        r_a = svc_cache.compile_site(site_id='same-site', header=header, messages=msgs_a, tools=[])
+        r_b = svc_cache.compile_site(site_id='same-site', header=header, messages=msgs_b, tools=[])
+        r_t = svc_cache.compile_site(site_id='same-site', header=header, messages=msgs_a, tools=tools_b)
+        assert len({r_a['cacheKey'], r_b['cacheKey'], r_t['cacheKey']}) == 3
+        assert len(svc_cache.compiler._cache) == 3
+        assert r_a['nativeStateId'] != r_b['nativeStateId']
+    finally:
+        svc_cache.close()
+
