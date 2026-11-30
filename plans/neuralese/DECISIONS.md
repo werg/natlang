@@ -15507,3 +15507,14 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
   `--slots 64`, `--max-steps 20`, `budget_gb=80`, `36.2 GB` ledger headroom, `\$0.00` cloud) to push general Natlang
   backbone `held-v3` from `58.79%` past `>= 60%` before Phase 1b (Switchable Neuralese + Reflection LoRA) and Phase 2
   (Frozen-Decoder Variational KB Alignment on the 1M-record `000000002` Spatial KB).
+- **Validated & fixed two high-severity review findings immediately (CPU-tested while `grpo-v12-2-s64` runs):**
+  1. **Seed KB wired into production T3 serving (`t3_server.py`, `serve_native_checkpoint.py`):** Added `seed_kb` to
+     `CompiledSiteService.from_t2_state`, thread-local readonly `SeedKnowledgeBase` ownership in `_ensure_kb_worker`,
+     `load_t3_seed_kb`, `hasSeedKb` in `health_payload()`, and `--seed-kb`/`--t3-seed-kb` CLI flags.
+  2. **Production variational rollout producer + active retrieval RL + fail-closed held exclusion (`hkb_bridge.py`,
+     `per_call_hkb.py`, `t3_server.py`, `hkb_em.py`, `train_kb_only_rl.py`):** Added opt-in `sample_variational` and
+     `sample_retrieval` to `PerCallCompileRequest` / `POST /v1/natlang/compile-site` (recording exact `z_sample`,
+     `old_log_q`, `query_key`, `candidate_keys`, `retrieved_indices`, `entry_candidate_idx`, `old_ret_log_p` while
+     keeping default serving 100% deterministic), activated per-rollout Plackett-Luce retrieval RL updating `entry.key`
+     in `kb_forward_only_grpo_step` + `train_kb_only_rl.py`, and enforced fail-closed `training_exclusion_ids` /
+     `HeldAdmission.from_rows` (refusing held rollout tasks).

@@ -41,25 +41,39 @@ class CompiledSiteService:
         self._worker_thread: threading.Thread | None = None
 
     def _ensure_kb_worker(self) -> queue.Queue:
-        """Dedicated single worker thread owning its own readonly ``ScopedExperienceKB`` connection so
-        multi-threaded HTTP servers (`ThreadingHTTPServer` / `serve/http.py`) never violate SQLite's thread affinity
-        while keeping the KB's in-RAM index warm across requests."""
+        """Dedicated single worker thread owning its own readonly ``ScopedExperienceKB`` and/or
+        ``SeedKnowledgeBase`` SQLite connections so multi-threaded HTTP servers (`ThreadingHTTPServer` /
+        `serve/http.py`) never violate SQLite's thread affinity while keeping the KB in-RAM index warm."""
         with self._worker_lock:
             if self._worker_queue is not None:
                 return self._worker_queue
             kb = self.compiler.scoped_kb
             kb_spec = (
-                kb.kb.path, kb.admission, kb.key_dim, kb.value_dim, kb.kb.index_kind, bool(getattr(kb.kb, 'immutable', False)),
+                (kb.kb.path, kb.admission, kb.key_dim, kb.value_dim, kb.kb.index_kind, bool(getattr(kb.kb, 'immutable', False)))
+                if kb is not None else None
+            )
+            skb = self.compiler.seed_kb
+            seed_spec = (
+                (skb.path, skb.scopes, skb.key_dim, skb.value_dim, skb.kb.index_kind)
+                if skb is not None else None
             )
             q: queue.Queue = queue.Queue()
 
             def loop():
-                from .hkb_bridge import ScopedExperienceKB
-                path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
-                thread_kb = ScopedExperienceKB(
-                    path, admission=admission, key_dim=key_dim, value_dim=value_dim,
-                    index=index_kind, readonly=True, immutable=immutable,
-                )
+                from .hkb_bridge import ScopedExperienceKB, SeedKnowledgeBase
+                thread_kb = None
+                thread_seed_kb = None
+                if kb_spec is not None:
+                    path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
+                    thread_kb = ScopedExperienceKB(
+                        path, admission=admission, key_dim=key_dim, value_dim=value_dim,
+                        index=index_kind, readonly=True, immutable=immutable,
+                    )
+                if seed_spec is not None:
+                    s_path, s_scopes, s_kd, s_vd, s_idx = seed_spec
+                    thread_seed_kb = SeedKnowledgeBase(
+                        s_path, scopes=s_scopes, key_dim=s_kd, value_dim=s_vd, index=s_idx,
+                    )
                 try:
                     while True:
                         item = q.get()
@@ -69,16 +83,24 @@ class CompiledSiteService:
                         try:
                             with self._lock:
                                 orig_kb = self.compiler.scoped_kb
-                                self.compiler.scoped_kb = thread_kb
+                                orig_seed_kb = self.compiler.seed_kb
+                                if thread_kb is not None:
+                                    self.compiler.scoped_kb = thread_kb
+                                if thread_seed_kb is not None:
+                                    self.compiler.seed_kb = thread_seed_kb
                                 try:
                                     res = self.compiler.compile_call(req, owner=owner)
                                 finally:
                                     self.compiler.scoped_kb = orig_kb
+                                    self.compiler.seed_kb = orig_seed_kb
                             fut.set_result(res)
                         except BaseException as exc:
                             fut.set_exception(exc)
                 finally:
-                    thread_kb.close()
+                    if thread_kb is not None:
+                        thread_kb.close()
+                    if thread_seed_kb is not None:
+                        thread_seed_kb.close()
 
             thread = threading.Thread(target=loop, name='t3-compile-kb-worker', daemon=True)
             thread.start()
@@ -112,6 +134,7 @@ class CompiledSiteService:
         dtype: str | None = 'bfloat16',
         writer=None,
         scoped_kb=None,
+        seed_kb=None,
         native_query_projector=None,
     ) -> 'CompiledSiteService':
         """Load a Mode-P T3 service from a T2 ``learner-state.pt`` or ``best-compiler-state.pt``.
@@ -170,7 +193,7 @@ class CompiledSiteService:
             raise ValueError('from_t2_state could not determine policy_sha; pass policy_sha or checkpoint')
         compiler = PerCallNeuralHKBCompiler(
             engine, head, adapter_id=adapter_id, release_root=release_root,
-            writer=writer, scoped_kb=scoped_kb, basis_module=basis_module,
+            writer=writer, scoped_kb=scoped_kb, seed_kb=seed_kb, basis_module=basis_module,
             native_query_projector=native_query_projector,
         )
         return cls(
@@ -186,7 +209,9 @@ class CompiledSiteService:
             'compilerSha': self.compiler_sha,
             'policySha': self.policy_sha,
             'hasBasis': self.compiler.basis_module is not None,
-            'hasKb': self.compiler.scoped_kb is not None,
+            'hasKb': (self.compiler.scoped_kb is not None or self.compiler.seed_kb is not None),
+            'hasScopedKb': self.compiler.scoped_kb is not None,
+            'hasSeedKb': self.compiler.seed_kb is not None,
             'variationalKb': bool(getattr(self.compiler.head.config, 'variational_kb', False)),
         }
 
@@ -233,6 +258,10 @@ class CompiledSiteService:
         scope_headers: tuple[str, ...] = (),
         query_text: str | None = None,
         max_kb_slots: int = 8,
+        sample_variational: bool = False,
+        sample_retrieval: bool = False,
+        retrieval_temperature: float = 0.2,
+        sample_seed: int | None = None,
         owner: str | None = None,
     ) -> dict:
         effective_header = (
@@ -255,10 +284,16 @@ class CompiledSiteService:
             scope_headers=tuple(scope_headers),
             query_text=query_text,
             max_kb_slots=int(max_kb_slots),
+            sample_variational=bool(sample_variational),
+            sample_retrieval=bool(sample_retrieval),
+            retrieval_temperature=float(retrieval_temperature),
+            sample_seed=sample_seed,
         )
-        if (self.compiler.scoped_kb is not None
-                and getattr(self.compiler.scoped_kb, '_readonly', False)
-                and threading.get_ident() != self._kb_owner_tid):
+        needs_kb_worker = (
+            (self.compiler.scoped_kb is not None and getattr(self.compiler.scoped_kb, '_readonly', False))
+            or (self.compiler.seed_kb is not None)
+        )
+        if needs_kb_worker and threading.get_ident() != self._kb_owner_tid:
             fut: Future = Future()
             self._ensure_kb_worker().put((req, owner, fut))
             compiled = fut.result()
@@ -269,7 +304,7 @@ class CompiledSiteService:
         adapter_id = artifacts[0]['artifact'] if artifacts else None
         soft = (compiled.get('softStates') or {}).get('soft:instructions') or {}
         native_state_id = soft.get('state')
-        return {
+        resp = {
             'adapterId': adapter_id,
             'nativeStateId': native_state_id,
             'cacheKey': compiled.get('cacheKey'),
@@ -277,6 +312,9 @@ class CompiledSiteService:
             'releaseDir': compiled.get('releaseDir'),
             'mode': 'mode-p',
         }
+        if 'variationalRollout' in compiled:
+            resp['variationalRollout'] = compiled['variationalRollout']
+        return resp
 
 
 def compile_site_from_body(service: CompiledSiteService, body: dict, *, owner: str | None = None) -> dict:
@@ -294,6 +332,10 @@ def compile_site_from_body(service: CompiledSiteService, body: dict, *, owner: s
         scope_headers=tuple(body.get('scope_headers') or ()),
         query_text=body.get('query_text'),
         max_kb_slots=int(body.get('max_kb_slots') or 8),
+        sample_variational=bool(body.get('sample_variational', False)),
+        sample_retrieval=bool(body.get('sample_retrieval', False)),
+        retrieval_temperature=float(body.get('retrieval_temperature', 0.2)),
+        sample_seed=None if body.get('sample_seed') is None else int(body['sample_seed']),
         owner=owner,
     )
 
@@ -331,6 +373,27 @@ def load_t3_kb_and_projector(
         nqp.load_state_dict(ckpt['state_dict'], strict=True)
         nqp.eval()
     return scoped_kb, nqp
+
+
+def load_t3_seed_kb(
+    seed_kb_path: str | Path | None = None,
+    *,
+    scopes: tuple[str, ...] = ('agentic',),
+    key_dim: int = 128,
+    value_dim: int = 256,
+    index: str = 'ivf',
+):
+    """Load an optional pre-embedded read-only ``000000002`` ``SeedKnowledgeBase`` for T3 serving."""
+    if seed_kb_path is None:
+        return None
+    from .hkb_bridge import SeedKnowledgeBase
+    return SeedKnowledgeBase(
+        seed_kb_path,
+        scopes=tuple(str(s) for s in (scopes or ('agentic',))),
+        key_dim=int(key_dim),
+        value_dim=int(value_dim),
+        index=str(index or 'ivf'),
+    )
 
 
 def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port: int = 8775) -> ThreadingHTTPServer:
@@ -380,6 +443,12 @@ def main(argv=None):
     parser.add_argument('--actor-store-dir', type=Path, default=None, help='Shared serving actor TensorStore directory')
     parser.add_argument('--scoped-kb', type=Path, default=None, help='Optional ScopedExperienceKB SQLite database')
     parser.add_argument('--kb-admission-rows', type=Path, default=None, help='Pool rows JSONL for HeldAdmission check')
+    parser.add_argument('--seed-kb', type=Path, default=None,
+                        help='Optional pre-embedded 000000002 spatial SeedKnowledgeBase SQLite database')
+    parser.add_argument('--seed-kb-scopes', nargs='+', default=['agentic'],
+                        help='Scopes queried in --seed-kb (default: agentic)')
+    parser.add_argument('--seed-kb-index', default='ivf', choices=('ivf', 'exact', 'hnsw'),
+                        help='Index mode for --seed-kb (default: ivf)')
     parser.add_argument('--native-query-projector', type=Path, default=None, help='Distilled native_query_projector.pt')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8775)
@@ -396,10 +465,17 @@ def main(argv=None):
         value_dim=cfg_meta.value_dim,
         device=args.device,
     )
+    seed_kb = load_t3_seed_kb(
+        args.seed_kb,
+        scopes=tuple(args.seed_kb_scopes),
+        key_dim=cfg_meta.key_dim,
+        value_dim=cfg_meta.value_dim,
+        index=args.seed_kb_index,
+    )
     service = CompiledSiteService.from_t2_state(
         state_path=args.state, checkpoint=args.checkpoint, base=args.base,
         release_root=args.release_root, actor_store_dir=args.actor_store_dir,
-        device=args.device, dtype=args.dtype, scoped_kb=scoped_kb, native_query_projector=nqp,
+        device=args.device, dtype=args.dtype, scoped_kb=scoped_kb, seed_kb=seed_kb, native_query_projector=nqp,
     )
     server = make_http_server(service, host=args.host, port=args.port)
     print(json.dumps({'serving': f'http://{args.host}:{args.port}', **service.health_payload()}), flush=True)
@@ -410,6 +486,8 @@ def main(argv=None):
         service.close()
         if scoped_kb is not None:
             scoped_kb.close()
+        if seed_kb is not None:
+            seed_kb.close()
 
 
 if __name__ == '__main__':

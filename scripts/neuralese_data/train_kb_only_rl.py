@@ -6,7 +6,8 @@ execution outcomes using forward-only clipped GRPO (ZERO backprop through the fr
 optionally distills accepted entry improvements back into the KB writer via variational M-step reproduction
 (``KL(q_entry || q_writer)``).
 
-Expected JSONL rollout format (one line per rollout):
+Expected JSONL rollout format (one line per rollout; produced directly by ``PerCallNeuralHKBCompiler`` /
+``POST /v1/natlang/compile-site`` with ``sample_variational=True`` and optional ``sample_retrieval=True``):
   {
     "scope": "fn:...",
     "record_id": "...",
@@ -15,7 +16,9 @@ Expected JSONL rollout format (one line per rollout):
     "z_sample": [float, ...],          # [D_v] latent sampled during forward serving
     "old_log_q": -123.45,              # exact log q_old(z_sample) recorded at rollout time
     "query_key": [float, ...],         # optional [D_k] for contrastive key / retrieval RL
+    "candidate_keys": [[float, ...]],  # optional [N, D_k] candidate keys scored during stochastic retrieval
     "retrieved_indices": [0, 2],       # optional without-replacement indices for stochastic retrieval RL
+    "entry_candidate_idx": 0,          # optional index of this entry inside candidate_keys (trains entry.key!)
     "old_ret_log_p": -1.23             # optional Plackett-Luce log-prob at rollout time
   }
 """
@@ -27,6 +30,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 from natlang_neuralese.compiler.hkb_bridge import HeldAdmission, ScopedExperienceKB, record_key
 from natlang_neuralese.compiler.hkb_em import KBForwardGRPOConfig, kb_forward_only_grpo_step
@@ -50,10 +54,18 @@ def run_kb_only_forward_grpo(
     steps_per_entry: int = 4,
     lr: float = 0.03,
     sigma_lr: float = 0.01,
+    key_lr: float = 0.01,
+    train_retrieval: bool = True,
     cfg: KBForwardGRPOConfig = KBForwardGRPOConfig(),
     default_log_sigma: float = -2.0,
 ) -> dict:
-    """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on each entry."""
+    """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on ``(mu, log_sigma, key)``."""
+    excluded = kb.admission.excluded
+    for r in rollouts:
+        tid = str(r.get('task_id') or r.get('group') or '')
+        if tid and tid in excluded:
+            raise ValueError(f'refusing held rollout task {tid!r} in KB-only RL')
+
     by_entry: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rollouts:
         by_entry[(str(r['scope']), str(r['record_id']))].append(r)
@@ -71,6 +83,7 @@ def run_kb_only_forward_grpo(
         rec = fetched[0]
         var_info = kb.get_entry_variational(scope, rid)
         mu0 = rec.value.detach().float().clone()
+        key0 = F.normalize(rec.key.detach().float().clone(), dim=-1)
         ls0 = (
             clamp_log_sigma(var_info['log_sigma'].detach().float().clone())
             if (var_info is not None and var_info['log_sigma'] is not None)
@@ -87,33 +100,47 @@ def run_kb_only_forward_grpo(
             else ls0.clone()
         )
 
-        mu = mu0.clone().requires_grad_(True)
-        ls = ls0.clone().requires_grad_(True)
-        opt = torch.optim.AdamW([
-            {'params': [mu], 'lr': float(lr), 'weight_decay': 0.0},
-            {'params': [ls], 'lr': float(sigma_lr), 'weight_decay': 0.0},
-        ])
         parsed = []
+        has_retrieval_signal = False
         for it in items:
-            parsed.append({
+            row_dict = {
                 'group': str(it.get('group', 'default')),
                 'reward': float(it['reward']),
                 'z_sample': torch.tensor(it['z_sample'], dtype=torch.float32),
                 'old_log_q': float(it['old_log_q']),
-                **(
-                    {
-                        'retrieved_indices': torch.tensor(it['retrieved_indices'], dtype=torch.long),
-                        'old_ret_log_p': float(it.get('old_ret_log_p', 0.0)),
-                    }
-                    if it.get('retrieved_indices') is not None else {}
-                ),
-            })
+            }
+            if (
+                train_retrieval
+                and it.get('retrieved_indices') is not None
+                and it.get('query_key') is not None
+                and it.get('candidate_keys') is not None
+            ):
+                row_dict['query_key'] = torch.tensor(it['query_key'], dtype=torch.float32)
+                row_dict['candidate_keys'] = torch.tensor(it['candidate_keys'], dtype=torch.float32)
+                row_dict['retrieved_indices'] = torch.tensor(it['retrieved_indices'], dtype=torch.long)
+                row_dict['old_ret_log_p'] = float(it.get('old_ret_log_p', 0.0))
+                if it.get('entry_candidate_idx') is not None:
+                    row_dict['entry_candidate_idx'] = int(it['entry_candidate_idx'])
+                has_retrieval_signal = True
+            parsed.append(row_dict)
+
+        mu = mu0.clone().requires_grad_(True)
+        ls = ls0.clone().requires_grad_(True)
+        key_param = key0.clone().requires_grad_(True) if (train_retrieval and has_retrieval_signal) else None
+        param_groups = [
+            {'params': [mu], 'lr': float(lr), 'weight_decay': 0.0},
+            {'params': [ls], 'lr': float(sigma_lr), 'weight_decay': 0.0},
+        ]
+        if key_param is not None:
+            param_groups.append({'params': [key_param], 'lr': float(key_lr), 'weight_decay': 0.0})
+        opt = torch.optim.AdamW(param_groups)
 
         last_stats: dict[str, float] = {}
         for _ in range(max(1, int(steps_per_entry))):
             last_stats = kb_forward_only_grpo_step(
                 mu, ls, opt, parsed,
-                prior_mu=prior_mu, prior_log_sigma=prior_ls, cfg=cfg,
+                prior_mu=prior_mu, prior_log_sigma=prior_ls,
+                entry_key=key_param, cfg=cfg,
             )
             if last_stats.get('skipped_zero_spread', 0.0) > 0.5:
                 break
@@ -125,6 +152,7 @@ def run_kb_only_forward_grpo(
         upd = kb.update_entry_payload(
             scope, rid,
             new_value=mu.detach().cpu(),
+            new_key=None if key_param is None else F.normalize(key_param.detach().cpu(), dim=-1),
             new_log_sigma=ls.detach().cpu(),
             mark_drifted=True,
         )
@@ -133,6 +161,7 @@ def run_kb_only_forward_grpo(
             'scope': scope,
             'record_id': rid,
             'rollouts': len(parsed),
+            'key_updated': bool(key_param is not None),
             'drift_norm': round(float(upd['drift_norm']), 6),
             **{k: round(float(v), 6) for k, v in last_stats.items()},
         })
@@ -146,27 +175,21 @@ def run_kb_only_forward_grpo(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Frozen-decoder Variational KB-Only Forward GRPO trainer')
-    parser.add_argument('--kb', type=Path, required=True, help='ScopedExperienceKB SQLite database path')
-    parser.add_argument('--rollouts', type=Path, required=True, help='JSONL file of variational KB rollout outcomes')
-    parser.add_argument('--known-tasks', type=Path, default=None,
-                        help='Optional JSONL/txt of admitted task IDs (defaults to tasks already stored in --kb)')
-    parser.add_argument('--key-dim', type=int, default=128)
-    parser.add_argument('--value-dim', type=int, default=256)
-    parser.add_argument('--steps-per-entry', type=int, default=4)
-    parser.add_argument('--lr', type=float, default=0.03)
-    parser.add_argument('--sigma-lr', type=float, default=0.01)
-    parser.add_argument('--clip-eps', type=float, default=0.2)
-    parser.add_argument('--kl-beta', type=float, default=0.02)
-    parser.add_argument('--entropy-bonus', type=float, default=1e-4)
-    parser.add_argument('--out', type=Path, default=None, help='Optional JSON summary output path')
-    args = parser.parse_args(argv)
-
+def _build_admission(
+    kb_path: Path,
+    *,
+    rollouts: list[dict],
+    admission_rows: Path | None,
+    known_tasks: Path | None,
+    held_manifest: Path | None,
+    unsafe_skip_held_check: bool,
+) -> HeldAdmission:
+    if admission_rows is not None:
+        return HeldAdmission.from_rows(admission_rows, held_manifest)
     import sqlite3
     known: set[str] = set()
-    if args.known_tasks is not None and args.known_tasks.is_file():
-        for line in args.known_tasks.read_text(encoding='utf-8').splitlines():
+    if known_tasks is not None and known_tasks.is_file():
+        for line in known_tasks.read_text(encoding='utf-8').splitlines():
             s = line.strip()
             if not s:
                 continue
@@ -174,23 +197,68 @@ def main(argv: list[str] | None = None) -> int:
                 known.add(str(json.loads(s)['id']))
             else:
                 known.add(s)
-    elif args.kb.is_file():
-        conn = sqlite3.connect(str(args.kb))
+    elif kb_path.is_file():
+        conn = sqlite3.connect(str(kb_path))
         try:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name='record_tasks'").fetchone():
                 known.update(str(r[0]) for r in conn.execute('SELECT DISTINCT task_id FROM record_tasks'))
         finally:
             conn.close()
+    if unsafe_skip_held_check:
+        excluded: frozenset[str] = frozenset()
+    else:
+        from natlang_neuralese.rl import held_eval
+        rollout_ids = {str(r.get('task_id') or r.get('group') or '') for r in rollouts} - {''}
+        cases = [{'id': tid} for tid in sorted(known | rollout_ids)]
+        excluded = frozenset(held_eval.training_exclusion_ids(cases, held_manifest))
+    return HeldAdmission(known=frozenset(known), excluded=excluded)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Frozen-decoder Variational KB-Only Forward GRPO trainer')
+    parser.add_argument('--kb', type=Path, required=True, help='ScopedExperienceKB SQLite database path')
+    parser.add_argument('--rollouts', type=Path, required=True, help='JSONL file of variational KB rollout outcomes')
+    parser.add_argument('--admission-rows', type=Path, default=None,
+                        help='Pool rows JSONL for full fail-closed HeldAdmission.from_rows closure')
+    parser.add_argument('--held-manifest', type=Path, default=None,
+                        help='Optional held-eval manifest.json (defaults to canonical held-v3 exclusion set)')
+    parser.add_argument('--known-tasks', type=Path, default=None,
+                        help='Optional JSONL/txt of admitted task IDs when --admission-rows is omitted')
+    parser.add_argument('--unsafe-skip-held-check', action='store_true', default=False,
+                        help='Opt-out for isolated offline tests without a local held manifest on disk')
+    parser.add_argument('--key-dim', type=int, default=128)
+    parser.add_argument('--value-dim', type=int, default=256)
+    parser.add_argument('--steps-per-entry', type=int, default=4)
+    parser.add_argument('--lr', type=float, default=0.03)
+    parser.add_argument('--sigma-lr', type=float, default=0.01)
+    parser.add_argument('--key-lr', type=float, default=0.01)
+    parser.add_argument('--no-train-retrieval', action='store_true', default=False,
+                        help='Opt-out: disable Plackett-Luce retrieval key RL even when rollouts carry candidate_keys')
+    parser.add_argument('--clip-eps', type=float, default=0.2)
+    parser.add_argument('--kl-beta', type=float, default=0.02)
+    parser.add_argument('--entropy-bonus', type=float, default=1e-4)
+    parser.add_argument('--retrieval-temperature', type=float, default=0.2)
+    parser.add_argument('--out', type=Path, default=None, help='Optional JSON summary output path')
+    args = parser.parse_args(argv)
 
     rollouts = _load_rollouts(args.rollouts)
+    admission = _build_admission(
+        args.kb,
+        rollouts=rollouts,
+        admission_rows=args.admission_rows,
+        known_tasks=args.known_tasks,
+        held_manifest=args.held_manifest,
+        unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+    )
     cfg = KBForwardGRPOConfig(
         clip_eps=args.clip_eps,
         kl_beta=args.kl_beta,
         entropy_bonus=args.entropy_bonus,
+        retrieval_temperature=args.retrieval_temperature,
     )
     with ScopedExperienceKB(
         args.kb,
-        admission=HeldAdmission(known=frozenset(known), excluded=frozenset()),
+        admission=admission,
         key_dim=args.key_dim,
         value_dim=args.value_dim,
     ) as kb:
@@ -199,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
             steps_per_entry=args.steps_per_entry,
             lr=args.lr,
             sigma_lr=args.sigma_lr,
+            key_lr=args.key_lr,
+            train_retrieval=not bool(args.no_train_retrieval),
             cfg=cfg,
         )
     text = json.dumps(summary, indent=2, sort_keys=True)

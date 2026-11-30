@@ -437,8 +437,10 @@ class ScopedExperienceKB:
         device: torch.device | str = 'cpu',
         normalize: bool = False,
         default_log_sigma: float = -2.0,
+        return_meta: bool = False,
     ):
-        """Variational Stage C retrieval: returns ``(mu_kb, k_kb, w_kb, valid, log_sigma_kb)``.
+        """Variational Stage C retrieval: returns ``(mu_kb, k_kb, w_kb, valid, log_sigma_kb)``
+        (or 6-tuple with ``slot_meta`` list of ``{'scope', 'record_id'}`` dicts when ``return_meta=True``).
 
         Entries with stored variational posteriors supply their learned ``log_sigma`` for precision gating and RL
         sampling; deterministic legacy entries fall back cleanly to ``default_log_sigma``."""
@@ -452,15 +454,17 @@ class ScopedExperienceKB:
         w = torch.zeros((1, m), dtype=torch.float32, device=device)
         valid = torch.zeros((1, m), dtype=torch.bool, device=device)
         ls = torch.full((1, m, self.value_dim), float(default_log_sigma), dtype=torch.float32, device=device)
+        slot_meta: list[dict[str, str]] = []
         if records is None or not bool(records.valid.any()):
-            return z, k, w, valid, ls
+            return (z, k, w, valid, ls, slot_meta) if return_meta else (z, k, w, valid, ls)
         raw = records.weights.float() * records.valid
         denom = float(null_mass) + float(raw.sum())
         z[0] = records.values.float().to(device)
         k[0] = records.keys.float().to(device)
         w[0] = ((raw / denom) if normalize else raw).to(device)
         valid[0] = records.valid.to(device)
-        if self._has_variational_table():
+        has_var = self._has_variational_table()
+        if has_var or return_meta:
             n = int(records.valid.sum())
             ids = records.ids[:n].tolist()
             found = {}
@@ -470,15 +474,17 @@ class ScopedExperienceKB:
             for i, int_id in enumerate(ids):
                 rec = found.get(int_id)
                 if rec is None:
+                    slot_meta.append({'scope': '', 'record_id': ''})
                     continue
                 meta = rec.metadata.get(META) or {}
                 rid = meta.get('record_id')
-                if rid is None:
+                slot_meta.append({'scope': rec.scope, 'record_id': '' if rid is None else str(rid)})
+                if rid is None or not has_var:
                     continue
                 var_info = self.get_entry_variational(rec.scope, rid)
                 if var_info is not None and var_info['log_sigma'] is not None:
                     ls[0, i] = var_info['log_sigma'].to(device=device, dtype=torch.float32)
-        return z, k, w, valid, ls
+        return (z, k, w, valid, ls, slot_meta) if return_meta else (z, k, w, valid, ls)
 
     # ---- Stage-B Neuralese payloads & outcome-driven credit assignment ----------------------------------------------
     def retrieve_neuralese_payloads(

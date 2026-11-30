@@ -682,6 +682,7 @@ def kb_forward_only_grpo_step(
     *,
     prior_mu: torch.Tensor | None = None,
     prior_log_sigma: torch.Tensor | None = None,
+    entry_key: torch.Tensor | None = None,
     query_vec: torch.Tensor | None = None,
     candidate_keys: torch.Tensor | None = None,
     cfg: KBForwardGRPOConfig = KBForwardGRPOConfig(),
@@ -693,7 +694,9 @@ def kb_forward_only_grpo_step(
       - ``old_log_q``: scalar float ``log q_old(z_sample)`` recorded at rollout sampling time
       - ``reward``: scalar task outcome reward (binary pass/fail or graded partial credit)
       - ``group``: task ID for group-normalized advantage ``A_i``
-      - optional ``retrieved_indices`` (1-D long tensor) + ``old_ret_log_p`` (float) for stochastic retrieval RL
+      - optional ``retrieved_indices`` (1-D long tensor), ``old_ret_log_p`` (float), per-rollout ``query_key``
+        (``[D_k]``), ``candidate_keys`` (``[N, D_k]``), and ``entry_candidate_idx`` (int) for stochastic retrieval RL
+        that backpropagates directly into ``entry_key`` (or shared ``query_vec`` / ``candidate_keys``).
     """
     from .variational_kb import clamp_log_sigma, gaussian_log_prob, kl_divergence, plackett_luce_log_prob
 
@@ -702,27 +705,45 @@ def kb_forward_only_grpo_step(
     device = mu.device
     adv = _group_advantages(rollouts, device)
     if float(adv.abs().max().item()) < 1e-8:
-        return {'skipped_zero_spread': 1.0, 'pg_loss': 0.0, 'kl_loss': 0.0, 'mean_ratio': 1.0}
+        return {'skipped_zero_spread': 1.0, 'pg_loss': 0.0, 'kl_loss': 0.0, 'mean_ratio': 1.0, 'retrieval_rollouts': 0.0}
 
     optimizer.zero_grad(set_to_none=True)
     ls_clamped = clamp_log_sigma(log_sigma, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma)
     new_lps = []
     old_lps = []
+    retrieval_rollouts = 0
     for r in rollouts:
         z_i = r['z_sample'].detach().to(device=device, dtype=torch.float32)
         lp_z = gaussian_log_prob(
             z_i, mu, ls_clamped, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma,
         ).sum()
         old_lp = float(r['old_log_q'])
+        q_i = r.get('query_key') if r.get('query_key') is not None else query_vec
+        ck_i = r.get('candidate_keys') if r.get('candidate_keys') is not None else candidate_keys
         if (
             r.get('retrieved_indices') is not None
-            and query_vec is not None
-            and candidate_keys is not None
+            and q_i is not None
+            and ck_i is not None
         ):
-            scores = F.normalize(candidate_keys.float(), dim=-1) @ F.normalize(query_vec.float(), dim=-1)
-            lp_ret = plackett_luce_log_prob(scores, r['retrieved_indices'], temperature=cfg.retrieval_temperature)
+            q_t = q_i.to(device=device, dtype=torch.float32)
+            ck_t = ck_i.to(device=device, dtype=torch.float32)
+            cand_idx = r.get('entry_candidate_idx')
+            if entry_key is not None and cand_idx is not None:
+                c_idx = int(cand_idx)
+                if 0 <= c_idx < int(ck_t.shape[0]):
+                    parts = []
+                    if c_idx > 0:
+                        parts.append(ck_t[:c_idx])
+                    parts.append(entry_key.to(device=device, dtype=torch.float32).reshape(1, -1))
+                    if c_idx + 1 < int(ck_t.shape[0]):
+                        parts.append(ck_t[c_idx + 1:])
+                    ck_t = torch.cat(parts, dim=0)
+            scores = F.normalize(ck_t, dim=-1) @ F.normalize(q_t, dim=-1)
+            ret_idx = r['retrieved_indices'].to(device=device, dtype=torch.long)
+            lp_ret = plackett_luce_log_prob(scores, ret_idx, temperature=cfg.retrieval_temperature)
             lp_z = lp_z + lp_ret
             old_lp = old_lp + float(r.get('old_ret_log_p', 0.0))
+            retrieval_rollouts += 1
         new_lps.append(lp_z)
         old_lps.append(old_lp)
 
@@ -756,6 +777,8 @@ def kb_forward_only_grpo_step(
     optimizer.step()
     with torch.no_grad():
         log_sigma.copy_(clamp_log_sigma(log_sigma, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma))
+        if entry_key is not None:
+            entry_key.copy_(F.normalize(entry_key, dim=-1))
     return {
         'skipped_zero_spread': 0.0,
         'total_loss': float(total.detach().item()),
@@ -763,6 +786,7 @@ def kb_forward_only_grpo_step(
         'kl_loss': float(kl_loss.detach().item()),
         'mean_ratio': float(ratio.detach().mean().item()),
         'mean_sigma': float(torch.exp(log_sigma.detach()).mean().item()),
+        'retrieval_rollouts': float(retrieval_rollouts),
     }
 
 

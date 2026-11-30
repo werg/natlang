@@ -147,6 +147,12 @@ def build_parser():
                         help='optional ScopedExperienceKB SQLite DB for co-hosted T3 HKB retrieval')
     parser.add_argument('--t3-kb-admission-rows', type=Path, default=None,
                         help='pool rows JSONL for fail-closed HeldAdmission when --t3-kb is set')
+    parser.add_argument('--t3-seed-kb', type=Path, default=None,
+                        help='optional pre-embedded 000000002 spatial SeedKnowledgeBase SQLite DB for co-hosted T3 retrieval')
+    parser.add_argument('--t3-seed-kb-scopes', nargs='+', default=['agentic'],
+                        help='scopes queried in --t3-seed-kb (default: agentic)')
+    parser.add_argument('--t3-seed-kb-index', default='ivf', choices=('ivf', 'exact', 'hnsw'),
+                        help='index mode for --t3-seed-kb (default: ivf)')
     parser.add_argument('--t3-native-query-projector', type=Path, default=None,
                         help='optional distilled native_query_projector.pt for co-hosted T3 HKB retrieval')
     parser.add_argument('--t3-release-root', type=Path, default=None,
@@ -259,6 +265,8 @@ def main() -> None:
             compile_site_service.close()
             if compile_site_service.compiler.scoped_kb is not None:
                 compile_site_service.compiler.scoped_kb.close()
+            if compile_site_service.compiler.seed_kb is not None:
+                compile_site_service.compiler.seed_kb.close()
 
 
 def build_t3_compile_site_service(engine, args, checkpoint):
@@ -277,7 +285,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         return None
     import torch
     from natlang_neuralese.compiler.compiled_site import CompiledSiteConfig
-    from natlang_neuralese.compiler.t3_server import CompiledSiteService, load_t3_kb_and_projector
+    from natlang_neuralese.compiler.t3_server import CompiledSiteService, load_t3_kb_and_projector, load_t3_seed_kb
 
     state_path = Path(state_path).resolve(strict=True)
     release_root = Path(
@@ -297,6 +305,13 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         value_dim=cfg_meta.value_dim,
         device=t3_device,
     )
+    seed_kb = load_t3_seed_kb(
+        getattr(args, 't3_seed_kb', None),
+        scopes=tuple(getattr(args, 't3_seed_kb_scopes', None) or ('agentic',)),
+        key_dim=cfg_meta.key_dim,
+        value_dim=cfg_meta.value_dim,
+        index=str(getattr(args, 't3_seed_kb_index', 'ivf') or 'ivf'),
+    )
     reuse_engine = (args.engine == 'native' and str(t3_device) == str(args.device))
     service = CompiledSiteService.from_t2_state(
         state_path=state_path,
@@ -309,6 +324,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         device=t3_device,
         dtype=None,
         scoped_kb=scoped_kb,
+        seed_kb=seed_kb,
         native_query_projector=nqp,
     )
     if (args.engine == 'sglang'

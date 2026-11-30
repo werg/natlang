@@ -307,8 +307,14 @@ def test_variational_modes_1_2_3a_3b_and_cli(tmp_path):
                     'z_sample': bad_z.tolist(), 'old_log_q': rollouts[1]['old_log_q']}),
     ]) + '\n', encoding='utf-8')
     out_json = tmp_path / 'rl_summary.json'
+    held_manifest = tmp_path / 'held_manifest.json'
+    held_manifest.write_text(
+        json.dumps({'tasks': [{'id': 'held-task-999'}], 'excluded_split_groups': []}),
+        encoding='utf-8',
+    )
     assert mod.main([
         '--kb', str(kb_path), '--rollouts', str(rollout_file),
+        '--held-manifest', str(held_manifest),
         '--key-dim', '8', '--value-dim', '16', '--steps-per-entry', '3', '--out', str(out_json),
     ]) == 0
     cli_summary = json.loads(out_json.read_text(encoding='utf-8'))

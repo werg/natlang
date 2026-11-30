@@ -42,6 +42,10 @@ class PerCallCompileRequest:
     scope_headers: tuple[str, ...] = ()     # enclosing repo/folder/partial headers composed in C-space
     query_text: str | None = None
     max_kb_slots: int = 8
+    sample_variational: bool = False        # True during KB-only RL rollouts: sample z ~ N(mu, sigma^2) & record log q
+    sample_retrieval: bool = False          # True during KB-only RL rollouts: Plackett-Luce stochastic top-k & log p
+    retrieval_temperature: float = 0.2
+    sample_seed: int | None = None
 
 
 class PerCallNeuralHKBCompiler:
@@ -67,21 +71,37 @@ class PerCallNeuralHKBCompiler:
     def _kb_generation(self):
         return None if self.scoped_kb is None else self.scoped_kb.provenance()['generation']
 
+    def _seed_kb_identity(self):
+        if self.seed_kb is None:
+            return None
+        return {'path': str(self.seed_kb.path), 'scopes': list(self.seed_kb.scopes)}
+
     @torch.no_grad()
     def compile_call(self, req: PerCallCompileRequest, *, owner=None) -> dict:
-        """Compile one call site with its retrieved experience and scope cores into a cached release."""
+        """Compile one call site with its retrieved experience and scope cores into a cached release.
+
+        When ``req.sample_variational`` or ``req.sample_retrieval`` is set (forward-only KB RL rollout mode),
+        bypasses deterministic caching, samples variational slots and/or stochastic retrieval draws, compiles the
+        exact sampled latents into the release, and returns ``variationalRollout`` containing exact ``z_sample``,
+        ``old_log_q``, ``query_key``, ``candidate_keys``, ``retrieved_indices``, and ``old_ret_log_p``."""
+        stochastic = bool(req.sample_variational or req.sample_retrieval)
         identity = {'header': req.header, 'scope_headers': list(req.scope_headers), 'scopes': list(req.scopes),
                     'exclude_tasks': sorted(req.exclude_tasks), 'query': req.query_text, 'max_kb_slots': req.max_kb_slots,
-                    'kb_generation': self._kb_generation(), 'base': self.engine.native_identity}
+                    'kb_generation': self._kb_generation(), 'seed_kb': self._seed_kb_identity(),
+                    'base': self.engine.native_identity}
+        if stochastic:
+            identity['stochastic'] = {'var': bool(req.sample_variational), 'ret': bool(req.sample_retrieval),
+                                      'temp': float(req.retrieval_temperature), 'seed': req.sample_seed}
         header_sha = hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
         key = provenance_key(site_id=req.site_id, header_sha=header_sha, compiler_sha=req.compiler_sha,
                              policy_sha=req.policy_sha)
-        if key in self._cache:
+        if not stochastic and key in self._cache:
             return self._cache[key]
         state_id = init_header_state(self.engine, req.messages, req.tools, req.header)
         init_block = self.engine.store.get_native_state(state_id).block
         z_kb = k_kb = w_kb = kb_valid = log_sigma_kb = None
         kb_hits = 0
+        variational_rollout: dict | None = None
         if (self.scoped_kb is not None and req.scopes) or self.seed_kb is not None:
             if self.native_query_projector is not None:
                 if getattr(self.native_query_projector, 'tap_source', 'state') != 'state':
@@ -107,11 +127,84 @@ class PerCallNeuralHKBCompiler:
                 )
                 z_parts.append(sz); k_parts.append(sk); w_parts.append(sw); v_parts.append(sv); ls_parts.append(sls)
             if self.scoped_kb is not None and req.scopes:
-                if hasattr(self.scoped_kb, 'retrieve_variational_slots') and bool(getattr(self.head.config, 'variational_kb', False)):
-                    lz, lk, lw, lv, lls = self.scoped_kb.retrieve_variational_slots(
-                        q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
-                        normalize=False,
+                use_var_ret = hasattr(self.scoped_kb, 'retrieve_variational_slots') and (
+                    bool(getattr(self.head.config, 'variational_kb', False)) or stochastic
+                )
+                if use_var_ret:
+                    cand_slots = max(int(req.max_kb_slots) * 2, int(req.max_kb_slots) + 4) if req.sample_retrieval else int(req.max_kb_slots)
+                    lz, lk, lw, lv, lls, slot_meta = self.scoped_kb.retrieve_variational_slots(
+                        q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=cand_slots,
+                        normalize=False, return_meta=True,
                     )
+                    if stochastic and bool(lv.any()):
+                        from .variational_kb import gaussian_log_prob, reparameterize, sample_stochastic_retrieval
+                        n_valid = int(lv[0].sum().item())
+                        gen = None
+                        if req.sample_seed is not None:
+                            gen = torch.Generator(device=lz.device)
+                            gen.manual_seed(int(req.sample_seed))
+                        cand_keys_valid = lk[0, :n_valid].detach().float().clone()
+                        drawn_idx: torch.Tensor | None = None
+                        ret_log_p: float | None = None
+                        if req.sample_retrieval and n_valid > 0:
+                            k_draw = min(int(req.max_kb_slots), n_valid)
+                            q_norm = torch.nn.functional.normalize(q_vec.detach().float(), dim=-1)
+                            scores = torch.nn.functional.normalize(cand_keys_valid, dim=-1) @ q_norm
+                            drawn_idx, lp_ret_t = sample_stochastic_retrieval(
+                                scores, k=k_draw, temperature=float(req.retrieval_temperature), generator=gen,
+                            )
+                            ret_log_p = float(lp_ret_t.item())
+                            lz = lz[:, drawn_idx, :]
+                            lk = lk[:, drawn_idx, :]
+                            lw = lw[:, drawn_idx]
+                            lv = lv[:, drawn_idx]
+                            lls = lls[:, drawn_idx, :]
+                            slot_meta = [slot_meta[int(i)] for i in drawn_idx.tolist()]
+                        else:
+                            lz = lz[:, :n_valid, :]
+                            lk = lk[:, :n_valid, :]
+                            lw = lw[:, :n_valid]
+                            lv = lv[:, :n_valid]
+                            lls = lls[:, :n_valid, :]
+                            slot_meta = slot_meta[:n_valid]
+                        if req.sample_variational:
+                            if gen is not None:
+                                eps = torch.randn(lz.shape, dtype=lz.dtype, device=lz.device, generator=gen)
+                                z_used = lz + torch.exp(lls) * eps
+                                slot_log_q = gaussian_log_prob(z_used, lz, lls)
+                            else:
+                                z_used, slot_log_q = reparameterize(lz, lls, sample=True)
+                        else:
+                            z_used = lz
+                            slot_log_q = gaussian_log_prob(z_used, lz, lls)
+                        rollout_entries = []
+                        q_list = q_vec.detach().float().tolist()
+                        cand_keys_list = cand_keys_valid.tolist() if req.sample_retrieval else None
+                        drawn_list = drawn_idx.tolist() if drawn_idx is not None else None
+                        for slot_i, meta_i in enumerate(slot_meta):
+                            if not meta_i.get('record_id'):
+                                continue
+                            entry_rec = {
+                                'scope': meta_i['scope'],
+                                'record_id': meta_i['record_id'],
+                                'z_sample': z_used[0, slot_i].detach().float().cpu().tolist(),
+                                'old_log_q': float(slot_log_q[0, slot_i].item()),
+                                'query_key': q_list,
+                            }
+                            if cand_keys_list is not None and drawn_list is not None and ret_log_p is not None:
+                                entry_rec['candidate_keys'] = cand_keys_list
+                                entry_rec['retrieved_indices'] = drawn_list
+                                entry_rec['entry_candidate_idx'] = int(drawn_list[slot_i])
+                                entry_rec['old_ret_log_p'] = ret_log_p
+                            rollout_entries.append(entry_rec)
+                        variational_rollout = {
+                            'query_key': q_list,
+                            'sample_variational': bool(req.sample_variational),
+                            'sample_retrieval': bool(req.sample_retrieval),
+                            'retrieval_temperature': float(req.retrieval_temperature),
+                            'entries': rollout_entries,
+                        }
+                        lz = z_used
                     z_parts.append(lz); k_parts.append(lk); w_parts.append(lw); v_parts.append(lv); ls_parts.append(lls)
                 else:
                     lz, lk, lw, lv = self.scoped_kb.retrieve_unified_slots(
@@ -143,7 +236,7 @@ class PerCallNeuralHKBCompiler:
                 block = self.engine.store.get_native_state(sid).block
                 scope_cores.append(self.head(init_block_values(block), kv=False, apply_dropout=False).cores)
             extra_cores = compose_site_cores(*scope_cores)
-        out_dir = self.release_root / key[:16]
+        out_dir = self.release_root / (f'{key[:16]}-sample' if stochastic else key[:16])
         result = compile_release(
             self.engine, self.head, adapter_id=self.adapter_id, init_block=init_block, basis_module=self.basis_module,
             z_kb=z_kb, k_kb=k_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
@@ -151,9 +244,13 @@ class PerCallNeuralHKBCompiler:
             site_id=req.site_id, owner=owner,
             provenance={'cache_key': key, 'compiler_sha': req.compiler_sha, 'policy_sha': req.policy_sha,
                         'scopes': list(req.scopes), 'kb_hits': kb_hits, 'kb_generation': self._kb_generation(),
+                        'seed_kb': self._seed_kb_identity(), 'stochastic': stochastic,
                         'compositional_scopes': len(req.scope_headers), 'scope_writes': scope_writes})
         result['cacheKey'] = key
         result['kbHits'] = kb_hits
         result['releaseDir'] = str(out_dir)
-        self._cache[key] = result
+        if variational_rollout is not None:
+            result['variationalRollout'] = variational_rollout
+        if not stochastic:
+            self._cache[key] = result
         return result

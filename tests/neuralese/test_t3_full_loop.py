@@ -530,3 +530,197 @@ def test_serve_native_checkpoint_t3_flags_and_auto_export_basis(tmp_path):
     meta = read_sglang_shared_basis_metadata(exported_path)
     assert meta['basis_id'] == svc_sglang.compiler.basis_module.basis_id
     assert len(meta['modules']) > 0
+
+
+def test_t3_seed_kb_serving_and_variational_rollout_to_kb_grpo_end_to_end(tmp_path):
+    """End-to-end verification of:
+      1) SeedKnowledgeBase wired through serve_native_checkpoint --t3-seed-kb & CompiledSiteService HTTP worker thread.
+      2) Production POST /v1/natlang/compile-site with sample_variational + sample_retrieval emitting exact
+         on-policy (z_sample, old_log_q, query_key, candidate_keys, retrieved_indices, entry_candidate_idx, old_ret_log_p).
+      3) train_kb_only_rl consuming those exact rollouts, activating the Plackett-Luce retrieval key RL branch
+         (updating entry.key in SQLite), and fail-closed refusing held task IDs."""
+    from hindsight_kb.kb.base import Record
+    from hindsight_kb.kb.sqlite import SQLiteKB
+    from natlang_neuralese.compiler.hkb_bridge import SeedKnowledgeBase, record_key
+
+    engine, header, messages, state_path, kb_path, admission, nqp_path, cfg = _build_t2_fixture(
+        tmp_path, save_best_only=True,
+    )
+
+    # 1. Build a pre-embedded SeedKnowledgeBase matching cfg.key_dim / cfg.value_dim & wire via serve_native_checkpoint
+    seed_path = tmp_path / 'seed-000000002.sqlite'
+    raw_seed = SQLiteKB(seed_path, cfg.key_dim, cfg.value_dim, index='exact')
+    # Align seed record key with the NQP's query direction on this header so retrieval hits > 0
+    nqp_ckpt = torch.load(nqp_path, map_location='cpu', weights_only=True)
+    nqp = NativeQueryProjector(
+        tap_dims=tuple(nqp_ckpt['tap_dims']), key_dim=nqp_ckpt['key_dim'], hidden_dim=nqp_ckpt['hidden_dim'],
+        tap_source=str(nqp_ckpt.get('tap_source', 'state')), tap_names=tuple(nqp_ckpt.get('tap_names') or ()),
+    )
+    nqp.load_state_dict(nqp_ckpt['state_dict'], strict=True)
+    nqp.eval()
+    init_sid = init_header_state(engine, messages, [], header)
+    init_block = engine.store.get_native_state(init_sid).block
+    from natlang_neuralese.compiler.compiled_site import init_block_values
+    init_vals = init_block_values(init_block)
+    q_dir = nqp([init_vals[name].float().flatten(1)[None] for name in nqp.tap_names])[0].detach().cpu()
+
+    raw_seed.upsert([
+        Record(101, q_dir, torch.ones(cfg.value_dim), scope='agentic', metadata={'tier': 'consolidated'}),
+    ])
+    raw_seed.conn.execute('UPDATE records SET support=250 WHERE id=101')
+    raw_seed.conn.commit()
+    raw_seed.close()
+
+    spec_srv = importlib.util.spec_from_file_location(
+        'serve_native_checkpoint_seed',
+        Path(__file__).resolve().parents[2] / 'scripts/neuralese_data/serve_native_checkpoint.py',
+    )
+    srv_mod = importlib.util.module_from_spec(spec_srv)
+    assert spec_srv and spec_srv.loader
+    spec_srv.loader.exec_module(srv_mod)
+
+    parser = srv_mod.build_parser()
+    seed_args = parser.parse_args([
+        '--checkpoint', str(tmp_path / 'native.pt'),
+        '--checkpoint-sha256', engine.checkpoint_sha256,
+        '--device', 'cpu',
+        '--engine', 'native',
+        '--t3-compiler-state', str(state_path),
+        '--t3-seed-kb', str(seed_path),
+        '--t3-seed-kb-scopes', 'agentic',
+        '--t3-seed-kb-index', 'exact',
+        '--t3-native-query-projector', str(nqp_path),
+        '--t3-release-root', str(tmp_path / 't3-seed-releases'),
+    ])
+    svc_seed = srv_mod.build_t3_compile_site_service(engine, seed_args, tmp_path / 'native.pt')
+    assert svc_seed is not None
+    assert svc_seed.compiler.seed_kb is not None
+    hp = svc_seed.health_payload()
+    assert hp['hasKb'] is True and hp['hasSeedKb'] is True and hp['hasScopedKb'] is False
+
+    # Serve over multi-threaded HTTP server (verifies thread-local SeedKnowledgeBase worker affinity!)
+    server = make_http_server(svc_seed, host='127.0.0.1', port=0)
+    port = server.server_address[1]
+    t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        req_body = json.dumps({
+            'site_id': 'seed-site',
+            'header': header,
+            'messages': messages,
+            'scopes': [],
+            'max_kb_slots': 4,
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/v1/natlang/compile-site',
+            data=req_body,
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            seed_res = json.loads(resp.read().decode('utf-8'))
+        assert seed_res['kbHits'] >= 1
+        assert seed_res['nativeStateId'] is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+        svc_seed.close()
+        svc_seed.compiler.seed_kb.close()
+
+    # 2. Populate ScopedExperienceKB with 3 variational entries & capture real stochastic rollouts over HTTP
+    kb_rl_path = tmp_path / 'rl-scoped.sqlite'
+    known_ids = frozenset({'t_seed_1', 't_seed_2', 't_seed_3', 'task_train_1', 'held_secret_task'})
+    held_manifest_path = tmp_path / 'held-manifest.json'
+    held_manifest_path.write_text(
+        json.dumps({'tasks': [{'id': 'held_secret_task'}], 'excluded_split_groups': []}),
+        encoding='utf-8',
+    )
+    adm_open = HeldAdmission(known=known_ids, excluded=frozenset({'held_secret_task'}))
+    k1 = torch.nn.functional.normalize(q_dir + 0.05 * torch.randn(cfg.key_dim), dim=-1)
+    k2 = torch.nn.functional.normalize(q_dir + 0.25 * torch.randn(cfg.key_dim), dim=-1)
+    k3 = torch.nn.functional.normalize(q_dir + 0.40 * torch.randn(cfg.key_dim), dim=-1)
+    with ScopedExperienceKB(kb_rl_path, admission=adm_open, key_dim=cfg.key_dim, value_dim=cfg.value_dim) as kb_w:
+        for idx, (rid, tid, kv, mv) in enumerate([
+            ('e1', 't_seed_1', k1, torch.ones(cfg.value_dim) * 0.5),
+            ('e2', 't_seed_2', k2, torch.zeros(cfg.value_dim)),
+            ('e3', 't_seed_3', k3, -torch.ones(cfg.value_dim) * 0.5),
+        ]):
+            kb_w.add(ExperienceEntry(
+                record_id=rid, scope='natlang:global', key=kv, value=mv,
+                text=f'lesson {idx}', task_ids=(tid,), log_sigma=torch.full((cfg.value_dim,), -1.2),
+            ))
+
+    kb_ro = ScopedExperienceKB(kb_rl_path, admission=adm_open, key_dim=cfg.key_dim, value_dim=cfg.value_dim, readonly=True)
+    svc_rl = CompiledSiteService.from_t2_state(
+        state_path=state_path, release_root=tmp_path / 't3-rl-releases', engine=engine, store=engine.store,
+        device='cpu', dtype=None, scoped_kb=kb_ro, native_query_projector=nqp,
+    )
+    rollout_rows = []
+    try:
+        for seed_i in range(6):
+            res = svc_rl.compile_site(
+                site_id='rl-site', header=header, messages=messages, scopes=('natlang:global',),
+                max_kb_slots=2, sample_variational=True, sample_retrieval=True,
+                retrieval_temperature=0.5, sample_seed=100 + seed_i,
+            )
+            vr = res.get('variationalRollout')
+            assert vr is not None and len(vr['entries']) == 2
+            # Assign deterministic reward spread across rollouts (even seeds win, odd seeds lose)
+            for ent in vr['entries']:
+                reward = 1.0 if (seed_i % 2 == 0) else 0.0
+                rollout_rows.append({**ent, 'group': 'task_train_1', 'reward': reward})
+    finally:
+        svc_rl.close()
+        kb_ro.close()
+
+    # Verify distinct samples were recorded with full retrieval metadata
+    e1_rows = [r for r in rollout_rows if r['record_id'] == 'e1']
+    assert len(e1_rows) >= 2
+    assert e1_rows[0]['z_sample'] != e1_rows[1]['z_sample']
+    assert 'candidate_keys' in e1_rows[0] and 'retrieved_indices' in e1_rows[0] and 'entry_candidate_idx' in e1_rows[0]
+
+    # 3. Feed exact production rollouts into train_kb_only_rl.main -> retrieval RL updates entry.key + fail-closed held check
+    cli_spec = importlib.util.spec_from_file_location(
+        'train_kb_only_rl_e2e',
+        Path(__file__).resolve().parents[2] / 'scripts/neuralese_data/train_kb_only_rl.py',
+    )
+    cli_mod = importlib.util.module_from_spec(cli_spec)
+    assert cli_spec and cli_spec.loader
+    cli_spec.loader.exec_module(cli_mod)
+
+    # First verify fail-closed refusal of a held task ID in rollouts
+    held_rollouts_path = tmp_path / 'held-rollouts.jsonl'
+    held_rollouts_path.write_text(
+        json.dumps({**e1_rows[0], 'group': 'held_secret_task'}) + '\n', encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='refusing held rollout task'):
+        cli_mod.main([
+            '--kb', str(kb_rl_path), '--rollouts', str(held_rollouts_path),
+            '--held-manifest', str(held_manifest_path),
+            '--key-dim', str(cfg.key_dim), '--value-dim', str(cfg.value_dim),
+        ])
+
+    # Now run on clean train rollouts and confirm BOTH value and retrieval key updated!
+    with ScopedExperienceKB(kb_rl_path, admission=adm_open, key_dim=cfg.key_dim, value_dim=cfg.value_dim, readonly=True) as kb_chk:
+        key_before = kb_chk.kb.fetch_records([record_key('natlang:global', 'e1')], scope='natlang:global')[0].key.clone()
+
+    rollouts_path = tmp_path / 'train-rollouts.jsonl'
+    rollouts_path.write_text('\n'.join(json.dumps(r) for r in rollout_rows) + '\n', encoding='utf-8')
+    out_summary = tmp_path / 'rl-out.json'
+    assert cli_mod.main([
+        '--kb', str(kb_rl_path), '--rollouts', str(rollouts_path),
+        '--held-manifest', str(held_manifest_path),
+        '--key-dim', str(cfg.key_dim), '--value-dim', str(cfg.value_dim),
+        '--steps-per-entry', '4', '--key-lr', '0.05', '--retrieval-temperature', '0.5',
+        '--out', str(out_summary),
+    ]) == 0
+    summary = json.loads(out_summary.read_text(encoding='utf-8'))
+    assert summary['entries_updated'] >= 1
+    e1_rep = next(e for e in summary['entries'] if e['record_id'] == 'e1')
+    assert e1_rep['key_updated'] is True
+    assert e1_rep['retrieval_rollouts'] >= 2.0
+
+    with ScopedExperienceKB(kb_rl_path, admission=adm_open, key_dim=cfg.key_dim, value_dim=cfg.value_dim, readonly=True) as kb_chk:
+        key_after = kb_chk.kb.fetch_records([record_key('natlang:global', 'e1')], scope='natlang:global')[0].key.clone()
+    assert not torch.allclose(key_before, key_after, atol=1e-6)
+
