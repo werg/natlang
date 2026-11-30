@@ -123,3 +123,43 @@ Two complementary RL primitives in `hkb_em.py` + `scripts/neuralese_data/train_k
      paired `held-v3` lift with the 1.7B decoder 100% frozen.
 5. **Pillar 4 — Switchable Decision Head + 4-Engine Serving Parity:** Already proven (`v2` beats `LiquidAI/d1-2B` in 1
    pass, auto-discovered across all 4 engines); re-calibrate/distill onto the final Step-15 backbone when promoted.
+
+
+---
+
+## 5. Phase-2B Continual-Learning Sleep Architecture: Dual Learning Chunks & Clustered Sleep Inbox
+
+Owner design refinement (`2026-11-30`): enable continual runtime KB adaptation without external family labels and
+without recomputing full source trajectories during Sleep.
+
+### A. End-of-Episode Dual Learning Chunk (Hot-KV Single Turn)
+At the end of an episode — while the full trajectory's KV cache is already hot in memory — one reflection turn emits a
+two-part **Dual Learning Chunk**:
+1. **`cluster_cue` (runtime routing & clustering signature):** canonical domain/API/symptom/task-trigger cues describing
+   *when* this lesson applies and *which* other sessions belong in the same Sleep cluster. Embedded into `000000002`'s
+   `128-d` key space (`cluster_key`) via `NativeQueryProjector` / `query_Q` so runtime clustering needs **zero external
+   dataset family labels**.
+2. **`learning_payload` + in-context `.nzs` Neuralese block:** a concise structured lesson (*pattern, pitfall/root cause,
+   reusable invariant*) written with the full trajectory in KV cache (capturing rich in-context state) and projected
+   into `000000002`'s `256-d` variational value space `(mu, log_sigma)` via `NativeExperienceProjector`.
+
+### B. Contrastive Teacher-vs-Student Warmup (No Random Latent Start)
+- **Warmup stage (using existing real `aei1` failed-student vs. verified-teacher-fix pairs):**
+  - Show the student its failed trajectory alongside the verified teacher fix and train the reflection turn to emit
+    `(cluster_cue, learning_payload)` explaining *exactly where it went wrong* and *when the fix applies*.
+  - Supervise `cluster_cue` with a contrastive key-alignment loss so sessions from the same underlying bug/API pattern
+    map close together in `000000002`'s `128-d` key space AND align with future sibling-task queries.
+  - Initialize the `.nzs` Learning Chunk directly from this text reflection (zero latent collapse).
+- **Transition to free runtime generation:**
+  - Progressively drop the teacher fix (student trajectory + execution feedback only) and polish the single reflection
+    turn via 1-turn RL / rejection sampling using downstream counterfactual lift (`sibling_CE_lift` / `record_outcomes`
+    pass-rate lift) — zero backprop through the Sleep Librarian and zero recomputation of multi-episode source traces.
+
+### C. Clustered Sleep Inbox Consolidation
+- **Cluster:** Group accumulated runtime Dual Learning Chunks in milliseconds purely by their emitted `128-d`
+  `cluster_key` into tight topic batches of `3–8` related chunks.
+- **Retrieve & Consolidate:** Pull top-5 nearest neighbors from the `1M`-record `000000002` + Librarian KB per cluster;
+  `NatlangLibrarian` reads the focused ~4k-token cluster (`3–8` chunks + `5` neighbors) and applies joint
+  `SKIP / ADD_NEW / MERGE / REPLACE` updates with Bayesian product-of-Gaussians fusion and rolling `experience_views`.
+- **Catchup:** Sleep M-step updates `NativeExperienceProjector` on changing views + multi-doc superposition + `70/30`
+  replay, gated by the held-out zero-shot encoder generalization check.
