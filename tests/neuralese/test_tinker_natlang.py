@@ -69,7 +69,9 @@ def test_load_tinker_api_key_env_and_file(tmp_path: Path, monkeypatch: pytest.Mo
     assert sdt.load_tinker_api_key(env_file) == 'secret-key-456'
 
     monkeypatch.setenv('TINKER_API_KEY', 'env-wins-789')
-    assert sdt.load_tinker_api_key(raw_file) == 'env-wins-789'
+    assert sdt.load_tinker_api_key(None) == 'env-wins-789'
+    # Explicit --key-file must override TINKER_API_KEY so multi-account switching never leaks across accounts.
+    assert sdt.load_tinker_api_key(raw_file) == 'secret-key-123'
 
     monkeypatch.delenv('TINKER_API_KEY', raising=False)
     with pytest.raises(FileNotFoundError):

@@ -472,14 +472,14 @@ TINKER_FREE_MODEL = 'thinkingmachines/Inkling-2-Mini:peft:65536:free'
 
 
 def load_tinker_api_key(key_file: str | os.PathLike[str] | None = None) -> str:
-    """Resolve ``TINKER_API_KEY`` from the environment or a key file (default ``~/tinker``) without logging it."""
-    env_key = os.environ.get('TINKER_API_KEY', '').strip()
-    if env_key:
-        return env_key
+    """Resolve ``TINKER_API_KEY`` from an explicit ``key_file``, else env, else default key files without logging it."""
     candidates: list[Path] = []
     if key_file is not None:
         candidates.append(Path(key_file).expanduser())
     else:
+        env_key = os.environ.get('TINKER_API_KEY', '').strip()
+        if env_key:
+            return env_key
         candidates.extend([
             Path.home() / 'tinker',
             Path.home() / '.tinker',

@@ -246,13 +246,18 @@ class TinkerSamplingProxy:
                     self.send_header('Content-Length', str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 except Exception as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_error'}}).encode('utf-8')
-                    self.send_response(500)
-                    self.send_header('Content-Type', 'application/json')
-                    self.send_header('Content-Length', str(len(err)))
-                    self.end_headers()
-                    self.wfile.write(err)
+                    try:
+                        self.send_response(500)
+                        self.send_header('Content-Type', 'application/json')
+                        self.send_header('Content-Length', str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
 
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
         self.port = int(self._server.server_address[1])
@@ -583,6 +588,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     )
 
     step = int(args.start_step)
+    last_updated_step = step
+    last_state_step = step
     cursor = 0
     t0 = time.monotonic()
 
@@ -664,6 +671,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 opt_fut.result()
                 fb_metrics = dict(getattr(fb, 'metrics', None) or {})
                 updated = True
+                last_updated_step = step
 
                 # Refresh on-policy sampler weights and prune superseded sampler checkpoint.
                 cur_sampler_path = tc.save_weights_for_sampler(f'rl-step-{step:06d}').result().path
@@ -674,6 +682,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
                 if int(args.save_state_every) > 0 and step % int(args.save_state_every) == 0:
                     cur_state_path = tc.save_state(f'rl-state-{step:06d}').result().path
+                    last_state_step = step
                     saved_states.append(cur_state_path)
                     _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
 
@@ -710,6 +719,23 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'commit': _git_commit(),
             }, indent=2, sort_keys=True), encoding='utf-8')
             print(json.dumps(rec, sort_keys=True), flush=True)
+
+        if int(args.save_state_every) > 0 and last_updated_step > last_state_step:
+            cur_state_path = tc.save_state(f'rl-state-{last_updated_step:06d}').result().path
+            last_state_step = last_updated_step
+            saved_states.append(cur_state_path)
+            _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
+            latest_path.write_text(json.dumps({
+                'mode': 'online_grpo',
+                'base_model': args.base_model,
+                'loss_fn': args.loss_fn,
+                'step': step,
+                'sampler_path': cur_sampler_path,
+                'state_path': cur_state_path,
+                'oai_base_url': TINKER_OAI_BASE_URL,
+                'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
+                'commit': _git_commit(),
+            }, indent=2, sort_keys=True), encoding='utf-8')
     finally:
         proxy.stop()
 
