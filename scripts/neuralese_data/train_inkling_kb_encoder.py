@@ -184,8 +184,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--num-slots', type=int, default=4, help='Number of Neuralese KB slots per encoded document')
     p.add_argument('--codebook-size', type=int, default=16, help='Number of discrete codebook tokens queried per slot (<=20 for Tinker dense 2D target_tokens)')
     p.add_argument('--temperature', type=float, default=1.0)
-    p.add_argument('--kl-uniform-weight', type=float, default=0.01)
-    p.add_argument('--noise-std', type=float, default=0.02)
+    p.add_argument('--kl-uniform-weight', type=float, default=2e-4)
+    p.add_argument('--noise-std', type=float, default=0.01)
     p.add_argument('--inkling-lr', type=float, default=3e-5)
     p.add_argument('--local-lr', type=float, default=1e-3, help='Learning rate for local SteeringCodebook (+ optional head)')
     p.add_argument('--train-head', action='store_true', default=False,
@@ -263,12 +263,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         noise_std=float(args.noise_std),
     )
     codebook = SteeringCodebook(steer_cfg).to(args.device)
+    param_groups: list[dict[str, Any]] = [{'params': list(codebook.parameters()), 'lr': float(args.local_lr)}]
     local_params = list(codebook.parameters())
     if args.train_head:
-        local_params.extend(p for p in head.parameters() if p.requires_grad)
+        head_params = [p for p in head.parameters() if p.requires_grad]
         if basis_module is not None:
-            local_params.extend(p for p in basis_module.parameters() if p.requires_grad)
-    local_opt = torch.optim.AdamW(local_params, lr=float(args.local_lr), weight_decay=0.01)
+            head_params.extend(p for p in basis_module.parameters() if p.requires_grad)
+        if head_params:
+            param_groups.append({'params': head_params, 'lr': min(float(args.local_lr), 2e-4)})
+            local_params.extend(head_params)
+    local_opt = torch.optim.AdamW(param_groups, weight_decay=0.01)
 
     # 2. Connect to Tinker 26B Inkling-2-Mini training client.
     sc = tinker.ServiceClient()
@@ -355,14 +359,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             saved_states.append(stp)
             _prune_old_checkpoints(rc, saved_samplers, int(args.keep_checkpoints))
             _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
-            torch.save({
+            save_payload: dict[str, Any] = {
                 'step': step,
                 'steering_config': steer_cfg.__dict__,
                 'codebook': codebook.state_dict(),
                 'codebook_token_ids': cb_token_ids,
                 'sampler_path': sp,
                 'state_path': stp,
-            }, work / f'codebook-step-{step:06d}.pt')
+            }
+            if args.train_head:
+                save_payload['head'] = head.state_dict()
+                save_payload['config'] = site_cfg.to_dict()
+                if basis_module is not None:
+                    save_payload['basis'] = basis_module.state_dict()
+            torch.save(save_payload, work / f'codebook-step-{step:06d}.pt')
             latest_path.write_text(json.dumps({
                 'mode': 'inkling_kb_encoder',
                 'step': step,

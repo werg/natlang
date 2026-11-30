@@ -38,7 +38,7 @@ class SteeringConfig:
     codebook_size: int = 16  # Tinker dense 2D target_tokens limit is <= 20 per position
     d_lfm: int = 2048
     temperature: float = 1.0
-    kl_uniform_weight: float = 0.01
+    kl_uniform_weight: float = 2e-4
     noise_std: float = 0.0
     unit_rms: bool = True
     ablation_check: bool = True
