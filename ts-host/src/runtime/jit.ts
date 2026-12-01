@@ -46,6 +46,7 @@ export interface CompiledProvenance {
   compilerSha: string;
   policySha: string;
   baseGgufSha256?: string;
+  kbGeneration?: string;
 }
 
 export interface VariationalRolloutRecord {
@@ -76,12 +77,13 @@ export function sha256Hex(text: string): string {
   return bytesToHex(sha256(textEncoder.encode(text)));
 }
 
-/** Exact provenance cache key binding site, header, compiler, policy, and base GGUF identity. */
+/** Exact provenance cache key binding site, header, compiler, policy, base GGUF, and optional KB generation. */
 export function compiledCacheKey(p: CompiledProvenance): string {
   const canonical = JSON.stringify({
     baseGgufSha256: p.baseGgufSha256 ?? '',
     compilerSha: p.compilerSha,
     headerSha: p.headerSha,
+    ...(p.kbGeneration !== undefined && p.kbGeneration !== '' ? { kbGeneration: p.kbGeneration } : {}),
     policySha: p.policySha,
     siteId: p.siteId,
   });
@@ -136,22 +138,28 @@ export function createChooseTierPolicy(options: ChooseTierPolicyOptions = {}): (
 export class CompiledSiteCache {
   private readonly entries = new Map<string, CompiledSiteEntry>();
   private readonly maxEntries: number;
+  private readonly ttlMs: number;
 
-  constructor(maxEntries = 1024) {
+  constructor(maxEntries = 1024, ttlMs = 0) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError(`maxEntries must be a positive integer, got ${maxEntries}`);
     }
     this.maxEntries = maxEntries;
+    this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 0;
   }
 
   get size(): number {
     return this.entries.size;
   }
 
-  get(provenance: CompiledProvenance): CompiledSiteEntry | undefined {
+  get(provenance: CompiledProvenance, nowMs = Date.now()): CompiledSiteEntry | undefined {
     const key = compiledCacheKey(provenance);
     const hit = this.entries.get(key);
     if (!hit) return undefined;
+    if (this.ttlMs > 0 && (nowMs - hit.createdAtMs) >= this.ttlMs) {
+      this.entries.delete(key);
+      return undefined;
+    }
     // Refresh LRU order
     this.entries.delete(key);
     hit.hits += 1;
@@ -169,6 +177,12 @@ export class CompiledSiteCache {
       if (oldest !== undefined) this.entries.delete(oldest);
     }
     return full;
+  }
+
+  invalidateAll(): number {
+    const removed = this.entries.size;
+    this.entries.clear();
+    return removed;
   }
 
   invalidatePolicy(policySha: string): number {
@@ -190,6 +204,7 @@ export interface CompileClosureRequest {
   compilerSha: string;
   policySha: string;
   baseGgufSha256?: string;
+  kbGeneration?: string;
   sampleVariational?: boolean;
   sampleRetrieval?: boolean;
   retrievalTemperature?: number;
@@ -221,6 +236,7 @@ export async function compileOnCreateClosure(
     compilerSha: req.compilerSha,
     policySha: req.policySha,
     baseGgufSha256: req.baseGgufSha256,
+    ...(req.kbGeneration !== undefined && req.kbGeneration !== '' ? { kbGeneration: req.kbGeneration } : {}),
   };
   const stochastic = Boolean(req.sampleVariational || req.sampleRetrieval);
   if (stochastic) {
@@ -280,6 +296,7 @@ export interface HttpJitCompilerOptions {
   sampleRetrieval?: boolean;
   retrievalTemperature?: number;
   sampleSeed?: number;
+  onKbMeta?: (meta: { kbGeneration?: string; kbReloadCount?: number }) => void;
 }
 
 export interface JitCompilerConfig {
@@ -317,6 +334,8 @@ export interface HttpJitConfigOptions extends HttpJitCompilerOptions {
   baseGgufSha256?: string;
   cache?: CompiledSiteCache;
   cacheMaxEntries?: number;
+  /** Cache entry TTL in ms when a live KB is attached (default 30000 ms when server reports hasKb; 0 disables expiry). */
+  cacheTtlMs?: number;
 }
 
 export interface CompileSiteEnvConfig {
@@ -433,8 +452,15 @@ export function createHttpJitCompiler(
       const payload = await response.json() as {
         adapterId?: string | null;
         nativeStateId?: string | null;
+        kbGeneration?: string | number | null;
+        kbReloadCount?: number | null;
         variationalRollout?: VariationalRolloutRecord;
       };
+      const kbGen = payload.kbGeneration !== undefined && payload.kbGeneration !== null
+        ? String(payload.kbGeneration)
+        : undefined;
+      const kbReloadCount = typeof payload.kbReloadCount === 'number' ? payload.kbReloadCount : undefined;
+      if (options.onKbMeta) options.onKbMeta({ kbGeneration: kbGen, kbReloadCount });
       return {
         adapterId: payload.adapterId ?? null,
         nativeStateId: payload.nativeStateId ?? null,
@@ -450,7 +476,13 @@ async function probeHealthEndpoint(
   url: string,
   doFetch: typeof fetch,
   timeoutMs: number,
-): Promise<{ compilerSha?: string; policySha?: string } | null> {
+): Promise<{
+  compilerSha?: string;
+  policySha?: string;
+  hasKb?: boolean;
+  kbGeneration?: string;
+  kbReloadCount?: number;
+} | null> {
   const controller = timeoutMs > 0 ? new AbortController() : undefined;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
@@ -459,11 +491,27 @@ async function probeHealthEndpoint(
       ...(controller ? { signal: controller.signal } : {}),
     });
     if (!response.ok) return null;
-    const payload = await response.json() as { compilerSha?: unknown; policySha?: unknown };
+    const payload = await response.json() as {
+      compilerSha?: unknown;
+      policySha?: unknown;
+      hasKb?: unknown;
+      kbGeneration?: unknown;
+      kbReloadCount?: unknown;
+    };
     const compilerSha = typeof payload?.compilerSha === 'string' && payload.compilerSha ? payload.compilerSha : undefined;
     const policySha = typeof payload?.policySha === 'string' && payload.policySha ? payload.policySha : undefined;
     if (!compilerSha && !policySha) return null;
-    return { ...(compilerSha ? { compilerSha } : {}), ...(policySha ? { policySha } : {}) };
+    const hasKb = typeof payload?.hasKb === 'boolean' ? payload.hasKb : undefined;
+    const kbGeneration = (payload?.kbGeneration !== undefined && payload?.kbGeneration !== null)
+      ? String(payload.kbGeneration) : undefined;
+    const kbReloadCount = typeof payload?.kbReloadCount === 'number' ? payload.kbReloadCount : undefined;
+    return {
+      ...(compilerSha ? { compilerSha } : {}),
+      ...(policySha ? { policySha } : {}),
+      ...(hasKb !== undefined ? { hasKb } : {}),
+      ...(kbGeneration !== undefined ? { kbGeneration } : {}),
+      ...(kbReloadCount !== undefined ? { kbReloadCount } : {}),
+    };
   } catch {
     return null;
   } finally {
@@ -487,12 +535,18 @@ export async function createHttpJitConfig(
   const timeoutMs = options.timeoutMs ?? 15_000;
   let compilerSha = options.compilerSha;
   let policySha = options.policySha;
+  let discoveredHasKb = false;
+  let lastKbGen: string | undefined;
+  let lastKbReload: number | undefined;
   if (!compilerSha || !policySha) {
     const discovered =
       (await probeHealthEndpoint(`${baseUrl}/v1/natlang/compile-site/health`, doFetch, timeoutMs))
       ?? (await probeHealthEndpoint(`${baseUrl}/health`, doFetch, timeoutMs));
     compilerSha ??= discovered?.compilerSha;
     policySha ??= discovered?.policySha;
+    discoveredHasKb = Boolean(discovered?.hasKb);
+    lastKbGen = discovered?.kbGeneration;
+    lastKbReload = discovered?.kbReloadCount;
   }
   if (!compilerSha || !policySha) {
     throw new Error(
@@ -500,7 +554,10 @@ export async function createHttpJitConfig(
       + '(probed /v1/natlang/compile-site/health and /health)',
     );
   }
-  const cache = options.cache ?? new CompiledSiteCache(options.cacheMaxEntries ?? 1024);
+  // When a live KB is attached, expire cached site artifacts periodically (default 30s) AND invalidate immediately
+  // whenever the server reports a newer kbGeneration or kbReloadCount so post-reload artifacts are never shadowed.
+  const effectiveTtlMs = options.cacheTtlMs ?? (discoveredHasKb ? 30_000 : 0);
+  const cache = options.cache ?? new CompiledSiteCache(options.cacheMaxEntries ?? 1024, effectiveTtlMs);
   const compile = createHttpJitCompiler(baseUrl, {
     ...(options.scopes ? { scopes: options.scopes } : {}),
     ...(options.excludeTasks ? { excludeTasks: options.excludeTasks } : {}),
@@ -510,6 +567,16 @@ export async function createHttpJitConfig(
     ...(options.sampleRetrieval !== undefined ? { sampleRetrieval: options.sampleRetrieval } : {}),
     ...(options.retrievalTemperature !== undefined ? { retrievalTemperature: options.retrievalTemperature } : {}),
     ...(options.sampleSeed !== undefined ? { sampleSeed: options.sampleSeed } : {}),
+    onKbMeta: meta => {
+      const genChanged = meta.kbGeneration !== undefined && lastKbGen !== undefined && meta.kbGeneration !== lastKbGen;
+      const reloadChanged = meta.kbReloadCount !== undefined && lastKbReload !== undefined && meta.kbReloadCount !== lastKbReload;
+      if (genChanged || reloadChanged) {
+        cache.invalidateAll();
+      }
+      if (meta.kbGeneration !== undefined) lastKbGen = meta.kbGeneration;
+      if (meta.kbReloadCount !== undefined) lastKbReload = meta.kbReloadCount;
+      if (options.onKbMeta) options.onKbMeta(meta);
+    },
   });
   return {
     cache,
@@ -576,5 +643,6 @@ export async function resolveHttpJitConfigFromEnv(
     ...shared,
     compilerSha: shared.compilerSha ?? discovered.compilerSha,
     policySha: shared.policySha ?? discovered.policySha,
+    ...(shared.cacheTtlMs === undefined && discovered.hasKb ? { cacheTtlMs: 30_000 } : {}),
   });
 }

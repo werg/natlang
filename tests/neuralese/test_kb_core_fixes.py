@@ -676,3 +676,171 @@ def test_prepare_privileged_kb_rows_preserves_split_group_and_source_ids_for_hel
     assert [r['task_id'] for r in kept_res] == ['clean_1']
     assert 'sib_by_source_id' in excluded_res
 
+
+def test_retrieval_only_rollout_does_not_train_gaussian_latent_and_kl_cap_rolls_back_query(tmp_path):
+    """(1) sample_retrieval=True, sample_variational=False must NOT mutate mu/log_sigma.
+    (2) KL drift cap rejection must roll back shared query_projector weights atomically."""
+    from natlang_neuralese.compiler.hkb_bridge import ExperienceEntry, HeldAdmission, ScopedExperienceKB, record_key
+    from natlang_neuralese.compiler.native_query import NativeQueryProjector
+
+    rl_mod = _load_script_module('train_kb_only_rl_review3', 'scripts/neuralese_data/train_kb_only_rl.py')
+    kb_path = tmp_path / 'kb.sqlite'
+    kb = ScopedExperienceKB(
+        kb_path, admission=HeldAdmission(known=frozenset({'t0'}), excluded=frozenset()), key_dim=8, value_dim=16,
+    )
+
+    torch.manual_seed(3)
+    mu_init = torch.randn(16)
+    key_init = F.normalize(torch.randn(8), dim=-1)
+    ls_init = torch.full((16,), -1.4)
+    kb.add_many([ExperienceEntry(
+        record_id='ent_ret_only', scope='natlang:global', key=key_init, value=mu_init,
+        text='retrieval only entry', task_ids=('t0',), strength=1.0, kind='guidance', log_sigma=ls_init,
+    )])
+
+    nqp = NativeQueryProjector(tap_dims=(8,), key_dim=8)
+    cand_keys = torch.stack([key_init, F.normalize(torch.randn(8), dim=-1)], dim=0)
+    from natlang_neuralese.compiler.variational_kb import plackett_luce_log_prob
+    with torch.no_grad():
+        q0_a = nqp([torch.tensor([[0.5] * 8], dtype=torch.float32)])[0]
+        q0_b = nqp([torch.tensor([[-0.5] * 8], dtype=torch.float32)])[0]
+        lp0_a = float(plackett_luce_log_prob(F.normalize(cand_keys, dim=-1) @ F.normalize(q0_a, dim=-1), torch.tensor([0]), temperature=0.25))
+        lp0_b = float(plackett_luce_log_prob(F.normalize(cand_keys, dim=-1) @ F.normalize(q0_b, dim=-1), torch.tensor([1]), temperature=0.25))
+    # 1) Retrieval-only rollouts (sample_variational=False, old_log_q=None)
+    ret_rollouts = [
+        {
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g1', 'reward': 1.0,
+            'sample_variational': False, 'z_sample': mu_init.tolist(), 'old_log_q': None,
+            'query_taps': [[0.5] * 8], 'candidate_keys': cand_keys.tolist(),
+            'retrieved_indices': [0], 'entry_candidate_idx': 0, 'old_ret_log_p': lp0_a,
+        },
+        {
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g1', 'reward': 0.0,
+            'sample_variational': False, 'z_sample': mu_init.tolist(), 'old_log_q': None,
+            'query_taps': [[-0.5] * 8], 'candidate_keys': cand_keys.tolist(),
+            'retrieved_indices': [1], 'entry_candidate_idx': 0, 'old_ret_log_p': lp0_b,
+        },
+    ]
+    nqp_before = [p.detach().clone() for p in nqp.parameters()]
+    rep1 = rl_mod.run_kb_only_forward_grpo(
+        kb, ret_rollouts, query_projector=nqp, lr=0.2, sigma_lr=0.2, key_lr=0.2, query_lr=0.2,
+        steps_per_entry=2, max_kl_drift=0.05,
+    )
+    assert rep1['entries_updated'] == 1
+    rec_after = kb.kb.fetch_records([record_key('natlang:global', 'ent_ret_only')], scope='natlang:global')[0]
+    var_after = kb.get_entry_variational('natlang:global', 'ent_ret_only')
+    # mu & log_sigma MUST remain untouched while key & query_projector DID update
+    assert torch.allclose(rec_after.value.float(), mu_init, atol=1e-5)
+    assert torch.allclose(var_after['log_sigma'].float(), ls_init, atol=1e-5)
+    assert not torch.allclose(F.normalize(rec_after.key.float(), dim=-1), key_init, atol=1e-5)
+    assert any(not torch.allclose(p, b, atol=1e-6) for p, b in zip(nqp.parameters(), nqp_before))
+
+    # 2) KL drift cap rejection MUST roll back shared query_projector weights identically!
+    nqp_snap = [p.detach().clone() for p in nqp.parameters()]
+    var_rollouts = [
+        {
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g2', 'reward': 1.0,
+            'sample_variational': True, 'z_sample': (mu_init + 2.0).tolist(), 'old_log_q': -20.0,
+            'query_taps': [[0.5] * 8], 'candidate_keys': cand_keys.tolist(),
+            'retrieved_indices': [0], 'entry_candidate_idx': 0, 'old_ret_log_p': -0.7,
+        },
+        {
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g2', 'reward': 0.0,
+            'sample_variational': True, 'z_sample': (mu_init - 2.0).tolist(), 'old_log_q': -20.0,
+            'query_taps': [[-0.5] * 8], 'candidate_keys': cand_keys.tolist(),
+            'retrieved_indices': [1], 'entry_candidate_idx': 0, 'old_ret_log_p': -0.7,
+        },
+    ]
+    rep2 = rl_mod.run_kb_only_forward_grpo(
+        kb, var_rollouts, query_projector=nqp, lr=0.5, sigma_lr=0.5, key_lr=0.2, query_lr=0.5,
+        steps_per_entry=3, max_kl_drift=1e-6,
+    )
+    assert rep2['skipped_kl_cap'] == 1 and rep2['entries_updated'] == 0
+    for p, snap in zip(nqp.parameters(), nqp_snap):
+        assert torch.equal(p.detach(), snap), 'KL cap rejection leaked mutations into shared query_projector!'
+    kb.close()
+
+
+def test_t3_kb_worker_startup_failure_raises_immediately_without_hanging(tmp_path):
+    """Injected SQLite open failure during KB worker startup must fail fast, not hang callers forever."""
+    from types import SimpleNamespace
+    from natlang_neuralese.compiler.t3_server import CompiledSiteService
+
+    fake_kb = SimpleNamespace(
+        kb=SimpleNamespace(path=tmp_path / 'does_not_exist_dir' / 'missing.sqlite', index_kind='exact', immutable=False),
+        admission=None,
+        key_dim=8,
+        value_dim=16,
+    )
+    fake_compiler = SimpleNamespace(scoped_kb=fake_kb, seed_kb=None, _cache={})
+    svc = CompiledSiteService(fake_compiler, compiler_sha='c', policy_sha='p')
+
+    with pytest.raises(RuntimeError, match='T3 KB worker startup failed'):
+        svc._ensure_kb_worker()
+    # Dead queue must NOT remain registered
+    assert svc._worker_queue is None
+    assert svc._worker_thread is None
+    # Second call also fails fast instead of hanging
+    with pytest.raises(RuntimeError, match='T3 KB worker startup failed'):
+        svc._ensure_kb_worker()
+
+
+def test_t3_from_t2_state_reconstructs_writer_and_rejects_support_traces_without_writer(tmp_path):
+    """from_t2_state reconstructs embed writer from saved state; missing writer + support_traces fails loudly."""
+    from test_native_serving_adapters import engine_fixture
+    from natlang_neuralese.compiler.compiled_site import (
+        CompiledSiteConfig, CompiledSiteHead, create_compiler_adapter, init_header_state, state_layout,
+    )
+    from natlang_neuralese.compiler.live_kb_writer import LiveExperienceWriter, _engine_embedding_weight
+    from natlang_neuralese.compiler.per_call_hkb import PerCallNeuralHKBCompiler
+    from natlang_neuralese.compiler.t3_server import CompiledSiteService, compile_site_from_body
+    from natlang_neuralese.model.native_adapters import target_parameters
+
+    engine = engine_fixture(tmp_path, 'lfm', service_template=True)
+    header = 'You are inside this call: sup_srv(x: string): string\nInstructions: Return x cleanly.'
+    msgs = [
+        {'role': 'system', 'content': 'You are executing a Natlang function call.'},
+        {'role': 'user', 'content': f'{header}\n\nIn eval you can use x.'},
+    ]
+    sid = init_header_state(engine, msgs, [], header)
+    blk = engine.store.get_native_state(sid).block
+    cfg = CompiledSiteConfig(
+        layout=tuple(state_layout(blk)),
+        targets=tuple(sorted(target_parameters(engine.shared_model)))[:2],
+        rank=2, num_slots=4, value_dim=16, key_dim=8, num_heads=2, adapter_heads=2,
+        support_conditioning=True,
+    )
+    head = CompiledSiteHead(cfg)
+    writer = LiveExperienceWriter(
+        int(_engine_embedding_weight(engine).shape[-1]), value_dim=16, key_dim=8, num_heads=2, hidden_dim=16,
+    )
+    state_pt = tmp_path / 'best-compiler-state.pt'
+    torch.save({
+        'head': head.state_dict(),
+        'writer': writer.state_dict(),
+        'writer_backend': 'embed',
+        'config': cfg.to_dict(),
+        'learn_basis': False,
+    }, state_pt)
+
+    svc = CompiledSiteService.from_t2_state(
+        state_path=state_pt, release_root=tmp_path / 'rel', engine=engine, policy_sha='psha', device='cpu',
+    )
+    assert svc.health_payload()['hasWriter'] is True
+    res = compile_site_from_body(svc, {
+        'site_id': 'sup_srv', 'header': header, 'messages': msgs, 'tools': [],
+        'support_traces': ['sup_srv(x)\nVerified trace: ok'],
+    })
+    assert res['supportTracesUsed'] == 1
+
+    # Without a writer, passing support_traces MUST raise ValueError instead of silently returning 0
+    adapter_id = create_compiler_adapter(engine, cfg.targets, cfg.rank)
+    compiler_no_w = PerCallNeuralHKBCompiler(engine, head, adapter_id=adapter_id, release_root=tmp_path / 'rel2', writer=None)
+    svc_no_w = CompiledSiteService(compiler_no_w, compiler_sha='c', policy_sha='p')
+    with pytest.raises(ValueError, match='no loaded experience writer'):
+        compile_site_from_body(svc_no_w, {
+            'site_id': 'sup_srv', 'header': header, 'messages': msgs, 'tools': [],
+            'support_traces': ['sup_srv(x)\nVerified trace: ok'],
+        })
+
+

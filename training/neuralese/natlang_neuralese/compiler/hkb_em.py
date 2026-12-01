@@ -715,12 +715,18 @@ def kb_forward_only_grpo_step(
     new_lps = []
     old_lps = []
     retrieval_rollouts = 0
+    variational_rollouts = 0
     for r in rollouts:
-        z_i = r['z_sample'].detach().to(device=device, dtype=torch.float32)
-        lp_z = gaussian_log_prob(
-            z_i, mu, ls_clamped, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma,
-        ).sum()
-        old_lp = float(r['old_log_q'])
+        use_var_r = bool(r.get('sample_variational', True)) and (r.get('old_log_q') is not None)
+        lp_total: torch.Tensor | None = None
+        old_lp = 0.0
+        if use_var_r:
+            z_i = r['z_sample'].detach().to(device=device, dtype=torch.float32)
+            lp_total = gaussian_log_prob(
+                z_i, mu, ls_clamped, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma,
+            ).sum()
+            old_lp = float(r['old_log_q'])
+            variational_rollouts += 1
         q_i = query_fn(r) if query_fn is not None else None
         if q_i is None:
             q_i = r.get('query_key') if r.get('query_key') is not None else query_vec
@@ -746,10 +752,15 @@ def kb_forward_only_grpo_step(
             scores = F.normalize(ck_t, dim=-1) @ F.normalize(q_t, dim=-1)
             ret_idx = r['retrieved_indices'].to(device=device, dtype=torch.long)
             lp_ret = plackett_luce_log_prob(scores, ret_idx, temperature=cfg.retrieval_temperature)
-            lp_z = lp_z + lp_ret
+            lp_total = lp_ret if lp_total is None else (lp_total + lp_ret)
             old_lp = old_lp + float(r.get('old_ret_log_p', 0.0))
             retrieval_rollouts += 1
-        new_lps.append(lp_z)
+        if lp_total is None:
+            raise ValueError(
+                'Rollout has neither variational sampling (sample_variational=True with old_log_q) '
+                'nor retrieval sampling (retrieved_indices + query + candidate_keys)'
+            )
+        new_lps.append(lp_total)
         old_lps.append(old_lp)
 
     new_lp_t = torch.stack(new_lps, dim=0)
@@ -760,20 +771,21 @@ def kb_forward_only_grpo_step(
     pg_loss = -torch.minimum(ratio * adv, clipped * adv).mean()
 
     kl_loss = torch.zeros((), dtype=torch.float32, device=device)
-    if float(cfg.kl_beta) > 0.0:
-        kl_loss = kl_divergence(
-            mu.unsqueeze(0) if mu.ndim == 1 else mu,
-            ls_clamped.unsqueeze(0) if ls_clamped.ndim == 1 else ls_clamped,
-            prior_mu=None if prior_mu is None else (prior_mu.unsqueeze(0) if prior_mu.ndim == 1 else prior_mu),
-            prior_log_sigma=(
-                None if prior_log_sigma is None
-                else (prior_log_sigma.unsqueeze(0) if prior_log_sigma.ndim == 1 else prior_log_sigma)
-            ),
-            reduction='mean',
-            dim_reduction='mean',
-        )
-
-    entropy = (ls_clamped + 0.5 * (1.0 + torch.log(torch.tensor(2.0 * 3.141592653589793, device=device)))).mean()
+    entropy = torch.zeros((), dtype=torch.float32, device=device)
+    if variational_rollouts > 0:
+        if float(cfg.kl_beta) > 0.0:
+            kl_loss = kl_divergence(
+                mu.unsqueeze(0) if mu.ndim == 1 else mu,
+                ls_clamped.unsqueeze(0) if ls_clamped.ndim == 1 else ls_clamped,
+                prior_mu=None if prior_mu is None else (prior_mu.unsqueeze(0) if prior_mu.ndim == 1 else prior_mu),
+                prior_log_sigma=(
+                    None if prior_log_sigma is None
+                    else (prior_log_sigma.unsqueeze(0) if prior_log_sigma.ndim == 1 else prior_log_sigma)
+                ),
+                reduction='mean',
+                dim_reduction='mean',
+            )
+        entropy = (ls_clamped + 0.5 * (1.0 + torch.log(torch.tensor(2.0 * 3.141592653589793, device=device)))).mean()
     total = pg_loss + float(cfg.kl_beta) * kl_loss - float(cfg.entropy_bonus) * entropy
     total.backward()
     if cfg.clip_norm > 0:
@@ -782,7 +794,8 @@ def kb_forward_only_grpo_step(
             torch.nn.utils.clip_grad_norm_(params, cfg.clip_norm)
     optimizer.step()
     with torch.no_grad():
-        log_sigma.copy_(clamp_log_sigma(log_sigma, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma))
+        if variational_rollouts > 0:
+            log_sigma.copy_(clamp_log_sigma(log_sigma, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma))
         if entry_key is not None:
             entry_key.copy_(F.normalize(entry_key, dim=-1))
     return {
@@ -792,6 +805,7 @@ def kb_forward_only_grpo_step(
         'kl_loss': float(kl_loss.detach().item()),
         'mean_ratio': float(ratio.detach().mean().item()),
         'mean_sigma': float(torch.exp(log_sigma.detach()).mean().item()),
+        'variational_rollouts': float(variational_rollouts),
         'retrieval_rollouts': float(retrieval_rollouts),
     }
 

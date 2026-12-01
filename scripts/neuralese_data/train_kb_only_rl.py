@@ -147,16 +147,22 @@ def run_kb_only_forward_grpo(
         )
 
         parsed = []
+        has_variational_signal = False
         has_retrieval_signal = False
         has_query_taps = False
         has_query_text = False
         for it in items:
+            raw_old_log_q = it.get('old_log_q')
+            sampled_var = bool(it.get('sample_variational', True)) and (raw_old_log_q is not None)
             row_dict = {
                 'group': str(it.get('group', 'default')),
                 'reward': float(it['reward']),
+                'sample_variational': sampled_var,
                 'z_sample': torch.tensor(it['z_sample'], dtype=torch.float32),
-                'old_log_q': float(it['old_log_q']),
+                'old_log_q': float(raw_old_log_q) if sampled_var else None,
             }
+            if sampled_var:
+                has_variational_signal = True
             if it.get('query_taps') is not None:
                 row_dict['query_taps'] = it['query_taps']
                 has_query_taps = True
@@ -179,13 +185,17 @@ def run_kb_only_forward_grpo(
                 has_retrieval_signal = True
             parsed.append(row_dict)
 
-        mu = mu0.clone().requires_grad_(True)
-        ls = ls0.clone().requires_grad_(True)
+        if not has_variational_signal and not (train_retrieval and has_retrieval_signal):
+            skipped_zero_spread += 1
+            continue
+
+        mu = mu0.clone().requires_grad_(has_variational_signal)
+        ls = ls0.clone().requires_grad_(has_variational_signal)
         key_param = key0.clone().requires_grad_(True) if (train_retrieval and has_retrieval_signal) else None
-        param_groups = [
-            {'params': [mu], 'lr': float(lr), 'weight_decay': 0.0},
-            {'params': [ls], 'lr': float(sigma_lr), 'weight_decay': 0.0},
-        ]
+        param_groups: list[dict] = []
+        if has_variational_signal:
+            param_groups.append({'params': [mu], 'lr': float(lr), 'weight_decay': 0.0})
+            param_groups.append({'params': [ls], 'lr': float(sigma_lr), 'weight_decay': 0.0})
         if key_param is not None:
             param_groups.append({'params': [key_param], 'lr': float(key_lr), 'weight_decay': 0.0})
 
@@ -224,7 +234,16 @@ def run_kb_only_forward_grpo(
 
                     query_fn = _writer_query
 
+        # Snapshot shared query weights before stepping so a rejected entry (KL drift cap / zero spread)
+        # rolls back shared query projector / writer mutations atomically.
+        saved_query_params = [p.detach().clone() for p in trained_query_params]
         opt = torch.optim.AdamW(param_groups)
+
+        def _rollback_query_params() -> None:
+            if trained_query_params:
+                with torch.no_grad():
+                    for p, orig in zip(trained_query_params, saved_query_params):
+                        p.copy_(orig)
 
         last_stats: dict[str, float] = {}
         entry_query_grad_seen = False
@@ -243,9 +262,10 @@ def run_kb_only_forward_grpo(
                 break
 
         if last_stats.get('skipped_zero_spread', 0.0) > 0.5:
+            _rollback_query_params()
             skipped_zero_spread += 1
             continue
-        if float(max_kl_drift) > 0.0:
+        if has_variational_signal and float(max_kl_drift) > 0.0:
             from natlang_neuralese.compiler.variational_kb import kl_divergence
             step_kl = float(kl_divergence(
                 mu.detach().unsqueeze(0), ls.detach().unsqueeze(0),
@@ -253,14 +273,15 @@ def run_kb_only_forward_grpo(
                 reduction='mean', dim_reduction='mean',
             ).item())
             if step_kl > float(max_kl_drift):
+                _rollback_query_params()
                 skipped_kl_cap += 1
                 continue
 
         upd = kb.update_entry_payload(
             scope, rid,
-            new_value=mu.detach().cpu(),
+            new_value=mu.detach().cpu() if has_variational_signal else mu0.cpu(),
             new_key=None if key_param is None else F.normalize(key_param.detach().cpu(), dim=-1),
-            new_log_sigma=ls.detach().cpu(),
+            new_log_sigma=ls.detach().cpu() if has_variational_signal else ls0.cpu(),
             mark_drifted=True,
         )
         updated += 1

@@ -198,7 +198,7 @@ class PerCallNeuralHKBCompiler:
                                 z_used, _eps, slot_log_q = reparameterize(lz, lls, sample=True)
                         else:
                             z_used = lz
-                            slot_log_q = gaussian_log_prob(z_used, lz, lls)
+                            slot_log_q = None
                         rollout_entries = []
                         q_list = q_vec.detach().float().tolist()
                         cand_keys_list = cand_keys_valid.tolist() if req.sample_retrieval else None
@@ -209,8 +209,12 @@ class PerCallNeuralHKBCompiler:
                             entry_rec = {
                                 'scope': meta_i['scope'],
                                 'record_id': meta_i['record_id'],
+                                'sample_variational': bool(req.sample_variational),
                                 'z_sample': z_used[0, slot_i].detach().float().cpu().tolist(),
-                                'old_log_q': float(slot_log_q[0, slot_i].item()),
+                                'old_log_q': (
+                                    float(slot_log_q[0, slot_i].item())
+                                    if slot_log_q is not None else None
+                                ),
                                 'query_key': q_list,
                                 'query_text': query_text_eff,
                             }
@@ -248,15 +252,19 @@ class PerCallNeuralHKBCompiler:
                 kb_hits = int(kb_valid.sum().item())
         z_support = w_support = support_valid = None
         support_traces_used = 0
-        if req.support_traces and self.writer is not None:
+        clean_traces = [str(t).strip() for t in (req.support_traces or ()) if str(t).strip()]
+        if clean_traces:
+            if self.writer is None:
+                raise ValueError(
+                    'support_traces were supplied, but this compiler service has no loaded experience writer '
+                    '(reconstruct writer from t2 state or pass --t3-pplx-revision / writer)'
+                )
             head_dev = next(self.head.parameters()).device
-            clean_traces = [str(t).strip() for t in req.support_traces if str(t).strip()]
-            if clean_traces:
-                vs, _ks = self.writer.encode_experience_texts(self.engine, clean_traces)
-                z_support = vs.unsqueeze(0).to(device=head_dev, dtype=torch.float32)
-                w_support = torch.ones((1, len(clean_traces)), dtype=torch.float32, device=head_dev)
-                support_valid = torch.ones((1, len(clean_traces)), dtype=torch.bool, device=head_dev)
-                support_traces_used = len(clean_traces)
+            vs, _ks = self.writer.encode_experience_texts(self.engine, clean_traces)
+            z_support = vs.unsqueeze(0).to(device=head_dev, dtype=torch.float32)
+            w_support = torch.ones((1, len(clean_traces)), dtype=torch.float32, device=head_dev)
+            support_valid = torch.ones((1, len(clean_traces)), dtype=torch.bool, device=head_dev)
+            support_traces_used = len(clean_traces)
         extra_cores = None
         scope_writes: list[str] = []
         if req.scope_headers:

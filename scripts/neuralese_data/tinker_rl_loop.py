@@ -1615,14 +1615,34 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         rubric_mix=rubric_mix,
     )
     scheduler = RubricBatchScheduler(buckets, rubric_mix, seed=int(args.seed))
-    sched_state_path = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else (work / 'scheduler-state.json')
+    explicit_sched = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else None
+    step_sched_path = work / f'scheduler-state-{int(args.start_step):06d}.json'
+    latest_sched_path = work / 'scheduler-state.json'
+    cand_sched_path = (
+        explicit_sched if explicit_sched is not None
+        else (step_sched_path if step_sched_path.is_file() else latest_sched_path)
+    )
     scheduler_resumed_from: str | None = None
-    if (args.resume_state or int(args.start_step) > 0) and sched_state_path.is_file():
-        scheduler.load_state_dict(json.loads(sched_state_path.read_text(encoding='utf-8')))
-        scheduler_resumed_from = f'state:{sched_state_path}'
+    if (args.resume_state or int(args.start_step) > 0) and cand_sched_path.is_file():
+        sched_payload = json.loads(cand_sched_path.read_text(encoding='utf-8'))
+        saved_sched_step = int(sched_payload.get('step', -1))
+        if saved_sched_step == int(args.start_step):
+            scheduler.load_state_dict(sched_payload)
+            scheduler_resumed_from = f'state:{cand_sched_path}'
+        else:
+            # Never restore a scheduler ahead of (or behind) the resumed optimizer checkpoint!
+            if not bool(getattr(args, 'no_advance_scheduler', False)) and int(args.start_step) > 0:
+                scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
+                scheduler_resumed_from = (
+                    f'step_mismatch_advanced:saved={saved_sched_step},start={int(args.start_step)}'
+                )
+            else:
+                scheduler_resumed_from = (
+                    f'step_mismatch_ignored:saved={saved_sched_step},start={int(args.start_step)}'
+                )
     elif int(args.start_step) > 0 and not bool(getattr(args, 'no_advance_scheduler', False)):
-        # No saved scheduler-state.json yet (e.g., resuming an older run or fresh work dir): fast-forward past start_step
-        # so resuming with the same seed and pool never replays the opening task schedule.
+        # No saved scheduler state at start_step yet: fast-forward past start_step so resuming with the same seed
+        # and pool never replays the opening task schedule.
         scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
         scheduler_resumed_from = f'advanced:{int(args.start_step) * int(args.tasks_per_step)}'
     missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
@@ -1685,6 +1705,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     step = int(args.start_step)
     last_updated_step = step
     last_state_step = step
+    last_updated_sched_state: dict[str, Any] | None = None
     t0 = time.monotonic()
 
     try:
@@ -1802,6 +1823,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 fb_metrics = dict(getattr(fb, 'metrics', None) or {})
                 updated = True
                 last_updated_step = step
+                last_updated_sched_state = scheduler.state_dict(step=step)
 
                 # Refresh on-policy sampler weights and prune superseded sampler checkpoint.
                 cur_sampler_path = tc.save_weights_for_sampler(f'rl-step-{step:06d}').result().path
@@ -1815,6 +1837,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     last_state_step = step
                     saved_states.append(cur_state_path)
                     _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
+                    # Write step-paired scheduler snapshot atomically alongside the optimizer state checkpoint
+                    paired_tmp = work / f'scheduler-state-{step:06d}.json.tmp'
+                    paired_tmp.write_text(
+                        json.dumps(scheduler.state_dict(step=step), indent=2, sort_keys=True) + '\n',
+                        encoding='utf-8',
+                    )
+                    paired_tmp.replace(work / f'scheduler-state-{step:06d}.json')
 
             pass_cnt = sum(1 for e in all_eps if e['passed'])
             to_cnt = sum(1 for e in all_eps if e['timed_out'])
@@ -1874,6 +1903,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             last_state_step = last_updated_step
             saved_states.append(cur_state_path)
             _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
+            if last_updated_sched_state is not None:
+                paired_tmp = work / f'scheduler-state-{last_updated_step:06d}.json.tmp'
+                paired_tmp.write_text(json.dumps(last_updated_sched_state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+                paired_tmp.replace(work / f'scheduler-state-{last_updated_step:06d}.json')
             latest_path.write_text(json.dumps({
                 'mode': 'online_grpo',
                 'base_model': args.base_model,

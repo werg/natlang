@@ -589,3 +589,45 @@ test('stochastic variational/retrieval JIT forwards sampling params, bypasses ca
   assert.equal(boundEvents[1].variational_rollout?.entries?.[0]?.record_id, 'rec_2');
   assert.equal(boundEvents[0].sample_seed, posted[0].sample_seed);
 });
+
+test('CompiledSiteCache honors kbGeneration, TTL expiry, and KB reload invalidation', async () => {
+  // 1. kbGeneration distinguishes provenance keys & TTL expires stale entries
+  const cache = new CompiledSiteCache(16, 100);
+  const baseProv = { siteId: 's1', headerSha: 'h1', compilerSha: 'c1', policySha: 'p1', kbGeneration: 'gen1' };
+  cache.put({ tier: '1', provenance: baseProv, adapterId: 'a1', nativeStateId: 'n1', createdAtMs: 1000 });
+  assert.equal(cache.get(baseProv, 1050)?.adapterId, 'a1');
+  assert.equal(cache.get({ ...baseProv, kbGeneration: 'gen2' }, 1050), undefined);
+  assert.equal(cache.get(baseProv, 1150), undefined, 'TTL expiry must evict stale pre-reload entry');
+
+  // 2. createHttpJitConfig auto-enables TTL when hasKb=true and invalidates cache when kbReloadCount changes
+  let reloadCount = 0;
+  let calls = 0;
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith('/health')) {
+      return new Response(JSON.stringify({
+        ok: true, compilerSha: 'csha', policySha: 'psha', hasKb: true, kbGeneration: 'g0', kbReloadCount: 0,
+      }), { status: 200 });
+    }
+    calls += 1;
+    return new Response(JSON.stringify({
+      adapterId: `ad_${calls}`, nativeStateId: `ns_${calls}`, kbGeneration: `g${reloadCount}`, kbReloadCount: reloadCount,
+    }), { status: 200 });
+  };
+  const cfg = await createHttpJitConfig('http://127.0.0.1:9999', { fetchImpl: fakeFetch, cacheTtlMs: 5000 });
+  cfg.cache.put({
+    tier: '1',
+    provenance: { siteId: 'old', headerSha: 'oh', compilerSha: 'csha', policySha: 'psha' },
+    adapterId: 'old_ad',
+    nativeStateId: 'old_ns',
+    createdAtMs: Date.now(),
+  });
+  assert.equal(cfg.cache.size, 1);
+  // First compile at reloadCount=0 keeps existing cache entry
+  await cfg.compile({ siteId: 's1', resolvedHeaderText: 'hdr' });
+  assert.equal(cfg.cache.size, 1);
+  // Server reloads KB (reloadCount -> 1) -> onKbMeta invalidates pre-reload cache entries!
+  reloadCount = 1;
+  await cfg.compile({ siteId: 's2', resolvedHeaderText: 'hdr2' });
+  assert.equal(cfg.cache.size, 0, 'KB reload bump must invalidate stale cached artifacts');
+});
+

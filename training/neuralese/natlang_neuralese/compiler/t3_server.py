@@ -71,6 +71,12 @@ class CompiledSiteService:
             _sqlite_data_version(compiler.scoped_kb)
             if compiler.scoped_kb is not None else None
         )
+        self._last_kb_generation = None
+        if compiler.scoped_kb is not None and hasattr(compiler.scoped_kb, 'provenance'):
+            try:
+                self._last_kb_generation = compiler.scoped_kb.provenance().get('generation')
+            except Exception:
+                self._last_kb_generation = None
 
     def _reopen_scoped_kb(self, kb):
         from .hkb_bridge import ScopedExperienceKB
@@ -101,6 +107,10 @@ class CompiledSiteService:
         self.compiler._cache.clear()
         self._owner_kb_stamp = _sqlite_file_stamp(path)
         self._owner_kb_data_version = _sqlite_data_version(new_kb)
+        try:
+            self._last_kb_generation = new_kb.provenance().get('generation')
+        except Exception:
+            pass
         self._kb_reload_count += 1
         return True
 
@@ -108,10 +118,15 @@ class CompiledSiteService:
         """Dedicated single worker thread owning its own readonly ``ScopedExperienceKB`` and/or
         ``SeedKnowledgeBase`` SQLite connections so multi-threaded HTTP servers (`ThreadingHTTPServer` /
         `serve/http.py`) never violate SQLite's thread affinity while keeping the KB in-RAM index warm
-        and automatically reloading whenever ``train_kb_only_rl.py`` updates the SQLite file on disk."""
+        and automatically reloading whenever ``train_kb_only_rl.py`` updates the SQLite file on disk.
+
+        Synchronizes startup BEFORE registering the queue so any SQLite open error fails immediately
+        instead of hanging callers on an unserviced queue."""
         with self._worker_lock:
-            if self._worker_queue is not None:
+            if self._worker_queue is not None and self._worker_thread is not None and self._worker_thread.is_alive():
                 return self._worker_queue
+            self._worker_queue = None
+            self._worker_thread = None
             kb = self.compiler.scoped_kb
             kb_spec = (
                 (kb.kb.path, kb.admission, kb.key_dim, kb.value_dim, kb.kb.index_kind, bool(getattr(kb.kb, 'immutable', False)))
@@ -123,6 +138,8 @@ class CompiledSiteService:
                 if skb is not None else None
             )
             q: queue.Queue = queue.Queue()
+            startup_evt = threading.Event()
+            startup_err: list[BaseException] = []
 
             def loop():
                 from .hkb_bridge import ScopedExperienceKB, SeedKnowledgeBase
@@ -131,19 +148,35 @@ class CompiledSiteService:
                 worker_stamp = None
                 worker_dv = None
                 worker_seq = self._kb_reload_seq
-                if kb_spec is not None:
-                    path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
-                    thread_kb = ScopedExperienceKB(
-                        path, admission=admission, key_dim=key_dim, value_dim=value_dim,
-                        index=index_kind, readonly=True, immutable=immutable,
-                    )
-                    worker_stamp = _sqlite_file_stamp(Path(path))
-                    worker_dv = _sqlite_data_version(thread_kb)
-                if seed_spec is not None:
-                    s_path, s_scopes, s_kd, s_vd, s_idx = seed_spec
-                    thread_seed_kb = SeedKnowledgeBase(
-                        s_path, scopes=s_scopes, key_dim=s_kd, value_dim=s_vd, index=s_idx,
-                    )
+                try:
+                    if kb_spec is not None:
+                        path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
+                        thread_kb = ScopedExperienceKB(
+                            path, admission=admission, key_dim=key_dim, value_dim=value_dim,
+                            index=index_kind, readonly=True, immutable=immutable,
+                        )
+                        worker_stamp = _sqlite_file_stamp(Path(path))
+                        worker_dv = _sqlite_data_version(thread_kb)
+                    if seed_spec is not None:
+                        s_path, s_scopes, s_kd, s_vd, s_idx = seed_spec
+                        thread_seed_kb = SeedKnowledgeBase(
+                            s_path, scopes=s_scopes, key_dim=s_kd, value_dim=s_vd, index=s_idx,
+                        )
+                except BaseException as exc:
+                    if thread_kb is not None:
+                        try:
+                            thread_kb.close()
+                        except Exception:
+                            pass
+                    if thread_seed_kb is not None:
+                        try:
+                            thread_seed_kb.close()
+                        except Exception:
+                            pass
+                    startup_err.append(exc)
+                    startup_evt.set()
+                    return
+                startup_evt.set()
                 try:
                     while True:
                         item = q.get()
@@ -168,8 +201,13 @@ class CompiledSiteService:
                                         worker_seq = self._kb_reload_seq
                                         self.compiler._cache.clear()
                                         self._kb_reload_count += 1
+                                        try:
+                                            self._last_kb_generation = thread_kb.provenance().get('generation')
+                                        except Exception:
+                                            pass
                                         reloaded = True
                                         kb_gen = thread_kb.provenance().get('generation')
+                                        self._last_kb_generation = kb_gen
                                 fut.set_result({
                                     'ok': True,
                                     'reloaded': reloaded,
@@ -201,6 +239,10 @@ class CompiledSiteService:
                                         worker_seq = self._kb_reload_seq
                                         self.compiler._cache.clear()
                                         self._kb_reload_count += 1
+                                        try:
+                                            self._last_kb_generation = thread_kb.provenance().get('generation')
+                                        except Exception:
+                                            pass
                                 orig_kb = self.compiler.scoped_kb
                                 orig_seed_kb = self.compiler.seed_kb
                                 if thread_kb is not None:
@@ -216,6 +258,21 @@ class CompiledSiteService:
                         except BaseException as exc:
                             fut.set_exception(exc)
                 finally:
+                    with self._worker_lock:
+                        if self._worker_queue is q:
+                            self._worker_queue = None
+                            self._worker_thread = None
+                    # Drain any remaining queued requests so no caller can hang on an exited worker.
+                    while True:
+                        try:
+                            leftover = q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if leftover is None:
+                            continue
+                        lfut = leftover[-1]
+                        if isinstance(lfut, Future) and not lfut.done():
+                            lfut.set_exception(RuntimeError('T3 KB worker thread exited before completing request'))
                     if thread_kb is not None:
                         thread_kb.close()
                     if thread_seed_kb is not None:
@@ -223,6 +280,12 @@ class CompiledSiteService:
 
             thread = threading.Thread(target=loop, name='t3-compile-kb-worker', daemon=True)
             thread.start()
+            if not startup_evt.wait(timeout=30.0):
+                raise RuntimeError('T3 KB worker startup timed out after 30s')
+            if startup_err:
+                raise RuntimeError(f'T3 KB worker startup failed: {startup_err[0]}') from startup_err[0]
+            if not thread.is_alive():
+                raise RuntimeError('T3 KB worker exited immediately after startup')
             self._worker_queue = q
             self._worker_thread = thread
             return q
@@ -332,6 +395,39 @@ class CompiledSiteService:
         head = CompiledSiteHead(config).to(target_device)
         head.load_state_dict(saved['head'])
         head.eval()
+        # Reconstruct experience writer automatically from T2 checkpoint when not passed explicitly
+        # (fixes live support_traces conditioning on serve_native_checkpoint.py & standalone T3 servers).
+        if writer is None and saved.get('writer') is not None:
+            w_backend = str(saved.get('writer_backend') or 'embed')
+            if w_backend == 'embed':
+                from .live_kb_writer import LiveExperienceWriter, _engine_embedding_weight
+                emb_dim = int(_engine_embedding_weight(engine).shape[-1])
+                w_sd = saved['writer']
+                w_hidden = int(w_sd['in_proj.weight'].shape[0]) if 'in_proj.weight' in w_sd else 256
+                writer = LiveExperienceWriter(
+                    emb_dim,
+                    value_dim=config.value_dim,
+                    key_dim=config.key_dim,
+                    num_heads=config.num_heads,
+                    hidden_dim=w_hidden,
+                    variational=bool(getattr(config, 'variational_kb', False)),
+                ).to(target_device)
+                writer.load_state_dict(w_sd, strict=False)
+                writer.eval()
+            elif w_backend == 'pplx':
+                pplx_rev = saved.get('pplx_revision')
+                if pplx_rev:
+                    from .live_kb_writer import PplxWarmstartWriter
+                    writer = PplxWarmstartWriter.from_warmstart(
+                        revision=str(pplx_rev),
+                        warmstart_dir=None,
+                        value_dim=config.value_dim,
+                        key_dim=config.key_dim,
+                        num_heads=config.num_heads,
+                        variational=bool(getattr(config, 'variational_kb', False)),
+                    ).to(target_device)
+                    writer.load_state_dict(saved['writer'], strict=False)
+                    writer.eval()
         resolved_policy_sha = (
             str(policy_sha) if policy_sha
             else (getattr(engine, 'checkpoint_sha256', None)
@@ -356,10 +452,12 @@ class CompiledSiteService:
             'mode': 'mode-p',
             'compilerSha': self.compiler_sha,
             'policySha': self.policy_sha,
-            'hasBasis': self.compiler.basis_module is not None,
+            'hasBasis': getattr(self.compiler, 'basis_module', None) is not None,
+            'hasWriter': getattr(self.compiler, 'writer', None) is not None,
             'hasKb': (self.compiler.scoped_kb is not None or self.compiler.seed_kb is not None),
             'hasScopedKb': self.compiler.scoped_kb is not None,
             'hasSeedKb': self.compiler.seed_kb is not None,
+            'kbGeneration': self._last_kb_generation,
             'variationalKb': bool(getattr(self.compiler.head.config, 'variational_kb', False)),
             'kbReloadCount': int(self._kb_reload_count),
         }
@@ -461,6 +559,8 @@ class CompiledSiteService:
             'nativeStateId': native_state_id,
             'cacheKey': compiled.get('cacheKey'),
             'kbHits': compiled.get('kbHits', 0),
+            'kbGeneration': (compiled.get('provenance') or {}).get('kb_generation'),
+            'kbReloadCount': int(self._kb_reload_count),
             'supportTracesUsed': compiled.get('supportTracesUsed', 0),
             'releaseDir': compiled.get('releaseDir'),
             'mode': 'mode-p',
