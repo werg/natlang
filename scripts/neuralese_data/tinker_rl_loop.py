@@ -1209,6 +1209,57 @@ def run_librarian_kb_group(
 # --------------------------------------------------------------------------- Real Natlang Task Execution
 
 
+def is_memetic_world_task(task_row: Mapping[str, Any]) -> bool:
+    """Return True if ``task_row`` is a ``memetic_improve`` task requiring a bound ``memetic-spec.json``."""
+    sem = task_row.get('semantics')
+    world = sem.get('world') if isinstance(sem, Mapping) else None
+    return isinstance(world, Mapping) and str(world.get('kind') or '').strip() == 'memetic'
+
+
+def bind_memetic_task_row(
+    task_row: Mapping[str, Any],
+    directory: Path,
+    *,
+    endpoint: str,
+    sampling_config: Path,
+    case_seconds: int = 600,
+    layout: str = 'staged',
+) -> dict[str, Any]:
+    """Bind a ``memetic_improve`` row's episode spec into ``directory`` (mirrors ``grpo.py:_bind_memetic``).
+
+    Raw memetic rows in ``cases.jsonl`` leave ``out``, ``endpoint``, ``runtime``, and ``sampling_config`` unset
+    (``None``); running them unbound crashes ``memetic_workspace`` on ``Path(None)`` before a single model call.
+    """
+    import copy
+    import hashlib
+    from natlang_neuralese.rl.memetic_workspace import bind_layout
+
+    if not endpoint or not str(endpoint).strip():
+        raise ValueError(
+            'Memetic counterfactual_lift tasks require a native-state endpoint '
+            '(--kb-consumer-endpoint or --worker-endpoint) for memetic_workspace.guidance_binding.'
+        )
+    row = copy.deepcopy(dict(task_row))
+    world = dict(row['semantics']['world'])
+    spec_src = Path(world['task'])
+    spec = json.loads(spec_src.read_text(encoding='utf-8'))
+    spec.update(
+        out=str(directory / 'memetic'),
+        endpoint=str(endpoint).rstrip('/'),
+        runtime=str(REPO / 'ts-host'),
+        sampling_config=str(sampling_config),
+    )
+    if spec.get('budget') and spec.get('eval'):
+        seconds = max(int(case_seconds or 0), int(world.get('case_seconds') or 0))
+        spec = bind_layout(spec, episode_seconds=seconds, layout=str(layout))
+    spec_path = directory / 'memetic-spec.json'
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False, sort_keys=True) + '\n', encoding='utf-8')
+    world['task'] = str(spec_path)
+    world['spec_sha256'] = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    row['semantics']['world'] = world
+    return row
+
+
 def run_task_group(
     task_row: Mapping[str, Any],
     *,
@@ -1260,7 +1311,24 @@ def run_task_group(
 
     gdir = work_dir / 'groups' / group_id
     gdir.mkdir(parents=True, exist_ok=True)
-    (gdir / 'cases.jsonl').write_text(json.dumps(dict(task_row)) + '\n', encoding='utf-8')
+    chat_cfg_path = gdir / 'chat-config.json'
+    chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
+    prepared_row: Mapping[str, Any] = task_row
+    if is_memetic_world_task(task_row):
+        memetic_endpoint = kb_consumer_endpoint or proxy.worker_endpoint
+        if not memetic_endpoint:
+            raise ValueError(
+                'Memetic counterfactual_lift tasks require a native-state endpoint '
+                '(--kb-consumer-endpoint or --worker-endpoint) for memetic_workspace.guidance_binding.'
+            )
+        prepared_row = bind_memetic_task_row(
+            task_row,
+            gdir,
+            endpoint=memetic_endpoint,
+            sampling_config=chat_cfg_path,
+            case_seconds=int(case_seconds),
+        )
+    (gdir / 'cases.jsonl').write_text(json.dumps(dict(prepared_row)) + '\n', encoding='utf-8')
     task_rollouts.prepare(SimpleNamespace(
         cases=gdir / 'cases.jsonl',
         out=gdir,
@@ -1278,10 +1346,9 @@ def run_task_group(
     ))
     entries = list(read_jsonl(gdir / 'queue.jsonl'))[:int(group_size)]
     (gdir / 'queue.jsonl').write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries), encoding='utf-8')
-    chat_cfg_path = gdir / 'chat-config.json'
-    chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
 
     delegate_children = (rubric_kind == 'delegation_steering') and bool(proxy.worker_endpoint)
+    sub_env = {**os.environ, 'NATLANG_MEMETIC_PYTHON': sys.executable}
 
     def _run_one(entry: dict[str, Any]) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
@@ -1306,7 +1373,9 @@ def run_task_group(
             '--chat-request-config', str(chat_cfg_path),
         ]
         with lfile.open('w', encoding='utf-8') as log_fh:
-            proc = subprocess.run(cmd, cwd=str(REPO), stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 120)
+            proc = subprocess.run(
+                cmd, cwd=str(REPO), env=sub_env, stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 120,
+            )
         return entry['key'], int(proc.returncode)
 
     with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(entries)))) as pool:
@@ -1609,6 +1678,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     lib_extra = load_extra_rubric_tasks(args.librarian_tasks, excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 4)
 
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
+        if not (args.kb_consumer_endpoint or args.worker_endpoint):
+            raise ValueError(
+                '--include-memetic-tasks requires a native-state endpoint (--kb-consumer-endpoint or '
+                '--worker-endpoint) because memetic_workspace.guidance_binding writes native guidance states; '
+                'otherwise every memetic episode crashes at 0 turns. Omit --include-memetic-tasks or pass an endpoint.'
+            )
         import grpo as grpo_mod
 
         mem_path = grpo_mod.default_memetic_tasks()

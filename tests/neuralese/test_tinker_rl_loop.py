@@ -787,3 +787,59 @@ def test_rubric_batch_scheduler_state_dict_and_advance_prevent_resume_replay():
     assert step3_b != step1
 
 
+def test_memetic_task_row_binding_and_fail_fast_without_native_endpoint(tmp_path: Path):
+    """Memetic tasks must bind out/endpoint/runtime/sampling_config/spec_sha256 and fail fast without a native endpoint."""
+    raw_spec = tmp_path / 'raw-memetic-spec.json'
+    raw_spec.write_text(json.dumps({
+        'schema': 'natlang.memetic-episode/1',
+        'program': {'id': 'prog-1'},
+        'out': None,
+        'endpoint': None,
+        'runtime': None,
+        'sampling_config': None,
+        'budget': {'evaluations': 2},
+        'eval': {'samples': 2, 'case_seconds': 180, 'max_model_requests': 20, 'max_turns': 20, 'seed_base': 1},
+    }), encoding='utf-8')
+    mem_row = {
+        'id': 'memetic:demo@1234',
+        'family': 'memetic_improve',
+        'semantics': {'world': {'kind': 'memetic', 'task': str(raw_spec), 'case_seconds': 300}},
+    }
+    assert trl.is_memetic_world_task(mem_row)
+
+    # Binding rewrites memetic-spec.json inside gdir with exact sha256 and non-null paths
+    gdir = tmp_path / 'g1'
+    gdir.mkdir()
+    cfg = gdir / 'chat-config.json'
+    cfg.write_text('{"top_p": 0.95}\n', encoding='utf-8')
+    bound = trl.bind_memetic_task_row(
+        mem_row, gdir, endpoint='http://127.0.0.1:8123/', sampling_config=cfg, case_seconds=360,
+    )
+    bound_spec_path = Path(bound['semantics']['world']['task'])
+    assert bound_spec_path == gdir / 'memetic-spec.json'
+    assert bound_spec_path.is_file()
+    spec_data = json.loads(bound_spec_path.read_text(encoding='utf-8'))
+    assert spec_data['out'] == str(gdir / 'memetic')
+    assert spec_data['endpoint'] == 'http://127.0.0.1:8123'
+    assert spec_data['runtime'].endswith('ts-host')
+    assert spec_data['sampling_config'] == str(cfg)
+    assert len(bound['semantics']['world']['spec_sha256']) == 64
+
+    # Missing native-state endpoint fails fast instead of silently crashing every episode at 0 turns
+    class _NoWorkerProxy:
+        worker_endpoint = None
+        port = 9999
+
+    with pytest.raises(ValueError, match='native-state endpoint'):
+        trl.run_task_group(
+            mem_row,
+            group_id='g-fail',
+            group_size=2,
+            work_dir=tmp_path,
+            proxy=_NoWorkerProxy(),  # type: ignore[arg-type]
+            step=1,
+            rubric_kind='counterfactual_lift',
+        )
+
+
+
