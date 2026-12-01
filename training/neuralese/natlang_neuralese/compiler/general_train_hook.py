@@ -41,7 +41,7 @@ def detect_header_token_span(
     tokenizer: Any,
     *,
     min_header_tokens: int = 8,
-    search_limit: int = 4096,
+    search_limit: int = 16384,
 ) -> tuple[int, int] | None:
     """Locate ``(start_tok, end_tok)`` of ``You are inside this call: ...`` up to ``HEADER_STOPS`` in ``token_ids``.
 

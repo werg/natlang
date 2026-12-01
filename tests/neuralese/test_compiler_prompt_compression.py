@@ -511,3 +511,30 @@ def test_per_call_live_jit_passes_support_traces_to_compile_release(tmp_path: Pa
     assert res_no_sup['cacheKey'] != res_with_sup['cacheKey']
     assert res_no_sup['adapterId'] != res_with_sup['adapterId']
 
+
+def test_detect_header_token_span_handles_long_full_natlang_system_prompt():
+    """Full Natlang system prompts + tool schemas exceed 4096 tokens; header detection must reach past 4096."""
+    from natlang_neuralese.compiler.general_train_hook import HEADER_OPEN, HEADER_STOPS, detect_header_token_span
+
+    class _WordTok:
+        def __init__(self):
+            self.vocab: dict[str, int] = {}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            out = []
+            for ch in text:
+                if ch not in self.vocab:
+                    self.vocab[ch] = len(self.vocab) + 1
+                out.append(self.vocab[ch])
+            return out
+
+    tok = _WordTok()
+    prefix = [999] * 4300  # simulates >4096-token full Natlang system prompt + tool schemas
+    body = tok.encode(f'{HEADER_OPEN} f(x: string): string\nInstructions: Return x.{HEADER_STOPS[0]} x.')
+    span = detect_header_token_span(prefix + body, tok)
+    assert span is not None
+    start, end = span
+    assert start == 4300
+    assert end > start + 20
+
+
