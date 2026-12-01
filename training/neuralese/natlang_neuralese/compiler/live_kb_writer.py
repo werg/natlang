@@ -37,7 +37,8 @@ class LiveExperienceWriter(nn.Module):
         num_heads: int = 4,
         hidden_dim: int = 256,
         variational: bool = True,
-        init_log_sigma: float = -2.0,
+        init_log_sigma: float = -1.4,
+        max_log_sigma: float = -0.5,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
@@ -46,6 +47,7 @@ class LiveExperienceWriter(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.variational = bool(variational)
         self.init_log_sigma = float(init_log_sigma)
+        self.max_log_sigma = float(max_log_sigma)
 
         self.in_norm = nn.LayerNorm(self.embed_dim)
         self.in_proj = nn.Linear(self.embed_dim, self.hidden_dim)
@@ -102,7 +104,7 @@ class LiveExperienceWriter(nn.Module):
         k = F.normalize(self.key_head(h), dim=-1)
         mu = rms_normalize_slots(self.value_head(hn))
         if self.log_sigma_head is not None:
-            log_sigma = clamp_log_sigma(self.log_sigma_head(hn))
+            log_sigma = clamp_log_sigma(self.log_sigma_head(hn), max_log_sigma=self.max_log_sigma)
         else:
             log_sigma = torch.full_like(mu, self.init_log_sigma)
         return mu, log_sigma, k
@@ -163,6 +165,9 @@ class LiveExperienceWriter(nn.Module):
     def fresh_parameters(self) -> list[nn.Parameter]:
         return list(self.parameters())
 
+    def sigma_parameters(self) -> list[nn.Parameter]:
+        return list(self.log_sigma_head.parameters()) if self.log_sigma_head is not None else []
+
 
 class PplxWarmstartWriter(nn.Module):
     """Production Live-KB writer wrapping hindsight-kb's ``PPLXBlockEncoder`` (`pplx-embed-v2-late-0.6b`)
@@ -171,6 +176,7 @@ class PplxWarmstartWriter(nn.Module):
     Exposes exact dual-LR parameter groups:
     - ``warm_parameters()``: warm-started ``H_key``/backbone & ``Q`` parameters (trained at ``warm_lr = 2e-5``).
     - ``fresh_parameters()``: ``writer.value_head`` (re-fit for LFM3-1.7B at ``lr = 2e-4``) + FP32 slot pooler.
+    - ``sigma_parameters()``: ``log_sigma_head`` (subset of fresh, split to ``0.1 * lr`` in ``run_t2``).
     """
 
     def __init__(
@@ -181,7 +187,8 @@ class PplxWarmstartWriter(nn.Module):
         value_dim: int = 256,
         key_dim: int = 128,
         variational: bool = True,
-        init_log_sigma: float = -2.0,
+        init_log_sigma: float = -1.4,
+        max_log_sigma: float = -0.5,
     ):
         super().__init__()
         self.writer_encoder = writer_encoder
@@ -190,6 +197,7 @@ class PplxWarmstartWriter(nn.Module):
         self.key_dim = int(key_dim)
         self.variational = bool(variational)
         self.init_log_sigma = float(init_log_sigma)
+        self.max_log_sigma = float(max_log_sigma)
         # Lightweight FP32 learned attention pooler (zero-init residual over L2-norm salience so step 0 preserves
         # 000000002's sharp trained block keys rather than washing them out with a random query vector).
         self.pool_query = nn.Parameter(torch.zeros(1, self.key_dim, dtype=torch.float32))
@@ -215,7 +223,8 @@ class PplxWarmstartWriter(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         use_hf_kernels: bool | None = None,
         variational: bool = True,
-        init_log_sigma: float = -2.0,
+        init_log_sigma: float = -1.4,
+        max_log_sigma: float = -0.5,
     ) -> 'PplxWarmstartWriter':
         """``use_hf_kernels`` (default: on for CUDA): hindsight-kb's differentiable FLA / causal-conv / Liger kernels for
         the Qwen3.5 backbone, the configuration 000000002 was trained with (configs/joint-colab.json); without them
@@ -266,7 +275,7 @@ class PplxWarmstartWriter(nn.Module):
             raise ValueError(f'pplx key projection is {projection.out_features}-d; the compiled-site config needs key_dim={key_dim}')
         inst = cls(
             writer_enc, query_enc, value_dim=value_dim, key_dim=key_dim,
-            variational=variational, init_log_sigma=init_log_sigma,
+            variational=variational, init_log_sigma=init_log_sigma, max_log_sigma=max_log_sigma,
         )
         inst.warmstart = None if warmstart_dir is None else _warmstart_manifest(Path(warmstart_dir), writer_path, query_path)
         inst.pool_query.data = inst.pool_query.data.to(device)
@@ -346,7 +355,7 @@ class PplxWarmstartWriter(nn.Module):
         from .variational_kb import clamp_log_sigma
         vf = values.float()
         if self.log_sigma_head is not None:
-            return clamp_log_sigma(self.log_sigma_head(vf))
+            return clamp_log_sigma(self.log_sigma_head(vf), max_log_sigma=self.max_log_sigma)
         return torch.full_like(vf, self.init_log_sigma)
 
     def encode_experience_blocks_distribution(
@@ -380,6 +389,10 @@ class PplxWarmstartWriter(nn.Module):
         """Warm-started 000000002 ``H_key``/backbone & ``Q`` parameters trained at ``warm_lr`` (2e-5)."""
         fresh_ids = {id(p) for p in self.fresh_parameters()}
         return [p for p in self.parameters() if id(p) not in fresh_ids]
+
+    def sigma_parameters(self) -> list[nn.Parameter]:
+        """Variational ``log_sigma_head`` parameters (trained at ``0.1 * lr`` so sigma cannot outrun ``value_head``)."""
+        return list(self.log_sigma_head.parameters()) if self.log_sigma_head is not None else []
 
 def _warmstart_manifest(root, writer_path, query_path) -> dict:
     """What the warm start loaded: the extractor's manifest (when present) and the loaded files' SHA-256."""
@@ -463,6 +476,40 @@ class KbIndex:
         return [peers[i] for i in order]
 
 
+def kb_key_nce_loss(
+    q_blocks: torch.Tensor,
+    k_pos: torch.Tensor,
+    k_neg: torch.Tensor,
+    *,
+    temperature: float = 0.1,
+    pos_weights: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Multi-positive contrastive InfoNCE key alignment loss over multi-block MaxSim similarities.
+
+    Trains ``query_Q`` and ``writer_H`` keys directly with dense gradients so positive KB peers (or privileged
+    context slots) separate sharply from unrelated distractors instead of relying solely on weak softplus gate grad.
+    Returns None when either ``k_pos`` or ``k_neg`` is empty.
+    """
+    if q_blocks is None or k_pos is None or k_neg is None:
+        return None
+    if int(q_blocks.shape[0]) == 0 or int(k_pos.shape[0]) == 0 or int(k_neg.shape[0]) == 0:
+        return None
+    q_n = F.normalize(q_blocks.float().reshape(-1, q_blocks.shape[-1]), dim=-1)
+    kp_n = F.normalize(k_pos.float().reshape(-1, k_pos.shape[-1]), dim=-1)
+    kn_n = F.normalize(k_neg.float().reshape(-1, k_neg.shape[-1]), dim=-1)
+    pos_sims = (kp_n @ q_n.T).max(dim=-1).values  # [M_pos]
+    neg_sims = (kn_n @ q_n.T).max(dim=-1).values  # [M_neg]
+    tau = max(1e-3, float(temperature))
+    # For each positive slot i, contrast pos_sims[i] against all neg_sims: [M_pos, 1 + M_neg]
+    logits = torch.cat([pos_sims.unsqueeze(1), neg_sims.unsqueeze(0).expand(pos_sims.shape[0], -1)], dim=1) / tau
+    per_pos = -F.log_softmax(logits, dim=-1)[:, 0]
+    if pos_weights is not None:
+        w = pos_weights.detach().to(device=per_pos.device, dtype=torch.float32).reshape(-1).clamp_min(0.0)
+        if w.shape[0] == per_pos.shape[0] and float(w.sum().item()) > 0.0:
+            return (per_pos * w).sum() / w.sum()
+    return per_pos.mean()
+
+
 def build_live_kb_slots(
     engine,
     writer: LiveExperienceWriter,
@@ -473,12 +520,13 @@ def build_live_kb_slots(
     k_neg: int = 2,
     max_slots_per_peer: int = 4,
     temperature: float = 0.25,
-    sim_threshold: float = -0.25,
+    sim_threshold: float = 0.15,
     null_restraint: bool = False,
     rng=None,
     index: KbIndex | None = None,
     neg_grad: bool = True,
     chosen: list | None = None,
+    use_row_kb_experience: bool = True,
 ):
     """Live-KB multi-block slots ``(z_kb [1, M, Dv], k_kb [1, M, Dk], w_kb [1, M], valid [1, M])`` for one row.
 
@@ -492,17 +540,22 @@ def build_live_kb_slots(
     related = [p for p in usable if related_peer(p, row)]
     unrelated = [p for p in usable if not related_peer(p, row)]
     pick = (lambda pool, k: rng.sample(pool, min(k, len(pool)))) if rng is not None else (lambda pool, k: pool[:k])
-    pos_rows = [] if null_restraint else pick(related, k_pos)
-    if not null_restraint and index is not None and len(pos_rows) < k_pos:
-        pos_rows += index.nearest(q_blocks, unrelated, k_pos - len(pos_rows))
+    row_priv_text = (str(row.get('kb_experience_text') or '').strip() if (use_row_kb_experience and not null_restraint) else '')
+    peer_k_pos = max(0, int(k_pos) - (1 if row_priv_text else 0))
+    pos_rows = [] if null_restraint else pick(related, peer_k_pos)
+    if not null_restraint and index is not None and len(pos_rows) < peer_k_pos:
+        pos_rows += index.nearest(q_blocks, unrelated, peer_k_pos - len(pos_rows))
     taken = {p['key'] for p in pos_rows}
     neg_rows = pick([p for p in unrelated if p['key'] not in taken], k_neg)
     if chosen is not None:
+        if row_priv_text:
+            chosen.append(f"priv:{row.get('key', '')}")
         chosen.extend(p['key'] for p in [*pos_rows, *neg_rows])
     z_parts, k_parts = [], []
-    if pos_rows:
+    pos_texts = ([row_priv_text] if row_priv_text else []) + [p['experience_text'] for p in pos_rows]
+    if pos_texts:
         for ks, vs in writer.encode_experience_blocks(
-            engine, [p['experience_text'] for p in pos_rows], max_slots=int(max_slots_per_peer),
+            engine, pos_texts, max_slots=int(max_slots_per_peer),
         ):
             k_parts.append(ks)
             z_parts.append(vs)
@@ -535,19 +588,22 @@ def build_live_kb_slots_variational(
     k_neg: int = 2,
     max_slots_per_peer: int = 4,
     temperature: float = 0.25,
-    sim_threshold: float = -0.25,
+    sim_threshold: float = 0.15,
     null_restraint: bool = False,
     rng=None,
     index: KbIndex | None = None,
     neg_grad: bool = True,
     chosen: list | None = None,
     sample: bool | None = None,
-    prior_sigma: float = 1.0,
-    free_bits: float = 0.5,
+    prior_sigma: float = 0.25,
+    free_bits: float = 0.1,
+    max_log_sigma: float | None = None,
     stochastic_retrieval: bool = False,
+    use_row_kb_experience: bool = True,
 ):
     """Variational Live-KB multi-block slots returning a dict with:
-    ``z_kb``, ``mu_kb``, ``log_sigma_kb``, ``k_kb``, ``w_kb``, ``kb_valid``, ``kl_loss``, ``log_q``, ``ret_log_p``.
+    ``z_kb``, ``mu_kb``, ``log_sigma_kb``, ``k_kb``, ``w_kb``, ``kb_valid``, ``kl_loss``, ``log_q``, ``ret_log_p``,
+    plus ``q_blocks``, ``k_pos``, ``k_neg`` for contrastive InfoNCE key alignment.
 
     Samples ``z_kb = mu + sigma * eps`` when ``sample`` is True (defaults to ``writer.training``), and returns the
     deterministic mean ``mu`` during eval/serving while still supplying ``log_sigma_kb`` for precision gating.
@@ -556,6 +612,7 @@ def build_live_kb_slots_variational(
 
     device = writer.pool_query.device
     do_sample = bool(writer.training) if sample is None else bool(sample)
+    eff_max_ls = float(getattr(writer, 'max_log_sigma', -0.5)) if max_log_sigma is None else float(max_log_sigma)
     query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
     q_blocks = writer.encode_query_blocks(engine, [query_text])[0]  # [M_q, Dk]
     usable = [p for p in peer_pool if p.get('experience_text') and not _shares_closure(p, row)]
@@ -564,9 +621,11 @@ def build_live_kb_slots_variational(
     pick = (lambda pool, k: rng.sample(pool, min(k, len(pool)))) if rng is not None else (lambda pool, k: pool[:k])
     ret_log_p = torch.zeros((), dtype=torch.float32, device=device)
 
-    pos_rows = [] if null_restraint else pick(related, k_pos)
-    if not null_restraint and index is not None and len(pos_rows) < k_pos:
-        need = k_pos - len(pos_rows)
+    row_priv_text = (str(row.get('kb_experience_text') or '').strip() if (use_row_kb_experience and not null_restraint) else '')
+    peer_k_pos = max(0, int(k_pos) - (1 if row_priv_text else 0))
+    pos_rows = [] if null_restraint else pick(related, peer_k_pos)
+    if not null_restraint and index is not None and len(pos_rows) < peer_k_pos:
+        need = peer_k_pos - len(pos_rows)
         if stochastic_retrieval and unrelated:
             cands = [p for p in unrelated if p['key'] in index.keys]
             if cands:
@@ -583,14 +642,19 @@ def build_live_kb_slots_variational(
     taken = {p['key'] for p in pos_rows}
     neg_rows = pick([p for p in unrelated if p['key'] not in taken], k_neg)
     if chosen is not None:
+        if row_priv_text:
+            chosen.append(f"priv:{row.get('key', '')}")
         chosen.extend(p['key'] for p in [*pos_rows, *neg_rows])
 
     mu_parts, ls_parts, k_parts = [], [], []
-    if pos_rows:
+    k_pos_parts, k_neg_parts = [], []
+    pos_texts = ([row_priv_text] if row_priv_text else []) + [p['experience_text'] for p in pos_rows]
+    if pos_texts:
         for ks, mus, lss in writer.encode_experience_blocks_distribution(
-            engine, [p['experience_text'] for p in pos_rows], max_slots=int(max_slots_per_peer),
+            engine, pos_texts, max_slots=int(max_slots_per_peer),
         ):
             k_parts.append(ks)
+            k_pos_parts.append(ks)
             mu_parts.append(mus)
             ls_parts.append(lss)
     if neg_rows:
@@ -599,10 +663,12 @@ def build_live_kb_slots_variational(
                 engine, [p['experience_text'] for p in neg_rows], max_slots=int(max_slots_per_peer),
             ):
                 k_parts.append(ks)
+                k_neg_parts.append(ks)
                 mu_parts.append(mus)
                 ls_parts.append(lss)
     if not mu_parts:
         empty_z = torch.zeros((1, 0, writer.value_dim), device=device)
+        empty_k = torch.zeros((0, writer.key_dim), device=device)
         return {
             'z_kb': empty_z,
             'mu_kb': empty_z,
@@ -613,13 +679,19 @@ def build_live_kb_slots_variational(
             'kl_loss': torch.zeros((), dtype=torch.float32, device=device),
             'log_q': torch.zeros((1, 0), dtype=torch.float32, device=device),
             'ret_log_p': ret_log_p,
+            'q_blocks': q_blocks,
+            'k_pos': empty_k,
+            'k_neg': empty_k,
         }
     mu_all = torch.cat(mu_parts, dim=0).unsqueeze(0)     # [1, M, Dv]
     ls_all = torch.cat(ls_parts, dim=0).unsqueeze(0)     # [1, M, Dv]
     k_all = torch.cat(k_parts, dim=0).unsqueeze(0)       # [1, M, Dk]
-    z_all, _eps, log_q = reparameterize(mu_all, ls_all, sample=do_sample)
+    k_pos_t = torch.cat(k_pos_parts, dim=0) if k_pos_parts else torch.zeros((0, writer.key_dim), device=device)
+    k_neg_t = torch.cat(k_neg_parts, dim=0) if k_neg_parts else torch.zeros((0, writer.key_dim), device=device)
+    z_all, _eps, log_q = reparameterize(mu_all, ls_all, sample=do_sample, max_log_sigma=eff_max_ls)
     kl_loss = kl_divergence(
-        mu_all, ls_all, prior_sigma=prior_sigma, free_bits=free_bits, reduction='mean', dim_reduction='mean',
+        mu_all, ls_all, prior_sigma=prior_sigma, free_bits=free_bits,
+        max_log_sigma=eff_max_ls, reduction='mean', dim_reduction='mean', unit_rms_mu=True,
     )
     sims = torch.matmul(k_all, q_blocks.T.unsqueeze(0)).max(dim=-1).values
     w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, float(temperature)))
@@ -634,4 +706,7 @@ def build_live_kb_slots_variational(
         'kl_loss': kl_loss,
         'log_q': log_q,
         'ret_log_p': ret_log_p,
+        'q_blocks': q_blocks,
+        'k_pos': k_pos_t,
+        'k_neg': k_neg_t,
     }

@@ -436,7 +436,7 @@ class ScopedExperienceKB:
         null_mass: float = 0.1,
         device: torch.device | str = 'cpu',
         normalize: bool = False,
-        default_log_sigma: float = -2.0,
+        default_log_sigma: float = -1.4,
         return_meta: bool = False,
     ):
         """Variational Stage C retrieval: returns ``(mu_kb, k_kb, w_kb, valid, log_sigma_kb)``
@@ -845,13 +845,82 @@ class ScopedExperienceKB:
         return updated
 
 
+_SEED_KB_BOILERPLATE_PREFIXES = (
+    'You are executing a Natlang function call.',
+    'You are inside this call:',
+    'Instructions:',
+)
+_SEED_KB_BOILERPLATE_STOPS = (
+    '\n\nIn eval you can use',
+    '\n\nEval also has',
+)
+
+
+def strip_seed_kb_query_boilerplate(text: str) -> str:
+    """Strip Natlang call-wrapper boilerplate from query text before encoding against ``SeedKnowledgeBase``.
+
+    Without stripping ``You are inside this call:`` / ``Instructions:`` / eval-footer boilerplate, distinct
+    functions share a high-salience prefix and collapse onto ~22 boilerplate hubs in the 1M-record IVF index.
+    """
+    raw = str(text or '').strip()
+    if not raw:
+        return ''
+    s = raw
+    for stop in _SEED_KB_BOILERPLATE_STOPS:
+        idx = s.find(stop)
+        if idx > 0:
+            s = s[:idx].rstrip()
+    lines = []
+    for line in s.splitlines():
+        cur = line.strip()
+        lower = cur.lower()
+        for pref in _SEED_KB_BOILERPLATE_PREFIXES:
+            if lower.startswith(pref.lower()):
+                cur = cur[len(pref):].strip()
+                lower = cur.lower()
+        if cur:
+            lines.append(cur)
+    cleaned = '\n'.join(lines).strip()
+    return cleaned if cleaned else raw
+
+
+def seed_kb_sigma_from_support(
+    support: float,
+    *,
+    prior_sigma: float = 0.25,
+    support_scale: float = 2.0,
+    max_effective_support: float = 16.0,
+    hub_support_threshold: float = 64.0,
+    hub_idf_weight: float = 1.0,
+) -> float:
+    """Support-to-sigma mapping for ``SeedKnowledgeBase`` preventing boilerplate hub precision inversion.
+
+    - Moderate consolidation (``support`` in ``[1, max_effective_support]``) gently tightens ``sigma`` via mild
+      log-bounded confidence ``1 / sqrt(1 + log1p(min(support, max_effective_support)) / support_scale)``.
+    - Extreme-support hubs (``support > hub_support_threshold``, e.g. ``support=39,208`` generic boilerplate) get an
+      IDF-style sigma inflation so they never dominate specific episodic memories (``support=1``).
+    - Opt-out: pass ``max_effective_support=0.0, hub_support_threshold=0.0`` for legacy unbounded ``1/sqrt(1+sup/scale)``.
+    """
+    sup = max(0.0, float(support))
+    scale = max(1e-3, float(support_scale))
+    prior = max(1e-6, float(prior_sigma))
+    if float(max_effective_support) > 0.0:
+        sup_eff = min(sup, float(max_effective_support))
+        sigma = prior / math.sqrt(1.0 + math.log1p(sup_eff) / scale)
+    else:
+        sigma = prior / math.sqrt(1.0 + sup / scale)
+    if float(hub_support_threshold) > 0.0 and float(hub_idf_weight) > 0.0 and sup > float(hub_support_threshold):
+        hub_ratio = (sup - float(hub_support_threshold)) / max(1.0, float(hub_support_threshold))
+        sigma = sigma * math.sqrt(1.0 + float(hub_idf_weight) * math.log1p(hub_ratio))
+    return sigma
+
+
 class SeedKnowledgeBase:
     """Read-only wrapper over a pre-embedded ``000000002`` Hindsight-KB SQLite database (e.g., the 7.57 GB,
     1,020,503-record spatial ``knowledge.sqlite``).
 
     Queries its pre-built IVF/exact index in ``000000002``'s 128-d key space and returns pre-embedded 256-d value
-    vectors with empirical Bayesian uncertainty derived from each record's consolidation ``support`` count:
-      ``sigma(support) = prior_sigma / sqrt(1 + support / support_scale)``
+    vectors with capped, hub-penalized empirical Bayesian uncertainty (``seed_kb_sigma_from_support``).
     """
 
     def __init__(
@@ -889,8 +958,11 @@ class SeedKnowledgeBase:
         threshold: float = 0.0,
         null_mass: float = 0.1,
         device: torch.device | str = 'cpu',
-        prior_sigma: float = 1.0,
-        support_scale: float = 10.0,
+        prior_sigma: float = 0.25,
+        support_scale: float = 2.0,
+        max_effective_support: float = 16.0,
+        hub_support_threshold: float = 64.0,
+        hub_idf_weight: float = 1.0,
         rms_normalize: bool = True,
         return_ids: bool = False,
     ):
@@ -925,7 +997,7 @@ class SeedKnowledgeBase:
         k[0] = records.keys.float().to(device)
         w[0] = (records.weights.float() * records.valid).to(device)
         valid[0] = records.valid.to(device)
-        # Empirical Bayesian log_sigma from consolidation support count in SQLite
+        # Empirical Bayesian log_sigma from consolidation support count in SQLite (capped + IDF hub penalty)
         ids = records.ids[:n].tolist()
         placeholders = ','.join('?' for _ in ids)
         sup_map: dict[int, float] = {}
@@ -937,6 +1009,13 @@ class SeedKnowledgeBase:
             sup_map = {int(r[0]): max(0.0, float(r[1] or 0.0)) for r in rows}
         for i, rid in enumerate(ids):
             sup = sup_map.get(int(rid), 0.0)
-            sigma = float(prior_sigma) / math.sqrt(1.0 + sup / max(1e-3, float(support_scale)))
+            sigma = seed_kb_sigma_from_support(
+                sup,
+                prior_sigma=prior_sigma,
+                support_scale=support_scale,
+                max_effective_support=max_effective_support,
+                hub_support_threshold=hub_support_threshold,
+                hub_idf_weight=hub_idf_weight,
+            )
             ls[0, i] = clamp_log_sigma(torch.full((self.value_dim,), math.log(max(1e-6, sigma)), device=device))
         return (z, k, w, valid, ls, [int(rid) for rid in ids]) if return_ids else (z, k, w, valid, ls)

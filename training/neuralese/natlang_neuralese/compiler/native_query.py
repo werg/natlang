@@ -104,7 +104,7 @@ class NativeExperienceProjector(nn.Module):
         tap_source: str = 'state',
         tap_names: tuple[str, ...] = (),
         variational: bool = True,
-        init_log_sigma: float = -2.0,
+        init_log_sigma: float = -1.4,
     ):
         super().__init__()
         if not tap_dims or any(int(d) <= 0 for d in tap_dims):
@@ -194,23 +194,34 @@ def empirical_log_sigma_from_support(
     support: torch.Tensor,
     *,
     value_dim: int,
-    prior_sigma: float = 1.0,
-    support_scale: float = 10.0,
+    prior_sigma: float = 0.25,
+    support_scale: float = 2.0,
+    max_effective_support: float = 16.0,
+    hub_support_threshold: float = 64.0,
+    hub_idf_weight: float = 1.0,
     residual_abs: torch.Tensor | None = None,
     min_log_sigma: float = -6.0,
     max_log_sigma: float = 2.0,
 ) -> torch.Tensor:
     """Derive calibrated target ``log_sigma`` from ``000000002`` consolidation ``support`` counts (and optional
-    per-dimension prediction residual), matching ``SeedKnowledgeBase``'s empirical Bayesian uncertainty formula:
+    per-dimension prediction residual), matching ``SeedKnowledgeBase``'s capped + IDF-hub-penalized formula:
 
-      ``sigma_sup = prior_sigma / sqrt(1 + max(0, support) / support_scale)``
-      ``sigma = sqrt(sigma_sup^2 + residual_abs^2)`` (when ``residual_abs`` is provided)
+      - Moderate support ``[0, max_effective_support]`` gently tightens ``sigma`` via log-bounded confidence.
+      - Extreme-support boilerplate hubs (``support > hub_support_threshold``, e.g. ``support=39,208``) receive an
+        IDF-style variance inflation so generic hubs never get 2x higher precision than specific episodic memories.
     """
     from .variational_kb import clamp_log_sigma
     sup = support.detach().float().reshape(-1, 1).clamp_min(0.0)
     scale = max(1e-3, float(support_scale))
     prior = max(1e-6, float(prior_sigma))
-    var = (prior * prior) / (1.0 + sup / scale)
+    if float(max_effective_support) > 0.0:
+        sup_eff = sup.clamp_max(float(max_effective_support))
+        var = (prior * prior) / (1.0 + torch.log1p(sup_eff) / scale)
+    else:
+        var = (prior * prior) / (1.0 + sup / scale)
+    if float(hub_support_threshold) > 0.0 and float(hub_idf_weight) > 0.0:
+        hub_excess = (sup - float(hub_support_threshold)).clamp_min(0.0) / max(1.0, float(hub_support_threshold))
+        var = var * (1.0 + float(hub_idf_weight) * torch.log1p(hub_excess))
     var = var.expand(-1, int(value_dim))
     if residual_abs is not None:
         res = residual_abs.detach().float().to(var.device)
@@ -230,8 +241,8 @@ def distill_native_experience_projector(
     *,
     teacher_log_sigma: torch.Tensor | None = None,
     teacher_support: torch.Tensor | None = None,
-    prior_sigma: float = 1.0,
-    support_scale: float = 10.0,
+    prior_sigma: float = 0.25,
+    support_scale: float = 2.0,
     include_residual_sigma: bool = True,
     log_sigma_weight: float = 0.25,
     key_weight: float = 0.5,
@@ -252,8 +263,8 @@ def distill_native_experience_projector(
     if teacher_log_sigma is not None and projector.variational:
         t_ls = teacher_log_sigma.detach().float().to(pred_ls.device)
         val_loss = kl_divergence(
-            t_mu, t_ls, prior_mu=pred_mu, prior_log_sigma=pred_ls, reduction='mean',
-        ) / float(max(1, t_mu.shape[-1]))
+            t_mu, t_ls, prior_mu=pred_mu, prior_log_sigma=pred_ls, reduction='mean', dim_reduction='mean',
+        )
         ls_loss = torch.zeros((), device=pred_mu.device, dtype=pred_mu.dtype)
     else:
         val_loss = (pred_mu - t_mu).pow(2).mean()

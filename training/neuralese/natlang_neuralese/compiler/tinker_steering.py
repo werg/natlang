@@ -37,6 +37,7 @@ class SteeringConfig:
     num_slots: int = 4
     codebook_size: int = 16  # Tinker dense 2D target_tokens limit is <= 20 per position
     d_lfm: int = 2048
+    key_dim: int = 128
     temperature: float = 1.0
     kl_uniform_weight: float = 2e-4
     noise_std: float = 0.0
@@ -50,6 +51,8 @@ class SteeringConfig:
             raise ValueError(f'codebook_size must be >= 2, got {self.codebook_size}')
         if self.d_lfm < 1:
             raise ValueError(f'd_lfm must be >= 1, got {self.d_lfm}')
+        if self.key_dim < 0:
+            raise ValueError(f'key_dim must be >= 0, got {self.key_dim}')
         if self.temperature <= 0.0 or not math.isfinite(self.temperature):
             raise ValueError(f'temperature must be positive and finite, got {self.temperature}')
         if self.kl_uniform_weight < 0.0 or not math.isfinite(self.kl_uniform_weight):
@@ -75,6 +78,19 @@ class SteeringCodebook(nn.Module):
             w = torch.randn(cfg.codebook_size, cfg.d_lfm, dtype=torch.float32)
             w = rms_normalize_slots(w)
         self.weight = nn.Parameter(w)
+        if int(cfg.key_dim) > 0:
+            kw = F.normalize(torch.randn(cfg.codebook_size, int(cfg.key_dim), dtype=torch.float32), dim=-1)
+            self.key_weight: nn.Parameter | None = nn.Parameter(kw)
+        else:
+            self.key_weight = None
+
+    def encode_key(self, probs: torch.Tensor) -> torch.Tensor | None:
+        """Emit a normalized ``[key_dim]`` retrieval key from slot codebook probabilities ``[M, K]``."""
+        if self.key_weight is None:
+            return None
+        kw = self.key_weight.to(device=probs.device, dtype=torch.float32)
+        pooled_p = probs.float().mean(dim=0)  # [K]
+        return F.normalize(pooled_p @ kw, dim=-1)
 
     def forward(
         self,
@@ -276,13 +292,17 @@ def make_tinker_steering_loss_fn(
         if on_bank_batch is not None:
             records = []
             for idx in range(len(z_list)):
-                records.append({
+                key_vec = codebook.encode_key(probs_list[idx].detach())
+                rec_item: dict[str, Any] = {
                     'batch_idx': idx,
                     'z_slots': z_list[idx].detach().cpu(),
                     'probs': probs_list[idx].detach().cpu(),
                     'loss': float(student_losses[idx].detach().item()),
                     'ablation_gain': ablation_gains[idx] if idx < len(ablation_gains) else 0.0,
-                })
+                }
+                if key_vec is not None:
+                    rec_item['key'] = key_vec.detach().cpu()
+                records.append(rec_item)
             on_bank_batch(records)
 
         return total_loss, metrics
@@ -296,7 +316,7 @@ def bank_steering_vectors(
     *,
     min_ablation_gain: float = 0.0,
 ) -> int:
-    """Append winning detached Inkling steering vectors ``z`` to a JSONL bank for offline KB / LFM3 distillation."""
+    """Append winning detached Inkling steering vectors ``(z_slots, key)`` to a JSONL bank for offline KB / LFM3."""
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
@@ -307,13 +327,18 @@ def bank_steering_vectors(
                 continue
             z = rec['z_slots']
             z_list = z.detach().cpu().float().tolist() if torch.is_tensor(z) else z
-            payload = {
+            payload: dict[str, Any] = {
                 'task_id': rec.get('task_id'),
                 'scope': rec.get('scope', 'agentic'),
                 'loss': float(rec.get('loss', 0.0)),
                 'ablation_gain': gain,
                 'z_slots': z_list,
             }
+            if rec.get('key') is not None:
+                k = rec['key']
+                payload['key'] = k.detach().cpu().float().tolist() if torch.is_tensor(k) else k
+            if rec.get('text'):
+                payload['text'] = str(rec['text'])
             fh.write(json.dumps(payload, sort_keys=True) + '\n')
             written += 1
     return written

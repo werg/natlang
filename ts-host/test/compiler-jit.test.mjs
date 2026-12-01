@@ -497,3 +497,95 @@ test('createHttpJitConfig auto-discovers SHAs from /v1/natlang/compile-site/heal
     assert.deepEqual(call.states, [ENV_STATE]);
   }
 });
+
+test('stochastic variational/retrieval JIT forwards sampling params, bypasses cache, and emits variational_rollout', async () => {
+  const host = await import('../dist/index.js');
+  const app = host.compileVirtualProject({ files: {
+    'solve.nl': '---\nargs: { x: string }\nreturns: string\n---\nSolve x.\n',
+    'main.ts': "import solve from './solve.nl'; export default solve;" } }, host, { target: 'node' });
+  assert.equal(app.ok, true);
+  const actor = { architecture: 'fixture-native', checkpoint_sha256: 'a'.repeat(64),
+    tokenizer_fingerprint: 'b'.repeat(64), embedding_weight_sha256: 'c'.repeat(64), consumption_modes: [] };
+  const S1 = 'nzs1_' + 'd'.repeat(52);
+  const S2 = 'nzs1_' + 'e'.repeat(52);
+  const states = new Map([
+    [S1, { id: S1, metadata: { schema: 'neuralese.native-state/1', text: 'Solve x.', ...actor } }],
+    [S2, { id: S2, metadata: { schema: 'neuralese.native-state/1', text: 'Solve x.', ...actor } }],
+  ]);
+  const neuralese = { store: { async pin() {}, async getNativeState(id) { return states.get(id); } },
+    nativeStateConsumerForCall: async () => actor };
+
+  const posted = [];
+  let seq = 0;
+  const fakeFetch = async (url, init) => {
+    if (url.endsWith('/v1/natlang/compile-site/health')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'var-c', policySha: 'var-p' }) };
+    }
+    const body = JSON.parse(init.body);
+    posted.push(body);
+    seq += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        adapterId: `nnt1_var_${seq}`,
+        nativeStateId: seq === 1 ? S1 : S2,
+        variationalRollout: {
+          sample_variational: body.sample_variational,
+          sample_retrieval: body.sample_retrieval,
+          retrieval_temperature: body.retrieval_temperature,
+          entries: [{ scope: 'natlang:global', record_id: `rec_${seq}`, old_log_q: -1.5, z_sample: [0.1, 0.2] }],
+        },
+      }),
+    };
+  };
+
+  // Verify env parsing for stochastic JIT sampling options
+  assert.deepEqual(
+    parseCompileSiteEnv({
+      NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8775',
+      NATLANG_COMPILE_SITE_SAMPLE_VARIATIONAL: '1',
+      NATLANG_COMPILE_SITE_SAMPLE_RETRIEVAL: 'true',
+      NATLANG_COMPILE_SITE_RETRIEVAL_TEMPERATURE: '0.25',
+      NATLANG_COMPILE_SITE_SAMPLE_SEED: '42',
+    }),
+    {
+      endpoint: 'http://127.0.0.1:8775',
+      sampleVariational: true,
+      sampleRetrieval: true,
+      retrievalTemperature: 0.25,
+      sampleSeed: 42,
+    },
+  );
+
+  const jit = await createHttpJitConfig('http://127.0.0.1:8775', {
+    sampleVariational: true,
+    sampleRetrieval: true,
+    retrievalTemperature: 0.25,
+    sampleSeed: 77,
+    fetchImpl: fakeFetch,
+  });
+  const traces = [];
+  const driver = async () => ({ calls: [['return_result', { status: 'success', value: 'done' }]] });
+  driver.neuralese = true;
+  const runtime = host.createNatlangRuntime({ model: driver, neuralese, trace: t => traces.push(t), compiler: { jit } });
+  const solve = app.require('main.ts').default;
+  assert.equal(await runtime.run(() => solve('a')), 'done');
+  assert.equal(await runtime.run(() => solve('b')), 'done');
+
+  // Cache MUST be bypassed when stochastic sampling is active!
+  assert.equal(posted.length, 2, 'stochastic sampling must bypass CompiledSiteCache on every call');
+  assert.equal(jit.cache.size, 0, 'stochastic draws must not pollute deterministic LRU cache');
+  assert.equal(posted[0].sample_variational, true);
+  assert.equal(posted[0].sample_retrieval, true);
+  assert.equal(posted[0].retrieval_temperature, 0.25);
+  assert.equal(typeof posted[0].sample_seed, 'number');
+  assert.equal(typeof posted[1].sample_seed, 'number');
+  assert.notEqual(posted[0].sample_seed, posted[1].sample_seed, 'distinct calls get distinct per-call seeds');
+
+  const boundEvents = traces.flatMap(t => t.events ?? []).filter(e => e.kind === 'jit_compile_bound');
+  assert.equal(boundEvents.length, 2);
+  assert.equal(boundEvents[0].variational_rollout?.entries?.[0]?.record_id, 'rec_1');
+  assert.equal(boundEvents[1].variational_rollout?.entries?.[0]?.record_id, 'rec_2');
+  assert.equal(boundEvents[0].sample_seed, posted[0].sample_seed);
+});

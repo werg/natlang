@@ -48,6 +48,16 @@ export interface CompiledProvenance {
   baseGgufSha256?: string;
 }
 
+export interface VariationalRolloutRecord {
+  query_key?: number[];
+  query_text?: string;
+  query_taps?: number[][];
+  sample_variational: boolean;
+  sample_retrieval: boolean;
+  retrieval_temperature: number;
+  entries: Array<Record<string, unknown>>;
+}
+
 export interface CompiledSiteEntry {
   cacheKey: string;
   tier: '0.5' | '1' | '1.5' | '2';
@@ -56,6 +66,7 @@ export interface CompiledSiteEntry {
   nativeStateId: string | null;
   createdAtMs: number;
   hits: number;
+  variationalRollout?: VariationalRolloutRecord;
 }
 
 const textEncoder = new TextEncoder();
@@ -179,6 +190,10 @@ export interface CompileClosureRequest {
   compilerSha: string;
   policySha: string;
   baseGgufSha256?: string;
+  sampleVariational?: boolean;
+  sampleRetrieval?: boolean;
+  retrievalTemperature?: number;
+  sampleSeed?: number;
 }
 
 /**
@@ -193,6 +208,7 @@ export async function compileOnCreateClosure(
   compileFn: (req: CompileClosureRequest, headerSha: string) => Promise<{
     adapterId: string | null;
     nativeStateId: string | null;
+    variationalRollout?: VariationalRolloutRecord;
   }>,
 ): Promise<CompiledSiteEntry> {
   const combined = req.partialArgsJson
@@ -206,6 +222,24 @@ export async function compileOnCreateClosure(
     policySha: req.policySha,
     baseGgufSha256: req.baseGgufSha256,
   };
+  const stochastic = Boolean(req.sampleVariational || req.sampleRetrieval);
+  if (stochastic) {
+    // Bypass LRU cache & inflight deduplication whenever variational/retrieval RL sampling is active
+    // so every call / rollout draws fresh latent samples and preserves exact variationalRollout telemetry.
+    const built = await compileFn(req, headerSha);
+    const seedTag = req.sampleSeed !== undefined ? String(req.sampleSeed) : `${Date.now()}:${Math.random()}`;
+    const cacheKey = sha256Hex(`${compiledCacheKey(provenance)}:stoch:${seedTag}`);
+    return {
+      cacheKey,
+      tier: '1',
+      provenance,
+      adapterId: built.adapterId,
+      nativeStateId: built.nativeStateId,
+      createdAtMs: Date.now(),
+      hits: 0,
+      ...(built.variationalRollout !== undefined ? { variationalRollout: built.variationalRollout } : {}),
+    };
+  }
   const cached = cache.get(provenance);
   if (cached) return cached;
 
@@ -226,6 +260,7 @@ export async function compileOnCreateClosure(
       adapterId: built.adapterId,
       nativeStateId: built.nativeStateId,
       createdAtMs: Date.now(),
+      ...(built.variationalRollout !== undefined ? { variationalRollout: built.variationalRollout } : {}),
     });
   })();
   pendingMap.set(key, task);
@@ -241,6 +276,10 @@ export interface HttpJitCompilerOptions {
   excludeTasks?: readonly string[];
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  sampleVariational?: boolean;
+  sampleRetrieval?: boolean;
+  retrievalTemperature?: number;
+  sampleSeed?: number;
 }
 
 export interface JitCompilerConfig {
@@ -248,6 +287,10 @@ export interface JitCompilerConfig {
   compilerSha: string;
   policySha: string;
   baseGgufSha256?: string;
+  sampleVariational?: boolean;
+  sampleRetrieval?: boolean;
+  retrievalTemperature?: number;
+  sampleSeed?: number;
   compile: (args: {
     siteId: string;
     resolvedHeaderText: string;
@@ -256,7 +299,15 @@ export interface JitCompilerConfig {
     tools?: readonly unknown[];
     queryText?: string;
     excludeTasks?: readonly string[];
-  }) => Promise<{ adapterId: string | null; nativeStateId: string | null }>;
+    sampleVariational?: boolean;
+    sampleRetrieval?: boolean;
+    retrievalTemperature?: number;
+    sampleSeed?: number;
+  }) => Promise<{
+    adapterId: string | null;
+    nativeStateId: string | null;
+    variationalRollout?: VariationalRolloutRecord;
+  }>;
 }
 
 export interface HttpJitConfigOptions extends HttpJitCompilerOptions {
@@ -272,6 +323,10 @@ export interface CompileSiteEnvConfig {
   scopes?: readonly string[];
   excludeTasks?: readonly string[];
   timeoutMs?: number;
+  sampleVariational?: boolean;
+  sampleRetrieval?: boolean;
+  retrievalTemperature?: number;
+  sampleSeed?: number;
 }
 
 function splitCsvEnv(raw: string | undefined): string[] | undefined {
@@ -280,9 +335,19 @@ function splitCsvEnv(raw: string | undefined): string[] | undefined {
   return items.length ? items : undefined;
 }
 
+function parseBoolEnv(raw: string | undefined): boolean | undefined {
+  const v = raw?.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === '1' || v === 'true' || v === 'on' || v === 'yes') return true;
+  if (v === '0' || v === 'false' || v === 'off' || v === 'no') return false;
+  return undefined;
+}
+
 /**
  * Parse live HTTP JIT compile-site settings from an environment map (`NATLANG_COMPILE_SITE_URL`,
- * `NATLANG_COMPILE_SITE_SCOPES`, `NATLANG_COMPILE_SITE_EXCLUDE_TASKS`, `NATLANG_COMPILE_SITE_TIMEOUT_MS`).
+ * `NATLANG_COMPILE_SITE_SCOPES`, `NATLANG_COMPILE_SITE_EXCLUDE_TASKS`, `NATLANG_COMPILE_SITE_TIMEOUT_MS`,
+ * `NATLANG_COMPILE_SITE_SAMPLE_VARIATIONAL`, `NATLANG_COMPILE_SITE_SAMPLE_RETRIEVAL`,
+ * `NATLANG_COMPILE_SITE_RETRIEVAL_TEMPERATURE`, `NATLANG_COMPILE_SITE_SAMPLE_SEED`).
  * Off by default when `NATLANG_COMPILE_SITE_URL` is unset/empty or `NATLANG_COMPILE_SITE=0|off|false`.
  */
 export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefined>>): CompileSiteEnvConfig | undefined {
@@ -296,11 +361,24 @@ export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefi
   const parsedTimeout = rawTimeout ? Number(rawTimeout) : undefined;
   const timeoutMs = parsedTimeout !== undefined && Number.isFinite(parsedTimeout) && parsedTimeout > 0
     ? parsedTimeout : undefined;
+  const sampleVariational = parseBoolEnv(env.NATLANG_COMPILE_SITE_SAMPLE_VARIATIONAL);
+  const sampleRetrieval = parseBoolEnv(env.NATLANG_COMPILE_SITE_SAMPLE_RETRIEVAL);
+  const rawTemp = env.NATLANG_COMPILE_SITE_RETRIEVAL_TEMPERATURE?.trim();
+  const parsedTemp = rawTemp ? Number(rawTemp) : undefined;
+  const retrievalTemperature = parsedTemp !== undefined && Number.isFinite(parsedTemp) && parsedTemp > 0
+    ? parsedTemp : undefined;
+  const rawSeed = env.NATLANG_COMPILE_SITE_SAMPLE_SEED?.trim();
+  const parsedSeed = rawSeed ? Number(rawSeed) : undefined;
+  const sampleSeed = parsedSeed !== undefined && Number.isInteger(parsedSeed) ? parsedSeed : undefined;
   return {
     endpoint,
     ...(scopes ? { scopes } : {}),
     ...(excludeTasks ? { excludeTasks } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(sampleVariational !== undefined ? { sampleVariational } : {}),
+    ...(sampleRetrieval !== undefined ? { sampleRetrieval } : {}),
+    ...(retrievalTemperature !== undefined ? { retrievalTemperature } : {}),
+    ...(sampleSeed !== undefined ? { sampleSeed } : {}),
   };
 }
 
@@ -322,6 +400,11 @@ export function createHttpJitCompiler(
       const mergedExcludeTasks = (options.excludeTasks?.length || args.excludeTasks?.length)
         ? [...new Set([...(options.excludeTasks ?? []), ...(args.excludeTasks ?? [])])]
         : undefined;
+      const sampleVariational = args.sampleVariational ?? options.sampleVariational;
+      const sampleRetrieval = args.sampleRetrieval ?? options.sampleRetrieval;
+      const retrievalTemperature = args.retrievalTemperature ?? options.retrievalTemperature
+        ?? ((sampleVariational || sampleRetrieval) ? 0.25 : undefined);
+      const sampleSeed = args.sampleSeed ?? options.sampleSeed;
       const response = await doFetch(`${baseUrl}/v1/natlang/compile-site`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -334,6 +417,10 @@ export function createHttpJitCompiler(
           ...(args.partialArgsJson ? { partial_args_json: args.partialArgsJson } : {}),
           ...(options.scopes ? { scopes: options.scopes } : {}),
           ...(mergedExcludeTasks ? { exclude_tasks: mergedExcludeTasks } : {}),
+          ...(sampleVariational !== undefined ? { sample_variational: sampleVariational } : {}),
+          ...(sampleRetrieval !== undefined ? { sample_retrieval: sampleRetrieval } : {}),
+          ...(retrievalTemperature !== undefined ? { retrieval_temperature: retrievalTemperature } : {}),
+          ...(sampleSeed !== undefined ? { sample_seed: sampleSeed } : {}),
         }),
         ...(controller ? { signal: controller.signal } : {}),
       });
@@ -344,10 +431,12 @@ export function createHttpJitCompiler(
       const payload = await response.json() as {
         adapterId?: string | null;
         nativeStateId?: string | null;
+        variationalRollout?: VariationalRolloutRecord;
       };
       return {
         adapterId: payload.adapterId ?? null,
         nativeStateId: payload.nativeStateId ?? null,
+        ...(payload.variationalRollout !== undefined ? { variationalRollout: payload.variationalRollout } : {}),
       };
     } finally {
       if (timer) clearTimeout(timer);
@@ -415,12 +504,20 @@ export async function createHttpJitConfig(
     ...(options.excludeTasks ? { excludeTasks: options.excludeTasks } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.sampleVariational !== undefined ? { sampleVariational: options.sampleVariational } : {}),
+    ...(options.sampleRetrieval !== undefined ? { sampleRetrieval: options.sampleRetrieval } : {}),
+    ...(options.retrievalTemperature !== undefined ? { retrievalTemperature: options.retrievalTemperature } : {}),
+    ...(options.sampleSeed !== undefined ? { sampleSeed: options.sampleSeed } : {}),
   });
   return {
     cache,
     compilerSha,
     policySha,
     ...(options.baseGgufSha256 ? { baseGgufSha256: options.baseGgufSha256 } : {}),
+    ...(options.sampleVariational !== undefined ? { sampleVariational: options.sampleVariational } : {}),
+    ...(options.sampleRetrieval !== undefined ? { sampleRetrieval: options.sampleRetrieval } : {}),
+    ...(options.retrievalTemperature !== undefined ? { retrievalTemperature: options.retrievalTemperature } : {}),
+    ...(options.sampleSeed !== undefined ? { sampleSeed: options.sampleSeed } : {}),
     compile,
   };
 }
@@ -457,6 +554,10 @@ export async function resolveHttpJitConfigFromEnv(
     ...(fromEnv?.scopes ? { scopes: fromEnv.scopes } : {}),
     ...(fromEnv?.excludeTasks ? { excludeTasks: fromEnv.excludeTasks } : {}),
     ...(fromEnv?.timeoutMs !== undefined ? { timeoutMs: fromEnv.timeoutMs } : {}),
+    ...(fromEnv?.sampleVariational !== undefined ? { sampleVariational: fromEnv.sampleVariational } : {}),
+    ...(fromEnv?.sampleRetrieval !== undefined ? { sampleRetrieval: fromEnv.sampleRetrieval } : {}),
+    ...(fromEnv?.retrievalTemperature !== undefined ? { retrievalTemperature: fromEnv.retrievalTemperature } : {}),
+    ...(fromEnv?.sampleSeed !== undefined ? { sampleSeed: fromEnv.sampleSeed } : {}),
     ...rest,
   };
   if (explicitEndpoint) {

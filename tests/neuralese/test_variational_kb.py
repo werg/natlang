@@ -442,24 +442,30 @@ def test_native_experience_projector_seed_kb_and_librarian_bayesian_merge(tmp_pa
     ks_b, mus_b, lss_b = proj.forward_blocks([taps[0][:1], taps[1][:1]], max_slots=3)
     assert ks_b.shape == (3, 8) and mus_b.shape == (3, 16) and lss_b.shape == (3, 16)
 
-    # 2. SeedKnowledgeBase derives tighter empirical uncertainty for high-support 000000002 records
+    # 2. SeedKnowledgeBase derives tighter empirical uncertainty for moderately reinforced records (support=16 vs 1)
+    #    while IDF-penalizing extreme-support boilerplate hubs (support=39208) so hubs never dominate specific memories
     seed_path = tmp_path / 'seed-000000002.sqlite'
     raw_kb = SQLiteKB(seed_path, 8, 16, index='exact')
     q_dir = torch.nn.functional.normalize(torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), dim=-1)
     raw_kb.upsert([
         Record(1, q_dir, torch.ones(16), scope='agentic', metadata={'tier': 'consolidated'}),
         Record(2, torch.nn.functional.normalize(q_dir + 0.05 * torch.randn(8), dim=-1), -torch.ones(16), scope='agentic', metadata={}),
+        Record(3, torch.nn.functional.normalize(q_dir + 0.06 * torch.randn(8), dim=-1), torch.ones(16) * 0.5, scope='agentic', metadata={}),
     ])
-    raw_kb.conn.execute('UPDATE records SET support=1000 WHERE id=1')
+    raw_kb.conn.execute('UPDATE records SET support=16 WHERE id=1')
     raw_kb.conn.execute('UPDATE records SET support=1 WHERE id=2')
+    raw_kb.conn.execute('UPDATE records SET support=39208 WHERE id=3')
     raw_kb.conn.commit()
     raw_kb.close()
 
     with SeedKnowledgeBase(seed_path, scopes=('agentic',), key_dim=8, value_dim=16, index='exact') as skb:
-        sz, sk, sw, sv, sls = skb.retrieve_variational_slots(q_dir, max_slots=2, prior_sigma=1.0, support_scale=10.0)
-        assert int(sv.sum()) == 2
-        # High-support record (support=1000) must have strictly tighter sigma than low-support record (support=1)
-        assert float(sls[0, 0].mean()) < float(sls[0, 1].mean()) - 1.0
+        sz, sk, sw, sv, sls, rids = skb.retrieve_variational_slots(q_dir, max_slots=3, prior_sigma=0.25, support_scale=2.0, return_ids=True)
+        assert int(sv.sum()) == 3
+        ls_by_id = {rid: float(sls[0, i].mean()) for i, rid in enumerate(rids)}
+        # Moderate consolidation (support=16) is mildly tighter than episodic (support=1)
+        assert ls_by_id[1] < ls_by_id[2]
+        # Extreme boilerplate hub (support=39,208) must NOT be tighter than support=1!
+        assert ls_by_id[3] > ls_by_id[2]
 
     # 3. NatlangLibrarian Bayesian MERGE shrinks variance and counterfactual builder labels best edit
     mu_m, ls_m = bayesian_merge_gaussians(
@@ -527,24 +533,26 @@ def test_empirical_log_sigma_distillation_replace_signal_and_clustered_sleep_inb
         parse_dual_learning_chunk,
     )
 
-    # 1. Empirical support + residual log_sigma calibration trains log_sigma_head (not flat!)
-    ls_hi = empirical_log_sigma_from_support(torch.tensor([1000.0]), value_dim=16, prior_sigma=1.0, support_scale=10.0)
-    ls_lo = empirical_log_sigma_from_support(torch.tensor([1.0]), value_dim=16, prior_sigma=1.0, support_scale=10.0)
-    assert float(ls_hi.mean()) < float(ls_lo.mean()) - 1.0
+    # 1. Empirical support + residual log_sigma calibration trains log_sigma_head (capped + IDF hub penalty!)
+    ls_mod = empirical_log_sigma_from_support(torch.tensor([16.0]), value_dim=16, prior_sigma=0.25, support_scale=2.0)
+    ls_lo = empirical_log_sigma_from_support(torch.tensor([0.0]), value_dim=16, prior_sigma=0.25, support_scale=2.0)
+    ls_hub = empirical_log_sigma_from_support(torch.tensor([39208.0]), value_dim=16, prior_sigma=0.25, support_scale=2.0)
+    assert float(ls_mod.mean()) < float(ls_lo.mean())
+    assert float(ls_hub.mean()) > float(ls_lo.mean())
 
     proj = NativeExperienceProjector((16, 16), value_dim=16, key_dim=8, hidden_dim=32, variational=True)
     opt = torch.optim.AdamW(proj.parameters(), lr=3e-2)
     taps = [torch.randn(4, 3, 16), torch.randn(4, 3, 16)]
     t_mu = torch.randn(4, 16)
     t_key = torch.nn.functional.normalize(torch.randn(4, 8), dim=-1)
-    supports = torch.tensor([1000.0, 500.0, 2.0, 0.0])
+    supports = torch.tensor([16.0, 8.0, 1.0, 0.0])
     s0 = distill_native_experience_projector(proj, opt, taps, t_mu, t_key, teacher_support=supports)
     for _ in range(25):
         s_end = distill_native_experience_projector(proj, opt, taps, t_mu, t_key, teacher_support=supports)
     assert s0['log_sigma_loss'] > 0.0
     assert s_end['log_sigma_loss'] < s0['log_sigma_loss'] * 0.5
     _, pred_ls, _ = proj(taps)
-    # High-support item (index 0) must learn strictly tighter sigma than zero-support item (index 3)
+    # Moderately reinforced item (support=16) learns strictly tighter sigma than zero-support item (index 3)
     assert float(pred_ls[0].detach().mean()) < float(pred_ls[3].detach().mean())
 
     # 2. Live empirical negative lift propagates into Librarian prompt & heuristic REPLACE + counterfactual REPLACE

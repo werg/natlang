@@ -44,7 +44,7 @@ class PerCallCompileRequest:
     max_kb_slots: int = 8
     sample_variational: bool = False        # True during KB-only RL rollouts: sample z ~ N(mu, sigma^2) & record log q
     sample_retrieval: bool = False          # True during KB-only RL rollouts: Plackett-Luce stochastic top-k & log p
-    retrieval_temperature: float = 0.2
+    retrieval_temperature: float = 0.25
     sample_seed: int | None = None
 
 
@@ -110,6 +110,8 @@ class PerCallNeuralHKBCompiler:
         kb_hits = 0
         variational_rollout: dict | None = None
         if (self.scoped_kb is not None and req.scopes) or self.seed_kb is not None:
+            query_text_eff = req.query_text or req.header
+            pooled_query_taps: list[list[float]] | None = None
             if self.native_query_projector is not None:
                 if getattr(self.native_query_projector, 'tap_source', 'state') != 'state':
                     raise ValueError(
@@ -125,12 +127,23 @@ class PerCallNeuralHKBCompiler:
                 init_vals = init_block_values(init_block)
                 taps = [init_vals[name].to(device=nqp_dev, dtype=torch.float32).flatten(1)[None] for name in self.head.taps]
                 q_vec = self.native_query_projector(taps)[0].detach().cpu()
+                if stochastic:
+                    pooled_query_taps = [t.mean(dim=1)[0].detach().float().cpu().tolist() for t in taps]
             else:
-                q_vec = self.writer.encode_query_texts(self.engine, [req.query_text or req.header])[0].detach().cpu()
+                q_vec = self.writer.encode_query_texts(self.engine, [query_text_eff])[0].detach().cpu()
             z_parts, k_parts, w_parts, v_parts, ls_parts = [], [], [], [], []
             if self.seed_kb is not None:
+                if self.native_query_projector is None and self.writer is not None:
+                    from .hkb_bridge import strip_seed_kb_query_boilerplate
+                    seed_q_text = strip_seed_kb_query_boilerplate(query_text_eff)
+                    seed_q_vec = (
+                        q_vec if seed_q_text == query_text_eff
+                        else self.writer.encode_query_texts(self.engine, [seed_q_text])[0].detach().cpu()
+                    )
+                else:
+                    seed_q_vec = q_vec
                 sz, sk, sw, sv, sls = self.seed_kb.retrieve_variational_slots(
-                    q_vec, exclude_tasks=tuple(req.exclude_tasks), max_slots=req.max_kb_slots,
+                    seed_q_vec, exclude_tasks=tuple(req.exclude_tasks), max_slots=req.max_kb_slots,
                 )
                 z_parts.append(sz); k_parts.append(sk); w_parts.append(sw); v_parts.append(sv); ls_parts.append(sls)
             if self.scoped_kb is not None and req.scopes:
@@ -197,7 +210,10 @@ class PerCallNeuralHKBCompiler:
                                 'z_sample': z_used[0, slot_i].detach().float().cpu().tolist(),
                                 'old_log_q': float(slot_log_q[0, slot_i].item()),
                                 'query_key': q_list,
+                                'query_text': query_text_eff,
                             }
+                            if pooled_query_taps is not None:
+                                entry_rec['query_taps'] = pooled_query_taps
                             if cand_keys_list is not None and drawn_list is not None and ret_log_p is not None:
                                 entry_rec['candidate_keys'] = cand_keys_list
                                 entry_rec['retrieved_indices'] = drawn_list
@@ -206,6 +222,8 @@ class PerCallNeuralHKBCompiler:
                             rollout_entries.append(entry_rec)
                         variational_rollout = {
                             'query_key': q_list,
+                            'query_text': query_text_eff,
+                            **({'query_taps': pooled_query_taps} if pooled_query_taps is not None else {}),
                             'sample_variational': bool(req.sample_variational),
                             'sample_retrieval': bool(req.sample_retrieval),
                             'retrieval_temperature': float(req.retrieval_temperature),
@@ -218,7 +236,7 @@ class PerCallNeuralHKBCompiler:
                         q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
                         normalize=False)
                     z_parts.append(lz); k_parts.append(lk); w_parts.append(lw); v_parts.append(lv)
-                    ls_parts.append(torch.full_like(lz, -2.0))
+                    ls_parts.append(torch.full_like(lz, -1.4))
             if z_parts:
                 z_kb = torch.cat(z_parts, dim=1)
                 k_kb = torch.cat(k_parts, dim=1)

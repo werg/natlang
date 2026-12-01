@@ -26,12 +26,13 @@ import torch.nn.functional as F
 class VariationalKBConfig:
     enabled: bool = True
     kl_beta: float = 1e-3
-    free_bits: float = 0.5
+    free_bits: float = 0.1
     init_log_sigma: float = -1.4
     min_log_sigma: float = -6.0
-    max_log_sigma: float = 2.0
-    prior_sigma: float = 1.0
+    max_log_sigma: float = -0.5
+    prior_sigma: float = 0.25
     precision_gate: bool = True
+    detach_precision_gate: bool = True
     stochastic_retrieval: bool = False
     retrieval_temperature: float = 0.25
 
@@ -45,6 +46,7 @@ class VariationalKBConfig:
             'max_log_sigma': float(self.max_log_sigma),
             'prior_sigma': float(self.prior_sigma),
             'precision_gate': bool(self.precision_gate),
+            'detach_precision_gate': bool(self.detach_precision_gate),
             'stochastic_retrieval': bool(self.stochastic_retrieval),
             'retrieval_temperature': float(self.retrieval_temperature),
         }
@@ -56,12 +58,13 @@ class VariationalKBConfig:
         return cls(
             enabled=bool(data.get('enabled', False)),
             kl_beta=float(data.get('kl_beta', 1e-3)),
-            free_bits=float(data.get('free_bits', 0.5)),
-            init_log_sigma=float(data.get('init_log_sigma', -2.0)),
+            free_bits=float(data.get('free_bits', 0.1)),
+            init_log_sigma=float(data.get('init_log_sigma', -1.4)),
             min_log_sigma=float(data.get('min_log_sigma', -6.0)),
-            max_log_sigma=float(data.get('max_log_sigma', 2.0)),
-            prior_sigma=float(data.get('prior_sigma', 1.0)),
+            max_log_sigma=float(data.get('max_log_sigma', -0.5)),
+            prior_sigma=float(data.get('prior_sigma', 0.25)),
             precision_gate=bool(data.get('precision_gate', True)),
+            detach_precision_gate=bool(data.get('detach_precision_gate', True)),
             stochastic_retrieval=bool(data.get('stochastic_retrieval', False)),
             retrieval_temperature=float(data.get('retrieval_temperature', 0.25)),
         )
@@ -140,19 +143,21 @@ def kl_divergence(
     max_log_sigma: float = 2.0,
     reduction: str = 'mean',
     dim_reduction: str = 'sum',
+    unit_rms_mu: bool = False,
 ) -> torch.Tensor:
     """Exact analytical ``KL(N(mu, sigma^2) || N(prior_mu, prior_sigma^2))`` over value_dim.
 
     ``dim_reduction='sum'`` returns total nats per slot (exact analytical KL); ``dim_reduction='mean'`` returns
     nats per dimension (matching per-dim ``free_bits`` during VIB SFT so 256-d slots are not over-penalized).
+
+    When ``unit_rms_mu=True`` and ``prior_mu is None``, ``mu`` is already constrained onto the unit-RMS sphere
+    (``mean(mu^2) == 1``), so ``mu^2 / prior_sigma^2`` is a constant with zero gradient on ``mu``; we anchor the
+    scale cleanly via ``0.5 * (sigma^2 / prior_sigma^2 - 1 - 2 * log(sigma / prior_sigma))``, whose unique minimum
+    is ``sigma == prior_sigma`` (e.g. ``0.25`` high-SNR exploration band rather than exploding to ``1.0+``).
     """
     mu_f = mu.float()
     ls_q = clamp_log_sigma(log_sigma, min_log_sigma=min_log_sigma, max_log_sigma=max_log_sigma)
     var_q = torch.exp(2.0 * ls_q)
-    if prior_mu is None:
-        mu_p = torch.zeros_like(mu_f)
-    else:
-        mu_p = prior_mu.to(device=mu_f.device, dtype=torch.float32)
     if prior_log_sigma is None:
         ls_p = torch.full_like(ls_q, math.log(max(1e-6, float(prior_sigma))))
     else:
@@ -162,8 +167,12 @@ def kl_divergence(
             max_log_sigma=max_log_sigma,
         )
     var_p = torch.exp(2.0 * ls_p)
-    # 0.5 * (var_q / var_p + (mu_p - mu_q)^2 / var_p - 1 + 2*(ls_p - ls_q))
-    kl_dim = 0.5 * ((var_q + (mu_f - mu_p).pow(2)) / var_p - 1.0 + 2.0 * (ls_p - ls_q))
+    if unit_rms_mu and prior_mu is None:
+        kl_dim = 0.5 * (var_q / var_p - 1.0 + 2.0 * (ls_p - ls_q))
+    else:
+        mu_p = torch.zeros_like(mu_f) if prior_mu is None else prior_mu.to(device=mu_f.device, dtype=torch.float32)
+        # 0.5 * (var_q / var_p + (mu_p - mu_q)^2 / var_p - 1 + 2*(ls_p - ls_q))
+        kl_dim = 0.5 * ((var_q + (mu_f - mu_p).pow(2)) / var_p - 1.0 + 2.0 * (ls_p - ls_q))
     if dim_reduction == 'mean':
         kl_slot = kl_dim.mean(dim=-1).clamp_min(0.0)
     else:

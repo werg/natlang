@@ -69,23 +69,56 @@ KB_ENCODER_SYSTEM_PROMPT = (
 )
 
 
+_PRIVILEGED_TEXT_FIELDS = (
+    'kb_experience_text',
+    'privileged_context',
+    'source_text',
+    'lesson',
+    'document',
+    'sibling_lesson',
+)
+
+
+def extract_privileged_source_text(row: Mapping[str, Any], *, require_privileged: bool = True) -> str:
+    """Extract genuine privileged KB context from ``row`` without self-leaking ``experience_text`` or ``header``.
+
+    When ``require_privileged=True`` (default), rejects rows that lack a genuine privileged field or whose source
+    text merely duplicates ``row['header']``. Opt-out (``require_privileged=False``) restores the legacy fallback
+    for isolated smoke tests.
+    """
+    header = str(row.get('header') or '').strip()
+    source_text = ''
+    for field in _PRIVILEGED_TEXT_FIELDS:
+        val = str(row.get(field) or '').strip()
+        if val:
+            source_text = val
+            break
+    if not source_text:
+        if require_privileged:
+            raise ValueError(
+                f"Row {row.get('task_id')!r} missing genuine privileged context "
+                f"({', '.join(_PRIVILEGED_TEXT_FIELDS)}); refusing self-leaking experience_text/header fallback "
+                '(pass --no-require-privileged only for legacy smoke tests)'
+            )
+        source_text = str(row.get('experience_text') or header or '').strip()
+    if not source_text:
+        raise ValueError(f"Row {row.get('task_id')!r} has empty KB source text")
+    if require_privileged and header and source_text == header:
+        raise ValueError(
+            f"Row {row.get('task_id')!r} privileged source_text duplicates row['header'] (non-privileged leak)"
+        )
+    return source_text
+
+
 def format_kb_encoding_messages(
     row: Mapping[str, Any],
     *,
     system_prompt: str = KB_ENCODER_SYSTEM_PROMPT,
+    require_privileged: bool = True,
 ) -> list[dict[str, str]]:
     """Build the Inkling prompt messages from a KB-encoding training row."""
     scope = str(row.get('scope') or 'agentic')
-    source_text = str(
-        row.get('source_text')
-        or row.get('lesson')
-        or row.get('document')
-        or row.get('experience_text')
-        or row.get('header')
-        or ''
-    ).strip()
-    if not source_text:
-        raise ValueError(f"Row {row.get('task_id')!r} missing source_text/lesson/document/header")
+    source_text = extract_privileged_source_text(row, require_privileged=require_privileged)
     task_hint = str(row.get('task_hint') or row.get('family') or '').strip()
     user_parts = [f'Scope: {scope}']
     if task_hint:
@@ -96,6 +129,53 @@ def format_kb_encoding_messages(
         {'role': 'system', 'content': system_prompt},
         {'role': 'user', 'content': '\n\n'.join(user_parts)},
     ]
+
+
+def write_bank_entries_to_scoped_kb(
+    records: Sequence[Mapping[str, Any]],
+    kb: Any,
+    *,
+    default_scope: str = 'natlang:global',
+    default_log_sigma: float = -1.4,
+    min_ablation_gain: float = 0.0,
+) -> int:
+    """Write banked Inkling KB records (carrying ``z_slots`` + 128-d ``key``) directly into ``ScopedExperienceKB``."""
+    import hashlib
+    from natlang_neuralese.compiler.hkb_bridge import ExperienceEntry
+
+    entries: list[ExperienceEntry] = []
+    for idx, rec in enumerate(records):
+        if float(rec.get('ablation_gain', 0.0)) < float(min_ablation_gain):
+            continue
+        if rec.get('key') is None or rec.get('z_slots') is None:
+            continue
+        key_t = torch.as_tensor(rec['key'], dtype=torch.float32).reshape(-1)
+        z_t = torch.as_tensor(rec['z_slots'], dtype=torch.float32)
+        if z_t.ndim == 2:
+            val_t = z_t.mean(dim=0)
+        else:
+            val_t = z_t.reshape(-1)
+        val_t = val_t / val_t.pow(2).mean().sqrt().clamp_min(1e-6)
+        scope = str(rec.get('scope') or default_scope)
+        if not (scope == 'natlang:global' or scope.startswith(('group:', 'repo:', 'fn:'))):
+            scope = f'group:{scope}'
+        tid = str(rec.get('task_id') or '').strip()
+        if not tid:
+            continue
+        text = str(rec.get('text') or rec.get('source_text') or '')[:1600]
+        rid = 'ink_' + hashlib.sha256(f'{scope}\x00{tid}\x00{idx}\x00{text[:128]}'.encode()).hexdigest()[:20]
+        entries.append(ExperienceEntry(
+            record_id=rid,
+            scope=scope,
+            key=torch.nn.functional.normalize(key_t, dim=-1),
+            value=val_t,
+            text=text,
+            task_ids=(tid,),
+            strength=1.0,
+            kind='guidance',
+            log_sigma=torch.full_like(val_t, float(default_log_sigma)),
+        ))
+    return kb.add_many(entries) if entries else 0
 
 
 def make_site_loss_student_fn(
@@ -202,6 +282,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--shuffle-buffer', type=int, default=256)
     p.add_argument('--held-manifest', default=None)
     p.add_argument('--allow-unverified-held', action='store_true', default=False)
+    p.add_argument('--require-privileged', action=argparse.BooleanOptionalAction, default=True,
+                   help='Require genuine privileged context (kb_experience_text/source_text/lesson/document) instead of self-leaking experience_text/header (default: on)')
+    p.add_argument('--key-dim', type=int, default=128,
+                   help='Retrieval key dimension emitted alongside z_slots for direct ScopedExperienceKB ingestion (default: 128)')
     return p.parse_args(argv)
 
 
@@ -258,6 +342,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         num_slots=int(args.num_slots),
         codebook_size=int(args.codebook_size),
         d_lfm=int(site_cfg.value_dim),
+        key_dim=int(args.key_dim),
         temperature=float(args.temperature),
         kl_uniform_weight=float(args.kl_uniform_weight),
         noise_std=float(args.noise_std),
@@ -311,7 +396,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         datums = []
         batch_sites = []
         for r in rows_chunk:
-            msgs = format_kb_encoding_messages(r)
+            msgs = format_kb_encoding_messages(r, require_privileged=bool(args.require_privileged))
             prompt_ids = _render_tinker_prompt_ids(msgs, tokenizer, renderer=renderer)
             d, _pos = build_steering_datum(prompt_ids, cb_token_ids, num_slots=steer_cfg.num_slots, tinker_mod=tinker)
             datums.append(d)
@@ -324,6 +409,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 src_row = rows_chunk[rec['batch_idx']]
                 rec['task_id'] = src_row.get('task_id') or src_row.get('id')
                 rec['scope'] = src_row.get('scope', 'agentic')
+                try:
+                    rec['text'] = extract_privileged_source_text(
+                        src_row, require_privileged=bool(args.require_privileged),
+                    )[:1600]
+                except ValueError:
+                    pass
                 bank_records.append(rec)
 
         local_opt.zero_grad(set_to_none=True)

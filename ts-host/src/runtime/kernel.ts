@@ -939,7 +939,19 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       // `activeNativeAdapters`, `activeSoftStates` -> same-base-adapter-state).
       const jit = compilerOpts.jit;
       const partialArgsJson = definition.partialBindings?.length ? JSON.stringify(definition.partialBindings) : undefined;
-      const site = { siteId: definition.id, resolvedHeaderText: instructions, ...(partialArgsJson ? { partialArgsJson } : {}) };
+      const stochasticJit = Boolean(jit.sampleVariational || jit.sampleRetrieval);
+      const callSampleSeed = stochasticJit
+        ? parseInt(hexDigest(`${jit.sampleSeed ?? Date.now()}:${callId}:${definition.id}`).slice(0, 8), 16) & 0x7fffffff
+        : undefined;
+      const stochasticArgs = stochasticJit
+        ? {
+          ...(jit.sampleVariational !== undefined ? { sampleVariational: jit.sampleVariational } : {}),
+          ...(jit.sampleRetrieval !== undefined ? { sampleRetrieval: jit.sampleRetrieval } : {}),
+          ...(jit.retrievalTemperature !== undefined ? { retrievalTemperature: jit.retrievalTemperature } : {}),
+          sampleSeed: callSampleSeed,
+        }
+        : {};
+      const site = { siteId: definition.id, resolvedHeaderText: instructions, ...(partialArgsJson ? { partialArgsJson } : {}), ...stochasticArgs };
       try {
         const entry = await compileOnCreateClosure(jit.cache,
           { ...site, compilerSha: jit.compilerSha, policySha: jit.policySha, ...(jit.baseGgufSha256 ? { baseGgufSha256: jit.baseGgufSha256 } : {}) },
@@ -965,7 +977,9 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           if (manifestEvent?.kind === 'manifest') manifestEvent.weight_stack = recorded;
           adaptationProvenance = { ...(adaptationProvenance ?? {}), weights: { ...recorded, requested: stackEntries, skipped: [] } };
           runtime.trace.emit('jit_compile_bound', { call_id: callId, site_id: definition.id, cache_key: entry.cacheKey,
-            adapter_id: entry.adapterId, native_state_id: entry.nativeStateId, cache_hits: entry.hits });
+            adapter_id: entry.adapterId, native_state_id: entry.nativeStateId, cache_hits: entry.hits,
+            ...(callSampleSeed !== undefined ? { sample_seed: callSampleSeed } : {}),
+            ...(entry.variationalRollout !== undefined ? { variational_rollout: entry.variationalRollout } : {}) });
         }
       } catch (error) {
         // The call runs uncompiled; the failure is recorded, never swallowed.

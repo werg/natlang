@@ -144,7 +144,7 @@ class NatlangLibrarian:
         extract_fn: Callable[[str, RetrievedExperience | None, str], str] | None = None,
         merge_sim_threshold: float = 0.78,
         skip_sim_threshold: float = 0.94,
-        default_log_sigma: float = -2.0,
+        default_log_sigma: float = -1.4,
     ):
         """
         - ``encode_query_fn(text) -> q [D_k]`` (``NativeQueryProjector`` or ``000000002`` ``query_Q``)

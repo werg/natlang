@@ -527,10 +527,14 @@ class CompiledSiteConfig:
     tap_source: str = 'state'          # 'state': .nzs state rows (default) | 'hidden': LFM3 residual-stream hidden taps
     hidden_tap_dims: tuple = ()        # tap widths when tap_source == 'hidden'
     variational_kb: bool = False       # True: variational (mu, log_sigma) KB slots + VIB KL; False preserves legacy checkpoints
-    precision_gate: bool = True        # attenuate KB slot evidence weight by Bayesian precision 1/(1 + mean(sigma^2)/prior^2)
+    precision_gate: bool = True        # attenuate KB slot evidence weight by Bayesian precision 1/(1 + mean(sigma^2)/ref_sigma^2)
+    kb_detach_precision_gate: bool = True  # detach log_sigma inside precision_gate so noisy slots cannot self-mute via CE grad
     kb_kl_beta: float = 1e-3           # VIB KL weight on KB slots
-    kb_free_bits: float = 0.5          # per-slot KL free bits (nats)
-    kb_prior_sigma: float = 1.0        # isotropic prior std for VIB KL and precision reference
+    kb_free_bits: float = 0.1          # per-dim KL free bits (nats)
+    kb_prior_sigma: float = 0.25       # target exploration prior std for unit-RMS VIB KL
+    kb_max_log_sigma: float = -0.5     # upper clamp on log_sigma during SFT (sigma <= 0.606)
+    kb_precision_ref_sigma: float = 1.0  # unit-RMS signal std reference for precision_confidence
+    use_site: bool = True              # False (--kb-only): omit z_site slots so frozen/random site slots never compete with z_kb
     compressed_tokens: int = 0         # >0: prompt-compression bottleneck replacing N header tokens with K<=N latent tokens (0: legacy full residual)
     subspace_components: int = 0       # >0: low-DOF subspace prediction c in R^K over shared [K, r, r] component cores (0: legacy per-target cores)
     learn_subspace_components: bool = True  # whether shared [K, r, r] subspace component cores are trainable parameters
@@ -556,9 +560,13 @@ class CompiledSiteConfig:
             'hidden_tap_dims': list(self.hidden_tap_dims),
             'variational_kb': bool(self.variational_kb),
             'precision_gate': bool(self.precision_gate),
+            'kb_detach_precision_gate': bool(self.kb_detach_precision_gate),
             'kb_kl_beta': float(self.kb_kl_beta),
             'kb_free_bits': float(self.kb_free_bits),
             'kb_prior_sigma': float(self.kb_prior_sigma),
+            'kb_max_log_sigma': float(self.kb_max_log_sigma),
+            'kb_precision_ref_sigma': float(self.kb_precision_ref_sigma),
+            'use_site': bool(self.use_site),
             'compressed_tokens': int(self.compressed_tokens),
             'subspace_components': int(self.subspace_components),
             'learn_subspace_components': bool(self.learn_subspace_components),
@@ -579,9 +587,13 @@ class CompiledSiteConfig:
             extra['hidden_tap_dims'] = ()
         extra.setdefault('variational_kb', False)
         extra.setdefault('precision_gate', True)
+        extra.setdefault('kb_detach_precision_gate', True)
         extra.setdefault('kb_kl_beta', 1e-3)
-        extra.setdefault('kb_free_bits', 0.5)
+        extra.setdefault('kb_free_bits', 0.1)
         extra.setdefault('kb_prior_sigma', 1.0)
+        extra.setdefault('kb_max_log_sigma', 2.0)
+        extra.setdefault('kb_precision_ref_sigma', 1.0)
+        extra.setdefault('use_site', True)
         extra.setdefault('compressed_tokens', 0)
         extra.setdefault('subspace_components', 0)
         extra.setdefault('learn_subspace_components', True)
@@ -773,21 +785,31 @@ class CompiledSiteHead(nn.Module):
         w_kb: torch.Tensor | None = None,
         kb_valid: torch.Tensor | None = None,
         log_sigma_kb: torch.Tensor | None = None,
+        use_site: bool | None = None,
+        use_precision_gate: bool | None = None,
+        detach_precision_gate: bool | None = None,
     ):
-        """Site slots, evidence-gated support-trace slots, KB slots and the learned null slot."""
+        """Site slots (omitted when ``use_site=False``), evidence-gated support-trace slots, evidence-gated (and
+        precision-weighted when variational) KB slots, and the learned null slot."""
         device = z_site.device
         b, m_s, d = z_site.shape
         site_emb = self.slot_type_emb.weight[0].view(1, 1, d)
         kb_emb = self.slot_type_emb.weight[1].view(1, 1, d)
         null_emb = self.slot_type_emb.weight[2].view(1, 1, d)
 
-        site_valid = torch.ones((b, m_s), dtype=torch.bool, device=device) if slot_valid is None else slot_valid.to(device=device, dtype=torch.bool)
-        w_s = w_site.to(device=device, dtype=torch.float32).clamp_min(1e-6)
-        w_s = torch.where(site_valid, w_s, torch.zeros_like(w_s))
+        eff_use_site = bool(getattr(self.config, 'use_site', True)) if use_site is None else bool(use_site)
+        parts_z: list[torch.Tensor] = []
+        parts_logw: list[torch.Tensor] = []
+        parts_valid: list[torch.Tensor] = []
 
-        parts_z = [z_site + site_emb]
-        parts_logw = [torch.log(w_s.clamp_min(1e-6))]
-        parts_valid = [site_valid]
+        if eff_use_site:
+            site_valid = torch.ones((b, m_s), dtype=torch.bool, device=device) if slot_valid is None else slot_valid.to(device=device, dtype=torch.bool)
+            if bool(site_valid.any()):
+                w_s = w_site.to(device=device, dtype=torch.float32).clamp_min(1e-6)
+                w_s = torch.where(site_valid, w_s, torch.zeros_like(w_s))
+                parts_z.append(z_site + site_emb)
+                parts_logw.append(torch.log(w_s.clamp_min(1e-6)))
+                parts_valid.append(site_valid)
 
         if z_support is not None and z_support.shape[1] > 0:
             z_sup_f = z_support.to(device=device, dtype=torch.float32)
@@ -815,12 +837,19 @@ class CompiledSiteHead(nn.Module):
                 w_k = v_k.float()
             else:
                 w_k = w_kb.to(device=device, dtype=torch.float32).clamp_min(0.0) * v_k.float()
-            # Bayesian precision gating: high-uncertainty KB slots smoothly attenuate toward the null_slot
-            if log_sigma_kb is not None and bool(getattr(self.config, 'precision_gate', True)):
+            # Bayesian precision gating: high-uncertainty KB slots smoothly attenuate toward the null_slot.
+            # Detaching log_sigma inside precision_gate by default prevents CE loss from self-muting noisy early slots.
+            eff_pg = bool(getattr(self.config, 'precision_gate', True)) if use_precision_gate is None else bool(use_precision_gate)
+            if log_sigma_kb is not None and eff_pg:
                 from .variational_kb import precision_confidence
+                eff_detach = (
+                    bool(getattr(self.config, 'kb_detach_precision_gate', True))
+                    if detach_precision_gate is None else bool(detach_precision_gate)
+                )
+                ls_in = log_sigma_kb.detach() if eff_detach else log_sigma_kb
                 prec = precision_confidence(
-                    log_sigma_kb.to(device=device, dtype=torch.float32),
-                    ref_sigma=float(getattr(self.config, 'kb_prior_sigma', 1.0)),
+                    ls_in.to(device=device, dtype=torch.float32),
+                    ref_sigma=float(getattr(self.config, 'kb_precision_ref_sigma', 1.0)),
                 )
                 w_k = w_k * prec
             # per-slot evidence gate g_m = w_m / (null_mass + w_m)
@@ -868,6 +897,9 @@ class CompiledSiteHead(nn.Module):
         w_kb=None,
         kb_valid=None,
         log_sigma_kb=None,
+        use_site: bool | None = None,
+        use_precision_gate: bool | None = None,
+        detach_precision_gate: bool | None = None,
         kv: bool = True,
         adapter: bool = True,
         apply_dropout: bool = True,
@@ -905,6 +937,7 @@ class CompiledSiteHead(nn.Module):
             z_s, w_s, slot_valid=slot_valid,
             z_support=z_support, w_support=w_support, support_valid=support_valid,
             z_kb=z_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
+            use_site=use_site, use_precision_gate=use_precision_gate, detach_precision_gate=detach_precision_gate,
         )
 
         # Header state readout: compressed bottleneck (zero unstripped leakage) OR legacy full-length residual
@@ -1023,6 +1056,9 @@ def site_loss(
     w_kb=None,
     kb_valid=None,
     log_sigma_kb=None,
+    use_site: bool | None = None,
+    use_precision_gate: bool | None = None,
+    detach_precision_gate: bool | None = None,
     basis_module: LearnedBankBasis | None = None,
     extra_cores: dict[str, torch.Tensor] | None = None,
     kv: bool = True,
@@ -1058,6 +1094,9 @@ def site_loss(
             w_kb=w_kb,
             kb_valid=kb_valid,
             log_sigma_kb=log_sigma_kb,
+            use_site=use_site,
+            use_precision_gate=use_precision_gate,
+            detach_precision_gate=detach_precision_gate,
             kv=kv,
             adapter=adapter,
             apply_dropout=apply_dropout,

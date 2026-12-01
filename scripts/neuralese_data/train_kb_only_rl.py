@@ -33,7 +33,12 @@ import torch
 import torch.nn.functional as F
 
 from natlang_neuralese.compiler.hkb_bridge import HeldAdmission, ScopedExperienceKB, record_key
-from natlang_neuralese.compiler.hkb_em import KBForwardGRPOConfig, kb_forward_only_grpo_step
+from natlang_neuralese.compiler.hkb_em import (
+    KBForwardGRPOConfig,
+    ReproductionConfig,
+    kb_forward_only_grpo_step,
+    reproduction_step,
+)
 from natlang_neuralese.compiler.variational_kb import clamp_log_sigma
 
 
@@ -47,6 +52,16 @@ def _load_rollouts(path: Path) -> list[dict]:
     return rows
 
 
+def _writer_query_parameters(writer) -> list[torch.nn.Parameter]:
+    """Parameters of ``writer`` participating in query encoding (``query_encoder`` + ``query_pool``, or full trunk)."""
+    if hasattr(writer, 'query_encoder'):
+        params = list(writer.query_encoder.parameters())
+        if hasattr(writer, 'query_pool') and isinstance(writer.query_pool, torch.nn.Parameter):
+            params.append(writer.query_pool)
+        return [p for p in params if p.requires_grad]
+    return [p for p in writer.parameters() if p.requires_grad]
+
+
 def run_kb_only_forward_grpo(
     kb: ScopedExperienceKB,
     rollouts: list[dict],
@@ -55,17 +70,33 @@ def run_kb_only_forward_grpo(
     lr: float = 0.03,
     sigma_lr: float = 0.01,
     key_lr: float = 0.01,
+    query_lr: float = 1e-4,
     train_retrieval: bool = True,
     max_kl_drift: float = 5.0,
     cfg: KBForwardGRPOConfig = KBForwardGRPOConfig(),
     default_log_sigma: float = -1.4,
+    query_projector=None,
+    writer=None,
+    engine=None,
+    record_outcomes: bool = True,
+    baseline_reward: float | None = None,
+    repro_steps: int = 0,
+    repro_lr: float = 1e-4,
+    repro_cfg: ReproductionConfig | None = None,
 ) -> dict:
-    """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on ``(mu, log_sigma, key)``."""
+    """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on ``(mu, log_sigma, key)``,
+    optional Plackett-Luce query RL into ``query_projector`` / ``writer``, counterfactual ``kb.record_outcomes(...)``
+    for ``NatlangLibrarian``, and optional Wake-Sleep M-step ``reproduction_step``."""
     excluded = kb.admission.excluded
     for r in rollouts:
         tid = str(r.get('task_id') or r.get('group') or '')
         if tid and tid in excluded:
             raise ValueError(f'refusing held rollout task {tid!r} in KB-only RL')
+
+    # Compute per-group baseline rewards for counterfactual outcome tracking
+    group_rewards: dict[str, list[float]] = defaultdict(list)
+    for r in rollouts:
+        group_rewards[str(r.get('group', 'default'))].append(float(r['reward']))
 
     by_entry: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rollouts:
@@ -75,6 +106,8 @@ def run_kb_only_forward_grpo(
     skipped_missing = 0
     skipped_zero_spread = 0
     skipped_kl_cap = 0
+    outcomes_recorded = 0
+    query_updates = 0
     entry_reports: list[dict] = []
 
     for (scope, rid), items in sorted(by_entry.items()):
@@ -82,6 +115,17 @@ def run_kb_only_forward_grpo(
         if not fetched:
             skipped_missing += 1
             continue
+        if record_outcomes:
+            for it in items:
+                grp = str(it.get('group', 'default'))
+                rew = float(it['reward'])
+                if baseline_reward is not None:
+                    base_r = float(baseline_reward)
+                else:
+                    g_rews = group_rewards.get(grp) or []
+                    base_r = (sum(g_rews) / len(g_rews)) if len(g_rews) >= 2 else 0.5
+                kb.record_outcomes([(scope, rid)], reward=rew, baseline_reward=base_r)
+                outcomes_recorded += 1
         rec = fetched[0]
         var_info = kb.get_entry_variational(scope, rid)
         mu0 = rec.value.detach().float().clone()
@@ -104,6 +148,8 @@ def run_kb_only_forward_grpo(
 
         parsed = []
         has_retrieval_signal = False
+        has_query_taps = False
+        has_query_text = False
         for it in items:
             row_dict = {
                 'group': str(it.get('group', 'default')),
@@ -111,13 +157,20 @@ def run_kb_only_forward_grpo(
                 'z_sample': torch.tensor(it['z_sample'], dtype=torch.float32),
                 'old_log_q': float(it['old_log_q']),
             }
+            if it.get('query_taps') is not None:
+                row_dict['query_taps'] = it['query_taps']
+                has_query_taps = True
+            if it.get('query_text'):
+                row_dict['query_text'] = str(it['query_text'])
+                has_query_text = True
             if (
                 train_retrieval
                 and it.get('retrieved_indices') is not None
-                and it.get('query_key') is not None
+                and (it.get('query_key') is not None or it.get('query_taps') is not None or it.get('query_text'))
                 and it.get('candidate_keys') is not None
             ):
-                row_dict['query_key'] = torch.tensor(it['query_key'], dtype=torch.float32)
+                if it.get('query_key') is not None:
+                    row_dict['query_key'] = torch.tensor(it['query_key'], dtype=torch.float32)
                 row_dict['candidate_keys'] = torch.tensor(it['candidate_keys'], dtype=torch.float32)
                 row_dict['retrieved_indices'] = torch.tensor(it['retrieved_indices'], dtype=torch.long)
                 row_dict['old_ret_log_p'] = float(it.get('old_ret_log_p', 0.0))
@@ -135,15 +188,57 @@ def run_kb_only_forward_grpo(
         ]
         if key_param is not None:
             param_groups.append({'params': [key_param], 'lr': float(key_lr), 'weight_decay': 0.0})
+
+        query_fn = None
+        trained_query_params: list[torch.nn.Parameter] = []
+        if train_retrieval and has_retrieval_signal:
+            if query_projector is not None and has_query_taps:
+                q_params = [p for p in query_projector.parameters() if p.requires_grad]
+                if q_params:
+                    qp_dev = q_params[0].device
+                    param_groups.append({'params': q_params, 'lr': float(query_lr), 'weight_decay': 0.0})
+                    trained_query_params = q_params
+
+                    def _nqp_query(r: dict) -> torch.Tensor | None:
+                        taps_raw = r.get('query_taps')
+                        if taps_raw is None:
+                            return None
+                        taps_t = [
+                            torch.as_tensor(t, dtype=torch.float32, device=qp_dev).reshape(1, -1)
+                            for t in taps_raw
+                        ]
+                        return query_projector(taps_t)[0]
+
+                    query_fn = _nqp_query
+            elif writer is not None and engine is not None and has_query_text:
+                q_params = _writer_query_parameters(writer)
+                if q_params:
+                    param_groups.append({'params': q_params, 'lr': float(query_lr), 'weight_decay': 0.0})
+                    trained_query_params = q_params
+
+                    def _writer_query(r: dict) -> torch.Tensor | None:
+                        qt = r.get('query_text')
+                        if not qt:
+                            return None
+                        return writer.encode_query_texts(engine, [str(qt)])[0]
+
+                    query_fn = _writer_query
+
         opt = torch.optim.AdamW(param_groups)
 
         last_stats: dict[str, float] = {}
+        entry_query_grad_seen = False
         for _ in range(max(1, int(steps_per_entry))):
             last_stats = kb_forward_only_grpo_step(
                 mu, ls, opt, parsed,
                 prior_mu=prior_mu, prior_log_sigma=prior_ls,
-                entry_key=key_param, cfg=cfg,
+                entry_key=key_param, query_fn=query_fn, cfg=cfg,
             )
+            if trained_query_params and any(
+                p.grad is not None and float(p.grad.detach().abs().sum().item()) > 0.0
+                for p in trained_query_params
+            ):
+                entry_query_grad_seen = True
             if last_stats.get('skipped_zero_spread', 0.0) > 0.5:
                 break
 
@@ -169,23 +264,39 @@ def run_kb_only_forward_grpo(
             mark_drifted=True,
         )
         updated += 1
+        if entry_query_grad_seen:
+            query_updates += 1
         entry_reports.append({
             'scope': scope,
             'record_id': rid,
             'rollouts': len(parsed),
             'key_updated': bool(key_param is not None),
+            'query_updated': bool(entry_query_grad_seen),
             'drift_norm': round(float(upd['drift_norm']), 6),
             **{k: round(float(v), 6) for k, v in last_stats.items()},
         })
 
-    return {
+    repro_report = None
+    if updated > 0 and writer is not None and engine is not None and int(repro_steps) > 0:
+        w_params = [p for p in writer.parameters() if p.requires_grad]
+        if w_params:
+            repro_opt = torch.optim.AdamW(w_params, lr=float(repro_lr))
+            eff_repro_cfg = repro_cfg if repro_cfg is not None else ReproductionConfig(steps=int(repro_steps))
+            repro_report = reproduction_step(writer, engine, repro_opt, kb, cfg=eff_repro_cfg)
+
+    out = {
         'entries_seen': len(by_entry),
         'entries_updated': updated,
         'skipped_missing': skipped_missing,
         'skipped_zero_spread': skipped_zero_spread,
         'skipped_kl_cap': skipped_kl_cap,
+        'outcomes_recorded': outcomes_recorded,
+        'query_updates': query_updates,
         'entries': entry_reports,
     }
+    if repro_report is not None:
+        out['reproduction'] = repro_report
+    return out
 
 
 def _build_admission(
@@ -245,14 +356,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--lr', type=float, default=0.03)
     parser.add_argument('--sigma-lr', type=float, default=0.01)
     parser.add_argument('--key-lr', type=float, default=0.01)
+    parser.add_argument('--query-lr', type=float, default=1e-4)
+    parser.add_argument('--query-projector', type=Path, default=None,
+                        help='Optional NativeQueryProjector checkpoint (.pt) to update via Plackett-Luce retrieval RL')
+    parser.add_argument('--query-projector-out', type=Path, default=None,
+                        help='Output path for updated NativeQueryProjector (defaults to updating --query-projector in place)')
     parser.add_argument('--no-train-retrieval', action='store_true', default=False,
-                        help='Opt-out: disable Plackett-Luce retrieval key RL even when rollouts carry candidate_keys')
+                        help='Opt-out: disable Plackett-Luce retrieval key/query RL even when rollouts carry candidate_keys')
+    parser.add_argument('--no-record-outcomes', action='store_true', default=False,
+                        help='Opt-out: skip calling kb.record_outcomes(...) on scored rollouts')
+    parser.add_argument('--baseline-reward', type=float, default=None,
+                        help='Explicit counterfactual baseline reward for kb.record_outcomes (default: per-group mean)')
     parser.add_argument('--clip-eps', type=float, default=0.2)
     parser.add_argument('--kl-beta', type=float, default=0.02)
     parser.add_argument('--max-kl-drift', type=float, default=5.0,
                         help='Reject entry update if posterior KL drift exceeds this cap in nats (<=0: disable)')
     parser.add_argument('--entropy-bonus', type=float, default=1e-4)
-    parser.add_argument('--retrieval-temperature', type=float, default=0.2)
+    parser.add_argument('--retrieval-temperature', type=float, default=0.25)
     parser.add_argument('--out', type=Path, default=None, help='Optional JSON summary output path')
     args = parser.parse_args(argv)
 
@@ -265,6 +385,19 @@ def main(argv: list[str] | None = None) -> int:
         held_manifest=args.held_manifest,
         unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
     )
+    query_projector = None
+    qp_ckpt = None
+    if args.query_projector is not None:
+        from natlang_neuralese.compiler.native_query import NativeQueryProjector
+        qp_ckpt = torch.load(args.query_projector, map_location='cpu', weights_only=True)
+        query_projector = NativeQueryProjector(
+            tap_dims=tuple(qp_ckpt['tap_dims']),
+            key_dim=int(qp_ckpt['key_dim']),
+            hidden_dim=int(qp_ckpt['hidden_dim']),
+            tap_source=str(qp_ckpt.get('tap_source', 'state')),
+            tap_names=tuple(qp_ckpt.get('tap_names') or ()),
+        )
+        query_projector.load_state_dict(qp_ckpt['state_dict'], strict=True)
     cfg = KBForwardGRPOConfig(
         clip_eps=args.clip_eps,
         kl_beta=args.kl_beta,
@@ -283,10 +416,23 @@ def main(argv: list[str] | None = None) -> int:
             lr=args.lr,
             sigma_lr=args.sigma_lr,
             key_lr=args.key_lr,
+            query_lr=args.query_lr,
             train_retrieval=not bool(args.no_train_retrieval),
             max_kl_drift=args.max_kl_drift,
             cfg=cfg,
+            query_projector=query_projector,
+            record_outcomes=not bool(args.no_record_outcomes),
+            baseline_reward=args.baseline_reward,
         )
+    if query_projector is not None and qp_ckpt is not None and summary.get('query_updates', 0) > 0:
+        save_path = args.query_projector_out or args.query_projector
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        updated_ckpt = dict(qp_ckpt)
+        updated_ckpt['state_dict'] = {k: v.detach().cpu() for k, v in query_projector.state_dict().items()}
+        tmp_path = Path(str(save_path) + '.tmp')
+        torch.save(updated_ckpt, tmp_path)
+        tmp_path.replace(save_path)
+        summary['query_projector_saved'] = str(save_path)
     text = json.dumps(summary, indent=2, sort_keys=True)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -673,19 +673,37 @@ def mean_site_cosine(encoded_slots: dict) -> float | None:
     return float(gram[off].mean())
 
 
-def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slots: int = 4, prior_sigma: float = 1.0,
-                         device: torch.device | str = 'cpu', chosen_out: list | None = None) -> dict:
+def _seed_kb_query_text(row: dict) -> str:
+    """Query text for ``SeedKnowledgeBase`` with Natlang wrapper boilerplate stripped."""
+    from .hkb_bridge import strip_seed_kb_query_boilerplate
+    raw = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    return strip_seed_kb_query_boilerplate(raw)
+
+
+def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slots: int = 4, prior_sigma: float = 0.25,
+                         precision_ref_sigma: float = 1.0, device: torch.device | str = 'cpu',
+                         chosen_out: list | None = None, stats_out: dict | None = None) -> dict:
     """Retrieve pre-embedded 000000002 spatial slots from ``seed_kb`` and prepend them to ``kb_args``."""
     if seed_kb is None or writer is None or int(max_slots) <= 0:
         return kb_args
-    query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    query_text = _seed_kb_query_text(row)
     with torch.no_grad():
         q_vec = writer.encode_query_texts(engine, [query_text])[0]
         sz, sk, sw, sv, sls, seed_ids = seed_kb.retrieve_variational_slots(
             q_vec, exclude_tasks=(str(row.get('task_id', '')),),
             max_slots=int(max_slots), device=device, prior_sigma=prior_sigma, return_ids=True,
         )
-    if not bool(sv.any()):
+    has_hit = bool(sv.any())
+    if stats_out is not None:
+        stats_out['seed_hit'] = has_hit
+        if has_hit:
+            from .variational_kb import precision_confidence
+            valid_ls = sls[0, sv[0]]
+            stats_out['seed_mean_sigma'] = float(torch.exp(valid_ls).mean().item())
+            stats_out['seed_mean_precision'] = float(
+                precision_confidence(valid_ls, ref_sigma=float(precision_ref_sigma)).mean().item()
+            )
+    if not has_hit:
         return kb_args
     if chosen_out is not None:
         for sid in seed_ids:
@@ -701,12 +719,13 @@ def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slo
     if kb_args.get('log_sigma_kb') is not None:
         merged['log_sigma_kb'] = torch.cat([sls, kb_args['log_sigma_kb'].to(device)], dim=1)
     else:
-        merged['log_sigma_kb'] = torch.cat([sls, torch.full_like(kb_args['z_kb'].to(device), -2.0)], dim=1)
+        default_ls = float(getattr(writer, 'init_log_sigma', -1.4))
+        merged['log_sigma_kb'] = torch.cat([sls, torch.full_like(kb_args['z_kb'].to(device), default_ls)], dim=1)
     return merged
 
 
 def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_module=None, writer=None, peer_pool=(),
-             seed=0, index=None, k_pos=2, k_neg=2, seed_kb=None, seed_kb_slots=4, k_support=0):
+             seed=0, index=None, k_pos=2, k_neg=2, sim_threshold=0.15, seed_kb=None, seed_kb_slots=4, k_support=0):
     """Mean dev CE per arm, overall, by ``source_kind`` and token-weighted.
 
     - ``base_full`` (when ``compressed_tokens > 0``): the unstripped ``N``-token text state with a zero core (0% token
@@ -735,6 +754,11 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
     per_row = []
     kb_sigmas: list[float] = []
     kb_precs: list[float] = []
+    seed_hits = 0
+    seed_total = 0
+    seed_sigmas: list[float] = []
+    seed_precs: list[float] = []
+    prec_ref_sigma = float(getattr(head.config, 'kb_precision_ref_sigma', 1.0))
     with torch.no_grad():
         encoded = {}
         for row in others:
@@ -759,9 +783,11 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                 if use_var_kb:
                     vb = build_live_kb_slots_variational(
                         engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
+                        sim_threshold=float(sim_threshold),
                         rng=eval_rng(seed, row), index=index, chosen=chosen, sample=False,
-                        prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
-                        free_bits=float(getattr(head.config, 'kb_free_bits', 0.5)),
+                        prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 0.25)),
+                        free_bits=float(getattr(head.config, 'kb_free_bits', 0.1)),
+                        max_log_sigma=float(getattr(head.config, 'kb_max_log_sigma', -0.5)),
                     )
                     kb[row['key']] = (vb['z_kb'], vb['k_kb'], vb['w_kb'], vb['kb_valid'])
                     kb_args_of[row['key']] = {
@@ -771,23 +797,32 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                     if vb['z_kb'].shape[1] > 0:
                         kb_sigmas.append(float(torch.exp(vb['log_sigma_kb']).mean().item()))
                         kb_precs.append(float(precision_confidence(
-                            vb['log_sigma_kb'], ref_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
+                            vb['log_sigma_kb'], ref_sigma=prec_ref_sigma,
                         ).mean().item()))
                 else:
                     tup = build_live_kb_slots(engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
+                                              sim_threshold=float(sim_threshold),
                                               rng=eval_rng(seed, row), index=index, chosen=chosen)
                     kb[row['key']] = tup
                     z, k, w, v = tup
                     kb_args_of[row['key']] = {'z_kb': z, 'k_kb': k, 'w_kb': w, 'kb_valid': v}
                 if seed_kb is not None:
                     dev_kb = next(head.parameters()).device
+                    s_stats: dict = {}
                     kb_args_of[row['key']] = _merge_seed_kb_slots(
                         seed_kb, writer, engine, row, kb_args_of[row['key']],
                         max_slots=int(seed_kb_slots),
-                        prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 1.0)),
+                        prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 0.25)),
+                        precision_ref_sigma=prec_ref_sigma,
                         device=dev_kb,
                         chosen_out=chosen,
+                        stats_out=s_stats,
                     )
+                    seed_total += 1
+                    if s_stats.get('seed_hit'):
+                        seed_hits += 1
+                        seed_sigmas.append(float(s_stats['seed_mean_sigma']))
+                        seed_precs.append(float(s_stats['seed_mean_precision']))
                     m_args = kb_args_of[row['key']]
                     if m_args.get('z_kb') is not None:
                         kb[row['key']] = (m_args['z_kb'], m_args['k_kb'], m_args['w_kb'], m_args['kb_valid'])
@@ -918,6 +953,9 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
            'z_site_mean_cos': mean_site_cosine(encoded),
            'kb_mean_sigma': (sum(kb_sigmas) / len(kb_sigmas)) if kb_sigmas else None,
            'kb_mean_precision': (sum(kb_precs) / len(kb_precs)) if kb_precs else None,
+           'seed_kb_hit_rate': (float(seed_hits) / float(seed_total)) if seed_total > 0 else None,
+           'seed_kb_mean_sigma': (sum(seed_sigmas) / len(seed_sigmas)) if seed_sigmas else None,
+           'seed_kb_mean_precision': (sum(seed_precs) / len(seed_precs)) if seed_precs else None,
            'shuffled_kb_unavailable': unavailable}
     for arm in ('shuffled', 'shuffled_slots', 'shuffled_kb', 'shuffled_support', 'mean_core'):
         rows_, delta = paired(arm)
@@ -1019,6 +1057,7 @@ def _em_entry_drift_and_repro(
     rng: random.Random,
     entry_steps: int = 8,
     entry_lr: float = 0.05,
+    entry_key_lr: float | None = None,
     prox_lambda: float = 0.05,
     support_batch: int = 4,
     query_batch: int = 2,
@@ -1027,18 +1066,23 @@ def _em_entry_drift_and_repro(
     repro_converge_tol: float | None = 0.05,
     variational: bool = False,
     prior_kl_beta: float = 1e-2,
+    sim_threshold: float = 0.15,
+    temperature: float = 0.25,
+    max_log_sigma: float = -0.5,
     adapter: bool = True,
 ) -> tuple[dict, list[tuple[str, str]]]:
     """Mode-2 EM cycle inside ``run_t2`` using the main loop's SINGLE ``MasterAdamW`` (zero dual-master conflict).
 
     1. E-step: pick a peer cluster with >= 3 disjoint tasks (1 source + mini-batch of support peers + held-out query
-       peers), optimize ONLY ``z_entry`` (or variational ``(mu, log_sigma)`` when ``variational=True``) across all
-       support peers with proximal/KL anchor, and persist to ``em_kb`` strictly when mean held-out query loss improves.
-    2. M-step: compute differentiable ``reproduction_loss`` (forward KL when variational, else MSE) over all
-       unreproduced drifted entries and backprop ``repro_weight * loss`` straight into ``writer`` so the main single
-       ``optimizer.step()`` applies the update.
+       peers), optimize ``(z_entry, k_entry)`` (and variational ``log_sigma`` when ``variational=True``) across all
+       support peers with ``w_kb = softplus((max(q @ k_opt) - sim_threshold) / temperature)`` and proximal/KL anchor,
+       persisting ``(new_value, new_key, new_log_sigma)`` to ``em_kb`` strictly when mean held-out query loss improves.
+    2. M-step: compute differentiable ``reproduction_loss`` (forward KL when variational, else MSE + cosine key loss)
+       over all unreproduced drifted entries and backprop ``repro_weight * loss`` straight into ``writer`` so the main
+       single ``optimizer.step()`` updates both ``value_head`` and ``writer_H`` keys.
     Returns ``(report_dict, pairs_to_mark_reproduced_after_step)``.
     """
+    import torch.nn.functional as F
     from .compiled_site import site_loss
     from .hkb_bridge import ExperienceEntry, record_key
     from .hkb_em import reproduction_loss
@@ -1047,6 +1091,7 @@ def _em_entry_drift_and_repro(
     e_accepted = False
     e_query_gain = 0.0
     e_drift_norm = 0.0
+    e_key_drift = 0.0
     e_sup_n = 0
     e_qry_n = 0
     use_var = bool(variational) and hasattr(writer, 'encode_experience_distribution') and bool(getattr(writer, 'variational', False))
@@ -1077,13 +1122,13 @@ def _em_entry_drift_and_repro(
             ls0: torch.Tensor | None = None
             if fetched:
                 z0 = fetched[0].value.detach().float().to(device)
-                k0 = fetched[0].key.detach().float().to(device)
+                k0 = F.normalize(fetched[0].key.detach().float().to(device), dim=-1)
                 if use_var:
                     var_info = em_kb.get_entry_variational(scope, rid)
                     if var_info is not None and var_info['log_sigma'] is not None:
                         ls0 = var_info['log_sigma'].detach().float().to(device)
                     else:
-                        ls0 = torch.full_like(z0, float(getattr(writer, 'init_log_sigma', -2.0)))
+                        ls0 = torch.full_like(z0, float(getattr(writer, 'init_log_sigma', -1.4)))
             else:
                 with torch.no_grad():
                     if use_var:
@@ -1092,74 +1137,102 @@ def _em_entry_drift_and_repro(
                     else:
                         z_init, k_init = writer.encode_experience_texts(engine, [src_text])
                 z0 = z_init[0].detach().float().to(device)
-                k0 = k_init[0].detach().float().to(device)
+                k0 = F.normalize(k_init[0].detach().float().to(device), dim=-1)
                 em_kb.add(ExperienceEntry(
                     record_id=rid, scope=scope, key=k0.cpu(), value=z0.cpu(),
                     text=src_text, task_ids=(str(src_row['task_id']),), strength=1.0,
                     log_sigma=None if ls0 is None else ls0.cpu(),
                 ))
 
-            # E-step: freeze head/basis/writer, disable random kv/adapter dropout, optimize ONLY KB entry across support.
-            with _frozen(head, basis_module, writer):
-                w_kb = torch.ones((1, 1), dtype=torch.float32, device=device)
-                v_kb = torch.ones((1, 1), dtype=torch.bool, device=device)
-                k_fixed = k0.view(1, 1, -1)
+            # Precompute detached query blocks for each support/query peer so E-step computes differentiable w_kb(q, k_opt)
+            with torch.no_grad():
+                sup_q_texts = [sr.get('experience_query') or sr.get('header') or sr.get('binding') or '' for sr in sup_rows]
+                qry_q_texts = [qr.get('experience_query') or qr.get('header') or qr.get('binding') or '' for qr in qry_rows]
+                sup_qs = [F.normalize(qb.detach().float().to(device), dim=-1) for qb in writer.encode_query_blocks(engine, sup_q_texts)]
+                qry_qs = [F.normalize(qb.detach().float().to(device), dim=-1) for qb in writer.encode_query_blocks(engine, qry_q_texts)]
 
-                def _mean_query(z_vec: torch.Tensor, ls_vec: torch.Tensor | None) -> float:
+            # E-step: freeze head/basis/writer, disable random kv/adapter dropout, optimize (z_opt, k_opt[, ls_opt]).
+            with _frozen(head, basis_module, writer):
+                v_kb = torch.ones((1, 1), dtype=torch.bool, device=device)
+
+                def _slot_w(k_vec: torch.Tensor, q_blocks: torch.Tensor) -> torch.Tensor:
+                    k_unit = F.normalize(k_vec, dim=-1)
+                    sim = (q_blocks @ k_unit).max()
+                    return F.softplus((sim - float(sim_threshold)) / max(1e-3, float(temperature))).view(1, 1)
+
+                def _mean_query(z_vec: torch.Tensor, k_vec: torch.Tensor, ls_vec: torch.Tensor | None) -> float:
+                    k_unit = F.normalize(k_vec, dim=-1).view(1, 1, -1)
                     vals = [
                         site_loss(
                             engine, head, sites.row(qr), adapter_id=adapter_id, init_block=sites.block(qr),
-                            basis_module=basis_module, z_kb=z_vec.view(1, 1, -1), k_kb=k_fixed, w_kb=w_kb,
-                            kb_valid=v_kb, log_sigma_kb=(None if ls_vec is None else ls_vec.view(1, 1, -1)),
+                            basis_module=basis_module, z_kb=z_vec.view(1, 1, -1), k_kb=k_unit,
+                            w_kb=_slot_w(k_vec, q_blocks), kb_valid=v_kb,
+                            log_sigma_kb=(None if ls_vec is None else ls_vec.view(1, 1, -1)),
                             adapter=adapter, apply_dropout=False, backward=False,
                         )
-                        for qr in qry_rows
+                        for qr, q_blocks in zip(qry_rows, qry_qs)
                     ]
                     return sum(vals) / len(vals)
 
                 with torch.no_grad():
-                    base_q = _mean_query(z0, ls0)
+                    base_q = _mean_query(z0, k0, ls0)
                 z_opt = z0.clone().requires_grad_(True)
+                k_opt = k0.clone().requires_grad_(True)
                 ls_opt = ls0.clone().requires_grad_(True) if (use_var and ls0 is not None) else None
-                opt_params = [z_opt] + ([ls_opt] if ls_opt is not None else [])
-                z_optim = torch.optim.AdamW(opt_params, lr=entry_lr, weight_decay=0.0)
+                eff_key_lr = float(entry_lr) * 0.5 if entry_key_lr is None else float(entry_key_lr)
+                opt_groups = [
+                    {'params': [z_opt], 'lr': float(entry_lr), 'weight_decay': 0.0},
+                    {'params': [k_opt], 'lr': eff_key_lr, 'weight_decay': 0.0},
+                ]
+                if ls_opt is not None:
+                    opt_groups.append({'params': [ls_opt], 'lr': float(entry_lr) * 0.5, 'weight_decay': 0.0})
+                z_optim = torch.optim.AdamW(opt_groups)
                 inv_sup = 1.0 / len(sup_rows)
                 for _ in range(max(1, int(entry_steps))):
                     z_optim.zero_grad(set_to_none=True)
-                    for sr in sup_rows:
+                    for sr, q_blocks in zip(sup_rows, sup_qs):
                         # Fresh reparameterized sample & autograd graph per support example (each site_loss calls backward)
                         if use_var and ls_opt is not None:
-                            z_step, _eps, _lq = reparameterize(z_opt, ls_opt, sample=True)
+                            z_step, _eps, _lq = reparameterize(z_opt, ls_opt, sample=True, max_log_sigma=max_log_sigma)
                         else:
                             z_step = z_opt
+                        k_unit_step = F.normalize(k_opt, dim=-1).view(1, 1, -1)
+                        w_step = _slot_w(k_opt, q_blocks)
                         site_loss(
                             engine, head, sites.row(sr), adapter_id=adapter_id, init_block=sites.block(sr),
-                            basis_module=basis_module, z_kb=z_step.view(1, 1, -1), k_kb=k_fixed, w_kb=w_kb,
+                            basis_module=basis_module, z_kb=z_step.view(1, 1, -1), k_kb=k_unit_step, w_kb=w_step,
                             kb_valid=v_kb, log_sigma_kb=(None if ls_opt is None else ls_opt.view(1, 1, -1)),
                             adapter=adapter, apply_dropout=False, backward=True, scale=inv_sup,
                         )
                     anchor = torch.zeros((), dtype=torch.float32, device=device)
                     if prox_lambda > 0.0:
-                        anchor = anchor + 0.5 * float(prox_lambda) * (z_opt - z0).pow(2).sum()
+                        k_unit_a = F.normalize(k_opt, dim=-1)
+                        anchor = anchor + 0.5 * float(prox_lambda) * (
+                            (z_opt - z0).pow(2).sum() + (k_unit_a - k0).pow(2).sum()
+                        )
                     if use_var and ls_opt is not None and ls0 is not None and float(prior_kl_beta) > 0.0:
                         anchor = anchor + float(prior_kl_beta) * kl_divergence(
                             z_opt.unsqueeze(0), ls_opt.unsqueeze(0),
                             prior_mu=z0.unsqueeze(0), prior_log_sigma=ls0.unsqueeze(0),
-                            reduction='mean',
+                            max_log_sigma=max_log_sigma, reduction='mean', dim_reduction='mean',
                         )
                     if anchor.requires_grad:
                         anchor.backward()
                     z_optim.step()
-                    if ls_opt is not None:
-                        with torch.no_grad():
-                            ls_opt.copy_(clamp_log_sigma(ls_opt))
+                    with torch.no_grad():
+                        k_opt.copy_(F.normalize(k_opt, dim=-1))
+                        if ls_opt is not None:
+                            ls_opt.copy_(clamp_log_sigma(ls_opt, max_log_sigma=max_log_sigma))
                 with torch.no_grad():
-                    new_q = _mean_query(z_opt, ls_opt)
+                    new_q = _mean_query(z_opt, k_opt, ls_opt)
                 e_query_gain = float(base_q - new_q)
                 if e_query_gain > 1e-4:
+                    k_final = F.normalize(k_opt.detach().cpu(), dim=-1)
+                    e_key_drift = float(torch.linalg.vector_norm(k_final - k0.detach().cpu()).item())
                     upd = em_kb.update_entry_payload(
                         scope, rid,
                         new_value=z_opt.detach().cpu(),
+                        new_key=k_final,
                         new_log_sigma=(None if ls_opt is None else ls_opt.detach().cpu()),
                         mark_drifted=True,
                     )
@@ -1187,6 +1260,7 @@ def _em_entry_drift_and_repro(
         'e_query_tasks': e_qry_n,
         'e_query_gain': round(e_query_gain, 6),
         'e_drift_norm': round(e_drift_norm, 6),
+        'e_key_drift': round(e_key_drift, 6),
         'm_entries': int(r_stats['entries']),
         'm_converged': int(r_stats.get('converged', len(repro_pairs))),
         'm_loss': round(float(r_stats['loss']), 6),
@@ -1309,9 +1383,12 @@ def train(args):
             state_residual_scale=getattr(args, 'state_residual_scale', 0.1),
             variational_kb=use_var_kb,
             precision_gate=bool(getattr(args, 'precision_gate', True)),
+            kb_detach_precision_gate=bool(getattr(args, 'kb_detach_precision_gate', True)),
             kb_kl_beta=float(getattr(args, 'kb_kl_beta', 1e-3)),
-            kb_free_bits=float(getattr(args, 'kb_free_bits', 0.5)),
-            kb_prior_sigma=float(getattr(args, 'kb_prior_sigma', 1.0)),
+            kb_free_bits=float(getattr(args, 'kb_free_bits', 0.1)),
+            kb_prior_sigma=float(getattr(args, 'kb_prior_sigma', 0.25)),
+            kb_max_log_sigma=float(getattr(args, 'kb_max_log_sigma', -0.5)),
+            use_site=(not kb_only),
             compressed_tokens=compressed_k,
             subspace_components=subspace_k,
             learn_subspace_components=bool(getattr(args, 'learn_subspace_components', True)),
@@ -1353,6 +1430,8 @@ def train(args):
     warmstart_dir = getattr(args, 'warmstart_dir', None)
     if warmstart_dir is not None and writer_backend != 'pplx':
         raise ValueError('--warmstart-dir requires --writer-backend pplx (000000002 weights belong to pplx-embed-v2-late-0.6b)')
+    init_log_sigma = float(getattr(args, 'kb_init_log_sigma', -1.4))
+    max_log_sigma = float(getattr(config, 'kb_max_log_sigma', -0.5))
     need_writer = bool(args.live_kb) or (support_traces_k > 0)
     if need_writer:
         if writer_backend == 'pplx':
@@ -1370,6 +1449,8 @@ def train(args):
                 dtype=getattr(torch, args.dtype),
                 use_hf_kernels=getattr(args, 'pplx_hf_kernels', None),
                 variational=bool(config.variational_kb),
+                init_log_sigma=init_log_sigma,
+                max_log_sigma=max_log_sigma,
             )
         else:
             # owner 2026-11-26: Stage C never trains on the embedding stand-in; it exists for CPU unit tests
@@ -1379,6 +1460,8 @@ def train(args):
             writer = LiveExperienceWriter(
                 embed_dim, value_dim=config.value_dim, key_dim=config.key_dim,
                 variational=bool(config.variational_kb),
+                init_log_sigma=init_log_sigma,
+                max_log_sigma=max_log_sigma,
             ).to(args.device)
     elif kb_only:
         raise ValueError('--kb-only requires --live-kb')
@@ -1401,7 +1484,8 @@ def train(args):
             index=str(getattr(args, 'seed_kb_index', 'ivf')),
         )
 
-    # Dual-LR optimizer groups: fresh head/H_val at --lr (2e-4), warm-started 000000002 H_key/Q at --warm-lr (2e-5), basis at --basis-lr
+    # Dual-LR optimizer groups: fresh head/H_val at --lr (2e-4), log_sigma_head at kb_sigma_lr_scale * lr (0.1x),
+    # warm-started 000000002 H_key/Q at --warm-lr (2e-5), basis at --basis-lr
     if kb_only:
         for p in head.parameters():
             p.requires_grad_(False)
@@ -1414,10 +1498,15 @@ def train(args):
     if basis_module is not None:
         param_groups.append({'params': list(basis_module.parameters()), 'lr': args.basis_lr, 'base_lr': args.basis_lr, 'name': 'basis'})
     if writer is not None and not freeze_writer:
-        fresh_w = writer.fresh_parameters()
-        warm_w = writer.warm_parameters()
+        sigma_w = writer.sigma_parameters() if hasattr(writer, 'sigma_parameters') else []
+        sigma_ids = {id(p) for p in sigma_w}
+        fresh_w = [p for p in writer.fresh_parameters() if id(p) not in sigma_ids]
+        warm_w = [p for p in writer.warm_parameters() if id(p) not in sigma_ids]
         if fresh_w:
             param_groups.append({'params': fresh_w, 'lr': args.lr, 'base_lr': args.lr, 'name': 'writer_fresh'})
+        if sigma_w:
+            sigma_lr = float(args.lr) * float(getattr(args, 'kb_sigma_lr_scale', 0.1))
+            param_groups.append({'params': sigma_w, 'lr': sigma_lr, 'base_lr': sigma_lr, 'name': 'writer_sigma'})
         if warm_w:
             warm_lr = getattr(args, 'warm_lr', 2e-5)
             param_groups.append({'params': warm_w, 'lr': warm_lr, 'base_lr': warm_lr, 'name': 'writer_warm'})
@@ -1522,9 +1611,34 @@ def train(args):
         distill_items = json.loads(Path(distill_manifest).read_text(encoding='utf-8'))
 
     seed_kb_slots = int(getattr(args, 'seed_kb_slots', 4) or 0)
+    kb_sim_threshold = float(getattr(args, 'kb_sim_threshold', 0.15))
+    kb_key_nce_weight = float(getattr(args, 'kb_key_nce_weight', 0.05))
+    kb_key_nce_temp = float(getattr(args, 'kb_key_nce_temp', 0.1))
+    seed_kb_key_anchor = float(getattr(args, 'seed_kb_key_anchor', 0.1))
+
+    # When --seed-kb is active with an unfrozen writer/query_Q, cache step-0 warmstart normalized query vectors
+    # on CPU RAM (tiny: ~5 MB per 10k rows, zero extra GPU VRAM) so query_Q cannot rotate out of the frozen IVF space.
+    seed_query_anchors: dict[str, torch.Tensor] = {}
+    anchor_cache_path = run / 'seed-kb-query-anchors.pt'
+    if seed_kb is not None and writer is not None and not freeze_writer and seed_kb_key_anchor > 0.0:
+        if anchor_cache_path.is_file():
+            seed_query_anchors = torch.load(anchor_cache_path, map_location='cpu', weights_only=True)
+        else:
+            was_tr = writer.training
+            writer.eval()
+            with torch.no_grad():
+                for r in train_rows:
+                    qt = _seed_kb_query_text(r)
+                    q_ref = torch.nn.functional.normalize(
+                        writer.encode_query_texts(engine, [qt])[0].detach().float().cpu(), dim=-1,
+                    )
+                    seed_query_anchors[r['key']] = q_ref
+            writer.train(was_tr)
+            _atomic_save(seed_query_anchors, anchor_cache_path)
+
     abl_args = dict(basis_module=basis_module, writer=writer, peer_pool=train_rows, seed=args.seed, index=index,
-                    k_pos=args.kb_pos, k_neg=args.kb_neg, seed_kb=seed_kb, seed_kb_slots=seed_kb_slots,
-                    k_support=support_traces_k)
+                    k_pos=args.kb_pos, k_neg=args.kb_neg, sim_threshold=kb_sim_threshold,
+                    seed_kb=seed_kb, seed_kb_slots=seed_kb_slots, k_support=support_traces_k)
     if step == 0 and not resumed and dev_rows:
         result = ablation(engine, head, sites, dev_rows, adapter_id, 0, dev_rows, **abl_args)
         abl.write(json.dumps(result) + '\n'); abl.flush()
@@ -1561,6 +1675,14 @@ def train(args):
         kb_kl_vals: list[float] = []
         kb_sigma_vals: list[float] = []
         kb_prec_vals: list[float] = []
+        kb_nce_vals: list[float] = []
+        seed_anchor_vals: list[float] = []
+        seed_hit_count = 0
+        seed_row_count = 0
+        seed_sigma_vals: list[float] = []
+        seed_prec_vals: list[float] = []
+        prec_ref_sigma = float(getattr(config, 'kb_precision_ref_sigma', 1.0))
+        in_kb_warmup_window = writer is not None and step < kb_warmup_steps
         for row, site, row_scale in zip(batch_rows, batch_sites, scales):
             tokens += len(site['graph']['nodes'][0]['token_ids'])
             sup_args = {}
@@ -1572,13 +1694,15 @@ def train(args):
             if writer is not None and args.live_kb:
                 null_step = False if skip_null_restraint else (rng.random() < args.null_kb_prob)
                 if use_var_kb:
-                    from .live_kb_writer import build_live_kb_slots_variational
+                    from .live_kb_writer import build_live_kb_slots_variational, kb_key_nce_loss
                     from .variational_kb import precision_confidence
                     vb = build_live_kb_slots_variational(
                         engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        sim_threshold=kb_sim_threshold,
                         null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
                         sample=True, prior_sigma=float(config.kb_prior_sigma),
                         free_bits=float(config.kb_free_bits),
+                        max_log_sigma=max_log_sigma,
                         stochastic_retrieval=bool(getattr(args, 'stochastic_retrieval', False)),
                     )
                     kb_args = {
@@ -1586,30 +1710,67 @@ def train(args):
                         'kb_valid': vb['kb_valid'], 'log_sigma_kb': vb['log_sigma_kb'],
                     }
                     if vb['z_kb'].shape[1] > 0:
+                        aux_loss = torch.zeros((), dtype=torch.float32, device=vb['z_kb'].device)
                         if float(config.kb_kl_beta) > 0.0 and vb['kl_loss'].requires_grad:
-                            (float(config.kb_kl_beta) * row_scale * vb['kl_loss']).backward(retain_graph=True)
+                            aux_loss = aux_loss + float(config.kb_kl_beta) * row_scale * vb['kl_loss']
+                        if not freeze_writer and kb_key_nce_weight > 0.0 and not null_step:
+                            nce = kb_key_nce_loss(
+                                vb['q_blocks'], vb['k_pos'], vb['k_neg'], temperature=kb_key_nce_temp,
+                            )
+                            if nce is not None and nce.requires_grad:
+                                # Also train writer.query_pool (when multi-block) so serving encode_query_texts stays aligned
+                                if hasattr(writer, 'query_pool') and hasattr(writer, '_pool_kv') and vb['q_blocks'].shape[0] > 1:
+                                    q_pooled, _ = writer._pool_kv(vb['q_blocks'], None, writer.query_pool)
+                                    nce_pool = kb_key_nce_loss(
+                                        q_pooled.unsqueeze(0), vb['k_pos'], vb['k_neg'], temperature=kb_key_nce_temp,
+                                    )
+                                    if nce_pool is not None:
+                                        nce = 0.75 * nce + 0.25 * nce_pool
+                                aux_loss = aux_loss + kb_key_nce_weight * row_scale * nce
+                                kb_nce_vals.append(float(nce.detach().item()))
+                        if aux_loss.requires_grad:
+                            aux_loss.backward(retain_graph=True)
                         kb_kl_vals.append(float(vb['kl_loss'].detach().item()))
                         kb_sigma_vals.append(float(torch.exp(vb['log_sigma_kb'].detach()).mean().item()))
                         kb_prec_vals.append(float(precision_confidence(
-                            vb['log_sigma_kb'].detach(), ref_sigma=float(config.kb_prior_sigma),
+                            vb['log_sigma_kb'].detach(), ref_sigma=prec_ref_sigma,
                         ).mean().item()))
                 else:
                     z_kb, k_kb, w_kb, v_kb = build_live_kb_slots(
                         engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        sim_threshold=kb_sim_threshold,
                         null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
                     )
                     kb_args = {'z_kb': z_kb, 'k_kb': k_kb, 'w_kb': w_kb, 'kb_valid': v_kb}
                 if seed_kb is not None and not null_step:
+                    s_stats: dict = {}
                     kb_args = _merge_seed_kb_slots(
                         seed_kb, writer, engine, row, kb_args,
                         max_slots=seed_kb_slots, prior_sigma=float(config.kb_prior_sigma),
-                        device=args.device,
+                        precision_ref_sigma=prec_ref_sigma,
+                        device=args.device, stats_out=s_stats,
                     )
+                    seed_row_count += 1
+                    if s_stats.get('seed_hit'):
+                        seed_hit_count += 1
+                        seed_sigma_vals.append(float(s_stats['seed_mean_sigma']))
+                        seed_prec_vals.append(float(s_stats['seed_mean_precision']))
+                if seed_query_anchors and row['key'] in seed_query_anchors:
+                    qt = _seed_kb_query_text(row)
+                    q_cur = torch.nn.functional.normalize(writer.encode_query_texts(engine, [qt])[0].float(), dim=-1)
+                    q_ref = seed_query_anchors[row['key']].to(device=q_cur.device, dtype=torch.float32)
+                    a_loss = 1.0 - (q_cur * q_ref).sum()
+                    if a_loss.requires_grad:
+                        (seed_kb_key_anchor * row_scale * a_loss).backward()
+                    seed_anchor_vals.append(float(a_loss.detach().item()))
             # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader so z_kb -> Mode-P
             # header position state residuals (state_out + H_val) cannot be bypassed by a global adapter shortcut.
+            # Also bypass precision_gate during early KB warmup so noisy early slots cannot self-mute.
             losses.append(site_loss(
                 engine, head, site, adapter_id=adapter_id, init_block=sites.block(row),
                 basis_module=basis_module, **sup_args, **kb_args,
+                use_site=(not kb_only),
+                use_precision_gate=(False if in_kb_warmup_window else None),
                 kv=True, adapter=(not kb_warmup_active), apply_dropout=(not kb_warmup_active),
                 backward=True, scale=row_scale,
             ))
@@ -1647,9 +1808,11 @@ def train(args):
                     from .live_kb_writer import build_live_kb_slots_variational
                     cvb = build_live_kb_slots_variational(
                         engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        sim_threshold=kb_sim_threshold,
                         null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
                         neg_grad=args.kb_neg_grad, sample=True,
                         prior_sigma=float(config.kb_prior_sigma), free_bits=float(config.kb_free_bits),
+                        max_log_sigma=max_log_sigma,
                     )
                     comp_kb = {
                         'z_kb': cvb['z_kb'], 'k_kb': cvb['k_kb'], 'w_kb': cvb['w_kb'],
@@ -1658,6 +1821,7 @@ def train(args):
                 else:
                     cz, ck, cw, cv = build_live_kb_slots(
                         engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        sim_threshold=kb_sim_threshold,
                         null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
                         neg_grad=args.kb_neg_grad,
                     )
@@ -1707,6 +1871,8 @@ def train(args):
                     else float(getattr(args, 'em_repro_converge_tol', 0.05))
                 ),
                 variational=use_var_kb,
+                sim_threshold=kb_sim_threshold,
+                max_log_sigma=max_log_sigma,
                 adapter=(not kb_only),
             )
 
@@ -1734,6 +1900,11 @@ def train(args):
             'kb_kl_loss': (sum(kb_kl_vals) / len(kb_kl_vals)) if kb_kl_vals else None,
             'kb_mean_sigma': (sum(kb_sigma_vals) / len(kb_sigma_vals)) if kb_sigma_vals else None,
             'kb_mean_precision': (sum(kb_prec_vals) / len(kb_prec_vals)) if kb_prec_vals else None,
+            'kb_key_nce_loss': (sum(kb_nce_vals) / len(kb_nce_vals)) if kb_nce_vals else None,
+            'seed_kb_hit_rate': (float(seed_hit_count) / float(seed_row_count)) if seed_row_count > 0 else None,
+            'seed_kb_mean_sigma': (sum(seed_sigma_vals) / len(seed_sigma_vals)) if seed_sigma_vals else None,
+            'seed_kb_mean_precision': (sum(seed_prec_vals) / len(seed_prec_vals)) if seed_prec_vals else None,
+            'seed_kb_key_anchor_loss': (sum(seed_anchor_vals) / len(seed_anchor_vals)) if seed_anchor_vals else None,
             'em': em_report,
             'grad_norm': grad_norm, 'encoder_grad_norm': encoder_grad,
             'basis_grad_norm': basis_grad, 'writer_grad_norm': writer_grad,
@@ -1962,10 +2133,18 @@ def main(argv=None):
     t.add_argument('--variational-kb', action=argparse.BooleanOptionalAction, default=True,
                    help='Variational (mu, log_sigma) KB bottleneck + VIB KL + Bayesian precision gating (default: on; --no-variational-kb opts out)')
     t.add_argument('--precision-gate', action=argparse.BooleanOptionalAction, default=True,
-                   help='Attenuate high-uncertainty KB slots toward null_slot using 1/(1 + mean(sigma^2)/prior^2) (default: on)')
+                   help='Attenuate high-uncertainty KB slots toward null_slot using 1/(1 + mean(sigma^2)/ref^2) (default: on)')
+    t.add_argument('--kb-detach-precision-gate', action=argparse.BooleanOptionalAction, default=True,
+                   help='Detach log_sigma inside precision_gate so noisy early slots cannot self-mute via CE gradient (default: on)')
     t.add_argument('--kb-kl-beta', type=float, default=1e-3, help='VIB KL weight on variational KB slots')
-    t.add_argument('--kb-free-bits', type=float, default=0.5, help='Per-slot KL free bits (nats) preventing posterior collapse')
-    t.add_argument('--kb-prior-sigma', type=float, default=1.0, help='Isotropic prior std for VIB KL and precision reference')
+    t.add_argument('--kb-free-bits', type=float, default=0.1, help='Per-dim KL free bits (nats) preventing posterior collapse')
+    t.add_argument('--kb-prior-sigma', type=float, default=0.25, help='Target exploration prior std for unit-RMS VIB KL (opt-out: 1.0)')
+    t.add_argument('--kb-init-log-sigma', type=float, default=-1.4, help='Initial log_sigma bias on writer log_sigma_head (default: -1.4)')
+    t.add_argument('--kb-max-log-sigma', type=float, default=-0.5, help='Upper clamp on log_sigma during SFT (default: -0.5, sigma<=0.606)')
+    t.add_argument('--kb-sigma-lr-scale', type=float, default=0.1, help='LR multiplier on log_sigma_head relative to --lr (default: 0.1)')
+    t.add_argument('--kb-sim-threshold', type=float, default=0.15, help='Similarity threshold for softplus KB evidence gate (default: 0.15; opt-out: -0.25)')
+    t.add_argument('--kb-key-nce-weight', type=float, default=0.05, help='Contrastive InfoNCE key alignment loss weight (default: 0.05; 0.0 opts out)')
+    t.add_argument('--kb-key-nce-temp', type=float, default=0.1, help='InfoNCE temperature for contrastive key alignment (default: 0.1)')
     t.add_argument('--stochastic-retrieval', action=argparse.BooleanOptionalAction, default=False,
                    help='Use Plackett-Luce stochastic top-k retrieval from KbIndex during training/RL exploration')
     t.add_argument('--kb-only', action=argparse.BooleanOptionalAction, default=False,
@@ -1980,6 +2159,8 @@ def main(argv=None):
                    help='Number of pre-embedded spatial slots retrieved per call from --seed-kb')
     t.add_argument('--seed-kb-index', choices=('ivf', 'exact'), default='ivf',
                    help='Index backend used by --seed-kb (default: ivf for the 1M-record 000000002 DB)')
+    t.add_argument('--seed-kb-key-anchor', type=float, default=0.1,
+                   help='Cosine tether weight anchoring unfrozen query_Q to step-0 warmstart keys when --seed-kb is active (default: 0.1; 0.0 opts out)')
     t.add_argument('--writer-backend', choices=('pplx', 'embed'), default='pplx',
                    help='pplx: hindsight-kb PPLXBlockEncoder H/Q warm-started from 000000002 (Stage C); embed: CPU unit-test stand-in')
     t.add_argument('--warmstart-dir', type=Path, default=None, help='directory containing writer_H.pt and query_Q.pt from extract_lfm3_warmstart.py')

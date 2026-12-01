@@ -401,6 +401,10 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     body = self._object()
                     from .native_learning import decide_many_native
                     return self._json(200, decide_many_native(engine, body))
+                if self.path == "/v1/natlang/compile-site/reload-kb":
+                    if compile_site_service is None:
+                        return self._error(404, "not-found", self.path)
+                    return self._json(200, compile_site_service.reload_kb())
                 if self.path == "/v1/natlang/compile-site":
                     if compile_site_service is None:
                         return self._error(404, "not-found", self.path)

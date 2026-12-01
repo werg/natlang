@@ -27,6 +27,28 @@ from .compiled_site import (
 from .per_call_hkb import PerCallCompileRequest, PerCallNeuralHKBCompiler
 
 
+def _sqlite_file_stamp(path: Path) -> tuple[int, int, int, int]:
+    """Return ``(db_mtime_ns, db_size, wal_mtime_ns, wal_size)`` for fast external-write detection."""
+    def _stat_one(p: Path) -> tuple[int, int]:
+        try:
+            st = p.stat()
+            return int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return 0, 0
+    db_m, db_s = _stat_one(path)
+    wal_m, wal_s = _stat_one(Path(f'{path}-wal'))
+    return db_m, db_s, wal_m, wal_s
+
+
+def _sqlite_data_version(kb) -> int:
+    """Query SQLite ``PRAGMA data_version`` (increments whenever another connection commits a write)."""
+    try:
+        row = kb.kb.conn.execute('PRAGMA data_version').fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
 class CompiledSiteService:
     """Thread-safe Mode-P compiled-site service backed by `PerCallNeuralHKBCompiler`."""
 
@@ -39,11 +61,54 @@ class CompiledSiteService:
         self._worker_lock = threading.Lock()
         self._worker_queue: queue.Queue | None = None
         self._worker_thread: threading.Thread | None = None
+        self._kb_reload_count = 0
+        self._kb_reload_seq = 0
+        self._owner_kb_stamp = (
+            _sqlite_file_stamp(Path(compiler.scoped_kb.kb.path))
+            if compiler.scoped_kb is not None else None
+        )
+        self._owner_kb_data_version = (
+            _sqlite_data_version(compiler.scoped_kb)
+            if compiler.scoped_kb is not None else None
+        )
+
+    def _reopen_scoped_kb(self, kb):
+        from .hkb_bridge import ScopedExperienceKB
+        path = Path(kb.kb.path)
+        admission = kb.admission
+        key_dim = kb.key_dim
+        value_dim = kb.value_dim
+        index_kind = kb.kb.index_kind
+        readonly = bool(getattr(kb, '_readonly', True))
+        immutable = bool(getattr(kb.kb, 'immutable', False))
+        kb.close()
+        return ScopedExperienceKB(
+            path, admission=admission, key_dim=key_dim, value_dim=value_dim,
+            index=index_kind, readonly=readonly, immutable=immutable,
+        )
+
+    def _maybe_reload_owner_kb_locked(self, *, force: bool = False) -> bool:
+        kb = self.compiler.scoped_kb
+        if kb is None:
+            return False
+        path = Path(kb.kb.path)
+        cur_stamp = _sqlite_file_stamp(path)
+        cur_dv = _sqlite_data_version(kb)
+        if not force and cur_stamp == self._owner_kb_stamp and cur_dv == self._owner_kb_data_version:
+            return False
+        new_kb = self._reopen_scoped_kb(kb)
+        self.compiler.scoped_kb = new_kb
+        self.compiler._cache.clear()
+        self._owner_kb_stamp = _sqlite_file_stamp(path)
+        self._owner_kb_data_version = _sqlite_data_version(new_kb)
+        self._kb_reload_count += 1
+        return True
 
     def _ensure_kb_worker(self) -> queue.Queue:
         """Dedicated single worker thread owning its own readonly ``ScopedExperienceKB`` and/or
         ``SeedKnowledgeBase`` SQLite connections so multi-threaded HTTP servers (`ThreadingHTTPServer` /
-        `serve/http.py`) never violate SQLite's thread affinity while keeping the KB in-RAM index warm."""
+        `serve/http.py`) never violate SQLite's thread affinity while keeping the KB in-RAM index warm
+        and automatically reloading whenever ``train_kb_only_rl.py`` updates the SQLite file on disk."""
         with self._worker_lock:
             if self._worker_queue is not None:
                 return self._worker_queue
@@ -63,12 +128,17 @@ class CompiledSiteService:
                 from .hkb_bridge import ScopedExperienceKB, SeedKnowledgeBase
                 thread_kb = None
                 thread_seed_kb = None
+                worker_stamp = None
+                worker_dv = None
+                worker_seq = self._kb_reload_seq
                 if kb_spec is not None:
                     path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
                     thread_kb = ScopedExperienceKB(
                         path, admission=admission, key_dim=key_dim, value_dim=value_dim,
                         index=index_kind, readonly=True, immutable=immutable,
                     )
+                    worker_stamp = _sqlite_file_stamp(Path(path))
+                    worker_dv = _sqlite_data_version(thread_kb)
                 if seed_spec is not None:
                     s_path, s_scopes, s_kd, s_vd, s_idx = seed_spec
                     thread_seed_kb = SeedKnowledgeBase(
@@ -79,9 +149,58 @@ class CompiledSiteService:
                         item = q.get()
                         if item is None:
                             return
-                        req, owner, fut = item
+                        kind = item[0]
+                        if kind == 'reload':
+                            fut = item[1]
+                            try:
+                                reloaded = False
+                                kb_gen = None
+                                with self._lock:
+                                    if thread_kb is not None and kb_spec is not None:
+                                        thread_kb.close()
+                                        path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
+                                        thread_kb = ScopedExperienceKB(
+                                            path, admission=admission, key_dim=key_dim, value_dim=value_dim,
+                                            index=index_kind, readonly=True, immutable=immutable,
+                                        )
+                                        worker_stamp = _sqlite_file_stamp(Path(path))
+                                        worker_dv = _sqlite_data_version(thread_kb)
+                                        worker_seq = self._kb_reload_seq
+                                        self.compiler._cache.clear()
+                                        self._kb_reload_count += 1
+                                        reloaded = True
+                                        kb_gen = thread_kb.provenance().get('generation')
+                                fut.set_result({
+                                    'ok': True,
+                                    'reloaded': reloaded,
+                                    'reloadCount': self._kb_reload_count,
+                                    'kbGeneration': kb_gen,
+                                })
+                            except BaseException as exc:
+                                fut.set_exception(exc)
+                            continue
+                        _, req, owner, fut = item
                         try:
                             with self._lock:
+                                if thread_kb is not None and kb_spec is not None:
+                                    path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
+                                    cur_stamp = _sqlite_file_stamp(Path(path))
+                                    cur_dv = _sqlite_data_version(thread_kb)
+                                    if (
+                                        cur_stamp != worker_stamp
+                                        or cur_dv != worker_dv
+                                        or self._kb_reload_seq != worker_seq
+                                    ):
+                                        thread_kb.close()
+                                        thread_kb = ScopedExperienceKB(
+                                            path, admission=admission, key_dim=key_dim, value_dim=value_dim,
+                                            index=index_kind, readonly=True, immutable=immutable,
+                                        )
+                                        worker_stamp = _sqlite_file_stamp(Path(path))
+                                        worker_dv = _sqlite_data_version(thread_kb)
+                                        worker_seq = self._kb_reload_seq
+                                        self.compiler._cache.clear()
+                                        self._kb_reload_count += 1
                                 orig_kb = self.compiler.scoped_kb
                                 orig_seed_kb = self.compiler.seed_kb
                                 if thread_kb is not None:
@@ -107,6 +226,35 @@ class CompiledSiteService:
             self._worker_queue = q
             self._worker_thread = thread
             return q
+
+    def reload_kb(self) -> dict:
+        """Explicitly reload the ``ScopedExperienceKB`` SQLite index from disk and clear compile cache."""
+        if self.compiler.scoped_kb is None:
+            return {'ok': True, 'reloaded': False, 'reloadCount': self._kb_reload_count, 'kbGeneration': None}
+        self._kb_reload_seq += 1
+        with self._worker_lock:
+            q = self._worker_queue
+        if q is not None:
+            fut: Future = Future()
+            q.put(('reload', fut))
+            res = fut.result()
+            if threading.get_ident() == self._kb_owner_tid:
+                with self._lock:
+                    self._maybe_reload_owner_kb_locked(force=True)
+            return res
+        if threading.get_ident() != self._kb_owner_tid:
+            fut_w: Future = Future()
+            self._ensure_kb_worker().put(('reload', fut_w))
+            return fut_w.result()
+        with self._lock:
+            reloaded = self._maybe_reload_owner_kb_locked(force=True)
+            kb_gen = self.compiler.scoped_kb.provenance().get('generation') if self.compiler.scoped_kb is not None else None
+            return {
+                'ok': True,
+                'reloaded': reloaded,
+                'reloadCount': self._kb_reload_count,
+                'kbGeneration': kb_gen,
+            }
 
     def close(self) -> None:
         with self._worker_lock:
@@ -213,6 +361,7 @@ class CompiledSiteService:
             'hasScopedKb': self.compiler.scoped_kb is not None,
             'hasSeedKb': self.compiler.seed_kb is not None,
             'variationalKb': bool(getattr(self.compiler.head.config, 'variational_kb', False)),
+            'kbReloadCount': int(self._kb_reload_count),
         }
 
     def export_sglang_shared_basis(
@@ -260,7 +409,7 @@ class CompiledSiteService:
         max_kb_slots: int = 8,
         sample_variational: bool = False,
         sample_retrieval: bool = False,
-        retrieval_temperature: float = 0.2,
+        retrieval_temperature: float = 0.25,
         sample_seed: int | None = None,
         owner: str | None = None,
     ) -> dict:
@@ -290,15 +439,16 @@ class CompiledSiteService:
             sample_seed=sample_seed,
         )
         needs_kb_worker = (
-            (self.compiler.scoped_kb is not None and getattr(self.compiler.scoped_kb, '_readonly', False))
+            (self.compiler.scoped_kb is not None)
             or (self.compiler.seed_kb is not None)
         )
         if needs_kb_worker and threading.get_ident() != self._kb_owner_tid:
             fut: Future = Future()
-            self._ensure_kb_worker().put((req, owner, fut))
+            self._ensure_kb_worker().put(('compile', req, owner, fut))
             compiled = fut.result()
         else:
             with self._lock:
+                self._maybe_reload_owner_kb_locked()
                 compiled = self.compiler.compile_call(req, owner=owner)
         artifacts = compiled.get('artifacts') or []
         adapter_id = artifacts[0]['artifact'] if artifacts else None
@@ -334,7 +484,7 @@ def compile_site_from_body(service: CompiledSiteService, body: dict, *, owner: s
         max_kb_slots=int(body.get('max_kb_slots') or 8),
         sample_variational=bool(body.get('sample_variational', False)),
         sample_retrieval=bool(body.get('sample_retrieval', False)),
-        retrieval_temperature=float(body.get('retrieval_temperature', 0.2)),
+        retrieval_temperature=float(body.get('retrieval_temperature', 0.25)),
         sample_seed=None if body.get('sample_seed') is None else int(body['sample_seed']),
         owner=owner,
     )
@@ -416,6 +566,12 @@ def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port
             self._send_json(404, {'error': 'not found'})
 
         def do_POST(self):
+            if self.path == '/v1/natlang/compile-site/reload-kb':
+                try:
+                    self._send_json(200, service.reload_kb())
+                except Exception as exc:
+                    self._send_json(500, {'error': str(exc)})
+                return
             if self.path != '/v1/natlang/compile-site':
                 self._send_json(404, {'error': 'not found'})
                 return

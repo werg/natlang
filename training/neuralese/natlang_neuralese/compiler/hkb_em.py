@@ -34,8 +34,8 @@ class HindsightEncodeConfig:
     clip_norm: float = 1.0
     variational: bool = True
     kl_beta: float = 1e-3
-    free_bits: float = 0.5
-    prior_sigma: float = 1.0
+    free_bits: float = 0.1
+    prior_sigma: float = 0.25
 
 
 def hindsight_encode_step(
@@ -79,13 +79,14 @@ def hindsight_encode_step(
     mean_prec = 1.0
     if use_var:
         mu_kb, log_sigma_kb, k_kb = writer.encode_experience_distribution(engine, source_texts, max_tokens=max_tokens)
-        z_kb, _eps, _log_q = reparameterize(mu_kb, log_sigma_kb, sample=True)
+        eff_max_ls = float(getattr(writer, 'max_log_sigma', -0.5))
+        z_kb, _eps, _log_q = reparameterize(mu_kb, log_sigma_kb, sample=True, max_log_sigma=eff_max_ls)
         kl_loss = kl_divergence(
             mu_kb, log_sigma_kb, prior_sigma=cfg.prior_sigma, free_bits=cfg.free_bits,
-            reduction='mean', dim_reduction='mean',
+            max_log_sigma=eff_max_ls, reduction='mean', dim_reduction='mean', unit_rms_mu=True,
         )
         mean_sigma = float(torch.exp(log_sigma_kb.detach()).mean().item())
-        mean_prec = float(precision_confidence(log_sigma_kb.detach(), ref_sigma=cfg.prior_sigma).mean().item())
+        mean_prec = float(precision_confidence(log_sigma_kb.detach(), ref_sigma=1.0).mean().item())
     else:
         z_kb, k_kb = writer.encode_experience_texts(engine, source_texts, max_tokens=max_tokens)
         kl_loss = torch.zeros((), dtype=torch.float32, device=z_kb.device)
@@ -130,7 +131,7 @@ class EntryOptConfig:
     min_query_gain: float = 1e-4
     query_fraction: float = 0.25
     variational: bool = True
-    init_log_sigma: float = -2.0
+    init_log_sigma: float = -1.4
 
 
 @dataclass
@@ -225,7 +226,7 @@ def optimize_kb_entry(
         prox = 0.5 * float(cfg.prox_lambda) * ((v - v0).pow(2).sum() + (k_unit - k0).pow(2).sum())
         if use_var and ls is not None and float(cfg.prior_kl_beta) > 0.0:
             prior_kl = kl_divergence(v.unsqueeze(0), ls.unsqueeze(0), prior_mu=v0.unsqueeze(0),
-                                     prior_log_sigma=ls0.unsqueeze(0), reduction='mean')
+                                     prior_log_sigma=ls0.unsqueeze(0), reduction='mean', dim_reduction='mean')
             prox = prox + float(cfg.prior_kl_beta) * prior_kl
         loss = -sup_score + prox
         loss.backward()
@@ -685,6 +686,7 @@ def kb_forward_only_grpo_step(
     prior_log_sigma: torch.Tensor | None = None,
     entry_key: torch.Tensor | None = None,
     query_vec: torch.Tensor | None = None,
+    query_fn=None,
     candidate_keys: torch.Tensor | None = None,
     cfg: KBForwardGRPOConfig = KBForwardGRPOConfig(),
 ) -> dict[str, float]:
@@ -697,7 +699,7 @@ def kb_forward_only_grpo_step(
       - ``group``: task ID for group-normalized advantage ``A_i``
       - optional ``retrieved_indices`` (1-D long tensor), ``old_ret_log_p`` (float), per-rollout ``query_key``
         (``[D_k]``), ``candidate_keys`` (``[N, D_k]``), and ``entry_candidate_idx`` (int) for stochastic retrieval RL
-        that backpropagates directly into ``entry_key`` (or shared ``query_vec`` / ``candidate_keys``).
+        that backpropagates directly into ``entry_key`` and (via ``query_fn``) into ``NativeQueryProjector`` / ``query_Q``.
     """
     from .variational_kb import clamp_log_sigma, gaussian_log_prob, kl_divergence, plackett_luce_log_prob
 
@@ -719,7 +721,9 @@ def kb_forward_only_grpo_step(
             z_i, mu, ls_clamped, min_log_sigma=cfg.min_log_sigma, max_log_sigma=cfg.max_log_sigma,
         ).sum()
         old_lp = float(r['old_log_q'])
-        q_i = r.get('query_key') if r.get('query_key') is not None else query_vec
+        q_i = query_fn(r) if query_fn is not None else None
+        if q_i is None:
+            q_i = r.get('query_key') if r.get('query_key') is not None else query_vec
         ck_i = r.get('candidate_keys') if r.get('candidate_keys') is not None else candidate_keys
         if (
             r.get('retrieved_indices') is not None
@@ -766,6 +770,7 @@ def kb_forward_only_grpo_step(
                 else (prior_log_sigma.unsqueeze(0) if prior_log_sigma.ndim == 1 else prior_log_sigma)
             ),
             reduction='mean',
+            dim_reduction='mean',
         )
 
     entropy = (ls_clamped + 0.5 * (1.0 + torch.log(torch.tensor(2.0 * 3.141592653589793, device=device)))).mean()
@@ -794,8 +799,8 @@ def kb_forward_only_grpo_step(
 @dataclass(frozen=True)
 class KBActionDistillConfig:
     kl_beta: float = 1e-3
-    free_bits: float = 0.5
-    prior_sigma: float = 1.0
+    free_bits: float = 0.1
+    prior_sigma: float = 0.25
     adv_clip: float = 5.0
     mode: str = 'reverse_kl_pg'   # 'reverse_kl_pg' | 'logp_mse'
     clip_norm: float = 1.0
@@ -833,13 +838,14 @@ def kb_action_distill_step(
     source_texts = [str(item['source_text']) for item in batch]
     if hasattr(writer, 'encode_experience_distribution') and bool(getattr(writer, 'variational', False)):
         mu_kb, log_sigma_kb, k_kb = writer.encode_experience_distribution(engine, source_texts, max_tokens=max_tokens)
-        z_kb, _eps, _log_q = reparameterize(mu_kb, log_sigma_kb, sample=True)
+        eff_max_ls = float(getattr(writer, 'max_log_sigma', -0.5))
+        z_kb, _eps, _log_q = reparameterize(mu_kb, log_sigma_kb, sample=True, max_log_sigma=eff_max_ls)
         kl_loss = kl_divergence(
             mu_kb, log_sigma_kb, prior_sigma=cfg.prior_sigma, free_bits=cfg.free_bits,
-            reduction='mean', dim_reduction='mean',
+            max_log_sigma=eff_max_ls, reduction='mean', dim_reduction='mean', unit_rms_mu=True,
         )
         mean_sigma = float(torch.exp(log_sigma_kb.detach()).mean().item())
-        mean_prec = float(precision_confidence(log_sigma_kb.detach(), ref_sigma=cfg.prior_sigma).mean().item())
+        mean_prec = float(precision_confidence(log_sigma_kb.detach(), ref_sigma=1.0).mean().item())
     else:
         z_kb, k_kb = writer.encode_experience_texts(engine, source_texts, max_tokens=max_tokens)
         log_sigma_kb = None
