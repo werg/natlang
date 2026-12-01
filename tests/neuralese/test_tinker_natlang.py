@@ -207,6 +207,39 @@ def test_build_grpo_datums_scores_timed_out_zero_and_excludes_held():
     assert adv_to[2:] == pytest.approx([-1.0, -1.0, -1.0], rel=1e-5)
 
 
+def test_build_grpo_datums_preserves_negative_counterfactual_timeout_penalty():
+    rollouts = [
+        # Safe no-op SKIP: reward = 0.0
+        {
+            'task_id': 'kb-1',
+            'group_id': 'g_cf',
+            'episode_id': 'ep_skip',
+            'prompt_ids': [10, 11],
+            'completion_ids': [20],
+            'sampling_logprobs': [-0.3],
+            'reward': 0.0,
+            'timed_out': False,
+        },
+        # Timed-out counterfactual_lift: reward = -0.5 must stay -0.5 (strictly worse than SKIP 0.0!)
+        {
+            'task_id': 'kb-1',
+            'group_id': 'g_cf',
+            'episode_id': 'ep_to',
+            'prompt_ids': [10, 11],
+            'completion_ids': [30],
+            'sampling_logprobs': [-0.4],
+            'reward': -0.5,
+            'timed_out': True,
+        },
+    ]
+    datums, stats = tn.build_grpo_datums(rollouts, score_timed_out_zero=True)
+    assert stats['groups_with_spread'] == 1
+    assert stats['scored_timed_out_zero'] == 1
+    assert len(datums) == 2
+    assert datums[0].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(1.0, rel=1e-5)
+    assert datums[1].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(-1.0, rel=1e-5)
+
+
 def test_download_external_weights_atomic_and_safe(tmp_path: Path):
     urls = {'adapter_config.json': 'https://example/cfg', 'adapter_model.safetensors': 'https://example/w'}
     blobs = {'https://example/cfg': b'{"r": 64}', 'https://example/w': b'WEIGHTS'}

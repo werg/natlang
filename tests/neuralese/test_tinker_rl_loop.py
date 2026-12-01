@@ -128,3 +128,520 @@ def test_extract_rollout_score_handles_dict_reward_and_budget_exhaustion():
         {'sample': 2, 'outcome': 'budget_exhaustion', 'reward': {'quality': 0.0, 'graded': 0.5}}
     )
     assert (out_b, r_b, p_b, to_b) == ('budget_exhaustion', 0.0, False, True)
+
+
+def test_tinker_sampling_proxy_routes_child_calls_to_lfm3_worker():
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    root_msgs = [{'role': 'system', 'content': 'Root'}, {'role': 'user', 'content': 'Orchestrate task X'}]
+    child_msgs = [{'role': 'system', 'content': 'Child'}, {'role': 'user', 'content': 'Subtask Y'}]
+
+    full_ml = tr_chat.MessageList.from_openai_chat_dicts(
+        root_msgs + [{'role': 'assistant', 'content': 'root plan'}],
+    )
+    ex = renderer.render_for_sft(full_ml)[0]
+    mi_full, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+    full_toks = [int(t) for c in mi_full.chunks for t in c.tokens]
+    _, prompt_ids, _ = trl.render_oai_request_to_inkling(root_msgs, None, renderer)
+    comp_toks = full_toks[len(prompt_ids):]
+    comp_lps = [-0.2] * len(comp_toks)
+
+    sampler_calls = []
+
+    class _FakeSampler:
+        def sample(self, model_input, num_samples, sampling_params):
+            sampler_calls.append(len(model_input.chunks))
+            seq = SimpleNamespace(tokens=comp_toks, logprobs=comp_lps)
+            return _FakeFuture(SimpleNamespace(sequences=[seq]))
+
+    worker_calls = []
+
+    def _fake_worker_http(url, payload, timeout_s):
+        worker_calls.append((url, payload['model'], payload['messages']))
+        return {
+            'id': 'chatcmpl-lfm3',
+            'object': 'chat.completion',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'lfm3 child result'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 15, 'completion_tokens': 7, 'total_tokens': 22},
+        }
+
+    proxy = trl.TinkerSamplingProxy(
+        _FakeSampler(),
+        renderer,
+        renderer.tokenizer,
+        model_label='tinker://inkling',
+        worker_endpoint='http://127.0.0.1:8081',
+        worker_model_id='lfm3-1.7b',
+        worker_http_fn=_fake_worker_http,
+    )
+    proxy.start()
+    try:
+        proxy.configure_episode('ep_del', delegate_children=True)
+        url = proxy.episode_url('ep_del')
+
+        # Turn 0 (root) -> served by Inkling on Tinker
+        req0 = urllib.request.Request(
+            url,
+            data=json.dumps({'messages': root_msgs, 'temperature': 1.0}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req0, timeout=10) as resp0:
+            body0 = json.loads(resp0.read().decode('utf-8'))
+        assert 'root plan' in (body0['choices'][0]['message'].get('content') or '')
+
+        # Turn 1 (child prompt signature differs) -> routed to local LFM3 worker!
+        req1 = urllib.request.Request(
+            url,
+            data=json.dumps({'messages': child_msgs, 'temperature': 1.0}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req1, timeout=10) as resp1:
+            body1 = json.loads(resp1.read().decode('utf-8'))
+        assert body1['choices'][0]['message']['content'] == 'lfm3 child result'
+
+        # Turn 2 (root follow-up shares messages[:2]) -> served by Inkling again!
+        root_followup = root_msgs + [{'role': 'assistant', 'content': 'root plan'}, {'role': 'user', 'content': 'child returned'}]
+        req2 = urllib.request.Request(
+            url,
+            data=json.dumps({'messages': root_followup, 'temperature': 1.0}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req2, timeout=10) as resp2:
+            json.loads(resp2.read().decode('utf-8'))
+
+        inkling_turns, worker_turns = proxy.pop_episode_captures('ep_del')
+        assert len(inkling_turns) == 2  # Root Turn 0 and Root Turn 2 ONLY
+        assert len(worker_turns) == 1   # Child Turn 1 routed to LFM3
+        assert worker_turns[0]['succeeded'] is True
+        assert worker_turns[0]['actor_role'] == 'worker'
+        assert worker_turns[0]['turn_index'] == 1
+        assert inkling_turns[0]['turn_index'] == 0 and inkling_turns[1]['turn_index'] == 2
+        assert len(sampler_calls) == 2
+        assert len(worker_calls) == 1 and worker_calls[0][0] == 'http://127.0.0.1:8081/v1/chat/completions'
+    finally:
+        proxy.stop()
+
+
+def test_librarian_kb_group_counterfactual_lift_and_default_eval():
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    task_row = {
+        'id': 'kb-task-1',
+        'family': 'librarian_kb',
+        'source_groups': ['grp-a'],
+        'kb_task': True,
+        'scope': 'natlang:swe',
+        'lesson': 'Always check subprocess.returncode before parsing stdout.',
+        'neighbors': [{'text': 'Check file existence first', 'similarity': 0.55, 'ema_lift': 0.02}],
+        'consumer_cases': [
+            {'prompt': 'How to safely run subprocess?', 'expected': 'returncode'},
+            {'prompt': 'What to check before parsing stdout?', 'expected': 'returncode'},
+        ],
+        'shuffled_kb_text': 'Unrelated note about CSS margins.',
+    }
+    msgs = trl.format_librarian_kb_messages(task_row)
+    _, prompt_ids, _ = trl.render_oai_request_to_inkling(msgs, None, renderer)
+
+    def _encode_reply(text: str) -> list[int]:
+        ml = tr_chat.MessageList.from_openai_chat_dicts(msgs + [{'role': 'assistant', 'content': text}])
+        ex = renderer.render_for_sft(ml)[0]
+        mi_f, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+        toks = [int(t) for c in mi_f.chunks for t in c.tokens]
+        return toks[len(prompt_ids):]
+
+    replies = [
+        _encode_reply('ADD_NEW\nAlways verify subprocess.returncode == 0 before parsing stdout.'),
+        _encode_reply('SKIP'),
+    ]
+    call_idx = {'i': 0}
+
+    class _FakeSampler:
+        def sample(self, model_input, num_samples, sampling_params):
+            toks = replies[call_idx['i'] % len(replies)]
+            call_idx['i'] += 1
+            seq = SimpleNamespace(tokens=toks, logprobs=[-0.15] * len(toks))
+            return _FakeFuture(SimpleNamespace(sequences=[seq]))
+
+    def _mock_consumer_http(url, payload, timeout_s):
+        sys_text = payload['messages'][0]['content']
+        ans = 'Check subprocess.returncode first.' if 'returncode' in sys_text else 'Parse stdout directly.'
+        return {'choices': [{'message': {'role': 'assistant', 'content': ans}}]}
+
+    # Verify default counterfactual consumer evaluator beats shuffled KB baseline
+    cf_good = trl._default_eval_librarian_kb_lift(
+        task_row,
+        action='ADD_NEW',
+        kb_entry_text='Always verify subprocess.returncode == 0.',
+        consumer_endpoint='http://127.0.0.1:9999',
+        http_fn=_mock_consumer_http,
+    )
+    assert cf_good['pass_rate_with'] == 1.0 and cf_good['pass_rate_without'] == 0.0
+    assert cf_good['regressions'] == 0 and cf_good['baseline_kind'] == 'shuffled_kb'
+
+    # End-to-end Librarian KB group through TinkerSamplingProxy
+    proxy = trl.TinkerSamplingProxy(_FakeSampler(), renderer, renderer.tokenizer, model_label='tinker://test')
+    grpo_turns, eps = trl.run_librarian_kb_group(
+        task_row,
+        group_id='s0001-t00',
+        group_size=2,
+        proxy=proxy,
+        kb_lift_eval_fn=lambda row, *, action, kb_entry_text, sample_idx: trl._default_eval_librarian_kb_lift(
+            row,
+            action=action,
+            kb_entry_text=kb_entry_text,
+            consumer_endpoint='http://127.0.0.1:9999',
+            http_fn=_mock_consumer_http,
+        ),
+    )
+    assert len(eps) == 2 and len(grpo_turns) == 2
+    assert eps[0]['rubric_kind'] == 'counterfactual_lift'
+    assert eps[0]['passed'] is True and eps[0]['reward'] == pytest.approx(1.0)
+    assert eps[1]['librarian_action'] == 'SKIP' and eps[1]['reward'] == pytest.approx(0.0)
+
+    # Produces real non-zero GRPO spread between ADD_NEW (+1.0) and SKIP (0.0)
+    datums, stats = tn.build_grpo_datums(grpo_turns, loss_fn='gspo')
+    assert stats['groups_with_spread'] == 1 and len(datums) == 2
+
+
+def test_confirmation_split_program_authoring_extract_and_scoring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from natlang_neuralese.rl import task_rollouts
+
+    task_row = {
+        'id': 'author-task-1',
+        'family': 'program_authoring',
+        'source_groups': ['auth-grp'],
+        'rubric_kind': 'program_authoring',
+        'confirmation_cases': [{'id': 'c1'}, {'id': 'c2'}],
+        'dev_cases': [{'id': 'd1'}],
+        'semantics': {'root': 'Author a reusable .nl program.', 'files': {}},
+    }
+
+    def _fake_prepare(ns):
+        out = Path(ns.out)
+        out.mkdir(parents=True, exist_ok=True)
+        q = [
+            {'key': 's7-task-000-00', 'sample': 0, 'index': 0},
+            {'key': 's7-task-000-01', 'sample': 1, 'index': 0},
+        ]
+        (out / 'queue.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in q), encoding='utf-8')
+        return {}
+
+    def _fake_score(gdir, out_path, **kwargs):
+        rows = [
+            {'sample': 0, 'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0},
+             'authored_program': 'export default nl`clean reusable program`;'},
+            {'sample': 1, 'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0},
+             'authored_program': 'export default nl`overfit dev program` + ' + ('x' * 500)},
+        ]
+        Path(out_path).write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+        return {}
+
+    monkeypatch.setattr(task_rollouts, 'prepare', _fake_prepare)
+    monkeypatch.setattr(task_rollouts, 'score', _fake_score)
+
+    class _FakeProxy:
+        port = 12345
+        worker_endpoint = None
+
+        def configure_episode(self, ep_key, *, delegate_children=False):
+            return None
+
+        def get_sampling_client(self):
+            return None, 'tinker://test'
+
+        def episode_url(self, ep_key):
+            return f'http://127.0.0.1:12345/ep/{ep_key}/v1/chat/completions'
+
+        def pop_episode_captures(self, ep_key):
+            return [{
+                'turn_index': 0,
+                'actor_role': 'inkling',
+                'invocation_role': 'root',
+                'prompt_ids': [1, 2, 3],
+                'completion_ids': [4, 5],
+                'sampling_logprobs': [-0.1, -0.2],
+                'prompt_tokens': 3,
+                'completion_tokens': 2,
+                'messages': [{'role': 'user', 'content': 'author'}],
+                'tools': None,
+                'assistant_message': {'role': 'assistant', 'content': 'done'},
+                'truncated': False,
+            }], []
+
+    monkeypatch.setattr(trl.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+
+    def _fake_confirm_eval(trow, authored_program, gdir, proxy, sample_idx):
+        if 'clean reusable' in authored_program:
+            return {'confirmation_passed': 2, 'confirmation_total': 2, 'dev_passed': 1, 'dev_total': 1}
+        # Overfits dev (1/1) but fails unseen confirmation split (0/2)!
+        return {'confirmation_passed': 0, 'confirmation_total': 2, 'dev_passed': 1, 'dev_total': 1}
+
+    grpo_turns, eps = trl.run_task_group(
+        task_row,
+        group_id='s0001-t01',
+        group_size=2,
+        work_dir=tmp_path,
+        proxy=_FakeProxy(),  # type: ignore[arg-type]
+        step=1,
+        rubric_kind='program_authoring',
+        authoring_char_budget=1000,
+        confirmation_eval_fn=_fake_confirm_eval,
+    )
+    assert len(eps) == 2
+    assert eps[0]['rubric_kind'] == 'program_authoring'
+    assert eps[0]['passed'] is True and eps[0]['reward'] > 1.0
+    assert eps[1]['passed'] is False and eps[1]['reward'] == 0.0
+    assert eps[1]['rubric_score'].components['dev_rate_telemetry_only'] == 1.0
+    assert grpo_turns[0]['reward'] == pytest.approx(eps[0]['reward'])
+    assert grpo_turns[1]['reward'] == pytest.approx(0.0)
+
+
+def test_rubric_scheduler_held_exclusion_and_cli_opt_outs(tmp_path: Path):
+    # Extra rubric loader must exclude held tasks AND tasks whose nested confirmation_cases contain a held ID
+    extra_file = tmp_path / 'authoring.jsonl'
+    extra_file.write_text(
+        '\n'.join([
+            json.dumps({'id': 'ok-1', 'confirmation_cases': [{'id': 'c-safe'}]}),
+            json.dumps({'id': 'held-top', 'confirmation_cases': [{'id': 'c-safe'}]}),
+            json.dumps({'id': 'ok-nested-leak', 'confirmation_cases': [{'id': 'held-nested'}]}),
+        ]) + '\n',
+        encoding='utf-8',
+    )
+    loaded = trl.load_extra_rubric_tasks(
+        [extra_file],
+        excluded=frozenset({'held-top', 'held-nested'}),
+        rubric_kind='program_authoring',
+    )
+    assert [r['id'] for r in loaded] == ['ok-1']
+
+    buckets = trl.partition_tasks_by_rubric(
+        [
+            {'id': 'swe-1', 'family': 'ext_git-history_git_churn'},
+            {'id': 'del-1', 'family': 'ext_composed_neuralese_relay'},
+            {'id': 'gen-1', 'family': 'ext_gsm8k_word_problem'},
+        ],
+        authoring_tasks=loaded,
+        librarian_tasks=[{'id': 'kb-1', 'kb_task': True, 'lesson': 'L'}],
+        rubric_mix={'repo_swe': 0.25, 'program_authoring': 0.25, 'delegation_steering': 0.25, 'counterfactual_lift': 0.25},
+    )
+    sched = trl.RubricBatchScheduler(
+        buckets,
+        {'repo_swe': 0.25, 'program_authoring': 0.25, 'delegation_steering': 0.25, 'counterfactual_lift': 0.25},
+        seed=7,
+    )
+    drawn = sched.next_batch(40)
+    seen_kinds = {k for k, _ in drawn}
+    assert seen_kinds == {'repo_swe', 'program_authoring', 'delegation_steering', 'counterfactual_lift'}
+
+    # CLI defaults are default-safe (legacy natlang_grpo, 0.0 shaping) and opt-outs override positive values
+    args_def = trl.parse_args(['--work', str(tmp_path)])
+    assert args_def.rubric_mix is None
+    assert args_def.concise_pass_bonus == 0.0
+    assert args_def.idiomatic_bonus == 0.0
+
+    args_optin = trl.parse_args([
+        '--work', str(tmp_path),
+        '--rubric-mix', 'repo_swe=0.35,program_authoring=0.25,delegation_steering=0.25,counterfactual_lift=0.15',
+        '--concise-pass-bonus', '0.05',
+        '--idiomatic-bonus', '0.05',
+    ])
+    assert args_optin.concise_pass_bonus == pytest.approx(0.05)
+    assert args_optin.idiomatic_bonus == pytest.approx(0.05)
+
+    args_optout = trl.parse_args([
+        '--work', str(tmp_path),
+        '--concise-pass-bonus', '0.05',
+        '--no-concise-pass-bonus',
+        '--idiomatic-bonus', '0.05',
+        '--no-idiomatic-bonus',
+    ])
+    assert args_optout.concise_pass_bonus == 0.0
+    assert args_optout.idiomatic_bonus == 0.0
+
+
+def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from natlang_neuralese.rl import task_rollouts
+    from natlang_neuralese.rl.tinker_rubrics import TrajectoryRecorder
+
+    def _fake_prepare(ns):
+        out = Path(ns.out)
+        out.mkdir(parents=True, exist_ok=True)
+        q = [
+            {'key': 's7-task-000-00', 'sample': 0, 'index': 0},
+            {'key': 's7-task-000-01', 'sample': 1, 'index': 0},
+            {'key': 's7-task-000-02', 'sample': 2, 'index': 0},
+        ]
+        (out / 'queue.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in q), encoding='utf-8')
+        return {}
+
+    def _fake_score(gdir, out_path, **kwargs):
+        rows = [
+            {'sample': 0, 'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0, 'execution_efficiency': {'repeated_actions': 0}}},
+            {'sample': 1, 'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0, 'execution_efficiency': {'repeated_actions': 0}}},
+            {'sample': 2, 'outcome': 'semantic_mismatch', 'reward': {'quality': 0.0, 'graded': 0.25}},
+        ]
+        Path(out_path).write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+        return {}
+
+    monkeypatch.setattr(task_rollouts, 'prepare', _fake_prepare)
+    monkeypatch.setattr(task_rollouts, 'score', _fake_score)
+    monkeypatch.setattr(trl.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+
+    class _MockProxy:
+        port = 12346
+        worker_endpoint = 'http://127.0.0.1:8081/v1/chat/completions'
+
+        def __init__(self):
+            self.configured = {}
+
+        def configure_episode(self, ep_key, *, delegate_children=False):
+            self.configured[ep_key] = delegate_children
+
+        def get_sampling_client(self):
+            return None, 'tinker://test'
+
+        def episode_url(self, ep_key):
+            return f'http://127.0.0.1:12346/ep/{ep_key}/v1/chat/completions'
+
+        def pop_episode_captures(self, ep_key):
+            if ep_key.endswith('-00'):
+                # Sample 0: concise idiomatic Natlang pass (1 root Inkling turn + 1 delegated LFM3 child turn)
+                inkling = [{
+                    'turn_index': 0, 'actor_role': 'inkling', 'invocation_role': 'root',
+                    'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, -0.2],
+                    'prompt_tokens': 2, 'completion_tokens': 2,
+                    'messages': [{'role': 'user', 'content': 'fix repo'}], 'tools': None,
+                    'assistant_message': {
+                        'role': 'assistant',
+                        'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {
+                            'name': 'eval', 'arguments': json.dumps({'code': 'return await nl`patch file`();', 'finish': True})
+                        }}],
+                    },
+                    'truncated': False,
+                }]
+                worker = [{
+                    'turn_index': 1, 'actor_role': 'worker', 'invocation_role': 'child',
+                    'prompt_tokens': 10, 'completion_tokens': 5,
+                    'messages': [{'role': 'user', 'content': 'patch file'}], 'tools': None,
+                    'assistant_message': {'role': 'assistant', 'content': 'patched'},
+                    'truncated': False, 'succeeded': True,
+                }] if self.configured.get(ep_key) else []
+                return inkling, worker
+            if ep_key.endswith('-01'):
+                # Sample 1: verbose brute-force bash pass (longer completion, 2 calls, bash only)
+                inkling = [
+                    {
+                        'turn_index': 0, 'actor_role': 'inkling', 'invocation_role': 'root',
+                        'prompt_ids': [1, 2], 'completion_ids': list(range(10, 40)), 'sampling_logprobs': [-0.1] * 30,
+                        'prompt_tokens': 2, 'completion_tokens': 30,
+                        'messages': [{'role': 'user', 'content': 'fix repo'}], 'tools': None,
+                        'assistant_message': {
+                            'role': 'assistant',
+                            'tool_calls': [{'id': 'b1', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"cmd":"ls"}'}}],
+                        },
+                        'truncated': False,
+                    },
+                    {
+                        'turn_index': 1, 'actor_role': 'inkling', 'invocation_role': 'root',
+                        'prompt_ids': [1, 2, 3], 'completion_ids': list(range(40, 70)), 'sampling_logprobs': [-0.1] * 30,
+                        'prompt_tokens': 3, 'completion_tokens': 30,
+                        'messages': [{'role': 'user', 'content': 'fix repo'}], 'tools': None,
+                        'assistant_message': {
+                            'role': 'assistant',
+                            'tool_calls': [{'id': 'b2', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"cmd":"pytest"}'}}],
+                        },
+                        'truncated': False,
+                    },
+                ]
+                return inkling, []
+            # Sample 2: failing episode (partial credit)
+            inkling = [{
+                'turn_index': 0, 'actor_role': 'inkling', 'invocation_role': 'root',
+                'prompt_ids': [1, 2], 'completion_ids': [9], 'sampling_logprobs': [-0.5],
+                'prompt_tokens': 2, 'completion_tokens': 1,
+                'messages': [{'role': 'user', 'content': 'fix repo'}], 'tools': None,
+                'assistant_message': {'role': 'assistant', 'content': 'failed'},
+                'truncated': False,
+            }]
+            return inkling, []
+
+    proxy = _MockProxy()
+    swe_row = {'id': 'swe-task-1', 'family': 'ext_git-history_git_churn', 'source_groups': ['sg1'], 'semantics': {'root': 'fix'}}
+    grpo_turns, eps = trl.run_task_group(
+        swe_row,
+        group_id='s0001-t00',
+        group_size=3,
+        work_dir=tmp_path,
+        proxy=proxy,  # type: ignore[arg-type]
+        step=1,
+        rubric_kind='repo_swe',
+        concise_pass_bonus=0.05,
+        idiomatic_bonus=0.05,
+    )
+    assert eps[0]['rubric_kind'] == 'repo_swe'
+    # Concise idiomatic pass (sample 0) strictly beats verbose bash pass (sample 1), both beat failing sample 2
+    assert eps[0]['reward'] > eps[1]['reward'] >= 1.0 > eps[2]['reward'] > 0.0
+    # Shaped rewards synced onto grpo_turns!
+    turn_rewards = {t['episode_id']: t['reward'] for t in grpo_turns}
+    assert turn_rewards[eps[0]['full_episode_key']] == pytest.approx(eps[0]['reward'])
+    assert turn_rewards[eps[1]['full_episode_key']] == pytest.approx(eps[1]['reward'])
+
+    # Delegation steering: worker turns recorded in episode turns, EXCLUDED from Inkling grpo_turns
+    del_row = {'id': 'del-task-1', 'family': 'ext_composed_neuralese_relay', 'source_groups': ['sg2'], 'semantics': {'root': 'orch'}}
+    del_turns, del_eps = trl.run_task_group(
+        del_row,
+        group_id='s0001-t01',
+        group_size=3,
+        work_dir=tmp_path,
+        proxy=proxy,  # type: ignore[arg-type]
+        step=1,
+        rubric_kind='delegation_steering',
+        concise_pass_bonus=0.05,
+        idiomatic_bonus=0.05,
+    )
+    assert del_eps[0]['rubric_kind'] == 'delegation_steering'
+    assert del_eps[0]['worker_calls'] == 1 and del_eps[0]['inkling_calls'] == 1
+    assert len(del_eps[0]['turns']) == 2  # Both Inkling + worker turns archived for distillation
+    ep0_grpo_turns = [t for t in del_turns if t['episode_id'] == del_eps[0]['full_episode_key']]
+    assert len(ep0_grpo_turns) == 1  # ONLY Inkling turn in GRPO datums!
+
+    # Record ALL episodes (pass + fail) into recorded-rollouts.jsonl and verify schema provenance
+    rec_path = tmp_path / 'recorded-rollouts.jsonl'
+    recorder = TrajectoryRecorder(rec_path, excluded_ids=frozenset({'held-x'}))
+    for ep in eps + del_eps:
+        assert recorder.record_episode(
+            task_id=ep['task_id'],
+            turns=ep['turns'],
+            score=ep['rubric_score'],
+            step=1,
+            checkpoint_path='tinker://ckpt/step-1',
+            source_groups=ep['source_groups'],
+            usage={
+                'model_calls': ep['model_calls'],
+                'inkling_calls': ep['inkling_calls'],
+                'worker_calls': ep['worker_calls'],
+                'prompt_tokens': ep['prompt_tokens'],
+                'completion_tokens': ep['completion_tokens'],
+                'total_tokens': ep['total_tokens'],
+            },
+            idiomatic_signals=ep['idiomatic_signals'],
+            metadata={'group_id': ep['group_id'], 'outcome': ep['outcome']},
+        )
+    saved = [json.loads(line) for line in rec_path.read_text(encoding='utf-8').splitlines()]
+    assert len(saved) == 6
+    assert saved[0]['rubric_kind'] == 'repo_swe'
+    assert 'concise_pass_bonus' in saved[0]['reward_breakdown']
+    assert 'idiomatic_bonus' in saved[0]['reward_breakdown']
+    assert saved[0]['usage']['model_calls'] == 1
+    assert saved[0]['idiomatic_signals']['natlang_eval_calls'] == 1
+    assert saved[2]['passed'] is False  # Mid-training failures archived too!
+    assert saved[3]['rubric_kind'] == 'delegation_steering'
+    assert saved[3]['usage']['worker_calls'] == 1
+    assert [t['actor_role'] for t in saved[3]['turns']] == ['inkling', 'worker']

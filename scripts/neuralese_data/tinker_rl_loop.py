@@ -4,27 +4,35 @@
 Bridges Natlang's real ``ts-host`` / ``task_rollouts`` / exact-oracle harness to Tinker's native
 ``SamplingClient.sample`` via a lightweight local ``127.0.0.1`` OpenAI-compatible proxy so every model turn captures
 100% exact ``(prompt_ids, completion_ids, sampling_logprobs)`` for Tinker's ``importance_sampling`` / ``gspo`` loss:
-  1. Per-episode URL path ``/ep/<episode_key>/v1/chat/completions`` isolates concurrent rollouts cleanly.
-  2. Timed-out / truncated episodes ALWAYS score ``reward = 0.0`` (never dropped from advantage groups).
-  3. Every scored episode (even mid-training!) is archived via ``TrajectoryRecorder`` in ``natlang.rollout/1`` format
-     so ``LFM3-1.7B`` Expert Iteration / SFT and ``SleepInbox`` can train on Inkling's verified trajectories.
-  4. Rolling checkpoint pruning (``--keep-checkpoints 1``) keeps free-tier Tinker storage bounded automatically.
+  1. Per-episode URL path ``/ep/<episode_key>/v1/chat/completions`` isolates concurrent rollouts cleanly, and supports
+     optional heterogeneous ``Inkling -> LFM3`` child-call delegation via ``--worker-endpoint``.
+  2. Timed-out / truncated episodes NEVER earn positive credit (``0.0`` normally, ``-0.5`` on counterfactual lift vs
+     safe no-op ``SKIP``) and are never dropped from advantage groups.
+  3. Supports all 4 advanced Natlang rubrics via ``--rubric-mix`` (``repo_swe``, confirmation-split
+     ``program_authoring``, ``delegation_steering``, and Librarian/memetic ``counterfactual_lift``) plus pass-only
+     concise-pass and idiomatic-Natlang reward shaping with explicit opt-out switches.
+  4. Every scored episode (even mid-training!) is archived via ``TrajectoryRecorder`` in ``natlang.rollout/1`` format
+     with full rubric breakdown, token/call usage, and idiomatic signals so ``LFM3-1.7B`` can distill from them.
+  5. Rolling checkpoint pruning (``--keep-checkpoints 1``) keeps free-tier Tinker storage bounded automatically.
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+import urllib.request
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -33,7 +41,15 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from natlang_neuralese.rl.tinker_rubrics import RubricScore, TrajectoryRecorder  # noqa: E402
+from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
+    RubricScore,
+    TrajectoryRecorder,
+    apply_tinker_reward_shaping,
+    classify_task_rubric,
+    extract_idiomatic_signals,
+    parse_rubric_mix,
+    score_episode_by_rubric,
+)
 from score_decision_teacher import (  # noqa: E402
     TINKER_FREE_MODEL,
     load_tinker_api_key,
@@ -46,6 +62,7 @@ from tinker_natlang import (  # noqa: E402
     _normalize_message_for_renderer,
     _prune_old_checkpoints,
     build_grpo_datums,
+    iter_jsonl_rows,
     load_held_exclusions,
     row_is_held,
 )
@@ -107,8 +124,35 @@ def parse_inkling_tokens_to_oai_message(
     return {'role': 'assistant', 'content': text}
 
 
+def _http_post_json(url: str, payload: Mapping[str, Any], timeout_s: float) -> dict[str, Any]:
+    raw = json.dumps(dict(payload), ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _normalize_chat_url(endpoint: str) -> str:
+    ep = str(endpoint).strip().rstrip('/')
+    if ep.endswith('/chat/completions'):
+        return ep
+    if ep.endswith('/v1'):
+        return ep + '/chat/completions'
+    return ep + '/v1/chat/completions'
+
+
 class TinkerSamplingProxy:
-    """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode."""
+    """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode.
+
+    When ``worker_endpoint`` is configured and an episode is registered with ``delegate_children=True``, child
+    subfunction turns (detected via ``invocation_role == 'child'`` or a new ``messages[:2]`` prompt signature distinct
+    from the episode's root invocation) are forwarded to the local worker (e.g. ``LFM3-1.7B``) and recorded separately
+    so Inkling's GRPO datums never train on worker tokens while full heterogeneous trajectories are preserved.
+    """
 
     def __init__(
         self,
@@ -121,6 +165,11 @@ class TinkerSamplingProxy:
         default_top_p: float = 0.95,
         default_max_tokens: int = 8192,
         max_prompt_tokens: int = 56000,
+        worker_endpoint: str | None = None,
+        worker_model_id: str | None = None,
+        worker_fallback_to_inkling: bool = False,
+        worker_timeout_s: float = 120.0,
+        worker_http_fn: Callable[[str, Mapping[str, Any], float], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._sampling_client = sampling_client
@@ -131,7 +180,16 @@ class TinkerSamplingProxy:
         self.default_top_p = float(default_top_p)
         self.default_max_tokens = int(default_max_tokens)
         self.max_prompt_tokens = int(max_prompt_tokens)
+        self.worker_endpoint = _normalize_chat_url(worker_endpoint) if worker_endpoint else None
+        self.worker_model_id = str(worker_model_id) if worker_model_id else None
+        self.worker_fallback_to_inkling = bool(worker_fallback_to_inkling)
+        self.worker_timeout_s = float(worker_timeout_s)
+        self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
+        self._worker_captures: dict[str, list[dict[str, Any]]] = {}
+        self._episode_configs: dict[str, dict[str, Any]] = {}
+        self._root_signatures: dict[str, str] = {}
+        self._turn_counters: dict[str, int] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int = 0
@@ -146,19 +204,125 @@ class TinkerSamplingProxy:
         with self._lock:
             return self._sampling_client, self.model_label
 
-    def pop_captures(self, episode_key: str) -> list[dict[str, Any]]:
+    def configure_episode(self, episode_key: str, *, delegate_children: bool = False) -> None:
         with self._lock:
-            return self._captures.pop(episode_key, [])
+            self._captures.pop(episode_key, None)
+            self._worker_captures.pop(episode_key, None)
+            self._root_signatures.pop(episode_key, None)
+            self._turn_counters.pop(episode_key, None)
+            self._episode_configs[episode_key] = {'delegate_children': bool(delegate_children)}
+
+    def pop_captures(self, episode_key: str) -> list[dict[str, Any]]:
+        inkling_turns, _worker_turns = self.pop_episode_captures(episode_key)
+        return inkling_turns
+
+    def pop_episode_captures(self, episode_key: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        with self._lock:
+            inkling_turns = self._captures.pop(episode_key, [])
+            worker_turns = self._worker_captures.pop(episode_key, [])
+            self._episode_configs.pop(episode_key, None)
+            self._root_signatures.pop(episode_key, None)
+            self._turn_counters.pop(episode_key, None)
+            return inkling_turns, worker_turns
 
     def clear_captures(self, episode_key: str) -> None:
         with self._lock:
             self._captures.pop(episode_key, None)
+            self._worker_captures.pop(episode_key, None)
+            self._episode_configs.pop(episode_key, None)
+            self._root_signatures.pop(episode_key, None)
+            self._turn_counters.pop(episode_key, None)
+
+    def _classify_invocation_role(self, episode_key: str, body: Mapping[str, Any], messages: Sequence[Mapping[str, Any]]) -> str:
+        explicit = str(body.get('invocation_role') or '').strip().lower()
+        if explicit in ('root', 'child'):
+            return explicit
+        sig = json.dumps(list(messages[:2]), sort_keys=True, ensure_ascii=False, default=str)
+        with self._lock:
+            root_sig = self._root_signatures.get(episode_key)
+            if root_sig is None:
+                self._root_signatures[episode_key] = sig
+                return 'root'
+            return 'root' if sig == root_sig else 'child'
+
+    def _next_turn_index(self, episode_key: str) -> int:
+        with self._lock:
+            idx = self._turn_counters.get(episode_key, 0)
+            self._turn_counters[episode_key] = idx + 1
+            return idx
+
+    def _delegate_to_worker(
+        self,
+        episode_key: str,
+        body: Mapping[str, Any],
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None,
+        turn_index: int,
+    ) -> dict[str, Any]:
+        assert self.worker_endpoint is not None
+        fwd = dict(body)
+        fwd['stream'] = False
+        fwd.pop('stream_options', None)
+        if self.worker_model_id:
+            fwd['model'] = self.worker_model_id
+        try:
+            resp = self._worker_http_fn(self.worker_endpoint, fwd, self.worker_timeout_s)
+            choices = resp.get('choices') or []
+            if not choices or not isinstance(choices[0], Mapping):
+                raise RuntimeError('Worker returned empty choices')
+            choice0 = choices[0]
+            msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
+            usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+            worker_rec = {
+                'turn_index': turn_index,
+                'actor_role': 'worker',
+                'invocation_role': 'child',
+                'messages': list(messages),
+                'tools': list(tools) if tools else None,
+                'assistant_message': msg,
+                'prompt_tokens': int(usage.get('prompt_tokens') or 0),
+                'completion_tokens': int(usage.get('completion_tokens') or 0),
+                'truncated': choice0.get('finish_reason') == 'length',
+                'succeeded': True,
+            }
+            with self._lock:
+                self._worker_captures.setdefault(episode_key, []).append(worker_rec)
+            return resp
+        except Exception as exc:
+            worker_rec = {
+                'turn_index': turn_index,
+                'actor_role': 'worker',
+                'invocation_role': 'child',
+                'messages': list(messages),
+                'tools': list(tools) if tools else None,
+                'assistant_message': {'role': 'assistant', 'content': ''},
+                'prompt_tokens': 0,
+                'completion_tokens': 0,
+                'truncated': False,
+                'succeeded': False,
+                'error': f'{type(exc).__name__}: {exc}',
+            }
+            with self._lock:
+                self._worker_captures.setdefault(episode_key, []).append(worker_rec)
+            raise
 
     def _handle_chat_completion(self, episode_key: str, body: dict[str, Any]) -> dict[str, Any]:
         import tinker
 
         messages = body.get('messages') or []
         tools = body.get('tools') or None
+        inv_role = self._classify_invocation_role(episode_key, body, messages)
+        turn_index = self._next_turn_index(episode_key)
+
+        with self._lock:
+            ep_cfg = dict(self._episode_configs.get(episode_key) or {})
+        if ep_cfg.get('delegate_children') and self.worker_endpoint and inv_role == 'child':
+            try:
+                return self._delegate_to_worker(episode_key, body, messages, tools, turn_index)
+            except Exception:
+                if not self.worker_fallback_to_inkling:
+                    raise
+
         temperature = float(body.get('temperature', self.default_temperature))
         top_p = float(body.get('top_p', self.default_top_p))
         max_tokens = int(body.get('max_tokens') or body.get('max_completion_tokens') or self.default_max_tokens)
@@ -191,9 +355,14 @@ class TinkerSamplingProxy:
             'length' if len(comp_tokens) >= eff_max_tokens else 'stop'
         )
         turn_rec = {
+            'turn_index': turn_index,
+            'actor_role': 'inkling',
+            'invocation_role': inv_role,
             'prompt_ids': prompt_ids,
             'completion_ids': comp_tokens,
             'sampling_logprobs': comp_logprobs,
+            'prompt_tokens': len(prompt_ids),
+            'completion_tokens': len(comp_tokens),
             'messages': messages,
             'tools': tools,
             'assistant_message': assistant_msg,
@@ -275,7 +444,47 @@ class TinkerSamplingProxy:
         return f'http://127.0.0.1:{self.port}/ep/{episode_key}/v1/chat/completions'
 
 
-# --------------------------------------------------------------------------- Real Natlang Task Execution
+# --------------------------------------------------------------------------- Task Loading & Rubric Mix Scheduler
+
+
+def _row_or_nested_is_held(row: Mapping[str, Any], excluded: frozenset[str]) -> bool:
+    """Fail-closed held exclusion check covering both the task row and nested confirmation/support/query cases."""
+    if not excluded:
+        return False
+    if row_is_held(row, excluded):
+        return True
+    sem = row.get('semantics') if isinstance(row.get('semantics'), Mapping) else {}
+    for container in (row, sem):
+        for list_key in ('confirmation_cases', 'dev_cases', 'consumer_cases', 'support_worlds', 'query_worlds'):
+            items = container.get(list_key)
+            if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                for item in items:
+                    if isinstance(item, Mapping) and row_is_held(item, excluded):
+                        return True
+    return False
+
+
+def load_extra_rubric_tasks(
+    paths: Sequence[str | os.PathLike[str]] | None,
+    *,
+    excluded: frozenset[str],
+    rubric_kind: str,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load optional rubric-specific JSONL/ZST task rows with fail-closed held-v3 exclusion."""
+    if not paths:
+        return []
+    rows: list[dict[str, Any]] = []
+    for raw in iter_jsonl_rows(paths):
+        if _row_or_nested_is_held(raw, excluded):
+            continue
+        item = dict(raw)
+        item.setdefault('rubric_kind', rubric_kind)
+        if not item.get('id'):
+            item['id'] = str(item.get('task_id') or f'{rubric_kind}:{len(rows)}')
+        rows.append(item)
+    random.Random(int(seed)).shuffle(rows)
+    return rows
 
 
 def load_rl_task_queue(
@@ -304,7 +513,7 @@ def load_rl_task_queue(
         explore_order='family',
     )
     loaded_tasks, _excluded_count = grpo_mod.load_tasks(args_stub)
-    tasks = [r for r in loaded_tasks if not row_is_held(r, excluded)]
+    tasks = [r for r in loaded_tasks if not _row_or_nested_is_held(r, excluded)]
     rates: dict[str, Any] = {}
     if student_rates_path and Path(student_rates_path).is_file():
         rates = json.loads(Path(student_rates_path).read_text(encoding='utf-8'))
@@ -326,6 +535,92 @@ def load_rl_task_queue(
     return tasks, excluded
 
 
+def partition_tasks_by_rubric(
+    base_tasks: Sequence[dict[str, Any]],
+    *,
+    swe_tasks: Sequence[dict[str, Any]] = (),
+    authoring_tasks: Sequence[dict[str, Any]] = (),
+    delegation_tasks: Sequence[dict[str, Any]] = (),
+    librarian_tasks: Sequence[dict[str, Any]] = (),
+    rubric_mix: Mapping[str, float] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Partition ``base_tasks`` into canonical rubric buckets, prepending any explicit rubric-specific pools."""
+    buckets: dict[str, list[dict[str, Any]]] = {
+        'natlang_grpo': [],
+        'repo_swe': list(swe_tasks),
+        'program_authoring': list(authoring_tasks),
+        'delegation_steering': list(delegation_tasks),
+        'counterfactual_lift': list(librarian_tasks),
+    }
+    seen_ids: dict[str, set[str]] = {
+        k: {str(r.get('id') or r.get('task_id') or '') for r in v}
+        for k, v in buckets.items()
+    }
+    for row in base_tasks:
+        kind = classify_task_rubric(row)
+        tid = str(row.get('id') or row.get('task_id') or '')
+        if not tid or tid not in seen_ids[kind]:
+            buckets[kind].append(row)
+            if tid:
+                seen_ids[kind].add(tid)
+        # Keep every base task available in natlang_grpo as well for mixed pools.
+        if kind != 'natlang_grpo' and (not tid or tid not in seen_ids['natlang_grpo']):
+            buckets['natlang_grpo'].append(row)
+            if tid:
+                seen_ids['natlang_grpo'].add(tid)
+
+    # Any multi-call task can exercise delegation_steering if no dedicated composed tasks were present.
+    mix = dict(rubric_mix or {})
+    if mix.get('delegation_steering', 0.0) > 0.0 and not buckets['delegation_steering'] and base_tasks:
+        buckets['delegation_steering'] = list(base_tasks)
+    return buckets
+
+
+class RubricBatchScheduler:
+    """Deterministic weighted scheduler picking ``(rubric_kind, task_row)`` batches for each RL step."""
+
+    def __init__(
+        self,
+        buckets: Mapping[str, Sequence[dict[str, Any]]],
+        rubric_mix: Mapping[str, float] | None,
+        *,
+        seed: int = 101,
+    ) -> None:
+        self.rng = random.Random(int(seed))
+        self.buckets: dict[str, list[dict[str, Any]]] = {k: list(v) for k, v in buckets.items()}
+        self.cursors: dict[str, int] = {k: 0 for k in self.buckets}
+
+        mix = dict(rubric_mix or {})
+        if not mix:
+            # Default-safe legacy schedule: plain natlang_grpo queue.
+            self.active_mix: dict[str, float] = {'natlang_grpo': 1.0} if self.buckets.get('natlang_grpo') else {}
+        else:
+            avail = {k: float(w) for k, w in mix.items() if float(w) > 0.0 and self.buckets.get(k)}
+            total = sum(avail.values())
+            self.active_mix = {k: v / total for k, v in avail.items()} if total > 0.0 else {}
+
+        if not self.active_mix:
+            raise RuntimeError(
+                f'No eligible non-held tasks available for requested rubric_mix={mix!r}; '
+                f'bucket sizes={{k: len(v) for k, v in buckets.items()}}'
+            )
+
+    def next_batch(self, count: int) -> list[tuple[str, dict[str, Any]]]:
+        kinds = sorted(self.active_mix.keys())
+        weights = [self.active_mix[k] for k in kinds]
+        batch: list[tuple[str, dict[str, Any]]] = []
+        for _ in range(int(count)):
+            kind = kinds[0] if len(kinds) == 1 else self.rng.choices(kinds, weights=weights, k=1)[0]
+            pool = self.buckets[kind]
+            idx = self.cursors[kind] % len(pool)
+            self.cursors[kind] = (idx + 1) % len(pool)
+            batch.append((kind, pool[idx]))
+        return batch
+
+
+# --------------------------------------------------------------------------- Scoring & Advanced Rubric Evaluators
+
+
 def extract_rollout_score(
     scored_row: Mapping[str, Any] | None,
     *,
@@ -334,32 +629,489 @@ def extract_rollout_score(
     max_partial_credit: float = 0.4,
 ) -> tuple[str, float, bool, bool]:
     """Parse ``task_rollouts.score`` row into ``(outcome, eff_reward, passed, timed_out)``."""
-    sc = scored_row or {}
-    outcome = str(sc.get('outcome') or 'missing')
-    timed_out = bool(
-        sc.get('timed_out')
-        or sc.get('unscored')
-        or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded', 'missing')
+    outcome, score = score_episode_by_rubric(
+        'natlang_grpo',
+        scored_row=scored_row,
+        any_truncated=any_truncated,
+        reward_mode=reward_mode,
+        max_partial_credit=max_partial_credit,
     )
-    raw_r = sc.get('reward')
-    if isinstance(raw_r, Mapping):
-        quality = float(raw_r.get('quality') or 0.0)
-        graded = float(raw_r.get('graded') or quality)
-    elif raw_r is None:
-        quality = 1.0 if outcome == 'task_success' else 0.0
-        graded = quality
-    else:
-        quality = float(raw_r)
-        graded = quality
+    return outcome, float(score.reward), bool(score.passed), bool(score.timed_out)
 
-    if timed_out or any_truncated:
-        return outcome, 0.0, False, True
-    passed = quality >= 1.0 or outcome == 'task_success'
-    if passed:
-        return outcome, 1.0, True, False
-    if reward_mode == 'bounded-graded':
-        return outcome, min(float(max_partial_credit), max(0.0, graded)), False, False
-    return outcome, 0.0, False, False
+
+_FENCED_CODE_RE = re.compile(r'```(?:nl|natlang|ts|typescript|js|javascript)?\s*\n(.*?)```', re.DOTALL)
+
+
+def extract_authored_program_source(
+    scored_row: Mapping[str, Any] | None,
+    turns: Sequence[Mapping[str, Any]],
+) -> str:
+    """Extract the authored ``.nl`` / Natlang program text from an authoring episode's files or turns."""
+    # 1. Prefer .nl files written into the workspace outcome if present.
+    if isinstance(scored_row, Mapping):
+        for key in ('authored_program', 'program_source'):
+            val = scored_row.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+        out_files = scored_row.get('files')
+        if isinstance(out_files, Mapping):
+            nl_parts = [str(v) for k, v in sorted(out_files.items()) if str(k).endswith('.nl') and isinstance(v, str)]
+            if nl_parts:
+                return '\n\n'.join(nl_parts)
+
+    # 2. Scan turns in reverse for write_file(.nl) / return_result / fenced code / final content.
+    for t in reversed(list(turns)):
+        target = t.get('target') or t.get('assistant_message') or {}
+        if not isinstance(target, Mapping):
+            continue
+        for tc in reversed(list(target.get('tool_calls') or ())):
+            fn = tc.get('function') if isinstance(tc, Mapping) and isinstance(tc.get('function'), Mapping) else {}
+            name = str(fn.get('name') or '')
+            raw_args = fn.get('arguments')
+            args: dict[str, Any] = {}
+            if isinstance(raw_args, Mapping):
+                args = dict(raw_args)
+            elif isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args)
+                    if isinstance(parsed, Mapping):
+                        args = dict(parsed)
+                except (ValueError, TypeError):
+                    pass
+            if name == 'write_file' and str(args.get('path') or '').endswith('.nl') and isinstance(args.get('content'), str):
+                return args['content']
+            if name == 'return_result':
+                val = args.get('value')
+                if isinstance(val, str) and val.strip():
+                    return val
+                if isinstance(val, Mapping):
+                    for k in ('program', 'source', 'code', 'nl'):
+                        if isinstance(val.get(k), str) and val[k].strip():
+                            return val[k]
+        content = str(target.get('content') or '').strip()
+        if content:
+            m = _FENCED_CODE_RE.search(content)
+            return m.group(1).strip() if m else content
+    return ''
+
+
+def _default_eval_authored_confirmation_split(
+    task_row: Mapping[str, Any],
+    authored_program: str,
+    gdir: Path,
+    proxy: TinkerSamplingProxy,
+    sample_idx: int,
+    *,
+    case_seconds: int = 240,
+    max_model_requests: int = 20,
+    temperature: float = 0.2,
+    top_p: float = 0.95,
+    seed_base: int = 9000,
+) -> dict[str, Any]:
+    """Run an authored ``.nl`` program on hidden ``confirmation_cases`` (and optional ``dev_cases`` telemetry)."""
+    from natlang_neuralese.common.jsonio import read_jsonl
+    from natlang_neuralese.rl import task_rollouts
+
+    sem = task_row.get('semantics') if isinstance(task_row.get('semantics'), Mapping) else {}
+    conf_cases = list(task_row.get('confirmation_cases') or sem.get('confirmation_cases') or ())
+    dev_cases = list(task_row.get('dev_cases') or sem.get('dev_cases') or ())
+    program_path = str(task_row.get('program_file') or sem.get('program_file') or 'main.nl')
+
+    if not authored_program.strip():
+        return {
+            'confirmation_passed': 0,
+            'confirmation_total': len(conf_cases),
+            'dev_passed': 0 if dev_cases else None,
+            'dev_total': len(dev_cases) if dev_cases else None,
+            'program_chars': 0,
+            'outcome': 'empty_authored_program',
+        }
+
+    def _run_split(split_name: str, cases: list[dict[str, Any]]) -> tuple[int, int]:
+        if not cases:
+            return 0, 0
+        sdir = gdir / f'author_eval_s{sample_idx:02d}_{split_name}'
+        sdir.mkdir(parents=True, exist_ok=True)
+        bound_cases: list[dict[str, Any]] = []
+        for c_idx, c in enumerate(cases):
+            cc = json.loads(json.dumps(c))
+            c_sem = cc.setdefault('semantics', {})
+            c_files = dict(c_sem.get('files') or {})
+            c_files[program_path] = authored_program
+            c_sem['files'] = c_files
+            if not cc.get('id'):
+                cc['id'] = f"{task_row.get('id', 'author')}:{split_name}:{c_idx}"
+            bound_cases.append(cc)
+        (sdir / 'cases.jsonl').write_text(
+            ''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in bound_cases),
+            encoding='utf-8',
+        )
+        task_rollouts.prepare(SimpleNamespace(
+            cases=sdir / 'cases.jsonl',
+            out=sdir,
+            rows=len(bound_cases),
+            offset=0,
+            group=2,
+            temperature=max(0.05, float(temperature)),
+            case_seconds=int(case_seconds),
+            max_model_requests=int(max_model_requests),
+            max_turns=int(max_model_requests),
+            seed_base=int(seed_base) + sample_idx * 50,
+            root_mode='student',
+            match_seeds_from=None,
+            policy_checkpoint_sha256=None,
+        ))
+        # Run 1 evaluation episode per confirmation case (sample 0 of each case).
+        entries = [e for e in read_jsonl(sdir / 'queue.jsonl') if int(e.get('sample', 0)) == 0]
+        (sdir / 'queue.jsonl').write_text(
+            ''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries),
+            encoding='utf-8',
+        )
+        chat_cfg_path = sdir / 'chat-config.json'
+        chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
+        _, model_label = proxy.get_sampling_client()
+        for e in entries:
+            eval_ep_key = f'confirm_{gdir.name}_s{sample_idx:02d}_{split_name}_{e["key"]}'
+            proxy.configure_episode(eval_ep_key, delegate_children=False)
+            e_run = dict(e, prompt_rendering='full', context_tokens=60000, request_retries=1)
+            qf = sdir / f"{e['key']}.queue.jsonl"
+            jf = sdir / f"{e['key']}.journal.jsonl"
+            lf = sdir / f"{e['key']}.log"
+            qf.write_text(json.dumps(e_run, sort_keys=True) + '\n', encoding='utf-8')
+            cmd = [
+                sys.executable,
+                str(REPO / 'scripts' / 'run_bonsai_queue.py'),
+                str(qf),
+                str(jf),
+                '--runtime', str(REPO / 'ts-host'),
+                '--model-concurrency', '1',
+                '--server', f'http://127.0.0.1:{proxy.port}',
+                '--chat-completions-url', proxy.episode_url(eval_ep_key),
+                '--model-id', model_label,
+                '--chat-request-config', str(chat_cfg_path),
+            ]
+            try:
+                with lf.open('w', encoding='utf-8') as log_fh:
+                    subprocess.run(cmd, cwd=str(REPO), stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 60)
+            finally:
+                proxy.clear_captures(eval_ep_key)
+
+        with (sdir / 'journal.jsonl').open('w', encoding='utf-8') as merged:
+            for jf in sorted(sdir.glob('*.journal.jsonl')):
+                if jf.name != 'journal.jsonl':
+                    merged.write(jf.read_text(encoding='utf-8'))
+        task_rollouts.score(sdir, sdir / 'rollouts.jsonl', neuralese_bonus=0.0, efficiency_weight=0.0)
+        scored = list(read_jsonl(sdir / 'rollouts.jsonl')) if (sdir / 'rollouts.jsonl').exists() else []
+        passed_cnt = sum(
+            1 for r in scored
+            if not r.get('unscored') and (
+                r.get('outcome') == 'task_success'
+                or (isinstance(r.get('reward'), Mapping) and float(r['reward'].get('quality') or 0.0) >= 1.0)
+            )
+        )
+        return passed_cnt, len(bound_cases)
+
+    c_pass, c_tot = _run_split('confirm', conf_cases)
+    d_pass, d_tot = _run_split('dev', dev_cases) if dev_cases else (None, None)
+    return {
+        'confirmation_passed': c_pass,
+        'confirmation_total': c_tot,
+        'dev_passed': d_pass,
+        'dev_total': d_tot,
+        'program_chars': len(authored_program),
+        'outcome': 'confirmation_pass' if (c_tot > 0 and c_pass == c_tot) else 'confirmation_partial',
+    }
+
+
+def is_librarian_kb_task(task_row: Mapping[str, Any]) -> bool:
+    """Return True if ``task_row`` is a direct Librarian counterfactual KB lift task (not a ts-host world task)."""
+    sem = task_row.get('semantics') if isinstance(task_row.get('semantics'), Mapping) else {}
+    if sem.get('root') is not None:
+        return False
+    return bool(
+        task_row.get('kb_task')
+        or task_row.get('lesson')
+        or task_row.get('source_text')
+        or task_row.get('experience_text')
+        or task_row.get('consumer_cases')
+    )
+
+
+def format_librarian_kb_messages(task_row: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Format the Librarian KB encoding / curation prompt for a counterfactual KB lift task."""
+    lesson = str(
+        task_row.get('lesson')
+        or task_row.get('source_text')
+        or task_row.get('experience_text')
+        or task_row.get('prompt')
+        or ''
+    ).strip()
+    neighbors = task_row.get('neighbors') or ()
+    scope = str(task_row.get('scope') or 'natlang:global')
+    lines = [
+        'You are the Natlang Neuralese Knowledge-Base Librarian.',
+        f'Scope: {scope}',
+        'Choose ONE action on the first line (`SKIP`, `ADD_NEW`, `MERGE:<i>`, or `REPLACE:<i>`) and, unless `SKIP`, '
+        'write a compact, reusable Neuralese KB entry on the following lines that helps a downstream consumer solve '
+        'related unseen tasks without overfitting to one example or introducing regressions.',
+        '',
+        f'Observed trajectory / lesson:\n{lesson[:2400]}',
+    ]
+    if neighbors:
+        lines.append('')
+        lines.append('Nearest existing KB entries:')
+        for i, nb in enumerate(neighbors):
+            if isinstance(nb, Mapping):
+                nb_text = str(nb.get('text') or nb.get('lesson') or '')[:300]
+                sim = nb.get('similarity')
+                lift = nb.get('ema_lift')
+                meta = [f'sim={float(sim):.3f}'] if sim is not None else []
+                if lift is not None:
+                    meta.append(f'observed_lift={float(lift):+.3f}')
+                tag = f' ({", ".join(meta)})' if meta else ''
+                lines.append(f'[{i}]{tag} {nb_text}')
+            else:
+                lines.append(f'[{i}] {str(nb)[:300]}')
+    return [
+        {'role': 'system', 'content': 'Curate compact, high-lift Natlang Knowledge Base entries.'},
+        {'role': 'user', 'content': '\n'.join(lines)},
+    ]
+
+
+def parse_librarian_response(text: str) -> tuple[str, str]:
+    """Parse ``(action_label, kb_entry_text)`` from a Librarian completion."""
+    raw = str(text or '').strip()
+    if not raw:
+        return 'SKIP', ''
+    first, *rest = raw.splitlines()
+    first_up = first.strip().upper()
+    m = re.match(r'^(SKIP|ADD_NEW|MERGE:\d+|REPLACE:\d+)\b', first_up)
+    if m:
+        act = m.group(1)
+        body = '\n'.join(rest).strip()
+        if not body and len(first.strip()) > len(act):
+            body = first.strip()[len(act):].lstrip(' :-')
+        return act, body
+    return 'ADD_NEW', raw
+
+
+def _default_eval_librarian_kb_lift(
+    task_row: Mapping[str, Any],
+    *,
+    action: str,
+    kb_entry_text: str,
+    consumer_endpoint: str | None = None,
+    consumer_model_id: str | None = None,
+    http_fn: Callable[[str, Mapping[str, Any], float], dict[str, Any]] = _http_post_json,
+    timeout_s: float = 90.0,
+) -> dict[str, Any]:
+    """Evaluate counterfactual KB lift on unseen ``consumer_cases`` against a shuffled/no-KB baseline.
+
+    If ``action == 'SKIP'`` (or empty KB entry), returns zero lift with zero regressions (safe no-op).
+    Otherwise evaluates each unseen consumer case with ``kb_entry_text`` vs a shuffled distractor / empty KB baseline
+    through ``consumer_endpoint`` (local ``LFM3-1.7B``) and computes ``(pass_rate_with, pass_rate_without, regressions)``.
+    """
+    cases = list(task_row.get('consumer_cases') or task_row.get('confirmation_cases') or ())
+    shuffled_text = str(task_row.get('shuffled_kb_text') or '')
+    baseline_kind = 'shuffled_kb' if shuffled_text else 'no_kb'
+
+    if action == 'SKIP' or not kb_entry_text.strip():
+        base_rate = float(task_row.get('baseline_pass_rate') or 0.0)
+        return {
+            'pass_rate_with': base_rate,
+            'pass_rate_without': base_rate,
+            'regressions': 0,
+            'baseline_kind': baseline_kind,
+            'action': 'SKIP',
+            'outcome': 'librarian_skip',
+        }
+
+    if not cases or not consumer_endpoint:
+        raise RuntimeError(
+            'Live Librarian counterfactual KB evaluation requires consumer_cases and --kb-consumer-endpoint '
+            '(or an injected kb_lift_eval_fn).'
+        )
+
+    url = _normalize_chat_url(consumer_endpoint)
+
+    def _check_case(case: Mapping[str, Any], kb_context: str) -> bool:
+        prompt = str(case.get('prompt') or case.get('question') or '')
+        expected = str(case.get('expected') or '').strip()
+        sys_parts = ['Solve the task accurately and concisely.']
+        if kb_context.strip():
+            sys_parts.append(f'Retrieved Neuralese KB note:\n{kb_context.strip()[:1600]}')
+        payload: dict[str, Any] = {
+            'messages': [
+                {'role': 'system', 'content': '\n\n'.join(sys_parts)},
+                {'role': 'user', 'content': prompt},
+            ],
+            'temperature': 0.0,
+            'max_tokens': int(case.get('max_tokens') or 512),
+            'stream': False,
+        }
+        if consumer_model_id:
+            payload['model'] = consumer_model_id
+        resp = http_fn(url, payload, timeout_s)
+        ans = str((((resp.get('choices') or [{}])[0].get('message') or {}).get('content')) or '').strip()
+        if not expected:
+            return bool(ans)
+        return expected.lower() in ans.lower()
+
+    with_hits = 0
+    without_hits = 0
+    regressions = 0
+    for case in cases:
+        ok_without = _check_case(case, shuffled_text)
+        ok_with = _check_case(case, kb_entry_text)
+        without_hits += int(ok_without)
+        with_hits += int(ok_with)
+        if ok_without and not ok_with:
+            regressions += 1
+    n = max(1, len(cases))
+    return {
+        'pass_rate_with': with_hits / float(n),
+        'pass_rate_without': without_hits / float(n),
+        'regressions': regressions,
+        'baseline_kind': baseline_kind,
+        'action': action,
+        'outcome': 'counterfactual_lift_scored',
+    }
+
+
+def run_librarian_kb_group(
+    task_row: Mapping[str, Any],
+    *,
+    group_id: str,
+    group_size: int,
+    proxy: TinkerSamplingProxy,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    max_tokens: int = 1024,
+    seed_base: int = 1000,
+    kb_consumer_endpoint: str | None = None,
+    kb_consumer_model_id: str | None = None,
+    kb_lift_eval_fn: Callable[..., dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run ``group_size`` Librarian counterfactual KB lift episodes directly via ``TinkerSamplingProxy``."""
+    messages = format_librarian_kb_messages(task_row)
+    task_id = str(task_row.get('id') or task_row.get('task_id') or '')
+    source_groups = task_row.get('source_groups')
+    grpo_turns: list[dict[str, Any]] = []
+    episodes_out: list[dict[str, Any]] = []
+
+    for sample_idx in range(int(group_size)):
+        ekey = f'kb-s{sample_idx:02d}'
+        ep_key = f'{group_id}_{ekey}'
+        proxy.configure_episode(ep_key, delegate_children=False)
+        try:
+            proxy._handle_chat_completion(
+                ep_key,
+                {
+                    'messages': messages,
+                    'temperature': float(temperature),
+                    'top_p': float(top_p),
+                    'max_tokens': int(max_tokens),
+                    'seed': int(seed_base) + sample_idx,
+                },
+            )
+            inkling_turns, _ = proxy.pop_episode_captures(ep_key)
+        except Exception:
+            inkling_turns, _ = proxy.pop_episode_captures(ep_key)
+
+        any_trunc = any(bool(t.get('truncated')) for t in inkling_turns)
+        timed_out_sample = (not inkling_turns) or any_trunc
+        reply_text = ''
+        if inkling_turns:
+            reply_text = str((inkling_turns[-1].get('assistant_message') or {}).get('content') or '')
+        action, kb_entry = parse_librarian_response(reply_text)
+
+        if timed_out_sample:
+            cf_res: dict[str, Any] = {
+                'pass_rate_with': 0.0,
+                'pass_rate_without': 0.0,
+                'regressions': 0,
+                'timed_out': True,
+                'truncated': any_trunc,
+                'action': action,
+                'outcome': 'truncated' if any_trunc else 'timeout',
+            }
+        elif kb_lift_eval_fn is not None:
+            cf_res = dict(kb_lift_eval_fn(task_row, action=action, kb_entry_text=kb_entry, sample_idx=sample_idx))
+        else:
+            cf_res = _default_eval_librarian_kb_lift(
+                task_row,
+                action=action,
+                kb_entry_text=kb_entry,
+                consumer_endpoint=kb_consumer_endpoint,
+                consumer_model_id=kb_consumer_model_id,
+            )
+
+        outcome, rubric_score = score_episode_by_rubric(
+            'counterfactual_lift',
+            scored_row=None,
+            any_truncated=any_trunc,
+            counterfactual_result=cf_res,
+        )
+        p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())) for t in inkling_turns)
+        c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_ids') or ())) for t in inkling_turns)
+        rec_turns = [
+            {
+                'messages': t['messages'],
+                'tools': t.get('tools'),
+                'target': t['assistant_message'],
+                'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
+                'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
+                'actor_role': 'inkling',
+                'invocation_role': 'root',
+                'truncated': bool(t.get('truncated')),
+            }
+            for t in inkling_turns
+        ]
+        sig = extract_idiomatic_signals(rec_turns)
+
+        episodes_out.append({
+            'task_id': task_id,
+            'task_family': str(task_row.get('family') or 'librarian_kb'),
+            'rubric_kind': 'counterfactual_lift',
+            'rubric_score': rubric_score,
+            'source_groups': source_groups,
+            'group_id': group_id,
+            'episode_key': ekey,
+            'full_episode_key': ep_key,
+            'outcome': outcome,
+            'reward': float(rubric_score.reward),
+            'passed': bool(rubric_score.passed),
+            'timed_out': bool(rubric_score.timed_out),
+            'model_calls': len(rec_turns),
+            'inkling_calls': len(rec_turns),
+            'worker_calls': 0,
+            'prompt_tokens': p_toks,
+            'completion_tokens': c_toks,
+            'total_tokens': p_toks + c_toks,
+            'idiomatic_signals': sig.to_dict(),
+            'librarian_action': action,
+            'counterfactual_details': cf_res,
+            'turns': rec_turns,
+        })
+        for t in inkling_turns:
+            grpo_turns.append({
+                'task_id': task_id,
+                'source_groups': source_groups,
+                'group_id': group_id,
+                'episode_id': ep_key,
+                'rubric_kind': 'counterfactual_lift',
+                'prompt_ids': t['prompt_ids'],
+                'completion_ids': t['completion_ids'],
+                'sampling_logprobs': t['sampling_logprobs'],
+                'reward': float(rubric_score.reward),
+                'timed_out': bool(rubric_score.timed_out),
+                'truncated': any_trunc,
+            })
+
+    return grpo_turns, episodes_out
+
+
+# --------------------------------------------------------------------------- Real Natlang Task Execution
 
 
 def run_task_group(
@@ -370,6 +1122,7 @@ def run_task_group(
     work_dir: Path,
     proxy: TinkerSamplingProxy,
     step: int,
+    rubric_kind: str = 'natlang_grpo',
     case_seconds: int = 600,
     max_model_requests: int = 40,
     max_turns: int = 40,
@@ -377,11 +1130,36 @@ def run_task_group(
     top_p: float = 0.95,
     seed_base: int = 1000,
     max_workers: int = 4,
+    reward_mode: str = 'bounded-graded',
+    max_partial_credit: float = 0.4,
+    concise_pass_bonus: float = 0.0,
+    idiomatic_bonus: float = 0.0,
+    concise_all_pass: bool = False,
+    inkling_token_budget: int = 12000,
+    authoring_char_budget: int = 4000,
+    kb_consumer_endpoint: str | None = None,
+    kb_consumer_model_id: str | None = None,
+    confirmation_eval_fn: Callable[..., dict[str, Any]] | None = None,
+    kb_lift_eval_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run ``group_size`` real Natlang episodes for one task through ``task_rollouts`` + ``TinkerSamplingProxy``.
+    """Run ``group_size`` real Natlang episodes for one task, dispatch its rubric, and apply pass-only shaping.
 
-    Returns ``(grpo_turn_rows, scored_episode_records)``. Timed-out/truncated episodes are ALWAYS scored ``0.0``.
+    Returns ``(grpo_turn_rows, scored_episode_records)``.
     """
+    if rubric_kind == 'counterfactual_lift' and is_librarian_kb_task(task_row):
+        return run_librarian_kb_group(
+            task_row,
+            group_id=group_id,
+            group_size=group_size,
+            proxy=proxy,
+            temperature=temperature,
+            top_p=top_p,
+            seed_base=seed_base,
+            kb_consumer_endpoint=kb_consumer_endpoint,
+            kb_consumer_model_id=kb_consumer_model_id,
+            kb_lift_eval_fn=kb_lift_eval_fn,
+        )
+
     from natlang_neuralese.common.jsonio import read_jsonl
     from natlang_neuralese.rl import task_rollouts
 
@@ -408,9 +1186,11 @@ def run_task_group(
     chat_cfg_path = gdir / 'chat-config.json'
     chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
 
+    delegate_children = (rubric_kind == 'delegation_steering') and bool(proxy.worker_endpoint)
+
     def _run_one(entry: dict[str, Any]) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
-        proxy.clear_captures(ep_key)
+        proxy.configure_episode(ep_key, delegate_children=delegate_children)
         entry = dict(entry)
         entry.update(prompt_rendering='full', context_tokens=60000, request_retries=2)
         qfile = gdir / f"{entry['key']}.queue.jsonl"
@@ -455,43 +1235,156 @@ def run_task_group(
     episodes_out: list[dict[str, Any]] = []
     task_id = str(task_row.get('id') or '')
     source_groups = task_row.get('source_groups')
+    sem = task_row.get('semantics') if isinstance(task_row.get('semantics'), Mapping) else {}
+    has_confirm_split = bool(task_row.get('confirmation_cases') or sem.get('confirmation_cases'))
 
     for idx_e, entry in enumerate(entries):
         ekey = str(entry['key'])
         sample_idx = int(entry.get('sample', idx_e))
         ep_key = f'{group_id}_{ekey}'
-        turns = proxy.pop_captures(ep_key)
+        inkling_turns, worker_turns = proxy.pop_episode_captures(ep_key)
         sc = by_sample.get(sample_idx)
-        any_trunc = any(bool(t.get('truncated')) for t in turns)
-        outcome, eff_reward, passed, is_to = extract_rollout_score(sc, any_truncated=any_trunc)
+        any_trunc = any(bool(t.get('truncated')) for t in inkling_turns) or any(bool(t.get('truncated')) for t in worker_turns)
 
-        episodes_out.append({
+        # Combine Inkling + worker turns in chronological order for full distillation provenance.
+        combined_raw = sorted(
+            list(inkling_turns) + list(worker_turns),
+            key=lambda x: int(x.get('turn_index', 0)),
+        )
+        rec_turns = [
+            {
+                'messages': t['messages'],
+                'tools': t.get('tools'),
+                'target': t['assistant_message'],
+                'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
+                'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
+                'actor_role': str(t.get('actor_role') or 'inkling'),
+                'invocation_role': str(t.get('invocation_role') or 'root'),
+                'truncated': bool(t.get('truncated')),
+            }
+            for t in combined_raw
+        ]
+        idiomatic_sig = extract_idiomatic_signals(rec_turns, scored_row=sc)
+
+        inkling_prompt_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())) for t in inkling_turns)
+        inkling_comp_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_ids') or ())) for t in inkling_turns)
+        worker_prompt_toks = sum(int(t.get('prompt_tokens') or 0) for t in worker_turns)
+        worker_comp_toks = sum(int(t.get('completion_tokens') or 0) for t in worker_turns)
+        total_prompt_toks = inkling_prompt_toks + worker_prompt_toks
+        total_comp_toks = inkling_comp_toks + worker_comp_toks
+        total_calls = len(rec_turns)
+
+        if delegate_children:
+            w_total = len(worker_turns)
+            w_succ = sum(1 for wt in worker_turns if bool(wt.get('succeeded')))
+            eff_inkling_tokens = inkling_comp_toks
+        else:
+            # Single-model fallback telemetry for delegation_steering: treat child invocations as delegated subcalls.
+            w_total = int(idiomatic_sig.child_invocations)
+            w_succ = w_total if (sc and sc.get('outcome') == 'task_success') else 0
+            eff_inkling_tokens = sum(
+                int(t.get('completion_tokens') or len(t.get('completion_ids') or ()))
+                for t in inkling_turns
+                if str(t.get('invocation_role') or 'root') == 'root'
+            ) or inkling_comp_toks
+
+        confirm_res: dict[str, Any] | None = None
+        prog_chars: int | None = None
+        ep_raw_outcome = str((sc or {}).get('outcome') or '')
+        ep_timed_out_pre = any_trunc or ep_raw_outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded')
+        if rubric_kind == 'program_authoring':
+            authored_src = extract_authored_program_source(sc, rec_turns)
+            prog_chars = len(authored_src) if authored_src else None
+            if has_confirm_split and not ep_timed_out_pre:
+                if confirmation_eval_fn is not None:
+                    confirm_res = dict(confirmation_eval_fn(task_row, authored_src, gdir, proxy, sample_idx))
+                else:
+                    confirm_res = _default_eval_authored_confirmation_split(
+                        task_row,
+                        authored_src,
+                        gdir,
+                        proxy,
+                        sample_idx,
+                        case_seconds=min(int(case_seconds), 240),
+                        max_model_requests=min(int(max_model_requests), 20),
+                        top_p=float(top_p),
+                        seed_base=int(seed_base) + 5000,
+                    )
+
+        outcome, rubric_score = score_episode_by_rubric(
+            rubric_kind,
+            scored_row=sc,
+            any_truncated=any_trunc,
+            reward_mode=reward_mode,
+            max_partial_credit=max_partial_credit,
+            model_calls=total_calls,
+            call_budget=int(max_model_requests),
+            inkling_tokens=eff_inkling_tokens,
+            inkling_token_budget=int(inkling_token_budget),
+            worker_calls_succeeded=w_succ,
+            worker_calls_total=w_total,
+            confirmation_result=confirm_res,
+            program_chars=prog_chars,
+            char_budget=int(authoring_char_budget),
+        )
+
+        ep_record: dict[str, Any] = {
             'task_id': task_id,
+            'task_family': str(task_row.get('family') or ''),
+            'rubric_kind': rubric_score.family,
+            'rubric_score': rubric_score,
             'source_groups': source_groups,
             'group_id': group_id,
             'episode_key': ekey,
+            'full_episode_key': ep_key,
             'outcome': outcome,
-            'reward': eff_reward,
-            'passed': passed,
-            'timed_out': is_to,
-            'turns': [
-                {'messages': t['messages'], 'tools': t['tools'], 'target': t['assistant_message']}
-                for t in turns
-            ],
-        })
-        for t in turns:
+            'reward': float(rubric_score.reward),
+            'passed': bool(rubric_score.passed),
+            'timed_out': bool(rubric_score.timed_out),
+            'model_calls': total_calls,
+            'inkling_calls': len(inkling_turns),
+            'worker_calls': len(worker_turns),
+            'worker_calls_total': w_total,
+            'worker_calls_succeeded': w_succ,
+            'worker_endpoint_active': delegate_children,
+            'prompt_tokens': total_prompt_toks,
+            'completion_tokens': total_comp_toks,
+            'total_tokens': total_prompt_toks + total_comp_toks,
+            'idiomatic_signals': idiomatic_sig.to_dict(),
+            'turns': rec_turns,
+        }
+        if confirm_res is not None:
+            ep_record['confirmation_result'] = confirm_res
+        episodes_out.append(ep_record)
+
+        # Only Inkling turns enter Tinker's GRPO batch (worker LFM3 turns have no Tinker logprobs).
+        for t in inkling_turns:
             grpo_turns.append({
                 'task_id': task_id,
                 'source_groups': source_groups,
                 'group_id': group_id,
                 'episode_id': ep_key,
+                'rubric_kind': rubric_score.family,
                 'prompt_ids': t['prompt_ids'],
                 'completion_ids': t['completion_ids'],
                 'sampling_logprobs': t['sampling_logprobs'],
-                'reward': eff_reward,
-                'timed_out': is_to,
+                'reward': float(rubric_score.reward),
+                'timed_out': bool(rubric_score.timed_out),
                 'truncated': any_trunc,
             })
+
+    # Apply pass-only concise & idiomatic Natlang shaping at group level and sync back into grpo_turns.
+    apply_tinker_reward_shaping(
+        episodes_out,
+        concise_pass_bonus=float(concise_pass_bonus),
+        idiomatic_bonus=float(idiomatic_bonus),
+        concise_all_pass=bool(concise_all_pass),
+    )
+    reward_by_ep = {ep['full_episode_key']: float(ep['reward']) for ep in episodes_out}
+    for gt in grpo_turns:
+        eid = gt['episode_id']
+        if eid in reward_by_ep:
+            gt['reward'] = reward_by_ep[eid]
 
     return grpo_turns, episodes_out
 
@@ -526,7 +1419,62 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--top-p', type=float, default=0.95)
     p.add_argument('--max-tokens-per-call', type=int, default=4096)
     p.add_argument('--seed', type=int, default=101)
-    return p.parse_args(argv)
+
+    # Reward shaping (default-safe opt-in with explicit opt-out switches)
+    p.add_argument('--reward-mode', default='bounded-graded', choices=('bounded-graded', 'binary'))
+    p.add_argument('--max-partial-credit', type=float, default=0.4)
+    p.add_argument('--concise-pass-bonus', type=float, default=0.0,
+                   help='Pass-only tie-breaker bonus for fewer calls & completion tokens (e.g. 0.05; 0.0 opts out)')
+    p.add_argument('--no-concise-pass-bonus', action='store_true', default=False,
+                   help='Explicit opt-out switch forcing concise-pass-bonus to 0.0')
+    p.add_argument('--concise-all-pass', action='store_true', default=False,
+                   help='Opt-in to apply concise pass bonus on all-pass groups (default: mixed pass+fail groups only)')
+    p.add_argument('--idiomatic-bonus', type=float, default=0.0,
+                   help='Pass-only capped bonus for idiomatic Natlang / Neuralese / sub-call usage (e.g. 0.05; 0.0 opts out)')
+    p.add_argument('--no-idiomatic-bonus', action='store_true', default=False,
+                   help='Explicit opt-out switch forcing idiomatic-bonus to 0.0')
+
+    # 4-rubric mix & specialized task pools (default-safe: unset = legacy natlang_grpo)
+    p.add_argument('--rubric-mix', default=None,
+                   help='Comma-separated rubric weights, e.g. repo_swe=0.35,program_authoring=0.25,'
+                        'delegation_steering=0.25,counterfactual_lift=0.15 or "all" (default: unset/natlang_grpo)')
+    p.add_argument('--swe-tasks', nargs='+', default=None,
+                   help='Optional JSONL/ZST task file(s) for repo_swe call-tree rubric')
+    p.add_argument('--authoring-tasks', nargs='+', default=None,
+                   help='Optional JSONL/ZST task file(s) for confirmation-split program_authoring rubric')
+    p.add_argument('--delegation-tasks', nargs='+', default=None,
+                   help='Optional JSONL/ZST task file(s) for Inkling->LFM3 delegation_steering rubric')
+    p.add_argument('--librarian-tasks', nargs='+', default=None,
+                   help='Optional JSONL/ZST task file(s) for Librarian/memetic counterfactual_lift rubric')
+    p.add_argument('--include-memetic-tasks', action='store_true', default=False,
+                   help='Include default registry memetic counterfactual tasks when counterfactual_lift is active')
+    p.add_argument('--worker-endpoint', default=None,
+                   help='Optional OpenAI-compat URL for local LFM3-1.7B child delegation worker')
+    p.add_argument('--worker-model-id', default=None,
+                   help='Optional model ID sent to --worker-endpoint for child calls')
+    p.add_argument('--worker-fallback-to-inkling', action='store_true', default=False,
+                   help='Fall back to Inkling if --worker-endpoint errors on a delegated child call')
+    p.add_argument('--kb-consumer-endpoint', default=None,
+                   help='Optional local LFM3-1.7B OpenAI-compat URL for live Librarian counterfactual KB evaluation')
+    p.add_argument('--kb-consumer-model-id', default=None,
+                   help='Optional model ID sent to --kb-consumer-endpoint')
+    p.add_argument('--inkling-token-budget', type=int, default=12000,
+                   help='Reference Inkling token budget for delegation_steering efficiency bonus')
+    p.add_argument('--authoring-char-budget', type=int, default=4000,
+                   help='Reference authored program character budget for program_authoring compactness bonus')
+
+    args = p.parse_args(argv)
+    if args.no_concise_pass_bonus:
+        args.concise_pass_bonus = 0.0
+    if args.no_idiomatic_bonus:
+        args.idiomatic_bonus = 0.0
+    if float(args.concise_pass_bonus) < 0.0:
+        p.error('--concise-pass-bonus must be >= 0')
+    if float(args.idiomatic_bonus) < 0.0:
+        p.error('--idiomatic-bonus must be >= 0')
+    # Validate --rubric-mix eagerly at parse time.
+    parse_rubric_mix(args.rubric_mix)
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
@@ -539,13 +1487,47 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     log_path = work / 'rl-train.jsonl'
     latest_path = work / 'latest.json'
 
+    rubric_mix = parse_rubric_mix(args.rubric_mix)
     tasks, excluded = load_rl_task_queue(
         student_rates_path=args.student_rates,
         held_manifest=args.held_manifest,
         seed=int(args.seed),
     )
-    if not tasks:
-        raise RuntimeError('No eligible non-held tasks found in grpo-pool')
+    swe_extra = load_extra_rubric_tasks(args.swe_tasks, excluded=excluded, rubric_kind='repo_swe', seed=int(args.seed) + 1)
+    auth_extra = load_extra_rubric_tasks(args.authoring_tasks, excluded=excluded, rubric_kind='program_authoring', seed=int(args.seed) + 2)
+    deleg_extra = load_extra_rubric_tasks(args.delegation_tasks, excluded=excluded, rubric_kind='delegation_steering', seed=int(args.seed) + 3)
+    lib_extra = load_extra_rubric_tasks(args.librarian_tasks, excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 4)
+
+    if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
+        import grpo as grpo_mod
+
+        mem_path = grpo_mod.default_memetic_tasks()
+        if mem_path and Path(mem_path).is_file():
+            lib_extra.extend(
+                load_extra_rubric_tasks([mem_path], excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 5)
+            )
+
+    buckets = partition_tasks_by_rubric(
+        tasks,
+        swe_tasks=swe_extra,
+        authoring_tasks=auth_extra,
+        delegation_tasks=deleg_extra,
+        librarian_tasks=lib_extra,
+        rubric_mix=rubric_mix,
+    )
+    scheduler = RubricBatchScheduler(buckets, rubric_mix, seed=int(args.seed))
+    missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
+    print(json.dumps({
+        'event': 'tinker_rl_pool_ready',
+        'requested_rubric_mix': rubric_mix or {'natlang_grpo': 1.0},
+        'active_rubric_mix': scheduler.active_mix,
+        'missing_rubric_buckets': missing_buckets,
+        'bucket_sizes': {k: len(v) for k, v in buckets.items()},
+        'concise_pass_bonus': float(args.concise_pass_bonus),
+        'idiomatic_bonus': float(args.idiomatic_bonus),
+        'worker_endpoint': bool(args.worker_endpoint),
+        'kb_consumer_endpoint': bool(args.kb_consumer_endpoint),
+    }, sort_keys=True), flush=True)
 
     sc = tinker.ServiceClient()
     rc = tinker.RestClient()
@@ -578,6 +1560,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         default_temperature=float(args.temperature),
         default_top_p=float(args.top_p),
         default_max_tokens=int(args.max_tokens_per_call),
+        worker_endpoint=args.worker_endpoint,
+        worker_model_id=args.worker_model_id,
+        worker_fallback_to_inkling=bool(args.worker_fallback_to_inkling),
     )
     proxy.start()
     recorder = TrajectoryRecorder(
@@ -590,21 +1575,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     step = int(args.start_step)
     last_updated_step = step
     last_state_step = step
-    cursor = 0
     t0 = time.monotonic()
 
     try:
         while step < int(args.start_step) + int(args.max_steps):
             step += 1
             st0 = time.monotonic()
-            step_tasks = [tasks[(cursor + i) % len(tasks)] for i in range(int(args.tasks_per_step))]
-            cursor = (cursor + int(args.tasks_per_step)) % len(tasks)
+            step_items = scheduler.next_batch(int(args.tasks_per_step))
 
             all_turns: list[dict[str, Any]] = []
             all_eps: list[dict[str, Any]] = []
 
-            def _do_group(idx_task: tuple[int, dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-                idx, trow = idx_task
+            def _do_group(idx_item: tuple[int, tuple[str, dict[str, Any]]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                idx, (r_kind, trow) = idx_item
                 gid = f's{step:04d}-t{idx:02d}'
                 return run_task_group(
                     trow,
@@ -613,17 +1596,27 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     work_dir=work,
                     proxy=proxy,
                     step=step,
+                    rubric_kind=r_kind,
                     case_seconds=int(args.case_seconds),
                     max_model_requests=int(args.max_model_requests),
                     temperature=float(args.temperature),
                     top_p=float(args.top_p),
                     seed_base=int(args.seed) * 1000 + step * 100 + idx * 10,
                     max_workers=max(1, int(args.group_size)),
+                    reward_mode=str(args.reward_mode),
+                    max_partial_credit=float(args.max_partial_credit),
+                    concise_pass_bonus=float(args.concise_pass_bonus),
+                    idiomatic_bonus=float(args.idiomatic_bonus),
+                    concise_all_pass=bool(args.concise_all_pass),
+                    inkling_token_budget=int(args.inkling_token_budget),
+                    authoring_char_budget=int(args.authoring_char_budget),
+                    kb_consumer_endpoint=args.kb_consumer_endpoint,
+                    kb_consumer_model_id=args.kb_consumer_model_id,
                 )
 
-            task_workers = max(1, min(len(step_tasks), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
+            task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
             with ThreadPoolExecutor(max_workers=task_workers) as tpool:
-                for turns, eps in tpool.map(_do_group, enumerate(step_tasks)):
+                for turns, eps in tpool.map(_do_group, enumerate(step_items)):
                     all_turns.extend(turns)
                     all_eps.extend(eps)
 
@@ -634,13 +1627,38 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             # Archive EVERY scored episode (even mid-training!) for LFM3-1.7B SFT/EI & SleepInbox.
             for ep in all_eps:
-                sc_obj = RubricScore(
-                    family='natlang_grpo',
-                    reward=float(ep['reward']),
-                    passed=bool(ep['passed']),
-                    timed_out=bool(ep['timed_out']),
-                    components={'reward': float(ep['reward'])},
-                )
+                sc_obj = ep.get('rubric_score')
+                if not isinstance(sc_obj, RubricScore):
+                    sc_obj = RubricScore(
+                        family=str(ep.get('rubric_kind') or 'natlang_grpo'),
+                        reward=float(ep['reward']),
+                        passed=bool(ep['passed']),
+                        timed_out=bool(ep['timed_out']),
+                        components={'reward': float(ep['reward'])},
+                    )
+                usage_rec = {
+                    'model_calls': int(ep.get('model_calls') or len(ep.get('turns') or ())),
+                    'inkling_calls': int(ep.get('inkling_calls') or len(ep.get('turns') or ())),
+                    'worker_calls': int(ep.get('worker_calls') or 0),
+                    'prompt_tokens': int(ep.get('prompt_tokens') or 0),
+                    'completion_tokens': int(ep.get('completion_tokens') or 0),
+                    'total_tokens': int(ep.get('total_tokens') or 0),
+                }
+                meta = {
+                    'group_id': ep['group_id'],
+                    'episode_key': ep.get('episode_key'),
+                    'outcome': ep['outcome'],
+                    'task_family': ep.get('task_family'),
+                    'worker_endpoint_active': bool(ep.get('worker_endpoint_active', False)),
+                    'worker_calls_total': int(ep.get('worker_calls_total') or 0),
+                    'worker_calls_succeeded': int(ep.get('worker_calls_succeeded') or 0),
+                }
+                if ep.get('confirmation_result') is not None:
+                    meta['confirmation_result'] = ep['confirmation_result']
+                if ep.get('counterfactual_details') is not None:
+                    meta['counterfactual_details'] = ep['counterfactual_details']
+                if ep.get('librarian_action') is not None:
+                    meta['librarian_action'] = ep['librarian_action']
                 recorder.record_episode(
                     task_id=ep['task_id'],
                     turns=ep['turns'],
@@ -648,7 +1666,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     step=step,
                     checkpoint_path=cur_sampler_path,
                     source_groups=ep.get('source_groups'),
-                    metadata={'group_id': ep['group_id'], 'outcome': ep['outcome']},
+                    metadata=meta,
+                    usage=usage_rec,
+                    idiomatic_signals=ep.get('idiomatic_signals'),
                 )
 
             datums, stats = build_grpo_datums(
@@ -688,6 +1708,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             pass_cnt = sum(1 for e in all_eps if e['passed'])
             to_cnt = sum(1 for e in all_eps if e['timed_out'])
+            rubric_counts = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in all_eps)
+            rubric_passes = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in all_eps if e['passed'])
+            n_eps = max(1, len(all_eps))
             rec = {
                 'event': 'tinker_online_grpo_step',
                 'step': step,
@@ -695,8 +1718,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'loss_fn': args.loss_fn,
                 'episodes': len(all_eps),
                 'passed': pass_cnt,
-                'pass_rate': round(pass_cnt / max(1, len(all_eps)), 4),
+                'pass_rate': round(pass_cnt / n_eps, 4),
                 'timed_out': to_cnt,
+                'rubric_counts': dict(sorted(rubric_counts.items())),
+                'rubric_pass_rates': {
+                    k: round(rubric_passes[k] / float(cnt), 4) for k, cnt in sorted(rubric_counts.items())
+                },
+                'mean_reward': round(sum(float(e['reward']) for e in all_eps) / n_eps, 4),
+                'mean_concise_bonus': round(sum(float(e.get('concise_pass_bonus') or 0.0) for e in all_eps) / n_eps, 5),
+                'mean_idiomatic_bonus': round(sum(float(e.get('idiomatic_bonus') or 0.0) for e in all_eps) / n_eps, 5),
+                'mean_calls': round(sum(int(e.get('model_calls') or 0) for e in all_eps) / n_eps, 2),
+                'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),
+                'worker_calls': sum(int(e.get('worker_calls') or 0) for e in all_eps),
                 'turns_trained': len(datums),
                 'groups_with_spread': stats.get('groups_with_spread', 0),
                 'recorded_total': recorder.written,
@@ -711,6 +1744,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mode': 'online_grpo',
                 'base_model': args.base_model,
                 'loss_fn': args.loss_fn,
+                'rubric_mix': scheduler.active_mix,
+                'concise_pass_bonus': float(args.concise_pass_bonus),
+                'idiomatic_bonus': float(args.idiomatic_bonus),
                 'step': step,
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
@@ -729,6 +1765,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mode': 'online_grpo',
                 'base_model': args.base_model,
                 'loss_fn': args.loss_fn,
+                'rubric_mix': scheduler.active_mix,
+                'concise_pass_bonus': float(args.concise_pass_bonus),
+                'idiomatic_bonus': float(args.idiomatic_bonus),
                 'step': step,
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
@@ -742,6 +1781,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     summary = {
         'event': 'tinker_online_grpo_done',
         'steps': step,
+        'rubric_mix': scheduler.active_mix,
         'recorded_episodes': recorder.written,
         'sampler_path': cur_sampler_path,
         'state_path': cur_state_path,

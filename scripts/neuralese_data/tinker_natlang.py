@@ -509,7 +509,10 @@ def build_grpo_datums(
         if len(prompt_ids) + len(comp_ids) > int(max_seq_len):
             stats['skipped_too_long'] = int(stats['skipped_too_long']) + 1
             continue
-        reward = 0.0 if is_to else float(row.get('reward', 0.0))
+        raw_reward = float(row.get('reward', 0.0))
+        # Timed-out / truncated episodes can never earn positive credit (clamped <= 0.0), while preserving strictly
+        # negative timeout penalties such as counterfactual_lift's -0.5 vs safe no-op SKIP (0.0).
+        reward = min(0.0, raw_reward) if is_to else raw_reward
         if is_to:
             stats['scored_timed_out_zero'] = int(stats['scored_timed_out_zero']) + 1
         gkey = (str(row.get('task_id') or ''), str(row.get('group_id') or '0'))

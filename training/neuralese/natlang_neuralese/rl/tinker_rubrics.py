@@ -15,9 +15,46 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+
+RUBRIC_FAMILIES = (
+    'natlang_grpo',
+    'repo_swe',
+    'program_authoring',
+    'delegation_steering',
+    'counterfactual_lift',
+)
+ADVANCED_RUBRIC_FAMILIES = (
+    'repo_swe',
+    'program_authoring',
+    'delegation_steering',
+    'counterfactual_lift',
+)
+
+_NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
+_PARALLEL_RE = re.compile(r'\bPromise\.(?:all|allSettled)\s*\(')
+_AWAIT_SUBCALL_RE = re.compile(r'\bawait\s+[A-Za-z_][A-Za-z0-9_]*\s*\(')
+_RUBRIC_ALIASES = {
+    'default': 'natlang_grpo',
+    'grpo': 'natlang_grpo',
+    'natlang': 'natlang_grpo',
+    'natlang_grpo': 'natlang_grpo',
+    'swe': 'repo_swe',
+    'swe_call_tree': 'repo_swe',
+    'repo_swe': 'repo_swe',
+    'authoring': 'program_authoring',
+    'program_authoring': 'program_authoring',
+    'delegation': 'delegation_steering',
+    'delegation_steering': 'delegation_steering',
+    'librarian': 'counterfactual_lift',
+    'memetic': 'counterfactual_lift',
+    'counterfactual': 'counterfactual_lift',
+    'counterfactual_lift': 'counterfactual_lift',
+}
 
 
 @dataclass(frozen=True)
@@ -29,6 +66,23 @@ class RubricScore:
     passed: bool
     timed_out: bool
     components: dict[str, float]
+
+
+@dataclass(frozen=True)
+class IdiomaticSignals:
+    """Auditable Natlang idiomaticity and execution-style counters extracted from one episode."""
+
+    natlang_eval_calls: int = 0
+    nl_subcalls: int = 0
+    child_invocations: int = 0
+    neuralese_exchanges: int = 0
+    bash_calls: int = 0
+    repeated_actions: int = 0
+    uses_parallel: bool = False
+    uses_finish_eval: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 def _clamp01(x: float) -> float:
@@ -45,6 +99,375 @@ def _efficiency_bonus(
         return 0.0
     frac_saved = _clamp01(1.0 - (float(used) / float(budget)))
     return float(max_bonus) * frac_saved
+
+
+def parse_rubric_mix(spec: str | Mapping[str, float] | None) -> dict[str, float]:
+    """Parse ``--rubric-mix`` into normalized positive weights over canonical rubric families.
+
+    Examples:
+      - ``None`` / ``""`` -> ``{}`` (legacy default behavior)
+      - ``"all"`` -> equal weights across the 4 advanced rubrics
+      - ``"repo_swe=0.35,program_authoring=0.25,delegation_steering=0.25,counterfactual_lift=0.15"``
+      - ``"repo_swe,delegation"`` -> equal weights over the named rubrics
+    """
+    if spec is None:
+        return {}
+    raw_weights: dict[str, float] = {}
+    if isinstance(spec, Mapping):
+        items = list(spec.items())
+    else:
+        text = str(spec).strip()
+        if not text or text.lower() in ('none', 'off', 'default'):
+            return {}
+        if text.lower() == 'all':
+            return {fam: 1.0 / len(ADVANCED_RUBRIC_FAMILIES) for fam in ADVANCED_RUBRIC_FAMILIES}
+        items = []
+        for token in text.split(','):
+            part = token.strip()
+            if not part:
+                continue
+            if '=' in part:
+                k, v = part.split('=', 1)
+                items.append((k.strip(), float(v.strip())))
+            elif ':' in part:
+                k, v = part.split(':', 1)
+                items.append((k.strip(), float(v.strip())))
+            else:
+                items.append((part, 1.0))
+
+    for raw_k, raw_v in items:
+        canon = _RUBRIC_ALIASES.get(str(raw_k).strip().lower())
+        if canon is None:
+            raise ValueError(
+                f'Unknown rubric family {raw_k!r}; expected one of {sorted(set(_RUBRIC_ALIASES.values()))}'
+            )
+        w = float(raw_v)
+        if not math.isfinite(w) or w < 0.0:
+            raise ValueError(f'Invalid rubric weight for {canon}: {raw_v!r}')
+        if w > 0.0:
+            raw_weights[canon] = raw_weights.get(canon, 0.0) + w
+
+    total = sum(raw_weights.values())
+    if total <= 0.0:
+        return {}
+    return {k: v / total for k, v in raw_weights.items()}
+
+
+def classify_task_rubric(task_row: Mapping[str, Any]) -> str:
+    """Deterministically classify a task row into one of the canonical Tinker rubric families."""
+    explicit = task_row.get('rubric_kind') or task_row.get('rubric_family')
+    if isinstance(explicit, str) and explicit.strip():
+        canon = _RUBRIC_ALIASES.get(explicit.strip().lower())
+        if canon is not None:
+            return canon
+
+    sem = task_row.get('semantics') if isinstance(task_row.get('semantics'), Mapping) else {}
+    world = sem.get('world') if isinstance(sem.get('world'), Mapping) else {}
+    fam = str(task_row.get('family') or task_row.get('task_family') or '').lower()
+    tid = str(task_row.get('id') or task_row.get('task_id') or '').lower()
+    src = str(task_row.get('source') or '').lower()
+    hay = f'{fam} {tid} {src}'
+
+    # 1. Counterfactual lift: memetic workspaces or explicit Librarian KB counterfactual rows.
+    if (
+        world.get('kind') == 'memetic'
+        or fam == 'memetic_improve'
+        or task_row.get('kb_task')
+        or task_row.get('counterfactual_baseline') is not None
+        or 'librarian' in hay
+        or 'counterfactual_kb' in hay
+    ):
+        return 'counterfactual_lift'
+
+    # 2. Confirmation-split Natlang program authoring.
+    if (
+        task_row.get('confirmation_cases')
+        or sem.get('confirmation_cases')
+        or task_row.get('confirmation_inputs')
+        or 'program_author' in hay
+        or fam.startswith('inv_')
+        or tid.startswith('inv:')
+    ):
+        return 'program_authoring'
+
+    # 3. Repo SWE multi-step call trees.
+    if (
+        'swe' in hay
+        or 'git-history' in hay
+        or 'git_history' in hay
+        or 'codebase' in hay
+        or 'repo_' in hay
+        or 'bugfix' in hay
+        or isinstance(sem.get('trusted_exact_verifier'), Mapping)
+    ):
+        return 'repo_swe'
+
+    # 4. Delegation / multi-hop composed Natlang orchestration.
+    if any(k in hay for k in (
+        'delegat', 'composed_neuralese', 'composed_multihop', 'nestful',
+        'producer_note_relay', 'neuralese_digest', 'curriculum_composed',
+        'relay', 'fanin', 'multihop',
+    )):
+        return 'delegation_steering'
+
+    return 'natlang_grpo'
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except (ValueError, TypeError):
+            pass
+    return {}
+
+
+def extract_idiomatic_signals(
+    turns: Sequence[Mapping[str, Any]],
+    scored_row: Mapping[str, Any] | None = None,
+) -> IdiomaticSignals:
+    """Extract auditable Natlang idiomaticity signals from episode turns and optional scored rollout row."""
+    source_turns: Sequence[Mapping[str, Any]] = turns
+    if scored_row and isinstance(scored_row.get('turns'), list) and scored_row['turns']:
+        source_turns = scored_row['turns']
+
+    eval_calls = 0
+    nl_subcalls = 0
+    bash_calls = 0
+    uses_parallel = False
+    uses_finish_eval = False
+    child_invocations: set[str] = set()
+    root_sig: str | None = None
+
+    for idx, turn in enumerate(source_turns):
+        inv_role = str(turn.get('invocation_role') or '')
+        inv_id = str(turn.get('invocation_id') or '')
+        parent_inv = turn.get('parent_invocation')
+        if inv_role == 'child' or parent_inv is not None:
+            child_invocations.add(inv_id or f'child_{idx}')
+        elif inv_role != 'root':
+            msgs = turn.get('messages')
+            if isinstance(msgs, list) and msgs:
+                sig = json.dumps(msgs[:2], sort_keys=True, ensure_ascii=False, default=str)
+                if root_sig is None:
+                    root_sig = sig
+                elif sig != root_sig:
+                    child_invocations.add(inv_id or f'child_sig_{sig[:32]}')
+
+        target = turn.get('target') or turn.get('assistant_message') or {}
+        if not isinstance(target, Mapping):
+            continue
+        for tc in target.get('tool_calls') or ():
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get('function') if isinstance(tc.get('function'), Mapping) else {}
+            name = str(fn.get('name') or tc.get('name') or '').strip()
+            args = _parse_tool_args(fn.get('arguments') if 'arguments' in fn else tc.get('arguments'))
+            if name == 'bash':
+                bash_calls += 1
+            elif name == 'eval':
+                eval_calls += 1
+                code = str(args.get('code') or '')
+                if args.get('finish') is True:
+                    uses_finish_eval = True
+                if code:
+                    turn_nl = len(_NL_CALL_RE.findall(code))
+                    if turn_nl == 0:
+                        turn_nl = len(_AWAIT_SUBCALL_RE.findall(code))
+                    nl_subcalls += turn_nl
+                    if _PARALLEL_RE.search(code):
+                        uses_parallel = True
+
+    # Real between-call Neuralese exchanges from execution_graph (never from text markers!).
+    neuralese_exchanges = 0
+    if scored_row and isinstance(scored_row.get('execution_graph'), list) and scored_row['execution_graph']:
+        try:
+            from .task_rollouts import neuralese_exchanges as count_exchanges
+
+            neuralese_exchanges = int(count_exchanges(dict(scored_row), captured=False))
+        except Exception:
+            # Fallback structural check over execution_graph nodes if validation module unavailable
+            eg = scored_row.get('execution_graph') or []
+            writers = {
+                str(n.get('block')): str(n.get('turn') or n.get('call_id') or '')
+                for n in eg
+                if isinstance(n, Mapping) and n.get('kind') == 'block_write' and n.get('block')
+            }
+            for n in eg:
+                if isinstance(n, Mapping) and n.get('kind') == 'block_read':
+                    blk = str(n.get('block') or '')
+                    reader = str(n.get('turn') or n.get('call_id') or '')
+                    if blk in writers and writers[blk] != reader:
+                        neuralese_exchanges += 1
+
+    # Repeated actions from task_rollouts execution_efficiency or rollout_math.
+    repeated_actions = 0
+    eff = ((scored_row or {}).get('reward') or {}).get('execution_efficiency') if isinstance((scored_row or {}).get('reward'), Mapping) else None
+    if isinstance(eff, Mapping) and eff.get('repeated_actions') is not None:
+        repeated_actions = int(eff.get('repeated_actions') or 0)
+    elif source_turns:
+        try:
+            from .rollout_math import execution_efficiency_counters
+
+            repeated_actions = int(execution_efficiency_counters([dict(t) for t in source_turns]).get('repeated_actions') or 0)
+        except Exception:
+            repeated_actions = 0
+
+    return IdiomaticSignals(
+        natlang_eval_calls=eval_calls,
+        nl_subcalls=nl_subcalls,
+        child_invocations=len(child_invocations),
+        neuralese_exchanges=neuralese_exchanges,
+        bash_calls=bash_calls,
+        repeated_actions=repeated_actions,
+        uses_parallel=uses_parallel,
+        uses_finish_eval=uses_finish_eval,
+    )
+
+
+def compute_idiomatic_bonus(
+    signals: IdiomaticSignals,
+    *,
+    passed: bool,
+    timed_out: bool = False,
+    cap: float = 0.05,
+) -> float:
+    """Compute a strictly pass-only, capped bonus in ``[0, cap]`` for idiomatic Natlang usage.
+
+    Rewards real between-call Neuralese exchanges, clean ``nl`` / subfunction composition, and clean ``eval`` usage
+    without brute-force ``bash`` loops or repeated no-progress actions. Never applies on failing or timed-out episodes
+    and never pushes a passing episode below its base pass reward.
+    """
+    c = float(cap or 0.0)
+    if c <= 0.0 or not passed or timed_out:
+        return 0.0
+    # Pure raw bash without Natlang primitives earns 0 idiomatic bonus.
+    if signals.bash_calls > 0 and signals.natlang_eval_calls == 0 and signals.child_invocations == 0 and signals.nl_subcalls == 0:
+        return 0.0
+
+    score_frac = 0.0
+    if signals.neuralese_exchanges > 0:
+        score_frac += 0.40
+    if (signals.child_invocations > 0 or signals.nl_subcalls > 0) and signals.repeated_actions == 0:
+        score_frac += 0.35
+    elif signals.child_invocations > 0 or signals.nl_subcalls > 0:
+        score_frac += 0.15
+    if signals.natlang_eval_calls > 0 and signals.bash_calls == 0:
+        score_frac += 0.25 if signals.repeated_actions == 0 else 0.10
+    elif signals.uses_parallel and signals.bash_calls == 0:
+        score_frac += 0.15
+
+    # Dampen if brute-force bash dominates over Natlang calls.
+    if signals.bash_calls >= 3 and signals.bash_calls > (signals.natlang_eval_calls + signals.child_invocations):
+        score_frac *= 0.5
+    if signals.repeated_actions >= 2:
+        score_frac *= 0.5
+
+    return c * _clamp01(score_frac)
+
+
+def apply_tinker_reward_shaping(
+    episodes: Sequence[dict[str, Any]],
+    *,
+    concise_pass_bonus: float = 0.0,
+    idiomatic_bonus: float = 0.0,
+    concise_all_pass: bool = False,
+    max_total_shaping_bonus: float = 0.15,
+) -> list[dict[str, Any]]:
+    """Apply pass-only token/call conciseness and idiomatic Natlang shaping to one task group's episodes.
+
+    Invariants preserved:
+      1. Pass-only: failing and timed-out episodes receive 0.0 shaping bonus.
+      2. Concise pass bonus ranks passing episodes on combined fewer model calls (50%) and fewer completion tokens
+         (50%), applied strictly on mixed (pass + fail) groups by default (``concise_all_pass=False``) so all-pass
+         groups never suffer ``</think>`` collapse (matching ``grpo.apply_concise_pass_bonus``).
+      3. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) are never shifted by pass-only shaping.
+      4. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
+         dominates every partial failure.
+    """
+    c_cap = max(0.0, float(concise_pass_bonus or 0.0))
+    i_cap = max(0.0, float(idiomatic_bonus or 0.0))
+    total_cap = max(0.0, float(max_total_shaping_bonus or 0.0))
+    if not episodes or (c_cap <= 0.0 and i_cap <= 0.0) or total_cap <= 0.0:
+        return list(episodes)
+
+    # Never distort counterfactual lift / memetic anchor groups.
+    if any(ep.get('rubric_kind') == 'counterfactual_lift' or ep.get('anchor') is not None for ep in episodes):
+        return list(episodes)
+
+    passing = [ep for ep in episodes if bool(ep.get('passed')) and not bool(ep.get('timed_out'))]
+    failing = [ep for ep in episodes if not bool(ep.get('passed')) or bool(ep.get('timed_out'))]
+
+    # 1. Concise pass bonus (fewer completion tokens + fewer model calls).
+    concise_map: dict[int, float] = {}
+    can_concise = (
+        c_cap > 0.0
+        and len(passing) >= 2
+        and (bool(concise_all_pass) or bool(failing))
+    )
+    if can_concise:
+        toks = [int(ep.get('completion_tokens') or ep.get('total_tokens') or 0) for ep in passing]
+        calls = [int(ep.get('model_calls') or len(ep.get('turns') or ())) for ep in passing]
+        t_lo, t_hi = min(toks), max(toks)
+        c_lo, c_hi = min(calls), max(calls)
+        has_tok_span = t_hi > t_lo
+        has_call_span = c_hi > c_lo
+        if has_tok_span or has_call_span:
+            for ep, tok, ncall in zip(passing, toks, calls):
+                t_score = ((t_hi - tok) / float(t_hi - t_lo)) if has_tok_span else 0.0
+                c_score = ((c_hi - ncall) / float(c_hi - c_lo)) if has_call_span else 0.0
+                if has_tok_span and has_call_span:
+                    frac = 0.5 * t_score + 0.5 * c_score
+                elif has_tok_span:
+                    frac = t_score
+                else:
+                    frac = c_score
+                concise_map[id(ep)] = c_cap * _clamp01(frac)
+
+    # 2. Apply idiomatic + concise shaping with strict cap and update RubricScore provenance.
+    for ep in episodes:
+        passed = bool(ep.get('passed'))
+        timed_out = bool(ep.get('timed_out'))
+        cb = concise_map.get(id(ep), 0.0) if (passed and not timed_out) else 0.0
+        sig_raw = ep.get('idiomatic_signals')
+        if isinstance(sig_raw, IdiomaticSignals):
+            sig = sig_raw
+        elif isinstance(sig_raw, Mapping):
+            sig = IdiomaticSignals(**{k: sig_raw[k] for k in IdiomaticSignals.__dataclass_fields__ if k in sig_raw})
+        else:
+            sig = extract_idiomatic_signals(ep.get('turns') or ())
+            ep['idiomatic_signals'] = sig.to_dict()
+
+        ib = compute_idiomatic_bonus(sig, passed=passed, timed_out=timed_out, cap=i_cap)
+        raw_total = cb + ib
+        if raw_total > total_cap and raw_total > 0.0:
+            scale = total_cap / raw_total
+            cb *= scale
+            ib *= scale
+        added = cb + ib
+
+        ep['concise_pass_bonus'] = round(cb, 6)
+        ep['idiomatic_bonus'] = round(ib, 6)
+        if added > 0.0:
+            ep['reward'] = float(ep['reward']) + added
+        sc = ep.get('rubric_score')
+        if isinstance(sc, RubricScore):
+            new_comps = dict(sc.components)
+            new_comps['concise_pass_bonus'] = round(cb, 6)
+            new_comps['idiomatic_bonus'] = round(ib, 6)
+            ep['rubric_score'] = RubricScore(
+                family=sc.family,
+                reward=float(ep['reward']),
+                passed=sc.passed,
+                timed_out=sc.timed_out,
+                components=new_comps,
+            )
+
+    return list(episodes)
 
 
 # --------------------------------------------------------------------------- Rubric 1: Real-Repo SWE Call Trees
@@ -227,6 +650,209 @@ def score_counterfactual_lift_rubric(
     )
 
 
+# --------------------------------------------------------------------------- Unified Rubric Dispatch
+
+
+def _extract_outcome_fields(
+    scored_row: Mapping[str, Any] | None,
+    *,
+    any_truncated: bool = False,
+) -> tuple[str, float, float, bool, bool]:
+    """Parse ``task_rollouts.score`` row into ``(outcome, quality, graded, passed, timed_out)``."""
+    sc = scored_row or {}
+    outcome = str(sc.get('outcome') or 'missing')
+    timed_out = bool(
+        sc.get('timed_out')
+        or sc.get('unscored')
+        or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded', 'missing')
+    )
+    raw_r = sc.get('reward')
+    if isinstance(raw_r, Mapping):
+        quality = float(raw_r.get('quality') or 0.0)
+        graded = float(raw_r.get('graded') if raw_r.get('graded') is not None else quality)
+    elif raw_r is None:
+        quality = 1.0 if outcome == 'task_success' else 0.0
+        graded = quality
+    else:
+        quality = float(raw_r)
+        graded = quality
+    is_to = bool(timed_out or any_truncated)
+    passed = (not is_to) and (quality >= 1.0 or outcome == 'task_success')
+    return outcome, quality, graded, passed, is_to
+
+
+def score_episode_by_rubric(
+    rubric_kind: str,
+    *,
+    scored_row: Mapping[str, Any] | None = None,
+    any_truncated: bool = False,
+    reward_mode: str = 'bounded-graded',
+    max_partial_credit: float = 0.4,
+    model_calls: int | None = None,
+    call_budget: int | None = None,
+    inkling_tokens: int | None = None,
+    inkling_token_budget: int | None = None,
+    worker_calls_succeeded: int = 0,
+    worker_calls_total: int = 0,
+    confirmation_result: Mapping[str, Any] | None = None,
+    program_chars: int | None = None,
+    char_budget: int | None = None,
+    counterfactual_result: Mapping[str, Any] | None = None,
+) -> tuple[str, RubricScore]:
+    """Dispatch episode scoring to the requested canonical Tinker rubric and return ``(outcome, RubricScore)``."""
+    canon = _RUBRIC_ALIASES.get(str(rubric_kind or 'natlang_grpo').strip().lower(), 'natlang_grpo')
+    outcome, _quality, graded, passed, is_to = _extract_outcome_fields(scored_row, any_truncated=any_truncated)
+
+    if canon == 'repo_swe':
+        # Extract test counts when provided by verifier/detail metadata, else infer from graded score.
+        newly_passing = 0
+        total_target = 0
+        regressed = 0
+        if isinstance(scored_row, Mapping):
+            swe_info = scored_row.get('swe_tests')
+            if isinstance(swe_info, Mapping):
+                newly_passing = int(swe_info.get('newly_passing_tests') or 0)
+                total_target = int(swe_info.get('total_target_tests') or 0)
+                regressed = int(swe_info.get('regressed_tests') or 0)
+        if not passed and not is_to and total_target == 0 and graded > 0.0 and reward_mode == 'bounded-graded':
+            # Translate graded verifier/file-effect fraction into [0, 1000] integer ratio with zero regressions.
+            total_target = 1000
+            newly_passing = int(round(_clamp01(graded) * 1000))
+        score = score_repo_swe_rubric(
+            all_tests_passed=passed,
+            timed_out=is_to,
+            truncated=any_truncated,
+            newly_passing_tests=newly_passing,
+            total_target_tests=total_target,
+            regressed_tests=regressed,
+            model_calls=model_calls,
+            call_budget=call_budget,
+            max_partial_credit=max_partial_credit,
+        )
+        return outcome, score
+
+    if canon == 'program_authoring':
+        if isinstance(confirmation_result, Mapping):
+            conf_passed = int(confirmation_result.get('confirmation_passed') or 0)
+            conf_total = int(confirmation_result.get('confirmation_total') or 0)
+            dev_passed = confirmation_result.get('dev_passed')
+            dev_total = confirmation_result.get('dev_total')
+            prog_chars = confirmation_result.get('program_chars', program_chars)
+            c_budget = confirmation_result.get('char_budget', char_budget)
+            conf_to = bool(
+                any_truncated
+                or confirmation_result.get('timed_out')
+                or confirmation_result.get('truncated')
+                or (scored_row is not None and is_to)
+            )
+            conf_outcome = str(
+                confirmation_result.get('outcome')
+                or (outcome if scored_row is not None else ('timeout' if conf_to else 'confirmation_scored'))
+            )
+            score = score_program_authoring_rubric(
+                confirmation_passed=conf_passed,
+                confirmation_total=conf_total,
+                dev_passed=None if dev_passed is None else int(dev_passed),
+                dev_total=None if dev_total is None else int(dev_total),
+                timed_out=conf_to,
+                truncated=bool(any_truncated or confirmation_result.get('truncated')),
+                program_chars=None if prog_chars is None else int(prog_chars),
+                char_budget=None if c_budget is None else int(c_budget),
+            )
+            return conf_outcome, score
+        # Fallback when scored directly by task_rollouts exact oracle (1/1 confirmation pass vs 0/1).
+        score = score_program_authoring_rubric(
+            confirmation_passed=1 if passed else 0,
+            confirmation_total=1,
+            timed_out=is_to,
+            truncated=any_truncated,
+            program_chars=program_chars,
+            char_budget=char_budget,
+        )
+        return outcome, score
+
+    if canon == 'delegation_steering':
+        score = score_delegation_steering_rubric(
+            task_passed=passed,
+            timed_out=is_to,
+            truncated=any_truncated,
+            inkling_tokens=inkling_tokens,
+            inkling_token_budget=inkling_token_budget,
+            worker_calls_succeeded=int(worker_calls_succeeded),
+            worker_calls_total=int(worker_calls_total),
+        )
+        return outcome, score
+
+    if canon == 'counterfactual_lift':
+        if isinstance(counterfactual_result, Mapping):
+            cf_to = bool(
+                any_truncated
+                or counterfactual_result.get('timed_out')
+                or counterfactual_result.get('truncated')
+                or (scored_row is not None and is_to)
+            )
+            cf_outcome = str(counterfactual_result.get('outcome') or ('timeout' if cf_to else 'counterfactual_scored'))
+            score = score_counterfactual_lift_rubric(
+                pass_rate_with=float(counterfactual_result.get('pass_rate_with') or 0.0),
+                pass_rate_without=float(counterfactual_result.get('pass_rate_without') or 0.0),
+                timed_out=cf_to,
+                truncated=bool(any_truncated or counterfactual_result.get('truncated')),
+                regressions=int(counterfactual_result.get('regressions') or 0),
+            )
+            return cf_outcome, score
+        # Memetic workspace scored_row carries reward.memetic with query_success and without/anchor.
+        raw_r = (scored_row or {}).get('reward')
+        memetic = raw_r.get('memetic') if isinstance(raw_r, Mapping) and isinstance(raw_r.get('memetic'), Mapping) else None
+        if memetic is not None:
+            unscored_ws = bool(memetic.get('unscored_workspace'))
+            leak_refused = bool(memetic.get('leak_refused'))
+            with_rate = float(memetic.get('query_success') or 0.0)
+            without_rate = float(memetic.get('without') if memetic.get('without') is not None else (memetic.get('anchor') or 0.0))
+            regressions = 1 if (leak_refused or with_rate < without_rate - 1e-6) else 0
+            score = score_counterfactual_lift_rubric(
+                pass_rate_with=with_rate,
+                pass_rate_without=without_rate,
+                timed_out=bool(is_to or unscored_ws),
+                truncated=any_truncated,
+                regressions=regressions,
+            )
+            return outcome, score
+        score = score_counterfactual_lift_rubric(
+            pass_rate_with=1.0 if passed else 0.0,
+            pass_rate_without=0.0,
+            timed_out=is_to,
+            truncated=any_truncated,
+            regressions=0,
+        )
+        return outcome, score
+
+    # Default 'natlang_grpo' rubric
+    if is_to:
+        return outcome, RubricScore(
+            family='natlang_grpo',
+            reward=0.0,
+            passed=False,
+            timed_out=True,
+            components={'base': 0.0, 'partial': 0.0},
+        )
+    if passed:
+        return outcome, RubricScore(
+            family='natlang_grpo',
+            reward=1.0,
+            passed=True,
+            timed_out=False,
+            components={'base': 1.0, 'partial': 0.0},
+        )
+    partial = min(float(max_partial_credit), max(0.0, graded)) if reward_mode == 'bounded-graded' else 0.0
+    return outcome, RubricScore(
+        family='natlang_grpo',
+        reward=partial,
+        passed=False,
+        timed_out=False,
+        components={'base': 0.0, 'partial': partial},
+    )
+
+
 # --------------------------------------------------------------------------- Trajectory Recorder (feeds LFM3-1.7B EI/SFT)
 
 
@@ -263,8 +889,13 @@ class TrajectoryRecorder:
         checkpoint_path: str | None = None,
         source_groups: Sequence[str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        usage: Mapping[str, Any] | None = None,
+        idiomatic_signals: Mapping[str, Any] | IdiomaticSignals | None = None,
     ) -> bool:
-        """Persist one scored episode. Returns ``True`` if written, ``False`` if blocked by held exclusion."""
+        """Persist one scored episode with full distillation provenance.
+
+        Returns ``True`` if written, ``False`` if blocked by held exclusion.
+        """
         if str(task_id) in self.excluded_ids:
             self.skipped_held += 1
             return False
@@ -274,7 +905,30 @@ class TrajectoryRecorder:
         if not math.isfinite(score.reward):
             raise ValueError(f'Non-finite rubric reward for {task_id}: {score.reward}')
 
-        record = {
+        turn_dicts = [dict(t) for t in turns]
+        if usage is not None:
+            usage_rec = dict(usage)
+        else:
+            p_toks = sum(int(t.get('prompt_tokens') or 0) for t in turn_dicts)
+            c_toks = sum(int(t.get('completion_tokens') or 0) for t in turn_dicts)
+            w_calls = sum(1 for t in turn_dicts if str(t.get('actor_role') or '') == 'worker')
+            usage_rec = {
+                'model_calls': len(turn_dicts),
+                'inkling_calls': len(turn_dicts) - w_calls,
+                'worker_calls': w_calls,
+                'prompt_tokens': p_toks,
+                'completion_tokens': c_toks,
+                'total_tokens': p_toks + c_toks,
+            }
+
+        if isinstance(idiomatic_signals, IdiomaticSignals):
+            idio_rec: dict[str, Any] | None = idiomatic_signals.to_dict()
+        elif isinstance(idiomatic_signals, Mapping):
+            idio_rec = dict(idiomatic_signals)
+        else:
+            idio_rec = None
+
+        record: dict[str, Any] = {
             'schema': 'natlang.rollout/1',
             'recorded_at': round(time.time(), 3),
             'task_id': str(task_id),
@@ -282,13 +936,21 @@ class TrajectoryRecorder:
             'teacher': f'{self.provider}:{self.model_id}',
             'checkpoint_path': checkpoint_path,
             'training_step': int(step),
+            'rubric_kind': str(score.family),
             'rubric': asdict(score),
             'reward': float(score.reward),
+            'reward_breakdown': dict(score.components),
             'passed': bool(score.passed),
             'timed_out': bool(score.timed_out),
-            'turns': [dict(t) for t in turns],
+            'usage': usage_rec,
+            'turns': turn_dicts,
             'metadata': dict(metadata or {}),
         }
+        if source_groups is not None:
+            record['source_groups'] = [str(g) for g in source_groups]
+        if idio_rec is not None:
+            record['idiomatic_signals'] = idio_rec
+
         with self.out_path.open('a', encoding='utf-8') as fh:
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
         self.written += 1

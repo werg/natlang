@@ -21,9 +21,17 @@ from natlang_neuralese.compiler.tinker_steering import (  # noqa: E402
     make_tinker_steering_loss_fn,
 )
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
+    IdiomaticSignals,
+    RubricScore,
     TrajectoryRecorder,
+    apply_tinker_reward_shaping,
+    classify_task_rubric,
+    compute_idiomatic_bonus,
+    extract_idiomatic_signals,
+    parse_rubric_mix,
     score_counterfactual_lift_rubric,
     score_delegation_steering_rubric,
+    score_episode_by_rubric,
     score_program_authoring_rubric,
     score_repo_swe_rubric,
 )
@@ -117,6 +125,186 @@ def test_trajectory_recorder_archives_mid_training_and_blocks_held(tmp_path: Pat
     assert rows[0]['schema'] == 'natlang.rollout/1'
     assert rows[0]['passed'] is True and rows[1]['passed'] is False
     assert rows[0]['training_step'] == 12
+    assert rows[0]['rubric_kind'] == 'repo_swe'
+    assert rows[0]['reward_breakdown'] == rows[0]['rubric']['components']
+    assert rows[0]['usage']['model_calls'] == 1
+
+
+def test_idiomatic_signals_and_pass_only_reward_shaping():
+    idiomatic_turns = [
+        {
+            'invocation_role': 'root',
+            'invocation_id': 'inv-root',
+            'messages': [{'role': 'user', 'content': 'Solve task'}],
+            'target': {
+                'role': 'assistant',
+                'tool_calls': [{
+                    'id': 'c1',
+                    'type': 'function',
+                    'function': {
+                        'name': 'eval',
+                        'arguments': json.dumps({
+                            'code': 'const parts = await Promise.all(xs.map(x => nl`analyze ${x}`())); return parts;',
+                            'finish': True,
+                        }),
+                    },
+                }],
+            },
+            'prompt_tokens': 100,
+            'completion_tokens': 60,
+        },
+        {
+            'invocation_role': 'child',
+            'invocation_id': 'inv-child-1',
+            'parent_invocation': 'inv-root',
+            'messages': [{'role': 'user', 'content': 'analyze a'}],
+            'target': {'role': 'assistant', 'content': 'done'},
+            'prompt_tokens': 40,
+            'completion_tokens': 20,
+        },
+    ]
+    scored_with_eg = {
+        'turns': idiomatic_turns,
+        'execution_graph': [
+            {'kind': 'block_write', 'block': 'b1', 'turn': 'inv-root#turn0', 'call_id': 'inv-root'},
+            {'kind': 'block_read', 'block': 'b1', 'turn': 'inv-child-1#turn0', 'call_id': 'inv-child-1',
+             'inputs': [{'node': 'inv-root#turn0', 'block': 'b1'}]},
+        ],
+        'reward': {'quality': 1.0, 'execution_efficiency': {'repeated_actions': 0}},
+    }
+    sig_good = extract_idiomatic_signals(idiomatic_turns, scored_row=scored_with_eg)
+    assert sig_good.natlang_eval_calls == 1
+    assert sig_good.nl_subcalls >= 1
+    assert sig_good.child_invocations == 1
+    assert sig_good.uses_parallel is True
+    assert sig_good.uses_finish_eval is True
+    assert sig_good.bash_calls == 0
+
+    sig_bash = extract_idiomatic_signals([
+        {
+            'invocation_role': 'root',
+            'messages': [{'role': 'user', 'content': 'Solve task'}],
+            'target': {
+                'role': 'assistant',
+                'tool_calls': [
+                    {'id': 'b1', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"cmd":"ls"}'}},
+                    {'id': 'b2', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"cmd":"grep foo"}'}},
+                ],
+            },
+        }
+    ])
+    assert sig_bash.bash_calls == 2 and sig_bash.natlang_eval_calls == 0
+
+    # Pure bash gets 0 idiomatic bonus; idiomatic Natlang gets positive capped bonus only on pass
+    assert compute_idiomatic_bonus(sig_bash, passed=True, cap=0.05) == 0.0
+    assert compute_idiomatic_bonus(sig_good, passed=False, cap=0.05) == 0.0
+    assert compute_idiomatic_bonus(sig_good, passed=True, timed_out=True, cap=0.05) == 0.0
+    b_good = compute_idiomatic_bonus(sig_good, passed=True, cap=0.05)
+    assert 0.0 < b_good <= 0.05
+
+    # Mixed group: concise + idiomatic shaping ranks concise/idiomatic pass above verbose bash pass, never boosts failure
+    mixed = [
+        {
+            'passed': True, 'timed_out': False, 'reward': 1.0, 'rubric_kind': 'natlang_grpo',
+            'rubric_score': RubricScore('natlang_grpo', 1.0, True, False, {'base': 1.0}),
+            'model_calls': 2, 'completion_tokens': 80, 'idiomatic_signals': sig_good.to_dict(), 'turns': idiomatic_turns,
+        },
+        {
+            'passed': True, 'timed_out': False, 'reward': 1.0, 'rubric_kind': 'natlang_grpo',
+            'rubric_score': RubricScore('natlang_grpo', 1.0, True, False, {'base': 1.0}),
+            'model_calls': 12, 'completion_tokens': 900, 'idiomatic_signals': sig_bash.to_dict(), 'turns': [],
+        },
+        {
+            'passed': False, 'timed_out': False, 'reward': 0.3, 'rubric_kind': 'natlang_grpo',
+            'rubric_score': RubricScore('natlang_grpo', 0.3, False, False, {'base': 0.0, 'partial': 0.3}),
+            'model_calls': 1, 'completion_tokens': 20, 'idiomatic_signals': sig_good.to_dict(), 'turns': idiomatic_turns,
+        },
+    ]
+    apply_tinker_reward_shaping(mixed, concise_pass_bonus=0.05, idiomatic_bonus=0.05, concise_all_pass=False)
+    assert mixed[0]['concise_pass_bonus'] == pytest.approx(0.05)
+    assert mixed[0]['idiomatic_bonus'] > 0.0
+    assert mixed[0]['reward'] > mixed[1]['reward'] >= 1.0
+    assert mixed[0]['reward'] <= 1.15
+    assert mixed[2]['reward'] == pytest.approx(0.3)
+    assert mixed[2]['concise_pass_bonus'] == 0.0 and mixed[2]['idiomatic_bonus'] == 0.0
+
+    # All-pass group must NOT get concise_pass_bonus by default (prevents </think> collapse)
+    all_pass = [
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'rubric_kind': 'natlang_grpo',
+         'model_calls': 2, 'completion_tokens': 50, 'idiomatic_signals': IdiomaticSignals().to_dict(), 'turns': []},
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'rubric_kind': 'natlang_grpo',
+         'model_calls': 10, 'completion_tokens': 500, 'idiomatic_signals': IdiomaticSignals().to_dict(), 'turns': []},
+    ]
+    apply_tinker_reward_shaping(all_pass, concise_pass_bonus=0.05, idiomatic_bonus=0.0, concise_all_pass=False)
+    assert all_pass[0]['reward'] == 1.0 and all_pass[1]['reward'] == 1.0
+
+    # Counterfactual lift groups are untouched by pass-only shaping
+    cf_group = [
+        {'passed': True, 'timed_out': False, 'reward': 0.25, 'rubric_kind': 'counterfactual_lift',
+         'model_calls': 1, 'completion_tokens': 30, 'idiomatic_signals': sig_good.to_dict(), 'turns': []},
+        {'passed': False, 'timed_out': False, 'reward': 0.0, 'rubric_kind': 'counterfactual_lift',
+         'model_calls': 1, 'completion_tokens': 30, 'idiomatic_signals': sig_good.to_dict(), 'turns': []},
+    ]
+    apply_tinker_reward_shaping(cf_group, concise_pass_bonus=0.05, idiomatic_bonus=0.05)
+    assert cf_group[0]['reward'] == pytest.approx(0.25)
+
+
+def test_parse_rubric_mix_classify_and_dispatch():
+    assert parse_rubric_mix(None) == {}
+    assert parse_rubric_mix('default') == {}
+    all_mix = parse_rubric_mix('all')
+    assert set(all_mix.keys()) == {'repo_swe', 'program_authoring', 'delegation_steering', 'counterfactual_lift'}
+    assert sum(all_mix.values()) == pytest.approx(1.0)
+
+    custom = parse_rubric_mix('swe=3,authoring=2,delegation=3,librarian=2')
+    assert custom == pytest.approx({
+        'repo_swe': 0.3,
+        'program_authoring': 0.2,
+        'delegation_steering': 0.3,
+        'counterfactual_lift': 0.2,
+    })
+    with pytest.raises(ValueError, match='Unknown rubric family'):
+        parse_rubric_mix('bogus_rubric=1.0')
+
+    assert classify_task_rubric({'id': 'ext:git-history:1', 'family': 'ext_git-history_git_churn'}) == 'repo_swe'
+    assert classify_task_rubric({'id': 'inv:prog:1', 'family': 'inv_my_prog'}) == 'program_authoring'
+    assert classify_task_rubric({'id': 't1', 'confirmation_cases': [{'id': 'c1'}]}) == 'program_authoring'
+    assert classify_task_rubric({'id': 't2', 'family': 'ext_composed_neuralese_relay'}) == 'delegation_steering'
+    assert classify_task_rubric({'id': 't3', 'kb_task': True, 'lesson': 'avoid stale cache'}) == 'counterfactual_lift'
+    assert classify_task_rubric({'id': 't4', 'family': 'ext_gsm8k_word_problem'}) == 'natlang_grpo'
+
+    # Unified dispatch covers all 4 advanced rubrics
+    _, s_swe = score_episode_by_rubric(
+        'repo_swe',
+        scored_row={'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0}},
+        model_calls=5,
+        call_budget=20,
+    )
+    assert s_swe.family == 'repo_swe' and s_swe.passed and s_swe.reward > 1.0
+
+    _, s_auth = score_episode_by_rubric(
+        'program_authoring',
+        confirmation_result={'confirmation_passed': 3, 'confirmation_total': 3, 'dev_passed': 2, 'dev_total': 2},
+        program_chars=400,
+        char_budget=4000,
+    )
+    assert s_auth.family == 'program_authoring' and s_auth.passed and s_auth.reward > 1.0
+
+    _, s_del = score_episode_by_rubric(
+        'delegation_steering',
+        scored_row={'outcome': 'task_success', 'reward': {'quality': 1.0}},
+        inkling_tokens=1000,
+        inkling_token_budget=10000,
+        worker_calls_succeeded=3,
+        worker_calls_total=3,
+    )
+    assert s_del.family == 'delegation_steering' and s_del.passed and s_del.reward > 1.0
+
+    _, s_cf = score_episode_by_rubric(
+        'counterfactual_lift',
+        counterfactual_result={'pass_rate_with': 0.8, 'pass_rate_without': 0.5, 'regressions': 0},
+    )
+    assert s_cf.family == 'counterfactual_lift' and s_cf.passed and s_cf.reward == pytest.approx(0.3)
 
 
 def test_site_loss_student_bridge_exact_gradient_and_detached_ablation():
