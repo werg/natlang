@@ -910,5 +910,66 @@ def test_run_task_group_clears_stale_group_dir_on_resume(tmp_path: Path, monkeyp
     assert len(turns) == 1 and len(eps) == 1 and eps[0]['passed']
 
 
+def test_proxy_sample_timeout_cancels_underlying_future_and_returns_504(monkeypatch):
+    """Hung Tinker sample() futures must time out, cancel their inner future, and return HTTP 504 cleanly."""
+    import urllib.error
+    import urllib.request
+
+    cancelled = []
+
+    class _InnerFuture:
+        def cancel(self):
+            cancelled.append('inner')
+            return True
+
+    class _HungFuture:
+        future = _InnerFuture()
+
+        def result(self, timeout=None):
+            assert timeout == pytest.approx(0.05)
+            raise TimeoutError('simulated remote sampler hang')
+
+    class _HungClient:
+        def sample(self, *args, **kwargs):
+            return _HungFuture()
+
+    class _TinyTok:
+        def decode(self, ids, skip_special_tokens=False):
+            return ''
+
+    class _TinyRenderer:
+        def stop(self):
+            return []
+
+    monkeypatch.setattr(
+        trl,
+        'render_oai_request_to_inkling',
+        lambda messages, tools, renderer: (SimpleNamespace(), [1, 2, 3], SimpleNamespace()),
+    )
+
+    proxy = trl.TinkerSamplingProxy(
+        _HungClient(),
+        _TinyRenderer(),
+        _TinyTok(),
+        sample_timeout_s=0.05,
+    )
+    port = proxy.start()
+    try:
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/ep-hang/v1/chat/completions',
+            data=json.dumps({'messages': [{'role': 'user', 'content': 'hi'}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5.0)
+        assert exc_info.value.code == 504
+        assert cancelled == ['inner']
+        assert proxy.pop_captures('ep-hang') == []
+    finally:
+        proxy.stop()
+
+
+
 
 

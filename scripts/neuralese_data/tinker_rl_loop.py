@@ -172,6 +172,7 @@ class TinkerSamplingProxy:
         worker_fallback_to_inkling: bool = False,
         worker_timeout_s: float = 120.0,
         worker_http_fn: Callable[[str, Mapping[str, Any], float], dict[str, Any]] | None = None,
+        sample_timeout_s: float = 90.0,
     ) -> None:
         self._lock = threading.Lock()
         self._sampling_client = sampling_client
@@ -186,6 +187,7 @@ class TinkerSamplingProxy:
         self.worker_model_id = str(worker_model_id) if worker_model_id else None
         self.worker_fallback_to_inkling = bool(worker_fallback_to_inkling)
         self.worker_timeout_s = float(worker_timeout_s)
+        self.sample_timeout_s = float(sample_timeout_s)
         self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
         self._worker_captures: dict[str, list[dict[str, Any]]] = {}
@@ -345,7 +347,33 @@ class TinkerSamplingProxy:
             stop=stop_ids,
         )
         client, model_label = self.get_sampling_client()
-        resp = client.sample(mi, num_samples=1, sampling_params=sampling_params).result()
+        fut = client.sample(mi, num_samples=1, sampling_params=sampling_params)
+        timeout_s = float(self.sample_timeout_s)
+        try:
+            if timeout_s > 0.0:
+                try:
+                    resp = fut.result(timeout=timeout_s)
+                except TypeError as exc:
+                    if 'timeout' not in str(exc):
+                        raise
+                    resp = fut.result()
+            else:
+                resp = fut.result()
+        except TimeoutError as exc:
+            # Cancel the underlying Tinker asyncio Task/Future immediately so RetryHandler releases its
+            # semaphore slot instead of keeping the request wedged for progress_timeout (2h).
+            inner = getattr(fut, 'future', None)
+            if inner is not None and hasattr(inner, 'cancel'):
+                try:
+                    inner.cancel()
+                except Exception:
+                    pass
+            if hasattr(fut, 'cancel'):
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+            raise TimeoutError(f'Tinker sample timed out after {timeout_s:.1f}s') from exc
         seq = resp.sequences[0]
         comp_tokens = [int(t) for t in seq.tokens]
         if comp_tokens:
@@ -428,6 +456,16 @@ class TinkerSamplingProxy:
                     self.wfile.write(payload)
                 except (BrokenPipeError, ConnectionResetError):
                     return
+                except TimeoutError as exc:
+                    err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
+                    try:
+                        self.send_response(504)
+                        self.send_header('Content-Type', 'application/json')
+                        self.send_header('Content-Length', str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                 except Exception as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_error'}}).encode('utf-8')
                     try:
@@ -440,6 +478,7 @@ class TinkerSamplingProxy:
                         return
 
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+        self._server.daemon_threads = True
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -1646,6 +1685,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Reference Inkling token budget for delegation_steering efficiency bonus')
     p.add_argument('--authoring-char-budget', type=int, default=4000,
                    help='Reference authored program character budget for program_authoring compactness bonus')
+    p.add_argument('--sample-timeout-s', type=float, default=90.0,
+                   help='Per-turn Tinker sample() timeout in seconds; cancels stuck futures to prevent semaphore leaks (0 disables)')
+    p.add_argument('--no-retry-empty-step', action='store_true', default=False,
+                   help='Opt-out of refreshing SamplingClient and retrying once if a step captures zero model turns')
 
     args = p.parse_args(argv)
     if args.no_concise_pass_bonus:
@@ -1784,6 +1827,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         worker_endpoint=args.worker_endpoint,
         worker_model_id=args.worker_model_id,
         worker_fallback_to_inkling=bool(args.worker_fallback_to_inkling),
+        sample_timeout_s=float(args.sample_timeout_s),
     )
     proxy.start()
     recorder = TrajectoryRecorder(
@@ -1837,10 +1881,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
-            with ThreadPoolExecutor(max_workers=task_workers) as tpool:
-                for turns, eps in tpool.map(_do_group, enumerate(step_items)):
-                    all_turns.extend(turns)
-                    all_eps.extend(eps)
+            max_attempts = 1 if bool(getattr(args, 'no_retry_empty_step', False)) else 2
+            for attempt in range(max_attempts):
+                all_turns = []
+                all_eps = []
+                with ThreadPoolExecutor(max_workers=task_workers) as tpool:
+                    for turns, eps in tpool.map(_do_group, enumerate(step_items)):
+                        all_turns.extend(turns)
+                        all_eps.extend(eps)
+                if all_turns or attempt + 1 >= max_attempts:
+                    break
+                print(json.dumps({
+                    'event': 'tinker_empty_step_retry',
+                    'step': step,
+                    'sampler_path': cur_sampler_path,
+                }, sort_keys=True), flush=True)
+                time.sleep(10.0)
+                refreshed = sc.create_sampling_client(model_path=cur_sampler_path).result()
+                proxy.set_sampling_client(refreshed, model_label=cur_sampler_path)
 
             if not all_turns:
                 sample_logs = sorted((work / 'groups').glob(f's{step:04d}-*/*.log'))
