@@ -713,16 +713,67 @@ def split_train_val_chains(
     val_fraction: float,
     seed: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministic task-disjoint (and source-group-disjoint) train/val split."""
+    """Deterministic task-disjoint and full source-group-closure-disjoint train/val split.
+
+    Uses Union-Find connected components across every chain's ``task`` AND ALL of its ``source_groups`` so two
+    chains sharing a task OR any source group (at any position, including transitively) can never straddle the split.
+    """
     if not chains or val_fraction <= 0.0:
         return list(chains), []
     val_fraction = min(0.5, max(0.0, float(val_fraction)))
-    # Group chains by primary closure unit (first source_group if present, else task_id) so siblings never straddle split.
+
+    parent: dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        root = x
+        while parent.get(root, root) != root:
+            root = parent[root]
+        while parent.get(x, x) != root:
+            nxt = parent[x]
+            parent[x] = root
+            x = nxt
+        return root
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra == rb:
+            return
+        if ra < rb:
+            parent[rb] = ra
+        else:
+            parent[ra] = rb
+
+    chain_anchors: list[str] = []
+    for idx, ch in enumerate(chains):
+        nodes: list[str] = []
+        tid = str(ch.get('task') or '')
+        if tid:
+            nodes.append(f'task:{tid}')
+        for g in (ch.get('source_groups') or ()):
+            sg = str(g)
+            if sg:
+                nodes.append(f'group:{sg}')
+        if not nodes:
+            nodes.append(f'chain:{idx}')
+        for n in nodes:
+            parent.setdefault(n, n)
+        anchor = nodes[0]
+        for other in nodes[1:]:
+            _union(anchor, other)
+        chain_anchors.append(anchor)
+
+    # Canonical deterministic key per connected component = lexicographically smallest node in that component.
+    comp_min_node: dict[str, str] = {}
+    for n in parent:
+        r = _find(n)
+        if r not in comp_min_node or n < comp_min_node[r]:
+            comp_min_node[r] = n
+
     units: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
-    for ch in chains:
-        sgs = ch.get('source_groups') or ()
-        unit = str(sgs[0]) if sgs else str(ch.get('task') or '')
-        units[unit].append(ch)
+    for ch, anchor in zip(chains, chain_anchors):
+        unit_key = comp_min_node[_find(anchor)]
+        units[unit_key].append(ch)
+
     train_out: list[dict[str, Any]] = []
     val_out: list[dict[str, Any]] = []
     for unit, items in sorted(units.items()):

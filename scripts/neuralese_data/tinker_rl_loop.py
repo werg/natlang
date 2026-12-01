@@ -22,6 +22,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -346,9 +347,18 @@ class TinkerSamplingProxy:
         resp = client.sample(mi, num_samples=1, sampling_params=sampling_params).result()
         seq = resp.sequences[0]
         comp_tokens = [int(t) for t in seq.tokens]
-        comp_logprobs = [float(lp) for lp in (seq.logprobs or [0.0] * len(comp_tokens))]
-        if len(comp_logprobs) != len(comp_tokens):
-            raise RuntimeError(f'Mismatched logprobs len {len(comp_logprobs)} != tokens len {len(comp_tokens)}')
+        if comp_tokens:
+            raw_lps = seq.logprobs
+            if raw_lps is None or len(raw_lps) != len(comp_tokens):
+                raise RuntimeError(
+                    f'Sampler response missing or mismatched per-token logprobs '
+                    f'(got {None if raw_lps is None else len(raw_lps)}, expected {len(comp_tokens)})'
+                )
+            comp_logprobs = [float(lp) for lp in raw_lps]
+            if any(not math.isfinite(lp) for lp in comp_logprobs):
+                raise RuntimeError('Sampler response contained non-finite logprobs')
+        else:
+            comp_logprobs = []
 
         assistant_msg = parse_inkling_tokens_to_oai_message(comp_tokens, parser, self.tokenizer)
         finish_reason = 'tool_calls' if assistant_msg.get('tool_calls') else (

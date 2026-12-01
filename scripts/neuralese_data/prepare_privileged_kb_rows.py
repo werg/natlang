@@ -414,31 +414,121 @@ def assign_stratified_splits(
     return assigned
 
 
+def _merge_case_record(existing: dict[str, Any] | None, src: Mapping[str, Any], tid: str) -> dict[str, Any]:
+    """Merge full held-exclusion metadata (curriculum.split_group, source_groups, source_ids, split, family)."""
+    rec: dict[str, Any] = dict(existing) if existing is not None else {'id': tid}
+    rec['id'] = tid
+    # Union source_groups and source_ids (preserve order, deduplicate)
+    for list_key in ('source_groups', 'source_ids'):
+        merged: list[str] = list(rec.get(list_key) or ())
+        seen_vals = set(merged)
+        for v in (src.get(list_key) or ()):
+            sv = str(v)
+            if sv and sv not in seen_vals:
+                seen_vals.add(sv)
+                merged.append(sv)
+        if merged or list_key == 'source_groups':
+            rec[list_key] = merged
+    # Preserve curriculum (especially curriculum.split_group) and top-level split_group / split / family
+    src_cur = src.get('curriculum')
+    if isinstance(src_cur, Mapping):
+        cur = dict(rec.get('curriculum') or {}) if isinstance(rec.get('curriculum'), Mapping) else {}
+        for ck, cv in src_cur.items():
+            if cv is not None and (ck not in cur or cur[ck] in (None, '')):
+                cur[ck] = cv
+        rec['curriculum'] = cur
+    for scalar_key in ('split_group', 'split', 'family'):
+        val = src.get(scalar_key)
+        if val not in (None, '') and rec.get(scalar_key) in (None, ''):
+            rec[scalar_key] = val
+    # If top-level split_group exists without curriculum.split_group, mirror it into curriculum
+    if rec.get('split_group') and not (isinstance(rec.get('curriculum'), Mapping) and rec['curriculum'].get('split_group')):
+        cur = dict(rec.get('curriculum') or {}) if isinstance(rec.get('curriculum'), Mapping) else {}
+        cur['split_group'] = rec['split_group']
+        rec['curriculum'] = cur
+    return rec
+
+
+def _load_default_pool_cases_for_ids(target_ids: set[str]) -> list[dict[str, Any]]:
+    """Look up canonical case records (with curriculum.split_group & source_ids) from grpo default pools."""
+    if not target_ids:
+        return []
+    try:
+        import grpo as grpo_mod
+        pool_paths = grpo_mod.default_pools()
+    except Exception:
+        return []
+    found: dict[str, dict[str, Any]] = {}
+    for p in pool_paths:
+        path = Path(p)
+        if not path.is_file():
+            continue
+        for row in _iter_jsonl(path):
+            tid = str(row.get('id') or row.get('task_id') or '')
+            if tid and tid in target_ids and tid not in found:
+                found[tid] = row
+                if len(found) == len(target_ids):
+                    return list(found.values())
+    return list(found.values())
+
+
 def filter_held_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     held_manifest: str | Path | None = None,
     extra_cases: Sequence[Mapping[str, Any]] = (),
     unsafe_skip_held_check: bool = False,
+    enrich_from_default_pools: bool = True,
 ) -> tuple[list[dict[str, Any]], set[str]]:
-    """Exclude held tasks and source-group siblings via ``held_eval.training_exclusion_ids``."""
+    """Exclude held tasks, split-group siblings, source reservations, and source-group siblings via
+    ``held_eval.training_exclusion_ids`` using complete case metadata (including ``curriculum.split_group`` and
+    ``source_ids``)."""
     if unsafe_skip_held_check:
         return [dict(r) for r in rows], set()
-    from natlang_neuralese.rl.held_eval import training_exclusion_ids
+    from natlang_neuralese.rl.held_eval import held_manifests, held_source_groups, training_exclusion_ids
 
-    cases: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for src in (*rows, *extra_cases):
+    cases_by_id: dict[str, dict[str, Any]] = {}
+    target_ids: set[str] = set()
+    for src in rows:
         tid = str(src.get('task_id') or src.get('id') or '')
-        if not tid or tid in seen:
-            continue
-        seen.add(tid)
-        cases.append({
-            'id': tid,
-            'source_groups': list(src.get('source_groups') or ()),
-            **({'split': src['split']} if src.get('split') else {}),
-        })
+        if tid:
+            target_ids.add(tid)
+            cases_by_id[tid] = _merge_case_record(cases_by_id.get(tid), src, tid)
+        ltid = str(src.get('lesson_source_task_id') or '')
+        if ltid:
+            target_ids.add(ltid)
+            cases_by_id[ltid] = _merge_case_record(
+                cases_by_id.get(ltid),
+                {'id': ltid, 'source_groups': list(src.get('lesson_source_groups') or ())},
+                ltid,
+            )
+    for src in extra_cases:
+        tid = str(src.get('id') or src.get('task_id') or '')
+        if tid:
+            cases_by_id[tid] = _merge_case_record(cases_by_id.get(tid), src, tid)
+    if enrich_from_default_pools and target_ids:
+        # Enrich any task_id missing curriculum.split_group or source_ids from canonical pool case files
+        missing_meta = {
+            tid for tid in target_ids
+            if not (isinstance(cases_by_id.get(tid, {}).get('curriculum'), Mapping)
+                    and cases_by_id[tid]['curriculum'].get('split_group'))
+            or not cases_by_id.get(tid, {}).get('source_ids')
+        }
+        for pool_case in _load_default_pool_cases_for_ids(missing_meta):
+            tid = str(pool_case.get('id') or pool_case.get('task_id') or '')
+            if tid:
+                cases_by_id[tid] = _merge_case_record(cases_by_id.get(tid), pool_case, tid)
+
+    cases = list(cases_by_id.values())
     excluded = set(training_exclusion_ids(cases, held_manifest))
+    held_groups: set[str] = set()
+    manifest_paths = ([held_manifest] if held_manifest is not None else []) + [p for _, p in held_manifests()]
+    for mp in manifest_paths:
+        if mp is not None:
+            try:
+                held_groups |= set(held_source_groups(mp))
+            except Exception:
+                pass
     kept: list[dict[str, Any]] = []
     for r in rows:
         tid = str(r.get('task_id') or r.get('id') or '')
@@ -448,8 +538,10 @@ def filter_held_rows(
         if (
             (tid and tid in excluded)
             or bool(groups & excluded)
+            or bool(groups & held_groups)
             or (lesson_tid and lesson_tid in excluded)
             or bool(lesson_groups & excluded)
+            or bool(lesson_groups & held_groups)
         ):
             continue
         kept.append(dict(r))
@@ -466,6 +558,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help='Optional extra case JSONL files for full held-closure verification')
     ap.add_argument('--held-manifest', type=Path, default=None,
                     help='Optional held-eval manifest.json (defaults to canonical held-v3 exclusion set)')
+    ap.add_argument('--no-default-pools', action='store_true', default=False,
+                    help='Opt-out of enriching task metadata (curriculum.split_group, source_ids) from grpo default pools')
     ap.add_argument('--unsafe-skip-held-check', action='store_true', default=False,
                     help='Opt-out for isolated offline tests without a local held manifest')
     ap.add_argument('--min-block-chars', type=int, default=80)
@@ -492,12 +586,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         held_manifest=args.held_manifest,
         extra_cases=extra_cases,
         unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+        enrich_from_default_pools=not bool(args.no_default_pools),
     )
     admitted_failed, _ = filter_held_rows(
         failed_rollouts,
         held_manifest=args.held_manifest,
         extra_cases=extra_cases,
         unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+        enrich_from_default_pools=not bool(args.no_default_pools),
     )
 
     redacted_rows: list[dict[str, Any]] = []

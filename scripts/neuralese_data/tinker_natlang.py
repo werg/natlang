@@ -770,9 +770,6 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         if row_is_held(row, excluded):
             skip_counts['held_excluded'] += 1
             continue
-        if seen_valid < skip_examples:
-            seen_valid += 1
-            continue
         try:
             datum, status = build_sft_datum(
                 row,
@@ -789,6 +786,10 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
             continue
         if datum is None:
             skip_counts[status] += 1
+            continue
+        if seen_valid < skip_examples:
+            seen_valid += 1
+            skip_counts['skipped_for_resume'] += 1
             continue
         batch.append(datum)
         batch_weighted_tokens += float(datum.loss_fn_inputs['weights'].to_torch().sum().item())

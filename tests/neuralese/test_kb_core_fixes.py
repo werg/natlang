@@ -621,3 +621,58 @@ def test_privileged_kb_row_builder_redaction_contrastive_and_held_exclusion(tmp_
     assert kinds == {'privileged_redaction', 'sibling_contrastive'}
     splits = {r['split'] for r in out_rows}
     assert 'train' in splits and 'dev-seen' in splits
+
+
+def test_prepare_privileged_kb_rows_preserves_split_group_and_source_ids_for_held_exclusion(tmp_path):
+    """Regression test: filter_held_rows preserves curriculum.split_group & source_ids on rows & failed rollouts."""
+    prep = _load_script_module('prepare_privileged_kb_rows_held_test', 'scripts/neuralese_data/prepare_privileged_kb_rows.py')
+    manifest = tmp_path / 'held_manifest.json'
+    manifest.write_text(json.dumps({
+        'tasks': [{'id': 'held_direct_1'}],
+        'excluded_split_groups': ['held_split_grp_42'],
+    }), encoding='utf-8')
+    reservations = tmp_path / 'held_reservations.json'
+    reservations.write_text(json.dumps({
+        'schema': 'natlang.rl-held-reservations/1',
+        'groups': [],
+        'patterns': [r'reserved_src_99'],
+        'share_rules': [],
+    }), encoding='utf-8')
+
+    row_clean = {'task_id': 'clean_1', 'source_groups': ['grp_ok'], 'curriculum': {'split_group': 'clean_sg'}}
+    row_split_sib = {
+        'task_id': 'sib_by_split_group',
+        'source_groups': ['grp_unrelated'],
+        'curriculum': {'split_group': 'held_split_grp_42'},
+    }
+    row_reserved_src = {
+        'task_id': 'sib_by_source_id',
+        'source_groups': ['grp_unrelated_2'],
+        'source_ids': ['reserved_src_99/item_1'],
+    }
+    row_via_extra_case = {
+        'task_id': 'sib_enriched_via_extra_cases',
+        'source_groups': ['grp_unrelated_3'],
+    }
+    extra_cases = [
+        {'id': 'sib_enriched_via_extra_cases', 'curriculum': {'split_group': 'held_split_grp_42'}},
+    ]
+
+    kept, excluded = prep.filter_held_rows(
+        [row_clean, row_split_sib, row_via_extra_case],
+        held_manifest=manifest,
+        extra_cases=extra_cases,
+        enrich_from_default_pools=False,
+    )
+    assert [r['task_id'] for r in kept] == ['clean_1']
+    assert {'sib_by_split_group', 'sib_enriched_via_extra_cases'} <= excluded
+
+    # Also verify source_ids match against reservation manifests
+    kept_res, excluded_res = prep.filter_held_rows(
+        [row_clean, row_reserved_src],
+        held_manifest=reservations,
+        enrich_from_default_pools=False,
+    )
+    assert [r['task_id'] for r in kept_res] == ['clean_1']
+    assert 'sib_by_source_id' in excluded_res
+

@@ -515,3 +515,36 @@ def test_strips_collection_only_system_suffix_and_refuses_actual_teacher_text_st
     assert manifest['tokenized']['turns_teacher_text_stub_skipped'] == 1
     assert manifest['tokenized']['turns_render_error'] == 0
 
+
+def test_split_train_val_chains_full_task_and_source_group_closure():
+    """Chains sharing ANY source_group (not just [0]) or sharing a task_id must never straddle train/val."""
+    chains = [
+        # Component A: c1 & c2 share source_groups[1]='g_shared'; c3 shares task='t1' with c1 despite different sgs[0]
+        {'task': 't1', 'source_groups': ['g_a1', 'g_shared'], 'segs': []},
+        {'task': 't2', 'source_groups': ['g_b1', 'g_shared'], 'segs': []},
+        {'task': 't1', 'source_groups': ['g_c1'], 'segs': []},
+        # Transitive bridge: c4 shares g_c1 with c3 -> must join Component A too
+        {'task': 't4', 'source_groups': ['g_d1', 'g_c1'], 'segs': []},
+        # Independent components so both splits are populated
+        *[{'task': f'ind_{i}', 'source_groups': [f'ind_g_{i}'], 'segs': []} for i in range(30)],
+    ]
+    comp_a_tasks = {'t1', 't2', 't4'}
+    saw_in_val = False
+    saw_in_train = False
+    for seed in range(25):
+        train_ch, val_ch = itt.split_train_val_chains(chains, val_fraction=0.35, seed=seed)
+        train_tasks = {c['task'] for c in train_ch}
+        val_tasks = {c['task'] for c in val_ch}
+        train_groups = {g for c in train_ch for g in (c.get('source_groups') or ())}
+        val_groups = {g for c in val_ch for g in (c.get('source_groups') or ())}
+        # Strictly zero task or source-group overlap across splits
+        assert train_tasks.isdisjoint(val_tasks), f'seed={seed} leaked tasks {train_tasks & val_tasks}'
+        assert train_groups.isdisjoint(val_groups), f'seed={seed} leaked groups {train_groups & val_groups}'
+        in_train = comp_a_tasks <= train_tasks
+        in_val = comp_a_tasks <= val_tasks
+        assert in_train ^ in_val, f'seed={seed} split component A across train/val'
+        saw_in_train = saw_in_train or in_train
+        saw_in_val = saw_in_val or in_val
+    assert saw_in_train and saw_in_val
+
+

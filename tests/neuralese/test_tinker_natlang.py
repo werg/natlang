@@ -333,3 +333,125 @@ def test_inkling2_renderer_normalizes_teacher_text_content_parts():
     }
     datum, status = tn.build_sft_datum(row, renderer.tokenizer, renderer=renderer)
     assert status == 'ok' and datum is not None
+
+
+def test_cmd_sft_skip_examples_counts_only_rendered_datums_after_render_errors(tmp_path, monkeypatch):
+    """Resuming with --skip-examples=<examples_trained> must not repeat rows after earlier render errors."""
+    import argparse
+    import types
+
+    data_path = tmp_path / 'sft.jsonl'
+    rows = [
+        {'id': 'bad_render', 'task_id': 't_bad', 'messages': [], 'target': {'role': 'assistant', 'content': 'BAD'}},
+        {'id': 'none_datum', 'task_id': 't_none', 'messages': [], 'target': {'role': 'assistant', 'content': 'NONE'}},
+        {'id': 'good_1', 'task_id': 't1', 'messages': [], 'target': {'role': 'assistant', 'content': 'G1'}},
+        {'id': 'good_2', 'task_id': 't2', 'messages': [], 'target': {'role': 'assistant', 'content': 'G2'}},
+        {'id': 'good_3', 'task_id': 't3', 'messages': [], 'target': {'role': 'assistant', 'content': 'G3'}},
+        {'id': 'good_4', 'task_id': 't4', 'messages': [], 'target': {'role': 'assistant', 'content': 'G4'}},
+    ]
+    data_path.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+    key_file = tmp_path / 'key'
+    key_file.write_text('fake-key\n', encoding='utf-8')
+
+    trained_ids: list[str] = []
+
+    class _FakeFuture:
+        def __init__(self, val):
+            self._val = val
+
+        def result(self):
+            return self._val
+
+    class _FakeWeights:
+        def to_torch(self):
+            import torch
+            return torch.ones(2)
+
+    class _FakeDatum:
+        def __init__(self, rid):
+            self.rid = rid
+            self.loss_fn_inputs = {'weights': _FakeWeights()}
+
+    class _FakeTC:
+        def forward_backward(self, batch, loss_fn):
+            trained_ids.extend(d.rid for d in batch)
+            return _FakeFuture(types.SimpleNamespace(metrics={'loss:sum': 1.0}))
+
+        def optim_step(self, _params):
+            return _FakeFuture(None)
+
+        def save_weights_for_sampler(self, name):
+            return _FakeFuture(types.SimpleNamespace(path=f'tinker://fake/sampler/{name}'))
+
+        def save_state(self, name):
+            return _FakeFuture(types.SimpleNamespace(path=f'tinker://fake/weights/{name}'))
+
+    class _FakeSC:
+        def create_lora_training_client(self, **_kw):
+            return _FakeFuture(_FakeTC())
+
+        def create_training_client_from_state_with_optimizer(self, *_a, **_kw):
+            return _FakeFuture(_FakeTC())
+
+        def create_rest_client(self):
+            return types.SimpleNamespace(delete_checkpoint_from_tinker_path=lambda _p: _FakeFuture(None))
+
+    fake_tinker = types.SimpleNamespace(
+        ServiceClient=lambda: _FakeSC(),
+        RestClient=lambda: types.SimpleNamespace(delete_checkpoint_from_tinker_path=lambda _p: _FakeFuture(None)),
+        AdamParams=lambda **kw: kw,
+        types=types.SimpleNamespace(AdamParams=lambda **kw: kw),
+    )
+    monkeypatch.setitem(sys.modules, 'tinker', fake_tinker)
+    monkeypatch.setattr(tn, 'load_tinker_renderer_and_tokenizer', lambda _tc, _m: (None, None))
+    monkeypatch.setattr(tn, 'load_held_exclusions', lambda *_a, **_kw: frozenset())
+
+    def _fake_build(row, *_a, **_kw):
+        if row['id'] == 'bad_render':
+            raise ValueError('simulated render failure')
+        if row['id'] == 'none_datum':
+            return None, 'empty_target'
+        return _FakeDatum(row['id']), 'ok'
+
+    monkeypatch.setattr(tn, 'build_sft_datum', _fake_build)
+
+    def _make_args(work_dir, *, max_steps, start_step=0, skip_examples=0):
+        return argparse.Namespace(
+            key_file=str(key_file),
+            held_manifest=None,
+            allow_unverified_held=True,
+            work=str(work_dir),
+            base_model='fake-model',
+            lora_rank=8,
+            train_unembed=False,
+            resume_state=None,
+            prune_resume_state=False,
+            data=[str(data_path)],
+            shuffle=False,
+            shuffle_buffer=10,
+            seed=1,
+            start_step=start_step,
+            max_steps=max_steps,
+            skip_examples=skip_examples,
+            keep_checkpoints=1,
+            save_every=0,
+            max_seq_len=1024,
+            train_teacher_reasoning=False,
+            batch_size=2,
+            lr=1e-4,
+            weight_decay=0.0,
+            grad_clip_norm=1.0,
+        )
+
+    # First pass trains 1 step = 2 valid examples (good_1, good_2) after skipping bad_render & none_datum
+    sum1 = tn.cmd_sft(_make_args(tmp_path / 'run1', max_steps=1, start_step=0, skip_examples=0))
+    assert sum1['examples_trained'] == 2
+    assert trained_ids == ['good_1', 'good_2']
+
+    # Resume pass skips examples_trained=2 valid datums -> must train ONLY good_3, good_4 (zero repeats!)
+    trained_ids.clear()
+    sum2 = tn.cmd_sft(_make_args(tmp_path / 'run2', max_steps=2, start_step=1, skip_examples=sum1['examples_trained']))
+    assert sum2['examples_trained'] == 2
+    assert trained_ids == ['good_3', 'good_4']
+    assert sum2['skipped']['skipped_for_resume'] == 2
+

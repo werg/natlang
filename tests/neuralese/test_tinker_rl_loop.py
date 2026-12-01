@@ -645,3 +645,62 @@ def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_pa
     assert saved[3]['rubric_kind'] == 'delegation_steering'
     assert saved[3]['usage']['worker_calls'] == 1
     assert [t['actor_role'] for t in saved[3]['turns']] == ['inkling', 'worker']
+
+
+def test_sampling_proxy_rejects_missing_or_nonfinite_logprobs(monkeypatch):
+    """Missing or non-finite sampling logprobs must raise loudly instead of silently substituting 0.0."""
+    import types
+
+    class _FakeFuture:
+        def __init__(self, val):
+            self._val = val
+
+        def result(self):
+            return self._val
+
+    class _FakeClient:
+        def __init__(self, tokens, logprobs):
+            self._tokens = tokens
+            self._logprobs = logprobs
+
+        def sample(self, *_a, **_kw):
+            seq = types.SimpleNamespace(tokens=self._tokens, logprobs=self._logprobs)
+            return _FakeFuture(types.SimpleNamespace(sequences=[seq]))
+
+    fake_tinker = types.SimpleNamespace(types=types.SimpleNamespace(SamplingParams=lambda **kw: kw))
+    monkeypatch.setitem(sys.modules, 'tinker', fake_tinker)
+    monkeypatch.setattr(trl, 'render_oai_request_to_inkling', lambda *_a, **_kw: ('mi', [1, 2], None))
+    monkeypatch.setattr(
+        trl, 'parse_inkling_tokens_to_oai_message',
+        lambda *_a, **_kw: {'role': 'assistant', 'content': 'ok'},
+    )
+
+    body = {'messages': [{'role': 'user', 'content': 'hi'}]}
+
+    # 1. Missing logprobs on non-empty completion MUST fail closed
+    proxy_missing = trl.TinkerSamplingProxy(
+        _FakeClient([10, 11], None),
+        renderer=object(),
+        tokenizer=object(),
+    )
+    with pytest.raises(RuntimeError, match='missing or mismatched per-token logprobs'):
+        proxy_missing._handle_chat_completion('ep1', body)
+
+    # 2. Non-finite logprobs MUST fail closed
+    proxy_nan = trl.TinkerSamplingProxy(
+        _FakeClient([10, 11], [-0.5, float('nan')]),
+        renderer=object(),
+        tokenizer=object(),
+    )
+    with pytest.raises(RuntimeError, match='non-finite logprobs'):
+        proxy_nan._handle_chat_completion('ep2', body)
+
+    # 3. Empty completion with logprobs=None is valid (empty list)
+    proxy_empty = trl.TinkerSamplingProxy(
+        _FakeClient([], None),
+        renderer=object(),
+        tokenizer=object(),
+    )
+    resp = proxy_empty._handle_chat_completion('ep3', body)
+    assert resp['choices'][0]['message']['content'] == 'ok'
+
