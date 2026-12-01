@@ -256,15 +256,21 @@ def lowrank_factors(resolved):
         for name in spec['parameter_names']:
             if spec['kind'] == 'free-lora':
                 factor_b = coefficients['lora_B.'+name].float() * (spec['alpha'] / spec['rank'] * scale)
-                factor_a = coefficients['lora_A.'+name].float()
+                factor_a = coefficients['lora_A.'+name].to(device=factor_b.device, dtype=torch.float32)
             else:
-                left, right = bases['left.'+name].float(), bases['right.'+name].float()
                 core = coefficients[name].float().reshape(*coefficients[name].shape[:-1], spec['rank'], spec['rank'])
+                left = bases['left.'+name].to(device=core.device, dtype=torch.float32)
+                right = bases['right.'+name].to(device=core.device, dtype=torch.float32)
                 factor_b, factor_a = (left @ core) * scale, right.transpose(-2, -1)
             if factor_b.ndim != 2:
                 raise ValueError(f'low-rank serving supports 2-D layer matrices, not {name}')
             if name in factors:
                 previous_b, previous_a = factors[name]
+                target_dev = factor_b.device if factor_b.device.type != 'cpu' else previous_b.device
+                if previous_b.device != target_dev:
+                    previous_b, previous_a = previous_b.to(target_dev), previous_a.to(target_dev)
+                if factor_b.device != target_dev:
+                    factor_b, factor_a = factor_b.to(target_dev), factor_a.to(target_dev)
                 factor_b, factor_a = torch.cat([previous_b, factor_b], 1), torch.cat([previous_a, factor_a], 0)
             factors[name] = (factor_b, factor_a)
     return factors

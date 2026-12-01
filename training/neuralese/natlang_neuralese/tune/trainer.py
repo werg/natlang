@@ -245,10 +245,14 @@ def effective_factors(spec, values, bases):
     factors = {}
     for name in spec['parameter_names']:
         if spec['kind'] == 'free-lora':
-            factors[name] = (values['lora_B.'+name] * (spec['alpha'] / spec['rank']), values['lora_A.'+name])
+            fb = values['lora_B.'+name] * (spec['alpha'] / spec['rank'])
+            fa = values['lora_A.'+name].to(device=fb.device, dtype=fb.dtype)
+            factors[name] = (fb, fa)
         else:
             core = values[name].reshape(*values[name].shape[:-1], spec['rank'], spec['rank'])
-            factors[name] = (bases['left.'+name] @ core, bases['right.'+name].transpose(-2, -1))
+            left = bases['left.'+name].to(device=core.device, dtype=core.dtype)
+            right = bases['right.'+name].to(device=core.device, dtype=core.dtype)
+            factors[name] = (left @ core, right.transpose(-2, -1))
     return factors
 
 
