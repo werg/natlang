@@ -138,3 +138,13 @@ def test_a_captured_reply_is_a_capture_and_splices_when_read(tmp_path, monkeypat
     monkeypatch.delenv('NATLANG_NEURALESE_CAPTURE_IN_CONTEXT')
     written = engine._native_capture_impl([4, 9, 10], [11, 7, 12, stop], text='t6 t7')
     assert engine.store.get_native_state(written['id']).block.producer_kind == 'span'
+
+
+def test_capture_plan_import_tokens_is_per_call_and_never_leaks_across_calls(tmp_path):
+    engine = actor(tmp_path, 'lfm', lexical=True, words=THINK)
+    stop = sorted(engine.stop_ids)[0]
+    with pytest.raises(RequestError, match='context'):
+        engine.capture_plan([4, 9, 10], [11, 7, 12, 13, stop], import_tokens=engine.context)
+    # A subsequent capture with no imported tokens is not poisoned by the earlier call's import_tokens.
+    prefix, span = engine.capture_plan([4, 9, 10], [11, 7, 12, 13, stop])
+    assert span == [12, 13] and not hasattr(engine, '_capture_import_tokens')

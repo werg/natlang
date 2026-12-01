@@ -163,6 +163,37 @@ def default_held():
     return data_registry.role_path('held-eval')
 
 
+def default_operator_replay():
+    """Default merged learned-compaction operator chains pickle (C8; ``operator_rows.py merge``), or None if absent.
+    Overridable via ``NATLANG_OPERATOR_REPLAY_PKL`` or explicit ``--replay-corpus operators=...``; opt out with
+    ``--no-operator-replay``."""
+    override = os.environ.get('NATLANG_OPERATOR_REPLAY_PKL', '').strip()
+    if override:
+        return override if Path(override).is_file() else None
+    for sub in ('merged-full-20261124', 'merged'):
+        candidate = resolve_str('data_nvme', 'lfm3-rl-dgx-20261029', 'ops', 'operators-v1', sub, 'chains.pkl')
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def resolve_replay_corpora(args):
+    """Effective ``--replay-corpus`` specs: explicit entries plus C8 learned-compaction operator replay by default
+    when ``--operator-replay`` is enabled (default), pass-through is on, no explicit ``operators=...`` spec is given,
+    and a merged operator chains pickle is present on disk."""
+    specs = list(getattr(args, 'replay_corpus', None) or ())
+    if not getattr(args, 'operator_replay', True) or getattr(args, 'no_neuralese_passthrough', False):
+        return specs
+    if any(spec.partition('=')[0] == 'operators' for spec in specs):
+        return specs
+    path = default_operator_replay()
+    if path:
+        weight = getattr(args, 'operator_replay_weight', 0.05)
+        units = getattr(args, 'operator_replay_units', 8)
+        specs.append(f'operators={path},weight={weight},units={units}')
+    return specs
+
+
 def held_role_paths():
     """Every held set training excludes: the files of all ``held-eval*`` registry roles (held-v3, held-v4 and its
     reservations; ``held_eval.training_exclusion_ids`` unites them)."""
@@ -3615,7 +3646,18 @@ class ReplayCorpus:
         groups = collections.defaultdict(list)
         for chain in chains:
             groups[str(chain['task'])].append(chain)
-        dropped = [key for key in groups if key in held]
+
+        def _unit_held(key, unit):
+            if key in held:
+                return True
+            for chain in unit:
+                for _, _, row in chain.get('segs') or ():
+                    if isinstance(row, dict) and (str(row.get('case') or '') in held
+                                                  or str(row.get('task_id') or '') in held):
+                        return True
+            return False
+
+        dropped = [key for key, unit in groups.items() if _unit_held(key, unit)]
         for key in dropped:
             del groups[key]
         self.keys = sorted(groups)
@@ -4798,7 +4840,8 @@ def train(args):
     replay_corpora = []
     if args.replay_corpus and args.no_neuralese_passthrough:
         raise SystemExit('--replay-corpus consumers import their producer documents: drop --no-neuralese-passthrough')
-    if args.replay_corpus:
+    replay_specs = resolve_replay_corpora(args)
+    if replay_specs:
         from natlang_neuralese.common.jsonio import read_jsonl
         from natlang_neuralese.rl.held_eval import exclusion_ids, training_exclusion_ids
         # the held manifest's own closure, plus every held-eval* set's (and reservation's) rows among the pools
@@ -4808,7 +4851,7 @@ def train(args):
         from transformers import AutoTokenizer
         corpus_tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
         replay_corpora = [ReplayCorpus(spec, held, args.seed, log=lambda r: log_line(log, r), tokenizer=corpus_tokenizer)
-                          for spec in args.replay_corpus]
+                          for spec in replay_specs]
     collector.version = step
     if extra_actors and not args.replay:
         collector.actor_versions.update(extra_actor_start_versions(extra_actors, source_sha, step))
@@ -5709,6 +5752,10 @@ def train(args):
             t = time.time()
 
             def reference_leaves(items, run):
+                # KL is never applied to off-policy replay/teacher roles (below); skip pure off-policy leaf batches
+                # (including operator replay chains with long pass-through producer documents) to save reference GPU time.
+                if all(chains[index].get('role') in ('sd_teacher', 'replay', 'teacher') for index, _ in items):
+                    return
                 ids, positions, targets, imports, lengths, counts, law = batch_inputs(model, items)
                 law_kw = {} if law is None else {'mask': law}
                 logp = -exp0_sft.token_nll(model, run(ids, lengths, imports), positions, targets,
@@ -5869,8 +5916,9 @@ def train(args):
                         sb['rho_capped'] += int((rho > args.rho_cap).sum().item())
                     consumer = None
                     if chain.get('imports'):
-                        consumer = torch.from_numpy(np.concatenate([np.full(n, bool(row.get('imports')))
-                                                                    for _, n, row in chain['segs']])).cuda()
+                        consumer = torch.from_numpy(np.concatenate([
+                            np.full(n, bool(row.get('imports')) or len(chain['segs']) == 1)
+                            for _, n, row in chain['segs']])).cuda()
                         sums['consumer_tokens'] += int(consumer.sum())
                         sums['consumer_abs_log_rho'] += log_rho.abs()[consumer].sum().item()
                     if chain.get('role') not in RATIO_FREE_ROLES:
@@ -6399,6 +6447,14 @@ def build_parser():
                         'is the chains of one task key, consumers with their pass-through producer documents); '
                         'repeatable; held tasks are dropped; think=train keeps a target\'s leading empty think block as '
                         'loss (default context: weight 0, ReplayCorpus)')
+    t.add_argument('--operator-replay', action=argparse.BooleanOptionalAction, default=True,
+                   help='include the default learned-compaction operator replay corpus (C8: ops/operators-v1/merged* '
+                        'chains.pkl, whole-graph pass-through) automatically unless an explicit --replay-corpus '
+                        'operators=... is provided or --no-operator-replay opts out')
+    t.add_argument('--operator-replay-weight', type=float, default=0.05,
+                   help='ratio-free CE weight for default --operator-replay (default 0.05)')
+    t.add_argument('--operator-replay-units', type=int, default=8,
+                   help='operator cases (units) mixed per GRPO step for default --operator-replay (default 8)')
     t.add_argument('--memetic-tasks',
                    help='memetic "improve program P" rows (python -m natlang_neuralese.rl.memetic_tasks build: '
                         'DIR/cases.jsonl; default: every program, support 4); RESTORE_MEMETIC_JOLT_HINDSIGHT_20261117.md '

@@ -249,3 +249,37 @@ test('scoped prompt-bank entries soften only their own scope; prompt states from
   assert.throws(() => promptStateIds([{ ...item, textSha256: hexDigest('old text') }]), /system-prompt-stale/);
   assert.throws(() => promptStateIds([{ ...item, binding: 'prompt:nope' }]), /system-prompt-unknown-piece/);
 });
+
+test('invalid NATLANG_NEURALESE_COMPACTION_CHARS falls back to OPERATOR_COMPACT_CHARS instead of NaN', async () => {
+  const prev = process.env.NATLANG_NEURALESE_COMPACTION_CHARS;
+  try {
+    process.env.NATLANG_NEURALESE_COMPACTION_CHARS = 'not-a-number';
+    const { operatorCalls } = await run('nl');
+    assert.equal(operatorCalls.length, 1);
+  } finally {
+    if (prev === undefined) delete process.env.NATLANG_NEURALESE_COMPACTION_CHARS;
+    else process.env.NATLANG_NEURALESE_COMPACTION_CHARS = prev;
+  }
+});
+
+test('operatorWrite dispatches extract sites through extractSiteMessages (EXTRACT_PROMPT), not viewSiteMessages', async () => {
+  const { NativeToolAgent } = await import('../dist/native/agent.js');
+  const { EXTRACT_PROMPT } = await import('../dist/native/operator-frames.js');
+  const seen = [];
+  const driver = Object.assign(async request => {
+    seen.push(request);
+    return { text: 'extracted facts', completion_tokens: 3, raw_response: {
+      x_natlang_rl_capture: { prompt: [{ kind: 'tokens', token_ids: [1, 2] }], generated_inputs: [{ token_id: 9, input_role: 'ordinary' }] } } };
+  }, { neuralese: true });
+  const capture = async () => ({ id: ID, dialect: 'native-state/test', type: 'Neuralese<string>', length: 1, width: 8,
+    producer: { native_source_capture: { segments: [], payload_start: 2, payload_stop: 3 } } });
+  const agent = new NativeToolAgent(driver, { compaction: 'nl',
+    neuralese: { store: new MemoryNeuraleseStore(), dialect: 'native-state/test', capture } });
+  const session = { lam: { attempts: 0 }, runtime: { currentCallId: 'c1', options: { runId: 'r1' },
+    seedPolicy: { mode: 'backend' }, frame: undefined, trace: { events: [], emit: () => {} } } };
+  const ref = await agent['operatorWrite'](session, { operator: 'extract', instructions: 'Find the date.', value: 'doc '.repeat(300) });
+  assert.equal(ref.$neuralese.id, ID);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].messages[0].content, EXTRACT_PROMPT);
+  assert.equal(seen[0].max_tokens, 256);
+});

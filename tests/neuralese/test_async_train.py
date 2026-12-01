@@ -2208,9 +2208,13 @@ def test_the_fallow22_fan_in_part_joins_every_round_mix_unless_opted_out(tmp_pat
     _, _, build = d.prepare_plan(d.root / 'r0001', [d.controller.current])
     aux = [build[i + 1] for i, a in enumerate(build) if a == '--aux']
     assert ei.FALLOW22_AUX in aux and ei.FALLOW22_AUX.endswith('share=0.01,task_tokens=2000')
-    _, off = _colab_driver(tmp_path / 'off', monkeypatch, '--no-fallow22-aux')
+    assert ei.OPERATORS_AUX in aux and ei.OPERATORS_AUX.endswith('share=0.05,task_tokens=40000')
+    _, off = _colab_driver(tmp_path / 'off', monkeypatch, '--no-fallow22-aux', '--no-operators-aux')
     _, _, build = off.prepare_plan(off.root / 'r0001', [off.controller.current])
     assert not any(a.startswith('fallow22=') for a in build)
+    assert not any(a.startswith('operators=') for a in build)
+    assert '--no-operator-replay' in off.grpo_command(off.root / 'r0001', off.controller.current)
+    assert '--no-operator-replay' not in d.grpo_command(d.root / 'r0001', d.controller.current)
 
 
 def test_a_held_measure_unit_left_by_a_restarted_driver_keeps_pop_busy_and_is_joined_not_duplicated(tmp_path,

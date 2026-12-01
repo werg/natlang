@@ -756,8 +756,9 @@ class SglangEngine(Engine):
             raise RequestError('neuralese-native-state-unavailable', 'native captures require shared-state serving')
         prompt, imports = self.capture_prompt(prompt_token_ids, prompt_segments)
         blocks = self._capture_blocks(imports)
-        self._capture_import_tokens = sum(len(block.token_ids) for block in blocks)
-        prefix, span = self.capture_plan(prompt, reply_token_ids, select, imports, text=text)
+        import_tokens = sum(len(block.token_ids) for block in blocks)
+        prefix, span = self.capture_plan(prompt, reply_token_ids, select, imports, text=text,
+                                         import_tokens=import_tokens)
         ids, spliced, last = [], [], 0
         for (at, ident), block in zip(imports, blocks):
             ids.extend(prefix[last:at])

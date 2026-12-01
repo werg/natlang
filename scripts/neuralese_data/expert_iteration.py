@@ -94,6 +94,10 @@ FORWARD_PER_TARGET = 10.7
 # ~10% of a round's forward); --no-fallow22-aux opts out.
 FALLOW22_AUX = (f'fallow22={DATA.parent / "sft-fallow22-broad-graphs-20261124-v1" / "chains.pkl"},'
                 'share=0.01,task_tokens=2000')     # forward tokens per weighted target token of a round mix (r0001 10.87, r0002 10.57)
+# C8 learned-compaction operator rows (operator_rows.py merge, whole-graph pass-through): compact-value and
+# compact-params sites plus their consumer targets; --no-operators-aux opts out.
+OPERATORS_AUX = (f'operators={OPS / "operators-v1" / "merged-full-20261124" / "chains.pkl"},'
+                 'share=0.05,task_tokens=40000')
 FILL_GB = 8         # 2026-11-25 22:22: the DGX fill was OOM-killed at its 4.5 GB cap (it now also lists every campaign and the raw-trained fills); before: filled_reasoning.py generate client (sft-v8 fill/popfill peaks 2.0-2.7 GB on the seed WORKs; the loop's sources WORK, every campaign, adds the largest listing from 2026-11-25); 6 kept the Pop fill out beside the SFT
 # ledger GB per collector slot (an episode's node processes, shared 8 per process; AGENTS.md ~250 MB measured): the DGX
 # collection's budget has used 0.3 since sft-v7, and remote-actor (Colab) collections and DGX held clients use the same
@@ -4694,6 +4698,8 @@ class AsyncRoundDriver:
         aux = list(self.a.aux)
         if not getattr(self.a, 'no_fallow22_aux', False) and not any(a.startswith('fallow22=') for a in aux):
             aux.append(FALLOW22_AUX)
+        if not getattr(self.a, 'no_operators_aux', False) and not any(a.startswith('operators=') for a in aux):
+            aux.append(OPERATORS_AUX)
         aux.append(f'filled={round_dir / "filled" / "chains.pkl"},share=all,task_tokens=40000,replaces=teacher')
         aux.append(f'own-neuralese-graph={round_dir / "neuralese-graph-own" / "chains.pkl"},'
                    f'share={self.a.own_neuralese_graph_share},task_tokens=40000')
@@ -5422,6 +5428,8 @@ class AsyncRoundDriver:
         rates = self.root / 'collect' / f'v{self.controller.state.get("version_counter", 0):04d}-{policy["sha256"][:12]}' / 'tasks.rates.json'
         if rates.is_file():
             cmd.extend(['--pass-rates', str(rates)])
+        if getattr(self.a, 'no_operators_aux', False) and '--no-operator-replay' not in self.a.grpo_extra.split():
+            cmd.append('--no-operator-replay')
         cmd.extend(self.a.grpo_extra.split())
         return cmd
 
@@ -6319,6 +6327,9 @@ def main():
                          'and the learner')
     ad.add_argument('--no-fallow22-aux', action='store_true',
                     help='leave the fallow-22 reference-program fan-in part (FALLOW22_AUX, share 0.01) out of the mix')
+    ad.add_argument('--no-operators-aux', action='store_true',
+                    help='leave the C8 learned-compaction operator rows (OPERATORS_AUX, share 0.05) out of SFT mixes '
+                         'and pass --no-operator-replay to GRPO rounds')
     ad.add_argument('--no-dgx-recap', action='store_true',
                     help='a round sized for a session that starts on the DGX trains its whole mix there (default: '
                          'recapped to --round-target-tokens first, sft_sources recap)')

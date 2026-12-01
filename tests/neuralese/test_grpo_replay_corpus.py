@@ -75,20 +75,47 @@ def test_a_leading_empty_think_block_is_context_and_reasoned_replies_keep_every_
     assert exp0_sft.empty_think_lead(np.array([4, 0, 2, 3]), 0, blank) == 0   # reasoning first: nothing masked
     assert exp0_sft.empty_think_lead(np.array([], np.int32), 0, blank) == 0
     path = tmp_path / 'chains.pkl'
-    chains = [_rows_chain('a', [[0, 1, 2, 3], [4, 0, 2, 3]]), _rows_chain('b', [[0, 2, 3]], weight=0.5)]
+    chains = [
+        _rows_chain('a', [[0, 1, 2, 4, 3], [4, 0, 2, 3]]),                 # multi-token content + reasoned reply
+        _rows_chain('b', [[0, 2, 3]], weight=0.5),                         # 1-token content: never masks sole token
+    ]
     path.write_bytes(pickle.dumps({'chains': chains}))
     corpus = grpo.ReplayCorpus(f'ops={path}', set(), 7, log=lambda r: None, tokenizer=_Tokens())
     assert corpus.think == 'context' and corpus.think_masked == 2
     (_, _, first), (_, _, reasoned) = corpus.groups['a'][0]['segs']
-    assert first['weight'].tolist() == [0, 0, 0, 1] and 'weight' not in reasoned   # + the token after the block
+    assert first['weight'].tolist() == [0, 0, 0, 1, 1] and 'weight' not in reasoned   # + first token after block
     (_, _, seeded), = corpus.groups['b'][0]['segs']
-    assert seeded['weight'].tolist() == [0, 0, .5]                        # the row's own weight stays on the action
+    assert seeded['weight'].tolist() == [0, .5, .5]                        # Wave 4: 1-token answer stays supervised
     # the weights reach the loss as for every chain
-    assert exp0_sft.chain_weights(corpus.groups['a'][0], 'cpu').tolist() == [0, 0, 0, 1, 1, 1, 1, 1]
+    assert exp0_sft.chain_weights(corpus.groups['a'][0], 'cpu').tolist() == [0, 0, 0, 1, 1, 1, 1, 1, 1]
     kept = grpo.ReplayCorpus(f'ops={path},think=train', set(), 7, log=lambda r: None, tokenizer=_Tokens())
     assert kept.think_masked == 0 and 'weight' not in kept.groups['a'][0]['segs'][0][2]
     with pytest.raises(SystemExit):
         grpo.ReplayCorpus(f'ops={path},think=maybe', set(), 7, log=lambda r: None)
+
+
+def test_replay_corpus_drops_units_by_segment_case_id_and_resolves_default_operator_replay(tmp_path, monkeypatch):
+    path = tmp_path / 'chains.pkl'
+    c_held = _chain('deadbeef0123456789ab')
+    c_held['segs'][0][2]['case'] = 'held-case-42'
+    c_keep = _chain('feedface0123456789cd')
+    c_keep['segs'][0][2]['case'] = 'train-case-7'
+    path.write_bytes(pickle.dumps({'chains': [c_held, c_keep]}))
+    corpus = grpo.ReplayCorpus(f'operators={path}', {'held-case-42'}, 7, log=lambda r: None)
+    assert corpus.keys == ['feedface0123456789cd']
+    # Default C8 operator replay wiring + opt-outs
+    import types
+    monkeypatch.setenv('NATLANG_OPERATOR_REPLAY_PKL', str(path))
+    assert grpo.default_operator_replay() == str(path)
+    default_args = types.SimpleNamespace(replay_corpus=None, operator_replay=True, no_neuralese_passthrough=False,
+                                         operator_replay_weight=0.05, operator_replay_units=8)
+    assert grpo.resolve_replay_corpora(default_args) == [f'operators={path},weight=0.05,units=8']
+    opt_out = types.SimpleNamespace(**{**default_args.__dict__, 'operator_replay': False})
+    assert grpo.resolve_replay_corpora(opt_out) == []
+    no_pt = types.SimpleNamespace(**{**default_args.__dict__, 'no_neuralese_passthrough': True})
+    assert grpo.resolve_replay_corpora(no_pt) == []
+    explicit = types.SimpleNamespace(**{**default_args.__dict__, 'replay_corpus': [f'operators={path},weight=0.1,units=4']})
+    assert grpo.resolve_replay_corpora(explicit) == [f'operators={path},weight=0.1,units=4']
 
 
 def test_student_sampled_targets_split_teacher_and_corpus_data_from_the_students_own_samples():

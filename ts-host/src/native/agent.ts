@@ -42,7 +42,7 @@ async function pinNativeProgramGuidance(store: NeuraleseStore, id: string): Prom
 import { listingViewInstructions, viewNote } from './prompt.js';
 import { pluggable, pluggableMode, type PluggableSetting } from '../runtime/pluggable.js';
 import { modelFacing, promptRevision } from '../runtime/model-facing.js';
-import { argumentInstructions, callContext, compactionPageChars, framedState, noteProducingCall, producingCall, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
+import { argumentInstructions, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
 import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
@@ -734,12 +734,14 @@ export class NativeToolAgent {
   private pageChars(budget: number | null | undefined): number {
     const learned = this.options.neuralese?.capture && supportsNeuralese(this.driver) &&
       pluggableMode(this.compactionSetting(), 'crisp') !== 'crisp';
-    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_COMPACTION_CHARS;
-    return compactionPageChars(budget, learned ? this.options.compactionChars ?? (env ? Number(env) : OPERATOR_COMPACT_CHARS) : undefined);
+    const rawEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_COMPACTION_CHARS;
+    const parsedEnv = rawEnv !== undefined && rawEnv.trim() !== '' ? Number(rawEnv) : NaN;
+    const threshold = this.options.compactionChars ?? (Number.isFinite(parsedEnv) && parsedEnv > 0 ? parsedEnv : OPERATOR_COMPACT_CHARS);
+    return compactionPageChars(budget, learned ? threshold : undefined);
   }
 
   /** The `compaction` setting: the agent option, the runtime option, NATLANG_NEURALESE_COMPACTION, else `nl` under the
-   * model-facing variant `learned-compaction` (crisp by default). */
+   * adopted model-facing variant `learned-compaction` (`NATLANG_NEURALESE_COMPACTION=crisp` opts out). */
   private compactionSetting(): PluggableSetting | undefined {
     return this.options.compaction ?? this.options.neuralese?.compaction ??
       (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_COMPACTION as PluggableSetting ??
@@ -809,8 +811,11 @@ export class NativeToolAgent {
     const index = (this.operatorCalls.get(callId) ?? 0) + 1;
     this.operatorCalls.set(callId, index);
     // The operator's prompt: its own soft state (`view@<operator>`) or view's where the bank has one, else the text.
+    const siteMessages = site.operator === 'extract'
+      ? extractSiteMessages(site.value, site.instructions)
+      : viewSiteMessages(site.value, site.instructions);
     const request: ModelTurnRequest = { invocation_id: `${callId}#operator-${index}`,
-      messages: this.softened(viewSiteMessages(site.value, site.instructions), site.operator), tools: [],
+      messages: this.softened(siteMessages, site.operator), tools: [],
       // The run's sampling law, as the call's own turns: without it a server sampled the operator greedily (a missing
       // temperature is 0 on the native engines), so collection never explored what an operator writes. A greedy host
       // (the product runtime's default) samples the operator at temperature 1, the law it is trained under: its reply

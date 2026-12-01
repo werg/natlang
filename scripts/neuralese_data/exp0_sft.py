@@ -402,10 +402,10 @@ def mask_empty_think(chains, tokenizer):
             cache[token] = not tokenizer.decode([token]).strip()
         return cache[token]
 
-    eos_ids = {t for t in (getattr(tokenizer, 'eos_token_id', None),
-                           tokenizer.convert_tokens_to_ids('<|im_end|>'),
-                           tokenizer.convert_tokens_to_ids('<|endoftext|>'))
-               if isinstance(t, int) and t >= 0}
+    eos_ids = vocabulary_ids(tokenizer, ('<|im_end|>', '<|endoftext|>'))
+    eos_attr = getattr(tokenizer, 'eos_token_id', None)
+    if isinstance(eos_attr, int) and eos_attr >= 0:
+        eos_ids.add(eos_attr)
     changed = 0
     for chain in chains:
         for _, length, row in chain['segs']:

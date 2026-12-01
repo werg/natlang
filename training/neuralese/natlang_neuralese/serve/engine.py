@@ -1341,7 +1341,7 @@ class Engine:
         nonce = hashlib.sha256((text + str(time.time_ns())).encode()).hexdigest()
         return self._template_tokens(escape_specials(text, self.specials, nonce), nonce)
 
-    def capture_plan(self, prompt_token_ids, reply_token_ids, select=None, imports=(), text=None):
+    def capture_plan(self, prompt_token_ids, reply_token_ids, select=None, imports=(), text=None, import_tokens=0):
         """(prefix ids through produce_open, span ids) of a reply captured in place; RequestError when it has no content.
         ``imports`` (``capture_prompt``): the consume markers around those positions are the only markers allowed.
 
@@ -1399,7 +1399,7 @@ class Engine:
                 or any(token in markers for index, token in enumerate(prompt_token_ids) if index not in bounds)):
             raise RequestError("neuralese-native-capture", "the reply has no content to capture, or carries role markers")
         prefix = [*prompt_token_ids, *reply[:start], self.role_tokens.produce_open]
-        if len(prefix) + len(span) + 1 + getattr(self, '_capture_import_tokens', 0) >= self.context:
+        if len(prefix) + len(span) + 1 + int(import_tokens or 0) >= self.context:
             raise RequestError("context-length", "captured reply and its context exceed this model context")
         return prefix, span
 
@@ -1441,8 +1441,9 @@ class Engine:
             raise RequestError("neuralese-native-state-unavailable", "native captures require shared-state serving")
         prompt, imports = self.capture_prompt(prompt_token_ids, prompt_segments)
         blocks = self._capture_blocks(imports)
-        self._capture_import_tokens = sum(len(block.token_ids) for block in blocks)
-        prefix, span = self.capture_plan(prompt, reply_token_ids, select, imports, text=text)
+        import_tokens = sum(len(block.token_ids) for block in blocks)
+        prefix, span = self.capture_plan(prompt, reply_token_ids, select, imports, text=text,
+                                         import_tokens=import_tokens)
         from ..model.shared_state import native_step, splice_block
         tensor = lambda ids: torch.tensor([ids], dtype=torch.long, device=self.device)
         with torch.inference_mode():

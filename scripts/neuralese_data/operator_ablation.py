@@ -103,12 +103,14 @@ def shuffled(chains, seed=0):
     return out
 
 
-def chain_nll(model, chain):
+def chain_nll(model, chain, *, adapters=None, trainable_rows=None):
     """Mean NLL per target token of one chain (fast path, pass-through imports, no gradient)."""
     ids, positions, targets, weights, lengths, imports = exp0_sft.row_inputs([chain], 'cuda')
-    h = lfm3_fast_train.hidden(model, ids, lengths, imports) if imports is not None or len(lengths) > 1 \
-        else lfm3_fast_train.hidden(model, ids)
-    nll = exp0_sft.token_nll(model, h, positions, targets)
+    kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
+    h = lfm3_fast_train.hidden(model, ids, lengths, imports, **kw) if imports is not None or len(lengths) > 1 \
+        else lfm3_fast_train.hidden(model, ids, **kw)
+    nll = exp0_sft.token_nll(model, h, positions, targets,
+                             **({'trainable_rows': trainable_rows} if trainable_rows is not None else {}))
     return float((nll * weights).sum() / weights.sum())
 
 
@@ -124,7 +126,7 @@ def paired(diffs, rounds=10000, seed=0):
             'better_share': float((diffs > 0).mean()), 'n': len(diffs)}
 
 
-def measure(model, consumers, cuts, role_ids, limit=0):
+def measure(model, consumers, cuts, role_ids, limit=0, *, adapters=None, trainable_rows=None):
     produce_open, _produce_close, consume_open, consume_close = role_ids
     consumers = consumers[:limit] if limit else consumers
     cut_by_task = {chain['task']: chain for chain in cuts}
@@ -136,7 +138,8 @@ def measure(model, consumers, cuts, role_ids, limit=0):
         for index in range(len(consumers)):
             for arm in ARMS:
                 chain = arms[arm][index]
-                scores[arm].append(None if chain is None else chain_nll(model, chain))
+                scores[arm].append(None if chain is None else chain_nll(
+                    model, chain, adapters=adapters, trainable_rows=trainable_rows))
     report = {'cases': len(consumers),
               'mean_nll': {arm: float(np.mean([s for s in values if s is not None])) if any(s is not None for s in values)
                            else None for arm, values in scores.items()}}
@@ -165,9 +168,11 @@ def main():
     manifest = json.loads((rows / 'manifest.json').read_text())
     role_ids = manifest['role_ids']
     from natlang_neuralese.train.lfm3_learner import load_effective_policy
-    model, state, _learner = load_effective_policy(args.checkpoint, args.base, device='cuda', dtype=torch.bfloat16)
+    model, state, learner = load_effective_policy(args.checkpoint, args.base, device='cuda', dtype=torch.bfloat16)
     if state and sorted(k for k in state['interface_state'] if k.startswith('adapter.')):
         raise SystemExit('the pass-through embeds producer spans with the embedding: a producer adapter is not modelled')
+    adapters = learner.bundles if learner is not None else None
+    trainable_rows = learner.trainable_rows if learner is not None else None
     wanted = set(args.sources.split(',')) if args.sources else None
     report = {'rows': str(rows), 'checkpoint': args.checkpoint, 'sources': {}}
     for name, entry in sorted(manifest['sources'].items()):
@@ -177,7 +182,8 @@ def main():
         chains = pickle.load(open(files['test']['path'], 'rb'))['chains']
         consumers = [c for c in chains if c['segs'][0][2].get('kind') == 'consumer']
         cuts = pickle.load(open(files['test-textcut']['path'], 'rb'))['chains'] if 'test-textcut' in files else []
-        report['sources'][name] = measure(model, consumers, cuts, role_ids, args.limit)
+        report['sources'][name] = measure(model, consumers, cuts, role_ids, args.limit,
+                                          adapters=adapters, trainable_rows=trainable_rows)
         summary = {k: v for k, v in report['sources'][name].items() if k != 'per_case'}
         print(json.dumps({name: summary}), flush=True)
     Path(args.out).write_text(json.dumps(report, indent=1) + '\n')

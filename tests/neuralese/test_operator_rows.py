@@ -166,3 +166,74 @@ def test_merge_joins_train_files_and_caps_val_consumers(tmp_path):
     summary = json.loads((tmp_path / 'm/merge.json').read_text())
     assert summary['chains']['chains'] == 2 and summary['val']['chains'] == 1
     assert pickle.load(open(tmp_path / 'm/val.pkl', 'rb'))['chains'][0]['task'] == 'a'
+
+
+def test_held_closure_follows_held_manifest_and_also_excludes(tmp_path):
+    from operator_rows import HeldClosure
+    v2_cases = held_file(tmp_path / 'v2-cases.jsonl' if False else tmp_path, [
+        {'id': 'held-v2-task', 'source_groups': ['v2-group:1'], 'semantics': {'inputs': {'q': 'short'}}}])
+    v2_manifest = tmp_path / 'v2-manifest.json'
+    v2_manifest.write_text(json.dumps({'cases': {'path': v2_cases.name}}))
+    v3_dir = tmp_path / 'v3'
+    v3_dir.mkdir()
+    (v3_dir / 'cases.jsonl').write_text(json.dumps(
+        {'id': 'held-v3-task', 'source_groups': ['v3-group:9'], 'semantics': {'inputs': {'q': 'short'}}}) + '\n')
+    v3_manifest = v3_dir / 'manifest.json'
+    v3_manifest.write_text(json.dumps({
+        'cases': {'path': 'cases.jsonl'},
+        'also_excludes': [{'path': str(v2_manifest)}],
+    }))
+    held = HeldClosure.from_cases([v3_manifest])
+    assert held.hit(case(id='held-v3-task')) == 'id'
+    assert held.hit(case(id='held-v2-task')) == 'id'
+    assert held.hit(case(split_groups=['v2-group:1'])) == 'group'
+    assert held.hit(case(split_groups=['v3-group:9'])) == 'group'
+
+
+@RUNTIME
+def test_extract_site_request_uses_dedicated_extract_operator_and_compacts_medium_docs():
+    from operator_rows import RuntimeSites, site_request
+    from natlang_neuralese.model.learned_operators import EXTRACT_PROMPT
+    medium_doc = 'Sentence about alpine botany and glacier retreat. ' * 30   # ~1500 chars (< 8000, >= 800)
+    record = case(writer={'instructions': 'Extract what this task needs from the passage. Task: which glacier retreated',
+                          'context': []})
+    req = site_request('extract', record, {'text': medium_doc}, 0, 2)
+    assert req['operator'] == 'extract'
+    sites = RuntimeSites()
+    try:
+        site = sites.site(req)
+        assert site['compacted'] is True and site['operator'] == 'extract'
+        assert site['messages'][0]['content'] == EXTRACT_PROMPT
+        assert 'which glacier retreated' in site['messages'][1]['content']
+        assert site['state']['before'] == 'Extracts from the documents, one per document:\n'
+    finally:
+        sites.close()
+
+
+def test_operator_ablation_chain_nll_forwards_adapters_and_trainable_rows(monkeypatch):
+    import torch
+    import exp0_sft
+    import operator_ablation
+    from natlang_neuralese.train import lfm3_fast as lfm3_fast_train
+    seen = {}
+    monkeypatch.setattr(exp0_sft, 'row_inputs', lambda rows, dev: (
+        torch.tensor([1, 2, 3]), torch.tensor([0, 1]), torch.tensor([2, 3]),
+        torch.tensor([1., 1.]), [3], None))
+
+    def fake_hidden(model, ids, lengths=None, imports=None, **kw):
+        seen['hidden'] = kw
+        return torch.zeros((3, 4))
+
+    def fake_nll(model, h, positions, targets, **kw):
+        seen['nll'] = kw
+        return torch.tensor([0.5, 1.5])
+
+    monkeypatch.setattr(lfm3_fast_train, 'hidden', fake_hidden)
+    monkeypatch.setattr(exp0_sft, 'token_nll', fake_nll)
+    sentinel_adapters = {'layer0': 'bundle'}
+    sentinel_rows = {'rows': 'tensor'}
+    val = operator_ablation.chain_nll(object(), _consumer('x', [11]),
+                                      adapters=sentinel_adapters, trainable_rows=sentinel_rows)
+    assert val == pytest.approx(1.0)
+    assert seen['hidden'] == {'adapters': sentinel_adapters, 'trainable_rows': sentinel_rows}
+    assert seen['nll'] == {'trainable_rows': sentinel_rows}

@@ -88,7 +88,36 @@ class HeldClosure:
 
     @classmethod
     def from_cases(cls, paths=HELD_SETS):
+        """Build the held closure from held ``cases.jsonl`` files and/or held ``manifest.json`` files (following
+        ``cases.path``, ``also_excludes``, ``held_eval.exclusion_ids()`` and ``held_eval.held_source_groups()``)."""
         groups, ids, texts = set(), set(), []
+        seen_manifests, case_paths = set(), []
+
+        def collect_path(raw):
+            p = Path(raw)
+            if p.suffix == '.json' and p.is_file():
+                resolved = str(p.resolve())
+                if resolved in seen_manifests:
+                    return
+                seen_manifests.add(resolved)
+                data = json.loads(p.read_text())
+                from natlang_neuralese.rl.held_eval import exclusion_ids, held_source_groups
+                if 'pool' in data:
+                    ids.update(exclusion_ids(p))
+                groups.update(held_source_groups(p))
+                if isinstance(data.get('cases'), dict) and data['cases'].get('path'):
+                    case_paths.append(p.parent / data['cases']['path'])
+                for earlier in data.get('also_excludes') or ():
+                    if isinstance(earlier, dict) and earlier.get('path'):
+                        collect_path(earlier['path'])
+                return
+            case_paths.append(p)
+            manifest = p.parent / 'manifest.json'
+            if manifest.is_file() and str(manifest.resolve()) not in seen_manifests:
+                collect_path(manifest)
+
+        for path in paths:
+            collect_path(path)
 
         def walk(value):
             if isinstance(value, str):
@@ -100,7 +129,7 @@ class HeldClosure:
             elif isinstance(value, list):
                 for item in value:
                     walk(item)
-        for path in paths:
+        for path in dict.fromkeys(str(Path(p).resolve()) for p in case_paths):
             with open(path) as handle:
                 for line in handle:
                     task = json.loads(line)
@@ -239,8 +268,9 @@ _PURPOSE = re.compile(r'^(?:Read th(?:is|ese) (?P<tool>\S+) results? for: '
 
 def site_request(name: str, record: dict, source: dict, index: int, count: int) -> dict:
     """The runtime site of one case source (ts-host native/operator-site.ts `OperatorSiteRequest`). A compact-value
-    case is its tool's output read for its call's purpose; compact-params and extract cases are string arguments of the
-    call that answers the case's question, named by the case's noun (`passage`, or `passage1`... for several)."""
+    case is its tool's output read for its call's purpose; compact-params cases are string arguments of the call that
+    answers the case's question, named by the case's noun (`passage`, or `passage1`... for several); extract cases
+    use the dedicated `extract` site (`EXTRACT_PROMPT`, `OPERATOR_MIN_CHARS` floor)."""
     instructions = record['writer'].get('instructions') or ''
     match = _PURPOSE.match(instructions)
     purpose = match['purpose'] if match else instructions
@@ -248,7 +278,9 @@ def site_request(name: str, record: dict, source: dict, index: int, count: int) 
     if name == 'compact-value':
         tool = (source.get('meta') or {}).get('tool') or (match and match['tool']) or 'tool'
         return {'operator': 'compact-value', 'value': text, 'purpose': purpose, 'tool': tool, 'entry': index}
-    if name in ('compact-params', 'extract'):
+    if name == 'extract':
+        return {'operator': 'extract', 'value': text, 'purpose': purpose, 'entry': index}
+    if name == 'compact-params':
         noun = (match and (match['noun'] or match['nouns'] or match['doc'])) or 'document'
         return {'operator': 'compact-params', 'value': text, 'purpose': purpose,
                 'argument': {'name': noun if count == 1 else f'{noun}{index + 1}', 'type': 'string'}}
