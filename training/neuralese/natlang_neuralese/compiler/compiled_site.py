@@ -95,6 +95,43 @@ def init_header_state(engine, messages, tools, header):
     return written['id']
 
 
+def effective_compressed_tokens(init_block, compressed_tokens: int) -> int:
+    """Effective compressed state length ``k_eff = min(compressed_tokens, len(init_block.token_ids))``.
+
+    Guarantees compression never expands a short header beyond its original token length."""
+    n_src = len(init_block.token_ids)
+    k = int(compressed_tokens)
+    if k <= 0:
+        return n_src
+    return max(1, min(k, n_src))
+
+
+def make_compressed_stub_block(init_block, compressed_tokens: int):
+    """Zero-valued ``k_eff``-token ``NativeStateBlock`` replacing an ``N``-token header with zero unstripped leakage.
+
+    Keeps the exact native identity, contiguous positions, and layer kinds of ``init_block`` while zeroing
+    ``embeddings`` and every layer state tensor so ``base_stripped`` carries zero raw header content."""
+    k_eff = effective_compressed_tokens(init_block, compressed_tokens)
+    layers = []
+    for layer in init_block.layers:
+        copied = {'kind': layer['kind']}
+        for field in ('gated_inputs', 'raw_k', 'v'):
+            if field in layer:
+                copied[field] = torch.zeros_like(layer[field][:k_eff])
+        layers.append(copied)
+    stub = dataclasses.replace(
+        init_block,
+        token_ids=init_block.token_ids[:k_eff].clone(),
+        positions=init_block.positions[:k_eff].clone(),
+        embeddings=torch.zeros_like(init_block.embeddings[:k_eff]),
+        layers=tuple(layers),
+        producer_kind=None,
+        derivation=None,
+    )
+    stub.validate()
+    return stub
+
+
 def site_graph(engine, messages, tools, reply, header, state_id, block_tokens, *, graph_id, source_groups, own,
                mask_context=True, extra_state_ids=()):
     """One call as a single-node native graph row importing the header state at its position; the reply's tokens are
@@ -361,6 +398,61 @@ def create_learned_compiler_basis_from_factors(
     return LearnedBankBasis(shared, basis_id=basis_rec.id, adapter_id=adapter_rec.id)
 
 
+def create_learned_compiler_basis_from_subspace(
+    engine,
+    subspace_basis,
+    targets,
+    rank: int,
+    owner=None,
+) -> LearnedBankBasis:
+    """Warm-start ``LearnedBankBasis`` directly from a saved ``FactorSubspaceBasis`` (``program_tune.py extract-basis``)."""
+    from ..model.native_adapters import create_adapter
+    from ..tune.learned.bank import SharedBasis, weight_svd_basis
+    from ..tune.low_dof import FactorSubspaceBasis
+
+    sub = subspace_basis if isinstance(subspace_basis, FactorSubspaceBasis) else FactorSubspaceBasis.load(subspace_basis)
+    target_list = list(targets)
+    r = int(rank)
+    fallback = weight_svd_basis(engine, target_list, r)
+    left: dict[str, torch.Tensor] = {}
+    right: dict[str, torch.Tensor] = {}
+    warmed = 0
+    for name in target_list:
+        matched = _match_target_key(name, sub.left_u)
+        if matched is not None and matched in sub.right_v:
+            u = sub.left_u[matched].float()
+            v = sub.right_v[matched].float()
+            fb_l = fallback.left[name].float()
+            fb_r = fallback.right[name].float()
+            if u.shape[0] == fb_l.shape[0] and v.shape[0] == fb_r.shape[0]:
+                k_u = min(r, u.shape[1])
+                k_v = min(r, v.shape[1])
+                l_mat = fb_l.clone()
+                r_mat = fb_r.clone()
+                l_mat[:, :k_u] = u[:, :k_u]
+                r_mat[:, :k_v] = v[:, :k_v]
+                left[name] = l_mat.contiguous()
+                right[name] = r_mat.contiguous()
+                warmed += 1
+                continue
+        left[name] = fallback.left[name].float().clone()
+        right[name] = fallback.right[name].float().clone()
+    shared = SharedBasis(
+        dict(fallback.native_identity),
+        r,
+        left,
+        right,
+        {'kind': 'subspace-basis', 'donors': list(sub.donors), 'warmed_targets': warmed},
+    )
+    basis_rec = shared.to_artifact(engine, owner=owner)
+    adapter_rec = create_adapter(
+        engine,
+        {'kind': 'xs', 'rank': r, 'parameter_names': target_list, 'basis_id': basis_rec.id},
+        owner,
+    )
+    return LearnedBankBasis(shared, basis_id=basis_rec.id, adapter_id=adapter_rec.id)
+
+
 def project_factor_cores(
     factor_dir: str,
     left_basis: dict[str, torch.Tensor],
@@ -439,6 +531,10 @@ class CompiledSiteConfig:
     kb_kl_beta: float = 1e-3           # VIB KL weight on KB slots
     kb_free_bits: float = 0.5          # per-slot KL free bits (nats)
     kb_prior_sigma: float = 1.0        # isotropic prior std for VIB KL and precision reference
+    compressed_tokens: int = 0         # >0: prompt-compression bottleneck replacing N header tokens with K<=N latent tokens (0: legacy full residual)
+    subspace_components: int = 0       # >0: low-DOF subspace prediction c in R^K over shared [K, r, r] component cores (0: legacy per-target cores)
+    learn_subspace_components: bool = True  # whether shared [K, r, r] subspace component cores are trainable parameters
+    support_conditioning: bool = False  # True: condition on 1..K verified same-site support trace slots alongside header
 
     def to_dict(self):
         return {
@@ -463,6 +559,10 @@ class CompiledSiteConfig:
             'kb_kl_beta': float(self.kb_kl_beta),
             'kb_free_bits': float(self.kb_free_bits),
             'kb_prior_sigma': float(self.kb_prior_sigma),
+            'compressed_tokens': int(self.compressed_tokens),
+            'subspace_components': int(self.subspace_components),
+            'learn_subspace_components': bool(self.learn_subspace_components),
+            'support_conditioning': bool(self.support_conditioning),
         }
 
     @classmethod
@@ -482,18 +582,23 @@ class CompiledSiteConfig:
         extra.setdefault('kb_kl_beta', 1e-3)
         extra.setdefault('kb_free_bits', 0.5)
         extra.setdefault('kb_prior_sigma', 1.0)
+        extra.setdefault('compressed_tokens', 0)
+        extra.setdefault('subspace_components', 0)
+        extra.setdefault('learn_subspace_components', True)
+        extra.setdefault('support_conditioning', False)
         return cls(layout=tuple((name, tuple(shape)) for name, shape in data['layout']), targets=tuple(data['targets']),
                    **extra)
 
 
 @dataclass
 class CompiledSite:
-    """One compiled site: the full header state values, the xs cores and the slots they came from."""
-    state_values: dict                 # layers.<i>.<field> -> [n, ...] FP32 (text init + residual)
+    """One compiled site: the header state values (compressed K-token or full N-token), the xs cores and slots."""
+    state_values: dict                 # layers.<i>.<field> -> [k_eff or n, ...] FP32
     cores: dict                        # target name -> [rank * rank] FP32
     z_site: torch.Tensor               # [1, M_site, value_dim]
     k_site: torch.Tensor
     weights: torch.Tensor
+    subspace_coeffs: torch.Tensor | None = None  # [K] FP32 when config.subspace_components > 0
 
 
 class CompiledSiteHead(nn.Module):
@@ -523,10 +628,19 @@ class CompiledSiteHead(nn.Module):
         self.null_slot = nn.Parameter(torch.zeros(1, 1, d))
         self.slot_type_emb = nn.Embedding(3, d)
         nn.init.normal_(self.slot_type_emb.weight, std=0.02)
+        self.support_type_emb = (
+            nn.Parameter(torch.randn(1, 1, d) * 0.02) if bool(config.support_conditioning) else None
+        )
 
-        # Header state residual readout: each header token attends over evidence-weighted [z_site, z_kb, null]
+        # Header state readout: either full-length residual (compressed_tokens == 0) or short-K prompt-compression bottleneck
         self.token_query = nn.Linear(d, d)
         self.slot_key = nn.Linear(d, d)
+        if int(config.compressed_tokens) > 0:
+            self.compressed_queries = nn.Parameter(torch.randn(1, int(config.compressed_tokens), d) * 0.02)
+            self.compressed_norm = nn.LayerNorm(d)
+        else:
+            self.compressed_queries = None
+            self.compressed_norm = None
         self.state_out = nn.ModuleDict({name.replace('.', '__'): nn.Linear(d, math.prod(shape))
                                         for name, shape in config.layout})
         for layer in self.state_out.values():
@@ -534,32 +648,90 @@ class CompiledSiteHead(nn.Module):
             nn.init.zeros_(layer.bias)
         self.state_scale = (
             nn.Parameter(torch.full((len(config.layout),), float(config.state_residual_scale)))
-            if float(config.state_residual_scale) > 0.0 else None
+            if (int(config.compressed_tokens) == 0 and float(config.state_residual_scale) > 0.0) else None
         )
 
-        # AdapterReader V2: per-family queries + optional per-target modulation -> factorized C = tanh(diag + U V^T)
+        # AdapterReader: either low-DOF subspace prediction (c in R^K over shared component cores) or AdapterReader V2
         self.family_queries = nn.Parameter(torch.randn(config.adapter_heads, d) * d ** -.5)
         self.family_slot_key = nn.Linear(d, d)
         self.family_mlp = nn.ModuleList([
             nn.Sequential(nn.Linear(d, d), nn.SiLU()) for _ in range(config.adapter_heads)
         ])
         self._inner_rank = min(int(config.adapter_inner_rank), int(config.rank)) if config.adapter_inner_rank > 0 else 0
-        per_core = (config.rank * (1 + 2 * self._inner_rank)) if self._inner_rank > 0 else (config.rank * config.rank)
-        self.core_out = nn.ModuleDict({name.replace('.', '__'): nn.Linear(d, per_core)
-                                       for name in config.targets})
-        for layer in self.core_out.values():
-            nn.init.zeros_(layer.weight)
-            nn.init.zeros_(layer.bias)
-            if self._inner_rank > 0:
-                # C = tanh(diag + U V^T) with U = V = 0 is a saddle: dC/dU = V and dC/dV = U are both zero, so the
-                # low-rank part would never train. U starts nonzero and V at zero: C is still 0 at step 0, and V
-                # (then U) receives gradient from the first step.
-                with torch.no_grad():
-                    layer.bias.view(config.rank, 1 + 2 * self._inner_rank)[:, 1:1 + self._inner_rank].normal_(
-                        std=config.rank ** -.5)
+        self._subspace_k = max(0, int(config.subspace_components))
+        if self._subspace_k > 0:
+            self.core_out = nn.ModuleDict()
+            self.subspace_mlp = nn.Sequential(nn.Linear(d, d), nn.SiLU())
+            self.coeff_out = nn.Linear(d, self._subspace_k)
+            nn.init.zeros_(self.coeff_out.weight)
+            nn.init.zeros_(self.coeff_out.bias)
+            self.subspace_scale = nn.Parameter(torch.ones(1))
+            r = int(config.rank)
+            init_scale = (r * math.sqrt(self._subspace_k)) ** -0.5
+            if bool(config.learn_subspace_components):
+                self.subspace_components = nn.ParameterDict({
+                    name.replace('.', '__'): nn.Parameter(torch.randn(self._subspace_k, r, r) * init_scale)
+                    for name in config.targets
+                })
+                self._subspace_buf_names: dict[str, str] = {}
+            else:
+                self.subspace_components = None
+                self._subspace_buf_names = {}
+                for idx_t, name in enumerate(config.targets):
+                    bname = f'_sub_comp_{idx_t}'
+                    self.register_buffer(bname, torch.randn(self._subspace_k, r, r) * init_scale)
+                    self._subspace_buf_names[name] = bname
+        else:
+            self.subspace_mlp = None
+            self.coeff_out = None
+            self.subspace_scale = None
+            self.subspace_components = None
+            self._subspace_buf_names = {}
+            per_core = (config.rank * (1 + 2 * self._inner_rank)) if self._inner_rank > 0 else (config.rank * config.rank)
+            self.core_out = nn.ModuleDict({name.replace('.', '__'): nn.Linear(d, per_core)
+                                           for name in config.targets})
+            for layer in self.core_out.values():
+                nn.init.zeros_(layer.weight)
+                nn.init.zeros_(layer.bias)
+                if self._inner_rank > 0:
+                    # C = tanh(diag + U V^T) with U = V = 0 is a saddle: dC/dU = V and dC/dV = U are both zero, so the
+                    # low-rank part would never train. U starts nonzero and V at zero: C is still 0 at step 0, and V
+                    # (then U) receives gradient from the first step.
+                    with torch.no_grad():
+                        layer.bias.view(config.rank, 1 + 2 * self._inner_rank)[:, 1:1 + self._inner_rank].normal_(
+                            std=config.rank ** -.5)
         # Learnable core output scale (starts at 1.0; tanh keeps cores bounded while zero-init preserves step 0)
         self.core_scale = nn.Parameter(torch.ones(config.adapter_heads))
         self.float()
+
+    def _get_subspace_component(self, name: str) -> torch.Tensor:
+        if self.subspace_components is not None:
+            return self.subspace_components[name.replace('.', '__')]
+        return getattr(self, self._subspace_buf_names[name])
+
+    @torch.no_grad()
+    def load_subspace_basis(self, subspace_basis) -> int:
+        """Load per-target ``[K, r, r]`` PCA/SVD component cores from a ``FactorSubspaceBasis`` into this head."""
+        from ..tune.low_dof import FactorSubspaceBasis
+        if self._subspace_k <= 0:
+            raise ValueError('load_subspace_basis requires config.subspace_components > 0')
+        sub = subspace_basis if isinstance(subspace_basis, FactorSubspaceBasis) else FactorSubspaceBasis.load(subspace_basis)
+        r = int(self.config.rank)
+        k_head = self._subspace_k
+        loaded = 0
+        for name in self.config.targets:
+            matched = _match_target_key(name, sub.components)
+            if matched is None:
+                continue
+            src = sub.components[matched].detach().float()   # [K_src, r_src, r_src]
+            dst = self._get_subspace_component(name)
+            buf = torch.zeros_like(dst)
+            k_copy = min(k_head, int(src.shape[0]))
+            r_copy = min(r, int(src.shape[1]), int(src.shape[2]))
+            buf[:k_copy, :r_copy, :r_copy] = src[:k_copy, :r_copy, :r_copy].to(device=dst.device, dtype=dst.dtype)
+            dst.copy_(buf)
+            loaded += 1
+        return loaded
 
     def encode(self, init_values, *, hidden_taps: list[torch.Tensor] | None = None):
         """``(z_site, k_site, weights, token context [1, n, d])`` from state rows or LFM3 residual-stream hidden taps."""
@@ -594,12 +766,15 @@ class CompiledSiteHead(nn.Module):
         w_site: torch.Tensor,
         *,
         slot_valid: torch.Tensor | None = None,
+        z_support: torch.Tensor | None = None,
+        w_support: torch.Tensor | None = None,
+        support_valid: torch.Tensor | None = None,
         z_kb: torch.Tensor | None = None,
         w_kb: torch.Tensor | None = None,
         kb_valid: torch.Tensor | None = None,
         log_sigma_kb: torch.Tensor | None = None,
     ):
-        """Site slots, evidence-gated (and precision-weighted when variational) KB slots and the learned null slot."""
+        """Site slots, evidence-gated support-trace slots, KB slots and the learned null slot."""
         device = z_site.device
         b, m_s, d = z_site.shape
         site_emb = self.slot_type_emb.weight[0].view(1, 1, d)
@@ -613,6 +788,24 @@ class CompiledSiteHead(nn.Module):
         parts_z = [z_site + site_emb]
         parts_logw = [torch.log(w_s.clamp_min(1e-6))]
         parts_valid = [site_valid]
+
+        if z_support is not None and z_support.shape[1] > 0:
+            z_sup_f = z_support.to(device=device, dtype=torch.float32)
+            m_sup = z_sup_f.shape[1]
+            v_sup = (
+                torch.ones((b, m_sup), dtype=torch.bool, device=device)
+                if support_valid is None else support_valid.to(device=device, dtype=torch.bool)
+            )
+            if w_support is None:
+                w_sup = v_sup.float()
+            else:
+                w_sup = w_support.to(device=device, dtype=torch.float32).clamp_min(0.0) * v_sup.float()
+            null_m = float(self.config.null_mass)
+            g_sup = (w_sup / (null_m + w_sup)) * v_sup.float()
+            sup_emb = self.support_type_emb if self.support_type_emb is not None else kb_emb
+            parts_z.append((z_sup_f * g_sup.unsqueeze(-1)) + sup_emb)
+            parts_logw.append(torch.log(w_sup.clamp_min(1e-6)))
+            parts_valid.append(v_sup & (w_sup > 0.0))
 
         if z_kb is not None and z_kb.shape[1] > 0:
             z_kb_f = z_kb.to(device=device, dtype=torch.float32)
@@ -667,6 +860,9 @@ class CompiledSiteHead(nn.Module):
         z_slots=None,
         slot_valid=None,
         slot_weights=None,
+        z_support=None,
+        w_support=None,
+        support_valid=None,
         z_kb=None,
         k_kb=None,
         w_kb=None,
@@ -680,10 +876,16 @@ class CompiledSiteHead(nn.Module):
 
         - ``z_slots`` ([1, M, d]) replaces the slots read from the header (a Tier-1.5 refined ``z_site``, an FO-MAML
           inner step, a shuffled control).
+        - ``z_support`` ([1, M_sup, d]) with ``w_support`` / ``support_valid``: verified same-site execution trace
+          summaries giving behavioral signal beyond static header text.
         - ``z_kb`` ([1, M_kb, d]) with ``w_kb`` / ``kb_valid``: retrieved experience slots (Live-KB writer or Stage C),
-          read by both the state residual and the cores. ``k_kb`` is accepted for the retrieval record and unused here.
-        - ``kv`` / ``adapter`` False leave that half at its step-0 value (the text state / a zero core): the reader
-          ablations. During training each is dropped independently with ``kv_drop`` / ``adapter_drop``.
+          read by both the state readout and the adapter head. ``k_kb`` is accepted for the retrieval record.
+        - When ``config.compressed_tokens > 0``: synthesizes ``k_eff = min(compressed_tokens, N)`` latent state tokens
+          purely from ``Z = [z_site, z_support, z_kb, null]`` (ZERO leakage of unstripped ``init_values``!).
+        - When ``config.subspace_components > 0``: predicts low-DOF ``c in R^K`` over shared ``[K, r, r]`` component
+          cores instead of raw per-target cores.
+        - ``kv`` / ``adapter`` False leave that half at its step-0 value (text state or zeros in compressed mode / a
+          zero core): the reader ablations. During training each is dropped independently with ``kv_drop`` / ``adapter_drop``.
         """
         z_site, k_site, w_site, context = self.encode(init_values, hidden_taps=hidden_taps)
         z_s = z_site if z_slots is None else z_slots.to(context)
@@ -700,23 +902,45 @@ class CompiledSiteHead(nn.Module):
                 adapter = False
 
         z_all, log_w, pad_mask = self._assemble_unified_slots(
-            z_s, w_s, slot_valid=slot_valid, z_kb=z_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
+            z_s, w_s, slot_valid=slot_valid,
+            z_support=z_support, w_support=w_support, support_valid=support_valid,
+            z_kb=z_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
         )
 
-        # header state residual (soft:instructions): each header token attends over the slots
-        values = {name: init_values[name].to(device=z_s.device, dtype=torch.float32) for name, _ in self.config.layout}
-        if kv:
-            scores = self.token_query(context) @ self.slot_key(z_all).transpose(-1, -2) / math.sqrt(z_all.shape[-1])
-            scores = scores + log_w[:, None, :]
-            scores = scores.masked_fill(pad_mask[:, None, :], float('-inf'))
-            mixed = (scores.softmax(-1) @ z_all)[0]                                    # [n, d]
-            for idx_layout, (name, shape) in enumerate(self.config.layout):
-                raw_delta = self.state_out[name.replace('.', '__')](mixed).reshape(mixed.shape[0], *shape)
-                delta = torch.tanh(raw_delta) * self.state_scale[idx_layout] if self.state_scale is not None else raw_delta
-                values[name] = values[name] + delta
+        # Header state readout: compressed bottleneck (zero unstripped leakage) OR legacy full-length residual
+        if self.compressed_queries is not None:
+            n_src = int(next(iter(init_values.values())).shape[0])
+            k_eff = max(1, min(int(self.config.compressed_tokens), n_src))
+            if kv:
+                q_comp = self.compressed_queries[:, :k_eff, :].to(device=z_s.device, dtype=torch.float32)
+                scores = self.token_query(q_comp) @ self.slot_key(z_all).transpose(-1, -2) / math.sqrt(z_all.shape[-1])
+                scores = scores + log_w[:, None, :]
+                scores = scores.masked_fill(pad_mask[:, None, :], float('-inf'))
+                mixed = self.compressed_norm((scores.softmax(-1) @ z_all)[0])          # [k_eff, d]
+                values = {
+                    name: self.state_out[name.replace('.', '__')](mixed).reshape(k_eff, *shape)
+                    for name, shape in self.config.layout
+                }
+            else:
+                values = {
+                    name: torch.zeros((k_eff, *shape), device=z_s.device, dtype=torch.float32)
+                    for name, shape in self.config.layout
+                }
+        else:
+            values = {name: init_values[name].to(device=z_s.device, dtype=torch.float32) for name, _ in self.config.layout}
+            if kv:
+                scores = self.token_query(context) @ self.slot_key(z_all).transpose(-1, -2) / math.sqrt(z_all.shape[-1])
+                scores = scores + log_w[:, None, :]
+                scores = scores.masked_fill(pad_mask[:, None, :], float('-inf'))
+                mixed = (scores.softmax(-1) @ z_all)[0]                                # [n, d]
+                for idx_layout, (name, shape) in enumerate(self.config.layout):
+                    raw_delta = self.state_out[name.replace('.', '__')](mixed).reshape(mixed.shape[0], *shape)
+                    delta = torch.tanh(raw_delta) * self.state_scale[idx_layout] if self.state_scale is not None else raw_delta
+                    values[name] = values[name] + delta
 
-        # AdapterReader V2 cores (factorized bounded cores per target)
+        # AdapterReader: low-DOF subspace c in R^K OR per-target AdapterReader V2 cores
         cores = {}
+        subspace_coeffs = None
         if adapter:
             keyed = self.family_slot_key(z_all)[0]                                     # [M_all, d]
             a_scores = (self.family_queries @ keyed.transpose(0, 1)) / math.sqrt(z_all.shape[-1])
@@ -724,15 +948,25 @@ class CompiledSiteHead(nn.Module):
             a_scores = a_scores.masked_fill(pad_mask[0][None, :], float('-inf'))
             pooled = a_scores.softmax(-1) @ z_all[0]                                   # [heads, d]
             family_h = [self.family_mlp[h](pooled[h]) for h in range(self.config.adapter_heads)]
-            for name in self.config.targets:
-                family = target_family(name) % self.config.adapter_heads
-                raw = self.core_out[name.replace('.', '__')](family_h[family])
-                cores[name] = self._synthesize_core(raw, self.core_scale[family])
+            if self._subspace_k > 0:
+                h_global = self.subspace_mlp(torch.stack(family_h, dim=0).mean(dim=0))  # [d]
+                subspace_coeffs = torch.tanh(self.coeff_out(h_global)) * self.subspace_scale  # [K]
+                r = int(self.config.rank)
+                for name in self.config.targets:
+                    comp = self._get_subspace_component(name)                           # [K, r, r]
+                    cores[name] = torch.einsum('k,kij->ij', subspace_coeffs, comp).reshape(r * r)
+            else:
+                for name in self.config.targets:
+                    family = target_family(name) % self.config.adapter_heads
+                    raw = self.core_out[name.replace('.', '__')](family_h[family])
+                    cores[name] = self._synthesize_core(raw, self.core_scale[family])
         else:
+            if self._subspace_k > 0:
+                subspace_coeffs = torch.zeros(self._subspace_k, device=z_s.device, dtype=torch.float32)
             for name in self.config.targets:
                 cores[name] = torch.zeros(self.config.rank * self.config.rank, device=z_s.device)
 
-        return CompiledSite(values, cores, z_site, k_site, w_site)
+        return CompiledSite(values, cores, z_site, k_site, w_site, subspace_coeffs=subspace_coeffs)
 
 
 def compiled_block(init_block, values, device=None):
@@ -777,9 +1011,13 @@ def site_loss(
     *,
     adapter_id,
     init_block,
+    stub_block=None,
     z_slots=None,
     slot_valid=None,
     slot_weights=None,
+    z_support=None,
+    w_support=None,
+    support_valid=None,
     z_kb=None,
     k_kb=None,
     w_kb=None,
@@ -795,13 +1033,16 @@ def site_loss(
     owner=None,
 ):
     """The native graph CE of one site row under its compiled stack; ``backward`` accumulates ``scale * loss`` into
-    the head (and the basis, and whatever produced ``z_kb``). ``site``: ``{'graph', 'state_id'}``.
+    the head (and the basis, and whatever produced ``z_kb`` / ``z_support``). ``site``: ``{'graph', 'state_id'}``.
 
+    ``stub_block``: optional compressed ``k_eff``-token ``NativeStateBlock`` used as the state template when
+    ``head.config.compressed_tokens > 0`` (defaults to ``site.get('stub_block')`` or ``init_block``).
     ``basis_module``: a ``LearnedBankBasis`` whose live leaves the executor uses for the adapter's basis.
     ``extra_cores``: cores added to the head's in the shared basis (``C_scope``, ``C_body``, ``C_partial``)."""
     from ..serve.native_grad import native_graph_gradient
     init_vals = init_block_values(init_block)
     target_device = getattr(engine, 'device', None) or next(iter(init_vals.values())).device
+    base_state_block = stub_block if stub_block is not None else site.get('stub_block', init_block)
     grad_ctx = torch.enable_grad() if backward else torch.no_grad()
     with grad_ctx:
         compiled = head(
@@ -809,6 +1050,9 @@ def site_loss(
             z_slots=z_slots,
             slot_valid=slot_valid,
             slot_weights=slot_weights,
+            z_support=z_support,
+            w_support=w_support,
+            support_valid=support_valid,
             z_kb=z_kb,
             k_kb=k_kb,
             w_kb=w_kb,
@@ -820,7 +1064,7 @@ def site_loss(
         )
         cores_eff = compiled.cores if extra_cores is None else compose_site_cores(compiled.cores, extra_cores)
         state_id = site['state_id']
-        state_overrides = {state_id: compiled_block(init_block, compiled.state_values, target_device)}
+        state_overrides = {state_id: compiled_block(base_state_block, compiled.state_values, target_device)}
         state_modes = {state_id: 'same-base-adapter-state'}
         specs = {
             'adapter': {'kind': 'adapter', 'id': adapter_id},
@@ -875,6 +1119,9 @@ def compile_release(
     node=None,
     owner=None,
     z_slots=None,
+    z_support=None,
+    w_support=None,
+    support_valid=None,
     z_kb=None,
     k_kb=None,
     w_kb=None,
@@ -885,8 +1132,9 @@ def compile_release(
 ):
     """Write one compiled site as a program-fit release (``tune.build`` layout): ``artifacts/`` (the basis and the
     compiled cores; a learned basis is written at its current value), ``states/`` (the compiled header state
-    ``.nzs``), ``result.json``. The native engine and SGLang bind it with ``--adapter-release``; llama.cpp and the page
-    take ``tune.build.export_release_nodes``' GGUF LoRA and the state file (``--native-state``)."""
+    ``.nzs`` — compressed to ``k_eff`` tokens when ``head.config.compressed_tokens > 0``), ``result.json``. The native
+    engine and SGLang bind it with ``--adapter-release``; llama.cpp and the page take ``tune.build.export_release_nodes``'
+    GGUF LoRA and the state file (``--native-state``)."""
     from pathlib import Path
     from ..model.native_artifact import NativeTensorArtifact
     from ..tune.build import persist_artifacts
@@ -898,6 +1146,9 @@ def compile_release(
         compiled = head(
             initial,
             z_slots=z_slots,
+            z_support=z_support,
+            w_support=w_support,
+            support_valid=support_valid,
             z_kb=z_kb,
             k_kb=k_kb,
             w_kb=w_kb,
@@ -906,12 +1157,16 @@ def compile_release(
             apply_dropout=False,
         )
         cores_eff = compiled.cores if extra_cores is None else compose_site_cores(compiled.cores, extra_cores)
-        block = compiled_block(init_block, {name: value.detach().to(device=initial[name].device, dtype=initial[name].dtype)
-                                            for name, value in compiled.state_values.items()})
+        compressed_cap = int(getattr(head.config, 'compressed_tokens', 0) or 0)
+        template_block = make_compressed_stub_block(init_block, compressed_cap) if compressed_cap > 0 else init_block
+        block = compiled_block(template_block, {name: value.detach().to(device=initial[name].device, dtype=initial[name].dtype)
+                                                for name, value in compiled.state_values.items()})
         state = engine.store.put_native_state(block, owner).id
         persist_artifacts(engine, [state], out / 'artifacts', out / 'states')
 
-        soft_states = {STATE_NAME: {'state': state, 'site': site_id}}
+        header_tokens = len(init_block.token_ids)
+        compiled_tokens = len(block.token_ids)
+        soft_states = {STATE_NAME: {'state': state, 'site': site_id, 'tokens': compiled_tokens}}
         effective_adapter_id = adapter_id
         if basis_module is not None:
             _, effective_adapter_id = basis_module.save_artifact(engine, owner=owner)
@@ -927,6 +1182,13 @@ def compile_release(
             'compiler': COMPILED_SITE_SCHEMA,
             'artifacts': [{'artifact': artifact, 'node': node or f'lambda:{site_id}'}],
             'softStates': soft_states,
+            'compression': {
+                'compressed_tokens_cap': compressed_cap,
+                'header_tokens': header_tokens,
+                'compiled_tokens': compiled_tokens,
+                'header_tokens_saved': header_tokens - compiled_tokens,
+                'header_compression_ratio': round(header_tokens / max(1, compiled_tokens), 4),
+            },
             'provenance': provenance,
             'receipt': {'base_native_identity': dict(engine.native_identity)},
         }

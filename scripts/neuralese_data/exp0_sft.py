@@ -1335,6 +1335,19 @@ def train(args):
         print(json.dumps({'event': 'role-marker rows initialised from text', **learner.marker_init}), flush=True)
     model.train()
     forward = lfm3_fast_train.hidden
+    compiler_hook = None
+    if getattr(args, 'compiler_joint', False):
+        from transformers import AutoTokenizer
+        from natlang_neuralese.compiler.general_train_hook import GeneralCompilerHook, GeneralCompilerHookConfig
+        hook_tok = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
+        hook_cfg = GeneralCompilerHookConfig(
+            hidden_dim=int(model.config.hidden_size),
+            compressed_tokens=int(getattr(args, 'compiler_compressed_tokens', 16)),
+            subspace_components=int(getattr(args, 'compiler_subspace_components', 16)),
+            site_drop_prob=float(getattr(args, 'compiler_site_drop', 0.25)),
+            lr=float(getattr(args, 'compiler_lr', 2e-4)),
+        )
+        compiler_hook = GeneralCompilerHook(hook_cfg, hook_tok, device=model.lm_head.weight.device, seed=args.seed)
     pack_tokens = args.pack_tokens if args.pack_tokens >= 0 else resident_tokens(model, args.activation_gb)
     ref_bundles, ref_rows = learner.snapshot_reference()
     optimizer = learner.build_optimizer(lr=args.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=args.weight_decay,
@@ -1374,6 +1387,8 @@ def train(args):
         if schedule:
             total = int(schedule['total'])
             del steps[int(schedule['steps']):]
+        if args.resume and compiler_hook is not None and (out_dir / 'compiler-hook-state.pt').is_file():
+            compiler_hook.load(out_dir / 'compiler-hook-state.pt')
         print(json.dumps({'resumed_from': str(state_dir), 'start_step': start_step,
                           'effective_policy_sha256': learner.effective_policy_sha256(source_sha)}), flush=True)
 
@@ -1449,6 +1464,8 @@ def train(args):
                            'decision_reasoning': reasoning_on, 'ambient_mode': ambient_mode,
                            'schedule': {'total': total, 'steps': len(steps), 'replanned': replanned}},
         )
+        if compiler_hook is not None:
+            compiler_hook.save(out_dir / 'compiler-hook-state.pt', step=next_step_idx)
         last_state_save = time.time()
         phase['state_save'] += last_state_save - t_save
 
@@ -1477,7 +1494,10 @@ def train(args):
         step_chains = [chains[i] for i in group if not chains[i].get('decision_objective')]
         is_clean = ambient_clean(args.seed, step, args.ambient_p_clean)
 
+        compiler_step_report = None
+
         def run_step_body(cur_pack_tokens, cur_act_gib):
+            nonlocal compiler_step_report
             ambient, decided = None, (0., 0, {'decisions': 0, 'ce': 0., 'margin': 0., 'brier': 0., 'correct': 0,
                                               'reasoning_tokens': 0, 'reasoning_nll': 0.})
             if step_decisions:
@@ -1490,27 +1510,42 @@ def train(args):
                 )
             if not step_chains:
                 return decided[0], decided[1], ambient, decided[2]
-            if not is_clean:
-                t_amb = time.time()
-                rows = ambient_teacher_rows_lora(
-                    learner, step_chains, ref_bundles, ref_rows, cur_pack_tokens, cur_act_gib,
-                    share_prefix_tokens, passthrough=not args.no_neuralese_passthrough, mode=tree_mode,
+            active_chains = step_chains
+            compiled_nll, compiled_toks = 0.0, 0
+            if compiler_hook is not None:
+                active_chains, compiled_items, part_counts = compiler_hook.partition_step_chains(step_chains)
+                if compiled_items:
+                    t_cmp = time.time()
+                    compiled_nll, compiled_toks, cmp_summary = compiler_hook.backward_compiled_items(
+                        model, compiled_items, denominator,
+                    )
+                    mark('compiler_joint', t_cmp)
+                    compiler_step_report = {**part_counts, **cmp_summary}
+                else:
+                    compiler_step_report = {**part_counts, 'tokens_saved': 0.0, 'mean_compression_ratio': 1.0}
+            total_nll_val, computed_val = 0.0, 0
+            if active_chains:
+                if not is_clean:
+                    t_amb = time.time()
+                    rows = ambient_teacher_rows_lora(
+                        learner, active_chains, ref_bundles, ref_rows, cur_pack_tokens, cur_act_gib,
+                        share_prefix_tokens, passthrough=not args.no_neuralese_passthrough, mode=tree_mode,
+                        tree_batch_tokens=args.tree_batch_tokens, retained_gb=args.prefix_retained_gb,
+                    )
+                    mark('ambient_teacher', t_amb)
+                    ambient = {'temperature': args.ambient_temperature, 'head': model.lm_head.weight,
+                               'teacher_trainable_rows': ref_rows, 'rows': rows,
+                               'mode': ambient_mode,
+                               'weight': (1.0 / args.ambient_p_clean) if ambient_mode == 'additive' else 1.0}
+                total_nll_val, computed_val = step_backward(
+                    model, forward, active_chains, denominator, cur_pack_tokens, cur_act_gib, share_prefix_tokens,
+                    fast=True, mark=mark, passthrough=not args.no_neuralese_passthrough, mode=tree_mode,
                     tree_batch_tokens=args.tree_batch_tokens, retained_gb=args.prefix_retained_gb,
+                    student_top_p=student_top_p, ambient=ambient,
                 )
-                mark('ambient_teacher', t_amb)
-                ambient = {'temperature': args.ambient_temperature, 'head': model.lm_head.weight,
-                           'teacher_trainable_rows': ref_rows, 'rows': rows,
-                           'mode': ambient_mode,
-                           'weight': (1.0 / args.ambient_p_clean) if ambient_mode == 'additive' else 1.0}
-            total_nll_val, computed_val = step_backward(
-                model, forward, step_chains, denominator, cur_pack_tokens, cur_act_gib, share_prefix_tokens,
-                fast=True, mark=mark, passthrough=not args.no_neuralese_passthrough, mode=tree_mode,
-                tree_batch_tokens=args.tree_batch_tokens, retained_gb=args.prefix_retained_gb,
-                student_top_p=student_top_p, ambient=ambient,
-            )
             if ambient is not None:
-                ambient['decision_nll'] = decided[0]      # the additive log line adds it to the SFT part
-            return total_nll_val + decided[0], computed_val + decided[1], ambient, decided[2]
+                ambient['decision_nll'] = decided[0] + compiled_nll      # the additive log line adds it to the SFT part
+            return total_nll_val + compiled_nll + decided[0], computed_val + compiled_toks + decided[1], ambient, decided[2]
 
         total_nll, computed, ambient, decided = run_step_with_oom_retry(run_step_body, learner, oom_plan)
         forward_tokens += computed
@@ -1519,6 +1554,10 @@ def train(args):
         fam_grads = learner.family_grad_norms()
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
+        if compiler_hook is not None:
+            cmp_gnorm = compiler_hook.step_optimizer(lr_scale=scale, clip=args.clip)
+            if compiler_step_report is not None:
+                compiler_step_report['grad_norm'] = round(cmp_gnorm, 4)
         mark('optimizer', t)
         completed_step = step + 1
         step_s = time.time() - step_started
@@ -1558,6 +1597,7 @@ def train(args):
                   'cuda_peak_by_phase_gb': dict(peak_by_phase),
                   'oom_plan': {'pack_tokens': oom_plan.pack_tokens, 'activation_gib': oom_plan.activation_gib},
                   'oom_retries': oom_plan.retries,
+                  **({'compiler_joint': compiler_step_report} if compiler_step_report is not None else {}),
                   'compile_health': compile_health.record_step(step_s, is_warmup=(step == start_step))}
         if args.state_save_minutes > 0 and (time.time() - last_state_save) >= args.state_save_minutes * 60:
             save_state_now(completed_step)
@@ -1818,6 +1858,17 @@ def main():
                    'included) is cut to the steps that fit at the measured rate, keeping --reserve-minutes for eval and save')
     p.add_argument('--replan-step', type=int, default=20)
     p.add_argument('--reserve-minutes', type=float, default=25.)
+    p.add_argument('--compiler-joint', action='store_true', default=False,
+                   help='Opt-in general-training joint compiler hook: jointly train GeneralPromptBottleneck alongside '
+                        'the live LFM3 LoRA on general SFT/EI chains with site-dropout (default: off)')
+    p.add_argument('--compiler-compressed-tokens', type=int, default=16,
+                   help='With --compiler-joint: replace repeated header tokens with K compressed latent tokens (default: 16)')
+    p.add_argument('--compiler-subspace-components', type=int, default=16,
+                   help='With --compiler-joint: low-DOF subspace coefficient dimension k (default: 16)')
+    p.add_argument('--compiler-site-drop', type=float, default=0.25,
+                   help='With --compiler-joint: probability of leaving a header unstripped so raw-prompt fluency stays intact (default: 0.25)')
+    p.add_argument('--compiler-lr', type=float, default=2e-4,
+                   help='With --compiler-joint: AdamW learning rate for GeneralPromptBottleneck (default: 2e-4)')
     args = parser.parse_args()
     LAW_BASE['path'] = getattr(args, 'base', None)
     from natlang_neuralese.common.cuda_context import ensure_context

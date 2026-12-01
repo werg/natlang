@@ -377,13 +377,21 @@ def _write_json(path, value):
 
 class Sites:
     """Each site's text-initialized header state (and its scope/body part states) and each call's graph row, built
-    once and cached in RUN/sites.json (the states themselves live in RUN/store)."""
+    once and cached in RUN/sites.json (the states themselves live in RUN/store).
 
-    def __init__(self, engine, run, *, mask_context=True):
+    When ``compressed_tokens > 0`` (prompt-compression bottleneck), ``row(row)`` splices a compact
+    ``k_eff = min(compressed_tokens, N)``-token zero-initialized stub block in place of the full ``N``-token header
+    while ``block(row)`` still returns the full ``N``-token text state for ``HeaderEncoder`` taps and ``full_row(row)``
+    builds the unstripped ``N``-token reference graph for ``base_full`` ablation."""
+
+    def __init__(self, engine, run, *, mask_context=True, compressed_tokens: int = 0):
         self.engine, self.path, self.mask_context = engine, Path(run) / 'sites.json', mask_context
+        self.compressed_tokens = max(0, int(compressed_tokens or 0))
         self.cache = json.loads(self.path.read_text()) if self.path.exists() else {'states': {}}
         self.cache.setdefault('part_states', {})
+        self.cache.setdefault('compressed_states', {})
         self.graphs = {}
+        self.full_graphs = {}
 
     def _hydrate_episode_states(self, row):
         """Ensure admitted episode ``native_state`` blocks live in ``engine.store`` before rendering or graph build."""
@@ -413,6 +421,21 @@ class Sites:
             _write_json(self.path, self.cache)
         return ident
 
+    def compressed_state(self, row):
+        """Zero-valued ``k_eff``-token stub state replacing the full ``N``-token header when ``compressed_tokens > 0``."""
+        from .compiled_site import make_compressed_stub_block
+        if self.compressed_tokens <= 0:
+            return self.state(row)
+        cache_key = f"{row['site']}:k{self.compressed_tokens}"
+        ident = self.cache['compressed_states'].get(cache_key)
+        if ident is None or self.engine.store.get_native_state(ident) is None:
+            init_block = self.block(row)
+            stub = make_compressed_stub_block(init_block, self.compressed_tokens)
+            ident = self.engine.store.put_native_state(stub).id
+            self.cache['compressed_states'][cache_key] = ident
+            _write_json(self.path, self.cache)
+        return ident
+
     def part_block(self, row, text):
         """The text state of one part of the header (its signature line or instructions body), written in the real
         call as the header's own state is (``init_header_state``)."""
@@ -429,20 +452,59 @@ class Sites:
     def block(self, row):
         return self.engine.store.get_native_state(self.state(row)).block
 
+    def full_row(self, row):
+        """Unstripped ``N``-token reference graph (for ``base_full`` ablation in prompt-compression mode)."""
+        from .compiled_site import site_graph
+        cache_key = (row['site'], row['key'])
+        if cache_key not in self.full_graphs:
+            state = self.state(row)
+            block = self.engine.store.get_native_state(state).block
+            graph = site_graph(self.engine, row['messages'], row['tools'], row['target'], row['header'], state,
+                               len(block.token_ids), graph_id=f"t2full:{row['site'][:12]}:{row['key']}",
+                               source_groups=row['source_groups'] or [row['task_id']],
+                               own=row.get('source_kind') == 'rollout', mask_context=self.mask_context,
+                               extra_state_ids=row.get('native_state_refs') or ())
+            self.full_graphs[cache_key] = {
+                'graph': graph, 'state_id': state, 'stub_block': block,
+                'header_tokens': len(block.token_ids), 'compiled_header_tokens': len(block.token_ids),
+            }
+        return self.full_graphs[cache_key]
+
     def row(self, row):
         from .compiled_site import site_graph
         cache_key = (row['site'], row['key'])
         if cache_key not in self.graphs:
-            state = self.state(row)
-            block = self.engine.store.get_native_state(state).block
+            init_state = self.state(row)
+            init_block = self.engine.store.get_native_state(init_state).block
+            header_tokens = len(init_block.token_ids)
+            if self.compressed_tokens > 0:
+                state = self.compressed_state(row)
+                stub_block = self.engine.store.get_native_state(state).block
+                compiled_tokens = len(stub_block.token_ids)
+            else:
+                state = init_state
+                stub_block = init_block
+                compiled_tokens = header_tokens
             # a rollout's reply is the policy's own sample; a call-level row's is the teacher's (its empty think block
             # and the token after it are context: serve.targets.target_context_end)
             graph = site_graph(self.engine, row['messages'], row['tools'], row['target'], row['header'], state,
-                               len(block.token_ids), graph_id=f"t2:{row['site'][:12]}:{row['key']}",
+                               compiled_tokens, graph_id=f"t2:{row['site'][:12]}:{row['key']}",
                                source_groups=row['source_groups'] or [row['task_id']],
                                own=row.get('source_kind') == 'rollout', mask_context=self.mask_context,
                                extra_state_ids=row.get('native_state_refs') or ())
-            self.graphs[cache_key] = {'graph': graph, 'state_id': state}
+            node = graph['nodes'][0]
+            target_len = sum(1 for w in node['target_weights'] if w > 0)
+            prompt_compiled = max(0, len(node['token_ids']) - target_len) + compiled_tokens
+            prompt_full = prompt_compiled + (header_tokens - compiled_tokens)
+            self.graphs[cache_key] = {
+                'graph': graph,
+                'state_id': state,
+                'stub_block': stub_block,
+                'header_tokens': header_tokens,
+                'compiled_header_tokens': compiled_tokens,
+                'prompt_tokens_full': prompt_full,
+                'prompt_tokens_compiled': prompt_compiled,
+            }
         return self.graphs[cache_key]
 
 
@@ -518,7 +580,67 @@ def _token_means(per_row, arms):
     return out
 
 
-ABLATION_ARMS = ('base', 'joint', 'kv_only', 'adapter_only', 'mean_core', 'shuffled', 'shuffled_slots', 'shuffled_kb')
+ABLATION_ARMS = ('base_full', 'base', 'joint', 'kv_only', 'adapter_only', 'mean_core', 'shuffled', 'shuffled_slots', 'shuffled_kb', 'shuffled_support')
+
+
+def support_trace_summary(row: dict) -> str:
+    """Compact verified execution-trace summary of one call for support-trace conditioning.
+
+    Combines the site signature, a short snippet of the call-specific input/context after the header, and the
+    verified action/answer so the compiler receives real behavioral signal beyond static prompt text."""
+    header = row.get('header') or ''
+    sig = header.splitlines()[0] if header else ''
+    user_snippet = ''
+    for msg in row.get('messages') or ():
+        if msg.get('role') == 'user' and isinstance(msg.get('content'), str):
+            body = msg['content'].replace(header, '').strip()
+            if body:
+                user_snippet = body[:180]
+                break
+    exp = row.get('experience_text') or _experience_summary(header, row.get('target') or {})
+    if user_snippet:
+        return f'{sig}\nInput: {user_snippet}\n{exp}'.strip()
+    return exp
+
+
+def build_support_trace_slots(
+    engine,
+    writer,
+    row: dict,
+    pool: list[dict],
+    *,
+    k_support: int = 2,
+    rng: random.Random | None = None,
+    chosen: list[str] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Encode 1..``k_support`` verified same-site support trace summaries (strictly disjoint task & source_groups)."""
+    if writer is None or int(k_support) <= 0:
+        return {}
+    from .live_kb_writer import _shares_closure
+    cands = [
+        cand for cand in pool
+        if cand.get('site') == row.get('site') and not _shares_closure(row, cand)
+    ]
+    if not cands:
+        return {}
+    if rng is None:
+        picks = cands[:int(k_support)]
+    elif len(cands) <= int(k_support):
+        picks = list(cands)
+    else:
+        picks = rng.sample(cands, int(k_support))
+    if chosen is not None:
+        chosen.extend(str(p.get('key', '')) for p in picks)
+    texts = [support_trace_summary(p) for p in picks]
+    z_sup, _k_sup = writer.encode_experience_texts(engine, texts)
+    z_sup = z_sup.unsqueeze(0)                                          # [1, M_sup, d]
+    m = z_sup.shape[1]
+    device = z_sup.device
+    return {
+        'z_support': z_sup,
+        'w_support': torch.ones((1, m), dtype=torch.float32, device=device),
+        'support_valid': torch.ones((1, m), dtype=torch.bool, device=device),
+    }
 
 
 def site_decorrelation_loss(z_sites: list[torch.Tensor], *, var_floor: float = 0.5) -> torch.Tensor | None:
@@ -584,25 +706,27 @@ def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slo
 
 
 def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_module=None, writer=None, peer_pool=(),
-             seed=0, index=None, k_pos=2, k_neg=2, seed_kb=None, seed_kb_slots=4):
+             seed=0, index=None, k_pos=2, k_neg=2, seed_kb=None, seed_kb_slots=4, k_support=0):
     """Mean dev CE per arm, overall, by ``source_kind`` and token-weighted.
 
-    - ``base``: the text state with a zero core (the uncompiled call); ``joint``: the full compiled stack;
-      ``kv_only`` / ``adapter_only``: one reader half.
+    - ``base_full`` (when ``compressed_tokens > 0``): the unstripped ``N``-token text state with a zero core (0% token
+      savings reference); ``base``: the uncompiled call (or stripped ``k_eff``-token zero state in compressed mode);
+      ``joint``: the full compiled stack; ``kv_only`` / ``adapter_only``: one reader half.
     - ``mean_core``: the site-blind control: no state residual and the adapter-only cores averaged over the dev rows,
       the same for every row. A compiler whose ``adapter_only`` does not beat it has learned one global adapter.
     - ``shuffled``: the whole compiled site of another dev site swapped in (its site slots, slot weights and Live-KB
       slots); ``shuffled_slots``: only its site slots (the row keeps its own slot weights and KB).
     - ``shuffled_kb``: another row's Live-KB slots, from a row whose peers differ from this row's own; rows with no
       such row are listed in ``shuffled_kb_unavailable``.
+    - ``shuffled_support`` (when ``k_support > 0``): another site's support trace slots swapped in.
     A compiler whose real slots do not beat the shuffled ones is a defect (AGENTS.md: a span that ablation cannot tell
-    from shuffled state). Each row's KB is drawn by ``eval_rng`` (its own seeded sample, filled by similarity from
-    ``index``)."""
+    from shuffled state). Also reports exact header & prompt token savings / compression ratio."""
     from .compiled_site import init_block_values, site_loss
     from .live_kb_writer import build_live_kb_slots, build_live_kb_slots_variational
     head.eval()
     if writer is not None:
         writer.eval()
+    compressed_cap = int(getattr(head.config, 'compressed_tokens', 0) or 0)
     use_var_kb = (
         writer is not None
         and bool(getattr(head.config, 'variational_kb', False))
@@ -618,9 +742,19 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                 z, _, w, _ = head.encode(init_block_values(sites.block(row)))
                 encoded[row['site']] = (z, w)
         kb, peers, kb_args_of = {}, {}, {}
+        support_args_of, support_peers = {}, {}
         if writer is not None:
             from .variational_kb import precision_confidence
             for row in rows:
+                if int(k_support) > 0:
+                    s_chosen: list[str] = []
+                    s_args = build_support_trace_slots(
+                        engine, writer, row, list(peer_pool), k_support=int(k_support),
+                        rng=eval_rng(seed + 17, row), chosen=s_chosen,
+                    )
+                    if s_args:
+                        support_args_of[row['key']] = s_args
+                        support_peers[row['key']] = frozenset(s_chosen)
                 chosen = []
                 if use_var_kb:
                     vb = build_live_kb_slots_variational(
@@ -660,6 +794,7 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                 peers[row['key']] = frozenset(chosen)
         # the site-blind core: adapter-only cores of every dev row, averaged
         cores = [head(init_block_values(sites.block(row)), kv=False, apply_dropout=False,
+                      **support_args_of.get(row['key'], {}),
                       **kb_args_of.get(row['key'], {})).cores for row in rows]
         mean_core = {name: sum(c[name] for c in cores) / len(cores) for name in cores[0]} if cores else None
     unavailable = []
@@ -669,30 +804,77 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
         rotation = others[index_row + 1:] + others[:index_row + 1]
         other = next((o for o in rotation if o['site'] != row['site']), None)
         kb_args = kb_args_of.get(row['key'], {})
+        sup_args = support_args_of.get(row['key'], {})
         common = dict(adapter_id=adapter_id, init_block=block, basis_module=basis_module, apply_dropout=False)
         losses = {
             'base': site_loss(engine, head, site, kv=False, adapter=False, **common),
-            'joint': site_loss(engine, head, site, **common, **kb_args),
-            'kv_only': site_loss(engine, head, site, adapter=False, **common, **kb_args),
-            'adapter_only': site_loss(engine, head, site, kv=False, **common, **kb_args),
+            'joint': site_loss(engine, head, site, **common, **sup_args, **kb_args),
+            'kv_only': site_loss(engine, head, site, adapter=False, **common, **sup_args, **kb_args),
+            'adapter_only': site_loss(engine, head, site, kv=False, **common, **sup_args, **kb_args),
         }
+        if compressed_cap > 0:
+            full_site = sites.full_row(row)
+            # Unstripped N-token reference: zero adapter, direct full text state (0% compression).
+            from ..serve.native_grad import native_graph_gradient
+            zero_cores = {n: torch.zeros(head.config.rank * head.config.rank, device=next(head.parameters()).device)
+                          for n in head.config.targets}
+            from .compiled_site import compiled_block as _cblk, core_tensors as _ctens, init_block_values as _ibv
+            target_dev = getattr(engine, 'device', None) or next(head.parameters()).device
+            leaves_ov = {adapter_id: _ctens(engine, adapter_id, zero_cores, device=target_dev)}
+            if basis_module is not None:
+                leaves_ov[basis_module.basis_id] = basis_module.leaves_dict(device=target_dev)
+            full_body = {
+                'schema': 'natlang.native-gradient-request/1',
+                'native_identity': engine.native_identity,
+                'graph': full_site['graph'],
+                'invocation_adapters': {'turn': [{'id': adapter_id, 'scale': 1.0}]},
+                'adapter_gradient_precision': 'fp32',
+                'native_state_modes': {full_site['state_id']: 'same-base-adapter-state'},
+            }
+            with torch.no_grad():
+                losses['base_full'] = native_graph_gradient(
+                    engine, full_body, None,
+                    evaluation_callback=lambda loss, _g, _m: float(loss.detach()),
+                    adapter_leaves_override=leaves_ov,
+                    native_state_overrides={full_site['state_id']: _cblk(block, _ibv(block), target_dev)},
+                    evaluation_target_specs={'adapter': {'kind': 'adapter', 'id': adapter_id},
+                                             'state': {'kind': 'native-state', 'id': full_site['state_id']}},
+                )
+        else:
+            losses['base_full'] = losses['base']
         if mean_core is not None:
             losses['mean_core'] = site_loss(engine, head, site, kv=False, adapter=False, extra_cores=mean_core, **common)
         if other is not None:
             z_other, w_other = encoded[other['site']]
-            losses['shuffled_slots'] = site_loss(engine, head, site, z_slots=z_other, **common, **kb_args)
+            losses['shuffled_slots'] = site_loss(engine, head, site, z_slots=z_other, **common, **sup_args, **kb_args)
             losses['shuffled'] = site_loss(engine, head, site, z_slots=z_other, slot_weights=w_other, **common,
-                                           **kb_args_of.get(other['key'], {}))
+                                           **support_args_of.get(other['key'], {}), **kb_args_of.get(other['key'], {}))
         if kb_args:
             kb_other = next((o for o in rotation if o['key'] != row['key'] and o['key'] in kb
                              and kb[o['key']][0].shape[1] > 0 and peers[o['key']] != peers[row['key']]), None)
             if kb_other is None:
                 unavailable.append(row['key'])
             else:
-                losses['shuffled_kb'] = site_loss(engine, head, site, **common, **kb_args_of[kb_other['key']])
-        per_row.append({'key': row['key'], 'site': row['site'], 'split': row['split'],
-                        'source_kind': row.get('source_kind'), 'target_tokens': target_tokens(site),
-                        'kb_peers': sorted(peers.get(row['key'], ())), **losses})
+                losses['shuffled_kb'] = site_loss(engine, head, site, **common, **sup_args, **kb_args_of[kb_other['key']])
+        if sup_args:
+            sup_other = next((o for o in rotation if o['site'] != row['site'] and o['key'] in support_args_of), None)
+            if sup_other is not None:
+                losses['shuffled_support'] = site_loss(
+                    engine, head, site, **common, **support_args_of[sup_other['key']], **kb_args,
+                )
+        hdr_toks = int(site.get('header_tokens', len(block.token_ids)))
+        cmp_toks = int(site.get('compiled_header_tokens', hdr_toks))
+        p_full = int(site.get('prompt_tokens_full', hdr_toks))
+        p_cmp = int(site.get('prompt_tokens_compiled', cmp_toks))
+        per_row.append({
+            'key': row['key'], 'site': row['site'], 'split': row['split'],
+            'source_kind': row.get('source_kind'), 'target_tokens': target_tokens(site),
+            'header_tokens': hdr_toks, 'compiled_header_tokens': cmp_toks,
+            'prompt_tokens_full': p_full, 'prompt_tokens_compiled': p_cmp,
+            'kb_peers': sorted(peers.get(row['key'], ())),
+            'support_peers': sorted(support_peers.get(row['key'], ())),
+            **losses,
+        })
     head.train()
     if writer is not None:
         writer.train()
@@ -702,16 +884,42 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
         rows_ = [r for r in per_row if r.get(arm) is not None]
         return rows_, (sum(r[arm] - r['joint'] for r in rows_) / len(rows_) if rows_ else None)
 
+    mean_hdr = sum(r['header_tokens'] for r in per_row) / max(1, len(per_row))
+    mean_cmp = sum(r['compiled_header_tokens'] for r in per_row) / max(1, len(per_row))
+    mean_p_full = sum(r['prompt_tokens_full'] for r in per_row) / max(1, len(per_row))
+    mean_p_cmp = sum(r['prompt_tokens_compiled'] for r in per_row) / max(1, len(per_row))
+    hdr_saved = mean_hdr - mean_cmp
+    p_saved = mean_p_full - mean_p_cmp
+    recovery = None
+    if mean['base'] is not None and mean['base_full'] is not None and mean['joint'] is not None:
+        gap = mean['base'] - mean['base_full']
+        if gap > 1e-6:
+            recovery = (mean['base'] - mean['joint']) / gap
+
     out = {'step': step, 'rows': len(rows), 'mean_ce': mean,
            'mean_ce_by_source': {kind: _means(per_row, ABLATION_ARMS, [r for r in per_row if (r['source_kind'] or 'unknown') == kind])
                                  for kind in sorted({r['source_kind'] or 'unknown' for r in per_row})},
            'mean_ce_tokens': _token_means(per_row, ABLATION_ARMS),
            'base_minus_joint': None if mean['joint'] is None else mean['base'] - mean['joint'],
+           'base_full_minus_joint': (None if (mean['joint'] is None or mean['base_full'] is None)
+                                     else mean['base_full'] - mean['joint']),
+           'header_recovery_ratio': recovery,
+           'compression': {
+               'compressed_tokens_cap': compressed_cap,
+               'mean_header_tokens': round(mean_hdr, 2),
+               'mean_compiled_tokens': round(mean_cmp, 2),
+               'mean_header_tokens_saved': round(hdr_saved, 2),
+               'mean_header_compression_ratio': round(mean_hdr / max(1.0, mean_cmp), 4),
+               'mean_prompt_tokens_full': round(mean_p_full, 2),
+               'mean_prompt_tokens_compiled': round(mean_p_cmp, 2),
+               'mean_prompt_tokens_saved': round(p_saved, 2),
+               'mean_prompt_savings_pct': round(100.0 * p_saved / max(1.0, mean_p_full), 2),
+           },
            'z_site_mean_cos': mean_site_cosine(encoded),
            'kb_mean_sigma': (sum(kb_sigmas) / len(kb_sigmas)) if kb_sigmas else None,
            'kb_mean_precision': (sum(kb_precs) / len(kb_precs)) if kb_precs else None,
            'shuffled_kb_unavailable': unavailable}
-    for arm in ('shuffled', 'shuffled_slots', 'shuffled_kb', 'mean_core'):
+    for arm in ('shuffled', 'shuffled_slots', 'shuffled_kb', 'shuffled_support', 'mean_core'):
         rows_, delta = paired(arm)
         out[f'{arm}_minus_joint'] = delta
         out[f'joint_beats_{arm}'] = f"{sum(1 for r in rows_ if r['joint'] < r[arm])}/{len(rows_)}"
@@ -1055,7 +1263,6 @@ def train(args):
     engine = load_native_engine(str(args.checkpoint), base=str(args.base), device=args.device,
                                 dtype=getattr(torch, args.dtype), training_state=False)
     engine.store = TensorStore(run / 'store')
-    sites = Sites(engine, run, mask_context=args.mask_non_student_context)
     state_path = run / 'learner-state.pt'
     resumed = state_path.exists()
     saved = torch.load(state_path, map_location='cpu', weights_only=False) if resumed else None
@@ -1069,15 +1276,29 @@ def train(args):
             'use --tap-source state for run_t2 until LFM3 hidden-tap capture is added to Sites)'
         )
 
+    subspace_basis_path = getattr(args, 'subspace_basis', None)
+    loaded_subspace = None
+    if subspace_basis_path is not None:
+        from ..tune.low_dof import FactorSubspaceBasis
+        loaded_subspace = FactorSubspaceBasis.load(subspace_basis_path)
+
     kb_only = bool(getattr(args, 'kb_only', False))
+    support_traces_k = max(0, int(getattr(args, 'support_traces', 0) or 0))
     if saved is not None:
         config = CompiledSiteConfig.from_dict(saved['config'])
         adapter_id = saved['adapter_id']
         learn_basis = bool(saved.get('learn_basis', False))
         kb_only = bool(saved.get('kb_only', kb_only))
+        sites = Sites(engine, run, mask_context=args.mask_non_student_context,
+                      compressed_tokens=int(config.compressed_tokens))
     else:
+        compressed_k = max(0, int(getattr(args, 'compressed_tokens', 0) or 0))
+        sites = Sites(engine, run, mask_context=args.mask_non_student_context, compressed_tokens=compressed_k)
         targets = tuple(sorted(target_parameters(engine.shared_model)))
         use_var_kb = bool(getattr(args, 'variational_kb', True)) and bool(args.live_kb)
+        subspace_k = max(0, int(getattr(args, 'subspace_components', 0) or 0))
+        if subspace_k == 0 and loaded_subspace is not None:
+            subspace_k = int(loaded_subspace.num_components)
         config = CompiledSiteConfig(
             layout=tuple(state_layout(sites.block(train_rows[0]))),
             targets=targets,
@@ -1091,6 +1312,10 @@ def train(args):
             kb_kl_beta=float(getattr(args, 'kb_kl_beta', 1e-3)),
             kb_free_bits=float(getattr(args, 'kb_free_bits', 0.5)),
             kb_prior_sigma=float(getattr(args, 'kb_prior_sigma', 1.0)),
+            compressed_tokens=compressed_k,
+            subspace_components=subspace_k,
+            learn_subspace_components=bool(getattr(args, 'learn_subspace_components', True)),
+            support_conditioning=(support_traces_k > 0),
         )
         learn_basis = bool(args.learn_basis) and not kb_only
         adapter_id = None
@@ -1098,7 +1323,10 @@ def train(args):
     basis_module = None
     if learn_basis:
         init_factors = list(getattr(args, 'init_basis_factors', None) or ())
-        if init_factors and saved is None:
+        if loaded_subspace is not None and saved is None:
+            from .compiled_site import create_learned_compiler_basis_from_subspace
+            basis_module = create_learned_compiler_basis_from_subspace(engine, loaded_subspace, config.targets, config.rank)
+        elif init_factors and saved is None:
             from .compiled_site import create_learned_compiler_basis_from_factors
             basis_module = create_learned_compiler_basis_from_factors(engine, init_factors, config.targets, config.rank)
         else:
@@ -1118,12 +1346,15 @@ def train(args):
         raise ValueError('the run store lost its compiler adapter basis; this run cannot resume')
 
     head = CompiledSiteHead(config).to(args.device)
+    if loaded_subspace is not None and saved is None and int(config.subspace_components) > 0:
+        head.load_subspace_basis(loaded_subspace)
     writer = None
     writer_backend = getattr(args, 'writer_backend', 'pplx')
     warmstart_dir = getattr(args, 'warmstart_dir', None)
     if warmstart_dir is not None and writer_backend != 'pplx':
         raise ValueError('--warmstart-dir requires --writer-backend pplx (000000002 weights belong to pplx-embed-v2-late-0.6b)')
-    if args.live_kb:
+    need_writer = bool(args.live_kb) or (support_traces_k > 0)
+    if need_writer:
         if writer_backend == 'pplx':
             pplx_rev = getattr(args, 'pplx_revision', None)
             if not pplx_rev:
@@ -1253,13 +1484,13 @@ def train(args):
 
     # the writer's keys of the train pool: positives are filled by similarity from it (rebuilt on a resume from the
     # restored writer, refreshed every --kb-index-every steps)
-    index = KbIndex(engine, writer, train_rows) if writer is not None and args.kb_index_every > 0 else None
+    index = KbIndex(engine, writer, train_rows) if (writer is not None and args.live_kb and args.kb_index_every > 0) else None
     em_every = int(getattr(args, 'em_every', 0) or 0)
     em_start_arg = int(getattr(args, 'em_start_step', -1))
     em_start_step = max(int(args.warmup), 50) if em_start_arg < 0 else em_start_arg
     em_kb = None
     em_peer_clusters: list[list[dict]] = []
-    if writer is not None and em_every > 0:
+    if writer is not None and args.live_kb and em_every > 0:
         from .hkb_bridge import HeldAdmission, ScopedExperienceKB
         em_kb_path = getattr(args, 'em_kb', None) or (run / 'em-kb.sqlite')
         train_task_ids = frozenset(str(r['task_id']) for r in train_rows)
@@ -1292,7 +1523,8 @@ def train(args):
 
     seed_kb_slots = int(getattr(args, 'seed_kb_slots', 4) or 0)
     abl_args = dict(basis_module=basis_module, writer=writer, peer_pool=train_rows, seed=args.seed, index=index,
-                    k_pos=args.kb_pos, k_neg=args.kb_neg, seed_kb=seed_kb, seed_kb_slots=seed_kb_slots)
+                    k_pos=args.kb_pos, k_neg=args.kb_neg, seed_kb=seed_kb, seed_kb_slots=seed_kb_slots,
+                    k_support=support_traces_k)
     if step == 0 and not resumed and dev_rows:
         result = ablation(engine, head, sites, dev_rows, adapter_id, 0, dev_rows, **abl_args)
         abl.write(json.dumps(result) + '\n'); abl.flush()
@@ -1318,10 +1550,11 @@ def train(args):
             position += 1
         batch_sites = [sites.row(row) for row in batch_rows]
         scales = row_loss_scales([target_tokens(site) for site in batch_sites], args.loss_weighting, args.row_token_cap)
-        kb_warmup_active = kb_only or (writer is not None and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
-        skip_null_restraint = (not kb_only) and (writer is not None and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
+        kb_warmup_active = kb_only or (writer is not None and args.live_kb and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
+        skip_null_restraint = (not kb_only) and (writer is not None and args.live_kb and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
         use_var_kb = (
             writer is not None
+            and args.live_kb
             and bool(getattr(config, 'variational_kb', False))
             and bool(getattr(writer, 'variational', False))
         )
@@ -1330,8 +1563,13 @@ def train(args):
         kb_prec_vals: list[float] = []
         for row, site, row_scale in zip(batch_rows, batch_sites, scales):
             tokens += len(site['graph']['nodes'][0]['token_ids'])
+            sup_args = {}
+            if writer is not None and support_traces_k > 0:
+                sup_args = build_support_trace_slots(
+                    engine, writer, row, train_rows, k_support=support_traces_k, rng=rng,
+                )
             kb_args = {}
-            if writer is not None:
+            if writer is not None and args.live_kb:
                 null_step = False if skip_null_restraint else (rng.random() < args.null_kb_prob)
                 if use_var_kb:
                     from .live_kb_writer import build_live_kb_slots_variational
@@ -1371,7 +1609,7 @@ def train(args):
             # header position state residuals (state_out + H_val) cannot be bypassed by a global adapter shortcut.
             losses.append(site_loss(
                 engine, head, site, adapter_id=adapter_id, init_block=sites.block(row),
-                basis_module=basis_module, **kb_args,
+                basis_module=basis_module, **sup_args, **kb_args,
                 kv=True, adapter=(not kb_warmup_active), apply_dropout=(not kb_warmup_active),
                 backward=True, scale=row_scale,
             ))
@@ -1692,6 +1930,19 @@ def main(argv=None):
     t.add_argument('--clip', type=float, default=1.)
     t.add_argument('--rank', type=int, default=16)
     t.add_argument('--inner-rank', type=int, default=4)
+    t.add_argument('--compressed-tokens', type=int, default=0,
+                   help='Prompt-compression bottleneck: replace repeated N-token header with K<=N synthesized latent '
+                        'state tokens (0: legacy full-length residual with 0 token savings).')
+    t.add_argument('--subspace-components', type=int, default=0,
+                   help='Low-DOF subspace prediction: predict c in R^K over shared [K, r, r] component cores instead '
+                        'of raw per-target cores (0: legacy AdapterReader V2).')
+    t.add_argument('--subspace-basis', type=Path, default=None,
+                   help='Optional FactorSubspaceBasis directory (program_tune.py extract-basis) warm-starting both '
+                        'LearnedBankBasis and CompiledSiteHead subspace component cores.')
+    t.add_argument('--learn-subspace-components', action=argparse.BooleanOptionalAction, default=True,
+                   help='Train shared [K, r, r] subspace component cores jointly (--no-learn-subspace-components keeps donor PCA fixed).')
+    t.add_argument('--support-traces', type=int, default=0,
+                   help='Condition compiler on 1..K verified same-site support trace summaries (disjoint task & source_groups; 0: off).')
     t.add_argument('--kv-drop', type=float, default=0.1)
     t.add_argument('--adapter-drop', type=float, default=0.1)
     t.add_argument('--state-residual-scale', type=float, default=0.1,

@@ -1,0 +1,384 @@
+"""CPU unit tests for the prompt-compression bottleneck, low-DOF subspace head,
+support-trace conditioning, .nnt release donor loading, and general-training joint compiler hook."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from torch import nn
+
+from test_native_serving_adapters import engine_fixture
+from natlang_neuralese.compiler.compiled_site import (
+    CompiledSiteConfig,
+    CompiledSiteHead,
+    compile_release,
+    create_compiler_adapter,
+    create_learned_compiler_basis,
+    create_learned_compiler_basis_from_subspace,
+    effective_compressed_tokens,
+    init_block_values,
+    init_header_state,
+    items_graph,
+    make_compressed_stub_block,
+    site_loss,
+    state_layout,
+)
+from natlang_neuralese.compiler.general_train_hook import (
+    GeneralCompilerHook,
+    GeneralCompilerHookConfig,
+    detect_header_token_span,
+    splice_compressed_header_chain,
+)
+from natlang_neuralese.compiler.live_kb_writer import LiveExperienceWriter, _engine_embedding_weight
+from natlang_neuralese.compiler.run_t2 import Sites, ablation, build_support_trace_slots
+from natlang_neuralese.model.native_adapters import create_adapter, target_parameters
+from natlang_neuralese.tune.build import persist_artifacts
+from natlang_neuralese.tune.low_dof import FactorSubspaceBasis, _load_factor_dir, extract_factor_basis
+
+LONG_HEADER = 't20 t21 t22 t23 t24 t25'
+OTHER_HEADER = 't26 t27 t28 t29 t30 t31'
+
+
+def _call(header: str = LONG_HEADER):
+    return [{'role': 'system', 'content': 't10 t11'}, {'role': 'user', 'content': 't12 ' + header + ' t13'}]
+
+
+def test_prompt_compression_bottleneck_replaces_header_tokens_and_exports_compact_release(tmp_path: Path):
+    engine = engine_fixture(tmp_path, 'lfm', service_template=True)
+    init_state = init_header_state(engine, _call(), [], LONG_HEADER)
+    init_block = engine.store.get_native_state(init_state).block
+    n_hdr = len(init_block.token_ids)
+    assert n_hdr >= 4
+
+    k_cap = 2
+    assert effective_compressed_tokens(init_block, k_cap) == k_cap
+    assert effective_compressed_tokens(init_block, n_hdr + 10) == n_hdr  # never expands short headers
+
+    stub_block = make_compressed_stub_block(init_block, k_cap)
+    assert len(stub_block.token_ids) == k_cap
+    assert float(stub_block.embeddings.abs().sum()) == 0.0
+    for layer in stub_block.layers:
+        for f in ('gated_inputs', 'raw_k', 'v'):
+            if f in layer:
+                assert layer[f].shape[0] == k_cap
+                assert float(layer[f].abs().sum()) == 0.0
+    stub_id = engine.store.put_native_state(stub_block).id
+
+    comp_graph = items_graph(
+        engine, [('tok', 4), ('block', stub_id), ('tok', 5)], [('tok', 8), ('tok', 9)],
+        stub_id, k_cap, graph_id='cmp', source_groups=['g'],
+    )
+    site = {'graph': comp_graph, 'state_id': stub_id, 'stub_block': stub_block}
+
+    targets = tuple(sorted(target_parameters(engine.shared_model)))
+    config = CompiledSiteConfig(
+        layout=tuple(state_layout(init_block)), targets=targets, rank=2, num_slots=4,
+        value_dim=16, key_dim=8, num_heads=2, compressed_tokens=k_cap,
+    )
+    assert CompiledSiteConfig.from_dict(config.to_dict()) == config
+    torch.manual_seed(0)
+    head = CompiledSiteHead(config)
+    adapter = create_compiler_adapter(engine, targets, 2)
+
+    # Step 0: joint == base_stripped (zero-initialized state_out & core_out)
+    base_stripped = site_loss(engine, head, site, adapter_id=adapter, init_block=init_block, kv=False, adapter=False)
+    joint0 = site_loss(engine, head, site, adapter_id=adapter, init_block=init_block)
+    assert joint0 == pytest.approx(base_stripped, rel=1e-6, abs=1e-7)
+
+    # Train: loss drops and gradients reach compressed_queries, state_out, core_out, and HeaderEncoder
+    opt = torch.optim.Adam(head.parameters(), lr=1e-2)
+    losses = []
+    for _ in range(6):
+        opt.zero_grad()
+        losses.append(site_loss(engine, head, site, adapter_id=adapter, init_block=init_block, backward=True))
+        opt.step()
+    assert losses[-1] < losses[0]
+    assert head.compressed_queries.grad is not None and float(head.compressed_queries.grad.abs().sum()) > 0
+    assert sum(float(p.grad.abs().sum()) for p in head.encoder.parameters() if p.grad is not None) > 0
+
+    # Release writes the compact K-token .nzs state and reproduces exact trained loss when served!
+    head.eval()
+    trained = site_loss(engine, head, site, adapter_id=adapter, init_block=init_block)
+    rel = compile_release(
+        engine, head, adapter_id=adapter, init_block=init_block, out=tmp_path / 'rel_cmp',
+        site_id='s-cmp', provenance={},
+    )
+    assert rel['compression']['header_tokens'] == n_hdr
+    assert rel['compression']['compiled_tokens'] == k_cap
+    assert rel['compression']['header_tokens_saved'] == n_hdr - k_cap
+    assert rel['compression']['header_compression_ratio'] == pytest.approx(n_hdr / k_cap, rel=1e-3)
+
+    released_state = rel['softStates']['soft:instructions']['state']
+    released_art = rel['artifacts'][0]['artifact']
+    stored = engine.store.get_native_state(released_state).block
+    assert len(stored.token_ids) == k_cap
+
+    from natlang_neuralese.serve.native_grad import native_graph_gradient
+    served_graph = json.loads(json.dumps(comp_graph).replace(stub_id, released_state))
+    body = {
+        'schema': 'natlang.native-gradient-request/1', 'native_identity': engine.native_identity,
+        'graph': served_graph, 'invocation_adapters': {'turn': [{'id': released_art, 'scale': 1.0}]},
+        'adapter_gradient_precision': 'fp32',
+        'native_state_modes': {released_state: 'same-base-adapter-state'},
+    }
+    served = native_graph_gradient(
+        engine, body, None,
+        evaluation_callback=lambda loss, _g, _m: float(loss.detach()),
+        evaluation_target_specs={'s': {'kind': 'native-state', 'id': released_state}},
+    )
+    assert served == pytest.approx(trained, rel=1e-5, abs=1e-6)
+
+
+def test_low_dof_subspace_prediction_and_tune_release_donor_loading(tmp_path: Path):
+    engine = engine_fixture(tmp_path, 'lfm', service_template=True)
+    init_state = init_header_state(engine, _call(), [], LONG_HEADER)
+    init_block = engine.store.get_native_state(init_state).block
+    targets = tuple(sorted(target_parameters(engine.shared_model)))
+
+    # Build a synthetic program_tune.py .nnt release directory and verify low_dof._load_factor_dir loads it!
+    from natlang_neuralese.model.native_artifact import NativeTensorArtifact
+    free_rec = create_adapter(engine, {'kind': 'free-lora', 'rank': 2, 'alpha': 4.0, 'parameter_names': list(targets)})
+    # Re-put with non-zero lora_B so content-addressed .nnt hash matches and SVD has non-trivial directions
+    new_tensors = {
+        k: (torch.randn_like(t) * 0.1 if k.startswith('lora_B.') else t.clone())
+        for k, t in free_rec.artifact.tensors.items()
+    }
+    stored_rec = engine.store.put_native_tensor_artifact(NativeTensorArtifact(
+        free_rec.artifact.kind, free_rec.artifact.native_identity, new_tensors,
+        free_rec.artifact.source_artifact_id, free_rec.artifact.provenance,
+    ))
+    rel_dir = tmp_path / 'donor_release'
+    persist_artifacts(engine, [stored_rec.id], rel_dir / 'artifacts', rel_dir / 'states')
+    (rel_dir / 'result.json').write_text(json.dumps({
+        'schema': 'natlang.tune.build-result/1',
+        'artifacts': [{'artifact': stored_rec.id, 'node': 'tree:'}],
+    }))
+
+    entries, meta = _load_factor_dir(rel_dir)
+    assert meta['source'] == 'tune-release'
+    assert len(entries) == len(targets)
+
+    basis = extract_factor_basis([str(rel_dir)], max_rank=2, max_components=4, include_family_slices=False)
+    basis_dir = tmp_path / 'subspace_basis'
+    basis.save(basis_dir)
+
+    learned_basis = create_learned_compiler_basis_from_subspace(engine, basis_dir, targets, rank=2)
+    stub = make_compressed_stub_block(init_block, 2)
+    stub_id = engine.store.put_native_state(stub).id
+    graph = items_graph(
+        engine, [('tok', 4), ('block', stub_id), ('tok', 5)], [('tok', 8), ('tok', 9)],
+        stub_id, 2, graph_id='sub', source_groups=['g'],
+    )
+    site = {'graph': graph, 'state_id': stub_id, 'stub_block': stub}
+
+    # Test BOTH trainable and frozen subspace components
+    for learn_comp in (True, False):
+        cfg = CompiledSiteConfig(
+            layout=tuple(state_layout(init_block)), targets=targets, rank=2, num_slots=4,
+            value_dim=16, key_dim=8, num_heads=2, compressed_tokens=2,
+            subspace_components=basis.num_components, learn_subspace_components=learn_comp,
+        )
+        head = CompiledSiteHead(cfg)
+        loaded = head.load_subspace_basis(basis_dir)
+        assert loaded == len(targets)
+        out0 = head(init_block_values(init_block))
+        assert out0.subspace_coeffs is not None and out0.subspace_coeffs.shape == (basis.num_components,)
+        assert float(out0.subspace_coeffs.abs().max()) == 0.0
+        assert all(float(c.abs().max()) == 0.0 for c in out0.cores.values())
+
+        opt = torch.optim.Adam(head.parameters(), lr=1e-2)
+        losses = []
+        for _ in range(4):
+            opt.zero_grad()
+            losses.append(site_loss(
+                engine, head, site, adapter_id=learned_basis.adapter_id, init_block=init_block,
+                basis_module=learned_basis, backward=True,
+            ))
+            opt.step()
+        assert losses[-1] < losses[0]
+        assert head.coeff_out.weight.grad is not None and float(head.coeff_out.weight.grad.abs().sum()) > 0
+        if learn_comp:
+            assert head.subspace_components is not None
+        else:
+            assert head.subspace_components is None
+
+
+def test_support_trace_conditioning_and_ablation_compression_metrics(tmp_path: Path):
+    engine = engine_fixture(tmp_path, 'lfm', service_template=True)
+    run_dir = tmp_path / 'run'
+    run_dir.mkdir()
+    sites = Sites(engine, run_dir, compressed_tokens=2)
+
+    # Two distinct sites, 3 calls each on disjoint tasks & source_groups
+    rows = []
+    for s_idx, hdr in enumerate((LONG_HEADER, OTHER_HEADER)):
+        for i in range(3):
+            rows.append({
+                'key': f's{s_idx}_k{i}', 'site': f'site_{s_idx}', 'split': 'dev-seen' if i == 2 else 'train',
+                'source_kind': 'rollout', 'task_id': f'task_{s_idx}_{i}', 'family': f'fam_{s_idx}',
+                'source_groups': [f'sg_{s_idx}_{i}'], 'header': hdr, 'scope_header': hdr, 'body_header': '',
+                'messages': _call(hdr), 'tools': [], 'target': {'role': 'assistant', 'content': f't{8 + s_idx}'},
+                'experience_text': f't{30 + s_idx} t{40 + i}',
+            })
+    train_rows = [r for r in rows if r['split'] == 'train']
+    dev_rows = [r for r in rows if r['split'] != 'train']
+
+    # Verify Sites builds compressed graphs with exact token accounting
+    site_obj = sites.row(train_rows[0])
+    assert site_obj['header_tokens'] > site_obj['compiled_header_tokens'] == 2
+    assert site_obj['prompt_tokens_full'] > site_obj['prompt_tokens_compiled']
+
+    block = sites.block(train_rows[0])
+    targets = tuple(sorted(target_parameters(engine.shared_model)))
+    cfg = CompiledSiteConfig(
+        layout=tuple(state_layout(block)), targets=targets, rank=2, num_slots=4,
+        value_dim=16, key_dim=8, num_heads=2, compressed_tokens=2,
+        subspace_components=4, support_conditioning=True,
+    )
+    torch.manual_seed(2)
+    head = CompiledSiteHead(cfg)
+    writer = LiveExperienceWriter(
+        int(_engine_embedding_weight(engine).shape[-1]), value_dim=16, key_dim=8, num_heads=2, hidden_dim=16,
+    )
+    basis = create_learned_compiler_basis(engine, targets, rank=2)
+
+    # Verify build_support_trace_slots enforces disjoint task & source_groups
+    chosen: list[str] = []
+    sup = build_support_trace_slots(engine, writer, dev_rows[0], train_rows, k_support=2, chosen=chosen)
+    assert len(chosen) == 2
+    assert set(chosen) == {'s0_k0', 's0_k1'}
+    assert sup['z_support'].shape == (1, 2, 16)
+
+    # One backward step verifies gradient reaches support_type_emb and writer
+    opt = torch.optim.Adam(list(head.parameters()) + list(writer.parameters()), lr=1e-2)
+    for _ in range(3):
+        opt.zero_grad()
+        sup_step = build_support_trace_slots(engine, writer, dev_rows[0], train_rows, k_support=2)
+        site_loss(
+            engine, head, sites.row(dev_rows[0]), adapter_id=basis.adapter_id, init_block=block,
+            basis_module=basis, **sup_step, backward=True,
+        )
+        opt.step()
+    assert head.support_type_emb.grad is not None and float(head.support_type_emb.grad.abs().sum()) > 0
+    assert sum(float(p.grad.abs().sum()) for p in writer.parameters() if p.grad is not None) > 0
+
+    # Run ablation: verifies base_full, base (stripped), shuffled_support, and compression metrics!
+    res = ablation(
+        engine, head, sites, dev_rows, basis.adapter_id, step=3, others=dev_rows,
+        basis_module=basis, writer=writer, peer_pool=train_rows, seed=0, k_pos=1, k_neg=1, k_support=2,
+    )
+    assert res['mean_ce']['base_full'] is not None
+    assert res['mean_ce']['base'] is not None
+    assert res['mean_ce']['shuffled_support'] is not None
+    assert res['compression']['compressed_tokens_cap'] == 2
+    assert res['compression']['mean_header_tokens'] > res['compression']['mean_compiled_tokens'] == 2.0
+    assert res['compression']['mean_header_tokens_saved'] > 0
+    assert res['compression']['mean_header_compression_ratio'] > 1.0
+    assert res['compression']['mean_prompt_savings_pct'] > 0.0
+
+
+class _TinyWordTokenizer:
+    """Whitespace word tokenizer for fast CPU testing of GeneralCompilerHook."""
+
+    def __init__(self, words: list[str]):
+        self.vocab = list(dict.fromkeys(words))
+        self._id = {w: i for i, w in enumerate(self.vocab)}
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [self._id[w] for w in text.split(' ') if w in self._id]
+
+    def decode(self, ids) -> str:
+        return ' '.join(self.vocab[int(i)] for i in ids)
+
+
+class _TinyCausalLM(nn.Module):
+    """Minimal causal LM exposing get_input_embeddings(), model(inputs_embeds=...), and lm_head."""
+
+    def __init__(self, vocab_size: int, hidden_dim: int):
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, hidden_dim)
+        self.proj = nn.Linear(hidden_dim, hidden_dim)
+        self.lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+        self.config = SimpleNamespace(hidden_size=hidden_dim)
+
+    def get_input_embeddings(self):
+        return self.embed
+
+    def model(self, inputs_embeds: torch.Tensor, use_cache: bool = False):
+        # Causal prefix mixing so downstream target positions genuinely read compressed header tokens.
+        seq_len = inputs_embeds.shape[1]
+        weights = torch.tril(torch.ones((seq_len, seq_len), device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+        mixed = torch.matmul(weights, inputs_embeds)
+        h = torch.tanh(self.proj(mixed))
+        return SimpleNamespace(last_hidden_state=h)
+
+
+def test_general_training_joint_compiler_hook_compresses_and_co_adapts(tmp_path: Path):
+    prompt_text = (
+        'sys_tok0 sys_tok1 '
+        'You are inside this call: f(x): string Instructions: rule1 rule2 rule3 rule4 rule5 rule6 rule7 rule8 '
+        '\n\nIn eval you can use x input_val'
+    )
+    tok = _TinyWordTokenizer(prompt_text.split(' ') + ['ans0', 'ans1'])
+    prompt_ids = tok.encode(prompt_text)
+    target_ids = tok.encode('ans0 ans1')
+    full_ids = np.asarray(prompt_ids + target_ids, dtype=np.int32)
+
+    span = detect_header_token_span(full_ids, tok, min_header_tokens=4)
+    assert span is not None
+    start, end = span
+    assert end - start >= 8
+    assert end <= len(prompt_ids)
+
+    chain = {
+        'ids': full_ids,
+        'segs': [(len(prompt_ids), len(target_ids), {'sample': np.asarray(target_ids, dtype=np.int32)})],
+        'imports': [], 'sources': {}, 'task': 't1', 'round': 'rl:1',
+    }
+    model = _TinyCausalLM(len(tok.vocab), hidden_dim=16)
+
+    # Verify site_drop_prob=1.0 leaves all chains uncompiled; site_drop_prob=0.0 compiles them
+    hook_drop = GeneralCompilerHook(
+        GeneralCompilerHookConfig(hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+                                  subspace_components=4, site_drop_prob=1.0, min_header_tokens=4),
+        tok, device='cpu', seed=0,
+    )
+    uncomp, comp, counts = hook_drop.partition_step_chains([chain])
+    assert len(uncomp) == 1 and len(comp) == 0 and counts['site_dropped'] == 1
+
+    hook = GeneralCompilerHook(
+        GeneralCompilerHookConfig(hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+                                  subspace_components=4, site_drop_prob=0.0, min_header_tokens=4, lr=1e-2),
+        tok, device='cpu', seed=0,
+    )
+    uncomp, comp, counts = hook.partition_step_chains([chain])
+    assert len(uncomp) == 0 and len(comp) == 1 and counts['compiled'] == 1
+
+    # Jointly optimize BOTH model weights and GeneralPromptBottleneck across 5 steps!
+    model_opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    nlls = []
+    for _ in range(5):
+        model_opt.zero_grad()
+        nll, tok_count, summary = hook.backward_compiled_items(model, comp, denominator=float(len(target_ids)))
+        assert summary['tokens_saved'] > 0
+        assert summary['mean_compression_ratio'] > 1.0
+        assert tok_count < len(full_ids)
+        assert model.proj.weight.grad is not None and float(model.proj.weight.grad.abs().sum()) > 0
+        assert float(hook.module.out_proj.weight.grad.abs().sum()) > 0
+        model_opt.step()
+        hook.step_optimizer(lr_scale=1.0, clip=1.0)
+        nlls.append(nll)
+    assert nlls[-1] < nlls[0]
+
+    # Save / load round-trip
+    ckpt = tmp_path / 'compiler-hook-state.pt'
+    hook.save(ckpt, step=5)
+    hook2 = GeneralCompilerHook(hook.config, tok, device='cpu', seed=99)
+    assert hook2.load(ckpt) == 5
+    for p1, p2 in zip(hook.module.parameters(), hook2.module.parameters()):
+        assert torch.equal(p1, p2)

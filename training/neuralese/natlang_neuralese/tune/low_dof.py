@@ -82,7 +82,13 @@ class FactorSubspaceBasis:
 
 
 def _load_factor_dir(factor_dir: str | Path) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor, float]], dict]:
+    """Load Mode-P LoRA factors from EITHER:
+    1. A GRPO/SFT factor export dir (``policy_manifest.json`` + ``adapter_factors_fp32.safetensors``), OR
+    2. A ``program_tune.py`` release dir (``result.json`` + ``artifacts/*.nnt``, ``natlang.tune.build-result/1``).
+    """
     path = Path(factor_dir)
+    if not (path / 'policy_manifest.json').is_file() and (path / 'result.json').is_file():
+        return _load_tune_release_dir(path)
     manifest = json.loads((path / 'policy_manifest.json').read_text(encoding='utf-8'))
     raw = load_file(str(path / 'adapter_factors_fp32.safetensors'))
     scales = manifest.get('scales') or {}
@@ -106,6 +112,35 @@ def _load_factor_dir(factor_dir: str | Path) -> tuple[dict[str, tuple[torch.Tens
     if not entries:
         raise ValueError(f'{path}: no lora_B.*/lora_A.* tensors found')
     return entries, manifest
+
+
+def _load_tune_release_dir(release_dir: Path) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor, float]], dict]:
+    """Load free-LoRA factors from a ``program_tune.py`` ``fit/release`` directory (``.nnt`` artifacts)."""
+    from .stack_export import load_artifacts
+
+    result = json.loads((release_dir / 'result.json').read_text(encoding='utf-8'))
+    artifacts = load_artifacts(release_dir / 'artifacts')
+    entries: dict[str, tuple[torch.Tensor, torch.Tensor, float]] = {}
+    for item in result.get('artifacts') or ():
+        ident = item.get('artifact')
+        record = artifacts.get(ident)
+        if record is None or record.kind != 'adapter-coefficients':
+            continue
+        spec = record.provenance.get('adapter_spec') or {}
+        if spec.get('kind') != 'free-lora':
+            raise ValueError(f'{release_dir}: artifact {ident} has unsupported kind {spec.get("kind")!r} (need free-lora)')
+        alpha = float(spec.get('alpha', 1.0))
+        for name in spec.get('parameter_names') or ():
+            b = record.tensors[f'lora_B.{name}'].detach().float().cpu()
+            a = record.tensors[f'lora_A.{name}'].detach().float().cpu()
+            if not (torch.isfinite(b).all() and torch.isfinite(a).all()):
+                raise ValueError(f'{release_dir}: non-finite factor tensor in {name}')
+            scale = alpha / max(1.0, float(a.shape[0]))
+            bare = name.removeprefix('port.hf.')
+            entries[bare] = (b, a, scale)
+    if not entries:
+        raise ValueError(f'{release_dir}: no free-lora adapter-coefficients found in release artifacts')
+    return entries, {'schema': result.get('schema'), 'release_dir': str(release_dir), 'source': 'tune-release'}
 
 
 def _orthonormal_span(matrices: list[torch.Tensor], max_rank: int) -> torch.Tensor:

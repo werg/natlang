@@ -1,0 +1,383 @@
+"""General-training joint compiler hook for ``exp0_sft.py`` / Expert Iteration.
+
+Allows the prompt-compression compiler to train **jointly** alongside the live LFM3 LoRA backbone on the full
+general SFT / Expert Iteration chain stream (instead of a tiny offline slice against a frozen base), with
+configurable ``site_drop_prob`` so the base model stays 100% fluent on both compiled (compressed) and raw
+unstripped prompts.
+
+Mechanism:
+  1. ``detect_header_token_span(token_ids, tokenizer)`` locates the exact token span ``(start, end)`` of the
+     repeated Natlang call-site header (``You are inside this call: ...\n\nInstructions:\n...``) inside any
+     rendered SFT chain prompt.
+  2. With probability ``1 - site_drop_prob``, ``GeneralPromptBottleneck`` compresses those ``N = end - start``
+     header token embeddings (+ optional same-site support-trace summary embeddings) into ``K = min(compressed_tokens, N)``
+     latent prompt-replacement embeddings AND a low-DOF subspace coefficient vector ``c in R^k``, replacing the
+     ``N`` header positions in ``inputs_embeds`` (saving ``N - K`` tokens per call!) and shifting downstream target
+     positions by ``-(N - K)``.
+  3. Gradients from the target NLL flow jointly into BOTH ``GeneralPromptBottleneck`` (FP32) AND the live LFM3
+     LoRA backbone, co-adapting the decoder to read compact compiled headers natively.
+  4. With probability ``site_drop_prob``, the chain stays in the normal unstripped SFT batch unchanged.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import random
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from .compiled_site import HEADER_OPEN, HEADER_STOPS
+
+HOOK_SCHEMA = 'natlang.compiler.general-train-hook/1'
+
+
+def detect_header_token_span(
+    token_ids: Sequence[int] | np.ndarray,
+    tokenizer: Any,
+    *,
+    min_header_tokens: int = 8,
+    search_limit: int = 4096,
+) -> tuple[int, int] | None:
+    """Locate ``(start_tok, end_tok)`` of ``You are inside this call: ...`` up to ``HEADER_STOPS`` in ``token_ids``.
+
+    Uses fast sub-sequence matching on encoded markers (no per-token decode loop), falling back to offset-mapping
+    decoding when BPE boundary merging shifts the marker tokens. Returns ``None`` if absent or shorter than
+    ``min_header_tokens``."""
+    ids = [int(x) for x in token_ids[: int(search_limit)]]
+    if len(ids) < int(min_header_tokens):
+        return None
+
+    def _find_subseq(haystack: list[int], needle: list[int], start: int = 0) -> int:
+        if not needle or len(needle) > len(haystack) - start:
+            return -1
+        first = needle[0]
+        m = len(needle)
+        for i in range(start, len(haystack) - m + 1):
+            if haystack[i] == first and haystack[i : i + m] == needle:
+                return i
+        return -1
+
+    # Try direct token-ID match first (O(N), zero string decode overhead).
+    if hasattr(tokenizer, 'encode'):
+        open_ids = tokenizer.encode(HEADER_OPEN, add_special_tokens=False)
+        pos = _find_subseq(ids, open_ids, 0)
+        if pos >= 0:
+            stop_positions = []
+            for stop in HEADER_STOPS:
+                s_ids = tokenizer.encode(stop, add_special_tokens=False)
+                sp = _find_subseq(ids, s_ids, pos + len(open_ids))
+                if sp > pos:
+                    stop_positions.append(sp)
+            if stop_positions:
+                end = min(stop_positions)
+                if end - pos >= int(min_header_tokens):
+                    return pos, end
+
+    # Fallback: decode once and map character span back to token indices.
+    if not hasattr(tokenizer, 'decode'):
+        return None
+    full_text = tokenizer.decode(ids)
+    if HEADER_OPEN not in full_text:
+        return None
+    c_start = full_text.index(HEADER_OPEN)
+    c_stops = [full_text.find(s, c_start) for s in HEADER_STOPS]
+    c_stops = [s for s in c_stops if s > c_start]
+    if not c_stops:
+        return None
+    c_end = min(c_stops)
+    # Locate token boundaries by cumulative decoded length.
+    acc = 0
+    t_start = None
+    t_end = None
+    for idx, tid in enumerate(ids):
+        piece = tokenizer.decode([tid])
+        next_acc = acc + len(piece)
+        if t_start is None and next_acc > c_start:
+            t_start = idx
+        if t_start is not None and next_acc >= c_end:
+            t_end = idx + 1
+            break
+        acc = next_acc
+    if t_start is None or t_end is None or (t_end - t_start) < int(min_header_tokens):
+        return None
+    return int(t_start), int(t_end)
+
+
+@dataclass(frozen=True)
+class GeneralCompilerHookConfig:
+    hidden_dim: int
+    compressed_tokens: int = 16
+    num_slots: int = 16
+    value_dim: int = 256
+    num_heads: int = 4
+    subspace_components: int = 16
+    site_drop_prob: float = 0.25
+    min_header_tokens: int = 24
+    lr: float = 2e-4
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'hidden_dim': int(self.hidden_dim),
+            'compressed_tokens': int(self.compressed_tokens),
+            'num_slots': int(self.num_slots),
+            'value_dim': int(self.value_dim),
+            'num_heads': int(self.num_heads),
+            'subspace_components': int(self.subspace_components),
+            'site_drop_prob': float(self.site_drop_prob),
+            'min_header_tokens': int(self.min_header_tokens),
+            'lr': float(self.lr),
+        }
+
+
+class GeneralPromptBottleneck(nn.Module):
+    """Lightweight FP32 prompt-compression bottleneck for joint training inside general SFT / EI loops.
+
+    Compresses an ``N``-token header embedding span ``[1, N, D]`` (+ optional ``[1, M_sup, D]`` support-trace
+    embeddings) into ``K_eff = min(compressed_tokens, N)`` latent prompt-replacement embeddings ``[1, K_eff, D]``
+    and a low-DOF subspace coefficient vector ``c in R^k``."""
+
+    def __init__(self, cfg: GeneralCompilerHookConfig):
+        super().__init__()
+        self.config = cfg
+        d_in = int(cfg.hidden_dim)
+        d = int(cfg.value_dim)
+        k_tok = max(1, int(cfg.compressed_tokens))
+        m_slots = max(1, int(cfg.num_slots))
+        h = max(1, int(cfg.num_heads))
+        if d % h != 0:
+            raise ValueError(f'value_dim ({d}) must be divisible by num_heads ({h})')
+
+        self.in_norm = nn.LayerNorm(d_in)
+        self.in_proj = nn.Linear(d_in, d)
+        self.slot_queries = nn.Parameter(torch.randn(1, m_slots, d) * 0.02)
+        self.enc_attn = nn.MultiheadAttention(d, h, batch_first=True)
+        self.enc_norm = nn.LayerNorm(d)
+        self.enc_ffn = nn.Sequential(nn.Linear(d, d * 2), nn.SiLU(), nn.Linear(d * 2, d))
+
+        self.compressed_queries = nn.Parameter(torch.randn(1, k_tok, d) * 0.02)
+        self.dec_attn = nn.MultiheadAttention(d, h, batch_first=True)
+        self.dec_norm = nn.LayerNorm(d)
+        self.out_proj = nn.Linear(d, d_in)
+        # Small init keeps initial replacement embeddings well-conditioned while giving non-zero step-0 gradient.
+        nn.init.normal_(self.out_proj.weight, std=0.02 / math.sqrt(d))
+        nn.init.zeros_(self.out_proj.bias)
+
+        self.subspace_k = max(0, int(cfg.subspace_components))
+        if self.subspace_k > 0:
+            self.coeff_head = nn.Linear(d, self.subspace_k)
+            nn.init.zeros_(self.coeff_head.weight)
+            nn.init.zeros_(self.coeff_head.bias)
+        else:
+            self.coeff_head = None
+        self.float()
+
+    def forward(
+        self,
+        header_embeds: torch.Tensor,
+        *,
+        support_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compress ``header_embeds`` ``[1, N, D]`` -> ``(compressed [1, K_eff, D], coeffs [K_sub] | None)``."""
+        orig_dtype = header_embeds.dtype
+        n_src = int(header_embeds.shape[1])
+        k_eff = max(1, min(int(self.config.compressed_tokens), n_src))
+        x = self.in_proj(self.in_norm(header_embeds.float()))
+        if support_embeds is not None and support_embeds.shape[1] > 0:
+            sup = self.in_proj(self.in_norm(support_embeds.to(device=x.device, dtype=torch.float32)))
+            x = torch.cat([x, sup], dim=1)
+        q = self.slot_queries.to(device=x.device, dtype=torch.float32)
+        slots, _ = self.enc_attn(q, x, x, need_weights=False)
+        slots = slots + q
+        slots = slots + self.enc_ffn(self.enc_norm(slots))
+
+        cq = self.compressed_queries[:, :k_eff, :].to(device=x.device, dtype=torch.float32)
+        dec, _ = self.dec_attn(cq, slots, slots, need_weights=False)
+        dec = self.dec_norm(dec + cq)
+        compressed = self.out_proj(dec).to(dtype=orig_dtype)
+
+        coeffs = None
+        if self.coeff_head is not None:
+            coeffs = torch.tanh(self.coeff_head(slots.mean(dim=1)[0]))
+        return compressed, coeffs
+
+
+def splice_compressed_header_chain(
+    embeds: torch.Tensor,
+    positions: torch.Tensor,
+    header_span: tuple[int, int],
+    bottleneck: GeneralPromptBottleneck,
+    *,
+    support_embeds: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, float]]:
+    """Replace ``embeds[start:end]`` (``N`` tokens) with ``K_eff`` compressed embeddings and shift ``positions``.
+
+    Returns ``(new_embeds [L', D], shifted_positions, subspace_coeffs, metrics)``. Raises ``ValueError`` if any
+    supervised target position falls inside or before the header span."""
+    start, end = int(header_span[0]), int(header_span[1])
+    n_hdr = end - start
+    if n_hdr <= 0 or start < 0 or end > int(embeds.shape[0]):
+        raise ValueError(f'Invalid header span {header_span} for sequence length {int(embeds.shape[0])}')
+    if positions.numel() > 0 and int(positions.min().item()) < end - 1:
+        raise ValueError(f'Supervised target position {int(positions.min().item())} precedes header end {end}')
+
+    hdr_in = embeds[start:end].unsqueeze(0)
+    compressed, coeffs = bottleneck(hdr_in, support_embeds=support_embeds)
+    k_eff = int(compressed.shape[1])
+    saved = n_hdr - k_eff
+    new_embeds = torch.cat([embeds[:start], compressed[0], embeds[end:]], dim=0)
+    shifted_positions = positions - int(saved)
+    metrics = {
+        'header_tokens': float(n_hdr),
+        'compiled_tokens': float(k_eff),
+        'tokens_saved': float(saved),
+        'compression_ratio': float(n_hdr) / float(max(1, k_eff)),
+    }
+    return new_embeds, shifted_positions, coeffs, metrics
+
+
+class GeneralCompilerHook:
+    """Drop-in opt-in general-training compiler hook for ``exp0_sft.py``.
+
+    Partitions a step's ``step_chains`` into:
+      - ``passthrough_chains``: chains without a site header OR dropped via ``site_drop_prob`` (trained normally).
+      - ``compiled_items``: ``[(chain, header_span)]`` trained jointly via ``step_backward`` on compressed
+        ``inputs_embeds``, sending gradients into BOTH ``GeneralPromptBottleneck`` and the live LFM3 LoRA.
+    """
+
+    def __init__(self, cfg: GeneralCompilerHookConfig, tokenizer: Any, *, device: str | torch.device = 'cpu', seed: int = 0):
+        self.config = cfg
+        self.tokenizer = tokenizer
+        self.device = torch.device(device)
+        self.rng = random.Random(int(seed))
+        self.module = GeneralPromptBottleneck(cfg).to(self.device)
+        self.optimizer = torch.optim.AdamW(self.module.parameters(), lr=float(cfg.lr), betas=(0.9, 0.95), weight_decay=0.01)
+        self._span_cache: dict[int, tuple[int, int] | None] = {}
+
+    def header_span_of(self, chain: Mapping[str, Any]) -> tuple[int, int] | None:
+        key = id(chain)
+        if key not in self._span_cache:
+            ids = chain.get('ids')
+            if ids is None or chain.get('imports'):
+                span = None
+            else:
+                span = detect_header_token_span(ids, self.tokenizer, min_header_tokens=self.config.min_header_tokens)
+                # Ensure every target segment starts strictly after the header span.
+                if span is not None:
+                    first_seg = min((int(s) for s, _, _ in chain.get('segs') or ()), default=0)
+                    if first_seg <= span[1]:
+                        span = None
+            self._span_cache[key] = span
+        return self._span_cache[key]
+
+    def partition_step_chains(
+        self,
+        chains: Sequence[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], tuple[int, int]]], dict[str, int]]:
+        """Split ``chains`` into ``(uncompiled_chains, compiled_items, counts)`` applying ``site_drop_prob``."""
+        uncompiled: list[dict[str, Any]] = []
+        compiled: list[tuple[dict[str, Any], tuple[int, int]]] = []
+        counts = {'no_header': 0, 'site_dropped': 0, 'compiled': 0}
+        for ch in chains:
+            span = self.header_span_of(ch)
+            if span is None:
+                counts['no_header'] += 1
+                uncompiled.append(ch)
+                continue
+            if self.rng.random() < float(self.config.site_drop_prob):
+                counts['site_dropped'] += 1
+                uncompiled.append(ch)
+                continue
+            counts['compiled'] += 1
+            compiled.append((ch, span))
+        return uncompiled, compiled, counts
+
+    def backward_compiled_items(
+        self,
+        model: nn.Module,
+        compiled_items: Sequence[tuple[dict[str, Any], tuple[int, int]]],
+        denominator: float,
+    ) -> tuple[float, int, dict[str, float]]:
+        """Run joint forward+backward on compressed ``inputs_embeds`` for all ``compiled_items``.
+
+        Gradients accumulate into BOTH ``self.module`` (FP32) AND ``model``'s live LoRA weights."""
+        if not compiled_items:
+            return 0.0, 0, {'compiled_chains': 0.0, 'tokens_saved': 0.0, 'mean_compression_ratio': 1.0}
+        embed_layer = model.get_input_embeddings()
+        lm_head = model.lm_head
+        device = lm_head.weight.device
+        total_nll = 0.0
+        total_tokens = 0
+        total_hdr = 0.0
+        total_cmp = 0.0
+        for chain, span in compiled_items:
+            ids_t = torch.from_numpy(np.asarray(chain['ids'], dtype=np.int64)).to(device)
+            pos_list, tgt_list, w_list = [], [], []
+            for start, length, seg_row in chain['segs']:
+                s, l = int(start), int(length)
+                pos_list.append(torch.arange(s - 1, s + l - 1, dtype=torch.long, device=device))
+                tgt_list.append(torch.from_numpy(np.asarray(seg_row['sample'], dtype=np.int64)).to(device))
+                if 'weight' in seg_row:
+                    w_list.append(torch.from_numpy(np.asarray(seg_row['weight'], dtype=np.float32)).to(device))
+                else:
+                    w_list.append(torch.ones(l, dtype=torch.float32, device=device))
+            positions = torch.cat(pos_list)
+            targets = torch.cat(tgt_list)
+            weights = torch.cat(w_list)
+            embeds = embed_layer(ids_t)
+            new_embeds, shifted_pos, _coeffs, metrics = splice_compressed_header_chain(
+                embeds, positions, span, self.module,
+            )
+            backbone = getattr(model, 'model', model)
+            h = backbone(inputs_embeds=new_embeds.unsqueeze(0), use_cache=False).last_hidden_state[0]
+            logits = lm_head(h[shifted_pos]).float()
+            nll = F.cross_entropy(logits, targets, reduction='none') * weights
+            (nll.sum() / float(max(1e-6, denominator))).backward()
+            total_nll += float(nll.sum().detach().item())
+            total_tokens += int(new_embeds.shape[0])
+            total_hdr += metrics['header_tokens']
+            total_cmp += metrics['compiled_tokens']
+        summary = {
+            'compiled_chains': float(len(compiled_items)),
+            'mean_header_tokens': round(total_hdr / len(compiled_items), 2),
+            'mean_compiled_tokens': round(total_cmp / len(compiled_items), 2),
+            'tokens_saved': round(total_hdr - total_cmp, 2),
+            'mean_compression_ratio': round(total_hdr / max(1.0, total_cmp), 4),
+        }
+        return total_nll, total_tokens, summary
+
+    def step_optimizer(self, lr_scale: float = 1.0, clip: float = 1.0) -> float:
+        for group in self.optimizer.param_groups:
+            group['lr'] = float(self.config.lr) * float(lr_scale)
+        gnorm = float(torch.nn.utils.clip_grad_norm_(self.module.parameters(), float(clip)))
+        self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        return gnorm
+
+    def save(self, path: str | Path, *, step: int = 0) -> None:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(out) + '.tmp')
+        torch.save({
+            'schema': HOOK_SCHEMA,
+            'step': int(step),
+            'config': self.config.to_dict(),
+            'module': self.module.state_dict(),
+            'optimizer': self.optimizer.state_dict(),
+            'rng': self.rng.getstate(),
+        }, tmp)
+        tmp.replace(out)
+
+    def load(self, path: str | Path) -> int:
+        saved = torch.load(path, map_location=self.device, weights_only=False)
+        if saved.get('schema') != HOOK_SCHEMA:
+            raise ValueError(f'Unexpected compiler hook schema: {saved.get("schema")!r}')
+        self.module.load_state_dict(saved['module'])
+        self.optimizer.load_state_dict(saved['optimizer'])
+        if saved.get('rng') is not None:
+            self.rng.setstate(saved['rng'])
+        return int(saved.get('step', 0))
