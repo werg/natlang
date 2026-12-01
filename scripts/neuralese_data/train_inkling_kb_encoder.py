@@ -131,6 +131,50 @@ def format_kb_encoding_messages(
     ]
 
 
+def extract_consumer_query_text(row: Mapping[str, Any]) -> str:
+    """Extract the consumer call's query text for live KB ``query_Q`` / writer target-key alignment."""
+    from natlang_neuralese.compiler.hkb_bridge import strip_seed_kb_query_boilerplate
+
+    for field in ('experience_query', 'query_text', 'consumer_query'):
+        val = str(row.get(field) or '').strip()
+        if val:
+            return val
+    header = str(row.get('header') or '').strip()
+    if header:
+        cleaned = strip_seed_kb_query_boilerplate(header).strip()
+        return cleaned or header
+    msgs = row.get('messages')
+    if isinstance(msgs, Sequence):
+        for m in msgs:
+            if isinstance(m, Mapping) and m.get('role') == 'user':
+                content = m.get('content')
+                if isinstance(content, str) and content.strip():
+                    cleaned = strip_seed_kb_query_boilerplate(content).strip()
+                    return cleaned or content.strip()
+    return str(row.get('task_hint') or row.get('family') or row.get('task_id') or 'default').strip()
+
+
+def compute_batch_target_keys(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    writer: Any,
+    engine: Any = None,
+    device: str | torch.device = 'cpu',
+) -> torch.Tensor:
+    """Encode each row's consumer query text with the live KB writer (``query_Q``) -> normalized ``[B, key_dim]``."""
+    if not rows:
+        raise ValueError('compute_batch_target_keys requires a non-empty batch')
+    query_texts = [extract_consumer_query_text(r) for r in rows]
+    with torch.no_grad():
+        raw_keys = writer.encode_query_texts(engine, query_texts)
+        if not torch.is_tensor(raw_keys):
+            raw_keys = torch.as_tensor(raw_keys, dtype=torch.float32)
+        keys = torch.nn.functional.normalize(raw_keys.detach().to(device=device, dtype=torch.float32), dim=-1)
+    if keys.ndim != 2 or int(keys.shape[0]) != len(rows):
+        raise ValueError(f'writer.encode_query_texts returned shape {tuple(keys.shape)}, expected ({len(rows)}, key_dim)')
+    return keys
+
+
 def write_bank_entries_to_scoped_kb(
     records: Sequence[Mapping[str, Any]],
     kb: Any,
@@ -138,8 +182,15 @@ def write_bank_entries_to_scoped_kb(
     default_scope: str = 'natlang:global',
     default_log_sigma: float = -1.4,
     min_ablation_gain: float = 0.0,
+    allow_untrained_keys: bool = False,
 ) -> int:
-    """Write banked Inkling KB records (carrying ``z_slots`` + 128-d ``key``) directly into ``ScopedExperienceKB``."""
+    """Write banked Inkling KB records (carrying ``z_slots [M, d]`` + 128-d trained ``key``) into ``ScopedExperienceKB``.
+
+    Preserves the full multi-slot representation by importing every slot ``m in 0..M-1`` as its own ``ExperienceEntry``
+    (distinct ``record_id`` suffixed ``_s{m}``, exact RMS-normalized ``z_slots[m]``, shared aligned retrieval key, and
+    ``slot_index=m`` metadata). Refuses records whose retrieval key was not trained (``key_trained is False`` or absent)
+    unless ``allow_untrained_keys=True`` is explicitly passed for legacy files.
+    """
     import hashlib
     from natlang_neuralese.compiler.hkb_bridge import ExperienceEntry
 
@@ -149,13 +200,18 @@ def write_bank_entries_to_scoped_kb(
             continue
         if rec.get('key') is None or rec.get('z_slots') is None:
             continue
-        key_t = torch.as_tensor(rec['key'], dtype=torch.float32).reshape(-1)
+        if not allow_untrained_keys and not bool(rec.get('key_trained', False)):
+            raise ValueError(
+                f"Refusing steering bank record idx={idx} task_id={rec.get('task_id')!r} with untrained retrieval key "
+                "(key_trained is not True); train with target_keys / --writer-warmstart or pass "
+                "allow_untrained_keys=True explicitly for legacy bank files"
+            )
+        key_t = torch.nn.functional.normalize(torch.as_tensor(rec['key'], dtype=torch.float32).reshape(-1), dim=-1)
         z_t = torch.as_tensor(rec['z_slots'], dtype=torch.float32)
         if z_t.ndim == 2:
-            val_t = z_t.mean(dim=0)
+            slots = [z_t[m] for m in range(int(z_t.shape[0]))]
         else:
-            val_t = z_t.reshape(-1)
-        val_t = val_t / val_t.pow(2).mean().sqrt().clamp_min(1e-6)
+            slots = [z_t.reshape(-1)]
         scope = str(rec.get('scope') or default_scope)
         if not (scope == 'natlang:global' or scope.startswith(('group:', 'repo:', 'fn:'))):
             scope = f'group:{scope}'
@@ -163,18 +219,21 @@ def write_bank_entries_to_scoped_kb(
         if not tid:
             continue
         text = str(rec.get('text') or rec.get('source_text') or '')[:1600]
-        rid = 'ink_' + hashlib.sha256(f'{scope}\x00{tid}\x00{idx}\x00{text[:128]}'.encode()).hexdigest()[:20]
-        entries.append(ExperienceEntry(
-            record_id=rid,
-            scope=scope,
-            key=torch.nn.functional.normalize(key_t, dim=-1),
-            value=val_t,
-            text=text,
-            task_ids=(tid,),
-            strength=1.0,
-            kind='guidance',
-            log_sigma=torch.full_like(val_t, float(default_log_sigma)),
-        ))
+        base_rid = 'ink_' + hashlib.sha256(f'{scope}\x00{tid}\x00{idx}\x00{text[:128]}'.encode()).hexdigest()[:20]
+        for m, raw_slot in enumerate(slots):
+            val_t = raw_slot / raw_slot.pow(2).mean().sqrt().clamp_min(1e-6)
+            entries.append(ExperienceEntry(
+                record_id=f'{base_rid}_s{m}',
+                scope=scope,
+                key=key_t,
+                value=val_t,
+                text=text,
+                task_ids=(tid,),
+                strength=1.0,
+                kind='guidance',
+                log_sigma=torch.full_like(val_t, float(default_log_sigma)),
+                slot_index=m,
+            ))
     return kb.add_many(entries) if entries else 0
 
 
@@ -286,6 +345,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Require genuine privileged context (kb_experience_text/source_text/lesson/document) instead of self-leaking experience_text/header (default: on)')
     p.add_argument('--key-dim', type=int, default=128,
                    help='Retrieval key dimension emitted alongside z_slots for direct ScopedExperienceKB ingestion (default: 128)')
+    p.add_argument('--writer-warmstart', default=None,
+                   help='Directory with writer_H.pt + query_Q.pt for PplxWarmstartWriter target_keys alignment')
+    p.add_argument('--pplx-revision', default=None,
+                   help='Pinned HF revision SHA for pplx-embed-v2-late-0.6b (required with --writer-warmstart)')
+    p.add_argument('--writer-backend', default='auto', choices=('auto', 'pplx', 'embed', 'none'),
+                   help='KB query encoder for target_keys (default: pplx when --writer-warmstart is set, else none; embed for CPU tests)')
+    p.add_argument('--key-loss-weight', type=float, default=0.1,
+                   help='Weight on cosine + InfoNCE retrieval key alignment loss (default: 0.1; 0.0 opts out)')
+    p.add_argument('--key-nce-temperature', type=float, default=0.1,
+                   help='Temperature for in-batch InfoNCE retrieval key loss (default: 0.1)')
     return p.parse_args(argv)
 
 
@@ -359,6 +428,40 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             local_params.extend(head_params)
     local_opt = torch.optim.AdamW(param_groups, weight_decay=0.01)
 
+    # Optional frozen KB query encoder (PplxWarmstartWriter in production, LiveExperienceWriter on CPU tests)
+    # so SteeringCodebook.key_weight and Inkling's codebook distribution align with the live KB query space.
+    kb_writer: Any = None
+    backend = str(args.writer_backend)
+    if backend == 'auto':
+        backend = 'pplx' if args.writer_warmstart else 'none'
+    if backend != 'none' and float(args.key_loss_weight) > 0.0 and int(steer_cfg.key_dim) > 0:
+        from natlang_neuralese.compiler.live_kb_writer import (
+            LiveExperienceWriter,
+            PplxWarmstartWriter,
+            _engine_embedding_weight,
+        )
+        if backend == 'pplx':
+            if not args.writer_warmstart:
+                raise ValueError('--writer-backend pplx requires --writer-warmstart (writer_H.pt, query_Q.pt)')
+            if not args.pplx_revision:
+                raise ValueError('--writer-backend pplx requires --pplx-revision (pinned HF commit SHA)')
+            kb_writer = PplxWarmstartWriter.from_warmstart(
+                revision=str(args.pplx_revision),
+                warmstart_dir=str(args.writer_warmstart),
+                value_dim=int(site_cfg.value_dim),
+                key_dim=int(steer_cfg.key_dim),
+                device=args.device,
+                dtype=getattr(torch, args.dtype),
+            ).eval()
+        elif backend == 'embed':
+            embed_dim = int(_engine_embedding_weight(engine).shape[-1])
+            kb_writer = LiveExperienceWriter(
+                embed_dim, value_dim=int(site_cfg.value_dim), key_dim=int(steer_cfg.key_dim),
+            ).to(args.device).eval()
+        if kb_writer is not None:
+            for p in kb_writer.parameters():
+                p.requires_grad_(False)
+
     # 2. Connect to Tinker 26B Inkling-2-Mini training client.
     sc = tinker.ServiceClient()
     rc = tinker.RestClient()
@@ -418,11 +521,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 bank_records.append(rec)
 
         local_opt.zero_grad(set_to_none=True)
+        target_keys = (
+            compute_batch_target_keys(rows_chunk, writer=kb_writer, engine=engine, device=args.device)
+            if kb_writer is not None else None
+        )
         student_fn = make_site_loss_student_fn(
             batch_sites, engine=engine, head=head, adapter_id=adapter_id, basis_module=basis_module,
         )
         custom_loss = make_tinker_steering_loss_fn(
-            codebook, student_fn, device=args.device, on_bank_batch=_capture,
+            codebook,
+            student_fn,
+            device=args.device,
+            on_bank_batch=_capture,
+            target_keys=target_keys,
+            key_loss_weight=float(args.key_loss_weight),
+            key_nce_temperature=float(args.key_nce_temperature),
         )
         fb_fut = tc.forward_backward_custom(datums, custom_loss)
         opt_fut = tc.optim_step(tinker.AdamParams(learning_rate=float(args.inkling_lr), grad_clip_norm=1.0))

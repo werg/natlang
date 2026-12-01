@@ -1549,11 +1549,23 @@ def train(args):
             active_chains = step_chains
             compiled_nll, compiled_toks = 0.0, 0
             if compiler_hook is not None:
-                active_chains, compiled_items, part_counts = compiler_hook.partition_step_chains(step_chains)
+                cmp_supports_imports = (
+                    (not args.no_neuralese_passthrough)
+                    and hasattr(getattr(model, 'model', None), 'layers')
+                    and hasattr(getattr(model, 'model', None), 'embedding_norm')
+                )
+                active_chains, compiled_items, part_counts = compiler_hook.partition_step_chains(
+                    step_chains, supports_imports=cmp_supports_imports,
+                )
                 if compiled_items:
                     t_cmp = time.time()
                     compiled_nll, compiled_toks, cmp_summary = compiler_hook.backward_compiled_items(
-                        model, compiled_items, denominator,
+                        model,
+                        compiled_items,
+                        denominator,
+                        passthrough=not args.no_neuralese_passthrough,
+                        adapters=learner.bundles,
+                        trainable_rows=learner.trainable_rows,
                     )
                     mark('compiler_joint', t_cmp)
                     compiler_step_report = {**part_counts, **cmp_summary}

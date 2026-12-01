@@ -35,6 +35,7 @@ import exp0_sft  # noqa: E402
 from natlang_neuralese.train import lfm3_fast as lfm3_fast_train  # noqa: E402
 
 ARMS = ('actual', 'standalone', 'shuffled', 'text-cut', 'inline')
+COMPRESSION_2X2_ARMS = ('raw', 'header_only', 'evidence_only', 'both')
 
 
 def with_span(chain, key, span, document):
@@ -155,6 +156,249 @@ def measure(model, consumers, cuts, role_ids, limit=0, *, adapters=None, trainab
     return report
 
 
+def _extract_arm_nll_and_tokens(entry, arm):
+    """Parse one arm from a 2x2 per-case record: supports float or {'nll': ..., 'tokens': ...}."""
+    val = entry.get(arm)
+    tok = None
+    if isinstance(val, dict):
+        nll = None if val.get('nll') is None else float(val['nll'])
+        if val.get('tokens') is not None:
+            tok = float(val['tokens'])
+    else:
+        nll = None if val is None else float(val)
+    if tok is None:
+        tok_map = entry.get('tokens')
+        if isinstance(tok_map, dict) and tok_map.get(arm) is not None:
+            tok = float(tok_map[arm])
+        elif entry.get(f'{arm}_tokens') is not None:
+            tok = float(entry[f'{arm}_tokens'])
+    return nll, tok
+
+
+def summarize_2x2_compression_arms(per_case, *, rounds=10000, seed=0):
+    """Summarize the paired 2x2 matrix across ``{raw, header_only, evidence_only, both}``.
+
+    Reports mean NLL, mean tokens & tokens saved vs ``raw``, and paired stacking deltas:
+      - ``header_only_minus_raw`` (effect of header compression alone)
+      - ``evidence_only_minus_raw`` (effect of learned evidence compaction alone)
+      - ``both_minus_raw`` (combined effect)
+      - ``both_minus_evidence_only`` (incremental NLL change when adding header compression on top of evidence compaction)
+      - ``both_minus_header_only`` (incremental NLL change when adding evidence compaction on top of header compression)
+      - ``stacking_interaction`` (``(both - evidence_only) - (header_only - raw)``; ~0 = clean additive stacking)
+    """
+    nlls = {arm: [] for arm in COMPRESSION_2X2_ARMS}
+    toks = {arm: [] for arm in COMPRESSION_2X2_ARMS}
+    normalized = []
+    for idx, entry in enumerate(per_case):
+        rec = {'task': entry.get('task', f'case_{idx}')}
+        for arm in COMPRESSION_2X2_ARMS:
+            nll, tok = _extract_arm_nll_and_tokens(entry, arm)
+            nlls[arm].append(nll)
+            toks[arm].append(tok)
+            rec[arm] = nll
+            if tok is not None:
+                rec[f'{arm}_tokens'] = tok
+        normalized.append(rec)
+
+    def _mean_or_none(vals):
+        clean = [v for v in vals if v is not None]
+        return float(np.mean(clean)) if clean else None
+
+    mean_nll = {arm: _mean_or_none(nlls[arm]) for arm in COMPRESSION_2X2_ARMS}
+    mean_tokens = {arm: _mean_or_none(toks[arm]) for arm in COMPRESSION_2X2_ARMS}
+
+    mean_tokens_saved = {}
+    total_tokens_saved = {}
+    for arm in ('header_only', 'evidence_only', 'both'):
+        saved_pairs = [
+            raw_t - arm_t
+            for raw_t, arm_t in zip(toks['raw'], toks[arm])
+            if raw_t is not None and arm_t is not None
+        ]
+        mean_tokens_saved[arm] = float(np.mean(saved_pairs)) if saved_pairs else None
+        total_tokens_saved[arm] = float(np.sum(saved_pairs)) if saved_pairs else None
+
+    def _paired_diff(lhs_arm, rhs_arm):
+        diffs = [
+            a - b
+            for a, b in zip(nlls[lhs_arm], nlls[rhs_arm])
+            if a is not None and b is not None
+        ]
+        return paired(diffs, rounds=rounds, seed=seed) if len(diffs) >= 1 else None
+
+    interaction_diffs = [
+        (b - e) - (h - r)
+        for r, h, e, b in zip(nlls['raw'], nlls['header_only'], nlls['evidence_only'], nlls['both'])
+        if r is not None and h is not None and e is not None and b is not None
+    ]
+    paired_cases = len(interaction_diffs)
+
+    return {
+        'arms': list(COMPRESSION_2X2_ARMS),
+        'cases': len(normalized),
+        'paired_cases': paired_cases,
+        'mean_nll': mean_nll,
+        'mean_tokens': mean_tokens,
+        'mean_tokens_saved_vs_raw': mean_tokens_saved,
+        'total_tokens_saved_vs_raw': total_tokens_saved,
+        'header_only_minus_raw': _paired_diff('header_only', 'raw'),
+        'evidence_only_minus_raw': _paired_diff('evidence_only', 'raw'),
+        'both_minus_raw': _paired_diff('both', 'raw'),
+        'both_minus_evidence_only': _paired_diff('both', 'evidence_only'),
+        'both_minus_header_only': _paired_diff('both', 'header_only'),
+        'stacking_interaction': (
+            paired(interaction_diffs, rounds=rounds, seed=seed) if len(interaction_diffs) >= 1 else None
+        ),
+        'per_case': normalized,
+    }
+
+
+def chain_nll_compressed(
+    model,
+    chain,
+    span,
+    bottleneck,
+    *,
+    adapters=None,
+    trainable_rows=None,
+    passthrough=True,
+    forward_with_imports=None,
+):
+    """Mean NLL per target token AND compressed sequence length with header ``span`` compressed via ``bottleneck``.
+
+    Cleanly preserves and shifts post-header Neuralese ``imports`` via ``shift_chain_imports`` so header compression
+    and learned evidence compaction run together on the exact same call.
+    """
+    from natlang_neuralese.compiler.general_train_hook import (
+        shift_chain_imports,
+        splice_compressed_header_chain,
+    )
+
+    device = model.lm_head.weight.device
+    embed_layer = model.get_input_embeddings()
+    ids_t = torch.from_numpy(np.asarray(chain['ids'], dtype=np.int64)).to(device)
+    pos_list, tgt_list, w_list = [], [], []
+    for start, length, seg_row in chain['segs']:
+        s, l = int(start), int(length)
+        pos_list.append(torch.arange(s - 1, s + l - 1, dtype=torch.long, device=device))
+        tgt_list.append(torch.from_numpy(np.asarray(seg_row['sample'], dtype=np.int64)).to(device))
+        if 'weight' in seg_row:
+            w_list.append(torch.from_numpy(np.asarray(seg_row['weight'], dtype=np.float32)).to(device))
+        else:
+            w_list.append(torch.ones(l, dtype=torch.float32, device=device))
+    positions = torch.cat(pos_list)
+    targets = torch.cat(tgt_list)
+    weights = torch.cat(w_list)
+
+    embeds = embed_layer(ids_t)
+    new_embeds, shifted_pos, _coeffs, metrics = splice_compressed_header_chain(embeds, positions, span, bottleneck)
+    k_eff = int(metrics['compiled_tokens'])
+    imports = chain.get('imports') or ()
+    sources = chain.get('sources') or {}
+    kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
+
+    if imports:
+        shifted_imports = shift_chain_imports(imports, span, k_eff, sources=sources)
+        if forward_with_imports is not None:
+            h = forward_with_imports(model, new_embeds, shifted_imports, sources, passthrough=passthrough)
+        else:
+            plan = lfm3_fast_train.passthrough_plan(
+                [(0, shifted_imports, sources)],
+                int(new_embeds.shape[0]),
+                frozen_all=not bool(passthrough),
+            )
+            if plan['fixed']:
+                raise ValueError('chain_nll_compressed does not support fixed stored-state imports without documents')
+            lengths = [int(new_embeds.shape[0])]
+            embed_parts = [new_embeds]
+            for doc_ids in plan['documents']:
+                d_t = torch.from_numpy(np.asarray(doc_ids, dtype=np.int64)).to(device)
+                embed_parts.append(embed_layer(d_t))
+                lengths.append(int(d_t.shape[0]))
+            cat_embeds = torch.cat(embed_parts, dim=0)
+            imp_tensors = lfm3_fast_train.passthrough_tensors(plan, device)
+            h_all = lfm3_fast_train.hidden(
+                model, None, lengths=lengths, imports=imp_tensors, inputs_embeds=cat_embeds, **kw,
+            )
+            h = h_all[: int(new_embeds.shape[0])]
+    elif hasattr(getattr(model, 'model', None), 'layers') and hasattr(getattr(model, 'model', None), 'embedding_norm'):
+        h = lfm3_fast_train.hidden(model, None, inputs_embeds=new_embeds, **kw)
+    else:
+        backbone = getattr(model, 'model', model)
+        h = backbone(inputs_embeds=new_embeds.unsqueeze(0), use_cache=False).last_hidden_state[0]
+
+    nll = exp0_sft.token_nll(
+        model, h, shifted_pos, targets,
+        **({'trainable_rows': trainable_rows} if trainable_rows is not None else {}),
+    )
+    return float((nll * weights).sum() / weights.sum()), int(new_embeds.shape[0])
+
+
+def measure_header_compression_2x2(
+    model,
+    consumers,
+    cuts,
+    bottleneck,
+    tokenizer,
+    *,
+    limit=0,
+    min_header_tokens=8,
+    adapters=None,
+    trainable_rows=None,
+    forward_with_imports=None,
+):
+    """Evaluate paired 2x2 matrix across {raw, header_only, evidence_only, both} on consumer chains."""
+    from natlang_neuralese.compiler.general_train_hook import (
+        detect_header_token_span,
+        imports_disjoint_from_span,
+    )
+
+    consumers = consumers[:limit] if limit else consumers
+    cut_by_task = {chain['task']: chain for chain in cuts}
+    per_case = []
+    with torch.no_grad():
+        for cons in consumers:
+            task = cons['task']
+            raw_chain = cut_by_task.get(task)
+            rec = {'task': task}
+
+            if raw_chain is not None:
+                rec['raw'] = {
+                    'nll': chain_nll(model, raw_chain, adapters=adapters, trainable_rows=trainable_rows),
+                    'tokens': int(len(raw_chain['ids'])),
+                }
+                raw_span = detect_header_token_span(raw_chain['ids'], tokenizer, min_header_tokens=min_header_tokens)
+                raw_first_seg = min((int(s) for s, _, _ in raw_chain.get('segs') or ()), default=0)
+                if raw_span is not None and raw_first_seg > raw_span[1]:
+                    h_nll, h_toks = chain_nll_compressed(
+                        model, raw_chain, raw_span, bottleneck,
+                        adapters=adapters, trainable_rows=trainable_rows,
+                        forward_with_imports=forward_with_imports,
+                    )
+                    rec['header_only'] = {'nll': h_nll, 'tokens': h_toks}
+
+            rec['evidence_only'] = {
+                'nll': chain_nll(model, cons, adapters=adapters, trainable_rows=trainable_rows),
+                'tokens': int(len(cons['ids'])),
+            }
+            ev_span = detect_header_token_span(cons['ids'], tokenizer, min_header_tokens=min_header_tokens)
+            ev_first_seg = min((int(s) for s, _, _ in cons.get('segs') or ()), default=0)
+            if (
+                ev_span is not None
+                and ev_first_seg > ev_span[1]
+                and imports_disjoint_from_span(cons.get('imports'), ev_span, sources=cons.get('sources'))
+            ):
+                b_nll, b_toks = chain_nll_compressed(
+                    model, cons, ev_span, bottleneck,
+                    adapters=adapters, trainable_rows=trainable_rows,
+                    forward_with_imports=forward_with_imports,
+                )
+                rec['both'] = {'nll': b_nll, 'tokens': b_toks}
+
+            per_case.append(rec)
+    return summarize_2x2_compression_arms(per_case)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--rows', required=True, help='operator_rows.py output directory')
@@ -163,6 +407,10 @@ def main():
     parser.add_argument('--out', required=True)
     parser.add_argument('--sources', help='comma list of <operator>/<source> (default: every test file)')
     parser.add_argument('--limit', type=int, default=0, help='consumer chains per source')
+    parser.add_argument('--header-compression-2x2', action='store_true', default=False,
+                        help='Also measure the paired 2x2 matrix {raw, header_only, evidence_only, both}')
+    parser.add_argument('--compiler-hook-state', default=None,
+                        help='Saved GeneralCompilerHook checkpoint (.pt) for --header-compression-2x2')
     args = parser.parse_args()
     rows = Path(args.rows)
     manifest = json.loads((rows / 'manifest.json').read_text())
@@ -173,6 +421,25 @@ def main():
         raise SystemExit('the pass-through embeds producer spans with the embedding: a producer adapter is not modelled')
     adapters = learner.bundles if learner is not None else None
     trainable_rows = learner.trainable_rows if learner is not None else None
+
+    bottleneck = None
+    tokenizer = None
+    if args.header_compression_2x2:
+        if not args.compiler_hook_state:
+            raise SystemExit('--header-compression-2x2 requires --compiler-hook-state PATH')
+        from transformers import AutoTokenizer
+        from natlang_neuralese.compiler.general_train_hook import (
+            GeneralCompilerHookConfig,
+            GeneralPromptBottleneck,
+        )
+        saved_hook = torch.load(args.compiler_hook_state, map_location='cpu', weights_only=False)
+        cfg_d = dict(saved_hook['config'])
+        cfg_fields = GeneralCompilerHookConfig.__dataclass_fields__
+        hook_cfg = GeneralCompilerHookConfig(**{k: v for k, v in cfg_d.items() if k in cfg_fields})
+        bottleneck = GeneralPromptBottleneck(hook_cfg).to(model.lm_head.weight.device).eval()
+        bottleneck.load_state_dict(saved_hook['module'])
+        tokenizer = AutoTokenizer.from_pretrained(str(args.base), trust_remote_code=False)
+
     wanted = set(args.sources.split(',')) if args.sources else None
     report = {'rows': str(rows), 'checkpoint': args.checkpoint, 'sources': {}}
     for name, entry in sorted(manifest['sources'].items()):
@@ -182,9 +449,17 @@ def main():
         chains = pickle.load(open(files['test']['path'], 'rb'))['chains']
         consumers = [c for c in chains if c['segs'][0][2].get('kind') == 'consumer']
         cuts = pickle.load(open(files['test-textcut']['path'], 'rb'))['chains'] if 'test-textcut' in files else []
-        report['sources'][name] = measure(model, consumers, cuts, role_ids, args.limit,
-                                          adapters=adapters, trainable_rows=trainable_rows)
-        summary = {k: v for k, v in report['sources'][name].items() if k != 'per_case'}
+        src_report = measure(model, consumers, cuts, role_ids, args.limit,
+                             adapters=adapters, trainable_rows=trainable_rows)
+        if args.header_compression_2x2 and bottleneck is not None:
+            src_report['header_compression_2x2'] = measure_header_compression_2x2(
+                model, consumers, cuts, bottleneck, tokenizer,
+                limit=args.limit,
+                min_header_tokens=bottleneck.config.min_header_tokens,
+                adapters=adapters, trainable_rows=trainable_rows,
+            )
+        report['sources'][name] = src_report
+        summary = {k: v for k, v in src_report.items() if k != 'per_case'}
         print(json.dumps({name: summary}), flush=True)
     Path(args.out).write_text(json.dumps(report, indent=1) + '\n')
 

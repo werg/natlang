@@ -221,6 +221,9 @@ def make_tinker_steering_loss_fn(
     *,
     device: str | torch.device = 'cpu',
     on_bank_batch: Callable[[list[dict[str, Any]]], None] | None = None,
+    target_keys: torch.Tensor | Sequence[torch.Tensor] | None = None,
+    key_loss_weight: float = 0.1,
+    key_nce_temperature: float = 0.1,
 ) -> Callable[[Sequence[Any], Sequence[torch.Tensor]], tuple[torch.Tensor, dict[str, float]]]:
     """Create the client-side ``custom_loss(data, logprobs_list)`` callback for ``TrainingClient.forward_backward_custom``.
 
@@ -231,8 +234,37 @@ def make_tinker_steering_loss_fn(
         device: Local PyTorch device for ``codebook`` and ``student_loss_fn``.
         on_bank_batch: Optional hook receiving detached ``{'batch_idx', 'z_slots', 'probs', 'loss', 'ablation_gain'}``
             records for banking winning Inkling steering vectors into the offline Knowledge Base.
+        target_keys: Optional ``[B, key_dim]`` (or sequence of ``[key_dim]``) normalized query keys from the live KB
+            ``query_Q`` / writer for each row's consumer query text. When supplied with ``key_loss_weight > 0``, adds
+            a differentiable cosine + in-batch InfoNCE retrieval key loss so both ``codebook.key_weight`` and Inkling's
+            codebook distribution align with the live KB query space, and marks banked records ``key_trained=True``.
+        key_loss_weight: Weight on the retrieval key alignment loss (default ``0.1``; ``0.0`` opts out).
+        key_nce_temperature: Temperature for in-batch InfoNCE key alignment loss (default ``0.1``).
     """
     dev = torch.device(device)
+    kw_weight = float(key_loss_weight)
+    if not math.isfinite(kw_weight) or kw_weight < 0.0:
+        raise ValueError(f'key_loss_weight must be >= 0 and finite, got {key_loss_weight}')
+    nce_temp = float(key_nce_temperature)
+    if not math.isfinite(nce_temp) or nce_temp <= 0.0:
+        raise ValueError(f'key_nce_temperature must be > 0 and finite, got {key_nce_temperature}')
+
+    tgt_keys_t: torch.Tensor | None = None
+    if target_keys is not None:
+        if torch.is_tensor(target_keys):
+            tgt_keys_t = target_keys.detach().to(device=dev, dtype=torch.float32)
+        else:
+            tgt_keys_t = torch.stack(
+                [torch.as_tensor(k, dtype=torch.float32, device=dev).reshape(-1) for k in target_keys],
+                dim=0,
+            )
+        if tgt_keys_t.ndim != 2:
+            raise ValueError(f'target_keys must have shape [B, key_dim], got {tuple(tgt_keys_t.shape)}')
+        if codebook.key_weight is not None and int(tgt_keys_t.shape[1]) != int(codebook.cfg.key_dim):
+            raise ValueError(
+                f'target_keys key_dim={int(tgt_keys_t.shape[1])} != codebook key_dim={int(codebook.cfg.key_dim)}'
+            )
+        tgt_keys_t = F.normalize(tgt_keys_t, dim=-1)
 
     def _custom_loss(
         data: Sequence[Any],
@@ -242,6 +274,8 @@ def make_tinker_steering_loss_fn(
             raise ValueError(f'data len {len(data)} != logprobs_list len {len(logprobs_list)}')
         if not data:
             raise ValueError('empty batch in steering custom_loss')
+        if tgt_keys_t is not None and int(tgt_keys_t.shape[0]) != len(data):
+            raise ValueError(f'target_keys batch len {int(tgt_keys_t.shape[0])} != data len {len(data)}')
 
         z_list: list[torch.Tensor] = []
         probs_list: list[torch.Tensor] = []
@@ -266,6 +300,27 @@ def make_tinker_steering_loss_fn(
         mean_kl = torch.stack(kl_terms).mean()
         total_loss = mean_student + float(codebook.cfg.kl_uniform_weight) * mean_kl
 
+        # Live differentiable retrieval key alignment (trains BOTH codebook.key_weight and Inkling's probs).
+        key_trained = False
+        key_cos_val: float | None = None
+        key_nce_val: float | None = None
+        pred_keys: torch.Tensor | None = None
+        if tgt_keys_t is not None and codebook.key_weight is not None and kw_weight > 0.0:
+            encoded_keys = [codebook.encode_key(p) for p in probs_list]
+            pred_keys = torch.stack([k for k in encoded_keys if k is not None], dim=0)
+            cos_sim = (pred_keys * tgt_keys_t).sum(dim=-1)
+            cos_loss = (1.0 - cos_sim).mean()
+            if len(data) >= 2:
+                sim_mat = (pred_keys @ tgt_keys_t.T) / nce_temp
+                labels = torch.arange(len(data), device=dev, dtype=torch.long)
+                nce_loss = 0.5 * (F.cross_entropy(sim_mat, labels) + F.cross_entropy(sim_mat.T, labels))
+            else:
+                nce_loss = torch.zeros((), device=dev, dtype=torch.float32)
+            total_loss = total_loss + kw_weight * (cos_loss + nce_loss)
+            key_trained = True
+            key_cos_val = float(cos_sim.detach().mean().item())
+            key_nce_val = float(nce_loss.detach().item())
+
         # Detached shuffled-z ablation check (verifies LFM3 truly relies on Inkling's z rather than ignoring it).
         ablation_gains: list[float] = []
         if codebook.cfg.ablation_check and len(z_list) >= 2:
@@ -288,17 +343,24 @@ def make_tinker_steering_loss_fn(
             'steering_code_entropy': mean_entropy,
             'steering_ablation_gain': (sum(ablation_gains) / len(ablation_gains)) if ablation_gains else 0.0,
         }
+        if key_cos_val is not None and key_nce_val is not None:
+            metrics['steering_key_cosine'] = key_cos_val
+            metrics['steering_key_nce'] = key_nce_val
 
         if on_bank_batch is not None:
             records = []
             for idx in range(len(z_list)):
-                key_vec = codebook.encode_key(probs_list[idx].detach())
+                if pred_keys is not None:
+                    key_vec: torch.Tensor | None = pred_keys[idx].detach()
+                else:
+                    key_vec = codebook.encode_key(probs_list[idx].detach())
                 rec_item: dict[str, Any] = {
                     'batch_idx': idx,
                     'z_slots': z_list[idx].detach().cpu(),
                     'probs': probs_list[idx].detach().cpu(),
                     'loss': float(student_losses[idx].detach().item()),
                     'ablation_gain': ablation_gains[idx] if idx < len(ablation_gains) else 0.0,
+                    'key_trained': bool(key_trained),
                 }
                 if key_vec is not None:
                     rec_item['key'] = key_vec.detach().cpu()
@@ -308,6 +370,9 @@ def make_tinker_steering_loss_fn(
         return total_loss, metrics
 
     return _custom_loss
+
+
+make_steering_loss_fn = make_tinker_steering_loss_fn
 
 
 def bank_steering_vectors(
@@ -337,6 +402,9 @@ def bank_steering_vectors(
             if rec.get('key') is not None:
                 k = rec['key']
                 payload['key'] = k.detach().cpu().float().tolist() if torch.is_tensor(k) else k
+                payload['key_trained'] = bool(rec.get('key_trained', False))
+            elif 'key_trained' in rec:
+                payload['key_trained'] = bool(rec['key_trained'])
             if rec.get('text'):
                 payload['text'] = str(rec['text'])
             fh.write(json.dumps(payload, sort_keys=True) + '\n')

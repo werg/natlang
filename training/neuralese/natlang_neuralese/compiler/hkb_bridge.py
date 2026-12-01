@@ -68,6 +68,7 @@ class ExperienceEntry:
     kind: str = 'success'              # 'success' | 'repair' | 'doc' | 'guidance'
     compacted_state_id: str | None = None
     log_sigma: torch.Tensor | None = None  # optional [D_v] variational posterior log-std
+    slot_index: int | None = None      # optional multi-slot index (0..M-1) when banked per slot
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ class RetrievedExperience:
     log_sigma: torch.Tensor | None = None
     injections: int = 0
     ema_lift: float | None = None
+    slot_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -195,10 +197,17 @@ class ScopedExperienceKB:
                              f'got {tuple(entry.key.shape)} and {tuple(entry.value.shape)}')
         tasks = tuple(entry.task_ids)
         self.admission.check(tasks, what=f'record {entry.record_id!r}')
+        meta_payload = {
+            'record_id': entry.record_id,
+            'kind': entry.kind,
+            'text': entry.text,
+            'compacted_state_id': entry.compacted_state_id,
+        }
+        if entry.slot_index is not None:
+            meta_payload['slot_index'] = int(entry.slot_index)
         metadata = {KIND: 'factual' if entry.kind == 'doc' else 'experience', STRENGTH: float(entry.strength),
                     TASKS: sorted(set(tasks)),
-                    META: {'record_id': entry.record_id, 'kind': entry.kind, 'text': entry.text,
-                           'compacted_state_id': entry.compacted_state_id}}
+                    META: meta_payload}
         return Record(record_key(entry.scope, entry.record_id), entry.key.detach().float().cpu(),
                       entry.value.detach().float().cpu(), scope=entry.scope, metadata=metadata)
 
@@ -398,7 +407,8 @@ class ScopedExperienceKB:
                 similarity=float(q @ F.normalize(rec.key.float(), dim=-1)), weight=float(raw[i]) / denom,
                 key=records.keys[i].detach().float(), value=records.values[i].detach().float(),
                 log_sigma=None if var_info is None else var_info['log_sigma'],
-                injections=inj, ema_lift=ema_lift))
+                injections=inj, ema_lift=ema_lift,
+                slot_index=None if meta.get('slot_index') is None else int(meta['slot_index'])))
         return hits, total / denom
 
     def retrieve_unified_slots(self, query_key: torch.Tensor, *, scopes, exclude_tasks=(), max_slots: int = 16,

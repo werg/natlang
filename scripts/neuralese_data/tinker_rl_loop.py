@@ -1373,15 +1373,23 @@ def run_task_group(
             w_total = len(worker_turns)
             w_succ = sum(1 for wt in worker_turns if bool(wt.get('succeeded')))
             eff_inkling_tokens = inkling_comp_toks
+            eff_worker_tokens = worker_comp_toks
         else:
             # Single-model fallback telemetry for delegation_steering: treat child invocations as delegated subcalls.
             w_total = int(idiomatic_sig.child_invocations)
             w_succ = w_total if (sc and sc.get('outcome') == 'task_success') else 0
-            eff_inkling_tokens = sum(
+            root_comp_toks = sum(
                 int(t.get('completion_tokens') or len(t.get('completion_ids') or ()))
                 for t in inkling_turns
                 if str(t.get('invocation_role') or 'root') == 'root'
-            ) or inkling_comp_toks
+            )
+            child_comp_toks = sum(
+                int(t.get('completion_tokens') or len(t.get('completion_ids') or ()))
+                for t in inkling_turns
+                if str(t.get('invocation_role') or 'root') != 'root'
+            )
+            eff_inkling_tokens = root_comp_toks if root_comp_toks > 0 else inkling_comp_toks
+            eff_worker_tokens = child_comp_toks
 
         confirm_res: dict[str, Any] | None = None
         prog_chars: int | None = None
@@ -1416,6 +1424,7 @@ def run_task_group(
             call_budget=int(max_model_requests),
             inkling_tokens=eff_inkling_tokens,
             inkling_token_budget=int(inkling_token_budget),
+            worker_tokens=eff_worker_tokens,
             worker_calls_succeeded=w_succ,
             worker_calls_total=w_total,
             confirmation_result=confirm_res,
@@ -1444,6 +1453,8 @@ def run_task_group(
             'worker_endpoint_active': delegate_children,
             'prompt_tokens': total_prompt_toks,
             'completion_tokens': total_comp_toks,
+            'inkling_completion_tokens': eff_inkling_tokens,
+            'worker_completion_tokens': eff_worker_tokens,
             'total_tokens': total_prompt_toks + total_comp_toks,
             'idiomatic_signals': idiomatic_sig.to_dict(),
             'turns': rec_turns,
@@ -1773,6 +1784,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     'worker_calls': int(ep.get('worker_calls') or 0),
                     'prompt_tokens': int(ep.get('prompt_tokens') or 0),
                     'completion_tokens': int(ep.get('completion_tokens') or 0),
+                    'inkling_completion_tokens': int(ep.get('inkling_completion_tokens') or 0),
+                    'worker_completion_tokens': int(ep.get('worker_completion_tokens') or 0),
                     'total_tokens': int(ep.get('total_tokens') or 0),
                 }
                 meta = {

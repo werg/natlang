@@ -119,6 +119,7 @@ class GeneralCompilerHookConfig:
     site_drop_prob: float = 0.25
     min_header_tokens: int = 24
     lr: float = 2e-4
+    allow_imports: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +132,7 @@ class GeneralCompilerHookConfig:
             'site_drop_prob': float(self.site_drop_prob),
             'min_header_tokens': int(self.min_header_tokens),
             'lr': float(self.lr),
+            'allow_imports': bool(self.allow_imports),
         }
 
 
@@ -206,6 +208,114 @@ class GeneralPromptBottleneck(nn.Module):
         return compressed, coeffs
 
 
+def _extract_import_pos_and_len(
+    item: Any,
+    sources: Mapping[str, Any] | None = None,
+) -> tuple[int, int | None, str | None]:
+    """Extract ``(pos, length_or_None, dict_pos_key_or_None)`` from an import record.
+
+    Supports both Natlang's canonical ``(at, key)`` tuples (resolving span length from ``sources[key]``),
+    3-tuples ``(at, key, length)``, and dict records ``{'pos'|'start'|'at': ..., 'len'|'length': ...}``.
+    """
+    if isinstance(item, Mapping):
+        pos_key = next((k for k in ('pos', 'start', 'at') if k in item), None)
+        if pos_key is None:
+            raise ValueError(f'Import mapping missing position key (pos/start/at): {item!r}')
+        pos = int(item[pos_key])
+        length_raw = item.get('len', item.get('length'))
+        if length_raw is not None:
+            length: int | None = int(length_raw)
+        elif 'stop' in item or 'end' in item:
+            end_v = int(item['stop'] if 'stop' in item else item['end'])
+            length = max(0, end_v - pos)
+        elif sources and item.get('key') in sources:
+            spec = sources[item['key']]
+            length = int(spec['stop']) - int(spec['start'])
+        else:
+            length = None
+        return pos, length, pos_key
+
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        pos = int(item[0])
+        key = item[1]
+        if len(item) >= 3 and isinstance(item[2], (int, np.integer)):
+            length = int(item[2])
+        elif sources and key in sources:
+            spec = sources[key]
+            length = int(spec['stop']) - int(spec['start'])
+        else:
+            length = None
+        return pos, length, None
+
+    raise ValueError(f'Unsupported chain import format: {item!r}')
+
+
+def imports_disjoint_from_span(
+    imports: Sequence[Any] | None,
+    span: tuple[int, int],
+    *,
+    sources: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True iff every import span ``[pos, pos + len)`` lies strictly outside ``[span_start, span_end)``."""
+    if not imports:
+        return True
+    span_start, span_end = int(span[0]), int(span[1])
+    for item in imports:
+        try:
+            pos, length, _ = _extract_import_pos_and_len(item, sources)
+        except (ValueError, KeyError, TypeError):
+            return False
+        if pos >= span_end:
+            continue
+        if length is not None and length >= 0 and (pos + length) <= span_start:
+            continue
+        return False
+    return True
+
+
+def shift_chain_imports(
+    imports: Sequence[Any],
+    span: tuple[int, int],
+    k_eff: int,
+    *,
+    sources: Mapping[str, Any] | None = None,
+) -> list[Any]:
+    """Shift every post-header import position by ``delta = k_eff - (span_end - span_start)``.
+
+    Pre-header imports (``pos + len <= span_start``) keep their exact position. Raises ``ValueError`` if any
+    import overlaps ``[span_start, span_end)`` or has unknown length starting before ``span_end``.
+    """
+    span_start, span_end = int(span[0]), int(span[1])
+    if span_end <= span_start:
+        raise ValueError(f'Invalid header span {span}')
+    delta = int(k_eff) - (span_end - span_start)
+    shifted: list[Any] = []
+    for item in imports:
+        pos, length, pos_key = _extract_import_pos_and_len(item, sources)
+        if pos >= span_end:
+            new_pos = pos + delta
+        elif length is not None and length >= 0 and (pos + length) <= span_start:
+            new_pos = pos
+        else:
+            raise ValueError(
+                f'Import at pos={pos} (len={length}) overlaps compressed header span [{span_start}, {span_end})'
+            )
+        if isinstance(item, Mapping):
+            assert pos_key is not None
+            updated = dict(item)
+            updated[pos_key] = int(new_pos)
+            if 'stop' in updated and length is not None and pos >= span_end:
+                updated['stop'] = int(new_pos) + int(length)
+            if 'end' in updated and length is not None and pos >= span_end:
+                updated['end'] = int(new_pos) + int(length)
+            shifted.append(updated)
+        elif isinstance(item, tuple):
+            shifted.append((int(new_pos), *item[1:]))
+        else:
+            shifted.append([int(new_pos), *item[1:]])
+    return shifted
+
+
 def splice_compressed_header_chain(
     embeds: torch.Tensor,
     positions: torch.Tensor,
@@ -240,6 +350,16 @@ def splice_compressed_header_chain(
     return new_embeds, shifted_positions, coeffs, metrics
 
 
+def _supports_lfm3_fast_inputs_embeds(model: nn.Module) -> bool:
+    inner = getattr(model, 'model', None)
+    return bool(
+        inner is not None
+        and hasattr(inner, 'layers')
+        and hasattr(inner, 'embedding_norm')
+        and hasattr(inner, 'rotary_emb')
+    )
+
+
 class GeneralCompilerHook:
     """Drop-in opt-in general-training compiler hook for ``exp0_sft.py``.
 
@@ -262,7 +382,8 @@ class GeneralCompilerHook:
         key = id(chain)
         if key not in self._span_cache:
             ids = chain.get('ids')
-            if ids is None or chain.get('imports'):
+            imports = chain.get('imports')
+            if ids is None or (imports and not self.config.allow_imports):
                 span = None
             else:
                 span = detect_header_token_span(ids, self.tokenizer, min_header_tokens=self.config.min_header_tokens)
@@ -271,18 +392,28 @@ class GeneralCompilerHook:
                     first_seg = min((int(s) for s, _, _ in chain.get('segs') or ()), default=0)
                     if first_seg <= span[1]:
                         span = None
+                # Allow chains WITH imports iff every import span lies strictly outside [span_start, span_end).
+                if span is not None and imports:
+                    if not imports_disjoint_from_span(imports, span, sources=chain.get('sources')):
+                        span = None
             self._span_cache[key] = span
         return self._span_cache[key]
 
     def partition_step_chains(
         self,
         chains: Sequence[dict[str, Any]],
+        *,
+        supports_imports: bool = True,
     ) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], tuple[int, int]]], dict[str, int]]:
         """Split ``chains`` into ``(uncompiled_chains, compiled_items, counts)`` applying ``site_drop_prob``."""
         uncompiled: list[dict[str, Any]] = []
         compiled: list[tuple[dict[str, Any], tuple[int, int]]] = []
-        counts = {'no_header': 0, 'site_dropped': 0, 'compiled': 0}
+        counts = {'no_header': 0, 'site_dropped': 0, 'compiled': 0, 'compiled_with_imports': 0, 'imports_unsupported': 0}
         for ch in chains:
+            if ch.get('imports') and not supports_imports:
+                counts['imports_unsupported'] += 1
+                uncompiled.append(ch)
+                continue
             span = self.header_span_of(ch)
             if span is None:
                 counts['no_header'] += 1
@@ -293,6 +424,8 @@ class GeneralCompilerHook:
                 uncompiled.append(ch)
                 continue
             counts['compiled'] += 1
+            if ch.get('imports'):
+                counts['compiled_with_imports'] += 1
             compiled.append((ch, span))
         return uncompiled, compiled, counts
 
@@ -301,12 +434,26 @@ class GeneralCompilerHook:
         model: nn.Module,
         compiled_items: Sequence[tuple[dict[str, Any], tuple[int, int]]],
         denominator: float,
+        *,
+        forward_with_imports: Any = None,
+        passthrough: bool = True,
+        adapters: Any = None,
+        trainable_rows: Any = None,
     ) -> tuple[float, int, dict[str, float]]:
         """Run joint forward+backward on compressed ``inputs_embeds`` for all ``compiled_items``.
 
-        Gradients accumulate into BOTH ``self.module`` (FP32) AND ``model``'s live LoRA weights."""
+        Gradients accumulate into BOTH ``self.module`` (FP32) AND ``model``'s live LoRA weights.
+        Chains carrying non-overlapping Neuralese ``imports`` have their post-header import positions shifted
+        via ``shift_chain_imports`` and execute through ``forward_with_imports`` or ``lfm3_fast.hidden`` (skipping
+        only if the backward caller's model cannot handle imports)."""
         if not compiled_items:
-            return 0.0, 0, {'compiled_chains': 0.0, 'tokens_saved': 0.0, 'mean_compression_ratio': 1.0}
+            return 0.0, 0, {
+                'compiled_chains': 0.0,
+                'compiled_with_imports': 0.0,
+                'skipped_unsupported_imports': 0.0,
+                'tokens_saved': 0.0,
+                'mean_compression_ratio': 1.0,
+            }
         embed_layer = model.get_input_embeddings()
         lm_head = model.lm_head
         device = lm_head.weight.device
@@ -314,7 +461,21 @@ class GeneralCompilerHook:
         total_tokens = 0
         total_hdr = 0.0
         total_cmp = 0.0
+        n_compiled = 0
+        n_with_imports = 0
+        n_skipped_imports = 0
+        can_lfm3_fast = _supports_lfm3_fast_inputs_embeds(model)
+
         for chain, span in compiled_items:
+            imports = chain.get('imports') or ()
+            sources = chain.get('sources') or {}
+            if imports and forward_with_imports is None and not can_lfm3_fast:
+                n_skipped_imports += 1
+                continue
+            if imports and not imports_disjoint_from_span(imports, span, sources=sources):
+                n_skipped_imports += 1
+                continue
+
             ids_t = torch.from_numpy(np.asarray(chain['ids'], dtype=np.int64)).to(device)
             pos_list, tgt_list, w_list = [], [], []
             for start, length, seg_row in chain['segs']:
@@ -332,8 +493,45 @@ class GeneralCompilerHook:
             new_embeds, shifted_pos, _coeffs, metrics = splice_compressed_header_chain(
                 embeds, positions, span, self.module,
             )
-            backbone = getattr(model, 'model', model)
-            h = backbone(inputs_embeds=new_embeds.unsqueeze(0), use_cache=False).last_hidden_state[0]
+            k_eff = int(metrics['compiled_tokens'])
+            if imports:
+                shifted_imports = shift_chain_imports(imports, span, k_eff, sources=sources)
+                if forward_with_imports is not None:
+                    h = forward_with_imports(model, new_embeds, shifted_imports, sources, passthrough=passthrough)
+                else:
+                    from ..train import lfm3_fast as lfm3_fast_train
+
+                    plan = lfm3_fast_train.passthrough_plan(
+                        [(0, shifted_imports, sources)],
+                        int(new_embeds.shape[0]),
+                        frozen_all=not bool(passthrough),
+                    )
+                    if plan['fixed']:
+                        n_skipped_imports += 1
+                        continue
+                    lengths = [int(new_embeds.shape[0])]
+                    embed_parts = [new_embeds]
+                    for doc_ids in plan['documents']:
+                        d_t = torch.from_numpy(np.asarray(doc_ids, dtype=np.int64)).to(device)
+                        embed_parts.append(embed_layer(d_t))
+                        lengths.append(int(d_t.shape[0]))
+                    cat_embeds = torch.cat(embed_parts, dim=0)
+                    imp_tensors = lfm3_fast_train.passthrough_tensors(plan, device)
+                    kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
+                    h_all = lfm3_fast_train.hidden(
+                        model, None, lengths=lengths, imports=imp_tensors, inputs_embeds=cat_embeds, **kw,
+                    )
+                    h = h_all[: int(new_embeds.shape[0])]
+                n_with_imports += 1
+            elif can_lfm3_fast and (adapters is not None or trainable_rows is not None):
+                from ..train import lfm3_fast as lfm3_fast_train
+
+                kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
+                h = lfm3_fast_train.hidden(model, None, inputs_embeds=new_embeds, **kw)
+            else:
+                backbone = getattr(model, 'model', model)
+                h = backbone(inputs_embeds=new_embeds.unsqueeze(0), use_cache=False).last_hidden_state[0]
+
             logits = lm_head(h[shifted_pos]).float()
             nll = F.cross_entropy(logits, targets, reduction='none') * weights
             (nll.sum() / float(max(1e-6, denominator))).backward()
@@ -341,12 +539,16 @@ class GeneralCompilerHook:
             total_tokens += int(new_embeds.shape[0])
             total_hdr += metrics['header_tokens']
             total_cmp += metrics['compiled_tokens']
+            n_compiled += 1
+        denom_cnt = max(1, n_compiled)
         summary = {
-            'compiled_chains': float(len(compiled_items)),
-            'mean_header_tokens': round(total_hdr / len(compiled_items), 2),
-            'mean_compiled_tokens': round(total_cmp / len(compiled_items), 2),
+            'compiled_chains': float(n_compiled),
+            'compiled_with_imports': float(n_with_imports),
+            'skipped_unsupported_imports': float(n_skipped_imports),
+            'mean_header_tokens': round(total_hdr / denom_cnt, 2) if n_compiled else 0.0,
+            'mean_compiled_tokens': round(total_cmp / denom_cnt, 2) if n_compiled else 0.0,
             'tokens_saved': round(total_hdr - total_cmp, 2),
-            'mean_compression_ratio': round(total_hdr / max(1.0, total_cmp), 4),
+            'mean_compression_ratio': round(total_hdr / max(1.0, total_cmp), 4) if n_compiled else 1.0,
         }
         return total_nll, total_tokens, summary
 

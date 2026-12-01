@@ -825,33 +825,40 @@ def tree_masks(pos, doc, ancestors, windows, device):
 
 
 def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
-           adapters=None, trainable_rows=None, fp8_base=None):
-    """Final hidden states (T, D) of ``ids`` (1-D), with optional packing, imports, pasts, flattened tree parents,
-    adapter bundles (``adapters``), trainable Neuralese rows (``trainable_rows``), and Blackwell FP8 frozen base."""
+           adapters=None, trainable_rows=None, fp8_base=None, inputs_embeds=None):
+    """Final hidden states (T, D) of ``ids`` (1-D) or ``inputs_embeds`` (T, D), with optional packing, imports, pasts,
+    flattened tree parents, adapter bundles (``adapters``), trainable Neuralese rows (``trainable_rows``), and Blackwell
+    FP8 frozen base."""
     config = model.model.config
     fast = getattr(model, '_lfm3_fast', None)
     compiled = fast is not None and fast['compile']
     if pasts is not None and any(pasts):
         if imports is not None:
             raise ValueError('hidden: continuations of a past carry no imported state')
+        if inputs_embeds is not None:
+            raise ValueError('hidden: inputs_embeds is not supported with prefix pasts')
         lengths = [int(ids.shape[0])] if lengths is None else [int(n) for n in lengths]
         pasts = [Past(p or ()) for p in pasts] + [Past()] * (len(lengths) - len(pasts))
         extra = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows),
                                    ('fp8_base', fp8_base)) if v is not None}
         return _hidden_past(model, ids, lengths, pasts, compiled, keep=False, **extra)[0]
+    anchor = inputs_embeds if inputs_embeds is not None else ids
     tree = None
     if parents is not None and any(p >= 0 for p in parents):
-        lengths = [int(ids.shape[0])] if lengths is None else [int(n) for n in lengths]
+        lengths = [int(anchor.shape[0])] if lengths is None else [int(n) for n in lengths]
         parents = list(parents) + [-1] * (len(lengths) - len(parents))
         taps = next(layer.conv.conv.weight.shape[-1] for layer in model.model.layers if not layer.is_attention_layer)
         tree_pos, tree_doc, pred, ancestors = tree_layout(lengths, parents, taps)
         windows = [key[1] for key in _layer_keys(model) if key[0] == 'attention']
-        tree = {'pred': torch.from_numpy(pred).to(ids.device),
-                'masks': tree_masks(tree_pos, tree_doc, ancestors, windows, ids.device)}
-    pos, doc, cu, max_len = _documents(ids, lengths)
+        tree = {'pred': torch.from_numpy(pred).to(anchor.device),
+                'masks': tree_masks(tree_pos, tree_doc, ancestors, windows, anchor.device)}
+    pos, doc, cu, max_len = _documents(anchor, lengths)
     if tree is not None:
-        pos = torch.from_numpy(tree_pos).to(ids.device)
-    x = _apply_trainable_embed_rows(model.model.embed_tokens(ids), ids, _resolve_trainable_rows(model, trainable_rows))
+        pos = torch.from_numpy(tree_pos).to(anchor.device)
+    if inputs_embeds is not None:
+        x = inputs_embeds
+    else:
+        x = _apply_trainable_embed_rows(model.model.embed_tokens(ids), ids, _resolve_trainable_rows(model, trainable_rows))
     tables = _rope_tables(model, pos, x.dtype)
     grad = torch.is_grad_enabled()
     bundles = _resolve_adapters(model, adapters)

@@ -370,6 +370,31 @@ def compute_idiomatic_bonus(
     return c * _clamp01(score_frac)
 
 
+def _episode_inkling_tokens(ep: Mapping[str, Any]) -> int:
+    """Extract Inkling-only completion token count for one episode (excluding delegated worker tokens)."""
+    for key in ('inkling_completion_tokens', 'inkling_tokens'):
+        if ep.get(key) is not None:
+            return int(ep[key])
+    turns = ep.get('turns')
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) and turns:
+        ink_turns = [t for t in turns if isinstance(t, Mapping) and str(t.get('actor_role') or 'inkling') != 'worker']
+        if ink_turns:
+            return sum(int(t.get('completion_tokens') or len(t.get('completion_ids') or ())) for t in ink_turns)
+    return int(ep.get('completion_tokens') or ep.get('total_tokens') or 0)
+
+
+def _episode_has_delegation(ep: Mapping[str, Any]) -> bool:
+    """Return True if the episode invoked a delegated worker or carries a positive ``worker_delegation`` component."""
+    if int(ep.get('worker_calls_total') or ep.get('worker_calls') or 0) > 0:
+        return True
+    if int(ep.get('worker_completion_tokens') or ep.get('worker_tokens') or 0) > 0:
+        return True
+    sc = ep.get('rubric_score')
+    if isinstance(sc, RubricScore) and float(sc.components.get('worker_delegation') or 0.0) > 0.0:
+        return True
+    return False
+
+
 def apply_tinker_reward_shaping(
     episodes: Sequence[dict[str, Any]],
     *,
@@ -377,22 +402,24 @@ def apply_tinker_reward_shaping(
     idiomatic_bonus: float = 0.0,
     concise_all_pass: bool = False,
     max_total_shaping_bonus: float = 0.15,
+    gate_redundant_delegation: bool = True,
 ) -> list[dict[str, Any]]:
-    """Apply pass-only token/call conciseness and idiomatic Natlang shaping to one task group's episodes.
+    """Apply pass-only token/call conciseness, idiomatic Natlang shaping, and mixed-delegation gating to one group.
 
     Invariants preserved:
       1. Pass-only: failing and timed-out episodes receive 0.0 shaping bonus.
-      2. Concise pass bonus ranks passing episodes on combined fewer model calls (50%) and fewer completion tokens
+      2. Mixed-delegation gate (``gate_redundant_delegation=True``, default): when a passing group contains BOTH
+         delegated and non-delegated passes, any delegated pass whose Inkling token usage is ``>=`` the best
+         non-delegated pass has its ``worker_delegation`` bonus zeroed out so redundant child calls earn ``0.0``
+         extra credit.
+      3. Concise pass bonus ranks passing episodes on combined fewer model calls (50%) and fewer completion tokens
          (50%), applied strictly on mixed (pass + fail) groups by default (``concise_all_pass=False``) so all-pass
          groups never suffer ``</think>`` collapse (matching ``grpo.apply_concise_pass_bonus``).
-      3. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) are never shifted by pass-only shaping.
-      4. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
+      4. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) are never shifted by pass-only shaping.
+      5. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
          dominates every partial failure.
     """
-    c_cap = max(0.0, float(concise_pass_bonus or 0.0))
-    i_cap = max(0.0, float(idiomatic_bonus or 0.0))
-    total_cap = max(0.0, float(max_total_shaping_bonus or 0.0))
-    if not episodes or (c_cap <= 0.0 and i_cap <= 0.0) or total_cap <= 0.0:
+    if not episodes:
         return list(episodes)
 
     # Never distort counterfactual lift / memetic anchor groups.
@@ -401,6 +428,41 @@ def apply_tinker_reward_shaping(
 
     passing = [ep for ep in episodes if bool(ep.get('passed')) and not bool(ep.get('timed_out'))]
     failing = [ep for ep in episodes if not bool(ep.get('passed')) or bool(ep.get('timed_out'))]
+
+    # 0. Mixed-delegation redundant-worker gate: zero out worker_delegation when Inkling tokens >= best non-delegated pass.
+    if gate_redundant_delegation and len(passing) >= 2:
+        non_deleg_passes = [ep for ep in passing if not _episode_has_delegation(ep)]
+        deleg_passes = [ep for ep in passing if _episode_has_delegation(ep)]
+        if non_deleg_passes and deleg_passes:
+            best_non_deleg_inkling = min(_episode_inkling_tokens(ep) for ep in non_deleg_passes)
+            for ep in deleg_passes:
+                if _episode_inkling_tokens(ep) >= best_non_deleg_inkling:
+                    sc = ep.get('rubric_score')
+                    prev_deleg = 0.0
+                    if isinstance(sc, RubricScore):
+                        prev_deleg = float(sc.components.get('worker_delegation') or 0.0)
+                    elif ep.get('worker_delegation') is not None:
+                        prev_deleg = float(ep['worker_delegation'])
+                    if prev_deleg > 0.0:
+                        ep['reward'] = float(ep['reward']) - prev_deleg
+                    ep['worker_delegation_zeroed'] = True
+                    if isinstance(sc, RubricScore):
+                        new_comps = dict(sc.components)
+                        new_comps['worker_delegation'] = 0.0
+                        new_comps['worker_delegation_zeroed_redundant'] = 1.0
+                        ep['rubric_score'] = RubricScore(
+                            family=sc.family,
+                            reward=float(ep['reward']),
+                            passed=sc.passed,
+                            timed_out=sc.timed_out,
+                            components=new_comps,
+                        )
+
+    c_cap = max(0.0, float(concise_pass_bonus or 0.0))
+    i_cap = max(0.0, float(idiomatic_bonus or 0.0))
+    total_cap = max(0.0, float(max_total_shaping_bonus or 0.0))
+    if (c_cap <= 0.0 and i_cap <= 0.0) or total_cap <= 0.0:
+        return list(episodes)
 
     # 1. Concise pass bonus (fewer completion tokens + fewer model calls).
     concise_map: dict[int, float] = {}
@@ -578,15 +640,22 @@ def score_delegation_steering_rubric(
     truncated: bool = False,
     inkling_tokens: int | None = None,
     inkling_token_budget: int | None = None,
+    worker_tokens: int | None = None,
     worker_calls_succeeded: int = 0,
     worker_calls_total: int = 0,
     efficiency_bonus_cap: float = 0.08,
     delegation_bonus_cap: float = 0.04,
+    require_token_offload: bool = True,
 ) -> RubricScore:
     """Rubric 3: Heterogeneous orchestration where Inkling steers ``LFM3-1.7B`` child subfunction workers.
 
-    Rewards exact final task oracle pass, plus pass-only bonuses for conserving Inkling tokens and successfully
-    delegating child subfunction execution to ``LFM3-1.7B``.
+    Rewards exact final task oracle pass, plus pass-only bonuses for conserving Inkling tokens and genuinely
+    offloading token work to ``LFM3-1.7B`` workers:
+      - ``worker_delegation`` requires ``worker_tokens > 0`` (real token offload, never mere call presence) and scales
+        by ``(worker_calls_succeeded / worker_calls_total) * offload_share * inkling_efficiency_ratio`` where
+        ``offload_share = worker_tokens / (inkling_tokens + worker_tokens)`` and
+        ``inkling_efficiency_ratio = clamp01(1 - inkling_tokens / inkling_token_budget)`` (strictly below budget).
+      - Opt-out ``require_token_offload=False`` restores legacy call-presence scoring.
     """
     is_to = bool(timed_out or truncated)
     if is_to or not task_passed:
@@ -595,18 +664,46 @@ def score_delegation_steering_rubric(
             reward=0.0,
             passed=False,
             timed_out=is_to,
-            components={'base': 0.0, 'inkling_efficiency': 0.0, 'worker_delegation': 0.0},
+            components={
+                'base': 0.0,
+                'inkling_efficiency': 0.0,
+                'worker_delegation': 0.0,
+                'offload_share': 0.0,
+                'inkling_efficiency_ratio': 0.0,
+            },
         )
     eff = _efficiency_bonus(inkling_tokens, inkling_token_budget, efficiency_bonus_cap)
+    if inkling_tokens is not None and inkling_token_budget is not None and float(inkling_token_budget) > 0.0:
+        inkling_eff_ratio = _clamp01(1.0 - (float(inkling_tokens) / float(inkling_token_budget)))
+    elif inkling_tokens is not None and inkling_token_budget is None:
+        inkling_eff_ratio = 1.0
+    else:
+        inkling_eff_ratio = 0.0
+
     deleg = 0.0
+    offload_share = 0.0
     if int(worker_calls_total) > 0 and int(worker_calls_succeeded) > 0:
-        deleg = float(delegation_bonus_cap) * _clamp01(float(worker_calls_succeeded) / float(worker_calls_total))
+        call_rate = _clamp01(float(worker_calls_succeeded) / float(worker_calls_total))
+        if not require_token_offload:
+            deleg = float(delegation_bonus_cap) * call_rate
+        elif worker_tokens is not None and int(worker_tokens) > 0 and inkling_eff_ratio > 0.0:
+            i_toks = max(0.0, float(inkling_tokens or 0))
+            w_toks = float(worker_tokens)
+            offload_share = _clamp01(w_toks / (i_toks + w_toks))
+            deleg = float(delegation_bonus_cap) * call_rate * offload_share * inkling_eff_ratio
+
     return RubricScore(
         family='delegation_steering',
         reward=1.0 + eff + deleg,
         passed=True,
         timed_out=False,
-        components={'base': 1.0, 'inkling_efficiency': eff, 'worker_delegation': deleg},
+        components={
+            'base': 1.0,
+            'inkling_efficiency': eff,
+            'worker_delegation': deleg,
+            'offload_share': offload_share,
+            'inkling_efficiency_ratio': inkling_eff_ratio,
+        },
     )
 
 
@@ -692,8 +789,10 @@ def score_episode_by_rubric(
     call_budget: int | None = None,
     inkling_tokens: int | None = None,
     inkling_token_budget: int | None = None,
+    worker_tokens: int | None = None,
     worker_calls_succeeded: int = 0,
     worker_calls_total: int = 0,
+    require_delegation_token_offload: bool = True,
     confirmation_result: Mapping[str, Any] | None = None,
     program_chars: int | None = None,
     char_budget: int | None = None,
@@ -778,8 +877,10 @@ def score_episode_by_rubric(
             truncated=any_truncated,
             inkling_tokens=inkling_tokens,
             inkling_token_budget=inkling_token_budget,
+            worker_tokens=worker_tokens,
             worker_calls_succeeded=int(worker_calls_succeeded),
             worker_calls_total=int(worker_calls_total),
+            require_token_offload=bool(require_delegation_token_offload),
         )
         return outcome, score
 
@@ -912,12 +1013,15 @@ class TrajectoryRecorder:
             p_toks = sum(int(t.get('prompt_tokens') or 0) for t in turn_dicts)
             c_toks = sum(int(t.get('completion_tokens') or 0) for t in turn_dicts)
             w_calls = sum(1 for t in turn_dicts if str(t.get('actor_role') or '') == 'worker')
+            w_c_toks = sum(int(t.get('completion_tokens') or 0) for t in turn_dicts if str(t.get('actor_role') or '') == 'worker')
             usage_rec = {
                 'model_calls': len(turn_dicts),
                 'inkling_calls': len(turn_dicts) - w_calls,
                 'worker_calls': w_calls,
                 'prompt_tokens': p_toks,
                 'completion_tokens': c_toks,
+                'inkling_completion_tokens': c_toks - w_c_toks,
+                'worker_completion_tokens': w_c_toks,
                 'total_tokens': p_toks + c_toks,
             }
 

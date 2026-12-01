@@ -608,6 +608,10 @@ def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_pa
     )
     assert del_eps[0]['rubric_kind'] == 'delegation_steering'
     assert del_eps[0]['worker_calls'] == 1 and del_eps[0]['inkling_calls'] == 1
+    assert del_eps[0]['inkling_completion_tokens'] == 2
+    assert del_eps[0]['worker_completion_tokens'] == 5
+    assert del_eps[0]['rubric_score'].components['offload_share'] == pytest.approx(5.0 / 7.0)
+    assert del_eps[0]['rubric_score'].components['worker_delegation'] > 0.0
     assert len(del_eps[0]['turns']) == 2  # Both Inkling + worker turns archived for distillation
     ep0_grpo_turns = [t for t in del_turns if t['episode_id'] == del_eps[0]['full_episode_key']]
     assert len(ep0_grpo_turns) == 1  # ONLY Inkling turn in GRPO datums!

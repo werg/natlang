@@ -511,27 +511,81 @@ def test_inkling_kb_encoder_privileged_gate_and_128d_key_bank_to_kb(tmp_path):
     })
     assert 'Helper API spec: bar(x, strict=True)' in priv_msgs[1]['content']
 
-    # SteeringCodebook emits 128-d normalized key alongside z_slots & writes directly into ScopedExperienceKB
+    # SteeringCodebook emits 128-d normalized key alongside multi-slot z_slots & writes EVERY slot into ScopedExperienceKB
     cfg = SteeringConfig(num_slots=2, codebook_size=6, d_lfm=16, key_dim=128)
     cb = SteeringCodebook(cfg)
-    z, probs, _kl = cb(torch.randn(2, 6))
+    # Construct two distinct, orthogonal slots to prove write_bank_entries_to_scoped_kb does NOT average them!
+    slot0 = torch.zeros(16)
+    slot0[:8] = 1.0
+    slot1 = torch.zeros(16)
+    slot1[8:] = 1.0
+    z_distinct = torch.stack([slot0, slot1], dim=0)
+    z_distinct = z_distinct / z_distinct.pow(2).mean(dim=-1, keepdim=True).sqrt()
+
+    _z, probs, _kl = cb(torch.randn(2, 6))
     k128 = cb.encode_key(probs)
     assert k128 is not None and k128.shape == (128,)
     assert float(torch.linalg.vector_norm(k128).item()) == pytest.approx(1.0, abs=1e-5)
 
-    bank_path = tmp_path / 'bank.jsonl'
-    bank_rec = {'task_id': 't1', 'scope': 'natlang:global', 'z_slots': z, 'key': k128, 'ablation_gain': 0.25, 'text': 'helper spec'}
-    assert bank_steering_vectors([bank_rec], bank_path, min_ablation_gain=0.1) == 1
-    stored = json.loads(bank_path.read_text(encoding='utf-8').splitlines()[0])
-    assert len(stored['key']) == 128
+    # compute_batch_target_keys works with LiveExperienceWriter in CPU tests
+    engine = _dummy_engine(24)
+    embed_writer = LiveExperienceWriter(24, value_dim=16, key_dim=128, hidden_dim=16, num_heads=2)
+    tgt_keys = tikb.compute_batch_target_keys(
+        [{'header': 'You are inside this call: foo()\nInstructions:\nSolve alpha.'}, {'query_text': 'Solve beta.'}],
+        writer=embed_writer,
+        engine=engine,
+    )
+    assert tgt_keys.shape == (2, 128)
+    assert torch.allclose(torch.linalg.vector_norm(tgt_keys, dim=-1), torch.ones(2), atol=1e-5)
+
+    # Untrained keys (key_trained=False or missing) are REFUSED by default!
+    bank_untrained_path = tmp_path / 'bank-untrained.jsonl'
+    untrained_rec = {
+        'task_id': 't1', 'scope': 'natlang:global', 'z_slots': z_distinct, 'key': k128,
+        'ablation_gain': 0.25, 'text': 'helper spec', 'key_trained': False,
+    }
+    assert bank_steering_vectors([untrained_rec], bank_untrained_path, min_ablation_gain=0.1) == 1
+    stored_untrained = json.loads(bank_untrained_path.read_text(encoding='utf-8').splitlines()[0])
+    assert stored_untrained['key_trained'] is False
 
     kb_path = tmp_path / 'ink-kb.sqlite'
     adm = HeldAdmission(known=frozenset({'t1', 't2'}), excluded=frozenset())
     with ScopedExperienceKB(kb_path, admission=adm, key_dim=128, value_dim=16) as kb:
+        with pytest.raises(ValueError, match='untrained retrieval key'):
+            tikb.write_bank_entries_to_scoped_kb([stored_untrained], kb, min_ablation_gain=0.1)
+
+        # Explicit opt-out allow_untrained_keys=True still works for legacy files
+        legacy_written = tikb.write_bank_entries_to_scoped_kb(
+            [stored_untrained], kb, min_ablation_gain=0.1, allow_untrained_keys=True,
+        )
+        assert legacy_written == 2
+
+    # Trained keys (key_trained=True) import EVERY slot m in 0..M-1 as its own ExperienceEntry preserving exact z_slots[m]
+    bank_path = tmp_path / 'bank-trained.jsonl'
+    bank_rec = {
+        'task_id': 't1', 'scope': 'natlang:global', 'z_slots': z_distinct, 'key': k128,
+        'key_trained': True, 'ablation_gain': 0.25, 'text': 'helper spec',
+    }
+    assert bank_steering_vectors([bank_rec], bank_path, min_ablation_gain=0.1) == 1
+    stored = json.loads(bank_path.read_text(encoding='utf-8').splitlines()[0])
+    assert len(stored['key']) == 128
+    assert stored['key_trained'] is True
+
+    kb_trained_path = tmp_path / 'ink-kb-trained.sqlite'
+    with ScopedExperienceKB(kb_trained_path, admission=adm, key_dim=128, value_dim=16) as kb:
         written = tikb.write_bank_entries_to_scoped_kb([stored], kb, min_ablation_gain=0.1)
-        assert written == 1
-        hits, _ = kb.retrieve(k128, scopes=('natlang:global',), exclude_tasks=('t2',), top_k=2, threshold=0.5)
-        assert len(hits) == 1 and hits[0].text == 'helper spec'
+        assert written == 2
+        hits, _ = kb.retrieve(k128, scopes=('natlang:global',), exclude_tasks=('t2',), top_k=4, threshold=0.5)
+        assert len(hits) == 2
+        by_slot = {h.slot_index: h for h in hits}
+        assert set(by_slot.keys()) == {0, 1}
+        assert by_slot[0].record_id.endswith('_s0')
+        assert by_slot[1].record_id.endswith('_s1')
+        assert by_slot[0].text == 'helper spec'
+        assert torch.allclose(by_slot[0].value, z_distinct[0], atol=1e-5)
+        assert torch.allclose(by_slot[1].value, z_distinct[1], atol=1e-5)
+        # Confirm slots were NOT averaged together!
+        assert not torch.allclose(by_slot[0].value, by_slot[1].value, atol=1e-2)
 
 
 # ---------------------------------------------------------------------------

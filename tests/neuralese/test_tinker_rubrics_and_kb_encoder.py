@@ -73,14 +73,114 @@ def test_program_authoring_rubric_uses_only_confirmation_split():
 
 def test_delegation_steering_rubric_pass_only_bonuses():
     s_fail = score_delegation_steering_rubric(
-        task_passed=False, inkling_tokens=10, inkling_token_budget=1000, worker_calls_succeeded=3, worker_calls_total=3,
+        task_passed=False, inkling_tokens=10, inkling_token_budget=1000,
+        worker_tokens=500, worker_calls_succeeded=3, worker_calls_total=3,
     )
     assert not s_fail.passed and s_fail.reward == 0.0
 
-    s_pass = score_delegation_steering_rubric(
-        task_passed=True, inkling_tokens=250, inkling_token_budget=1000, worker_calls_succeeded=2, worker_calls_total=4,
+    # Zero worker_tokens (mere call presence) earns 0.0 delegation bonus!
+    s_no_offload = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=250, inkling_token_budget=1000,
+        worker_tokens=0, worker_calls_succeeded=2, worker_calls_total=2,
     )
-    assert s_pass.passed and s_pass.reward == pytest.approx(1.0 + 0.08 * 0.75 + 0.04 * 0.5)
+    assert s_no_offload.passed
+    assert s_no_offload.components['worker_delegation'] == 0.0
+    assert s_no_offload.reward == pytest.approx(1.0 + 0.08 * 0.75)
+
+    # Inkling tokens >= budget earns 0.0 delegation bonus even if worker_tokens > 0
+    s_over_budget = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=1000, inkling_token_budget=1000,
+        worker_tokens=500, worker_calls_succeeded=2, worker_calls_total=2,
+    )
+    assert s_over_budget.passed and s_over_budget.components['worker_delegation'] == 0.0
+    assert s_over_budget.reward == pytest.approx(1.0)
+
+    # Real token offload scales by call_rate * offload_share * inkling_efficiency_ratio
+    # inkling=250, budget=1000 -> eff_ratio=0.75; worker=750 -> offload=750/1000=0.75; calls=2/4=0.5
+    s_pass = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=250, inkling_token_budget=1000,
+        worker_tokens=750, worker_calls_succeeded=2, worker_calls_total=4,
+    )
+    expected_deleg = 0.04 * 0.5 * 0.75 * 0.75
+    assert s_pass.passed and s_pass.components['worker_delegation'] == pytest.approx(expected_deleg)
+    assert s_pass.reward == pytest.approx(1.0 + 0.08 * 0.75 + expected_deleg)
+
+    # Explicit opt-out restores legacy call-presence behavior
+    s_legacy = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=250, inkling_token_budget=1000,
+        worker_tokens=0, worker_calls_succeeded=2, worker_calls_total=4,
+        require_token_offload=False,
+    )
+    assert s_legacy.components['worker_delegation'] == pytest.approx(0.04 * 0.5)
+
+
+def test_redundant_worker_call_earns_zero_extra_reward_in_mixed_delegation_group():
+    """Adding a redundant worker call with equal/higher Inkling tokens earns 0.0 extra reward over non-delegated pass."""
+    budget = 1000
+    s_non_deleg = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=400, inkling_token_budget=budget,
+        worker_tokens=0, worker_calls_succeeded=0, worker_calls_total=0,
+    )
+    s_redundant_eq = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=400, inkling_token_budget=budget,
+        worker_tokens=150, worker_calls_succeeded=1, worker_calls_total=1,
+    )
+    s_redundant_more = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=450, inkling_token_budget=budget,
+        worker_tokens=300, worker_calls_succeeded=2, worker_calls_total=2,
+    )
+    s_real_offload = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=150, inkling_token_budget=budget,
+        worker_tokens=350, worker_calls_succeeded=2, worker_calls_total=2,
+    )
+    assert s_redundant_eq.components['worker_delegation'] > 0.0
+    assert s_redundant_more.components['worker_delegation'] > 0.0
+    assert s_real_offload.components['worker_delegation'] > 0.0
+
+    group = [
+        {
+            'passed': True, 'timed_out': False, 'rubric_kind': 'delegation_steering',
+            'rubric_score': s_non_deleg, 'reward': s_non_deleg.reward,
+            'inkling_completion_tokens': 400, 'worker_completion_tokens': 0,
+            'worker_calls_total': 0, 'completion_tokens': 400, 'turns': [],
+        },
+        {
+            'passed': True, 'timed_out': False, 'rubric_kind': 'delegation_steering',
+            'rubric_score': s_redundant_eq, 'reward': s_redundant_eq.reward,
+            'inkling_completion_tokens': 400, 'worker_completion_tokens': 150,
+            'worker_calls_total': 1, 'completion_tokens': 550, 'turns': [],
+        },
+        {
+            'passed': True, 'timed_out': False, 'rubric_kind': 'delegation_steering',
+            'rubric_score': s_redundant_more, 'reward': s_redundant_more.reward,
+            'inkling_completion_tokens': 450, 'worker_completion_tokens': 300,
+            'worker_calls_total': 2, 'completion_tokens': 750, 'turns': [],
+        },
+        {
+            'passed': True, 'timed_out': False, 'rubric_kind': 'delegation_steering',
+            'rubric_score': s_real_offload, 'reward': s_real_offload.reward,
+            'inkling_completion_tokens': 150, 'worker_completion_tokens': 350,
+            'worker_calls_total': 2, 'completion_tokens': 500, 'turns': [],
+        },
+    ]
+
+    # Works even when concise_pass_bonus=0.0 and idiomatic_bonus=0.0!
+    apply_tinker_reward_shaping(group, concise_pass_bonus=0.0, idiomatic_bonus=0.0)
+
+    # Redundant delegated pass with equal Inkling tokens earns EXACTLY 0.0 extra reward vs non-delegated pass!
+    assert group[1]['worker_delegation_zeroed'] is True
+    assert group[1]['rubric_score'].components['worker_delegation'] == 0.0
+    assert group[1]['reward'] == pytest.approx(group[0]['reward'])
+
+    # Redundant delegated pass with higher Inkling tokens has worker_delegation zeroed and scores strictly LOWER!
+    assert group[2]['worker_delegation_zeroed'] is True
+    assert group[2]['rubric_score'].components['worker_delegation'] == 0.0
+    assert group[2]['reward'] < group[0]['reward']
+
+    # Genuine offload pass (strictly fewer Inkling tokens) keeps its delegation bonus and beats non-delegated pass!
+    assert not group[3].get('worker_delegation_zeroed', False)
+    assert group[3]['rubric_score'].components['worker_delegation'] > 0.0
+    assert group[3]['reward'] > group[0]['reward']
 
 
 def test_counterfactual_lift_rubric_rewards_lift_and_penalizes_regressions():
@@ -295,10 +395,12 @@ def test_parse_rubric_mix_classify_and_dispatch():
         scored_row={'outcome': 'task_success', 'reward': {'quality': 1.0}},
         inkling_tokens=1000,
         inkling_token_budget=10000,
+        worker_tokens=2000,
         worker_calls_succeeded=3,
         worker_calls_total=3,
     )
     assert s_del.family == 'delegation_steering' and s_del.passed and s_del.reward > 1.0
+    assert s_del.components['worker_delegation'] > 0.0
 
     _, s_cf = score_episode_by_rubric(
         'counterfactual_lift',
