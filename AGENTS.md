@@ -205,7 +205,7 @@ DECISIONS.md entries are authoritative.
 - **Breadth from more natlang domains** (chat and writing included) rather than anchor KL or broad mixing; forgetting
   general ability outside natlang is acceptable.
 - **Additions are bundled by expected merit**, not entered one at a time. Neuralese-declaring task variants (`--neuralese-variants`, 1,381 rows) run in expert-iteration
-  collection by default (half of a task's groups, 2026-11-22). JOLT+ guided attempts (leak-checked into the `jolt-guided` pool tier) are off in collection until their custody works in production (`TEACHER_ATTEMPTS`). Off by default today: whole-graph Neuralese gradients and use bonus, the privileged twin (`--reasoning-rl-weight 0.0`, opt-in `1.0`),
+  collection by default (half of a task's groups, 2026-11-22), and **whole-graph Neuralese pass-through** (`--neuralese-passthrough`, default on in `grpo.py`) recomputes every imported Neuralese span live from its producer document in the same forward/backward pass with full producer→consumer gradients. JOLT+ guided attempts (leak-checked into the `jolt-guided` pool tier) are off in collection until their custody works in production (`TEACHER_ATTEMPTS`). Off by default today: learned compaction operator replay (`--replay-corpus operators`, C8) and runtime `nl` compaction (C7, currently `crisp`), Neuralese use bonus (`P4`, excluded 2026-11-20), the privileged twin (`--reasoning-rl-weight 0.0`, opt-in `1.0`),
   memetic guidance programs, interleaved SFT and QAT. Turn one on in the next run when it is likely to raise held
   task success; leave it off when it is not.
 - **Never upweight a few tokens without per-token evidence**, and check an update's direction against its gradient
@@ -221,7 +221,7 @@ DECISIONS.md entries are authoritative.
   call, and every Neuralese span from an input-specific, target-relevant token sequence (gold/checked summaries, else a
   recorded mechanical summary). A span that ablation cannot tell from shuffled state is a defect.
 - **Whole-graph Neuralese gradients** go through the real producer/consumer dependencies; never turn an in-episode
-  producer into a detached input. GRPO today trains consumer calls with the imported state fixed. Task success comes
+  producer into a detached input. `grpo.py` runs whole-graph pass-through by default (`--neuralese-passthrough`, recomputing imported spans live from their producer documents with full producer→consumer gradients; `imported_state_mb: 0.0`). Task success comes
   before Neuralese use.
 - **Memetic learning and soft skills are a core user capability:** guidance learned from several invocations of a
   program, judged on separate development and confirmation invocations, conditioning the real executing model with
