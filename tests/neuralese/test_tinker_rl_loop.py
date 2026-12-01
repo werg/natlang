@@ -271,7 +271,7 @@ def test_librarian_kb_group_counterfactual_lift_and_default_eval():
 
     def _mock_consumer_http(url, payload, timeout_s):
         sys_text = payload['messages'][0]['content']
-        ans = 'Check subprocess.returncode first.' if 'returncode' in sys_text else 'Parse stdout directly.'
+        ans = 'Final answer: returncode' if 'returncode' in sys_text else 'Final answer: stdout'
         return {'choices': [{'message': {'role': 'assistant', 'content': ans}}]}
 
     # Verify default counterfactual consumer evaluator beats shuffled KB baseline
@@ -703,4 +703,83 @@ def test_sampling_proxy_rejects_missing_or_nonfinite_logprobs(monkeypatch):
     )
     resp = proxy_empty._handle_chat_completion('ep3', body)
     assert resp['choices'][0]['message']['content'] == 'ok'
+
+
+def test_librarian_default_evaluator_rejects_negated_substring_and_missing_expected():
+    """Negated prose like 'The answer is not Paris' and missing expected oracles must never produce positive KB lift."""
+    # 1. Negated answer containing 'Paris' as substring must score 0.0 (not positive lift!)
+    def _fake_http(_url, payload, _timeout):
+        sys_msg = payload['messages'][0]['content']
+        if 'Helpful KB' in sys_msg:
+            return {'choices': [{'message': {'content': 'The answer is not Paris.'}}]}
+        return {'choices': [{'message': {'content': 'Lyon'}}]}
+
+    res_neg = trl._default_eval_librarian_kb_lift(
+        {'consumer_cases': [{'id': 'c1', 'prompt': 'Capital of France?', 'expected': 'Paris'}]},
+        action='ADD_NEW',
+        kb_entry_text='Helpful KB note',
+        consumer_endpoint='http://127.0.0.1:9999',
+        http_fn=_fake_http,
+    )
+    assert res_neg['pass_rate_with'] == 0.0
+    assert res_neg['pass_rate_without'] == 0.0
+
+    # 2. Exact normalized final answer (including Final answer: / <think> stripping) MUST score 1.0
+    def _fake_http_good(_url, payload, _timeout):
+        sys_msg = payload['messages'][0]['content']
+        if 'Helpful KB' in sys_msg:
+            return {'choices': [{'message': {'content': '<think>recall</think>\nFinal answer: Paris.'}}]}
+        return {'choices': [{'message': {'content': 'Lyon'}}]}
+
+    res_good = trl._default_eval_librarian_kb_lift(
+        {'consumer_cases': [{'id': 'c1', 'prompt': 'Capital of France?', 'expected': 'Paris'}]},
+        action='ADD_NEW',
+        kb_entry_text='Helpful KB note',
+        consumer_endpoint='http://127.0.0.1:9999',
+        http_fn=_fake_http_good,
+    )
+    assert res_good['pass_rate_with'] == 1.0
+    assert res_good['pass_rate_without'] == 0.0
+
+    # 3. Missing expected oracle MUST fail closed with ValueError (never treat nonempty reply as correct)
+    with pytest.raises(ValueError, match="missing a non-empty 'expected'"):
+        trl._default_eval_librarian_kb_lift(
+            {'consumer_cases': [{'id': 'c_no_exp', 'prompt': 'Say anything'}]},
+            action='ADD_NEW',
+            kb_entry_text='Helpful KB note',
+            consumer_endpoint='http://127.0.0.1:9999',
+            http_fn=_fake_http_good,
+        )
+
+
+def test_rubric_batch_scheduler_state_dict_and_advance_prevent_resume_replay():
+    """Resuming a RubricBatchScheduler via state_dict or advance() must continue without replaying opening tasks."""
+    buckets = {
+        'repo_swe': [{'id': f'swe_{i}'} for i in range(10)],
+        'program_authoring': [{'id': f'auth_{i}'} for i in range(10)],
+        'natlang_grpo': [{'id': f'grpo_{i}'} for i in range(10)],
+    }
+    mix = {'repo_swe': 0.5, 'program_authoring': 0.5}
+
+    # Uninterrupted reference schedule: 3 steps x 4 tasks = 12 draws
+    ref = trl.RubricBatchScheduler(buckets, mix, seed=104)
+    step1 = [(k, r['id']) for k, r in ref.next_batch(4)]
+    step2 = [(k, r['id']) for k, r in ref.next_batch(4)]
+    saved_after_step2 = ref.state_dict(step=2)
+    step3_ref = [(k, r['id']) for k, r in ref.next_batch(4)]
+
+    # Resume path A: restore from saved scheduler-state.json -> exact match to step3_ref!
+    resumed_a = trl.RubricBatchScheduler(buckets, mix, seed=104)
+    assert resumed_a.load_state_dict(saved_after_step2) == 2
+    step3_a = [(k, r['id']) for k, r in resumed_a.next_batch(4)]
+    assert step3_a == step3_ref
+    assert step3_a != step1
+
+    # Resume path B: no saved state file -> advance(start_step * tasks_per_step) -> exact match to step3_ref!
+    resumed_b = trl.RubricBatchScheduler(buckets, mix, seed=104)
+    resumed_b.advance(2 * 4)
+    step3_b = [(k, r['id']) for k, r in resumed_b.next_batch(4)]
+    assert step3_b == step3_ref
+    assert step3_b != step1
+
 

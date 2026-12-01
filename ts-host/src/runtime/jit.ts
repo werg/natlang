@@ -299,6 +299,7 @@ export interface JitCompilerConfig {
     tools?: readonly unknown[];
     queryText?: string;
     excludeTasks?: readonly string[];
+    supportTraces?: readonly string[];
     sampleVariational?: boolean;
     sampleRetrieval?: boolean;
     retrievalTemperature?: number;
@@ -417,6 +418,7 @@ export function createHttpJitCompiler(
           ...(args.partialArgsJson ? { partial_args_json: args.partialArgsJson } : {}),
           ...(options.scopes ? { scopes: options.scopes } : {}),
           ...(mergedExcludeTasks ? { exclude_tasks: mergedExcludeTasks } : {}),
+          ...(args.supportTraces?.length ? { support_traces: args.supportTraces } : {}),
           ...(sampleVariational !== undefined ? { sample_variational: sampleVariational } : {}),
           ...(sampleRetrieval !== undefined ? { sample_retrieval: sampleRetrieval } : {}),
           ...(retrievalTemperature !== undefined ? { retrieval_temperature: retrievalTemperature } : {}),

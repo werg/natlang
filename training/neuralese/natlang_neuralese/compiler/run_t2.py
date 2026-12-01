@@ -892,6 +892,9 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
             else:
                 losses['shuffled_kb'] = site_loss(engine, head, site, **common, **sup_args, **kb_args_of[kb_other['key']])
         if sup_args:
+            # Always measure live-parity no-support arm alongside support-conditioned joint so dev results
+            # transparently separate what the compiler gets without support traces vs with them.
+            losses['joint_no_support'] = site_loss(engine, head, site, **common, **kb_args)
             sup_other = next((o for o in rotation if o['site'] != row['site'] and o['key'] in support_args_of), None)
             if sup_other is not None:
                 losses['shuffled_support'] = site_loss(

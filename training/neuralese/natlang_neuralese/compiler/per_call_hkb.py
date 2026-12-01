@@ -40,6 +40,7 @@ class PerCallCompileRequest:
     scopes: tuple[str, ...] = ('natlang:global',)
     exclude_tasks: tuple[str, ...] = ()
     scope_headers: tuple[str, ...] = ()     # enclosing repo/folder/partial headers composed in C-space
+    support_traces: tuple[str, ...] = ()    # optional verified same-site execution trace summaries for support conditioning
     query_text: str | None = None
     max_kb_slots: int = 8
     sample_variational: bool = False        # True during KB-only RL rollouts: sample z ~ N(mu, sigma^2) & record log q
@@ -92,7 +93,8 @@ class PerCallNeuralHKBCompiler:
             json.dumps(req.tools, sort_keys=True, ensure_ascii=False).encode('utf-8')
         ).hexdigest()
         identity = {'header': req.header, 'messages_sha': messages_sha, 'tools_sha': tools_sha,
-                    'scope_headers': list(req.scope_headers), 'scopes': list(req.scopes),
+                    'scope_headers': list(req.scope_headers), 'support_traces': list(req.support_traces),
+                    'scopes': list(req.scopes),
                     'exclude_tasks': sorted(req.exclude_tasks), 'query': req.query_text, 'max_kb_slots': req.max_kb_slots,
                     'kb_generation': self._kb_generation(), 'seed_kb': self._seed_kb_identity(),
                     'base': self.engine.native_identity}
@@ -244,6 +246,17 @@ class PerCallNeuralHKBCompiler:
                 kb_valid = torch.cat(v_parts, dim=1)
                 log_sigma_kb = torch.cat(ls_parts, dim=1) if bool(getattr(self.head.config, 'variational_kb', False)) or self.seed_kb is not None else None
                 kb_hits = int(kb_valid.sum().item())
+        z_support = w_support = support_valid = None
+        support_traces_used = 0
+        if req.support_traces and self.writer is not None:
+            head_dev = next(self.head.parameters()).device
+            clean_traces = [str(t).strip() for t in req.support_traces if str(t).strip()]
+            if clean_traces:
+                vs, _ks = self.writer.encode_experience_texts(self.engine, clean_traces)
+                z_support = vs.unsqueeze(0).to(device=head_dev, dtype=torch.float32)
+                w_support = torch.ones((1, len(clean_traces)), dtype=torch.float32, device=head_dev)
+                support_valid = torch.ones((1, len(clean_traces)), dtype=torch.bool, device=head_dev)
+                support_traces_used = len(clean_traces)
         extra_cores = None
         scope_writes: list[str] = []
         if req.scope_headers:
@@ -264,15 +277,18 @@ class PerCallNeuralHKBCompiler:
         out_dir = self.release_root / (f'{key[:16]}-sample' if stochastic else key[:16])
         result = compile_release(
             self.engine, self.head, adapter_id=self.adapter_id, init_block=init_block, basis_module=self.basis_module,
+            z_support=z_support, w_support=w_support, support_valid=support_valid,
             z_kb=z_kb, k_kb=k_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
             extra_cores=extra_cores, out=out_dir,
             site_id=req.site_id, owner=owner,
             provenance={'cache_key': key, 'compiler_sha': req.compiler_sha, 'policy_sha': req.policy_sha,
                         'scopes': list(req.scopes), 'kb_hits': kb_hits, 'kb_generation': self._kb_generation(),
                         'seed_kb': self._seed_kb_identity(), 'stochastic': stochastic,
+                        'support_traces_used': support_traces_used,
                         'compositional_scopes': len(req.scope_headers), 'scope_writes': scope_writes})
         result['cacheKey'] = key
         result['kbHits'] = kb_hits
+        result['supportTracesUsed'] = support_traces_used
         result['releaseDir'] = str(out_dir)
         if variational_rollout is not None:
             result['variationalRollout'] = variational_rollout

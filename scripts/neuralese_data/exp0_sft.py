@@ -1387,8 +1387,29 @@ def train(args):
         if schedule:
             total = int(schedule['total'])
             del steps[int(schedule['steps']):]
-        if args.resume and compiler_hook is not None and (out_dir / 'compiler-hook-state.pt').is_file():
-            compiler_hook.load(out_dir / 'compiler-hook-state.pt')
+        if args.resume and compiler_hook is not None:
+            cmp_meta = (trainer_state or {}).get('compiler_hook')
+            allow_fresh = bool(getattr(args, 'allow_fresh_compiler_on_resume', False))
+            if isinstance(cmp_meta, dict) and cmp_meta.get('filename'):
+                cmp_path = state_dir / str(cmp_meta['filename'])
+                try:
+                    compiler_hook.load(
+                        cmp_path,
+                        expected_step=start_step,
+                        expected_sha256=cmp_meta.get('sha256'),
+                    )
+                except (FileNotFoundError, ValueError) as exc:
+                    raise SystemExit(f'--resume --compiler-joint failed integrity check: {exc}') from exc
+            elif (state_dir / 'compiler-hook-state.pt').is_file():
+                try:
+                    compiler_hook.load(state_dir / 'compiler-hook-state.pt', expected_step=start_step)
+                except (FileNotFoundError, ValueError) as exc:
+                    raise SystemExit(f'--resume --compiler-joint failed integrity check: {exc}') from exc
+            elif not allow_fresh:
+                raise SystemExit(
+                    f'--resume --compiler-joint: {state_dir} has no matching compiler-hook-state.pt at step {start_step} '
+                    '(refusing to mix a fresh compiler with a resumed learner; pass --allow-fresh-compiler-on-resume to opt out)'
+                )
         print(json.dumps({'resumed_from': str(state_dir), 'start_step': start_step,
                           'effective_policy_sha256': learner.effective_policy_sha256(source_sha)}), flush=True)
 
@@ -1448,6 +1469,13 @@ def train(args):
         rounds_now = list(trained_rounds)
         if mark_round_done and round_id and round_id not in rounds_now:
             rounds_now.append(round_id)
+        compiler_meta = None
+        if compiler_hook is not None:
+            # Write sidecar atomically inside state_dir BEFORE save_learner_state commits learner_manifest.json,
+            # so a crash between writes can never leave learner_manifest pointing at a mismatched or missing sidecar.
+            cmp_filename = 'compiler-hook-state.pt'
+            cmp_sha = compiler_hook.save(state_dir / cmp_filename, step=next_step_idx)
+            compiler_meta = {'filename': cmp_filename, 'step': int(next_step_idx), 'sha256': cmp_sha}
         save_learner_state(
             state_dir, learner, optimizer, learner_step=next_step_idx,
             source_checkpoint_id=str(args.checkpoint), source_step=int(state['step']),
@@ -1462,10 +1490,9 @@ def train(args):
             ref_bundles=ref_bundles, ref_rows=ref_rows,
             trainer_state={'oom_plan': oom_plan.to_dict(), 'best': best, 'decision_objective': decision_on,
                            'decision_reasoning': reasoning_on, 'ambient_mode': ambient_mode,
+                           **({'compiler_hook': compiler_meta} if compiler_meta is not None else {}),
                            'schedule': {'total': total, 'steps': len(steps), 'replanned': replanned}},
         )
-        if compiler_hook is not None:
-            compiler_hook.save(out_dir / 'compiler-hook-state.pt', step=next_step_idx)
         last_state_save = time.time()
         phase['state_save'] += last_state_save - t_save
 
@@ -1495,9 +1522,18 @@ def train(args):
         is_clean = ambient_clean(args.seed, step, args.ambient_p_clean)
 
         compiler_step_report = None
+        compiler_entry_rng = compiler_hook.snapshot_rng() if compiler_hook is not None else None
+
+        def _on_oom_retry(_plan, _attempt, _err):
+            if compiler_hook is not None:
+                compiler_hook.zero_grad()
+                compiler_hook.restore_rng(compiler_entry_rng)
 
         def run_step_body(cur_pack_tokens, cur_act_gib):
             nonlocal compiler_step_report
+            if compiler_hook is not None:
+                compiler_hook.zero_grad()
+                compiler_hook.restore_rng(compiler_entry_rng)
             ambient, decided = None, (0., 0, {'decisions': 0, 'ce': 0., 'margin': 0., 'brier': 0., 'correct': 0,
                                               'reasoning_tokens': 0, 'reasoning_nll': 0.})
             if step_decisions:
@@ -1547,7 +1583,9 @@ def train(args):
                 ambient['decision_nll'] = decided[0] + compiled_nll      # the additive log line adds it to the SFT part
             return total_nll_val + compiled_nll + decided[0], computed_val + compiled_toks + decided[1], ambient, decided[2]
 
-        total_nll, computed, ambient, decided = run_step_with_oom_retry(run_step_body, learner, oom_plan)
+        total_nll, computed, ambient, decided = run_step_with_oom_retry(
+            run_step_body, learner, oom_plan, on_retry=_on_oom_retry,
+        )
         forward_tokens += computed
         t = time.time()
         norm = torch.nn.utils.clip_grad_norm_(parameters, args.clip).item()
@@ -1869,6 +1907,8 @@ def main():
                    help='With --compiler-joint: probability of leaving a header unstripped so raw-prompt fluency stays intact (default: 0.25)')
     p.add_argument('--compiler-lr', type=float, default=2e-4,
                    help='With --compiler-joint: AdamW learning rate for GeneralPromptBottleneck (default: 2e-4)')
+    p.add_argument('--allow-fresh-compiler-on-resume', action='store_true', default=False,
+                   help='Opt-out: allow --resume --compiler-joint when state-dir has no matching compiler-hook-state.pt')
     args = parser.parse_args()
     LAW_BASE['path'] = getattr(args, 'base', None)
     from natlang_neuralese.common.cuda_context import ensure_context

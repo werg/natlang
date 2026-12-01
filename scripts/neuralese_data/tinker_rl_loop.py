@@ -627,6 +627,35 @@ class RubricBatchScheduler:
             batch.append((kind, pool[idx]))
         return batch
 
+    def advance(self, count: int) -> None:
+        """Deterministically fast-forward ``count`` task draws (used when resuming without a saved scheduler state)."""
+        if int(count) > 0:
+            self.next_batch(int(count))
+
+    def state_dict(self, *, step: int = 0) -> dict[str, Any]:
+        """Serialize cursors + exact Python ``random.Random`` state for seamless resume."""
+        ver, internal, gauss = self.rng.getstate()
+        return {
+            'schema': 'natlang.tinker-scheduler-state/1',
+            'step': int(step),
+            'cursors': {k: int(v) for k, v in self.cursors.items()},
+            'active_mix': dict(self.active_mix),
+            'rng_state': [int(ver), [int(x) for x in internal], gauss],
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> int:
+        """Restore cursors and exact RNG state saved by ``state_dict()``."""
+        if state.get('schema') != 'natlang.tinker-scheduler-state/1':
+            raise ValueError(f'Unexpected scheduler state schema: {state.get("schema")!r}')
+        saved_cursors = state.get('cursors') or {}
+        for k in self.cursors:
+            if k in saved_cursors and self.buckets.get(k):
+                self.cursors[k] = int(saved_cursors[k]) % len(self.buckets[k])
+        rs = state.get('rng_state')
+        if isinstance(rs, (list, tuple)) and len(rs) == 3:
+            self.rng.setstate((int(rs[0]), tuple(int(x) for x in rs[1]), rs[2]))
+        return int(state.get('step', 0))
+
 
 # --------------------------------------------------------------------------- Scoring & Advanced Rubric Evaluators
 
@@ -905,6 +934,49 @@ def parse_librarian_response(text: str) -> tuple[str, str]:
     return 'ADD_NEW', raw
 
 
+_THINK_TAG_RE = re.compile(r'<think>.*?</think>', re.DOTALL | re.IGNORECASE)
+_FINAL_ANSWER_LINE_RE = re.compile(
+    r'(?im)^(?:final\s+answer|answer|result|output)\s*[:=-]\s*(.+?)\s*$'
+)
+
+
+def _normalize_librarian_answer(text: str) -> str:
+    """Normalize a final answer string for exact-oracle comparison (strips think tags, surrounding punctuation/space)."""
+    s = _THINK_TAG_RE.sub(' ', str(text or '')).strip()
+    s = re.sub(r'^["\'`*_\[\(]+|["\'`*_\.\!\?\,\;\:\]\)]+$', '', s).strip()
+    return re.sub(r'\s+', ' ', s).lower()
+
+
+def _librarian_answer_matches(reply: str, expected_answers: Sequence[str]) -> bool:
+    """Exact, negation-safe answer checker for Librarian counterfactual consumer cases.
+
+    Never treats raw substring occurrence inside arbitrary prose as correct (so e.g.
+    ``"The answer is not Paris"`` never matches ``"Paris"``), and requires a non-empty expected target.
+    """
+    targets = [_normalize_librarian_answer(e) for e in expected_answers if _normalize_librarian_answer(e)]
+    if not targets:
+        raise ValueError('Librarian consumer case must provide a non-empty expected answer oracle')
+    cleaned = _THINK_TAG_RE.sub(' ', str(reply or '')).strip()
+    if not cleaned:
+        return False
+    # Check candidate answer spans: explicit "Answer: ..." / "Final answer: ..." lines, final non-empty line, whole reply
+    candidates: list[str] = []
+    explicit = _FINAL_ANSWER_LINE_RE.findall(cleaned)
+    if explicit:
+        candidates.append(explicit[-1])
+    non_empty_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if non_empty_lines:
+        candidates.append(non_empty_lines[-1])
+    candidates.append(cleaned)
+    for cand in candidates:
+        norm = _normalize_librarian_answer(cand)
+        if not norm:
+            continue
+        if norm in targets:
+            return True
+    return False
+
+
 def _default_eval_librarian_kb_lift(
     task_row: Mapping[str, Any],
     *,
@@ -920,6 +992,7 @@ def _default_eval_librarian_kb_lift(
     If ``action == 'SKIP'`` (or empty KB entry), returns zero lift with zero regressions (safe no-op).
     Otherwise evaluates each unseen consumer case with ``kb_entry_text`` vs a shuffled distractor / empty KB baseline
     through ``consumer_endpoint`` (local ``LFM3-1.7B``) and computes ``(pass_rate_with, pass_rate_without, regressions)``.
+    Every consumer case MUST carry a non-empty exact-answer oracle (``expected`` or ``expected_answers``).
     """
     cases = list(task_row.get('consumer_cases') or task_row.get('confirmation_cases') or ())
     shuffled_text = str(task_row.get('shuffled_kb_text') or '')
@@ -944,10 +1017,24 @@ def _default_eval_librarian_kb_lift(
 
     url = _normalize_chat_url(consumer_endpoint)
 
+    def _case_targets(case: Mapping[str, Any]) -> list[str]:
+        raw = case.get('expected_answers')
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            out = [str(x).strip() for x in raw if str(x).strip()]
+            if out:
+                return out
+        exp = str(case.get('expected') or '').strip()
+        if exp:
+            return [exp]
+        raise ValueError(
+            f"Librarian consumer case {case.get('id') or case.get('prompt', '')[:40]!r} is missing a non-empty "
+            "'expected' (or 'expected_answers') oracle"
+        )
+
     def _check_case(case: Mapping[str, Any], kb_context: str) -> bool:
         prompt = str(case.get('prompt') or case.get('question') or '')
-        expected = str(case.get('expected') or '').strip()
-        sys_parts = ['Solve the task accurately and concisely.']
+        targets = _case_targets(case)
+        sys_parts = ['Solve the task accurately and reply with the final answer concisely on the last line.']
         if kb_context.strip():
             sys_parts.append(f'Retrieved Neuralese KB note:\n{kb_context.strip()[:1600]}')
         payload: dict[str, Any] = {
@@ -963,9 +1050,7 @@ def _default_eval_librarian_kb_lift(
             payload['model'] = consumer_model_id
         resp = http_fn(url, payload, timeout_s)
         ans = str((((resp.get('choices') or [{}])[0].get('message') or {}).get('content')) or '').strip()
-        if not expected:
-            return bool(ans)
-        return expected.lower() in ans.lower()
+        return _librarian_answer_matches(ans, targets)
 
     with_hits = 0
     without_hits = 0
@@ -1420,6 +1505,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--max-workers', type=int, default=8, help='Concurrent local Natlang episode workers')
     p.add_argument('--max-steps', type=int, default=50)
     p.add_argument('--start-step', type=int, default=0)
+    p.add_argument('--scheduler-state', default=None,
+                   help='Optional path to scheduler-state.json (defaults to <work>/scheduler-state.json on resume)')
+    p.add_argument('--no-advance-scheduler', action='store_true', default=False,
+                   help='Opt-out: when resuming with --start-step > 0 without scheduler-state.json, do not fast-forward cursors')
     p.add_argument('--save-state-every', type=int, default=5)
     p.add_argument('--keep-checkpoints', type=int, default=1)
     p.add_argument('--prune-resume-state', action='store_true', default=False)
@@ -1526,6 +1615,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         rubric_mix=rubric_mix,
     )
     scheduler = RubricBatchScheduler(buckets, rubric_mix, seed=int(args.seed))
+    sched_state_path = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else (work / 'scheduler-state.json')
+    scheduler_resumed_from: str | None = None
+    if (args.resume_state or int(args.start_step) > 0) and sched_state_path.is_file():
+        scheduler.load_state_dict(json.loads(sched_state_path.read_text(encoding='utf-8')))
+        scheduler_resumed_from = f'state:{sched_state_path}'
+    elif int(args.start_step) > 0 and not bool(getattr(args, 'no_advance_scheduler', False)):
+        # No saved scheduler-state.json yet (e.g., resuming an older run or fresh work dir): fast-forward past start_step
+        # so resuming with the same seed and pool never replays the opening task schedule.
+        scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
+        scheduler_resumed_from = f'advanced:{int(args.start_step) * int(args.tasks_per_step)}'
     missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
     print(json.dumps({
         'event': 'tinker_rl_pool_ready',
@@ -1533,6 +1632,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         'active_rubric_mix': scheduler.active_mix,
         'missing_rubric_buckets': missing_buckets,
         'bucket_sizes': {k: len(v) for k, v in buckets.items()},
+        'scheduler_resumed_from': scheduler_resumed_from,
         'concise_pass_bonus': float(args.concise_pass_bonus),
         'idiomatic_bonus': float(args.idiomatic_bonus),
         'worker_endpoint': bool(args.worker_endpoint),
@@ -1750,6 +1850,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             }
             with log_path.open('a', encoding='utf-8') as fh:
                 fh.write(json.dumps(rec, sort_keys=True) + '\n')
+            sched_tmp = (work / 'scheduler-state.json.tmp')
+            sched_tmp.write_text(json.dumps(scheduler.state_dict(step=step), indent=2, sort_keys=True) + '\n', encoding='utf-8')
+            sched_tmp.replace(work / 'scheduler-state.json')
             latest_path.write_text(json.dumps({
                 'mode': 'online_grpo',
                 'base_model': args.base_model,

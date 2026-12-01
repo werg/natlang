@@ -350,6 +350,20 @@ class GeneralCompilerHook:
         }
         return total_nll, total_tokens, summary
 
+    def zero_grad(self) -> None:
+        """Clear accumulated gradients on the compiler module & optimizer (required on OOM retry)."""
+        self.optimizer.zero_grad(set_to_none=True)
+        for p in self.module.parameters():
+            p.grad = None
+
+    def snapshot_rng(self) -> Any:
+        """Snapshot the hook's private site-dropout RNG state for deterministic OOM retry replay."""
+        return self.rng.getstate()
+
+    def restore_rng(self, state: Any) -> None:
+        """Restore the hook's private site-dropout RNG state before an OOM retry."""
+        self.rng.setstate(state)
+
     def step_optimizer(self, lr_scale: float = 1.0, clip: float = 1.0) -> float:
         for group in self.optimizer.param_groups:
             group['lr'] = float(self.config.lr) * float(lr_scale)
@@ -358,7 +372,9 @@ class GeneralCompilerHook:
         self.optimizer.zero_grad(set_to_none=True)
         return gnorm
 
-    def save(self, path: str | Path, *, step: int = 0) -> None:
+    def save(self, path: str | Path, *, step: int = 0) -> str:
+        """Atomically save compiler hook state and return the written file's SHA-256 hex digest."""
+        import hashlib
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(out) + '.tmp')
@@ -370,14 +386,32 @@ class GeneralCompilerHook:
             'optimizer': self.optimizer.state_dict(),
             'rng': self.rng.getstate(),
         }, tmp)
+        digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
         tmp.replace(out)
+        return digest
 
-    def load(self, path: str | Path) -> int:
-        saved = torch.load(path, map_location=self.device, weights_only=False)
+    def load(self, path: str | Path, *, expected_step: int | None = None, expected_sha256: str | None = None) -> int:
+        import hashlib
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(f'Missing compiler hook sidecar: {p}')
+        if expected_sha256 is not None:
+            actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+            if actual_sha != expected_sha256:
+                raise ValueError(
+                    f'Compiler hook sidecar sha256 mismatch at {p}: got {actual_sha}, expected {expected_sha256}'
+                )
+        saved = torch.load(p, map_location=self.device, weights_only=False)
         if saved.get('schema') != HOOK_SCHEMA:
             raise ValueError(f'Unexpected compiler hook schema: {saved.get("schema")!r}')
+        loaded_step = int(saved.get('step', 0))
+        if expected_step is not None and loaded_step != int(expected_step):
+            raise ValueError(
+                f'Compiler hook sidecar step mismatch at {p}: sidecar is at step {loaded_step}, '
+                f'learner is resuming at step {int(expected_step)}'
+            )
         self.module.load_state_dict(saved['module'])
         self.optimizer.load_state_dict(saved['optimizer'])
         if saved.get('rng') is not None:
             self.rng.setstate(saved['rng'])
-        return int(saved.get('step', 0))
+        return loaded_step

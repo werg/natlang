@@ -375,10 +375,139 @@ def test_general_training_joint_compiler_hook_compresses_and_co_adapts(tmp_path:
         nlls.append(nll)
     assert nlls[-1] < nlls[0]
 
-    # Save / load round-trip
+    # Save / load round-trip with strict step & sha256 verification
     ckpt = tmp_path / 'compiler-hook-state.pt'
-    hook.save(ckpt, step=5)
+    sha = hook.save(ckpt, step=5)
     hook2 = GeneralCompilerHook(hook.config, tok, device='cpu', seed=99)
-    assert hook2.load(ckpt) == 5
+    assert hook2.load(ckpt, expected_step=5, expected_sha256=sha) == 5
     for p1, p2 in zip(hook.module.parameters(), hook2.module.parameters()):
         assert torch.equal(p1, p2)
+
+    # Mismatched step or sha256 MUST fail closed
+    with pytest.raises(ValueError, match='step mismatch'):
+        hook2.load(ckpt, expected_step=6)
+    with pytest.raises(ValueError, match='sha256 mismatch'):
+        hook2.load(ckpt, expected_step=5, expected_sha256='0' * 64)
+
+
+def test_general_compiler_hook_oom_retry_clears_grads_and_replays_exact_subset():
+    """OOM retry after compiler backward must zero compiler grads and restore dropout RNG so no failed grads leak."""
+    prompt_text = (
+        'sys_tok0 sys_tok1 '
+        'You are inside this call: f(x): string Instructions: rule1 rule2 rule3 rule4 rule5 rule6 rule7 rule8 '
+        '\n\nIn eval you can use x input_val'
+    )
+    tok = _TinyWordTokenizer(prompt_text.split(' ') + ['ans0', 'ans1'])
+    prompt_ids = tok.encode(prompt_text)
+    target_ids = tok.encode('ans0 ans1')
+    full_ids = np.asarray(prompt_ids + target_ids, dtype=np.int32)
+    chains = [
+        {
+            'ids': full_ids.copy(),
+            'segs': [(len(prompt_ids), len(target_ids), {'sample': np.asarray(target_ids, dtype=np.int32)})],
+            'task': f't{i}',
+        }
+        for i in range(6)
+    ]
+
+    torch.manual_seed(11)
+    model = _TinyCausalLM(len(tok.vocab), hidden_dim=16)
+    hook = GeneralCompilerHook(
+        GeneralCompilerHookConfig(hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+                                  subspace_components=4, site_drop_prob=0.5, min_header_tokens=4, lr=1e-2),
+        tok, device='cpu', seed=7,
+    )
+
+    # Clean single-attempt reference grads & compiled subset
+    entry_rng = hook.snapshot_rng()
+    _, ref_comp, _ = hook.partition_step_chains(chains)
+    assert len(ref_comp) > 0
+    hook.zero_grad()
+    model.zero_grad(set_to_none=True)
+    hook.backward_compiled_items(model, ref_comp, denominator=float(len(target_ids) * len(ref_comp)))
+    ref_grads = [p.grad.detach().clone() if p.grad is not None else None for p in hook.module.parameters()]
+
+    # Simulated OOM after compiler backward: retry restores RNG and zeros compiler grads -> exact match!
+    hook.zero_grad()
+    model.zero_grad(set_to_none=True)
+    hook.restore_rng(entry_rng)
+    _, attempt1_comp, _ = hook.partition_step_chains(chains)
+    hook.backward_compiled_items(model, attempt1_comp, denominator=float(len(target_ids) * len(attempt1_comp)))
+    # OOM occurs here -> on_retry callback fires
+    hook.zero_grad()
+    model.zero_grad(set_to_none=True)
+    hook.restore_rng(entry_rng)
+
+    _, attempt2_comp, _ = hook.partition_step_chains(chains)
+    assert [c['task'] for c, _ in attempt2_comp] == [c['task'] for c, _ in ref_comp]
+    hook.backward_compiled_items(model, attempt2_comp, denominator=float(len(target_ids) * len(attempt2_comp)))
+    for g_ref, p in zip(ref_grads, hook.module.parameters()):
+        if g_ref is None:
+            assert p.grad is None
+        else:
+            assert torch.allclose(p.grad, g_ref, atol=1e-6), 'OOM retry leaked gradients from failed attempt'
+
+
+def test_per_call_live_jit_passes_support_traces_to_compile_release(tmp_path: Path):
+    """Live PerCallNeuralHKBCompiler + t3_server must forward support_traces into z_support matching T2 ablation."""
+    from natlang_neuralese.compiler.per_call_hkb import PerCallNeuralHKBCompiler
+    from natlang_neuralese.compiler.t3_server import CompiledSiteService, compile_site_from_body
+
+    engine = engine_fixture(tmp_path, 'lfm', service_template=True)
+    header = (
+        'You are inside this call: live_sup(x: string): string\n'
+        'Instructions: Resolve x using concise verified idioms.'
+    )
+    messages = [
+        {'role': 'system', 'content': 'You are executing a Natlang function call.'},
+        {'role': 'user', 'content': f'{header}\n\nIn eval you can use x.'},
+    ]
+    sid = init_header_state(engine, messages, [], header)
+    init_block = engine.store.get_native_state(sid).block
+
+    cfg = CompiledSiteConfig(
+        layout=tuple(state_layout(init_block)),
+        targets=tuple(sorted(target_parameters(engine.shared_model)))[:2],
+        rank=2,
+        num_slots=4,
+        value_dim=16,
+        key_dim=8,
+        num_heads=2,
+        adapter_heads=2,
+        compressed_tokens=2,
+        support_conditioning=True,
+    )
+    head = CompiledSiteHead(cfg)
+    # Give output projections small non-zero weights so support slots measurably affect compiled cores/states
+    with torch.no_grad():
+        for p in head.parameters():
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.05)
+    adapter_id = create_compiler_adapter(engine, cfg.targets, cfg.rank)
+    writer = LiveExperienceWriter(
+        int(_engine_embedding_weight(engine).shape[-1]), value_dim=16, key_dim=8, num_heads=2, hidden_dim=16,
+    )
+
+    compiler = PerCallNeuralHKBCompiler(
+        engine, head, adapter_id=adapter_id, release_root=tmp_path / 'releases', writer=writer,
+    )
+    svc = CompiledSiteService(compiler, compiler_sha='csha', policy_sha='psha')
+
+    res_no_sup = compile_site_from_body(svc, {
+        'site_id': 'live_sup',
+        'header': header,
+        'messages': messages,
+        'tools': [],
+    })
+    res_with_sup = compile_site_from_body(svc, {
+        'site_id': 'live_sup',
+        'header': header,
+        'messages': messages,
+        'tools': [],
+        'support_traces': ['live_sup(x)\nVerified trace: call helper_ok(x)'],
+    })
+    assert res_no_sup['supportTracesUsed'] == 0
+    assert res_with_sup['supportTracesUsed'] == 1
+    assert res_no_sup['cacheKey'] != res_with_sup['cacheKey']
+    assert res_no_sup['adapterId'] != res_with_sup['adapterId']
+
