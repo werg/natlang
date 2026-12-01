@@ -842,4 +842,73 @@ def test_memetic_task_row_binding_and_fail_fast_without_native_endpoint(tmp_path
         )
 
 
+def test_run_task_group_clears_stale_group_dir_on_resume(tmp_path: Path, monkeypatch):
+    """Resuming from an earlier checkpoint must wipe stale post-checkpoint group dirs so rollouts run fresh."""
+    stale_dir = tmp_path / 'groups' / 's0141-t00'
+    stale_dir.mkdir(parents=True)
+    stale_journal = stale_dir / 's7-task-000-00.journal.jsonl'
+    stale_journal.write_text('{"event":"finish","status":"complete"}\n', encoding='utf-8')
+    seen_stale_during_prepare = []
+
+    from natlang_neuralese.rl import task_rollouts
+
+    def _fake_prepare(ns):
+        seen_stale_during_prepare.append(stale_journal.exists())
+        (Path(ns.out) / 'queue.jsonl').write_text(
+            json.dumps({'key': 's7-task-000-00', 'sample': 0, 'output': str(Path(ns.out) / 'r.jsonl')}) + '\n',
+            encoding='utf-8',
+        )
+
+    def _fake_score(gdir, out_path, **_kw):
+        Path(out_path).write_text(
+            json.dumps({'sample': 0, 'outcome': 'task_success', 'reward': 1.0}) + '\n',
+            encoding='utf-8',
+        )
+
+    class _FakeSubproc:
+        returncode = 0
+
+    class _FakeProxy:
+        port = 12345
+        worker_endpoint = None
+
+        def configure_episode(self, *_a, **_kw):
+            pass
+
+        def get_sampling_client(self):
+            return None, 'fake-model'
+
+        def episode_url(self, ep_key):
+            return f'http://127.0.0.1:{self.port}/ep/{ep_key}/v1/chat/completions'
+
+        def pop_episode_captures(self, _ep_key):
+            return ([{
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'assistant_message': {'role': 'assistant', 'content': 'ok'},
+                'prompt_ids': [1, 2],
+                'completion_ids': [3],
+                'sampling_logprobs': [-0.1],
+                'prompt_tokens': 2,
+                'completion_tokens': 1,
+                'truncated': False,
+            }], [])
+
+    monkeypatch.setattr(task_rollouts, 'prepare', _fake_prepare)
+    monkeypatch.setattr(task_rollouts, 'score', _fake_score)
+    monkeypatch.setattr(trl.subprocess, 'run', lambda *a, **kw: _FakeSubproc())
+
+    turns, eps = trl.run_task_group(
+        {'id': 'task-1', 'family': 'demo', 'semantics': {}},
+        group_id='s0141-t00',
+        group_size=1,
+        work_dir=tmp_path,
+        proxy=_FakeProxy(),  # type: ignore[arg-type]
+        step=141,
+        rubric_kind='repo_swe',
+    )
+    assert seen_stale_during_prepare == [False]
+    assert len(turns) == 1 and len(eps) == 1 and eps[0]['passed']
+
+
+
 

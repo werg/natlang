@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -1310,6 +1311,10 @@ def run_task_group(
     from natlang_neuralese.rl import task_rollouts
 
     gdir = work_dir / 'groups' / group_id
+    if gdir.exists():
+        # Never reuse stale journal/row outputs left behind by an interrupted run after an earlier checkpoint:
+        # on-policy RL requires fresh rollouts sampled from the current policy at every step.
+        shutil.rmtree(gdir)
     gdir.mkdir(parents=True, exist_ok=True)
     chat_cfg_path = gdir / 'chat-config.json'
     chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
