@@ -15595,3 +15595,14 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
 - **`t2-v12-var-kb-v2` Step-400 ablation saved cleanly:** `base_minus_joint` climbed `+0.0040 -> +0.0055`, `shuffled_slots_minus_joint` flipped positive (`-0.0001 -> +0.0005`), `shuffled_kb_minus_joint` flipped positive (`+0.0000 -> +0.0001`), `z_site_mean_cos` tightened `0.3989 -> 0.1444`, `kb_mean_sigma` tightened `1.030 -> 0.877`, and both Step-400 `best-compiler-state.pt` (2.0 GB) and Step-400 `learner-state.pt` (14 GB) are preserved on `/mnt/external/compiler-t2-20261130/t2-v12-var-kb-v2/`.
 - **Why switch DGX to `grpo-v12-2` Step 10 → Step 20 now:** `grpo-v12-2` Step 10 just delivered our biggest held-v3 jump (`+2.73` / `+3.29 pts` `p=0.0325`, `59.38%` / `59.96%` Pop, ~`61.5–62%` DGX) at only `kl=0.00445`, Pop RTX 4060 is free to evaluate Step 15 & Step 20 automatically, and pushing the core `LFM3-1.7B` backbone further before running Phase 2 on the new stratified `seed_kb_agentic` dev split gives a strictly stronger foundation.
 - **Resumed `grpo-v12-2-s48.service`** from exact `state-step-00010` (`--slots 48`, `--max-steps 20`, `--budget-gb 80`, `31.6 GB` DGX ledger headroom, exact pin `pin-d1418f14d`, `--held-remote pop --held-strict-series`). `tinker-inkling-gspo-v2` continues in parallel on Tinker Account 2 (`~/tinker2`, Step 27 / 60, `432` episodes recorded).
+
+## 2026-12-01 06:58 CET — `tinker-inkling-gspo-v2` Completed 60 Steps (+6.5 pts Online RL Climb), Exported LoRA, Resumed Steps 61 → 120
+
+- **Completed `tinker-inkling-gspo-v2` Steps 1–60 on Tinker Account 2 (`~/tinker2`, `$0.00` cloud, `rank=32`):**
+  - Clear monotonic online `gspo` hill-climbing on `LFM3` learning-band `grpo-pool` tasks:
+    - Steps 1–20: `34.4%` (`110/320`, 14/20 updated)
+    - Steps 21–40: `35.0%` (`112/320`, 18/20 updated)
+    - Steps 41–60: **`40.9%`** (`131/320`, **`+6.5 pts`**, **20/20 straight steps updated**)
+  - Archived **960** real trajectories (**353** full solves, **3,414** trained calls) at `/mnt/external/tinker-inkling-gspo-v2/recorded-rollouts.jsonl` (total real Inkling trajectories archived for `LFM3-1.7B` now **1,800** across `teacher-gen-sft250` + `gspo-v1` + `gspo-v2`).
+  - Exported the `rank=32` RL-trained LoRA (`1.38 GiB`, sha256 `8be9c47a...`) to `/mnt/external/tinker-inkling-gspo-v2/exported-lora-step60` and deleted the temporary external export & superseded `rl-step-000060` sampler from Account 2.
+- **Resumed `tinker-inkling-gspo-v2` Steps 61 → 120** from `rl-state-000060` (`--prune-resume-state --keep-checkpoints 1 --seed 103`) to keep hill-climbing Inkling and archiving another 960 real trajectories for `LFM3-1.7B`.
