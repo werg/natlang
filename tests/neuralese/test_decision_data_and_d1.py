@@ -766,3 +766,191 @@ def test_apply_svd_lora_init_and_cli_flags():
     assert parsed.teacher_distill_alpha == pytest.approx(0.6)
     assert parsed.hidden_distill_weight == pytest.approx(0.4)
     assert parsed.init_lora_from_diff == ['/tmp/base_hf', '/tmp/d1_hf']
+    assert defaults.utility_temperature == pytest.approx(0.15)
+    assert defaults.hard_labels_only is False
+
+    parsed_hard = tdh.parse_args([
+        '--checkpoint', '/tmp/ckpt',
+        '--base', '/tmp/base',
+        '--train-jsonl', '/tmp/train.jsonl',
+        '--out-dir', '/tmp/out',
+        '--utility-temperature', '0.25',
+        '--hard-labels-only',
+    ])
+    assert parsed_hard.utility_temperature == pytest.approx(0.25)
+    assert parsed_hard.hard_labels_only is True
+
+
+def test_soft_utility_targets_near_ties_none_arms_fallback_and_opt_out(tmp_path: Path):
+    import exp0_sft
+    import train_decision_head as tdh
+
+    options = ['continue_local', 'retrieve_kb', 'escalate_inkling']
+
+    # (a) Nearly tied utilities (0.80 vs 0.79 vs 0.0) yield near-50/50 soft targets rather than 1-hot argmax
+    row_near_tie = {
+        'id': 'route-near-tie',
+        'messages': [{'role': 'user', 'content': 'Choose routing arm for near-tied fork.'}],
+        'options': options,
+        'label': 0,
+        'utilities': {'continue_local': 0.80, 'retrieve_kb': 0.79, 'escalate_inkling': 0.0},
+    }
+    probs_tie, spread_tie = tdh.compute_soft_utility_target(row_near_tie, temperature=0.15)
+    assert probs_tie is not None
+    assert spread_tie == pytest.approx(0.80, abs=1e-9)
+    assert sum(probs_tie) == pytest.approx(1.0, abs=1e-9)
+    assert 0.48 < probs_tie[0] < 0.55
+    assert 0.45 < probs_tie[1] < 0.52
+    assert probs_tie[0] > probs_tie[1]
+    assert probs_tie[2] < 0.01
+
+    # Exact tie also works cleanly with 50/50 probabilities and zero spread
+    row_exact_tie = {
+        'id': 'route-exact-tie',
+        'messages': [{'role': 'user', 'content': 'Exact tie routing fork.'}],
+        'options': options,
+        'label': 0,
+        'utilities': [0.80, 0.80, None],
+    }
+    probs_exact, spread_exact = tdh.compute_soft_utility_target(row_exact_tie, temperature=0.15)
+    assert probs_exact is not None
+    assert spread_exact == pytest.approx(0.0, abs=1e-9)
+    assert probs_exact == pytest.approx([0.5, 0.5, 0.0], abs=1e-9)
+
+    # (b) Unavailable / None arms get exact 0.0 probability; < 2 finite utilities fall back to None
+    row_none_arm = {
+        'id': 'route-none-arm',
+        'messages': [{'role': 'user', 'content': 'KB arm unavailable.'}],
+        'options': options,
+        'label': 0,
+        'utilities': {'continue_local': 0.80, 'retrieve_kb': None, 'escalate_inkling': 0.79},
+    }
+    probs_none, spread_none = tdh.compute_soft_utility_target(row_none_arm, temperature=0.15)
+    assert probs_none is not None
+    assert probs_none[1] == 0.0
+    assert probs_none[0] + probs_none[2] == pytest.approx(1.0, abs=1e-9)
+    assert 0.48 < probs_none[0] < 0.55 and 0.45 < probs_none[2] < 0.52
+    assert spread_none == pytest.approx(0.01, abs=1e-9)
+
+    row_one_finite = {
+        'id': 'route-one-finite',
+        'messages': [{'role': 'user', 'content': 'Only one arm available.'}],
+        'options': options,
+        'label': 0,
+        'utilities': {'continue_local': 0.80, 'retrieve_kb': None, 'escalate_inkling': None},
+    }
+    assert tdh.compute_soft_utility_target(row_one_finite, temperature=0.15) == (None, 0.0)
+
+    # (c) Rows without 'utilities' fall back to None; (d) hard_labels_only=True opts out cleanly
+    row_no_util = {
+        'id': 'route-no-util',
+        'messages': [{'role': 'user', 'content': 'Plain labeled decision.'}],
+        'options': options,
+        'label': 1,
+    }
+    assert tdh.compute_soft_utility_target(row_no_util, temperature=0.15) == (None, 0.0)
+    assert tdh.compute_soft_utility_target(row_near_tie, temperature=0.15, hard_labels_only=True) == (None, 0.0)
+    assert tdh.compute_soft_utility_target(row_near_tie, temperature=0.0) == (None, 0.0)
+
+    # _load_decision_rows preserves top-level utilities and lifts legacy calibration.utilities
+    row_cal_util = {
+        'id': 'route-cal-util',
+        'messages': [{'role': 'user', 'content': 'Legacy calibration utilities row.'}],
+        'options': options,
+        'label': 2,
+        'calibration': {'utilities': {'continue_local': 0.0, 'retrieve_kb': None, 'escalate_inkling': 0.9}},
+    }
+    jsonl_path = tmp_path / 'routing.jsonl'
+    jsonl_path.write_text(
+        '\n'.join(json.dumps(r) for r in [row_near_tie, row_none_arm, row_no_util, row_cal_util]) + '\n',
+        encoding='utf-8',
+    )
+    loaded = tdh._load_decision_rows(jsonl_path)
+    assert len(loaded) == 4
+    assert loaded[0]['utilities'] == row_near_tie['utilities']
+    assert loaded[1]['utilities'] == row_none_arm['utilities']
+    assert loaded[2].get('utilities') is None
+    assert loaded[3]['utilities'] == {'continue_local': 0.0, 'retrieve_kb': None, 'escalate_inkling': 0.9}
+
+    # Verify training step in exp0_sft.decision_backward:
+    # - Exact soft CE + Brier + margin loss runs cleanly on near ties, exact ties, and None arms (finite grads)
+    # - Option permutation permutes the soft utility probabilities consistently with option display order
+    # - Rows without utilities produce IDENTICAL loss & gradients with hard_labels_only=False vs True
+    # - hard_labels_only=True opts out cleanly on utility rows
+    tok = _MinimalChatTokenizer()
+    alphabet = tdh.build_label_alphabet(tok, max_options=26)
+    forward = lambda m, ids, lengths=None: m.forward_hidden(ids, lengths)
+
+    # Permutation alignment check
+    perm_rng = random.Random(1234)
+    chain_perm = tdh._row_to_label_chain(
+        row_none_arm, tok, alphabet, rng=perm_rng, permute=True,
+        teacher_distill_alpha=0.0, include_teacher_hidden=False,
+        utility_temperature=0.15, hard_labels_only=False,
+    )
+    assert chain_perm['decision']['soft_utility_target'] is True
+    perm_probs = chain_perm['decision']['probabilities']
+    assert sum(perm_probs) == pytest.approx(1.0, abs=1e-9)
+    assert perm_probs.count(0.0) == 1  # unavailable retrieve_kb stays exact 0.0 after permutation
+
+    # Exact fallback equivalence for rows without utilities
+    m_a = _TinyDecisionModel(vocab=64, dim=32, seed=99)
+    m_b = _TinyDecisionModel(vocab=64, dim=32, seed=99)
+    c_no_u_default = tdh._row_to_label_chain(
+        row_no_util, tok, alphabet, permute=False, teacher_distill_alpha=0.0,
+        include_teacher_hidden=False, utility_temperature=0.15, hard_labels_only=False,
+    )
+    c_no_u_hard = tdh._row_to_label_chain(
+        row_no_util, tok, alphabet, permute=False, teacher_distill_alpha=0.0,
+        include_teacher_hidden=False, utility_temperature=0.15, hard_labels_only=True,
+    )
+    assert 'probabilities' not in c_no_u_default['decision']
+    assert 'probabilities' not in c_no_u_hard['decision']
+    loss_a, _, rep_a = exp0_sft.decision_backward(
+        m_a, forward, [c_no_u_default], 1.0, pack_tokens=512, activation_gb=0.0,
+        fast=True, margin_weight=0.25, margin_target=2.0, brier_weight=0.10, single_pass=True,
+    )
+    loss_b, _, rep_b = exp0_sft.decision_backward(
+        m_b, forward, [c_no_u_hard], 1.0, pack_tokens=512, activation_gb=0.0,
+        fast=True, margin_weight=0.25, margin_target=2.0, brier_weight=0.10, single_pass=True,
+    )
+    assert loss_a == pytest.approx(loss_b, abs=1e-7)
+    assert rep_a == rep_b
+    for pa, pb in zip(m_a.parameters(), m_b.parameters()):
+        torch.testing.assert_close(pa.grad, pb.grad, atol=1e-7, rtol=1e-7)
+
+    # Soft utility training step vs --hard-labels-only opt-out on near-tied + exact-tied + None-arm rows
+    m_soft = _TinyDecisionModel(vocab=64, dim=32, seed=71)
+    m_hard = _TinyDecisionModel(vocab=64, dim=32, seed=71)
+    soft_chains = [
+        tdh._row_to_label_chain(
+            r, tok, alphabet, permute=False, teacher_distill_alpha=0.0,
+            include_teacher_hidden=False, utility_temperature=0.15, hard_labels_only=False,
+        )
+        for r in (row_near_tie, row_exact_tie, row_none_arm)
+    ]
+    hard_chains = [
+        tdh._row_to_label_chain(
+            r, tok, alphabet, permute=False, teacher_distill_alpha=0.0,
+            include_teacher_hidden=False, utility_temperature=0.15, hard_labels_only=True,
+        )
+        for r in (row_near_tie, row_exact_tie, row_none_arm)
+    ]
+    assert all('probabilities' in c['decision'] for c in soft_chains)
+    assert all('probabilities' not in c['decision'] for c in hard_chains)
+
+    soft_total, _, soft_rep = exp0_sft.decision_backward(
+        m_soft, forward, soft_chains, float(len(soft_chains)), pack_tokens=512, activation_gb=0.0,
+        fast=True, margin_weight=0.25, margin_target=2.0, brier_weight=0.10, single_pass=True,
+    )
+    hard_total, _, hard_rep = exp0_sft.decision_backward(
+        m_hard, forward, hard_chains, float(len(hard_chains)), pack_tokens=512, activation_gb=0.0,
+        fast=True, margin_weight=0.25, margin_target=2.0, brier_weight=0.10, single_pass=True,
+    )
+    assert math.isfinite(soft_total) and math.isfinite(hard_total)
+    assert soft_rep['decisions'] == 3 and hard_rep['decisions'] == 3
+    assert soft_total != pytest.approx(hard_total, abs=1e-4)
+    for p in m_soft.parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+    for p in m_hard.parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()

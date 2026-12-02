@@ -70,6 +70,7 @@ REPAIR_EPISODE_SCHEMA = 'natlang.rollout/1'
 KB_HARD_NEGATIVE_SCHEMA = 'natlang.kb-hard-negative/1'
 ROUTING_DECISION_SCHEMA = 'natlang.routing-decision/1'
 PIPELINE_SUMMARY_SCHEMA = 'natlang.matched-repair-fork-summary/1'
+BACKWARD_CHECKPOINT_SUMMARY_SCHEMA = 'natlang.backward-checkpoint-summary/1'
 
 _ERROR_RESULT_RE = re.compile(
     r'(?:^\s*(?:[A-Z][A-Za-z]*Error\b|Error\b|\d+:\d+ [a-z][a-z-]*:|rejected\b|[A-Za-z_][\w.]*: failed:)'
@@ -814,6 +815,7 @@ def build_routing_decision_row(
         'options': list(ROUTING_OPTIONS),
         'label': int(res.chosen_label),
         'chosen_option': str(res.chosen_option),
+        'utilities': dict(res.utilities),
         'task_id': fork.task_id,
         'family': fork.family,
         'source_groups': list(fork.source_groups),
@@ -946,6 +948,383 @@ def run_matched_repair_pipeline(
             'privileged_kb_rows': str(p_priv_kb),
             'kb_hard_negatives': str(p_hard_neg),
             'routing_decision_rows': str(p_routing),
+        },
+    }
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    return summary
+
+
+# --------------------------------------------------------------------------- Backward-Checkpoint Curriculum Mode
+
+
+@dataclass(frozen=True)
+class BackwardCheckpointAttempt:
+    """Outcome of running live LFM3 execution from one backward checkpoint ``fork_call_idx = max(0, N - k)``."""
+
+    backward_offset: int
+    fork_call_idx: int
+    fork: ForkPoint
+    outcome: ArmOutcome
+    verified_pass: bool
+    rejected_reason: str | None = None
+    episode_row: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class BackwardCheckpointEpisodeResult:
+    """Curriculum stepping trace for one source trajectory across backward offsets ``k``."""
+
+    task_id: str
+    source_turn_count: int
+    attempts: tuple[BackwardCheckpointAttempt, ...]
+    verified_episodes: tuple[dict[str, Any], ...]
+    max_passed_offset: int
+    stopped_on_failure: bool
+
+
+def parse_backward_offsets(raw: str | Sequence[int]) -> list[int]:
+    """Parse backward turn offsets (e.g. ``'1,2,3'`` or ``[1, 2, 3]``) into sorted unique positive ints."""
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(',') if p.strip()]
+        vals = [int(p) for p in parts]
+    else:
+        vals = [int(v) for v in raw]
+    if not vals:
+        raise ValueError('backward offsets must be non-empty')
+    if any(v < 1 for v in vals):
+        raise ValueError(f'backward offsets must all be >= 1, got {vals!r}')
+    return sorted(set(vals))
+
+
+def _valid_rollout_turns(rollout: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if str(rollout.get('split') or 'train') != 'train':
+        return []
+    if rollout.get('unscored'):
+        return []
+    return [
+        dict(t)
+        for t in (rollout.get('turns') or ())
+        if isinstance(t, Mapping) and (t.get('messages') or ())
+    ]
+
+
+def build_backward_checkpoint_fork(
+    rollout: Mapping[str, Any],
+    *,
+    backward_offset: int,
+    base_seed: int = 42,
+) -> ForkPoint | None:
+    """Construct a ``ForkPoint`` at ``fork_call_idx = max(0, N - backward_offset)`` from a passing or near-miss rollout."""
+    k = int(backward_offset)
+    if k < 1:
+        raise ValueError(f'backward_offset must be >= 1, got {backward_offset}')
+    turns = _valid_rollout_turns(rollout)
+    if not turns:
+        return None
+    task_id = str(rollout.get('task_id') or rollout.get('id') or '').strip()
+    if not task_id:
+        return None
+    meta = rollout.get('metadata') if isinstance(rollout.get('metadata'), Mapping) else {}
+    family = str(rollout.get('family') or meta.get('family') or 'default').strip()
+    source_groups = tuple(str(g) for g in (rollout.get('source_groups') or meta.get('source_groups') or ()) if str(g))
+    source_ids = tuple(str(s) for s in (rollout.get('source_ids') or meta.get('source_ids') or ()) if str(s))
+    ep_key = str(rollout.get('episode_key') or rollout.get('key') or _sha256_text(f'{task_id}:{len(turns)}')[:16])
+
+    fork_idx = max(0, len(turns) - k)
+    fork_turn = turns[fork_idx]
+    fork_messages = [dict(m) for m in (fork_turn.get('messages') or ()) if isinstance(m, Mapping)]
+    if not fork_messages:
+        return None
+    fork_tools = [dict(tc) for tc in (fork_turn.get('tools') or ()) if isinstance(tc, Mapping)]
+    header = _extract_header_from_messages(fork_messages)
+    site = _sha256_text(header or f'{family}:{task_id}')
+    scope = str(rollout.get('scope') or (f'group:{family}' if family else 'natlang:global'))
+    if not (scope == 'natlang:global' or scope.startswith(('group:', 'repo:', 'fn:'))):
+        scope = f'group:{scope}'
+
+    seed_hex = _sha256_text(f'backward-checkpoint:{int(base_seed)}:{task_id}:{ep_key}:{fork_idx}')[:8]
+    seed = int(seed_hex, 16) % (2**31 - 1)
+
+    return ForkPoint(
+        task_id=task_id,
+        family=family,
+        source_groups=source_groups,
+        source_ids=source_ids,
+        episode_key=ep_key,
+        fork_turn_index=int(fork_idx),
+        fork_reason=f'backward_offset_{k}',
+        prefix_turns=turns[:fork_idx],
+        fork_messages=fork_messages,
+        fork_tools=fork_tools,
+        failed_turn=fork_turn,
+        failed_tail_turns=turns[fork_idx:],
+        failed_outcome=str(rollout.get('outcome') or ('task_success' if rollout.get('passed') else 'near_miss')),
+        failed_error=_extract_failure_symptom(rollout) if not rollout.get('passed') else '',
+        seed=seed,
+        header=header,
+        site=site,
+        scope=scope,
+        task=dict(rollout['task']) if isinstance(rollout.get('task'), Mapping) else None,
+    )
+
+
+def build_backward_checkpoint_episode_row(
+    fork: ForkPoint,
+    arm_outcome: ArmOutcome,
+    *,
+    backward_offset: int,
+    source_turn_count: int,
+    student_label: str = 'lfm3:backward_checkpoint',
+) -> dict[str, Any]:
+    """Export one verified backward-checkpoint pass in ``ingest_tinker_trajectories.py`` / ``natlang.rollout/1`` schema.
+
+    Marks every replayed prefix turn (``call_idx < fork.fork_call_idx``) with ``train_target=False`` and
+    ``context_only=True`` so downstream SFT/RL trains strictly on the student's own live suffix moves.
+    """
+    stitched_turns: list[dict[str, Any]] = []
+    for idx, t in enumerate(fork.prefix_turns):
+        pt = copy.deepcopy(dict(t))
+        pt['call_idx'] = int(idx)
+        pt['actor_role'] = str(pt.get('actor_role') or 'replayed_prefix')
+        pt['train_target'] = False
+        pt['context_only'] = True
+        stitched_turns.append(pt)
+    for offset_idx, t in enumerate(arm_outcome.turns):
+        lt = copy.deepcopy(dict(t))
+        lt.setdefault('call_idx', int(fork.fork_call_idx) + offset_idx)
+        lt['actor_role'] = 'student'
+        lt['train_target'] = True
+        lt['context_only'] = False
+        stitched_turns.append(lt)
+
+    return {
+        'schema': REPAIR_EPISODE_SCHEMA,
+        'recorded_at': round(time.time(), 3),
+        'task_id': fork.task_id,
+        'family': fork.family,
+        'source': 'backward_checkpoint',
+        'teacher': str(student_label),
+        'source_groups': list(fork.source_groups),
+        'source_ids': list(fork.source_ids),
+        'backward_offset': int(backward_offset),
+        'fork_call_idx': int(fork.fork_call_idx),
+        'source_turn_count': int(source_turn_count),
+        'outcome': arm_outcome.outcome or 'task_success',
+        'reward': float(arm_outcome.oracle_reward),
+        'passed': True,
+        'timed_out': False,
+        'turns': stitched_turns,
+        'metadata': {
+            'origin': 'backward_checkpoint',
+            'source': 'backward_checkpoint',
+            'episode_key': fork.episode_key,
+            'backward_offset': int(backward_offset),
+            'fork_call_idx': int(fork.fork_call_idx),
+            'fork_turn_index': int(fork.fork_turn_index),
+            'source_turn_count': int(source_turn_count),
+            'prefix_turn_count': len(fork.prefix_turns),
+            'live_turn_count': len(arm_outcome.turns),
+            'seed': int(fork.seed),
+            'tokens': int(arm_outcome.tokens),
+            'latency_ms': float(arm_outcome.latency_ms),
+        },
+    }
+
+
+def _verify_backward_checkpoint_outcome(fork: ForkPoint, arm_outcome: ArmOutcome) -> str | None:
+    """Return a rejection reason if ``arm_outcome`` is not a strictly aligned verified pass, else ``None``."""
+    meta = arm_outcome.metadata if isinstance(arm_outcome.metadata, Mapping) else {}
+    if meta.get('prefix_replay_mismatch') or arm_outcome.outcome == 'prefix_replay_mismatch':
+        return 'prefix_replay_mismatch'
+    if any(isinstance(t, Mapping) and t.get('prefix_replay_fallback') for t in (arm_outcome.turns or ())):
+        return 'prefix_replay_mismatch'
+    if not arm_outcome.available:
+        return str(arm_outcome.outcome or 'unavailable')
+    if arm_outcome.timed_out:
+        return str(arm_outcome.outcome or 'timeout')
+    if not arm_outcome.passed:
+        return str(arm_outcome.outcome or 'failed')
+    if not arm_outcome.turns:
+        return 'empty_live_turns'
+    first_live = arm_outcome.turns[0]
+    if isinstance(first_live, Mapping):
+        first_msgs = first_live.get('messages')
+        if first_msgs and fork.fork_messages:
+            mismatch = _check_prefix_alignment(fork.fork_messages, first_msgs, fork.fork_call_idx)
+            if mismatch is not None:
+                return 'prefix_replay_mismatch'
+    return None
+
+
+def run_backward_checkpoint_episode(
+    rollout: Mapping[str, Any],
+    *,
+    local_runner: Callable[..., ArmOutcome],
+    offsets: str | Sequence[int] = (1, 2),
+    advance_on_pass: bool = True,
+    base_seed: int = 42,
+    student_label: str = 'lfm3:backward_checkpoint',
+) -> BackwardCheckpointEpisodeResult:
+    """Run backward-checkpoint curriculum stepping on one passing or near-miss trajectory.
+
+    Starts at the smallest backward offset ``k`` (closest to episode end, ``fork_call_idx = max(0, N - k)``),
+    replays turns ``0 .. fork_call_idx - 1``, and executes LFM3 live through ``local_runner``.
+    When ``advance_on_pass=True`` (default), automatically steps backward to the next larger offset on each
+    verified pass and stops advancing as soon as LFM3 fails or prefix replay diverges.
+    """
+    sorted_offsets = parse_backward_offsets(offsets)
+    turns = _valid_rollout_turns(rollout)
+    task_id = str(rollout.get('task_id') or rollout.get('id') or '').strip()
+    if not turns or not task_id:
+        return BackwardCheckpointEpisodeResult(
+            task_id=task_id,
+            source_turn_count=len(turns),
+            attempts=(),
+            verified_episodes=(),
+            max_passed_offset=0,
+            stopped_on_failure=False,
+        )
+
+    attempts: list[BackwardCheckpointAttempt] = []
+    verified_episodes: list[dict[str, Any]] = []
+    seen_fork_indices: set[int] = set()
+    max_passed_offset = 0
+    stopped_on_failure = False
+
+    for k in sorted_offsets:
+        fork = build_backward_checkpoint_fork(rollout, backward_offset=k, base_seed=base_seed)
+        if fork is None:
+            continue
+        if fork.fork_call_idx in seen_fork_indices:
+            continue
+        seen_fork_indices.add(fork.fork_call_idx)
+
+        outcome = local_runner(fork, seed=fork.seed, kb_lesson=None, injected_repair_turn=None)
+        outcome.arm = 'continue_local'
+        rejected_reason = _verify_backward_checkpoint_outcome(fork, outcome)
+        if rejected_reason is None:
+            ep_row = build_backward_checkpoint_episode_row(
+                fork,
+                outcome,
+                backward_offset=k,
+                source_turn_count=len(turns),
+                student_label=student_label,
+            )
+            verified_episodes.append(ep_row)
+            max_passed_offset = max(max_passed_offset, int(k))
+            attempts.append(BackwardCheckpointAttempt(
+                backward_offset=int(k),
+                fork_call_idx=int(fork.fork_call_idx),
+                fork=fork,
+                outcome=outcome,
+                verified_pass=True,
+                rejected_reason=None,
+                episode_row=ep_row,
+            ))
+        else:
+            attempts.append(BackwardCheckpointAttempt(
+                backward_offset=int(k),
+                fork_call_idx=int(fork.fork_call_idx),
+                fork=fork,
+                outcome=outcome,
+                verified_pass=False,
+                rejected_reason=rejected_reason,
+                episode_row=None,
+            ))
+            if advance_on_pass:
+                stopped_on_failure = True
+                break
+
+    return BackwardCheckpointEpisodeResult(
+        task_id=task_id,
+        source_turn_count=len(turns),
+        attempts=tuple(attempts),
+        verified_episodes=tuple(verified_episodes),
+        max_passed_offset=int(max_passed_offset),
+        stopped_on_failure=bool(stopped_on_failure),
+    )
+
+
+def run_backward_checkpoint_pipeline(
+    rollouts: Sequence[Mapping[str, Any]],
+    out_dir: str | Path,
+    *,
+    local_runner: Callable[..., ArmOutcome],
+    offsets: str | Sequence[int] = (1, 2, 3),
+    advance_on_pass: bool = True,
+    held_manifest: str | Path | None = None,
+    extra_cases: Sequence[Mapping[str, Any]] = (),
+    enrich_from_default_pools: bool = True,
+    unsafe_skip_held_check: bool = False,
+    base_seed: int = 42,
+    limit: int = 0,
+    student_label: str = 'lfm3:backward_checkpoint',
+) -> dict[str, Any]:
+    """Run the fail-closed backward-checkpoint curriculum pipeline and export verified student-suffix episodes."""
+    sorted_offsets = parse_backward_offsets(offsets)
+    admitted_rollouts, excluded = filter_held_rows(
+        rollouts,
+        held_manifest=held_manifest,
+        extra_cases=extra_cases,
+        unsafe_skip_held_check=unsafe_skip_held_check,
+        enrich_from_default_pools=enrich_from_default_pools,
+    )
+
+    verified_episodes: list[dict[str, Any]] = []
+    passes_by_offset: dict[str, int] = {str(k): 0 for k in sorted_offsets}
+    trajectories_evaluated = 0
+    skipped_empty_rollouts = 0
+    attempts_total = 0
+    rejected_prefix_divergence = 0
+    failed_attempts = 0
+
+    for rollout in admitted_rollouts:
+        if not _valid_rollout_turns(rollout):
+            skipped_empty_rollouts += 1
+            continue
+        trajectories_evaluated += 1
+        ep_res = run_backward_checkpoint_episode(
+            rollout,
+            local_runner=local_runner,
+            offsets=sorted_offsets,
+            advance_on_pass=advance_on_pass,
+            base_seed=base_seed,
+            student_label=student_label,
+        )
+        for att in ep_res.attempts:
+            attempts_total += 1
+            if att.verified_pass and att.episode_row is not None:
+                verified_episodes.append(att.episode_row)
+                passes_by_offset[str(att.backward_offset)] = passes_by_offset.get(str(att.backward_offset), 0) + 1
+            elif att.rejected_reason == 'prefix_replay_mismatch':
+                rejected_prefix_divergence += 1
+            else:
+                failed_attempts += 1
+        if int(limit) > 0 and trajectories_evaluated >= int(limit):
+            break
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    p_episodes = out / 'backward-checkpoint-episodes.jsonl'
+    _atomic_write_jsonl(p_episodes, verified_episodes)
+
+    summary: dict[str, Any] = {
+        'schema': BACKWARD_CHECKPOINT_SUMMARY_SCHEMA,
+        'mode': 'backward-checkpoint',
+        'input_rollouts': len(rollouts),
+        'admitted_rollouts': len(admitted_rollouts),
+        'held_excluded_ids': len(excluded),
+        'skipped_empty_rollouts': skipped_empty_rollouts,
+        'trajectories_evaluated': trajectories_evaluated,
+        'attempts_total': attempts_total,
+        'verified_passes': len(verified_episodes),
+        'rejected_prefix_divergence': rejected_prefix_divergence,
+        'failed_attempts': failed_attempts,
+        'offsets': sorted_offsets,
+        'advance_on_pass': bool(advance_on_pass),
+        'passes_by_offset': passes_by_offset,
+        'artifacts': {
+            'backward_checkpoint_episodes': str(p_episodes),
         },
     }
     (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
@@ -2059,10 +2438,18 @@ def make_oai_inkling_repair_runner(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description='Matched failure->repair counterfactual forking and 3-way routing pipeline.')
-    ap.add_argument('--failed-rollouts', nargs='+', type=Path, required=True,
+    ap = argparse.ArgumentParser(description='Matched failure->repair counterfactual forking, 3-way routing, and backward-checkpoint curriculum pipeline.')
+    ap.add_argument('--mode', choices=('matched-repair', 'backward-checkpoint'), default='matched-repair',
+                    help='Pipeline mode: matched-repair (default) or backward-checkpoint curriculum')
+    ap.add_argument('--failed-rollouts', nargs='*', type=Path, default=[],
                     help='Archived LFM3 failure rollouts (.jsonl or .jsonl.zst)')
-    ap.add_argument('--out', type=Path, required=True, help='Output directory for all 4 artifacts + summary.json')
+    ap.add_argument('--rollouts', nargs='*', type=Path, default=[],
+                    help='Archived passing or near-miss rollouts (.jsonl or .jsonl.zst; alias for --failed-rollouts in backward-checkpoint mode)')
+    ap.add_argument('--backward-offsets', default='1,2,3',
+                    help='Comma-separated backward turn offsets k (fork at max(0, N-k)) for --mode backward-checkpoint (default: 1,2,3)')
+    ap.add_argument('--backward-advance-on-pass', action=argparse.BooleanOptionalAction, default=True,
+                    help='In backward-checkpoint mode, advance to earlier offsets only when current offset passes (default: True)')
+    ap.add_argument('--out', type=Path, required=True, help='Output directory for artifacts + summary.json')
     ap.add_argument('--cases', nargs='*', type=Path, default=[],
                     help='Case JSONL files for full task-row resolution & held-closure metadata enrichment')
     ap.add_argument('--held-manifest', type=Path, default=None,
@@ -2103,21 +2490,114 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--lambda-lat', type=float, default=1e-5, help='Latency (ms) cost penalty weight for 3-way routing utility')
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--dev-site-percent', type=int, default=10)
-    ap.add_argument('--limit', type=int, default=0, help='Maximum number of fork points to evaluate (0 = all)')
+    ap.add_argument('--limit', type=int, default=0, help='Maximum number of fork points / trajectories to evaluate (0 = all)')
     ap.add_argument('--teacher-label', default='tinker:Inkling-2-Mini')
-    return ap.parse_args(argv)
+    ns = ap.parse_args(argv)
+    if not ns.failed_rollouts and not ns.rollouts:
+        ap.error('one of --failed-rollouts or --rollouts is required')
+    return ns
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    failed_rollouts: list[dict[str, Any]] = []
-    for p in args.failed_rollouts:
-        failed_rollouts.extend(_iter_jsonl(p))
+    input_rollouts: list[dict[str, Any]] = []
+    for p in (*args.failed_rollouts, *args.rollouts):
+        input_rollouts.extend(_iter_jsonl(p))
     extra_cases: list[dict[str, Any]] = []
     for p in args.cases:
         for r in _iter_jsonl(p):
             extra_cases.append(r['task'] if isinstance(r.get('task'), dict) else r)
 
+    if args.mode == 'backward-checkpoint':
+        if not args.lfm_endpoint:
+            raise SystemExit(
+                'CLI backward-checkpoint mode requires --lfm-endpoint '
+                '(or invoke run_backward_checkpoint_pipeline() with custom/oracle runners in Python)'
+            )
+        offsets = parse_backward_offsets(args.backward_offsets)
+        if not args.allow_unscored_http_fallback:
+            task_index = resolve_task_index(
+                input_rollouts,
+                extra_cases=extra_cases,
+                enrich_from_default_pools=not bool(args.no_default_pools),
+            )
+            arm_runner = make_harness_arm_runner(
+                lfm_endpoint=args.lfm_endpoint,
+                lfm_model_id=str(args.lfm_model_id),
+                task_index=task_index,
+                extra_cases=extra_cases,
+                enrich_from_default_pools=not bool(args.no_default_pools),
+                case_seconds=int(args.case_seconds),
+                max_model_requests=int(args.max_model_requests),
+                max_turns=int(args.max_turns),
+                temperature=float(args.temperature),
+                top_p=float(args.top_p),
+                lfm_timeout_s=float(args.lfm_timeout_s),
+                work_dir=args.work_dir,
+            )
+        else:
+            lfm_url = _normalize_chat_url(args.lfm_endpoint)
+
+            def arm_runner(
+                fork: ForkPoint,
+                *,
+                seed: int,
+                kb_lesson: str | None = None,
+                injected_repair_turn: Mapping[str, Any] | None = None,
+            ) -> ArmOutcome:
+                msgs = [dict(m) for m in fork.fork_messages]
+                t0 = time.monotonic()
+                payload: dict[str, Any] = {
+                    'model': str(args.lfm_model_id),
+                    'messages': msgs,
+                    'temperature': float(args.temperature),
+                    'max_tokens': int(args.max_tokens),
+                    'seed': int(seed),
+                    'stream': False,
+                }
+                if fork.fork_tools:
+                    payload['tools'] = [dict(tc) for tc in fork.fork_tools]
+                resp = _http_post_json(lfm_url, payload, timeout_s=float(args.lfm_timeout_s))
+                lat_ms = (time.monotonic() - t0) * 1000.0
+                choice0 = (resp.get('choices') or [{}])[0]
+                msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
+                usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+                return ArmOutcome(
+                    arm='continue_local',
+                    oracle_reward=0.0,
+                    passed=False,
+                    tokens=int(usage.get('completion_tokens') or 0),
+                    latency_ms=lat_ms,
+                    timed_out=choice0.get('finish_reason') == 'length',
+                    turns=[{
+                        'messages': msgs,
+                        'tools': fork.fork_tools,
+                        'target': msg,
+                        'actor_role': 'student',
+                        'prompt_tokens': int(usage.get('prompt_tokens') or 0),
+                        'completion_tokens': int(usage.get('completion_tokens') or 0),
+                    }],
+                    outcome='unscored_http_completion',
+                )
+
+        summary = run_backward_checkpoint_pipeline(
+            input_rollouts,
+            args.out,
+            local_runner=arm_runner,
+            offsets=offsets,
+            advance_on_pass=bool(args.backward_advance_on_pass),
+            held_manifest=args.held_manifest,
+            extra_cases=extra_cases,
+            enrich_from_default_pools=not bool(args.no_default_pools),
+            unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+            base_seed=int(args.seed),
+            limit=int(args.limit),
+            student_label=f'lfm3:{args.lfm_model_id}',
+        )
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+
+    failed_rollouts = input_rollouts
     has_inkling = bool(args.inkling_endpoint or args.inkling_tinker_sampler)
     if not args.lfm_endpoint or not has_inkling:
         raise SystemExit(

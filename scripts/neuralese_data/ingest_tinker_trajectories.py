@@ -189,15 +189,27 @@ def _turn_has_error_tool_result(turns: Sequence[Mapping[str, Any]], index: int) 
     return False
 
 
+def _is_context_only_turn(turn: Mapping[str, Any]) -> bool:
+    """Return True when a turn is marked as non-target context (e.g. replayed backward-checkpoint prefix)."""
+    if bool(turn.get('context_only')):
+        return True
+    if 'train_target' in turn and turn.get('train_target') is False:
+        return True
+    return False
+
+
 def _turns_digest(turns: Sequence[Mapping[str, Any]]) -> str:
     """Canonical digest of an episode's assistant target actions for exact-duplicate removal."""
     sig = []
     for t in turns:
         tgt = t.get('target') or {}
-        sig.append({
+        entry: dict[str, Any] = {
             'content': tgt.get('content'),
             'tool_calls': tgt.get('tool_calls'),
-        })
+        }
+        if _is_context_only_turn(t):
+            entry['context_only'] = True
+        sig.append(entry)
     return _sha256_text(json.dumps(sig, sort_keys=True, ensure_ascii=False))
 
 
@@ -583,6 +595,7 @@ def render_episode_chains(
     stats = {
         'turns_total': 0,
         'turns_kept': 0,
+        'turns_context_only_skipped': 0,
         'turns_empty_reply': 0,
         'turns_partial_error_filtered': 0,
         'turns_teacher_text_stub_skipped': 0,
@@ -604,6 +617,9 @@ def render_episode_chains(
 
     for idx, turn in enumerate(turns):
         stats['turns_total'] += 1
+        if _is_context_only_turn(turn):
+            stats['turns_context_only_skipped'] += 1
+            continue
         target = turn.get('target') or {}
         if _is_empty_reply(target):
             stats['turns_empty_reply'] += 1
@@ -837,7 +853,7 @@ def write_sft_episodes_zst(
     writer = sft_sources.ZstdWriter(path)
     written = 0
     for ep in episodes:
-        raw_turns = ep.get('turns') or ()
+        raw_turns = [t for t in (ep.get('turns') or ()) if not _is_context_only_turn(t)]
         if allow_foreign_control_tokens:
             clean_turns = list(raw_turns)
         else:
@@ -1013,6 +1029,9 @@ def ingest_tinker_trajectories(
     reasoning_turns_raw = sum(
         1 for ep in selected_episodes for t in ep['turns'] if _has_reasoning_text(t.get('target') or {})
     )
+    context_only_turns_raw = sum(
+        1 for ep in selected_episodes for t in ep['turns'] if _is_context_only_turn(t)
+    )
     foreign_control_turns_raw = sum(
         1 for ep in selected_episodes for t in ep['turns']
         if find_foreign_control_token(t.get('target') or {}) is not None
@@ -1084,6 +1103,12 @@ def ingest_tinker_trajectories(
             'partial': unique_tasks_partial,
         },
         'raw_reasoning_turns_in_selected': reasoning_turns_raw,
+        'raw_context_only_turns_in_selected': context_only_turns_raw,
+        'turns_context_only_skipped': int(
+            token_stats.get('turns_context_only_skipped', 0)
+            if renderer is not None
+            else context_only_turns_raw
+        ),
         'raw_foreign_control_token_turns_in_selected': foreign_control_turns_raw,
         'turns_foreign_control_tokens_skipped': int(
             token_stats.get('turns_foreign_control_tokens_skipped', 0)

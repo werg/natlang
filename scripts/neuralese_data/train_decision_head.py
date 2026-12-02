@@ -728,6 +728,80 @@ def blend_decision_target(
     raise ValueError('blend_decision_target requires hard_label, base_probs, or teacher_probs')
 
 
+def compute_soft_utility_target(
+    row: Mapping[str, Any],
+    *,
+    temperature: float = 0.15,
+    hard_labels_only: bool = False,
+) -> tuple[list[float] | None, float]:
+    """Compute a normalized soft target distribution ``softmax(u_i / temperature)`` from per-option utilities.
+
+    Reads ``row['utilities']`` (falling back to ``row['calibration']['utilities']``) as either a mapping
+    ``{option_name: float | None}`` or an option-aligned sequence ``[float | None, ...]``.
+
+    Returns ``(probs, utility_spread)`` where:
+      - When ``>= 2`` finite utilities are present, ``temperature > 0``, and ``hard_labels_only`` is False:
+        ``probs`` is ``softmax(u_i / temperature)`` over finite arms with exact ``0.0`` on unavailable/``None``
+        arms, and ``utility_spread = max(u) - min(u)``.
+      - Otherwise (absent utilities, ``< 2`` finite utilities, ``temperature <= 0``, or ``hard_labels_only=True``):
+        ``(None, 0.0)`` so callers cleanly fall back to hard-label loss.
+    """
+    if hard_labels_only:
+        return None, 0.0
+    if temperature is None or not math.isfinite(float(temperature)) or float(temperature) <= 0.0:
+        return None, 0.0
+
+    raw_utilities = row.get('utilities')
+    if raw_utilities is None and isinstance(row.get('calibration'), Mapping):
+        raw_utilities = row['calibration'].get('utilities')
+    if raw_utilities is None:
+        return None, 0.0
+
+    options = list(row.get('options') or ())
+    k = len(options)
+    if k < 2:
+        return None, 0.0
+
+    if isinstance(raw_utilities, Mapping):
+        aligned_raw = [
+            raw_utilities[opt] if opt in raw_utilities else raw_utilities.get(str(opt))
+            for opt in options
+        ]
+    elif isinstance(raw_utilities, Sequence) and not isinstance(raw_utilities, (str, bytes)):
+        if len(raw_utilities) != k:
+            raise ValueError(f'utilities length {len(raw_utilities)} does not match {k} options')
+        aligned_raw = list(raw_utilities)
+    else:
+        return None, 0.0
+
+    aligned: list[float | None] = []
+    for val in aligned_raw:
+        if val is None or isinstance(val, bool):
+            aligned.append(None)
+            continue
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            aligned.append(None)
+            continue
+        aligned.append(fv if math.isfinite(fv) else None)
+
+    finite_vals = [v for v in aligned if v is not None]
+    if len(finite_vals) < 2:
+        return None, 0.0
+
+    max_u = max(finite_vals)
+    min_u = min(finite_vals)
+    spread = float(max_u - min_u)
+    temp = float(temperature)
+    exps = [math.exp((v - max_u) / temp) if v is not None else 0.0 for v in aligned]
+    denom = sum(exps)
+    if not math.isfinite(denom) or denom <= 0.0:
+        return None, spread
+    probs = [(e / denom) if v is not None else 0.0 for e, v in zip(exps, aligned)]
+    return probs, spread
+
+
 # --------------------------------------------------------------------------- CLI training & calibration
 
 
@@ -741,8 +815,22 @@ def _load_decision_rows(jsonl_path: str | os.PathLike[str]) -> list[dict[str, An
             row = json.loads(line)
             if 'messages' not in row or 'options' not in row:
                 raise ValueError('each decision JSONL row must have "messages" and "options"')
-            if 'label' not in row and 'probabilities' not in row and 'teacher_probabilities' not in row:
-                raise ValueError('each decision JSONL row must have "label", "probabilities", or "teacher_probabilities"')
+            cal_utilities = (
+                row['calibration'].get('utilities')
+                if isinstance(row.get('calibration'), Mapping) else None
+            )
+            if row.get('utilities') is None and cal_utilities is not None:
+                row['utilities'] = cal_utilities
+            has_utilities = row.get('utilities') is not None
+            if (
+                'label' not in row
+                and 'probabilities' not in row
+                and 'teacher_probabilities' not in row
+                and not has_utilities
+            ):
+                raise ValueError(
+                    'each decision JSONL row must have "label", "probabilities", "teacher_probabilities", or "utilities"'
+                )
             rows.append(row)
     return rows
 
@@ -756,11 +844,15 @@ def _row_to_label_chain(
     permute: bool = True,
     teacher_distill_alpha: float = 0.5,
     include_teacher_hidden: bool = True,
+    utility_temperature: float = 0.15,
+    hard_labels_only: bool = False,
 ) -> dict[str, Any]:
     """Convert one verified decision row into a single-token label chain for ``exp0_sft.decision_backward``.
 
+    When ``row`` carries per-option ``utilities`` (and ``hard_labels_only=False`` with ``utility_temperature > 0``),
+    computes soft utility targets ``softmax(u_i / T)`` with exact ``0.0`` probability on unavailable/``None`` arms.
     When ``row`` carries ``teacher_probabilities`` and ``teacher_distill_alpha > 0``, blends
-    ``(1 - alpha) * hard_one_hot + alpha * teacher_probs`` as the soft CE + Brier target while
+    ``(1 - alpha) * anchor + alpha * teacher_probs`` as the soft CE + Brier target while
     preserving the permuted ground-truth ``label`` for hinge margin and accuracy metrics.
     When ``row`` carries ``teacher_hidden`` / ``teacher_hidden_b64`` and ``include_teacher_hidden``,
     attaches the FP32 teacher vector for single-pass hidden-state feature distillation.
@@ -796,33 +888,67 @@ def _row_to_label_chain(
         [float(row['teacher_probabilities'][orig_idx]) for orig_idx in perm]
         if row.get('teacher_probabilities') is not None else None
     )
+    soft_u_probs, utility_spread = compute_soft_utility_target(
+        row,
+        temperature=utility_temperature,
+        hard_labels_only=hard_labels_only,
+    )
+    soft_u_probs_perm = (
+        [float(soft_u_probs[orig_idx]) for orig_idx in perm]
+        if soft_u_probs is not None else None
+    )
 
     if row.get('label') is not None:
         orig_label = int(row['label'])
         hard_target_idx: int | None = perm.index(orig_label)
+    elif soft_u_probs_perm is not None:
+        hard_target_idx = max(range(k), key=soft_u_probs_perm.__getitem__)
     elif base_probs_perm is not None:
         hard_target_idx = max(range(k), key=base_probs_perm.__getitem__)
     elif teacher_probs_perm is not None:
         hard_target_idx = max(range(k), key=teacher_probs_perm.__getitem__)
     else:
-        raise ValueError(f'decision row {row.get("id")!r} has no label or probabilities')
+        fallback_u, _ = compute_soft_utility_target(row, temperature=1.0, hard_labels_only=False)
+        if fallback_u is not None:
+            fallback_perm = [float(fallback_u[orig_idx]) for orig_idx in perm]
+            hard_target_idx = max(range(k), key=fallback_perm.__getitem__)
+        else:
+            raise ValueError(f'decision row {row.get("id")!r} has no label, probabilities, or utilities')
 
-    use_soft_probs = (
+    effective_base_probs = base_probs_perm if base_probs_perm is not None else soft_u_probs_perm
+    use_soft_probs = (not hard_labels_only) and (
         (teacher_probs_perm is not None and float(teacher_distill_alpha) > 0.0)
-        or (base_probs_perm is not None)
+        or (effective_base_probs is not None)
     )
     decision_meta: dict[str, Any] = {
         'options': [[int(alphabet[i][1])] for i in range(k)],
         'label': int(hard_target_idx),
     }
     if use_soft_probs:
-        decision_meta['probabilities'] = blend_decision_target(
-            hard_target_idx,
-            k,
-            teacher_probs=teacher_probs_perm,
-            base_probs=base_probs_perm,
-            alpha=teacher_distill_alpha,
-        )
+        if (
+            teacher_probs_perm is not None
+            and float(teacher_distill_alpha) > 0.0
+            and soft_u_probs_perm is not None
+            and base_probs_perm is None
+        ):
+            decision_meta['probabilities'] = blend_decision_target(
+                None,
+                k,
+                teacher_probs=teacher_probs_perm,
+                base_probs=soft_u_probs_perm,
+                alpha=teacher_distill_alpha,
+            )
+        else:
+            decision_meta['probabilities'] = blend_decision_target(
+                hard_target_idx,
+                k,
+                teacher_probs=teacher_probs_perm,
+                base_probs=effective_base_probs,
+                alpha=teacher_distill_alpha,
+            )
+        if soft_u_probs_perm is not None:
+            decision_meta['utility_spread'] = float(utility_spread)
+            decision_meta['soft_utility_target'] = True
 
     if include_teacher_hidden:
         th = extract_row_teacher_hidden(row)
@@ -857,6 +983,7 @@ def _evaluate_calibration_logits(
             chain = _row_to_label_chain(
                 row, tokenizer, alphabet, permute=False,
                 teacher_distill_alpha=0.0, include_teacher_hidden=False,
+                hard_labels_only=True,
             )
             prompt_len = chain['segs'][0][0]
             prompt_ids = torch.from_numpy(chain['ids'][:prompt_len]).to(device)
@@ -902,6 +1029,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--brier-weight', type=float, default=0.10, help='Brier calibration loss weight (default 0.10; 0 opts out)')
     p.add_argument('--teacher-distill-alpha', type=float, default=0.5,
                    help='Soft-probability distillation blend weight when row has teacher_probabilities (default 0.5; 0 opts out)')
+    p.add_argument('--utility-temperature', type=float, default=0.15,
+                   help='Softmax temperature for continuous per-option utilities (default 0.15; <=0 falls back to hard labels)')
+    p.add_argument('--hard-labels-only', action='store_true', default=False,
+                   help='Opt-out: train with hard integer labels instead of soft utility targets (default: False)')
     p.add_argument('--hidden-distill-weight', type=float, default=0.0,
                    help='Opt-in final-layer hidden-state distillation weight when row carries teacher_hidden[_b64] (default 0.0)')
     p.add_argument('--permute-options', action=argparse.BooleanOptionalAction, default=True,
@@ -1252,9 +1383,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     row, tokenizer, alphabet, rng=rng, permute=args.permute_options,
                     teacher_distill_alpha=args.teacher_distill_alpha,
                     include_teacher_hidden=(args.hidden_distill_weight > 0.0),
+                    utility_temperature=args.utility_temperature,
+                    hard_labels_only=args.hard_labels_only,
                 )
                 for row in batch_rows
             ]
+            soft_utility_rows = sum(1 for c in chains if c['decision'].get('soft_utility_target'))
             cur_lr = _lr_for_step(step)
             for pg in optimizer.param_groups:
                 pg['lr'] = cur_lr
@@ -1283,6 +1417,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'brier': report['brier'] / max(1, report['decisions']),
                 'acc': report['correct'] / max(1, report['decisions']),
             }
+            if soft_utility_rows > 0:
+                step_log['soft_utility_rows'] = soft_utility_rows
             if report.get('hidden_count', 0) > 0:
                 step_log['hidden_loss'] = report['hidden_loss'] / report['hidden_count']
                 step_log['hidden_count'] = report['hidden_count']
@@ -1323,6 +1459,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         'steps': step,
         'lora_rank': args.lora_rank,
         'teacher_distill_alpha': float(args.teacher_distill_alpha),
+        'utility_temperature': float(args.utility_temperature),
+        'hard_labels_only': bool(args.hard_labels_only),
         'hidden_distill_weight': float(args.hidden_distill_weight),
     }
     if svd_init_report is not None:

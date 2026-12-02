@@ -548,3 +548,129 @@ def test_split_train_val_chains_full_task_and_source_group_closure():
     assert saw_in_train and saw_in_val
 
 
+def test_context_only_and_train_target_false_turns_are_skipped_cleanly(tmp_path: Path):
+    """Backward-checkpoint replayed prefix turns (context_only=True or train_target=False) must never be trained."""
+    held_v3 = _write_held_manifests(tmp_path)
+    cases_pool = _make_cases_pool(tmp_path)
+
+    recorded_rows = [
+        {
+            'schema': 'natlang.rollout/1',
+            'task_id': 'train_pass_1',
+            'source': 'backward_checkpoint',
+            'backward_offset': 1,
+            'fork_call_idx': 2,
+            'reward': 1.0,
+            'passed': True,
+            'timed_out': False,
+            'turns': [
+                # Prefix turn 0: context_only=True -> MUST be skipped!
+                {
+                    'messages': [{'role': 'user', 'content': 'u0'}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': 'replayed_prefix_0'},
+                    'context_only': True,
+                },
+                # Prefix turn 1: train_target=False -> MUST be skipped!
+                {
+                    'messages': [{'role': 'user', 'content': 'u0'}, {'role': 'assistant', 'content': 'replayed_prefix_0'}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': 'replayed_prefix_1'},
+                    'train_target': False,
+                },
+                # Live student suffix turn 2: trainable -> MUST be kept!
+                {
+                    'messages': [
+                        {'role': 'user', 'content': 'u0'},
+                        {'role': 'assistant', 'content': 'replayed_prefix_0'},
+                        {'role': 'assistant', 'content': 'replayed_prefix_1'},
+                    ],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': 'live student answer'},
+                    'context_only': False,
+                    'train_target': True,
+                },
+            ],
+        },
+        # Second backward-checkpoint episode on the same task with a different fork_call_idx (only turn 0 skipped)
+        # Must NOT be deduplicated as an exact duplicate of the first episode!
+        {
+            'schema': 'natlang.rollout/1',
+            'task_id': 'train_pass_1',
+            'source': 'backward_checkpoint',
+            'backward_offset': 2,
+            'fork_call_idx': 1,
+            'reward': 1.0,
+            'passed': True,
+            'timed_out': False,
+            'turns': [
+                {
+                    'messages': [{'role': 'user', 'content': 'u0'}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': 'replayed_prefix_0'},
+                    'context_only': True,
+                    'train_target': False,
+                },
+                {
+                    'messages': [{'role': 'user', 'content': 'u0'}, {'role': 'assistant', 'content': 'replayed_prefix_0'}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': 'replayed_prefix_1'},
+                    'context_only': False,
+                    'train_target': True,
+                },
+                {
+                    'messages': [
+                        {'role': 'user', 'content': 'u0'},
+                        {'role': 'assistant', 'content': 'replayed_prefix_0'},
+                        {'role': 'assistant', 'content': 'replayed_prefix_1'},
+                    ],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': 'live student answer'},
+                    'context_only': False,
+                    'train_target': True,
+                },
+            ],
+        },
+    ]
+    rec_path = tmp_path / 'backward-checkpoint-episodes.jsonl'
+    rec_path.write_text('\n'.join(json.dumps(r) for r in recorded_rows) + '\n', encoding='utf-8')
+
+    out_dir = tmp_path / 'ingested'
+    manifest = itt.ingest_tinker_trajectories(
+        recorded=[rec_path],
+        out_dir=out_dir,
+        held_manifest=held_v3,
+        cases_pools=[cases_pool],
+        use_default_pools=False,
+        decision_objective=False,
+        val_fraction=0.0,
+        write_sft_episodes=True,
+        register=False,
+        renderer=_StubRenderer(),
+    )
+
+    assert manifest['funnel']['selected_pass'] == 2
+    assert manifest['raw_context_only_turns_in_selected'] == 3
+    assert manifest['turns_context_only_skipped'] == 3
+    assert manifest['tokenized']['turns_total'] == 6
+    assert manifest['tokenized']['turns_context_only_skipped'] == 3
+    assert manifest['tokenized']['turns_kept'] == 3  # 1 live turn from ep0 + 2 live turns from ep1
+
+    chains = pickle.loads((out_dir / 'chains.pkl').read_bytes())['chains']
+    total_segs = sum(len(ch['segs']) for ch in chains)
+    assert total_segs == 3
+
+    # Dry run without renderer also reports turns_context_only_skipped accurately
+    dry_manifest = itt.ingest_tinker_trajectories(
+        recorded=[rec_path],
+        held_manifest=held_v3,
+        cases_pools=[cases_pool],
+        use_default_pools=False,
+        decision_objective=False,
+        dry_run=True,
+        renderer=None,
+    )
+    assert dry_manifest['turns_context_only_skipped'] == 3
+
+
+

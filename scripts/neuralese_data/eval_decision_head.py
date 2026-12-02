@@ -94,7 +94,11 @@ def _encode_rows(
             probs = [float(p) for p in row['probabilities']]
             label = max(range(k), key=probs.__getitem__)
         else:
-            raise ValueError(f'row {row.get("id")!r} has no label')
+            soft_u, _ = tdh.compute_soft_utility_target(row, temperature=1.0, hard_labels_only=False)
+            if soft_u is not None:
+                label = max(range(k), key=soft_u.__getitem__)
+            else:
+                raise ValueError(f'row {row.get("id")!r} has no label')
         encoded.append((prompt_ids, canon_opt_toks, label))
     return encoded
 

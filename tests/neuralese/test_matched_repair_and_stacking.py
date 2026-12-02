@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -16,8 +17,10 @@ from torch import nn
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO / 'scripts' / 'neuralese_data'
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+TESTS_NEURALESE_DIR = REPO / 'tests' / 'neuralese'
+for _p in (str(SCRIPTS_DIR), str(TESTS_NEURALESE_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from natlang_neuralese.compiler.general_train_hook import (  # noqa: E402
     GeneralCompilerHook,
@@ -1092,8 +1095,338 @@ Path(args.journal).write_text(
 
     dec = tdh._load_decision_rows(out_dir / 'routing-decision-rows.jsonl')
     assert len(dec) == 1 and dec[0]['label'] == 2 and dec[0]['chosen_option'] == 'escalate_inkling'
+    assert dec[0]['utilities']['escalate_inkling'] == pytest.approx(dec[0]['provenance']['escalate_inkling']['utility'])
     assert dec[0]['provenance']['escalate_inkling']['oracle_reward'] == 1.0
     assert dec[0]['provenance']['continue_local']['oracle_reward'] == 0.0
+
+
+def test_backward_checkpoint_curriculum_stepping_context_only_held_exclusion_and_divergence(tmp_path: Path):
+    """Verify backward-checkpoint mode: N-1->pass->N-2 stepping, N-1 fail halts advancing, prefix context_only
+    marking + ingest_tinker_trajectories skipping, held-set exclusion, and prefix-divergence rejection."""
+    from test_ingest_tinker_trajectories import _StubRenderer
+
+    def _make_3turn_rollout(task_id: str, *, passed: bool = True, source_groups: list[str] | None = None, curriculum: dict | None = None) -> dict:
+        hdr = f'You are inside this call: solve_{task_id}(path: string): boolean\nInstructions:\nSolve {task_id}.'
+        m0 = [
+            {'role': 'system', 'content': 'You are executing a Natlang function call.'},
+            {'role': 'user', 'content': hdr},
+        ]
+        tc0 = [{'id': 'c0', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"inspect()"}'}}]
+        m1 = m0 + [
+            {'role': 'assistant', 'content': '', 'tool_calls': tc0},
+            {'role': 'tool', 'tool_call_id': 'c0', 'content': 'inspected state'},
+        ]
+        tc1 = [{'id': 'c1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"gather()"}'}}]
+        m2 = m1 + [
+            {'role': 'assistant', 'content': '', 'tool_calls': tc1},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'evidence gathered'},
+        ]
+        row = {
+            'schema': 'natlang.rollout/1',
+            'task_id': task_id,
+            'family': 'config',
+            'split': 'train',
+            'source_groups': source_groups or [f'grp_{task_id}'],
+            'source_ids': [f'src_{task_id}'],
+            'outcome': 'task_success' if passed else 'semantic_mismatch',
+            'passed': passed,
+            'reward': 1.0 if passed else 0.5,
+            'turns': [
+                {'messages': m0, 'tools': [], 'target': {'role': 'assistant', 'content': '', 'tool_calls': tc0}, 'actor_role': 'teacher'},
+                {'messages': m1, 'tools': [], 'target': {'role': 'assistant', 'content': '', 'tool_calls': tc1}, 'actor_role': 'teacher'},
+                {'messages': m2, 'tools': [], 'target': {'role': 'assistant', 'content': 'final answer' if passed else 'wrong answer'}, 'actor_role': 'teacher'},
+            ],
+        }
+        if curriculum is not None:
+            row['curriculum'] = curriculum
+        return row
+
+    # 1. Backward stepping on a passing 3-turn trajectory: passes at k=1 (idx=2) -> steps back to k=2 (idx=1) -> fails at k=3 (idx=0)
+    r_step = _make_3turn_rollout('task_step', passed=True)
+    # 2. Near-miss student failure: fails at k=1 (idx=2) -> stops advancing (never tries k=2 or k=3!)
+    r_stop = _make_3turn_rollout('task_stop', passed=False)
+    # 3. Prefix-diverged rollout: reports passed=True but first live turn's messages drifted -> MUST be rejected!
+    r_div = _make_3turn_rollout('task_div', passed=True)
+    # 4. Held task + held split_group sibling -> MUST be excluded fail-closed!
+    r_held = _make_3turn_rollout('held_direct', passed=True, source_groups=['grp_h'])
+    r_held_sib = _make_3turn_rollout('held_sib', passed=True, source_groups=['grp_sib'], curriculum={'split_group': 'sg_held_99'})
+
+    attempted: dict[str, list[int]] = {}
+
+    def _runner(fork: mrf.ForkPoint, *, seed: int, kb_lesson=None, injected_repair_turn=None) -> mrf.ArmOutcome:
+        attempted.setdefault(fork.task_id, []).append(fork.fork_call_idx)
+        if fork.task_id == 'task_step':
+            # Pass at fork_call_idx 2 (k=1) and 1 (k=2), fail at 0 (k=3)
+            if fork.fork_call_idx in (2, 1):
+                return mrf.ArmOutcome(
+                    arm='continue_local',
+                    oracle_reward=1.0,
+                    passed=True,
+                    tokens=40,
+                    latency_ms=80.0,
+                    turns=[{
+                        'messages': copy.deepcopy(fork.fork_messages),
+                        'tools': [],
+                        'target': {'role': 'assistant', 'content': f'student_live_from_{fork.fork_call_idx}'},
+                    }],
+                    outcome='task_success',
+                )
+            return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=40, latency_ms=80.0, outcome='semantic_mismatch')
+        if fork.task_id == 'task_stop':
+            return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=35, latency_ms=70.0, outcome='semantic_mismatch')
+        # task_div: returns drifted messages at fork_call_idx -> caught by _check_prefix_alignment!
+        return mrf.ArmOutcome(
+            arm='continue_local',
+            oracle_reward=1.0,
+            passed=True,
+            tokens=30,
+            latency_ms=60.0,
+            turns=[{
+                'messages': [{'role': 'user', 'content': 'TOTALLY DRIFTED PROMPT'}],
+                'tools': [],
+                'target': {'role': 'assistant', 'content': 'lucky pass'},
+            }],
+            outcome='task_success',
+        )
+
+    manifest = tmp_path / 'held_manifest.json'
+    manifest.write_text(json.dumps({
+        'tasks': [{'id': 'held_direct'}],
+        'excluded_split_groups': ['sg_held_99'],
+    }), encoding='utf-8')
+
+    out_dir = tmp_path / 'bc-out'
+    summary = mrf.run_backward_checkpoint_pipeline(
+        [r_step, r_stop, r_div, r_held, r_held_sib],
+        out_dir,
+        local_runner=_runner,
+        offsets='1,2,3',
+        advance_on_pass=True,
+        held_manifest=manifest,
+        enrich_from_default_pools=False,
+        base_seed=77,
+    )
+
+    # Held tasks were never even attempted
+    assert set(attempted.keys()) == {'task_step', 'task_stop', 'task_div'}
+    # task_step: k=1 (idx=2) pass -> k=2 (idx=1) pass -> k=3 (idx=0) fail
+    assert attempted['task_step'] == [2, 1, 0]
+    # task_stop: k=1 (idx=2) fail -> stopped advancing (never tried idx=1 or idx=0!)
+    assert attempted['task_stop'] == [2]
+    # task_div: k=1 (idx=2) prefix-diverged -> rejected & stopped advancing!
+    assert attempted['task_div'] == [2]
+
+    assert summary['schema'] == mrf.BACKWARD_CHECKPOINT_SUMMARY_SCHEMA
+    assert summary['admitted_rollouts'] == 3
+    assert summary['trajectories_evaluated'] == 3
+    assert summary['verified_passes'] == 2
+    assert summary['rejected_prefix_divergence'] == 1
+    assert summary['failed_attempts'] == 2
+    assert summary['passes_by_offset'] == {'1': 1, '2': 1, '3': 0}
+
+    ep_path = out_dir / 'backward-checkpoint-episodes.jsonl'
+    exported = [json.loads(ln) for ln in ep_path.read_text(encoding='utf-8').splitlines()]
+    assert len(exported) == 2
+    assert [(e['task_id'], e['source'], e['backward_offset'], e['fork_call_idx']) for e in exported] == [
+        ('task_step', 'backward_checkpoint', 1, 2),
+        ('task_step', 'backward_checkpoint', 2, 1),
+    ]
+    # Prefix turns (< fork_call_idx) MUST be context_only=True & train_target=False; live turns MUST be trainable student!
+    for ep in exported:
+        fidx = ep['fork_call_idx']
+        prefix = ep['turns'][:fidx]
+        suffix = ep['turns'][fidx:]
+        assert len(prefix) == fidx and len(suffix) >= 1
+        for pt in prefix:
+            assert pt['context_only'] is True
+            assert pt['train_target'] is False
+        for st in suffix:
+            assert st['context_only'] is False
+            assert st['train_target'] is True
+            assert st['actor_role'] == 'student'
+
+    # Drop straight into ingest_tinker_trajectories.py: prefix turns skipped cleanly with zero leakage!
+    cases_pool = tmp_path / 'cases.jsonl'
+    cases_pool.write_text(json.dumps({
+        'id': 'task_step', 'family': 'config', 'source_groups': ['grp_task_step'],
+        'curriculum': {'split_group': 'sg_clean'},
+    }) + '\n', encoding='utf-8')
+    ingested_manifest = itt.ingest_tinker_trajectories(
+        recorded=[ep_path],
+        out_dir=tmp_path / 'ingested-bc',
+        held_manifest=manifest,
+        cases_pools=[cases_pool],
+        use_default_pools=False,
+        decision_objective=False,
+        val_fraction=0.0,
+        register=False,
+        renderer=_StubRenderer(),
+    )
+    assert ingested_manifest['funnel']['selected_pass'] == 2
+    # ep0 had 2 prefix turns + 1 live turn; ep1 had 1 prefix turn + 1 live turn => 3 context-only skipped, 2 kept!
+    assert ingested_manifest['turns_context_only_skipped'] == 3
+    assert ingested_manifest['tokenized']['turns_context_only_skipped'] == 3
+    assert ingested_manifest['tokenized']['turns_kept'] == 2
+
+    # When advance_on_pass=False, failure at k=1 still evaluates k=2, and k > N deduplicates fork_call_idx=0
+    attempted_all: list[int] = []
+    res_no_stop = mrf.run_backward_checkpoint_episode(
+        r_stop,
+        local_runner=lambda f, *, seed, **kw: (
+            attempted_all.append(f.fork_call_idx)
+            or mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False)
+        ),
+        offsets=[1, 2, 3, 4, 5],
+        advance_on_pass=False,
+    )
+    assert attempted_all == [2, 1, 0]  # k=4,5 clamped to 0 and deduplicated!
+    assert res_no_stop.stopped_on_failure is False
+
+    # CLI parser supports --mode backward-checkpoint and preserves matched-repair default
+    ns_default = mrf.parse_args(['--failed-rollouts', str(ep_path), '--out', str(out_dir)])
+    assert ns_default.mode == 'matched-repair'
+    ns_bc = mrf.parse_args([
+        '--mode', 'backward-checkpoint',
+        '--rollouts', str(ep_path),
+        '--out', str(out_dir),
+        '--backward-offsets', '1,2,4',
+        '--no-backward-advance-on-pass',
+    ])
+    assert ns_bc.mode == 'backward-checkpoint'
+    assert mrf.parse_backward_offsets(ns_bc.backward_offsets) == [1, 2, 4]
+    assert ns_bc.backward_advance_on_pass is False
+
+
+def test_backward_checkpoint_with_live_fork_replay_proxy_and_oracle_harness(tmp_path: Path):
+    """End-to-end CPU verification of backward-checkpoint mode through ForkReplayProxy + make_harness_arm_runner."""
+    hdr = 'You are inside this call: fix_bc(path: string): boolean\nInstructions:\nFix bc task.'
+    m0 = [
+        {'role': 'system', 'content': 'You are executing a Natlang function call.'},
+        {'role': 'user', 'content': hdr},
+    ]
+    tc0 = [{'id': 'c0', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"step0()"}'}}]
+    m1 = m0 + [
+        {'role': 'assistant', 'content': '', 'tool_calls': tc0},
+        {'role': 'tool', 'tool_call_id': 'c0', 'content': 'step0 ok'},
+    ]
+    tc1 = [{'id': 'c1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"step1()"}'}}]
+    m2 = m1 + [
+        {'role': 'assistant', 'content': '', 'tool_calls': tc1},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'step1 ok'},
+    ]
+    rollout = {
+        'schema': 'natlang.rollout/1',
+        'task_id': 'task_bc_oracle',
+        'family': 'config',
+        'split': 'train',
+        'source_groups': ['grp_bc_oracle'],
+        'source_ids': ['src_bc_oracle'],
+        'outcome': 'task_success',
+        'passed': True,
+        'reward': 1.0,
+        'turns': [
+            {'messages': m0, 'tools': [], 'target': {'role': 'assistant', 'content': '', 'tool_calls': tc0}},
+            {'messages': m1, 'tools': [], 'target': {'role': 'assistant', 'content': '', 'tool_calls': tc1}},
+            {'messages': m2, 'tools': [], 'target': {'role': 'assistant', 'content': 'final verified answer'}},
+        ],
+    }
+    task_row = {
+        'id': 'task_bc_oracle',
+        'family': 'config',
+        'split': 'train',
+        'source_groups': ['grp_bc_oracle'],
+        'source_ids': ['src_bc_oracle'],
+        'semantics': {'root': 'Fix bc task.'},
+    }
+
+    stub_bonsai = tmp_path / 'stub_bc_bonsai.py'
+    stub_bonsai.write_text(
+        '''#!/usr/bin/env python3
+import argparse, json, urllib.request
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+ap.add_argument('queue'); ap.add_argument('journal')
+ap.add_argument('--runtime', required=True); ap.add_argument('--case-seconds', type=int, default=600)
+ap.add_argument('--model-concurrency', type=int, default=1); ap.add_argument('--server', required=True)
+ap.add_argument('--chat-completions-url', required=True); ap.add_argument('--model-id', required=True)
+ap.add_argument('--chat-request-config', required=True)
+a = ap.parse_args()
+entry = json.loads(Path(a.queue).read_text(encoding='utf-8').splitlines()[0])
+
+def post(messages):
+    req = urllib.request.Request(
+        a.chat_completions_url,
+        data=json.dumps({'model': a.model_id, 'messages': messages, 'seed': entry['seed'], 'stream': False}).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+hdr = 'You are inside this call: fix_bc(path: string): boolean\\nInstructions:\\nFix bc task.'
+m0 = [{'role': 'system', 'content': 'You are executing a Natlang function call.'}, {'role': 'user', 'content': hdr}]
+msg0 = post(m0)['choices'][0]['message']
+m1 = m0 + [{'role': 'assistant', 'content': '', 'tool_calls': msg0['tool_calls']}, {'role': 'tool', 'tool_call_id': 'c0', 'content': 'step0 ok'}]
+msg1 = post(m1)['choices'][0]['message']
+m2 = m1 + [{'role': 'assistant', 'content': '', 'tool_calls': msg1['tool_calls']}, {'role': 'tool', 'tool_call_id': 'c1', 'content': 'step1 ok'}]
+msg2 = post(m2)['choices'][0]['message']
+
+accepted = 'verified' in (msg2.get('content') or '')
+out_p = Path(entry['output'])
+out_p.parent.mkdir(parents=True, exist_ok=True)
+out_p.write_text(json.dumps({
+    'task': {'id': entry['task_id'], 'program_ir': {'id': 'p_bc'}},
+    'outcome': {'status': 'done', 'accepted': accepted, 'checks': {'answer': accepted}, 'execution_graph': []},
+    'trajectory': [],
+}) + '\\n', encoding='utf-8')
+Path(a.journal).write_text(json.dumps({'event': 'finish', 'key': entry['key'], 'status': 'complete'}) + '\\n', encoding='utf-8')
+''',
+        encoding='utf-8',
+    )
+
+    lfm_live_calls: list[int] = []
+
+    def _lfm_chat(payload: dict) -> dict:
+        msgs = payload.get('messages') or []
+        lfm_live_calls.append(len(msgs))
+        # At m1 (len 4): emit tc1 so step1 succeeds; at m2 (len 6): emit verified final answer!
+        if len(msgs) == 4:
+            return {
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': '', 'tool_calls': tc1}, 'finish_reason': 'tool_calls'}],
+                'usage': {'prompt_tokens': 80, 'completion_tokens': 12, 'total_tokens': 92},
+            }
+        return {
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'lfm3 verified answer'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 100, 'completion_tokens': 15, 'total_tokens': 115},
+        }
+
+    runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=_lfm_chat,
+        lfm_model_id='lfm3-bc-test',
+        extra_cases=[task_row],
+        enrich_from_default_pools=False,
+        case_seconds=60,
+        max_model_requests=10,
+        bonsai_script=stub_bonsai,
+        runtime_dir=tmp_path,
+    )
+
+    ep_res = mrf.run_backward_checkpoint_episode(
+        rollout,
+        local_runner=runner,
+        offsets=(1, 2),
+        advance_on_pass=True,
+        base_seed=42,
+    )
+    assert ep_res.max_passed_offset == 2
+    assert ep_res.stopped_on_failure is False
+    assert len(ep_res.verified_episodes) == 2
+    # k=1 replayed 2 prefix turns and made 1 live LFM3 call (len=6); k=2 replayed 1 prefix turn and made 2 live calls (len=4,6)
+    assert lfm_live_calls == [6, 4, 6]
+    ep_k1, ep_k2 = ep_res.verified_episodes
+    assert ep_k1['fork_call_idx'] == 2 and [t['context_only'] for t in ep_k1['turns']] == [True, True, False]
+    assert ep_k2['fork_call_idx'] == 1 and [t['context_only'] for t in ep_k2['turns']] == [True, False, False]
 
 
 def test_harness_arm_runner_and_cli_fail_closed_when_task_metadata_missing(tmp_path: Path):
