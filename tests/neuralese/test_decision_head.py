@@ -607,3 +607,119 @@ def test_http_decision_head_endpoint_and_server_loader(tmp_path):
         srv_none.server_close()
 
 
+def test_soft_margin_mode_zero_grad_on_ties_and_calibration_regret():
+    from natlang_neuralese.common.decision_objective import decision_loss, decision_loss_to_goal
+    import eval_decision_head as edh
+    import exp0_sft
+    import train_decision_head as tdh
+
+    # 1. Exact tie [0.5, 0.5] with equal logits [0.0, 0.0]:
+    #    - 'scale_by_gap' (default) and 'off' MUST have exact zero gradient (< 1e-7)
+    #    - 'raw' reproduces the legacy [-0.25, +0.25] tie-break flip favoring label=0
+    for mode in ('scale_by_gap', 'off'):
+        s = torch.tensor([0.0, 0.0], dtype=torch.float32, requires_grad=True)
+        loss = decision_loss(
+            s, rule='logLoss', probabilities=[0.5, 0.5],
+            margin_weight=0.25, margin_target=2.0, label=0, soft_margin_mode=mode,
+        )
+        grad = torch.autograd.grad(loss, s)[0]
+        assert float(grad.abs().max().item()) < 1e-7, f'{mode}: expected zero grad on tie, got {grad}'
+
+    s_raw = torch.tensor([0.0, 0.0], dtype=torch.float32, requires_grad=True)
+    loss_raw = decision_loss(
+        s_raw, rule='logLoss', probabilities=[0.5, 0.5],
+        margin_weight=0.25, margin_target=2.0, label=0, soft_margin_mode='raw',
+    )
+    grad_raw = torch.autograd.grad(loss_raw, s_raw)[0]
+    torch.testing.assert_close(grad_raw, torch.tensor([-0.25, 0.25]), atol=1e-6, rtol=1e-6)
+
+    # 2. One-hot [1.0, 0.0] keeps eff_target == margin_target unchanged across all modes
+    s_oh = torch.tensor([0.0, 0.0], dtype=torch.float32, requires_grad=True)
+    l_gap = decision_loss(s_oh, rule='logLoss', probabilities=[1.0, 0.0], margin_weight=0.25, margin_target=2.0, soft_margin_mode='scale_by_gap')
+    l_off = decision_loss(s_oh, rule='logLoss', probabilities=[1.0, 0.0], margin_weight=0.25, margin_target=2.0, soft_margin_mode='off')
+    l_raw = decision_loss(s_oh, rule='logLoss', probabilities=[1.0, 0.0], margin_weight=0.25, margin_target=2.0, soft_margin_mode='raw')
+    torch.testing.assert_close(l_gap, l_raw, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(l_off, l_raw, atol=1e-6, rtol=1e-6)
+
+    # 3. Non-tied soft target [0.8, 0.2]: gap = log(4) ~= 1.3863 < 2.0
+    #    When logit margin is 1.5 (> log(4), < 2.0), 'scale_by_gap' and 'off' have zero hinge while 'raw' fires!
+    s_soft = torch.tensor([1.5, 0.0], dtype=torch.float32, requires_grad=True)
+    l_plain = decision_loss_to_goal(s_soft, torch.tensor([0.8, 0.2]), rule='logLoss', margin_weight=0.0)
+    l_scaled = decision_loss_to_goal(s_soft, torch.tensor([0.8, 0.2]), rule='logLoss', margin_weight=0.25, margin_target=2.0, soft_margin_mode='scale_by_gap')
+    l_soft_off = decision_loss_to_goal(s_soft, torch.tensor([0.8, 0.2]), rule='logLoss', margin_weight=0.25, margin_target=2.0, soft_margin_mode='off')
+    l_soft_raw = decision_loss_to_goal(s_soft, torch.tensor([0.8, 0.2]), rule='logLoss', margin_weight=0.25, margin_target=2.0, soft_margin_mode='raw')
+    torch.testing.assert_close(l_scaled, l_plain, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(l_soft_off, l_plain, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(l_soft_raw, l_plain + 0.25 * 0.5, atol=1e-6, rtol=1e-6)
+
+    # 4. exp0_sft.decision_backward propagates soft_margin_mode & train_decision_head CLI exposes --soft-margin-mode
+    ns_def = tdh.parse_args(['--checkpoint', 'c', '--base', 'b', '--train-jsonl', 't', '--out-dir', 'o'])
+    assert ns_def.soft_margin_mode == 'scale_by_gap'
+    ns_raw = tdh.parse_args(['--checkpoint', 'c', '--base', 'b', '--train-jsonl', 't', '--out-dir', 'o', '--soft-margin-mode', 'raw'])
+    assert ns_raw.soft_margin_mode == 'raw'
+
+    chain_tie = {
+        'ids': np.asarray([1, 2, 3, 10], dtype=np.int64),
+        'segs': [(3, 1, {'id': 'tie', 'sample': np.asarray([10], dtype=np.int64)})],
+        'decision': {'options': [[10], [11]], 'probabilities': [0.5, 0.5], 'label': 0},
+        'decision_objective': True,
+        'decision_reasoning': 0,
+    }
+    m1 = _TinyCausalModel(seed=17)
+    m2 = _TinyCausalModel(seed=17)
+    forward = lambda m, ids, lengths=None: m.forward_packed(ids, lengths)
+    l_tie_scaled, _, _ = exp0_sft.decision_backward(
+        m1, forward, [chain_tie], 1.0, 64, 0.0, fast=True,
+        margin_weight=0.25, margin_target=2.0, soft_margin_mode='scale_by_gap',
+    )
+    l_tie_raw, _, _ = exp0_sft.decision_backward(
+        m2, forward, [chain_tie], 1.0, 64, 0.0, fast=True,
+        margin_weight=0.25, margin_target=2.0, soft_margin_mode='raw',
+    )
+    assert l_tie_raw > l_tie_scaled + 0.1
+
+    # 5. Calibration / eval utility regret distinguishes tied-arm choice (~0 regret) from task-losing choice (~1.0 regret)
+    rows = [
+        {
+            'id': 'tied-row',
+            'source': 'matched_repair_fork',
+            'options': ['continue_local', 'retrieve_kb', 'escalate_inkling'],
+            'label': 0,
+            'utilities': {'continue_local': 1.0, 'retrieve_kb': 1.0, 'escalate_inkling': 0.0},
+        },
+        {
+            'id': 'lose-row',
+            'source': 'matched_repair_fork',
+            'options': ['continue_local', 'retrieve_kb', 'escalate_inkling'],
+            'label': 2,
+            'utilities': {'continue_local': 0.0, 'retrieve_kb': 0.0, 'escalate_inkling': 1.0},
+        },
+    ]
+    # Choice on tied-row: picks retrieve_kb (index 1, utility 1.0 == max 1.0 -> regret 0.0 even though hard label=0!)
+    # Choice on lose-row: picks continue_local (index 0, utility 0.0 vs max 1.0 -> regret 1.0!)
+    tied_only_regret = tdh.compute_utility_regret_metrics([rows[0]], [torch.tensor([0.2, 0.7, 0.1])], is_probs=True)
+    assert tied_only_regret is not None
+    assert tied_only_regret['mean_utility_regret'] == pytest.approx(0.0, abs=1e-7)
+    assert tied_only_regret['regret_rate'] == pytest.approx(0.0)
+
+    lose_only_regret = tdh.compute_utility_regret_metrics([rows[1]], [torch.tensor([0.8, 0.1, 0.1])], is_probs=True)
+    assert lose_only_regret is not None
+    assert lose_only_regret['mean_utility_regret'] == pytest.approx(1.0, abs=1e-7)
+    assert lose_only_regret['regret_rate'] == pytest.approx(1.0)
+
+    # eval_decision_head._compute_metrics reports mean_utility_regret, regret_rate, acc, and ece_cal together
+    eval_metrics = edh._compute_metrics(
+        rows,
+        [torch.tensor([0.0, 2.0, -2.0]), torch.tensor([2.0, 0.0, -2.0])],
+        [0, 2],
+        is_probs=False,
+    )
+    ov = eval_metrics['overall']
+    assert ov['acc'] == pytest.approx(0.0)  # both disagree with hard label
+    assert ov['n_utility_rows'] == 2
+    assert ov['mean_utility_regret'] == pytest.approx(0.5, abs=1e-5)  # (0.0 + 1.0) / 2
+    assert ov['regret_rate'] == pytest.approx(0.5, abs=1e-5)          # 1 of 2 incurred regret
+    assert 'ece_cal' in ov and 0.0 <= ov['ece_cal'] <= 1.0
+
+
+

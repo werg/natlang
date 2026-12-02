@@ -185,6 +185,8 @@ def _compute_metrics(
         conf_wrong = 0
         both_settled = 0
         both_wrong = 0
+        cal_probs_list: list[torch.Tensor] = []
+        y_list: list[int] = []
 
         for i in indices:
             vec = logits_or_probs[i].float()
@@ -205,6 +207,8 @@ def _compute_metrics(
                 log_p_cal = F.log_softmax(vec / temp, dim=0)
                 p_cal = log_p_cal.exp()
 
+            cal_probs_list.append(p_cal)
+            y_list.append(y)
             pred = int(torch.argmax(p_cal).item())
             is_right = (pred == y)
             if is_right:
@@ -243,9 +247,14 @@ def _compute_metrics(
                     if not is_right:
                         both_wrong += 1
 
+        ece_cal = tdh.compute_ece(cal_probs_list, y_list)
+        regret_stats = tdh.compute_utility_regret_metrics(
+            [rows[i] for i in indices], cal_probs_list, is_probs=True
+        )
         res: dict[str, Any] = {
             'n': n,
             'acc': round(correct / n, 5),
+            'ece_cal': round(ece_cal, 5),
             'nll_raw': round(nll_raw / n, 5),
             'nll_cal': round(nll_cal / n, 5),
             'brier_raw': round(brier_raw / n, 5),
@@ -253,6 +262,10 @@ def _compute_metrics(
             'mean_signed_margin': round(signed_margin_sum / n, 4),
             'mean_top12_margin': round(top12_margin_sum / n, 4),
         }
+        if regret_stats is not None:
+            res['mean_utility_regret'] = round(regret_stats['mean_utility_regret'], 6)
+            res['regret_rate'] = round(regret_stats['regret_rate'], 5)
+            res['n_utility_rows'] = regret_stats['n_utility_rows']
         if margin_threshold is not None:
             res['conformal_only'] = {
                 'threshold': round(margin_threshold, 5),

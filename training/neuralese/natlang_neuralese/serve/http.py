@@ -600,6 +600,12 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             tool_grammar = body.get('x_natlang_tool_grammar', True)
             if type(tool_grammar) is not bool:
                 raise RequestError('bad-request', 'x_natlang_tool_grammar must be a boolean')
+            allow_foreign_raw_splice = body.get('x_natlang_allow_foreign_raw_splice', False)
+            if type(allow_foreign_raw_splice) is not bool:
+                raise RequestError('bad-request', 'x_natlang_allow_foreign_raw_splice must be a boolean')
+            require_raw_state_splice = body.get('x_natlang_require_raw_state_splice', False)
+            if type(require_raw_state_splice) is not bool:
+                raise RequestError('bad-request', 'x_natlang_require_raw_state_splice must be a boolean')
             request = GenerationRequest(
                 messages=body.get("messages") or [], tools=body.get("tools"), tool_grammar=tool_grammar,
                 chat_template_kwargs=engine.template_kwargs(body.get('chat_template_kwargs')),
@@ -614,6 +620,8 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 privileged_context=privileged_context, guidance_policy=guidance_policy,
                 native_recording=bool(body.get('x_natlang_native_recording', False)),
                 native_state_modes=body.get('x_natlang_native_state_modes'),
+                allow_foreign_raw_splice=allow_foreign_raw_splice,
+                require_raw_state_splice=require_raw_state_splice,
                 # Resolve this exact binding in Engine._native_run. Passing
                 # even an empty list is meaningful: HTTP has already applied
                 # the declared policy/defaults and must not inherit local

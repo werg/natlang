@@ -728,6 +728,139 @@ def blend_decision_target(
     raise ValueError('blend_decision_target requires hard_label, base_probs, or teacher_probs')
 
 
+def extract_row_utilities(row: Mapping[str, Any]) -> list[float | None] | None:
+    """Extract option-aligned finite utilities from ``row['utilities']`` or ``row['calibration']['utilities']``.
+
+    Returns a list of length ``len(row['options'])`` containing finite floats or ``None`` for unavailable arms,
+    or ``None`` if the row does not carry utilities.
+    """
+    raw_utilities = row.get('utilities')
+    if raw_utilities is None and isinstance(row.get('calibration'), Mapping):
+        raw_utilities = row['calibration'].get('utilities')
+    if raw_utilities is None:
+        return None
+
+    options = list(row.get('options') or ())
+    k = len(options)
+    if k < 2:
+        return None
+
+    if isinstance(raw_utilities, Mapping):
+        aligned_raw = [
+            raw_utilities[opt] if opt in raw_utilities else raw_utilities.get(str(opt))
+            for opt in options
+        ]
+    elif isinstance(raw_utilities, Sequence) and not isinstance(raw_utilities, (str, bytes)):
+        if len(raw_utilities) != k:
+            raise ValueError(f'utilities length {len(raw_utilities)} does not match {k} options')
+        aligned_raw = list(raw_utilities)
+    else:
+        return None
+
+    aligned: list[float | None] = []
+    for val in aligned_raw:
+        if val is None or isinstance(val, bool):
+            aligned.append(None)
+            continue
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            aligned.append(None)
+            continue
+        aligned.append(fv if math.isfinite(fv) else None)
+    return aligned
+
+
+def compute_ece(
+    probs_list: Sequence[Sequence[float] | torch.Tensor | np.ndarray],
+    targets_list: Sequence[int],
+    *,
+    n_bins: int = 10,
+) -> float:
+    """Compute top-1 Expected Calibration Error (ECE) over probability vectors and integer targets."""
+    if not probs_list or len(probs_list) != len(targets_list):
+        return 0.0
+    bins_n = max(1, int(n_bins))
+    confs: list[float] = []
+    accs: list[float] = []
+    for raw_probs, target in zip(probs_list, targets_list):
+        p = (raw_probs.detach().float().cpu().tolist() if torch.is_tensor(raw_probs)
+             else [float(x) for x in raw_probs])
+        if not p:
+            continue
+        pred = max(range(len(p)), key=p.__getitem__)
+        confs.append(float(p[pred]))
+        accs.append(1.0 if pred == int(target) else 0.0)
+    n = len(confs)
+    if n == 0:
+        return 0.0
+    ece = 0.0
+    for b in range(bins_n):
+        lo = b / bins_n
+        hi = (b + 1) / bins_n
+        idx = [
+            i for i, c in enumerate(confs)
+            if (c >= lo if b == 0 else c > lo) and c <= hi
+        ]
+        if not idx:
+            continue
+        avg_conf = sum(confs[i] for i in idx) / len(idx)
+        avg_acc = sum(accs[i] for i in idx) / len(idx)
+        ece += (len(idx) / n) * abs(avg_acc - avg_conf)
+    return float(ece)
+
+
+def compute_utility_regret_metrics(
+    rows: Sequence[Mapping[str, Any]],
+    probs_or_logits_list: Sequence[Sequence[float] | torch.Tensor | np.ndarray],
+    *,
+    is_probs: bool = True,
+    temperatures_by_options: Mapping[str, float] | None = None,
+    eps: float = 1e-6,
+) -> dict[str, Any] | None:
+    """Compute mean utility regret (``max_available_utility - utility_of_chosen_arm``) and ``regret_rate``.
+
+    Evaluated on all rows carrying valid ``utilities`` (either top-level or under ``calibration.utilities``).
+    Returns ``None`` if no rows carry finite utilities.
+    """
+    if len(rows) != len(probs_or_logits_list):
+        raise ValueError('rows and probs_or_logits_list must have equal length')
+    n_utility_rows = 0
+    regret_sum = 0.0
+    n_regret = 0
+    for row, raw_vec in zip(rows, probs_or_logits_list):
+        aligned = extract_row_utilities(row)
+        if aligned is None:
+            continue
+        finite_vals = [u for u in aligned if u is not None]
+        if not finite_vals:
+            continue
+        vec = (raw_vec.detach().float().cpu() if torch.is_tensor(raw_vec)
+               else torch.as_tensor(raw_vec, dtype=torch.float32))
+        if not is_probs and temperatures_by_options is not None:
+            temp = float(temperatures_by_options.get(option_bucket(vec.numel()), 1.0))
+            if temp > 0.0 and math.isfinite(temp):
+                vec = vec / temp
+        pred = int(torch.argmax(vec).item())
+        max_u = max(finite_vals)
+        chosen_u = aligned[pred] if 0 <= pred < len(aligned) else None
+        if chosen_u is None:
+            chosen_u = min(0.0, min(finite_vals))
+        regret = max(0.0, float(max_u - chosen_u))
+        regret_sum += regret
+        if regret > float(eps):
+            n_regret += 1
+        n_utility_rows += 1
+    if n_utility_rows == 0:
+        return None
+    return {
+        'n_utility_rows': int(n_utility_rows),
+        'mean_utility_regret': float(regret_sum / n_utility_rows),
+        'regret_rate': float(n_regret / n_utility_rows),
+        'n_regret': int(n_regret),
+    }
+
+
 def compute_soft_utility_target(
     row: Mapping[str, Any],
     *,
@@ -751,40 +884,9 @@ def compute_soft_utility_target(
     if temperature is None or not math.isfinite(float(temperature)) or float(temperature) <= 0.0:
         return None, 0.0
 
-    raw_utilities = row.get('utilities')
-    if raw_utilities is None and isinstance(row.get('calibration'), Mapping):
-        raw_utilities = row['calibration'].get('utilities')
-    if raw_utilities is None:
+    aligned = extract_row_utilities(row)
+    if aligned is None:
         return None, 0.0
-
-    options = list(row.get('options') or ())
-    k = len(options)
-    if k < 2:
-        return None, 0.0
-
-    if isinstance(raw_utilities, Mapping):
-        aligned_raw = [
-            raw_utilities[opt] if opt in raw_utilities else raw_utilities.get(str(opt))
-            for opt in options
-        ]
-    elif isinstance(raw_utilities, Sequence) and not isinstance(raw_utilities, (str, bytes)):
-        if len(raw_utilities) != k:
-            raise ValueError(f'utilities length {len(raw_utilities)} does not match {k} options')
-        aligned_raw = list(raw_utilities)
-    else:
-        return None, 0.0
-
-    aligned: list[float | None] = []
-    for val in aligned_raw:
-        if val is None or isinstance(val, bool):
-            aligned.append(None)
-            continue
-        try:
-            fv = float(val)
-        except (TypeError, ValueError):
-            aligned.append(None)
-            continue
-        aligned.append(fv if math.isfinite(fv) else None)
 
     finite_vals = [v for v in aligned if v is not None]
     if len(finite_vals) < 2:
@@ -1026,6 +1128,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--activation-gb', type=float, default=20.0, help='Activation checkpointing budget in GiB')
     p.add_argument('--margin-weight', type=float, default=0.25, help='Hinge logit-margin loss weight (default 0.25; 0 opts out)')
     p.add_argument('--margin-target', type=float, default=2.0, help='Hinge logit-margin target in nats (default 2.0)')
+    p.add_argument('--soft-margin-mode', choices=('scale_by_gap', 'off', 'raw'), default='scale_by_gap',
+                   help='Hinge margin policy on soft targets: scale_by_gap (default), off, or raw (legacy)')
     p.add_argument('--brier-weight', type=float, default=0.10, help='Brier calibration loss weight (default 0.10; 0 opts out)')
     p.add_argument('--teacher-distill-alpha', type=float, default=0.5,
                    help='Soft-probability distillation blend weight when row has teacher_probabilities (default 0.5; 0 opts out)')
@@ -1402,6 +1506,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 brier_weight=args.brier_weight,
                 hidden_distill_weight=args.hidden_distill_weight,
                 single_pass=True,
+                soft_margin_mode=args.soft_margin_mode,
             )
             torch.nn.utils.clip_grad_norm_(learner.trainable_parameters(), 1.0)
             optimizer.step()
@@ -1436,6 +1541,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         for logits in cal_logits
     ]
     conformal = fit_conformal_margin_threshold(cal_probs, cal_targets, alpha=args.alpha)
+    cal_acc = (
+        sum(int(int(torch.argmax(p).item()) == int(y)) for p, y in zip(cal_probs, cal_targets)) / len(cal_targets)
+        if cal_targets else 0.0
+    )
+    cal_ece = compute_ece(cal_probs, cal_targets)
+    cal_regret = compute_utility_regret_metrics(cal_rows, cal_probs, is_probs=True)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1456,13 +1567,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     cal_metrics: dict[str, Any] = {
         'temperatures': temp_report,
         'conformal': conformal,
+        'cal_acc': float(cal_acc),
+        'cal_ece': float(cal_ece),
         'steps': step,
         'lora_rank': args.lora_rank,
+        'soft_margin_mode': str(args.soft_margin_mode),
         'teacher_distill_alpha': float(args.teacher_distill_alpha),
         'utility_temperature': float(args.utility_temperature),
         'hard_labels_only': bool(args.hard_labels_only),
         'hidden_distill_weight': float(args.hidden_distill_weight),
     }
+    if cal_regret is not None:
+        cal_metrics['utility_regret'] = cal_regret
+        cal_metrics['mean_utility_regret'] = float(cal_regret['mean_utility_regret'])
+        cal_metrics['regret_rate'] = float(cal_regret['regret_rate'])
     if svd_init_report is not None:
         cal_metrics['svd_init'] = {
             'matched': svd_init_report['matched'],

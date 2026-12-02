@@ -710,7 +710,7 @@ def decision_tokens(chain, single_pass=None):
 
 def decision_backward(model, forward, chains, denominator, pack_tokens, activation_gb, fast=True, mark=None,
                       backward=True, student_top_p=1., *, margin_weight=0.0, margin_target=2.0, brier_weight=0.0,
-                      hidden_distill_weight=0.0, single_pass=None):
+                      hidden_distill_weight=0.0, single_pass=None, soft_margin_mode='scale_by_gap'):
     """Forward and backward of the decision objective over ``chains`` (decision chains), the loss
     sum(DECISION_MASS * objective + reasoning NLL) / ``denominator``. Every option is its prompt followed by its closed
     continuation; a decision's options (and, on the fast path, several decisions up to ``pack_tokens``) run as packed
@@ -843,7 +843,8 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
             true_label = explicit_labels[idx]
             obj = decision_loss(scores, rule=DECISION_RULE, probabilities=target,
                                 margin_weight=margin_weight, margin_target=margin_target,
-                                brier_weight=brier_weight, label=true_label)
+                                brier_weight=brier_weight, label=true_label,
+                                soft_margin_mode=soft_margin_mode)
             loss = loss + DECISION_MASS * obj
             if need_hidden and teacher_hiddens[idx] is not None and last_hidden_states[idx] is not None:
                 h_loss = hidden_distillation_loss(last_hidden_states[idx], teacher_hiddens[idx])

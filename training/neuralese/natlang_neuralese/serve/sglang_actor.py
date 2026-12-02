@@ -1869,8 +1869,11 @@ class SglangEngine(Engine):
                **({'source_occurrence': source_occurrence} if source_occurrence else {})}
         derivation = {'state_derivation': block.derivation} if block.derivation is not None else {}
         capture = capture_enabled(seq)
-        if not (seq.request.native_state_modes or {}).get(block_id) and self.reads_in_context(block_id, block) \
-                and self._sglang_exact(block):
+        allow_foreign = bool(getattr(seq.request, 'allow_foreign_raw_splice', False))
+        require_raw = bool(getattr(seq.request, 'require_raw_state_splice', False))
+        exact = self._sglang_exact(block)
+        if not (seq.request.native_state_modes or {}).get(block_id) and not require_raw and self.reads_in_context(block_id, block) \
+                and exact:
             # A text-written state or produce span: its exact tokens inline in this call's context, no consume markers
             # (`Engine.reads_in_context`, `_native_consume_text_in_context`).
             tokens = [int(token) for token in block.token_ids]
@@ -1881,11 +1884,6 @@ class SglangEngine(Engine):
             seq.native_imports.append({'id': block_id, 'mode': TEXT_IN_CONTEXT_MODE, **derivation,
                                        'observed_native_state_id': block_id, **use})
             return
-        opening, closing = int(self.role_tokens.consume_open), int(self.role_tokens.consume_close)
-        ids.append(opening)
-        seq.native_own_position += 1
-        if capture:
-            seq.native_rl_prompt.append({'kind': 'tokens', 'token_ids': [opening], 'producing': [False]})
         receipt = None
         if (request_mode := (seq.request.native_state_modes or {}).get(block_id)) is not None:
             # Same-base adapter state: the raw state of another adapter binding of this base, spliced as stored and
@@ -1895,22 +1893,44 @@ class SglangEngine(Engine):
                 raise RequestError('neuralese-native-state-mode',
                                    'use same-base-adapter-state only for exact-base raw native state exchange')
             try:
-                receipt = adapter_state_input_receipt(self, block.load(), block_id, target_position_start=len(ids),
+                receipt = adapter_state_input_receipt(self, block.load(), block_id, target_position_start=len(ids) + 1,
                                                       layout=self._sglang_layout)
             except (ValueError, NativeAdapterError) as error:
                 raise RequestError('neuralese-native-state-mode', str(error)) from error
-        if receipt is not None or self._sglang_exact(block):
+        if receipt is None and not exact and not allow_foreign and require_raw:
+            raise RequestError(
+                'neuralese-native-state-raw-splice-required',
+                f'{block_id} is foreign; refusing silent best-effort-text-retokenization fallback '
+                f'(pass allow_foreign_raw_splice=True to splice foreign raw tensors explicitly)',
+            )
+        opening, closing = int(self.role_tokens.consume_open), int(self.role_tokens.consume_close)
+        ids.append(opening)
+        seq.native_own_position += 1
+        if capture:
+            seq.native_rl_prompt.append({'kind': 'tokens', 'token_ids': [opening], 'producing': [False]})
+        if receipt is not None or exact or allow_foreign:
+            if allow_foreign and receipt is None and not exact:
+                try:
+                    self._sglang_layout(block.load())
+                except ValueError as error:
+                    raise RequestError('neuralese-native-state-incompatible-layout', str(error)) from error
             count = len(block.token_ids)
             if count:   # an empty state imports nothing; a count-0 span made the scheduler raise and die (2026-11-10)
                 seq.sglang_imports.append({'path': str(block.path), 'start': len(ids), 'count': count})
             ids.extend(self._sglang_placeholders(block_id, count))
-            mode = 'exact-native-state' if receipt is None else 'same-base-adapter-state'
+            if receipt is not None:
+                mode = 'same-base-adapter-state'
+            elif exact:
+                mode = 'exact-native-state'
+            else:
+                mode = 'foreign-raw-state-splice'
             consumption = {'adapter_state_consumption': receipt} if receipt is not None else {}
+            foreign_meta = {'foreign_raw_splice': True} if mode == 'foreign-raw-state-splice' else {}
             if capture:
                 seq.native_rl_prompt.append({'kind': 'native_state', 'id': block_id,
                                              'native_identity': self._native_block_identity(block),
-                                             **consumption, **derivation, **use})
-            observed = {'observed_native_state_id': block_id, **consumption}
+                                             **consumption, **foreign_meta, **derivation, **use})
+            observed = {'observed_native_state_id': block_id, **consumption, **foreign_meta}
         else:
             fallback = self._tokens(block.text)
             if not fallback and len(block.token_ids):
@@ -1925,7 +1945,8 @@ class SglangEngine(Engine):
         seq.native_own_position += 1
         if capture:
             seq.native_rl_prompt.append({'kind': 'tokens', 'token_ids': [closing], 'producing': [False]})
-        seq.native_imports.append({'id': block_id, 'mode': mode, **derivation, **observed, **use})
+        splice_attest = {'native_state_splice_mode': mode} if (allow_foreign or require_raw) else {}
+        seq.native_imports.append({'id': block_id, 'mode': mode, **splice_attest, **derivation, **observed, **use})
 
     def _sglang_layout(self, block):
         """`validate_native_state_layout` against the export (the fork checks tensor shapes when it loads them)."""

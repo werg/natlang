@@ -71,6 +71,17 @@ KB_HARD_NEGATIVE_SCHEMA = 'natlang.kb-hard-negative/1'
 ROUTING_DECISION_SCHEMA = 'natlang.routing-decision/1'
 PIPELINE_SUMMARY_SCHEMA = 'natlang.matched-repair-fork-summary/1'
 BACKWARD_CHECKPOINT_SUMMARY_SCHEMA = 'natlang.backward-checkpoint-summary/1'
+BACKWARD_CHECKPOINT_GROUP_SCHEMA = 'natlang.backward-checkpoint-group/1'
+REPLAY_MODES: tuple[str, ...] = ('text_only', 'requires_native_state', 'requires_decision_scoring')
+
+_NATIVE_STATE_SENTINELS: tuple[str, ...] = (
+    '<__natlang_native_state:',
+    '<|neuralese_consume|>',
+    '<|neuralese_produce|>',
+    '<|neuralese_end|>',
+    '"type":"native_state"',
+    '"type": "native_state"',
+)
 
 _ERROR_RESULT_RE = re.compile(
     r'(?:^\s*(?:[A-Z][A-Za-z]*Error\b|Error\b|\d+:\d+ [a-z][a-z-]*:|rejected\b|[A-Za-z_][\w.]*: failed:)'
@@ -270,11 +281,21 @@ class ArmOutcome:
     repair_rationale: str = ''
     outcome: str = ''
     metadata: dict[str, Any] = field(default_factory=dict)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.timed_out:
             self.oracle_reward = 0.0
             self.passed = False
+        if self.tokens == 0 and (self.prompt_tokens > 0 or self.completion_tokens > 0):
+            self.tokens = int(self.prompt_tokens) + int(self.completion_tokens)
+
+    @property
+    def total_tokens(self) -> int:
+        if self.tokens > 0:
+            return int(self.tokens)
+        return int(self.prompt_tokens) + int(self.completion_tokens)
 
 
 @dataclass(frozen=True)
@@ -292,6 +313,127 @@ class CounterfactualResult:
     utilities: dict[str, float | None]
     extra_tokens: dict[str, float]
     extra_latency_ms: dict[str, float]
+
+
+def _has_native_state_in_message(msg: Mapping[str, Any]) -> bool:
+    content = msg.get('content')
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            ptype = str(part.get('type') or '').strip().lower()
+            if ptype in ('native_state', 'neuralese', 'neuralese_block'):
+                return True
+            ptxt = str(part.get('text') or '')
+            if any(marker in ptxt for marker in _NATIVE_STATE_SENTINELS):
+                return True
+    elif isinstance(content, str):
+        if any(marker in content for marker in _NATIVE_STATE_SENTINELS):
+            return True
+    for tc in (msg.get('tool_calls') or ()):
+        if isinstance(tc, Mapping):
+            fn = tc.get('function') if isinstance(tc.get('function'), Mapping) else {}
+            args = str(fn.get('arguments') if 'arguments' in fn else tc.get('arguments') or '')
+            if any(marker in args for marker in _NATIVE_STATE_SENTINELS):
+                return True
+    return False
+
+
+def _is_nonempty_native_state_field(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, Mapping):
+        if val.get('blocks') or val.get('imports'):
+            return True
+        return bool(val.get('native_state_id') or val.get('id'))
+    if isinstance(val, (list, tuple)):
+        return len(val) > 0
+    return False
+
+
+def classify_rollout_replay_requirements(rollout: Mapping[str, Any]) -> str:
+    """Classify a rollout's replay requirements: ``'text_only'``, ``'requires_native_state'``, or ``'requires_decision_scoring'``.
+
+    Text-only ``ForkReplayProxy`` cannot faithfully replay Neuralese native-state blocks or decision-scoring
+    readouts; callers quarantine non-text-only rollouts by default unless ``allow_degraded_replay=True``.
+    """
+    meta = rollout.get('metadata') if isinstance(rollout.get('metadata'), Mapping) else {}
+    uses_native = False
+    uses_decision = False
+
+    for container in (rollout, meta):
+        if (
+            container.get('uses_neuralese') is True
+            or _is_nonempty_native_state_field(container.get('native_state'))
+            or bool(container.get('consumed_native_states'))
+            or bool(container.get('native_states'))
+            or bool(container.get('native_imports'))
+        ):
+            uses_native = True
+        if (
+            bool(container.get('decision_readout'))
+            or bool(container.get('decision_scores'))
+            or bool(container.get('decision_calls'))
+            or bool(container.get('native_decision_capture'))
+        ):
+            uses_decision = True
+
+    for turn in (rollout.get('turns') or ()):
+        if not isinstance(turn, Mapping):
+            continue
+        if (
+            _is_nonempty_native_state_field(turn.get('native_state'))
+            or bool(turn.get('native_imports'))
+            or bool(turn.get('native_state_imports'))
+            or bool(turn.get('consumed_native_states'))
+        ):
+            uses_native = True
+
+        rl_cap = turn.get('x_natlang_rl_capture')
+        if isinstance(rl_cap, Mapping):
+            if rl_cap.get('writes'):
+                uses_native = True
+            for seg in (rl_cap.get('prompt') or ()):
+                if isinstance(seg, Mapping) and str(seg.get('kind') or '') == 'native_state':
+                    uses_native = True
+                    break
+
+        for seg_key in ('prompt', 'segments'):
+            segs = turn.get(seg_key)
+            if isinstance(segs, (list, tuple)):
+                for seg in segs:
+                    if isinstance(seg, Mapping) and str(seg.get('kind') or '') in ('native_state', 'neuralese'):
+                        uses_native = True
+                        break
+
+        for m in (turn.get('messages') or ()):
+            if isinstance(m, Mapping) and _has_native_state_in_message(m):
+                uses_native = True
+                break
+        target = turn.get('target') or turn.get('assistant_message')
+        if isinstance(target, Mapping) and _has_native_state_in_message(target):
+            uses_native = True
+
+        tkind = str(turn.get('kind') or '').strip().lower()
+        if (
+            tkind in ('decision', 'decision_readout', 'decision_score')
+            or str(turn.get('scoring_mode') or '').strip().lower() == 'decision'
+            or bool(turn.get('decision_readout'))
+            or bool(turn.get('decision_scores'))
+            or bool(turn.get('decision_objective'))
+            or bool(turn.get('native_decision_capture'))
+            or bool(turn.get('prompt_logprobs'))
+        ):
+            uses_decision = True
+        dec = turn.get('decision')
+        if isinstance(dec, Mapping) and (dec.get('options') or dec.get('scores') or dec.get('log_probs')):
+            uses_decision = True
+
+    if uses_native:
+        return 'requires_native_state'
+    if uses_decision:
+        return 'requires_decision_scoring'
+    return 'text_only'
 
 
 def is_failed_train_rollout(rollout: Mapping[str, Any]) -> bool:
@@ -429,10 +571,13 @@ def choose_routing_target(
     *,
     lambda_tok: float = 1e-4,
     lambda_lat: float = 1e-5,
+    clamp_savings: bool = False,
 ) -> tuple[int, str, dict[str, float | None], dict[str, float], dict[str, float]]:
-    """Select the calibrated 3-way routing label maximizing ``oracle_reward - lambda_tok * extra_tokens - lambda_lat * extra_latency_ms``.
+    """Select the calibrated 3-way routing label maximizing ``oracle_reward - lambda_tok * delta_tokens - lambda_lat * delta_latency_ms``.
 
-    ``extra_tokens`` and ``extra_latency_ms`` are non-negative costs relative to Arm 0 (``continue_local``).
+    By default (``clamp_savings=False``), ``delta_tokens`` and ``delta_latency_ms`` are **signed** differences
+    relative to Arm 0 (``continue_local``), so an arm that achieves the same reward with fewer total tokens or
+    lower latency strictly earns higher utility. Set ``clamp_savings=True`` to opt out to non-negative clamping.
     Ties strictly prefer lower index (``continue_local`` < ``retrieve_kb`` < ``escalate_inkling``).
     Unavailable arms (e.g. ``arm1_kb.available is False``) are excluded from selection.
     """
@@ -441,7 +586,7 @@ def choose_routing_target(
     if not math.isfinite(lambda_lat) or float(lambda_lat) < 0.0:
         raise ValueError(f'lambda_lat must be >= 0 and finite, got {lambda_lat}')
 
-    base_tok = max(0.0, float(arm0_local.tokens))
+    base_tok = max(0.0, float(arm0_local.total_tokens))
     base_lat = max(0.0, float(arm0_local.latency_ms))
     arms = (arm0_local, arm1_kb, arm2_escalate)
 
@@ -453,8 +598,10 @@ def choose_routing_target(
     best_util = -float('inf')
 
     for idx, (opt_name, outcome) in enumerate(zip(ROUTING_OPTIONS, arms, strict=True)):
-        et = max(0.0, float(outcome.tokens) - base_tok)
-        el = max(0.0, float(outcome.latency_ms) - base_lat)
+        raw_dt = float(outcome.total_tokens) - base_tok
+        raw_dl = float(outcome.latency_ms) - base_lat
+        et = max(0.0, raw_dt) if clamp_savings else raw_dt
+        el = max(0.0, raw_dl) if clamp_savings else raw_dl
         extra_toks[opt_name] = et
         extra_lats[opt_name] = el
         if not outcome.available:
@@ -480,6 +627,7 @@ def run_matched_counterfactual(
     escalate_arm_runner: Callable[..., ArmOutcome] | None = None,
     lambda_tok: float = 1e-4,
     lambda_lat: float = 1e-5,
+    clamp_savings: bool = False,
 ) -> CounterfactualResult:
     """Execute the matched 3-way counterfactual from the **exact same call prefix & seed**.
 
@@ -537,8 +685,12 @@ def run_matched_counterfactual(
         tail_outcome = local_runner(
             fork, seed=fork.seed, kb_lesson=None, injected_repair_turn=repair_turn,
         )
-        inkling_toks = int(repair_turn.get('completion_tokens') or 0)
+        inkling_prompt_toks = int(repair_turn.get('prompt_tokens') or 0)
+        inkling_comp_toks = int(repair_turn.get('completion_tokens') or 0)
+        inkling_total_toks = inkling_prompt_toks + inkling_comp_toks
         inkling_lat = float(repair_turn.get('latency_ms') or 0.0)
+        tail_prompt_toks = int(tail_outcome.prompt_tokens or 0)
+        tail_comp_toks = int(tail_outcome.completion_tokens or 0)
         # Ensure repair turn sits first (marked teacher), followed by LFM3 student continuation turns.
         tail_turns = [
             {**dict(t), 'actor_role': str(t.get('actor_role') or 'student')}
@@ -549,7 +701,7 @@ def run_matched_counterfactual(
             arm='escalate_inkling',
             oracle_reward=0.0 if tail_outcome.timed_out else float(tail_outcome.oracle_reward),
             passed=bool(tail_outcome.passed) and not bool(tail_outcome.timed_out),
-            tokens=inkling_toks + int(tail_outcome.tokens),
+            tokens=inkling_total_toks + int(tail_outcome.total_tokens),
             latency_ms=inkling_lat + float(tail_outcome.latency_ms),
             timed_out=bool(tail_outcome.timed_out),
             available=tail_outcome.available,
@@ -558,12 +710,17 @@ def run_matched_counterfactual(
             repair_rationale=rationale or str(repair_turn_raw.get('rationale') or ''),
             outcome=tail_outcome.outcome,
             metadata={
-                'inkling_tokens': inkling_toks,
+                'inkling_tokens': inkling_comp_toks,
+                'inkling_prompt_tokens': inkling_prompt_toks,
                 'inkling_latency_ms': inkling_lat,
-                'lfm_tail_tokens': int(tail_outcome.tokens),
+                'lfm_tail_tokens': int(tail_outcome.total_tokens),
                 'lfm_tail_latency_ms': float(tail_outcome.latency_ms),
                 **dict(tail_outcome.metadata or {}),
             },
+            prompt_tokens=inkling_prompt_toks + tail_prompt_toks,
+            completion_tokens=inkling_comp_toks + (
+                tail_comp_toks if (tail_prompt_toks > 0 or tail_comp_toks > 0) else int(tail_outcome.tokens)
+            ),
         )
     else:
         raise ValueError('run_matched_counterfactual requires either inkling_repair_runner or escalate_arm_runner')
@@ -610,7 +767,7 @@ def run_matched_counterfactual(
     verified_repair = arm0.available and arm2.available and not arm2.timed_out and r2 > r0
 
     chosen_label, chosen_option, utilities, extra_toks, extra_lats = choose_routing_target(
-        arm0, arm1, arm2, lambda_tok=lambda_tok, lambda_lat=lambda_lat,
+        arm0, arm1, arm2, lambda_tok=lambda_tok, lambda_lat=lambda_lat, clamp_savings=clamp_savings,
     )
 
     return CounterfactualResult(
@@ -800,7 +957,9 @@ def build_routing_decision_row(
             'oracle_reward': 0.0 if a.timed_out else float(a.oracle_reward),
             'passed': bool(a.passed) and not bool(a.timed_out),
             'timed_out': bool(a.timed_out),
-            'tokens': int(a.tokens),
+            'tokens': int(a.total_tokens),
+            'prompt_tokens': int(a.prompt_tokens),
+            'completion_tokens': int(a.completion_tokens),
             'latency_ms': float(a.latency_ms),
             'extra_tokens': float(res.extra_tokens[opt]),
             'extra_latency_ms': float(res.extra_latency_ms[opt]),
@@ -861,6 +1020,8 @@ def run_matched_repair_pipeline(
     base_seed: int = 42,
     lambda_tok: float = 1e-4,
     lambda_lat: float = 1e-5,
+    clamp_savings: bool = False,
+    allow_degraded_replay: bool = False,
     dev_site_percent: int = 10,
     limit: int = 0,
     teacher_label: str = 'tinker:Inkling-2-Mini',
@@ -876,7 +1037,19 @@ def run_matched_repair_pipeline(
 
     forks: list[ForkPoint] = []
     skipped_non_failure = 0
+    replay_mode_counts: dict[str, int] = {m: 0 for m in REPLAY_MODES}
+    quarantined_by_replay_mode: dict[str, int] = {
+        'requires_native_state': 0,
+        'requires_decision_scoring': 0,
+    }
+    quarantined_degraded_replay = 0
     for r in admitted_rollouts:
+        replay_mode = classify_rollout_replay_requirements(r)
+        replay_mode_counts[replay_mode] = replay_mode_counts.get(replay_mode, 0) + 1
+        if replay_mode != 'text_only' and not allow_degraded_replay:
+            quarantined_degraded_replay += 1
+            quarantined_by_replay_mode[replay_mode] = quarantined_by_replay_mode.get(replay_mode, 0) + 1
+            continue
         fp = select_fork_point(r, base_seed=base_seed)
         if fp is None:
             skipped_non_failure += 1
@@ -902,6 +1075,7 @@ def run_matched_repair_pipeline(
             escalate_arm_runner=escalate_arm_runner,
             lambda_tok=lambda_tok,
             lambda_lat=lambda_lat,
+            clamp_savings=clamp_savings,
         )
         if not res.arm0_local.available or not res.arm2_escalate.available or res.arm1_kb.metadata.get('prefix_replay_mismatch'):
             skipped_unmatched += 1
@@ -933,6 +1107,10 @@ def run_matched_repair_pipeline(
         'input_rollouts': len(failed_rollouts),
         'admitted_rollouts': len(admitted_rollouts),
         'held_excluded_ids': len(excluded),
+        'replay_mode_counts': replay_mode_counts,
+        'quarantined_degraded_replay': quarantined_degraded_replay,
+        'quarantined_by_replay_mode': quarantined_by_replay_mode,
+        'allow_degraded_replay': bool(allow_degraded_replay),
         'skipped_non_failure': skipped_non_failure,
         'forks_evaluated': len(forks),
         'skipped_unmatched': skipped_unmatched,
@@ -943,6 +1121,7 @@ def run_matched_repair_pipeline(
         'routing_label_counts': routing_counts,
         'lambda_tok': float(lambda_tok),
         'lambda_lat': float(lambda_lat),
+        'clamp_savings': bool(clamp_savings),
         'artifacts': {
             'repair_episodes': str(p_repair),
             'privileged_kb_rows': str(p_priv_kb),
@@ -968,6 +1147,8 @@ class BackwardCheckpointAttempt:
     verified_pass: bool
     rejected_reason: str | None = None
     episode_row: dict[str, Any] | None = None
+    sample_idx: int = 0
+    seed: int = 0
 
 
 @dataclass(frozen=True)
@@ -980,6 +1161,8 @@ class BackwardCheckpointEpisodeResult:
     verified_episodes: tuple[dict[str, Any], ...]
     max_passed_offset: int
     stopped_on_failure: bool
+    group_rows: tuple[dict[str, Any], ...] = ()
+    pass_rate_by_offset: dict[int, float] = field(default_factory=dict)
 
 
 def parse_backward_offsets(raw: str | Sequence[int]) -> list[int]:
@@ -1075,6 +1258,8 @@ def build_backward_checkpoint_episode_row(
     backward_offset: int,
     source_turn_count: int,
     student_label: str = 'lfm3:backward_checkpoint',
+    sample_idx: int = 0,
+    sample_seed: int | None = None,
 ) -> dict[str, Any]:
     """Export one verified backward-checkpoint pass in ``ingest_tinker_trajectories.py`` / ``natlang.rollout/1`` schema.
 
@@ -1097,6 +1282,7 @@ def build_backward_checkpoint_episode_row(
         lt['context_only'] = False
         stitched_turns.append(lt)
 
+    eff_seed = int(fork.seed if sample_seed is None else sample_seed)
     return {
         'schema': REPAIR_EPISODE_SCHEMA,
         'recorded_at': round(time.time(), 3),
@@ -1109,6 +1295,7 @@ def build_backward_checkpoint_episode_row(
         'backward_offset': int(backward_offset),
         'fork_call_idx': int(fork.fork_call_idx),
         'source_turn_count': int(source_turn_count),
+        'sample_idx': int(sample_idx),
         'outcome': arm_outcome.outcome or 'task_success',
         'reward': float(arm_outcome.oracle_reward),
         'passed': True,
@@ -1124,8 +1311,11 @@ def build_backward_checkpoint_episode_row(
             'source_turn_count': int(source_turn_count),
             'prefix_turn_count': len(fork.prefix_turns),
             'live_turn_count': len(arm_outcome.turns),
-            'seed': int(fork.seed),
-            'tokens': int(arm_outcome.tokens),
+            'sample_idx': int(sample_idx),
+            'seed': eff_seed,
+            'tokens': int(arm_outcome.total_tokens),
+            'prompt_tokens': int(arm_outcome.prompt_tokens),
+            'completion_tokens': int(arm_outcome.completion_tokens),
             'latency_ms': float(arm_outcome.latency_ms),
         },
     }
@@ -1156,23 +1346,120 @@ def _verify_backward_checkpoint_outcome(fork: ForkPoint, arm_outcome: ArmOutcome
     return None
 
 
+def _build_backward_checkpoint_group_row(
+    fork: ForkPoint,
+    *,
+    backward_offset: int,
+    source_turn_count: int,
+    group_size: int,
+    advance_pass_rate: float,
+    pass_rate: float,
+    advanced: bool,
+    attempts: Sequence[BackwardCheckpointAttempt],
+) -> dict[str, Any]:
+    """Build one ``backward-checkpoint-groups.jsonl`` row preserving all passes + failures and sampling fields."""
+    prefix_turns_marked: list[dict[str, Any]] = []
+    for idx, t in enumerate(fork.prefix_turns):
+        pt = copy.deepcopy(dict(t))
+        pt['call_idx'] = int(idx)
+        pt['actor_role'] = str(pt.get('actor_role') or 'replayed_prefix')
+        pt['train_target'] = False
+        pt['context_only'] = True
+        prefix_turns_marked.append(pt)
+
+    attempt_rows: list[dict[str, Any]] = []
+    passed_count = 0
+    prefix_div_count = 0
+    failed_count = 0
+    for att in attempts:
+        outcome = att.outcome
+        live_turns = []
+        for offset_idx, t in enumerate(outcome.turns or ()):
+            lt = copy.deepcopy(dict(t))
+            lt.setdefault('call_idx', int(fork.fork_call_idx) + offset_idx)
+            lt['actor_role'] = str(lt.get('actor_role') or 'student')
+            lt['train_target'] = True
+            lt['context_only'] = False
+            live_turns.append(lt)
+        if att.verified_pass:
+            passed_count += 1
+        elif att.rejected_reason == 'prefix_replay_mismatch':
+            prefix_div_count += 1
+        else:
+            failed_count += 1
+        attempt_rows.append({
+            'sample_idx': int(att.sample_idx),
+            'seed': int(att.seed),
+            'verified_pass': bool(att.verified_pass),
+            'passed': bool(outcome.passed) and not bool(outcome.timed_out),
+            'oracle_reward': 0.0 if outcome.timed_out else float(outcome.oracle_reward),
+            'timed_out': bool(outcome.timed_out),
+            'available': bool(outcome.available),
+            'outcome': str(outcome.outcome or ('task_success' if att.verified_pass else 'failed')),
+            'rejected_reason': att.rejected_reason,
+            'tokens': int(outcome.total_tokens),
+            'prompt_tokens': int(outcome.prompt_tokens),
+            'completion_tokens': int(outcome.completion_tokens),
+            'latency_ms': float(outcome.latency_ms),
+            'turns': live_turns,
+            'metadata': copy.deepcopy(dict(outcome.metadata or {})),
+        })
+
+    return {
+        'schema': BACKWARD_CHECKPOINT_GROUP_SCHEMA,
+        'recorded_at': round(time.time(), 3),
+        'task_id': fork.task_id,
+        'family': fork.family,
+        'source': 'backward_checkpoint',
+        'episode_key': fork.episode_key,
+        'source_groups': list(fork.source_groups),
+        'source_ids': list(fork.source_ids),
+        'backward_offset': int(backward_offset),
+        'fork_call_idx': int(fork.fork_call_idx),
+        'source_turn_count': int(source_turn_count),
+        'group_size': int(group_size),
+        'passed_attempts': int(passed_count),
+        'failed_attempts': int(failed_count),
+        'prefix_divergence_attempts': int(prefix_div_count),
+        'pass_rate': float(pass_rate),
+        'advance_pass_rate': float(advance_pass_rate),
+        'advanced': bool(advanced),
+        'has_within_prefix_spread': bool(passed_count > 0 and passed_count < len(attempt_rows)),
+        'prefix_turns': prefix_turns_marked,
+        'fork_messages': copy.deepcopy(fork.fork_messages),
+        'fork_tools': copy.deepcopy(fork.fork_tools),
+        'attempts': attempt_rows,
+    }
+
+
 def run_backward_checkpoint_episode(
     rollout: Mapping[str, Any],
     *,
     local_runner: Callable[..., ArmOutcome],
     offsets: str | Sequence[int] = (1, 2),
     advance_on_pass: bool = True,
+    group_size: int = 4,
+    advance_pass_rate: float = 0.5,
     base_seed: int = 42,
     student_label: str = 'lfm3:backward_checkpoint',
 ) -> BackwardCheckpointEpisodeResult:
     """Run backward-checkpoint curriculum stepping on one passing or near-miss trajectory.
 
     Starts at the smallest backward offset ``k`` (closest to episode end, ``fork_call_idx = max(0, N - k)``),
-    replays turns ``0 .. fork_call_idx - 1``, and executes LFM3 live through ``local_runner``.
-    When ``advance_on_pass=True`` (default), automatically steps backward to the next larger offset on each
-    verified pass and stops advancing as soon as LFM3 fails or prefix replay diverges.
+    replays turns ``0 .. fork_call_idx - 1``, and draws ``group_size`` live continuations from the exact same
+    prefix with distinct deterministic seeds ``base_seed + offset * 1000 + sample_idx``.
+    Retains ALL attempts (passes and failures) in ``group_rows`` for GRPO / within-prefix spread, exports
+    verified passes in ``verified_episodes`` for SFT compatibility, and when ``advance_on_pass=True`` advances
+    backward to the next offset iff measured ``pass_rate >= advance_pass_rate``.
     """
     sorted_offsets = parse_backward_offsets(offsets)
+    eff_group_size = int(group_size)
+    if eff_group_size < 1:
+        raise ValueError(f'group_size must be >= 1, got {group_size}')
+    eff_advance_rate = float(advance_pass_rate)
+    if not math.isfinite(eff_advance_rate) or not (0.0 <= eff_advance_rate <= 1.0):
+        raise ValueError(f'advance_pass_rate must lie in [0, 1], got {advance_pass_rate}')
+
     turns = _valid_rollout_turns(rollout)
     task_id = str(rollout.get('task_id') or rollout.get('id') or '').strip()
     if not turns or not task_id:
@@ -1183,10 +1470,14 @@ def run_backward_checkpoint_episode(
             verified_episodes=(),
             max_passed_offset=0,
             stopped_on_failure=False,
+            group_rows=(),
+            pass_rate_by_offset={},
         )
 
     attempts: list[BackwardCheckpointAttempt] = []
     verified_episodes: list[dict[str, Any]] = []
+    group_rows: list[dict[str, Any]] = []
+    pass_rate_by_offset: dict[int, float] = {}
     seen_fork_indices: set[int] = set()
     max_passed_offset = 0
     stopped_on_failure = False
@@ -1199,41 +1490,68 @@ def run_backward_checkpoint_episode(
             continue
         seen_fork_indices.add(fork.fork_call_idx)
 
-        outcome = local_runner(fork, seed=fork.seed, kb_lesson=None, injected_repair_turn=None)
-        outcome.arm = 'continue_local'
-        rejected_reason = _verify_backward_checkpoint_outcome(fork, outcome)
-        if rejected_reason is None:
-            ep_row = build_backward_checkpoint_episode_row(
-                fork,
-                outcome,
-                backward_offset=k,
-                source_turn_count=len(turns),
-                student_label=student_label,
-            )
-            verified_episodes.append(ep_row)
-            max_passed_offset = max(max_passed_offset, int(k))
-            attempts.append(BackwardCheckpointAttempt(
-                backward_offset=int(k),
-                fork_call_idx=int(fork.fork_call_idx),
-                fork=fork,
-                outcome=outcome,
-                verified_pass=True,
-                rejected_reason=None,
-                episode_row=ep_row,
-            ))
-        else:
-            attempts.append(BackwardCheckpointAttempt(
-                backward_offset=int(k),
-                fork_call_idx=int(fork.fork_call_idx),
-                fork=fork,
-                outcome=outcome,
-                verified_pass=False,
-                rejected_reason=rejected_reason,
-                episode_row=None,
-            ))
-            if advance_on_pass:
-                stopped_on_failure = True
-                break
+        offset_attempts: list[BackwardCheckpointAttempt] = []
+        offset_passes = 0
+        for sample_idx in range(eff_group_size):
+            sample_seed = int(base_seed) + int(k) * 1000 + int(sample_idx)
+            outcome = local_runner(fork, seed=sample_seed, kb_lesson=None, injected_repair_turn=None)
+            outcome.arm = 'continue_local'
+            rejected_reason = _verify_backward_checkpoint_outcome(fork, outcome)
+            if rejected_reason is None:
+                ep_row = build_backward_checkpoint_episode_row(
+                    fork,
+                    outcome,
+                    backward_offset=k,
+                    source_turn_count=len(turns),
+                    student_label=student_label,
+                    sample_idx=sample_idx,
+                    sample_seed=sample_seed,
+                )
+                verified_episodes.append(ep_row)
+                offset_passes += 1
+                max_passed_offset = max(max_passed_offset, int(k))
+                att = BackwardCheckpointAttempt(
+                    backward_offset=int(k),
+                    fork_call_idx=int(fork.fork_call_idx),
+                    fork=fork,
+                    outcome=outcome,
+                    verified_pass=True,
+                    rejected_reason=None,
+                    episode_row=ep_row,
+                    sample_idx=int(sample_idx),
+                    seed=int(sample_seed),
+                )
+            else:
+                att = BackwardCheckpointAttempt(
+                    backward_offset=int(k),
+                    fork_call_idx=int(fork.fork_call_idx),
+                    fork=fork,
+                    outcome=outcome,
+                    verified_pass=False,
+                    rejected_reason=rejected_reason,
+                    episode_row=None,
+                    sample_idx=int(sample_idx),
+                    seed=int(sample_seed),
+                )
+            offset_attempts.append(att)
+            attempts.append(att)
+
+        pass_rate = float(offset_passes) / float(eff_group_size)
+        pass_rate_by_offset[int(k)] = pass_rate
+        should_advance = pass_rate >= eff_advance_rate - 1e-12
+        group_rows.append(_build_backward_checkpoint_group_row(
+            fork,
+            backward_offset=int(k),
+            source_turn_count=len(turns),
+            group_size=eff_group_size,
+            advance_pass_rate=eff_advance_rate,
+            pass_rate=pass_rate,
+            advanced=should_advance,
+            attempts=offset_attempts,
+        ))
+        if advance_on_pass and not should_advance:
+            stopped_on_failure = True
+            break
 
     return BackwardCheckpointEpisodeResult(
         task_id=task_id,
@@ -1242,6 +1560,8 @@ def run_backward_checkpoint_episode(
         verified_episodes=tuple(verified_episodes),
         max_passed_offset=int(max_passed_offset),
         stopped_on_failure=bool(stopped_on_failure),
+        group_rows=tuple(group_rows),
+        pass_rate_by_offset=pass_rate_by_offset,
     )
 
 
@@ -1252,15 +1572,18 @@ def run_backward_checkpoint_pipeline(
     local_runner: Callable[..., ArmOutcome],
     offsets: str | Sequence[int] = (1, 2, 3),
     advance_on_pass: bool = True,
+    group_size: int = 4,
+    advance_pass_rate: float = 0.5,
     held_manifest: str | Path | None = None,
     extra_cases: Sequence[Mapping[str, Any]] = (),
     enrich_from_default_pools: bool = True,
     unsafe_skip_held_check: bool = False,
+    allow_degraded_replay: bool = False,
     base_seed: int = 42,
     limit: int = 0,
     student_label: str = 'lfm3:backward_checkpoint',
 ) -> dict[str, Any]:
-    """Run the fail-closed backward-checkpoint curriculum pipeline and export verified student-suffix episodes."""
+    """Run the fail-closed backward-checkpoint curriculum pipeline and export verified student-suffix episodes & groups."""
     sorted_offsets = parse_backward_offsets(offsets)
     admitted_rollouts, excluded = filter_held_rows(
         rollouts,
@@ -1271,7 +1594,14 @@ def run_backward_checkpoint_pipeline(
     )
 
     verified_episodes: list[dict[str, Any]] = []
+    group_rows: list[dict[str, Any]] = []
     passes_by_offset: dict[str, int] = {str(k): 0 for k in sorted_offsets}
+    replay_mode_counts: dict[str, int] = {m: 0 for m in REPLAY_MODES}
+    quarantined_by_replay_mode: dict[str, int] = {
+        'requires_native_state': 0,
+        'requires_decision_scoring': 0,
+    }
+    quarantined_degraded_replay = 0
     trajectories_evaluated = 0
     skipped_empty_rollouts = 0
     attempts_total = 0
@@ -1279,6 +1609,12 @@ def run_backward_checkpoint_pipeline(
     failed_attempts = 0
 
     for rollout in admitted_rollouts:
+        replay_mode = classify_rollout_replay_requirements(rollout)
+        replay_mode_counts[replay_mode] = replay_mode_counts.get(replay_mode, 0) + 1
+        if replay_mode != 'text_only' and not allow_degraded_replay:
+            quarantined_degraded_replay += 1
+            quarantined_by_replay_mode[replay_mode] = quarantined_by_replay_mode.get(replay_mode, 0) + 1
+            continue
         if not _valid_rollout_turns(rollout):
             skipped_empty_rollouts += 1
             continue
@@ -1288,9 +1624,12 @@ def run_backward_checkpoint_pipeline(
             local_runner=local_runner,
             offsets=sorted_offsets,
             advance_on_pass=advance_on_pass,
+            group_size=group_size,
+            advance_pass_rate=advance_pass_rate,
             base_seed=base_seed,
             student_label=student_label,
         )
+        group_rows.extend(ep_res.group_rows)
         for att in ep_res.attempts:
             attempts_total += 1
             if att.verified_pass and att.episode_row is not None:
@@ -1306,7 +1645,9 @@ def run_backward_checkpoint_pipeline(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     p_episodes = out / 'backward-checkpoint-episodes.jsonl'
+    p_groups = out / 'backward-checkpoint-groups.jsonl'
     _atomic_write_jsonl(p_episodes, verified_episodes)
+    _atomic_write_jsonl(p_groups, group_rows)
 
     summary: dict[str, Any] = {
         'schema': BACKWARD_CHECKPOINT_SUMMARY_SCHEMA,
@@ -1314,8 +1655,16 @@ def run_backward_checkpoint_pipeline(
         'input_rollouts': len(rollouts),
         'admitted_rollouts': len(admitted_rollouts),
         'held_excluded_ids': len(excluded),
+        'replay_mode_counts': replay_mode_counts,
+        'quarantined_degraded_replay': quarantined_degraded_replay,
+        'quarantined_by_replay_mode': quarantined_by_replay_mode,
+        'allow_degraded_replay': bool(allow_degraded_replay),
         'skipped_empty_rollouts': skipped_empty_rollouts,
         'trajectories_evaluated': trajectories_evaluated,
+        'group_size': int(group_size),
+        'advance_pass_rate': float(advance_pass_rate),
+        'groups_total': len(group_rows),
+        'groups_with_spread': sum(1 for g in group_rows if g.get('has_within_prefix_spread')),
         'attempts_total': attempts_total,
         'verified_passes': len(verified_episodes),
         'rejected_prefix_divergence': rejected_prefix_divergence,
@@ -1325,6 +1674,7 @@ def run_backward_checkpoint_pipeline(
         'passes_by_offset': passes_by_offset,
         'artifacts': {
             'backward_checkpoint_episodes': str(p_episodes),
+            'backward_checkpoint_groups': str(p_groups),
         },
     }
     (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
@@ -1399,10 +1749,34 @@ def _check_prefix_alignment(
     expected_messages: Sequence[Mapping[str, Any]],
     actual_messages: Sequence[Mapping[str, Any]],
     call_idx: int,
+    *,
+    strict_content: bool = True,
 ) -> dict[str, Any] | None:
     """Return a ``prefix_replay_mismatch`` diagnostic dict if ``actual_messages`` drifted from ``expected_messages``."""
     if not expected_messages:
         return None
+    exp_sys = [m for m in expected_messages if isinstance(m, Mapping) and str(m.get('role') or '') == 'system']
+    act_sys = [m for m in actual_messages if isinstance(m, Mapping) and str(m.get('role') or '') == 'system']
+    if exp_sys:
+        if len(act_sys) != len(exp_sys):
+            return {
+                'call_idx': int(call_idx),
+                'reason': 'system_message_count_mismatch',
+                'expected_system_count': len(exp_sys),
+                'actual_system_count': len(act_sys),
+            }
+        for s_pos, (es, as_) in enumerate(zip(exp_sys, act_sys)):
+            et = _norm_prefix_text(_message_text(es))
+            at = _norm_prefix_text(_message_text(as_))
+            if et != at:
+                return {
+                    'call_idx': int(call_idx),
+                    'reason': 'system_prefix_content_mismatch',
+                    'message_pos': s_pos,
+                    'expected_excerpt': et[:200],
+                    'actual_excerpt': at[:200],
+                }
+
     exp_ns = [m for m in expected_messages if isinstance(m, Mapping) and str(m.get('role') or '') != 'system']
     act_ns = [m for m in actual_messages if isinstance(m, Mapping) and str(m.get('role') or '') != 'system']
     exp_roles = [str(m.get('role') or '') for m in exp_ns]
@@ -1455,6 +1829,17 @@ def _check_prefix_alignment(
                     'reason': 'assistant_tool_calls_mismatch',
                     'message_pos': pos,
                 }
+            if strict_content:
+                et = _norm_prefix_text(_message_text(em))
+                at = _norm_prefix_text(_message_text(am))
+                if et != at:
+                    return {
+                        'call_idx': int(call_idx),
+                        'reason': 'assistant_prefix_content_mismatch',
+                        'message_pos': pos,
+                        'expected_excerpt': et[:200],
+                        'actual_excerpt': at[:200],
+                    }
     return None
 
 
@@ -1577,6 +1962,7 @@ class ForkReplayProxy:
         lfm_timeout_s: float = 120.0,
         inkling_timeout_s: float = 120.0,
         fallback_on_mismatch: bool = True,
+        strict_content: bool = True,
     ) -> None:
         if arm not in ROUTING_OPTIONS:
             raise ValueError(f'Unsupported counterfactual arm {arm!r}; expected one of {ROUTING_OPTIONS}')
@@ -1594,6 +1980,7 @@ class ForkReplayProxy:
         self.kb_lesson = str(kb_lesson).strip() if kb_lesson else None
         self.injected_repair_turn = copy.deepcopy(dict(injected_repair_turn)) if injected_repair_turn is not None else None
         self.fallback_on_mismatch = bool(fallback_on_mismatch)
+        self.strict_content = bool(strict_content)
 
         self._lfm_chat_fn = lfm_chat_fn or _make_http_chat_fn(str(lfm_endpoint), timeout_s=lfm_timeout_s)
         self._inkling_chat_fn = inkling_chat_fn or (
@@ -1632,6 +2019,11 @@ class ForkReplayProxy:
     def total_prompt_tokens(self) -> int:
         with self._lock:
             return sum(int(t.get('prompt_tokens') or 0) for t in self.live_turns)
+
+    @property
+    def total_tokens(self) -> int:
+        with self._lock:
+            return sum(int(t.get('prompt_tokens') or 0) + int(t.get('completion_tokens') or 0) for t in self.live_turns)
 
     @property
     def total_latency_ms(self) -> float:
@@ -1694,7 +2086,9 @@ class ForkReplayProxy:
                 if call_idx < len(self.fork.prefix_turns):
                     prefix_turn = self.fork.prefix_turns[call_idx]
                     expected_msgs = prefix_turn.get('messages') or ()
-                    mismatch = _check_prefix_alignment(expected_msgs, messages, call_idx)
+                    mismatch = _check_prefix_alignment(
+                        expected_msgs, messages, call_idx, strict_content=self.strict_content
+                    )
                     if mismatch is not None:
                         self.prefix_replay_mismatch = True
                         self.prefix_replay_mismatches.append(mismatch)
@@ -1730,7 +2124,9 @@ class ForkReplayProxy:
                         diverged = True
 
             if call_idx == self.fork_call_idx and not diverged:
-                boundary_mismatch = _check_prefix_alignment(self.fork.fork_messages, messages, call_idx)
+                boundary_mismatch = _check_prefix_alignment(
+                    self.fork.fork_messages, messages, call_idx, strict_content=self.strict_content
+                )
                 if boundary_mismatch is not None:
                     self.prefix_replay_mismatch = True
                     self.prefix_replay_mismatches.append(boundary_mismatch)
@@ -1835,6 +2231,17 @@ class ForkReplayProxy:
             'latency_ms': lat_ms,
             'truncated': finish_reason == 'length',
         }
+        if choice0.get('logprobs') is not None:
+            turn_rec['logprobs'] = copy.deepcopy(choice0['logprobs'])
+        for extra_k in ('x_natlang_rl_capture', 'x_natlang_sampling_seed', 'prompt_logprobs'):
+            if resp.get(extra_k) is not None:
+                turn_rec[extra_k] = copy.deepcopy(resp[extra_k])
+        if body.get('temperature') is not None:
+            turn_rec['temperature'] = float(body['temperature'])
+        if body.get('top_p') is not None:
+            turn_rec['top_p'] = float(body['top_p'])
+        if body.get('seed') is not None or is_fork_turn:
+            turn_rec['seed'] = int(self.seed if is_fork_turn or body.get('seed') is None else body['seed'])
         if kb_injected:
             turn_rec['kb_lesson_injected'] = True
         if diverged:
@@ -2163,6 +2570,7 @@ def make_harness_arm_runner(
                     '--chat-request-config', str(chat_cfg_path),
                 ]
                 sub_env = {**os.environ, 'NATLANG_MEMETIC_PYTHON': sys.executable}
+                t_wall_start = time.monotonic()
                 try:
                     with lfile.open('w', encoding='utf-8') as log_fh:
                         proc = subprocess.run(
@@ -2177,6 +2585,7 @@ def make_harness_arm_runner(
                 except subprocess.TimeoutExpired:
                     subproc_timed_out = True
                     returncode = -1
+                wall_lat_ms = (time.monotonic() - t_wall_start) * 1000.0
 
             # Read proxy state under proxy._lock after proxy.stop() has drained handlers, sorted by call_idx.
             with proxy._lock:
@@ -2186,7 +2595,9 @@ def make_harness_arm_runner(
                 )
                 total_comp_tokens = sum(int(t.get('completion_tokens') or 0) for t in live_turns)
                 total_prompt_tokens = sum(int(t.get('prompt_tokens') or 0) for t in live_turns)
+                total_all_tokens = total_prompt_tokens + total_comp_tokens
                 total_lat_ms = sum(float(t.get('latency_ms') or 0.0) for t in live_turns)
+                end_to_end_lat_ms = max(total_lat_ms, wall_lat_ms)
                 prefix_replayed_calls = len(proxy.prefix_replayed)
                 prefix_mismatch = bool(proxy.prefix_replay_mismatch)
                 prefix_diverged = bool(proxy._prefix_diverged)
@@ -2264,6 +2675,9 @@ def make_harness_arm_runner(
             meta: dict[str, Any] = {
                 'prompt_tokens': total_prompt_tokens,
                 'completion_tokens': total_comp_tokens,
+                'total_tokens': total_all_tokens,
+                'model_latency_ms': total_lat_ms,
+                'wall_latency_ms': wall_lat_ms,
                 'live_calls': len(live_turns),
                 'prefix_replayed_calls': prefix_replayed_calls,
                 'prefix_replay_mismatch': prefix_mismatch or prefix_diverged,
@@ -2281,14 +2695,15 @@ def make_harness_arm_runner(
                 meta['inkling_prompt_tokens'] = sum(int(t.get('prompt_tokens') or 0) for t in ink_turns)
                 meta['inkling_latency_ms'] = sum(float(t.get('latency_ms') or 0.0) for t in ink_turns)
                 meta['lfm_tail_tokens'] = sum(int(t.get('completion_tokens') or 0) for t in stu_turns)
+                meta['lfm_tail_prompt_tokens'] = sum(int(t.get('prompt_tokens') or 0) for t in stu_turns)
                 meta['lfm_tail_latency_ms'] = sum(float(t.get('latency_ms') or 0.0) for t in stu_turns)
 
             return ArmOutcome(
                 arm=arm_name,
                 oracle_reward=oracle_reward,
                 passed=passed,
-                tokens=total_comp_tokens,
-                latency_ms=total_lat_ms,
+                tokens=total_all_tokens,
+                latency_ms=end_to_end_lat_ms,
                 timed_out=timed_out,
                 available=arm_available,
                 turns=live_turns,
@@ -2297,6 +2712,8 @@ def make_harness_arm_runner(
                 repair_rationale=repair_rationale,
                 outcome=outcome,
                 metadata=meta,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_comp_tokens,
             )
         finally:
             if temp_ctx is not None:
@@ -2448,7 +2865,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--backward-offsets', default='1,2,3',
                     help='Comma-separated backward turn offsets k (fork at max(0, N-k)) for --mode backward-checkpoint (default: 1,2,3)')
     ap.add_argument('--backward-advance-on-pass', action=argparse.BooleanOptionalAction, default=True,
-                    help='In backward-checkpoint mode, advance to earlier offsets only when current offset passes (default: True)')
+                    help='In backward-checkpoint mode, advance to earlier offsets only when current offset meets --backward-advance-pass-rate (default: True)')
+    ap.add_argument('--backward-group-size', type=int, default=4,
+                    help='Number of continuations drawn per backward offset prefix (default: 4; 1 opts out to single-draw)')
+    ap.add_argument('--backward-advance-pass-rate', type=float, default=0.5,
+                    help='Minimum measured pass rate at offset k required to advance backward to k+1 (default: 0.5)')
+    ap.add_argument('--allow-degraded-replay', action='store_true', default=False,
+                    help='Opt-out: allow rollouts requiring native-state or decision-scoring replay under text-only ForkReplayProxy')
+    ap.add_argument('--clamp-routing-savings', action='store_true', default=False,
+                    help='Opt-out: clamp negative token/latency savings to 0 in choose_routing_target (legacy behavior)')
     ap.add_argument('--out', type=Path, required=True, help='Output directory for artifacts + summary.json')
     ap.add_argument('--cases', nargs='*', type=Path, default=[],
                     help='Case JSONL files for full task-row resolution & held-closure metadata enrichment')
@@ -2562,11 +2987,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 choice0 = (resp.get('choices') or [{}])[0]
                 msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
                 usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+                p_toks = int(usage.get('prompt_tokens') or 0)
+                c_toks = int(usage.get('completion_tokens') or 0)
                 return ArmOutcome(
                     arm='continue_local',
                     oracle_reward=0.0,
                     passed=False,
-                    tokens=int(usage.get('completion_tokens') or 0),
+                    tokens=p_toks + c_toks,
                     latency_ms=lat_ms,
                     timed_out=choice0.get('finish_reason') == 'length',
                     turns=[{
@@ -2574,10 +3001,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         'tools': fork.fork_tools,
                         'target': msg,
                         'actor_role': 'student',
-                        'prompt_tokens': int(usage.get('prompt_tokens') or 0),
-                        'completion_tokens': int(usage.get('completion_tokens') or 0),
+                        'prompt_tokens': p_toks,
+                        'completion_tokens': c_toks,
                     }],
                     outcome='unscored_http_completion',
+                    prompt_tokens=p_toks,
+                    completion_tokens=c_toks,
                 )
 
         summary = run_backward_checkpoint_pipeline(
@@ -2586,10 +3015,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             local_runner=arm_runner,
             offsets=offsets,
             advance_on_pass=bool(args.backward_advance_on_pass),
+            group_size=int(args.backward_group_size),
+            advance_pass_rate=float(args.backward_advance_pass_rate),
             held_manifest=args.held_manifest,
             extra_cases=extra_cases,
             enrich_from_default_pools=not bool(args.no_default_pools),
             unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+            allow_degraded_replay=bool(args.allow_degraded_replay),
             base_seed=int(args.seed),
             limit=int(args.limit),
             student_label=f'lfm3:{args.lfm_model_id}',
@@ -2668,6 +3100,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_seed=int(args.seed),
             lambda_tok=float(args.lambda_tok),
             lambda_lat=float(args.lambda_lat),
+            clamp_savings=bool(args.clamp_routing_savings),
+            allow_degraded_replay=bool(args.allow_degraded_replay),
             dev_site_percent=int(args.dev_site_percent),
             limit=int(args.limit),
             teacher_label=str(args.teacher_label),
@@ -2705,11 +3139,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         choice0 = (resp.get('choices') or [{}])[0]
         msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
         usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+        p_toks = int(usage.get('prompt_tokens') or 0)
+        c_toks = int(usage.get('completion_tokens') or 0)
         return ArmOutcome(
             arm='continue_local',
             oracle_reward=0.0,
             passed=False,
-            tokens=int(usage.get('completion_tokens') or 0),
+            tokens=p_toks + c_toks,
             latency_ms=lat_ms,
             timed_out=choice0.get('finish_reason') == 'length',
             turns=[{
@@ -2717,10 +3153,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 'tools': fork.fork_tools,
                 'target': msg,
                 'actor_role': 'student',
-                'prompt_tokens': int(usage.get('prompt_tokens') or 0),
-                'completion_tokens': int(usage.get('completion_tokens') or 0),
+                'prompt_tokens': p_toks,
+                'completion_tokens': c_toks,
             }],
             outcome='unscored_http_completion',
+            prompt_tokens=p_toks,
+            completion_tokens=c_toks,
         )
 
     if inkling_chat_fn is not None:
@@ -2771,6 +3209,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_seed=int(args.seed),
         lambda_tok=float(args.lambda_tok),
         lambda_lat=float(args.lambda_lat),
+        clamp_savings=bool(args.clamp_routing_savings),
+        allow_degraded_replay=bool(args.allow_degraded_replay),
         dev_site_percent=int(args.dev_site_percent),
         limit=int(args.limit),
         teacher_label=str(args.teacher_label),

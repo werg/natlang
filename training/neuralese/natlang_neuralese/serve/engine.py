@@ -129,6 +129,10 @@ class GenerationRequest:
     guidance_policy: dict | None = None
     native_recording: bool = False
     native_state_modes: dict | None = None
+    # Explicit opt-in probe flags guarding cross-checkpoint Neuralese raw-state splicing.
+    # Both default to False so normal serving behavior is 100% unchanged.
+    allow_foreign_raw_splice: bool = False
+    require_raw_state_splice: bool = False
     # Decode tool calls under their schemas (common.tool_grammar); False (`x_natlang_tool_grammar: false`, or
     # NATLANG_TOOL_GRAMMAR=0 on the server) leaves the reply unconstrained.
     tool_grammar: bool = True
@@ -719,10 +723,15 @@ class Engine:
         except ValueError:
             return False
 
-    def _native_consume(self, seq, block_id, *, stop_gradient=False, source_occurrence=None):
+    def _native_consume(self, seq, block_id, *, stop_gradient=False, source_occurrence=None,
+                        allow_foreign_raw_splice=None, require_raw_state_splice=None):
         def consume():
             begin,len_imports=len(seq.native_rl_prompt),len(seq.native_imports)
-            result=self._native_consume_impl(seq,block_id,stop_gradient=stop_gradient)
+            result=self._native_consume_impl(
+                seq, block_id, stop_gradient=stop_gradient,
+                allow_foreign_raw_splice=allow_foreign_raw_splice,
+                require_raw_state_splice=require_raw_state_splice,
+            )
             use = {**({'stop_gradient': True} if stop_gradient else {}), **({'source_occurrence': source_occurrence} if source_occurrence else {})}
             for segment in seq.native_rl_prompt[begin:]:
                 if segment['kind']=='native_state':segment.update(use)
@@ -730,7 +739,8 @@ class Engine:
             return result
         return self._native_run(consume, seq.request.adapters)
 
-    def _native_consume_impl(self, seq, block_id, *, stop_gradient=False):
+    def _native_consume_impl(self, seq, block_id, *, stop_gradient=False,
+                             allow_foreign_raw_splice=None, require_raw_state_splice=None):
         from ..model.shared_state import splice_block
         record = self.store.get_native_state(block_id)
         if record is None:
@@ -739,10 +749,12 @@ class Engine:
         if block.derivation is not None:
             from ..model.native_state_derivation import verify_state_derivation
             verify_state_derivation(self.store,block)
+        allow_foreign = bool(seq.request.allow_foreign_raw_splice if allow_foreign_raw_splice is None else allow_foreign_raw_splice)
+        require_raw = bool(seq.request.require_raw_state_splice if require_raw_state_splice is None else require_raw_state_splice)
         exact = self._native_exact(block)
         state_receipt = None
         declared_mode = (seq.request.native_state_modes or {}).get(block_id)
-        if exact and declared_mode is None and self.reads_in_context(block_id, block):
+        if exact and declared_mode is None and not require_raw and self.reads_in_context(block_id, block):
             return self._native_consume_text_in_context(seq, block_id, block)
         if declared_mode is not None:
             from ..model.native_adapters import adapter_state_input_receipt, SAME_BASE_STATE_MODE
@@ -753,6 +765,13 @@ class Engine:
                     target_position_start=(int(seq.cache.lengths[0]) if seq.cache is not None else 0) + 1)
             except ValueError as error:
                 raise RequestError('neuralese-native-state-mode', str(error)) from error
+        if state_receipt is None and not exact and not allow_foreign and require_raw:
+            raise RequestError(
+                "neuralese-native-state-raw-splice-required",
+                f"{block_id} is foreign (checkpoint {str(block.checkpoint_sha256)[:12]} != "
+                f"{str(self.execution_native_identity['checkpoint_sha256'])[:12]}); refusing silent "
+                f"best-effort-text-retokenization fallback (pass allow_foreign_raw_splice=True to splice foreign raw tensors explicitly)",
+            )
         observed_id = block_id if exact else None
         open_out = self._native_forward([self.role_tokens.consume_open], seq.cache)
         seq.cache = open_out["cache"]
@@ -784,6 +803,24 @@ class Engine:
                 seq.native_rl_prompt.append({"kind": "native_state", "id": block_id,
                     "native_identity": self._native_block_identity(block),
                     **({'state_derivation':block.derivation} if block.derivation is not None else {})})
+        elif allow_foreign:
+            # Explicit cross-checkpoint diagnostic/probe splice: validate full tensor layout compatibility
+            # against this model while splicing with the block's authenticated source identity.
+            try:
+                seq.cache = splice_block(self.shared_model, seq.cache, block,
+                                         checkpoint_sha256=block.checkpoint_sha256,
+                                         tokenizer_fingerprint=block.tokenizer_fingerprint,
+                                         embedding_weight_sha256=block.embedding_weight_sha256,
+                                         stop_gradient=stop_gradient)
+            except ValueError as error:
+                raise RequestError("neuralese-native-state-incompatible-layout", str(error)) from error
+            mode = "foreign-raw-state-splice"
+            observed_id = block_id
+            if capture_enabled(seq):
+                seq.native_rl_prompt.append({"kind": "native_state", "id": block_id,
+                    "native_identity": self._native_block_identity(block),
+                    "foreign_raw_splice": True,
+                    **({'state_derivation':block.derivation} if block.derivation is not None else {})})
         else:
             # Foreign state is best-effort only: discard its tensors and rebuild target KV from text.
             fallback_ids = self._tokens(block.text)
@@ -805,6 +842,8 @@ class Engine:
         seq.native_own_position += 1
         seq.logits = self._native_logits(close_out["h_final"])
         seq.native_imports.append({"id": block_id, "mode": mode,
+                                   **({'native_state_splice_mode': mode} if (allow_foreign or require_raw) else {}),
+                                   **({'foreign_raw_splice': True} if mode == "foreign-raw-state-splice" else {}),
                                    **({'state_derivation':block.derivation} if block.derivation is not None else {}),
                                    **({'observed_native_state_id': observed_id} if observed_id is not None else {}),
                                    **({'adapter_state_consumption': state_receipt} if state_receipt is not None else {})})
@@ -2234,12 +2273,18 @@ class Engine:
             # parseable tool call. Exact original tokens remain in the receipt.
             message={'role':'assistant','content':self.tokenizer.decode(generated_tokens(seq),skip_special_tokens=False)}
         records = [item for item in seq.items if hasattr(item, "block") and hasattr(item, "meta")]
+        native_state_meta = {"blocks": [record.meta() for record in records], "imports": seq.native_imports}
+        if seq.native_imports:
+            splice_modes = list(dict.fromkeys(str(imp.get("mode") or "") for imp in seq.native_imports))
+            native_state_meta["native_state_splice_mode"] = (
+                splice_modes[0] if len(splice_modes) == 1 else "mixed:" + ",".join(splice_modes)
+            )
         response = {"id": seq.request.request_id, "object": "chat.completion", "created": int(time.time()),
                 "model": self.model_name,
                 "choices": [{"index": 0, "message": message, "finish_reason": seq.finish_reason}],
                 "usage": {"prompt_tokens": seq.prompt_positions, "completion_tokens": seq.generated_positions,
                           "total_tokens": seq.prompt_positions + seq.generated_positions},
-                "native_state": {"blocks": [record.meta() for record in records], "imports": seq.native_imports}}
+                "native_state": native_state_meta}
         if seq.guide is not None:
             response['x_natlang_guidance'] = {'rejections': seq.guide.rejections}
         if seq.native_seed_honored is not None:

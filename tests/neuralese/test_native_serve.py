@@ -568,3 +568,110 @@ def test_a_client_that_hangs_up_leaves_no_traceback_and_other_failures_still_rep
         gone.set()
         server.shutdown()
         server.server_close()
+
+
+def test_cross_checkpoint_raw_splice_guard_and_attestation(tmp_path, monkeypatch):
+    """Verify require_raw_state_splice refuses silent text-retokenization fallback on foreign blocks and
+    allow_foreign_raw_splice attests foreign-raw-state-splice cleanly while keeping default serving unchanged."""
+    from natlang_neuralese.serve.chat import RequestError
+    from natlang_neuralese.serve.engine import GenerationRequest
+
+    base = tmp_path / 'base'
+    base.mkdir()
+    _tiny_source(base)
+    model, _, roles, config = load_native_model(base, dtype=torch.float32, rank=4)
+    checkpoint = tmp_path / 'native.pt'
+    torch.save({'schema': CHECKPOINT_SCHEMA, 'model_config': config, **model_state(model)}, checkpoint)
+    engine = load_native_engine(str(checkpoint), device='cpu', dtype=torch.float32)
+    engine.start()
+    server = serve(engine, '127.0.0.1', 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = f'http://{server.server_address[0]}:{server.server_address[1]}'
+
+    def post_raw(body):
+        req = urllib.request.Request(
+            endpoint + '/v1/chat/completions',
+            data=json.dumps(body).encode(),
+            headers={'content-type': 'application/json'},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.request.HTTPError as err:
+            return err.code, json.loads(err.read())
+
+    try:
+        # Produce one valid native state block, then create a foreign copy with a different checkpoint_sha256.
+        produced = iter([(roles.produce_open, -0.1), (5, -0.2), (roles.produce_close, -0.3), (2, -0.4)])
+        monkeypatch.setattr(engine, '_native_token', lambda _seq: next(produced))
+        st, reply = post_raw({'messages': [{'role': 'user', 'content': 'write'}], 'max_tokens': 8, 'temperature': 1.0, 'seed': 1})
+        assert st == 200
+        exact_id = reply['native_state']['blocks'][0]['id']
+        exact_rec = engine.store.get_native_state(exact_id)
+        foreign_rec = engine.store.put_native_state(replace(exact_rec.block, checkpoint_sha256='9' * 64))
+
+        foreign_msgs = [{'role': 'user', 'content': [{'type': 'text', 'text': 'use '}, {'type': 'native_state', 'id': foreign_rec.id}]}]
+
+        # 1. Default serving remains 100% unchanged: foreign block falls back to best-effort-text-retokenization
+        tok_default = iter([(2, -0.5)])
+        monkeypatch.setattr(engine, '_native_token', lambda _seq: next(tok_default))
+        st_def, resp_def = post_raw({'messages': foreign_msgs, 'max_tokens': 2, 'temperature': 1.0, 'seed': 2})
+        assert st_def == 200
+        assert resp_def['native_state']['imports'] == [{'id': foreign_rec.id, 'mode': 'best-effort-text-retokenization'}]
+        assert resp_def['native_state']['native_state_splice_mode'] == 'best-effort-text-retokenization'
+
+        # 2. require_raw_state_splice=True refuses silent text-retokenization fallback (both Engine & HTTP)
+        with pytest.raises(RequestError) as exc_info:
+            engine.submit(GenerationRequest(
+                messages=foreign_msgs, max_tokens=2, temperature=1.0, seed=3,
+                require_raw_state_splice=True,
+            )).result()
+        assert exc_info.value.code == 'neuralese-native-state-raw-splice-required'
+
+        st_req, resp_req = post_raw({
+            'messages': foreign_msgs, 'max_tokens': 2, 'temperature': 1.0, 'seed': 3,
+            'x_natlang_require_raw_state_splice': True,
+        })
+        assert st_req == 400
+        assert resp_req['error']['code'] == 'neuralese-native-state-raw-splice-required'
+
+        # 3. allow_foreign_raw_splice=True splices foreign raw tensors and attests foreign-raw-state-splice cleanly
+        tok_allow = iter([(2, -0.5)])
+        monkeypatch.setattr(engine, '_native_token', lambda _seq: next(tok_allow))
+        st_allow, resp_allow = post_raw({
+            'messages': foreign_msgs, 'max_tokens': 2, 'temperature': 1.0, 'seed': 4,
+            'x_natlang_allow_foreign_raw_splice': True,
+            'x_natlang_require_raw_state_splice': True,
+            'x_natlang_rl_capture': True,
+        })
+        assert st_allow == 200
+        assert resp_allow['native_state']['native_state_splice_mode'] == 'foreign-raw-state-splice'
+        assert resp_allow['native_state']['imports'] == [{
+            'id': foreign_rec.id,
+            'mode': 'foreign-raw-state-splice',
+            'native_state_splice_mode': 'foreign-raw-state-splice',
+            'foreign_raw_splice': True,
+            'observed_native_state_id': foreign_rec.id,
+        }]
+        assert any(
+            seg.get('kind') == 'native_state' and seg.get('id') == foreign_rec.id and seg.get('foreign_raw_splice') is True
+            for seg in resp_allow['x_natlang_rl_capture']['prompt']
+        )
+
+        # 4. require_raw_state_splice=True on an exact block splices raw tensors (exact-native-state, not in-context-text)
+        exact_msgs = [{'role': 'user', 'content': [{'type': 'text', 'text': 'use '}, {'type': 'native_state', 'id': exact_id}]}]
+        tok_exact = iter([(2, -0.5)])
+        monkeypatch.setattr(engine, '_native_token', lambda _seq: next(tok_exact))
+        st_ex, resp_ex = post_raw({
+            'messages': exact_msgs, 'max_tokens': 2, 'temperature': 1.0, 'seed': 5,
+            'x_natlang_require_raw_state_splice': True,
+        })
+        assert st_ex == 200
+        assert resp_ex['native_state']['native_state_splice_mode'] == 'exact-native-state'
+        assert resp_ex['native_state']['imports'][0]['mode'] == 'exact-native-state'
+        assert resp_ex['native_state']['imports'][0]['native_state_splice_mode'] == 'exact-native-state'
+    finally:
+        server.shutdown()
+        server.server_close()
+        engine.stop()
+

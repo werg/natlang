@@ -1053,7 +1053,10 @@ Path(args.journal).write_text(
     assert arm0.outcome == 'semantic_mismatch' and arm0.passed is False and arm0.oracle_reward == 0.0
     assert arm2.outcome == 'task_success' and arm2.passed is True and arm2.oracle_reward == 1.0
     assert [t['actor_role'] for t in arm2.turns] == ['teacher_repair', 'student']
-    assert arm2.tokens == 65 + 24
+    assert arm2.prompt_tokens == 200 + 180
+    assert arm2.completion_tokens == 65 + 24
+    assert arm2.tokens == 200 + 65 + 180 + 24
+    assert arm2.latency_ms >= arm2.metadata['model_latency_ms']
     assert arm2.metadata['inkling_tokens'] == 65
     assert arm2.metadata['lfm_tail_tokens'] == 24
     assert arm2.metadata['prefix_replayed_calls'] == 1
@@ -1202,6 +1205,7 @@ def test_backward_checkpoint_curriculum_stepping_context_only_held_exclusion_and
         local_runner=_runner,
         offsets='1,2,3',
         advance_on_pass=True,
+        group_size=1,
         held_manifest=manifest,
         enrich_from_default_pools=False,
         base_seed=77,
@@ -1278,6 +1282,7 @@ def test_backward_checkpoint_curriculum_stepping_context_only_held_exclusion_and
         ),
         offsets=[1, 2, 3, 4, 5],
         advance_on_pass=False,
+        group_size=1,
     )
     assert attempted_all == [2, 1, 0]  # k=4,5 clamped to 0 and deduplicated!
     assert res_no_stop.stopped_on_failure is False
@@ -1417,6 +1422,7 @@ Path(a.journal).write_text(json.dumps({'event': 'finish', 'key': entry['key'], '
         local_runner=runner,
         offsets=(1, 2),
         advance_on_pass=True,
+        group_size=1,
         base_seed=42,
     )
     assert ep_res.max_passed_offset == 2
@@ -1696,3 +1702,285 @@ def test_zero_hardcoded_machine_paths_in_changed_source_files():
         text = path.read_text(encoding='utf-8')
         assert '/home/' not in text, f'Hardcoded /home/ path found in {path}'
         assert '/Users/' not in text, f'Hardcoded /Users/ path found in {path}'
+
+
+def test_choose_routing_target_signed_cost_savings_and_prompt_total_tokens():
+    """Verify signed token/latency savings allow cheaper/faster retrieve_kb to beat continue_local at equal reward."""
+    # Case 1: Equal reward 1.0, retrieve_kb uses fewer total tokens (prompt + completion) -> retrieve_kb strictly wins!
+    arm0 = mrf.ArmOutcome(
+        arm='continue_local', oracle_reward=1.0, passed=True,
+        prompt_tokens=800, completion_tokens=400, latency_ms=500.0,
+    )
+    arm1_cheaper = mrf.ArmOutcome(
+        arm='retrieve_kb', oracle_reward=1.0, passed=True,
+        prompt_tokens=300, completion_tokens=100, latency_ms=500.0,
+    )
+    arm2 = mrf.ArmOutcome(
+        arm='escalate_inkling', oracle_reward=1.0, passed=True,
+        prompt_tokens=900, completion_tokens=500, latency_ms=900.0,
+    )
+    assert arm0.tokens == 1200 and arm1_cheaper.tokens == 400
+    idx, opt, utils, dt, dl = mrf.choose_routing_target(arm0, arm1_cheaper, arm2, lambda_tok=1e-4, lambda_lat=1e-5)
+    assert idx == 1 and opt == 'retrieve_kb'
+    assert dt['retrieve_kb'] == pytest.approx(-800.0)
+    assert utils['retrieve_kb'] > utils['continue_local']
+
+    # Opt-out clamp_savings=True restores legacy behavior (tie breaks to continue_local)
+    idx_c, opt_c, utils_c, dt_c, _ = mrf.choose_routing_target(
+        arm0, arm1_cheaper, arm2, lambda_tok=1e-4, lambda_lat=1e-5, clamp_savings=True,
+    )
+    assert idx_c == 0 and opt_c == 'continue_local'
+    assert dt_c['retrieve_kb'] == pytest.approx(0.0)
+    assert utils_c['retrieve_kb'] == pytest.approx(utils_c['continue_local'])
+
+    # Case 2: Equal reward 1.0 and equal total tokens, retrieve_kb has lower latency -> retrieve_kb strictly wins!
+    arm1_faster = mrf.ArmOutcome(
+        arm='retrieve_kb', oracle_reward=1.0, passed=True,
+        prompt_tokens=800, completion_tokens=400, latency_ms=150.0,
+    )
+    idx_f, opt_f, utils_f, dt_f, dl_f = mrf.choose_routing_target(arm0, arm1_faster, arm2, lambda_tok=1e-4, lambda_lat=1e-5)
+    assert idx_f == 1 and opt_f == 'retrieve_kb'
+    assert dt_f['retrieve_kb'] == pytest.approx(0.0)
+    assert dl_f['retrieve_kb'] == pytest.approx(-350.0)
+    assert utils_f['retrieve_kb'] > utils_f['continue_local']
+
+
+def test_backward_checkpoint_group_draws_within_prefix_spread_and_pass_rate_threshold(tmp_path: Path):
+    """Verify default group_size=4, deterministic seeds, full spread retention in groups JSONL, and pass_rate gating."""
+    def _make_rollout(task_id: str) -> dict:
+        hdr = f'You are inside this call: solve_{task_id}(): boolean'
+        m0 = [{'role': 'system', 'content': 'Natlang sys.'}, {'role': 'user', 'content': hdr}]
+        tc0 = [{'id': 'c0', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"a()"}'}}]
+        m1 = m0 + [{'role': 'assistant', 'content': '', 'tool_calls': tc0}, {'role': 'tool', 'tool_call_id': 'c0', 'content': 'ok0'}]
+        tc1 = [{'id': 'c1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"b()"}'}}]
+        m2 = m1 + [{'role': 'assistant', 'content': '', 'tool_calls': tc1}, {'role': 'tool', 'tool_call_id': 'c1', 'content': 'ok1'}]
+        return {
+            'schema': 'natlang.rollout/1',
+            'task_id': task_id,
+            'family': 'config',
+            'split': 'train',
+            'source_groups': [f'grp_{task_id}'],
+            'outcome': 'task_success',
+            'passed': True,
+            'reward': 1.0,
+            'turns': [
+                {'messages': m0, 'tools': [], 'target': {'role': 'assistant', 'content': '', 'tool_calls': tc0}},
+                {'messages': m1, 'tools': [], 'target': {'role': 'assistant', 'content': '', 'tool_calls': tc1}},
+                {'messages': m2, 'tools': [], 'target': {'role': 'assistant', 'content': 'done'}},
+            ],
+        }
+
+    # task_no_adv: 1/4 passes at k=1 -> pass_rate=0.25 < 0.5 -> MUST NOT advance to k=2!
+    # task_adv: 2/4 passes at k=1 -> pass_rate=0.50 >= 0.5 -> MUST advance to k=2 (where 0/4 passes stops advancing)!
+    r_no_adv = _make_rollout('task_no_adv')
+    r_adv = _make_rollout('task_adv')
+
+    seen_calls: dict[str, list[tuple[int, int]]] = {}
+
+    def _group_runner(fork: mrf.ForkPoint, *, seed: int, **kw) -> mrf.ArmOutcome:
+        offset = int(fork.fork_reason.split('_')[-1])
+        sample_idx = int(seed) - (50 + offset * 1000)
+        seen_calls.setdefault(fork.task_id, []).append((offset, int(seed)))
+        passed = False
+        if fork.task_id == 'task_no_adv' and offset == 1:
+            passed = (sample_idx == 0)  # 1/4 passes
+        elif fork.task_id == 'task_adv' and offset == 1:
+            passed = (sample_idx in (0, 2))  # 2/4 passes -> advances to offset=2
+        return mrf.ArmOutcome(
+            arm='continue_local',
+            oracle_reward=1.0 if passed else 0.0,
+            passed=passed,
+            prompt_tokens=60,
+            completion_tokens=20,
+            latency_ms=40.0,
+            turns=[{
+                'messages': copy.deepcopy(fork.fork_messages),
+                'tools': [],
+                'target': {'role': 'assistant', 'content': f'ans_{sample_idx}'},
+                'logprobs': {'content': [{'token': 'ans', 'logprob': -0.2 - 0.1 * sample_idx}]},
+                'seed': int(seed),
+            }],
+            outcome='task_success' if passed else 'semantic_mismatch',
+        )
+
+    out_dir = tmp_path / 'bc-groups-out'
+    summary = mrf.run_backward_checkpoint_pipeline(
+        [r_no_adv, r_adv],
+        out_dir,
+        local_runner=_group_runner,
+        offsets=(1, 2, 3),
+        advance_on_pass=True,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        base_seed=50,
+    )
+
+    # Deterministic seeds: base_seed + offset * 1000 + sample_idx
+    assert seen_calls['task_no_adv'] == [(1, 1050), (1, 1051), (1, 1052), (1, 1053)]
+    assert seen_calls['task_adv'] == [
+        (1, 1050), (1, 1051), (1, 1052), (1, 1053),
+        (2, 2050), (2, 2051), (2, 2052), (2, 2053),
+    ]
+    assert summary['group_size'] == 4
+    assert summary['advance_pass_rate'] == pytest.approx(0.5)
+    assert summary['groups_total'] == 3
+    assert summary['groups_with_spread'] == 2
+    assert summary['verified_passes'] == 3  # 1 from task_no_adv + 2 from task_adv
+
+    # Verified passes exported to backward-checkpoint-episodes.jsonl for SFT compatibility
+    ep_rows = [json.loads(ln) for ln in (out_dir / 'backward-checkpoint-episodes.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(ep_rows) == 3
+    assert all(e['passed'] is True for e in ep_rows)
+
+    # ALL attempts (passes AND failures + logprobs/seed) retained in backward-checkpoint-groups.jsonl for GRPO spread!
+    grp_rows = [json.loads(ln) for ln in (out_dir / 'backward-checkpoint-groups.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(grp_rows) == 3
+    by_key = {(g['task_id'], g['backward_offset']): g for g in grp_rows}
+
+    g_no_adv = by_key[('task_no_adv', 1)]
+    assert g_no_adv['schema'] == mrf.BACKWARD_CHECKPOINT_GROUP_SCHEMA
+    assert g_no_adv['pass_rate'] == pytest.approx(0.25)
+    assert g_no_adv['advanced'] is False
+    assert g_no_adv['has_within_prefix_spread'] is True
+    assert len(g_no_adv['attempts']) == 4
+    assert [a['verified_pass'] for a in g_no_adv['attempts']] == [True, False, False, False]
+    assert [a['seed'] for a in g_no_adv['attempts']] == [1050, 1051, 1052, 1053]
+    assert all('logprobs' in a['turns'][0] for a in g_no_adv['attempts'])
+
+    g_adv_1 = by_key[('task_adv', 1)]
+    assert g_adv_1['pass_rate'] == pytest.approx(0.5)
+    assert g_adv_1['advanced'] is True
+    assert [a['verified_pass'] for a in g_adv_1['attempts']] == [True, False, True, False]
+
+    g_adv_2 = by_key[('task_adv', 2)]
+    assert g_adv_2['pass_rate'] == pytest.approx(0.0)
+    assert g_adv_2['advanced'] is False
+    assert len(g_adv_2['attempts']) == 4
+
+    # CLI flags default cleanly
+    ns = mrf.parse_args(['--mode', 'backward-checkpoint', '--rollouts', str(out_dir / 'backward-checkpoint-episodes.jsonl'), '--out', str(out_dir)])
+    assert ns.backward_group_size == 4
+    assert ns.backward_advance_pass_rate == pytest.approx(0.5)
+    assert ns.allow_degraded_replay is False
+
+
+def test_prefix_alignment_system_and_assistant_content_and_replay_quarantine(tmp_path: Path):
+    """Verify tightened system + assistant content alignment checks and native/decision rollout quarantine vs opt-out."""
+    base_msgs = [
+        {'role': 'system', 'content': 'System policy v1.'},
+        {'role': 'user', 'content': 'Inspect file.'},
+        {
+            'role': 'assistant',
+            'content': 'Reading schema.py now.',
+            'tool_calls': [{'id': 'c0', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"read()"}'}}],
+        },
+        {'role': 'tool', 'tool_call_id': 'c0', 'content': 'ok'},
+    ]
+    assert mrf._check_prefix_alignment(base_msgs, copy.deepcopy(base_msgs), 1) is None
+
+    # 1. System message content mismatch MUST be caught
+    sys_drift = copy.deepcopy(base_msgs)
+    sys_drift[0]['content'] = 'Completely different system prompt!'
+    mm_sys = mrf._check_prefix_alignment(base_msgs, sys_drift, 1)
+    assert mm_sys is not None and mm_sys['reason'] == 'system_prefix_content_mismatch'
+
+    # Missing system message when expected has one MUST be caught
+    sys_missing = copy.deepcopy(base_msgs[1:])
+    mm_sys_cnt = mrf._check_prefix_alignment(base_msgs, sys_missing, 1)
+    assert mm_sys_cnt is not None and mm_sys_cnt['reason'] == 'system_message_count_mismatch'
+
+    # 2. Assistant text content mismatch MUST be caught when strict_content=True (default), ignored when strict_content=False
+    asst_drift = copy.deepcopy(base_msgs)
+    asst_drift[2]['content'] = 'Different assistant reasoning text.'
+    mm_asst = mrf._check_prefix_alignment(base_msgs, asst_drift, 1)
+    assert mm_asst is not None and mm_asst['reason'] == 'assistant_prefix_content_mismatch'
+    assert mrf._check_prefix_alignment(base_msgs, asst_drift, 1, strict_content=False) is None
+
+    # 3. classify_rollout_replay_requirements detects text_only, requires_native_state, and requires_decision_scoring
+    r_text = _make_failed_rollout('t_text', 'config', ['grp_t'])
+    r_native_part = copy.deepcopy(_make_failed_rollout('t_native_part', 'config', ['grp_n1']))
+    r_native_part['turns'][0]['messages'][1]['content'] = [
+        {'type': 'text', 'text': 'Use state '},
+        {'type': 'native_state', 'id': 'nzs1_' + 'a' * 52},
+    ]
+    r_native_sentinel = copy.deepcopy(_make_failed_rollout('t_native_sent', 'config', ['grp_n2']))
+    r_native_sentinel['turns'][1]['messages'][1]['content'] += ' <|neuralese_consume|>abc<|neuralese_end|>'
+    r_decision = copy.deepcopy(_make_failed_rollout('t_decision', 'config', ['grp_d']))
+    r_decision['turns'][0]['decision_scores'] = {'A': -0.2, 'B': -1.4}
+
+    assert mrf.classify_rollout_replay_requirements(r_text) == 'text_only'
+    assert mrf.classify_rollout_replay_requirements(r_native_part) == 'requires_native_state'
+    assert mrf.classify_rollout_replay_requirements(r_native_sentinel) == 'requires_native_state'
+    assert mrf.classify_rollout_replay_requirements(r_decision) == 'requires_decision_scoring'
+
+    # 4. By default (allow_degraded_replay=False), native & decision rollouts are quarantined in BOTH pipelines!
+    evaluated_tids: list[str] = []
+
+    def _stub_local(fork: mrf.ForkPoint, *, seed: int, **kw) -> mrf.ArmOutcome:
+        evaluated_tids.append(fork.task_id)
+        return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=40, latency_ms=50.0)
+
+    def _stub_ink(fork: mrf.ForkPoint, *, seed: int) -> dict:
+        return {'target': {'role': 'assistant', 'content': 'fix'}, 'prompt_tokens': 20, 'completion_tokens': 10, 'latency_ms': 30.0}
+
+    sum_strict = mrf.run_matched_repair_pipeline(
+        [r_text, r_native_part, r_native_sentinel, r_decision],
+        tmp_path / 'quarantine-strict',
+        local_runner=_stub_local,
+        inkling_repair_runner=_stub_ink,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+    )
+    assert set(evaluated_tids) == {'t_text'}
+    assert sum_strict['replay_mode_counts'] == {
+        'text_only': 1,
+        'requires_native_state': 2,
+        'requires_decision_scoring': 1,
+    }
+    assert sum_strict['quarantined_degraded_replay'] == 3
+    assert sum_strict['quarantined_by_replay_mode'] == {
+        'requires_native_state': 2,
+        'requires_decision_scoring': 1,
+    }
+    assert sum_strict['forks_evaluated'] == 1
+
+    # Opt-out allow_degraded_replay=True admits all rollouts cleanly
+    evaluated_optout: list[str] = []
+    sum_optout = mrf.run_matched_repair_pipeline(
+        [r_text, r_native_part, r_decision],
+        tmp_path / 'quarantine-optout',
+        local_runner=lambda f, *, seed, **kw: (
+            evaluated_optout.append(f.task_id)
+            or mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=40, latency_ms=50.0)
+        ),
+        inkling_repair_runner=_stub_ink,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        allow_degraded_replay=True,
+    )
+    assert set(evaluated_optout) == {'t_text', 't_native_part', 't_decision'}
+    assert sum_optout['quarantined_degraded_replay'] == 0
+    assert sum_optout['forks_evaluated'] == 3
+
+    # Backward-checkpoint pipeline also quarantines native/decision rollouts by default!
+    bc_seen: list[str] = []
+    bc_sum = mrf.run_backward_checkpoint_pipeline(
+        [r_text, r_native_part, r_decision],
+        tmp_path / 'bc-quarantine',
+        local_runner=lambda f, *, seed, **kw: (
+            bc_seen.append(f.task_id)
+            or mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False)
+        ),
+        offsets=(1,),
+        group_size=1,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+    )
+    assert bc_seen == ['t_text']
+    assert bc_sum['quarantined_degraded_replay'] == 2
+    assert bc_sum['replay_mode_counts'] == {
+        'text_only': 1,
+        'requires_native_state': 1,
+        'requires_decision_scoring': 1,
+    }
+

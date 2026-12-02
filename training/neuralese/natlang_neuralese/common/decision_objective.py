@@ -2,8 +2,12 @@
 import math
 
 
+SOFT_MARGIN_MODES = ('scale_by_gap', 'off', 'raw')
+
+
 def decision_loss(scores, *, rule, probabilities=None, rewards=None,
-                  margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None):
+                  margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None,
+                  soft_margin_mode: str = 'scale_by_gap'):
     """One finite-decision equation shared by native and legacy readouts."""
     if rule == 'expectedReward':
         if not isinstance(rewards, list) or len(rewards) != scores.numel() or any(
@@ -17,11 +21,13 @@ def decision_loss(scores, *, rule, probabilities=None, rewards=None,
         raise ValueError('decision needs nonnegative finite target probabilities with positive total mass')
     return _proper_decision_score(scores, scores.new_tensor(probabilities), rule,
                                   margin_weight=margin_weight, margin_target=margin_target,
-                                  brier_weight=brier_weight, label=label)
+                                  brier_weight=brier_weight, label=label,
+                                  soft_margin_mode=soft_margin_mode)
 
 
 def decision_loss_to_goal(scores, goal, *, rule,
-                          margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None):
+                          margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None,
+                          soft_margin_mode: str = 'scale_by_gap'):
     """Same proper score with an already computed, stopped teacher target."""
     import torch
     if (not torch.is_tensor(goal) or goal.shape != scores.shape or not torch.isfinite(goal).all()
@@ -29,7 +35,8 @@ def decision_loss_to_goal(scores, goal, *, rule,
         raise ValueError('decision teacher needs finite nonnegative aligned probabilities with positive mass')
     return _proper_decision_score(scores, goal, rule,
                                   margin_weight=margin_weight, margin_target=margin_target,
-                                  brier_weight=brier_weight, label=label)
+                                  brier_weight=brier_weight, label=label,
+                                  soft_margin_mode=soft_margin_mode)
 
 
 def _resolve_true_index(goal, num_options: int, label=None) -> int:
@@ -42,7 +49,8 @@ def _resolve_true_index(goal, num_options: int, label=None) -> int:
 
 
 def _proper_decision_score(scores, goal, rule, *,
-                           margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None):
+                           margin_weight=0.0, margin_target=2.0, brier_weight=0.0, label=None,
+                           soft_margin_mode: str = 'scale_by_gap'):
     # Static public probabilities are already validated on CPU; do not add GPU
     # synchronization to that existing path for the dynamic-teacher mechanism.
     import torch
@@ -53,6 +61,8 @@ def _proper_decision_score(scores, goal, rule, *,
         raise ValueError('brier_weight must be finite and nonnegative')
     if not math.isfinite(margin_target):
         raise ValueError('margin_target must be finite')
+    if soft_margin_mode not in SOFT_MARGIN_MODES:
+        raise ValueError(f'soft_margin_mode must be one of {SOFT_MARGIN_MODES}, got {soft_margin_mode!r}')
     goal = goal / goal.sum()
     if rule == 'logLoss':
         if goal.requires_grad or stable_softmax.active_policy() != stable_softmax.POLICY:
@@ -69,10 +79,23 @@ def _proper_decision_score(scores, goal, rule, *,
         else:
             raise ValueError('decision rule must be logLoss, brier, rps or expectedReward')
     if margin_weight > 0.0 and scores.numel() >= 2:
-        true_idx = _resolve_true_index(goal, scores.numel(), label=label)
-        other_mask = torch.arange(scores.numel(), device=scores.device) != true_idx
-        margin = scores[true_idx] - scores[other_mask].max()
-        loss = loss + float(margin_weight) * torch.relu(scores.new_tensor(float(margin_target)) - margin)
+        eff_target: float | None = float(margin_target)
+        if soft_margin_mode != 'raw':
+            top2 = torch.topk(goal.detach().float(), k=2).values
+            p_top1 = float(top2[0].item())
+            p_top2 = float(top2[1].item())
+            if p_top1 < 1.0 - 1e-6:
+                if soft_margin_mode == 'off':
+                    eff_target = None
+                else:
+                    gap = math.log(p_top1 / max(p_top2, 1e-9))
+                    scaled = min(float(margin_target), max(0.0, gap))
+                    eff_target = scaled if scaled > 1e-6 else None
+        if eff_target is not None:
+            true_idx = _resolve_true_index(goal, scores.numel(), label=label)
+            other_mask = torch.arange(scores.numel(), device=scores.device) != true_idx
+            margin = scores[true_idx] - scores[other_mask].max()
+            loss = loss + float(margin_weight) * torch.relu(scores.new_tensor(eff_target) - margin)
     if brier_weight > 0.0:
         probs = stable_softmax.softmax(scores, 0).to(scores.dtype)
         loss = loss + float(brier_weight) * ((probs - goal) ** 2).sum()
