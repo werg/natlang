@@ -24,6 +24,8 @@ from pathlib import Path
 from torch import nn
 import torch.nn.functional as F
 
+from .compiled_site import sinusoidal_positional_encoding
+
 
 class LiveExperienceWriter(nn.Module):
     """Encodes experience texts into ``(z_kb [B, Dv], k_kb [B, Dk])`` and call contexts into ``q [B, Dk]`` (FP32)."""
@@ -39,6 +41,7 @@ class LiveExperienceWriter(nn.Module):
         variational: bool = True,
         init_log_sigma: float = -1.4,
         max_log_sigma: float = -0.5,
+        use_positional_encoding: bool = True,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
@@ -48,6 +51,7 @@ class LiveExperienceWriter(nn.Module):
         self.variational = bool(variational)
         self.init_log_sigma = float(init_log_sigma)
         self.max_log_sigma = float(max_log_sigma)
+        self.use_positional_encoding = bool(use_positional_encoding)
 
         self.in_norm = nn.LayerNorm(self.embed_dim)
         self.in_proj = nn.Linear(self.embed_dim, self.hidden_dim)
@@ -81,6 +85,11 @@ class LiveExperienceWriter(nn.Module):
     def _encode_trunk(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         """Pool token embeddings ``[B, T, embed_dim]`` -> ``[B, hidden_dim]`` in FP32."""
         x = self.in_proj(self.in_norm(token_embeds.float()))
+        if bool(getattr(self, 'use_positional_encoding', True)):
+            pe = sinusoidal_positional_encoding(int(x.shape[1]), int(x.shape[2]), device=x.device)
+            if mask is not None:
+                pe = pe * mask.to(device=x.device, dtype=torch.float32).unsqueeze(-1)
+            x = x + pe
         q = self.pool_query.expand(x.shape[0], -1, -1)
         kv = self.attn_norm(x)
         pad_mask = None if mask is None else ~mask.to(torch.bool)

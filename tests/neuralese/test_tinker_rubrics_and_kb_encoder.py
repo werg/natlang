@@ -95,15 +95,24 @@ def test_delegation_steering_rubric_pass_only_bonuses():
     assert s_over_budget.passed and s_over_budget.components['worker_delegation'] == 0.0
     assert s_over_budget.reward == pytest.approx(1.0)
 
-    # Real token offload scales by call_rate * offload_share * inkling_efficiency_ratio
-    # inkling=250, budget=1000 -> eff_ratio=0.75; worker=750 -> offload=750/1000=0.75; calls=2/4=0.5
+    # Real token offload scores weighted cost savings: effective_cost = inkling + 0.1 * worker against budget
+    # inkling=250, budget=1000, worker=750 -> effective_cost=325 -> savings=0.675; calls=2/4=0.5
     s_pass = score_delegation_steering_rubric(
         task_passed=True, inkling_tokens=250, inkling_token_budget=1000,
         worker_tokens=750, worker_calls_succeeded=2, worker_calls_total=4,
     )
-    expected_deleg = 0.04 * 0.5 * 0.75 * 0.75
+    expected_deleg = 0.04 * 0.5 * 0.675
     assert s_pass.passed and s_pass.components['worker_delegation'] == pytest.approx(expected_deleg)
+    assert s_pass.components['effective_cost_savings'] == pytest.approx(0.675)
     assert s_pass.reward == pytest.approx(1.0 + 0.08 * 0.75 + expected_deleg)
+
+    # Explicit opt-out legacy_offload_share=True restores legacy offload_share * inkling_efficiency_ratio formula
+    s_legacy_offload = score_delegation_steering_rubric(
+        task_passed=True, inkling_tokens=250, inkling_token_budget=1000,
+        worker_tokens=750, worker_calls_succeeded=2, worker_calls_total=4,
+        legacy_offload_share=True,
+    )
+    assert s_legacy_offload.components['worker_delegation'] == pytest.approx(0.04 * 0.5 * 0.75 * 0.75)
 
     # Explicit opt-out restores legacy call-presence behavior
     s_legacy = score_delegation_steering_rubric(

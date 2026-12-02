@@ -29,6 +29,8 @@ import torch.nn.functional as F
 
 from natlang_neuralese.compiler.variational_kb import rms_normalize_slots
 
+DEFAULT_SLOT_ROLES: tuple[str, ...] = ('condition', 'evidence', 'invariant', 'next_action')
+
 
 @dataclass(frozen=True)
 class SteeringConfig:
@@ -40,6 +42,7 @@ class SteeringConfig:
     key_dim: int = 128
     temperature: float = 1.0
     kl_uniform_weight: float = 2e-4
+    kl_mode: str = 'batch_marginal'  # 'batch_marginal': KL(mean_batch(p) || U); 'per_slot': legacy mean KL(p_i || U)
     noise_std: float = 0.0
     unit_rms: bool = True
     ablation_check: bool = True
@@ -57,6 +60,8 @@ class SteeringConfig:
             raise ValueError(f'temperature must be positive and finite, got {self.temperature}')
         if self.kl_uniform_weight < 0.0 or not math.isfinite(self.kl_uniform_weight):
             raise ValueError(f'kl_uniform_weight must be >= 0 and finite, got {self.kl_uniform_weight}')
+        if self.kl_mode not in ('batch_marginal', 'per_slot'):
+            raise ValueError(f"kl_mode must be 'batch_marginal' or 'per_slot', got {self.kl_mode!r}")
         if self.noise_std < 0.0 or not math.isfinite(self.noise_std):
             raise ValueError(f'noise_std must be >= 0 and finite, got {self.noise_std}')
 
@@ -161,12 +166,58 @@ def select_codebook_token_ids(
     return codes, tids
 
 
+def compute_batch_marginal_kl(
+    probs_batch: Sequence[torch.Tensor] | torch.Tensor,
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Batch-level marginal load-balancing regularizer ``KL(mean_batch_and_slots(p) || Uniform(K))``.
+
+    Encourages full codebook utilization across a batch WITHOUT penalizing sharp, decisive per-slot predictions:
+    a batch of sharp one-hot slots using distinct codes uniformly across the batch has ``~0`` batch-marginal KL,
+    whereas a collapsed batch that routes every slot to a single code incurs ``~log(K)``.
+
+    When ``batch_size < 2`` (a single example), returns ``0.0`` so single-item batches never crash and decisive
+    single-example specialization is not conflated with global codebook collapse.
+    """
+    if torch.is_tensor(probs_batch):
+        items = [probs_batch[i] for i in range(int(probs_batch.shape[0]))]
+    else:
+        items = list(probs_batch)
+    if len(items) < 2:
+        ref_dev = device if device is not None else (items[0].device if items else 'cpu')
+        return torch.zeros((), dtype=torch.float32, device=ref_dev)
+    all_p = torch.cat([p.float().reshape(-1, p.shape[-1]) for p in items], dim=0)
+    k = int(all_p.shape[-1])
+    p_bar = all_p.mean(dim=0)
+    log_k = math.log(float(k))
+    return (p_bar * (p_bar.clamp_min(1e-12).log() + log_k)).sum()
+
+
+def format_steering_prompt(
+    context: str,
+    *,
+    consumer_question: str | None = None,
+    slot_roles: Sequence[str] = DEFAULT_SLOT_ROLES,
+) -> str:
+    """Format a role-tagged steering prompt exposing the consumer question and explicit slot roles."""
+    parts: list[str] = [str(context).rstrip()]
+    if consumer_question is not None and str(consumer_question).strip():
+        parts.append(f'Consumer question:\n{str(consumer_question).strip()}')
+    roles = [str(r).strip() for r in slot_roles if str(r).strip()]
+    if roles:
+        role_lines = '\n'.join(f'  slot_{idx} ({role})' for idx, role in enumerate(roles))
+        parts.append(f'Emit {len(roles)} steering slot codes for:\n{role_lines}')
+    return '\n\n'.join(p for p in parts if p)
+
+
 def build_steering_datum(
     prompt_ids: Sequence[int],
     codebook_token_ids: Sequence[int],
     *,
     num_slots: int = 4,
     slot_anchor_token_id: int | None = None,
+    slot_anchor_token_ids: Sequence[int] | None = None,
     extra_loss_inputs: Mapping[str, Any] | None = None,
     tinker_mod: Any | None = None,
 ) -> tuple[Any, list[int]]:
@@ -175,6 +226,14 @@ def build_steering_datum(
     At each steering slot position ``p``, ``target_tokens[p, :] = codebook_token_ids`` so Tinker's
     ``forward_backward_custom`` returns differentiable ``logprobs[p, :K]``. Non-slot positions hold dummy target IDs
     whose gradients stay exactly zero.
+
+    When ``slot_anchor_token_ids`` is provided:
+      - ``len == num_slots``: appends all ``num_slots`` distinct role anchor tokens after ``prompt_ids`` so each slot
+        ``s`` is directly predicted from its own anchor token at position ``len(prompt_ids) + s``.
+      - ``len == num_slots - 1`` (for ``num_slots > 1``): appends ``num_slots - 1`` distinct anchors after
+        ``prompt_ids`` so slot 0 is predicted at ``len(prompt_ids) - 1`` and slot ``s >= 1`` at
+        ``len(prompt_ids) - 1 + s``.
+    When omitted, preserves exact backward-compatible ``[slot_anchor_token_id] * (num_slots - 1)`` behavior.
     """
     if not prompt_ids:
         raise ValueError('prompt_ids must be non-empty')
@@ -185,11 +244,27 @@ def build_steering_datum(
         raise ValueError(f'codebook_token_ids must have len >= 2, got {k}')
 
     anchor = int(codebook_token_ids[0]) if slot_anchor_token_id is None else int(slot_anchor_token_id)
-    # Input sequence: prompt_ids + [anchor] * (num_slots - 1), so len == len(prompt_ids) + num_slots - 1.
-    # Position len(prompt_ids)-1 predicts slot 0; len(prompt_ids) predicts slot 1; ... up to slot num_slots-1.
-    input_ids = [int(t) for t in prompt_ids] + [anchor] * (num_slots - 1)
+    base_ids = [int(t) for t in prompt_ids]
+    if slot_anchor_token_ids is not None:
+        anchors = [int(t) for t in slot_anchor_token_ids]
+        if len(anchors) == int(num_slots):
+            input_ids = base_ids + anchors
+            slot_positions = [len(base_ids) + s for s in range(int(num_slots))]
+        elif int(num_slots) > 1 and len(anchors) == int(num_slots) - 1:
+            input_ids = base_ids + anchors
+            slot_positions = [len(base_ids) - 1 + s for s in range(int(num_slots))]
+        else:
+            raise ValueError(
+                f'slot_anchor_token_ids must have len {int(num_slots)}'
+                + (f' or {int(num_slots) - 1}' if int(num_slots) > 1 else '')
+                + f', got {len(anchors)}'
+            )
+    else:
+        # Input sequence: prompt_ids + [anchor] * (num_slots - 1), so len == len(prompt_ids) + num_slots - 1.
+        # Position len(prompt_ids)-1 predicts slot 0; len(prompt_ids) predicts slot 1; ... up to slot num_slots-1.
+        input_ids = base_ids + [anchor] * (int(num_slots) - 1)
+        slot_positions = [len(base_ids) - 1 + s for s in range(int(num_slots))]
     seq_len = len(input_ids)
-    slot_positions = [len(prompt_ids) - 1 + s for s in range(num_slots)]
 
     # Build [seq_len, K] target_tokens tensor.
     target_tokens = torch.full((seq_len, k), anchor, dtype=torch.long)
@@ -297,8 +372,11 @@ def make_tinker_steering_loss_fn(
             student_losses.append(s_loss)
 
         mean_student = torch.stack(student_losses).mean()
-        mean_kl = torch.stack(kl_terms).mean()
-        total_loss = mean_student + float(codebook.cfg.kl_uniform_weight) * mean_kl
+        per_slot_kl = torch.stack(kl_terms).mean()
+        batch_marginal_kl = compute_batch_marginal_kl(probs_list, device=dev)
+        kl_mode = str(getattr(codebook.cfg, 'kl_mode', 'batch_marginal'))
+        active_kl = batch_marginal_kl if kl_mode == 'batch_marginal' else per_slot_kl
+        total_loss = mean_student + float(codebook.cfg.kl_uniform_weight) * active_kl
 
         # Live differentiable retrieval key alignment (trains BOTH codebook.key_weight and Inkling's probs).
         key_trained = False
@@ -339,7 +417,9 @@ def make_tinker_steering_loss_fn(
         )
         metrics: dict[str, float] = {
             'steering_student_loss': float(mean_student.detach().item()),
-            'steering_kl_uniform': float(mean_kl.detach().item()),
+            'steering_kl_uniform': float(active_kl.detach().item()),
+            'steering_kl_batch_marginal': float(batch_marginal_kl.detach().item()),
+            'steering_kl_per_slot': float(per_slot_kl.detach().item()),
             'steering_code_entropy': mean_entropy,
             'steering_ablation_gain': (sum(ablation_gains) / len(ablation_gains)) if ablation_gains else 0.0,
         }

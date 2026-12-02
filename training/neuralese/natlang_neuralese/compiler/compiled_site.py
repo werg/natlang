@@ -46,6 +46,34 @@ HEADER_STOPS = ('\n\nIn eval you can use', '\n\nEval also has')
 STATE_NAME = 'soft:instructions'
 
 
+def sinusoidal_positional_encoding(
+    seq_len: int,
+    dim: int,
+    *,
+    device: torch.device | str = 'cpu',
+) -> torch.Tensor:
+    """Parameter-free deterministic sinusoidal positional encoding ``[1, seq_len, dim]`` in FP32.
+
+    Shared by token-embedding cross-attention encoders (``GeneralPromptBottleneck`` and ``LiveExperienceWriter``)
+    so raw token embeddings carry sequence-order information for arbitrary length ``seq_len`` with zero
+    checkpoint-shape fragility."""
+    t = max(0, int(seq_len))
+    d = max(0, int(dim))
+    if t == 0 or d == 0:
+        return torch.zeros((1, t, d), dtype=torch.float32, device=device)
+    half = d // 2
+    pe = torch.zeros((t, d), dtype=torch.float32, device=device)
+    if half > 0:
+        pos = torch.arange(t, dtype=torch.float32, device=device).unsqueeze(1)
+        div = torch.exp(
+            torch.arange(half, dtype=torch.float32, device=device) * (-math.log(10000.0) / float(max(1, half)))
+        )
+        angles = pos * div.unsqueeze(0)
+        pe[:, 0 : 2 * half : 2] = torch.sin(angles)
+        pe[:, 1 : 2 * half : 2] = torch.cos(angles)
+    return pe.unsqueeze(0)
+
+
 def site_header(messages):
     """The site header of a rendered call: the user message's ``You are inside this call: <signature>`` and its
     ``Instructions:`` paragraph, exactly as rendered (None when the call has no such header or it is not unique)."""
@@ -539,6 +567,13 @@ class CompiledSiteConfig:
     subspace_components: int = 0       # >0: low-DOF subspace prediction c in R^K over shared [K, r, r] component cores (0: legacy per-target cores)
     learn_subspace_components: bool = True  # whether shared [K, r, r] subspace component cores are trainable parameters
     support_conditioning: bool = False  # True: condition on 1..K verified same-site support trace slots alongside header
+    kb_evidence_weighting: str = 'attention_only'  # 'attention_only': log(w_k) in attention softmax only (avoids ~w_k^2 double-attenuation); 'both': legacy g_k value shrink + log(w_k)
+
+    def __post_init__(self):
+        if self.kb_evidence_weighting not in ('attention_only', 'both'):
+            raise ValueError(
+                f"kb_evidence_weighting must be 'attention_only' or 'both', got {self.kb_evidence_weighting!r}"
+            )
 
     def to_dict(self):
         return {
@@ -571,6 +606,7 @@ class CompiledSiteConfig:
             'subspace_components': int(self.subspace_components),
             'learn_subspace_components': bool(self.learn_subspace_components),
             'support_conditioning': bool(self.support_conditioning),
+            'kb_evidence_weighting': str(self.kb_evidence_weighting),
         }
 
     @classmethod
@@ -598,6 +634,8 @@ class CompiledSiteConfig:
         extra.setdefault('subspace_components', 0)
         extra.setdefault('learn_subspace_components', True)
         extra.setdefault('support_conditioning', False)
+        # Legacy saved configs predating kb_evidence_weighting used both g_k value shrink and log(w_k).
+        extra.setdefault('kb_evidence_weighting', 'both')
         return cls(layout=tuple((name, tuple(shape)) for name, shape in data['layout']), targets=tuple(data['targets']),
                    **extra)
 
@@ -619,8 +657,10 @@ class CompiledSiteHead(nn.Module):
 
     Every parameter is FP32 (AGENTS.md precision). The output layers start at zero, so an untrained head compiles a
     site to its text state and a zero adapter (the base reading the header in context) whatever ``z_kb`` holds.
-    Retrieved slots enter with their evidence (``g = w / (null_mass + w)`` on the value, ``log w`` on the attention
-    logits) next to a learned null slot at ``null_mass``, so weak evidence leaves the null and site slots dominant."""
+    Retrieved slots enter with their evidence ``log w`` competing against the learned null slot's ``log null_mass``
+    in attention softmax (``kb_evidence_weighting='attention_only'``, default; opt-out ``'both'`` also applies legacy
+    ``g = w / (null_mass + w)`` value shrinkage), so weak evidence leaves the null and site slots dominant without
+    double-attenuating low-weight slots."""
 
     def __init__(self, config: CompiledSiteConfig):
         super().__init__()
@@ -798,6 +838,9 @@ class CompiledSiteHead(nn.Module):
         null_emb = self.slot_type_emb.weight[2].view(1, 1, d)
 
         eff_use_site = bool(getattr(self.config, 'use_site', True)) if use_site is None else bool(use_site)
+        weighting = str(getattr(self.config, 'kb_evidence_weighting', 'attention_only'))
+        if weighting not in ('attention_only', 'both'):
+            raise ValueError(f"kb_evidence_weighting must be 'attention_only' or 'both', got {weighting!r}")
         parts_z: list[torch.Tensor] = []
         parts_logw: list[torch.Tensor] = []
         parts_valid: list[torch.Tensor] = []
@@ -822,10 +865,14 @@ class CompiledSiteHead(nn.Module):
                 w_sup = v_sup.float()
             else:
                 w_sup = w_support.to(device=device, dtype=torch.float32).clamp_min(0.0) * v_sup.float()
-            null_m = float(self.config.null_mass)
-            g_sup = (w_sup / (null_m + w_sup)) * v_sup.float()
             sup_emb = self.support_type_emb if self.support_type_emb is not None else kb_emb
-            parts_z.append((z_sup_f * g_sup.unsqueeze(-1)) + sup_emb)
+            if weighting == 'both':
+                null_m = float(self.config.null_mass)
+                g_sup = (w_sup / (null_m + w_sup)) * v_sup.float()
+                z_sup_scaled = z_sup_f * g_sup.unsqueeze(-1)
+            else:
+                z_sup_scaled = z_sup_f * v_sup.float().unsqueeze(-1)
+            parts_z.append(z_sup_scaled + sup_emb)
             parts_logw.append(torch.log(w_sup.clamp_min(1e-6)))
             parts_valid.append(v_sup & (w_sup > 0.0))
 
@@ -852,10 +899,16 @@ class CompiledSiteHead(nn.Module):
                     ref_sigma=float(getattr(self.config, 'kb_precision_ref_sigma', 1.0)),
                 )
                 w_k = w_k * prec
-            # per-slot evidence gate g_m = w_m / (null_mass + w_m)
-            null_m = float(self.config.null_mass)
-            g_k = (w_k / (null_m + w_k)) * v_k.float()
-            parts_z.append((z_kb_f * g_k.unsqueeze(-1)) + kb_emb)
+            if weighting == 'both':
+                # Legacy: per-slot evidence gate g_m = w_m / (null_mass + w_m) on value AND log(w_m) in attention.
+                null_m = float(self.config.null_mass)
+                g_k = (w_k / (null_m + w_k)) * v_k.float()
+                z_kb_scaled = z_kb_f * g_k.unsqueeze(-1)
+            else:
+                # Default ('attention_only'): leave z_kb_f unshrunk (validity-masked only) so log(w_k) competes cleanly
+                # once against log(null_mass) in attention softmax instead of double-attenuating low-weight slots (~w_k^2).
+                z_kb_scaled = z_kb_f * v_k.float().unsqueeze(-1)
+            parts_z.append(z_kb_scaled + kb_emb)
             parts_logw.append(torch.log(w_k.clamp_min(1e-6)))
             parts_valid.append(v_k & (w_k > 0.0))
 

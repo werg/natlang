@@ -646,17 +646,26 @@ def score_delegation_steering_rubric(
     efficiency_bonus_cap: float = 0.08,
     delegation_bonus_cap: float = 0.04,
     require_token_offload: bool = True,
+    worker_token_cost_ratio: float = 0.1,
+    legacy_offload_share: bool = False,
 ) -> RubricScore:
     """Rubric 3: Heterogeneous orchestration where Inkling steers ``LFM3-1.7B`` child subfunction workers.
 
     Rewards exact final task oracle pass, plus pass-only bonuses for conserving Inkling tokens and genuinely
-    offloading token work to ``LFM3-1.7B`` workers:
-      - ``worker_delegation`` requires ``worker_tokens > 0`` (real token offload, never mere call presence) and scales
-        by ``(worker_calls_succeeded / worker_calls_total) * offload_share * inkling_efficiency_ratio`` where
-        ``offload_share = worker_tokens / (inkling_tokens + worker_tokens)`` and
-        ``inkling_efficiency_ratio = clamp01(1 - inkling_tokens / inkling_token_budget)`` (strictly below budget).
-      - Opt-out ``require_token_offload=False`` restores legacy call-presence scoring.
+    offloading work to ``LFM3-1.7B`` workers without rewarding worker verbosity:
+      - ``worker_delegation`` requires ``worker_calls_succeeded > 0`` and ``worker_tokens > 0`` (real token offload,
+        never mere call presence) and scores weighted total cost savings against ``inkling_token_budget``:
+        ``effective_cost = inkling_tokens + worker_token_cost_ratio * worker_tokens`` (default ``0.1``),
+        ``effective_cost_savings = clamp01(1 - effective_cost / inkling_token_budget)``, scaled by
+        ``worker_calls_succeeded / worker_calls_total``. Holding ``inkling_tokens`` and task outcome fixed, a more
+        verbose worker NEVER earns strictly higher reward (monotonically non-increasing in ``worker_tokens``).
+      - Opt-out ``legacy_offload_share=True`` restores the legacy ``offload_share * inkling_efficiency_ratio``
+        formula; ``require_token_offload=False`` restores legacy call-presence scoring.
     """
+    cost_ratio = float(worker_token_cost_ratio)
+    if not math.isfinite(cost_ratio) or cost_ratio < 0.0:
+        raise ValueError(f'worker_token_cost_ratio must be >= 0 and finite, got {worker_token_cost_ratio}')
+
     is_to = bool(timed_out or truncated)
     if is_to or not task_passed:
         return RubricScore(
@@ -669,6 +678,7 @@ def score_delegation_steering_rubric(
                 'inkling_efficiency': 0.0,
                 'worker_delegation': 0.0,
                 'offload_share': 0.0,
+                'effective_cost_savings': 0.0,
                 'inkling_efficiency_ratio': 0.0,
             },
         )
@@ -682,6 +692,7 @@ def score_delegation_steering_rubric(
 
     deleg = 0.0
     offload_share = 0.0
+    effective_cost_savings = 0.0
     if int(worker_calls_total) > 0 and int(worker_calls_succeeded) > 0:
         call_rate = _clamp01(float(worker_calls_succeeded) / float(worker_calls_total))
         if not require_token_offload:
@@ -690,7 +701,15 @@ def score_delegation_steering_rubric(
             i_toks = max(0.0, float(inkling_tokens or 0))
             w_toks = float(worker_tokens)
             offload_share = _clamp01(w_toks / (i_toks + w_toks))
-            deleg = float(delegation_bonus_cap) * call_rate * offload_share * inkling_eff_ratio
+            if inkling_token_budget is not None and float(inkling_token_budget) > 0.0:
+                effective_cost = i_toks + cost_ratio * w_toks
+                effective_cost_savings = _clamp01(1.0 - (effective_cost / float(inkling_token_budget)))
+            else:
+                effective_cost_savings = 1.0 / (1.0 + (cost_ratio * w_toks) / max(1.0, i_toks + 1.0))
+            if legacy_offload_share:
+                deleg = float(delegation_bonus_cap) * call_rate * offload_share * inkling_eff_ratio
+            else:
+                deleg = float(delegation_bonus_cap) * call_rate * effective_cost_savings
 
     return RubricScore(
         family='delegation_steering',
@@ -702,6 +721,7 @@ def score_delegation_steering_rubric(
             'inkling_efficiency': eff,
             'worker_delegation': deleg,
             'offload_share': offload_share,
+            'effective_cost_savings': effective_cost_savings,
             'inkling_efficiency_ratio': inkling_eff_ratio,
         },
     )
@@ -793,6 +813,8 @@ def score_episode_by_rubric(
     worker_calls_succeeded: int = 0,
     worker_calls_total: int = 0,
     require_delegation_token_offload: bool = True,
+    worker_token_cost_ratio: float = 0.1,
+    legacy_offload_share: bool = False,
     confirmation_result: Mapping[str, Any] | None = None,
     program_chars: int | None = None,
     char_budget: int | None = None,
@@ -881,6 +903,8 @@ def score_episode_by_rubric(
             worker_calls_succeeded=int(worker_calls_succeeded),
             worker_calls_total=int(worker_calls_total),
             require_token_offload=bool(require_delegation_token_offload),
+            worker_token_cost_ratio=float(worker_token_cost_ratio),
+            legacy_offload_share=bool(legacy_offload_share),
         )
         return outcome, score
 

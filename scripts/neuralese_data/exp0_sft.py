@@ -1418,6 +1418,8 @@ def train(args):
             subspace_components=subspace_k,
             site_drop_prob=float(getattr(args, 'compiler_site_drop', 0.25)),
             lr=float(getattr(args, 'compiler_lr', 2e-4)),
+            use_positional_encoding=bool(getattr(args, 'compiler_positional_encoding', True)),
+            compress_body_only=bool(getattr(args, 'compiler_compress_body_only', True)),
         )
         compiler_hook = GeneralCompilerHook(hook_cfg, hook_tok, device=model.lm_head.weight.device, seed=args.seed)
     pack_tokens = args.pack_tokens if args.pack_tokens >= 0 else resident_tokens(model, args.activation_gb)
@@ -2021,6 +2023,10 @@ def main():
                    help='With --compiler-joint: probability of leaving a header unstripped so raw-prompt fluency stays intact (default: 0.25)')
     p.add_argument('--compiler-lr', type=float, default=2e-4,
                    help='With --compiler-joint: AdamW learning rate for GeneralPromptBottleneck (default: 2e-4)')
+    p.add_argument('--compiler-positional-encoding', action=argparse.BooleanOptionalAction, default=True,
+                   help='With --compiler-joint: add sinusoidal positional encoding before header cross-attention (default: on)')
+    p.add_argument('--compiler-compress-body-only', action=argparse.BooleanOptionalAction, default=True,
+                   help='With --compiler-joint: keep short signature line as visible text and compress instructions body only (default: on)')
     p.add_argument('--allow-fresh-compiler-on-resume', action='store_true', default=False,
                    help='Opt-out: allow --resume --compiler-joint when state-dir has no matching compiler-hook-state.pt')
     args = parser.parse_args()

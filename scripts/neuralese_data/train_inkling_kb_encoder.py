@@ -324,6 +324,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--codebook-size', type=int, default=16, help='Number of discrete codebook tokens queried per slot (<=20 for Tinker dense 2D target_tokens)')
     p.add_argument('--temperature', type=float, default=1.0)
     p.add_argument('--kl-uniform-weight', type=float, default=2e-4)
+    p.add_argument('--kl-mode', default='batch_marginal', choices=('batch_marginal', 'per_slot'),
+                   help='Codebook KL regularizer mode: batch_marginal (default, load-balancing) or per_slot (legacy)')
     p.add_argument('--noise-std', type=float, default=0.01)
     p.add_argument('--inkling-lr', type=float, default=3e-5)
     p.add_argument('--local-lr', type=float, default=1e-3, help='Learning rate for local SteeringCodebook (+ optional head)')
@@ -414,6 +416,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         key_dim=int(args.key_dim),
         temperature=float(args.temperature),
         kl_uniform_weight=float(args.kl_uniform_weight),
+        kl_mode=str(getattr(args, 'kl_mode', 'batch_marginal')),
         noise_std=float(args.noise_std),
     )
     codebook = SteeringCodebook(steer_cfg).to(args.device)

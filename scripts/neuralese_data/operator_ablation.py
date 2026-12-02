@@ -263,6 +263,7 @@ def chain_nll_compressed(
     trainable_rows=None,
     passthrough=True,
     forward_with_imports=None,
+    segment_ids=None,
 ):
     """Mean NLL per target token AND compressed sequence length with header ``span`` compressed via ``bottleneck``.
 
@@ -291,7 +292,9 @@ def chain_nll_compressed(
     weights = torch.cat(w_list)
 
     embeds = embed_layer(ids_t)
-    new_embeds, shifted_pos, _coeffs, metrics = splice_compressed_header_chain(embeds, positions, span, bottleneck)
+    new_embeds, shifted_pos, _coeffs, metrics = splice_compressed_header_chain(
+        embeds, positions, span, bottleneck, segment_ids=segment_ids,
+    )
     k_eff = int(metrics['compiled_tokens'])
     imports = chain.get('imports') or ()
     sources = chain.get('sources') or {}
@@ -349,10 +352,13 @@ def measure_header_compression_2x2(
 ):
     """Evaluate paired 2x2 matrix across {raw, header_only, evidence_only, both} on consumer chains."""
     from natlang_neuralese.compiler.general_train_hook import (
-        detect_header_token_span,
+        build_header_segment_ids,
+        detect_header_span_and_split,
         imports_disjoint_from_span,
     )
 
+    body_only = bool(getattr(getattr(bottleneck, 'config', None), 'compress_body_only', False))
+    device = model.lm_head.weight.device
     consumers = consumers[:limit] if limit else consumers
     cut_by_task = {chain['task']: chain for chain in cuts}
     per_case = []
@@ -367,13 +373,23 @@ def measure_header_compression_2x2(
                     'nll': chain_nll(model, raw_chain, adapters=adapters, trainable_rows=trainable_rows),
                     'tokens': int(len(raw_chain['ids'])),
                 }
-                raw_span = detect_header_token_span(raw_chain['ids'], tokenizer, min_header_tokens=min_header_tokens)
+                raw_det = detect_header_span_and_split(
+                    raw_chain['ids'], tokenizer, min_header_tokens=min_header_tokens, compress_body_only=body_only,
+                )
+                raw_span = None if raw_det is None else raw_det[0]
+                raw_rel = None if raw_det is None else raw_det[1]
                 raw_first_seg = min((int(s) for s, _, _ in raw_chain.get('segs') or ()), default=0)
                 if raw_span is not None and raw_first_seg > raw_span[1]:
+                    raw_seg = (
+                        build_header_segment_ids(raw_span[1] - raw_span[0], raw_rel, device=device)
+                        if raw_rel is not None and raw_rel > 0
+                        else None
+                    )
                     h_nll, h_toks = chain_nll_compressed(
                         model, raw_chain, raw_span, bottleneck,
                         adapters=adapters, trainable_rows=trainable_rows,
                         forward_with_imports=forward_with_imports,
+                        segment_ids=raw_seg,
                     )
                     rec['header_only'] = {'nll': h_nll, 'tokens': h_toks}
 
@@ -381,17 +397,27 @@ def measure_header_compression_2x2(
                 'nll': chain_nll(model, cons, adapters=adapters, trainable_rows=trainable_rows),
                 'tokens': int(len(cons['ids'])),
             }
-            ev_span = detect_header_token_span(cons['ids'], tokenizer, min_header_tokens=min_header_tokens)
+            ev_det = detect_header_span_and_split(
+                cons['ids'], tokenizer, min_header_tokens=min_header_tokens, compress_body_only=body_only,
+            )
+            ev_span = None if ev_det is None else ev_det[0]
+            ev_rel = None if ev_det is None else ev_det[1]
             ev_first_seg = min((int(s) for s, _, _ in cons.get('segs') or ()), default=0)
             if (
                 ev_span is not None
                 and ev_first_seg > ev_span[1]
                 and imports_disjoint_from_span(cons.get('imports'), ev_span, sources=cons.get('sources'))
             ):
+                ev_seg = (
+                    build_header_segment_ids(ev_span[1] - ev_span[0], ev_rel, device=device)
+                    if ev_rel is not None and ev_rel > 0
+                    else None
+                )
                 b_nll, b_toks = chain_nll_compressed(
                     model, cons, ev_span, bottleneck,
                     adapters=adapters, trainable_rows=trainable_rows,
                     forward_with_imports=forward_with_imports,
+                    segment_ids=ev_seg,
                 )
                 rec['both'] = {'nll': b_nll, 'tokens': b_toks}
 
@@ -433,9 +459,7 @@ def main():
             GeneralPromptBottleneck,
         )
         saved_hook = torch.load(args.compiler_hook_state, map_location='cpu', weights_only=False)
-        cfg_d = dict(saved_hook['config'])
-        cfg_fields = GeneralCompilerHookConfig.__dataclass_fields__
-        hook_cfg = GeneralCompilerHookConfig(**{k: v for k, v in cfg_d.items() if k in cfg_fields})
+        hook_cfg = GeneralCompilerHookConfig.from_dict(dict(saved_hook['config']))
         bottleneck = GeneralPromptBottleneck(hook_cfg).to(model.lm_head.weight.device).eval()
         bottleneck.load_state_dict(saved_hook['module'])
         tokenizer = AutoTokenizer.from_pretrained(str(args.base), trust_remote_code=False)

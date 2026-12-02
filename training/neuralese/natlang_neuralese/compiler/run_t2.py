@@ -533,6 +533,32 @@ def _disambiguate_row_keys(rows: list[dict]) -> int:
     return changed
 
 
+def resolve_warmup_schedule(
+    steps: int,
+    warmup: int,
+    kb_warmup_steps: int,
+    *,
+    allow_unscaled: bool = False,
+) -> tuple[int, int, bool]:
+    """Scale LR warmup and KB warmup to fit ``steps`` when defaults exceed the run budget.
+
+    Prevents short proofs (e.g. ``--steps 100`` with default ``--warmup 200 --kb-warmup-steps 250``) from
+    ending at half LR with the adapter branch still disabled. Set ``allow_unscaled=True`` to opt out.
+    """
+    n_steps = max(1, int(steps))
+    eff_warmup = max(0, int(warmup))
+    eff_kb = max(0, int(kb_warmup_steps))
+    scaled = False
+    if not allow_unscaled and n_steps > 1:
+        if eff_warmup >= n_steps:
+            eff_warmup = min(eff_warmup, max(1, n_steps // 10))
+            scaled = True
+        if eff_kb > 0 and eff_kb >= n_steps:
+            eff_kb = 0 if n_steps <= 2 else min(eff_kb, max(1, n_steps // 5))
+            scaled = True
+    return eff_warmup, eff_kb, scaled
+
+
 def _lr_scale(step: int, warmup: int, total_steps: int) -> float:
     if step < warmup:
         return float(step + 1) / float(max(1, warmup))
@@ -1586,7 +1612,19 @@ def train(args):
         except Exception:
             pass
     early_stop_patience = int(getattr(args, 'early_stop_patience', 3) or 0)
-    kb_warmup_steps = int(getattr(args, 'kb_warmup_steps', 0) or 0)
+    eff_warmup, kb_warmup_steps, warmup_scaled = resolve_warmup_schedule(
+        int(args.steps),
+        int(getattr(args, 'warmup', 0) or 0),
+        int(getattr(args, 'kb_warmup_steps', 0) or 0),
+        allow_unscaled=bool(getattr(args, 'allow_unscaled_warmup', False)),
+    )
+    freeze_site_during_kb_warmup = bool(getattr(args, 'freeze_site_during_kb_warmup', True))
+    if warmup_scaled:
+        print(
+            f'[t2-warmup] scaled warmup to fit --steps {args.steps}: '
+            f'warmup {args.warmup}->{eff_warmup}, kb_warmup_steps {getattr(args, "kb_warmup_steps", 0)}->{kb_warmup_steps}',
+            flush=True,
+        )
     live_kb_active = bool((writer is not None and args.live_kb) or seed_kb is not None)
     require_positive_kb_lift = bool(getattr(args, 'require_positive_kb_lift', False))
 
@@ -1595,7 +1633,7 @@ def train(args):
     index = KbIndex(engine, writer, train_rows) if (writer is not None and args.live_kb and args.kb_index_every > 0) else None
     em_every = int(getattr(args, 'em_every', 0) or 0)
     em_start_arg = int(getattr(args, 'em_start_step', -1))
-    em_start_step = max(int(args.warmup), 50) if em_start_arg < 0 else em_start_arg
+    em_start_step = max(int(eff_warmup), min(50, max(1, int(args.steps) // 2))) if em_start_arg < 0 else em_start_arg
     em_kb = None
     em_peer_clusters: list[list[dict]] = []
     if writer is not None and args.live_kb and em_every > 0:
@@ -1683,7 +1721,7 @@ def train(args):
         writer.train()
     while step < args.steps:
         started = time.time()
-        lr_mult = _lr_scale(step, args.warmup, args.steps)
+        lr_mult = _lr_scale(step, eff_warmup, args.steps)
         for group in optimizer.param_groups:
             group['lr'] = group['base_lr'] * lr_mult
         optimizer.zero_grad(set_to_none=True)
@@ -1699,8 +1737,8 @@ def train(args):
             position += 1
         batch_sites = [sites.row(row) for row in batch_rows]
         scales = row_loss_scales([target_tokens(site) for site in batch_sites], args.loss_weighting, args.row_token_cap)
-        kb_warmup_active = kb_only or (writer is not None and args.live_kb and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
-        skip_null_restraint = (not kb_only) and (writer is not None and args.live_kb and step < int(getattr(args, 'kb_warmup_steps', 0) or 0))
+        kb_warmup_active = kb_only or (writer is not None and args.live_kb and step < kb_warmup_steps)
+        skip_null_restraint = (not kb_only) and (writer is not None and args.live_kb and step < kb_warmup_steps)
         use_var_kb = (
             writer is not None
             and args.live_kb
@@ -1798,21 +1836,25 @@ def train(args):
                     if a_loss.requires_grad:
                         (seed_kb_key_anchor * row_scale * a_loss).backward()
                     seed_anchor_vals.append(float(a_loss.detach().item()))
-            # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader so z_kb -> Mode-P
-            # header position state residuals (state_out + H_val) cannot be bypassed by a global adapter shortcut.
+            # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader and (by default) the
+            # site-header channel so z_kb -> Mode-P position state residuals cannot be bypassed by header/adapter paths.
             # Also bypass precision_gate during early KB warmup so noisy early slots cannot self-mute.
+            use_site_step = (not kb_only) and (not (kb_warmup_active and freeze_site_during_kb_warmup))
             losses.append(site_loss(
                 engine, head, site, adapter_id=adapter_id, init_block=sites.block(row),
                 basis_module=basis_module, **sup_args, **kb_args,
-                use_site=(not kb_only),
+                use_site=use_site_step,
                 use_precision_gate=(False if in_kb_warmup_window else None),
                 kv=True, adapter=(not kb_warmup_active), apply_dropout=(not kb_warmup_active),
                 backward=True, scale=row_scale,
             ))
 
-        # Site-distinctness regularizer across distinct sites in the batch (skipped in --kb-only where encoder is frozen)
+        # Site-distinctness regularizer across distinct sites in the batch (skipped when site channel is disabled)
         site_var_loss_val = None
-        site_var_weight = 0.0 if kb_only else float(getattr(args, 'site_var_weight', 0.05))
+        site_var_weight = (
+            0.0 if (kb_only or (kb_warmup_active and freeze_site_during_kb_warmup))
+            else float(getattr(args, 'site_var_weight', 0.05))
+        )
         if site_var_weight > 0.0:
             from .compiled_site import init_block_values
             seen_sites = {}
@@ -2345,7 +2387,13 @@ def main(argv=None):
     t.add_argument('--kb-neg', type=int, default=2)
     t.add_argument('--kb-warmup-steps', type=int, default=250,
                    help='initial steps focusing exclusively on z_kb -> Mode-P position state residuals (adapter=False, '
-                        'no null restraint) so H_val and state_out warm up for LFM3 before joint training (0: off)')
+                        'site frozen by default, no null restraint) so KB reading warms up before joint training '
+                        '(auto-scaled when >= --steps unless --allow-unscaled-warmup; 0: off)')
+    t.add_argument('--allow-unscaled-warmup', action='store_true', default=False,
+                   help='Opt-out: keep raw --warmup and --kb-warmup-steps even when they exceed --steps')
+    t.add_argument('--freeze-site-during-kb-warmup', action=argparse.BooleanOptionalAction, default=True,
+                   help='Disable the site-header channel during KB warmup so KB slots have an identifiable job '
+                        '(default: on; --no-freeze-site-during-kb-warmup opts out)')
     t.add_argument('--kb-index-every', type=int, default=250,
                    help="refresh the writer's key index of the train pool every N steps; positives are filled by "
                         'similarity from it where a row has too few same-family/same-site peers (0: no fill)')

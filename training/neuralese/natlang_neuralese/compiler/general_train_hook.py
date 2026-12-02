@@ -32,9 +32,65 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .compiled_site import HEADER_OPEN, HEADER_STOPS
+from .compiled_site import (
+    HEADER_OPEN,
+    HEADER_STOPS,
+    sinusoidal_positional_encoding,
+    split_compositional_header,
+)
 
 HOOK_SCHEMA = 'natlang.compiler.general-train-hook/1'
+SEGMENT_SIGNATURE = 0
+SEGMENT_BODY = 1
+_BODY_MARKERS = ('\n\nInstructions:', '\nInstructions:')
+
+
+def _find_subseq_ids(haystack: list[int], needle: list[int], start: int = 0) -> int:
+    if not needle or len(needle) > len(haystack) - start:
+        return -1
+    first = needle[0]
+    m = len(needle)
+    for i in range(start, len(haystack) - m + 1):
+        if haystack[i] == first and haystack[i : i + m] == needle:
+            return i
+    return -1
+
+
+def _detect_body_boundary_in_span(
+    header_ids: Sequence[int],
+    tokenizer: Any,
+) -> int | None:
+    """Locate relative token index ``rel_body_start`` in ``(0, len(header_ids))`` where the instructions body
+    begins after the signature line, using ``split_compositional_header`` when decoded text has a signature/body
+    split (or direct token-ID match for ``\\nInstructions:`` markers). Returns ``None`` when no split exists."""
+    ids = [int(x) for x in header_ids]
+    n = len(ids)
+    if n < 2:
+        return None
+
+    # 1. Decode-based split via split_compositional_header (handles BPE merges & arbitrary newline spacing cleanly).
+    if hasattr(tokenizer, 'decode'):
+        header_text = tokenizer.decode(ids)
+        sig, body = split_compositional_header(header_text)
+        if body:
+            c_body = header_text.find(body, len(sig))
+            if c_body > 0:
+                acc = 0
+                for idx, tid in enumerate(ids):
+                    piece = tokenizer.decode([tid])
+                    next_acc = acc + len(piece)
+                    if next_acc > c_body:
+                        return idx if idx > 0 else None
+                    acc = next_acc
+
+    # 2. Fallback when tokenizer exposes encode() without decode(): direct token-ID match on newline body markers.
+    if hasattr(tokenizer, 'encode'):
+        for marker in _BODY_MARKERS:
+            m_ids = tokenizer.encode(marker, add_special_tokens=False)
+            pos = _find_subseq_ids(ids, m_ids, 1)
+            if pos > 0:
+                return pos
+    return None
 
 
 def detect_header_token_span(
@@ -43,70 +99,98 @@ def detect_header_token_span(
     *,
     min_header_tokens: int = 8,
     search_limit: int = 16384,
+    compress_body_only: bool = False,
 ) -> tuple[int, int] | None:
     """Locate ``(start_tok, end_tok)`` of ``You are inside this call: ...`` up to ``HEADER_STOPS`` in ``token_ids``.
 
     Uses fast sub-sequence matching on encoded markers (no per-token decode loop), falling back to offset-mapping
-    decoding when BPE boundary merging shifts the marker tokens. Returns ``None`` if absent or shorter than
-    ``min_header_tokens``."""
+    decoding when BPE boundary merging shifts the marker tokens. When ``compress_body_only=True`` and the header
+    contains a multi-line signature + instructions body split (via ``split_compositional_header``), narrows the
+    returned span to the instructions body so the short signature/type contract stays visible as text. Returns
+    ``None`` if absent or shorter than ``min_header_tokens``."""
+    res = detect_header_span_and_split(
+        token_ids,
+        tokenizer,
+        min_header_tokens=min_header_tokens,
+        search_limit=search_limit,
+        compress_body_only=compress_body_only,
+    )
+    return None if res is None else res[0]
+
+
+def detect_header_span_and_split(
+    token_ids: Sequence[int] | np.ndarray,
+    tokenizer: Any,
+    *,
+    min_header_tokens: int = 8,
+    search_limit: int = 16384,
+    compress_body_only: bool = False,
+) -> tuple[tuple[int, int], int | None] | None:
+    """Locate ``((span_start, span_end), rel_body_start)`` for the header span.
+
+    ``rel_body_start`` is the relative token index within ``[span_start, span_end)`` where the instructions body
+    begins:
+      - ``0`` when ``compress_body_only=True`` narrowed the span to the body (all compressed tokens are ``body``).
+      - ``k > 0`` when ``compress_body_only=False`` kept both signature ``[0, k)`` and body ``[k, N)``.
+      - ``None`` when no multi-line signature/body boundary was detected (caller falls back to all-``body``).
+    """
     ids = [int(x) for x in token_ids[: int(search_limit)]]
     if len(ids) < int(min_header_tokens):
         return None
 
-    def _find_subseq(haystack: list[int], needle: list[int], start: int = 0) -> int:
-        if not needle or len(needle) > len(haystack) - start:
-            return -1
-        first = needle[0]
-        m = len(needle)
-        for i in range(start, len(haystack) - m + 1):
-            if haystack[i] == first and haystack[i : i + m] == needle:
-                return i
-        return -1
+    raw_span: tuple[int, int] | None = None
 
     # Try direct token-ID match first (O(N), zero string decode overhead).
     if hasattr(tokenizer, 'encode'):
         open_ids = tokenizer.encode(HEADER_OPEN, add_special_tokens=False)
-        pos = _find_subseq(ids, open_ids, 0)
+        pos = _find_subseq_ids(ids, open_ids, 0)
         if pos >= 0:
             stop_positions = []
             for stop in HEADER_STOPS:
                 s_ids = tokenizer.encode(stop, add_special_tokens=False)
-                sp = _find_subseq(ids, s_ids, pos + len(open_ids))
+                sp = _find_subseq_ids(ids, s_ids, pos + len(open_ids))
                 if sp > pos:
                     stop_positions.append(sp)
             if stop_positions:
                 end = min(stop_positions)
                 if end - pos >= int(min_header_tokens):
-                    return pos, end
+                    raw_span = (pos, end)
 
     # Fallback: decode once and map character span back to token indices.
-    if not hasattr(tokenizer, 'decode'):
+    if raw_span is None and hasattr(tokenizer, 'decode'):
+        full_text = tokenizer.decode(ids)
+        if HEADER_OPEN in full_text:
+            c_start = full_text.index(HEADER_OPEN)
+            c_stops = [full_text.find(s, c_start) for s in HEADER_STOPS]
+            c_stops = [s for s in c_stops if s > c_start]
+            if c_stops:
+                c_end = min(c_stops)
+                acc = 0
+                t_start = None
+                t_end = None
+                for idx, tid in enumerate(ids):
+                    piece = tokenizer.decode([tid])
+                    next_acc = acc + len(piece)
+                    if t_start is None and next_acc > c_start:
+                        t_start = idx
+                    if t_start is not None and next_acc >= c_end:
+                        t_end = idx + 1
+                        break
+                    acc = next_acc
+                if t_start is not None and t_end is not None and (t_end - t_start) >= int(min_header_tokens):
+                    raw_span = (int(t_start), int(t_end))
+
+    if raw_span is None:
         return None
-    full_text = tokenizer.decode(ids)
-    if HEADER_OPEN not in full_text:
+
+    h_start, h_end = raw_span
+    rel_body = _detect_body_boundary_in_span(ids[h_start:h_end], tokenizer)
+    if compress_body_only and rel_body is not None:
+        body_start = h_start + rel_body
+        if h_end - body_start >= int(min_header_tokens):
+            return (body_start, h_end), 0
         return None
-    c_start = full_text.index(HEADER_OPEN)
-    c_stops = [full_text.find(s, c_start) for s in HEADER_STOPS]
-    c_stops = [s for s in c_stops if s > c_start]
-    if not c_stops:
-        return None
-    c_end = min(c_stops)
-    # Locate token boundaries by cumulative decoded length.
-    acc = 0
-    t_start = None
-    t_end = None
-    for idx, tid in enumerate(ids):
-        piece = tokenizer.decode([tid])
-        next_acc = acc + len(piece)
-        if t_start is None and next_acc > c_start:
-            t_start = idx
-        if t_start is not None and next_acc >= c_end:
-            t_end = idx + 1
-            break
-        acc = next_acc
-    if t_start is None or t_end is None or (t_end - t_start) < int(min_header_tokens):
-        return None
-    return int(t_start), int(t_end)
+    return (h_start, h_end), rel_body
 
 
 @dataclass(frozen=True)
@@ -121,6 +205,8 @@ class GeneralCompilerHookConfig:
     min_header_tokens: int = 24
     lr: float = 2e-4
     allow_imports: bool = True
+    use_positional_encoding: bool = True
+    compress_body_only: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -134,15 +220,28 @@ class GeneralCompilerHookConfig:
             'min_header_tokens': int(self.min_header_tokens),
             'lr': float(self.lr),
             'allow_imports': bool(self.allow_imports),
+            'use_positional_encoding': bool(self.use_positional_encoding),
+            'compress_body_only': bool(self.compress_body_only),
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> 'GeneralCompilerHookConfig':
+        fields = cls.__dataclass_fields__
+        kwargs = {k: v for k, v in data.items() if k in fields}
+        # Legacy saved configs predating positional encoding / body-only compression keep full-header behavior.
+        kwargs.setdefault('use_positional_encoding', False)
+        kwargs.setdefault('compress_body_only', False)
+        return cls(**kwargs)
 
 
 class GeneralPromptBottleneck(nn.Module):
     """Lightweight FP32 prompt-compression bottleneck for joint training inside general SFT / EI loops.
 
-    Compresses an ``N``-token header embedding span ``[1, N, D]`` (+ optional ``[1, M_sup, D]`` support-trace
-    embeddings) into ``K_eff = min(compressed_tokens, N)`` latent prompt-replacement embeddings ``[1, K_eff, D]``
-    and a low-DOF subspace coefficient vector ``c in R^k``."""
+    Compresses an ``N``-token header embedding span ``[B, N, D]`` (+ optional ``[B, M_sup, D]`` support-trace
+    embeddings) into ``K_eff = min(compressed_tokens, N)`` latent prompt-replacement embeddings ``[B, K_eff, D]``
+    and a low-DOF subspace coefficient vector ``c in R^k``. Adds parameter-free sinusoidal positional encodings
+    (when ``cfg.use_positional_encoding=True``) and a 2-way learned segment embedding (``0=signature``, ``1=body``)
+    before cross-attention so token order and header structure are preserved."""
 
     def __init__(self, cfg: GeneralCompilerHookConfig):
         super().__init__()
@@ -157,6 +256,9 @@ class GeneralPromptBottleneck(nn.Module):
 
         self.in_norm = nn.LayerNorm(d_in)
         self.in_proj = nn.Linear(d_in, d)
+        # 2-way learned segment embedding: 0 = signature/type contract, 1 = instructions body (default fallback).
+        self.segment_emb = nn.Embedding(2, d)
+        nn.init.normal_(self.segment_emb.weight, std=0.02)
         self.slot_queries = nn.Parameter(torch.randn(1, m_slots, d) * 0.02)
         self.enc_attn = nn.MultiheadAttention(d, h, batch_first=True)
         self.enc_norm = nn.LayerNorm(d)
@@ -184,28 +286,56 @@ class GeneralPromptBottleneck(nn.Module):
         header_embeds: torch.Tensor,
         *,
         support_embeds: torch.Tensor | None = None,
+        segment_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Compress ``header_embeds`` ``[1, N, D]`` -> ``(compressed [1, K_eff, D], coeffs [K_sub] | None)``."""
+        """Compress ``header_embeds`` ``[B, N, D]`` -> ``(compressed [B, K_eff, D], coeffs)``.
+
+        ``segment_ids`` (optional ``[N]`` or ``[B, N]`` int tensor with values ``0=signature``, ``1=body``) tags each
+        header token with its structural segment; when omitted, defaults cleanly to ``body`` (1).
+        """
         orig_dtype = header_embeds.dtype
+        bsz = int(header_embeds.shape[0])
         n_src = int(header_embeds.shape[1])
         k_eff = max(1, min(int(self.config.compressed_tokens), n_src))
         x = self.in_proj(self.in_norm(header_embeds.float()))
+
+        if segment_ids is None:
+            seg = torch.full((bsz, n_src), SEGMENT_BODY, dtype=torch.long, device=x.device)
+        else:
+            seg = segment_ids.to(device=x.device, dtype=torch.long)
+            if seg.ndim == 1:
+                seg = seg.unsqueeze(0).expand(bsz, -1)
+            if tuple(seg.shape) != (bsz, n_src):
+                raise ValueError(f'segment_ids shape {tuple(seg.shape)} != expected ({bsz}, {n_src})')
+            seg = seg.clamp(0, 1)
+        x = x + self.segment_emb(seg)
+
+        use_pe = bool(getattr(self.config, 'use_positional_encoding', True))
+        if use_pe:
+            x = x + sinusoidal_positional_encoding(n_src, int(x.shape[-1]), device=x.device)
+
         if support_embeds is not None and support_embeds.shape[1] > 0:
             sup = self.in_proj(self.in_norm(support_embeds.to(device=x.device, dtype=torch.float32)))
+            sup = sup + self.segment_emb.weight[SEGMENT_BODY].view(1, 1, -1)
+            if use_pe:
+                sup = sup + sinusoidal_positional_encoding(int(sup.shape[1]), int(sup.shape[-1]), device=x.device)
             x = torch.cat([x, sup], dim=1)
-        q = self.slot_queries.to(device=x.device, dtype=torch.float32)
-        slots, _ = self.enc_attn(q, x, x, need_weights=False)
+
+        q = self.slot_queries.to(device=x.device, dtype=torch.float32).expand(bsz, -1, -1)
+        kv = F.layer_norm(x, (int(x.shape[-1]),))
+        slots, _ = self.enc_attn(q, kv, kv, need_weights=False)
         slots = slots + q
         slots = slots + self.enc_ffn(self.enc_norm(slots))
 
-        cq = self.compressed_queries[:, :k_eff, :].to(device=x.device, dtype=torch.float32)
+        cq = self.compressed_queries[:, :k_eff, :].to(device=x.device, dtype=torch.float32).expand(bsz, -1, -1)
         dec, _ = self.dec_attn(cq, slots, slots, need_weights=False)
         dec = self.dec_norm(dec + cq)
         compressed = self.out_proj(dec).to(dtype=orig_dtype)
 
         coeffs = None
         if self.coeff_head is not None:
-            coeffs = torch.tanh(self.coeff_head(slots.mean(dim=1)[0]))
+            pooled_slots = slots.mean(dim=1)
+            coeffs = torch.tanh(self.coeff_head(pooled_slots[0] if bsz == 1 else pooled_slots))
         return compressed, coeffs
 
 
@@ -317,6 +447,19 @@ def shift_chain_imports(
     return shifted
 
 
+def build_header_segment_ids(
+    span_len: int,
+    rel_body_start: int | None,
+    *,
+    device: torch.device | str = 'cpu',
+) -> torch.Tensor:
+    """Build ``[span_len]`` segment-ID tensor (``0=signature``, ``1=body``) from ``rel_body_start``."""
+    seg = torch.full((int(span_len),), SEGMENT_BODY, dtype=torch.long, device=device)
+    if rel_body_start is not None and 0 < int(rel_body_start) < int(span_len):
+        seg[: int(rel_body_start)] = SEGMENT_SIGNATURE
+    return seg
+
+
 def splice_compressed_header_chain(
     embeds: torch.Tensor,
     positions: torch.Tensor,
@@ -324,6 +467,7 @@ def splice_compressed_header_chain(
     bottleneck: GeneralPromptBottleneck,
     *,
     support_embeds: torch.Tensor | None = None,
+    segment_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, float]]:
     """Replace ``embeds[start:end]`` (``N`` tokens) with ``K_eff`` compressed embeddings and shift ``positions``.
 
@@ -337,7 +481,7 @@ def splice_compressed_header_chain(
         raise ValueError(f'Supervised target position {int(positions.min().item())} precedes header end {end}')
 
     hdr_in = embeds[start:end].unsqueeze(0)
-    compressed, coeffs = bottleneck(hdr_in, support_embeds=support_embeds)
+    compressed, coeffs = bottleneck(hdr_in, support_embeds=support_embeds, segment_ids=segment_ids)
     k_eff = int(compressed.shape[1])
     saved = n_hdr - k_eff
     new_embeds = torch.cat([embeds[:start], compressed[0], embeds[end:]], dim=0)
@@ -378,26 +522,38 @@ class GeneralCompilerHook:
         self.module = GeneralPromptBottleneck(cfg).to(self.device)
         self.optimizer = torch.optim.AdamW(self.module.parameters(), lr=float(cfg.lr), betas=(0.9, 0.95), weight_decay=0.01)
         self._span_cache: dict[int, tuple[int, int] | None] = {}
+        self._split_cache: dict[int, int | None] = {}
 
     def header_span_of(self, chain: Mapping[str, Any]) -> tuple[int, int] | None:
         key = id(chain)
         if key not in self._span_cache:
             ids = chain.get('ids')
             imports = chain.get('imports')
+            rel_body: int | None = None
             if ids is None or (imports and not self.config.allow_imports):
                 span = None
             else:
-                span = detect_header_token_span(ids, self.tokenizer, min_header_tokens=self.config.min_header_tokens)
+                detected = detect_header_span_and_split(
+                    ids,
+                    self.tokenizer,
+                    min_header_tokens=self.config.min_header_tokens,
+                    compress_body_only=bool(self.config.compress_body_only),
+                )
+                span = None if detected is None else detected[0]
+                rel_body = None if detected is None else detected[1]
                 # Ensure every target segment starts strictly after the header span.
                 if span is not None:
                     first_seg = min((int(s) for s, _, _ in chain.get('segs') or ()), default=0)
                     if first_seg <= span[1]:
                         span = None
+                        rel_body = None
                 # Allow chains WITH imports iff every import span lies strictly outside [span_start, span_end).
                 if span is not None and imports:
                     if not imports_disjoint_from_span(imports, span, sources=chain.get('sources')):
                         span = None
+                        rel_body = None
             self._span_cache[key] = span
+            self._split_cache[key] = rel_body
         return self._span_cache[key]
 
     def partition_step_chains(
@@ -493,8 +649,14 @@ class GeneralCompilerHook:
             targets = torch.cat(tgt_list)
             weights = torch.cat(w_list)
             embeds = embed_layer(ids_t)
+            rel_body = self._split_cache.get(id(chain))
+            seg_ids = (
+                build_header_segment_ids(span[1] - span[0], rel_body, device=device)
+                if rel_body is not None and rel_body > 0
+                else None
+            )
             new_embeds, shifted_pos, _coeffs, metrics = splice_compressed_header_chain(
-                embeds, positions, span, self.module,
+                embeds, positions, span, self.module, segment_ids=seg_ids,
             )
             k_eff = int(metrics['compiled_tokens'])
             if imports:
