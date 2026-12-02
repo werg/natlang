@@ -146,10 +146,12 @@ def test_general_compiler_hook_combines_header_compression_with_post_header_impo
     assert hook.header_span_of(chain_ok) == span
     assert hook.header_span_of(chain_overlap) is None
 
-    uncomp, comp, counts = hook.partition_step_chains([chain_ok, chain_overlap], supports_imports=True)
+    chain_fixed = {**chain_ok, 'task': 't_fixed', 'sources': {}}
+    uncomp, comp, counts = hook.partition_step_chains([chain_ok, chain_overlap, chain_fixed], supports_imports=True)
     assert len(comp) == 1 and comp[0][0]['task'] == 't_imp_ok'
-    assert len(uncomp) == 1 and uncomp[0]['task'] == 't_imp_ov'
+    assert [c['task'] for c in uncomp] == ['t_imp_ov', 't_fixed']
     assert counts['compiled_with_imports'] == 1
+    assert counts['imports_unsupported'] == 1
 
     # Opt-out allow_imports=False skips importing chains cleanly
     hook_no_imp = GeneralCompilerHook(
@@ -396,6 +398,37 @@ def test_matched_repair_fork_select_fork_point_and_held_exclusion_with_metadata(
     assert summary['forks_evaluated'] == 1
     routing = [json.loads(ln) for ln in (tmp_path / 'held-out' / 'routing-decision-rows.jsonl').read_text(encoding='utf-8').splitlines()]
     assert [r['task_id'] for r in routing] == ['clean_t']
+
+
+def test_unmatched_arm_cannot_label_a_repair_and_retrieval_excludes_donors(tmp_path: Path):
+    rollout = _make_failed_rollout('target', 'config', ['target-group'])
+    fork = mrf.select_fork_point(rollout, base_seed=42)
+    assert fork is not None
+    lessons = tmp_path / 'lessons.jsonl'
+    lessons.write_text(''.join(json.dumps(row) + '\n' for row in [
+        {'task_id': 'other', 'family': 'config', 'lesson_source_task_id': 'target', 'text': 'same task'},
+        {'task_id': 'other', 'family': 'config', 'lesson_source_groups': ['target-group'], 'text': 'same group'},
+        {'task_id': 'other', 'family': 'config', 'lesson_source_ids': ['target'], 'text': 'fallback donor'},
+        {'task_id': 'independent', 'family': 'config', 'text': 'disjoint'},
+    ]), encoding='utf-8')
+    assert mrf.make_jsonl_kb_retriever([lessons])(fork) == 'disjoint'
+
+    def local(*_args, **_kwargs):
+        return mrf.ArmOutcome('continue_local', 0.0, False)
+
+    def drifted(*_args, **_kwargs):
+        return mrf.ArmOutcome(
+            'escalate_inkling', 1.0, True,
+            turns=[{'actor_role': 'student', 'target': {'role': 'assistant', 'content': 'solved locally'}}],
+            metadata={'prefix_replay_mismatch': True},
+        )
+
+    summary = mrf.run_matched_repair_pipeline(
+        [rollout], tmp_path / 'out', local_runner=local, escalate_arm_runner=drifted,
+        unsafe_skip_held_check=True, enrich_from_default_pools=False,
+    )
+    assert summary['skipped_unmatched'] == 1
+    assert summary['verified_repairs'] == summary['routing_decision_rows'] == 0
 
 
 def test_matched_repair_fork_3way_counterfactual_writes_all_4_compatible_artifacts(tmp_path: Path):

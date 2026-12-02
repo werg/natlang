@@ -19,13 +19,15 @@ Expected JSONL rollout format (one line per rollout; produced directly by ``PerC
     "candidate_keys": [[float, ...]],  # optional [N, D_k] candidate keys scored during stochastic retrieval
     "retrieved_indices": [0, 2],       # optional without-replacement indices for stochastic retrieval RL
     "entry_candidate_idx": 0,          # optional index of this entry inside candidate_keys (trains entry.key!)
-    "old_ret_log_p": -1.23             # optional Plackett-Luce log-prob at rollout time
+    "old_ret_log_p": -1.23,            # required for stochastic retrieval replay
+    "retrieval_temperature": 0.25    # rollout sampling law; legacy archives use the run setting
   }
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -92,6 +94,13 @@ def run_kb_only_forward_grpo(
         tid = str(r.get('task_id') or r.get('group') or '')
         if tid and tid in excluded:
             raise ValueError(f'refusing held rollout task {tid!r} in KB-only RL')
+        if train_retrieval and r.get('retrieved_indices') is not None:
+            old_ret_log_p = r.get('old_ret_log_p')
+            if old_ret_log_p is None or not math.isfinite(float(old_ret_log_p)):
+                raise ValueError(f'KB retrieval rollout for {tid!r} requires finite old_ret_log_p')
+            temperature = float(r.get('retrieval_temperature', cfg.retrieval_temperature))
+            if not math.isfinite(temperature) or temperature <= 0.0:
+                raise ValueError(f'KB retrieval rollout for {tid!r} requires positive finite retrieval_temperature')
 
     # Compute per-group baseline rewards for counterfactual outcome tracking
     group_rewards: dict[str, list[float]] = defaultdict(list)
@@ -179,7 +188,9 @@ def run_kb_only_forward_grpo(
                     row_dict['query_key'] = torch.tensor(it['query_key'], dtype=torch.float32)
                 row_dict['candidate_keys'] = torch.tensor(it['candidate_keys'], dtype=torch.float32)
                 row_dict['retrieved_indices'] = torch.tensor(it['retrieved_indices'], dtype=torch.long)
-                row_dict['old_ret_log_p'] = float(it.get('old_ret_log_p', 0.0))
+                row_dict['old_ret_log_p'] = float(it['old_ret_log_p'])
+                if 'retrieval_temperature' in it:
+                    row_dict['retrieval_temperature'] = float(it['retrieval_temperature'])
                 if it.get('entry_candidate_idx') is not None:
                     row_dict['entry_candidate_idx'] = int(it['entry_candidate_idx'])
                 has_retrieval_signal = True

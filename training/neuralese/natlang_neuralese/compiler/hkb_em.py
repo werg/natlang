@@ -18,6 +18,7 @@ Mode 2 — Alternating Direct Entry Training <-> Reproduction (EM / wake-sleep):
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -751,9 +752,15 @@ def kb_forward_only_grpo_step(
                     ck_t = torch.cat(parts, dim=0)
             scores = F.normalize(ck_t, dim=-1) @ F.normalize(q_t, dim=-1)
             ret_idx = r['retrieved_indices'].to(device=device, dtype=torch.long)
-            lp_ret = plackett_luce_log_prob(scores, ret_idx, temperature=cfg.retrieval_temperature)
+            temperature = float(r.get('retrieval_temperature', cfg.retrieval_temperature))
+            if not math.isfinite(temperature) or temperature <= 0.0:
+                raise ValueError('KB retrieval replay requires positive finite retrieval_temperature')
+            old_ret_log_p = r.get('old_ret_log_p')
+            if old_ret_log_p is None or not math.isfinite(float(old_ret_log_p)):
+                raise ValueError('KB retrieval replay requires finite old_ret_log_p')
+            lp_ret = plackett_luce_log_prob(scores, ret_idx, temperature=temperature)
             lp_total = lp_ret if lp_total is None else (lp_total + lp_ret)
-            old_lp = old_lp + float(r.get('old_ret_log_p', 0.0))
+            old_lp = old_lp + float(old_ret_log_p)
             retrieval_rollouts += 1
         if lp_total is None:
             raise ValueError(

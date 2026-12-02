@@ -758,8 +758,8 @@ def test_retrieval_only_rollout_does_not_train_gaussian_latent_and_kl_cap_rolls_
     with torch.no_grad():
         q0_a = nqp([torch.tensor([[0.5] * 8], dtype=torch.float32)])[0]
         q0_b = nqp([torch.tensor([[-0.5] * 8], dtype=torch.float32)])[0]
-        lp0_a = float(plackett_luce_log_prob(F.normalize(cand_keys, dim=-1) @ F.normalize(q0_a, dim=-1), torch.tensor([0]), temperature=0.25))
-        lp0_b = float(plackett_luce_log_prob(F.normalize(cand_keys, dim=-1) @ F.normalize(q0_b, dim=-1), torch.tensor([1]), temperature=0.25))
+        lp0_a = float(plackett_luce_log_prob(F.normalize(cand_keys, dim=-1) @ F.normalize(q0_a, dim=-1), torch.tensor([0]), temperature=0.55))
+        lp0_b = float(plackett_luce_log_prob(F.normalize(cand_keys, dim=-1) @ F.normalize(q0_b, dim=-1), torch.tensor([1]), temperature=0.8))
     # 1) Retrieval-only rollouts (sample_variational=False, old_log_q=None)
     ret_rollouts = [
         {
@@ -767,20 +767,25 @@ def test_retrieval_only_rollout_does_not_train_gaussian_latent_and_kl_cap_rolls_
             'sample_variational': False, 'z_sample': mu_init.tolist(), 'old_log_q': None,
             'query_taps': [[0.5] * 8], 'candidate_keys': cand_keys.tolist(),
             'retrieved_indices': [0], 'entry_candidate_idx': 0, 'old_ret_log_p': lp0_a,
+            'retrieval_temperature': 0.55,
         },
         {
             'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g1', 'reward': 0.0,
             'sample_variational': False, 'z_sample': mu_init.tolist(), 'old_log_q': None,
             'query_taps': [[-0.5] * 8], 'candidate_keys': cand_keys.tolist(),
             'retrieved_indices': [1], 'entry_candidate_idx': 0, 'old_ret_log_p': lp0_b,
+            'retrieval_temperature': 0.8,
         },
     ]
     nqp_before = [p.detach().clone() for p in nqp.parameters()]
+    with pytest.raises(ValueError, match='finite old_ret_log_p'):
+        rl_mod.run_kb_only_forward_grpo(kb, [{**ret_rollouts[0], 'old_ret_log_p': None}])
     rep1 = rl_mod.run_kb_only_forward_grpo(
         kb, ret_rollouts, query_projector=nqp, lr=0.2, sigma_lr=0.2, key_lr=0.2, query_lr=0.2,
-        steps_per_entry=2, max_kl_drift=0.05,
+        steps_per_entry=1, max_kl_drift=0.05,
     )
     assert rep1['entries_updated'] == 1
+    assert rep1['entries'][0]['mean_ratio'] == pytest.approx(1.0, abs=1e-5)
     rec_after = kb.kb.fetch_records([record_key('natlang:global', 'ent_ret_only')], scope='natlang:global')[0]
     var_after = kb.get_entry_variational('natlang:global', 'ent_ret_only')
     # mu & log_sigma MUST remain untouched while key & query_projector DID update

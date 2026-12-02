@@ -410,7 +410,9 @@ class GeneralCompilerHook:
         compiled: list[tuple[dict[str, Any], tuple[int, int]]] = []
         counts = {'no_header': 0, 'site_dropped': 0, 'compiled': 0, 'compiled_with_imports': 0, 'imports_unsupported': 0}
         for ch in chains:
-            if ch.get('imports') and not supports_imports:
+            imports = ch.get('imports') or ()
+            sources = ch.get('sources') or {}
+            if imports and (not supports_imports or any(sources.get(key) is None for _, key in imports)):
                 counts['imports_unsupported'] += 1
                 uncompiled.append(ch)
                 continue
@@ -507,8 +509,7 @@ class GeneralCompilerHook:
                         frozen_all=not bool(passthrough),
                     )
                     if plan['fixed']:
-                        n_skipped_imports += 1
-                        continue
+                        raise ValueError('fixed native state imports must stay on the uncompiled SFT path')
                     lengths = [int(new_embeds.shape[0])]
                     embed_parts = [new_embeds]
                     for doc_ids in plan['documents']:

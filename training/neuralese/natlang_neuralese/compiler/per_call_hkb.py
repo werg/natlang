@@ -225,6 +225,7 @@ class PerCallNeuralHKBCompiler:
                                 entry_rec['retrieved_indices'] = drawn_list
                                 entry_rec['entry_candidate_idx'] = int(drawn_list[slot_i])
                                 entry_rec['old_ret_log_p'] = ret_log_p
+                                entry_rec['retrieval_temperature'] = float(req.retrieval_temperature)
                             rollout_entries.append(entry_rec)
                         variational_rollout = {
                             'query_key': q_list,

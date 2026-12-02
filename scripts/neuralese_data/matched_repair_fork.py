@@ -491,7 +491,6 @@ def run_matched_counterfactual(
     # Arm 0: unassisted LFM3 retry from exact prefix & seed
     arm0 = local_runner(fork, seed=fork.seed, kb_lesson=None, injected_repair_turn=None)
     arm0.arm = 'continue_local'
-    arm0.available = True
 
     # Arm 1: LFM3 + retrieved KB lesson from exact prefix & seed (optional)
     if kb_arm_runner is not None:
@@ -502,7 +501,6 @@ def run_matched_counterfactual(
         if lesson and str(lesson).strip():
             arm1 = local_runner(fork, seed=fork.seed, kb_lesson=str(lesson).strip(), injected_repair_turn=None)
             arm1.arm = 'retrieve_kb'
-            arm1.available = True
             arm1.kb_lesson = str(lesson).strip()
         else:
             arm1 = ArmOutcome(
@@ -519,7 +517,6 @@ def run_matched_counterfactual(
     if escalate_arm_runner is not None:
         arm2 = escalate_arm_runner(fork, seed=fork.seed)
         arm2.arm = 'escalate_inkling'
-        arm2.available = True
     elif inkling_repair_runner is not None:
         repair_turn_raw = dict(inkling_repair_runner(fork, seed=fork.seed))
         raw_target = repair_turn_raw.get('target') or repair_turn_raw.get('assistant_message') or {}
@@ -554,7 +551,7 @@ def run_matched_counterfactual(
             tokens=inkling_toks + int(tail_outcome.tokens),
             latency_ms=inkling_lat + float(tail_outcome.latency_ms),
             timed_out=bool(tail_outcome.timed_out),
-            available=True,
+            available=tail_outcome.available,
             turns=stitched_arm2_turns,
             repair_turn=repair_turn,
             repair_rationale=rationale or str(repair_turn_raw.get('rationale') or ''),
@@ -571,8 +568,11 @@ def run_matched_counterfactual(
         raise ValueError('run_matched_counterfactual requires either inkling_repair_runner or escalate_arm_runner')
 
     # Ensure repair_rationale / repair_turn are normalized even when escalate_arm_runner was injected directly
-    if arm2.repair_turn is None and arm2.turns:
-        arm2.repair_turn = dict(arm2.turns[0])
+    if arm2.repair_turn is None:
+        arm2.repair_turn = next(
+            (dict(t) for t in arm2.turns if t.get('actor_role') in ('teacher', 'teacher_repair')),
+            None,
+        )
     if arm2.repair_turn is not None:
         raw_t = arm2.repair_turn.get('target') or arm2.repair_turn.get('assistant_message') or {}
         rat, clean_t = _extract_reasoning_and_clean_target(raw_t)
@@ -586,14 +586,21 @@ def run_matched_counterfactual(
             'teacher_reasoning_weight': 0.0,
             'reasoning_as_context': True,
         }
-        if arm2.turns:
-            arm2.turns[0] = arm2.repair_turn
+        for idx, turn in enumerate(arm2.turns):
+            if turn.get('actor_role') in ('teacher', 'teacher_repair'):
+                arm2.turns[idx] = arm2.repair_turn
+                break
+
+    for arm in (arm0, arm1, arm2):
+        if arm.metadata.get('prefix_replay_mismatch'):
+            arm.available = False
+    arm2.available = arm2.available and arm2.repair_turn is not None
 
     # Strictly verified counterfactual improvement: oracle_reward_2 > oracle_reward_0
     r0 = 0.0 if arm0.timed_out else float(arm0.oracle_reward)
     r2 = 0.0 if arm2.timed_out else float(arm2.oracle_reward)
     reward_gain = r2 - r0
-    verified_repair = (not arm2.timed_out) and (r2 > r0)
+    verified_repair = arm0.available and arm2.available and not arm2.timed_out and r2 > r0
 
     chosen_label, chosen_option, utilities, extra_toks, extra_lats = choose_routing_target(
         arm0, arm1, arm2, lambda_tok=lambda_tok, lambda_lat=lambda_lat,
@@ -628,9 +635,9 @@ def build_repair_episode_row(
     stitched_turns: list[dict[str, Any]] = []
     for t in fork.prefix_turns:
         stitched_turns.append({**dict(t), 'actor_role': 'student'})
-    for idx, t in enumerate(arm2.turns):
+    for t in arm2.turns:
         td = dict(t)
-        if idx == 0 or td.get('actor_role') in ('teacher', 'teacher_repair'):
+        if td.get('actor_role') in ('teacher', 'teacher_repair'):
             raw_target = td.get('target') or td.get('assistant_message') or {}
             rat, clean_target = _extract_reasoning_and_clean_target(raw_target)
             td['target'] = clean_target
@@ -875,6 +882,7 @@ def run_matched_repair_pipeline(
     kb_hard_negatives: list[dict[str, Any]] = []
     routing_rows: list[dict[str, Any]] = []
     routing_counts = {opt: 0 for opt in ROUTING_OPTIONS}
+    skipped_unmatched = 0
 
     for fp in forks:
         res = run_matched_counterfactual(
@@ -887,6 +895,9 @@ def run_matched_repair_pipeline(
             lambda_tok=lambda_tok,
             lambda_lat=lambda_lat,
         )
+        if not res.arm0_local.available or not res.arm2_escalate.available or res.arm1_kb.metadata.get('prefix_replay_mismatch'):
+            skipped_unmatched += 1
+            continue
         routing_rows.append(build_routing_decision_row(res, lambda_tok=lambda_tok, lambda_lat=lambda_lat))
         routing_counts[res.chosen_option] += 1
 
@@ -916,6 +927,7 @@ def run_matched_repair_pipeline(
         'held_excluded_ids': len(excluded),
         'skipped_non_failure': skipped_non_failure,
         'forks_evaluated': len(forks),
+        'skipped_unmatched': skipped_unmatched,
         'verified_repairs': len(repair_episodes),
         'privileged_kb_rows': len(privileged_kb_rows),
         'kb_hard_negatives': len(kb_hard_negatives),
@@ -1300,12 +1312,14 @@ class ForkReplayProxy:
                         self._prefix_diverged = True
                         diverged = True
 
-            # Check fork boundary alignment (diagnostic only; does not discard the matched arm)
-            if call_idx == self.fork_call_idx and self.fork_call_idx > 0 and not diverged:
+            if call_idx == self.fork_call_idx and not diverged:
                 boundary_mismatch = _check_prefix_alignment(self.fork.fork_messages, messages, call_idx)
                 if boundary_mismatch is not None:
                     self.prefix_replay_mismatch = True
                     self.prefix_replay_mismatches.append(boundary_mismatch)
+                    if self.fallback_on_mismatch:
+                        self._prefix_diverged = True
+                        diverged = True
 
         # Phase 2 & 3: Live execution (fork turn and post-fork continuation, or fallback after prefix drift)
         is_fork_turn = (call_idx == self.fork_call_idx) and not diverged
@@ -1820,7 +1834,7 @@ def make_harness_arm_runner(
                 tokens=total_comp_tokens,
                 latency_ms=total_lat_ms,
                 timed_out=timed_out,
-                available=True,
+                available=not prefix_mismatch and any(t['call_idx'] == fork.fork_call_idx for t in live_turns),
                 turns=live_turns,
                 kb_lesson=resolved_kb_lesson,
                 repair_turn=repair_turn,
@@ -1869,20 +1883,23 @@ def make_jsonl_kb_retriever(lesson_paths: Sequence[str | Path]) -> Callable[[For
             txt = str(row.get('kb_experience_text') or row.get('positive_lesson') or row.get('lesson') or row.get('text') or '').strip()
             if txt:
                 lessons.append({
-                    'task_id': str(row.get('task_id') or ''),
                     'family': str(row.get('family') or ''),
                     'scope': str(row.get('scope') or ''),
-                    'source_groups': {str(g) for g in (row.get('source_groups') or ()) if str(g)},
+                    'closure': {
+                        str(value) for value in (
+                            row.get('task_id'), row.get('lesson_source_task_id'),
+                            *(row.get('source_groups') or ()), *(row.get('lesson_source_groups') or ()),
+                            *(row.get('source_ids') or ()), *(row.get('lesson_source_ids') or ()),
+                        ) if value
+                    },
                     'text': txt,
                 })
 
     def _retrieve(fork: ForkPoint) -> str | None:
-        fork_groups = set(fork.source_groups) | {fork.task_id}
+        fork_groups = {fork.task_id, *fork.source_groups, *fork.source_ids}
         best: str | None = None
         for item in lessons:
-            if item['task_id'] == fork.task_id:
-                continue
-            if item['source_groups'] & fork_groups:
+            if item['closure'] & fork_groups:
                 continue
             if item['family'] and item['family'] == fork.family:
                 return item['text']

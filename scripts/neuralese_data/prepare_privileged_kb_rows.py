@@ -313,7 +313,7 @@ def build_sibling_contrastive_rows(
       - Produces structured ``Pitfall / Invariant / Fix`` lessons rather than raw truncated ``target[:240]``.
     """
     # Index failed symptoms by task_id and by family
-    fail_by_task: dict[str, str] = {}
+    fail_by_task: dict[str, tuple[Mapping[str, Any], str]] = {}
     fail_by_family: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
     for fr in failed_rollouts:
         if fr.get('outcome') == 'task_success':
@@ -324,7 +324,7 @@ def build_sibling_contrastive_rows(
         if not sym:
             continue
         if tid and tid not in fail_by_task:
-            fail_by_task[tid] = sym
+            fail_by_task[tid] = (fr, sym)
         fail_by_family.setdefault(fam, []).append((fr, sym))
 
     # Group verified success rows by family (and site)
@@ -352,15 +352,17 @@ def build_sibling_contrastive_rows(
                 if _shares_task_or_group(donor, tgt):
                     continue
                 donor_tid = str(donor.get('task_id') or '')
-                pitfall = fail_by_task.get(donor_tid, '')
-                if not pitfall:
+                failure = fail_by_task.get(donor_tid)
+                if failure is None or _shares_task_or_group(failure[0], tgt):
+                    failure = None
                     # Find a failed rollout in the same family strictly disjoint from tgt
                     for fr, sym in fam_fails:
                         if not _shares_task_or_group(fr, tgt):
-                            pitfall = sym
+                            failure = (fr, sym)
                             break
-                if not pitfall:
+                if failure is None:
                     continue
+                failure_row, pitfall = failure
                 fix_pat = _extract_fix_invariant(donor)
                 if not fix_pat:
                     continue
@@ -377,7 +379,15 @@ def build_sibling_contrastive_rows(
                 row_out['source_text'] = lesson
                 row_out['experience_text'] = lesson
                 row_out['lesson_source_task_id'] = donor_tid
-                row_out['lesson_source_groups'] = list(donor.get('source_groups') or ())
+                row_out['lesson_source_groups'] = sorted({
+                    *map(str, donor.get('source_groups') or ()),
+                    *map(str, failure_row.get('source_groups') or ()),
+                })
+                row_out['lesson_source_ids'] = sorted({
+                    *map(str, donor.get('source_ids') or ()),
+                    *map(str, failure_row.get('source_ids') or ()),
+                    str(failure_row.get('task_id') or ''),
+                } - {''})
                 row_out['key'] = _sha(json.dumps(['sibling_contrastive', tgt.get('site'), tgt.get('key'), donor_tid]))
                 out.append(row_out)
                 emitted += 1
