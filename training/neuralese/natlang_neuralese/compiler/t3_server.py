@@ -347,6 +347,9 @@ class CompiledSiteService:
         scoped_kb=None,
         seed_kb=None,
         native_query_projector=None,
+        max_cache_entries: int = 256,
+        max_header_cache_entries: int = 128,
+        cleanup_evicted_releases: bool = True,
     ) -> 'CompiledSiteService':
         """Load a Mode-P T3 service from a T2 ``learner-state.pt`` or ``best-compiler-state.pt``.
 
@@ -439,6 +442,9 @@ class CompiledSiteService:
             engine, head, adapter_id=adapter_id, release_root=release_root,
             writer=writer, scoped_kb=scoped_kb, seed_kb=seed_kb, basis_module=basis_module,
             native_query_projector=native_query_projector,
+            max_cache_entries=int(max_cache_entries),
+            max_header_cache_entries=int(max_header_cache_entries),
+            cleanup_evicted_releases=bool(cleanup_evicted_releases),
         )
         return cls(
             compiler,
@@ -447,6 +453,8 @@ class CompiledSiteService:
         )
 
     def health_payload(self) -> dict:
+        cache_stats_fn = getattr(self.compiler, 'cache_stats', None)
+        cache_stats = cache_stats_fn() if callable(cache_stats_fn) else None
         return {
             'ok': True,
             'mode': 'mode-p',
@@ -460,6 +468,7 @@ class CompiledSiteService:
             'kbGeneration': self._last_kb_generation,
             'variationalKb': bool(getattr(self.compiler.head.config, 'variational_kb', False)),
             'kbReloadCount': int(self._kb_reload_count),
+            'cacheStats': cache_stats,
         }
 
     def export_sglang_shared_basis(
@@ -714,6 +723,12 @@ def main(argv=None):
     parser.add_argument('--port', type=int, default=8775)
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--dtype', default='bfloat16')
+    parser.add_argument('--max-cache-entries', type=int, default=256,
+                        help='Max compiled-site LRU entries in RAM/disk (0 = unbounded opt-out)')
+    parser.add_argument('--max-header-cache-entries', type=int, default=128,
+                        help='Max cached static site header prefill states')
+    parser.add_argument('--no-cleanup-evicted-releases', dest='cleanup_evicted_releases', action='store_false',
+                        default=True, help='Keep evicted releaseDir folders on disk instead of removing them')
     args = parser.parse_args(argv)
     saved_meta = torch.load(args.state, map_location='cpu', weights_only=False)
     cfg_meta = CompiledSiteConfig.from_dict(saved_meta['config'])
@@ -736,6 +751,9 @@ def main(argv=None):
         state_path=args.state, checkpoint=args.checkpoint, base=args.base,
         release_root=args.release_root, actor_store_dir=args.actor_store_dir,
         device=args.device, dtype=args.dtype, scoped_kb=scoped_kb, seed_kb=seed_kb, native_query_projector=nqp,
+        max_cache_entries=args.max_cache_entries,
+        max_header_cache_entries=args.max_header_cache_entries,
+        cleanup_evicted_releases=args.cleanup_evicted_releases,
     )
     server = make_http_server(service, host=args.host, port=args.port)
     print(json.dumps({'serving': f'http://{args.host}:{args.port}', **service.health_payload()}), flush=True)

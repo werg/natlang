@@ -35,23 +35,16 @@ import type { DefinitionIdentity } from '../calls/types.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { weightBindingFor, type ResolvedWeightStack } from '../adaptation/weights/binding.js';
 import {
-  SiteSupportTraceBuffer,
   buildJitCallContextQuery,
   buildJitSupportTraceSummary,
   compileOnCreateClosure,
+  jitContextStoreFor,
+  jitContextStorePeek,
+  recordVerifiedJitSupport,
   resolveJitContextFlags,
 } from './jit.js';
 
-const jitSiteContexts = new WeakMap<object, SiteSupportTraceBuffer>();
-
-function jitContextStoreFor(runtimeObj: object, maxTraces?: number): SiteSupportTraceBuffer {
-  let store = jitSiteContexts.get(runtimeObj);
-  if (!store) {
-    store = new SiteSupportTraceBuffer(maxTraces);
-    jitSiteContexts.set(runtimeObj, store);
-  }
-  return store;
-}
+export { recordVerifiedJitSupport };
 
 function extractJitToolNames(events: readonly Record<string, unknown>[]): string[] {
   const names: string[] = [];
@@ -1098,8 +1091,13 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (compilerOpts?.jit) {
       try {
         const jit = compilerOpts.jit;
-        const { includeCallContext, includeSupportTraces } = resolveJitContextFlags(jit);
-        if (includeSupportTraces) {
+        const { includeCallContext, includeSupportTraces, supportTracePolicy } = resolveJitContextFlags(jit);
+        const passedEnsuresOracle = Boolean(definition.ensures && definition.ensures.length > 0);
+        const allowAutoRecord = includeSupportTraces && (
+          supportTracePolicy === 'typed_return'
+          || passedEnsuresOracle
+        );
+        if (allowAutoRecord) {
           const toolNames = extractJitToolNames(runtime.trace.events as Record<string, unknown>[]);
           const summary = buildJitSupportTraceSummary({
             siteId: definition.id,
@@ -1112,7 +1110,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           });
           jitContextStoreFor(task.runtime, jit.maxSupportTraces).recordSuccess(definition.id, summary);
         } else if (includeCallContext) {
-          jitSiteContexts.get(task.runtime)?.clearError(definition.id);
+          jitContextStorePeek(task.runtime)?.clearError(definition.id);
         }
       } catch { /* JIT trace recording never fails a call */ }
     }

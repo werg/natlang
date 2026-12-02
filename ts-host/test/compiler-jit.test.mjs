@@ -12,6 +12,7 @@ import {
   createHttpJitCompiler,
   createHttpJitConfig,
   parseCompileSiteEnv,
+  recordVerifiedJitSupport,
   resolveHttpJitConfigFromEnv,
 } from '../dist/runtime/jit.js';
 import {
@@ -323,11 +324,11 @@ test('compiler.jit binds the compiled adapter and instruction state on the frame
   const echo = app.require('main.ts').default;
   assert.equal(await runtime.run(() => echo('hi')), 'ok');
   assert.equal(await runtime.run(() => echo('again')), 'ok');
-  assert.equal(compiled.length, 2, 'distinct live arguments and recorded support traces produce distinct compiles');
+  assert.equal(compiled.length, 2, 'distinct live arguments produce distinct compiles');
   assert.equal(compiled[0].resolvedHeaderText, 'Return value.');
   assert.match(compiled[0].queryText, /hi/);
   assert.match(compiled[1].queryText, /again/);
-  assert.equal(compiled[1].supportTraces?.length, 1);
+  assert.equal(compiled[1].supportTraces, undefined, 'default oracle_only policy must not auto-record bare typed returns');
   assert.equal(seen.length, 2);
   for (const { adapters, states: soft, request } of seen) {
     assert.deepEqual(adapters, ['jit-adapter-1']);
@@ -498,8 +499,7 @@ test('createHttpJitConfig auto-discovers SHAs from /v1/natlang/compile-site/heal
   assert.deepEqual(posted[0].body.exclude_tasks, ['held-99']);
   assert.match(posted[0].body.query_text, /Ada/);
   assert.match(posted[1].body.query_text, /Grace/);
-  assert.equal(posted[1].body.support_traces?.length, 1);
-  assert.match(posted[1].body.support_traces[0], /Ada/);
+  assert.equal(posted[1].body.support_traces, undefined, 'default oracle_only policy must not feed back unverified typed returns');
   assert.equal(seenCalls.length, 2);
   for (const call of seenCalls) {
     assert.deepEqual(call.adapters, ['nnt1_env']);
@@ -738,29 +738,119 @@ test('live JIT sends bounded call-context queryText, distinct cache keys, same-s
   assert.ok(posted[0].query_text && posted[0].query_text.includes('invoice #404'));
   assert.equal(posted[0].support_traces, undefined);
 
-  // Call 2: distinct live arg "gpu oom crash" -> distinct query_text, distinct cache key, AND includes Call 1's support_trace
+  // Call 2: under default supportTracePolicy ('oracle_only'), Call 1's unverified typed return MUST NOT
+  // be auto-fed back as support_traces, while live query_text still distinguishes cache keys
   assert.equal(await runtime.run(() => classify('gpu oom crash')), 'infra');
   assert.equal(posted.length, 2);
   assert.ok(posted[1].query_text && posted[1].query_text.includes('gpu oom crash'));
   assert.notEqual(posted[1].query_text, posted[0].query_text);
-  assert.equal(posted[1].support_traces?.length, 1);
-  assert.match(posted[1].support_traces[0], /invoice #404/);
-  assert.match(posted[1].support_traces[0], /billing/);
+  assert.equal(posted[1].support_traces, undefined, 'default oracle_only must not feed unverified typed returns');
 
   const bound = traces.flatMap(t => t.events ?? []).filter(e => e.kind === 'jit_compile_bound');
   assert.equal(bound.length, 2);
   assert.notEqual(bound[0].cache_key, bound[1].cache_key, 'distinct live inputs must produce distinct cache keys');
   assert.notEqual(bound[0].query_sha, bound[1].query_sha);
-  assert.equal(bound[1].support_traces_count, 1);
+  assert.equal(bound[1].support_traces_count, undefined);
 
-  // Call 3 fails -> Call 4 receives prior error context in query_text + both earlier verified support_traces
+  // Explicit oracle verification via recordVerifiedJitSupport(...) feeds verified support_traces to Call 3
+  const siteId = posted[0].site_id;
+  recordVerifiedJitSupport(runtime, siteId, 'classify: verified invoice #404 -> "billing"');
+
+  // Call 3 fails -> Call 4 receives prior error context in query_text + the explicitly verified support trace
   shouldFail = true;
   await assert.rejects(() => runtime.run(() => classify('ambiguous case')));
   shouldFail = false;
   assert.equal(await runtime.run(() => classify('ambiguous case')), 'infra');
   assert.equal(posted.length, 4);
+  assert.match(posted[2].support_traces?.[0] ?? '', /verified invoice #404/);
   assert.match(posted[3].query_text, /Prior error:/);
-  assert.equal(posted[3].support_traces?.length, 2);
+  assert.equal(posted[3].support_traces?.length, 1);
+  assert.match(posted[3].support_traces[0], /verified invoice #404/);
+  const boundAfterVerified = traces.flatMap(t => t.events ?? []).filter(e => e.kind === 'jit_compile_bound');
+  assert.equal(boundAfterVerified[2].support_traces_count, 1);
+
+  // 2b. Explicit opt-in via supportTracePolicy: 'typed_return' AND env NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT=1
+  assert.deepEqual(
+    parseCompileSiteEnv({
+      NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8775',
+      NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT: '1',
+    }),
+    {
+      endpoint: 'http://127.0.0.1:8775',
+      supportTracePolicy: 'typed_return',
+    },
+  );
+  const typedPosted = [];
+  const typedJit = await resolveHttpJitConfigFromEnv(
+    {
+      NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8775',
+      NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT: '1',
+    },
+    {
+      maxSupportTraces: 2,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/v1/natlang/compile-site/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'tr-c', policySha: 'tr-p', hasWriter: true }) };
+        }
+        typedPosted.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ adapterId: `ad-tr-${typedPosted.length}`, nativeStateId: S1 }) };
+      },
+    },
+  );
+  assert.equal(typedJit?.supportTracePolicy, 'typed_return');
+  const typedRuntime = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: typedJit } });
+  await typedRuntime.run(() => classify('typed-first'));
+  await typedRuntime.run(() => classify('typed-second'));
+  assert.equal(typedPosted.length, 2);
+  assert.equal(typedPosted[0].support_traces, undefined);
+  assert.equal(typedPosted[1].support_traces?.length, 1);
+  assert.match(typedPosted[1].support_traces[0], /typed-first/);
+
+  // Direct config supportTracePolicy: 'typed_return' works identically without env var
+  const directTypedPosted = [];
+  const directTypedJit = await createHttpJitConfig('http://127.0.0.1:8775', {
+    supportTracePolicy: 'typed_return',
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/natlang/compile-site/health')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'dt-c', policySha: 'dt-p', hasWriter: true }) };
+      }
+      directTypedPosted.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ adapterId: `ad-dt-${directTypedPosted.length}`, nativeStateId: S1 }) };
+    },
+  });
+  const directTypedRuntime = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: directTypedJit } });
+  await directTypedRuntime.run(() => classify('direct-first'));
+  await directTypedRuntime.run(() => classify('direct-second'));
+  assert.equal(directTypedPosted[1].support_traces?.length, 1);
+  assert.match(directTypedPosted[1].support_traces[0], /direct-first/);
+
+  // 2c. Under default 'oracle_only', a call that passes explicit runtime `ensures:` postconditions DOES record
+  const ensuredApp = host.compileVirtualProject({ files: {
+    'checked.nl': '---\nargs: { ticket: string }\nreturns: string\nensures:\n  - check: "result.length > 0"\n---\nClassify the support ticket.\n',
+    'main.ts': "import checked from './checked.nl'; export default checked;" } }, host, { target: 'node' });
+  assert.equal(ensuredApp.ok, true, host.formatDiagnostics(ensuredApp.diagnostics));
+  const checked = ensuredApp.require('main.ts').default;
+  const ensuredPosted = [];
+  const ensuredJit = await createHttpJitConfig('http://127.0.0.1:8775', {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/natlang/compile-site/health')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'en-c', policySha: 'en-p', hasWriter: true }) };
+      }
+      ensuredPosted.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ adapterId: `ad-en-${ensuredPosted.length}`, nativeStateId: S1 }) };
+    },
+  });
+  const ensuredRuntime = host.createNatlangRuntime({
+    model: driver,
+    neuralese,
+    compiler: { jit: ensuredJit },
+  });
+  assert.equal(await ensuredRuntime.run(() => checked('ensured-first')), 'infra');
+  assert.equal(await ensuredRuntime.run(() => checked('ensured-second')), 'infra');
+  assert.equal(ensuredPosted.length, 2);
+  assert.equal(ensuredPosted[0].support_traces, undefined);
+  assert.equal(ensuredPosted[1].support_traces?.length, 1);
+  assert.match(ensuredPosted[1].support_traces[0], /ensured-first/);
 
   // 3. (d) Opt-outs restore static-header-only behavior and share one cache entry across distinct live args
   assert.deepEqual(

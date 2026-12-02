@@ -1836,7 +1836,9 @@ def preflight_registry_inputs(args) -> list[str]:
         name, _, rest = str(spec).partition('=')
         corpus_path = rest.split(',', 1)[0] if rest else ''
         if not name or not corpus_path:
-            raise SystemExit(f'--replay-corpus is NAME=PKL[,weight=W][,units=K][,think=context|train], not {spec!r}')
+            raise SystemExit(
+                f'--replay-corpus is NAME=PKL[,weight=W][,units=K][,think=context|train][,stratify=operator|none], not {spec!r}'
+            )
         paths.append(str(corpus_path))
     for attr in ('replay', 'behaviour_probe', 'probe_turns'):
         val = getattr(args, attr, None)
@@ -3660,12 +3662,128 @@ class ReasoningRL:
         return taken, dropped, chains
 
 
+_OPERATOR_KEY_PREFIXES = ('compact-params:', 'compact-value:', 'extract:')
+
+
+def chain_active_tokens(chains):
+    """Return ``(active_tokens, masked_zero_tokens)`` over ``chains`` (a sequence of chains or a single chain dict).
+
+    For each ``(_, n, row)`` segment in ``c['segs']``: when ``'weight'`` is present on ``row``, count positions
+    with ``np.asarray(row['weight'], np.float32) > 0.0`` as active and ``int(n) - active`` as zero-weight masked
+    (masked teacher ``<think>``, ``after_end_masked``, lead-in masked); otherwise all ``int(n)`` tokens are active.
+    """
+    if isinstance(chains, dict):
+        chains = (chains,)
+    active = 0
+    masked = 0
+    for chain in chains:
+        for _, n, row in chain.get('segs') or ():
+            n_int = int(n)
+            if isinstance(row, dict) and 'weight' in row and row['weight'] is not None:
+                w = np.asarray(row['weight'], np.float32)
+                act = (n_int if float(w) > 0.0 else 0) if w.ndim == 0 else int((w > 0.0).sum())
+                active += act
+                masked += max(0, n_int - act)
+            else:
+                active += n_int
+    return active, masked
+
+
+def episode_loss_tokens(chains, *, include_masked=False):
+    """Return ``(denom_tokens, masked_zero_tokens)`` for ``episode_units`` and step ``loss_tokens``.
+
+    By default (``include_masked=False``), returns active nonzero-weight tokens so zero-weight masked tokens
+    never dilute ``--loss-norm token`` or ``--loss-norm episode`` denominators. Opt-out ``--include-masked-in-loss-denom``
+    (``include_masked=True``) restores the legacy raw segment-length denominator.
+    """
+    active, masked = chain_active_tokens(chains)
+    return (active + masked if include_masked else active), masked
+
+
+def _chain_operator(chain):
+    """Extract the learned-compaction operator tag for a replay chain, or ``None`` if untagged.
+
+    Checks ``chain['operator']``, then segment rows' ``case_operator`` / ``operator``, then known task key prefixes
+    (``compact-params:``, ``compact-value:``, ``extract:``).
+    """
+    if isinstance(chain, dict):
+        op = chain.get('operator')
+        if isinstance(op, str) and op.strip():
+            return op.strip()
+        for _, _, row in chain.get('segs') or ():
+            if isinstance(row, dict):
+                op = row.get('case_operator') or row.get('operator')
+                if isinstance(op, str) and op.strip():
+                    return op.strip()
+        task = str(chain.get('task') or '')
+        for prefix in _OPERATOR_KEY_PREFIXES:
+            if task.startswith(prefix):
+                return prefix[:-1]
+    return None
+
+
+def _unit_operator(key, unit):
+    """Operator tag for a ReplayCorpus unit (all chains of one ``task`` key), or ``None`` if untagged."""
+    for chain in unit:
+        op = _chain_operator(chain)
+        if op is not None:
+            return op
+    key_str = str(key or '')
+    for prefix in _OPERATOR_KEY_PREFIXES:
+        if key_str.startswith(prefix):
+            return prefix[:-1]
+    return None
+
+
+def accumulate_replay_step(replay_corpora, step, episode_units, episode_advantage, chains, *,
+                           max_sequence_tokens, include_masked=False):
+    """Mix one step's replay-corpus units into ``episode_units``, ``episode_advantage``, and ``chains``, returning
+    the per-corpus telemetry dict (including ``masked_zero_tokens`` and ``by_operator`` active token/chain counts)."""
+    import exp0_sft
+    replay_record = {}
+    for corpus in replay_corpora:
+        entry = replay_record.setdefault(corpus.name, {
+            'units': 0, 'chains': 0, 'imports': 0, 'loss_tokens': 0,
+            'masked_zero_tokens': 0, 'forward_tokens': 0, 'by_operator': {},
+        })
+        by_op = entry['by_operator']
+        for _, unit in corpus.take(step):
+            kept = [c for c in unit if len(c['ids']) + exp0_sft.source_tokens(c) <= max_sequence_tokens]
+            if len(kept) < len(unit):
+                entry['chains_too_long'] = entry.get('chains_too_long', 0) + (len(unit) - len(kept))
+            if not kept:
+                continue
+            key = len(episode_units)
+            episode_advantage[key] = corpus.weight
+            ep_tokens, ep_masked = episode_loss_tokens(kept, include_masked=include_masked)
+            episode_units[key] = [ep_tokens, sum(len(c['segs']) for c in kept), 0]
+            entry['units'] += 1
+            entry['chains'] += len(kept)
+            entry['imports'] += sum(len(c.get('imports') or ()) for c in kept)
+            entry['loss_tokens'] += ep_tokens
+            entry['masked_zero_tokens'] += ep_masked
+            entry['forward_tokens'] += sum(len(c['ids']) + exp0_sft.source_tokens(c) for c in kept)
+            for chain in kept:
+                op = _chain_operator(chain) or 'untagged'
+                op_rec = by_op.setdefault(op, {'chains': 0, 'active_tokens': 0, 'masked_zero_tokens': 0})
+                c_act, c_msk = chain_active_tokens(chain)
+                op_rec['chains'] += 1
+                op_rec['active_tokens'] += c_act
+                op_rec['masked_zero_tokens'] += c_msk
+                chain.update(advantage=corpus.weight, episode=key, role='replay', replay_corpus=corpus.name)
+                chains.append(chain)
+    return replay_record
+
+
 class ReplayCorpus:
     """A fixed corpus of per-call chains trained in every step beside the rollouts (``--replay-corpus``): the operator
     rows (scripts/neuralese_data/operator_rows.py merge) or the whole-graph Neuralese episodes (sft_sources
     neuralese-graph). A unit is all chains of one ``task`` key (an operator case: its operator calls and the consumer
     importing them through pass-through producer documents; or one Neuralese episode). Step ``n`` takes units
     ``[n*K, n*K+K)`` of an endless sequence of seeded per-epoch shuffles, so a resume continues without saved state.
+    When operator buckets exist (``stratify=operator``, default whenever >= 2 operator buckets exist), draws balanced
+    round-robin units across operator buckets (each with its own deterministic per-epoch shuffle) so minority operators
+    such as ``extract`` are never starved in short runs. ``stratify=none`` opts out.
     The chains are ratio-free (role ``replay``: no actor log-probabilities, rho = 1) at the corpus weight; their rows'
     own weights (the operator seed weight) multiply the term, and the KL term applies as to every chain.
 
@@ -3678,8 +3796,11 @@ class ReplayCorpus:
         name, _, rest = spec.partition('=')
         path, *options = rest.split(',')
         if not name or not path:
-            raise SystemExit(f'--replay-corpus is NAME=PKL[,weight=W][,units=K][,think=context|train], not {spec!r}')
+            raise SystemExit(
+                f'--replay-corpus is NAME=PKL[,weight=W][,units=K][,think=context|train][,stratify=operator|none], not {spec!r}'
+            )
         self.name, self.path, self.weight, self.units, self.think = name, path, 0.05, 8, 'context'
+        stratify_opt = None
         for option in options:
             key, _, value = option.partition('=')
             if key == 'weight':
@@ -3688,8 +3809,12 @@ class ReplayCorpus:
                 self.units = int(value)
             elif key == 'think' and value in ('context', 'train'):
                 self.think = value
+            elif key == 'stratify' and value in ('operator', 'none'):
+                stratify_opt = value
             else:
-                raise SystemExit(f'--replay-corpus option {option!r}: weight=W, units=K or think=context|train')
+                raise SystemExit(
+                    f'--replay-corpus option {option!r}: weight=W, units=K, think=context|train or stratify=operator|none'
+                )
         with open(path, 'rb') as handle:
             chains = pickle.load(handle)['chains']
         import exp0_sft
@@ -3720,19 +3845,65 @@ class ReplayCorpus:
         self.seed = seed
         if not self.keys or self.weight <= 0 or self.units <= 0:
             raise SystemExit(f'--replay-corpus {name}: no units, or weight/units not positive')
+        self.unit_operator = {key: _unit_operator(key, groups[key]) for key in self.keys}
+        raw_buckets = collections.defaultdict(list)
+        by_operator = {}
+        for key in self.keys:
+            op = self.unit_operator[key]
+            bucket_name = op if op is not None else 'untagged'
+            raw_buckets[bucket_name].append(key)
+            op_entry = by_operator.setdefault(
+                bucket_name, {'units': 0, 'chains': 0, 'active_tokens': 0, 'masked_zero_tokens': 0}
+            )
+            unit_chains = groups[key]
+            act, msk = chain_active_tokens(unit_chains)
+            op_entry['units'] += 1
+            op_entry['chains'] += len(unit_chains)
+            op_entry['active_tokens'] += act
+            op_entry['masked_zero_tokens'] += msk
+        tagged_ops = {op for op in self.unit_operator.values() if op is not None}
+        self.operator_buckets = {k: sorted(v) for k, v in sorted(raw_buckets.items())}
+        self.by_operator = by_operator
+        if stratify_opt is None:
+            self.stratify = 'operator' if len(tagged_ops) >= 2 else 'none'
+        else:
+            self.stratify = stratify_opt
         log({'event': 'replay corpus', 'name': name, 'path': path, 'sha256': self.sha256, 'units': len(self.keys),
              'chains': sum(len(v) for v in groups.values()), 'held_dropped': len(dropped), 'weight': self.weight,
-             'units_per_step': self.units, 'think': self.think if tokenizer is not None else 'train (no tokenizer)',
+             'units_per_step': self.units, 'stratify': self.stratify, 'by_operator': by_operator,
+             'think': self.think if tokenizer is not None else 'train (no tokenizer)',
              'think_masked_rows': self.think_masked, 'after_end_masked_rows': self.after_end_masked})
 
     def take(self, step):
         """The units of ``step``: [(key, [chains])], each chain a fresh copy of its corpus chain's fields."""
         import random as _random
-        out, count = [], len(self.keys)
+        out = []
+        if self.stratify == 'operator' and len(self.operator_buckets) >= 2:
+            bucket_names = sorted(self.operator_buckets)
+            n_buckets = len(bucket_names)
+            orders = {}
+            for position in range(step * self.units, (step + 1) * self.units):
+                b_name = bucket_names[position % n_buckets]
+                b_keys = self.operator_buckets[b_name]
+                b_epoch, b_index = divmod(position // n_buckets, len(b_keys))
+                cache_key = (b_name, b_epoch)
+                order = orders.get(cache_key)
+                if order is None:
+                    order = list(b_keys)
+                    _random.Random(f'{self.seed}:{self.name}:{b_name}:{b_epoch}').shuffle(order)
+                    orders[cache_key] = order
+                key = order[b_index]
+                out.append((key, [dict(chain) for chain in self.groups[key]]))
+            return out
+        count = len(self.keys)
+        orders = {}
         for position in range(step * self.units, (step + 1) * self.units):
             epoch, index = divmod(position, count)
-            order = list(self.keys)
-            _random.Random(f'{self.seed}:{self.name}:{epoch}').shuffle(order)
+            order = orders.get(epoch)
+            if order is None:
+                order = list(self.keys)
+                _random.Random(f'{self.seed}:{self.name}:{epoch}').shuffle(order)
+                orders[epoch] = order
             key = order[index]
             out.append((key, [dict(chain) for chain in self.groups[key]]))
         return out
@@ -5582,7 +5753,8 @@ def train(args):
                 key = len(episode_units)
                 spread_keys[-1].append(key)
                 episode_advantage[key] = advantage
-                episode_units[key] = [sum(n for c in kept for _, n, _ in c['segs']), sum(len(c['segs']) for c in kept), 0]
+                ep_tokens, _ = episode_loss_tokens(kept, include_masked=args.include_masked_in_loss_denom)
+                episode_units[key] = [ep_tokens, sum(len(c['segs']) for c in kept), 0]
                 for chain in kept:
                     chain['advantage'] = advantage
                     chain['episode'] = key
@@ -5622,7 +5794,8 @@ def train(args):
                 continue
             key = len(episode_units)
             episode_advantage[key] = weight
-            episode_units[key] = [sum(n for c in kept for _, n, _ in c['segs']), sum(len(c['segs']) for c in kept), 0]
+            ep_tokens, _ = episode_loss_tokens(kept, include_masked=args.include_masked_in_loss_denom)
+            episode_units[key] = [ep_tokens, sum(len(c['segs']) for c in kept), 0]
             stats['sd_episodes'] += 1
             stats['sd_tokens'] += episode_units[key][0]
             stats[f'sd_{source}_episodes'] += 1
@@ -5646,7 +5819,8 @@ def train(args):
                     continue
                 key = len(episode_units)
                 episode_advantage[key] = 1.          # the rows carry their own advantages (token_advantage)
-                episode_units[key] = [sum(n for c in kept for _, n, _ in c['segs']), sum(len(c['segs']) for c in kept), 0]
+                ep_tokens, _ = episode_loss_tokens(kept, include_masked=args.include_masked_in_loss_denom)
+                episode_units[key] = [ep_tokens, sum(len(c['segs']) for c in kept), 0]
                 for chain in kept:
                     chain.update(advantage=1., episode=key, role=role)
                     chains.append(chain)
@@ -5654,32 +5828,20 @@ def train(args):
                 sd_buffer += [{'episode': episode, 'version': step, 'uses': 0} for episode in carried]
                 for episode in carried:
                     stats[f"sd_{episode['sd_source']}_added"] += 1
-        replay_record = {}
-        for corpus in (replay_corpora if spread > 0 else ()):
-            entry = replay_record.setdefault(corpus.name, collections.Counter())
-            for _, unit in corpus.take(step):
-                kept = [c for c in unit if len(c['ids']) + exp0_sft.source_tokens(c) <= args.max_sequence_tokens]
-                if len(kept) < len(unit):
-                    entry['chains_too_long'] += len(unit) - len(kept)
-                if not kept:
-                    continue
-                key = len(episode_units)
-                episode_advantage[key] = corpus.weight
-                episode_units[key] = [sum(n for c in kept for _, n, _ in c['segs']), sum(len(c['segs']) for c in kept), 0]
-                entry['units'] += 1
-                entry['chains'] += len(kept)
-                entry['imports'] += sum(len(c.get('imports') or ()) for c in kept)
-                entry['loss_tokens'] += episode_units[key][0]
-                entry['forward_tokens'] += sum(len(c['ids']) + exp0_sft.source_tokens(c) for c in kept)
-                for chain in kept:
-                    chain.update(advantage=corpus.weight, episode=key, role='replay', replay_corpus=corpus.name)
-                    chains.append(chain)
+        replay_record = accumulate_replay_step(
+            replay_corpora if spread > 0 else (), step, episode_units, episode_advantage, chains,
+            max_sequence_tokens=args.max_sequence_tokens, include_masked=args.include_masked_in_loss_denom,
+        )
         if args.advantage_control != 'none':
             control_advantages([*chains, *decisions], episode_advantage, args.advantage_control,
                                random.Random(args.seed + step))
-        # Loss normalization (loss_scales; --loss-norm token by default: one sum over the step's units / its units, a
-        # sampled decision counting decision_unit units). spread_data counts each group with spread by its units.
-        loss_tokens = sum(length for c in chains for _, length, _ in c['segs'])
+        # Loss normalization (loss_scales; --loss-norm token counts active nonzero-weight tokens by default so
+        # zero-weight masked context tokens never dilute live GRPO or replay gradients). spread_data counts each group
+        # with spread by its units.
+        loss_tokens, masked_zero_tokens = episode_loss_tokens(
+            chains, include_masked=args.include_masked_in_loss_denom,
+        )
+        raw_target_tokens = sum(length for c in chains for _, length, _ in c['segs'])
         aux_floor_keys = ({c['episode'] for c in chains if c.get('role') in RATIO_FREE_ROLES}
                           if args.aux_episode_unit_floor else ())
         scales = loss_scales(episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap,
@@ -5702,7 +5864,8 @@ def train(args):
                   'spread_fraction': round(spread / max(1, len(groups)), 3), 'dropped_stale_groups': dropped_stale,
                   'staleness': dict(collections.Counter(staleness)), 'episodes': len(rewards),
                   'reward_mean': round(sum(rewards) / max(1, len(rewards)), 4), 'sequences': len(chains),
-                  'loss_tokens': loss_tokens, 'decisions': len(decisions), 'lowering': dict(stats),
+                  'loss_tokens': loss_tokens, 'masked_zero_tokens': masked_zero_tokens,
+                  'decisions': len(decisions), 'lowering': dict(stats),
                   'loss_norm': args.loss_norm, 'decision_weight': args.decision_weight, 'episodes_trained': episodes_trained,
                   'rollouts_archive_free_gib': round(shutil.disk_usage(rollouts_archive).free / 2**30, 1)
                   if rollouts_archive is not None and rollouts_archive.exists() else None,
@@ -6238,7 +6401,8 @@ def train(args):
         mass_total = sums['mass_think'] + sums['mass_post_think'] + sums['mass_decision']
         elapsed = time.time() - run['started']
         record.update(
-            loss_tokens=loss_tokens, forward_tokens=forward_tokens, lr=lr, lr_data_scale=round(data_scale, 4),
+            loss_tokens=loss_tokens, masked_zero_tokens=masked_zero_tokens,
+            forward_tokens=forward_tokens, lr=lr, lr_data_scale=round(data_scale, 4),
             marker_lr_scale=float(args.row_lr_scale), token_override_lr_scale=float(args.token_override_lr_scale),
             grad_norm=round(grad_norm, 4),
             kl_mean=round(sums['kl'] / kl_n, 7), ref_abs_dlogp_mean=round(sums['ref_abs_dlogp'] / kl_n, 6),
@@ -6251,12 +6415,12 @@ def train(args):
             kl_k2_mean=round(sums['kl_k2'] / kl_n, 7), kl_k3_max_share=round(sums['kl_k3_max'] / sums['kl'], 4) if sums['kl'] > 0 else None,
             ref_dlogp_pos_max=round(sums['ref_dlogp_pos_max'], 3),
             ref_dlogp_max=round(sums['ref_dlogp_max'], 3), ref_dlogp_over_5=sums['ref_dlogp_over_5'], kl_estimator=args.kl_estimator,
-            mean_logp=round(sums['logp'] / max(1, loss_tokens), 4),
+            mean_logp=round(sums['logp'] / max(1, raw_target_tokens), 4),
             grad_moment_cosine=None if cosine is None else round(cosine, 5),
-            top_p=args.top_p, non_student_tokens=int(sums['non_student_tokens']), outside_nucleus_fraction=round(sums['outside_nucleus'] / max(1, loss_tokens), 6),
-            law_masked_fraction=round(sums['law_masked_tokens'] / max(1, loss_tokens), 6),
-            nucleus_mass_mean=round(math.exp(sums['nucleus_log_mass'] / max(1, loss_tokens)), 5),
-            tail_logp_floor=args.tail_logp_floor, tail_masked_fraction=round(sums['tail_masked'] / max(1, loss_tokens), 6),
+            top_p=args.top_p, non_student_tokens=int(sums['non_student_tokens']), outside_nucleus_fraction=round(sums['outside_nucleus'] / max(1, raw_target_tokens), 6),
+            law_masked_fraction=round(sums['law_masked_tokens'] / max(1, raw_target_tokens), 6),
+            nucleus_mass_mean=round(math.exp(sums['nucleus_log_mass'] / max(1, raw_target_tokens)), 5),
+            tail_logp_floor=args.tail_logp_floor, tail_masked_fraction=round(sums['tail_masked'] / max(1, raw_target_tokens), 6),
             tail_masked_decisions=sums['tail_masked_decisions'],
             grad_mass_share={k: round(sums['mass_' + k] / mass_total, 4) for k in ('think', 'post_think', 'decision')}
             if think_close is not None and mass_total > 0 else None,
@@ -6276,13 +6440,13 @@ def train(args):
                if 'reasoning_rl' in record else {}),
             replay_mean_logp={key.split(':', 1)[1]: round(sums[key] / max(1, sums['replay_tokens:' + key.split(':', 1)[1]]), 4)
                               for key in list(sums) if key.startswith('replay_logp:')} or None,
-            rho_mean=round(sums['rho'] / max(1, loss_tokens), 4), rho_pre_cap_max=round(rho_pre_max, 3),
-            rho_post_cap_max=round(rho_post_max, 3), rho_capped_fraction=round(sums['rho_capped'] / max(1, loss_tokens), 5),
-            abs_log_rho_mean=round(sums['abs_log_rho'] / max(1, loss_tokens), 5),
+            rho_mean=round(sums['rho'] / max(1, raw_target_tokens), 4), rho_pre_cap_max=round(rho_pre_max, 3),
+            rho_post_cap_max=round(rho_post_max, 3), rho_capped_fraction=round(sums['rho_capped'] / max(1, raw_target_tokens), 5),
+            abs_log_rho_mean=round(sums['abs_log_rho'] / max(1, raw_target_tokens), 5),
             rho_by_staleness=rho_by_staleness_summary(stale_buckets),
             consumer_tokens=sums['consumer_tokens'],
             consumer_abs_log_rho_mean=round(sums['consumer_abs_log_rho'] / max(1, sums['consumer_tokens']), 5),
-            **dict(zip(('actor_mismatch', 'actor_mismatch_shift'), actor_mismatch_summary(sums, loss_tokens))),
+            **dict(zip(('actor_mismatch', 'actor_mismatch_shift'), actor_mismatch_summary(sums, raw_target_tokens))),
             actor_overlap=actor_overlap(args) if not args.replay else None,
             learner_tokens_per_s=round(forward_tokens / max(1e-6, learner_seconds)),
             actor_generated_tokens=collector.generated, actor_episodes=collector.episodes,
@@ -6561,13 +6725,15 @@ def build_parser():
                         'or empty think blocks')
     t.add_argument('--reasoning-rl-sources', default='jolt,demos',
                    help='teacher trajectories: jolt (this run\'s JOLT+ teacher successes), demos (TeacherDemos)')
-    t.add_argument('--replay-corpus', action='append', default=None, metavar='NAME=PKL[,weight=W][,units=K]',
+    t.add_argument('--replay-corpus', action='append', default=None,
+                   metavar='NAME=PKL[,weight=W][,units=K][,think=context|train][,stratify=operator|none]',
                    help='a fixed corpus of per-call chains (exp0_sft format: operator rows from operator_rows.py merge, '
                         'whole-graph Neuralese episodes from sft_sources neuralese-graph) trained in every step as a '
                         'ratio-free cross-entropy term of weight W (default 0.05), K units per step (default 8; a unit '
                         'is the chains of one task key, consumers with their pass-through producer documents); '
                         'repeatable; held tasks are dropped; think=train keeps a target\'s leading empty think block as '
-                        'loss (default context: weight 0, ReplayCorpus)')
+                        'loss (default context: weight 0, ReplayCorpus); stratify=operator (default when >= 2 operator '
+                        'buckets exist) draws balanced round-robin units across operators, stratify=none opts out')
     t.add_argument('--operator-replay', action=argparse.BooleanOptionalAction, default=True,
                    help='include the default learned-compaction operator replay corpus (C8: ops/operators-v1/merged* '
                         'chains.pkl, whole-graph pass-through) automatically unless an explicit --replay-corpus '
@@ -6678,6 +6844,10 @@ def build_parser():
                    help='episode (default): each trained episode contributes A_i * (mean over its trained units of w * logp), '
                         'averaged over the step\'s episodes so sum(A_i)=0 cancels cleanly without length bias; token: legacy '
                         'one sum over all units / all units (1.7x negative length bias because failures are longer)')
+    t.add_argument('--include-masked-in-loss-denom', action='store_true', default=False,
+                   help='opt-out to legacy raw segment-length denominator in episode_units and loss_tokens (default False '
+                        'counts only active nonzero-weight tokens so masked teacher think / after_end tokens never dilute '
+                        'live GRPO or replay gradients)')
     t.add_argument('--no-aux-episode-unit-floor', dest='aux_episode_unit_floor', action='store_false',
                    help='disable flooring think-masked ratio-free auxiliary episodes (sd_teacher, replay) to the step\'s '
                         'mean student episode units under --loss-norm episode (without the floor, short action-only '

@@ -11,8 +11,11 @@ caller supplies ``exclude_tasks`` (held closures, the call's own task) and the e
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
+import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,7 +57,10 @@ class PerCallNeuralHKBCompiler:
 
     def __init__(self, engine, head: CompiledSiteHead, *, adapter_id: str, release_root: str | Path,
                  writer=None, scoped_kb=None, seed_kb=None, basis_module: LearnedBankBasis | None = None,
-                 native_query_projector=None):
+                 native_query_projector=None,
+                 max_cache_entries: int = 256,
+                 max_header_cache_entries: int = 128,
+                 cleanup_evicted_releases: bool = True):
         if (scoped_kb is not None or seed_kb is not None) and writer is None and native_query_projector is None:
             raise ValueError('retrieval needs either a writer or a native_query_projector for the experience KB')
         self.engine = engine
@@ -67,7 +73,91 @@ class PerCallNeuralHKBCompiler:
         self.scoped_kb = scoped_kb
         self.seed_kb = seed_kb
         self.basis_module = basis_module
-        self._cache: dict[str, dict] = {}
+        self.max_cache_entries = int(max_cache_entries)
+        self.max_header_cache_entries = int(max_header_cache_entries)
+        self.cleanup_evicted_releases = bool(cleanup_evicted_releases)
+        self._cache: OrderedDict[str, dict] = OrderedDict()
+        self._header_state_cache: OrderedDict[str, tuple[str, object]] = OrderedDict()
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._cache_evictions = 0
+        self._header_cache_hits = 0
+        self._header_cache_misses = 0
+        self._cold_compile_ms_total = 0.0
+        self._cold_compile_count = 0
+
+    def cache_stats(self) -> dict:
+        """Live cache/header-prefill counters for health telemetry and diagnostics."""
+        mean_cold_ms = (
+            round(self._cold_compile_ms_total / self._cold_compile_count, 3)
+            if self._cold_compile_count > 0 else 0.0
+        )
+        return {
+            'cache_hits': int(self._cache_hits),
+            'cache_misses': int(self._cache_misses),
+            'cache_evictions': int(self._cache_evictions),
+            'header_cache_hits': int(self._header_cache_hits),
+            'header_cache_misses': int(self._header_cache_misses),
+            'mean_cold_compile_ms': mean_cold_ms,
+            'active_cache_entries': len(self._cache),
+            'active_header_cache_entries': len(self._header_state_cache),
+            'max_cache_entries': int(self.max_cache_entries),
+            'max_header_cache_entries': int(self.max_header_cache_entries),
+        }
+
+    def _maybe_cleanup_release_dir(self, release_dir: str | Path | None) -> None:
+        if not release_dir:
+            return
+        try:
+            target = Path(release_dir).resolve()
+            root = self.release_root.resolve()
+        except OSError:
+            return
+        if target == root or root not in target.parents:
+            return
+        for live in self._cache.values():
+            live_dir = live.get('releaseDir')
+            if live_dir:
+                try:
+                    if Path(live_dir).resolve() == target:
+                        return
+                except OSError:
+                    continue
+        shutil.rmtree(target, ignore_errors=True)
+
+    def _get_or_init_header_state(
+        self,
+        *,
+        site_id: str,
+        header: str,
+        messages: list[dict],
+        tools: list[dict],
+        messages_sha: str,
+        tools_sha: str,
+    ) -> tuple[str, object]:
+        header_text_sha = hashlib.sha256(header.encode('utf-8')).hexdigest()
+        static_key = hashlib.sha256(json.dumps({
+            'site_id': site_id,
+            'header_text_sha': header_text_sha,
+            'messages_sha': messages_sha,
+            'tools_sha': tools_sha,
+            'base': self.engine.native_identity,
+        }, sort_keys=True).encode('utf-8')).hexdigest()
+        cached = self._header_state_cache.get(static_key)
+        if cached is not None:
+            self._header_state_cache.move_to_end(static_key)
+            self._header_cache_hits += 1
+            return cached
+        self._header_cache_misses += 1
+        state_id = init_header_state(self.engine, messages, tools, header)
+        init_block = self.engine.store.get_native_state(state_id).block
+        if self.max_header_cache_entries >= 0:
+            self._header_state_cache[static_key] = (state_id, init_block)
+            self._header_state_cache.move_to_end(static_key)
+            if self.max_header_cache_entries > 0:
+                while len(self._header_state_cache) > self.max_header_cache_entries:
+                    self._header_state_cache.popitem(last=False)
+        return state_id, init_block
 
     def _kb_generation(self):
         return None if self.scoped_kb is None else self.scoped_kb.provenance()['generation']
@@ -105,9 +195,20 @@ class PerCallNeuralHKBCompiler:
         key = provenance_key(site_id=req.site_id, header_sha=header_sha, compiler_sha=req.compiler_sha,
                              policy_sha=req.policy_sha)
         if not stochastic and key in self._cache:
+            self._cache.move_to_end(key)
+            self._cache_hits += 1
             return self._cache[key]
-        state_id = init_header_state(self.engine, req.messages, req.tools, req.header)
-        init_block = self.engine.store.get_native_state(state_id).block
+        if not stochastic:
+            self._cache_misses += 1
+        t_cold = time.perf_counter()
+        state_id, init_block = self._get_or_init_header_state(
+            site_id=req.site_id,
+            header=req.header,
+            messages=req.messages,
+            tools=req.tools,
+            messages_sha=messages_sha,
+            tools_sha=tools_sha,
+        )
         z_kb = k_kb = w_kb = kb_valid = log_sigma_kb = None
         kb_hits = 0
         variational_rollout: dict | None = None
@@ -301,6 +402,16 @@ class PerCallNeuralHKBCompiler:
         result['releaseDir'] = str(out_dir)
         if variational_rollout is not None:
             result['variationalRollout'] = variational_rollout
+        cold_ms = (time.perf_counter() - t_cold) * 1000.0
+        self._cold_compile_ms_total += cold_ms
+        self._cold_compile_count += 1
         if not stochastic:
             self._cache[key] = result
+            self._cache.move_to_end(key)
+            if self.max_cache_entries > 0:
+                while len(self._cache) > self.max_cache_entries:
+                    _evicted_key, evicted_res = self._cache.popitem(last=False)
+                    self._cache_evictions += 1
+                    if self.cleanup_evicted_releases:
+                        self._maybe_cleanup_release_dir(evicted_res.get('releaseDir'))
         return result

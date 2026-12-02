@@ -315,6 +315,40 @@ export class SiteSupportTraceBuffer {
   }
 }
 
+const jitSiteContexts = new WeakMap<object, SiteSupportTraceBuffer>();
+
+/** Internal accessor for a runtime's per-site JIT context/support-trace buffer. */
+export function jitContextStoreFor(runtimeObj: object, maxTraces?: number): SiteSupportTraceBuffer {
+  let store = jitSiteContexts.get(runtimeObj);
+  if (!store) {
+    store = new SiteSupportTraceBuffer(maxTraces);
+    jitSiteContexts.set(runtimeObj, store);
+  }
+  return store;
+}
+
+/** Internal non-creating lookup for a runtime's per-site JIT context buffer. */
+export function jitContextStorePeek(runtimeObj: object): SiteSupportTraceBuffer | undefined {
+  return jitSiteContexts.get(runtimeObj);
+}
+
+/**
+ * Record an externally verified (e.g. task-oracle-passed) execution trace summary into a runtime's
+ * per-site JIT `SiteSupportTraceBuffer`, making it available as `supportTraces` for subsequent calls
+ * at `siteId` under the default `'oracle_only'` policy.
+ */
+export function recordVerifiedJitSupport(
+  runtimeObj: object,
+  siteId: string,
+  summary: string,
+): void {
+  const maxTraces = (runtimeObj as { options?: { compiler?: { jit?: { maxSupportTraces?: number } } } })
+    ?.options?.compiler?.jit?.maxSupportTraces;
+  jitContextStoreFor(runtimeObj, maxTraces).recordSuccess(siteId, summary);
+}
+
+export type SupportTracePolicy = 'oracle_only' | 'typed_return';
+
 /** Crisp tier-selection policy (hot-path twin of `chooseTier.nl`). */
 export function chooseTierCrisp(stats: SiteStats, thresholds: TierThresholds = {}): JitTier {
   const primedMin = thresholds.primedMinCalls ?? 2;
@@ -533,6 +567,8 @@ export interface HttpJitCompilerOptions {
   includeCallContext?: boolean;
   /** Include recent verified same-site `supportTraces` on subsequent compiles (default: true; opt-out: false or `NATLANG_COMPILE_SITE_SUPPORT_TRACES=0`). */
   includeSupportTraces?: boolean;
+  /** Policy governing which completions enter `SiteSupportTraceBuffer`: `'oracle_only'` (default: only explicit `recordVerifiedJitSupport(...)` calls or calls passing runtime `ensures` postconditions) or `'typed_return'` (opt-in legacy auto-record of bare typed returns; env `NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT=1`). */
+  supportTracePolicy?: SupportTracePolicy;
   /** Max recent same-site trace summaries kept per site (default: 3, clamped to 1..8). */
   maxSupportTraces?: number;
   /** Max characters in live call-context `queryText` (default: 1024). */
@@ -553,6 +589,8 @@ export interface JitCompilerConfig {
   includeCallContext?: boolean;
   /** Include recent verified same-site `supportTraces` on subsequent compiles (default: true; opt-out: false or `NATLANG_COMPILE_SITE_SUPPORT_TRACES=0`). */
   includeSupportTraces?: boolean;
+  /** Policy governing which completions enter `SiteSupportTraceBuffer`: `'oracle_only'` (default) or `'typed_return'` (`NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT=1`). */
+  supportTracePolicy?: SupportTracePolicy;
   /** Max recent same-site trace summaries kept per site (default: 3, clamped to 1..8). */
   maxSupportTraces?: number;
   /** Max characters in live call-context `queryText` (default: 1024). */
@@ -598,6 +636,7 @@ export interface CompileSiteEnvConfig {
   sampleSeed?: number;
   includeCallContext?: boolean;
   includeSupportTraces?: boolean;
+  supportTracePolicy?: SupportTracePolicy;
 }
 
 function splitCsvEnv(raw: string | undefined): string[] | undefined {
@@ -621,6 +660,7 @@ function readProcessEnv(): Readonly<Record<string, string | undefined>> | undefi
 function parseCompileSiteContextEnv(env: Readonly<Record<string, string | undefined>>): {
   includeCallContext?: boolean;
   includeSupportTraces?: boolean;
+  supportTracePolicy?: SupportTracePolicy;
 } {
   const staticQuery = parseBoolEnv(env.NATLANG_COMPILE_SITE_STATIC_QUERY);
   const callContextEnv = parseBoolEnv(env.NATLANG_COMPILE_SITE_CALL_CONTEXT);
@@ -628,21 +668,27 @@ function parseCompileSiteContextEnv(env: Readonly<Record<string, string | undefi
     ? false
     : (staticQuery === false ? true : callContextEnv);
   const includeSupportTraces = parseBoolEnv(env.NATLANG_COMPILE_SITE_SUPPORT_TRACES);
+  const unverifiedSupport = parseBoolEnv(env.NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT);
+  const supportTracePolicy: SupportTracePolicy | undefined =
+    unverifiedSupport === true ? 'typed_return'
+    : (unverifiedSupport === false ? 'oracle_only' : undefined);
   return {
     ...(includeCallContext !== undefined ? { includeCallContext } : {}),
     ...(includeSupportTraces !== undefined ? { includeSupportTraces } : {}),
+    ...(supportTracePolicy !== undefined ? { supportTracePolicy } : {}),
   };
 }
 
 /** Resolve effective live call-context and support-trace flags from config + environment opt-outs. */
 export function resolveJitContextFlags(
-  jit: Pick<JitCompilerConfig, 'includeCallContext' | 'includeSupportTraces'>,
+  jit: Pick<JitCompilerConfig, 'includeCallContext' | 'includeSupportTraces' | 'supportTracePolicy'>,
   env?: Readonly<Record<string, string | undefined>>,
-): { includeCallContext: boolean; includeSupportTraces: boolean } {
+): { includeCallContext: boolean; includeSupportTraces: boolean; supportTracePolicy: SupportTracePolicy } {
   const envFlags = parseCompileSiteContextEnv(env ?? readProcessEnv() ?? {});
   return {
     includeCallContext: jit.includeCallContext ?? envFlags.includeCallContext ?? true,
     includeSupportTraces: jit.includeSupportTraces ?? envFlags.includeSupportTraces ?? true,
+    supportTracePolicy: jit.supportTracePolicy ?? envFlags.supportTracePolicy ?? 'oracle_only',
   };
 }
 
@@ -651,7 +697,8 @@ export function resolveJitContextFlags(
  * `NATLANG_COMPILE_SITE_SCOPES`, `NATLANG_COMPILE_SITE_EXCLUDE_TASKS`, `NATLANG_COMPILE_SITE_TIMEOUT_MS`,
  * `NATLANG_COMPILE_SITE_SAMPLE_VARIATIONAL`, `NATLANG_COMPILE_SITE_SAMPLE_RETRIEVAL`,
  * `NATLANG_COMPILE_SITE_RETRIEVAL_TEMPERATURE`, `NATLANG_COMPILE_SITE_SAMPLE_SEED`,
- * `NATLANG_COMPILE_SITE_STATIC_QUERY`, `NATLANG_COMPILE_SITE_SUPPORT_TRACES`).
+ * `NATLANG_COMPILE_SITE_STATIC_QUERY`, `NATLANG_COMPILE_SITE_SUPPORT_TRACES`,
+ * `NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT`).
  * Off by default when `NATLANG_COMPILE_SITE_URL` is unset/empty or `NATLANG_COMPILE_SITE=0|off|false`.
  */
 export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefined>>): CompileSiteEnvConfig | undefined {
@@ -686,6 +733,7 @@ export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefi
     ...(sampleSeed !== undefined ? { sampleSeed } : {}),
     ...(ctxFlags.includeCallContext !== undefined ? { includeCallContext: ctxFlags.includeCallContext } : {}),
     ...(ctxFlags.includeSupportTraces !== undefined ? { includeSupportTraces: ctxFlags.includeSupportTraces } : {}),
+    ...(ctxFlags.supportTracePolicy !== undefined ? { supportTracePolicy: ctxFlags.supportTracePolicy } : {}),
   };
 }
 
@@ -885,6 +933,7 @@ export async function createHttpJitConfig(
     ...(options.sampleSeed !== undefined ? { sampleSeed: options.sampleSeed } : {}),
     ...(options.includeCallContext !== undefined ? { includeCallContext: options.includeCallContext } : {}),
     ...(effectiveIncludeSupportTraces !== undefined ? { includeSupportTraces: effectiveIncludeSupportTraces } : {}),
+    ...(options.supportTracePolicy !== undefined ? { supportTracePolicy: options.supportTracePolicy } : {}),
     ...(options.maxSupportTraces !== undefined ? { maxSupportTraces: options.maxSupportTraces } : {}),
     ...(options.maxQueryChars !== undefined ? { maxQueryChars: options.maxQueryChars } : {}),
     compile,
@@ -930,6 +979,7 @@ export async function resolveHttpJitConfigFromEnv(
     ...(fromEnv?.sampleSeed !== undefined ? { sampleSeed: fromEnv.sampleSeed } : {}),
     ...(ctxEnv.includeCallContext !== undefined ? { includeCallContext: ctxEnv.includeCallContext } : {}),
     ...(ctxEnv.includeSupportTraces !== undefined ? { includeSupportTraces: ctxEnv.includeSupportTraces } : {}),
+    ...(ctxEnv.supportTracePolicy !== undefined ? { supportTracePolicy: ctxEnv.supportTracePolicy } : {}),
     ...rest,
   };
   if (explicitEndpoint) {
