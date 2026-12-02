@@ -934,7 +934,7 @@ def collect(args):
         if time.time() - last > 300:
             last = time.time()
             if actor is not None:
-                collect_actor_blocks(collector, work / 'actor', g.block_gc_grace)
+                collect_actor_blocks(collector, Path(getattr(g, 'actor_store', None) or work / 'actor'), g.block_gc_grace)
             log({'event': 'progress', 'groups_done': done, 'tasks_left': len(collector.order),
                  'running': collector.running, 'outstanding': collector.outstanding,
                  'dynamic': dict(collector.dynamic)})

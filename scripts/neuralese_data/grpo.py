@@ -4874,15 +4874,16 @@ def refuse_legacy_resume(resume_dir, state_root, source_sha):
 
 def actor_command(args, work, source_sha):
     """(command, url) of the run's SGLang actor: ``serve_native_checkpoint.py`` with the pinned held engine's serve args
-    (``engine.json`` beside the held manifest), its store under WORK/actor. Used by ``train`` and by
-    ``expert_iteration.py collect``."""
+    (``engine.json`` beside the held manifest), its store under ``--actor-store`` (default WORK/actor). Used by
+    ``train`` and by ``expert_iteration.py collect``."""
     engine = json.loads((Path(args.held_manifest).parent / 'engine.json').read_text())['serve_args']
-    store = Path(work) / 'actor'
+    store = Path(getattr(args, 'actor_store', None) or Path(work) / 'actor')
+    export_dir = Path(getattr(args, 'actor_export', None) or store / 'sglang-hf')
     store.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, str(HERE / 'serve_native_checkpoint.py'), '--store-dir', str(store),
                '--checkpoint', args.checkpoint, '--checkpoint-sha256', source_sha, '--base', args.base,
                '--port', str(args.actor_port), '--prompt-rendering', 'full', *engine,
-               '--hf-export-dir', str(store / 'sglang-hf'),
+               '--hf-export-dir', str(export_dir),
                *(['--sglang-memory-saver'] if args.actor_release else []),
                *(['--sglang-overlap-schedule'] if actor_overlap(args) else []), *args.actor_arg]
     return command, f'http://127.0.0.1:{args.actor_port}'
@@ -5056,7 +5057,8 @@ def train(args):
         if 'error' in actor_ready:
             raise actor_ready['error']
         args.actor = actor_ready['url']
-        args.actor_export = args.actor_export or str(work / 'actor' / 'sglang-hf')
+        actor_store = Path(getattr(args, 'actor_store', None) or work / 'actor')
+        args.actor_export = args.actor_export or str(actor_store / 'sglang-hf')
     log_line(log, {'event': 'actor ready', 'actor': args.actor, 'init_s': round(time.time() - t0, 1)})
     sglang_url = args.sglang or args.actor.rsplit(':', 1)[0] + ':' + str(int(args.actor.rsplit(':', 1)[1]) + 1000)
     weights_dir = Path('/dev/shm') / f'natlang-{args.unit_prefix}-actor-weights'   # owned by WeightSync

@@ -720,3 +720,35 @@ def test_decision_token_kl_anchors_the_chosen_options_shared_tokens():
     grad = token.grad.tolist()
     assert grad[0] == pytest.approx(0.) and grad[2] == pytest.approx(-0.05 * 10.95 * 0.5)   # descent raises <|im_end|>
     assert grad[1] == pytest.approx(0.05 * 0.1 * 0.5)
+
+
+def test_actor_command_honors_actor_store_and_export(tmp_path):
+    from types import SimpleNamespace
+    held_dir = tmp_path / 'held'
+    held_dir.mkdir()
+    (held_dir / 'engine.json').write_text(json.dumps({'serve_args': ['--foo', 'bar']}))
+    manifest = held_dir / 'manifest.json'
+    manifest.write_text('{}')
+    work = tmp_path / 'work'
+    nvme_store = tmp_path / 'nvme-actor'
+    args = SimpleNamespace(
+        held_manifest=str(manifest), checkpoint='/ckpt/c.pt', base='/base', actor_port=8460,
+        actor_store=str(nvme_store), actor_export=None, actor_release=False,
+        actor_overlap=False, no_actor_overlap=False, actor_arg=[],
+    )
+    cmd, url = grpo.actor_command(args, work, 'abc123')
+    assert url == 'http://127.0.0.1:8460'
+    assert cmd[cmd.index('--store-dir') + 1] == str(nvme_store)
+    assert cmd[cmd.index('--hf-export-dir') + 1] == str(nvme_store / 'sglang-hf')
+    assert nvme_store.is_dir()
+
+    custom_export = tmp_path / 'custom-hf'
+    args.actor_export = str(custom_export)
+    cmd2, _ = grpo.actor_command(args, work, 'abc123')
+    assert cmd2[cmd2.index('--hf-export-dir') + 1] == str(custom_export)
+
+    args.actor_store = None
+    args.actor_export = None
+    cmd3, _ = grpo.actor_command(args, work, 'abc123')
+    assert cmd3[cmd3.index('--store-dir') + 1] == str(work / 'actor')
+    assert cmd3[cmd3.index('--hf-export-dir') + 1] == str(work / 'actor' / 'sglang-hf')
