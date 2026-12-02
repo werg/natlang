@@ -464,7 +464,11 @@ def test_tinker_rl_loop_cli_validation_and_auto_launcher_wiring(tmp_path: Path):
 
         def do_GET(self):  # noqa: N802
             if self.path == '/v1/neuralese/info':
-                payload = json.dumps({'dialects': ['native-state/lfm3'], 'native_state': {'enabled': True, **IDENTITY}}).encode('utf-8')
+                payload = json.dumps({
+                    'dialects': ['native-state/lfm3'],
+                    'capabilities': ['chat', 'native.text-write'],
+                    'native_state': {'enabled': True, 'production': True, **IDENTITY},
+                }).encode('utf-8')
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))
@@ -544,3 +548,226 @@ def test_tinker_rl_loop_cli_validation_and_auto_launcher_wiring(tmp_path: Path):
     finally:
         ready_srv.shutdown()
         ready_srv.server_close()
+
+
+def test_grammar_write_text_closes_think_when_template_ends_with_trailing_newline(tmp_path: Path):
+    """[P1] #8: Templates ending in '<think>\\n' (last token is newline, not <think>) must still prepend </think>."""
+    state_id = 'nzs1_' + 'a' * 52
+    recorded_chat: list[dict] = []
+
+    class _NewlineThinkHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _json(self, code: int, obj: dict):
+            payload = json.dumps(obj).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get('Content-Length') or '0')
+            body = json.loads(self.rfile.read(length).decode('utf-8'))
+            if self.path == '/apply-template':
+                self._json(200, {'prompt': '<|im_start|>assistant\n<think>\n'})
+                return
+            if self.path == '/tokenize':
+                content = body['content']
+                mapping = {
+                    '<think>': [6],
+                    '</think>': [7],
+                    '<|im_start|>assistant\n<think>\n': [1, 6, 198],  # last token is newline (198), NOT 6!
+                }
+                self._json(200, {'tokens': mapping.get(content, [50, 51])})
+                return
+            if self.path == '/v1/chat/completions':
+                recorded_chat.append(body)
+                self._json(200, {
+                    'choices': [{'message': {'role': 'assistant', 'content': ''}}],
+                    'native_state': {'blocks': [{'id': state_id}]},
+                })
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv, url = _start_mock_server(_NewlineThinkHandler)
+    try:
+        info = {
+            'capabilities': ['chat'],
+            'native_state': {'enabled': True, 'production': True, 'role_marker_ids': [100, 101, 102, 103]},
+        }
+        res = mw._grammar_write_text(url, info, 'Check invariants.')
+        assert res == {'id': state_id}
+        assert len(recorded_chat) == 1
+        assert recorded_chat[0]['grammar'] == 'root ::= <[7]> <[100]> <[50]> <[51]> <[101]>'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_local_native_state_server_kills_process_group_and_readiness_checks_write_caps(tmp_path: Path):
+    """[P1] #9 + [P2] #12: LocalNativeStateServer uses start_new_session + killpg; readiness checks write capabilities;
+    validate_memetic_native_state_args checks memetic rows inside --librarian-tasks; proxy handles GET/PUT errors."""
+    import os
+    import time as _time
+
+    # 1. wait_for_native_state_ready rejects enabled=True without native.text-write or native_state.production
+    class _ReadOnlyHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == '/v1/neuralese/info':
+                payload = json.dumps({
+                    'dialects': ['native-state/lfm3'],
+                    'capabilities': ['chat', 'store.native-state'],
+                    'native_state': {'enabled': True, 'production': False, **IDENTITY},
+                }).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    ro_srv, ro_url = _start_mock_server(_ReadOnlyHandler)
+    try:
+        with pytest.raises(TimeoutError, match='missing enabled/write capability'):
+            trl.wait_for_native_state_ready(ro_url, None, timeout_s=0.35, poll_interval_s=0.05)
+    finally:
+        ro_srv.shutdown()
+        ro_srv.server_close()
+
+    # 2. LocalNativeStateServer spawns with start_new_session=True and kills child + grandchild via killpg
+    pid_file = tmp_path / 'grandchild.pid'
+    child_script = tmp_path / 'spawn_group.py'
+    child_script.write_text(
+        'import json, subprocess, sys, time\n'
+        'from http.server import BaseHTTPRequestHandler, HTTPServer\n'
+        'from pathlib import Path\n'
+        'port = int(sys.argv[1])\n'
+        'pid_path = Path(sys.argv[2])\n'
+        'gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+        'pid_path.write_text(str(gc.pid), encoding="utf-8")\n'
+        'class H(BaseHTTPRequestHandler):\n'
+        '    def log_message(self, *a): pass\n'
+        '    def do_GET(self):\n'
+        '        body = json.dumps({"capabilities": ["native.text-write"], "native_state": {"enabled": True, "production": True}}).encode()\n'
+        '        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)\n'
+        'HTTPServer(("127.0.0.1", port), H).serve_forever()\n',
+        encoding='utf-8',
+    )
+    free_port = trl.find_free_port()
+    srv = trl.LocalNativeStateServer(
+        [sys.executable, str(child_script), str(free_port), str(pid_file)],
+        port=free_port,
+        log_path=tmp_path / 'pg.log',
+        startup_timeout_s=15.0,
+    )
+    srv.start()
+    gc_pid = int(pid_file.read_text(encoding='utf-8').strip())
+    assert gc_pid > 0
+    srv.stop()
+    # Wait briefly for OS to reap grandchild after SIGTERM to the entire process group
+    deadline = _time.monotonic() + 5.0
+    gc_alive = True
+    while _time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            # Check zombie state on Linux (/proc/<pid>/stat)
+            stat_path = Path(f'/proc/{gc_pid}/stat')
+            if stat_path.is_file() and ') Z ' in stat_path.read_text(encoding='utf-8', errors='replace'):
+                gc_alive = False
+                break
+            _time.sleep(0.05)
+        except ProcessLookupError:
+            gc_alive = False
+            break
+    assert gc_alive is False, f'Grandchild PID {gc_pid} survived LocalNativeStateServer.stop()'
+
+    # 3. validate_memetic_native_state_args catches memetic rows in --librarian-tasks even without --include-memetic-tasks
+    lib_file = tmp_path / 'lib-with-memetic.jsonl'
+    lib_file.write_text(
+        json.dumps({'id': 'mem:1', 'semantics': {'world': {'kind': 'memetic', 'task': 'spec.json'}}}) + '\n',
+        encoding='utf-8',
+    )
+    args_lib_mem = trl.parse_args([
+        '--work', str(tmp_path),
+        '--rubric-mix', 'counterfactual_lift=1.0',
+        '--librarian-tasks', str(lib_file),
+    ])
+    with pytest.raises(ValueError, match='--librarian-tasks'):
+        trl.validate_memetic_native_state_args(args_lib_mem, {'counterfactual_lift': 1.0})
+
+    # 4. TinkerSamplingProxy do_GET / do_PUT catch internal errors and return HTTP 500 JSON cleanly
+    proxy = trl.TinkerSamplingProxy(None, None, None, native_state_endpoint='http://127.0.0.1:9')
+    proxy._proxy_native_state_request = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom-test'))  # type: ignore[method-assign]
+    proxy.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_get:
+            urllib.request.urlopen(f'http://127.0.0.1:{proxy.port}/v1/neuralese/info', timeout=5)
+        assert exc_get.value.code == 500
+        assert 'boom-test' in exc_get.value.read().decode('utf-8')
+
+        put_req = urllib.request.Request(
+            f'http://127.0.0.1:{proxy.port}/v1/neuralese/native-states/nzs1_' + 'a' * 52,
+            data=b'abc',
+            headers={'Content-Type': 'application/octet-stream'},
+            method='PUT',
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_put:
+            urllib.request.urlopen(put_req, timeout=5)
+        assert exc_put.value.code == 500
+        assert 'boom-test' in exc_put.value.read().decode('utf-8')
+    finally:
+        proxy.stop()
+
+    # 5. SIGTERM during main() raises SystemExit(143) and cleanly calls local_native_server.stop()
+    stopped: list[str] = []
+
+    class _SigtermServer:
+        endpoint = 'http://127.0.0.1:9999'
+
+        def stop(self):
+            stopped.append('stopped')
+
+    import signal as _signal
+
+    orig_launch = trl.launch_local_native_state_server_from_args
+    orig_load_key = trl.load_tinker_api_key
+    orig_load_q = trl.load_rl_task_queue
+    try:
+        trl.load_tinker_api_key = lambda *_a, **_kw: 'test-key'  # type: ignore[assignment]
+        trl.load_rl_task_queue = lambda *_a, **_kw: ([{'id': 't1', 'family': 'demo', 'semantics': {}}], frozenset())  # type: ignore[assignment]
+
+        def _launch_and_sigterm(*_a, **_kw):
+            # Trigger SIGTERM right after returning? Better: raise SIGTERM inside ServiceClient after server is set!
+            return _SigtermServer()
+
+        trl.launch_local_native_state_server_from_args = _launch_and_sigterm  # type: ignore[assignment]
+
+        class _SigtermTinker:
+            def ServiceClient(self):  # noqa: N802
+                os.kill(os.getpid(), _signal.SIGTERM)
+                raise AssertionError('unreachable')
+
+        old_tinker = sys.modules.get('tinker')
+        sys.modules['tinker'] = _SigtermTinker()  # type: ignore[assignment]
+        try:
+            with pytest.raises(SystemExit) as exc_sys:
+                trl.main(['--work', str(tmp_path / 'sigterm-work')])
+            assert exc_sys.value.code == 143
+            assert stopped == ['stopped']
+        finally:
+            if old_tinker is None:
+                sys.modules.pop('tinker', None)
+            else:
+                sys.modules['tinker'] = old_tinker
+    finally:
+        trl.launch_local_native_state_server_from_args = orig_launch  # type: ignore[assignment]
+        trl.load_tinker_api_key = orig_load_key  # type: ignore[assignment]
+        trl.load_rl_task_queue = orig_load_q  # type: ignore[assignment]

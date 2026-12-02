@@ -11,6 +11,7 @@ import { archiveNeuraleseReplyArtifacts, requestNativeStateIds, restoreNativeSta
   type NativeStateEngineStore } from '../model/neuralese-server.js';
 import { decodeNativeState, encodeNativeStateWire, nativeStateBlockMeta, type NativeArtifactSource,
   type NativeStateArtifact, type NeuraleseBlockMeta, type NeuralesePort, type NeuraleseStore } from '../native/neuralese-store.js';
+import { hexDigest } from '../native/hash.js';
 import type { NeuraleseRuntimeOptions } from '../native/neuralese.js';
 import type { CapturedCall, NativeCapture } from '../native/operator-frames.js';
 import { opfsWarmStateStore, pageWarmOpenings, warmTag, type PageWarmOpening, type WarmSlotEngine, type WarmStateStore } from './warm-openings.js';
@@ -24,6 +25,16 @@ type LoadParams = { n_ctx: number; n_parallel: number; n_gpu_layers?: number; n_
   native_states?: { blob: Blob }[];
   progressCallback?: (progress: { loaded: number; total: number }) => void;
   signal?: AbortSignal };
+/** Result shape returned by vendored wllama's `writeTextNativeState` / `captureNativeState` (`wllama@ce017b62c+`). */
+export type BrowserProducedNativeStateResult = {
+  id: string;
+  state: Uint8Array;
+  meta?: Record<string, unknown>;
+  source_text?: string;
+  source_text_sha256?: string;
+  source_capture?: Record<string, unknown>;
+};
+
 /** The subset needed by natlang; applications may inject a preloaded Wllama instance. */
 export type BrowserInferenceEngine = {
   isSupportWebGPU(): boolean;
@@ -49,9 +60,9 @@ export type BrowserInferenceEngine = {
   /** Engine capability and native-state descriptor (`GET /v1/neuralese/info` equivalent). */
   getNeuraleseInfo?(): Promise<Record<string, unknown>>;
   /** Direct forced native-state text write (`POST /v1/neuralese/native-states/write-text` equivalent). */
-  writeTextNativeState?(request: Record<string, unknown>): Promise<{ id: string; state: Uint8Array; meta: Record<string, unknown> }>;
+  writeTextNativeState?(request: Record<string, unknown>): Promise<BrowserProducedNativeStateResult>;
   /** Direct in-context reply capture (`POST /v1/neuralese/native-states/capture` equivalent). */
-  captureNativeState?(request: Record<string, unknown>): Promise<{ id: string; state: Uint8Array; meta: Record<string, unknown> }>;
+  captureNativeState?(request: Record<string, unknown>): Promise<BrowserProducedNativeStateResult>;
   /** Feature detection of the vendored wllama build (ts-host/vendor/wllama). `slotState`: the slot save/restore calls of
    * `WarmSlotEngine` (browser/warm-openings.ts) and `id_slot` on completions; `nativeStateStore`: `putNativeState` and
    * `getNativeState`; `nativeStateWrite`: `writeTextNativeState` and `captureNativeState`; `neuraleseInfo`: `getNeuraleseInfo`. */
@@ -359,7 +370,7 @@ export class BrowserLocalModel {
   /** Verify and archive a native state produced directly by `writeTextNativeState` / `captureNativeState`. */
   private async archiveProducedNativeState(
     store: NeuraleseStore,
-    result: { id: string; state: Uint8Array; meta?: Record<string, unknown> },
+    result: BrowserProducedNativeStateResult,
     extra: { type?: string; producer?: Record<string, unknown> } = {},
   ): Promise<NeuraleseBlockMeta> {
     if (typeof result?.id !== 'string' || !/^nzs1_[a-z2-7]{52}$/.test(result.id))
@@ -378,8 +389,16 @@ export class BrowserLocalModel {
     this.nativeStates.add(artifact.id);
     const baseMeta = nativeStateBlockMeta(artifact);
     const rawMeta = result.meta && typeof result.meta === 'object' ? result.meta : {};
-    const sourceCapture = rawMeta.source_capture as Record<string, unknown> | undefined;
-    const sourceTextSha = typeof rawMeta.source_text_sha256 === 'string' ? rawMeta.source_text_sha256 : undefined;
+    const rawSourceCapture = result.source_capture ?? rawMeta.source_capture;
+    const sourceCapture = rawSourceCapture && typeof rawSourceCapture === 'object'
+      ? rawSourceCapture as Record<string, unknown>
+      : undefined;
+    const rawSourceText = result.source_text ?? rawMeta.source_text;
+    const sourceText = typeof rawSourceText === 'string' ? rawSourceText : undefined;
+    const rawSourceTextSha = result.source_text_sha256 ?? rawMeta.source_text_sha256;
+    const sourceTextSha = typeof rawSourceTextSha === 'string'
+      ? rawSourceTextSha
+      : (sourceText !== undefined ? hexDigest(sourceText) : undefined);
     return {
       ...baseMeta,
       ...(typeof extra.type === 'string' ? { type: extra.type } : {}),
@@ -388,6 +407,7 @@ export class BrowserLocalModel {
         ...(extra.producer ?? {}),
         ...(sourceCapture ? { native_source_capture: sourceCapture } : {}),
         ...(sourceTextSha ? { source_text_sha256: sourceTextSha } : {}),
+        ...(sourceText !== undefined ? { source_text: sourceText } : {}),
       },
     };
   }
@@ -416,6 +436,39 @@ export class BrowserLocalModel {
     const canEngineStore = !!(this.engine.putNativeState && this.engine.getNativeState);
     const writeCap = this.engine.capabilities?.nativeStateWrite !== false;
 
+    const populateCallContext = async (
+      body: Record<string, unknown>,
+      ctx: {
+        promptSegments?: CapturedCall['promptSegments'];
+        prompt?: number[];
+        reply?: number[];
+        messages?: unknown[];
+        tools?: unknown[];
+        chat_template_kwargs?: Record<string, unknown>;
+      } | undefined,
+      includeEmptyReplyWithTokens: boolean,
+    ): Promise<void> => {
+      if (!ctx) return;
+      if (ctx.promptSegments?.length) {
+        await this.restoreStateIds(ctx.promptSegments
+          .filter((seg): seg is { kind: 'native_state'; id: string } => seg.kind === 'native_state')
+          .map(seg => seg.id));
+        body.prompt_segments = ctx.promptSegments;
+        if (ctx.reply?.length || includeEmptyReplyWithTokens) body.reply_token_ids = ctx.reply ?? [];
+      } else if (ctx.prompt?.length) {
+        body.prompt_token_ids = ctx.prompt;
+        if (ctx.reply?.length || includeEmptyReplyWithTokens) body.reply_token_ids = ctx.reply ?? [];
+      } else if (ctx.reply?.length) {
+        body.reply_token_ids = ctx.reply;
+      }
+      if (ctx.messages?.length) {
+        await this.restoreStates(ctx.messages);
+        body.messages = chatMessages(nativeStateMessages(ctx.messages, this.nativeStates));
+        if (ctx.tools?.length) body.tools = ctx.tools;
+      }
+      if (ctx.chat_template_kwargs) body.chat_template_kwargs = ctx.chat_template_kwargs;
+    };
+
     const port: NeuralesePort | undefined = canArchive && canEngineStore && writeCap &&
       typeof this.engine.writeTextNativeState === 'function'
       ? {
@@ -426,21 +479,7 @@ export class BrowserLocalModel {
             const { context, ...rest } = extra;
             return this.queued(async () => {
               const body: Record<string, unknown> = { text, ...rest };
-              if (context?.promptSegments?.length) {
-                await this.restoreStateIds(context.promptSegments
-                  .filter((seg): seg is { kind: 'native_state'; id: string } => seg.kind === 'native_state')
-                  .map(seg => seg.id));
-                body.prompt_segments = context.promptSegments;
-                body.reply_token_ids = context.reply ?? [];
-              } else if (context?.prompt?.length) {
-                body.prompt_token_ids = context.prompt;
-                body.reply_token_ids = context.reply ?? [];
-              } else if (context?.messages?.length) {
-                await this.restoreStates(context.messages);
-                body.messages = chatMessages(nativeStateMessages(context.messages, this.nativeStates));
-                if (context.tools?.length) body.tools = context.tools;
-                if (context.chat_template_kwargs) body.chat_template_kwargs = context.chat_template_kwargs;
-              }
+              await populateCallContext(body, context, true);
               const result = await this.engine.writeTextNativeState!(body);
               return this.archiveProducedNativeState(store, result, { type: extra.type, producer: extra.producer });
             });
@@ -449,31 +488,29 @@ export class BrowserLocalModel {
       : undefined;
 
     const capture: NativeCapture | undefined = canArchive && canEngineStore && writeCap &&
-      typeof this.engine.captureNativeState === 'function'
+      (typeof this.engine.captureNativeState === 'function' || typeof this.engine.writeTextNativeState === 'function')
       ? async (call: CapturedCall, extra = {}) => {
           if (!this.loaded) throw new Error('load a local GGUF model before capturing native state');
+          if (call.write !== undefined) {
+            if (typeof this.engine.writeTextNativeState !== 'function')
+              throw new Error('neuralese-native-text-write-unavailable: in-page engine lacks writeTextNativeState');
+            return this.queued(async () => {
+              const body: Record<string, unknown> = { text: call.write, ...extra };
+              await populateCallContext(body, call, true);
+              const result = await this.engine.writeTextNativeState!(body);
+              return this.archiveProducedNativeState(store, result, { type: extra.type });
+            });
+          }
+          if (typeof this.engine.captureNativeState !== 'function')
+            throw new Error('neuralese-native-capture-unavailable: in-page engine lacks captureNativeState');
           if (!(call.promptSegments?.length || call.prompt?.length || call.messages?.length))
             throw new Error('neuralese-native-capture: capture needs the call\'s prompt ids, prompt segments, or messages');
           return this.queued(async () => {
             const body: Record<string, unknown> = { ...extra };
-            if (call.promptSegments?.length) {
-              await this.restoreStateIds(call.promptSegments
-                .filter((seg): seg is { kind: 'native_state'; id: string } => seg.kind === 'native_state')
-                .map(seg => seg.id));
-              body.prompt_segments = call.promptSegments;
-            } else if (call.prompt?.length) {
-              body.prompt_token_ids = call.prompt;
-            } else if (call.messages?.length) {
-              await this.restoreStates(call.messages);
-              body.messages = chatMessages(nativeStateMessages(call.messages, this.nativeStates));
-              if (call.tools?.length) body.tools = call.tools;
-            }
-            if (call.reply?.length) body.reply_token_ids = call.reply;
+            await populateCallContext(body, call, false);
             if (call.text !== undefined) body.text = call.text;
             if (call.reasoning !== undefined) body.reasoning = call.reasoning;
             if (call.select !== undefined) body.select = call.select;
-            if (call.write !== undefined) body.write = call.write;
-            if (call.chat_template_kwargs) body.chat_template_kwargs = call.chat_template_kwargs;
             const result = await this.engine.captureNativeState!(body);
             return this.archiveProducedNativeState(store, result, { type: extra.type });
           });

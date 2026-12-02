@@ -649,7 +649,10 @@ test('in-page neuraleseRuntime binds port and capture via writeTextNativeState /
       return {
         id: written.id,
         state: written.wire,
-        meta: { id: written.id, source_text_sha256: 'deadbeef', source_capture: { payload_start: 1, payload_stop: 4, segments: [] } },
+        meta: { id: written.id },
+        source_text: String(request.text ?? 'browser guidance text'),
+        source_text_sha256: 'deadbeef',
+        source_capture: { payload_start: 1, payload_stop: 4, segments: [] },
       };
     },
     async captureNativeState(request) {
@@ -657,7 +660,10 @@ test('in-page neuraleseRuntime binds port and capture via writeTextNativeState /
       return {
         id: captured.id,
         state: captured.wire,
-        meta: { id: captured.id, source_text_sha256: 'cafebabe', source_capture: { payload_start: 2, payload_stop: 5, segments: [] } },
+        meta: { id: captured.id },
+        source_text: 'browser compacted summary',
+        source_text_sha256: 'cafebabe',
+        source_capture: { payload_start: 2, payload_stop: 5, segments: [] },
       };
     },
   };
@@ -684,6 +690,8 @@ test('in-page neuraleseRuntime binds port and capture via writeTextNativeState /
     assert.equal(writeMeta.id, written.id);
     assert.equal(writeMeta.type, 'Neuralese<ProgramGuidance>');
     assert.equal(writeMeta.producer.source_text_sha256, 'deadbeef');
+    assert.equal(writeMeta.producer.source_text, 'browser guidance text');
+    assert.deepEqual(writeMeta.producer.native_source_capture, { payload_start: 1, payload_stop: 4, segments: [] });
     assert.deepEqual(await store.getNativeStateWire(written.id), written.wire);
     assert.deepEqual(writeRequests[0].prompt_token_ids, [1, 2]);
     assert.deepEqual(writeRequests[0].reply_token_ids, [3]);
@@ -695,10 +703,58 @@ test('in-page neuraleseRuntime binds port and capture via writeTextNativeState /
     assert.equal(captureMeta.id, captured.id);
     assert.equal(captureMeta.type, 'Neuralese<string>');
     assert.equal(captureMeta.producer.source_text_sha256, 'cafebabe');
+    assert.equal(captureMeta.producer.source_text, 'browser compacted summary');
+    assert.deepEqual(captureMeta.producer.native_source_capture, { payload_start: 2, payload_stop: 5, segments: [] });
     assert.deepEqual(await store.getNativeStateWire(captured.id), captured.wire);
     assert.deepEqual(captureRequests[0].prompt_token_ids, [10, 11]);
     assert.deepEqual(captureRequests[0].reply_token_ids, [12, 13]);
     assert.equal(captureRequests[0].select, 'summary');
+    assert.deepEqual(captureRequests[0].messages, [{ role: 'user', content: 'long' }]);
+
+    // [P0] #3a: capture() with call.write dispatches to writeTextNativeState (NOT captureNativeState)
+    const writeViaCaptureMeta = await runtimeOpts.capture(
+      {
+        messages: [{ role: 'user', content: 'context' }],
+        tools: [{ type: 'function', function: { name: 'eval', parameters: { type: 'object' } } }],
+        prompt: [20, 21],
+        reply: [22],
+        write: 'forced text via capture',
+        chat_template_kwargs: { enable_thinking: false },
+      },
+      { type: 'Neuralese<string>' },
+    );
+    assert.equal(writeViaCaptureMeta.id, written.id);
+    assert.equal(writeRequests.length, 2);
+    assert.equal(captureRequests.length, 1);
+    assert.equal(writeRequests[1].text, 'forced text via capture');
+    assert.equal(writeRequests[1].type, 'Neuralese<string>');
+    assert.deepEqual(writeRequests[1].prompt_token_ids, [20, 21]);
+    assert.deepEqual(writeRequests[1].reply_token_ids, [22]);
+    assert.deepEqual(writeRequests[1].messages, [{ role: 'user', content: 'context' }]);
+    assert.equal(writeRequests[1].tools.length, 1);
+    assert.deepEqual(writeRequests[1].chat_template_kwargs, { enable_thinking: false });
+
+    // [P0] #3b: capture() without token IDs passes messages/tools/text/reasoning/select/chat_template_kwargs cleanly
+    const msgOnlyCaptureMeta = await runtimeOpts.capture(
+      {
+        messages: [{ role: 'user', content: 'summarize this' }],
+        tools: [{ type: 'function', function: { name: 'eval', parameters: { type: 'object' } } }],
+        text: 'concise summary',
+        reasoning: 'internal thought',
+        select: 'concise',
+        chat_template_kwargs: { enable_thinking: false },
+      },
+      { type: 'Neuralese<string>' },
+    );
+    assert.equal(msgOnlyCaptureMeta.id, captured.id);
+    assert.equal(captureRequests.length, 2);
+    assert.equal(captureRequests[1].prompt_token_ids, undefined);
+    assert.deepEqual(captureRequests[1].messages, [{ role: 'user', content: 'summarize this' }]);
+    assert.equal(captureRequests[1].tools.length, 1);
+    assert.equal(captureRequests[1].text, 'concise summary');
+    assert.equal(captureRequests[1].reasoning, 'internal thought');
+    assert.equal(captureRequests[1].select, 'concise');
+    assert.deepEqual(captureRequests[1].chat_template_kwargs, { enable_thinking: false });
   } finally { await model.close(); }
 
   // Graceful degradation on older vendored wllama builds without writeTextNativeState / captureNativeState

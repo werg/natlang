@@ -808,6 +808,8 @@ def test_memetic_task_row_binding_and_fail_fast_without_native_endpoint(tmp_path
     assert trl.is_memetic_world_task(mem_row)
 
     # Binding rewrites memetic-spec.json inside gdir with exact sha256 and non-null paths
+    # Even when world['case_seconds'] is huge (7200), bind_layout MUST size eval.case_seconds strictly inside case_seconds!
+    mem_row['semantics']['world']['case_seconds'] = 7200
     gdir = tmp_path / 'g1'
     gdir.mkdir()
     cfg = gdir / 'chat-config.json'
@@ -823,6 +825,9 @@ def test_memetic_task_row_binding_and_fail_fast_without_native_endpoint(tmp_path
     assert spec_data['endpoint'] == 'http://127.0.0.1:8123'
     assert spec_data['runtime'].endswith('ts-host')
     assert spec_data['sampling_config'] == str(cfg)
+    assert spec_data['layout'] == 'staged'
+    # 360 // (evaluations=2 + 3) == 72 (strictly inside 360, NOT 7200 // 5 == 1440!)
+    assert spec_data['eval']['case_seconds'] == 72
     assert len(bound['semantics']['world']['spec_sha256']) == 64
 
     # Missing native-state endpoint fails fast instead of silently crashing every episode at 0 turns
@@ -910,28 +915,41 @@ def test_run_task_group_clears_stale_group_dir_on_resume(tmp_path: Path, monkeyp
     assert len(turns) == 1 and len(eps) == 1 and eps[0]['passed']
 
 
-def test_proxy_sample_timeout_cancels_underlying_future_and_returns_504(monkeypatch):
-    """Hung Tinker sample() futures must time out, cancel their inner future, and return HTTP 504 cleanly."""
+def test_proxy_sample_timeout_uses_future_result_without_deprecated_cancel_and_returns_504(monkeypatch):
+    """Hung Tinker APIFuture must time out via fut.future().result(timeout=...) without calling deprecated fut.cancel()."""
     import urllib.error
     import urllib.request
+    import warnings
 
-    cancelled = []
+    events = []
 
-    class _InnerFuture:
-        def cancel(self):
-            cancelled.append('inner')
-            return True
-
-    class _HungFuture:
-        future = _InnerFuture()
-
+    class _StdConcurrentFuture:
         def result(self, timeout=None):
+            events.append(('future_result', timeout))
             assert timeout == pytest.approx(0.05)
             raise TimeoutError('simulated remote sampler hang')
 
+        def cancel(self):
+            events.append(('inner_cancel', None))
+            return True
+
+    class _TinkerStyleAPIFuture:
+        def future(self):
+            events.append(('future_getter', None))
+            return _StdConcurrentFuture()
+
+        def result(self, timeout=None):
+            events.append(('direct_result', timeout))
+            raise TimeoutError('should use future().result')
+
+        def cancel(self):
+            warnings.warn('DEPRECATED: .cancel()', FutureWarning)
+            events.append(('deprecated_cancel', None))
+            return True
+
     class _HungClient:
         def sample(self, *args, **kwargs):
-            return _HungFuture()
+            return _TinkerStyleAPIFuture()
 
     class _TinyTok:
         def decode(self, ids, skip_special_tokens=False):
@@ -961,13 +979,140 @@ def test_proxy_sample_timeout_cancels_underlying_future_and_returns_504(monkeypa
             headers={'Content-Type': 'application/json'},
             method='POST',
         )
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(req, timeout=5.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=5.0)
         assert exc_info.value.code == 504
-        assert cancelled == ['inner']
+        assert events == [('future_getter', None), ('future_result', 0.05)]
+        assert not any(issubclass(w.category, FutureWarning) for w in caught)
         assert proxy.pop_captures('ep-hang') == []
     finally:
         proxy.stop()
+
+
+def test_proxy_caps_max_tokens_by_default_with_opt_out_and_zero_retries_on_timeout(tmp_path: Path, monkeypatch):
+    """Client max_tokens=15000 must be capped to default_max_tokens by default (opt-out --no-cap-max-tokens),
+    and run_task_group must set request_retries=0 when sample_timeout_s > 0."""
+    seen_max_tokens: list[int] = []
+
+    class _CapClient:
+        def sample(self, _mi, *, num_samples, sampling_params):
+            seen_max_tokens.append(int(sampling_params.max_tokens))
+            return _FakeFuture(SimpleNamespace(sequences=[SimpleNamespace(tokens=[5], logprobs=[-0.1])]))
+
+    monkeypatch.setattr(
+        trl,
+        'render_oai_request_to_inkling',
+        lambda messages, tools, renderer: (SimpleNamespace(), [1, 2, 3], SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        trl,
+        'parse_inkling_tokens_to_oai_message',
+        lambda *_a, **_kw: {'role': 'assistant', 'content': 'ok'},
+    )
+
+    # Default capped: request max_tokens=15000 -> capped to default_max_tokens=4096
+    proxy_capped = trl.TinkerSamplingProxy(_CapClient(), SimpleNamespace(stop=lambda: []), object(), default_max_tokens=4096)
+    proxy_capped._handle_chat_completion('e1', {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 15000})
+    proxy_capped._handle_chat_completion('e2', {'messages': [{'role': 'user', 'content': 'hi'}], 'max_completion_tokens': 15000})
+    proxy_capped._handle_chat_completion('e3', {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1024})
+    assert seen_max_tokens == [4096, 4096, 1024]
+
+    # Opt-out (--no-cap-max-tokens / cap_max_tokens=False): honors 15000 (still clamped to avail)
+    seen_max_tokens.clear()
+    proxy_uncapped = trl.TinkerSamplingProxy(
+        _CapClient(), SimpleNamespace(stop=lambda: []), object(), default_max_tokens=4096, cap_max_tokens=False,
+    )
+    proxy_uncapped._handle_chat_completion('e4', {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 15000})
+    assert seen_max_tokens == [15000]
+    assert trl.parse_args(['--work', str(tmp_path)]).no_cap_max_tokens is False
+    assert trl.parse_args(['--work', str(tmp_path), '--no-cap-max-tokens']).no_cap_max_tokens is True
+
+    # run_task_group sets request_retries=0 when sample_timeout_s > 0 AND pre-runs memetic_workspace prepare once!
+    from natlang_neuralese.rl import task_rollouts
+
+    raw_spec = tmp_path / 'staged-spec.json'
+    raw_spec.write_text(json.dumps({
+        'schema': 'natlang.memetic-episode/1',
+        'program': {'id': 'prog-staged'},
+        'out': None, 'endpoint': None, 'runtime': None, 'sampling_config': None,
+        'budget': {'evaluations': 2},
+        'eval': {'samples': 2, 'case_seconds': 600, 'max_model_requests': 10, 'max_turns': 10, 'seed_base': 1},
+    }), encoding='utf-8')
+    mem_row = {
+        'id': 'memetic:staged-prep',
+        'family': 'memetic_improve',
+        'semantics': {'world': {'kind': 'memetic', 'task': str(raw_spec), 'case_seconds': 7200}},
+    }
+
+    def _fake_prepare(ns):
+        out = Path(ns.out)
+        q = [
+            {'key': 's7-task-000-00', 'sample': 0, 'index': 0},
+            {'key': 's7-task-000-01', 'sample': 1, 'index': 0},
+        ]
+        (out / 'queue.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in q), encoding='utf-8')
+        return {}
+
+    def _fake_score(gdir, out_path, **_kw):
+        Path(out_path).write_text(
+            '\n'.join(json.dumps({'sample': i, 'outcome': 'task_success', 'reward': 1.0}) for i in (0, 1)) + '\n',
+            encoding='utf-8',
+        )
+
+    subproc_cmds: list[list[str]] = []
+    seen_retries: list[int] = []
+
+    def _fake_subproc_run(cmd, **_kw):
+        subproc_cmds.append(list(cmd))
+        if any('run_bonsai_queue.py' in str(c) for c in cmd):
+            q_entry = json.loads(Path(cmd[2]).read_text(encoding='utf-8').splitlines()[0])
+            seen_retries.append(int(q_entry['request_retries']))
+        return SimpleNamespace(returncode=0)
+
+    class _TimedProxy:
+        port = 12349
+        worker_endpoint = None
+        native_state_endpoint = 'http://127.0.0.1:8088'
+        sample_timeout_s = 120.0
+
+        def configure_episode(self, *_a, **_kw):
+            pass
+
+        def get_sampling_client(self):
+            return None, 'fake-model'
+
+        def episode_url(self, ep_key):
+            return f'http://127.0.0.1:{self.port}/ep/{ep_key}/v1/chat/completions'
+
+        def pop_episode_captures(self, _ep_key):
+            return ([{
+                'turn_index': 0, 'messages': [{'role': 'user', 'content': 'hi'}],
+                'assistant_message': {'role': 'assistant', 'content': 'ok'},
+                'prompt_ids': [1], 'completion_ids': [2], 'sampling_logprobs': [-0.1],
+                'prompt_tokens': 1, 'completion_tokens': 1, 'truncated': False,
+            }], [])
+
+    monkeypatch.setattr(task_rollouts, 'prepare', _fake_prepare)
+    monkeypatch.setattr(task_rollouts, 'score', _fake_score)
+    monkeypatch.setattr(trl.subprocess, 'run', _fake_subproc_run)
+
+    trl.run_task_group(
+        mem_row,
+        group_id='s0001-t00',
+        group_size=2,
+        work_dir=tmp_path,
+        proxy=_TimedProxy(),  # type: ignore[arg-type]
+        step=1,
+        rubric_kind='counterfactual_lift',
+        case_seconds=360,
+    )
+    # First subprocess MUST be memetic_workspace prepare (once), followed by 2 parallel supervisor episodes!
+    assert len(subproc_cmds) == 3
+    assert 'natlang_neuralese.rl.memetic_workspace' in subproc_cmds[0] and 'prepare' in subproc_cmds[0]
+    assert all('run_bonsai_queue.py' in str(c[1]) for c in subproc_cmds[1:])
+    assert seen_retries == [0, 0]
 
 
 

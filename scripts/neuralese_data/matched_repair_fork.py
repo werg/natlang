@@ -594,7 +594,13 @@ def run_matched_counterfactual(
     for arm in (arm0, arm1, arm2):
         if arm.metadata.get('prefix_replay_mismatch'):
             arm.available = False
-    arm2.available = arm2.available and arm2.repair_turn is not None
+            arm.outcome = 'prefix_replay_mismatch'
+    if arm2.repair_turn is None:
+        arm2.available = False
+        if arm2.metadata.get('prefix_replay_mismatch'):
+            arm2.outcome = 'prefix_replay_mismatch'
+        elif arm2.outcome != 'infrastructure_error':
+            arm2.outcome = 'missing_repair_turn'
 
     # Strictly verified counterfactual improvement: oracle_reward_2 > oracle_reward_0
     r0 = 0.0 if arm0.timed_out else float(arm0.oracle_reward)
@@ -950,11 +956,39 @@ def run_matched_repair_pipeline(
 
 
 _TEMP_PATH_RE = re.compile(r'/(?:tmp|var/tmp)/[A-Za-z0-9_./-]+')
+_ARM_WORKDIR_RE = re.compile(r'(?:/[A-Za-z0-9_.-]+)*/(?:continue_local|retrieve_kb|escalate_inkling)_[0-9a-f]{8,16}')
+_UUID_RE = re.compile(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b')
 
 
 def _norm_prefix_text(text: str) -> str:
     s = _TEMP_PATH_RE.sub('<TMP>', str(text or ''))
+    s = _ARM_WORKDIR_RE.sub('<WORKDIR>', s)
+    s = _UUID_RE.sub('<UUID>', s)
     return ' '.join(s.split())
+
+
+def _norm_json_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return _norm_prefix_text(val)
+    if isinstance(val, list):
+        return [_norm_json_value(v) for v in val]
+    if isinstance(val, dict):
+        return {str(k): _norm_json_value(v) for k, v in val.items()}
+    return val
+
+
+def _canon_tool_args(raw: Any) -> str:
+    """Canonicalize JSON tool_calls[].function.arguments so formatting/key-order/workdir diffs do not false-mismatch."""
+    if isinstance(raw, (dict, list)):
+        return json.dumps(_norm_json_value(raw), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    s = str(raw or '').strip()
+    if not s:
+        return ''
+    try:
+        parsed = json.loads(s)
+    except Exception:
+        return _norm_prefix_text(s)
+    return json.dumps(_norm_json_value(parsed), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
 def _inject_kb_lesson_into_messages(
@@ -970,9 +1004,13 @@ def _inject_kb_lesson_into_messages(
     if copied and str(copied[0].get('role') or '') == 'system':
         existing = copied[0].get('content')
         if isinstance(existing, str):
+            if note in existing:
+                return copied
             copied[0]['content'] = f'{existing}\n\n{note}' if existing.strip() else note
             return copied
         if isinstance(existing, list):
+            if any(isinstance(p, Mapping) and note in str(p.get('text') or '') for p in existing):
+                return copied
             copied[0]['content'] = list(existing) + [{'type': 'text', 'text': f'\n\n{note}'}]
             return copied
     return [{'role': 'system', 'content': note}] + copied
@@ -1025,11 +1063,11 @@ def _check_prefix_alignment(
             exp_tcs = em.get('tool_calls') or []
             act_tcs = am.get('tool_calls') or []
             exp_sig = [
-                (str((tc.get('function') or {}).get('name') or ''), str((tc.get('function') or {}).get('arguments') or ''))
+                (str((tc.get('function') or {}).get('name') or ''), _canon_tool_args((tc.get('function') or {}).get('arguments')))
                 for tc in exp_tcs if isinstance(tc, Mapping)
             ]
             act_sig = [
-                (str((tc.get('function') or {}).get('name') or ''), str((tc.get('function') or {}).get('arguments') or ''))
+                (str((tc.get('function') or {}).get('name') or ''), _canon_tool_args((tc.get('function') or {}).get('arguments')))
                 for tc in act_tcs if isinstance(tc, Mapping)
             ]
             if exp_sig != act_sig:
@@ -1259,7 +1297,7 @@ class ForkReplayProxy:
 
         with self._lock:
             # During prefix replay, decline prompt_logprobs probes cleanly as in ReplayEpisode.
-            if 'prompt_logprobs' in body and self.call_count < self.fork_call_idx and not self._prefix_diverged:
+            if bool(body.get('prompt_logprobs')) and self.call_count < self.fork_call_idx and not self._prefix_diverged:
                 return {
                     'id': 'chatcmpl-replay-unscored',
                     'object': 'chat.completion',
@@ -1386,10 +1424,10 @@ class ForkReplayProxy:
                 },
             }
 
-        # Arm 0 at fork_call_idx, Arm 1 at fork_call_idx (with KB injection), or ANY arm at call_idx > fork_call_idx
+        # Arm 0 at fork_call_idx, Arm 1 at call_idx >= fork_call_idx (persistent KB injection), or ANY arm after fork
         kb_injected = False
         fwd_messages = messages
-        if is_fork_turn and self.arm == 'retrieve_kb' and self.kb_lesson:
+        if call_idx >= self.fork_call_idx and not diverged and self.arm == 'retrieve_kb' and self.kb_lesson:
             fwd_messages = _inject_kb_lesson_into_messages(messages, self.kb_lesson)
             kb_injected = True
 
@@ -1661,60 +1699,9 @@ def make_harness_arm_runner(
             chat_cfg_path = arm_dir / 'chat-config.json'
             chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
 
-            prepared_row: dict[str, Any] = task_row
-            sem = prepared_row.get('semantics') if isinstance(prepared_row.get('semantics'), Mapping) else {}
-            world = sem.get('world') if isinstance(sem.get('world'), Mapping) else None
-            if isinstance(world, Mapping) and str(world.get('kind') or '').strip() == 'memetic':
-                from tinker_rl_loop import bind_memetic_task_row
-
-                prepared_row = bind_memetic_task_row(
-                    prepared_row,
-                    arm_dir,
-                    endpoint=str(lfm_endpoint or ''),
-                    sampling_config=chat_cfg_path,
-                    case_seconds=int(case_seconds),
-                )
-
-            cases_path = arm_dir / 'cases.jsonl'
-            cases_path.write_text(json.dumps(prepared_row, ensure_ascii=False) + '\n', encoding='utf-8')
-            task_rollouts.prepare(SimpleNamespace(
-                cases=cases_path,
-                out=arm_dir,
-                rows=1,
-                offset=0,
-                group=2,
-                temperature=max(0.05, float(temperature)),
-                case_seconds=int(case_seconds),
-                max_model_requests=int(max_model_requests),
-                max_turns=eff_max_turns,
-                seed_base=int(seed),
-                root_mode='student',
-                match_seeds_from=None,
-                policy_checkpoint_sha256=None,
-            ))
-
-            entries = list(read_jsonl(arm_dir / 'queue.jsonl'))[:1]
-            if not entries:
-                raise RuntimeError(f'task_rollouts.prepare emitted zero queue entries for task_id={fork.task_id!r}')
-            entry = dict(entries[0])
-            entry.update(
-                seed=int(seed),
-                temperature=float(temperature),
-                case_seconds=int(case_seconds),
-                max_model_requests=int(max_model_requests),
-                max_turns=eff_max_turns,
-                prompt_rendering='full',
-                context_tokens=int(context_tokens),
-                request_retries=int(request_retries),
-            )
-            (arm_dir / 'queue.jsonl').write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
-            qfile = arm_dir / f"{entry['key']}.queue.jsonl"
-            jfile = arm_dir / f"{entry['key']}.journal.jsonl"
-            lfile = arm_dir / f"{entry['key']}.log"
-            qfile.write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
-
             subproc_timed_out = False
             returncode = -1
+            jfile: Path | None = None
             with ForkReplayProxy(
                 fork,
                 arm=arm_name,
@@ -1731,6 +1718,58 @@ def make_harness_arm_runner(
                 lfm_timeout_s=lfm_timeout_s,
                 inkling_timeout_s=inkling_timeout_s,
             ) as proxy:
+                prepared_row: dict[str, Any] = task_row
+                sem = prepared_row.get('semantics') if isinstance(prepared_row.get('semantics'), Mapping) else {}
+                world = sem.get('world') if isinstance(sem.get('world'), Mapping) else None
+                if isinstance(world, Mapping) and str(world.get('kind') or '').strip() == 'memetic':
+                    from tinker_rl_loop import bind_memetic_task_row
+
+                    prepared_row = bind_memetic_task_row(
+                        prepared_row,
+                        arm_dir,
+                        endpoint=str(lfm_endpoint or proxy.base_url),
+                        sampling_config=chat_cfg_path,
+                        case_seconds=int(case_seconds),
+                    )
+
+                cases_path = arm_dir / 'cases.jsonl'
+                cases_path.write_text(json.dumps(prepared_row, ensure_ascii=False) + '\n', encoding='utf-8')
+                task_rollouts.prepare(SimpleNamespace(
+                    cases=cases_path,
+                    out=arm_dir,
+                    rows=1,
+                    offset=0,
+                    group=2,
+                    temperature=max(0.05, float(temperature)),
+                    case_seconds=int(case_seconds),
+                    max_model_requests=int(max_model_requests),
+                    max_turns=eff_max_turns,
+                    seed_base=int(seed),
+                    root_mode='student',
+                    match_seeds_from=None,
+                    policy_checkpoint_sha256=None,
+                ))
+
+                entries = list(read_jsonl(arm_dir / 'queue.jsonl'))[:1]
+                if not entries:
+                    raise RuntimeError(f'task_rollouts.prepare emitted zero queue entries for task_id={fork.task_id!r}')
+                entry = dict(entries[0])
+                entry.update(
+                    seed=int(seed),
+                    temperature=float(temperature),
+                    case_seconds=int(case_seconds),
+                    max_model_requests=int(max_model_requests),
+                    max_turns=eff_max_turns,
+                    prompt_rendering='full',
+                    context_tokens=int(context_tokens),
+                    request_retries=int(request_retries),
+                )
+                (arm_dir / 'queue.jsonl').write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
+                qfile = arm_dir / f"{entry['key']}.queue.jsonl"
+                jfile = arm_dir / f"{entry['key']}.journal.jsonl"
+                lfile = arm_dir / f"{entry['key']}.log"
+                qfile.write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
+
                 cmd = [
                     sys.executable,
                     str(eff_bonsai),
@@ -1760,18 +1799,24 @@ def make_harness_arm_runner(
                     subproc_timed_out = True
                     returncode = -1
 
-                live_turns = copy.deepcopy(proxy.live_turns)
-                total_comp_tokens = proxy.total_completion_tokens
-                total_prompt_tokens = proxy.total_prompt_tokens
-                total_lat_ms = proxy.total_latency_ms
+            # Read proxy state under proxy._lock after proxy.stop() has drained handlers, sorted by call_idx.
+            with proxy._lock:
+                live_turns = sorted(
+                    copy.deepcopy(proxy.live_turns),
+                    key=lambda t: int(t.get('call_idx', 0)),
+                )
+                total_comp_tokens = sum(int(t.get('completion_tokens') or 0) for t in live_turns)
+                total_prompt_tokens = sum(int(t.get('prompt_tokens') or 0) for t in live_turns)
+                total_lat_ms = sum(float(t.get('latency_ms') or 0.0) for t in live_turns)
                 prefix_replayed_calls = len(proxy.prefix_replayed)
                 prefix_mismatch = bool(proxy.prefix_replay_mismatch)
+                prefix_diverged = bool(proxy._prefix_diverged)
                 prefix_mismatches = copy.deepcopy(proxy.prefix_replay_mismatches)
                 repair_turn = copy.deepcopy(proxy.repair_turn) if proxy.repair_turn is not None else None
-                repair_rationale = proxy.repair_rationale
+                repair_rationale = str(proxy.repair_rationale or '')
                 resolved_kb_lesson = proxy.kb_lesson
 
-            if jfile.exists():
+            if jfile is not None and jfile.exists():
                 (arm_dir / 'journal.jsonl').write_text(jfile.read_text(encoding='utf-8'), encoding='utf-8')
             else:
                 (arm_dir / 'journal.jsonl').write_text('', encoding='utf-8')
@@ -1790,29 +1835,61 @@ def make_harness_arm_runner(
                 or finish_status in ('timeout', 'no_observation_limit')
                 or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded')
             )
-            if outcome == 'memetic_scored' and 'memetic_success' in rec:
-                passed = bool(rec.get('memetic_success')) and not timed_out
+            has_numeric_reward = (
+                (isinstance(raw_graded, (int, float)) and not isinstance(raw_graded, bool) and math.isfinite(float(raw_graded)))
+                or (isinstance(raw_binary, (int, float)) and not isinstance(raw_binary, bool) and math.isfinite(float(raw_binary)))
+            )
+            infra_error = bool(
+                (not subproc_timed_out and returncode != 0)
+                or (not rewards_rows and not subproc_timed_out)
+                or (not has_numeric_reward and not timed_out)
+                or outcome in ('infrastructure_error', 'provider_error', 'unresolved')
+            )
+            if infra_error:
+                outcome = 'infrastructure_error'
+                passed = False
+                oracle_reward = 0.0
             else:
-                passed = (outcome == 'task_success') and not timed_out
+                if outcome == 'memetic_scored' and 'memetic_success' in rec:
+                    passed = bool(rec.get('memetic_success')) and not timed_out
+                else:
+                    passed = (outcome == 'task_success') and not timed_out
 
-            if timed_out:
-                oracle_reward = 0.0
-            elif passed and outcome == 'task_success':
-                oracle_reward = 1.0
-            elif isinstance(raw_graded, (int, float)) and not isinstance(raw_graded, bool) and math.isfinite(float(raw_graded)):
-                oracle_reward = float(raw_graded)
-            elif isinstance(raw_binary, (int, float)) and not isinstance(raw_binary, bool) and math.isfinite(float(raw_binary)):
-                oracle_reward = float(raw_binary)
-            else:
-                oracle_reward = 0.0
+                if timed_out:
+                    oracle_reward = 0.0
+                elif passed and outcome == 'task_success':
+                    oracle_reward = 1.0
+                elif isinstance(raw_graded, (int, float)) and not isinstance(raw_graded, bool) and math.isfinite(float(raw_graded)):
+                    oracle_reward = float(raw_graded)
+                elif isinstance(raw_binary, (int, float)) and not isinstance(raw_binary, bool) and math.isfinite(float(raw_binary)):
+                    oracle_reward = float(raw_binary)
+                else:
+                    oracle_reward = 0.0
+
+            missing_inkling_repair = (arm_name == 'escalate_inkling') and (repair_turn is None)
+            if prefix_mismatch or prefix_diverged:
+                outcome = 'prefix_replay_mismatch'
+                passed = False
+            elif missing_inkling_repair and not infra_error:
+                outcome = 'missing_repair_turn'
+                passed = False
+
+            arm_available = (
+                not infra_error
+                and not prefix_mismatch
+                and not prefix_diverged
+                and not missing_inkling_repair
+                and any(t['call_idx'] == fork.fork_call_idx for t in live_turns)
+            )
 
             meta: dict[str, Any] = {
                 'prompt_tokens': total_prompt_tokens,
                 'completion_tokens': total_comp_tokens,
                 'live_calls': len(live_turns),
                 'prefix_replayed_calls': prefix_replayed_calls,
-                'prefix_replay_mismatch': prefix_mismatch,
+                'prefix_replay_mismatch': prefix_mismatch or prefix_diverged,
                 'prefix_replay_mismatches': prefix_mismatches,
+                'infrastructure_error': infra_error,
                 'returncode': returncode,
                 'finish_status': finish_status,
                 'binary_reward': raw_binary,
@@ -1834,7 +1911,7 @@ def make_harness_arm_runner(
                 tokens=total_comp_tokens,
                 latency_ms=total_lat_ms,
                 timed_out=timed_out,
-                available=not prefix_mismatch and any(t['call_idx'] == fork.fork_call_idx for t in live_turns),
+                available=arm_available,
                 turns=live_turns,
                 kb_lesson=resolved_kb_lesson,
                 repair_turn=repair_turn,
@@ -1875,25 +1952,57 @@ def _normalize_chat_url(endpoint: str) -> str:
     return ep + '/v1/chat/completions'
 
 
-def make_jsonl_kb_retriever(lesson_paths: Sequence[str | Path]) -> Callable[[ForkPoint], str | None]:
-    """Load offline KB lessons JSONL and return the best same-family/scope lesson strictly disjoint from ``fork``."""
-    lessons: list[dict[str, Any]] = []
+def make_jsonl_kb_retriever(
+    lesson_paths: Sequence[str | Path],
+    *,
+    excluded_ids: set[str] | frozenset[str] | None = None,
+    held_manifest: str | Path | None = None,
+    extra_cases: Sequence[Mapping[str, Any]] = (),
+    enrich_from_default_pools: bool = True,
+    unsafe_skip_held_check: bool = False,
+) -> Callable[[ForkPoint], str | None]:
+    """Load offline KB lessons JSONL, filter held-set leakage fail-closed, and return the best disjoint lesson."""
+    raw_rows: list[dict[str, Any]] = []
     for p in lesson_paths:
         for row in _iter_jsonl(Path(p)):
-            txt = str(row.get('kb_experience_text') or row.get('positive_lesson') or row.get('lesson') or row.get('text') or '').strip()
-            if txt:
-                lessons.append({
-                    'family': str(row.get('family') or ''),
-                    'scope': str(row.get('scope') or ''),
-                    'closure': {
-                        str(value) for value in (
-                            row.get('task_id'), row.get('lesson_source_task_id'),
-                            *(row.get('source_groups') or ()), *(row.get('lesson_source_groups') or ()),
-                            *(row.get('source_ids') or ()), *(row.get('lesson_source_ids') or ()),
-                        ) if value
-                    },
-                    'text': txt,
-                })
+            raw_rows.append(dict(row))
+
+    excluded: set[str] = {str(x) for x in (excluded_ids or ()) if str(x)}
+    if not unsafe_skip_held_check and (excluded_ids is None or held_manifest is not None):
+        kept_rows, held_excluded = filter_held_rows(
+            raw_rows,
+            held_manifest=held_manifest,
+            extra_cases=extra_cases,
+            unsafe_skip_held_check=False,
+            enrich_from_default_pools=enrich_from_default_pools,
+        )
+        excluded |= held_excluded
+        admitted_rows = kept_rows
+    else:
+        admitted_rows = raw_rows
+
+    lessons: list[dict[str, Any]] = []
+    for row in admitted_rows:
+        txt = str(row.get('kb_experience_text') or row.get('positive_lesson') or row.get('lesson') or row.get('text') or '').strip()
+        if not txt:
+            continue
+        curr = row.get('curriculum') if isinstance(row.get('curriculum'), Mapping) else {}
+        closure = {
+            str(value) for value in (
+                row.get('id'), row.get('task_id'), row.get('lesson_source_task_id'),
+                curr.get('split_group'),
+                *(row.get('source_groups') or ()), *(row.get('lesson_source_groups') or ()),
+                *(row.get('source_ids') or ()), *(row.get('lesson_source_ids') or ()),
+            ) if value
+        }
+        if excluded and (closure & excluded):
+            continue
+        lessons.append({
+            'family': str(row.get('family') or ''),
+            'scope': str(row.get('scope') or ''),
+            'closure': closure,
+            'text': txt,
+        })
 
     def _retrieve(fork: ForkPoint) -> str | None:
         fork_groups = {fork.task_id, *fork.source_groups, *fork.source_ids}
@@ -2016,7 +2125,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             '(or invoke run_matched_repair_pipeline() with custom/oracle runners in Python)'
         )
 
-    kb_ret = make_jsonl_kb_retriever(args.kb_lessons) if args.kb_lessons else None
+    kb_ret = make_jsonl_kb_retriever(
+        args.kb_lessons,
+        held_manifest=args.held_manifest,
+        extra_cases=extra_cases,
+        enrich_from_default_pools=not bool(args.no_default_pools),
+        unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+    ) if args.kb_lessons else None
     inkling_api_key = os.environ.get(str(args.inkling_api_key_env))
     if not inkling_api_key and args.key_file is not None and not args.inkling_tinker_sampler:
         from score_decision_teacher import load_tinker_api_key

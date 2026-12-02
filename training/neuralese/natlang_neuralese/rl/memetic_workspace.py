@@ -403,10 +403,17 @@ def _grammar_write_text(server, info, text, *, timeout=900):
             raise
         rendered = None
     if isinstance(rendered, dict) and isinstance(rendered.get('prompt'), str):
-        prompt_ids = _tokenize(rendered['prompt'], special=True)
+        prompt_text = rendered['prompt']
+        prompt_ids = _tokenize(prompt_text, special=True)
         think_open = _tokenize('<think>', special=True)
         think_close = _tokenize('</think>', special=True)
-        if len(think_open) == 1 and len(think_close) == 1 and prompt_ids and prompt_ids[-1] == think_open[0]:
+        if (
+            len(think_close) == 1
+            and (
+                prompt_text.rstrip().endswith('<think>')
+                or (len(think_open) == 1 and bool(prompt_ids) and prompt_ids[-1] == think_open[0])
+            )
+        ):
             lead = [think_close[0]]
 
     forced = [*lead, open_id, *span, close_id]

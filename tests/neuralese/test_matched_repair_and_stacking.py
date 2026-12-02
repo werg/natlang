@@ -703,7 +703,7 @@ def test_fork_replay_proxy_3arm_routing_accounting_and_divergence_guard():
         assert proxy0.total_prompt_tokens == 101 + 102
         assert proxy0.total_latency_ms > 0.0
 
-    # --- Arm 1 (retrieve_kb): KB lesson injected cleanly ONLY at call_idx == fork_call_idx without mutating fork ---
+    # --- Arm 1 (retrieve_kb): KB lesson injected persistently on EVERY turn call_idx >= fork_call_idx without mutating fork ---
     lfm_seen_1: list[dict] = []
 
     def _lfm_fn_1(payload: dict) -> dict:
@@ -724,13 +724,14 @@ def test_fork_replay_proxy_3arm_routing_accounting_and_divergence_guard():
         _post(proxy1.chat_completions_url, {'messages': m2_fork})
         _post(proxy1.chat_completions_url, {'messages': m2_fork + [{'role': 'assistant', 'content': 'kb-assisted'}, {'role': 'user', 'content': 'next'}]})
         assert len(lfm_seen_1) == 2
-        # Fork turn has KB lesson cleanly merged into the single system prompt; original fork messages untouched!
+        # Fork turn AND post-fork continuation turns have KB lesson cleanly merged into the system prompt; original fork untouched!
         assert lfm_seen_1[0]['messages'][0]['role'] == 'system'
         assert lesson_txt in lfm_seen_1[0]['messages'][0]['content']
         assert lfm_seen_1[0]['seed'] == 1337
-        assert lesson_txt not in lfm_seen_1[1]['messages'][0]['content']
+        assert lesson_txt in lfm_seen_1[1]['messages'][0]['content']
         assert fork.fork_messages == orig_fork_msgs
         assert proxy1.live_turns[0].get('kb_lesson_injected') is True
+        assert proxy1.live_turns[1].get('kb_lesson_injected') is True
         assert [t['actor_role'] for t in proxy1.live_turns] == ['student', 'student']
 
     # --- Arm 2 (escalate_inkling): ONLY call_idx == 2 goes to Inkling; call_idx 3, 4 handed back to LFM3! ---
@@ -1142,6 +1143,209 @@ def test_harness_arm_runner_and_cli_fail_closed_when_task_metadata_missing(tmp_p
     assert ns.case_seconds == 300
     assert ns.max_model_requests == 25
     assert ns.allow_unscored_http_fallback is False
+
+
+def test_matched_repair_audit_fixes_crash_held_kb_canonicalization_and_memetic_fn(tmp_path: Path):
+    """Targeted tests for [P0] #4, [P1] #5, [P1] #6, [P1] #11, and #13 in matched_repair_fork.py."""
+    import urllib.request
+
+    # 1. [P1] #6: make_jsonl_kb_retriever filters held-set leakage via held_manifest, excluded_ids, and source_ids
+    lessons_path = tmp_path / 'kb-lessons.jsonl'
+    lessons_path.write_text(
+        ''.join(json.dumps(r) + '\n' for r in [
+            {'task_id': 'held_task_1', 'family': 'config', 'text': 'leaked held task'},
+            {'task_id': 'other_1', 'family': 'config', 'lesson_source_task_id': 'held_task_1', 'text': 'leaked held donor'},
+            {'task_id': 'other_2', 'family': 'config', 'source_ids': ['held_src_id'], 'text': 'leaked held source_id'},
+            {'task_id': 'other_3', 'family': 'config', 'source_ids': ['fork_src_1'], 'text': 'same fork source_id'},
+            {'task_id': 'clean_donor', 'family': 'config', 'source_ids': ['clean_src'], 'text': 'safe clean lesson'},
+        ]),
+        encoding='utf-8',
+    )
+    manifest = tmp_path / 'held.json'
+    manifest.write_text(json.dumps({'tasks': [{'id': 'held_task_1'}], 'excluded_split_groups': []}), encoding='utf-8')
+    rollout = _make_failed_rollout('fork_target', 'config', ['grp_fork'], source_ids=['fork_src_1'])
+    fork = mrf.select_fork_point(rollout, base_seed=42)
+    assert fork is not None
+
+    ret_held = mrf.make_jsonl_kb_retriever(
+        [lessons_path],
+        excluded_ids={'held_task_1', 'held_src_id'},
+        held_manifest=manifest,
+        enrich_from_default_pools=False,
+    )
+    assert ret_held(fork) == 'safe clean lesson'
+
+    # Respects unsafe_skip_held_check=True when caller explicitly opts out (still excludes same-fork source_ids)
+    ret_unsafe = mrf.make_jsonl_kb_retriever([lessons_path], unsafe_skip_held_check=True)
+    assert ret_unsafe(fork) == 'leaked held task'
+
+    # 2. [P1] #11: _check_prefix_alignment canonicalizes JSON tool_calls args, arm workdirs, and UUIDs;
+    #    prompt_logprobs=None/False does NOT return unscored stub during prefix replay!
+    exp_msgs = [
+        {'role': 'user', 'content': 'Work in /runs/continue_local_abcdef123456/case and id 550e8400-e29b-41d4-a716-446655440000'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c0', 'type': 'function', 'function': {
+            'name': 'eval', 'arguments': '{"b": 2, "a": "/runs/continue_local_abcdef123456/x.py"}',
+        }}]},
+        {'role': 'tool', 'tool_call_id': 'c0', 'content': 'ok 550e8400-e29b-41d4-a716-446655440000'},
+    ]
+    act_msgs = [
+        {'role': 'user', 'content': 'Work in /runs/escalate_inkling_9876543210ab/case and id 11111111-2222-3333-4444-555555555555'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c0', 'type': 'function', 'function': {
+            'name': 'eval', 'arguments': {'a': '/runs/escalate_inkling_9876543210ab/x.py', 'b': 2},
+        }}]},
+        {'role': 'tool', 'tool_call_id': 'c0', 'content': 'ok 11111111-2222-3333-4444-555555555555'},
+    ]
+    assert mrf._check_prefix_alignment(exp_msgs, act_msgs, 1) is None
+
+    with mrf.ForkReplayProxy(
+        fork,
+        arm='continue_local',
+        lfm_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'live'}}], 'usage': {'completion_tokens': 5}},
+    ) as proxy_plp:
+        req_false = urllib.request.Request(
+            proxy_plp.chat_completions_url,
+            data=json.dumps({'messages': fork.prefix_turns[0]['messages'], 'prompt_logprobs': None}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req_false, timeout=5) as resp_false:
+            body_false = json.loads(resp_false.read().decode('utf-8'))
+        # Replayed the archived tool call instead of returning the empty prompt_logprobs stub!
+        assert body_false['id'] == 'chatcmpl-fork-replay-0'
+        assert body_false['choices'][0]['message']['tool_calls'][0]['id'] == 'call_0'
+
+    # 3. [P1] #5 + [P0] #4: Subprocess crash (returncode=1) OR empty rewards.jsonl -> available=False, outcome='infrastructure_error';
+    #    Arm 2 prefix divergence -> available=False, outcome='prefix_replay_mismatch', never relabels student turn!
+    task_row = {
+        'id': 'fork_target',
+        'family': 'config',
+        'split': 'train',
+        'source_groups': ['grp_fork'],
+        'source_ids': ['fork_src_1'],
+        'semantics': {'root': 'Fix bug.'},
+    }
+    crash_bonsai = tmp_path / 'crash_bonsai.py'
+    crash_bonsai.write_text('#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n', encoding='utf-8')
+    crash_runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'ok'}}], 'usage': {'completion_tokens': 10}},
+        inkling_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'rep'}}], 'usage': {'completion_tokens': 10}},
+        extra_cases=[task_row],
+        enrich_from_default_pools=False,
+        bonsai_script=crash_bonsai,
+        runtime_dir=tmp_path,
+    )
+    arm0_crash = crash_runner(fork, seed=fork.seed, arm='continue_local')
+    assert arm0_crash.available is False
+    assert arm0_crash.outcome == 'infrastructure_error'
+    assert arm0_crash.metadata['infrastructure_error'] is True
+
+    # Empty/unscored rewards.jsonl even with returncode=0 MUST also mark available=False, outcome='infrastructure_error'
+    empty_bonsai = tmp_path / 'empty_bonsai.py'
+    empty_bonsai.write_text('#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n', encoding='utf-8')
+    empty_runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'ok'}}], 'usage': {'completion_tokens': 10}},
+        inkling_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'rep'}}], 'usage': {'completion_tokens': 10}},
+        extra_cases=[task_row],
+        enrich_from_default_pools=False,
+        bonsai_script=empty_bonsai,
+        runtime_dir=tmp_path,
+    )
+    arm0_empty = empty_runner(fork, seed=fork.seed, arm='continue_local')
+    assert arm0_empty.available is False
+    assert arm0_empty.outcome == 'infrastructure_error'
+    assert arm0_empty.metadata['infrastructure_error'] is True
+
+    # Verify a crashed Arm 0 NEVER produces a fake verified repair even if Arm 2 succeeds
+    summary_crash = mrf.run_matched_repair_pipeline(
+        [rollout],
+        tmp_path / 'crash-out',
+        local_runner=lambda f, *, seed, **kw: arm0_crash,
+        escalate_arm_runner=lambda f, *, seed: mrf.ArmOutcome(
+            arm='escalate_inkling', oracle_reward=1.0, passed=True, tokens=50, latency_ms=100.0, available=True,
+            turns=[{'actor_role': 'teacher_repair', 'target': {'role': 'assistant', 'content': 'fix'}}],
+            repair_turn={'actor_role': 'teacher_repair', 'target': {'role': 'assistant', 'content': 'fix'}},
+            outcome='task_success',
+        ),
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+    )
+    assert summary_crash['skipped_unmatched'] == 1
+    assert summary_crash['verified_repairs'] == 0
+    assert summary_crash['routing_decision_rows'] == 0
+
+    # Arm 2 prefix divergence in make_harness_arm_runner -> available=False, outcome='prefix_replay_mismatch'
+    div_bonsai = tmp_path / 'div_bonsai.py'
+    div_bonsai.write_text(
+        '#!/usr/bin/env python3\n'
+        'import argparse, json, urllib.request\n'
+        'from pathlib import Path\n'
+        'ap = argparse.ArgumentParser()\n'
+        'ap.add_argument("queue"); ap.add_argument("journal")\n'
+        'ap.add_argument("--runtime"); ap.add_argument("--case-seconds", type=int)\n'
+        'ap.add_argument("--model-concurrency", type=int); ap.add_argument("--server")\n'
+        'ap.add_argument("--chat-completions-url"); ap.add_argument("--model-id")\n'
+        'ap.add_argument("--chat-request-config")\n'
+        'a = ap.parse_args()\n'
+        'entry = json.loads(Path(a.queue).read_text().splitlines()[0])\n'
+        '# Send drifted message at call 0 so prefix diverges and Inkling is NEVER called!\n'
+        'req = urllib.request.Request(a.chat_completions_url, data=json.dumps({"messages": [{"role": "user", "content": "DRIFTED"}]}).encode(), headers={"Content-Type": "application/json"}, method="POST")\n'
+        'urllib.request.urlopen(req, timeout=5).read()\n'
+        'req2 = urllib.request.Request(a.chat_completions_url, data=json.dumps({"messages": [{"role": "user", "content": "DRIFTED-2"}]}).encode(), headers={"Content-Type": "application/json"}, method="POST")\n'
+        'urllib.request.urlopen(req2, timeout=5).read()\n'
+        'out_p = Path(entry["output"]); out_p.parent.mkdir(parents=True, exist_ok=True)\n'
+        'out_p.write_text(json.dumps({"task": {"id": entry["task_id"]}, "outcome": {"status": "done", "accepted": True, "checks": {"answer": True}, "execution_graph": []}, "trajectory": []}) + "\\n")\n'
+        'Path(a.journal).write_text(json.dumps({"event": "finish", "key": entry["key"], "status": "complete"}) + "\\n")\n',
+        encoding='utf-8',
+    )
+    ink_called = []
+    div_runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'student-fallback'}}], 'usage': {'completion_tokens': 12}},
+        inkling_chat_fn=lambda p: (ink_called.append(p) or {'choices': [{'message': {'role': 'assistant', 'content': 'ink'}}]}),
+        extra_cases=[task_row],
+        enrich_from_default_pools=False,
+        bonsai_script=div_bonsai,
+        runtime_dir=tmp_path,
+    )
+    arm2_div = div_runner(fork, seed=fork.seed, arm='escalate_inkling')
+    assert ink_called == []
+    assert arm2_div.repair_turn is None
+    assert arm2_div.available is False
+    assert arm2_div.outcome == 'prefix_replay_mismatch'
+    assert all(t['actor_role'] == 'student' for t in arm2_div.turns)
+    assert [t['call_idx'] for t in arm2_div.turns] == sorted(t['call_idx'] for t in arm2_div.turns)
+
+    # 4. #13: lfm_chat_fn without lfm_endpoint works cleanly on memetic task rows!
+    raw_mem_spec = tmp_path / 'mem-spec.json'
+    raw_mem_spec.write_text(json.dumps({
+        'schema': 'natlang.memetic-episode/1',
+        'program': {'id': 'p1'},
+        'out': None, 'endpoint': None, 'runtime': None, 'sampling_config': None,
+        'budget': {'evaluations': 2},
+        'eval': {'samples': 1, 'case_seconds': 120, 'max_model_requests': 10, 'max_turns': 10, 'seed_base': 1},
+    }), encoding='utf-8')
+    mem_task = {
+        'id': 'fork_target',
+        'family': 'memetic_improve',
+        'split': 'train',
+        'semantics': {'world': {'kind': 'memetic', 'task': str(raw_mem_spec), 'case_seconds': 7200}},
+    }
+    mem_runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': 'ok'}}], 'usage': {'completion_tokens': 5}},
+        extra_cases=[mem_task],
+        enrich_from_default_pools=False,
+        case_seconds=240,
+        work_dir=tmp_path / 'mem-work',
+        bonsai_script=crash_bonsai,
+        runtime_dir=tmp_path,
+    )
+    # Must NOT raise ValueError('... require a native-state endpoint') when binding memetic spec!
+    mem_arm = mem_runner(fork, seed=fork.seed, arm='continue_local')
+    assert mem_arm.outcome == 'infrastructure_error'
+    spec_files = list((tmp_path / 'mem-work').rglob('memetic-spec.json'))
+    assert len(spec_files) == 1
+    bound_spec = json.loads(spec_files[0].read_text(encoding='utf-8'))
+    assert bound_spec['endpoint'].startswith('http://127.0.0.1:')
+    assert bound_spec['eval']['case_seconds'] == 60  # max(60, 240 // 5)
 
 
 def test_zero_hardcoded_machine_paths_in_changed_source_files():
