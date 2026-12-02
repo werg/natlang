@@ -606,3 +606,129 @@ test('warm openings fall back to a cold start when storage fails, and stay off w
     assert.deepEqual(calls, []);
   }
 });
+
+test('in-page neuraleseRuntime binds port and capture via writeTextNativeState / captureNativeState and degrades gracefully', async () => {
+  const api = await browserApi();
+  const { encodeNativeStateWire } = await import('../dist/native/neuralese-store.js');
+  const { nativeStateFixture } = await import('./fixtures/native-state.mjs');
+  const fixture = text => { const value = nativeStateFixture('lfm3'); value.metadata.text = text; return encodeNativeStateWire(value); };
+  const written = fixture('browser guidance text'), captured = fixture('browser compacted summary');
+  const identity = {
+    architecture: 'lfm3',
+    checkpoint_sha256: '2'.repeat(64),
+    tokenizer_fingerprint: '1'.repeat(64),
+    embedding_weight_sha256: '3'.repeat(64),
+  };
+  const writeRequests = [], captureRequests = [];
+  let loaded = false;
+  const fake = {
+    isSupportWebGPU: () => false,
+    isModelLoaded: () => loaded,
+    capabilities: { nativeStates: true, nativeStateStore: true, nativeStateWrite: true, neuraleseInfo: true },
+    async loadModelFromHF() {},
+    async loadModelFromUrl() { loaded = true; },
+    async loadModel() {},
+    async exit() {},
+    async createChatCompletion() { return { choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }; },
+    async putNativeState(_state, id) { return { mode: 'exact-native-state', meta: { id: id ?? '' } }; },
+    async getNativeState(id) { return { state: id === written.id ? written.wire : captured.wire, meta: { id } }; },
+    async getNeuraleseInfo() {
+      return {
+        dialects: ['native-state/lfm3'],
+        capabilities: ['chat', 'native.text-write', 'native.capture', 'store.native-state'],
+        native_state: {
+          enabled: true,
+          production: true,
+          ...identity,
+          consumption_modes: ['exact-native-state', 'best-effort-text-retokenization', 'in-context-text'],
+        },
+      };
+    },
+    async writeTextNativeState(request) {
+      writeRequests.push(request);
+      return {
+        id: written.id,
+        state: written.wire,
+        meta: { id: written.id, source_text_sha256: 'deadbeef', source_capture: { payload_start: 1, payload_stop: 4, segments: [] } },
+      };
+    },
+    async captureNativeState(request) {
+      captureRequests.push(request);
+      return {
+        id: captured.id,
+        state: captured.wire,
+        meta: { id: captured.id, source_text_sha256: 'cafebabe', source_capture: { payload_start: 2, payload_stop: 5, segments: [] } },
+      };
+    },
+  };
+  const store = new api.MemoryNeuraleseStore();
+  const { model } = await api.loadBrowserLocalModel(
+    { kind: 'url', url: 'https://example.test/natlang.gguf' },
+    { engine: { engine: fake, gpuProbe: async () => ({ usable: false, reason: 'test' }) }, gpuLayers: 0, nativeStateStore: store },
+  );
+  try {
+    const info = await model.getNeuraleseInfo();
+    assert.equal(info.native_state.architecture, 'lfm3');
+    assert.equal(api.supportsNeuralese(model.turn), true);
+    const runtimeOpts = model.neuraleseRuntime();
+    assert.ok(runtimeOpts);
+    assert.equal(runtimeOpts.dialect, 'native-state/lfm3');
+    assert.equal(runtimeOpts.port.forcedText, true);
+    assert.equal(typeof runtimeOpts.port.write, 'function');
+    assert.equal(typeof runtimeOpts.capture, 'function');
+
+    const writeMeta = await runtimeOpts.port.write('browser guidance text', {
+      type: 'Neuralese<ProgramGuidance>',
+      context: { messages: [{ role: 'user', content: 'hi' }], tools: [], prompt: [1, 2], reply: [3] },
+    });
+    assert.equal(writeMeta.id, written.id);
+    assert.equal(writeMeta.type, 'Neuralese<ProgramGuidance>');
+    assert.equal(writeMeta.producer.source_text_sha256, 'deadbeef');
+    assert.deepEqual(await store.getNativeStateWire(written.id), written.wire);
+    assert.deepEqual(writeRequests[0].prompt_token_ids, [1, 2]);
+    assert.deepEqual(writeRequests[0].reply_token_ids, [3]);
+
+    const captureMeta = await runtimeOpts.capture(
+      { messages: [{ role: 'user', content: 'long' }], tools: [], prompt: [10, 11], reply: [12, 13], select: 'summary' },
+      { type: 'Neuralese<string>' },
+    );
+    assert.equal(captureMeta.id, captured.id);
+    assert.equal(captureMeta.type, 'Neuralese<string>');
+    assert.equal(captureMeta.producer.source_text_sha256, 'cafebabe');
+    assert.deepEqual(await store.getNativeStateWire(captured.id), captured.wire);
+    assert.deepEqual(captureRequests[0].prompt_token_ids, [10, 11]);
+    assert.deepEqual(captureRequests[0].reply_token_ids, [12, 13]);
+    assert.equal(captureRequests[0].select, 'summary');
+  } finally { await model.close(); }
+
+  // Graceful degradation on older vendored wllama builds without writeTextNativeState / captureNativeState
+  let legacyLoaded = false;
+  const legacyEngine = {
+    ...fake,
+    isModelLoaded: () => legacyLoaded,
+    async loadModelFromUrl() { legacyLoaded = true; },
+    capabilities: { nativeStates: true, nativeStateStore: true },
+    getModelMetadata: () => ({
+      meta: {
+        'natlang.identity.architecture': identity.architecture,
+        'natlang.identity.checkpoint_sha256': identity.checkpoint_sha256,
+        'natlang.identity.tokenizer_fingerprint': identity.tokenizer_fingerprint,
+        'natlang.identity.embedding_weight_sha256': identity.embedding_weight_sha256,
+      },
+    }),
+    getNeuraleseInfo: undefined,
+    writeTextNativeState: undefined,
+    captureNativeState: undefined,
+  };
+  const { model: legacyModel } = await api.loadBrowserLocalModel(
+    { kind: 'url', url: 'https://example.test/natlang.gguf' },
+    { engine: { engine: legacyEngine, gpuProbe: async () => ({ usable: false, reason: 'test' }) }, gpuLayers: 0, nativeStateStore: new api.MemoryNeuraleseStore() },
+  );
+  try {
+    const legacyOpts = legacyModel.neuraleseRuntime();
+    assert.ok(legacyOpts);
+    assert.equal(legacyOpts.port, undefined);
+    assert.equal(legacyOpts.capture, undefined);
+    assert.equal(await legacyModel.getNeuraleseInfo(), undefined);
+  } finally { await legacyModel.close(); }
+});

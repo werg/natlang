@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -28,12 +29,14 @@ from pathlib import Path
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
+import urllib.error
 import urllib.request
 import uuid
 
@@ -147,6 +150,324 @@ def _normalize_chat_url(endpoint: str) -> str:
     return ep + '/v1/chat/completions'
 
 
+def _normalize_server_root_url(endpoint: str) -> str:
+    """Normalize an endpoint URL (possibly ending in ``/v1/chat/completions`` or ``/v1``) to its server root."""
+    ep = str(endpoint).strip().rstrip('/')
+    for suffix in ('/v1/chat/completions', '/chat/completions', '/v1'):
+        if ep.endswith(suffix):
+            ep = ep[:-len(suffix)]
+            break
+    return ep.rstrip('/')
+
+
+_NATIVE_STATE_DIRECT_PATHS = frozenset({'/tokenize', '/detokenize', '/apply-template'})
+
+
+def _is_native_state_proxy_path(path_only: str) -> bool:
+    """Whether ``path_only`` should be reverse-proxied to the configured local native-state backend."""
+    return (
+        path_only == '/v1/neuralese/info'
+        or path_only.startswith('/v1/neuralese/')
+        or path_only in _NATIVE_STATE_DIRECT_PATHS
+    )
+
+
+def _resolve_native_state_forward_path(raw_path: str) -> str | None:
+    """Return the backend path (with query string) if ``raw_path`` is a native-state or tokenizer route, else None."""
+    path_only, sep, query = str(raw_path).partition('?')
+    rel = path_only
+    if rel.startswith('/ep/'):
+        parts = rel.split('/', 3)
+        if len(parts) == 4:
+            candidate = '/' + parts[3]
+            if _is_native_state_proxy_path(candidate):
+                rel = candidate
+    if not _is_native_state_proxy_path(rel):
+        return None
+    return rel + (sep + query if sep else '')
+
+
+def find_free_port() -> int:
+    """Bind an ephemeral localhost TCP port and return its port number."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return int(sock.getsockname()[1])
+
+
+def resolve_llama_server_bin(explicit: str | None = None) -> str:
+    """Resolve the local ``llama-server`` executable for ``--memetic-llama-model``."""
+    if explicit:
+        return str(explicit)
+    env_bin = os.environ.get('NATLANG_LLAMA_SERVER')
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for candidate in (
+        Path.home() / 'llama.cpp-neuralese' / 'build-cuda' / 'bin' / 'llama-server',
+        Path.home() / 'llama.cpp-neuralese' / 'build' / 'bin' / 'llama-server',
+        REPO.parent / 'llama.cpp-neuralese' / 'build-cuda' / 'bin' / 'llama-server',
+        REPO.parent / 'llama.cpp-neuralese' / 'build' / 'bin' / 'llama-server',
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which('llama-server')
+    if found:
+        return found
+    raise FileNotFoundError(
+        'Could not locate llama-server binary; set --memetic-llama-bin or NATLANG_LLAMA_SERVER, '
+        'or ensure llama-server is on PATH.'
+    )
+
+
+def build_llama_server_command(
+    model_path: str | os.PathLike[str],
+    *,
+    port: int,
+    ctx_size: int = 16384,
+    llama_bin: str | None = None,
+    ngl: int | None = None,
+) -> list[str]:
+    """Construct the ``llama-server`` argv for local native-state serving."""
+    binary = resolve_llama_server_bin(llama_bin)
+    cmd = [
+        binary,
+        '--host', '127.0.0.1',
+        '--port', str(int(port)),
+        '--model', str(model_path),
+        '--ctx-size', str(int(ctx_size)),
+        '--jinja',
+    ]
+    if ngl is not None:
+        cmd += ['-ngl', str(int(ngl))]
+    return cmd
+
+
+def _file_sha256_hex(path: str | os.PathLike[str]) -> str:
+    try:
+        from natlang_neuralese.common.hashing import sha256_file_hex_cached
+        return str(sha256_file_hex_cached(Path(path)))
+    except Exception:
+        h = hashlib.sha256()
+        with Path(path).open('rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                h.update(chunk)
+        return h.hexdigest()
+
+
+def build_native_checkpoint_command(
+    checkpoint_path: str | os.PathLike[str],
+    *,
+    port: int,
+    base_path: str | os.PathLike[str] | None = None,
+    backend: str = 'native',
+    store_dir: str | os.PathLike[str] | None = None,
+    checkpoint_sha256: str | None = None,
+    python_bin: str | None = None,
+) -> list[str]:
+    """Construct the ``serve_native_checkpoint.py`` argv for local Python native or SGLang serving."""
+    if backend not in ('native', 'sglang'):
+        raise ValueError(f'--memetic-backend must be "native" or "sglang", got {backend!r}')
+    sha = str(checkpoint_sha256) if checkpoint_sha256 else _file_sha256_hex(checkpoint_path)
+    cmd = [
+        python_bin or sys.executable,
+        str(REPO / 'scripts' / 'neuralese_data' / 'serve_native_checkpoint.py'),
+        '--checkpoint', str(checkpoint_path),
+        '--checkpoint-sha256', sha,
+        '--engine', str(backend),
+        '--host', '127.0.0.1',
+        '--port', str(int(port)),
+    ]
+    if base_path:
+        cmd += ['--base', str(base_path)]
+    if store_dir:
+        cmd += ['--store-dir', str(store_dir)]
+    return cmd
+
+
+def wait_for_native_state_ready(
+    endpoint: str,
+    proc: Any,
+    *,
+    timeout_s: float = 180.0,
+    poll_interval_s: float = 0.25,
+    log_path: Path | None = None,
+) -> dict[str, Any]:
+    """Poll ``GET <endpoint>/v1/neuralese/info`` until the auto-launched native-state server is ready."""
+    url = _normalize_server_root_url(endpoint) + '/v1/neuralese/info'
+    deadline = time.monotonic() + float(timeout_s)
+    last_error: str | None = None
+    while time.monotonic() < deadline:
+        rc = proc.poll() if proc is not None and hasattr(proc, 'poll') else None
+        if rc is not None:
+            tail = ''
+            if log_path is not None and log_path.is_file():
+                tail = '\n' + log_path.read_text(encoding='utf-8', errors='replace')[-1000:]
+            raise RuntimeError(f'Local native-state server exited early with code {rc} before readiness.{tail}')
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                if int(getattr(resp, 'status', 200)) == 200:
+                    info = json.loads(resp.read().decode('utf-8'))
+                    if isinstance(info, dict) and (info.get('native_state') or {}).get('enabled') is True:
+                        return info
+                    last_error = f'native_state not enabled in /v1/neuralese/info: {info!r}'
+        except Exception as exc:
+            last_error = f'{type(exc).__name__}: {exc}'
+        time.sleep(float(poll_interval_s))
+    raise TimeoutError(
+        f'Timed out after {timeout_s:.1f}s waiting for local native-state server at {url} (last error: {last_error})'
+    )
+
+
+class LocalNativeStateServer:
+    """Lifecycle manager for an auto-launched local ``llama-server`` or ``serve_native_checkpoint.py`` process."""
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        port: int,
+        log_path: Path,
+        startup_timeout_s: float = 180.0,
+        cwd: Path = REPO,
+        popen_fn: Callable[..., Any] = subprocess.Popen,
+    ) -> None:
+        self.command = [str(x) for x in command]
+        self.port = int(port)
+        self.endpoint = f'http://127.0.0.1:{self.port}'
+        self.log_path = Path(log_path)
+        self.startup_timeout_s = float(startup_timeout_s)
+        self.cwd = Path(cwd)
+        self._popen_fn = popen_fn
+        self.proc: Any = None
+        self._log_fh: Any = None
+        self.info: dict[str, Any] | None = None
+
+    def start(self) -> dict[str, Any]:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fh = self.log_path.open('w', encoding='utf-8')
+        try:
+            self.proc = self._popen_fn(
+                self.command,
+                cwd=str(self.cwd),
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+            )
+            self.info = wait_for_native_state_ready(
+                self.endpoint,
+                self.proc,
+                timeout_s=self.startup_timeout_s,
+                log_path=self.log_path,
+            )
+            return self.info
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15)
+                    except Exception:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+    def __enter__(self) -> LocalNativeStateServer:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.stop()
+
+
+def launch_local_native_state_server_from_args(
+    args: argparse.Namespace,
+    work_dir: Path,
+    *,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    port: int | None = None,
+) -> LocalNativeStateServer | None:
+    """Create and start a ``LocalNativeStateServer`` when ``--memetic-llama-model`` or ``--memetic-student-checkpoint`` is set."""
+    llama_model = getattr(args, 'memetic_llama_model', None)
+    student_ckpt = getattr(args, 'memetic_student_checkpoint', None)
+    if not llama_model and not student_ckpt:
+        return None
+    chosen_port = int(port) if port is not None else find_free_port()
+    timeout_s = float(getattr(args, 'memetic_server_startup_timeout_s', 180.0))
+    if llama_model:
+        cmd = build_llama_server_command(
+            llama_model,
+            port=chosen_port,
+            ctx_size=int(getattr(args, 'memetic_llama_ctx_size', 16384)),
+            llama_bin=getattr(args, 'memetic_llama_bin', None),
+            ngl=getattr(args, 'memetic_llama_ngl', None),
+        )
+        log_path = work_dir / 'memetic-llama-server.log'
+    else:
+        cmd = build_native_checkpoint_command(
+            student_ckpt,
+            port=chosen_port,
+            base_path=getattr(args, 'memetic_student_base', None),
+            backend=str(getattr(args, 'memetic_backend', 'native')),
+            store_dir=work_dir / 'memetic-native-store',
+        )
+        log_path = work_dir / 'memetic-native-server.log'
+    server = LocalNativeStateServer(
+        cmd,
+        port=chosen_port,
+        log_path=log_path,
+        startup_timeout_s=timeout_s,
+        popen_fn=popen_fn,
+    )
+    server.start()
+    return server
+
+
+def validate_memetic_native_state_args(
+    args: argparse.Namespace,
+    rubric_mix: Mapping[str, float] | None = None,
+) -> None:
+    """Validate mutually exclusive local native-state launcher flags and fail-fast memetic requirements."""
+    llama_model = getattr(args, 'memetic_llama_model', None)
+    student_ckpt = getattr(args, 'memetic_student_checkpoint', None)
+    explicit_native = getattr(args, 'native_state_endpoint', None)
+    if llama_model and student_ckpt:
+        raise ValueError('Specify at most one local native-state auto-launcher: --memetic-llama-model or --memetic-student-checkpoint.')
+    if explicit_native and (llama_model or student_ckpt):
+        raise ValueError('Do not combine --native-state-endpoint with --memetic-llama-model or --memetic-student-checkpoint.')
+    mix = dict(rubric_mix or {})
+    if mix.get('counterfactual_lift', 0.0) > 0.0 and bool(getattr(args, 'include_memetic_tasks', False)):
+        has_backend = bool(
+            explicit_native
+            or getattr(args, 'kb_consumer_endpoint', None)
+            or getattr(args, 'worker_endpoint', None)
+            or llama_model
+            or student_ckpt
+        )
+        if not has_backend:
+            raise ValueError(
+                '--include-memetic-tasks requires a native-state backend (--native-state-endpoint, '
+                '--kb-consumer-endpoint, --worker-endpoint, --memetic-llama-model, or '
+                '--memetic-student-checkpoint) because memetic_workspace.guidance_binding writes native '
+                'guidance states; otherwise every memetic episode crashes at 0 turns. Omit '
+                '--include-memetic-tasks or configure one of those options.'
+            )
+
+
 class TinkerSamplingProxy:
     """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode.
 
@@ -172,6 +493,8 @@ class TinkerSamplingProxy:
         worker_fallback_to_inkling: bool = False,
         worker_timeout_s: float = 120.0,
         worker_http_fn: Callable[[str, Mapping[str, Any], float], dict[str, Any]] | None = None,
+        native_state_endpoint: str | None = None,
+        native_state_timeout_s: float = 300.0,
         sample_timeout_s: float = 90.0,
     ) -> None:
         self._lock = threading.Lock()
@@ -187,6 +510,9 @@ class TinkerSamplingProxy:
         self.worker_model_id = str(worker_model_id) if worker_model_id else None
         self.worker_fallback_to_inkling = bool(worker_fallback_to_inkling)
         self.worker_timeout_s = float(worker_timeout_s)
+        raw_ns_ep = native_state_endpoint or worker_endpoint
+        self.native_state_endpoint = _normalize_server_root_url(raw_ns_ep) if raw_ns_ep else None
+        self.native_state_timeout_s = float(native_state_timeout_s)
         self.sample_timeout_s = float(sample_timeout_s)
         self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
@@ -429,6 +755,53 @@ class TinkerSamplingProxy:
             },
         }
 
+    def _proxy_native_state_request(
+        self,
+        method: str,
+        target_path: str,
+        req_headers: Mapping[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, str, bytes]:
+        if not self.native_state_endpoint:
+            err = json.dumps({
+                'error': {
+                    'code': 'neuralese-unsupported-backend',
+                    'message': 'No local native-state backend configured on TinkerSamplingProxy',
+                },
+            }).encode('utf-8')
+            return 503, 'application/json', err
+
+        url = self.native_state_endpoint + target_path
+        fwd_headers: dict[str, str] = {}
+        for k, v in req_headers.items():
+            kl = k.lower()
+            if kl in ('content-type', 'accept', 'authorization') or kl.startswith('x-natlang-'):
+                fwd_headers[k] = v
+        req = urllib.request.Request(
+            url,
+            data=body if method in ('POST', 'PUT') else None,
+            headers=fwd_headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.native_state_timeout_s) as resp:
+                status = int(getattr(resp, 'status', 200))
+                ctype = resp.headers.get('Content-Type') or 'application/octet-stream'
+                return status, ctype, resp.read()
+        except urllib.error.HTTPError as exc:
+            ctype = (exc.headers.get('Content-Type') if exc.headers else None) or 'application/json'
+            try:
+                payload = exc.read()
+            except Exception:
+                payload = json.dumps({'error': {'message': str(exc)}}).encode('utf-8')
+            return int(exc.code), ctype, payload
+        except TimeoutError as exc:
+            err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
+            return 504, 'application/json', err
+        except Exception as exc:
+            err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_bad_gateway'}}).encode('utf-8')
+            return 502, 'application/json', err
+
     def start(self) -> int:
         proxy = self
 
@@ -436,10 +809,43 @@ class TinkerSamplingProxy:
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
+            def _send_raw(self, status: int, content_type: str, payload: bytes) -> None:
+                try:
+                    self.send_response(int(status))
+                    self.send_header('Content-Type', content_type)
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+            def do_GET(self) -> None:  # noqa: N802
+                fwd = _resolve_native_state_forward_path(self.path)
+                if fwd is None:
+                    self._send_raw(404, 'application/json', json.dumps({'error': {'message': f'Not found: {self.path}'}}).encode('utf-8'))
+                    return
+                status, ctype, payload = proxy._proxy_native_state_request('GET', fwd, self.headers, None)
+                self._send_raw(status, ctype, payload)
+
+            def do_PUT(self) -> None:  # noqa: N802
+                length = int(self.headers.get('Content-Length') or '0')
+                raw = self.rfile.read(length) if length > 0 else b''
+                fwd = _resolve_native_state_forward_path(self.path)
+                if fwd is None:
+                    self._send_raw(404, 'application/json', json.dumps({'error': {'message': f'Not found: {self.path}'}}).encode('utf-8'))
+                    return
+                status, ctype, payload = proxy._proxy_native_state_request('PUT', fwd, self.headers, raw)
+                self._send_raw(status, ctype, payload)
+
             def do_POST(self) -> None:  # noqa: N802
                 try:
                     length = int(self.headers.get('Content-Length') or '0')
-                    raw = self.rfile.read(length)
+                    raw = self.rfile.read(length) if length > 0 else b''
+                    fwd = _resolve_native_state_forward_path(self.path)
+                    if fwd is not None:
+                        status, ctype, payload = proxy._proxy_native_state_request('POST', fwd, self.headers, raw)
+                        self._send_raw(status, ctype, payload)
+                        return
                     body = json.loads(raw.decode('utf-8'))
                     # Path: /ep/<episode_key>/v1/chat/completions or /v1/chat/completions
                     parts = [p for p in self.path.split('?')[0].split('/') if p]
@@ -449,33 +855,15 @@ class TinkerSamplingProxy:
                         ep_key = 'default'
                     resp = proxy._handle_chat_completion(ep_key, body)
                     payload = json.dumps(resp, ensure_ascii=False).encode('utf-8')
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json')
-                    self.send_header('Content-Length', str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
+                    self._send_raw(200, 'application/json', payload)
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 except TimeoutError as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
-                    try:
-                        self.send_response(504)
-                        self.send_header('Content-Type', 'application/json')
-                        self.send_header('Content-Length', str(len(err)))
-                        self.end_headers()
-                        self.wfile.write(err)
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
+                    self._send_raw(504, 'application/json', err)
                 except Exception as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_error'}}).encode('utf-8')
-                    try:
-                        self.send_response(500)
-                        self.send_header('Content-Type', 'application/json')
-                        self.send_header('Content-Length', str(len(err)))
-                        self.end_headers()
-                        self.wfile.write(err)
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
+                    self._send_raw(500, 'application/json', err)
 
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
         self._server.daemon_threads = True
@@ -1277,7 +1665,8 @@ def bind_memetic_task_row(
     if not endpoint or not str(endpoint).strip():
         raise ValueError(
             'Memetic counterfactual_lift tasks require a native-state endpoint '
-            '(--kb-consumer-endpoint or --worker-endpoint) for memetic_workspace.guidance_binding.'
+            '(--native-state-endpoint, --kb-consumer-endpoint, --worker-endpoint, '
+            '--memetic-llama-model, or --memetic-student-checkpoint) for memetic_workspace.guidance_binding.'
         )
     row = copy.deepcopy(dict(task_row))
     world = dict(row['semantics']['world'])
@@ -1285,13 +1674,14 @@ def bind_memetic_task_row(
     spec = json.loads(spec_src.read_text(encoding='utf-8'))
     spec.update(
         out=str(directory / 'memetic'),
-        endpoint=str(endpoint).rstrip('/'),
+        endpoint=_normalize_server_root_url(endpoint),
         runtime=str(REPO / 'ts-host'),
         sampling_config=str(sampling_config),
     )
     if spec.get('budget') and spec.get('eval'):
         seconds = max(int(case_seconds or 0), int(world.get('case_seconds') or 0))
         spec = bind_layout(spec, episode_seconds=seconds, layout=str(layout))
+    directory.mkdir(parents=True, exist_ok=True)
     spec_path = directory / 'memetic-spec.json'
     spec_path.write_text(json.dumps(spec, ensure_ascii=False, sort_keys=True) + '\n', encoding='utf-8')
     world['task'] = str(spec_path)
@@ -1323,6 +1713,7 @@ def run_task_group(
     concise_all_pass: bool = False,
     inkling_token_budget: int = 12000,
     authoring_char_budget: int = 4000,
+    native_state_endpoint: str | None = None,
     kb_consumer_endpoint: str | None = None,
     kb_consumer_model_id: str | None = None,
     confirmation_eval_fn: Callable[..., dict[str, Any]] | None = None,
@@ -1341,7 +1732,7 @@ def run_task_group(
             temperature=temperature,
             top_p=top_p,
             seed_base=seed_base,
-            kb_consumer_endpoint=kb_consumer_endpoint,
+            kb_consumer_endpoint=kb_consumer_endpoint or native_state_endpoint,
             kb_consumer_model_id=kb_consumer_model_id,
             kb_lift_eval_fn=kb_lift_eval_fn,
         )
@@ -1359,11 +1750,17 @@ def run_task_group(
     chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
     prepared_row: Mapping[str, Any] = task_row
     if is_memetic_world_task(task_row):
-        memetic_endpoint = kb_consumer_endpoint or proxy.worker_endpoint
+        memetic_endpoint = (
+            native_state_endpoint
+            or kb_consumer_endpoint
+            or getattr(proxy, 'native_state_endpoint', None)
+            or proxy.worker_endpoint
+        )
         if not memetic_endpoint:
             raise ValueError(
                 'Memetic counterfactual_lift tasks require a native-state endpoint '
-                '(--kb-consumer-endpoint or --worker-endpoint) for memetic_workspace.guidance_binding.'
+                '(--native-state-endpoint, --kb-consumer-endpoint, --worker-endpoint, '
+                '--memetic-llama-model, or --memetic-student-checkpoint) for memetic_workspace.guidance_binding.'
             )
         prepared_row = bind_memetic_task_row(
             task_row,
@@ -1671,6 +2068,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Optional JSONL/ZST task file(s) for Librarian/memetic counterfactual_lift rubric')
     p.add_argument('--include-memetic-tasks', action='store_true', default=False,
                    help='Include default registry memetic counterfactual tasks when counterfactual_lift is active')
+    p.add_argument('--native-state-endpoint', default=None,
+                   help='Explicit local native-state server root URL (Python native, SGLang, or llama-server) for '
+                        '/v1/neuralese/* reverse-proxy forwarding and memetic guidance binding')
+    p.add_argument('--memetic-llama-model', default=None,
+                   help='Auto-launch local llama-server on a free localhost port serving this natlang GGUF model')
+    p.add_argument('--memetic-llama-bin', default=None,
+                   help='Optional explicit llama-server binary path for --memetic-llama-model')
+    p.add_argument('--memetic-llama-ctx-size', type=int, default=16384,
+                   help='Context size (--ctx-size) for auto-launched --memetic-llama-model (default 16384)')
+    p.add_argument('--memetic-llama-ngl', type=int, default=None,
+                   help='Optional GPU layers (-ngl) for auto-launched --memetic-llama-model')
+    p.add_argument('--memetic-student-checkpoint', default=None,
+                   help='Auto-launch serve_native_checkpoint.py on a free localhost port for this student checkpoint')
+    p.add_argument('--memetic-student-base', default=None,
+                   help='Optional --base source snapshot path for --memetic-student-checkpoint')
+    p.add_argument('--memetic-backend', default='native', choices=('native', 'sglang'),
+                   help='Engine passed to serve_native_checkpoint.py --engine (default native)')
+    p.add_argument('--memetic-server-startup-timeout-s', type=float, default=180.0,
+                   help='Startup timeout in seconds waiting for auto-launched server /v1/neuralese/info')
     p.add_argument('--worker-endpoint', default=None,
                    help='Optional OpenAI-compat URL for local LFM3-1.7B child delegation worker')
     p.add_argument('--worker-model-id', default=None,
@@ -1699,8 +2115,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--concise-pass-bonus must be >= 0')
     if float(args.idiomatic_bonus) < 0.0:
         p.error('--idiomatic-bonus must be >= 0')
-    # Validate --rubric-mix eagerly at parse time.
-    parse_rubric_mix(args.rubric_mix)
+    # Validate --rubric-mix and mutually exclusive native-state flags eagerly at parse time.
+    parsed_mix = parse_rubric_mix(args.rubric_mix)
+    if args.memetic_llama_model and args.memetic_student_checkpoint:
+        p.error('Specify at most one of --memetic-llama-model or --memetic-student-checkpoint')
+    if args.native_state_endpoint and (args.memetic_llama_model or args.memetic_student_checkpoint):
+        p.error('Do not combine --native-state-endpoint with --memetic-llama-model or --memetic-student-checkpoint')
+    _ = parsed_mix
     return args
 
 
@@ -1715,6 +2136,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     latest_path = work / 'latest.json'
 
     rubric_mix = parse_rubric_mix(args.rubric_mix)
+    validate_memetic_native_state_args(args, rubric_mix)
     tasks, excluded = load_rl_task_queue(
         student_rates_path=args.student_rates,
         held_manifest=args.held_manifest,
@@ -1726,12 +2148,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     lib_extra = load_extra_rubric_tasks(args.librarian_tasks, excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 4)
 
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
-        if not (args.kb_consumer_endpoint or args.worker_endpoint):
-            raise ValueError(
-                '--include-memetic-tasks requires a native-state endpoint (--kb-consumer-endpoint or '
-                '--worker-endpoint) because memetic_workspace.guidance_binding writes native guidance states; '
-                'otherwise every memetic episode crashes at 0 turns. Omit --include-memetic-tasks or pass an endpoint.'
-            )
         import grpo as grpo_mod
 
         mem_path = grpo_mod.default_memetic_tasks()
@@ -1780,70 +2196,91 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
         scheduler_resumed_from = f'advanced:{int(args.start_step) * int(args.tasks_per_step)}'
     missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
-    print(json.dumps({
-        'event': 'tinker_rl_pool_ready',
-        'requested_rubric_mix': rubric_mix or {'natlang_grpo': 1.0},
-        'active_rubric_mix': scheduler.active_mix,
-        'missing_rubric_buckets': missing_buckets,
-        'bucket_sizes': {k: len(v) for k, v in buckets.items()},
-        'scheduler_resumed_from': scheduler_resumed_from,
-        'concise_pass_bonus': float(args.concise_pass_bonus),
-        'idiomatic_bonus': float(args.idiomatic_bonus),
-        'worker_endpoint': bool(args.worker_endpoint),
-        'kb_consumer_endpoint': bool(args.kb_consumer_endpoint),
-    }, sort_keys=True), flush=True)
-
-    sc = tinker.ServiceClient()
-    rc = tinker.RestClient()
-    if args.resume_state:
-        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
-    else:
-        tc = sc.create_lora_training_client(
-            base_model=args.base_model,
-            rank=int(args.lora_rank),
-            seed=int(args.seed),
-            train_attn=True,
-            train_mlp=True,
-            train_unembed=True,
-            user_metadata={'project': 'natlang', 'mode': 'online_grpo', 'commit': _git_commit()},
-        ).result()
-
-    renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
-    init_sampler_path = tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}').result().path
-    sampling_client = sc.create_sampling_client(model_path=init_sampler_path).result()
-    saved_samplers: list[str] = [init_sampler_path]
-    saved_states: list[str] = [args.resume_state] if (args.resume_state and args.prune_resume_state) else []
-    cur_sampler_path = init_sampler_path
-    cur_state_path = args.resume_state
-
-    proxy = TinkerSamplingProxy(
-        sampling_client,
-        renderer,
-        tokenizer,
-        model_label=init_sampler_path,
-        default_temperature=float(args.temperature),
-        default_top_p=float(args.top_p),
-        default_max_tokens=int(args.max_tokens_per_call),
-        worker_endpoint=args.worker_endpoint,
-        worker_model_id=args.worker_model_id,
-        worker_fallback_to_inkling=bool(args.worker_fallback_to_inkling),
-        sample_timeout_s=float(args.sample_timeout_s),
+    local_native_server: LocalNativeStateServer | None = launch_local_native_state_server_from_args(args, work)
+    effective_native_state_endpoint: str | None = (
+        _normalize_server_root_url(args.native_state_endpoint)
+        if args.native_state_endpoint
+        else (
+            local_native_server.endpoint
+            if local_native_server is not None
+            else (
+                _normalize_server_root_url(args.kb_consumer_endpoint)
+                if args.kb_consumer_endpoint
+                else (_normalize_server_root_url(args.worker_endpoint) if args.worker_endpoint else None)
+            )
+        )
     )
-    proxy.start()
-    recorder = TrajectoryRecorder(
-        work / 'recorded-rollouts.jsonl',
-        excluded_ids=excluded,
-        model_id=args.base_model,
-        provider='tinker',
-    )
-
-    step = int(args.start_step)
-    last_updated_step = step
-    last_state_step = step
-    last_updated_sched_state: dict[str, Any] | None = None
-    t0 = time.monotonic()
-
+    proxy: TinkerSamplingProxy | None = None
     try:
+        print(json.dumps({
+            'event': 'tinker_rl_pool_ready',
+            'requested_rubric_mix': rubric_mix or {'natlang_grpo': 1.0},
+            'active_rubric_mix': scheduler.active_mix,
+            'missing_rubric_buckets': missing_buckets,
+            'bucket_sizes': {k: len(v) for k, v in buckets.items()},
+            'scheduler_resumed_from': scheduler_resumed_from,
+            'concise_pass_bonus': float(args.concise_pass_bonus),
+            'idiomatic_bonus': float(args.idiomatic_bonus),
+            'worker_endpoint': bool(args.worker_endpoint),
+            'kb_consumer_endpoint': bool(args.kb_consumer_endpoint),
+            'native_state_endpoint': bool(effective_native_state_endpoint),
+            'local_native_state_launcher': (
+                'llama-server' if args.memetic_llama_model
+                else (f'serve_native_checkpoint:{args.memetic_backend}' if args.memetic_student_checkpoint else None)
+            ),
+        }, sort_keys=True), flush=True)
+
+        sc = tinker.ServiceClient()
+        rc = tinker.RestClient()
+        if args.resume_state:
+            tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+        else:
+            tc = sc.create_lora_training_client(
+                base_model=args.base_model,
+                rank=int(args.lora_rank),
+                seed=int(args.seed),
+                train_attn=True,
+                train_mlp=True,
+                train_unembed=True,
+                user_metadata={'project': 'natlang', 'mode': 'online_grpo', 'commit': _git_commit()},
+            ).result()
+
+        renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
+        init_sampler_path = tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}').result().path
+        sampling_client = sc.create_sampling_client(model_path=init_sampler_path).result()
+        saved_samplers: list[str] = [init_sampler_path]
+        saved_states: list[str] = [args.resume_state] if (args.resume_state and args.prune_resume_state) else []
+        cur_sampler_path = init_sampler_path
+        cur_state_path = args.resume_state
+
+        proxy = TinkerSamplingProxy(
+            sampling_client,
+            renderer,
+            tokenizer,
+            model_label=init_sampler_path,
+            default_temperature=float(args.temperature),
+            default_top_p=float(args.top_p),
+            default_max_tokens=int(args.max_tokens_per_call),
+            worker_endpoint=args.worker_endpoint,
+            worker_model_id=args.worker_model_id,
+            worker_fallback_to_inkling=bool(args.worker_fallback_to_inkling),
+            native_state_endpoint=effective_native_state_endpoint,
+            sample_timeout_s=float(args.sample_timeout_s),
+        )
+        proxy.start()
+        recorder = TrajectoryRecorder(
+            work / 'recorded-rollouts.jsonl',
+            excluded_ids=excluded,
+            model_id=args.base_model,
+            provider='tinker',
+        )
+
+        step = int(args.start_step)
+        last_updated_step = step
+        last_state_step = step
+        last_updated_sched_state: dict[str, Any] | None = None
+        t0 = time.monotonic()
+
         while step < int(args.start_step) + int(args.max_steps):
             step += 1
             st0 = time.monotonic()
@@ -1855,6 +2292,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             def _do_group(idx_item: tuple[int, tuple[str, dict[str, Any]]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                 idx, (r_kind, trow) = idx_item
                 gid = f's{step:04d}-t{idx:02d}'
+                assert proxy is not None
                 return run_task_group(
                     trow,
                     group_id=gid,
@@ -1876,7 +2314,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     concise_all_pass=bool(args.concise_all_pass),
                     inkling_token_budget=int(args.inkling_token_budget),
                     authoring_char_budget=int(args.authoring_char_budget),
-                    kb_consumer_endpoint=args.kb_consumer_endpoint,
+                    native_state_endpoint=effective_native_state_endpoint,
+                    kb_consumer_endpoint=args.kb_consumer_endpoint or effective_native_state_endpoint,
                     kb_consumer_model_id=args.kb_consumer_model_id,
                 )
 
@@ -2073,7 +2512,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'commit': _git_commit(),
             }, indent=2, sort_keys=True), encoding='utf-8')
     finally:
-        proxy.stop()
+        if proxy is not None:
+            proxy.stop()
+        if local_native_server is not None:
+            local_native_server.stop()
 
     summary = {
         'event': 'tinker_online_grpo_done',

@@ -355,12 +355,95 @@ def native_identity(info):
     return {key: state[key] for key in IDENTITY}
 
 
-def put_state_closure(server, build_dir, state_id):
+def _grammar_fallback_enabled():
+    """Whether guidance_binding may fall back to grammar-forced produce spans on older llama-server builds without
+    ``native.text-write``. Opt-out: ``NATLANG_MEMETIC_GRAMMAR_FALLBACK=0``."""
+    return os.environ.get('NATLANG_MEMETIC_GRAMMAR_FALLBACK', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _production_role_markers(info):
+    """Return the 4 integer role_marker_ids if ``info`` advertises a ``native_state.production`` server, else None."""
+    state = (info or {}).get('native_state') or {}
+    markers = state.get('role_marker_ids')
+    if (state.get('enabled') is True and state.get('production') is True
+            and isinstance(markers, list) and len(markers) == 4
+            and all(isinstance(m, int) and not isinstance(m, bool) for m in markers)):
+        return tuple(markers)
+    return None
+
+
+def _grammar_write_text(server, info, text, *, timeout=900):
+    """Fallback text writer for older ``llama-server`` builds that expose ``native_state.production`` +
+    ``role_marker_ids`` without ``POST /v1/neuralese/native-states/write-text`` (matches
+    ``ts-host/src/model/native-operator.ts:grammarCapture`` and ``serve/engine.py:text_producer_messages``)."""
+    markers = _production_role_markers(info)
+    if markers is None:
+        raise ValueError('grammar-forced text write requires native_state.enabled, native_state.production and 4 integer role_marker_ids')
+    open_id, close_id = markers[0], markers[1]
+    messages = [{'role': 'user', 'content': text}]
+
+    def _tokenize(content, *, special):
+        resp = request_json(server, '/tokenize',
+                            {'content': content, 'add_special': False, 'parse_special': bool(special)},
+                            timeout=timeout)
+        tokens = (resp or {}).get('tokens')
+        if not isinstance(tokens, list):
+            raise ValueError('actor /tokenize returned no token list')
+        return [int(tok if isinstance(tok, int) else tok['id']) for tok in tokens]
+
+    span = _tokenize(text, special=False)
+    if not span or any(tok in markers for tok in span):
+        raise ValueError('grammar-forced guidance text produced an empty span or contained native role markers')
+
+    lead = []
+    try:
+        rendered = request_json(server, '/apply-template', {'messages': messages}, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        if error.code not in (404, 405, 501):
+            raise
+        rendered = None
+    if isinstance(rendered, dict) and isinstance(rendered.get('prompt'), str):
+        prompt_ids = _tokenize(rendered['prompt'], special=True)
+        think_open = _tokenize('<think>', special=True)
+        think_close = _tokenize('</think>', special=True)
+        if len(think_open) == 1 and len(think_close) == 1 and prompt_ids and prompt_ids[-1] == think_open[0]:
+            lead = [think_close[0]]
+
+    forced = [*lead, open_id, *span, close_id]
+    grammar = 'root ::= ' + ' '.join(f'<[{tok}]>' for tok in forced)
+    reply = request_json(server, '/v1/chat/completions', {
+        'messages': messages,
+        'temperature': 0,
+        'max_tokens': len(forced) + 1,
+        'grammar': grammar,
+    }, timeout=timeout)
+    blocks = ((reply or {}).get('native_state') or {}).get('blocks') or []
+    if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
+        raise ValueError('grammar-forced guidance write did not produce exactly one native state block')
+    state_id = blocks[0].get('id')
+    if not isinstance(state_id, str) or not STATE_ID.fullmatch(state_id):
+        raise ValueError(f'grammar-forced guidance write returned an invalid native state id: {state_id!r}')
+    return {'id': state_id}
+
+
+def put_state_closure(server, build_dir, state_id, *, info=None):
     """PUT a tune build's state and the artifacts its derivation names (``artifacts/*.nnt``, ``states/*.nzs``) to the
-    actor's store, dependencies first (the actor verifies a derived state's lineage on import)."""
+    actor's store, dependencies first (the actor verifies a derived state's lineage on import).
+
+    Servers that only store ``.nzs`` native states (and do not advertise ``store.native-tensor-artifact`` / return
+    HTTP 404/405/501 on ``/v1/neuralese/native-tensor-artifacts/*``) succeed cleanly when only ``.nzs`` states are
+    needed, and report clear diagnostics if a derived ``.nzs`` state fails because ``.nnt`` artifacts are unsupported."""
     build = Path(build_dir)
-    files = [*sorted((build / 'artifacts').glob('*.nnt')), *sorted((build / 'states').glob('*.nzs'))]
-    pending = [path for path in files if path.stem != state_id] + [build / 'states' / f'{state_id}.nzs']
+    target_nzs = build / 'states' / f'{state_id}.nzs'
+    if not target_nzs.is_file():
+        raise ValueError(f'native state file missing from build: {target_nzs}')
+    nnt_files = sorted((build / 'artifacts').glob('*.nnt'))
+    nzs_files = [path for path in sorted((build / 'states').glob('*.nzs')) if path.stem != state_id] + [target_nzs]
+    caps = info.get('capabilities') if isinstance(info, dict) else None
+    server_lacks_nnt = isinstance(caps, list) and 'store.native-tensor-artifact' not in caps
+    skipped_nnt = list(nnt_files) if server_lacks_nnt else []
+    pending = list(nzs_files) if server_lacks_nnt else [*nnt_files, *nzs_files]
+    errors = {}
     for _ in range(len(pending) + 1):
         failed = []
         for path in pending:
@@ -369,25 +452,73 @@ def put_state_closure(server, build_dir, state_id):
                                              method='PUT', headers={'content-type': 'application/octet-stream'})
             try:
                 urllib.request.urlopen(request, timeout=900).read()
-            except urllib.error.HTTPError:
-                failed.append(path)   # a dependency not there yet: next pass
+                errors.pop(path.name, None)
+            except urllib.error.HTTPError as error:
+                detail = ''
+                try:
+                    detail = error.read().decode('utf-8', 'replace')[:200]
+                except Exception:
+                    detail = ''
+                errors[path.name] = (int(error.code), detail)
+                failed.append(path)   # a dependency not there yet (or unsupported .nnt endpoint): next pass
         if not failed:
             return
         if len(failed) == len(pending):
-            raise ValueError(f'the actor refused {[path.name for path in failed]}')
+            # If every .nzs state succeeded and only .nnt uploads returned 404/405/501, the server needed only .nzs.
+            if all(p.suffix == '.nnt' and errors.get(p.name, (0, ''))[0] in (404, 405, 501) for p in failed):
+                return
+            details = ', '.join(
+                f'{p.name} (HTTP {errors[p.name][0]}' + (f': {errors[p.name][1]}' if errors[p.name][1] else '') + ')'
+                if p.name in errors else p.name
+                for p in failed
+            )
+            extra = ''
+            if skipped_nnt:
+                extra = (f'; actor capabilities omit store.native-tensor-artifact so .nnt derivation artifacts '
+                         f'{[p.name for p in skipped_nnt]} were skipped')
+            elif any(p.suffix == '.nnt' and errors.get(p.name, (0, ''))[0] in (404, 405, 501) for p in failed):
+                extra = '; actor does not serve /v1/neuralese/native-tensor-artifacts/* (.nnt artifacts)'
+            raise ValueError(f'the actor refused {[p.name for p in failed]}: {details}{extra}')
         pending = failed
 
 
 def guidance_binding(server, out, program_id, text, function=None, state=None):
     """``natlang.memetic-program-guidance/1`` for ``text``: written as a native state by the actor's producer, its bytes
     archived under ``out/states`` (the runtime imports the exact stored state). ``state`` ({id, build}): a refined state
-    of ``text`` from a tune build (``refine_guidance``), put on the actor with its lineage instead of the text write."""
-    identity = native_identity(request_json(server, '/v1/neuralese/info'))
+    of ``text`` from a tune build (``refine_guidance``), put on the actor with its lineage instead of the text write.
+
+    Uses ``POST /v1/neuralese/native-states/write-text`` whenever ``/v1/neuralese/info`` advertises ``native.text-write``
+    (Python native engine, SGLang actor, upgraded ``llama-server``). On older ``llama-server`` builds exposing
+    ``native_state.production`` + 4 ``role_marker_ids`` without ``native.text-write``, falls back to grammar-forced
+    produce-span writing via ``/tokenize`` + ``/v1/chat/completions`` (opt-out ``NATLANG_MEMETIC_GRAMMAR_FALLBACK=0``)."""
+    info = request_json(server, '/v1/neuralese/info')
+    identity = native_identity(info)
     if state is not None:
-        put_state_closure(server, state['build'], state['id'])
+        put_state_closure(server, state['build'], state['id'], info=info)
         written = {'id': state['id']}
     else:
-        written = request_json(server, '/v1/neuralese/native-states/write-text', {'text': text, 'type': 'Neuralese<ProgramGuidance>'})
+        caps = info.get('capabilities') if isinstance(info, dict) else None
+        if isinstance(caps, list) and 'native.text-write' in caps:
+            written = request_json(server, '/v1/neuralese/native-states/write-text',
+                                   {'text': text, 'type': 'Neuralese<ProgramGuidance>'})
+        elif isinstance(caps, list):
+            if _production_role_markers(info) is not None:
+                if not _grammar_fallback_enabled():
+                    raise ValueError(
+                        'the actor does not advertise native.text-write and grammar fallback is disabled '
+                        '(NATLANG_MEMETIC_GRAMMAR_FALLBACK=0)'
+                    )
+                written = _grammar_write_text(server, info, text)
+            else:
+                raise ValueError(
+                    'memetic guidance requires an actor advertising native.text-write or '
+                    'native_state.production with 4 integer role_marker_ids'
+                )
+        elif _production_role_markers(info) is not None and _grammar_fallback_enabled():
+            written = _grammar_write_text(server, info, text)
+        else:
+            written = request_json(server, '/v1/neuralese/native-states/write-text',
+                                   {'text': text, 'type': 'Neuralese<ProgramGuidance>'})
     state_id = written.get('id')
     if not isinstance(state_id, str) or not STATE_ID.fullmatch(state_id):
         raise ValueError('the actor returned no exact native state id for the guidance')

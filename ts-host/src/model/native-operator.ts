@@ -12,13 +12,14 @@ import { archiveNativeState } from './native-state-client.js';
 import type { NeuralesePort } from '../native/neuralese-store.js';
 
 /**
- * The in-context capture on an engine that produces states only from produce spans it samples (the managed
- * llama-server and the page, which serve neither `native.capture` nor `native.text-write`): the call's own messages
+ * Fallback in-context capture for older engines that produce states only from produce spans they sample (older
+ * managed llama-server builds that do not advertise `native.capture` / `native.text-write`): the call's own messages
  * again, with a grammar that forces the exact reply ids up to its content, `produce_open`, the content and
- * `produce_close` (grammar token syntax `<[id]>`). The engine writes that span as it writes any produce span, so the
- * state is the same function of the same ids as `native.capture` on the Python engine and SGLang
- * (OPERATORS_RESTORE_20261117.md §3.1). The reply ids are the sampled ones when the call reported them, else the
- * tokenization of its reasoning and text.
+ * `produce_close` (grammar token syntax `<[id]>`). Servers advertising `native.capture` / `native.text-write`
+ * (Python native, SGLang, upgraded managed llama-server) use `serverCapture` / `nativeStateWritePort` directly.
+ * The engine writes that span as it writes any produce span, so the state is the same function of the same ids as
+ * `native.capture` on the Python engine and SGLang (OPERATORS_RESTORE_20261117.md §3.1). The reply ids are the
+ * sampled ones when the call reported them, else the tokenization of its reasoning and text.
  *
  * A capture of the reply itself (no `write`: a compaction operator's reply, a `compact_history` note) is stored as
  * `producer_kind` 'capture' when the server serves `native.producer-kind.capture` (`x_natlang_producer_kind`), so

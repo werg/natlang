@@ -9,9 +9,10 @@ import { batchScoreItem, scoreAll, scoresFromBatchResult, type BatchScoreResult 
 import { autoFramedScores, decisionReplySetting, type DecisionReplySetting } from '../decision-frame.js';
 import { archiveNeuraleseReplyArtifacts, requestNativeStateIds, restoreNativeStates,
   type NativeStateEngineStore } from '../model/neuralese-server.js';
-import { decodeNativeState, encodeNativeStateWire, type NativeArtifactSource, type NativeStateArtifact,
-  type NeuraleseStore } from '../native/neuralese-store.js';
+import { decodeNativeState, encodeNativeStateWire, nativeStateBlockMeta, type NativeArtifactSource,
+  type NativeStateArtifact, type NeuraleseBlockMeta, type NeuralesePort, type NeuraleseStore } from '../native/neuralese-store.js';
 import type { NeuraleseRuntimeOptions } from '../native/neuralese.js';
+import type { CapturedCall, NativeCapture } from '../native/operator-frames.js';
 import { opfsWarmStateStore, pageWarmOpenings, warmTag, type PageWarmOpening, type WarmSlotEngine, type WarmStateStore } from './warm-openings.js';
 import { BROWSER_MODEL_RELEASE } from '../model-default.js';
 
@@ -45,11 +46,18 @@ export type BrowserInferenceEngine = {
    * stored. */
   putNativeState?(state: Uint8Array | Blob, id?: string): Promise<{ mode: string; meta: Record<string, unknown> }>;
   getNativeState?(id: string): Promise<{ state: Uint8Array; meta: Record<string, unknown> }>;
+  /** Engine capability and native-state descriptor (`GET /v1/neuralese/info` equivalent). */
+  getNeuraleseInfo?(): Promise<Record<string, unknown>>;
+  /** Direct forced native-state text write (`POST /v1/neuralese/native-states/write-text` equivalent). */
+  writeTextNativeState?(request: Record<string, unknown>): Promise<{ id: string; state: Uint8Array; meta: Record<string, unknown> }>;
+  /** Direct in-context reply capture (`POST /v1/neuralese/native-states/capture` equivalent). */
+  captureNativeState?(request: Record<string, unknown>): Promise<{ id: string; state: Uint8Array; meta: Record<string, unknown> }>;
   /** Feature detection of the vendored wllama build (ts-host/vendor/wllama). `slotState`: the slot save/restore calls of
    * `WarmSlotEngine` (browser/warm-openings.ts) and `id_slot` on completions; `nativeStateStore`: `putNativeState` and
-   * `getNativeState`. */
+   * `getNativeState`; `nativeStateWrite`: `writeTextNativeState` and `captureNativeState`; `neuraleseInfo`: `getNeuraleseInfo`. */
   readonly capabilities?: { readonly loraBlobs?: boolean; readonly nativeStates?: boolean; readonly natlangScore?: boolean;
-    readonly slotState?: boolean; readonly nativeStateStore?: boolean };
+    readonly slotState?: boolean; readonly nativeStateStore?: boolean;
+    readonly nativeStateWrite?: boolean; readonly neuraleseInfo?: boolean };
   exit(): Promise<void>;
 } & Partial<WarmSlotEngine>;
 
@@ -193,6 +201,8 @@ export class BrowserLocalModel {
   private readonly nativeStates = new Set<string>();
   /** The page's native-state archive of this load (`BrowserModelLoadOptions.nativeStateStore`). */
   private nativeStateStore: NeuraleseStore | undefined;
+  /** Cached `/v1/neuralese/info` descriptor queried from upgraded wllama builds at load. */
+  private cachedNeuraleseInfo: Record<string, unknown> | undefined;
   /** The reply form of this load's decision readouts (`BrowserModelLoadOptions.decisionReply`). */
   private decisionReply: DecisionReplySetting = 'auto';
   lastLoadMs: number | null = null;
@@ -213,6 +223,11 @@ export class BrowserLocalModel {
       wasm: options.compatWasmUrl ?? new URL('./wllama-compat.wasm', import.meta.url).href,
       worker: options.compatWorkerUrl ?? new URL('./wllama-compat.js', import.meta.url).href,
     }, options.firefoxGpuCompatibility ? 'firefox_safari' : 'safari');
+    Object.defineProperty(this.turn, 'neuralese', {
+      get: () => this.neuraleseRuntime() !== undefined,
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   get loaded(): boolean { return !this.closed && this.engine.isModelLoaded(); }
@@ -257,8 +272,12 @@ export class BrowserLocalModel {
     if (options.nativeStateStore && !(this.engine.capabilities?.nativeStateStore && this.engine.putNativeState && this.engine.getNativeState))
       throw new Error('weights-unavailable: this wllama build cannot store native states after load; use the vendored build (ts-host/vendor/wllama)');
     this.nativeStateStore = options.nativeStateStore;
+    this.cachedNeuraleseInfo = undefined;
     this.decisionReply = options.decisionReply ?? 'auto';
     await action(params);
+    if (typeof this.engine.getNeuraleseInfo === 'function' && this.engine.capabilities?.neuraleseInfo !== false) {
+      this.cachedNeuraleseInfo = await this.engine.getNeuraleseInfo().catch(() => undefined);
+    }
     for (const adapter of options.loraAdapters ?? []) this.loraIndex.set(adapter.id, this.loraIndex.size);
     for (const state of options.nativeStates ?? []) this.nativeStates.add(state.id);
     this.lastLoadMs = Math.round(performance.now() - started);
@@ -321,24 +340,159 @@ export class BrowserLocalModel {
 
   /** Put the states a request names that the engine does not hold, from the page's archive. */
   private async restoreStates(messages: readonly unknown[]): Promise<void> {
-    const ids = requestNativeStateIds(messages);
+    await this.restoreStateIds(requestNativeStateIds(messages));
+  }
+
+  private async restoreStateIds(ids: readonly string[]): Promise<void> {
     if (ids.length && this.nativeStateStore) await restoreNativeStates(this.engineStates, this.nativeStateStore, ids, this.nativeStates);
+  }
+
+  /** Query the loaded wllama engine's `/v1/neuralese/info`-equivalent descriptor when supported. */
+  async getNeuraleseInfo(): Promise<Record<string, unknown> | undefined> {
+    if (!this.loaded || typeof this.engine.getNeuraleseInfo !== 'function' || this.engine.capabilities?.neuraleseInfo === false)
+      return undefined;
+    const info = await this.queued(() => this.engine.getNeuraleseInfo!());
+    this.cachedNeuraleseInfo = info;
+    return info;
+  }
+
+  /** Verify and archive a native state produced directly by `writeTextNativeState` / `captureNativeState`. */
+  private async archiveProducedNativeState(
+    store: NeuraleseStore,
+    result: { id: string; state: Uint8Array; meta?: Record<string, unknown> },
+    extra: { type?: string; producer?: Record<string, unknown> } = {},
+  ): Promise<NeuraleseBlockMeta> {
+    if (typeof result?.id !== 'string' || !/^nzs1_[a-z2-7]{52}$/.test(result.id))
+      throw new Error('neuralese-block-integrity: in-page native writer returned no exact native state ID');
+    if (!(result.state instanceof Uint8Array) || result.state.byteLength === 0)
+      throw new Error('neuralese-block-integrity: in-page native writer returned empty state bytes');
+    let artifact: NativeStateArtifact;
+    if (store.putNativeStateWire) {
+      artifact = await store.putNativeStateWire(result.state, result.id);
+    } else if (store.putNativeState) {
+      const { id: _id, ...input } = decodeNativeState(result.state, result.id);
+      artifact = await store.putNativeState(input);
+    } else {
+      throw new Error('neuralese-native-archive-unavailable: configure a native-capable archive before writing native state');
+    }
+    this.nativeStates.add(artifact.id);
+    const baseMeta = nativeStateBlockMeta(artifact);
+    const rawMeta = result.meta && typeof result.meta === 'object' ? result.meta : {};
+    const sourceCapture = rawMeta.source_capture as Record<string, unknown> | undefined;
+    const sourceTextSha = typeof rawMeta.source_text_sha256 === 'string' ? rawMeta.source_text_sha256 : undefined;
+    return {
+      ...baseMeta,
+      ...(typeof extra.type === 'string' ? { type: extra.type } : {}),
+      producer: {
+        ...baseMeta.producer,
+        ...(extra.producer ?? {}),
+        ...(sourceCapture ? { native_source_capture: sourceCapture } : {}),
+        ...(sourceTextSha ? { source_text_sha256: sourceTextSha } : {}),
+      },
+    };
   }
 
   /**
    * Runtime settings for native values on this model (`NatlangRuntime({ neuralese })`): the page's archive, the dialect
-   * and the model's native identity as llama-server declares them (GET /v1/neuralese), read from the GGUF's
-   * `natlang.identity.*`. Undefined for a model without one or a load without `nativeStateStore`.
+   * and the model's native identity as llama-server declares them (GET /v1/neuralese/info), read from the GGUF's
+   * `natlang.identity.*` (or cached `getNeuraleseInfo().native_state`). When the loaded wllama engine exposes
+   * `writeTextNativeState` / `captureNativeState` alongside `putNativeState`/`getNativeState`, also binds a real
+   * `NeuralesePort` (`port`) and `NativeCapture` (`capture`) that archive produced states directly into
+   * `nativeStateStore`. Gracefully omits `port`/`capture` on older vendored wllama builds without those methods, and
+   * returns `undefined` for a model without native identity or a load without `nativeStateStore`.
    */
   neuraleseRuntime(): NeuraleseRuntimeOptions | undefined {
-    const store = this.nativeStateStore, metadata = this.loaded ? this.engine.getModelMetadata?.().meta : undefined;
+    const store = this.nativeStateStore;
+    const metadata = this.loaded ? this.engine.getModelMetadata?.().meta : undefined;
+    const infoNative = this.loaded ? (this.cachedNeuraleseInfo?.native_state as Record<string, unknown> | undefined) : undefined;
     const identity = Object.fromEntries(['architecture', 'checkpoint_sha256', 'tokenizer_fingerprint', 'embedding_weight_sha256']
-      .map(key => [key, metadata?.[`natlang.identity.${key}`]]));
+      .map(key => [key, metadata?.[`natlang.identity.${key}`] ?? (typeof infoNative?.[key] === 'string' ? infoNative[key] as string : undefined)]));
     if (!store || Object.values(identity).some(value => typeof value !== 'string' || !value)) return undefined;
-    return { store, dialect: `native-state/${identity.architecture}`, nativeStateConsumer: {
-      architecture: identity.architecture as string, checkpoint_sha256: identity.checkpoint_sha256 as string,
-      tokenizer_fingerprint: identity.tokenizer_fingerprint as string, embedding_weight_sha256: identity.embedding_weight_sha256 as string,
-      consumption_modes: ['exact-native-state', 'best-effort-text-retokenization', 'in-context-text'] } };
+    const dialect = `native-state/${identity.architecture}`;
+    const infoModes = Array.isArray(infoNative?.consumption_modes) && infoNative.consumption_modes.every(mode => typeof mode === 'string')
+      ? [...infoNative.consumption_modes as string[]]
+      : ['exact-native-state', 'best-effort-text-retokenization', 'in-context-text'];
+    const canArchive = !!(store.putNativeStateWire || store.putNativeState);
+    const canEngineStore = !!(this.engine.putNativeState && this.engine.getNativeState);
+    const writeCap = this.engine.capabilities?.nativeStateWrite !== false;
+
+    const port: NeuralesePort | undefined = canArchive && canEngineStore && writeCap &&
+      typeof this.engine.writeTextNativeState === 'function'
+      ? {
+          dialect,
+          forcedText: true,
+          write: async (text, extra = {}) => {
+            if (!this.loaded) throw new Error('load a local GGUF model before writing native state');
+            const { context, ...rest } = extra;
+            return this.queued(async () => {
+              const body: Record<string, unknown> = { text, ...rest };
+              if (context?.promptSegments?.length) {
+                await this.restoreStateIds(context.promptSegments
+                  .filter((seg): seg is { kind: 'native_state'; id: string } => seg.kind === 'native_state')
+                  .map(seg => seg.id));
+                body.prompt_segments = context.promptSegments;
+                body.reply_token_ids = context.reply ?? [];
+              } else if (context?.prompt?.length) {
+                body.prompt_token_ids = context.prompt;
+                body.reply_token_ids = context.reply ?? [];
+              } else if (context?.messages?.length) {
+                await this.restoreStates(context.messages);
+                body.messages = chatMessages(nativeStateMessages(context.messages, this.nativeStates));
+                if (context.tools?.length) body.tools = context.tools;
+                if (context.chat_template_kwargs) body.chat_template_kwargs = context.chat_template_kwargs;
+              }
+              const result = await this.engine.writeTextNativeState!(body);
+              return this.archiveProducedNativeState(store, result, { type: extra.type, producer: extra.producer });
+            });
+          },
+        }
+      : undefined;
+
+    const capture: NativeCapture | undefined = canArchive && canEngineStore && writeCap &&
+      typeof this.engine.captureNativeState === 'function'
+      ? async (call: CapturedCall, extra = {}) => {
+          if (!this.loaded) throw new Error('load a local GGUF model before capturing native state');
+          if (!(call.promptSegments?.length || call.prompt?.length || call.messages?.length))
+            throw new Error('neuralese-native-capture: capture needs the call\'s prompt ids, prompt segments, or messages');
+          return this.queued(async () => {
+            const body: Record<string, unknown> = { ...extra };
+            if (call.promptSegments?.length) {
+              await this.restoreStateIds(call.promptSegments
+                .filter((seg): seg is { kind: 'native_state'; id: string } => seg.kind === 'native_state')
+                .map(seg => seg.id));
+              body.prompt_segments = call.promptSegments;
+            } else if (call.prompt?.length) {
+              body.prompt_token_ids = call.prompt;
+            } else if (call.messages?.length) {
+              await this.restoreStates(call.messages);
+              body.messages = chatMessages(nativeStateMessages(call.messages, this.nativeStates));
+              if (call.tools?.length) body.tools = call.tools;
+            }
+            if (call.reply?.length) body.reply_token_ids = call.reply;
+            if (call.text !== undefined) body.text = call.text;
+            if (call.reasoning !== undefined) body.reasoning = call.reasoning;
+            if (call.select !== undefined) body.select = call.select;
+            if (call.write !== undefined) body.write = call.write;
+            if (call.chat_template_kwargs) body.chat_template_kwargs = call.chat_template_kwargs;
+            const result = await this.engine.captureNativeState!(body);
+            return this.archiveProducedNativeState(store, result, { type: extra.type });
+          });
+        }
+      : undefined;
+
+    return {
+      store,
+      dialect,
+      nativeStateConsumer: {
+        architecture: identity.architecture as string,
+        checkpoint_sha256: identity.checkpoint_sha256 as string,
+        tokenizer_fingerprint: identity.tokenizer_fingerprint as string,
+        embedding_weight_sha256: identity.embedding_weight_sha256 as string,
+        consumption_modes: infoModes,
+      },
+      ...(port ? { port } : {}),
+      ...(capture ? { capture } : {}),
+    };
   }
 
   /** Run `work` after the turns and readouts queued before it (the in-page engine serves one request at a time). */
@@ -424,7 +578,10 @@ export class BrowserLocalModel {
       }
       return turn;
     });
-  }, { decide: this.decide });
+  }, {
+    decide: this.decide,
+    neuraleseRuntime: async () => this.neuraleseRuntime(),
+  });
 
   async close(): Promise<void> {
     if (this.closed) return;

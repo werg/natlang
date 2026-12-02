@@ -38,8 +38,9 @@ export async function nativeStateRuntimeOptions(options: NativeClientOptions, se
   if (typeof dialect !== 'string' || !dialect)
     return failure('neuralese-native-state-unavailable', 'the server must declare its native value dialect');
   const canWrite = serves(info, 'native.text-write');
-  // An engine that writes states only from produce spans it samples (the managed llama-server, the page) writes text
-  // through the grammar capture: the text forced as a produce span at the end of its producing call.
+  // Servers advertising `native.text-write` / `native.capture` (Python native, SGLang, and upgraded managed
+  // llama-server) use the direct endpoints. Older `native_state.production` servers without those capabilities fall
+  // back to grammar-forced produce spans (`grammarWritePort` / `grammarCapture`).
   const production = (native as { production?: boolean }).production === true;
   if (settings.write !== 'available' && !canWrite && !production)
     return failure('neuralese-native-text-write-unavailable', 'the server must explicitly advertise native.text-write');

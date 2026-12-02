@@ -162,3 +162,39 @@ test('a selected capture searches the content after the last </think>, not the r
     else process.env.NATLANG_CAPTURE_SELECT_IN_REASONING = previous;
   }
 });
+
+test('nativeStateRuntimeOptions prefers direct write-text and capture when advertised by upgraded llama-server', async () => {
+  const { nativeStateRuntimeOptions } = await import('../dist/model/native-state-client.js');
+  const info = {
+    dialects: ['native-state/lfm3'],
+    capabilities: ['chat', 'native.text-write', 'native.capture', 'store.native-state'],
+    native_state: {
+      enabled: true,
+      production: true,
+      architecture: 'lfm3',
+      checkpoint_sha256: 'a'.repeat(64),
+      tokenizer_fingerprint: 'b'.repeat(64),
+      embedding_weight_sha256: 'c'.repeat(64),
+      consumption_modes: ['exact-native-state', 'in-context-text'],
+      role_marker_ids: [100, 101, 102, 103],
+    },
+  };
+  const urls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ error: 'stop here' }), { status: 500 });
+  };
+  try {
+    const options = await nativeStateRuntimeOptions({ endpoint: 'http://llama-upgraded', store: new MemoryNeuraleseStore(), info });
+    await assert.rejects(options.port.write('hello'), /write-text failed \(500\)/);
+    await assert.rejects(options.capture({ messages: [{ role: 'user', content: 'x' }], tools: [], prompt: [1, 2], reply: [3, 4] }),
+      /capture failed \(500\)/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.deepEqual(urls, [
+    'http://llama-upgraded/v1/neuralese/native-states/write-text',
+    'http://llama-upgraded/v1/neuralese/native-states/capture',
+  ]);
+});
