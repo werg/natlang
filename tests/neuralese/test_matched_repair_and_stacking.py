@@ -559,6 +559,558 @@ def test_matched_repair_fork_3way_counterfactual_writes_all_4_compatible_artifac
     assert len(chain['decision']['options']) == 3
 
 
+def test_fork_replay_proxy_3arm_routing_accounting_and_divergence_guard():
+    """Verify ForkReplayProxy 3-arm routing, verbatim prefix replay, token/latency accounting, and drift guard."""
+    import copy
+    import time as _time
+    import urllib.request
+
+    # Build a 2-prefix-turn ForkPoint (fork_call_idx == 2)
+    m0 = [
+        {'role': 'system', 'content': 'Base system prompt.'},
+        {'role': 'user', 'content': 'Fix retry_backoff_ms bug in schema.py'},
+    ]
+    t0_target = {
+        'role': 'assistant',
+        'content': 'Inspecting schema.',
+        'reasoning_content': 'Need to read schema.py first.',
+        'tool_calls': [{'id': 'c0', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"read(0)"}'}}],
+    }
+    m1 = m0 + [
+        {'role': 'assistant', 'content': 'Inspecting schema.', 'tool_calls': t0_target['tool_calls']},
+        {'role': 'tool', 'tool_call_id': 'c0', 'content': 'schema.py loaded'},
+    ]
+    t1_target = {
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"check(1)"}'}}],
+    }
+    m2_fork = m1 + [
+        {'role': 'assistant', 'content': '', 'tool_calls': t1_target['tool_calls']},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'check(1) -> ready to patch'},
+    ]
+    fork = mrf.ForkPoint(
+        task_id='t_proxy',
+        family='config',
+        source_groups=('grp_p',),
+        source_ids=('src_p',),
+        episode_key='ep_p',
+        fork_turn_index=2,
+        fork_reason='error_tool_result',
+        prefix_turns=[
+            {'messages': copy.deepcopy(m0), 'tools': [], 'target': copy.deepcopy(t0_target)},
+            {'messages': copy.deepcopy(m1), 'tools': [], 'target': copy.deepcopy(t1_target)},
+        ],
+        fork_messages=copy.deepcopy(m2_fork),
+        fork_tools=[{'type': 'function', 'function': {'name': 'eval', 'parameters': {'type': 'object'}}}],
+        failed_turn={'messages': copy.deepcopy(m2_fork), 'target': {'role': 'assistant', 'content': 'bad'}},
+        failed_tail_turns=[],
+        failed_outcome='test_failure',
+        failed_error='AssertionError',
+        seed=1337,
+        header='Fix retry_backoff_ms bug in schema.py',
+        site='site_p',
+        scope='group:config',
+    )
+    orig_fork_msgs = copy.deepcopy(fork.fork_messages)
+    assert fork.fork_call_idx == 2
+
+    def _post(url: str, body: dict) -> dict:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    def _get(url: str) -> dict:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    # --- Arm 0 (continue_local): calls 0..1 replayed verbatim, calls 2..3 forwarded to LFM3 ---
+    lfm_seen_0: list[dict] = []
+
+    def _lfm_fn_0(payload: dict) -> dict:
+        _time.sleep(0.005)
+        lfm_seen_0.append(copy.deepcopy(payload))
+        idx = len(lfm_seen_0)
+        return {
+            'id': f'lfm-{idx}',
+            'object': 'chat.completion',
+            'model': payload.get('model', 'lfm3'),
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': f'lfm-turn-{idx}'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 100 + idx, 'completion_tokens': 20 * idx, 'total_tokens': 100 + 21 * idx},
+        }
+
+    with mrf.ForkReplayProxy(fork, arm='continue_local', lfm_chat_fn=_lfm_fn_0, lfm_model_id='lfm3-test') as proxy0:
+        models_resp = _get(f'{proxy0.base_url}/v1/models')
+        assert models_resp['data'][0]['id'] == 'lfm3-test'
+
+        r0 = _post(proxy0.chat_completions_url, {'messages': m0, 'stream': True})
+        r1 = _post(proxy0.chat_completions_url, {'messages': m1})
+        assert len(lfm_seen_0) == 0  # Zero upstream calls during prefix replay!
+        assert r0['choices'][0]['message']['tool_calls'] == t0_target['tool_calls']
+        assert r0['choices'][0]['message']['reasoning_content'] == t0_target['reasoning_content']
+        assert r0['choices'][0]['message']['content'] == t0_target['content']
+        assert r1['choices'][0]['message']['tool_calls'] == t1_target['tool_calls']
+
+        r2 = _post(proxy0.chat_completions_url, {'messages': m2_fork, 'stream': True})
+        m3 = m2_fork + [r2['choices'][0]['message'], {'role': 'user', 'content': 'finish'}]
+        r3 = _post(proxy0.chat_completions_url, {'messages': m3})
+        assert r2['choices'][0]['message']['content'] == 'lfm-turn-1'
+        assert r3['choices'][0]['message']['content'] == 'lfm-turn-2'
+        assert len(lfm_seen_0) == 2
+        assert lfm_seen_0[0]['seed'] == 1337 and lfm_seen_0[0]['stream'] is False
+        assert len(proxy0.prefix_replayed) == 2
+        assert proxy0.prefix_replay_mismatch is False
+        assert [t['actor_role'] for t in proxy0.live_turns] == ['student', 'student']
+        assert proxy0.total_completion_tokens == 20 + 40
+        assert proxy0.total_prompt_tokens == 101 + 102
+        assert proxy0.total_latency_ms > 0.0
+
+    # --- Arm 1 (retrieve_kb): KB lesson injected cleanly ONLY at call_idx == fork_call_idx without mutating fork ---
+    lfm_seen_1: list[dict] = []
+
+    def _lfm_fn_1(payload: dict) -> dict:
+        lfm_seen_1.append(copy.deepcopy(payload))
+        return {
+            'id': 'lfm-kb',
+            'object': 'chat.completion',
+            'model': 'lfm3-test',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'kb-assisted'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 140, 'completion_tokens': 35, 'total_tokens': 175},
+        }
+
+    lesson_txt = 'Validate retry_backoff_ms >= 50 before saving.'
+    with mrf.ForkReplayProxy(fork, arm='retrieve_kb', kb_lesson=lesson_txt, lfm_chat_fn=_lfm_fn_1) as proxy1:
+        _post(proxy1.chat_completions_url, {'messages': m0})
+        _post(proxy1.chat_completions_url, {'messages': m1})
+        assert len(lfm_seen_1) == 0
+        _post(proxy1.chat_completions_url, {'messages': m2_fork})
+        _post(proxy1.chat_completions_url, {'messages': m2_fork + [{'role': 'assistant', 'content': 'kb-assisted'}, {'role': 'user', 'content': 'next'}]})
+        assert len(lfm_seen_1) == 2
+        # Fork turn has KB lesson cleanly merged into the single system prompt; original fork messages untouched!
+        assert lfm_seen_1[0]['messages'][0]['role'] == 'system'
+        assert lesson_txt in lfm_seen_1[0]['messages'][0]['content']
+        assert lfm_seen_1[0]['seed'] == 1337
+        assert lesson_txt not in lfm_seen_1[1]['messages'][0]['content']
+        assert fork.fork_messages == orig_fork_msgs
+        assert proxy1.live_turns[0].get('kb_lesson_injected') is True
+        assert [t['actor_role'] for t in proxy1.live_turns] == ['student', 'student']
+
+    # --- Arm 2 (escalate_inkling): ONLY call_idx == 2 goes to Inkling; call_idx 3, 4 handed back to LFM3! ---
+    lfm_seen_2: list[dict] = []
+    ink_seen_2: list[dict] = []
+
+    def _lfm_fn_2(payload: dict) -> dict:
+        _time.sleep(0.005)
+        lfm_seen_2.append(copy.deepcopy(payload))
+        n = len(lfm_seen_2)
+        return {
+            'id': f'lfm-tail-{n}',
+            'object': 'chat.completion',
+            'model': 'lfm3-test',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': f'lfm-finish-{n}'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 160 + n, 'completion_tokens': 25, 'total_tokens': 185 + n},
+        }
+
+    def _ink_fn_2(payload: dict) -> dict:
+        _time.sleep(0.010)
+        ink_seen_2.append(copy.deepcopy(payload))
+        return {
+            'id': 'ink-repair-1',
+            'object': 'chat.completion',
+            'model': 'inkling-200',
+            'choices': [{
+                'index': 0,
+                'message': {
+                    'role': 'assistant',
+                    'content': '<think>Check backoff floor >= 50.</think>Patching safely.',
+                    'tool_calls': [{'id': 'rep_c2', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"good_patch(50)"}'}}],
+                },
+                'finish_reason': 'tool_calls',
+            }],
+            'usage': {'prompt_tokens': 210, 'completion_tokens': 80, 'total_tokens': 290},
+        }
+
+    with mrf.ForkReplayProxy(
+        fork,
+        arm='escalate_inkling',
+        lfm_chat_fn=_lfm_fn_2,
+        inkling_chat_fn=_ink_fn_2,
+        inkling_model_id='inkling-200',
+    ) as proxy2:
+        _post(proxy2.chat_completions_url, {'messages': m0})
+        _post(proxy2.chat_completions_url, {'messages': m1})
+        assert len(ink_seen_2) == 0 and len(lfm_seen_2) == 0
+
+        rep_resp = _post(proxy2.chat_completions_url, {'messages': m2_fork})
+        assert len(ink_seen_2) == 1 and len(lfm_seen_2) == 0
+        assert ink_seen_2[0]['seed'] == 1337
+        assert '<think>' not in str(rep_resp['choices'][0]['message'].get('content') or '')
+        assert rep_resp['choices'][0]['message']['tool_calls'][0]['id'] == 'rep_c2'
+
+        m3_after = m2_fork + [
+            rep_resp['choices'][0]['message'],
+            {'role': 'tool', 'tool_call_id': 'rep_c2', 'content': 'patched ok'},
+        ]
+        t3_resp = _post(proxy2.chat_completions_url, {'messages': m3_after})
+        t4_resp = _post(proxy2.chat_completions_url, {'messages': m3_after + [t3_resp['choices'][0]['message'], {'role': 'user', 'content': 'verify'}]})
+        assert len(ink_seen_2) == 1  # Inkling called ONLY ONCE!
+        assert len(lfm_seen_2) == 2  # All remaining turns handed back to LFM3!
+        assert t3_resp['choices'][0]['message']['content'] == 'lfm-finish-1'
+        assert t4_resp['choices'][0]['message']['content'] == 'lfm-finish-2'
+
+        assert [t['actor_role'] for t in proxy2.live_turns] == ['teacher_repair', 'student', 'student']
+        assert proxy2.live_turns[0]['teacher_reasoning_weight'] == 0.0
+        assert proxy2.live_turns[0]['reasoning_as_context'] is True
+        assert 'backoff floor >= 50' in proxy2.repair_rationale
+        assert proxy2.total_completion_tokens == 80 + 25 + 25
+        assert proxy2.total_prompt_tokens == 210 + 161 + 162
+        assert proxy2.total_latency_ms > 0.0
+
+    # --- Prefix divergence guard: mismatched prefix falls back cleanly to LFM3 and records diagnostic ---
+    lfm_fb: list[dict] = []
+    ink_fb: list[dict] = []
+
+    with mrf.ForkReplayProxy(
+        fork,
+        arm='escalate_inkling',
+        lfm_chat_fn=lambda p: (lfm_fb.append(p) or {
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'fallback'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 50, 'completion_tokens': 10},
+        }),
+        inkling_chat_fn=lambda p: (ink_fb.append(p) or {
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'should-not-run'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 50, 'completion_tokens': 10},
+        }),
+    ) as proxy_div:
+        _post(proxy_div.chat_completions_url, {'messages': m0})
+        # Call 1 drifts in message count (missing tool response!) -> must trigger mismatch + fallback to LFM3
+        _post(proxy_div.chat_completions_url, {'messages': m0})
+        _post(proxy_div.chat_completions_url, {'messages': m2_fork})
+        assert proxy_div.prefix_replay_mismatch is True
+        assert len(proxy_div.prefix_replay_mismatches) == 1
+        assert proxy_div.prefix_replay_mismatches[0]['reason'] == 'message_count_or_role_mismatch'
+        assert len(ink_fb) == 0  # Never corrupt Arm 2 by calling Inkling after prefix divergence!
+        assert len(lfm_fb) == 2
+        assert all(t.get('prefix_replay_fallback') is True and t['actor_role'] == 'student' for t in proxy_div.live_turns)
+
+
+def test_make_tinker_inkling_chat_fn_bridges_tinker_sampling_proxy(monkeypatch: pytest.MonkeyPatch):
+    """Verify make_tinker_inkling_chat_fn reuses tinker_rl_loop.TinkerSamplingProxy cleanly on CPU."""
+    import tinker_rl_loop as trl
+
+    sample_calls: list[dict] = []
+
+    class _FakeFuture:
+        def __init__(self, val):
+            self._val = val
+
+        def result(self, timeout=None):
+            return self._val
+
+    class _FakeSamplingClient:
+        def sample(self, mi, *, num_samples: int, sampling_params):
+            sample_calls.append({'mi': mi, 'num_samples': num_samples, 'params': sampling_params})
+            return _FakeFuture(SimpleNamespace(sequences=[SimpleNamespace(tokens=[11, 12, 13], logprobs=[-0.1, -0.2, -0.3])]))
+
+    fake_tinker = SimpleNamespace(
+        types=SimpleNamespace(SamplingParams=lambda **kw: SimpleNamespace(**kw)),
+    )
+    monkeypatch.setitem(sys.modules, 'tinker', fake_tinker)
+    monkeypatch.setattr(
+        trl,
+        'render_oai_request_to_inkling',
+        lambda msgs, tools, renderer: ('fake-mi', [1, 2, 3, 4], 'fake-parser'),
+    )
+    monkeypatch.setattr(
+        trl,
+        'parse_inkling_tokens_to_oai_message',
+        lambda toks, parser, tok: {
+            'role': 'assistant',
+            'reasoning_content': 'Use guarded patch.',
+            'content': 'Applying fix.',
+            'tool_calls': [{'id': 'tk_1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"fix()"}'}}],
+        },
+    )
+
+    chat_fn = mrf.make_tinker_inkling_chat_fn(
+        'tinker://acct2/sampler_weights/rl-step-000200',
+        sampling_client=_FakeSamplingClient(),
+        renderer=SimpleNamespace(stop=lambda: [99]),
+        tokenizer=SimpleNamespace(decode=lambda ids: ''),
+    )
+    resp = chat_fn({
+        'messages': [{'role': 'user', 'content': 'Fix bug'}],
+        'seed': 77,
+        'temperature': 0.2,
+        'max_tokens': 512,
+    })
+    assert len(sample_calls) == 1
+    assert sample_calls[0]['params'].seed == 77
+    assert resp['model'] == 'tinker://acct2/sampler_weights/rl-step-000200'
+    assert resp['choices'][0]['message']['tool_calls'][0]['id'] == 'tk_1'
+    assert resp['choices'][0]['message']['reasoning_content'] == 'Use guarded patch.'
+    assert resp['usage'] == {'prompt_tokens': 4, 'completion_tokens': 3, 'total_tokens': 7}
+
+
+def test_harness_arm_runner_end_to_end_with_stub_bonsai_and_all_4_artifacts(tmp_path: Path):
+    """End-to-end CPU integration: ForkReplayProxy + stub run_bonsai_queue.py + real task_rollouts.score -> all 4 artifacts."""
+    rollout = _make_failed_rollout('task_oracle_1', 'config', ['grp_oracle'], source_ids=['src_oracle_1'])
+    task_row = {
+        'id': 'task_oracle_1',
+        'family': 'config',
+        'split': 'train',
+        'source_groups': ['grp_oracle'],
+        'source_ids': ['src_oracle_1'],
+        'source_revisions': ['rev_1'],
+        'semantics': {'root': 'Fix failing assertion in task_oracle_1.'},
+    }
+
+    # Stub run_bonsai_queue.py subprocess that makes REAL HTTP requests to ForkReplayProxy and writes real collector results!
+    stub_bonsai = tmp_path / 'stub_run_bonsai_queue.py'
+    stub_bonsai.write_text(
+        '''#!/usr/bin/env python3
+import argparse, json, urllib.request
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+ap.add_argument('queue')
+ap.add_argument('journal')
+ap.add_argument('--runtime', required=True)
+ap.add_argument('--case-seconds', type=int, default=600)
+ap.add_argument('--model-concurrency', type=int, default=1)
+ap.add_argument('--server', required=True)
+ap.add_argument('--chat-completions-url', required=True)
+ap.add_argument('--model-id', required=True)
+ap.add_argument('--chat-request-config', required=True)
+args = ap.parse_args()
+
+entry = json.loads(Path(args.queue).read_text(encoding='utf-8').splitlines()[0])
+
+# Verify /v1/models is served cleanly
+with urllib.request.urlopen(args.server.rstrip('/') + '/v1/models', timeout=10) as r:
+    assert r.status == 200
+
+def post(messages):
+    req = urllib.request.Request(
+        args.chat_completions_url,
+        data=json.dumps({'model': args.model_id, 'messages': messages, 'seed': entry['seed'], 'stream': False}).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+hdr = 'You are inside this call: fix_config(path: string): boolean\\nInstructions:\\nFix failing assertion in task_oracle_1.\\n\\nIn eval you can use read_file, write_file.'
+m0 = [
+    {'role': 'system', 'content': 'You are executing a Natlang function call.'},
+    {'role': 'user', 'content': hdr},
+]
+resp0 = post(m0)
+msg0 = resp0['choices'][0]['message']
+assert msg0['tool_calls'][0]['id'] == 'call_0'
+
+m1 = m0 + [
+    {'role': 'assistant', 'content': '', 'tool_calls': msg0['tool_calls']},
+    {'role': 'tool', 'tool_call_id': 'call_0', 'content': 'File loaded: schema.py'},
+]
+resp1 = post(m1)
+msg1 = resp1['choices'][0]['message']
+tc1_args = (msg1.get('tool_calls') or [{}])[0].get('function', {}).get('arguments', '')
+
+m2 = m1 + [
+    {'role': 'assistant', 'content': msg1.get('content') or '', **({'tool_calls': msg1['tool_calls']} if msg1.get('tool_calls') else {})},
+    {'role': 'tool', 'tool_call_id': (msg1.get('tool_calls') or [{'id': 'c_none'}])[0]['id'], 'content': 'tool_result:' + tc1_args},
+]
+resp2 = post(m2)
+msg2 = resp2['choices'][0]['message']
+
+accepted = 'good_patch(50)' in tc1_args and 'verified' in (msg2.get('content') or '')
+out_path = Path(entry['output'])
+out_path.parent.mkdir(parents=True, exist_ok=True)
+result_row = {
+    'task': {'id': entry['task_id'], 'program_ir': {'id': 'prog_1'}},
+    'outcome': {
+        'status': 'done',
+        'accepted': accepted,
+        'checks': {'answer': accepted, 'files': accepted},
+        'execution_graph': [],
+    },
+    'trajectory': [],
+}
+out_path.write_text(json.dumps(result_row) + '\\n', encoding='utf-8')
+Path(args.journal).write_text(
+    json.dumps({'event': 'finish', 'key': entry['key'], 'status': 'complete'}) + '\\n',
+    encoding='utf-8',
+)
+''',
+        encoding='utf-8',
+    )
+
+    lfm_calls: list[dict] = []
+    ink_calls: list[dict] = []
+
+    def _lfm_chat(payload: dict) -> dict:
+        lfm_calls.append(payload)
+        msgs = payload.get('messages') or []
+        last_tool = next((str(m.get('content') or '') for m in reversed(msgs) if m.get('role') == 'tool'), '')
+        if 'good_patch(50)' in last_tool:
+            return {
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'verified fix complete'}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 180, 'completion_tokens': 24, 'total_tokens': 204},
+            }
+        # Local retry / KB retry without Inkling still emits bad_patch()
+        return {
+            'choices': [{
+                'index': 0,
+                'message': {
+                    'role': 'assistant',
+                    'content': '',
+                    'tool_calls': [{'id': 'c_bad', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"bad_patch()"}'}}],
+                },
+                'finish_reason': 'tool_calls',
+            }],
+            'usage': {'prompt_tokens': 150, 'completion_tokens': 30, 'total_tokens': 180},
+        }
+
+    def _inkling_chat(payload: dict) -> dict:
+        ink_calls.append(payload)
+        return {
+            'choices': [{
+                'index': 0,
+                'message': {
+                    'role': 'assistant',
+                    'content': '<think>Must clamp retry_backoff_ms >= 50 before writing.</think>Applying guarded patch.',
+                    'tool_calls': [{'id': 'c_rep', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"good_patch(50)"}'}}],
+                },
+                'finish_reason': 'tool_calls',
+            }],
+            'usage': {'prompt_tokens': 200, 'completion_tokens': 65, 'total_tokens': 265},
+        }
+
+    manifest = tmp_path / 'held_manifest.json'
+    manifest.write_text(json.dumps({'tasks': [{'id': 'held_other'}], 'excluded_split_groups': []}), encoding='utf-8')
+
+    arm_runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=_lfm_chat,
+        lfm_model_id='lfm3-stub',
+        inkling_chat_fn=_inkling_chat,
+        inkling_model_id='tinker://acct2/rl-step-000200',
+        extra_cases=[task_row],
+        enrich_from_default_pools=False,
+        case_seconds=60,
+        max_model_requests=10,
+        bonsai_script=stub_bonsai,
+        runtime_dir=tmp_path,
+    )
+
+    # First verify single-arm direct outcomes & actor_role tagging
+    fp = mrf.select_fork_point(rollout, base_seed=42)
+    assert fp is not None
+    arm0 = arm_runner(fp, seed=fp.seed, arm='continue_local')
+    arm2 = arm_runner(fp, seed=fp.seed, arm='escalate_inkling')
+    assert arm0.outcome == 'semantic_mismatch' and arm0.passed is False and arm0.oracle_reward == 0.0
+    assert arm2.outcome == 'task_success' and arm2.passed is True and arm2.oracle_reward == 1.0
+    assert [t['actor_role'] for t in arm2.turns] == ['teacher_repair', 'student']
+    assert arm2.tokens == 65 + 24
+    assert arm2.metadata['inkling_tokens'] == 65
+    assert arm2.metadata['lfm_tail_tokens'] == 24
+    assert arm2.metadata['prefix_replayed_calls'] == 1
+    assert arm2.metadata['prefix_replay_mismatch'] is False
+
+    # Now run the full 3-way pipeline with make_harness_arm_runner -> ALL 4 artifacts populated!
+    out_dir = tmp_path / 'oracle-out'
+    summary = mrf.run_matched_repair_pipeline(
+        [rollout],
+        out_dir,
+        local_runner=arm_runner,
+        escalate_arm_runner=lambda fork, *, seed: arm_runner(fork, seed=seed, arm='escalate_inkling'),
+        kb_retriever=lambda _fork: 'Check retry_backoff_ms >= 50.',
+        held_manifest=manifest,
+        extra_cases=[task_row],
+        enrich_from_default_pools=False,
+    )
+    assert summary['forks_evaluated'] == 1
+    assert summary['verified_repairs'] == 1
+    assert summary['privileged_kb_rows'] == 1
+    assert summary['kb_hard_negatives'] == 1
+    assert summary['routing_decision_rows'] == 1
+    assert summary['routing_label_counts'] == {'continue_local': 0, 'retrieve_kb': 0, 'escalate_inkling': 1}
+
+    # Verify all 4 artifacts parse cleanly in downstream loaders
+    eps = list(itt.iter_recorded_episodes([out_dir / 'repair-episodes.jsonl']))
+    assert len(eps) == 1 and eps[0]['passed'] is True and eps[0]['reward'] == 1.0
+    assert [t['actor_role'] for t in eps[0]['turns']] == ['student', 'teacher', 'student']
+    assert '<think>' not in str(eps[0]['turns'][1]['target'].get('content') or '')
+    assert 'retry_backoff_ms >= 50' in eps[0]['turns'][1]['teacher_reasoning']
+
+    priv = [json.loads(ln) for ln in (out_dir / 'privileged-kb-rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(priv) == 1
+    msgs = tikb.format_kb_encoding_messages(priv[0], require_privileged=True)
+    assert 'Must clamp retry_backoff_ms >= 50' in msgs[1]['content']
+
+    hns = [json.loads(ln) for ln in (out_dir / 'kb-hard-negatives.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(hns) == 1 and hns[0]['reward_gain'] == 1.0 and 'bad_patch()' in hns[0]['hard_negative_failed_attempt']
+
+    dec = tdh._load_decision_rows(out_dir / 'routing-decision-rows.jsonl')
+    assert len(dec) == 1 and dec[0]['label'] == 2 and dec[0]['chosen_option'] == 'escalate_inkling'
+    assert dec[0]['provenance']['escalate_inkling']['oracle_reward'] == 1.0
+    assert dec[0]['provenance']['continue_local']['oracle_reward'] == 0.0
+
+
+def test_harness_arm_runner_and_cli_fail_closed_when_task_metadata_missing(tmp_path: Path):
+    """Fail-closed: missing executable task metadata MUST raise ValueError, never silently emit oracle_reward=0.0."""
+    rollout = _make_failed_rollout('task_no_meta', 'config', ['grp_missing'])
+    fp = mrf.select_fork_point(rollout, base_seed=42)
+    assert fp is not None
+
+    # Metadata-only stub (no 'semantics' or 'program_ir') is NOT executable and must fail closed!
+    stub_meta_only = {'id': 'task_no_meta', 'curriculum': {'split_group': 'sg_1'}}
+    arm_runner = mrf.make_harness_arm_runner(
+        lfm_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': ''}}]},
+        inkling_chat_fn=lambda _p: {'choices': [{'message': {'role': 'assistant', 'content': ''}}]},
+        extra_cases=[stub_meta_only],
+        enrich_from_default_pools=False,
+    )
+    with pytest.raises(ValueError, match='Cannot execute oracle-backed matched repair'):
+        arm_runner(fp, seed=fp.seed, arm='continue_local')
+
+    # CLI main() without --allow-unscored-http-fallback must also fail closed when task metadata is missing
+    rollouts_path = tmp_path / 'failed.jsonl'
+    rollouts_path.write_text(json.dumps(rollout) + '\n', encoding='utf-8')
+    manifest = tmp_path / 'held.json'
+    manifest.write_text(json.dumps({'tasks': [], 'excluded_split_groups': []}), encoding='utf-8')
+    with pytest.raises(ValueError, match='Cannot execute oracle-backed matched repair'):
+        mrf.main([
+            '--failed-rollouts', str(rollouts_path),
+            '--out', str(tmp_path / 'cli-out'),
+            '--held-manifest', str(manifest),
+            '--no-default-pools',
+            '--lfm-endpoint', 'http://127.0.0.1:9',
+            '--inkling-endpoint', 'http://127.0.0.1:9',
+        ])
+
+    # CLI argument parser supports new Tinker sampler + oracle harness flags and explicit opt-out
+    ns = mrf.parse_args([
+        '--failed-rollouts', str(rollouts_path),
+        '--out', str(tmp_path / 'cli-out'),
+        '--lfm-endpoint', 'http://127.0.0.1:8080',
+        '--inkling-tinker-sampler', 'tinker://acct2/sampler_weights/rl-step-000200',
+        '--key-file', str(tmp_path / 'key'),
+        '--inkling-base-model', 'thinkingmachines/Inkling-2-Mini:peft:65536:free',
+        '--case-seconds', '300',
+        '--max-model-requests', '25',
+    ])
+    assert ns.inkling_tinker_sampler == 'tinker://acct2/sampler_weights/rl-step-000200'
+    assert ns.case_seconds == 300
+    assert ns.max_model_requests == 25
+    assert ns.allow_unscored_http_fallback is False
+
+
 def test_zero_hardcoded_machine_paths_in_changed_source_files():
     """Guard: zero hardcoded /home/ or /Users/ machine paths in any source file touched by this task."""
     files = [

@@ -28,15 +28,23 @@ ONE single experiment writes ALL FOUR downstream artifacts:
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import asdict, dataclass, field
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import time
+from types import SimpleNamespace
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -50,6 +58,7 @@ from natlang_neuralese.compiler.compiled_site import HEADER_OPEN, HEADER_STOPS  
 from prepare_privileged_kb_rows import (  # noqa: E402
     _extract_failure_symptom,
     _iter_jsonl,
+    _load_default_pool_cases_for_ids,
     _strip_think_block,
     _target_text,
     assign_stratified_splits,
@@ -237,6 +246,10 @@ class ForkPoint:
     site: str
     scope: str
     task: dict[str, Any] | None = None
+
+    @property
+    def fork_call_idx(self) -> int:
+        return int(self.fork_turn_index)
 
 
 @dataclass
@@ -568,7 +581,7 @@ def run_matched_counterfactual(
         arm2.repair_turn = {
             **arm2.repair_turn,
             'target': clean_t,
-            'actor_role': 'teacher',
+            'actor_role': str(arm2.repair_turn.get('actor_role') or 'teacher'),
             'teacher_reasoning': arm2.repair_rationale,
             'teacher_reasoning_weight': 0.0,
             'reasoning_as_context': True,
@@ -617,7 +630,7 @@ def build_repair_episode_row(
         stitched_turns.append({**dict(t), 'actor_role': 'student'})
     for idx, t in enumerate(arm2.turns):
         td = dict(t)
-        if idx == 0 or td.get('actor_role') == 'teacher':
+        if idx == 0 or td.get('actor_role') in ('teacher', 'teacher_repair'):
             raw_target = td.get('target') or td.get('assistant_message') or {}
             rat, clean_target = _extract_reasoning_and_clean_target(raw_target)
             td['target'] = clean_target
@@ -921,6 +934,907 @@ def run_matched_repair_pipeline(
     return summary
 
 
+# --------------------------------------------------------------------------- Replay-Prefix Fork Proxy & Oracle Harness
+
+
+_TEMP_PATH_RE = re.compile(r'/(?:tmp|var/tmp)/[A-Za-z0-9_./-]+')
+
+
+def _norm_prefix_text(text: str) -> str:
+    s = _TEMP_PATH_RE.sub('<TMP>', str(text or ''))
+    return ' '.join(s.split())
+
+
+def _inject_kb_lesson_into_messages(
+    messages: Sequence[Mapping[str, Any]],
+    kb_lesson: str,
+) -> list[dict[str, Any]]:
+    """Return a fresh copy of ``messages`` with ``kb_lesson`` injected cleanly without mutating inputs."""
+    lesson = str(kb_lesson).strip()
+    copied = [copy.deepcopy(dict(m)) for m in messages]
+    if not lesson:
+        return copied
+    note = f'Retrieved KB lesson:\n{lesson}'
+    if copied and str(copied[0].get('role') or '') == 'system':
+        existing = copied[0].get('content')
+        if isinstance(existing, str):
+            copied[0]['content'] = f'{existing}\n\n{note}' if existing.strip() else note
+            return copied
+        if isinstance(existing, list):
+            copied[0]['content'] = list(existing) + [{'type': 'text', 'text': f'\n\n{note}'}]
+            return copied
+    return [{'role': 'system', 'content': note}] + copied
+
+
+def _check_prefix_alignment(
+    expected_messages: Sequence[Mapping[str, Any]],
+    actual_messages: Sequence[Mapping[str, Any]],
+    call_idx: int,
+) -> dict[str, Any] | None:
+    """Return a ``prefix_replay_mismatch`` diagnostic dict if ``actual_messages`` drifted from ``expected_messages``."""
+    if not expected_messages:
+        return None
+    exp_ns = [m for m in expected_messages if isinstance(m, Mapping) and str(m.get('role') or '') != 'system']
+    act_ns = [m for m in actual_messages if isinstance(m, Mapping) and str(m.get('role') or '') != 'system']
+    exp_roles = [str(m.get('role') or '') for m in exp_ns]
+    act_roles = [str(m.get('role') or '') for m in act_ns]
+    if len(act_ns) != len(exp_ns) or act_roles != exp_roles:
+        return {
+            'call_idx': int(call_idx),
+            'reason': 'message_count_or_role_mismatch',
+            'expected_msg_count': len(exp_ns),
+            'actual_msg_count': len(act_ns),
+            'expected_roles': exp_roles,
+            'actual_roles': act_roles,
+        }
+    exp_tool_ids = [str(m.get('tool_call_id') or '') for m in exp_ns if str(m.get('role') or '') == 'tool']
+    act_tool_ids = [str(m.get('tool_call_id') or '') for m in act_ns if str(m.get('role') or '') == 'tool']
+    if exp_tool_ids != act_tool_ids:
+        return {
+            'call_idx': int(call_idx),
+            'reason': 'tool_call_id_mismatch',
+            'expected_tool_call_ids': exp_tool_ids,
+            'actual_tool_call_ids': act_tool_ids,
+        }
+    for pos, (em, am) in enumerate(zip(exp_ns, act_ns)):
+        role = str(em.get('role') or '')
+        if role in ('user', 'tool'):
+            et = _norm_prefix_text(_message_text(em))
+            at = _norm_prefix_text(_message_text(am))
+            if et != at:
+                return {
+                    'call_idx': int(call_idx),
+                    'reason': f'{role}_prefix_content_mismatch',
+                    'message_pos': pos,
+                    'expected_excerpt': et[:200],
+                    'actual_excerpt': at[:200],
+                }
+        elif role == 'assistant':
+            exp_tcs = em.get('tool_calls') or []
+            act_tcs = am.get('tool_calls') or []
+            exp_sig = [
+                (str((tc.get('function') or {}).get('name') or ''), str((tc.get('function') or {}).get('arguments') or ''))
+                for tc in exp_tcs if isinstance(tc, Mapping)
+            ]
+            act_sig = [
+                (str((tc.get('function') or {}).get('name') or ''), str((tc.get('function') or {}).get('arguments') or ''))
+                for tc in act_tcs if isinstance(tc, Mapping)
+            ]
+            if exp_sig != act_sig:
+                return {
+                    'call_idx': int(call_idx),
+                    'reason': 'assistant_tool_calls_mismatch',
+                    'message_pos': pos,
+                }
+    return None
+
+
+def _build_replay_assistant_message(target: Mapping[str, Any]) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        'role': str(target.get('role') or 'assistant'),
+        'content': target.get('content') if target.get('content') is not None else '',
+    }
+    if target.get('tool_calls'):
+        msg['tool_calls'] = copy.deepcopy(target['tool_calls'])
+    if target.get('reasoning_content') is not None:
+        msg['reasoning_content'] = target['reasoning_content']
+    return msg
+
+
+def _make_http_chat_fn(
+    endpoint: str,
+    *,
+    api_key: str | None = None,
+    timeout_s: float = 120.0,
+) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    url = _normalize_chat_url(endpoint)
+
+    def _call(payload: Mapping[str, Any]) -> dict[str, Any]:
+        return _http_post_json(url, payload, api_key=api_key, timeout_s=timeout_s)
+
+    return _call
+
+
+def make_tinker_inkling_chat_fn(
+    sampler_path: str | None,
+    *,
+    key_file: str | Path | None = None,
+    base_model: str = 'thinkingmachines/Inkling-2-Mini:peft:65536:free',
+    default_temperature: float = 0.2,
+    default_top_p: float = 0.95,
+    default_max_tokens: int = 2048,
+    sample_timeout_s: float = 90.0,
+    sampling_client: Any | None = None,
+    renderer: Any | None = None,
+    tokenizer: Any | None = None,
+) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    """Build a chat-completion callable backed directly by Tinker ``SamplingClient`` via ``tinker_rl_loop.TinkerSamplingProxy``."""
+    from score_decision_teacher import TINKER_FREE_MODEL, load_tinker_api_key, load_tinker_renderer_and_tokenizer
+    from tinker_rl_loop import TinkerSamplingProxy
+
+    eff_base = str(base_model or TINKER_FREE_MODEL)
+    model_label = str(sampler_path or eff_base)
+
+    if sampling_client is None:
+        import tinker
+
+        os.environ['TINKER_API_KEY'] = load_tinker_api_key(key_file)
+        sc = tinker.ServiceClient()
+        fut = sc.create_sampling_client(
+            model_path=sampler_path,
+            base_model=None if sampler_path else eff_base,
+        )
+        sampling_client = fut.result() if hasattr(fut, 'result') else fut
+
+    if renderer is None or tokenizer is None:
+        loaded_renderer, loaded_tok = load_tinker_renderer_and_tokenizer(sampling_client, eff_base)
+        if renderer is None:
+            renderer = loaded_renderer
+        if tokenizer is None:
+            tokenizer = loaded_tok
+
+    tinker_proxy = TinkerSamplingProxy(
+        sampling_client,
+        renderer,
+        tokenizer,
+        model_label=model_label,
+        default_temperature=float(default_temperature),
+        default_top_p=float(default_top_p),
+        default_max_tokens=int(default_max_tokens),
+        sample_timeout_s=float(sample_timeout_s),
+    )
+
+    def _chat(payload: Mapping[str, Any]) -> dict[str, Any]:
+        ep_key = f'repair-{uuid.uuid4().hex[:12]}'
+        tinker_proxy.configure_episode(ep_key, delegate_children=False)
+        try:
+            return tinker_proxy._handle_chat_completion(ep_key, dict(payload))
+        finally:
+            tinker_proxy.clear_captures(ep_key)
+
+    return _chat
+
+
+class ForkReplayProxy:
+    """Lightweight local ``127.0.0.1`` OpenAI-compatible HTTP proxy for one matched counterfactual arm of a ``ForkPoint``.
+
+    - Calls ``0 .. fork.fork_call_idx - 1`` replay the exact archived assistant turn (``content``, ``tool_calls``,
+      ``reasoning_content``) with ``0ms`` latency so ``run_bonsai_queue.py`` reconstructs the exact workspace state.
+      Unexpected message-count/role/prefix drift during prefix replay records a ``prefix_replay_mismatch`` diagnostic
+      and falls back cleanly to live LFM3 instead of silently corrupting the fork.
+    - Call ``fork.fork_call_idx`` executes the counterfactual branch with exact ``seed``:
+        * ``continue_local`` (Arm 0): forwards to LFM3.
+        * ``retrieve_kb`` (Arm 1): injects ``kb_lesson`` cleanly into a fresh copy of messages and forwards to LFM3.
+        * ``escalate_inkling`` (Arm 2): forwards ONLY this single repair turn to Inkling (HTTP or Tinker sampler),
+          splitting ``<think>`` / ``reasoning_content`` out as context-only and tagging ``actor_role='teacher_repair'``.
+    - Calls ``> fork.fork_call_idx`` forward ALL remaining turns back to the SAME LFM3 endpoint until episode completion.
+    """
+
+    def __init__(
+        self,
+        fork: ForkPoint,
+        *,
+        arm: str,
+        seed: int | None = None,
+        lfm_endpoint: str | None = None,
+        lfm_model_id: str = 'lfm3',
+        inkling_endpoint: str | None = None,
+        inkling_model_id: str | None = None,
+        inkling_api_key: str | None = None,
+        lfm_chat_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+        inkling_chat_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+        kb_lesson: str | None = None,
+        injected_repair_turn: Mapping[str, Any] | None = None,
+        lfm_timeout_s: float = 120.0,
+        inkling_timeout_s: float = 120.0,
+        fallback_on_mismatch: bool = True,
+    ) -> None:
+        if arm not in ROUTING_OPTIONS:
+            raise ValueError(f'Unsupported counterfactual arm {arm!r}; expected one of {ROUTING_OPTIONS}')
+        if lfm_chat_fn is None and not lfm_endpoint:
+            raise ValueError('ForkReplayProxy requires either lfm_endpoint or lfm_chat_fn')
+        if arm == 'escalate_inkling' and inkling_chat_fn is None and not inkling_endpoint and injected_repair_turn is None:
+            raise ValueError('Arm escalate_inkling requires inkling_endpoint, inkling_chat_fn, or injected_repair_turn')
+
+        self.fork = fork
+        self.arm = str(arm)
+        self.seed = int(fork.seed if seed is None else seed)
+        self.fork_call_idx = int(fork.fork_turn_index)
+        self.lfm_model_id = str(lfm_model_id)
+        self.inkling_model_id = str(inkling_model_id) if inkling_model_id else None
+        self.kb_lesson = str(kb_lesson).strip() if kb_lesson else None
+        self.injected_repair_turn = copy.deepcopy(dict(injected_repair_turn)) if injected_repair_turn is not None else None
+        self.fallback_on_mismatch = bool(fallback_on_mismatch)
+
+        self._lfm_chat_fn = lfm_chat_fn or _make_http_chat_fn(str(lfm_endpoint), timeout_s=lfm_timeout_s)
+        self._inkling_chat_fn = inkling_chat_fn or (
+            _make_http_chat_fn(str(inkling_endpoint), api_key=inkling_api_key, timeout_s=inkling_timeout_s)
+            if inkling_endpoint else None
+        )
+
+        self._lock = threading.Lock()
+        self.call_count: int = 0
+        self.prefix_replayed: list[dict[str, Any]] = []
+        self.live_turns: list[dict[str, Any]] = []
+        self.prefix_replay_mismatches: list[dict[str, Any]] = []
+        self.prefix_replay_mismatch: bool = False
+        self._prefix_diverged: bool = False
+        self.repair_turn: dict[str, Any] | None = None
+        self.repair_rationale: str = ''
+
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    @property
+    def base_url(self) -> str:
+        return f'http://127.0.0.1:{self.port}'
+
+    @property
+    def chat_completions_url(self) -> str:
+        return f'http://127.0.0.1:{self.port}/v1/chat/completions'
+
+    @property
+    def total_completion_tokens(self) -> int:
+        with self._lock:
+            return sum(int(t.get('completion_tokens') or 0) for t in self.live_turns)
+
+    @property
+    def total_prompt_tokens(self) -> int:
+        with self._lock:
+            return sum(int(t.get('prompt_tokens') or 0) for t in self.live_turns)
+
+    @property
+    def total_latency_ms(self) -> float:
+        with self._lock:
+            return sum(float(t.get('latency_ms') or 0.0) for t in self.live_turns)
+
+    def _call_upstream(
+        self,
+        fn: Callable[[Mapping[str, Any]], dict[str, Any]],
+        body: Mapping[str, Any],
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        model_id: str | None,
+        force_seed: bool,
+    ) -> tuple[dict[str, Any], float]:
+        fwd = copy.deepcopy(dict(body))
+        fwd['messages'] = copy.deepcopy(list(messages))
+        fwd['stream'] = False
+        fwd.pop('stream_options', None)
+        if model_id:
+            fwd['model'] = model_id
+        if force_seed or fwd.get('seed') is None:
+            fwd['seed'] = int(self.seed)
+        t0 = time.monotonic()
+        resp = fn(fwd)
+        lat_ms = (time.monotonic() - t0) * 1000.0
+        return resp, lat_ms
+
+    def _handle_chat_completion(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        # Decline decision-scoring probes cleanly without consuming a replay/live call slot.
+        if 'items' in body and 'messages' not in body:
+            return {
+                'results': [
+                    {'error': 'decision-unsupported: fork replay proxy serves chat completions'}
+                    for _ in (body.get('items') or ())
+                ],
+            }
+
+        raw_messages = body.get('messages') or []
+        messages = [copy.deepcopy(dict(m)) for m in raw_messages if isinstance(m, Mapping)]
+        tools = [copy.deepcopy(dict(tc)) for tc in (body.get('tools') or ()) if isinstance(tc, Mapping)]
+
+        with self._lock:
+            # During prefix replay, decline prompt_logprobs probes cleanly as in ReplayEpisode.
+            if 'prompt_logprobs' in body and self.call_count < self.fork_call_idx and not self._prefix_diverged:
+                return {
+                    'id': 'chatcmpl-replay-unscored',
+                    'object': 'chat.completion',
+                    'model': str(body.get('model') or self.lfm_model_id),
+                    'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': ''}, 'finish_reason': 'length'}],
+                    'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+                }
+
+            call_idx = self.call_count
+            self.call_count += 1
+            diverged = self._prefix_diverged
+
+            # Phase 1: Prefix replay (0 .. fork_call_idx - 1)
+            if call_idx < self.fork_call_idx and not diverged:
+                if call_idx < len(self.fork.prefix_turns):
+                    prefix_turn = self.fork.prefix_turns[call_idx]
+                    expected_msgs = prefix_turn.get('messages') or ()
+                    mismatch = _check_prefix_alignment(expected_msgs, messages, call_idx)
+                    if mismatch is not None:
+                        self.prefix_replay_mismatch = True
+                        self.prefix_replay_mismatches.append(mismatch)
+                        if self.fallback_on_mismatch:
+                            self._prefix_diverged = True
+                            diverged = True
+                    if not diverged:
+                        raw_target = prefix_turn.get('target') or prefix_turn.get('assistant_message') or {}
+                        msg = _build_replay_assistant_message(raw_target)
+                        finish_reason = 'tool_calls' if msg.get('tool_calls') else 'stop'
+                        self.prefix_replayed.append({
+                            'call_idx': call_idx,
+                            'latency_ms': 0.0,
+                            'replayed': True,
+                        })
+                        return {
+                            'id': f'chatcmpl-fork-replay-{call_idx}',
+                            'object': 'chat.completion',
+                            'created': int(time.time()),
+                            'model': str(body.get('model') or self.lfm_model_id),
+                            'choices': [{'index': 0, 'message': msg, 'finish_reason': finish_reason}],
+                            'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+                        }
+                else:
+                    self.prefix_replay_mismatch = True
+                    self.prefix_replay_mismatches.append({
+                        'call_idx': call_idx,
+                        'reason': 'missing_archived_prefix_turn',
+                        'prefix_turns_len': len(self.fork.prefix_turns),
+                    })
+                    if self.fallback_on_mismatch:
+                        self._prefix_diverged = True
+                        diverged = True
+
+            # Check fork boundary alignment (diagnostic only; does not discard the matched arm)
+            if call_idx == self.fork_call_idx and self.fork_call_idx > 0 and not diverged:
+                boundary_mismatch = _check_prefix_alignment(self.fork.fork_messages, messages, call_idx)
+                if boundary_mismatch is not None:
+                    self.prefix_replay_mismatch = True
+                    self.prefix_replay_mismatches.append(boundary_mismatch)
+
+        # Phase 2 & 3: Live execution (fork turn and post-fork continuation, or fallback after prefix drift)
+        is_fork_turn = (call_idx == self.fork_call_idx) and not diverged
+
+        # Arm 2 at fork_call_idx: route ONLY this single repair turn to Inkling
+        if is_fork_turn and self.arm == 'escalate_inkling':
+            if self.injected_repair_turn is not None:
+                raw_msg = dict(
+                    self.injected_repair_turn.get('target')
+                    or self.injected_repair_turn.get('assistant_message')
+                    or {'role': 'assistant', 'content': ''}
+                )
+                prompt_tokens = int(self.injected_repair_turn.get('prompt_tokens') or 0)
+                completion_tokens = int(self.injected_repair_turn.get('completion_tokens') or 0)
+                lat_ms = float(self.injected_repair_turn.get('latency_ms') or 0.0)
+                finish_reason = 'tool_calls' if raw_msg.get('tool_calls') else 'stop'
+                resp_model = str(self.inkling_model_id or body.get('model') or 'inkling')
+            else:
+                assert self._inkling_chat_fn is not None
+                resp, lat_ms = self._call_upstream(
+                    self._inkling_chat_fn,
+                    body,
+                    messages=messages,
+                    model_id=self.inkling_model_id,
+                    force_seed=True,
+                )
+                choice0 = (resp.get('choices') or [{}])[0]
+                raw_msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
+                usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+                prompt_tokens = int(usage.get('prompt_tokens') or 0)
+                completion_tokens = int(usage.get('completion_tokens') or 0)
+                finish_reason = str(choice0.get('finish_reason') or ('tool_calls' if raw_msg.get('tool_calls') else 'stop'))
+                resp_model = str(resp.get('model') or self.inkling_model_id or 'inkling')
+
+            rationale, clean_target = _extract_reasoning_and_clean_target(raw_msg)
+            turn_rec: dict[str, Any] = {
+                'call_idx': call_idx,
+                'messages': messages,
+                'tools': tools,
+                'target': copy.deepcopy(clean_target),
+                'actor_role': 'teacher_repair',
+                'teacher_reasoning': rationale,
+                'teacher_reasoning_weight': 0.0,
+                'reasoning_as_context': True,
+                'prompt_tokens': prompt_tokens,
+                'completion_tokens': completion_tokens,
+                'latency_ms': lat_ms,
+                'truncated': finish_reason == 'length',
+            }
+            with self._lock:
+                self.live_turns.append(turn_rec)
+                self.repair_turn = copy.deepcopy(turn_rec)
+                self.repair_rationale = rationale
+            return {
+                'id': f'chatcmpl-fork-repair-{uuid.uuid4().hex[:10]}',
+                'object': 'chat.completion',
+                'created': int(time.time()),
+                'model': resp_model,
+                'choices': [{'index': 0, 'message': clean_target, 'finish_reason': finish_reason}],
+                'usage': {
+                    'prompt_tokens': prompt_tokens,
+                    'completion_tokens': completion_tokens,
+                    'total_tokens': prompt_tokens + completion_tokens,
+                },
+            }
+
+        # Arm 0 at fork_call_idx, Arm 1 at fork_call_idx (with KB injection), or ANY arm at call_idx > fork_call_idx
+        kb_injected = False
+        fwd_messages = messages
+        if is_fork_turn and self.arm == 'retrieve_kb' and self.kb_lesson:
+            fwd_messages = _inject_kb_lesson_into_messages(messages, self.kb_lesson)
+            kb_injected = True
+
+        resp, lat_ms = self._call_upstream(
+            self._lfm_chat_fn,
+            body,
+            messages=fwd_messages,
+            model_id=self.lfm_model_id,
+            force_seed=is_fork_turn,
+        )
+        choice0 = (resp.get('choices') or [{}])[0]
+        msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
+        usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+        prompt_tokens = int(usage.get('prompt_tokens') or 0)
+        completion_tokens = int(usage.get('completion_tokens') or 0)
+        finish_reason = str(choice0.get('finish_reason') or ('tool_calls' if msg.get('tool_calls') else 'stop'))
+
+        turn_rec = {
+            'call_idx': call_idx,
+            'messages': fwd_messages,
+            'tools': tools,
+            'target': copy.deepcopy(msg),
+            'actor_role': 'student',
+            'prompt_tokens': prompt_tokens,
+            'completion_tokens': completion_tokens,
+            'latency_ms': lat_ms,
+            'truncated': finish_reason == 'length',
+        }
+        if kb_injected:
+            turn_rec['kb_lesson_injected'] = True
+        if diverged:
+            turn_rec['prefix_replay_fallback'] = True
+        with self._lock:
+            self.live_turns.append(turn_rec)
+        return resp
+
+    def start(self) -> int:
+        proxy = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+                data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                try:
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split('?')[0].rstrip('/')
+                if path == '/health':
+                    self._send_json(200, {'status': 'ok'})
+                    return
+                if path.endswith('/models'):
+                    self._send_json(200, {
+                        'object': 'list',
+                        'data': [{'id': proxy.lfm_model_id, 'object': 'model'}],
+                    })
+                    return
+                self._send_json(404, {'error': {'message': f'Unknown GET path: {path}', 'type': 'not_found'}})
+
+            def do_POST(self) -> None:  # noqa: N802
+                try:
+                    length = int(self.headers.get('Content-Length') or '0')
+                    raw = self.rfile.read(length) if length > 0 else b'{}'
+                    body = json.loads(raw.decode('utf-8') or '{}')
+                    path = self.path.split('?')[0].rstrip('/')
+                    if path.endswith('/chat/completions') or path.endswith('/natlang/score'):
+                        resp = proxy._handle_chat_completion(body)
+                        self._send_json(200, resp)
+                        return
+                    self._send_json(404, {'error': {'message': f'Unknown POST path: {path}', 'type': 'not_found'}})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except TimeoutError as exc:
+                    self._send_json(504, {'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}})
+                except Exception as exc:
+                    self._send_json(500, {'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_error'}})
+
+        self._server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+        self._server.daemon_threads = True
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.port
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def __enter__(self) -> 'ForkReplayProxy':
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
+def _is_executable_task_row(row: Any) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    tid = str(row.get('id') or row.get('task_id') or '').strip()
+    if not tid:
+        return False
+    return isinstance(row.get('semantics'), Mapping) or isinstance(row.get('program_ir'), Mapping)
+
+
+def resolve_task_index(
+    rollouts: Sequence[Mapping[str, Any]],
+    *,
+    extra_cases: Sequence[Mapping[str, Any]] = (),
+    enrich_from_default_pools: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Resolve full executable Natlang task rows by ``task_id`` from ``extra_cases``, ``rollouts``, and ``grpo`` pools."""
+    index: dict[str, dict[str, Any]] = {}
+    for row in extra_cases:
+        if _is_executable_task_row(row):
+            tid = str(row.get('id') or row.get('task_id') or '').strip()
+            rec = copy.deepcopy(dict(row))
+            rec.setdefault('id', tid)
+            index[tid] = rec
+
+    missing: set[str] = set()
+    for r in rollouts:
+        tid = str(r.get('task_id') or r.get('id') or '').strip()
+        if not tid or tid in index:
+            continue
+        embedded = r.get('task')
+        if _is_executable_task_row(embedded):
+            rec = copy.deepcopy(dict(embedded))
+            rec.setdefault('id', tid)
+            index[tid] = rec
+        else:
+            missing.add(tid)
+
+    if enrich_from_default_pools and missing:
+        for pool_row in _load_default_pool_cases_for_ids(missing):
+            if _is_executable_task_row(pool_row):
+                tid = str(pool_row.get('id') or pool_row.get('task_id') or '').strip()
+                if tid and tid not in index:
+                    rec = copy.deepcopy(dict(pool_row))
+                    rec.setdefault('id', tid)
+                    index[tid] = rec
+    return index
+
+
+def make_harness_arm_runner(
+    *,
+    lfm_endpoint: str | None = None,
+    lfm_model_id: str = 'lfm3',
+    inkling_endpoint: str | None = None,
+    inkling_model_id: str | None = None,
+    inkling_api_key: str | None = None,
+    lfm_chat_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    inkling_chat_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    task_index: Mapping[str, Mapping[str, Any]] | None = None,
+    extra_cases: Sequence[Mapping[str, Any]] = (),
+    enrich_from_default_pools: bool = True,
+    case_seconds: int = 600,
+    max_model_requests: int = 40,
+    max_turns: int | None = None,
+    temperature: float = 0.2,
+    top_p: float = 0.95,
+    context_tokens: int = 60000,
+    request_retries: int = 1,
+    lfm_timeout_s: float = 120.0,
+    inkling_timeout_s: float = 120.0,
+    work_dir: str | Path | None = None,
+    bonsai_script: str | Path | None = None,
+    runtime_dir: str | Path | None = None,
+) -> Callable[..., ArmOutcome]:
+    """Build an oracle-backed counterfactual arm runner executing real Natlang episodes via ``run_bonsai_queue.py``.
+
+    Resolves each fork's full executable task row (failing fast if missing — never silently emitting
+    ``oracle_reward=0.0``), serves prefix replay + fork routing through ``ForkReplayProxy``, executes the episode
+    with ``scripts/run_bonsai_queue.py``, and scores the real Natlang oracle via ``task_rollouts.score``.
+    """
+    if lfm_chat_fn is None and not lfm_endpoint:
+        raise ValueError('make_harness_arm_runner requires lfm_endpoint or lfm_chat_fn')
+
+    resolved_tasks: dict[str, dict[str, Any]] = {}
+    if task_index:
+        for tid, row in task_index.items():
+            if _is_executable_task_row(row):
+                rec = copy.deepcopy(dict(row))
+                rec.setdefault('id', str(tid))
+                resolved_tasks[str(tid)] = rec
+    for row in extra_cases:
+        if _is_executable_task_row(row):
+            tid = str(row.get('id') or row.get('task_id') or '').strip()
+            if tid and tid not in resolved_tasks:
+                rec = copy.deepcopy(dict(row))
+                rec.setdefault('id', tid)
+                resolved_tasks[tid] = rec
+
+    eff_bonsai = Path(bonsai_script) if bonsai_script is not None else (REPO / 'scripts' / 'run_bonsai_queue.py')
+    eff_runtime = Path(runtime_dir) if runtime_dir is not None else (REPO / 'ts-host')
+    eff_max_turns = int(max_model_requests if max_turns is None else max_turns)
+
+    def _resolve_task_for_fork(fork: ForkPoint) -> dict[str, Any]:
+        cached = resolved_tasks.get(fork.task_id)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        if _is_executable_task_row(fork.task):
+            rec = copy.deepcopy(dict(fork.task or {}))
+            rec.setdefault('id', fork.task_id)
+            resolved_tasks[fork.task_id] = rec
+            return copy.deepcopy(rec)
+        if enrich_from_default_pools:
+            for pool_row in _load_default_pool_cases_for_ids({fork.task_id}):
+                if _is_executable_task_row(pool_row):
+                    rec = copy.deepcopy(dict(pool_row))
+                    rec.setdefault('id', fork.task_id)
+                    resolved_tasks[fork.task_id] = rec
+                    return copy.deepcopy(rec)
+        raise ValueError(
+            f'Cannot execute oracle-backed matched repair for task_id={fork.task_id!r}: '
+            f'full executable task row (with "semantics" or "program_ir") not found in rollout["task"], '
+            f'--cases, or grpo default pools. Pass --cases <tasks.jsonl> or explicitly opt out with '
+            f'--allow-unscored-http-fallback.'
+        )
+
+    def _run_arm(
+        fork: ForkPoint,
+        *,
+        seed: int,
+        arm: str | None = None,
+        kb_lesson: str | None = None,
+        injected_repair_turn: Mapping[str, Any] | None = None,
+    ) -> ArmOutcome:
+        from natlang_neuralese.common.jsonio import read_jsonl
+        from natlang_neuralese.rl import task_rollouts
+
+        if arm is not None:
+            arm_name = str(arm)
+        elif injected_repair_turn is not None:
+            arm_name = 'escalate_inkling'
+        elif kb_lesson:
+            arm_name = 'retrieve_kb'
+        else:
+            arm_name = 'continue_local'
+        if arm_name not in ROUTING_OPTIONS:
+            raise ValueError(f'Unknown arm {arm_name!r}; expected one of {ROUTING_OPTIONS}')
+
+        task_row = _resolve_task_for_fork(fork)
+        temp_ctx: tempfile.TemporaryDirectory[str] | None = None
+        if work_dir is not None:
+            slug = _sha256_text(f'{fork.task_id}:{fork.episode_key}:{fork.fork_turn_index}:{arm_name}:{seed}')[:12]
+            arm_dir = Path(work_dir) / f'{arm_name}_{slug}'
+            if arm_dir.exists():
+                shutil.rmtree(arm_dir)
+            arm_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            temp_ctx = tempfile.TemporaryDirectory(prefix=f'matched-repair-{arm_name}-')
+            arm_dir = Path(temp_ctx.name)
+
+        try:
+            chat_cfg_path = arm_dir / 'chat-config.json'
+            chat_cfg_path.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
+
+            prepared_row: dict[str, Any] = task_row
+            sem = prepared_row.get('semantics') if isinstance(prepared_row.get('semantics'), Mapping) else {}
+            world = sem.get('world') if isinstance(sem.get('world'), Mapping) else None
+            if isinstance(world, Mapping) and str(world.get('kind') or '').strip() == 'memetic':
+                from tinker_rl_loop import bind_memetic_task_row
+
+                prepared_row = bind_memetic_task_row(
+                    prepared_row,
+                    arm_dir,
+                    endpoint=str(lfm_endpoint or ''),
+                    sampling_config=chat_cfg_path,
+                    case_seconds=int(case_seconds),
+                )
+
+            cases_path = arm_dir / 'cases.jsonl'
+            cases_path.write_text(json.dumps(prepared_row, ensure_ascii=False) + '\n', encoding='utf-8')
+            task_rollouts.prepare(SimpleNamespace(
+                cases=cases_path,
+                out=arm_dir,
+                rows=1,
+                offset=0,
+                group=2,
+                temperature=max(0.05, float(temperature)),
+                case_seconds=int(case_seconds),
+                max_model_requests=int(max_model_requests),
+                max_turns=eff_max_turns,
+                seed_base=int(seed),
+                root_mode='student',
+                match_seeds_from=None,
+                policy_checkpoint_sha256=None,
+            ))
+
+            entries = list(read_jsonl(arm_dir / 'queue.jsonl'))[:1]
+            if not entries:
+                raise RuntimeError(f'task_rollouts.prepare emitted zero queue entries for task_id={fork.task_id!r}')
+            entry = dict(entries[0])
+            entry.update(
+                seed=int(seed),
+                temperature=float(temperature),
+                case_seconds=int(case_seconds),
+                max_model_requests=int(max_model_requests),
+                max_turns=eff_max_turns,
+                prompt_rendering='full',
+                context_tokens=int(context_tokens),
+                request_retries=int(request_retries),
+            )
+            (arm_dir / 'queue.jsonl').write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
+            qfile = arm_dir / f"{entry['key']}.queue.jsonl"
+            jfile = arm_dir / f"{entry['key']}.journal.jsonl"
+            lfile = arm_dir / f"{entry['key']}.log"
+            qfile.write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
+
+            subproc_timed_out = False
+            returncode = -1
+            with ForkReplayProxy(
+                fork,
+                arm=arm_name,
+                seed=int(seed),
+                lfm_endpoint=lfm_endpoint,
+                lfm_model_id=lfm_model_id,
+                inkling_endpoint=inkling_endpoint,
+                inkling_model_id=inkling_model_id,
+                inkling_api_key=inkling_api_key,
+                lfm_chat_fn=lfm_chat_fn,
+                inkling_chat_fn=inkling_chat_fn,
+                kb_lesson=kb_lesson,
+                injected_repair_turn=injected_repair_turn,
+                lfm_timeout_s=lfm_timeout_s,
+                inkling_timeout_s=inkling_timeout_s,
+            ) as proxy:
+                cmd = [
+                    sys.executable,
+                    str(eff_bonsai),
+                    str(qfile),
+                    str(jfile),
+                    '--runtime', str(eff_runtime),
+                    '--case-seconds', str(int(case_seconds)),
+                    '--model-concurrency', '1',
+                    '--server', proxy.base_url,
+                    '--chat-completions-url', proxy.chat_completions_url,
+                    '--model-id', str(lfm_model_id),
+                    '--chat-request-config', str(chat_cfg_path),
+                ]
+                sub_env = {**os.environ, 'NATLANG_MEMETIC_PYTHON': sys.executable}
+                try:
+                    with lfile.open('w', encoding='utf-8') as log_fh:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=str(REPO),
+                            env=sub_env,
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                            timeout=int(case_seconds) + 120,
+                        )
+                    returncode = int(proc.returncode)
+                except subprocess.TimeoutExpired:
+                    subproc_timed_out = True
+                    returncode = -1
+
+                live_turns = copy.deepcopy(proxy.live_turns)
+                total_comp_tokens = proxy.total_completion_tokens
+                total_prompt_tokens = proxy.total_prompt_tokens
+                total_lat_ms = proxy.total_latency_ms
+                prefix_replayed_calls = len(proxy.prefix_replayed)
+                prefix_mismatch = bool(proxy.prefix_replay_mismatch)
+                prefix_mismatches = copy.deepcopy(proxy.prefix_replay_mismatches)
+                repair_turn = copy.deepcopy(proxy.repair_turn) if proxy.repair_turn is not None else None
+                repair_rationale = proxy.repair_rationale
+                resolved_kb_lesson = proxy.kb_lesson
+
+            if jfile.exists():
+                (arm_dir / 'journal.jsonl').write_text(jfile.read_text(encoding='utf-8'), encoding='utf-8')
+            else:
+                (arm_dir / 'journal.jsonl').write_text('', encoding='utf-8')
+
+            task_rollouts.score(arm_dir, emit=None, neuralese_bonus=0.0, efficiency_weight=0.0)
+            rewards_path = arm_dir / 'rewards.jsonl'
+            rewards_rows = list(read_jsonl(rewards_path)) if rewards_path.exists() else []
+            rec = rewards_rows[0] if rewards_rows else {}
+
+            outcome = str(rec.get('outcome') or ('timeout' if subproc_timed_out else 'unresolved'))
+            finish_status = str(rec.get('finish_status') or '')
+            raw_binary = rec.get('reward')
+            raw_graded = rec.get('graded_reward')
+            timed_out = bool(
+                subproc_timed_out
+                or finish_status in ('timeout', 'no_observation_limit')
+                or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded')
+            )
+            if outcome == 'memetic_scored' and 'memetic_success' in rec:
+                passed = bool(rec.get('memetic_success')) and not timed_out
+            else:
+                passed = (outcome == 'task_success') and not timed_out
+
+            if timed_out:
+                oracle_reward = 0.0
+            elif passed and outcome == 'task_success':
+                oracle_reward = 1.0
+            elif isinstance(raw_graded, (int, float)) and not isinstance(raw_graded, bool) and math.isfinite(float(raw_graded)):
+                oracle_reward = float(raw_graded)
+            elif isinstance(raw_binary, (int, float)) and not isinstance(raw_binary, bool) and math.isfinite(float(raw_binary)):
+                oracle_reward = float(raw_binary)
+            else:
+                oracle_reward = 0.0
+
+            meta: dict[str, Any] = {
+                'prompt_tokens': total_prompt_tokens,
+                'completion_tokens': total_comp_tokens,
+                'live_calls': len(live_turns),
+                'prefix_replayed_calls': prefix_replayed_calls,
+                'prefix_replay_mismatch': prefix_mismatch,
+                'prefix_replay_mismatches': prefix_mismatches,
+                'returncode': returncode,
+                'finish_status': finish_status,
+                'binary_reward': raw_binary,
+                'graded_reward': raw_graded,
+            }
+            if arm_name == 'escalate_inkling':
+                ink_turns = [t for t in live_turns if t.get('actor_role') in ('teacher_repair', 'teacher')]
+                stu_turns = [t for t in live_turns if t.get('actor_role') == 'student']
+                meta['inkling_tokens'] = sum(int(t.get('completion_tokens') or 0) for t in ink_turns)
+                meta['inkling_prompt_tokens'] = sum(int(t.get('prompt_tokens') or 0) for t in ink_turns)
+                meta['inkling_latency_ms'] = sum(float(t.get('latency_ms') or 0.0) for t in ink_turns)
+                meta['lfm_tail_tokens'] = sum(int(t.get('completion_tokens') or 0) for t in stu_turns)
+                meta['lfm_tail_latency_ms'] = sum(float(t.get('latency_ms') or 0.0) for t in stu_turns)
+
+            return ArmOutcome(
+                arm=arm_name,
+                oracle_reward=oracle_reward,
+                passed=passed,
+                tokens=total_comp_tokens,
+                latency_ms=total_lat_ms,
+                timed_out=timed_out,
+                available=True,
+                turns=live_turns,
+                kb_lesson=resolved_kb_lesson,
+                repair_turn=repair_turn,
+                repair_rationale=repair_rationale,
+                outcome=outcome,
+                metadata=meta,
+            )
+        finally:
+            if temp_ctx is not None:
+                temp_ctx.cleanup()
+
+    return _run_arm
+
+
 # --------------------------------------------------------------------------- Production HTTP / KB Adapters
 
 
@@ -1024,11 +1938,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help='Archived LFM3 failure rollouts (.jsonl or .jsonl.zst)')
     ap.add_argument('--out', type=Path, required=True, help='Output directory for all 4 artifacts + summary.json')
     ap.add_argument('--cases', nargs='*', type=Path, default=[],
-                    help='Optional case JSONL files for full held-closure metadata enrichment')
+                    help='Case JSONL files for full task-row resolution & held-closure metadata enrichment')
     ap.add_argument('--held-manifest', type=Path, default=None,
                     help='Held-eval manifest.json (defaults to canonical held-v3 exclusion set)')
     ap.add_argument('--no-default-pools', action='store_true', default=False,
-                    help='Opt-out of enriching task metadata from grpo default pools')
+                    help='Opt-out of enriching task metadata & task rows from grpo default pools')
     ap.add_argument('--unsafe-skip-held-check', action='store_true', default=False,
                     help='Opt-out for isolated offline tests without a local held manifest')
     ap.add_argument('--lfm-endpoint', default=None, help='Local LFM3 OpenAI-compatible endpoint for Arms 0/1/2 tail')
@@ -1036,8 +1950,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--inkling-endpoint', default=None, help='Inkling OpenAI-compatible endpoint for Arm 2 repair turn')
     ap.add_argument('--inkling-model-id', default='thinkingmachines/Inkling-2-Mini:peft:65536:free')
     ap.add_argument('--inkling-api-key-env', default='TINKER_API_KEY')
+    ap.add_argument('--inkling-tinker-sampler', default=None,
+                    help='Tinker sampler path (e.g. tinker://.../sampler_weights/rl-step-000200) for direct Arm 2 sampling')
+    ap.add_argument('--key-file', type=Path, default=None,
+                    help='Tinker API key file for --inkling-tinker-sampler (or fallback API key)')
+    ap.add_argument('--inkling-base-model', default='thinkingmachines/Inkling-2-Mini:peft:65536:free',
+                    help='Base model hint for tml_renderers when sampling via --inkling-tinker-sampler')
     ap.add_argument('--kb-lessons', nargs='*', type=Path, default=[],
                     help='Optional JSONL KB lessons file(s) enabling Arm 1 (retrieve_kb)')
+    ap.add_argument('--case-seconds', type=int, default=600,
+                    help='Per-arm wall-clock budget passed to scripts/run_bonsai_queue.py')
+    ap.add_argument('--max-model-requests', type=int, default=40,
+                    help='Per-arm model-call budget written into the single-task Natlang queue')
+    ap.add_argument('--max-turns', type=int, default=40,
+                    help='Per-arm turn ceiling written into the single-task Natlang queue')
+    ap.add_argument('--temperature', type=float, default=0.2, help='Sampling temperature for counterfactual arms')
+    ap.add_argument('--top-p', type=float, default=0.95, help='Sampling top_p written to chat-config.json')
+    ap.add_argument('--max-tokens', type=int, default=2048, help='Default max_tokens for Inkling/fallback calls')
+    ap.add_argument('--lfm-timeout-s', type=float, default=120.0, help='HTTP timeout (seconds) for LFM3 calls')
+    ap.add_argument('--inkling-timeout-s', type=float, default=120.0, help='Timeout (seconds) for Inkling repair calls')
+    ap.add_argument('--work-dir', type=Path, default=None,
+                    help='Optional directory to retain per-arm harness working directories (default: temp dir)')
+    ap.add_argument('--allow-unscored-http-fallback', action='store_true', default=False,
+                    help='Explicit opt-out for quick offline HTTP smoke checks (skips real Natlang oracle execution)')
     ap.add_argument('--lambda-tok', type=float, default=1e-4, help='Token cost penalty weight for 3-way routing utility')
     ap.add_argument('--lambda-lat', type=float, default=1e-5, help='Latency (ms) cost penalty weight for 3-way routing utility')
     ap.add_argument('--seed', type=int, default=42)
@@ -1057,12 +1992,78 @@ def main(argv: Sequence[str] | None = None) -> int:
         for r in _iter_jsonl(p):
             extra_cases.append(r['task'] if isinstance(r.get('task'), dict) else r)
 
-    if not args.lfm_endpoint or not args.inkling_endpoint:
+    has_inkling = bool(args.inkling_endpoint or args.inkling_tinker_sampler)
+    if not args.lfm_endpoint or not has_inkling:
         raise SystemExit(
-            'CLI live execution requires --lfm-endpoint and --inkling-endpoint '
+            'CLI live execution requires --lfm-endpoint and either --inkling-endpoint or --inkling-tinker-sampler '
             '(or invoke run_matched_repair_pipeline() with custom/oracle runners in Python)'
         )
 
+    kb_ret = make_jsonl_kb_retriever(args.kb_lessons) if args.kb_lessons else None
+    inkling_api_key = os.environ.get(str(args.inkling_api_key_env))
+    if not inkling_api_key and args.key_file is not None and not args.inkling_tinker_sampler:
+        from score_decision_teacher import load_tinker_api_key
+
+        inkling_api_key = load_tinker_api_key(args.key_file)
+
+    inkling_chat_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
+    if args.inkling_tinker_sampler:
+        inkling_chat_fn = make_tinker_inkling_chat_fn(
+            args.inkling_tinker_sampler,
+            key_file=args.key_file,
+            base_model=str(args.inkling_base_model),
+            default_temperature=float(args.temperature),
+            default_top_p=float(args.top_p),
+            default_max_tokens=int(args.max_tokens),
+            sample_timeout_s=float(args.inkling_timeout_s),
+        )
+
+    if not args.allow_unscored_http_fallback:
+        task_index = resolve_task_index(
+            failed_rollouts,
+            extra_cases=extra_cases,
+            enrich_from_default_pools=not bool(args.no_default_pools),
+        )
+        arm_runner = make_harness_arm_runner(
+            lfm_endpoint=args.lfm_endpoint,
+            lfm_model_id=str(args.lfm_model_id),
+            inkling_endpoint=None if inkling_chat_fn is not None else args.inkling_endpoint,
+            inkling_model_id=str(args.inkling_tinker_sampler or args.inkling_model_id),
+            inkling_api_key=inkling_api_key,
+            inkling_chat_fn=inkling_chat_fn,
+            task_index=task_index,
+            extra_cases=extra_cases,
+            enrich_from_default_pools=not bool(args.no_default_pools),
+            case_seconds=int(args.case_seconds),
+            max_model_requests=int(args.max_model_requests),
+            max_turns=int(args.max_turns),
+            temperature=float(args.temperature),
+            top_p=float(args.top_p),
+            lfm_timeout_s=float(args.lfm_timeout_s),
+            inkling_timeout_s=float(args.inkling_timeout_s),
+            work_dir=args.work_dir,
+        )
+        summary = run_matched_repair_pipeline(
+            failed_rollouts,
+            args.out,
+            local_runner=arm_runner,
+            escalate_arm_runner=lambda fork, *, seed: arm_runner(fork, seed=seed, arm='escalate_inkling'),
+            kb_retriever=kb_ret,
+            held_manifest=args.held_manifest,
+            extra_cases=extra_cases,
+            enrich_from_default_pools=not bool(args.no_default_pools),
+            unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
+            base_seed=int(args.seed),
+            lambda_tok=float(args.lambda_tok),
+            lambda_lat=float(args.lambda_lat),
+            dev_site_percent=int(args.dev_site_percent),
+            limit=int(args.limit),
+            teacher_label=str(args.teacher_label),
+        )
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+
+    # Explicit opt-out (--allow-unscored-http-fallback): single-turn offline HTTP smoke check only.
     lfm_url = _normalize_chat_url(args.lfm_endpoint)
 
     def _oai_local_runner(
@@ -1072,9 +2073,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         kb_lesson: str | None = None,
         injected_repair_turn: Mapping[str, Any] | None = None,
     ) -> ArmOutcome:
-        msgs = [dict(m) for m in fork.fork_messages]
-        if kb_lesson:
-            msgs = [{'role': 'system', 'content': f'Retrieved KB lesson:\n{kb_lesson}'}] + msgs
+        msgs = _inject_kb_lesson_into_messages(fork.fork_messages, kb_lesson) if kb_lesson else [dict(m) for m in fork.fork_messages]
         if injected_repair_turn is not None:
             msgs.append(dict(injected_repair_turn.get('target') or {'role': 'assistant', 'content': ''}))
             msgs.append({'role': 'user', 'content': 'Continue from this repair turn and finish the task.'})
@@ -1082,14 +2081,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload: dict[str, Any] = {
             'model': str(args.lfm_model_id),
             'messages': msgs,
-            'temperature': 0.2,
-            'max_tokens': 2048,
+            'temperature': float(args.temperature),
+            'max_tokens': int(args.max_tokens),
             'seed': int(seed),
             'stream': False,
         }
         if fork.fork_tools:
             payload['tools'] = [dict(tc) for tc in fork.fork_tools]
-        resp = _http_post_json(lfm_url, payload)
+        resp = _http_post_json(lfm_url, payload, timeout_s=float(args.lfm_timeout_s))
         lat_ms = (time.monotonic() - t0) * 1000.0
         choice0 = (resp.get('choices') or [{}])[0]
         msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
@@ -1112,12 +2111,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             outcome='unscored_http_completion',
         )
 
-    kb_ret = make_jsonl_kb_retriever(args.kb_lessons) if args.kb_lessons else None
-    inkling_runner = make_oai_inkling_repair_runner(
-        args.inkling_endpoint,
-        args.inkling_model_id,
-        api_key=os.environ.get(str(args.inkling_api_key_env)),
-    )
+    if inkling_chat_fn is not None:
+        def _tinker_inkling_runner(fork: ForkPoint, *, seed: int) -> dict[str, Any]:
+            t0 = time.monotonic()
+            payload: dict[str, Any] = {
+                'model': str(args.inkling_tinker_sampler or args.inkling_model_id),
+                'messages': [dict(m) for m in fork.fork_messages],
+                'temperature': float(args.temperature),
+                'max_tokens': int(args.max_tokens),
+                'seed': int(seed),
+                'stream': False,
+            }
+            if fork.fork_tools:
+                payload['tools'] = [dict(tc) for tc in fork.fork_tools]
+            resp = inkling_chat_fn(payload)
+            lat_ms = (time.monotonic() - t0) * 1000.0
+            choice0 = (resp.get('choices') or [{}])[0]
+            msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
+            usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
+            return {
+                'target': msg,
+                'prompt_tokens': int(usage.get('prompt_tokens') or 0),
+                'completion_tokens': int(usage.get('completion_tokens') or 0),
+                'latency_ms': lat_ms,
+            }
+        inkling_runner: Callable[..., dict[str, Any]] = _tinker_inkling_runner
+    else:
+        inkling_runner = make_oai_inkling_repair_runner(
+            args.inkling_endpoint,
+            args.inkling_model_id,
+            api_key=inkling_api_key,
+            temperature=float(args.temperature),
+            max_tokens=int(args.max_tokens),
+            timeout_s=float(args.inkling_timeout_s),
+        )
+
     summary = run_matched_repair_pipeline(
         failed_rollouts,
         args.out,
