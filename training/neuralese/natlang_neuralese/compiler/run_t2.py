@@ -580,7 +580,7 @@ def _token_means(per_row, arms):
     return out
 
 
-ABLATION_ARMS = ('base_full', 'base', 'joint', 'kv_only', 'adapter_only', 'mean_core', 'shuffled', 'shuffled_slots', 'shuffled_kb', 'shuffled_support')
+ABLATION_ARMS = ('base_full', 'base', 'joint', 'joint_no_kb', 'joint_no_support', 'kv_only', 'adapter_only', 'mean_core', 'shuffled', 'shuffled_slots', 'shuffled_kb', 'shuffled_support')
 
 
 def support_trace_summary(row: dict) -> str:
@@ -885,6 +885,10 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
             losses['shuffled'] = site_loss(engine, head, site, z_slots=z_other, slot_weights=w_other, **common,
                                            **support_args_of.get(other['key'], {}), **kb_args_of.get(other['key'], {}))
         if kb_args:
+            if kb_args.get('z_kb') is not None and int(kb_args['z_kb'].shape[1]) > 0:
+                # Always measure live-parity no-KB arm alongside KB-conditioned joint so dev ablation
+                # transparently records kb_lift_nats = without_kb_ce - with_kb_ce.
+                losses['joint_no_kb'] = site_loss(engine, head, site, **common, **sup_args)
             kb_other = next((o for o in rotation if o['key'] != row['key'] and o['key'] in kb
                              and kb[o['key']][0].shape[1] > 0 and peers[o['key']] != peers[row['key']]), None)
             if kb_other is None:
@@ -964,6 +968,12 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
         rows_, delta = paired(arm)
         out[f'{arm}_minus_joint'] = delta
         out[f'joint_beats_{arm}'] = f"{sum(1 for r in rows_ if r['joint'] < r[arm])}/{len(rows_)}"
+    no_kb_rows, kb_lift_nats = paired('joint_no_kb')
+    out['with_kb_ce'] = (sum(r['joint'] for r in no_kb_rows) / len(no_kb_rows)) if no_kb_rows else None
+    out['without_kb_ce'] = (sum(r['joint_no_kb'] for r in no_kb_rows) / len(no_kb_rows)) if no_kb_rows else None
+    out['kb_lift_nats'] = kb_lift_nats
+    out['kb_lift_positive'] = None if kb_lift_nats is None else bool(kb_lift_nats > 0.0)
+    out['joint_beats_no_kb'] = f"{sum(1 for r in no_kb_rows if r['joint'] < r['joint_no_kb'])}/{len(no_kb_rows)}"
     rows_, _ = paired('mean_core')
     out['adapter_only_beats_mean_core'] = f"{sum(1 for r in rows_ if r['adapter_only'] < r['mean_core'])}/{len(rows_)}"
     out['per_row'] = per_row
@@ -1560,8 +1570,10 @@ def train(args):
     log = (run / 'train.jsonl').open('a', encoding='utf-8')
     abl = (run / 'ablation.jsonl').open('a', encoding='utf-8')
     best_state_path = run / 'best-compiler-state.pt'
+    dev_summary_path = run / 'dev-summary.json'
     best_dev_ce = float('inf')
     best_dev_step: int | None = None
+    best_kb_lift_nats: float | None = None
     no_improve_evals = 0
     if best_state_path.exists():
         try:
@@ -1569,10 +1581,14 @@ def train(args):
             if prev_best.get('dev_ce') is not None:
                 best_dev_ce = float(prev_best['dev_ce'])
                 best_dev_step = prev_best.get('step')
+            if prev_best.get('kb_lift_nats') is not None:
+                best_kb_lift_nats = float(prev_best['kb_lift_nats'])
         except Exception:
             pass
     early_stop_patience = int(getattr(args, 'early_stop_patience', 3) or 0)
     kb_warmup_steps = int(getattr(args, 'kb_warmup_steps', 0) or 0)
+    live_kb_active = bool((writer is not None and args.live_kb) or seed_kb is not None)
+    require_positive_kb_lift = bool(getattr(args, 'require_positive_kb_lift', False))
 
     # the writer's keys of the train pool: positives are filled by similarity from it (rebuilt on a resume from the
     # restored writer, refreshed every --kb-index-every steps)
@@ -1644,6 +1660,22 @@ def train(args):
                     seed_kb=seed_kb, seed_kb_slots=seed_kb_slots, k_support=support_traces_k)
     if step == 0 and not resumed and dev_rows:
         result = ablation(engine, head, sites, dev_rows, adapter_id, 0, dev_rows, **abl_args)
+        sel0 = _evaluate_dev_checkpoint_selection(
+            result,
+            step=0,
+            best_dev_ce=best_dev_ce,
+            best_dev_step=best_dev_step,
+            best_kb_lift_nats=best_kb_lift_nats,
+            no_improve_evals=no_improve_evals,
+            kb_warmup_steps=kb_warmup_steps,
+            live_kb_active=live_kb_active,
+            require_positive_kb_lift=require_positive_kb_lift,
+        )
+        result['dev_selection'] = sel0['dev_selection']
+        _write_json(dev_summary_path, {'step': 0, **sel0['dev_selection']})
+        msg0 = _format_dev_selection_log(0, sel0['dev_selection'], live_kb_active=live_kb_active)
+        if msg0:
+            print(msg0, flush=True)
         abl.write(json.dumps(result) + '\n'); abl.flush()
 
     head.train()
@@ -1939,35 +1971,45 @@ def train(args):
             index = abl_args['index'] = KbIndex(engine, writer, train_rows)
         if dev_rows and (step % args.eval_every == 0 or step == args.steps):
             result = ablation(engine, head, sites, dev_rows, adapter_id, step, dev_rows, **abl_args)
-            dev_ce = _dev_selection_ce(result)
-            if dev_ce is not None and step > kb_warmup_steps:
-                improved = dev_ce < best_dev_ce - 1e-6
-                if improved:
-                    best_dev_ce = dev_ce
-                    best_dev_step = step
-                    no_improve_evals = 0
-                    _atomic_save({
-                        'head': head.state_dict(),
-                        'basis': None if basis_module is None else basis_module.state_dict(),
-                        'writer': None if writer is None else writer.state_dict(),
-                        'writer_backend': writer_backend if writer is not None else None,
-                        'pplx_revision': getattr(args, 'pplx_revision', None) if writer is not None else None,
-                        'step': step,
-                        'dev_ce': dev_ce,
-                        'config': config.to_dict(),
-                        'adapter_id': adapter_id,
-                        'learn_basis': learn_basis,
-                        'objective': OBJECTIVE,
-                    }, best_state_path)
-                else:
-                    no_improve_evals += 1
-                result['dev_selection'] = {
-                    'dev_ce': dev_ce,
-                    'best_dev_ce': best_dev_ce,
-                    'best_dev_step': best_dev_step,
-                    'improved': improved,
-                    'no_improve_evals': no_improve_evals,
-                }
+            sel = _evaluate_dev_checkpoint_selection(
+                result,
+                step=step,
+                best_dev_ce=best_dev_ce,
+                best_dev_step=best_dev_step,
+                best_kb_lift_nats=best_kb_lift_nats,
+                no_improve_evals=no_improve_evals,
+                kb_warmup_steps=kb_warmup_steps,
+                live_kb_active=live_kb_active,
+                require_positive_kb_lift=require_positive_kb_lift,
+            )
+            best_dev_ce = sel['best_dev_ce']
+            best_dev_step = sel['best_dev_step']
+            best_kb_lift_nats = sel['best_kb_lift_nats']
+            no_improve_evals = sel['no_improve_evals']
+            if sel['promote']:
+                _atomic_save({
+                    'head': head.state_dict(),
+                    'basis': None if basis_module is None else basis_module.state_dict(),
+                    'writer': None if writer is None else writer.state_dict(),
+                    'writer_backend': writer_backend if writer is not None else None,
+                    'pplx_revision': getattr(args, 'pplx_revision', None) if writer is not None else None,
+                    'step': step,
+                    'dev_ce': sel['dev_selection']['dev_ce'],
+                    'kb_lift_nats': sel['dev_selection']['kb_lift_nats'],
+                    'kb_lift_positive': sel['dev_selection']['kb_lift_positive'],
+                    'with_kb_ce': sel['dev_selection']['with_kb_ce'],
+                    'without_kb_ce': sel['dev_selection']['without_kb_ce'],
+                    'config': config.to_dict(),
+                    'adapter_id': adapter_id,
+                    'learn_basis': learn_basis,
+                    'objective': OBJECTIVE,
+                }, best_state_path)
+            if sel['eligible'] or sel['dev_selection']['kb_lift_nats'] is not None:
+                result['dev_selection'] = sel['dev_selection']
+                _write_json(dev_summary_path, {'step': step, **sel['dev_selection']})
+            msg = _format_dev_selection_log(step, sel['dev_selection'], live_kb_active=live_kb_active)
+            if msg:
+                print(msg, flush=True)
             abl.write(json.dumps(result) + '\n'); abl.flush()
             if early_stop_patience > 0 and step > kb_warmup_steps and no_improve_evals >= early_stop_patience:
                 break
@@ -2007,6 +2049,131 @@ def _dev_selection_ce(result: dict) -> float | None:
         return float(rollout['joint'])
     mean_ce = result.get('mean_ce') or {}
     return None if mean_ce.get('joint') is None else float(mean_ce['joint'])
+
+
+def _dev_selection_kb_ces(result: dict) -> tuple[float | None, float | None]:
+    """Extract paired ``(with_kb_ce, without_kb_ce)`` from a dev ablation result.
+
+    Follows the same rollout-first source priority as ``_dev_selection_ce`` when rollout rows include
+    both ``joint`` and ``joint_no_kb``; otherwise falls back to top-level ``with_kb_ce`` / ``without_kb_ce``
+    or ``mean_ce`` arms (``joint`` vs ``joint_no_kb`` / ``with_kb`` vs ``without_kb``).
+    """
+    by_src = result.get('mean_ce_by_source') or {}
+    rollout = by_src.get('rollout')
+    if isinstance(rollout, dict) and rollout.get('joint') is not None and rollout.get('joint_no_kb') is not None:
+        return float(rollout['joint']), float(rollout['joint_no_kb'])
+    if result.get('with_kb_ce') is not None and result.get('without_kb_ce') is not None:
+        return float(result['with_kb_ce']), float(result['without_kb_ce'])
+    mean_ce = result.get('mean_ce') or {}
+    if mean_ce.get('joint') is not None and mean_ce.get('joint_no_kb') is not None:
+        return float(mean_ce['joint']), float(mean_ce['joint_no_kb'])
+    if mean_ce.get('with_kb') is not None and mean_ce.get('without_kb') is not None:
+        return float(mean_ce['with_kb']), float(mean_ce['without_kb'])
+    return None, None
+
+
+def _dev_selection_kb_lift(result: dict) -> float | None:
+    """Dev KB lift in nats (``without_kb_ce - with_kb_ce``; positive means KB reduced CE)."""
+    with_kb_ce, without_kb_ce = _dev_selection_kb_ces(result)
+    if with_kb_ce is not None and without_kb_ce is not None:
+        return float(without_kb_ce - with_kb_ce)
+    if result.get('kb_lift_nats') is not None:
+        return float(result['kb_lift_nats'])
+    return None
+
+
+def _evaluate_dev_checkpoint_selection(
+    result: dict,
+    *,
+    step: int,
+    best_dev_ce: float,
+    best_dev_step: int | None,
+    best_kb_lift_nats: float | None,
+    no_improve_evals: int,
+    kb_warmup_steps: int = 0,
+    live_kb_active: bool = False,
+    require_positive_kb_lift: bool = False,
+    min_improvement: float = 1e-6,
+) -> dict:
+    """Evaluate whether a dev ablation step should promote ``best-compiler-state.pt``.
+
+    Always computes and exposes ``kb_lift_nats = without_kb_ce - with_kb_ce`` and ``kb_lift_positive``.
+    When ``require_positive_kb_lift`` is enabled and a live KB is active (or ``kb_lift_nats`` was measured),
+    promotion requires both lower ``dev_ce`` AND ``kb_lift_nats > 0.0``.
+    """
+    dev_ce = _dev_selection_ce(result)
+    with_kb_ce, without_kb_ce = _dev_selection_kb_ces(result)
+    kb_lift_nats = _dev_selection_kb_lift(result)
+    kb_lift_positive = None if kb_lift_nats is None else bool(kb_lift_nats > 0.0)
+    eligible = dev_ce is not None and step > kb_warmup_steps
+    ce_improved = bool(eligible and dev_ce < best_dev_ce - float(min_improvement))
+    kb_gate_active = bool(require_positive_kb_lift) and (bool(live_kb_active) or kb_lift_nats is not None)
+    kb_lift_ok = True if not kb_gate_active else (kb_lift_nats is not None and kb_lift_nats > 0.0)
+    blocked_by_kb_lift = bool(ce_improved and not kb_lift_ok)
+    promote = bool(ce_improved and kb_lift_ok)
+
+    new_best_ce = best_dev_ce
+    new_best_step = best_dev_step
+    new_best_kb_lift = best_kb_lift_nats
+    new_no_improve = no_improve_evals
+    if eligible:
+        if promote:
+            assert dev_ce is not None
+            new_best_ce = dev_ce
+            new_best_step = step
+            new_best_kb_lift = kb_lift_nats
+            new_no_improve = 0
+        else:
+            new_no_improve = no_improve_evals + 1
+
+    dev_selection = {
+        'dev_ce': dev_ce,
+        'best_dev_ce': None if not math.isfinite(new_best_ce) else new_best_ce,
+        'best_dev_step': new_best_step,
+        'kb_lift_nats': kb_lift_nats,
+        'kb_lift_positive': kb_lift_positive,
+        'best_kb_lift_nats': new_best_kb_lift,
+        'with_kb_ce': with_kb_ce,
+        'without_kb_ce': without_kb_ce,
+        'require_positive_kb_lift': bool(require_positive_kb_lift),
+        'blocked_by_kb_lift': blocked_by_kb_lift,
+        'improved': promote,
+        'no_improve_evals': new_no_improve,
+    }
+    return {
+        'eligible': eligible,
+        'promote': promote,
+        'best_dev_ce': new_best_ce,
+        'best_dev_step': new_best_step,
+        'best_kb_lift_nats': new_best_kb_lift,
+        'no_improve_evals': new_no_improve,
+        'dev_selection': dev_selection,
+    }
+
+
+def _format_dev_selection_log(step: int, dev_selection: dict, *, live_kb_active: bool = False) -> str | None:
+    """Concise human-readable log line for live-KB dev lift visibility and promotion gating."""
+    kb_lift = dev_selection.get('kb_lift_nats')
+    with_kb = dev_selection.get('with_kb_ce')
+    without_kb = dev_selection.get('without_kb_ce')
+    if not live_kb_active and kb_lift is None:
+        return None
+    if with_kb is None or without_kb is None or kb_lift is None:
+        if dev_selection.get('blocked_by_kb_lift'):
+            return (
+                f"[t2 dev step={step}] dev_ce={dev_selection.get('dev_ce')} "
+                f"kb_lift_nats=None (live KB lift unmeasured; best-checkpoint promotion BLOCKED by --require-positive-kb-lift)"
+            )
+        return None
+    sign = 'POSITIVE' if kb_lift > 0.0 else 'NON-POSITIVE'
+    status = (
+        'PROMOTED' if dev_selection.get('improved')
+        else ('BLOCKED_BY_KB_LIFT' if dev_selection.get('blocked_by_kb_lift') else 'kept_best')
+    )
+    return (
+        f"[t2 dev step={step}] with_kb_ce={with_kb:.4f} without_kb_ce={without_kb:.4f} "
+        f"kb_lift_nats={kb_lift:+.4f} ({sign}) status={status}"
+    )
 
 
 def export_release(args):
@@ -2222,6 +2389,9 @@ def main(argv=None):
                    help='stop after N consecutive non-improving dev evals post-kb-warmup (0: disable)')
     t.add_argument('--export-best', action=argparse.BooleanOptionalAction, default=True,
                    help='export release/ from best-compiler-state.pt (best held-out rollout/joint dev CE) instead of final step')
+    t.add_argument('--require-positive-kb-lift', action=argparse.BooleanOptionalAction, default=False,
+                   help='when a live KB is attached, only promote best-compiler-state.pt when dev kb_lift_nats > 0 '
+                        '(without_kb_ce - with_kb_ce > 0); default: off (kb_lift_nats is always recorded and logged)')
     t.add_argument('--state-every', type=int, default=100)
     t.add_argument('--seed', type=int, default=0)
     t.set_defaults(func=train)

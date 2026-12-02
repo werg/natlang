@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   CompiledSiteCache,
+  SiteSupportTraceBuffer,
+  buildJitCallContextQuery,
   chooseTierCrisp,
   compileOnCreateClosure,
   compiledCacheKey,
@@ -321,8 +323,11 @@ test('compiler.jit binds the compiled adapter and instruction state on the frame
   const echo = app.require('main.ts').default;
   assert.equal(await runtime.run(() => echo('hi')), 'ok');
   assert.equal(await runtime.run(() => echo('again')), 'ok');
-  assert.equal(compiled.length, 1, 'the second call is a cache hit');
+  assert.equal(compiled.length, 2, 'distinct live arguments and recorded support traces produce distinct compiles');
   assert.equal(compiled[0].resolvedHeaderText, 'Return value.');
+  assert.match(compiled[0].queryText, /hi/);
+  assert.match(compiled[1].queryText, /again/);
+  assert.equal(compiled[1].supportTraces?.length, 1);
   assert.equal(seen.length, 2);
   for (const { adapters, states: soft, request } of seen) {
     assert.deepEqual(adapters, ['jit-adapter-1']);
@@ -488,9 +493,13 @@ test('createHttpJitConfig auto-discovers SHAs from /v1/natlang/compile-site/heal
   const greet = app.require('main.ts').default;
   assert.equal(await runtime.run(() => greet('Ada')), 'hello!');
   assert.equal(await runtime.run(() => greet('Grace')), 'hello!');
-  assert.equal(posted.length, 1, 'second invocation hits CompiledSiteCache');
+  assert.equal(posted.length, 2, 'distinct live arguments compile with distinct live call-context queries');
   assert.deepEqual(posted[0].body.scopes, ['natlang:global', 'group:env']);
   assert.deepEqual(posted[0].body.exclude_tasks, ['held-99']);
+  assert.match(posted[0].body.query_text, /Ada/);
+  assert.match(posted[1].body.query_text, /Grace/);
+  assert.equal(posted[1].body.support_traces?.length, 1);
+  assert.match(posted[1].body.support_traces[0], /Ada/);
   assert.equal(seenCalls.length, 2);
   for (const call of seenCalls) {
     assert.deepEqual(call.adapters, ['nnt1_env']);
@@ -629,5 +638,187 @@ test('CompiledSiteCache honors kbGeneration, TTL expiry, and KB reload invalidat
   reloadCount = 1;
   await cfg.compile({ siteId: 's2', resolvedHeaderText: 'hdr2' });
   assert.equal(cfg.cache.size, 0, 'KB reload bump must invalidate stale cached artifacts');
+});
+
+test('live JIT sends bounded call-context queryText, distinct cache keys, same-site supportTraces, and honors opt-outs', async () => {
+  const host = await import('../dist/index.js');
+
+  // 1. Direct CompiledSiteCache & compileOnCreateClosure key separation on queryText & supportTraces
+  const directCache = new CompiledSiteCache(16);
+  let directCalls = 0;
+  const directCompile = async () => ({ adapterId: `ad-${++directCalls}`, nativeStateId: null });
+  const baseReq = {
+    siteId: 'math::solve',
+    resolvedHeaderText: 'Solve the equation.',
+    compilerSha: 'c-sha',
+    policySha: 'p-sha',
+  };
+  const q1 = await compileOnCreateClosure(directCache, { ...baseReq, queryText: 'Solve\nArgs: x="alpha"' }, directCompile);
+  const q1Repeat = await compileOnCreateClosure(directCache, { ...baseReq, queryText: 'Solve\nArgs: x="alpha"' }, directCompile);
+  const q2 = await compileOnCreateClosure(directCache, { ...baseReq, queryText: 'Solve\nArgs: x="beta"' }, directCompile);
+  const q1WithTrace = await compileOnCreateClosure(
+    directCache,
+    { ...baseReq, queryText: 'Solve\nArgs: x="alpha"', supportTraces: ['solve: Solve\nInput: x="alpha"\nResult: "42"'] },
+    directCompile,
+  );
+  assert.equal(q1Repeat.cacheKey, q1.cacheKey, 'identical queryText hits cache');
+  assert.equal(q1Repeat.hits, 1);
+  assert.notEqual(q2.cacheKey, q1.cacheKey, 'distinct queryText must not collide in CompiledSiteCache');
+  assert.notEqual(q1WithTrace.cacheKey, q1.cacheKey, 'distinct supportTraces must not collide in CompiledSiteCache');
+  assert.equal(directCalls, 3);
+
+  // Bounded deterministic query builder handles huge inputs and circular objects cleanly
+  const circular = { b: 2, a: 'x'.repeat(2000) };
+  circular.self = circular;
+  const boundedQ = buildJitCallContextQuery({
+    siteId: 's',
+    name: 'inspect',
+    resolvedHeaderText: 'Inspect payload '.repeat(80),
+    args: [{ name: 'payload', value: circular }],
+    recentError: 'timeout on prior attempt',
+    maxChars: 512,
+  });
+  assert.ok(boundedQ.length <= 512, `queryText must be bounded (got ${boundedQ.length})`);
+  assert.match(boundedQ, /Prior error: timeout on prior attempt/);
+  assert.match(boundedQ, /\[circular\]/);
+
+  // Ring buffer bounds per-site history cleanly
+  const ring = new SiteSupportTraceBuffer(2);
+  ring.recordSuccess('s1', 't1');
+  ring.recordSuccess('s1', 't2');
+  ring.recordSuccess('s1', 't3');
+  assert.deepEqual(ring.getTraces('s1'), ['t2', 't3']);
+
+  // 2. End-to-end runtime invocations: (a) distinct live query_text, (b) distinct cache keys, (c) support_traces + prior error
+  const app = host.compileVirtualProject({ files: {
+    'classify.nl': '---\nargs: { ticket: string }\nreturns: string\n---\nClassify the support ticket.\n',
+    'main.ts': "import classify from './classify.nl'; export default classify;" } }, host, { target: 'node' });
+  assert.equal(app.ok, true);
+  const classify = app.require('main.ts').default;
+
+  const actor = { architecture: 'fixture-native', checkpoint_sha256: 'a'.repeat(64),
+    tokenizer_fingerprint: 'b'.repeat(64), embedding_weight_sha256: 'c'.repeat(64), consumption_modes: [] };
+  const S1 = 'nzs1_' + 'a'.repeat(52);
+  const S2 = 'nzs1_' + 'b'.repeat(52);
+  const S3 = 'nzs1_' + 'c'.repeat(52);
+  const states = new Map([
+    [S1, { id: S1, metadata: { schema: 'neuralese.native-state/1', text: 'Classify the support ticket.', ...actor } }],
+    [S2, { id: S2, metadata: { schema: 'neuralese.native-state/1', text: 'Classify the support ticket.', ...actor } }],
+    [S3, { id: S3, metadata: { schema: 'neuralese.native-state/1', text: 'Classify the support ticket.', ...actor } }],
+  ]);
+  const neuralese = { store: { async pin() {}, async getNativeState(id) { return states.get(id); } },
+    nativeStateConsumerForCall: async () => actor };
+
+  const posted = [];
+  let seq = 0;
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith('/v1/natlang/compile-site/health')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'live-c', policySha: 'live-p', hasWriter: true }) };
+    }
+    const body = JSON.parse(init.body);
+    posted.push(body);
+    seq += 1;
+    const stateId = seq === 1 ? S1 : seq === 2 ? S2 : S3;
+    return { ok: true, status: 200, json: async () => ({ adapterId: `ad-${seq}`, nativeStateId: stateId }) };
+  };
+
+  const liveJit = await createHttpJitConfig('http://127.0.0.1:8775', { fetchImpl: fakeFetch, maxSupportTraces: 2 });
+  const traces = [];
+  let shouldFail = false;
+  const driver = async () => {
+    if (shouldFail) return { calls: [['return_result', { status: 'failed', value: 'bad-parse' }]] };
+    return { calls: [['return_result', { status: 'success', value: posted.length === 1 ? 'billing' : 'infra' }]] };
+  };
+  driver.neuralese = true;
+  const runtime = host.createNatlangRuntime({ model: driver, neuralese, trace: t => traces.push(t), compiler: { jit: liveJit } });
+
+  // Call 1: live arg "invoice #404", no support traces yet
+  assert.equal(await runtime.run(() => classify('invoice #404')), 'billing');
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].query_text && posted[0].query_text.includes('invoice #404'));
+  assert.equal(posted[0].support_traces, undefined);
+
+  // Call 2: distinct live arg "gpu oom crash" -> distinct query_text, distinct cache key, AND includes Call 1's support_trace
+  assert.equal(await runtime.run(() => classify('gpu oom crash')), 'infra');
+  assert.equal(posted.length, 2);
+  assert.ok(posted[1].query_text && posted[1].query_text.includes('gpu oom crash'));
+  assert.notEqual(posted[1].query_text, posted[0].query_text);
+  assert.equal(posted[1].support_traces?.length, 1);
+  assert.match(posted[1].support_traces[0], /invoice #404/);
+  assert.match(posted[1].support_traces[0], /billing/);
+
+  const bound = traces.flatMap(t => t.events ?? []).filter(e => e.kind === 'jit_compile_bound');
+  assert.equal(bound.length, 2);
+  assert.notEqual(bound[0].cache_key, bound[1].cache_key, 'distinct live inputs must produce distinct cache keys');
+  assert.notEqual(bound[0].query_sha, bound[1].query_sha);
+  assert.equal(bound[1].support_traces_count, 1);
+
+  // Call 3 fails -> Call 4 receives prior error context in query_text + both earlier verified support_traces
+  shouldFail = true;
+  await assert.rejects(() => runtime.run(() => classify('ambiguous case')));
+  shouldFail = false;
+  assert.equal(await runtime.run(() => classify('ambiguous case')), 'infra');
+  assert.equal(posted.length, 4);
+  assert.match(posted[3].query_text, /Prior error:/);
+  assert.equal(posted[3].support_traces?.length, 2);
+
+  // 3. (d) Opt-outs restore static-header-only behavior and share one cache entry across distinct live args
+  assert.deepEqual(
+    parseCompileSiteEnv({
+      NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8775',
+      NATLANG_COMPILE_SITE_STATIC_QUERY: '1',
+      NATLANG_COMPILE_SITE_SUPPORT_TRACES: '0',
+    }),
+    {
+      endpoint: 'http://127.0.0.1:8775',
+      includeCallContext: false,
+      includeSupportTraces: false,
+    },
+  );
+
+  const staticPosted = [];
+  const staticJit = await resolveHttpJitConfigFromEnv(
+    {
+      NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8775',
+      NATLANG_COMPILE_SITE_STATIC_QUERY: '1',
+      NATLANG_COMPILE_SITE_SUPPORT_TRACES: '0',
+    },
+    {
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/v1/natlang/compile-site/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'st-c', policySha: 'st-p', hasWriter: true }) };
+        }
+        staticPosted.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ adapterId: 'ad-static', nativeStateId: S1 }) };
+      },
+    },
+  );
+  assert.ok(staticJit);
+  const staticRuntime = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: staticJit } });
+  assert.equal(await staticRuntime.run(() => classify('first distinct ticket')), 'infra');
+  assert.equal(await staticRuntime.run(() => classify('second distinct ticket')), 'infra');
+  assert.equal(staticPosted.length, 1, 'opt-out restores static-header-only cache hit across distinct args');
+  assert.equal(staticPosted[0].query_text, undefined);
+  assert.equal(staticPosted[0].support_traces, undefined);
+
+  // 4. Writer-less T3 server (hasWriter: false) auto-disables support_traces while keeping live query_text
+  const noWriterPosted = [];
+  const noWriterJit = await createHttpJitConfig('http://127.0.0.1:8775', {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/v1/natlang/compile-site/health')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'nw-c', policySha: 'nw-p', hasWriter: false }) };
+      }
+      noWriterPosted.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ adapterId: 'ad-nw', nativeStateId: S1 }) };
+    },
+  });
+  assert.equal(noWriterJit.includeSupportTraces, false);
+  const noWriterRuntime = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: noWriterJit } });
+  await noWriterRuntime.run(() => classify('alpha'));
+  await noWriterRuntime.run(() => classify('beta'));
+  assert.equal(noWriterPosted.length, 2);
+  assert.match(noWriterPosted[0].query_text, /alpha/);
+  assert.match(noWriterPosted[1].query_text, /beta/);
+  assert.equal(noWriterPosted[1].support_traces, undefined, 'writer-less server must not receive support_traces');
 });
 

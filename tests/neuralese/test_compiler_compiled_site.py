@@ -524,6 +524,11 @@ def test_ablation_reports_site_blind_and_whole_site_controls_by_source(tmp_path)
         assert ('shuffled_kb' in r) != (r['key'] in result['shuffled_kb_unavailable'])
     assert len({tuple(r['kb_peers']) for r in by_key.values()}) > 1
     assert result['z_site_mean_cos'] is not None
+    # Live-KB ablation also measures paired no-KB arm and kb_lift_nats
+    assert result['mean_ce']['joint_no_kb'] is not None
+    assert result['with_kb_ce'] is not None and result['without_kb_ce'] is not None
+    assert result['kb_lift_nats'] == pytest.approx(result['without_kb_ce'] - result['with_kb_ce'])
+    assert result['kb_lift_positive'] is (result['kb_lift_nats'] > 0.0)
 
 
 def test_compiled_site_bounded_state_residual_and_site_decorrelation():
@@ -735,5 +740,232 @@ def test_t2_prepare_and_disambiguate_prevent_cross_site_key_collisions(tmp_path)
     assert len({r['key'] for r in legacy}) == 3
     assert legacy[2]['key'] == 'unique-key'
     assert _disambiguate_row_keys(legacy) == 0
+
+
+def test_t2_dev_selection_kb_lift_visibility_and_guard(tmp_path):
+    from natlang_neuralese.compiler.run_t2 import (
+        _dev_selection_kb_lift,
+        _evaluate_dev_checkpoint_selection,
+        _format_dev_selection_log,
+    )
+
+    # 1. _dev_selection_kb_lift matches rollout-first priority and falls back cleanly
+    res_rollout_pos = {
+        'mean_ce': {'joint': 0.40, 'joint_no_kb': 0.35},
+        'mean_ce_by_source': {
+            'call_level_teacher': {'joint': 0.20, 'joint_no_kb': 0.15},
+            'rollout': {'joint': 0.50, 'joint_no_kb': 0.58},
+        },
+        'with_kb_ce': 0.40,
+        'without_kb_ce': 0.35,
+        'kb_lift_nats': -0.05,
+    }
+    assert _dev_selection_kb_lift(res_rollout_pos) == pytest.approx(0.08)
+    assert _dev_selection_kb_lift({'with_kb_ce': 0.42, 'without_kb_ce': 0.40}) == pytest.approx(-0.02)
+    assert _dev_selection_kb_lift({'mean_ce': {'joint': 0.31}}) is None
+
+    # 2. Default (require_positive_kb_lift=False): promotes lower dev_ce even with negative KB lift,
+    #    while faithfully recording kb_lift_nats and logging NON-POSITIVE visibility.
+    res_neg = {
+        'mean_ce': {'joint': 0.42, 'joint_no_kb': 0.39},
+        'with_kb_ce': 0.42,
+        'without_kb_ce': 0.39,
+        'kb_lift_nats': -0.03,
+    }
+    sel_default = _evaluate_dev_checkpoint_selection(
+        res_neg,
+        step=50,
+        best_dev_ce=0.50,
+        best_dev_step=None,
+        best_kb_lift_nats=None,
+        no_improve_evals=0,
+        kb_warmup_steps=0,
+        live_kb_active=True,
+        require_positive_kb_lift=False,
+    )
+    assert sel_default['promote'] is True
+    assert sel_default['best_dev_ce'] == pytest.approx(0.42)
+    assert sel_default['best_kb_lift_nats'] == pytest.approx(-0.03)
+    assert sel_default['dev_selection']['kb_lift_nats'] == pytest.approx(-0.03)
+    assert sel_default['dev_selection']['kb_lift_positive'] is False
+    assert sel_default['dev_selection']['blocked_by_kb_lift'] is False
+    log_default = _format_dev_selection_log(50, sel_default['dev_selection'], live_kb_active=True)
+    assert log_default is not None and 'NON-POSITIVE' in log_default and 'PROMOTED' in log_default
+
+    # 3. Guarded (require_positive_kb_lift=True): blocks promotion when kb_lift_nats <= 0 or unmeasured with live KB
+    sel_blocked = _evaluate_dev_checkpoint_selection(
+        res_neg,
+        step=50,
+        best_dev_ce=0.50,
+        best_dev_step=10,
+        best_kb_lift_nats=0.02,
+        no_improve_evals=0,
+        kb_warmup_steps=0,
+        live_kb_active=True,
+        require_positive_kb_lift=True,
+    )
+    assert sel_blocked['promote'] is False
+    assert sel_blocked['best_dev_ce'] == pytest.approx(0.50)
+    assert sel_blocked['best_dev_step'] == 10
+    assert sel_blocked['best_kb_lift_nats'] == pytest.approx(0.02)
+    assert sel_blocked['no_improve_evals'] == 1
+    assert sel_blocked['dev_selection']['blocked_by_kb_lift'] is True
+    log_blocked = _format_dev_selection_log(50, sel_blocked['dev_selection'], live_kb_active=True)
+    assert log_blocked is not None and 'BLOCKED_BY_KB_LIFT' in log_blocked
+
+    # Unmeasured KB lift on a live-KB run also fails closed under --require-positive-kb-lift
+    sel_unmeasured = _evaluate_dev_checkpoint_selection(
+        {'mean_ce': {'joint': 0.35}},
+        step=60,
+        best_dev_ce=0.50,
+        best_dev_step=10,
+        best_kb_lift_nats=0.02,
+        no_improve_evals=1,
+        kb_warmup_steps=0,
+        live_kb_active=True,
+        require_positive_kb_lift=True,
+    )
+    assert sel_unmeasured['promote'] is False
+    assert sel_unmeasured['dev_selection']['blocked_by_kb_lift'] is True
+
+    # Non-KB run (live_kb_active=False and kb_lift_nats=None) is never blocked even if flag is set
+    sel_no_kb = _evaluate_dev_checkpoint_selection(
+        {'mean_ce': {'joint': 0.35}},
+        step=60,
+        best_dev_ce=0.50,
+        best_dev_step=10,
+        best_kb_lift_nats=None,
+        no_improve_evals=1,
+        kb_warmup_steps=0,
+        live_kb_active=False,
+        require_positive_kb_lift=True,
+    )
+    assert sel_no_kb['promote'] is True
+    assert sel_no_kb['dev_selection']['blocked_by_kb_lift'] is False
+
+    # 4. Guarded (require_positive_kb_lift=True): promotes when dev_ce improves AND kb_lift_nats > 0
+    res_pos = {
+        'mean_ce': {'joint': 0.41, 'joint_no_kb': 0.47},
+        'with_kb_ce': 0.41,
+        'without_kb_ce': 0.47,
+        'kb_lift_nats': 0.06,
+    }
+    sel_promoted = _evaluate_dev_checkpoint_selection(
+        res_pos,
+        step=100,
+        best_dev_ce=0.50,
+        best_dev_step=10,
+        best_kb_lift_nats=0.02,
+        no_improve_evals=1,
+        kb_warmup_steps=0,
+        live_kb_active=True,
+        require_positive_kb_lift=True,
+    )
+    assert sel_promoted['promote'] is True
+    assert sel_promoted['best_dev_ce'] == pytest.approx(0.41)
+    assert sel_promoted['best_dev_step'] == 100
+    assert sel_promoted['best_kb_lift_nats'] == pytest.approx(0.06)
+    assert sel_promoted['no_improve_evals'] == 0
+    assert sel_promoted['dev_selection']['kb_lift_positive'] is True
+    assert sel_promoted['dev_selection']['blocked_by_kb_lift'] is False
+    log_pos = _format_dev_selection_log(100, sel_promoted['dev_selection'], live_kb_active=True)
+    assert log_pos is not None and 'POSITIVE' in log_pos and 'PROMOTED' in log_pos
+
+    # 5. End-to-end run_t2 train() smoke on CPU fixture verifying best-compiler-state.pt + dev-summary.json
+    import argparse
+    from pathlib import Path
+    from unittest import mock
+    from natlang_neuralese.compiler import run_t2
+
+    engine, _writer, _ = _kb_fixture(tmp_path)
+    headers = ['t20\nt21 t22', 't23\nt24 t25']
+    rows = []
+    for i in range(6):
+        header = headers[i % 2]
+        messages = [{'role': 'system', 'content': 't10 t11'}, {'role': 'user', 'content': 't12 ' + header + ' t13'}]
+        rows.append({
+            'key': f'k{i}', 'site': f's{i % 2}', 'header': header, 'messages': messages, 'tools': [],
+            'task_id': f't{i}', 'family': f'f{i % 3}', 'source_groups': [],
+            'split': 'train' if i < 4 else 'dev-seen',
+            'source_kind': 'rollout',
+            'experience_text': f't{30 + i} t{31 + i}',
+            'target': {'role': 'assistant', 'content': f't{8 + i % 2}'},
+        })
+    rows_path = tmp_path / 'rows.jsonl'
+    rows_path.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+    ckpt_path = tmp_path / 'ckpt.pt'
+    ckpt_path.write_bytes(b'stub-ckpt')
+
+    # Verify CLI exposes --require-positive-kb-lift and --no-require-positive-kb-lift
+    with mock.patch.object(run_t2, 'train', return_value=0) as m_train:
+        assert run_t2.main([
+            'train', '--rows', str(rows_path), '--checkpoint', str(ckpt_path),
+            '--base', str(tmp_path), '--out', str(tmp_path / 'cli-out'),
+            '--require-positive-kb-lift',
+        ]) == 0
+        assert m_train.call_args[0][0].require_positive_kb_lift is True
+        assert run_t2.main([
+            'train', '--rows', str(rows_path), '--checkpoint', str(ckpt_path),
+            '--base', str(tmp_path), '--out', str(tmp_path / 'cli-out'),
+            '--no-require-positive-kb-lift',
+        ]) == 0
+        assert m_train.call_args[0][0].require_positive_kb_lift is False
+
+    # Run a 1-step CPU train with live KB and mocked ablation returning positive vs negative KB lift
+    def _run_1step(out_dir: Path, *, require_pos: bool, fake_ablation_result: dict) -> Path:
+        base_args = argparse.Namespace(
+            rows=rows_path, checkpoint=ckpt_path, checkpoint_sha256=None, base=tmp_path, out=out_dir,
+            device='cpu', dtype='float32', steps=1, batch=2, lr=1e-3, warm_lr=1e-4, basis_lr=1e-3,
+            weight_decay=0.0, warmup=1, clip=1.0, rank=2, inner_rank=1, compressed_tokens=0,
+            subspace_components=0, subspace_basis=None, learn_subspace_components=True, support_traces=0,
+            kv_drop=0.0, adapter_drop=0.0, state_residual_scale=0.1, site_var_weight=0.0,
+            learn_basis=False, init_basis_factors=[], distill_adapters=None, distill_adapter_every=0,
+            distill_adapter_weight=0.0, tap_source='state', live_kb=True, variational_kb=False,
+            precision_gate=False, kb_detach_precision_gate=True, kb_kl_beta=0.0, kb_free_bits=0.0,
+            kb_prior_sigma=0.25, kb_init_log_sigma=-1.4, kb_max_log_sigma=-0.5, kb_sigma_lr_scale=0.1,
+            kb_sim_threshold=0.15, kb_key_nce_weight=0.0, kb_key_nce_temp=0.1, stochastic_retrieval=False,
+            kb_only=False, freeze_writer=False, seed_kb=None, seed_kb_scopes=['agentic'],
+            seed_kb_slots=0, seed_kb_index='ivf', seed_kb_key_anchor=0.0, writer_backend='embed',
+            warmstart_dir=None, pplx_revision=None, pplx_hf_kernels=False, kb_pos=1, kb_neg=1,
+            kb_warmup_steps=0, kb_index_every=0, kb_neg_grad=False, mask_non_student_context=False,
+            stratify_dev=False, loss_weighting='rows', row_token_cap=0, null_kb_prob=0.0,
+            meta_every=0, meta_inner_steps=1, meta_inner_lr=0.05, meta_prox_lambda=0.01,
+            meta_weight=0.0, reptile_weight=0.0, comp_every=0, comp_weight=0.0,
+            em_every=0, em_start_step=-1, em_kb=None, dev_rows=2, eval_every=1,
+            early_stop_patience=0, export_best=True, require_positive_kb_lift=require_pos,
+            state_every=1, seed=0,
+        )
+        with mock.patch('natlang_neuralese.serve.load_native_engine', return_value=engine), \
+             mock.patch.object(run_t2, 'ablation', side_effect=lambda *a, **kw: dict(fake_ablation_result)):
+            assert run_t2.train(base_args) == 0
+        return out_dir
+
+    # Positive KB lift promotes and persists kb_lift_nats in best-compiler-state.pt & dev-summary.json
+    out_pos = _run_1step(
+        tmp_path / 'run-pos',
+        require_pos=True,
+        fake_ablation_result={'step': 1, 'mean_ce': {'joint': 0.40, 'joint_no_kb': 0.45}, 'with_kb_ce': 0.40, 'without_kb_ce': 0.45, 'kb_lift_nats': 0.05},
+    )
+    best_pos = torch.load(out_pos / 'best-compiler-state.pt', map_location='cpu', weights_only=False)
+    assert best_pos['dev_ce'] == pytest.approx(0.40)
+    assert best_pos['kb_lift_nats'] == pytest.approx(0.05)
+    assert best_pos['kb_lift_positive'] is True
+    dev_sum_pos = json.loads((out_pos / 'dev-summary.json').read_text(encoding='utf-8'))
+    assert dev_sum_pos['kb_lift_nats'] == pytest.approx(0.05)
+    assert dev_sum_pos['improved'] is True
+
+    # Negative KB lift with --require-positive-kb-lift does NOT promote best-compiler-state.pt
+    out_neg = _run_1step(
+        tmp_path / 'run-neg',
+        require_pos=True,
+        fake_ablation_result={'step': 1, 'mean_ce': {'joint': 0.35, 'joint_no_kb': 0.30}, 'with_kb_ce': 0.35, 'without_kb_ce': 0.30, 'kb_lift_nats': -0.05},
+    )
+    assert not (out_neg / 'best-compiler-state.pt').exists()
+    dev_sum_neg = json.loads((out_neg / 'dev-summary.json').read_text(encoding='utf-8'))
+    assert dev_sum_neg['kb_lift_nats'] == pytest.approx(-0.05)
+    assert dev_sum_neg['kb_lift_positive'] is False
+    assert dev_sum_neg['blocked_by_kb_lift'] is True
+    assert dev_sum_neg['improved'] is False
+
 
 

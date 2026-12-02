@@ -34,7 +34,34 @@ import { specializerOutput } from '../calls/compilations.js';
 import type { DefinitionIdentity } from '../calls/types.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { weightBindingFor, type ResolvedWeightStack } from '../adaptation/weights/binding.js';
-import { compileOnCreateClosure } from './jit.js';
+import {
+  SiteSupportTraceBuffer,
+  buildJitCallContextQuery,
+  buildJitSupportTraceSummary,
+  compileOnCreateClosure,
+  resolveJitContextFlags,
+} from './jit.js';
+
+const jitSiteContexts = new WeakMap<object, SiteSupportTraceBuffer>();
+
+function jitContextStoreFor(runtimeObj: object, maxTraces?: number): SiteSupportTraceBuffer {
+  let store = jitSiteContexts.get(runtimeObj);
+  if (!store) {
+    store = new SiteSupportTraceBuffer(maxTraces);
+    jitSiteContexts.set(runtimeObj, store);
+  }
+  return store;
+}
+
+function extractJitToolNames(events: readonly Record<string, unknown>[]): string[] {
+  const names: string[] = [];
+  for (const event of events) {
+    const tool = typeof event.tool === 'string' ? event.tool
+      : (typeof event.action === 'string' && event.kind === 'tool_call' ? event.action : undefined);
+    if (tool && tool !== 'return_result') names.push(tool);
+  }
+  return names;
+}
 import { isNativeStateId, nativeStateSentinel } from '../native/neuralese.js';
 import { readSkillDocument, renderScopeDeclarations, renderSkillListing, scopeBindings } from '../skills/disclosure.js';
 
@@ -932,6 +959,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     // soft instruction state is primed from in training and stands for at serving.
     const instructions = node.body.replace(/^\n+|\n+$/g, '');
     Object.assign(childFrame.invocationTexts!, { instructions, ...(node.skills ? { skills: { ...node.skills.documents } } : {}) });
+    const jitLiveArgs = definition.params.map((param, index) => ({ name: param.name, value: normalizedInputs[index] }));
     let effectiveWeights = weights;
     if (!effectiveWeights && compilerOpts?.jit) {
       // Tier-1 JIT (plans/NATLANG_COMPILER.md §6): the compiled site serves as a tuned stack, its adapter and its
@@ -939,6 +967,27 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       // `activeNativeAdapters`, `activeSoftStates` -> same-base-adapter-state).
       const jit = compilerOpts.jit;
       const partialArgsJson = definition.partialBindings?.length ? JSON.stringify(definition.partialBindings) : undefined;
+      const { includeCallContext, includeSupportTraces } = resolveJitContextFlags(jit);
+      const siteContextStore = (includeCallContext || includeSupportTraces)
+        ? jitContextStoreFor(task.runtime, jit.maxSupportTraces)
+        : undefined;
+      const queryText = includeCallContext
+        ? buildJitCallContextQuery({
+          siteId: definition.id,
+          name: definition.name,
+          resolvedHeaderText: instructions,
+          args: jitLiveArgs,
+          partialArgsJson,
+          callChain: frame.chain,
+          handoff,
+          recentError: siteContextStore?.getRecentError(definition.id),
+          maxChars: jit.maxQueryChars,
+        })
+        : undefined;
+      const rawSupportTraces = includeSupportTraces
+        ? siteContextStore?.getTraces(definition.id, jit.maxSupportTraces)
+        : undefined;
+      const supportTraces = rawSupportTraces?.length ? rawSupportTraces : undefined;
       const stochasticJit = Boolean(jit.sampleVariational || jit.sampleRetrieval);
       const callSampleSeed = stochasticJit
         ? parseInt(hexDigest(`${jit.sampleSeed ?? Date.now()}:${callId}:${definition.id}`).slice(0, 8), 16) & 0x7fffffff
@@ -951,7 +1000,14 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           sampleSeed: callSampleSeed,
         }
         : {};
-      const site = { siteId: definition.id, resolvedHeaderText: instructions, ...(partialArgsJson ? { partialArgsJson } : {}), ...stochasticArgs };
+      const site = {
+        siteId: definition.id,
+        resolvedHeaderText: instructions,
+        ...(partialArgsJson ? { partialArgsJson } : {}),
+        ...(queryText ? { queryText } : {}),
+        ...(supportTraces ? { supportTraces } : {}),
+        ...stochasticArgs,
+      };
       try {
         const entry = await compileOnCreateClosure(jit.cache,
           { ...site, compilerSha: jit.compilerSha, policySha: jit.policySha, ...(jit.baseGgufSha256 ? { baseGgufSha256: jit.baseGgufSha256 } : {}) },
@@ -978,6 +1034,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           adaptationProvenance = { ...(adaptationProvenance ?? {}), weights: { ...recorded, requested: stackEntries, skipped: [] } };
           runtime.trace.emit('jit_compile_bound', { call_id: callId, site_id: definition.id, cache_key: entry.cacheKey,
             adapter_id: entry.adapterId, native_state_id: entry.nativeStateId, cache_hits: entry.hits,
+            ...(entry.provenance.querySha ? { query_sha: entry.provenance.querySha } : {}),
+            ...(supportTraces?.length ? { support_traces_count: supportTraces.length } : {}),
             ...(callSampleSeed !== undefined ? { sample_seed: callSampleSeed } : {}),
             ...(entry.variationalRollout !== undefined ? { variational_rollout: entry.variationalRollout } : {}) });
         }
@@ -1037,6 +1095,27 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       }
     }
     hostValue = toHost(result.value); hasValue = true;
+    if (compilerOpts?.jit) {
+      try {
+        const jit = compilerOpts.jit;
+        const { includeCallContext, includeSupportTraces } = resolveJitContextFlags(jit);
+        if (includeSupportTraces) {
+          const toolNames = extractJitToolNames(runtime.trace.events as Record<string, unknown>[]);
+          const summary = buildJitSupportTraceSummary({
+            siteId: definition.id,
+            name: definition.name,
+            resolvedHeaderText: instructions,
+            args: jitLiveArgs,
+            output: hostValue,
+            hasOutput: true,
+            toolNames,
+          });
+          jitContextStoreFor(task.runtime, jit.maxSupportTraces).recordSuccess(definition.id, summary);
+        } else if (includeCallContext) {
+          jitSiteContexts.get(task.runtime)?.clearError(definition.id);
+        }
+      } catch { /* JIT trace recording never fails a call */ }
+    }
     fusion?.produced?.(hostValue);
     return hostValue;
   } catch (error) {
@@ -1060,6 +1139,14 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (liveCall) task.live!({ type: 'call_end', ...liveCall, outcome, detail });
     task.record({ callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,
       name: definition.name, outcome, detail, adaptation: adaptationProvenance, events: runtime.trace.events as Record<string, unknown>[] });
+    if (outcome !== 'done' && compilerOpts?.jit) {
+      try {
+        const jit = compilerOpts.jit;
+        if (resolveJitContextFlags(jit).includeCallContext) {
+          jitContextStoreFor(task.runtime, jit.maxSupportTraces).recordFailure(definition.id, detail || outcome);
+        }
+      } catch { /* JIT error recording never fails a call */ }
+    }
     environment.close();
     if (capture) {
       capture.finish({ outcome, detail, output: hostValue, hasOutput: hasValue, events: runtime.trace.events as Record<string, unknown>[], graphChildren: task.graphChildren(callId) });

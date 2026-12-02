@@ -98,7 +98,7 @@ export { packageExportTarget } from './runtime/loader.js';
 
 export {sourceTypeContextMatches} from './runtime/source-type-context.js';
 export type {SourceTypeContext} from './runtime/source-type-context.js';
-export { CompiledSiteCache, createHttpJitCompiler, createHttpJitConfig, parseCompileSiteEnv, resolveHttpJitConfigFromEnv } from './runtime/jit.js';
-export type { CompileSiteEnvConfig, HttpJitCompilerOptions, HttpJitConfigOptions, JitCompilerConfig } from './runtime/jit.js';
+export { CompiledSiteCache, SiteSupportTraceBuffer, buildJitCallContextQuery, buildJitSupportTraceSummary, createHttpJitCompiler, createHttpJitConfig, parseCompileSiteEnv, resolveHttpJitConfigFromEnv, resolveJitContextFlags } from './runtime/jit.js';
+export type { CompileSiteEnvConfig, HttpJitCompilerOptions, HttpJitConfigOptions, JitCallContextInput, JitCompilerConfig, JitSupportTraceInput } from './runtime/jit.js';
 export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './runtime/decision-head.js';
 export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './runtime/decision-head.js';

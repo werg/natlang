@@ -47,6 +47,8 @@ export interface CompiledProvenance {
   policySha: string;
   baseGgufSha256?: string;
   kbGeneration?: string;
+  querySha?: string;
+  supportTracesSha?: string;
 }
 
 export interface VariationalRolloutRecord {
@@ -77,7 +79,7 @@ export function sha256Hex(text: string): string {
   return bytesToHex(sha256(textEncoder.encode(text)));
 }
 
-/** Exact provenance cache key binding site, header, compiler, policy, base GGUF, and optional KB generation. */
+/** Exact provenance cache key binding site, header, compiler, policy, base GGUF, optional KB generation, and live context/support hashes. */
 export function compiledCacheKey(p: CompiledProvenance): string {
   const canonical = JSON.stringify({
     baseGgufSha256: p.baseGgufSha256 ?? '',
@@ -85,9 +87,232 @@ export function compiledCacheKey(p: CompiledProvenance): string {
     headerSha: p.headerSha,
     ...(p.kbGeneration !== undefined && p.kbGeneration !== '' ? { kbGeneration: p.kbGeneration } : {}),
     policySha: p.policySha,
+    ...(p.querySha !== undefined && p.querySha !== '' ? { querySha: p.querySha } : {}),
     siteId: p.siteId,
+    ...(p.supportTracesSha !== undefined && p.supportTracesSha !== '' ? { supportTracesSha: p.supportTracesSha } : {}),
   });
   return sha256Hex(canonical);
+}
+
+const DEFAULT_MAX_QUERY_CHARS = 1024;
+const DEFAULT_MAX_SUPPORT_TRACE_CHARS = 512;
+const DEFAULT_MAX_SUPPORT_TRACES = 3;
+const DEFAULT_MAX_SITES_IN_BUFFER = 256;
+
+function compactText(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  if (maxChars <= 1) return normalized.slice(0, Math.max(0, maxChars));
+  return `${normalized.slice(0, maxChars - 1)}…`;
+}
+
+function previewValue(value: unknown, maxChars: number, depth = 0, seen = new Set<object>()): string {
+  if (maxChars <= 0) return '';
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  const kind = typeof value;
+  if (kind === 'boolean' || kind === 'number') return compactText(String(value), maxChars);
+  if (kind === 'bigint') return compactText(`${value}n`, maxChars);
+  if (kind === 'string') {
+    const innerBudget = Math.max(4, maxChars - 2);
+    return JSON.stringify(compactText(value as string, innerBudget));
+  }
+  if (kind === 'symbol' || kind === 'function') return `[${kind}]`;
+  if (value instanceof Error) {
+    return compactText(`${value.name || 'Error'}(${value.message})`, maxChars);
+  }
+  const obj = value as object;
+  if (seen.has(obj)) return '[circular]';
+  if (depth >= 2) return Array.isArray(obj) ? `[Array(${obj.length})]` : '[Object]';
+  seen.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      const limit = Math.min(obj.length, 6);
+      const itemBudget = Math.max(16, Math.floor(maxChars / Math.max(1, limit)));
+      const items: string[] = [];
+      for (let i = 0; i < limit; i += 1) {
+        items.push(previewValue(obj[i], itemBudget, depth + 1, seen));
+      }
+      if (obj.length > limit) items.push(`+${obj.length - limit}`);
+      return compactText(`[${items.join(', ')}]`, maxChars);
+    }
+    const keys = Object.keys(obj as Record<string, unknown>).sort();
+    const limit = Math.min(keys.length, 8);
+    const itemBudget = Math.max(16, Math.floor(maxChars / Math.max(1, limit)));
+    const pairs: string[] = [];
+    for (let i = 0; i < limit; i += 1) {
+      const key = keys[i]!;
+      let fieldVal: unknown;
+      try {
+        fieldVal = (obj as Record<string, unknown>)[key];
+      } catch {
+        fieldVal = '[unreadable]';
+      }
+      pairs.push(`${key}:${previewValue(fieldVal, itemBudget, depth + 1, seen)}`);
+    }
+    if (keys.length > limit) pairs.push(`+${keys.length - limit}`);
+    return compactText(`{${pairs.join(', ')}}`, maxChars);
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+export interface JitCallContextInput {
+  siteId: string;
+  name?: string;
+  resolvedHeaderText: string;
+  args?: ReadonlyArray<{ name: string; value: unknown }>;
+  partialArgsJson?: string;
+  callChain?: readonly string[];
+  handoff?: string;
+  recentError?: string;
+  maxChars?: number;
+}
+
+/**
+ * Build a compact, deterministic, bounded live call-context `queryText` combining the call site header summary,
+ * live bound arguments, active invocation context, and any recent same-site error evidence.
+ */
+export function buildJitCallContextQuery(input: JitCallContextInput): string {
+  const maxChars = Math.max(64, Math.min(4096, Math.floor(input.maxChars ?? DEFAULT_MAX_QUERY_CHARS)));
+  const headerBudget = Math.min(360, Math.floor(maxChars * 0.4));
+  const rawHeader = compactText(input.resolvedHeaderText || input.siteId, headerBudget);
+  const namePrefix = input.name && !rawHeader.toLowerCase().includes(input.name.toLowerCase()) ? `${input.name}: ` : '';
+  let headerLine = compactText(`${namePrefix}${rawHeader}`, headerBudget);
+
+  const tailSections: string[] = [];
+  if (input.args?.length) {
+    const perArgBudget = Math.max(24, Math.min(180, Math.floor(380 / input.args.length)));
+    const renderedArgs = input.args.map(({ name, value }) => `${name}=${previewValue(value, perArgBudget)}`).join(', ');
+    tailSections.push(`Args: ${compactText(renderedArgs, Math.min(440, Math.floor(maxChars * 0.48)))}`);
+  }
+  if (input.partialArgsJson?.trim()) {
+    tailSections.push(`Partial: ${compactText(input.partialArgsJson, 160)}`);
+  }
+  const contextParts: string[] = [];
+  if (input.callChain?.length) {
+    contextParts.push(`chain=${input.callChain.slice(-4).join('>')}`);
+  }
+  if (input.handoff?.trim()) {
+    contextParts.push(`handoff=${compactText(input.handoff, 120)}`);
+  }
+  if (contextParts.length) {
+    tailSections.push(`Context: ${compactText(contextParts.join('; '), 180)}`);
+  }
+  if (input.recentError?.trim()) {
+    tailSections.push(`Prior error: ${compactText(input.recentError, 200)}`);
+  }
+
+  const tail = tailSections.join('\n');
+  if (!tail) return compactText(headerLine, maxChars);
+  const joined = `${headerLine}\n${tail}`;
+  if (joined.length <= maxChars) return joined;
+
+  // Prefer keeping live args / error context intact by shrinking the static header summary first.
+  const remainingForHeader = maxChars - tail.length - 1;
+  if (remainingForHeader >= 24) {
+    headerLine = compactText(headerLine, remainingForHeader);
+    return `${headerLine}\n${tail}`;
+  }
+  return compactText(joined, maxChars);
+}
+
+export interface JitSupportTraceInput {
+  siteId: string;
+  name?: string;
+  resolvedHeaderText: string;
+  args?: ReadonlyArray<{ name: string; value: unknown }>;
+  output?: unknown;
+  hasOutput?: boolean;
+  toolNames?: readonly string[];
+  maxChars?: number;
+}
+
+/**
+ * Build a compact, bounded verified same-site execution summary recorded on successful completion and forwarded
+ * as `support_traces` to subsequent live JIT compiles for the same site.
+ */
+export function buildJitSupportTraceSummary(input: JitSupportTraceInput): string {
+  const maxChars = Math.max(64, Math.min(2048, Math.floor(input.maxChars ?? DEFAULT_MAX_SUPPORT_TRACE_CHARS)));
+  const firstLine = (input.resolvedHeaderText || input.siteId).split(/\r?\n/).find(line => line.trim().length > 0) ?? input.siteId;
+  const head = compactText(input.name ? `${input.name}: ${firstLine}` : firstLine, 120);
+  const parts: string[] = [head];
+  if (input.args?.length) {
+    const perArgBudget = Math.max(20, Math.min(90, Math.floor(160 / input.args.length)));
+    const rendered = input.args.map(({ name, value }) => `${name}=${previewValue(value, perArgBudget)}`).join(', ');
+    parts.push(`Input: ${compactText(rendered, 180)}`);
+  }
+  if (input.toolNames?.length) {
+    const uniqueTools = [...new Set(input.toolNames.filter(Boolean))].slice(0, 6);
+    if (uniqueTools.length) parts.push(`Tools: ${compactText(uniqueTools.join(', '), 100)}`);
+  }
+  if (input.hasOutput) {
+    parts.push(`Result: ${previewValue(input.output, 180)}`);
+  }
+  const joined = parts.join('\n');
+  return joined.length <= maxChars ? joined : compactText(joined, maxChars);
+}
+
+/**
+ * Bounded per-runtime / per-site ring buffer of recent verified same-site trace summaries and recent error context.
+ */
+export class SiteSupportTraceBuffer {
+  private readonly traces = new Map<string, string[]>();
+  private readonly errors = new Map<string, string>();
+  private readonly maxTracesPerSite: number;
+  private readonly maxSites: number;
+
+  constructor(maxTracesPerSite = DEFAULT_MAX_SUPPORT_TRACES, maxSites = DEFAULT_MAX_SITES_IN_BUFFER) {
+    this.maxTracesPerSite = Math.max(1, Math.min(8, Math.floor(maxTracesPerSite)));
+    this.maxSites = Math.max(1, Math.floor(maxSites));
+  }
+
+  getTraces(siteId: string, limit?: number): readonly string[] {
+    const existing = this.traces.get(siteId);
+    if (!existing?.length) return [];
+    const cap = limit !== undefined ? Math.max(1, Math.min(this.maxTracesPerSite, Math.floor(limit))) : this.maxTracesPerSite;
+    return existing.slice(-cap);
+  }
+
+  recordSuccess(siteId: string, summary: string): void {
+    const clean = summary.trim();
+    this.errors.delete(siteId);
+    if (!clean) return;
+    const prev = this.traces.get(siteId) ?? [];
+    const next = prev.filter(item => item !== clean);
+    next.push(clean);
+    while (next.length > this.maxTracesPerSite) next.shift();
+    if (this.traces.has(siteId)) this.traces.delete(siteId);
+    this.traces.set(siteId, next);
+    while (this.traces.size > this.maxSites) {
+      const oldest = this.traces.keys().next().value;
+      if (oldest !== undefined) this.traces.delete(oldest);
+    }
+  }
+
+  recordFailure(siteId: string, detail: string): void {
+    const clean = compactText(detail, 200);
+    if (!clean) return;
+    if (this.errors.has(siteId)) this.errors.delete(siteId);
+    this.errors.set(siteId, clean);
+    while (this.errors.size > this.maxSites) {
+      const oldest = this.errors.keys().next().value;
+      if (oldest !== undefined) this.errors.delete(oldest);
+    }
+  }
+
+  clearError(siteId: string): void {
+    this.errors.delete(siteId);
+  }
+
+  getRecentError(siteId: string): string | undefined {
+    return this.errors.get(siteId);
+  }
+
+  clear(): void {
+    this.traces.clear();
+    this.errors.clear();
+  }
 }
 
 /** Crisp tier-selection policy (hot-path twin of `chooseTier.nl`). */
@@ -201,6 +426,8 @@ export interface CompileClosureRequest {
   siteId: string;
   resolvedHeaderText: string;
   partialArgsJson?: string;
+  queryText?: string;
+  supportTraces?: readonly string[];
   compilerSha: string;
   policySha: string;
   baseGgufSha256?: string;
@@ -230,6 +457,10 @@ export async function compileOnCreateClosure(
     ? `${req.resolvedHeaderText}\n__NATLANG_PARTIAL__:${req.partialArgsJson}`
     : req.resolvedHeaderText;
   const headerSha = sha256Hex(combined);
+  const trimmedQuery = req.queryText?.trim();
+  const querySha = trimmedQuery ? sha256Hex(trimmedQuery) : undefined;
+  const normalizedTraces = req.supportTraces?.map(t => t.trim()).filter(Boolean);
+  const supportTracesSha = normalizedTraces?.length ? sha256Hex(JSON.stringify(normalizedTraces)) : undefined;
   const provenance: CompiledProvenance = {
     siteId: req.siteId,
     headerSha,
@@ -237,6 +468,8 @@ export async function compileOnCreateClosure(
     policySha: req.policySha,
     baseGgufSha256: req.baseGgufSha256,
     ...(req.kbGeneration !== undefined && req.kbGeneration !== '' ? { kbGeneration: req.kbGeneration } : {}),
+    ...(querySha ? { querySha } : {}),
+    ...(supportTracesSha ? { supportTracesSha } : {}),
   };
   const stochastic = Boolean(req.sampleVariational || req.sampleRetrieval);
   if (stochastic) {
@@ -264,7 +497,7 @@ export async function compileOnCreateClosure(
     pendingMap = new Map();
     inflightCompiles.set(cache, pendingMap);
   }
-  const key = `${provenance.siteId}:${provenance.headerSha}:${provenance.compilerSha}:${provenance.policySha}:${provenance.baseGgufSha256 ?? ''}`;
+  const key = compiledCacheKey(provenance);
   const existing = pendingMap.get(key);
   if (existing) return existing;
 
@@ -296,6 +529,14 @@ export interface HttpJitCompilerOptions {
   sampleRetrieval?: boolean;
   retrievalTemperature?: number;
   sampleSeed?: number;
+  /** Include compact live call-context `queryText` on each compile (default: true; opt-out: false or `NATLANG_COMPILE_SITE_STATIC_QUERY=1`). */
+  includeCallContext?: boolean;
+  /** Include recent verified same-site `supportTraces` on subsequent compiles (default: true; opt-out: false or `NATLANG_COMPILE_SITE_SUPPORT_TRACES=0`). */
+  includeSupportTraces?: boolean;
+  /** Max recent same-site trace summaries kept per site (default: 3, clamped to 1..8). */
+  maxSupportTraces?: number;
+  /** Max characters in live call-context `queryText` (default: 1024). */
+  maxQueryChars?: number;
   onKbMeta?: (meta: { kbGeneration?: string; kbReloadCount?: number }) => void;
 }
 
@@ -308,6 +549,14 @@ export interface JitCompilerConfig {
   sampleRetrieval?: boolean;
   retrievalTemperature?: number;
   sampleSeed?: number;
+  /** Include compact live call-context `queryText` on each compile (default: true; opt-out: false or `NATLANG_COMPILE_SITE_STATIC_QUERY=1`). */
+  includeCallContext?: boolean;
+  /** Include recent verified same-site `supportTraces` on subsequent compiles (default: true; opt-out: false or `NATLANG_COMPILE_SITE_SUPPORT_TRACES=0`). */
+  includeSupportTraces?: boolean;
+  /** Max recent same-site trace summaries kept per site (default: 3, clamped to 1..8). */
+  maxSupportTraces?: number;
+  /** Max characters in live call-context `queryText` (default: 1024). */
+  maxQueryChars?: number;
   compile: (args: {
     siteId: string;
     resolvedHeaderText: string;
@@ -347,6 +596,8 @@ export interface CompileSiteEnvConfig {
   sampleRetrieval?: boolean;
   retrievalTemperature?: number;
   sampleSeed?: number;
+  includeCallContext?: boolean;
+  includeSupportTraces?: boolean;
 }
 
 function splitCsvEnv(raw: string | undefined): string[] | undefined {
@@ -363,11 +614,44 @@ function parseBoolEnv(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
+function readProcessEnv(): Readonly<Record<string, string | undefined>> | undefined {
+  return (globalThis as { process?: { env?: Readonly<Record<string, string | undefined>> } }).process?.env;
+}
+
+function parseCompileSiteContextEnv(env: Readonly<Record<string, string | undefined>>): {
+  includeCallContext?: boolean;
+  includeSupportTraces?: boolean;
+} {
+  const staticQuery = parseBoolEnv(env.NATLANG_COMPILE_SITE_STATIC_QUERY);
+  const callContextEnv = parseBoolEnv(env.NATLANG_COMPILE_SITE_CALL_CONTEXT);
+  const includeCallContext = staticQuery === true
+    ? false
+    : (staticQuery === false ? true : callContextEnv);
+  const includeSupportTraces = parseBoolEnv(env.NATLANG_COMPILE_SITE_SUPPORT_TRACES);
+  return {
+    ...(includeCallContext !== undefined ? { includeCallContext } : {}),
+    ...(includeSupportTraces !== undefined ? { includeSupportTraces } : {}),
+  };
+}
+
+/** Resolve effective live call-context and support-trace flags from config + environment opt-outs. */
+export function resolveJitContextFlags(
+  jit: Pick<JitCompilerConfig, 'includeCallContext' | 'includeSupportTraces'>,
+  env?: Readonly<Record<string, string | undefined>>,
+): { includeCallContext: boolean; includeSupportTraces: boolean } {
+  const envFlags = parseCompileSiteContextEnv(env ?? readProcessEnv() ?? {});
+  return {
+    includeCallContext: jit.includeCallContext ?? envFlags.includeCallContext ?? true,
+    includeSupportTraces: jit.includeSupportTraces ?? envFlags.includeSupportTraces ?? true,
+  };
+}
+
 /**
  * Parse live HTTP JIT compile-site settings from an environment map (`NATLANG_COMPILE_SITE_URL`,
  * `NATLANG_COMPILE_SITE_SCOPES`, `NATLANG_COMPILE_SITE_EXCLUDE_TASKS`, `NATLANG_COMPILE_SITE_TIMEOUT_MS`,
  * `NATLANG_COMPILE_SITE_SAMPLE_VARIATIONAL`, `NATLANG_COMPILE_SITE_SAMPLE_RETRIEVAL`,
- * `NATLANG_COMPILE_SITE_RETRIEVAL_TEMPERATURE`, `NATLANG_COMPILE_SITE_SAMPLE_SEED`).
+ * `NATLANG_COMPILE_SITE_RETRIEVAL_TEMPERATURE`, `NATLANG_COMPILE_SITE_SAMPLE_SEED`,
+ * `NATLANG_COMPILE_SITE_STATIC_QUERY`, `NATLANG_COMPILE_SITE_SUPPORT_TRACES`).
  * Off by default when `NATLANG_COMPILE_SITE_URL` is unset/empty or `NATLANG_COMPILE_SITE=0|off|false`.
  */
 export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefined>>): CompileSiteEnvConfig | undefined {
@@ -390,6 +674,7 @@ export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefi
   const rawSeed = env.NATLANG_COMPILE_SITE_SAMPLE_SEED?.trim();
   const parsedSeed = rawSeed ? Number(rawSeed) : undefined;
   const sampleSeed = parsedSeed !== undefined && Number.isInteger(parsedSeed) ? parsedSeed : undefined;
+  const ctxFlags = parseCompileSiteContextEnv(env);
   return {
     endpoint,
     ...(scopes ? { scopes } : {}),
@@ -399,6 +684,8 @@ export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefi
     ...(sampleRetrieval !== undefined ? { sampleRetrieval } : {}),
     ...(retrievalTemperature !== undefined ? { retrievalTemperature } : {}),
     ...(sampleSeed !== undefined ? { sampleSeed } : {}),
+    ...(ctxFlags.includeCallContext !== undefined ? { includeCallContext: ctxFlags.includeCallContext } : {}),
+    ...(ctxFlags.includeSupportTraces !== undefined ? { includeSupportTraces: ctxFlags.includeSupportTraces } : {}),
   };
 }
 
@@ -480,6 +767,7 @@ async function probeHealthEndpoint(
   compilerSha?: string;
   policySha?: string;
   hasKb?: boolean;
+  hasWriter?: boolean;
   kbGeneration?: string;
   kbReloadCount?: number;
 } | null> {
@@ -495,6 +783,7 @@ async function probeHealthEndpoint(
       compilerSha?: unknown;
       policySha?: unknown;
       hasKb?: unknown;
+      hasWriter?: unknown;
       kbGeneration?: unknown;
       kbReloadCount?: unknown;
     };
@@ -502,6 +791,7 @@ async function probeHealthEndpoint(
     const policySha = typeof payload?.policySha === 'string' && payload.policySha ? payload.policySha : undefined;
     if (!compilerSha && !policySha) return null;
     const hasKb = typeof payload?.hasKb === 'boolean' ? payload.hasKb : undefined;
+    const hasWriter = typeof payload?.hasWriter === 'boolean' ? payload.hasWriter : undefined;
     const kbGeneration = (payload?.kbGeneration !== undefined && payload?.kbGeneration !== null)
       ? String(payload.kbGeneration) : undefined;
     const kbReloadCount = typeof payload?.kbReloadCount === 'number' ? payload.kbReloadCount : undefined;
@@ -509,6 +799,7 @@ async function probeHealthEndpoint(
       ...(compilerSha ? { compilerSha } : {}),
       ...(policySha ? { policySha } : {}),
       ...(hasKb !== undefined ? { hasKb } : {}),
+      ...(hasWriter !== undefined ? { hasWriter } : {}),
       ...(kbGeneration !== undefined ? { kbGeneration } : {}),
       ...(kbReloadCount !== undefined ? { kbReloadCount } : {}),
     };
@@ -536,6 +827,7 @@ export async function createHttpJitConfig(
   let compilerSha = options.compilerSha;
   let policySha = options.policySha;
   let discoveredHasKb = false;
+  let discoveredHasWriter: boolean | undefined;
   let lastKbGen: string | undefined;
   let lastKbReload: number | undefined;
   if (!compilerSha || !policySha) {
@@ -545,6 +837,7 @@ export async function createHttpJitConfig(
     compilerSha ??= discovered?.compilerSha;
     policySha ??= discovered?.policySha;
     discoveredHasKb = Boolean(discovered?.hasKb);
+    discoveredHasWriter = discovered?.hasWriter;
     lastKbGen = discovered?.kbGeneration;
     lastKbReload = discovered?.kbReloadCount;
   }
@@ -557,6 +850,9 @@ export async function createHttpJitConfig(
   // When a live KB is attached, expire cached site artifacts periodically (default 30s) AND invalidate immediately
   // whenever the server reports a newer kbGeneration or kbReloadCount so post-reload artifacts are never shadowed.
   const effectiveTtlMs = options.cacheTtlMs ?? (discoveredHasKb ? 30_000 : 0);
+  const effectiveIncludeSupportTraces = options.includeSupportTraces !== undefined
+    ? options.includeSupportTraces
+    : (discoveredHasWriter === false ? false : undefined);
   const cache = options.cache ?? new CompiledSiteCache(options.cacheMaxEntries ?? 1024, effectiveTtlMs);
   const compile = createHttpJitCompiler(baseUrl, {
     ...(options.scopes ? { scopes: options.scopes } : {}),
@@ -587,6 +883,10 @@ export async function createHttpJitConfig(
     ...(options.sampleRetrieval !== undefined ? { sampleRetrieval: options.sampleRetrieval } : {}),
     ...(options.retrievalTemperature !== undefined ? { retrievalTemperature: options.retrievalTemperature } : {}),
     ...(options.sampleSeed !== undefined ? { sampleSeed: options.sampleSeed } : {}),
+    ...(options.includeCallContext !== undefined ? { includeCallContext: options.includeCallContext } : {}),
+    ...(effectiveIncludeSupportTraces !== undefined ? { includeSupportTraces: effectiveIncludeSupportTraces } : {}),
+    ...(options.maxSupportTraces !== undefined ? { maxSupportTraces: options.maxSupportTraces } : {}),
+    ...(options.maxQueryChars !== undefined ? { maxQueryChars: options.maxQueryChars } : {}),
     compile,
   };
 }
@@ -617,6 +917,7 @@ export async function resolveHttpJitConfigFromEnv(
 ): Promise<JitCompilerConfig | undefined> {
   if (isCompileSiteOptedOut(env)) return undefined;
   const fromEnv = parseCompileSiteEnv(env);
+  const ctxEnv = parseCompileSiteContextEnv(env);
   const explicitEndpoint = overrides.endpoint?.trim() || fromEnv?.endpoint;
   const { endpoint: _ignored, fallbackEndpoint, ...rest } = overrides;
   const shared = {
@@ -627,6 +928,8 @@ export async function resolveHttpJitConfigFromEnv(
     ...(fromEnv?.sampleRetrieval !== undefined ? { sampleRetrieval: fromEnv.sampleRetrieval } : {}),
     ...(fromEnv?.retrievalTemperature !== undefined ? { retrievalTemperature: fromEnv.retrievalTemperature } : {}),
     ...(fromEnv?.sampleSeed !== undefined ? { sampleSeed: fromEnv.sampleSeed } : {}),
+    ...(ctxEnv.includeCallContext !== undefined ? { includeCallContext: ctxEnv.includeCallContext } : {}),
+    ...(ctxEnv.includeSupportTraces !== undefined ? { includeSupportTraces: ctxEnv.includeSupportTraces } : {}),
     ...rest,
   };
   if (explicitEndpoint) {
@@ -644,5 +947,6 @@ export async function resolveHttpJitConfigFromEnv(
     compilerSha: shared.compilerSha ?? discovered.compilerSha,
     policySha: shared.policySha ?? discovered.policySha,
     ...(shared.cacheTtlMs === undefined && discovered.hasKb ? { cacheTtlMs: 30_000 } : {}),
+    ...(shared.includeSupportTraces === undefined && discovered.hasWriter === false ? { includeSupportTraces: false } : {}),
   });
 }
