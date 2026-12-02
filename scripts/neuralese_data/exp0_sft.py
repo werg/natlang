@@ -552,6 +552,70 @@ def row_inputs(row, device, passthrough=True, fixed=None, starts=None):
     return ids, positions, targets, weights, lengths, lfm3_fast_train.passthrough_tensors(plan, device, stored)
 
 
+DEFAULT_SFT_TOKEN_OVERRIDE_LR_SCALE = 0.5
+
+
+def count_positive_target_tokens(chains, token_ids):
+    """Count positive-weight training target occurrences per token id across ``chains``."""
+    target_set = tuple(dict.fromkeys(int(i) for i in token_ids))
+    counts = {tid: 0 for tid in target_set}
+    if not target_set:
+        return counts
+    lookup = set(target_set)
+    for chain in chains:
+        if chain.get('decision_objective'):
+            span = decision_reasoning_span(chain)
+            if span is not None:
+                prompt = chain['decision']['prompt']
+                for tid in prompt[span[0]:span[1]]:
+                    ti = int(tid)
+                    if ti in lookup:
+                        counts[ti] += 1
+            chosen_idx = chain['decision'].get('chosen')
+            options = chain['decision'].get('options') or ()
+            if chosen_idx is not None and 0 <= int(chosen_idx) < len(options):
+                for tid in options[int(chosen_idx)]:
+                    ti = int(tid)
+                    if ti in lookup:
+                        counts[ti] += 1
+            continue
+        ids = chain.get('ids')
+        if ids is None:
+            continue
+        for start, length, row in chain.get('segs') or ():
+            seg_ids = ids[start:start + length]
+            weights = row.get('weight')
+            if weights is None:
+                for tid in seg_ids:
+                    ti = int(tid)
+                    if ti in lookup:
+                        counts[ti] += 1
+            else:
+                for tid, w in zip(seg_ids, weights):
+                    if float(w) > 0.0:
+                        ti = int(tid)
+                        if ti in lookup:
+                            counts[ti] += 1
+    return counts
+
+
+def resolve_token_override_lr_scale(requested, chains, override_ids, *, default=DEFAULT_SFT_TOKEN_OVERRIDE_LR_SCALE):
+    """Resolve effective ``token_override_lr_scale`` for SFT.
+
+    When ``requested`` is explicitly set (e.g. ``--token-override-lr-scale 10.0`` for legacy behavior or ``0.0``),
+    honors it verbatim. Otherwise defaults to ``default`` (0.5), and auto-zeros to ``0.0`` when ``chains`` contain
+    zero positive-weight targets among ``override_ids`` (preventing one-sided negative softmax drift on pretrained
+    ``<think>``/``</think>`` rows when reasoning is masked as zero-weight context).
+    Returns ``(effective_scale, positive_counts, auto_zeroed)``.
+    """
+    counts = count_positive_target_tokens(chains, override_ids or ())
+    if requested is not None:
+        return float(requested), counts, False
+    if override_ids and sum(counts.values()) == 0:
+        return 0.0, counts, True
+    return float(default), counts, False
+
+
 def chain_mass(chain):
     if chain.get('decision_objective'):
         return DECISION_MASS + chain.get('decision_reasoning', 0)
@@ -1337,21 +1401,43 @@ def train(args):
     forward = lfm3_fast_train.hidden
     compiler_hook = None
     if getattr(args, 'compiler_joint', False):
+        subspace_k = int(getattr(args, 'compiler_subspace_components', 0))
+        if subspace_k > 0 and not bool(getattr(args, 'allow_unused_compiler_subspace', False)):
+            raise SystemExit(
+                f'--compiler-joint with --compiler-subspace-components {subspace_k} is unsupported: '
+                'GeneralPromptBottleneck trains embedding compression only and does not apply adapter subspace '
+                'coefficients in forward (use run_t2.py --subspace-components K for subspace adapter training, '
+                'pass --compiler-subspace-components 0, or --allow-unused-compiler-subspace to opt out).'
+            )
         from transformers import AutoTokenizer
         from natlang_neuralese.compiler.general_train_hook import GeneralCompilerHook, GeneralCompilerHookConfig
         hook_tok = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
         hook_cfg = GeneralCompilerHookConfig(
             hidden_dim=int(model.config.hidden_size),
             compressed_tokens=int(getattr(args, 'compiler_compressed_tokens', 16)),
-            subspace_components=int(getattr(args, 'compiler_subspace_components', 16)),
+            subspace_components=subspace_k,
             site_drop_prob=float(getattr(args, 'compiler_site_drop', 0.25)),
             lr=float(getattr(args, 'compiler_lr', 2e-4)),
         )
         compiler_hook = GeneralCompilerHook(hook_cfg, hook_tok, device=model.lm_head.weight.device, seed=args.seed)
     pack_tokens = args.pack_tokens if args.pack_tokens >= 0 else resident_tokens(model, args.activation_gb)
     ref_bundles, ref_rows = learner.snapshot_reference()
+    override_ids = learner.trainable_rows.override_ids if learner.trainable_rows is not None else ()
+    token_override_lr_scale, override_target_counts, override_auto_zeroed = resolve_token_override_lr_scale(
+        args.token_override_lr_scale, chains, override_ids,
+    )
+    if override_auto_zeroed:
+        print(json.dumps({
+            'event': 'token_override_lr_scale_auto_zeroed',
+            'reason': '0 positive target tokens among token_override_ids in training chains',
+            'token_override_ids': list(override_ids),
+            'positive_target_counts': override_target_counts,
+            'marker_lr_scale': float(args.row_lr_scale),
+            'token_override_lr_scale': token_override_lr_scale,
+        }), flush=True)
     optimizer = learner.build_optimizer(lr=args.lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=args.weight_decay,
-                                        row_lr_scale=args.row_lr_scale)
+                                        row_lr_scale=args.row_lr_scale,
+                                        token_override_lr_scale=token_override_lr_scale)
     parameters = learner.trainable_parameters()
 
     start_step = 0
@@ -1481,7 +1567,10 @@ def train(args):
             source_checkpoint_id=str(args.checkpoint), source_step=int(state['step']),
             base_weights_sha256=source_sha, objective_version='sft_ambient_v1',
             optimizer_config={'lr': args.lr, 'betas': [0.9, 0.95], 'eps': 1e-8, 'weight_decay': args.weight_decay,
-                              'clip': args.clip, 'warmup': args.warmup, 'min_lr_fraction': args.min_lr_fraction},
+                              'clip': args.clip, 'warmup': args.warmup, 'min_lr_fraction': args.min_lr_fraction,
+                              'marker_lr_scale': float(args.row_lr_scale),
+                              'token_override_lr_scale': float(token_override_lr_scale),
+                              'token_override_auto_zeroed': bool(override_auto_zeroed)},
             ambient_state={'seed': args.seed, 'step': next_step_idx, 'p_clean': args.ambient_p_clean,
                            'temperature': args.ambient_temperature},
             data_manifest_sha256=chains_sha,
@@ -1628,6 +1717,8 @@ def train(args):
             loss_kind = 'tm'
             ambient_fields = {'tm_kl': ambient.get('kl', 0.) / max(1e-9, chain_denom)}
         record = {'step': completed_step, 'of': total, 'loss': logged_loss, 'lr': args.lr * scale,
+                  'marker_lr_scale': float(args.row_lr_scale),
+                  'token_override_lr_scale': float(token_override_lr_scale),
                   'grad_norm': norm, 'family_grad_norms': fam_grads,
                   'loss_kind': loss_kind,
                   **ambient_fields,
@@ -1692,7 +1783,11 @@ def train(args):
     if best is not None:
         with torch.no_grad():
             for name, leaf in learner.named_trainable_tensors().items():
-                leaf.copy_(best['leaves'][name].to(device=leaf.device, dtype=leaf.dtype))
+                if name in best['leaves']:
+                    leaf.copy_(best['leaves'][name].to(device=leaf.device, dtype=leaf.dtype))
+            if learner.trainable_rows is not None and 'trainable_rows.rows' in best['leaves']:
+                if not all(k in best['leaves'] for k in learner.trainable_rows.named_leaves()):
+                    learner.trainable_rows.copy_rows_(best['leaves']['trainable_rows.rows'])
         export_step = best['step']
         print(json.dumps({'kept_best_val': {'loss': best['loss'], 'step': best['step']}}), flush=True)
 
@@ -1824,7 +1919,11 @@ def main():
                    help="role-marker rows still equal to the base's reserved row start from text (lfm3_learner.MARKER_PHRASES); "
                         "'none' keeps them")
     p.add_argument('--row-lr-scale', type=float, default=10.0,
-                   help="the trainable Neuralese rows' LR as a multiple of --lr (their own optimizer group; 1 = one group's LR)")
+                   help="the trainable Neuralese role-marker rows' LR as a multiple of --lr (their own optimizer group; 1 = one group's LR)")
+    p.add_argument('--token-override-lr-scale', type=float, default=None,
+                   help="pretrained token-override rows' (<think>, </think>) LR as a multiple of --lr (default 0.5; "
+                        "auto-zeroed to 0.0 when 0 positive override-token targets exist in the training chains; "
+                        "pass 10.0 to opt out into legacy coupled scaling)")
     p.add_argument('--no-fp8-base', action='store_true', help='disable Blackwell FP8 frozen-base GEMMs (BF16 base opt-out)')
     p.add_argument('--no-compile', action='store_true', help='disable torch.compile on fast layers')
     p.add_argument('--resume', action='store_true', help='resume from --state-dir (default OUT_DIR/learner-state)')
@@ -1913,8 +2012,11 @@ def main():
                         'the live LFM3 LoRA on general SFT/EI chains with site-dropout (default: off)')
     p.add_argument('--compiler-compressed-tokens', type=int, default=16,
                    help='With --compiler-joint: replace repeated header tokens with K compressed latent tokens (default: 16)')
-    p.add_argument('--compiler-subspace-components', type=int, default=16,
-                   help='With --compiler-joint: low-DOF subspace coefficient dimension k (default: 16)')
+    p.add_argument('--compiler-subspace-components', type=int, default=0,
+                   help='With --compiler-joint: embedding-only default is 0; values >0 require --allow-unused-compiler-subspace '
+                        '(use run_t2.py --subspace-components K for live subspace adapter training)')
+    p.add_argument('--allow-unused-compiler-subspace', action='store_true', default=False,
+                   help='Opt-out: allow --compiler-joint with --compiler-subspace-components > 0 even though coeff_head is unused in forward')
     p.add_argument('--compiler-site-drop', type=float, default=0.25,
                    help='With --compiler-joint: probability of leaving a header unstripped so raw-prompt fluency stays intact (default: 0.25)')
     p.add_argument('--compiler-lr', type=float, default=2e-4,

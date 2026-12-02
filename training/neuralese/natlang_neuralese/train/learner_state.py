@@ -189,21 +189,86 @@ def save_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.O
 
 def regroup_optimizer_state(saved: dict, optimizer: torch.optim.Optimizer) -> dict:
     """``saved`` (an optimizer ``state_dict``) laid out in ``optimizer``'s parameter groups when only the grouping
-    differs: a state saved before the trainable rows had their own group (one group: factors then rows) resumes into
-    the factor and row groups, and the reverse. The per-parameter moments keep their flat order; the live groups'
-    hyperparameters (``lr_scale`` included) apply. A different parameter count is left to ``load_state_dict``."""
+    or single-tensor -> split ``(marker_rows, override_rows)`` layout differs:
+    - a state saved with one group (factors then rows) resumes into factor and row groups, and the reverse;
+    - a legacy 1-group or 2-group state where ``trainable_rows.rows`` was one ``[K_m + K_o, D]`` tensor resumes into
+      3 groups ``[factors, marker_rows, token_override_rows]``, slicing the row AdamW moments along dim 0;
+    - when group counts already match, the live groups' ``lr_scale`` (and scaled ``lr``/``weight_decay``) apply if
+      the resumed run explicitly changed ``row_lr_scale`` or ``token_override_lr_scale``.
+    A genuine parameter-count mismatch is left to ``load_state_dict``."""
     groups = optimizer.param_groups
-    if len(saved['param_groups']) == len(groups):
+    saved_groups = saved['param_groups']
+    flat = [index for group in saved_groups for index in group['params']]
+    live_count = sum(len(group['params']) for group in groups)
+
+    if len(saved_groups) == len(groups) and all(len(sg['params']) == len(lg['params'])
+                                                 for sg, lg in zip(saved_groups, groups)):
+        if any(sg.get('lr_scale') != lg.get('lr_scale') for sg, lg in zip(saved_groups, groups)):
+            updated = []
+            for sg, lg in zip(saved_groups, groups):
+                merged = dict(sg)
+                if 'lr_scale' in lg:
+                    merged['lr_scale'] = lg['lr_scale']
+                    merged['lr'] = lg['lr']
+                    if lg['lr_scale'] == 0.0:
+                        merged['weight_decay'] = 0.0
+                if 'name' in lg:
+                    merged['name'] = lg['name']
+                updated.append(merged)
+            return {'state': saved['state'], 'param_groups': updated}
         return saved
-    flat = [index for group in saved['param_groups'] for index in group['params']]
-    if len(flat) != sum(len(group['params']) for group in groups):
-        return saved
-    regrouped, start = [], 0
-    for group in groups:
-        count = len(group['params'])
-        regrouped.append({**{k: v for k, v in group.items() if k != 'params'}, 'params': flat[start:start + count]})
-        start += count
-    return {'state': saved['state'], 'param_groups': regrouped}
+
+    if len(flat) == live_count:
+        regrouped, start = [], 0
+        for group in groups:
+            count = len(group['params'])
+            regrouped.append({**{k: v for k, v in group.items() if k != 'params'}, 'params': flat[start:start + count]})
+            start += count
+        return {'state': saved['state'], 'param_groups': regrouped}
+
+    # Legacy 1-group or 2-group checkpoint (single combined trainable_rows.rows [K_m + K_o, D]) resuming into
+    # decoupled 3-group optimizer ([factors], [marker_rows: K_m, D], [token_override_rows: K_o, D]).
+    if (len(flat) + 1 == live_count and len(groups) == 3
+            and len(groups[1]['params']) == 1 and len(groups[2]['params']) == 1):
+        m_param = groups[1]['params'][0]
+        o_param = groups[2]['params'][0]
+        if (m_param.ndim == 2 and o_param.ndim == 2 and m_param.shape[1] == o_param.shape[1]
+                and len(flat) - 1 == len(groups[0]['params'])):
+            k_m, k_o, dim = int(m_param.shape[0]), int(o_param.shape[0]), int(m_param.shape[1])
+            old_row_idx = flat[-1]
+            new_m_idx = old_row_idx
+            new_o_idx = (max(flat) + 1) if flat else 0
+            old_state = saved['state'].get(old_row_idx)
+            can_split = True
+            if old_state is not None:
+                for val in old_state.values():
+                    if isinstance(val, torch.Tensor) and val.ndim >= 2 and tuple(val.shape) != (k_m + k_o, dim):
+                        can_split = False
+                        break
+            if can_split:
+                new_state = {k: v for k, v in saved['state'].items() if k != old_row_idx}
+                if old_state is not None:
+                    m_state, o_state = {}, {}
+                    for k, val in old_state.items():
+                        if isinstance(val, torch.Tensor) and tuple(val.shape) == (k_m + k_o, dim):
+                            m_state[k] = val[:k_m].detach().clone()
+                            o_state[k] = val[k_m:].detach().clone()
+                        elif isinstance(val, torch.Tensor):
+                            m_state[k] = val.detach().clone()
+                            o_state[k] = val.detach().clone()
+                        else:
+                            m_state[k] = val
+                            o_state[k] = val
+                    new_state[new_m_idx] = m_state
+                    new_state[new_o_idx] = o_state
+                regrouped = [
+                    {**{k: v for k, v in groups[0].items() if k != 'params'}, 'params': flat[:-1]},
+                    {**{k: v for k, v in groups[1].items() if k != 'params'}, 'params': [new_m_idx]},
+                    {**{k: v for k, v in groups[2].items() if k != 'params'}, 'params': [new_o_idx]},
+                ]
+                return {'state': new_state, 'param_groups': regrouped}
+
+    return saved
 
 
 def load_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.Optimizer | None = None, *,
@@ -224,9 +289,19 @@ def load_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.O
         keys = set(handle.keys())
         with torch.no_grad():
             for name, leaf in learner.named_trainable_tensors().items():
+                if name.startswith('trainable_rows.'):
+                    continue
                 if name not in keys:
                     raise ValueError(f'learner state missing tensor {name}')
                 leaf.copy_(handle.get_tensor(name).to(device=device, dtype=torch.float32))
+            if learner.trainable_rows is not None:
+                if 'trainable_rows.rows' in keys:
+                    learner.trainable_rows.copy_rows_(handle.get_tensor('trainable_rows.rows'))
+                else:
+                    for name, leaf in learner.trainable_rows.named_leaves().items():
+                        if name not in keys:
+                            raise ValueError(f'learner state missing tensor {name}')
+                        leaf.copy_(handle.get_tensor(name).to(device=device, dtype=torch.float32))
 
     if optimizer is not None and (root / 'optimizer_state.pt').is_file():
         opt_state = torch.load(root / 'optimizer_state.pt', map_location=device, weights_only=False)

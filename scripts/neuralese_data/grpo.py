@@ -1802,6 +1802,51 @@ def registry_files(directory, paths):
               flush=True)
 
 
+def preflight_registry_inputs(args) -> list[str]:
+    """Non-mutating preflight check of every input dataset before launching the SGLang actor or loading the learner.
+
+    Fails in <1s on unregistered inputs instead of after actor boot + learner load + collector start. Respects
+    ``NATLANG_ALLOW_UNREGISTERED_DATA=1`` via ``data_registry.require_registered``.
+    """
+    paths: list[str] = []
+    for item in (
+        list(getattr(args, 'pool', None) or ())
+        + list(dict.fromkeys([
+            getattr(args, 'held_manifest', None),
+            *held_role_paths(),
+            *(getattr(args, 'exclude_manifest', None) or ()),
+        ]))
+        + list(errata_files(args))
+        + [getattr(args, 'pass_rates', None)]
+    ):
+        if item:
+            paths.append(str(item))
+    if not getattr(args, 'replay', None) and float(getattr(args, 'memetic_share', 0.0) or 0.0) > 0:
+        if getattr(args, 'memetic_tasks', None):
+            paths.append(str(args.memetic_tasks))
+    if getattr(args, 'neuralese_variants', None):
+        paths.append(str(args.neuralese_variants))
+    if getattr(args, 'hindsight_trajectories', None) and int(getattr(args, 'teacher_attempts', 0) or 0) > 0:
+        paths.append(str(args.hindsight_trajectories))
+    if getattr(args, 'sd_weight', 0.0) and float(args.sd_weight) > 0:
+        for item in (getattr(args, 'sd_teacher_source', None) or default_sd_teacher_sources()):
+            if item:
+                paths.append(str(item))
+    for spec in resolve_replay_corpora(args):
+        name, _, rest = str(spec).partition('=')
+        corpus_path = rest.split(',', 1)[0] if rest else ''
+        if not name or not corpus_path:
+            raise SystemExit(f'--replay-corpus is NAME=PKL[,weight=W][,units=K][,think=context|train], not {spec!r}')
+        paths.append(str(corpus_path))
+    for attr in ('replay', 'behaviour_probe', 'probe_turns'):
+        val = getattr(args, attr, None)
+        if val:
+            paths.append(str(val))
+    deduped = list(dict.fromkeys(paths))
+    data_registry.require_registered(deduped)
+    return deduped
+
+
 def registry_run_records(args, work, rollouts_archive, collector, teacher_demos, replay_corpora, eligible):
     """The run's registry records at every start and resume: what it reads (``consume``; data no registry entry holds
     stops the run here, ``NATLANG_ALLOW_UNREGISTERED_DATA=1`` opts out) and the growing datasets it writes (rollout
@@ -2050,12 +2095,15 @@ class WeightSync:
 
     def _merge(self, slot, leaves):
         import torch
+        from natlang_neuralese.train.lfm3_learner import trainable_rows_from_leaves
         params = dict(self.learner.model.named_parameters())
         rows = self.learner.trainable_rows
         with torch.no_grad():
             embedding = params[EMBEDDING].detach().clone()
             if rows is not None:
-                embedding[rows.token_ids] = leaves['trainable_rows.rows'].to(embedding.dtype)
+                row_tensor = trainable_rows_from_leaves(leaves)
+                if row_tensor is not None:
+                    embedding[rows.token_ids] = row_tensor.to(embedding.dtype)
             for name, kind in self.kinds.items():
                 view = slot['views'][name]
                 if kind == 'embedding':
@@ -2107,21 +2155,28 @@ class WeightSync:
 
     def interface(self, interface):
         """``interface_state`` of the version being published (its trained rows)."""
+        from natlang_neuralese.train.lfm3_learner import trainable_rows_from_leaves
         leaves = (self.pending or {}).get('leaves')
         rows = self.learner.trainable_rows
         if not leaves or rows is None:
             return interface
-        return interface_with_rows(interface, rows.token_ids, leaves['trainable_rows.rows'], self.marker_ids,
+        row_tensor = trainable_rows_from_leaves(leaves)
+        if row_tensor is None:
+            return interface
+        return interface_with_rows(interface, rows.token_ids, row_tensor, self.marker_ids,
                                    self.override_ids)
 
     def master_rows(self):
         """The FP32 master copy of the version's trained rows (``lfm3_learner.master_rows``), or None."""
-        from natlang_neuralese.train.lfm3_learner import master_rows
+        from natlang_neuralese.train.lfm3_learner import master_rows, trainable_rows_from_leaves
         leaves = (self.pending or {}).get('leaves')
         rows = self.learner.trainable_rows
         if not leaves or rows is None:
             return None
-        return master_rows({'trainable_rows.rows': leaves['trainable_rows.rows'], 'trainable_rows.token_ids': rows.token_ids})
+        row_tensor = trainable_rows_from_leaves(leaves)
+        if row_tensor is None:
+            return None
+        return master_rows({'trainable_rows.rows': row_tensor, 'trainable_rows.token_ids': rows.token_ids})
 
     def _identity(self, slot):
         from natlang_neuralese.serve.sglang_actor import export_tensors_identity
@@ -4585,15 +4640,44 @@ def reference_snapshot(learner, bundles=None, rows=None):
                                    **{name: leaf(value, zero_b) for name, value in bundle.iter_leaves()})
                 for bundle in own)
     source = rows if rows is not None else learner.trainable_rows
-    out_rows = None if source is None else TrainableRows(
-        token_ids=source.token_ids.clone(), rows=source.rows.detach().clone().requires_grad_(True),
-        marker_ids=source.marker_ids, override_ids=source.override_ids)
+    if source is None:
+        out_rows = None
+    elif source.is_split:
+        out_rows = TrainableRows(
+            token_ids=source.token_ids.clone(),
+            marker_rows=source.marker_rows.detach().clone().requires_grad_(True),
+            override_rows=source.override_rows.detach().clone().requires_grad_(True),
+            marker_ids=source.marker_ids, override_ids=source.override_ids,
+        )
+    else:
+        out_rows = TrainableRows(
+            token_ids=source.token_ids.clone(), rows=source.rows.detach().clone().requires_grad_(True),
+            marker_ids=source.marker_ids, override_ids=source.override_ids)
     return out, out_rows
 
 
 def reference_tensors(bundles, rows):
     tensors = [t for bundle in bundles or () for _, value in bundle.iter_leaves() for t in (value.a, value.b)]
-    return tensors + ([rows.rows] if rows is not None else [])
+    return tensors + (rows.leaf_tensors() if rows is not None else [])
+
+
+def eval_behaviour_sentinel(behaviour_record, close_history, *, close_velocity_sentinel=True):
+    """Evaluate both the Step-0 behaviour sentinel and the trailing step-over-step ``close_per_1k`` velocity sentinel.
+
+    Returns ``(behaviour_shift, close_velocity_shift, close_velocity_info)``. When ``close_velocity_sentinel`` is
+    True (default; ``--no-close-velocity-sentinel`` opts out), a ``close_velocity_shift`` also sets
+    ``behaviour_shift = True`` so mid-run ``</think>`` runaways crossing back through Step-0's baseline are never
+    masked.
+    """
+    import behaviour_probe
+    base_shift = bool(behaviour_probe.shifted(behaviour_record))
+    if close_velocity_sentinel:
+        vel_shift, vel_info = behaviour_probe.close_velocity_shifted(
+            behaviour_record.get('close_per_1k'), close_history,
+        )
+    else:
+        vel_shift, vel_info = False, {}
+    return bool(base_shift or vel_shift), bool(vel_shift), vel_info
 
 
 def refuse_legacy_resume(resume_dir, state_root, source_sha):
@@ -4696,6 +4780,9 @@ def train(args):
         except BaseException as error:
             actor_ready['error'] = error
 
+    # Non-mutating registry preflight BEFORE actor launch & 5-minute learner load so unregistered inputs fail immediately.
+    preflight_registry_inputs(args)
+
     def stop_actor(*_):
         for process in actor_process:
             if process.poll() is None:
@@ -4765,7 +4852,8 @@ def train(args):
     ref_bundles, ref_rows = reference_snapshot(learner) if reference_active else (None, None)
     parameters = learner.trainable_parameters()
     optimizer = learner.build_optimizer(lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.99), eps=1e-8,
-                                        row_lr_scale=args.row_lr_scale)
+                                        row_lr_scale=args.row_lr_scale,
+                                        token_override_lr_scale=args.token_override_lr_scale)
 
     step, cursor, first_group = 0, 0, 0
     consumed_groups = set()
@@ -4972,7 +5060,28 @@ def train(args):
             log_line(log, {'event': 'behaviour probe start: end of turn from the reference weights',
                            'calls': len(end['end_logp']), 'end_logp': round(float(np.mean(end['end_logp'])), 4),
                            'seconds': round(time.time() - t, 1)})
+    close_per_1k_history: list[float] = []
+    if behaviour is not None and behaviour_start_path.exists():
+        try:
+            _start_summary = behaviour_probe.summary(json.loads(behaviour_start_path.read_text()), probe=behaviour)
+            if _start_summary.get('close_per_1k') is not None:
+                close_per_1k_history.append(float(_start_summary['close_per_1k']))
+        except Exception:
+            pass
+    if (work / 'train.jsonl').exists():
+        try:
+            for _line in (work / 'train.jsonl').read_text().splitlines():
+                if not _line.strip():
+                    continue
+                _prev = json.loads(_line)
+                _beh = _prev.get('behaviour')
+                if isinstance(_beh, dict) and _beh.get('close_per_1k') is not None:
+                    close_per_1k_history.append(float(_beh['close_per_1k']))
+        except Exception:
+            pass
     log_line(log, {'event': 'learner ready', 'init_s': round(time.time() - t0, 1), 'meminfo_gib': meminfo(),
+                   'marker_lr_scale': float(args.row_lr_scale),
+                   'token_override_lr_scale': float(args.token_override_lr_scale),
                    'cuda_allocated_gib': round(torch.cuda.memory_allocated() / 2**30, 1),
                    'cuda_reserved_gib': round(torch.cuda.memory_reserved() / 2**30, 1)})
     if args.held_every_hours > 0 and not (work / 'held' / 'step-00000' / 'result.json').exists() \
@@ -6053,11 +6162,20 @@ def train(args):
             t = time.time()
             start = json.loads(behaviour_start_path.read_text()) if behaviour_start_path.exists() else None
             record['behaviour'] = behaviour_probe.summary(behaviour_probe.measure(model, behaviour), start, behaviour)
-            record['behaviour_shift'] = behaviour_probe.shifted(record['behaviour'])
+            b_shift, vel_shift, vel_info = eval_behaviour_sentinel(
+                record['behaviour'], close_per_1k_history,
+                close_velocity_sentinel=args.close_velocity_sentinel,
+            )
+            record['close_velocity_shift'] = vel_shift
+            if vel_info:
+                record['close_velocity'] = vel_info
+            record['behaviour_shift'] = b_shift
+            if record['behaviour'].get('close_per_1k') is not None:
+                close_per_1k_history.append(float(record['behaviour']['close_per_1k']))
             phase['behaviour_probe'] = time.time() - t
             phase_peak('behaviour_probe')
             if record['behaviour_shift']:
-                print(f"behaviour shift at step {step + 1}: {record['behaviour']}", flush=True)
+                print(f"behaviour shift at step {step + 1} (close_velocity_shift={vel_shift}): {record['behaviour']}", flush=True)
         step += 1
         consumed_groups.update(int(g) for g in groups)
         collector.active_slots = args.slots
@@ -6102,7 +6220,9 @@ def train(args):
                 source_checkpoint_id=str(args.checkpoint), base_weights_sha256=source_sha,
                 objective_version='natlang_grpo_v1', trainer_state={'oom_plan': oom_plan.to_dict()},
                 optimizer_config={'name': 'adamw', 'lr': args.lr, 'weight_decay': args.weight_decay,
-                                  'betas': [0.9, 0.99], 'warmup': args.warmup},
+                                  'betas': [0.9, 0.99], 'warmup': args.warmup,
+                                  'marker_lr_scale': float(args.row_lr_scale),
+                                  'token_override_lr_scale': float(args.token_override_lr_scale)},
                 batch_cursor={'step': step, 'cursor': collector.cursor, 'next_group': collector.next_group},
                 rl_rollout_ledger={'cursor': collector.cursor, 'next_group': collector.next_group,
                                    'consumed_groups': sorted(consumed_groups),
@@ -6119,6 +6239,7 @@ def train(args):
         elapsed = time.time() - run['started']
         record.update(
             loss_tokens=loss_tokens, forward_tokens=forward_tokens, lr=lr, lr_data_scale=round(data_scale, 4),
+            marker_lr_scale=float(args.row_lr_scale), token_override_lr_scale=float(args.token_override_lr_scale),
             grad_norm=round(grad_norm, 4),
             kl_mean=round(sums['kl'] / kl_n, 7), ref_abs_dlogp_mean=round(sums['ref_abs_dlogp'] / kl_n, 6),
             decision_kl_k2_mean=round(sums['decision_kl_k2'] / sums['decision_kl_n'], 7) if sums['decision_kl_n'] else None,
@@ -6523,7 +6644,10 @@ def build_parser():
                    help="role-marker rows still equal to the base's reserved row start from text (lfm3_learner.MARKER_PHRASES); "
                         "'none' keeps them")
     t.add_argument('--row-lr-scale', type=float, default=10.0,
-                   help="the trainable Neuralese rows' LR as a multiple of the step's LR (their own optimizer group)")
+                   help="the trainable Neuralese role-marker rows' LR as a multiple of the step's LR (their own optimizer group)")
+    t.add_argument('--token-override-lr-scale', type=float, default=0.25,
+                   help="pretrained token-override rows' (<think>, </think>) LR as a multiple of the step's LR "
+                        "(decoupled from --row-lr-scale; default 0.25; pass 10.0 to opt out into legacy coupled scaling)")
     t.add_argument('--no-publication-sentinel', action='store_true',
                    help='skip the sentinel log-probability check after each actor update (WeightSync._sentinel)')
     t.add_argument('--fp8-base', action='store_true', help='FP8 frozen-base GEMMs (Blackwell; off by default: lfm3_learner, NATLANG_FP8_BASE=1 also opts in)')
@@ -6594,6 +6718,8 @@ def build_parser():
                    help='start-policy calls scored after every step (behaviour_probe.py): the policy on the start policy\'s own '
                         'samples (sampled-token logp change), entropy, </think> hazard, and (v2) p(<|im_end|>) after short answers '
                         '(end_logp, end_logp_change, reclose_p); logged as "behaviour", flagged as behaviour_shift; "-": off')
+    t.add_argument('--no-close-velocity-sentinel', dest='close_velocity_sentinel', action='store_false',
+                   help='disable the trailing 3-step close_per_1k velocity sentinel (close_velocity_shift; default on)')
     t.add_argument('--save-step-chains', type=int, default=4,
                    help="keep the exact learner batch of each of the last N steps in WORK/step-chains/step-N.pkl.zst (chains, "
                         'advantages, roles, row weights, actor logp, per-token loss factor; tens of MB a step) for offline '

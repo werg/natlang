@@ -42,7 +42,7 @@ def _tiny_trained_learner(alpha=8.0, rank=4, tied_layout=True):
         for bundle in learner.bundles:
             for _, leaf in bundle.iter_leaves():
                 leaf.b.copy_(torch.randn(leaf.b.shape, generator=g) * 0.1)
-        learner.trainable_rows.rows.copy_(torch.randn(learner.trainable_rows.rows.shape, generator=g))
+        learner.trainable_rows.copy_rows_(torch.randn(learner.trainable_rows.rows.shape, generator=g))
     embed = model.model.embed_tokens.weight.detach().clone()
     rows = lambda ids: embed[torch.tensor(ids)].clone()
     interface = {'marker_ids': (58, 59), 'input_rows': rows([58, 59]), 'output_rows': None if tied_layout else rows([58, 59]),

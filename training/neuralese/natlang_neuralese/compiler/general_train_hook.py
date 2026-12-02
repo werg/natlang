@@ -11,9 +11,10 @@ Mechanism:
      rendered SFT chain prompt.
   2. With probability ``1 - site_drop_prob``, ``GeneralPromptBottleneck`` compresses those ``N = end - start``
      header token embeddings (+ optional same-site support-trace summary embeddings) into ``K = min(compressed_tokens, N)``
-     latent prompt-replacement embeddings AND a low-DOF subspace coefficient vector ``c in R^k``, replacing the
-     ``N`` header positions in ``inputs_embeds`` (saving ``N - K`` tokens per call!) and shifting downstream target
-     positions by ``-(N - K)``.
+     latent prompt-replacement embeddings, replacing the ``N`` header positions in ``inputs_embeds`` (saving ``N - K``
+     tokens per call!) and shifting downstream target positions by ``-(N - K)``. (Subspace adapter modulation is NOT
+     applied during ``backward_compiled_items``; use ``run_t2.py --subspace-components K`` for subspace adapter
+     compilation, and keep ``subspace_components=0`` here.)
   3. Gradients from the target NLL flow jointly into BOTH ``GeneralPromptBottleneck`` (FP32) AND the live LFM3
      LoRA backbone, co-adapting the decoder to read compact compiled headers natively.
   4. With probability ``site_drop_prob``, the chain stays in the normal unstripped SFT batch unchanged.
@@ -115,7 +116,7 @@ class GeneralCompilerHookConfig:
     num_slots: int = 16
     value_dim: int = 256
     num_heads: int = 4
-    subspace_components: int = 16
+    subspace_components: int = 0
     site_drop_prob: float = 0.25
     min_header_tokens: int = 24
     lr: float = 2e-4

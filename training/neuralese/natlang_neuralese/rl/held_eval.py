@@ -504,6 +504,8 @@ def infra_loss(entry, finish):
     ``compare``. Measurements re-run lost episodes (``collect``) and ``compare`` leaves leftovers out of both sides."""
     if not finish:
         return None
+    if finish.get('unjoined_after_timeout') and _timed_out(finish):
+        return None
     from ..eval.task_packet import classify_case
     from .episode_files import present, read_bytes
     output = present(entry['output']) if entry.get('output') else None
@@ -807,6 +809,7 @@ def finalize(directory, spec, started, *, complete):
                         'sample': row['sample'], 'outcome': row['outcome'], 'reward': row['reward'],
                         'graded_reward': row.get('graded_reward'),
                         'ran': key in finishes, 'finish_status': row.get('finish_status'), 'timed_out': _timed_out(finish),
+                        **({'unjoined_after_timeout': True} if (finish or {}).get('unjoined_after_timeout') else {}),
                         'elapsed_seconds': (finish or {}).get('elapsed_seconds'),
                         'completion_tokens': (finish or {}).get('completion_tokens'),
                         'model_calls': efficiency.get('model_calls'), 'repeated_actions': efficiency.get('repeated_actions'),

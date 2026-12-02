@@ -246,12 +246,49 @@ def summary(now, start=None, probe=None):
     return record
 
 
-def shifted(record, logp=0.02, entropy=0.03, close=(0.67, 1.5), end=1.0):
+def close_velocity_shifted(close_per_1k, history, *, window=3, rise_ratio=2.5, drop_ratio=0.4, min_abs_delta=0.15):
+    """Whether ``close_per_1k`` moved abruptly relative to its trailing ``window`` steps:
+    rises >= ``rise_ratio`` x above the trailing min, or drops <= ``drop_ratio`` x below the trailing max,
+    when ``abs(delta) >= min_abs_delta``.
+
+    Catches step-over-step ``</think>`` runaways (e.g. GRPO Steps 14->20: 0.176 -> 1.268, 7.2x) that
+    Step-0 ``close_ratio`` misses while crossing back through 1.0. Returns ``(shifted: bool, details: dict)``.
+    """
+    if close_per_1k is None:
+        return False, {}
+    recent = [float(v) for v in (history or ())[-int(window):] if v is not None]
+    if not recent:
+        return False, {}
+    cur = float(close_per_1k)
+    trailing_min = min(recent)
+    trailing_max = max(recent)
+    rise_delta = cur - trailing_min
+    drop_delta = trailing_max - cur
+    rise_mult = cur / max(1e-9, trailing_min)
+    drop_mult = cur / max(1e-9, trailing_max)
+    rose = rise_delta >= float(min_abs_delta) and rise_mult >= float(rise_ratio)
+    dropped = drop_delta >= float(min_abs_delta) and drop_mult <= float(drop_ratio)
+    info = {
+        'trailing_min': round(trailing_min, 5),
+        'trailing_max': round(trailing_max, 5),
+        'rise_ratio': round(rise_mult, 4),
+        'drop_ratio': round(drop_mult, 4),
+    }
+    return bool(rose or dropped), info
+
+
+def shifted(record, logp=0.02, entropy=0.03, close=(0.67, 1.5), end=1.0, *,
+            close_history=None, close_velocity=True):
     """Whether the probe has moved past the sentinel bounds: sampled-token logp or entropy changed by more than ``logp`` /
     ``entropy`` nats, expected closes outside ``close`` x the start's, or the end of turn after a short answer down by
-    more than ``end`` nats on average. On run1's checkpoints (2026-11-14): step 2 +0.008 / -0.007 / 1.10x (inside), step 8
-    +0.080 / -0.010 / 8.9x, step 12 +0.040 / +0.075 / 1.57x. grpo-v4-run2's end of turn on gap-v1's short-answer rows
-    (DECISIONS 2026-11-19): base -0.0 to -2.5 nats, step 12 -0.07 to -13.6."""
+    more than ``end`` nats on average (plus optional trailing step-over-step ``close_velocity_shifted`` when
+    ``close_history`` is supplied and ``close_velocity`` is True). On run1's checkpoints (2026-11-14): step 2
+    +0.008 / -0.007 / 1.10x (inside), step 8 +0.080 / -0.010 / 8.9x, step 12 +0.040 / +0.075 / 1.57x. grpo-v4-run2's
+    end of turn on gap-v1's short-answer rows (DECISIONS 2026-11-19): base -0.0 to -2.5 nats, step 12 -0.07 to -13.6."""
+    if close_velocity and close_history:
+        vel, _ = close_velocity_shifted(record.get('close_per_1k'), close_history)
+        if vel:
+            return True
     if record.get('end_logp_change', 0.) < -end:
         return True
     if 'logp_change' not in record:
@@ -322,20 +359,30 @@ def measure_checkpoints(args):
     out = Path(args.out)
     done = {json.loads(l)['checkpoint']: json.loads(l) for l in out.read_text().splitlines()} if out.exists() else {}
     start = json.loads(Path(args.start).read_text()) if args.start else None
+    close_history = [float(np.mean(start['close_per_1k']))] if start and start.get('close_per_1k') else []
     for checkpoint in args.checkpoints:
         if checkpoint in done:
             start = start or done[checkpoint]['measure']
+            prev_close = (done[checkpoint].get('summary') or {}).get('close_per_1k')
+            if prev_close is not None:
+                close_history.append(float(prev_close))
             continue
         t = time.time()
         model = load_probe_model(checkpoint)
         now = measure(model, probe, pack_tokens=8000)
         record = summary(now, start, probe)
         start = start or now
-        line = {'checkpoint': checkpoint, 'summary': record, 'shifted': shifted(record), 'measure': now,
+        vel_shift, vel_info = close_velocity_shifted(record.get('close_per_1k'), close_history)
+        line = {'checkpoint': checkpoint, 'summary': record,
+                'close_velocity_shift': vel_shift,
+                **({'close_velocity': vel_info} if vel_info else {}),
+                'shifted': shifted(record, close_history=close_history), 'measure': now,
                 'seconds': round(time.time() - t, 1), 'cuda_peak_gib': round(torch.cuda.max_memory_allocated() / 2**30, 2)}
+        if record.get('close_per_1k') is not None:
+            close_history.append(float(record['close_per_1k']))
         with out.open('a') as handle:
             handle.write(json.dumps(line) + '\n')
-        print(json.dumps({k: line[k] for k in ('checkpoint', 'summary', 'shifted', 'seconds', 'cuda_peak_gib')}), flush=True)
+        print(json.dumps({k: line[k] for k in ('checkpoint', 'summary', 'close_velocity_shift', 'shifted', 'seconds', 'cuda_peak_gib')}), flush=True)
         del model
         torch.cuda.empty_cache()
 

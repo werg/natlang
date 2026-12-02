@@ -697,6 +697,12 @@ class SharedCollectorUnjoined(BaseException):
     """The wrapper cannot certify its shared invocation's finalization. Never score it as a finished episode."""
 
 
+def _unjoined_timeout_as_pending() -> bool:
+    """Opt-out env (``NATLANG_UNJOINED_TIMEOUT_AS_PENDING=1``) restoring legacy behavior where a wall-budget timeout
+    whose shared collector child did not join omits its ``timeout`` finish record so callers treat it as pending."""
+    return os.environ.get('NATLANG_UNJOINED_TIMEOUT_AS_PENDING', '0') == '1'
+
+
 class SharedChild:
     """A collector invocation served by a shared node process instead of its own (NATLANG_COLLECTOR_SHARED=N: up to N
     invocations per process; 2026-11-12, plans/neuralese/ACTOR_THROUGHPUT_20261112.md). A node process with the bundle
@@ -1144,6 +1150,7 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
         limit_reason = None
         limit_evidence = None
         previous_decode = None
+        unjoined_timeout_error = None
         record({'event': 'start', 'key': entry['key'], 'time': time.time(), 'budget_seconds': case_seconds,
                 'max_turns': max_turns, 'observation_policy': OBSERVATION_POLICY_VERSION,
                 'no_observation_seconds': no_observation_seconds,
@@ -1270,12 +1277,22 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
                 status, code = (('model_incomplete' if limit_reason == 'consecutive_truncated_no_action' else 'repetition') if isinstance(error, IdenticalTurnLimit) else
                                 'provider_stream_overflow' if isinstance(error, ProviderStreamOverflow) else
                                 'no_observation_limit' if isinstance(error, TimeoutError) else 'timeout'), None
-                child.terminate()
                 try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+                    child.terminate()
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+                except SharedCollectorUnjoined as unjoined_err:
+                    # A wall-clock timeout already exhausted its full budget: record its durable timeout finish row
+                    # (with unjoined_after_timeout=True) before propagating SharedCollectorUnjoined so held_eval counts
+                    # it as a timeout (failure) instead of silently rerunning it. Non-timeout unjoined cancellations
+                    # keep finished: False for safe resume; NATLANG_UNJOINED_TIMEOUT_AS_PENDING=1 opts out.
+                    if limit_reason == 'case_wall_budget' and not _unjoined_timeout_as_pending():
+                        unjoined_timeout_error = unjoined_err
+                    else:
+                        raise
             except BaseException:
                 child.terminate()
                 try:
@@ -1312,20 +1329,29 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
         failure_streak = 0 if (status in {'complete', 'complete_with_skips', 'skipped', 'repetition', 'model_incomplete'} or
                                limit_reason == 'model_request_budget') else failure_streak + 1
         next_allowed_at = max(time.time() + failure_cooldown(failure_streak), retry_deadline(entry)) if failure_streak else 0
+        unjoined_fields = ({'unjoined_after_timeout': True, 'unjoined_reason': str(unjoined_timeout_error)}
+                           if unjoined_timeout_error is not None else {})
         record({'event': 'finish', 'key': entry['key'], 'status': status, 'exit_code': code,
                 'observation_policy': OBSERVATION_POLICY_VERSION,
                 **({'model_incomplete_evidence': limit_evidence} if limit_reason == 'consecutive_truncated_no_action' else {}),
                 'resource_limit_reason': limit_reason, 'stuckness': 'unknown' if limit_reason else None,
+                **unjoined_fields,
                 'provider_observation': observation,
                 'failure_streak': failure_streak, 'next_allowed_at': next_allowed_at,
                 'elapsed_seconds': round(time.monotonic() - start, 1), 'time': time.time(),
-                'output_accounting': accounting, **partial_metrics(entry, journal_spool_root)})
+                'output_accounting': accounting, **partial_metrics(entry, journal_spool_root)},
+               durable=unjoined_timeout_error is not None)
         attempted.add(entry['key'])
         # Preserve original attempt keys when roots share one collector batch.
         # A terminal batch event covers both attempts, even when only one produced a result.
         for member in entry.get('members', []):
             record({'event': 'finish', 'key': member['key'], 'status': status, 'exit_code': code,
-                    'batch_key': entry['key'], 'time': time.time()})
+                    **unjoined_fields,
+                    'batch_key': entry['key'], 'time': time.time()},
+                   durable=unjoined_timeout_error is not None)
+        if unjoined_timeout_error is not None:
+            unjoined_timeout_error.recorded_timeout = True
+            raise unjoined_timeout_error
     # Exhausting the attempt list is not successful completion. Preserve failed
     # attempts and their cooldowns, but let callers distinguish them from a
     # queue whose exact outputs (or explicit source-review skips) are closed.
@@ -1397,7 +1423,12 @@ if __name__ == '__main__':
               args.identical_turn_limit, args.neuralese_server, args.drain_file,
               args.journal_spool_root, args.text_neuralese)
     except SharedCollectorUnjoined as error:
-        print(json.dumps({'event':'shared_collector_unjoined','reason':str(error),'finished':False}),file=_sys.stderr,flush=True)
+        recorded_timeout = bool(getattr(error, 'recorded_timeout', False))
+        payload = {'event': 'shared_collector_unjoined', 'reason': str(error), 'finished': recorded_timeout}
+        if recorded_timeout:
+            payload.update({'status': 'timeout', 'resource_limit_reason': 'case_wall_budget',
+                            'unjoined_after_timeout': True})
+        print(json.dumps(payload), file=_sys.stderr, flush=True)
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         os.kill(os.getpid(), signal.SIGTERM)
         raise

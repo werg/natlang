@@ -54,8 +54,12 @@ MARKER_PHRASES = {
 MARKER_DEGENERATE_COSINE = 0.999
 # The trainable rows' learning rate over the factors': AdamW steps every coordinate by about the LR, and an embedding
 # row's coordinates are ~0.02 (norm ~1 over 2048), so at the SFT LR 5e-5 a row needs ~500 consistent steps to move by
-# its own size (a round is ~190); x10 makes that ~50.
+# its own size (a round is ~190); x10 makes that ~50. Applies ONLY to newly-initialized Neuralese role-marker rows.
 ROW_LR_SCALE = 10.0
+# Default LR scale for pretrained token-override rows (<think>, </think>) relative to --lr. Kept decoupled from
+# ROW_LR_SCALE so pretrained special tokens never drift 50x faster than LoRA under negative-only softmax pushes (SFT)
+# or momentum runaway (GRPO); trainers expose --token-override-lr-scale (10.0 opts back into legacy coupled scaling).
+TOKEN_OVERRIDE_LR_SCALE = 1.0
 
 
 def marker_rows_degenerate(rows: torch.Tensor) -> bool:
@@ -199,13 +203,69 @@ class LayerAdapterBundle:
         return LayerAdapterBundle(layer_idx=self.layer_idx, layer_kind=self.layer_kind, **kwargs)
 
 
-@dataclass(frozen=True)
 class TrainableRows:
-    """Trainable FP32 embedding/head rows for the Neuralese marker and token-override ids only."""
-    token_ids: torch.Tensor           # [K] int64
-    rows: torch.Tensor                # [K, hidden_size] FP32 leaf
-    marker_ids: tuple[int, ...] = ()
-    override_ids: tuple[int, ...] = ()
+    """Trainable FP32 embedding/head rows for the Neuralese marker and token-override ids only.
+
+    When both primary (marker) rows and token-override rows are present in a split learner (``Lfm3Learner.from_model``),
+    ``marker_rows`` and ``override_rows`` are separate FP32 leaf tensors so ``build_optimizer`` places them in
+    independent AdamW parameter groups (``row_lr_scale`` vs ``token_override_lr_scale``). ``rows`` returns the unified
+    ``[K, hidden_size]`` tensor in ``token_ids`` order (differentiably concatenated when split, else the single leaf).
+    """
+
+    def __init__(self, token_ids: torch.Tensor, rows: torch.Tensor | None = None, *,
+                 marker_ids: tuple[int, ...] = (), override_ids: tuple[int, ...] = (),
+                 marker_rows: torch.Tensor | None = None, override_rows: torch.Tensor | None = None):
+        self.token_ids = token_ids
+        self.marker_ids = tuple(int(i) for i in marker_ids)
+        self.override_ids = tuple(int(i) for i in override_ids)
+        if marker_rows is not None or override_rows is not None:
+            if rows is not None:
+                raise ValueError('TrainableRows accepts either rows or marker_rows/override_rows, not both')
+            self.marker_rows = marker_rows
+            self.override_rows = override_rows
+        else:
+            if rows is None:
+                raise ValueError('TrainableRows requires rows or marker_rows/override_rows')
+            ids_list = [int(i) for i in token_ids.tolist()]
+            override_set = set(self.override_ids) - set(self.marker_ids)
+            if override_set and ids_list and all(i in override_set for i in ids_list):
+                self.marker_rows = None
+                self.override_rows = rows
+            else:
+                self.marker_rows = rows
+                self.override_rows = None
+
+    @property
+    def is_split(self) -> bool:
+        return self.marker_rows is not None and self.override_rows is not None
+
+    @property
+    def rows(self) -> torch.Tensor:
+        if self.marker_rows is not None and self.override_rows is not None:
+            return torch.cat((self.marker_rows, self.override_rows), dim=0)
+        return self.marker_rows if self.marker_rows is not None else self.override_rows
+
+    def leaf_tensors(self) -> list[torch.Tensor]:
+        return [t for t in (self.marker_rows, self.override_rows) if t is not None]
+
+    def named_leaves(self) -> dict[str, torch.Tensor]:
+        if self.is_split:
+            return {
+                'trainable_rows.marker_rows': self.marker_rows,
+                'trainable_rows.override_rows': self.override_rows,
+            }
+        return {'trainable_rows.rows': self.rows}
+
+    @torch.no_grad()
+    def copy_rows_(self, src: torch.Tensor) -> None:
+        """Copy a unified ``[K, hidden_size]`` tensor into the underlying leaf tensor(s) in place."""
+        if self.is_split:
+            n_marker = int(self.marker_rows.shape[0])
+            self.marker_rows.copy_(src[:n_marker].to(device=self.marker_rows.device, dtype=self.marker_rows.dtype))
+            self.override_rows.copy_(src[n_marker:].to(device=self.override_rows.device, dtype=self.override_rows.dtype))
+        else:
+            leaf = self.rows
+            leaf.copy_(src.to(device=leaf.device, dtype=leaf.dtype))
 
     def detach_clone(self) -> 'TrainableRows':
         return TrainableRows(
@@ -214,6 +274,19 @@ class TrainableRows:
             marker_ids=self.marker_ids,
             override_ids=self.override_ids,
         )
+
+
+def trainable_rows_from_leaves(leaves: dict[str, torch.Tensor]) -> torch.Tensor | None:
+    """Reassemble the unified ``[K, hidden_size]`` trainable rows tensor from a ``named_trainable_tensors()`` dict."""
+    if 'trainable_rows.rows' in leaves:
+        return leaves['trainable_rows.rows']
+    if 'trainable_rows.marker_rows' in leaves and 'trainable_rows.override_rows' in leaves:
+        return torch.cat((leaves['trainable_rows.marker_rows'], leaves['trainable_rows.override_rows']), dim=0)
+    if 'trainable_rows.marker_rows' in leaves:
+        return leaves['trainable_rows.marker_rows']
+    if 'trainable_rows.override_rows' in leaves:
+        return leaves['trainable_rows.override_rows']
+    return None
 
 
 @dataclass(frozen=True)
@@ -379,15 +452,22 @@ class Lfm3Learner:
             kind: Literal['attn', 'conv'] = 'attn' if layer.is_attention_layer else 'conv'
             bundles.append(LayerAdapterBundle(layer_idx=idx, layer_kind=kind, **per_layer[idx]))
         t_rows = None
-        if spec.trainable_rows and len(special_ids):
-            unique_ids = list(dict.fromkeys(int(i) for i in special_ids))
+        ordered_special_ids = tuple(dict.fromkeys(int(i) for i in special_ids))
+        if spec.trainable_rows and len(ordered_special_ids):
+            marker_tuple = tuple(int(i) for i in marker_ids)
+            override_tuple = tuple(int(i) for i in override_ids)
+            override_set = set(override_tuple) - set(marker_tuple)
+            primary_ids = [i for i in ordered_special_ids if i not in override_set]
+            present_override_ids = [i for i in ordered_special_ids if i in override_set]
+            unique_ids = primary_ids + present_override_ids
+            ordered_special_ids = tuple(unique_ids)
             id_tensor = torch.tensor(unique_ids, dtype=torch.long, device=device)
             init_rows = model.model.embed_tokens.weight.detach().index_select(0, id_tensor).float().clone()
             exact = getattr(model, '_natlang_interface_rows', None) or {}
             for index, token in enumerate(unique_ids):
                 if token in exact:
                     init_rows[index] = exact[token].to(device=device)
-            markers = [unique_ids.index(int(i)) for i in marker_ids]
+            markers = [unique_ids.index(int(i)) for i in marker_tuple]
             if marker_init not in ('text-v1', 'none'):
                 raise ValueError(f"marker_init must be 'text-v1' or 'none', got {marker_init!r}")
             if marker_init == 'text-v1' and markers and marker_rows_degenerate(init_rows[markers]):
@@ -399,18 +479,37 @@ class Lfm3Learner:
                     raise ValueError(f'{len(markers)} role-marker ids but marker names {names}')
                 init_rows[markers] = text_marker_rows(model.model.embed_tokens.weight.detach(), tokenizer, names,
                                                       ordinary_stop=min(unique_ids)).to(init_rows.device)
-                model._natlang_marker_init = {'init': 'text-v1', 'markers': dict(zip(names, map(int, marker_ids)))}
-            init_rows.requires_grad_(True)
-            t_rows = TrainableRows(
-                token_ids=id_tensor,
-                rows=init_rows,
-                marker_ids=tuple(int(i) for i in marker_ids),
-                override_ids=tuple(int(i) for i in override_ids),
-            )
+                model._natlang_marker_init = {'init': 'text-v1', 'markers': dict(zip(names, map(int, marker_tuple)))}
+            if primary_ids and present_override_ids:
+                m_rows = init_rows[:len(primary_ids)].detach().clone().requires_grad_(True)
+                o_rows = init_rows[len(primary_ids):].detach().clone().requires_grad_(True)
+                t_rows = TrainableRows(
+                    token_ids=id_tensor,
+                    marker_rows=m_rows,
+                    override_rows=o_rows,
+                    marker_ids=marker_tuple,
+                    override_ids=override_tuple,
+                )
+            elif present_override_ids:
+                o_rows = init_rows.detach().clone().requires_grad_(True)
+                t_rows = TrainableRows(
+                    token_ids=id_tensor,
+                    override_rows=o_rows,
+                    marker_ids=marker_tuple,
+                    override_ids=override_tuple,
+                )
+            else:
+                init_rows.requires_grad_(True)
+                t_rows = TrainableRows(
+                    token_ids=id_tensor,
+                    marker_rows=init_rows,
+                    marker_ids=marker_tuple,
+                    override_ids=override_tuple,
+                )
         learner = cls(model, spec, tuple(bundles), target_map, trainable_rows=t_rows, state=state,
                       base_checkpoint_path=base_checkpoint_path, base_weights_sha256=base_weights_sha256,
                       compile_layers=compile_layers, fp8_base=fp8_base)
-        learner._special_ids = tuple(dict.fromkeys(int(i) for i in special_ids))
+        learner._special_ids = ordered_special_ids
         return learner
 
     @classmethod
@@ -469,7 +568,7 @@ class Lfm3Learner:
                 'names': [n for n in original if n != 'lm_head.weight']}
 
     def named_trainable_tensors(self) -> dict[str, torch.Tensor]:
-        """Deterministic mapping of every FP32 trainable leaf tensor (factors + trainable Neuralese rows)."""
+        """Deterministic mapping of every FP32 trainable leaf tensor (factors + trainable Neuralese/override rows)."""
         out: dict[str, torch.Tensor] = {}
         for param_name in sorted(self.target_map):
             layer_idx, _kind, short_name = self.target_map[param_name]
@@ -477,7 +576,7 @@ class Lfm3Learner:
             out[f'lora_A.{param_name}'] = leaf.a
             out[f'lora_B.{param_name}'] = leaf.b
         if self.trainable_rows is not None:
-            out['trainable_rows.rows'] = self.trainable_rows.rows
+            out.update(self.trainable_rows.named_leaves())
         return out
 
     def trainable_parameters(self) -> list[torch.Tensor]:
@@ -487,7 +586,8 @@ class Lfm3Learner:
     def parameter_summary(self) -> dict:
         """Exact trainable vs frozen parameter counts and resident memory footprint (GiB)."""
         adapter_params = sum(leaf.a.numel() + leaf.b.numel() for b in self.bundles for _, leaf in b.iter_leaves())
-        row_params = self.trainable_rows.rows.numel() if self.trainable_rows is not None else 0
+        row_params = (sum(t.numel() for t in self.trainable_rows.leaf_tensors())
+                      if self.trainable_rows is not None else 0)
         trainable = adapter_params + row_params
         frozen = sum(p.numel() for p in self.model.parameters())
         by_family: dict[str, int] = {}
@@ -512,8 +612,14 @@ class Lfm3Learner:
 
     def build_optimizer(self, lr: float, *, betas=(0.9, 0.95), eps: float = 1e-8,
                         weight_decay: float = 0.0, fused: bool | None = None,
-                        row_lr_scale: float = ROW_LR_SCALE) -> torch.optim.AdamW:
-        """Resident FP32 AdamW strictly over trainable leaves; verifies zero frozen tensors in param groups."""
+                        row_lr_scale: float = ROW_LR_SCALE,
+                        token_override_lr_scale: float = TOKEN_OVERRIDE_LR_SCALE) -> torch.optim.AdamW:
+        """Resident FP32 AdamW strictly over trainable leaves; verifies zero frozen tensors in param groups.
+
+        Places LoRA factors, Neuralese role-marker rows (``row_lr_scale``), and pretrained token-override rows
+        (``token_override_lr_scale``, decoupled from ``row_lr_scale``) in separate parameter groups. Each group
+        carries ``lr_scale`` so schedules set ``group['lr'] = lr * group['lr_scale']``; ``0.0`` freezes that row group.
+        """
         params = self.trainable_parameters()
         if not params:
             raise RuntimeError('Lfm3Learner has no trainable parameters')
@@ -524,17 +630,24 @@ class Lfm3Learner:
         if any(id(p) in frozen_ids for p in params):
             raise RuntimeError('frozen base parameter leaked into trainable optimizer set')
         use_fused = (self.device.type == 'cuda') if fused is None else bool(fused)
-        # Two groups when rows train: the factors, then the rows at ``row_lr_scale`` x the LR. ``lr_scale`` stays
-        # in each group so a schedule sets ``group['lr'] = lr * group['lr_scale']``.
-        rows = [] if self.trainable_rows is None else [self.trainable_rows.rows]
-        factors = [p for p in params if all(p is not r for r in rows)]
-        groups = [{'params': factors, 'weight_decay': float(weight_decay), 'lr': float(lr), 'lr_scale': 1.0}]
-        if rows:
+        row_leaves = [] if self.trainable_rows is None else self.trainable_rows.leaf_tensors()
+        factors = [p for p in params if all(p is not r for r in row_leaves)]
+        groups = [{'name': 'factors', 'params': factors, 'weight_decay': float(weight_decay),
+                   'lr': float(lr), 'lr_scale': 1.0}]
+        if self.trainable_rows is not None and self.trainable_rows.marker_rows is not None:
             scale = float(row_lr_scale)
-            if not math.isfinite(scale) or scale <= 0:
-                raise ValueError(f'row_lr_scale must be positive and finite, got {scale}')
-            groups.append({'params': rows, 'weight_decay': float(weight_decay), 'lr': float(lr) * scale,
-                           'lr_scale': scale})
+            if not math.isfinite(scale) or scale < 0:
+                raise ValueError(f'row_lr_scale must be non-negative and finite, got {scale}')
+            groups.append({'name': 'marker_rows', 'params': [self.trainable_rows.marker_rows],
+                           'weight_decay': 0.0 if scale == 0.0 else float(weight_decay),
+                           'lr': float(lr) * scale, 'lr_scale': scale})
+        if self.trainable_rows is not None and self.trainable_rows.override_rows is not None:
+            o_scale = float(token_override_lr_scale)
+            if not math.isfinite(o_scale) or o_scale < 0:
+                raise ValueError(f'token_override_lr_scale must be non-negative and finite, got {o_scale}')
+            groups.append({'name': 'token_override_rows', 'params': [self.trainable_rows.override_rows],
+                           'weight_decay': 0.0 if o_scale == 0.0 else float(weight_decay),
+                           'lr': float(lr) * o_scale, 'lr_scale': o_scale})
         return torch.optim.AdamW(groups, lr=float(lr), betas=betas, eps=float(eps), fused=use_fused)
 
     def zero_grad(self, *, set_to_none: bool = True) -> None:
@@ -542,7 +655,7 @@ class Lfm3Learner:
             p.grad = None if set_to_none else torch.zeros_like(p)
 
     def family_grad_norms(self) -> dict[str, float]:
-        """Per-projection-family L2 gradient norm (plus trainable_rows) for telemetry."""
+        """Per-projection-family L2 gradient norm (plus trainable_rows / marker_rows / token_override_rows)."""
         sq: dict[str, float] = {}
         for param_name, (layer_idx, _kind, short_name) in self.target_map.items():
             family = '.'.join(param_name.split('.')[3:5])
@@ -553,8 +666,23 @@ class Lfm3Learner:
             if leaf.b.grad is not None:
                 acc += float(leaf.b.grad.detach().float().pow(2).sum().item())
             sq[family] = acc
-        if self.trainable_rows is not None and self.trainable_rows.rows.grad is not None:
-            sq['trainable_rows'] = float(self.trainable_rows.rows.grad.detach().float().pow(2).sum().item())
+        if self.trainable_rows is not None:
+            total_row_sq = 0.0
+            any_row_grad = False
+            if self.trainable_rows.marker_rows is not None and self.trainable_rows.marker_rows.grad is not None:
+                g2 = float(self.trainable_rows.marker_rows.grad.detach().float().pow(2).sum().item())
+                total_row_sq += g2
+                any_row_grad = True
+                if self.trainable_rows.is_split:
+                    sq['marker_rows'] = g2
+            if self.trainable_rows.override_rows is not None and self.trainable_rows.override_rows.grad is not None:
+                g2 = float(self.trainable_rows.override_rows.grad.detach().float().pow(2).sum().item())
+                total_row_sq += g2
+                any_row_grad = True
+                if self.trainable_rows.is_split:
+                    sq['token_override_rows'] = g2
+            if any_row_grad:
+                sq['trainable_rows'] = total_row_sq
         return {k: round(math.sqrt(v), 6) for k, v in sorted(sq.items())}
 
     def snapshot_reference(self) -> tuple[tuple[LayerAdapterBundle, ...], TrainableRows | None]:
@@ -603,7 +731,12 @@ class Lfm3Learner:
             'base_weights_sha256': base_sha256 if base_sha256 is not None else self.base_weights_sha256,
             'adapter_spec': self.spec.to_dict(),
         }).encode('utf-8'))
-        for name, tensor in sorted(self.named_trainable_tensors().items()):
+        named = self.named_trainable_tensors()
+        canonical = {k: v for k, v in named.items() if not k.startswith('trainable_rows.')}
+        unified_rows = trainable_rows_from_leaves(named)
+        if unified_rows is not None:
+            canonical['trainable_rows.rows'] = unified_rows
+        for name, tensor in sorted(canonical.items()):
             _tensor_digest(h, name, tensor)
         return h.hexdigest()
 

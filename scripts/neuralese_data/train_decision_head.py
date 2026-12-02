@@ -876,6 +876,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--train-jsonl', required=True, help='Verified decision rows JSONL')
     p.add_argument('--cal-jsonl', default=None, help='Held-out calibration JSONL (optional; else split from train)')
     p.add_argument('--cal-fraction', type=float, default=0.15, help='Calibration holdout fraction when --cal-jsonl omitted')
+    p.add_argument('--row-level-cal-split', action='store_true', default=False,
+                   help='Opt-out: split individual rows instead of keeping tasks and source groups disjoint across train/cal')
     p.add_argument('--out-dir', required=True, help='Output directory for LoRA weights and decision_head.json')
     p.add_argument('--lora-rank', type=int, default=16, help='Decision Head LoRA rank (default 16)')
     p.add_argument('--lora-alpha', type=float, default=None, help='Decision Head LoRA alpha (default = rank)')
@@ -1017,6 +1019,132 @@ def export_decision_lora_formats(
     return result
 
 
+def _row_group_tokens(row: Mapping[str, Any], idx: int) -> list[str]:
+    """Extract task/source-group identity tokens so forks from the same task or group stay together across splits."""
+    tokens: list[str] = []
+    meta = row.get('meta') if isinstance(row.get('meta'), Mapping) else {}
+    curriculum = row.get('curriculum') if isinstance(row.get('curriculum'), Mapping) else {}
+    meta_curr = meta.get('curriculum') if isinstance(meta.get('curriculum'), Mapping) else {}
+
+    for container in (row, meta):
+        for key in ('task_id', 'parent_task_id', 'base_task_id', 'episode_key', 'fork_group', 'split_group', 'group_id'):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                tokens.append(f'{key}:{val.strip()}')
+        for key in ('source_groups', 'source_ids'):
+            vals = container.get(key)
+            if isinstance(vals, (list, tuple, set)):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        tokens.append(f'{key}:{item.strip()}')
+            elif isinstance(vals, str) and vals.strip():
+                tokens.append(f'{key}:{vals.strip()}')
+    for curr in (curriculum, meta_curr):
+        sg = curr.get('split_group')
+        if isinstance(sg, str) and sg.strip():
+            tokens.append(f'split_group:{sg.strip()}')
+
+    if not tokens:
+        rid = row.get('id')
+        if isinstance(rid, str) and rid.strip():
+            # Strip fork/call suffixes such as ":fork-3" or "#call-2" when explicit task_id is absent.
+            base_id = rid.strip().split('#', 1)[0].split('::', 1)[0]
+            tokens.append(f'id:{base_id}')
+        else:
+            tokens.append(f'row:{idx}')
+    return tokens
+
+
+def split_train_cal_rows(
+    all_rows: Sequence[dict[str, Any]],
+    cal_fraction: float,
+    rng: random.Random,
+    *,
+    row_level: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Split rows into ``(train_rows, cal_rows, info)``.
+
+    By default (`row_level=False`), builds connected components over shared ``task_id`` / ``source_groups`` /
+    ``split_group`` / ``episode_key`` tokens via Union-Find so forks from the same task or source group never
+    straddle train and calibration.
+    """
+    n = len(all_rows)
+    if n < 2:
+        raise ValueError('not enough rows for calibration split')
+    target_cal = max(1, int(round(n * float(cal_fraction))))
+    if row_level:
+        shuffled = list(all_rows)
+        rng.shuffle(shuffled)
+        cal_rows = shuffled[:target_cal]
+        train_rows = shuffled[target_cal:]
+        if not train_rows or not cal_rows:
+            raise ValueError('not enough rows after calibration split')
+        return train_rows, cal_rows, {
+            'mode': 'row_level',
+            'total_rows': n,
+            'train_rows': len(train_rows),
+            'cal_rows': len(cal_rows),
+        }
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    token_owner: dict[str, int] = {}
+    for idx, row in enumerate(all_rows):
+        for tok in _row_group_tokens(row, idx):
+            prev = token_owner.get(tok)
+            if prev is None:
+                token_owner[tok] = idx
+            else:
+                union(prev, idx)
+
+    comp_map: dict[int, list[int]] = {}
+    for idx in range(n):
+        comp_map.setdefault(find(idx), []).append(idx)
+    components = list(comp_map.values())
+    if len(components) < 2:
+        raise ValueError(
+            'group-disjoint calibration split requires >=2 distinct task/source groups '
+            '(pass --cal-jsonl or --row-level-cal-split to opt out)'
+        )
+
+    rng.shuffle(components)
+    cal_indices: list[int] = []
+    train_indices: list[int] = []
+    cal_groups = 0
+    for comp_idx, comp in enumerate(components):
+        remaining_groups = len(components) - comp_idx - 1
+        if len(cal_indices) < target_cal and (len(train_indices) > 0 or remaining_groups >= 1):
+            cal_indices.extend(comp)
+            cal_groups += 1
+        else:
+            train_indices.extend(comp)
+    if not train_indices or not cal_indices:
+        raise ValueError('not enough groups after group-disjoint calibration split')
+
+    train_rows = [all_rows[i] for i in train_indices]
+    cal_rows = [all_rows[i] for i in cal_indices]
+    return train_rows, cal_rows, {
+        'mode': 'group_disjoint',
+        'total_rows': n,
+        'total_groups': len(components),
+        'train_groups': len(components) - cal_groups,
+        'cal_groups': cal_groups,
+        'train_rows': len(train_rows),
+        'cal_rows': len(cal_rows),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     arg_list = list(sys.argv[1:] if argv is None else argv)
     if arg_list and arg_list[0] == 'distill-labels':
@@ -1034,14 +1162,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.cal_jsonl:
         train_rows = all_rows
         cal_rows = _load_decision_rows(args.cal_jsonl)
+        cal_split_info = {
+            'mode': 'explicit_cal_jsonl',
+            'train_rows': len(train_rows),
+            'cal_rows': len(cal_rows),
+        }
     else:
-        shuffled = list(all_rows)
-        rng.shuffle(shuffled)
-        n_cal = max(1, int(round(len(shuffled) * float(args.cal_fraction))))
-        cal_rows = shuffled[:n_cal]
-        train_rows = shuffled[n_cal:]
-        if not train_rows:
-            raise ValueError('not enough rows after calibration split')
+        train_rows, cal_rows, cal_split_info = split_train_cal_rows(
+            all_rows,
+            float(args.cal_fraction),
+            rng,
+            row_level=bool(getattr(args, 'row_level_cal_split', False)),
+        )
+    print(json.dumps({'event': 'decision_head_cal_split', **cal_split_info}), flush=True)
 
     from safetensors.torch import save_file
     from transformers import AutoTokenizer

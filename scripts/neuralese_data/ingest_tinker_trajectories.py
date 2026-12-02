@@ -69,6 +69,36 @@ _TEACHER_TEXT_SUFFIX_RE = re.compile(
     re.DOTALL,
 )
 
+# Foreign Inkling / Tinker special control tokens that occasionally leak into plain-text assistant targets or
+# messages when Tinker decoding strips or mis-parses frame boundaries. Rejecting any turn containing these tokens
+# prevents LFM3 from training on raw foreign chat-template markers at weight=1.0 (--allow-foreign-control-tokens opts out).
+FOREIGN_CONTROL_TOKEN_RE = re.compile(
+    r'<\|(?:'
+    r'message_(?:model|user|system|tool)'
+    r'|content_(?:invoke_tool_json|model_end_sampling|tool_result|reasoning|thinking|text)'
+    r'|end_message'
+    r')\|>'
+)
+
+
+def find_foreign_control_token(obj: Any) -> str | None:
+    """Return the first leaked Inkling/Tinker control token string found recursively inside ``obj``, else ``None``."""
+    if isinstance(obj, str):
+        m = FOREIGN_CONTROL_TOKEN_RE.search(obj)
+        return m.group(0) if m else None
+    if isinstance(obj, Mapping):
+        for val in obj.values():
+            found = find_foreign_control_token(val)
+            if found is not None:
+                return found
+        return None
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            found = find_foreign_control_token(item)
+            if found is not None:
+                return found
+    return None
+
 
 def strip_teacher_text_collection_prompt(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Strip ts-host's collection-only ``Explicit teacher text-Neuralese transport`` suffix from system messages."""
@@ -538,6 +568,7 @@ def render_episode_chains(
     episode_weight: float,
     decision_objective: bool = True,
     filter_partial_error_turns: bool = True,
+    allow_foreign_control_tokens: bool = False,
     max_seq_len: int = 16384,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Render one normalized Inkling episode into ``exp0_sft`` chains with strict teacher-reasoning masking.
@@ -555,6 +586,7 @@ def render_episode_chains(
         'turns_empty_reply': 0,
         'turns_partial_error_filtered': 0,
         'turns_teacher_text_stub_skipped': 0,
+        'turns_foreign_control_tokens_skipped': 0,
         'turns_zero_target_mass': 0,
         'turns_render_error': 0,
         'turns_reasoning_masked': 0,
@@ -583,6 +615,11 @@ def render_episode_chains(
         clean_messages = strip_teacher_text_collection_prompt(turn.get('messages') or [])
         if sft_sources._has_teacher_text_pollution(clean_messages, target) is not None:
             stats['turns_teacher_text_stub_skipped'] += 1
+            continue
+        if not allow_foreign_control_tokens and (
+            find_foreign_control_token(target) is not None or find_foreign_control_token(clean_messages) is not None
+        ):
+            stats['turns_foreign_control_tokens_skipped'] += 1
             continue
         try:
             rendered = sft_sources.render_call(
@@ -788,13 +825,29 @@ def split_train_val_chains(
     return train_out, val_out
 
 
-def write_sft_episodes_zst(path: str | Path, episodes: Sequence[Mapping[str, Any]]) -> int:
+def write_sft_episodes_zst(
+    path: str | Path,
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    allow_foreign_control_tokens: bool = False,
+) -> int:
     """Write admitted Inkling episodes in ``sft_sources.py`` episode schema for downstream ``filled_reasoning.py``."""
     import sft_sources
 
     writer = sft_sources.ZstdWriter(path)
     written = 0
     for ep in episodes:
+        raw_turns = ep.get('turns') or ()
+        if allow_foreign_control_tokens:
+            clean_turns = list(raw_turns)
+        else:
+            clean_turns = [
+                t for t in raw_turns
+                if find_foreign_control_token(t.get('target') or {}) is None
+                and find_foreign_control_token(strip_teacher_text_collection_prompt(t.get('messages') or [])) is None
+            ]
+        if not clean_turns:
+            continue
         row = {
             'key': ep['key'],
             'source': 'teacher',
@@ -810,7 +863,7 @@ def write_sft_episodes_zst(path: str | Path, episodes: Sequence[Mapping[str, Any
             'episode_weight': float(ep.get('episode_weight') or 1.0),
             'task': ep.get('task'),
             'root_mode': 'student',
-            'turns': [sft_sources.semantic_turn(t, False) for t in ep.get('turns') or ()],
+            'turns': [sft_sources.semantic_turn(t, False) for t in clean_turns],
             'execution_graph_events': 0,
         }
         writer.write(row)
@@ -839,6 +892,7 @@ def ingest_tinker_trajectories(
     partial_weight_scale: float = 0.35,
     allow_truncated_success: bool = False,
     filter_partial_error_turns: bool = True,
+    allow_foreign_control_tokens: bool = False,
     max_per_task: int = 4,
     max_partial_per_task: int = 2,
     max_seq_len: int = 16384,
@@ -847,6 +901,7 @@ def ingest_tinker_trajectories(
     val_fraction: float = 0.0,
     seed: int = 20261201,
     write_sft_episodes: bool = False,
+    register: bool = True,
     dry_run: bool = False,
     renderer: Any | None = None,
 ) -> dict[str, Any]:
@@ -958,6 +1013,11 @@ def ingest_tinker_trajectories(
     reasoning_turns_raw = sum(
         1 for ep in selected_episodes for t in ep['turns'] if _has_reasoning_text(t.get('target') or {})
     )
+    foreign_control_turns_raw = sum(
+        1 for ep in selected_episodes for t in ep['turns']
+        if find_foreign_control_token(t.get('target') or {}) is not None
+        or find_foreign_control_token(strip_teacher_text_collection_prompt(t.get('messages') or [])) is not None
+    )
 
     # 3. Render with LFM3 tokenizer (if provided or not dry-run).
     token_stats: dict[str, Any] = collections.Counter()
@@ -975,6 +1035,7 @@ def ingest_tinker_trajectories(
                 episode_weight=ep['episode_weight'],
                 decision_objective=decision_objective,
                 filter_partial_error_turns=filter_partial_error_turns,
+                allow_foreign_control_tokens=allow_foreign_control_tokens,
                 max_seq_len=max_seq_len,
             )
             all_chains.extend(chains)
@@ -1006,6 +1067,7 @@ def ingest_tinker_trajectories(
             'partial_weight_scale': float(partial_weight_scale),
             'allow_truncated_success': bool(allow_truncated_success),
             'filter_partial_error_turns': bool(filter_partial_error_turns),
+            'allow_foreign_control_tokens': bool(allow_foreign_control_tokens),
             'max_per_task': int(max_per_task),
             'max_partial_per_task': int(max_partial_per_task),
             'max_seq_len': int(max_seq_len),
@@ -1022,6 +1084,12 @@ def ingest_tinker_trajectories(
             'partial': unique_tasks_partial,
         },
         'raw_reasoning_turns_in_selected': reasoning_turns_raw,
+        'raw_foreign_control_token_turns_in_selected': foreign_control_turns_raw,
+        'turns_foreign_control_tokens_skipped': int(
+            token_stats.get('turns_foreign_control_tokens_skipped', 0)
+            if renderer is not None
+            else (0 if allow_foreign_control_tokens else foreign_control_turns_raw)
+        ),
         'tokenized': {
             'enabled': renderer is not None,
             'chains_total': len(all_chains),
@@ -1060,12 +1128,33 @@ def ingest_tinker_trajectories(
             outputs['val_chains'] = str(out / 'val-inkling.pkl')
         if write_sft_episodes:
             ep_path = out / 'episodes.jsonl.zst'
-            write_sft_episodes_zst(ep_path, selected_episodes)
+            write_sft_episodes_zst(
+                ep_path, selected_episodes, allow_foreign_control_tokens=allow_foreign_control_tokens,
+            )
             outputs['episodes'] = str(ep_path)
         manifest['outputs'] = outputs
         m_tmp = out / 'manifest.json.partial'
         m_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         os.replace(m_tmp, out / 'manifest.json')
+        if register:
+            from natlang_neuralese.common import data_registry
+            include_files = [
+                name for name in ('chains.pkl', 'val-inkling.pkl', 'episodes.jsonl.zst', 'manifest.json')
+                if (out / name).is_file()
+            ]
+            ds_id = data_registry.dataset_id(out, 'inkling-distill')
+            rec = data_registry.record_dataset(
+                ds_id,
+                out,
+                kind='chains',
+                include=include_files,
+                rows=len(train_chains),
+                format=f'{SCHEMA_CHAINS}: chains.pkl + manifest.json (Inkling teacher distillation)',
+                inputs=[str(p) for p in (*recorded, *teacher_pools)],
+                license='project-generated (Inkling teacher rollouts)',
+                note=f'ingest_tinker_trajectories ({len(train_chains)} train chains, {len(val_chains)} val chains)',
+            )
+            manifest['registry'] = {'id': rec.get('id', ds_id), 'manifest_sha256': rec.get('manifest_sha256')}
 
     return manifest
 
@@ -1102,6 +1191,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Admit task_success episodes that hit a turn truncation flag (default: off)')
     p.add_argument('--filter-partial-error-turns', action=argparse.BooleanOptionalAction, default=True,
                    help='Filter out tool-call turns whose tool result was a runtime error on partial trajectories (default: on)')
+    p.add_argument('--allow-foreign-control-tokens', action='store_true', default=False,
+                   help='Allow turns whose target or messages contain leaked Inkling/Tinker control tokens such as '
+                        '<|message_model|> or <|content_invoke_tool_json|> (default: reject and count as '
+                        'turns_foreign_control_tokens_skipped)')
     p.add_argument('--max-per-task', type=int, default=4,
                    help='Maximum passing episodes kept per task (0 = unlimited; default: 4)')
     p.add_argument('--max-partial-per-task', type=int, default=2,
@@ -1117,6 +1210,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--seed', type=int, default=20261201)
     p.add_argument('--write-sft-episodes', action='store_true', default=False,
                    help='Also write DIR/episodes.jsonl.zst for filled_reasoning.py')
+    p.add_argument('--register', action=argparse.BooleanOptionalAction, default=True,
+                   help='Record output corpus in the training-data registry automatically (default: on; --no-register opts out)')
     p.add_argument('--dry-run', action='store_true', default=False,
                    help='Compute full audit/token stats without writing output files')
     return p
@@ -1140,6 +1235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         partial_weight_scale=args.partial_weight_scale,
         allow_truncated_success=args.allow_truncated_success,
         filter_partial_error_turns=args.filter_partial_error_turns,
+        allow_foreign_control_tokens=args.allow_foreign_control_tokens,
         max_per_task=args.max_per_task,
         max_partial_per_task=args.max_partial_per_task,
         max_seq_len=args.max_seq_len,
@@ -1148,6 +1244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         val_fraction=args.val_fraction,
         seed=args.seed,
         write_sft_episodes=args.write_sft_episodes,
+        register=args.register,
         dry_run=args.dry_run,
     )
     print(json.dumps(manifest, indent=2, sort_keys=True))
