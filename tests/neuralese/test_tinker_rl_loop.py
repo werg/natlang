@@ -26,6 +26,31 @@ class _FakeFuture:
         return self._value
 
 
+def test_publish_tinker_recovery_pointer_before_pruning(tmp_path, monkeypatch):
+    path = tmp_path / 'latest.json'
+    samplers = ['sampler-1', 'sampler-2']
+    states = ['state-1', 'state-2']
+    metadata = {'step': 5, 'loop_step': 7, 'sampler_path': samplers[-1], 'state_path': states[-1]}
+    deleted = []
+
+    def delete(old):
+        assert json.loads(path.read_text()) == metadata
+        deleted.append(old)
+
+    def fail(*args):
+        raise OSError('recovery pointer write failed')
+
+    rest = SimpleNamespace(delete_checkpoint_from_tinker_path=delete)
+    with monkeypatch.context() as m:
+        m.setattr(tn, 'write_json_durable', fail)
+        with pytest.raises(OSError, match='write failed'):
+            trl._publish_recovery_pointer(path, metadata, rest, samplers, states, 1)
+    assert not deleted
+    trl._publish_recovery_pointer(path, metadata, rest, samplers, states, 0)
+    assert deleted == ['sampler-1', 'state-1']
+    assert samplers == ['sampler-2'] and states == ['state-2']
+
+
 def test_tinker_sampling_proxy_roundtrip_tool_call_and_exact_logprobs():
     from tml_renderers import chat as tr_chat, tinker as tr_tinker
     from tml_renderers.renderers import Inkling2

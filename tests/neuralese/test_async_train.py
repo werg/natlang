@@ -462,6 +462,32 @@ def test_rollback_returns_to_the_reference_and_previous_is_never_the_rejected_po
     assert ctrl.state['reference_policy']['sha256'] == _policy(2)[1]
 
 
+def test_applied_verdict_leaves_retryable_promotion_until_profiles_refresh(tmp_path, monkeypatch):
+    import expert_iteration as ei
+    state_path = tmp_path / 'state.json'
+    start, start_sha = _policy(0)
+    checkpoint, sha = _policy(1)
+    ctrl = ei.PhaseController.initialize(state_path, start_checkpoint=start, start_sha=start_sha, held_every=1)
+    ctrl.record_round_published('r1', checkpoint, sha, base_sha256=start_sha)
+    record = {'verdict': 'success', 'adopt': True, 'checkpoint': checkpoint, 'sha256': sha, 'vs_start': {'delta': .05}}
+    ctrl.record_verdict(record)
+    driver = SimpleNamespace(controller=ei.PhaseController(state_path), c=None, a=SimpleNamespace(name='test'))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('profile refresh interrupted')
+
+    monkeypatch.setattr(ei, 'promote_policy', fail)
+    with pytest.raises(RuntimeError, match='profile refresh interrupted'):
+        ei.AsyncRoundDriver.finish_pending_promotion(driver)
+    driver.controller = ei.PhaseController(state_path)
+    assert driver.controller.record_verdict(record)['action'] == 'already applied'
+    promoted = []
+    monkeypatch.setattr(ei, 'promote_policy', lambda _runner, ckpt, digest, **kw: promoted.append((ckpt, digest)))
+    ei.AsyncRoundDriver.finish_pending_promotion(driver)
+    assert promoted == [(checkpoint, sha)]
+    assert 'pending_promotion' not in ei.PhaseController(state_path).state
+
+
 def test_an_unmeasured_start_is_judged_against_the_given_reference_and_rolls_back_to_it(tmp_path):
     """--reference: a start from speculative cycles (sft-v9 on sft-v7's verdict) measures against the last adopted
     policy, and a neutral rollback returns to that policy, not to the unmeasured start."""
@@ -2738,6 +2764,8 @@ def test_no_remote_collector_starts_on_the_session_a_rounds_sft_holds_even_after
     failed. The round's ``colab-placement.json`` (while its profile is colab and no factors exist) keeps the session
     off every start path; the start, the rebind and the standing check all skip it."""
     ei, d = _driver(tmp_path, monkeypatch, argv=['--rebind-actor', 'colab-g4@http://127.0.0.1:8570=64'])
+    import pop_rl_actor
+    monkeypatch.setattr(pop_rl_actor, 'forward_port', lambda *args: None)
     cur = d.controller.current
     rid = d.controller.begin_round(cur['sha256'])
     rd = d.round_dir(rid)

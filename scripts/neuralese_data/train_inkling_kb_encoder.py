@@ -54,7 +54,7 @@ from score_decision_teacher import (  # noqa: E402
 from tinker_natlang import (  # noqa: E402
     TINKER_OAI_BASE_URL,
     _git_commit,
-    _prune_old_checkpoints,
+    _publish_recovery_pointer,
     iter_jsonl_rows,
     iter_shuffled_rows,
     load_held_exclusions,
@@ -564,8 +564,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             stp = tc.save_state(f'kbenc-state-{step:06d}').result().path
             saved_samplers.append(sp)
             saved_states.append(stp)
-            _prune_old_checkpoints(rc, saved_samplers, int(args.keep_checkpoints))
-            _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
             save_payload: dict[str, Any] = {
                 'step': step,
                 'steering_config': steer_cfg.__dict__,
@@ -579,15 +577,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 save_payload['config'] = site_cfg.to_dict()
                 if basis_module is not None:
                     save_payload['basis'] = basis_module.state_dict()
-            torch.save(save_payload, work / f'codebook-step-{step:06d}.pt')
-            latest_path.write_text(json.dumps({
+            codebook_path = work / f'codebook-step-{step:06d}.pt'
+            tmp = codebook_path.with_suffix('.pt.tmp')
+            with tmp.open('wb') as handle:
+                torch.save(save_payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp.replace(codebook_path)
+            _publish_recovery_pointer(latest_path, {
                 'mode': 'inkling_kb_encoder',
                 'step': step,
                 'sampler_path': sp,
                 'state_path': stp,
+                'codebook_path': str(codebook_path),
                 'oai_base_url': TINKER_OAI_BASE_URL,
                 'commit': _git_commit(),
-            }, indent=2, sort_keys=True), encoding='utf-8')
+            }, rc, saved_samplers, saved_states, args.keep_checkpoints)
             rec_log['sampler_path'] = sp
             rec_log['state_path'] = stp
 

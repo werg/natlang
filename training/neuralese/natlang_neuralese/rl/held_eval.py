@@ -466,6 +466,26 @@ def policy_directory(out, policy_id):
     return directory_of(out) / (f'policy-{checkpoint[:16]}' + (f'-{adapters[:16]}' if adapters else ''))
 
 
+def _verified_cases(manifest, pinned):
+    cases = pinned['cases']
+    path = Path(manifest).resolve().parent / cases['path']
+    actual = _sha256(path)
+    if actual != cases['sha256']:
+        raise ValueError(f'held cases changed since the manifest was pinned: {path}')
+    return path, actual
+
+
+def _verify_run_cases(spec):
+    if spec.get('manifest'):
+        manifest_path = Path(spec['manifest'])
+        manifest_bytes = manifest_path.read_bytes()
+        if hashlib.sha256(manifest_bytes).hexdigest() != spec['manifest_sha256']:
+            raise ValueError(f'held manifest changed since the run was prepared: {manifest_path}')
+        path, digest = _verified_cases(manifest_path, json.loads(manifest_bytes))
+        if path.resolve() != Path(spec['cases']).resolve() or spec.get('cases_sha256', digest) != digest:
+            raise ValueError(f'held queue cases differ from the pinned manifest: {path}')
+
+
 def _entries(spec):
     """The sealed, sample-major queue (a partly finished run stays balanced) bound to the held cases and the policy."""
     from types import SimpleNamespace
@@ -748,10 +768,12 @@ def run(directory):
     ``result.json``. SIGTERM stops the collectors and still writes the (partial) result."""
     directory = Path(directory)
     spec = json.loads((directory / 'run.json').read_text())
+    _verify_run_cases(spec)
     started = time.time()
     queue = directory / 'sealed-queue.jsonl'
     if not queue.exists():
         entries = _entries(spec)
+        _verify_run_cases(spec)
         queue.write_text(''.join(json.dumps(entry, sort_keys=True) + '\n' for entry in entries))
     entries = list(read_jsonl(queue))
     from ..common.sampling import rl_sampling_controls
@@ -819,6 +841,7 @@ def finalize(directory, spec, started, *, complete):
     elapsed = round(time.time() - started, 1)
     result = {'schema': RESULT_SCHEMA, 'policy_id': spec['policy_id'], 'round': spec.get('round'),
               'manifest_sha256': spec['manifest_sha256'], 'series': spec['series'], 'code': spec['code'],
+              **({'cases_sha256': spec['cases_sha256']} if 'cases_sha256' in spec else {}),
               'endpoint': spec['endpoint'], 'actor': spec.get('actor'), 'engine': spec.get('engine'), 'tasks': spec['tasks'], 'samples_per_task': spec['samples'],
               'seed_base': spec.get('seed_base', SEED_BASE), 'case_seconds': spec.get('case_seconds'),
               'max_model_requests': spec.get('max_model_requests'), 'max_turns': spec.get('max_turns'),
@@ -959,7 +982,8 @@ def merge(parts):
     different engines are allowed: the result's ``engine`` lists them per sample range (``engine_parts``), and ``compare``
     pairs it only with a result of the same engine mix, where each task sees the same engines in both arms."""
     first = parts[0]
-    same = ('policy_id', 'manifest_sha256', 'tasks', 'case_seconds', 'context_tokens', 'sampling')
+    same = ('policy_id', 'manifest_sha256', 'cases_sha256', 'tasks', 'case_seconds',
+            'max_model_requests', 'max_turns', 'context_tokens', 'sampling')
     offset, samples, engines = 0, [], []
     for part in parts:
         for key in same:
@@ -1172,6 +1196,9 @@ def compare(first, second, *, resamples=2000, trained_families=None, ignore_ids=
     laws = [result.get('sampling', LEGACY_SAMPLING) for result in (first, second)]
     if laws[0] != laws[1]:
         raise ValueError(f'results sampled under different laws are not paired: {laws[0]} vs {laws[1]}')
+    seeds = [result.get('seed_base', SEED_BASE) for result in (first, second)]
+    if seeds[0] != seeds[1]:
+        raise ValueError(f'results with different seed bases are not paired: {seeds[0]} vs {seeds[1]}')
     engines = result_engine(first), result_engine(second)
     series_differences, engine_differences = pairing_differences(first, second)
     def pairing_engine(engine):   # a merged result's engine mix: per sample range
@@ -1199,9 +1226,11 @@ def compare(first, second, *, resamples=2000, trained_families=None, ignore_ids=
     warnings = []
     if first.get('manifest_sha256') != second.get('manifest_sha256'):
         warnings.append(f"different held manifests ({str(first.get('manifest_sha256'))[:12]} vs {str(second.get('manifest_sha256'))[:12]})")
-    for budget_key in ('max_model_requests', 'max_turns'):
+    for budget_key in ('case_seconds', 'max_model_requests', 'max_turns', 'cases_sha256'):
         a_val, b_val = first.get(budget_key), second.get(budget_key)
-        if a_val is not None and b_val is not None and a_val != b_val:
+        if a_val != b_val:
+            if strict_series or (budget_key == 'cases_sha256' and None not in (a_val, b_val)):
+                raise ValueError(f'results with different {budget_key} are not paired: {a_val} vs {b_val}')
             warnings.append(f'different {budget_key} ({a_val} vs {b_val})')
     if cross_host:
         warnings.append(f'different engine hosts ({hosts[0]} and {hosts[1]})')
@@ -1219,6 +1248,8 @@ def compare(first, second, *, resamples=2000, trained_families=None, ignore_ids=
             warnings.append(f'{name} result resumed on another series ({result["series"].get("key")} -> {resumed.get("key")})')
         resumed_commit = (result.get('resumed_code') or {}).get('git_commit')
         if resumed_commit and resumed_commit != (result.get('code') or {}).get('git_commit'):
+            if strict_series:
+                raise ValueError(f'the {name} result resumed on another commit (--strict-series)')
             warnings.append(f'{name} result resumed on another commit ({str((result.get("code") or {}).get("git_commit"))[:12]}'
                             f' -> {resumed_commit[:12]})')
     incomplete = [name for name, result in (('first', first), ('second', second)) if not result.get('complete')]
@@ -1501,11 +1532,14 @@ def _measure(out, manifest, endpoints, policy_id, *, samples=4, seed_base=SEED_B
     if len(engines_seen) > 1 and not allow_other_engine:
         raise ValueError('multi-endpoint measurement endpoints attest different engines: '
                          + json.dumps({u: e for u, _, e in infos}))
-    pinned = json.loads(manifest.read_text())
+    manifest_bytes = manifest.read_bytes()
+    pinned = json.loads(manifest_bytes)
+    cases_path, cases_sha256 = _verified_cases(manifest, pinned)
     repo = repository_root()
     spec = {'policy_id': policy_id, 'label': label, 'endpoint': endpoints[0][0], 'endpoints': [list(e) for e in endpoints],
             'dir': str(out.resolve()), 'manifest': str(manifest.resolve()),
-            'cases': str(manifest.resolve().parent / pinned['cases']['path']), 'manifest_sha256': _sha256(manifest),
+            'cases': str(cases_path), 'cases_sha256': cases_sha256,
+            'manifest_sha256': hashlib.sha256(manifest_bytes).hexdigest(),
             'tasks': len(pinned['tasks']), 'samples': samples, 'seed_base': seed_base, 'workers': sum(n for _, n in endpoints),
             'case_seconds': case_seconds, 'max_model_requests': max_model_requests, 'max_turns': max_turns,
             'context_tokens': context_tokens, 'runtime': str(repo / 'ts-host'), 'repo': str(repo),
@@ -1550,6 +1584,8 @@ def _measure(out, manifest, endpoints, policy_id, *, samples=4, seed_base=SEED_B
             log(json.dumps({'event': 'held eval warning', 'warning': 'resuming on a different scoring/runtime series',
                             'previous_series': (previous.get('series') or {}).get('key'),
                             'resumed_series': resumed_series.get('key')}))
+        if previous.get('cases_sha256', cases_sha256) != cases_sha256:
+            raise ValueError(f'{out} holds a run measured with different held cases')
         spec = {**previous, 'endpoint': spec['endpoint'], 'endpoints': spec['endpoints'], 'workers': spec['workers'],
                 'dispatch': spec['dispatch'], 'repo': spec['repo'], 'runtime': spec['runtime'],
                 'resumed_code': spec['code'],

@@ -2677,13 +2677,16 @@ class Cycle:
         path = self.dir / 'stages' / 'held.done'
         return path.exists() and bool(json.loads(path.read_text()).get('deferred'))
 
-    def compare(self, a, b, out):
+    def compare(self, a, b, out, *, strict=True):
+        # Measurements stay pinned. The driver owns the acceptance rules for their receipts.
+        compare_env = {**self.held_env, 'PYTHONPATH': f'{REPO}/training/neuralese:{REPO}'}
         done = subprocess.run([PY, '-m', 'natlang_neuralese.rl.held_eval', 'compare', str(a / 'result.json'),
-                               str(b / 'result.json'), '--out', str(out)], env=self.held_env,
+                               str(b / 'result.json'), '--out', str(out), *(['--strict-series'] if strict else ())],
+                              env=compare_env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if done.returncode:
             err = (done.stderr or '').strip()
-            if 'are not paired' in err or 'are different held' in err:
+            if 'are not paired' in err or 'are different held' in err or '(--strict-series)' in err:
                 raise HeldPairRefused(err.splitlines()[-1][:600])
             raise subprocess.CalledProcessError(done.returncode, done.args, stderr=err)
         return json.loads(out.read_text())
@@ -2703,12 +2706,26 @@ class Cycle:
             train_start = reference['checkpoint']
         base, start, candidate = self.held / 'base', self.held / ('base' if train_start == BASE_CKPT else 'start'), \
             self.held / 'candidate'
-        vs_start = self.compare(start, candidate, self.dir / 'compare-vs-start.json')
+        try:
+            vs_start = self.compare(start, candidate, self.dir / 'compare-vs-start.json')
+        except HeldPairRefused:
+            for path, checkpoint in ((start, train_start), (candidate, candidate_ckpt)):
+                self.set_held_aside(path, 'unpaired')
+                self.measure_held(path.name, checkpoint, reuse=False)
+            vs_start = self.compare(start, candidate, self.dir / 'compare-vs-start.json')
         base_series = 'same'
         if not (base / 'result.json').exists():     # not measured on this pin (--held-base): the latest other series
             base, base_series = latest_base(OPS.glob('ei/*/held/base/result.json'), self.a.held_samples,
                                             self.held_host), 'other'
-        vs_base = self.compare(base, candidate, self.dir / 'compare-vs-base.json') if base else None
+        vs_base = None
+        if base:
+            try:
+                vs_base = self.compare(base, candidate, self.dir / 'compare-vs-base.json', strict=base_series == 'same')
+            except HeldPairRefused:
+                if base_series == 'same':
+                    self.set_held_aside(base, 'unpaired')
+                    self.measure_held('base', BASE_CKPT, reuse=False)
+                    vs_base = self.compare(base, candidate, self.dir / 'compare-vs-base.json')
         d, p = vs_start['primary']['delta'], vs_start['primary']['permutation_p']
         ran_out = vs_start.get('ran_out_rate_delta') or 0
         verdict, adopt = judge(vs_start, self.a.success_pts, self.a.fail_pts)
@@ -2723,7 +2740,7 @@ class Cycle:
         if verdict == 'failure':      # a regression is a bug until shown otherwise: the supervisor opens the hunt
             result['debug'] = f'regression vs {reference["checkpoint"]}: hunt it (AGENTS.md "degradation means bug")'
         (self.dir / 'verdict.json').write_text(json.dumps(result, indent=1) + '\n')
-        if verdict == 'success' and (vs_base is None or vs_base['primary']['delta'] > 0):
+        if verdict == 'success' and (vs_base is None or base_series == 'other' or vs_base['primary']['delta'] > 0):
             promote_policy(self, self.dir / 'sft' / 'checkpoint.pt', (self.dir / 'sft' / 'sha256.txt').read_text().strip(),
                            label=self.a.name, why=f'{self.a.name}: {json.dumps(result)}', unit=f'{self.a.name}-promote')
         self.mark('verdict', **result)
@@ -3599,6 +3616,11 @@ class PhaseController:
             event.update(switch_phase={'from': old, 'to': self.state['phase']},
                          start_policy=dict(self.state['reference_policy']))
         event['held_every'] = self.state['held_every']
+        if verdict == 'success' and event['action'] == 'adopt':
+            # Persist the serving work in the same write as the verdict that schedules it.
+            self.state['pending_promotion'] = {
+                'sha256': sha, 'checkpoint': str(ckpt), 'vs_start': verdict_record.get('vs_start'),
+            }
         self.state['history'].append(event)
         self.save()
         return event
@@ -5765,9 +5787,20 @@ class AsyncRoundDriver:
                       pop_actor_stopped=pop_rl_actor.stop_pop_actor_serving(job['candidate']['sha256']))
         self.held_wake.set()
 
+    def finish_pending_promotion(self):
+        record = self.controller.state.get('pending_promotion')
+        if record is None:
+            return
+        promote_policy(self.c, record['checkpoint'], record['sha256'], label=f'{self.a.name}',
+                       why=f'{self.a.name}: held success {json.dumps(record["vs_start"])}',
+                       unit=f'{self.a.name}-promote-{record["sha256"][:8]}')
+        self.controller.state.pop('pending_promotion')
+        self.controller.save()
+
     def apply_verdicts(self):
         """Apply finished verdicts in the main loop: adoption, rollback, phase switch; a failure leaves a bug-hunt note
         (``bug-hunt-<sha12>.json``) for the supervisor; a success promotes the policy to lfm-latest."""
+        self.finish_pending_promotion()
         with self.lock:
             pending, self.verdicts = self.verdicts, []
         for path in sorted((self.root / 'verdicts').glob('*.json')) if (self.root / 'verdicts').exists() else ():
@@ -5784,10 +5817,7 @@ class AsyncRoundDriver:
                                                                              if k in ('action', 'switch_phase', 'held_every')})
             if record['verdict'] == 'failure' and 'bug_hunt' in event:
                 (self.root / f'bug-hunt-{record["sha256"][:12]}.json').write_text(json.dumps({**record, **event}, indent=1) + '\n')
-            if record['verdict'] == 'success' and event.get('action') == 'adopt':
-                promote_policy(self.c, record['checkpoint'], record['sha256'], label=f'{self.a.name}',
-                               why=f'{self.a.name}: held success {json.dumps(record["vs_start"])}',
-                               unit=f'{self.a.name}-promote-{record["sha256"][:8]}')
+            self.finish_pending_promotion()
         if pending:
             self.drop_off_lineage()
 

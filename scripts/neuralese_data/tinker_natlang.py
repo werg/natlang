@@ -36,6 +36,7 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from natlang_neuralese.common.jsonio import write_json_durable  # noqa: E402
 from score_decision_teacher import (  # noqa: E402
     TINKER_FREE_MODEL,
     _encode_tinker_text,
@@ -658,6 +659,14 @@ def _prune_old_checkpoints(
     return deleted
 
 
+def _publish_recovery_pointer(path, metadata, rest_client, samplers, states, keep):
+    """Make the new recovery pointer durable before deleting its predecessors."""
+    write_json_durable(path, metadata)
+    retention = max(1, keep) if keep >= 0 else -1
+    return (_prune_old_checkpoints(rest_client, samplers, retention)
+            + _prune_old_checkpoints(rest_client, states, retention))
+
+
 def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
     import tinker
 
@@ -712,8 +721,7 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
         last_state_path = tc.save_state(f'sft-state-{tag}').result().path
         saved_samplers.append(last_sampler_path)
         saved_states.append(last_state_path)
-        pruned = _prune_old_checkpoints(rc, saved_samplers, keep_ckpts) + _prune_old_checkpoints(rc, saved_states, keep_ckpts)
-        latest_path.write_text(json.dumps({
+        pruned = _publish_recovery_pointer(latest_path, {
             'mode': 'sft',
             'base_model': args.base_model,
             'step': step,
@@ -721,7 +729,7 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
             'state_path': last_state_path,
             'oai_base_url': TINKER_OAI_BASE_URL,
             'commit': _git_commit(),
-        }, indent=2, sort_keys=True), encoding='utf-8')
+        }, rc, saved_samplers, saved_states, keep_ckpts)
         return last_sampler_path, last_state_path, pruned
 
     def _run_step(step_batch: list[Any], weighted_toks: float) -> dict[str, Any]:

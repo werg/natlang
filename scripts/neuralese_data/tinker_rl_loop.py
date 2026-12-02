@@ -47,6 +47,7 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from natlang_neuralese.common.jsonio import write_json_durable  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     RubricScore,
     TrajectoryRecorder,
@@ -66,7 +67,7 @@ from tinker_natlang import (  # noqa: E402
     TINKER_OAI_BASE_URL,
     _git_commit,
     _normalize_message_for_renderer,
-    _prune_old_checkpoints,
+    _publish_recovery_pointer,
     build_grpo_datums,
     iter_jsonl_rows,
     load_held_exclusions,
@@ -2398,6 +2399,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         last_state_step = step
         last_updated_sched_state: dict[str, Any] | None = None
         t0 = time.monotonic()
+        def publish_recovery():
+            _publish_recovery_pointer(latest_path, {
+                'mode': 'online_grpo',
+                'base_model': args.base_model,
+                'loss_fn': args.loss_fn,
+                'rubric_mix': scheduler.active_mix,
+                'concise_pass_bonus': float(args.concise_pass_bonus),
+                'idiomatic_bonus': float(args.idiomatic_bonus),
+                'step': last_state_step,
+                'state_step': last_state_step,
+                'loop_step': step,
+                'sampler_step': last_updated_step,
+                'sampler_path': cur_sampler_path,
+                'state_path': cur_state_path,
+                'oai_base_url': TINKER_OAI_BASE_URL,
+                'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
+                'commit': _git_commit(),
+            }, rc, saved_samplers, saved_states, args.keep_checkpoints)
 
         while step < int(args.start_step) + int(args.max_steps):
             step += 1
@@ -2533,25 +2552,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 last_updated_step = step
                 last_updated_sched_state = scheduler.state_dict(step=step)
 
-                # Refresh on-policy sampler weights and prune superseded sampler checkpoint.
+                # Refresh on-policy sampler weights. Prune only after publishing the recovery pointer.
                 cur_sampler_path = tc.save_weights_for_sampler(f'rl-step-{step:06d}').result().path
                 saved_samplers.append(cur_sampler_path)
                 new_client = sc.create_sampling_client(model_path=cur_sampler_path).result()
                 proxy.set_sampling_client(new_client, model_label=cur_sampler_path)
-                _prune_old_checkpoints(rc, saved_samplers, int(args.keep_checkpoints))
 
                 if int(args.save_state_every) > 0 and step % int(args.save_state_every) == 0:
                     cur_state_path = tc.save_state(f'rl-state-{step:06d}').result().path
                     last_state_step = step
                     saved_states.append(cur_state_path)
-                    _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
-                    # Write step-paired scheduler snapshot atomically alongside the optimizer state checkpoint
-                    paired_tmp = work / f'scheduler-state-{step:06d}.json.tmp'
-                    paired_tmp.write_text(
-                        json.dumps(scheduler.state_dict(step=step), indent=2, sort_keys=True) + '\n',
-                        encoding='utf-8',
-                    )
-                    paired_tmp.replace(work / f'scheduler-state-{step:06d}.json')
+                    write_json_durable(work / f'scheduler-state-{step:06d}.json', last_updated_sched_state)
 
             pass_cnt = sum(1 for e in all_eps if e['passed'])
             to_cnt = sum(1 for e in all_eps if e['timed_out'])
@@ -2587,48 +2598,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             }
             with log_path.open('a', encoding='utf-8') as fh:
                 fh.write(json.dumps(rec, sort_keys=True) + '\n')
-            sched_tmp = (work / 'scheduler-state.json.tmp')
-            sched_tmp.write_text(json.dumps(scheduler.state_dict(step=step), indent=2, sort_keys=True) + '\n', encoding='utf-8')
-            sched_tmp.replace(work / 'scheduler-state.json')
-            latest_path.write_text(json.dumps({
-                'mode': 'online_grpo',
-                'base_model': args.base_model,
-                'loss_fn': args.loss_fn,
-                'rubric_mix': scheduler.active_mix,
-                'concise_pass_bonus': float(args.concise_pass_bonus),
-                'idiomatic_bonus': float(args.idiomatic_bonus),
-                'step': step,
-                'sampler_path': cur_sampler_path,
-                'state_path': cur_state_path,
-                'oai_base_url': TINKER_OAI_BASE_URL,
-                'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
-                'commit': _git_commit(),
-            }, indent=2, sort_keys=True), encoding='utf-8')
+            write_json_durable(work / 'scheduler-state.json', scheduler.state_dict(step=step))
+            publish_recovery()
             print(json.dumps(rec, sort_keys=True), flush=True)
 
         if int(args.save_state_every) > 0 and last_updated_step > last_state_step:
             cur_state_path = tc.save_state(f'rl-state-{last_updated_step:06d}').result().path
             last_state_step = last_updated_step
             saved_states.append(cur_state_path)
-            _prune_old_checkpoints(rc, saved_states, int(args.keep_checkpoints))
             if last_updated_sched_state is not None:
-                paired_tmp = work / f'scheduler-state-{last_updated_step:06d}.json.tmp'
-                paired_tmp.write_text(json.dumps(last_updated_sched_state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-                paired_tmp.replace(work / f'scheduler-state-{last_updated_step:06d}.json')
-            latest_path.write_text(json.dumps({
-                'mode': 'online_grpo',
-                'base_model': args.base_model,
-                'loss_fn': args.loss_fn,
-                'rubric_mix': scheduler.active_mix,
-                'concise_pass_bonus': float(args.concise_pass_bonus),
-                'idiomatic_bonus': float(args.idiomatic_bonus),
-                'step': step,
-                'sampler_path': cur_sampler_path,
-                'state_path': cur_state_path,
-                'oai_base_url': TINKER_OAI_BASE_URL,
-                'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
-                'commit': _git_commit(),
-            }, indent=2, sort_keys=True), encoding='utf-8')
+                write_json_durable(work / f'scheduler-state-{last_updated_step:06d}.json', last_updated_sched_state)
+            publish_recovery()
     finally:
         if proxy is not None:
             proxy.stop()
@@ -2644,6 +2624,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         'recorded_episodes': recorder.written,
         'sampler_path': cur_sampler_path,
         'state_path': cur_state_path,
+        'state_step': last_state_step,
         'elapsed_s': round(time.monotonic() - t0, 1),
     }
     print(json.dumps(summary, sort_keys=True), flush=True)

@@ -15682,3 +15682,10 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
 - Keep chains that read fixed native states in ordinary SFT so header compression cannot drop their targets.
 - Record the retrieval sampling temperature on each KB entry and use it to reconstruct the importance ratio.
   Legacy rows without a temperature use the configured replay temperature. Retrieval rows without a finite sampled log probability are rejected.
+
+## 2026-12-02 — Held comparison and checkpoint recovery
+
+- Promotion requires matching held seeds, execution budgets, and scoring series. Historical cross-series base comparisons remain diagnostic.
+- Verify held case bytes against the pinned manifest before measurement and on resume, and record their digest in new results.
+- Persist pending serving promotion with the adopted verdict. Restarting the driver retries the serving refresh until it completes.
+- Tinker publishes the paired scheduler state and durable optimizer recovery pointer before pruning, with loop, sampler, and state steps reported separately.

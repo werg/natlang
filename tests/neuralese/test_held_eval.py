@@ -44,6 +44,31 @@ def reservations(path, **fields):
     return path
 
 
+@pytest.mark.parametrize('field,value', [
+    ('case_seconds', 120), ('max_model_requests', 40), ('max_turns', 40),
+    ('seed_base', 200), ('cases_sha256', 'other'),
+])
+def test_strict_comparison_rejects_mismatched_execution(field, value):
+    base = {'series': {'key': 'same'}, 'manifest_sha256': 'same', 'cases_sha256': 'pinned',
+            'seed_base': 100, 'case_seconds': 60, 'max_model_requests': 20, 'max_turns': 20}
+    with pytest.raises(ValueError, match=field.replace('seed_base', 'seed bases')):
+        held_eval.compare(base, {**base, field: value}, strict_series=True)
+
+
+def test_resuming_sealed_held_run_refuses_changed_cases(tmp_path):
+    pinned = manifest(tmp_path / 'held', ['t'], ['g'], [row('t', 'g')])
+    out = tmp_path / 'run'
+    out.mkdir()
+    cases = pinned.with_name('cases.jsonl')
+    (out / 'run.json').write_text(json.dumps({
+        'manifest': str(pinned), 'manifest_sha256': held_eval._sha256(pinned), 'cases': str(cases),
+    }))
+    (out / 'sealed-queue.jsonl').write_text('')
+    cases.write_text(cases.read_text().replace('"fam"', '"bad"'))
+    with pytest.raises(ValueError, match='held cases changed'):
+        held_eval.run(out)
+
+
 @pytest.fixture
 def held(tmp_path, monkeypatch):
     rows = pool()
