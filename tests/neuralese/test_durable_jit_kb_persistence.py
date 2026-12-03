@@ -5,7 +5,10 @@ co-hosted `serve/http.py` with frozen model & writer weights.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -474,3 +477,58 @@ def test_compiled_site_service_http_support_record_restart_and_rule_revision(hel
         service2.close()
         kb2.close()
         thread2.join(timeout=5.0)
+
+
+def test_t3_server_support_store_sidecar_multiprocess_concurrent_writes(tmp_path: Path):
+    """4 real concurrent Python processes appending 100 unique support records each to the same
+    `t3_server.py` JSONL sidecar must preserve 400/400 records with 0 lost updates and 0 corruption."""
+    sidecar = tmp_path / 'concurrent-support-audit.jsonl'
+    # Pre-seed one valid JSON record WITHOUT a trailing newline to verify newline safety.
+    sidecar.write_text(json.dumps({'schema_version': 1, 'record_id': 'seed-0'}), encoding='utf-8')
+
+    num_workers = 4
+    per_worker = 100
+    expected_total = num_workers * per_worker
+    neuralese_src = str(Path(__file__).resolve().parents[2] / 'training' / 'neuralese')
+    worker_code = (
+        'import sys\n'
+        'from pathlib import Path\n'
+        'sys.path.insert(0, sys.argv[1])\n'
+        'from natlang_neuralese.compiler.t3_server import _append_jsonl_atomic\n'
+        'target = Path(sys.argv[2])\n'
+        'wid = int(sys.argv[3])\n'
+        'count = int(sys.argv[4])\n'
+        'for i in range(count):\n'
+        '    _append_jsonl_atomic(target, {\n'
+        '        "schema_version": 1,\n'
+        '        "record_id": f"mp-w{wid}-i{i}",\n'
+        '        "worker": wid,\n'
+        '        "seq": i,\n'
+        '        "site_id": "nl:concurrent_py.nl",\n'
+        '        "verification_outcome": "passed",\n'
+        '    })\n'
+    )
+
+    env = {**os.environ, 'CUDA_VISIBLE_DEVICES': ''}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, '-c', worker_code, neuralese_src, str(sidecar), str(w), str(per_worker)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for w in range(num_workers)
+    ]
+    for w, proc in enumerate(procs):
+        out, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, f'worker {w} failed ({proc.returncode}): {out}\n{err}'
+
+    raw_lines = [line for line in sidecar.read_text('utf-8').splitlines() if line.strip()]
+    assert len(raw_lines) == 1 + expected_total
+    rows = [json.loads(line) for line in raw_lines]
+    record_ids = {row['record_id'] for row in rows}
+    assert 'seed-0' in record_ids
+    expected_ids = {f'mp-w{w}-i{i}' for w in range(num_workers) for i in range(per_worker)}
+    assert expected_ids.issubset(record_ids)
+    assert len(record_ids) == 1 + expected_total

@@ -11,6 +11,10 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future
 from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -63,14 +67,39 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
+_JSONL_APPEND_THREAD_LOCK = threading.Lock()
+
+
 def _append_jsonl_atomic(path: Path, payload: dict) -> None:
-    """Atomically append one JSONL line via temp-file + os.replace so concurrent readers never observe partial lines."""
+    """Append one JSONL line safely across concurrent threads and processes using flock + O_APPEND."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_bytes() if path.is_file() else b''
     line = (json.dumps(payload, sort_keys=True, ensure_ascii=False) + '\n').encode('utf-8')
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-    tmp.write_bytes(existing + line)
-    os.replace(tmp, path)
+    flags = os.O_CREAT | os.O_RDWR | os.O_APPEND
+    with _JSONL_APPEND_THREAD_LOCK:
+        fd = os.open(str(path), flags, 0o644)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                st = os.fstat(fd)
+                prefix = b''
+                if st.st_size > 0:
+                    last_byte = os.pread(fd, 1, st.st_size - 1)
+                    if last_byte != b'\n':
+                        prefix = b'\n'
+                data = prefix + line
+                view = memoryview(data)
+                written = 0
+                while written < len(data):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f'short write appending JSONL record to {path}')
+                    written += n
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 class CompiledSiteService:

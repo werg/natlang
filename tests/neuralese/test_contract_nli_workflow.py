@@ -390,38 +390,261 @@ def test_real_contract_nli_split_dedup_sections_and_policy_flips(tmp_path: Path)
     assert not (groups_by_split['dev'] & groups_by_split['confirm'])
 
     # Policy v1 -> v2a and v1 -> v2b deterministically flip >= 20% of confirm NDAs.
-    policies = json.loads((out / 'policies.json').read_text(encoding='utf-8'))['policies']
+    policies_manifest = json.loads((out / 'policies.json').read_text(encoding='utf-8'))
+    policies = policies_manifest['policies']
+    assert policies_manifest['default_policy_delivery'] == 'kb'
+    assert policies_manifest['kb_rule_id'] == cn.POLICY_RULE_ID
+    assert policies_manifest['kb_site_id'] == cn.POLICY_SITE_ID
+    assert policies['v1']['revision'] == 1
+    assert policies['v2a']['revision'] == 2
+    assert policies['v2b']['revision'] == 3
     assert policies['v2a']['confirm_flips_from_v1']['rate'] >= 0.20
     assert policies['v2b']['confirm_flips_from_v1']['rate'] >= 0.20
 
-    # Verify apply_policy_to_case reproduces the exact flip IDs while mutating only apply_intake_policy.nl.
+    # Verify default 'kb' mode keeps ALL .nl files AND inputs byte-for-byte identical across v1 -> v2a/v2b,
+    # while updating expected disposition & kb_rule_revision metadata cleanly.
     confirm_cases = cases_by_split['confirm']
     for pv in ('v2a', 'v2b'):
         actual_flipped = []
         for c in confirm_cases:
             edited = cn.apply_policy_to_case(c, pv)
-            for fname in (
-                'review_nda.nl',
-                'review_nda/inspect_section.nl',
-                'review_nda/inspect_section/touches_clause.nl',
-                'review_nda/adjudicate_clause.nl',
-            ):
-                assert edited['semantics']['files'][fname] == c['semantics']['files'][fname]
-            assert edited['semantics']['files']['review_nda/apply_intake_policy.nl'] != c['semantics']['files']['review_nda/apply_intake_policy.nl']
+            assert edited['semantics']['files'] == c['semantics']['files']
+            assert edited['semantics']['inputs'] == c['semantics']['inputs']
+            assert edited['curriculum']['external']['contract_nli']['policy_delivery'] == 'kb'
+            assert edited['curriculum']['external']['contract_nli']['kb_rule_revision']['rule_id'] == 'nda_intake_policy'
+            assert edited['curriculum']['external']['contract_nli']['kb_rule_revision']['revision'] == policies[pv]['revision']
             if edited['semantics']['expected']['disposition'] != c['semantics']['expected']['disposition']:
                 actual_flipped.append(c['id'])
         assert actual_flipped == policies[pv]['confirm_flips_from_v1']['case_ids']
 
+    # Verify explicit 'prompt_inline' baseline mode still rewrites ONLY apply_intake_policy.nl.
+    sample_inline = cn.apply_policy_to_case(confirm_cases[0], 'v1', policy_delivery='prompt_inline')
+    for pv in ('v2a', 'v2b'):
+        edited_inline = cn.apply_policy_to_case(sample_inline, pv)
+        for fname in (
+            'review_nda.nl',
+            'review_nda/inspect_section.nl',
+            'review_nda/inspect_section/touches_clause.nl',
+            'review_nda/adjudicate_clause.nl',
+        ):
+            assert edited_inline['semantics']['files'][fname] == sample_inline['semantics']['files'][fname]
+        assert (
+            edited_inline['semantics']['files']['review_nda/apply_intake_policy.nl']
+            != sample_inline['semantics']['files']['review_nda/apply_intake_policy.nl']
+        )
+        assert f'({pv})' in edited_inline['semantics']['files']['review_nda/apply_intake_policy.nl']
 
-def test_ts_host_verify_smoke_and_runtime_parent_blindness(tmp_path: Path):
+
+def test_kb_only_program_byte_identity_and_prompt_inline_baseline():
+    """Default 'kb' mode keeps ALL .nl program files & inputs byte-for-byte identical across v1/v2a/v2b."""
+    doc = _synthetic_doc(
+        88,
+        'test',
+        'Section one obligations.\nSection two third parties.\nSection three return of information.\nSection four archival.',
+        verdicts={'nda-7': 'entailed', 'nda-16': 'entailed', 'nda-20': 'entailed'},
+    )
+    clusters, _ = cn.cluster_documents([doc])
+    specs = _synthetic_clause_specs()
+
+    c_v1 = cn.make_nda_case(clusters[0], specs, split='confirm', policy_version='v1')
+    c_v2a = cn.make_nda_case(clusters[0], specs, split='confirm', policy_version='v2a')
+    c_v2b = cn.make_nda_case(clusters[0], specs, split='confirm', policy_version='v2b')
+
+    # Byte-for-byte identity of every .nl file and inputs across v1, v2a, v2b.
+    assert c_v1['semantics']['files'] == c_v2a['semantics']['files'] == c_v2b['semantics']['files']
+    assert c_v1['semantics']['inputs'] == c_v2a['semantics']['inputs'] == c_v2b['semantics']['inputs']
+
+    apply_src = c_v1['semantics']['files']['review_nda/apply_intake_policy.nl']
+    assert 'rule_id="nda_intake_policy"' in apply_src
+    assert 'Active Company NDA Intake Policy' not in apply_src
+    assert 'nda-20' not in apply_src
+
+    # Expected dispositions still differ cleanly under v1 vs v2a (nda-20 entailed -> approve vs reject).
+    assert c_v1['semantics']['expected']['disposition'] == 'approve'
+    assert c_v2a['semantics']['expected']['disposition'] == 'reject'
+    assert c_v2b['semantics']['expected']['disposition'] == 'approve'
+
+    # apply_policy_to_case in default 'kb' mode preserves every .nl file and input byte-for-byte.
+    rev_v2a = cn.apply_policy_to_case(c_v1, 'v2a')
+    assert rev_v2a['semantics']['files'] == c_v1['semantics']['files']
+    assert rev_v2a['semantics']['inputs'] == c_v1['semantics']['inputs']
+    assert rev_v2a['semantics']['expected']['disposition'] == 'reject'
+    assert rev_v2a['curriculum']['external']['contract_nli']['kb_rule_revision']['revision'] == 2
+
+    # Explicit 'prompt_inline' upper-bound baseline inlines concise policy text into apply_intake_policy.nl.
+    inline_v1 = cn.make_nda_case(clusters[0], specs, split='confirm', policy_version='v1', policy_delivery='prompt_inline')
+    inline_v2a = cn.apply_policy_to_case(inline_v1, 'v2a')
+    assert 'Active Company NDA Intake Policy (v1)' in inline_v1['semantics']['files']['review_nda/apply_intake_policy.nl']
+    assert 'Active Company NDA Intake Policy (v2a)' in inline_v2a['semantics']['files']['review_nda/apply_intake_policy.nl']
+    assert inline_v2a['semantics']['expected']['disposition'] == 'reject'
+
+
+def test_policies_json_kb_records_load_and_supersede_in_scoped_experience_kb(tmp_path: Path):
+    """Versioned KB payloads emitted in policies.json load cleanly into ScopedExperienceKB and
+    supersede revision=1 with revision=2 (and revision=3) across a process restart."""
+    torch = pytest.importorskip('torch')
+    from natlang_neuralese.compiler import hkb_dependency
+
+    try:
+        hkb_dependency.require()
+    except ModuleNotFoundError as exc:  # pragma: no cover
+        pytest.skip(str(exc))
+
+    from natlang_neuralese.compiler.hkb_bridge import ExperienceEntry, HeldAdmission, ScopedExperienceKB
+
+    doc = _synthetic_doc(
+        91,
+        'test',
+        'Sec one.\nSec two.\nSec three.\nSec four.',
+        verdicts={'nda-7': 'entailed', 'nda-16': 'entailed', 'nda-20': 'entailed'},
+    )
+    clusters, _ = cn.cluster_documents([doc])
+    sample_case = cn.make_nda_case(clusters[0], _synthetic_clause_specs(), split='confirm', policy_version='v1')
+    manifest = cn.build_policy_manifest([sample_case])
+
+    v1_rec = manifest['policies']['v1']['kb_record']
+    v2a_rec = manifest['policies']['v2a']['kb_record']
+    v2b_rec = manifest['policies']['v2b']['kb_record']
+
+    for expected_rev, rec in ((1, v1_rec), (2, v2a_rec), (3, v2b_rec)):
+        assert rec['schema_version'] == 1
+        assert rec['rule_id'] == 'nda_intake_policy'
+        assert rec['revision'] == expected_rev
+        assert rec['site_id'] == cn.POLICY_SITE_ID
+        assert rec['scope'] == cn.POLICY_SCOPE
+        assert rec['evidence_source'] == 'human_correction'
+        assert rec['verification_outcome'] == 'passed'
+        assert rec['lesson_text']
+
+    kb_path = tmp_path / 'contract-nli-kb.sqlite'
+    admission = HeldAdmission(frozenset(), frozenset())
+    key_vec = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+
+    def _to_entry(rec: dict, val_fill: float) -> ExperienceEntry:
+        return ExperienceEntry(
+            record_id=rec['record_id'],
+            scope=rec['scope'],
+            key=key_vec,
+            value=torch.full((8,), val_fill, dtype=torch.float32),
+            text=rec['lesson_text'],
+            task_ids=tuple(rec['task_ids']),
+            strength=float(rec['strength']),
+            kind=rec['kind'],
+            site_id=rec['site_id'],
+            model_identity='frozen-policy-sha',
+            evidence_source=rec['evidence_source'],
+            verification_outcome=rec['verification_outcome'],
+            rule_id=rec['rule_id'],
+            revision=int(rec['revision']),
+        )
+
+    with ScopedExperienceKB(kb_path, admission=admission, key_dim=4, value_dim=8) as kb:
+        r1 = kb.upsert_rule_or_support(_to_entry(v1_rec, 1.0), expected_model_identity='frozen-policy-sha')
+        assert r1['admitted'] is True and r1['revision'] == 1
+        r2 = kb.upsert_rule_or_support(_to_entry(v2a_rec, 2.0), expected_model_identity='frozen-policy-sha')
+        assert r2['admitted'] is True and r2['revision'] == 2
+        assert r2['superseded_record_id'] == v1_rec['record_id']
+
+    # Reopen from disk (simulating restart): ONLY revision=2 (v2a) is active; v1 is superseded.
+    with ScopedExperienceKB(kb_path, admission=admission, key_dim=4, value_dim=8, readonly=True) as kb_reopened:
+        active = kb_reopened.get_active_rule(cn.POLICY_SCOPE, 'nda_intake_policy')
+        assert active is not None
+        assert active.revision == 2
+        assert active.record_id == v2a_rec['record_id']
+        assert '(v2a)' in active.text
+        hits, _ = kb_reopened.retrieve(key_vec, scopes=[cn.POLICY_SCOPE], model_identity='frozen-policy-sha')
+        assert [h.record_id for h in hits] == [v2a_rec['record_id']]
+        assert not any('(v1)' in h.text for h in hits)
+
+    # Apply revision=3 (v2b) and verify it cleanly supersedes revision=2 across another restart.
+    with ScopedExperienceKB(kb_path, admission=admission, key_dim=4, value_dim=8, readonly=False) as kb_rev3:
+        r3 = kb_rev3.upsert_rule_or_support(_to_entry(v2b_rec, 3.0), expected_model_identity='frozen-policy-sha')
+        assert r3['admitted'] is True and r3['revision'] == 3
+        assert r3['superseded_record_id'] == v2a_rec['record_id']
+
+    with ScopedExperienceKB(kb_path, admission=admission, key_dim=4, value_dim=8, readonly=True) as kb_final:
+        active3 = kb_final.get_active_rule(cn.POLICY_SCOPE, 'nda_intake_policy')
+        assert active3 is not None and active3.revision == 3 and '(v2b)' in active3.text
+
+
+def test_score_policy_flips_accounts_required_and_erroneous_flips():
+    """score_policy_flips separates required flips from erroneous flips on unchanged cases."""
+    base_verdicts = {c: 'entailed' for c in cn.CLAUSES}
+    make_res = lambda nda_id, disp: {'nda_id': nda_id, 'verdicts': dict(base_verdicts), 'disposition': disp}
+
+    # 5 cases under v1 -> v2a:
+    # - c1: MUST flip approve -> reject, model flipped approve -> reject (required flip CORRECT)
+    # - c2: MUST flip approve -> reject, model stayed approve (required flip MISSED)
+    # - c3: MUST flip redline -> reject, model already wrongly predicted reject in baseline & stayed reject (NOT a flip!)
+    # - c4: UNCHANGED approve -> approve, model stayed approve (unchanged CORRECT)
+    # - c5: UNCHANGED redline -> redline, model erroneously flipped redline -> reject (ERRONEOUS flip!)
+    baseline_expected = {
+        'c1': make_res('nda-1', 'approve'),
+        'c2': make_res('nda-2', 'approve'),
+        'c3': make_res('nda-3', 'redline'),
+        'c4': make_res('nda-4', 'approve'),
+        'c5': make_res('nda-5', 'redline'),
+    }
+    revised_expected = {
+        'c1': make_res('nda-1', 'reject'),
+        'c2': make_res('nda-2', 'reject'),
+        'c3': make_res('nda-3', 'reject'),
+        'c4': make_res('nda-4', 'approve'),
+        'c5': make_res('nda-5', 'redline'),
+    }
+    baseline_preds = {
+        'c1': make_res('nda-1', 'approve'),
+        'c2': make_res('nda-2', 'approve'),
+        'c3': make_res('nda-3', 'reject'),
+        'c4': make_res('nda-4', 'approve'),
+        'c5': make_res('nda-5', 'redline'),
+    }
+    revised_preds = {
+        'c1': make_res('nda-1', 'reject'),
+        'c2': make_res('nda-2', 'approve'),
+        'c3': make_res('nda-3', 'reject'),
+        'c4': make_res('nda-4', 'approve'),
+        'c5': make_res('nda-5', 'reject'),
+    }
+
+    metrics = cn.score_policy_flips(baseline_preds, revised_preds, baseline_expected, revised_expected)
+    assert metrics['total_cases'] == 5
+    assert metrics['required_flips_total'] == 3
+    assert metrics['required_flips_correct'] == 1
+    assert metrics['flip_compliance_rate'] == pytest.approx(1 / 3)
+    assert metrics['unchanged_total'] == 2
+    assert metrics['erroneous_flips'] == 1
+    assert metrics['erroneous_flip_rate'] == pytest.approx(0.5)
+    assert metrics['overall_exact_accuracy'] == pytest.approx(3 / 5)
+    assert metrics['required_flip_case_ids'] == ['c1', 'c2', 'c3']
+    assert metrics['required_flips_correct_ids'] == ['c1']
+    assert metrics['erroneous_flip_ids'] == ['c5']
+
+    # Also verify sequence-of-dispositions calling convention.
+    seq_metrics = cn.score_policy_flips(
+        ['approve', 'approve', 'redline'],
+        ['reject', 'approve', 'approve'],
+        ['approve', 'approve', 'redline'],
+        ['reject', 'approve', 'redline'],
+    )
+    assert seq_metrics['required_flips_total'] == 1
+    assert seq_metrics['required_flips_correct'] == 1
+    assert seq_metrics['flip_compliance_rate'] == 1.0
+    assert seq_metrics['unchanged_total'] == 2
+    assert seq_metrics['erroneous_flips'] == 1
+    assert seq_metrics['overall_exact_accuracy'] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize('policy_delivery', ['kb', 'prompt_inline'])
+def test_ts_host_verify_smoke_and_runtime_parent_blindness(tmp_path: Path, policy_delivery: str):
     node = _node_binary()
     runtime = _ts_host_runtime_dir()
     if not node or not runtime:
         pytest.skip('Node or built ts-host/dist unavailable')
     data_dir = _real_data_dir()
 
-    out = tmp_path / 'bench'
-    cn.build_split(out, data_dir=data_dir, support_size=2, dev_size=2, confirm_size=2)
+    out = tmp_path / f'bench_{policy_delivery}'
+    cn.build_split(out, data_dir=data_dir, support_size=2, dev_size=2, confirm_size=2, policy_delivery=policy_delivery)
     sample = out / 'confirm' / 'cases.jsonl'
 
     # 1. Run official scripts/rl_tasks/verify.mjs (reference + negative + alias replay).

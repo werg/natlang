@@ -5,8 +5,19 @@
  * Wired into `nodePlatform()` (`runtime/node.ts`) and configurable via `NATLANG_JIT_SUPPORT_STORE` or
  * `options.compiler.jit.supportStore` (opt-out: `NATLANG_JIT_SUPPORT_PERSIST=0`).
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import {
   DURABLE_SUPPORT_SCHEMA_VERSION,
   isValidDurableSupportRecord,
@@ -18,7 +29,69 @@ import {
   type PendingCallTraceRecord,
 } from './jit.js';
 
-let atomicWriteCounter = 0;
+const LOCK_TIMEOUT_MS = 15_000;
+const STALE_LOCK_MS = 30_000;
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  const clamped = Math.max(1, Math.floor(ms));
+  Atomics.wait(SLEEP_ARRAY, 0, 0, clamped);
+}
+
+function withFileLock<T>(lockPath: string, fn: () => T): T {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let attempt = 0;
+  while (true) {
+    let acquired = false;
+    try {
+      const fd = openSync(lockPath, 'wx');
+      acquired = true;
+      try {
+        writeSync(fd, `${process.pid}:${Date.now()}\n`);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        throw err;
+      }
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // Another contender already cleaned up the stale lock.
+          }
+          continue;
+        }
+      } catch {
+        // Lock disappeared between openSync and statSync; retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for FileDurableJitSupportStore lock: ${lockPath}`);
+      }
+      const baseMs = Math.min(20, 1 + Math.floor(attempt / 4));
+      const jitterMs = Math.floor(Math.random() * 4);
+      attempt += 1;
+      sleepSync(baseMs + jitterMs);
+      continue;
+    }
+    if (acquired) {
+      try {
+        return fn();
+      } finally {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Ignore if already unlinked.
+        }
+      }
+    }
+  }
+}
 
 function isValidPendingTrace(raw: unknown): raw is PendingCallTraceRecord {
   if (!raw || typeof raw !== 'object') return false;
@@ -45,6 +118,7 @@ export class FileDurableJitSupportStore implements DurableJitSupportStore {
   private pendingTraces = new Map<string, PendingCallTraceRecord>();
   private lastMtimeMs = -1;
   private lastSize = -1;
+  private lastIno = -1;
 
   constructor(filePath: string) {
     if (!filePath || !filePath.trim()) {
@@ -60,15 +134,16 @@ export class FileDurableJitSupportStore implements DurableJitSupportStore {
       this.pendingTraces.clear();
       this.lastMtimeMs = -1;
       this.lastSize = -1;
+      this.lastIno = -1;
       return;
     }
-    let st: { mtimeMs: number; size: number };
+    let st: { mtimeMs: number; size: number; ino: number };
     try {
       st = statSync(this.filePath);
     } catch {
       return;
     }
-    if (st.mtimeMs === this.lastMtimeMs && st.size === this.lastSize) {
+    if (st.mtimeMs === this.lastMtimeMs && st.size === this.lastSize && st.ino === this.lastIno) {
       return;
     }
     let text = '';
@@ -107,42 +182,56 @@ export class FileDurableJitSupportStore implements DurableJitSupportStore {
     this.pendingTraces = nextPending;
     this.lastMtimeMs = st.mtimeMs;
     this.lastSize = st.size;
+    this.lastIno = st.ino;
   }
 
-  private appendLineAtomic(payload: Record<string, unknown>): void {
+  private appendLineAtomic(payload: Record<string, unknown>, onCommitted?: () => void): void {
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true });
-    let existing = '';
-    if (existsSync(this.filePath)) {
+    const lockPath = `${this.filePath}.lock`;
+    withFileLock(lockPath, () => {
+      this.reloadIfChanged();
+      let prefix = '';
       try {
-        existing = readFileSync(this.filePath, 'utf8');
-        if (existing.length > 0 && !existing.endsWith('\n')) {
-          existing += '\n';
+        const stBefore = statSync(this.filePath);
+        if (stBefore.size > 0) {
+          const fd = openSync(this.filePath, 'r');
+          try {
+            const tail = Buffer.allocUnsafe(1);
+            const bytesRead = readSync(fd, tail, 0, 1, stBefore.size - 1);
+            if (bytesRead === 1 && tail[0] !== 0x0a) {
+              prefix = '\n';
+            }
+          } finally {
+            closeSync(fd);
+          }
         }
-      } catch {
-        existing = '';
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
       }
-    }
-    const line = `${JSON.stringify(payload)}\n`;
-    const tmpName = `.jit-support.${process.pid}.${Date.now()}.${++atomicWriteCounter}.tmp`;
-    const tmpPath = join(dir, tmpName);
-    writeFileSync(tmpPath, existing + line, 'utf8');
-    renameSync(tmpPath, this.filePath);
-    try {
-      const st = statSync(this.filePath);
-      this.lastMtimeMs = st.mtimeMs;
-      this.lastSize = st.size;
-    } catch {
-      this.lastMtimeMs = -1;
-      this.lastSize = -1;
-    }
+      const line = `${prefix}${JSON.stringify(payload)}\n`;
+      appendFileSync(this.filePath, line, { encoding: 'utf8', flag: 'a' });
+      onCommitted?.();
+      try {
+        const st = statSync(this.filePath);
+        this.lastMtimeMs = st.mtimeMs;
+        this.lastSize = st.size;
+        this.lastIno = st.ino;
+      } catch {
+        this.lastMtimeMs = -1;
+        this.lastSize = -1;
+        this.lastIno = -1;
+      }
+    });
   }
 
   append(record: DurableSupportRecord): void {
-    this.reloadIfChanged();
     const copy: DurableSupportRecord = { ...record };
-    this.appendLineAtomic({ entry_kind: 'support_record', ...copy });
-    this.records.push(copy);
+    this.appendLineAtomic({ entry_kind: 'support_record', ...copy }, () => {
+      this.records.push(copy);
+    });
   }
 
   loadVerified(query: DurableSupportQuery): DurableSupportRecord[] {
@@ -156,10 +245,10 @@ export class FileDurableJitSupportStore implements DurableJitSupportStore {
   }
 
   recordPendingTrace(trace: PendingCallTraceRecord): void {
-    this.reloadIfChanged();
     const copy: PendingCallTraceRecord = { ...trace };
-    this.appendLineAtomic({ entry_kind: 'pending_trace', ...copy });
-    this.pendingTraces.set(copy.trace_id, copy);
+    this.appendLineAtomic({ entry_kind: 'pending_trace', ...copy }, () => {
+      this.pendingTraces.set(copy.trace_id, copy);
+    });
   }
 
   getPendingTrace(traceId: string): PendingCallTraceRecord | undefined {

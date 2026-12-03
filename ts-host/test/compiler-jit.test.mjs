@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   CompiledSiteCache,
@@ -1278,6 +1280,146 @@ test('durable cross-session JIT support: delayed outcomes, restart reload, rule 
     else process.env.NATLANG_JIT_SUPPORT_STORE = origStoreEnv;
     if (origPersistEnv === undefined) delete process.env.NATLANG_JIT_SUPPORT_PERSIST;
     else process.env.NATLANG_JIT_SUPPORT_PERSIST = origPersistEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FileDurableJitSupportStore preserves 100% of records across 4 concurrent Node processes, stale locks, and missing newlines', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'natlang-jit-concurrent-'));
+  const storePath = join(tmpDir, 'shared-support.jsonl');
+  const workerScript = join(tmpDir, 'worker.mjs');
+  const storeModuleUrl = pathToFileURL(
+    resolve(dirname(fileURLToPath(import.meta.url)), '../dist/runtime/jit-support-store-node.js'),
+  ).href;
+
+  try {
+    // Seed a pre-existing valid line WITHOUT a trailing newline to test newline safety,
+    // plus a stale lockfile (>30s old) to test automatic stale-lock recovery.
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        entry_kind: 'support_record',
+        schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+        site_id: 'nl:seed.nl',
+        header_hash: 'h-seed',
+        model_identity: 'pol-conc',
+        evidence_source: 'oracle_verified',
+        query_text: 'seed query',
+        verified_result: 'seed-ok',
+        lesson_text: 'seed-lesson',
+        verification_outcome: 'passed',
+        timestamp: '2026-12-03T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    const staleLockPath = `${storePath}.lock`;
+    writeFileSync(staleLockPath, '999999:0\n', 'utf8');
+    const oldTime = new Date(Date.now() - 120_000);
+    utimesSync(staleLockPath, oldTime, oldTime);
+
+    writeFileSync(
+      workerScript,
+      [
+        `import { FileDurableJitSupportStore } from ${JSON.stringify(storeModuleUrl)};`,
+        'const [storePath, workerId, countStr] = process.argv.slice(2);',
+        'const count = Number(countStr);',
+        'const store = new FileDurableJitSupportStore(storePath);',
+        'for (let i = 0; i < count; i += 1) {',
+        '  const tag = `w${workerId}-i${i}`;',
+        '  store.recordPendingTrace({',
+        '    schema_version: 1,',
+        '    trace_id: `trace-${tag}`,',
+        '    site_id: "nl:concurrent.nl",',
+        '    header_hash: "h-conc",',
+        '    model_identity: "pol-conc",',
+        '    query_text: `query-${tag}`,',
+        '    default_summary: `summary-${tag}`,',
+        '    outcome: "done",',
+        '    timestamp: new Date().toISOString(),',
+        '  });',
+        '  store.append({',
+        '    schema_version: 1,',
+        '    trace_id: `trace-${tag}`,',
+        '    site_id: "nl:concurrent.nl",',
+        '    header_hash: "h-conc",',
+        '    model_identity: "pol-conc",',
+        '    evidence_source: "oracle_verified",',
+        '    query_text: `query-${tag}`,',
+        '    verified_result: `res-${tag}`,',
+        '    lesson_text: `lesson-${tag}`,',
+        '    verification_outcome: "passed",',
+        '    timestamp: new Date().toISOString(),',
+        '  });',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const numWorkers = 4;
+    const perWorker = 100;
+    const expectedTotal = numWorkers * perWorker;
+
+    // Launch all 4 real Node child processes concurrently.
+    const runs = Array.from({ length: numWorkers }, (_, w) => new Promise((resolveRun, rejectRun) => {
+      const child = spawn(process.execPath, [workerScript, storePath, String(w), String(perWorker)], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += String(chunk); });
+      child.on('error', rejectRun);
+      child.on('close', code => {
+        if (code !== 0) rejectRun(new Error(`worker ${w} exited with ${code}: ${stderr}`));
+        else resolveRun();
+      });
+    }));
+    await Promise.all(runs);
+
+    assert.equal(existsSync(staleLockPath), false, 'lockfile must be cleaned up after writers finish');
+
+    // Verify zero JSON corruption and exact line count (1 seed + 400 pending traces + 400 support records).
+    const rawLines = readFileSync(storePath, 'utf8').split('\n').filter(line => line.trim().length > 0);
+    assert.equal(rawLines.length, 1 + expectedTotal * 2);
+    for (const line of rawLines) {
+      assert.doesNotThrow(() => JSON.parse(line));
+    }
+
+    // Verify 400/400 unique pending traces and 400/400 unique support records survive cleanly.
+    const reader = new FileDurableJitSupportStore(storePath);
+    const allRecs = reader.allRecords();
+    const concRecs = allRecs.filter(r => r.site_id === 'nl:concurrent.nl');
+    assert.equal(concRecs.length, expectedTotal);
+    const seenLessons = new Set(concRecs.map(r => r.lesson_text));
+    assert.equal(seenLessons.size, expectedTotal);
+
+    for (let w = 0; w < numWorkers; w += 1) {
+      for (let i = 0; i < perWorker; i += 1) {
+        const tag = `w${w}-i${i}`;
+        assert.ok(seenLessons.has(`lesson-${tag}`), `missing support record lesson-${tag}`);
+        const trace = reader.getPendingTrace(`trace-${tag}`);
+        assert.ok(trace, `missing pending trace trace-${tag}`);
+        assert.equal(trace.query_text, `query-${tag}`);
+      }
+    }
+
+    // Verify seed record survived despite lacking a trailing newline initially.
+    assert.equal(reader.loadVerified({ siteId: 'nl:seed.nl', modelIdentity: 'pol-conc' }).length, 1);
+
+    // Verify reloadIfChanged detects immediate external appends (including same-ms size/inode changes).
+    const secondWriter = new FileDurableJitSupportStore(storePath);
+    secondWriter.append({
+      schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+      site_id: 'nl:concurrent.nl',
+      header_hash: 'h-conc',
+      model_identity: 'pol-conc',
+      evidence_source: 'human_correction',
+      query_text: 'after-query',
+      verified_result: 'after-res',
+      lesson_text: 'after-lesson',
+      verification_outcome: 'passed',
+      timestamp: new Date().toISOString(),
+    });
+    assert.equal(reader.allRecords().filter(r => r.site_id === 'nl:concurrent.nl').length, expectedTotal + 1);
+  } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

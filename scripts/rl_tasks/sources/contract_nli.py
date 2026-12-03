@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from collections.abc import Mapping, Sequence
 import copy
 import json
 import random
@@ -81,9 +82,29 @@ CLAUSE_FINDING_T = '{ clause_id: string; stance: "supports" | "contradicts" | "i
 SECTION_ASSESSMENT_T = '{ section_id: string; relevant_clauses: string[]; findings: ClauseFinding[] }'
 AUDIT_RESULT_T = '{ nda_id: string; verdicts: Record<string, ClauseVerdict>; disposition: Disposition }'
 
-POLICIES: dict[str, dict[str, str]] = {
+POLICY_DELIVERY_MODES: tuple[str, ...] = ('kb', 'prompt_inline')
+DEFAULT_POLICY_DELIVERY = 'kb'
+POLICY_RULE_ID = 'nda_intake_policy'
+POLICY_SITE_ID = 'nl:review_nda/apply_intake_policy.nl'
+POLICY_SCOPE = f'fn:{POLICY_SITE_ID}'
+POLICY_RECORD_TIMESTAMP = '2026-12-03T00:00:00Z'
+POLICY_QUERY_TEXT = (
+    'Determine the NDA intake disposition from the 6 adjudicated clause verdicts '
+    'according to the active company NDA intake policy (rule_id="nda_intake_policy").'
+)
+
+KB_APPLY_INTAKE_POLICY_BODY = (
+    'Determine the NDA intake disposition ("approve", "redline", or "reject") from the 6 adjudicated '
+    'clause verdicts by applying the active company NDA intake policy retrieved from the shared KB '
+    f'under rule_id="{POLICY_RULE_ID}".\n\n'
+    'Follow the latest active revision of that KB rule faithfully without relying on any policy clauses '
+    'hardcoded in this program.'
+)
+
+POLICIES: dict[str, dict[str, Any]] = {
     'v1': {
         'version': 'v1',
+        'revision': 1,
         'label': 'Baseline NDA Intake Policy',
         'edit_from_v1': 'baseline',
         'rule_text': (
@@ -96,6 +117,7 @@ POLICIES: dict[str, dict[str, str]] = {
     },
     'v2a': {
         'version': 'v2a',
+        'revision': 2,
         'label': 'Ban Archival Retention (single-rule KB edit)',
         'edit_from_v1': 'Add `or nda-20 == "entailed"` to the reject rule.',
         'rule_text': (
@@ -109,6 +131,7 @@ POLICIES: dict[str, dict[str, str]] = {
     },
     'v2b': {
         'version': 'v2b',
+        'revision': 3,
         'label': 'Survival Satisfies Return (single-rule KB edit)',
         'edit_from_v1': 'Require `nda-16 != "entailed" and nda-19 != "entailed"` for redline.',
         'rule_text': (
@@ -172,6 +195,169 @@ def default_data_dir() -> Path:
 
 
 # ------------------------------------------------------------------ intake policies & oracle
+
+def _validate_policy_delivery(policy_delivery: str) -> str:
+    if policy_delivery not in POLICY_DELIVERY_MODES:
+        raise ValueError(
+            f'unknown policy_delivery {policy_delivery!r}; expected one of {POLICY_DELIVERY_MODES}'
+        )
+    return policy_delivery
+
+
+def build_kb_rule_record(
+    policy_version: str,
+    *,
+    model_identity: str = '',
+    site_id: str = POLICY_SITE_ID,
+    scope: str | None = None,
+    timestamp: str = POLICY_RECORD_TIMESTAMP,
+) -> dict[str, Any]:
+    """Build an exact versioned KB `DurableSupportRecord` / `ScopedExperienceKB` payload for a policy version."""
+    if policy_version not in POLICIES:
+        raise ValueError(f'unknown policy version {policy_version!r}; expected one of {sorted(POLICIES)}')
+    spec = POLICIES[policy_version]
+    revision = int(spec['revision'])
+    eff_scope = scope or f'fn:{site_id}'
+    lesson_text = str(spec['rule_text'])
+    return {
+        'schema_version': 1,
+        'record_id': f'rule:{POLICY_RULE_ID}:v{revision}',
+        'scope': eff_scope,
+        'site_id': site_id,
+        'header_hash': '',
+        'model_identity': str(model_identity),
+        'rule_id': POLICY_RULE_ID,
+        'revision': revision,
+        'policy_version': policy_version,
+        'evidence_source': 'human_correction',
+        'verification_outcome': 'passed',
+        'query_text': POLICY_QUERY_TEXT,
+        'verified_result': lesson_text,
+        'lesson_text': lesson_text,
+        'kind': 'doc',
+        'task_ids': [],
+        'strength': 1.0,
+        'timestamp': timestamp,
+    }
+
+
+def _extract_disposition(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        disp = value.get('disposition')
+        return disp if isinstance(disp, str) else None
+    return None
+
+
+def _is_exact_prediction(pred: Any, expected: Any) -> bool:
+    if isinstance(expected, Mapping) and 'verdicts' in expected and 'nda_id' in expected:
+        return bool(score_audit_result(pred, dict(expected))['exact'])
+    exp_disp = _extract_disposition(expected)
+    pred_disp = _extract_disposition(pred)
+    return exp_disp is not None and pred_disp == exp_disp
+
+
+def score_policy_flips(
+    baseline_preds: Mapping[str, Any] | Sequence[Any],
+    revised_preds: Mapping[str, Any] | Sequence[Any],
+    baseline_expected: Mapping[str, Any] | Sequence[Any],
+    revised_expected: Mapping[str, Any] | Sequence[Any],
+) -> dict[str, Any]:
+    """Score policy-revision compliance separating required flips from erroneous flips on unchanged cases.
+
+    Accepts either dicts keyed by case_id or parallel sequences of equal length. Each entry may be
+    either a full `AuditResult` dict (`{nda_id, verdicts, disposition}`) or a disposition string.
+    """
+    if isinstance(baseline_expected, Mapping):
+        if not (
+            isinstance(revised_expected, Mapping)
+            and isinstance(baseline_preds, Mapping)
+            and isinstance(revised_preds, Mapping)
+        ):
+            raise ValueError('when baseline_expected is a mapping, all 4 arguments must be mappings')
+        if set(baseline_expected.keys()) != set(revised_expected.keys()):
+            raise ValueError('baseline_expected and revised_expected must have identical keys')
+        items = [
+            (str(cid), baseline_preds.get(cid), revised_preds.get(cid), baseline_expected[cid], revised_expected[cid])
+            for cid in baseline_expected.keys()
+        ]
+    else:
+        n = len(baseline_expected)
+        if len(revised_expected) != n or len(baseline_preds) != n or len(revised_preds) != n:
+            raise ValueError('all 4 sequences passed to score_policy_flips must have identical length')
+        items = []
+        for idx in range(n):
+            b_exp = baseline_expected[idx]
+            cid = str(b_exp['nda_id']) if isinstance(b_exp, Mapping) and 'nda_id' in b_exp else str(idx)
+            items.append((cid, baseline_preds[idx], revised_preds[idx], b_exp, revised_expected[idx]))
+
+    total = len(items)
+    required_flips_total = 0
+    required_flips_correct = 0
+    unchanged_total = 0
+    unchanged_correct = 0
+    erroneous_flips = 0
+    revised_exact_matches = 0
+    baseline_exact_matches = 0
+    revised_disp_matches = 0
+    required_flip_case_ids: list[str] = []
+    required_flips_correct_ids: list[str] = []
+    erroneous_flip_ids: list[str] = []
+
+    for cid, b_pred, r_pred, b_exp, r_exp in items:
+        b_exp_disp = _extract_disposition(b_exp)
+        r_exp_disp = _extract_disposition(r_exp)
+        b_pred_disp = _extract_disposition(b_pred)
+        r_pred_disp = _extract_disposition(r_pred)
+
+        if _is_exact_prediction(b_pred, b_exp):
+            baseline_exact_matches += 1
+        if _is_exact_prediction(r_pred, r_exp):
+            revised_exact_matches += 1
+        if r_exp_disp is not None and r_pred_disp == r_exp_disp:
+            revised_disp_matches += 1
+
+        if r_exp_disp != b_exp_disp:
+            required_flips_total += 1
+            required_flip_case_ids.append(cid)
+            if (
+                r_exp_disp is not None
+                and b_pred_disp is not None
+                and r_pred_disp == r_exp_disp
+                and r_pred_disp != b_pred_disp
+            ):
+                required_flips_correct += 1
+                required_flips_correct_ids.append(cid)
+        else:
+            unchanged_total += 1
+            if r_exp_disp is not None and r_pred_disp == r_exp_disp:
+                unchanged_correct += 1
+            if (
+                b_pred_disp is not None
+                and r_pred_disp != b_pred_disp
+                and r_pred_disp != r_exp_disp
+            ):
+                erroneous_flips += 1
+                erroneous_flip_ids.append(cid)
+
+    return {
+        'total_cases': total,
+        'required_flips_total': required_flips_total,
+        'required_flips_correct': required_flips_correct,
+        'flip_compliance_rate': (required_flips_correct / required_flips_total) if required_flips_total else 0.0,
+        'unchanged_total': unchanged_total,
+        'unchanged_correct': unchanged_correct,
+        'erroneous_flips': erroneous_flips,
+        'erroneous_flip_rate': (erroneous_flips / unchanged_total) if unchanged_total else 0.0,
+        'overall_exact_accuracy': (revised_exact_matches / total) if total else 0.0,
+        'baseline_exact_accuracy': (baseline_exact_matches / total) if total else 0.0,
+        'revised_disposition_accuracy': (revised_disp_matches / total) if total else 0.0,
+        'required_flip_case_ids': required_flip_case_ids,
+        'required_flips_correct_ids': required_flips_correct_ids,
+        'erroneous_flip_ids': erroneous_flip_ids,
+    }
+
 
 def evaluate_intake_policy(verdicts: dict[str, str], policy_version: str = 'v1') -> str:
     """Evaluate a company NDA intake policy deterministically over the 6 clause verdicts."""
@@ -546,11 +732,30 @@ def _nl_file_with_header(
     return base[:pos] + '\n' + '\n'.join(extra_lines) + base[pos:]
 
 
-def build_program_files(policy_version: str = 'v1') -> dict[str, str]:
-    """Build the 5-file typed Natlang workflow program (`review_nda.nl` + children)."""
+def build_program_files(
+    policy_version: str = 'v1',
+    *,
+    policy_delivery: str = DEFAULT_POLICY_DELIVERY,
+) -> dict[str, str]:
+    """Build the 5-file typed Natlang workflow program (`review_nda.nl` + children).
+
+    In default `'kb'` mode, `review_nda/apply_intake_policy.nl` is byte-for-byte identical and
+    policy-agnostic across `v1`, `v2a`, `v2b` (reading the active `nda_intake_policy` revision from
+    the shared KB). `'prompt_inline'` is the explicit concise-text baseline that inlines the policy
+    clauses into `apply_intake_policy.nl`.
+    """
     if policy_version not in POLICIES:
         raise ValueError(f'unknown policy version: {policy_version!r}')
-    policy_rule_text = POLICIES[policy_version]['rule_text']
+    _validate_policy_delivery(policy_delivery)
+    if policy_delivery == 'kb':
+        apply_policy_body = KB_APPLY_INTAKE_POLICY_BODY
+    else:
+        policy_rule_text = POLICIES[policy_version]['rule_text']
+        apply_policy_body = (
+            'Determine the NDA intake disposition from the 6 adjudicated clause verdicts according to the active '
+            'company intake policy below.\n\n'
+            f'{policy_rule_text}'
+        )
 
     root_types = {
         'ClauseSpec': CLAUSE_SPEC_T,
@@ -638,11 +843,7 @@ def build_program_files(policy_version: str = 'v1') -> dict[str, str]:
         returns='"approve" | "redline" | "reject"',
         types=verdict_only_types,
         readout='decision',
-        body=(
-            'Determine the NDA intake disposition from the 6 adjudicated clause verdicts according to the active '
-            'company intake policy below.\n\n'
-            f'{policy_rule_text}'
-        ),
+        body=apply_policy_body,
     )
 
     return {
@@ -759,8 +960,10 @@ def make_nda_case(
     *,
     split: str,
     policy_version: str = 'v1',
+    policy_delivery: str = DEFAULT_POLICY_DELIVERY,
 ) -> dict[str, Any]:
     """Convert one deduplicated ContractNLI cluster into a `natlang.program/2` workflow case."""
+    _validate_policy_delivery(policy_delivery)
     doc = cluster['canonical']
     cluster_id = cluster['cluster_id']
     cluster_group = cluster['cluster_group']
@@ -792,7 +995,7 @@ def make_nda_case(
         'disposition': disposition,
     }
 
-    program_files = build_program_files(policy_version)
+    program_files = build_program_files(policy_version, policy_delivery=policy_delivery)
     root_text = program_files['review_nda.nl']
     extra_files = {k: v for k, v in program_files.items() if k != 'review_nda.nl'}
     clauses_input = [clause_specs[c] for c in CLAUSES]
@@ -865,6 +1068,8 @@ def make_nda_case(
         'file_name': doc['file_name'],
         'upstream_split': doc['upstream_split'],
         'policy_version': policy_version,
+        'policy_delivery': policy_delivery,
+        'kb_rule_revision': build_kb_rule_record(policy_version),
         'clauses': list(CLAUSES),
         'verdicts': verdicts,
         'dispositions_by_policy': dispositions_by_policy,
@@ -885,12 +1090,25 @@ def make_nda_case(
     return case
 
 
-def apply_policy_to_case(case: dict[str, Any], policy_version: str) -> dict[str, Any]:
-    """Return a copy of a `contract_nli_audit` case updated to a different KB intake policy."""
+def apply_policy_to_case(
+    case: dict[str, Any],
+    policy_version: str,
+    *,
+    policy_delivery: str | None = None,
+) -> dict[str, Any]:
+    """Return a copy of a `contract_nli_audit` case updated to a different KB intake policy.
+
+    In default `'kb'` mode, ALL `.nl` program files and inputs stay byte-for-byte identical — only
+    the expected oracle disposition and `kb_rule_revision` metadata update (frozen-program,
+    frozen-weight KB rule revision). In explicit `'prompt_inline'` mode, `apply_intake_policy.nl`
+    is rewritten with the inline concise-text policy as the upper-bound baseline.
+    """
     if policy_version not in POLICIES:
         raise ValueError(f'unknown policy version: {policy_version!r}')
     updated = copy.deepcopy(case)
     meta = updated['curriculum']['external']['contract_nli']
+    orig_delivery = meta.get('policy_delivery', DEFAULT_POLICY_DELIVERY)
+    eff_delivery = _validate_policy_delivery(orig_delivery if policy_delivery is None else policy_delivery)
     verdicts = meta['verdicts']
     new_disp = evaluate_intake_policy(verdicts, policy_version)
     new_expected = {
@@ -898,9 +1116,14 @@ def apply_policy_to_case(case: dict[str, Any], policy_version: str) -> dict[str,
         'verdicts': dict(verdicts),
         'disposition': new_disp,
     }
-    updated['semantics']['files']['review_nda/apply_intake_policy.nl'] = build_program_files(policy_version)[
-        'review_nda/apply_intake_policy.nl'
-    ]
+    if eff_delivery == 'prompt_inline':
+        updated['semantics']['files']['review_nda/apply_intake_policy.nl'] = build_program_files(
+            policy_version, policy_delivery='prompt_inline',
+        )['review_nda/apply_intake_policy.nl']
+    elif orig_delivery != 'kb':
+        updated['semantics']['files']['review_nda/apply_intake_policy.nl'] = build_program_files(
+            policy_version, policy_delivery='kb',
+        )['review_nda/apply_intake_policy.nl']
     updated['semantics']['expected'] = new_expected
     updated['curriculum']['reference']['root'] = [['return_result', {'status': 'success', 'value': new_expected}]]
     updated['curriculum']['external']['checks']['wrong_answers'] = _wrong_answers(new_expected)
@@ -913,6 +1136,8 @@ def apply_policy_to_case(case: dict[str, Any], policy_version: str) -> dict[str,
     ]
     updated['curriculum']['external']['structure']['smoke']['children']['apply_intake_policy'] = new_disp
     meta['policy_version'] = policy_version
+    meta['policy_delivery'] = eff_delivery
+    meta['kb_rule_revision'] = build_kb_rule_record(policy_version)
     return updated
 
 
@@ -954,7 +1179,7 @@ def _select_clusters(clusters: list[dict[str, Any]], limit: int | None, seed: in
 
 
 def build_policy_manifest(confirm_cases: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build `policies.json` describing v1/v2a/v2b rules and exact confirm flip counts/IDs."""
+    """Build `policies.json` describing v1/v2a/v2b versioned KB payloads and exact confirm flip counts/IDs."""
     confirm_count = len(confirm_cases)
     policy_entries: dict[str, Any] = {}
     v1_disps: dict[str, str] = {}
@@ -975,8 +1200,30 @@ def build_policy_manifest(confirm_cases: list[dict[str, Any]]) -> dict[str, Any]
             if disp != v1_disps[cid]:
                 flipped_ids.append(cid)
                 transitions[f'{v1_disps[cid]}->{disp}'] += 1
+        kb_record = build_kb_rule_record(version)
+        ts_rule_revision = {
+            'siteId': kb_record['site_id'],
+            'scope': kb_record['scope'],
+            'ruleId': kb_record['rule_id'],
+            'revision': kb_record['revision'],
+            'lessonText': kb_record['lesson_text'],
+            'verifiedResult': kb_record['verified_result'],
+            'queryText': kb_record['query_text'],
+            'headerHash': kb_record['header_hash'],
+            'evidenceSource': kb_record['evidence_source'],
+            'verificationOutcome': kb_record['verification_outcome'],
+        }
         policy_entries[version] = {
             **spec,
+            'rule_id': kb_record['rule_id'],
+            'revision': kb_record['revision'],
+            'site_id': kb_record['site_id'],
+            'scope': kb_record['scope'],
+            'lesson_text': kb_record['lesson_text'],
+            'evidence_source': kb_record['evidence_source'],
+            'verification_outcome': kb_record['verification_outcome'],
+            'kb_record': kb_record,
+            'ts_rule_revision': ts_rule_revision,
             'confirm_total': confirm_count,
             'confirm_dispositions': {d: disp_counts.get(d, 0) for d in DISPOSITION_VALUES},
             'confirm_flips_from_v1': {
@@ -988,10 +1235,14 @@ def build_policy_manifest(confirm_cases: list[dict[str, Any]]) -> dict[str, Any]
         }
 
     return {
-        'schema': 'natlang.contract-nli-policies/1',
+        'schema': 'natlang.contract-nli-policies/2',
         'benchmark': BENCHMARK_NAME,
         'clauses': list(CLAUSES),
         'default_policy': 'v1',
+        'default_policy_delivery': DEFAULT_POLICY_DELIVERY,
+        'kb_rule_id': POLICY_RULE_ID,
+        'kb_site_id': POLICY_SITE_ID,
+        'kb_scope': POLICY_SCOPE,
         'policies': policy_entries,
     }
 
@@ -1004,10 +1255,12 @@ def build_split(
     dev_size: int = 50,
     confirm_size: int | None = None,
     policy_version: str = 'v1',
+    policy_delivery: str = DEFAULT_POLICY_DELIVERY,
     seed: int = 20261203,
     verify_held: bool = True,
 ) -> dict[str, Any]:
     """Generate the pinned benchmark directory (`support`, `dev`, `confirm`, `policies.json`, `split.json`)."""
+    _validate_policy_delivery(policy_delivery)
     out = Path(out_dir)
     documents, clause_specs, data_meta = load_contract_nli(data_dir)
     clusters, dedup_report = cluster_documents(documents)
@@ -1033,9 +1286,18 @@ def build_split(
         if bad:
             raise AssertionError(f'multi-split cluster leaked into {split_label}: {bad}')
 
-    support_cases = [make_nda_case(c, clause_specs, split='train', policy_version=policy_version) for c in chosen_support]
-    dev_cases = [make_nda_case(c, clause_specs, split='dev', policy_version=policy_version) for c in chosen_dev]
-    confirm_cases = [make_nda_case(c, clause_specs, split='confirm', policy_version=policy_version) for c in chosen_confirm]
+    support_cases = [
+        make_nda_case(c, clause_specs, split='train', policy_version=policy_version, policy_delivery=policy_delivery)
+        for c in chosen_support
+    ]
+    dev_cases = [
+        make_nda_case(c, clause_specs, split='dev', policy_version=policy_version, policy_delivery=policy_delivery)
+        for c in chosen_dev
+    ]
+    confirm_cases = [
+        make_nda_case(c, clause_specs, split='confirm', policy_version=policy_version, policy_delivery=policy_delivery)
+        for c in chosen_confirm
+    ]
 
     all_cases = support_cases + dev_cases + confirm_cases
     held_receipt = (
@@ -1066,6 +1328,9 @@ def build_split(
         'benchmark': BENCHMARK_NAME,
         'family': FAMILY_ID,
         'policy_version': policy_version,
+        'policy_delivery': policy_delivery,
+        'kb_rule_id': POLICY_RULE_ID,
+        'kb_site_id': POLICY_SITE_ID,
         'clauses': list(CLAUSES),
         'seed': seed,
         'provenance': {
@@ -1119,13 +1384,21 @@ def cases(
     data_dir: str | Path | None = None,
     *,
     policy_version: str = 'v1',
+    policy_delivery: str = DEFAULT_POLICY_DELIVERY,
     verify_held: bool = True,
 ) -> list[dict[str, Any]]:
     """Build all deduplicated ContractNLI cases across train, dev, and confirmation splits."""
+    _validate_policy_delivery(policy_delivery)
     documents, clause_specs, _ = load_contract_nli(data_dir)
     clusters, _ = cluster_documents(documents)
     out = [
-        make_nda_case(cluster, clause_specs, split=cluster['assigned_split'], policy_version=policy_version)
+        make_nda_case(
+            cluster,
+            clause_specs,
+            split=cluster['assigned_split'],
+            policy_version=policy_version,
+            policy_delivery=policy_delivery,
+        )
         for cluster in clusters
     ]
     if verify_held:
@@ -1146,6 +1419,12 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument('--dev-size', type=int, default=50, help='Pure-dev clusters in dev/cases.jsonl (default 50)')
     sp.add_argument('--confirm-size', type=int, default=0, help='Pure-test clusters in confirm/cases.jsonl (0 = all)')
     sp.add_argument('--policy', default='v1', choices=sorted(POLICIES), help='Active KB intake policy version')
+    sp.add_argument(
+        '--policy-delivery',
+        default=DEFAULT_POLICY_DELIVERY,
+        choices=POLICY_DELIVERY_MODES,
+        help='Policy delivery mode: "kb" (default, frozen program bytes) or "prompt_inline" (concise-text baseline)',
+    )
     sp.add_argument('--seed', type=int, default=20261203, help='Deterministic selection seed')
     sp.add_argument('--skip-held-check', action='store_true', help='Skip held_eval.training_exclusion_ids check')
     return ap
@@ -1161,6 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
             dev_size=args.dev_size,
             confirm_size=args.confirm_size if args.confirm_size > 0 else None,
             policy_version=args.policy,
+            policy_delivery=args.policy_delivery,
             seed=args.seed,
             verify_held=not args.skip_held_check,
         )
