@@ -1340,6 +1340,34 @@ def _sample_stratified_dev_rows(dev_rows: list[dict], limit: int, rng: random.Ra
     return chosen
 
 
+def _append_writer_param_groups(
+    param_groups: list[dict],
+    writer,
+    *,
+    lr: float,
+    warm_lr: float,
+    kb_sigma_lr_scale: float = 0.1,
+) -> None:
+    """Append fresh/sigma/warm writer optimizer groups; freeze warm_parameters when warm_lr <= 0."""
+    sigma_w = writer.sigma_parameters() if hasattr(writer, 'sigma_parameters') else []
+    sigma_ids = {id(p) for p in sigma_w}
+    fresh_w = [p for p in writer.fresh_parameters() if id(p) not in sigma_ids]
+    warm_w = [p for p in writer.warm_parameters() if id(p) not in sigma_ids]
+    if fresh_w:
+        param_groups.append({'params': fresh_w, 'lr': float(lr), 'base_lr': float(lr), 'name': 'writer_fresh'})
+    if sigma_w:
+        sigma_lr = float(lr) * float(kb_sigma_lr_scale)
+        param_groups.append({'params': sigma_w, 'lr': sigma_lr, 'base_lr': sigma_lr, 'name': 'writer_sigma'})
+    if warm_w:
+        if float(warm_lr) > 0.0:
+            param_groups.append({'params': warm_w, 'lr': float(warm_lr), 'base_lr': float(warm_lr), 'name': 'writer_warm'})
+        else:
+            # Zero warm_lr keeps warm-started 000000002 H/Q backbones frozen (preserves Seed-KB key
+            # alignment and avoids allocating ~12 GiB of zero-step FP32 MasterAdamW optimizer states).
+            for p in warm_w:
+                p.requires_grad_(False)
+
+
 def train(args):
     from ..common.code_provenance import code_provenance
     from ..common.hashing import sha256_file_hex
@@ -1537,18 +1565,13 @@ def train(args):
     if basis_module is not None:
         param_groups.append({'params': list(basis_module.parameters()), 'lr': args.basis_lr, 'base_lr': args.basis_lr, 'name': 'basis'})
     if writer is not None and not freeze_writer:
-        sigma_w = writer.sigma_parameters() if hasattr(writer, 'sigma_parameters') else []
-        sigma_ids = {id(p) for p in sigma_w}
-        fresh_w = [p for p in writer.fresh_parameters() if id(p) not in sigma_ids]
-        warm_w = [p for p in writer.warm_parameters() if id(p) not in sigma_ids]
-        if fresh_w:
-            param_groups.append({'params': fresh_w, 'lr': args.lr, 'base_lr': args.lr, 'name': 'writer_fresh'})
-        if sigma_w:
-            sigma_lr = float(args.lr) * float(getattr(args, 'kb_sigma_lr_scale', 0.1))
-            param_groups.append({'params': sigma_w, 'lr': sigma_lr, 'base_lr': sigma_lr, 'name': 'writer_sigma'})
-        if warm_w:
-            warm_lr = getattr(args, 'warm_lr', 2e-5)
-            param_groups.append({'params': warm_w, 'lr': warm_lr, 'base_lr': warm_lr, 'name': 'writer_warm'})
+        _append_writer_param_groups(
+            param_groups,
+            writer,
+            lr=float(args.lr),
+            warm_lr=float(getattr(args, 'warm_lr', 2e-5)),
+            kb_sigma_lr_scale=float(getattr(args, 'kb_sigma_lr_scale', 0.1)),
+        )
     # FP32 master weights and moments for every parameter (AGENTS.md "Precision"): the pplx encoders' parameters are
     # BF16, so a plain AdamW would round each 2e-5 update away; MasterAdamW is plain AdamW on FP32 parameters.
     from .hkb_dependency import require as _require_hkb

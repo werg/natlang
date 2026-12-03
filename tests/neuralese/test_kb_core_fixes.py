@@ -903,3 +903,43 @@ def test_t3_from_t2_state_reconstructs_writer_and_rejects_support_traces_without
         })
 
 
+def test_zero_warm_lr_freezes_warm_writer_params():
+    from natlang_neuralese.compiler.run_t2 import _append_writer_param_groups
+
+    class _DualWriter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fresh = torch.nn.Parameter(torch.randn(4, 4))
+            self.sigma = torch.nn.Parameter(torch.randn(4))
+            self.warm = torch.nn.Parameter(torch.randn(8, 8))
+
+        def fresh_parameters(self):
+            return [self.fresh, self.sigma]
+
+        def sigma_parameters(self):
+            return [self.sigma]
+
+        def warm_parameters(self):
+            return [self.warm]
+
+    # Positive warm_lr includes writer_warm group and leaves requires_grad=True
+    w1 = _DualWriter()
+    g1: list[dict] = []
+    _append_writer_param_groups(g1, w1, lr=2e-4, warm_lr=2e-5, kb_sigma_lr_scale=0.1)
+    names1 = {g['name']: g for g in g1}
+    assert set(names1) == {'writer_fresh', 'writer_sigma', 'writer_warm'}
+    assert w1.warm.requires_grad is True
+    assert names1['writer_warm']['lr'] == pytest.approx(2e-5)
+
+    # Zero warm_lr omits writer_warm from optimizer (saving FP32 MasterAdamW memory) and freezes warm params
+    w0 = _DualWriter()
+    g0: list[dict] = []
+    _append_writer_param_groups(g0, w0, lr=2e-4, warm_lr=0.0, kb_sigma_lr_scale=0.1)
+    names0 = {g['name']: g for g in g0}
+    assert set(names0) == {'writer_fresh', 'writer_sigma'}
+    assert w0.warm.requires_grad is False
+    assert w0.fresh.requires_grad is True
+    assert w0.sigma.requires_grad is True
+
+
+
