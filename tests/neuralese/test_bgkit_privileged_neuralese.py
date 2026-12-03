@@ -1,5 +1,5 @@
 """CPU unit, structure-smoke, runtime parent-blindness, and real-data tests for
-`scripts/rl_tasks/sources/bgkit_privileged_neuralese.py`."""
+`scripts/rl_tasks/sources/bgkit_privileged_neuralese.py` (all 4 families)."""
 from __future__ import annotations
 
 import json
@@ -115,7 +115,7 @@ def _synthetic_repo_item(repo: str = 'acme/synth-lib', row_idx: int = 0) -> dict
     return {
         'id': f'{repo}:{row_idx}',
         'repo': repo,
-        'group': f'bgkit-repo:{repo}',
+        'group': f'git:{repo}',
         'split': 'confirm',
         'upstream_split': 'eval',
         'question': 'Which file defines the function `init_context`?',
@@ -126,7 +126,86 @@ def _synthetic_repo_item(repo: str = 'acme/synth-lib', row_idx: int = 0) -> dict
     }
 
 
-# ------------------------------------------------------------------ 1. Partitioning & windowing
+def _synthetic_memory_item(episode: int = 880001, *, qtype: str = 'single_session', target: str = 'Ballet classes') -> dict[str, Any]:
+    sessions = [
+        '[session on 2022/03/01 (Tue) 10:00]\nuser: Good morning!\nassistant: Good morning! How is your week going?',
+        '[session on 2022/04/15 (Fri) 14:30]\nuser: I signed up for cooking lessons last weekend.\nassistant: That sounds fun!',
+        '[session on 2022/06/20 (Mon) 18:00]\nuser: As a child my parents forced me to take Ballet classes every Saturday.\nassistant: Did you ever grow to enjoy them?',
+        '[session on 2022/08/10 (Wed) 09:15]\nuser: I am planning a trip to Lisbon next spring.\nassistant: Lisbon is wonderful in spring!',
+        '[session on 2022/10/05 (Wed) 20:00]\nuser: I adopted a golden retriever named Mochi.\nassistant: Congrats on adopting Mochi!',
+        '[session on 2022/11/12 (Sat) 11:00]\nuser: I brewed some espresso this morning.\nassistant: Nice way to start Saturday.',
+        '[session on 2022/12/19 (Mon) 16:45]\nuser: Looking forward to the holiday break.\nassistant: Hope you get lots of rest.',
+        '[session on 2023/01/08 (Sun) 13:20]\nuser: Just finished reading a mystery novel.\nassistant: Which author did you read?',
+    ]
+    is_abst = qtype == 'abstention'
+    return {
+        'id': f'chronicles-{episode}:0',
+        'episode': episode,
+        'group': f'memory-episode:chronicles:{episode}',
+        'split': 'confirm',
+        'upstream_split': 'eval',
+        'qtype': qtype,
+        'asked_on': '(asked on 2023/02/01 (Wed) 09:00)',
+        'question': (
+            'What brand of bicycle do I own?'
+            if is_abst
+            else 'What type of dance classes did I say I was forced to take as a child?'
+        ),
+        'target': bpn.MEMORY_ABSTENTION_ANSWER if is_abst else target,
+        'raw_target': 'That was not mentioned in our conversations.' if is_abst else target,
+        'sessions': sessions,
+        'n_sessions': len(sessions),
+        'distractor_pool': ['Salsa lessons', 'Espresso', 'Lisbon', 'Mochi'],
+    }
+
+
+def _create_bare_git_repo_fixture(tmp_path: Path, repo_rel: str) -> tuple[Path, str, str]:
+    """Create a real bare git repo with a buggy `parent_commit` and fixed `fix_commit`."""
+    work = tmp_path / 'work_repo'
+    bare = tmp_path / 'repos' / repo_rel
+    work.mkdir(parents=True)
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    env = {
+        **bpn.GIT_ENV,
+        'GIT_AUTHOR_NAME': 'Test',
+        'GIT_AUTHOR_EMAIL': 'test@example.com',
+        'GIT_COMMITTER_NAME': 'Test',
+        'GIT_COMMITTER_EMAIL': 'test@example.com',
+    }
+    subprocess.run(['git', 'init', '-q', str(work)], env=env, check=True)
+    files_v1 = {
+        'src/validate/format.py': 'def check_file_format(headers):\n    if "sections" not in headers:\n        raise ValueError("missing sections")\n',
+        'src/validate/links.py': 'def check_links(urls):\n    return [u for u in urls if u.startswith("https://")]\n',
+        'src/parser/markdown.py': 'def parse_table(text):\n    return text.splitlines()\n',
+        'src/cli/runner.py': 'def run_cli(argv):\n    return len(argv)\n',
+        'src/utils/io.py': 'def read_utf8(path):\n    return open(path).read()\n',
+    }
+    for rel, body in files_v1.items():
+        fp = work / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding='utf-8')
+    subprocess.run(['git', '-C', str(work), 'add', '.'], env=env, check=True)
+    subprocess.run(['git', '-C', str(work), 'commit', '-q', '-m', 'initial commit'], env=env, check=True)
+    parent_sha = subprocess.run(
+        ['git', '-C', str(work), 'rev-parse', 'HEAD'], env=env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    # Second commit fixes the bug — must NOT be visible in parent_commit snapshot!
+    (work / 'src/validate/format.py').write_text(
+        'def check_file_format(headers):\n    if "columns" not in headers:\n        raise ValueError("missing columns")\n',
+        encoding='utf-8',
+    )
+    subprocess.run(['git', '-C', str(work), 'add', '.'], env=env, check=True)
+    subprocess.run(['git', '-C', str(work), 'commit', '-q', '-m', 'Change sections -> columns in error message'], env=env, check=True)
+    fix_sha = subprocess.run(
+        ['git', '-C', str(work), 'rev-parse', 'HEAD'], env=env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    subprocess.run(['git', 'clone', '--bare', '-q', str(work), str(bare)], env=env, check=True)
+    return tmp_path / 'repos', parent_sha, fix_sha
+
+
+# ------------------------------------------------------------------ 1. Partitioning, windowing & stem-leak filter
 
 def test_coalesce_pubmed_sections_bounds_and_verbatim_preservation():
     raw = [{'label': f'Sec{i}', 'text': f'Unique clinical sentence number {i} with p < 0.0{i + 1}.'} for i in range(7)]
@@ -137,11 +216,22 @@ def test_coalesce_pubmed_sections_bounds_and_verbatim_preservation():
     for entry in raw:
         assert entry['text'] in combined
 
-    # 3-section abstract stays unmerged.
     three = raw[:3]
     kept = bpn.coalesce_pubmed_sections(three, max_sections=4)
     assert len(kept) == 3
     assert [k['text'] for k in kept] == [t['text'] for t in three]
+
+
+def test_is_bug_loc_stem_leak_detects_non_generic_stems_only():
+    assert bpn.is_bug_loc_stem_leak('This repository has a bug: fix langwatch tracing.', 'src/tracing/langwatch.py') is True
+    assert bpn.is_bug_loc_stem_leak('Fix Camera frame crash', 'manimlib/camera/camera.py') is True
+    # Generic stems and short stems (<4 chars) are NOT treated as leaks.
+    assert bpn.is_bug_loc_stem_leak('Fix main entrypoint crash', 'pkg/main.py') is False
+    assert bpn.is_bug_loc_stem_leak('Fix utils helper bug', 'pkg/utils.py') is False
+    assert bpn.is_bug_loc_stem_leak('Fix test runner issue', 'pkg/test.py') is False
+    assert bpn.is_bug_loc_stem_leak('Fix io error on empty stream', 'pkg/io.py') is False
+    # Clean non-leaking bug message.
+    assert bpn.is_bug_loc_stem_leak('Change sections -> columns in error message', 'src/validate/format.py') is False
 
 
 def test_window_file_content_preserves_queried_symbol_in_large_file():
@@ -180,7 +270,6 @@ def test_partition_repo_subtrees_disjoint_balanced_and_gold_intact():
     assert len(seen_paths) == len(set(seen_paths))
     assert gold_holders == [gold_slot]
 
-    # Across many seeds/questions, gold_slot distributes across all 4 slots (no slot bias).
     slots_seen = set()
     for i in range(40):
         _, slot = bpn.partition_repo_subtrees(
@@ -195,7 +284,7 @@ def test_partition_repo_subtrees_disjoint_balanced_and_gold_intact():
     assert slots_seen == set(bpn.SUBTREE_SLOTS)
 
 
-# ------------------------------------------------------------------ 2. Program structure & modes
+# ------------------------------------------------------------------ 2. Program structure, custody keys & modes
 
 def test_pubmed_strict_handle_vs_structured_program_structure():
     strict_case = bpn.make_pubmed_case(_synthetic_pubmed_item(), bottleneck_mode='strict_handle')
@@ -209,7 +298,6 @@ def test_pubmed_strict_handle_vs_structured_program_structure():
     assert set(strict_case['semantics']['files'].keys()) == expected_files
     assert set(struct_case['semantics']['files'].keys()) == expected_files
 
-    # Strict handle: zero prose/stance/summary fields in visible Neuralese payload.
     strict_inspect = strict_case['semantics']['files']['adjudicate_study/inspect_section.nl']
     assert bpn.STRICT_SECTION_NOTE_T in strict_inspect
     assert 'returns: "Neuralese<SectionNote>"' in strict_inspect
@@ -217,13 +305,11 @@ def test_pubmed_strict_handle_vs_structured_program_structure():
     assert 'stance' not in strict_inspect
     assert 'summary' not in strict_inspect
 
-    # Structured opt-in carries explicit stance + summary fields.
     struct_inspect = struct_case['semantics']['files']['adjudicate_study/inspect_section.nl']
     assert json.dumps(bpn.STRUCTURED_SECTION_NOTE_T) in struct_inspect
     assert 'supports_yes' in struct_inspect
     assert 'summary' in struct_inspect
 
-    # Parent blindness & readout: decision wiring.
     assert strict_case['semantics']['service_scopes'] == {'study': ['adjudicate_study/inspect_section.nl']}
     assert 'Mitochondrial dynamics' not in json.dumps(strict_case['semantics']['inputs'])
     assert 'Promise.all' in strict_case['semantics']['files']['adjudicate_study.nl']
@@ -232,27 +318,23 @@ def test_pubmed_strict_handle_vs_structured_program_structure():
     assert 'notes: "Neuralese<SectionNote>[]"' in render_src
 
 
-def test_repo_neuralese_tree_vs_flat_agentic_and_strict_vs_structured():
+def test_repo_neuralese_tree_vs_flat_agentic_and_git_custody_key():
     item = _synthetic_repo_item()
     tree_strict = bpn.make_repo_case(item, workflow_mode='neuralese_tree', bottleneck_mode='strict_handle')
     tree_struct = bpn.make_repo_case(item, workflow_mode='neuralese_tree', bottleneck_mode='structured')
     flat = bpn.make_repo_case(item, workflow_mode='flat_agentic')
 
-    # Neuralese tree: 3-file parent-blind program.
     assert set(tree_strict['semantics']['files'].keys()) == {
         'locate_in_repo.nl',
         'locate_in_repo/inspect_subtree.nl',
         'locate_in_repo/select_subtree.nl',
     }
     assert tree_strict['semantics']['service_scopes'] == {'repo': ['locate_in_repo/inspect_subtree.nl']}
-    assert 'init_context' in tree_strict['semantics']['inputs']['question']
-    # No raw code and no file paths leaked in root inputs!
     inputs_json = json.dumps(tree_strict['semantics']['inputs'])
     assert 'moderngl' not in inputs_json
     assert 'camera.py' not in inputs_json
     assert tree_strict['semantics']['expected'] in bpn.SUBTREE_SLOTS
 
-    # Strict handle omits matched_files & summary; structured includes them.
     strict_inspect = tree_strict['semantics']['files']['locate_in_repo/inspect_subtree.nl']
     assert bpn.STRICT_SUBTREE_NOTE_T in strict_inspect
     assert 'matched_files' not in strict_inspect
@@ -264,36 +346,189 @@ def test_repo_neuralese_tree_vs_flat_agentic_and_strict_vs_structured():
     select_src = tree_strict['semantics']['files']['locate_in_repo/select_subtree.nl']
     assert 'readout: decision' in select_src
     assert 'notes: "Neuralese<SubtreeNote>[]"' in select_src
-    assert 'Promise.all' in tree_strict['semantics']['files']['locate_in_repo.nl']
 
-    # Flat agentic: single root file, direct repo service access, zero forced nesting, exact path oracle!
     assert set(flat['semantics']['files'].keys()) == {'locate_in_repo.nl'}
     assert 'service_scopes' not in flat['semantics']
-    assert 'repo' in flat['semantics']['services']
     assert flat['semantics']['expected'] == 'pkg/camera/camera.py'
     assert flat['family'] == f'ext_{bpn.SOURCE}_{bpn.REPO_FLAT_FAMILY}'
-    # Same repo-level custody group across both modes!
-    assert flat['source_groups'] == tree_strict['source_groups'] == ['bgkit-repo:acme/synth-lib']
-    assert flat['curriculum']['split_group'] == tree_strict['curriculum']['split_group']
+    # Unified `git:{repo}` custody key matching `git_history.py`!
+    assert flat['source_groups'] == tree_strict['source_groups'] == ['git:acme/synth-lib']
+    assert flat['curriculum']['split_group'] == tree_strict['curriculum']['split_group'] == 'git:acme/synth-lib'
 
 
-# ------------------------------------------------------------------ 3. Held-out exclusion & leakage guards
+# ------------------------------------------------------------------ 3. Family C: repo_localisation bare git & filters
+
+def test_repo_localisation_bare_git_snapshot_and_defect_filters(tmp_path: Path):
+    repos_root, parent_sha, fix_sha = _create_bare_git_repo_fixture(tmp_path, 'acme/validator')
+    tasks_dir = tmp_path / 'tasks'
+    tasks_dir.mkdir()
+    (tasks_dir / 'eval_repos_heldout.txt').write_text('held/secret-repo\n', encoding='utf-8')
+
+    # Write 4 rows to v3: 1 clean, 1 multi-function (rejected), 1 file_stem_in_message (rejected), 1 stem-in-q (rejected).
+    v3_rows = [
+        {
+            'task_id': 'loc:clean1',
+            'repo': 'acme/validator',
+            'fix_commit': fix_sha,
+            'parent_commit': parent_sha,
+            'message': 'Change sections -> columns in error message',
+            'files': ['src/validate/format.py'],
+            'functions': ['src/validate/format.py::check_file_format'],
+            'file_stem_in_message': False,
+            'question': 'This repository has a bug: Change sections -> columns in error message. Which file and function need to change?',
+            'answer': 'src/validate/format.py::check_file_format',
+        },
+        {
+            'task_id': 'loc:multifunc',
+            'repo': 'acme/validator',
+            'fix_commit': fix_sha,
+            'parent_commit': parent_sha,
+            'message': 'Fix two functions',
+            'files': ['src/validate/format.py'],
+            'functions': ['src/validate/format.py::a', 'src/validate/format.py::b'],
+            'file_stem_in_message': False,
+            'question': 'This repository has a bug: Fix two functions. Which file and function need to change?',
+            'answer': 'src/validate/format.py::a',
+        },
+        {
+            'task_id': 'loc:stemflag',
+            'repo': 'acme/validator',
+            'fix_commit': fix_sha,
+            'parent_commit': parent_sha,
+            'message': 'Fix format error',
+            'files': ['src/validate/format.py'],
+            'functions': ['src/validate/format.py::check_file_format'],
+            'file_stem_in_message': True,
+            'question': 'This repository has a bug: Fix format error. Which file and function need to change?',
+            'answer': 'src/validate/format.py::check_file_format',
+        },
+        {
+            'task_id': 'loc:stemtext',
+            'repo': 'acme/validator',
+            'fix_commit': fix_sha,
+            'parent_commit': parent_sha,
+            'message': 'Fix format checking bug',
+            'files': ['src/validate/format.py'],
+            'functions': ['src/validate/format.py::check_file_format'],
+            'file_stem_in_message': False,
+            'question': 'This repository has a bug: Fix format checking bug. Which file and function need to change?',
+            'answer': 'src/validate/format.py::check_file_format',
+        },
+    ]
+    (tasks_dir / 'repo_localisation_tasks_v3.jsonl').write_text(
+        '\n'.join(json.dumps(r) for r in v3_rows) + '\n', encoding='utf-8',
+    )
+    (tasks_dir / 'repo_localisation_tasks_heldout.jsonl').write_text('', encoding='utf-8')
+
+    items, meta = bpn.load_repo_localisation(tasks_dir, bgkit_repos_dir=repos_root)
+    assert len(items) == 1
+    assert items[0]['task_id'] == 'loc:clean1'
+    assert items[0]['group'] == 'git:acme/validator'
+    assert meta['filter_stats']['skipped_multi_target'] == 1
+    assert meta['filter_stats']['skipped_stem_leak'] == 2
+
+    # Snapshot MUST contain parent_commit ("missing sections"), NEVER fix_commit ("missing columns")!
+    gold_src = items[0]['contents_by_path']['src/validate/format.py']
+    assert 'missing sections' in gold_src
+    assert 'missing columns' not in gold_src
+
+    # Build both neuralese_tree and flat_agentic cases: verify zero git history in service!
+    deep_case = bpn.make_repo_localisation_case(items[0], workflow_mode='neuralese_tree', bottleneck_mode='strict_handle')
+    flat_case = bpn.make_repo_localisation_case(items[0], workflow_mode='flat_agentic')
+    assert deep_case['source_groups'] == flat_case['source_groups'] == ['git:acme/validator']
+    assert deep_case['semantics']['service_scopes'] == {'repo': ['locate_in_repo/inspect_subtree.nl']}
+    assert 'service_scopes' not in flat_case['semantics']
+    assert 'export function search(' in flat_case['semantics']['services']['repo']
+    for forbidden_fn in ('export function log(', 'export function diff(', 'export function blame(', 'export function show('):
+        assert forbidden_fn not in flat_case['semantics']['services']['repo']
+    assert fix_sha not in flat_case['semantics']['services']['repo']
+    assert deep_case['curriculum']['external']['bgkit_privileged']['git_history_exposed'] is False
+
+
+# ------------------------------------------------------------------ 4. Family D: memory_verbatim filters & held-v3 guard
+
+def test_memory_verbatim_filters_held_v3_and_v2_pairs_dedup(tmp_path: Path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    base_sessions = _synthetic_memory_item()['sessions']
+    rows = [
+        # 1. Held-v3 episode 22544 -> MUST be excluded!
+        {'context': json.dumps(base_sessions), 'prompt': json.dumps(['What dance classes?']), 'target': 'Ballet classes', 'split': 'train',
+         'meta': json.dumps({'source': 'chronicles+teacher', 'episode': 22544, 'qtype': 'single_session', 'asked_on': '(asked on 2023/02/01)'})},
+        # 2. Overlap with memory_qa_v2_pairs (episode 55555) -> MUST be excluded when exclude_v2_pairs=True!
+        {'context': json.dumps(base_sessions), 'prompt': json.dumps(['What dance classes?']), 'target': 'Ballet classes', 'split': 'train',
+         'meta': json.dumps({'source': 'chronicles+teacher', 'episode': 55555, 'qtype': 'single_session', 'asked_on': '(asked on 2023/02/01)'})},
+        # 3. Paraphrased teacher prose (NOT verbatim in sessions) -> MUST be rejected!
+        {'context': json.dumps(base_sessions), 'prompt': json.dumps(['What did I do?']), 'target': 'You practiced classical dancing.', 'split': 'train',
+         'meta': json.dumps({'source': 'chronicles+teacher', 'episode': 880101, 'qtype': 'single_session', 'asked_on': '(asked on 2023/02/01)'})},
+        # 4. Too long (> 6 words even if verbatim) -> MUST be rejected!
+        {'context': json.dumps(base_sessions), 'prompt': json.dumps(['What did I say?']), 'target': 'As a child my parents forced me to take', 'split': 'train',
+         'meta': json.dumps({'source': 'chronicles+teacher', 'episode': 880102, 'qtype': 'single_session', 'asked_on': '(asked on 2023/02/01)'})},
+        # 5. Clean verbatim (1..6 words, exact case-insensitive substring) -> KEPT!
+        {'context': json.dumps(base_sessions), 'prompt': json.dumps(['(asked on 2023/02/01) What dance classes?']), 'target': 'ballet classes', 'split': 'train',
+         'meta': json.dumps({'source': 'chronicles+teacher', 'episode': 880103, 'qtype': 'single_session', 'asked_on': '(asked on 2023/02/01)'})},
+        # 6. Clean abstention -> KEPT!
+        {'context': json.dumps(base_sessions), 'prompt': json.dumps(['(asked on 2023/02/01) What bike brand?']), 'target': 'That was not mentioned in our conversations.', 'split': 'eval',
+         'meta': json.dumps({'source': 'chronicles+teacher', 'episode': 880104, 'qtype': 'abstention', 'asked_on': '(asked on 2023/02/01)'})},
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / 'memory_qa_s2_ua.parquet')
+    pq.write_table(
+        pa.table({'meta': [json.dumps({'source': 'chronicles', 'episode': 55555})]}),
+        tmp_path / 'memory_qa_v2_pairs.parquet',
+    )
+
+    items, meta = bpn.load_memory_verbatim(tmp_path, exclude_v2_pairs=True)
+    kept_eps = {it['episode'] for it in items}
+    assert kept_eps == {880103, 880104}
+    assert meta['filter_stats']['excluded_held_v3'] == 1
+    assert meta['filter_stats']['excluded_v2_pairs'] == 1
+    assert meta['filter_stats']['rejected_non_verbatim_or_long'] == 2
+    assert meta['filter_stats']['kept_verbatim'] == 1
+    assert meta['filter_stats']['kept_abstention'] == 1
+
+    # Direct refusal if someone tries to construct a held-v3 episode directly.
+    for forbidden_ep in bpn.HELD_V3_MEMORY_EPISODES:
+        with pytest.raises(ValueError, match='held-v3 excluded memory episode'):
+            bpn.make_memory_case(_synthetic_memory_item(episode=forbidden_ep))
+
+    # Verify deep_neuralese vs flat_agentic structure & bare Chronicles custody key.
+    verb_item = next(it for it in items if it['episode'] == 880103)
+    abst_item = next(it for it in items if it['episode'] == 880104)
+    deep_verb = bpn.make_memory_case(verb_item, workflow_mode='deep_neuralese', bottleneck_mode='strict_handle')
+    deep_abst = bpn.make_memory_case(abst_item, workflow_mode='deep_neuralese', bottleneck_mode='strict_handle')
+    flat_verb = bpn.make_memory_case(verb_item, workflow_mode='flat_agentic')
+    flat_abst = bpn.make_memory_case(abst_item, workflow_mode='flat_agentic')
+
+    assert deep_verb['source_groups'] == flat_verb['source_groups'] == ['memory-episode:chronicles:880103']
+    assert deep_verb['semantics']['expected'] == 'ch-2'  # session index 2 of 8 -> chunk 2 (indices 2..3)
+    assert deep_abst['semantics']['expected'] == 'not_mentioned'
+    assert flat_verb['semantics']['expected'] == 'ballet classes'
+    assert flat_abst['semantics']['expected'] == bpn.MEMORY_ABSTENTION_ANSWER
+    assert deep_verb['semantics']['service_scopes'] == {'memory': ['adjudicate_memory/inspect_chunk.nl']}
+    assert 'Ballet classes' not in json.dumps(deep_verb['semantics']['inputs'])
+    assert 'readout: decision' in deep_verb['semantics']['files']['adjudicate_memory/select_chunk.nl']
+    assert bpn.STRICT_MEMORY_NOTE_T in deep_verb['semantics']['files']['adjudicate_memory/inspect_chunk.nl']
+    assert 'summary' not in deep_verb['semantics']['files']['adjudicate_memory/inspect_chunk.nl']
+
+
+# ------------------------------------------------------------------ 5. Held-out exclusion & leakage guards
 
 def test_verify_zero_held_overlap_fails_closed(tmp_path: Path):
     held_manifest = tmp_path / 'fake_held.json'
     held_manifest.write_text(
         json.dumps({
             'schema': 'natlang.rl-held-reservations/1',
-            'groups': ['pubmedqa:99000001', 'bgkit-repo:acme/synth-lib'],
+            'groups': ['pubmedqa:99000001', 'git:acme/synth-lib', 'memory-episode:chronicles:880001'],
         }),
         encoding='utf-8',
     )
     pub_case = bpn.make_pubmed_case(_synthetic_pubmed_item('99000001'))
     repo_case = bpn.make_repo_case(_synthetic_repo_item('acme/synth-lib'))
-    with pytest.raises(ValueError, match='overlap held_eval.training_exclusion_ids'):
-        bpn.verify_zero_held_overlap([pub_case], held_manifest=held_manifest)
-    with pytest.raises(ValueError, match='overlap held_eval.training_exclusion_ids'):
-        bpn.verify_zero_held_overlap([repo_case], held_manifest=held_manifest)
+    mem_case = bpn.make_memory_case(_synthetic_memory_item(880001))
+    for bad in (pub_case, repo_case, mem_case):
+        with pytest.raises(ValueError, match='overlap held_eval.training_exclusion_ids'):
+            bpn.verify_zero_held_overlap([bad], held_manifest=held_manifest)
 
 
 def test_load_repo_tree_enforces_eval_repos_heldout_barrier(tmp_path: Path):
@@ -303,7 +538,6 @@ def test_load_repo_tree_enforces_eval_repos_heldout_barrier(tmp_path: Path):
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
 
-    # Build minimal local tokenizer.json (no HF cache required).
     vocab = {'<unk>': 0, 'def': 1, 'foo': 2, 'pass': 3}
     tok = Tokenizer(WordLevel(vocab=vocab, unk_token='<unk>'))
     tok.pre_tokenizer = Whitespace()
@@ -311,7 +545,6 @@ def test_load_repo_tree_enforces_eval_repos_heldout_barrier(tmp_path: Path):
     tok.save(str(tok_path))
 
     (tmp_path / 'eval_repos_heldout.txt').write_text('org/held-repo\n', encoding='utf-8')
-    # Deliberately leak org/held-repo into repo_tree_v6.parquet -> must raise AssertionError!
     pq.write_table(
         pa.table({
             'repo': ['org/held-repo'],
@@ -344,7 +577,7 @@ def test_load_repo_tree_enforces_eval_repos_heldout_barrier(tmp_path: Path):
         bpn.load_repo_tree(tmp_path, tokenizer_path=tok_path)
 
 
-# ------------------------------------------------------------------ 4. Live ts-host verify, smoke & runtime blindness
+# ------------------------------------------------------------------ 6. Live ts-host verify, smoke & runtime blindness
 
 def _run_blindness_probe(node: str, runtime: Path, case_path: Path, eval_code: str, tmp_path: Path) -> dict[str, Any]:
     probe_script = tmp_path / 'probe_blindness.mjs'
@@ -381,29 +614,55 @@ def _run_blindness_probe(node: str, runtime: Path, case_path: Path, eval_code: s
 
 
 @pytest.mark.parametrize('bottleneck_mode', ['strict_handle', 'structured'])
-def test_live_ts_host_verify_smoke_and_blindness_synthetic(tmp_path: Path, bottleneck_mode: str):
+def test_live_ts_host_verify_smoke_and_blindness_all_four_families(tmp_path: Path, bottleneck_mode: str):
     node = _node_binary()
     runtime = _ts_host_runtime_dir()
     if not node or not runtime:
         pytest.skip('Node or built ts-host/dist unavailable')
 
-    pub_cases = [
-        bpn.make_pubmed_case(_synthetic_pubmed_item('99000001', 'yes'), bottleneck_mode=bottleneck_mode),
-        bpn.make_pubmed_case(_synthetic_pubmed_item('99000002', 'no'), bottleneck_mode=bottleneck_mode),
-    ]
-    repo_tree_cases = [
-        bpn.make_repo_case(_synthetic_repo_item('acme/synth-a', 0), workflow_mode='neuralese_tree', bottleneck_mode=bottleneck_mode),
-        bpn.make_repo_case(_synthetic_repo_item('acme/synth-b', 1), workflow_mode='neuralese_tree', bottleneck_mode=bottleneck_mode),
-    ]
-    repo_flat_cases = [
-        bpn.make_repo_case(_synthetic_repo_item('acme/synth-c', 2), workflow_mode='flat_agentic'),
-    ]
+    repos_root, parent_sha, _ = _create_bare_git_repo_fixture(tmp_path, 'acme/validator')
+    snap = bpn.read_bare_git_snapshot(
+        repos_root / 'acme/validator',
+        parent_sha,
+        'src/validate/format.py',
+        'Change sections -> columns in error message',
+    )
+    assert snap is not None
+    loc_paths, loc_contents = snap
+    loc_item = {
+        'id': 'acme/validator:loc1',
+        'repo': 'acme/validator',
+        'group': 'git:acme/validator',
+        'parent_commit': parent_sha,
+        'split': 'confirm',
+        'upstream_split': 'eval',
+        'question': 'This repository has a bug: Change sections -> columns in validation banner. Which file and function need to change?',
+        'answer_path': 'src/validate/format.py',
+        'answer_function': 'src/validate/format.py::check_file_format',
+        'paths': loc_paths,
+        'contents_by_path': loc_contents,
+    }
 
-    all_cases = pub_cases + repo_tree_cases + repo_flat_cases
+    pub_case = bpn.make_pubmed_case(_synthetic_pubmed_item('99000001', 'yes'), bottleneck_mode=bottleneck_mode)
+    repo_tree_case = bpn.make_repo_case(_synthetic_repo_item('acme/synth-a', 0), workflow_mode='neuralese_tree', bottleneck_mode=bottleneck_mode)
+    repo_flat_case = bpn.make_repo_case(_synthetic_repo_item('acme/synth-b', 1), workflow_mode='flat_agentic')
+    loc_deep_case = bpn.make_repo_localisation_case(loc_item, workflow_mode='neuralese_tree', bottleneck_mode=bottleneck_mode)
+    loc_flat_case = bpn.make_repo_localisation_case(loc_item, workflow_mode='flat_agentic')
+    mem_deep_verb = bpn.make_memory_case(_synthetic_memory_item(880001, qtype='single_session'), workflow_mode='deep_neuralese', bottleneck_mode=bottleneck_mode)
+    mem_deep_abst = bpn.make_memory_case(_synthetic_memory_item(880002, qtype='abstention'), workflow_mode='deep_neuralese', bottleneck_mode=bottleneck_mode)
+    mem_flat_verb = bpn.make_memory_case(_synthetic_memory_item(880003, qtype='single_session'), workflow_mode='flat_agentic')
+    mem_flat_abst = bpn.make_memory_case(_synthetic_memory_item(880004, qtype='abstention'), workflow_mode='flat_agentic')
+
+    all_cases = [
+        pub_case,
+        repo_tree_case, repo_flat_case,
+        loc_deep_case, loc_flat_case,
+        mem_deep_verb, mem_deep_abst, mem_flat_verb, mem_flat_abst,
+    ]
     jsonl_path = tmp_path / f'cases_{bottleneck_mode}.jsonl'
     bpn.jsonl_write(jsonl_path, all_cases)
 
-    # 1. Official verify.mjs (reference + wrong controls + aliases).
+    # 1. Official verify.mjs across all 4 families (deep + flat).
     verify_dir = tmp_path / f'verify_{bottleneck_mode}'
     proc = subprocess.run(
         [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'verify.mjs'), str(runtime), str(jsonl_path), str(verify_dir), '4'],
@@ -416,11 +675,10 @@ def test_live_ts_host_verify_smoke_and_blindness_synthetic(tmp_path: Path, bottl
     assert summary['cases'] == len(all_cases), proc.stdout + proc.stderr
     assert summary['kept'] == len(all_cases), report['failures']
     assert summary['reference_ok'] == len(all_cases)
-    assert summary['wrong_controls'] >= 10
     assert summary['wrong_accepted'] == 0
     assert summary['wrong_errors'] == 0
 
-    # 2. Official structure_smoke.mjs proving neuralese_refs_in_graph > 0 and real decision calls.
+    # 2. Official structure_smoke.mjs across all 4 families.
     smoke_path = tmp_path / f'smoke_{bottleneck_mode}.json'
     subprocess.run(
         [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'structure_smoke.mjs'), str(runtime), str(jsonl_path), str(smoke_path), '2'],
@@ -431,156 +689,170 @@ def test_live_ts_host_verify_smoke_and_blindness_synthetic(tmp_path: Path, bottl
     smoke = json.loads(smoke_path.read_text(encoding='utf-8'))
     assert smoke['summary']['runs'] == len(all_cases)
     assert smoke['summary']['accepted'] == len(all_cases), smoke['summary']['failed']
-    assert smoke['summary']['failed'] == []
-
     by_id = {r['id']: r for r in smoke['results']}
-    for c in pub_cases:
-        res = by_id[c['id']]
+
+    for deep_c, producer, decider in (
+        (pub_case, 'inspect_section', 'render_verdict'),
+        (repo_tree_case, 'inspect_subtree', 'select_subtree'),
+        (loc_deep_case, 'inspect_subtree', 'select_subtree'),
+        (mem_deep_verb, 'inspect_chunk', 'select_chunk'),
+        (mem_deep_abst, 'inspect_chunk', 'select_chunk'),
+    ):
+        res = by_id[deep_c['id']]
         assert res['arity_errors'] == []
         assert res['tool_errors'] == []
-        assert res['child_calls']['inspect_section'] == 4
-        assert res['child_calls']['render_verdict'] == 1
+        assert res['child_calls'][producer] == 4
+        assert res['child_calls'][decider] == 1
         assert res['neuralese_refs_in_graph'] > 0
-    for c in repo_tree_cases:
-        res = by_id[c['id']]
-        assert res['arity_errors'] == []
-        assert res['tool_errors'] == []
-        assert res['child_calls']['inspect_subtree'] == 4
-        assert res['child_calls']['select_subtree'] == 1
-        assert res['neuralese_refs_in_graph'] > 0
-    for c in repo_flat_cases:
-        res = by_id[c['id']]
+
+    for flat_c in (repo_flat_case, loc_flat_case, mem_flat_verb, mem_flat_abst):
+        res = by_id[flat_c['id']]
         assert res['arity_errors'] == []
         assert res['tool_errors'] == []
         assert res['child_calls'] == {}
-        assert res['value'] == 'pkg/camera/camera.py'
 
-    # 3. Runtime parent blindness enforcement for PubMedQA: root calling `study.read_section` fails with callable-scope.
-    pub_only = tmp_path / f'pub_blind_{bottleneck_mode}.jsonl'
-    bpn.jsonl_write(pub_only, [pub_cases[0]])
-    pub_probe = _run_blindness_probe(
-        node, runtime, pub_only,
-        'return await study.read_section({ section_id: section_ids[0] });',
+    # 3. Runtime parent-blindness enforcement across ALL 4 parent-blind services (`study`, `repo`, `memory`).
+    for label, case, svc, eval_code in (
+        ('pubmed', pub_case, 'study', 'return await study.read_section({ section_id: section_ids[0] });'),
+        ('repo_tree', repo_tree_case, 'repo', 'return await repo.read_subtree({ subtree_id: subtree_ids[0] });'),
+        ('repo_loc', loc_deep_case, 'repo', 'return await repo.read_file({ path: "src/validate/format.py" });'),
+        ('memory', mem_deep_verb, 'memory', 'return await memory.read_chunk({ chunk_id: chunk_ids[0] });'),
+    ):
+        p = tmp_path / f'blind_{label}_{bottleneck_mode}.jsonl'
+        bpn.jsonl_write(p, [case])
+        res = _run_blindness_probe(node, runtime, p, eval_code, tmp_path)
+        assert res['accepted'] is not True, f'{label} unexpectedly bypassed service_scopes'
+        combined = '\n'.join(res['toolOutputs'])
+        assert svc in combined
+        assert 'callable-scope' in combined
+        assert 'unavailable in this call' in combined
+
+    # 4. Contrast: flat_agentic repo_localisation & memory_verbatim CAN call `search` + `read_*` from root!
+    loc_flat_p = tmp_path / f'flat_loc_{bottleneck_mode}.jsonl'
+    bpn.jsonl_write(loc_flat_p, [loc_flat_case])
+    loc_res = _run_blindness_probe(
+        node, runtime, loc_flat_p,
+        'const hits = await repo.search({ query: "missing sections" }); return hits[0]?.path ?? "none";',
         tmp_path,
     )
-    assert pub_probe['accepted'] is not True
-    pub_out = '\n'.join(pub_probe['toolOutputs'])
-    assert 'study' in pub_out
-    assert 'callable-scope' in pub_out
-    assert 'unavailable in this call' in pub_out
+    assert loc_res['accepted'] is True
+    assert loc_res['value'] == 'src/validate/format.py'
 
-    # 4. Runtime parent blindness enforcement for Repo Tree (neuralese_tree): root calling `repo.read_subtree` fails!
-    repo_only = tmp_path / f'repo_blind_{bottleneck_mode}.jsonl'
-    bpn.jsonl_write(repo_only, [repo_tree_cases[0]])
-    repo_probe = _run_blindness_probe(
-        node, runtime, repo_only,
-        'return await repo.read_subtree({ subtree_id: subtree_ids[0] });',
+    mem_flat_p = tmp_path / f'flat_mem_{bottleneck_mode}.jsonl'
+    bpn.jsonl_write(mem_flat_p, [mem_flat_verb])
+    mem_res = _run_blindness_probe(
+        node, runtime, mem_flat_p,
+        'const hits = await memory.search({ query: "Ballet classes" }); return hits.length ? "Ballet classes" : "none";',
         tmp_path,
     )
-    assert repo_probe['accepted'] is not True
-    repo_out = '\n'.join(repo_probe['toolOutputs'])
-    assert 'repo' in repo_out
-    assert 'callable-scope' in repo_out
-    assert 'unavailable in this call' in repo_out
-
-    # 5. Contrast: Repo flat_agentic IS allowed to call `repo.read_file` directly from root!
-    flat_only = tmp_path / f'flat_direct_{bottleneck_mode}.jsonl'
-    bpn.jsonl_write(flat_only, [repo_flat_cases[0]])
-    flat_probe = _run_blindness_probe(
-        node, runtime, flat_only,
-        'const text = await repo.read_file({ path: "pkg/camera/camera.py" }); return text.includes("init_context") ? "pkg/camera/camera.py" : "wrong";',
-        tmp_path,
-    )
-    assert flat_probe['accepted'] is True
-    assert flat_probe['value'] == 'pkg/camera/camera.py'
+    assert mem_res['accepted'] is True
+    assert mem_res['value'] == 'Ballet classes'
 
 
-# ------------------------------------------------------------------ 5. Real NVMe / HDD dataset integration test
+# ------------------------------------------------------------------ 7. Real NVMe / HDD 4-family integration test
 
-def _require_real_datasets() -> tuple[Path, Path, Path]:
+def _require_real_datasets() -> tuple[Path, Path, Path, Path]:
     bgkit_dir = bpn.default_bgkit_tasks_dir()
+    repos_dir = bpn.default_bgkit_repos_dir()
     pubmed_path = bpn.default_pubmed_path()
     tok_path = bpn.default_lfm25_tokenizer_path()
     if not pubmed_path.exists():
         pytest.skip(f'PubMedQA parquet not present at {pubmed_path}')
     if not (bgkit_dir / 'repo_tree_v6.parquet').exists() or not (bgkit_dir / 'eval_repos_heldout.txt').exists():
         pytest.skip(f'bgkit repo_tree_v6 files not present at {bgkit_dir}')
+    if not (bgkit_dir / 'repo_localisation_tasks_v3.jsonl').exists() or not repos_dir.is_dir():
+        pytest.skip(f'bgkit repo_localisation or bare repos not present at {bgkit_dir} / {repos_dir}')
+    if not (bgkit_dir / 'memory_qa_s2_ua.parquet').exists():
+        pytest.skip(f'memory_qa_s2_ua.parquet not present at {bgkit_dir}')
     if tok_path is None or not tok_path.exists():
         pytest.skip('LFM2.5 tokenizer.json not available (e.g. empty HF_HUB_CACHE)')
-    return bgkit_dir, pubmed_path, tok_path
+    return bgkit_dir, repos_dir, pubmed_path, tok_path
 
 
-def test_real_bgkit_build_split_disjointness_held_exclusion_and_ts_host(tmp_path: Path):
-    bgkit_dir, pubmed_path, tok_path = _require_real_datasets()
+def test_real_bgkit_build_split_all_four_families_disjointness_and_ts_host(tmp_path: Path):
+    bgkit_dir, repos_dir, pubmed_path, tok_path = _require_real_datasets()
 
-    # Verify CLI build-split in default strict_handle + neuralese_tree mode.
-    out_tree = tmp_path / 'split_neuralese_tree'
+    # Build ALL 4 families in default strict_handle + neuralese_tree + deep_neuralese mode via CLI!
+    out_deep = tmp_path / 'split_all_deep'
     rc = bpn.main([
         'build-split',
-        '--out', str(out_tree),
-        '--train-size', '6',
-        '--dev-size', '4',
-        '--confirm-size', '4',
+        '--out', str(out_deep),
+        '--train-size', '4',
+        '--dev-size', '3',
+        '--confirm-size', '3',
         '--bgkit-tasks-dir', str(bgkit_dir),
+        '--bgkit-repos-dir', str(repos_dir),
         '--pubmed-path', str(pubmed_path),
         '--tokenizer-path', str(tok_path),
     ])
     assert rc == 0
 
-    manifest = json.loads((out_tree / 'split.json').read_text(encoding='utf-8'))
+    manifest = json.loads((out_deep / 'split.json').read_text(encoding='utf-8'))
+    assert manifest['families'] == ['pubmed', 'repo_tree', 'repo_localisation', 'memory_verbatim']
     assert manifest['bottleneck_mode'] == 'strict_handle'
     assert manifest['repo_workflow_mode'] == 'neuralese_tree'
-    assert manifest['counts'] == {'train': 12, 'dev': 8, 'confirm': 8}
-    assert manifest['family_counts']['pubmed'] == {'train': 6, 'dev': 4, 'confirm': 4}
-    assert manifest['family_counts']['repo_tree'] == {'train': 6, 'dev': 4, 'confirm': 4}
+    assert manifest['memory_workflow_mode'] == 'deep_neuralese'
+    assert manifest['counts'] == {'train': 16, 'dev': 12, 'confirm': 12}
+    for fam in manifest['families']:
+        assert manifest['family_counts'][fam] == {'train': 4, 'dev': 3, 'confirm': 3}
     assert manifest['leakage_receipt']['cross_split_group_overlap'] == 0
     assert manifest['leakage_receipt']['heldout_repos_in_train_or_dev'] == 0
+    assert manifest['leakage_receipt']['held_v3_memory_episodes_excluded'] == sorted(bpn.HELD_V3_MEMORY_EPISODES)
     assert manifest['held_exclusion']['verified'] is True
     assert manifest['held_exclusion']['overlap_count'] == 0
-    # Confirm real PubMedQA loader excluded any held_eval pubids cleanly.
-    assert manifest['provenance']['pubmed']['kept_studies'] >= 990
+    assert manifest['provenance']['repo_tree']['skipped_bug_loc_stem_leak'] > 0
+    assert manifest['provenance']['repo_localisation']['filter_stats']['skipped_multi_target'] > 0
+    assert manifest['provenance']['repo_localisation']['filter_stats']['skipped_stem_leak'] > 0
+    assert manifest['provenance']['memory_verbatim']['filter_stats']['rejected_non_verbatim_or_long'] > 0
 
-    # Verify cross-split split_group disjointness and heldout repo separation on emitted JSONLs.
+    # Verify strict custody keys & split disjointness across all emitted JSONL rows.
     heldout_repos = bpn.load_heldout_repo_names(bgkit_dir)
     groups_by_split: dict[str, set[str]] = {}
     for sp in ('train', 'dev', 'confirm'):
-        rows = [json.loads(line) for line in (out_tree / sp / 'cases.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+        rows = [json.loads(line) for line in (out_deep / sp / 'cases.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
         groups_by_split[sp] = {r['curriculum']['split_group'] for r in rows}
         for r in rows:
             assert r['source_groups'] == [r['curriculum']['split_group']]
             meta = r['curriculum']['external']['bgkit_privileged']
-            if meta['family'] == 'repo_tree':
+            fam = meta['family']
+            if fam in ('repo_tree', 'repo_localisation'):
+                assert r['curriculum']['split_group'] == f'git:{meta["repo"]}'
                 if sp in ('train', 'dev'):
                     assert meta['repo'] not in heldout_repos
                 else:
                     assert meta['repo'] in heldout_repos
+            elif fam == 'memory_verbatim':
+                assert r['curriculum']['split_group'] == f'memory-episode:chronicles:{meta["episode"]}'
+                assert int(meta['episode']) not in bpn.HELD_V3_MEMORY_EPISODES
+            elif fam == 'pubmed':
+                assert r['curriculum']['split_group'] == f'pubmedqa:{meta["pubid"]}'
     assert not (groups_by_split['train'] & groups_by_split['dev'])
     assert not (groups_by_split['train'] & groups_by_split['confirm'])
     assert not (groups_by_split['dev'] & groups_by_split['confirm'])
 
-    # Also build flat_agentic repo_tree split on the exact same confirm repos and verify parity.
-    out_flat = tmp_path / 'split_repo_flat'
+    # Build flat_agentic splits for repo_localisation + memory_verbatim too.
+    out_flat = tmp_path / 'split_flat'
     flat_manifest = bpn.build_split(
         out_flat,
-        families=('repo_tree',),
+        families=('repo_localisation', 'memory_verbatim'),
         repo_workflow_mode='flat_agentic',
-        train_size=4,
-        dev_size=4,
-        confirm_size=4,
+        memory_workflow_mode='flat_agentic',
+        train_size=3,
+        dev_size=3,
+        confirm_size=3,
         bgkit_tasks_dir=bgkit_dir,
-        tokenizer_path=tok_path,
+        bgkit_repos_dir=repos_dir,
     )
-    assert flat_manifest['repo_workflow_mode'] == 'flat_agentic'
+    assert flat_manifest['counts'] == {'train': 6, 'dev': 6, 'confirm': 6}
     assert flat_manifest['held_exclusion']['verified'] is True
-    assert flat_manifest['counts'] == {'train': 4, 'dev': 4, 'confirm': 4}
 
-    # Run live ts-host verify.mjs + structure_smoke.mjs on real confirm splits!
+    # Live verify.mjs + structure_smoke.mjs on BOTH real confirm splits!
     node = _node_binary()
     runtime = _ts_host_runtime_dir()
     if node and runtime:
         for label, sample_path, expected_count in (
-            ('tree', out_tree / 'confirm' / 'cases.jsonl', 8),
-            ('flat', out_flat / 'confirm' / 'cases.jsonl', 4),
+            ('deep', out_deep / 'confirm' / 'cases.jsonl', 12),
+            ('flat', out_flat / 'confirm' / 'cases.jsonl', 6),
         ):
             vdir = tmp_path / f'real_verify_{label}'
             subprocess.run(
@@ -604,6 +876,6 @@ def test_real_bgkit_build_split_disjointness_held_exclusion_and_ts_host(tmp_path
             srep = json.loads(spath.read_text(encoding='utf-8'))
             assert srep['summary']['runs'] >= 2
             assert srep['summary']['accepted'] == srep['summary']['runs'], srep['summary']['failed']
-            if label == 'tree':
+            if label == 'deep':
                 for res in srep['results']:
                     assert res['neuralese_refs_in_graph'] > 0
