@@ -572,7 +572,11 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             if supplied:
                 raise RequestError('unsupported-request-field',
                     'remove retired projected-write fields: ' + ', '.join(sorted(supplied)))
-            scoring = [name for name in ('prompt_logprobs', 'continue_final_message') if body.get(name)]
+            scoring = []
+            if 'prompt_logprobs' in body and body.get('prompt_logprobs') is not None and body.get('prompt_logprobs') is not False:
+                scoring.append('prompt_logprobs')
+            if body.get('continue_final_message'):
+                scoring.append('continue_final_message')
             if body.get('add_generation_prompt') is False:
                 scoring.append('add_generation_prompt')
             if scoring:

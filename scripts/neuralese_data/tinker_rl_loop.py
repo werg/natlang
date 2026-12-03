@@ -48,6 +48,10 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
         sys.path.insert(0, _p)
 
 from natlang_neuralese.common.jsonio import write_json_durable  # noqa: E402
+from natlang_neuralese.data.decision_graph import (  # noqa: E402
+    extract_decision_turn_metadata,
+    is_scoring_probe_request,
+)
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     RubricScore,
     TrajectoryRecorder,
@@ -59,6 +63,7 @@ from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
 )
 from score_decision_teacher import (  # noqa: E402
     TINKER_FREE_MODEL,
+    _encode_tinker_text,
     load_tinker_api_key,
     load_tinker_renderer_and_tokenizer,
 )
@@ -539,6 +544,8 @@ class TinkerSamplingProxy:
         native_state_endpoint: str | None = None,
         native_state_timeout_s: float = 300.0,
         sample_timeout_s: float = 90.0,
+        intercept_scoring_probes: bool = True,
+        score_decisions: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._sampling_client = sampling_client
@@ -558,9 +565,12 @@ class TinkerSamplingProxy:
         self.native_state_endpoint = _normalize_server_root_url(raw_ns_ep) if raw_ns_ep else None
         self.native_state_timeout_s = float(native_state_timeout_s)
         self.sample_timeout_s = float(sample_timeout_s)
+        self.intercept_scoring_probes = bool(intercept_scoring_probes)
+        self.score_decisions = bool(score_decisions)
         self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
         self._worker_captures: dict[str, list[dict[str, Any]]] = {}
+        self._scoring_probes_declined: dict[str, int] = {}
         self._episode_configs: dict[str, dict[str, Any]] = {}
         self._root_signatures: dict[str, str] = {}
         self._turn_counters: dict[str, int] = {}
@@ -582,6 +592,7 @@ class TinkerSamplingProxy:
         with self._lock:
             self._captures.pop(episode_key, None)
             self._worker_captures.pop(episode_key, None)
+            self._scoring_probes_declined.pop(episode_key, None)
             self._root_signatures.pop(episode_key, None)
             self._turn_counters.pop(episode_key, None)
             self._episode_configs[episode_key] = {'delegate_children': bool(delegate_children)}
@@ -594,6 +605,7 @@ class TinkerSamplingProxy:
         with self._lock:
             inkling_turns = self._captures.pop(episode_key, [])
             worker_turns = self._worker_captures.pop(episode_key, [])
+            self._scoring_probes_declined.pop(episode_key, None)
             self._episode_configs.pop(episode_key, None)
             self._root_signatures.pop(episode_key, None)
             self._turn_counters.pop(episode_key, None)
@@ -603,6 +615,7 @@ class TinkerSamplingProxy:
         with self._lock:
             self._captures.pop(episode_key, None)
             self._worker_captures.pop(episode_key, None)
+            self._scoring_probes_declined.pop(episode_key, None)
             self._episode_configs.pop(episode_key, None)
             self._root_signatures.pop(episode_key, None)
             self._turn_counters.pop(episode_key, None)
@@ -659,6 +672,9 @@ class TinkerSamplingProxy:
                 'truncated': choice0.get('finish_reason') == 'length',
                 'succeeded': True,
             }
+            worker_dec = extract_decision_turn_metadata(list(messages), tools, msg, scored=False)
+            if worker_dec is not None:
+                worker_rec['decision'] = worker_dec
             with self._lock:
                 self._worker_captures.setdefault(episode_key, []).append(worker_rec)
             return resp
@@ -680,8 +696,143 @@ class TinkerSamplingProxy:
                 self._worker_captures.setdefault(episode_key, []).append(worker_rec)
             raise
 
+    def _handle_natlang_score(self, episode_key: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Handle ``POST /v1/natlang/score`` (and ``/ep/<key>/v1/natlang/score``) cleanly.
+
+        By default (``score_decisions=False``), declines scoring with ``decision-unsupported`` without recording a
+        turn or setting ``truncated=True`` so ``ts-host`` falls back to real generation with full GSPO sampling
+        logprobs and recorded decision metadata. When ``score_decisions=True`` and the sampling client implements
+        ``compute_logprobs``, scores each item's continuations in exact option order and records the scored decision
+        turn cleanly (``truncated=False``, ``is_decision_score=True``).
+        """
+        items = list(body.get('items') or ())
+        if not self.score_decisions:
+            with self._lock:
+                self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + max(1, len(items))
+            return {
+                'results': [
+                    {'error': 'decision-unsupported: TinkerSamplingProxy answers decision readouts by generation'}
+                    for _ in items
+                ],
+            }
+
+        client, _model_label = self.get_sampling_client()
+        compute_fn = getattr(client, 'compute_logprobs', None)
+        if not callable(compute_fn):
+            with self._lock:
+                self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + max(1, len(items))
+            return {
+                'results': [
+                    {'error': 'decision-unsupported: sampling client has no compute_logprobs'}
+                    for _ in items
+                ],
+            }
+
+        import tinker
+        results: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                results.append({'error': 'decision-unsupported: invalid score item'})
+                continue
+            messages = list(item.get('messages') or ())
+            options = [str(opt) for opt in (item.get('continuations') or item.get('options') or ())]
+            if len(options) < 2:
+                results.append({'error': 'decision-unsupported: score item requires at least 2 continuations'})
+                continue
+            reasoning = item.get('reasoning') if isinstance(item.get('reasoning'), str) else None
+            open_reply = bool(item.get('open_reply'))
+            try:
+                _mi_prompt, prompt_ids, _parser = render_oai_request_to_inkling(messages, None, self.renderer)
+                log_probs: list[float] = []
+                tok_counts: list[int] = []
+                for opt in options:
+                    prefix_text = f'<think>{reasoning}</think>{opt}' if reasoning is not None else opt
+                    opt_ids = [int(t) for t in _encode_tinker_text(self.tokenizer, prefix_text)]
+                    if not opt_ids:
+                        raise ValueError(f'Option tokenized to empty sequence: {opt!r}')
+                    full_ids = list(prompt_ids) + opt_ids
+                    fut = compute_fn(tinker.ModelInput.from_ints(full_ids), prompt_logprobs_last_n=len(opt_ids))
+                    fut_getter = getattr(fut, 'future', None)
+                    wait_target = fut_getter() if callable(fut_getter) else fut
+                    lps = wait_target.result() if hasattr(wait_target, 'result') else wait_target
+                    opt_lps = [float(x) for x in lps[-len(opt_ids):] if x is not None]
+                    if len(opt_lps) != len(opt_ids) or any(not math.isfinite(x) for x in opt_lps):
+                        raise ValueError('non-finite or incomplete logprobs from compute_logprobs')
+                    log_probs.append(float(sum(opt_lps)))
+                    tok_counts.append(len(opt_ids))
+                max_lp = max(log_probs)
+                exps = [math.exp(lp - max_lp) for lp in log_probs]
+                z = sum(exps) or 1.0
+                probs = [e / z for e in exps]
+                chosen_idx = max(range(len(log_probs)), key=lambda i: log_probs[i])
+                chosen_opt = options[chosen_idx]
+                assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': chosen_opt}
+                if reasoning is not None:
+                    assistant_msg['reasoning_content'] = reasoning
+                turn_index = self._next_turn_index(episode_key)
+                inv_role = self._classify_invocation_role(episode_key, item, messages)
+                dec_meta = extract_decision_turn_metadata(
+                    messages, None, assistant_msg, log_probs=log_probs, probabilities=probs, scored=True,
+                ) or {
+                    'kind': 'replies',
+                    'options': list(options),
+                    'option_order': list(range(len(options))),
+                    'chosen_option': chosen_opt,
+                    'chosen_index': int(chosen_idx),
+                    'log_probs': list(log_probs),
+                    'probabilities': list(probs),
+                    'scored': True,
+                }
+                turn_rec = {
+                    'turn_index': turn_index,
+                    'actor_role': 'inkling',
+                    'invocation_role': inv_role,
+                    'is_decision_score': True,
+                    'prompt_ids': prompt_ids,
+                    'completion_ids': [],
+                    'sampling_logprobs': [],
+                    'prompt_tokens': len(prompt_ids),
+                    'completion_tokens': 0,
+                    'messages': messages,
+                    'tools': None,
+                    'assistant_message': assistant_msg,
+                    'truncated': False,
+                    'decision': dec_meta,
+                }
+                with self._lock:
+                    self._captures.setdefault(episode_key, []).append(turn_rec)
+                res_entry: dict[str, Any] = {
+                    'log_probs': log_probs,
+                    'tokens': tok_counts,
+                    'prompt_tokens': len(prompt_ids),
+                }
+                if open_reply:
+                    res_entry['open_reply'] = True
+                if reasoning is not None:
+                    res_entry['reasoning'] = True
+                results.append(res_entry)
+            except Exception as exc:
+                results.append({'error': f'decision-unsupported: {type(exc).__name__}: {exc}'})
+        return {'results': results}
+
     def _handle_chat_completion(self, episode_key: str, body: dict[str, Any]) -> dict[str, Any]:
         import tinker
+
+        # Intercept ts-host decision-scoring prompt_logprobs probes BEFORE sampling or capturing:
+        # promptLogprobRequest sends {prompt_logprobs: 0, add_generation_prompt: false, max_tokens: 1}.
+        # Sampling it produced garbage control tokens with finish_reason='length' -> truncated=True,
+        # which falsely marked 100% of passing decision-readout episodes as timed_out/reward=0.0!
+        if self.intercept_scoring_probes and is_scoring_probe_request(body):
+            with self._lock:
+                self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + 1
+            return {
+                'id': 'chatcmpl-tinker-decision-unscored',
+                'object': 'chat.completion',
+                'created': int(time.time()),
+                'model': str(body.get('model') or self.model_label),
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': ''}, 'finish_reason': 'length'}],
+                'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+            }
 
         messages = body.get('messages') or []
         tools = body.get('tools') or None
@@ -769,6 +920,9 @@ class TinkerSamplingProxy:
             'assistant_message': assistant_msg,
             'truncated': finish_reason == 'length',
         }
+        decision_meta = extract_decision_turn_metadata(messages, tools, assistant_msg, scored=False)
+        if decision_meta is not None:
+            turn_rec['decision'] = decision_meta
         with self._lock:
             self._captures.setdefault(episode_key, []).append(turn_rec)
 
@@ -901,13 +1055,19 @@ class TinkerSamplingProxy:
                         self._send_raw(status, ctype, payload)
                         return
                     body = json.loads(raw.decode('utf-8'))
-                    # Path: /ep/<episode_key>/v1/chat/completions or /v1/chat/completions
-                    parts = [p for p in self.path.split('?')[0].split('/') if p]
+                    # Path: /ep/<episode_key>/v1/chat/completions, /ep/<episode_key>/v1/natlang/score, etc.
+                    path_only = self.path.split('?')[0].rstrip('/')
+                    parts = [p for p in path_only.split('/') if p]
                     if len(parts) >= 2 and parts[0] == 'ep':
                         ep_key = parts[1]
                     else:
                         ep_key = 'default'
-                    resp = proxy._handle_chat_completion(ep_key, body)
+                    if path_only.endswith('/natlang/score') or path_only.endswith('/neuralese/decide_many') or (
+                        'items' in body and 'messages' not in body
+                    ):
+                        resp = proxy._handle_natlang_score(ep_key, body)
+                    else:
+                        resp = proxy._handle_chat_completion(ep_key, body)
                     payload = json.dumps(resp, ensure_ascii=False).encode('utf-8')
                     self._send_raw(200, 'application/json', payload)
                 except (BrokenPipeError, ConnectionResetError):
@@ -1974,6 +2134,8 @@ def run_task_group(
                 'actor_role': str(t.get('actor_role') or 'inkling'),
                 'invocation_role': str(t.get('invocation_role') or 'root'),
                 'truncated': bool(t.get('truncated')),
+                **({'decision': dict(t['decision'])} if isinstance(t.get('decision'), Mapping) else {}),
+                **({'is_decision_score': True} if t.get('is_decision_score') else {}),
             }
             for t in combined_raw
         ]
@@ -2081,8 +2243,10 @@ def run_task_group(
             ep_record['confirmation_result'] = confirm_res
         episodes_out.append(ep_record)
 
-        # Only Inkling turns enter Tinker's GRPO batch (worker LFM3 turns have no Tinker logprobs).
+        # Only Inkling sampled turns enter Tinker's GRPO batch (worker LFM3 and scored-only decision turns have no Tinker logprobs).
         for t in inkling_turns:
+            if t.get('is_decision_score') or not t.get('completion_ids'):
+                continue
             grpo_turns.append({
                 'task_id': task_id,
                 'source_groups': source_groups,

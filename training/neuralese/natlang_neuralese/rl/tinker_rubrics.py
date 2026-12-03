@@ -1038,10 +1038,12 @@ class TrajectoryRecorder:
             c_toks = sum(int(t.get('completion_tokens') or 0) for t in turn_dicts)
             w_calls = sum(1 for t in turn_dicts if str(t.get('actor_role') or '') == 'worker')
             w_c_toks = sum(int(t.get('completion_tokens') or 0) for t in turn_dicts if str(t.get('actor_role') or '') == 'worker')
+            dec_turns = sum(1 for t in turn_dicts if isinstance(t.get('decision'), Mapping))
             usage_rec = {
                 'model_calls': len(turn_dicts),
                 'inkling_calls': len(turn_dicts) - w_calls,
                 'worker_calls': w_calls,
+                'decision_turns': dec_turns,
                 'prompt_tokens': p_toks,
                 'completion_tokens': c_toks,
                 'inkling_completion_tokens': c_toks - w_c_toks,

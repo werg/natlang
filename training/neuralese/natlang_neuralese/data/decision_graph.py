@@ -557,3 +557,98 @@ def decision_graph_row(renderer, record, *, tokenizer_fingerprint):
                 label=record.get('label'), probabilities=record.get('probabilities'),
                 label_source=record['label_source'], values=record['options']),
                 **({'alternatives': alternative_names} if any(alternative_names) else {})}]}
+
+
+def is_scoring_probe_request(body) -> bool:
+    """Return True if an OpenAI chat-completions request body is actually a prompt-logprob scoring probe.
+
+    Matches ``ts-host/src/model/decision-scoring.ts::promptLogprobRequest``, which sends ``prompt_logprobs: 0``
+    (note: ``0`` is falsy in Python, so key presence / non-None check is required), ``add_generation_prompt: false``,
+    or ``continue_final_message: true`` with ``max_tokens: 1``.
+    """
+    if not isinstance(body, dict):
+        return False
+    if 'prompt_logprobs' in body and body.get('prompt_logprobs') is not None and body.get('prompt_logprobs') is not False:
+        return True
+    if body.get('add_generation_prompt') is False:
+        return True
+    if bool(body.get('continue_final_message')):
+        return True
+    return False
+
+
+def is_decision_scoring_probe_turn(turn) -> bool:
+    """Return True if a recorded rollout turn is a captured ``promptLogprobRequest`` scoring probe rather than a real
+    model generation turn.
+
+    In legacy Tinker rollout archives recorded before ``TinkerSamplingProxy`` intercepted ``prompt_logprobs: 0``
+    probes, each probe appended the candidate option as a trailing ``role='assistant'`` message onto a decision
+    readout prompt, sampled 1 control token with ``max_tokens=1`` (falsely flagging ``truncated=True``), and recorded
+    that probe inside ``episode['turns']``.
+    """
+    if not isinstance(turn, dict):
+        return False
+    if turn.get('tools'):
+        return False
+    messages = turn.get('messages') or []
+    if not isinstance(messages, list) or len(messages) < 2:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get('role') != 'assistant':
+        return False
+    prefix = messages[:-1]
+    return decision_replies(prefix) is not None or decision_forms(prefix) is not None
+
+
+def extract_decision_turn_metadata(messages, tools, target, *, log_probs=None, probabilities=None, scored: bool = False):
+    """Extract canonical decision readout metadata from a ``(messages, tools, target)`` call, or ``None``.
+
+    Preserves exact option texts, canonical option ordering, and sampled/scored choice so recording proxies
+    (``TinkerSamplingProxy``, ``ForkReplayProxy``) and downstream ingest/replay tools share one schema.
+    """
+    if tools or not isinstance(messages, list):
+        return None
+    target_dict = target if isinstance(target, dict) else {}
+    if target_dict.get('tool_calls'):
+        return None
+    reply = (target_dict.get('content') or '').strip() if isinstance(target_dict.get('content'), str) else ''
+    replies = decision_replies(messages)
+    if replies is not None:
+        chosen_idx = decision_label(replies, reply)
+        meta = {
+            'kind': 'replies',
+            'options': list(replies),
+            'option_order': list(range(len(replies))),
+            'chosen_option': replies[chosen_idx] if chosen_idx is not None else (reply or None),
+            'chosen_index': chosen_idx,
+            'scored': bool(scored),
+        }
+        if log_probs is not None:
+            meta['log_probs'] = [float(x) for x in log_probs]
+        if probabilities is not None:
+            meta['probabilities'] = [float(x) for x in probabilities]
+        return meta
+    forms = decision_forms(messages)
+    if forms is not None:
+        steps = field_path(forms, reply)
+        meta = {
+            'kind': 'forms',
+            'chosen_option': reply or None,
+            'scored': bool(scored),
+        }
+        if steps is not None:
+            meta['field_steps'] = [
+                {
+                    'options': list(cands),
+                    'option_order': list(range(len(cands))),
+                    'chosen_index': int(lbl),
+                    'chosen_option': cands[int(lbl)],
+                }
+                for cands, lbl in steps
+            ]
+        if log_probs is not None:
+            meta['log_probs'] = [float(x) for x in log_probs]
+        if probabilities is not None:
+            meta['probabilities'] = [float(x) for x in probabilities]
+        return meta
+    return None

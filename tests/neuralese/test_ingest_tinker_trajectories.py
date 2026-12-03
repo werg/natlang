@@ -673,4 +673,145 @@ def test_context_only_and_train_target_false_turns_are_skipped_cleanly(tmp_path:
     assert dry_manifest['turns_context_only_skipped'] == 3
 
 
+def test_recovers_probe_truncated_task_success_and_emits_decision_chains(tmp_path: Path, monkeypatch):
+    """Verify legacy probe-truncated task_success episodes are recovered (default-on, opt-out via
+    recover_probe_truncated_success=False), probe turns are stripped, genuine non-probe truncations stay rejected,
+    and passing decision turns emit chain['decision'] with decision_chains > 0."""
+    from natlang_neuralese.data.decision_graph import DECISION_SYSTEM_PROMPT, decision_prompt
+    import sft_sources
+
+    held_v3 = _write_held_manifests(tmp_path)
+    cases_pool = _make_cases_pool(tmp_path)
+
+    dec_msgs = [
+        {'role': 'system', 'content': DECISION_SYSTEM_PROMPT},
+        {'role': 'user', 'content': 'Classify this item.'},
+        {'role': 'user', 'content': decision_prompt(['"yes"', '"no"'])},
+    ]
+
+    recorded_rows = [
+        # Episode 1: legacy Tinker GSPO task_success falsely marked timed_out=True by prompt_logprobs=0 probes!
+        {
+            'schema': 'natlang.rollout/1',
+            'task_id': 'train_pass_1',
+            'reward': 0.0,
+            'passed': False,
+            'timed_out': True,
+            'metadata': {'outcome': 'task_success'},
+            'turns': [
+                # Bogus prompt_logprobs=0 probe turns (trailing assistant message + foreign token + truncated=True)
+                {
+                    'messages': dec_msgs + [{'role': 'assistant', 'content': '"yes"', 'reasoning': '', 'reasoning_content': ''}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': '<|message_model|>'},
+                    'truncated': True,
+                    'completion_tokens': 1,
+                },
+                {
+                    'messages': dec_msgs + [{'role': 'assistant', 'content': '"no"', 'reasoning': '', 'reasoning_content': ''}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': '<|content_model_end_sampling|>'},
+                    'truncated': True,
+                    'completion_tokens': 1,
+                },
+                # Real generated decision turn (not truncated!)
+                {
+                    'messages': dec_msgs,
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': '"yes"'},
+                    'truncated': False,
+                    'completion_tokens': 3,
+                },
+            ],
+        },
+        # Episode 2: genuinely truncated non-probe turn -> MUST remain dropped fail-closed!
+        {
+            'schema': 'natlang.rollout/1',
+            'task_id': 'train_pass_2',
+            'reward': 0.0,
+            'passed': False,
+            'timed_out': True,
+            'metadata': {'outcome': 'task_success'},
+            'turns': [
+                {
+                    'messages': dec_msgs + [{'role': 'assistant', 'content': '"yes"'}],
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': '<|message_model|>'},
+                    'truncated': True,
+                },
+                {
+                    'messages': dec_msgs,
+                    'tools': [],
+                    'target': {'role': 'assistant', 'content': '"yes"'},
+                    'truncated': True,  # real turn genuinely truncated!
+                },
+            ],
+        },
+    ]
+    rec_path = tmp_path / 'recorded-rollouts.jsonl'
+    rec_path.write_text('\n'.join(json.dumps(r) for r in recorded_rows) + '\n', encoding='utf-8')
+
+    # Stub render_decision cleanly on _StubRenderer so we don't need HF LFM3 tokenizer on CPU unit test
+    orig_render_decision = sft_sources.render_decision
+
+    def _stub_render_decision(renderer, turn, prompt, own=True):
+        from natlang_neuralese.data.decision_graph import decision_label, decision_replies
+        reps = decision_replies(turn.get('messages') or [])
+        if reps is None:
+            return None
+        lbl = decision_label(reps, (turn.get('target') or {}).get('content', '').strip())
+        if lbl is None:
+            return {'error': 'reply-not-an-option'}
+        return {
+            'options': [np.asarray([10 + i], np.int32) for i in range(len(reps))],
+            'label': int(lbl),
+            'values': list(reps),
+            'label_source': 'verified-trajectory',
+        }
+
+    monkeypatch.setattr(sft_sources, 'render_decision', _stub_render_decision)
+
+    out_dir = tmp_path / 'ingested-dec'
+    manifest = itt.ingest_tinker_trajectories(
+        recorded=[rec_path],
+        out_dir=out_dir,
+        held_manifest=held_v3,
+        cases_pools=[cases_pool],
+        use_default_pools=False,
+        decision_objective=True,
+        val_fraction=0.0,
+        register=False,
+        renderer=_StubRenderer(),
+    )
+    assert manifest['funnel']['recovered_probe_truncated_pass'] == 1
+    assert manifest['funnel']['selected_pass'] == 1
+    assert manifest['funnel']['dropped_timed_out'] == 1  # Episode 2 genuinely truncated -> stayed dropped!
+    assert manifest['turns_scoring_probe_skipped'] == 2
+    assert manifest['tokenized']['turns_scoring_probe_skipped'] == 2
+    assert manifest['tokenized']['turns_foreign_control_tokens_skipped'] == 0  # Probes skipped before foreign-token check!
+    assert manifest['tokenized']['decision_chains'] == 1
+
+    chains = pickle.loads((out_dir / 'chains.pkl').read_bytes())['chains']
+    assert len(chains) == 1
+    assert chains[0]['decision']['values'] == ['"yes"', '"no"']
+    assert chains[0]['decision']['label'] == 0
+
+    # Opt-out (--no-recover-probe-truncated-success): drops both as timed_out
+    optout = itt.ingest_tinker_trajectories(
+        recorded=[rec_path],
+        held_manifest=held_v3,
+        cases_pools=[cases_pool],
+        use_default_pools=False,
+        recover_probe_truncated_success=False,
+        dry_run=True,
+        renderer=None,
+    )
+    assert optout['funnel'].get('recovered_probe_truncated_pass', 0) == 0
+    assert optout['funnel']['dropped_timed_out'] == 2
+    assert optout['funnel'].get('selected_pass', 0) == 0
+
+    monkeypatch.setattr(sft_sources, 'render_decision', orig_render_decision)
+
+
+
 

@@ -160,24 +160,73 @@ def make_compressed_stub_block(init_block, compressed_tokens: int):
     return stub
 
 
+def compute_target_divergence_indices(engine, messages, tools, reply, failed_reply, header, state_id, *,
+                                      target_ids, context_lead=0):
+    """Exact 0-based indices into ``target_ids`` (all ``>= context_lead``) where ``reply`` diverges from
+    ``failed_reply`` under ``engine``'s exact chat template and tokenizer."""
+    import difflib
+    from ..serve.targets import target_context_end, target_items
+
+    active_ids = [int(t) for t in target_ids[int(context_lead):]]
+    if not active_ids or not isinstance(failed_reply, dict):
+        return []
+    try:
+        _, failed_items = target_items(engine, place_header(messages, header, state_id), tools, failed_reply)
+        failed_all = [int(value) for _, value in failed_items]
+        failed_lead = target_context_end(engine.tokenizer, failed_reply, failed_all, own=False)
+        failed_active = failed_all[int(failed_lead):]
+    except Exception:
+        ftxt = str(failed_reply.get('content') or '')
+        if failed_reply.get('tool_calls'):
+            ftxt = (ftxt + '\n' + json.dumps(failed_reply['tool_calls'], sort_keys=True, ensure_ascii=False)).strip()
+        failed_active = list(engine.tokenizer.encode(ftxt, add_special_tokens=False)) if ftxt else []
+
+    div: list[int] = []
+    sm = difflib.SequenceMatcher(None, failed_active, active_ids, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag in ('replace', 'insert') and j2 > j1:
+            div.extend(int(context_lead) + pos for pos in range(j1, j2))
+    if not div and failed_active != active_ids:
+        div = [int(context_lead) + pos for pos in range(len(active_ids))]
+    return div
+
+
 def site_graph(engine, messages, tools, reply, header, state_id, block_tokens, *, graph_id, source_groups, own,
-               mask_context=True, extra_state_ids=()):
+               mask_context=True, extra_state_ids=(), token_weights=None, divergence_indices=None,
+               divergence_boost=1.0, failed_target=None, normalize_token_weights=True):
     """One call as a single-node native graph row importing the header state at its position; the reply's tokens are
     the targets (prompt, tool output and the state are zero-weight context). ``own``: the reply is the student's own
     sample (a rollout) rather than a teacher's; its leading non-student tokens (``serve.targets.target_context_end``:
     a teacher's think block, empty or not, and lead-in, an own reply's unsampled empty think block) are context.
     ``mask_context`` False (``run_t2 train --no-mask-non-student-context``) opts out.
-    ``extra_state_ids`` registers read-only episode ``native_state`` blocks imported alongside the header."""
+    ``extra_state_ids`` registers read-only episode ``native_state`` blocks imported alongside the header.
+    Optional ``token_weights`` or ``divergence_boost > 1`` (with ``divergence_indices`` or ``failed_target``) upweights
+    decisive action-flipping target tokens while keeping non-student context strictly at weight ``0.0``."""
     from ..serve.targets import target_context_end, target_items
     prompt, target = target_items(engine, place_header(messages, header, state_id), tools, reply)
-    lead = (target_context_end(engine.tokenizer, reply, [value for _, value in target], own=own)
+    target_ids = [value for _, value in target]
+    lead = (target_context_end(engine.tokenizer, reply, target_ids, own=own)
             if mask_context else 0)
+    eff_div_indices = divergence_indices
+    if (
+        float(divergence_boost) > 1.0
+        and token_weights is None
+        and eff_div_indices is None
+        and isinstance(failed_target, dict)
+    ):
+        eff_div_indices = compute_target_divergence_indices(
+            engine, messages, tools, reply, failed_target, header, state_id,
+            target_ids=target_ids, context_lead=lead,
+        )
     return items_graph(engine, prompt, target, state_id, block_tokens, graph_id=graph_id, source_groups=source_groups,
-                       context_lead=lead, extra_state_ids=extra_state_ids)
+                       context_lead=lead, extra_state_ids=extra_state_ids,
+                       token_weights=token_weights, divergence_indices=eff_div_indices,
+                       divergence_boost=divergence_boost, normalize_token_weights=normalize_token_weights)
 
 
 def items_graph(engine, prompt, target, state_id, block_tokens, *, graph_id, source_groups, context_lead=0,
-                extra_state_ids=()):
+                extra_state_ids=(), token_weights=None, divergence_indices=None, divergence_boost=1.0,
+                normalize_token_weights=True):
     """The graph row of rendered items (``serve.targets`` items: ``('tok', id)`` and the state's ``('block', id)``);
     the first ``context_lead`` target tokens are zero-weight context."""
     from ..tune.soft import soft_items_to_node
@@ -192,8 +241,39 @@ def items_graph(engine, prompt, target, state_id, block_tokens, *, graph_id, sou
     if external[STATE_NAME]['token_count'] != block_tokens:
         raise ValueError('the imported state length differs from its block')
     start = len(ids) - len(target)
-    for position in range(start, start + int(context_lead)):
+    lead = int(context_lead)
+    for position in range(start, start + lead):
         weights[position] = 0.
+    weights_modified = False
+    if token_weights is not None:
+        tw = [max(0., float(w)) for w in token_weights]
+        active_len = len(target) - lead
+        if len(tw) == len(target):
+            for offset in range(lead, len(target)):
+                if weights[start + offset] > 0.:
+                    weights[start + offset] *= tw[offset]
+                    weights_modified = True
+        elif len(tw) == active_len:
+            for rel, w in enumerate(tw):
+                pos = start + lead + rel
+                if weights[pos] > 0.:
+                    weights[pos] *= w
+                    weights_modified = True
+        else:
+            raise ValueError(f'token_weights length {len(tw)} matches neither target ({len(target)}) nor active target ({active_len})')
+    elif divergence_indices and float(divergence_boost) > 1.0:
+        boost = float(divergence_boost)
+        for idx in set(int(i) for i in divergence_indices):
+            if lead <= idx < len(target) and weights[start + idx] > 0.:
+                weights[start + idx] *= boost
+                weights_modified = True
+    if weights_modified and normalize_token_weights:
+        active_positions = [pos for pos in range(start + lead, len(ids)) if weights[pos] > 0.]
+        total_mass = sum(weights[pos] for pos in active_positions)
+        if active_positions and total_mass > 0.:
+            scale = float(len(active_positions)) / float(total_mass)
+            for pos in active_positions:
+                weights[pos] = float(weights[pos]) * scale
     if not any(weights[start:]):
         raise ValueError('the reply has no target token after its non-student context')
     return {'schema': GRAPH_SCHEMA, 'id': graph_id, 'split': 'train', 'source_groups': list(source_groups),

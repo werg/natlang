@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import copy
 from dataclasses import asdict, dataclass, field
+import difflib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -43,6 +44,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -55,6 +57,13 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
         sys.path.insert(0, _p)
 
 from natlang_neuralese.compiler.compiled_site import HEADER_OPEN, HEADER_STOPS  # noqa: E402
+from natlang_neuralese.data.decision_graph import (  # noqa: E402
+    decision_forms,
+    decision_label,
+    decision_replies,
+    extract_decision_turn_metadata,
+    is_scoring_probe_request,
+)
 from prepare_privileged_kb_rows import (  # noqa: E402
     _extract_failure_symptom,
     _iter_jsonl,
@@ -68,11 +77,23 @@ from prepare_privileged_kb_rows import (  # noqa: E402
 ROUTING_OPTIONS: tuple[str, ...] = ('continue_local', 'retrieve_kb', 'escalate_inkling')
 REPAIR_EPISODE_SCHEMA = 'natlang.rollout/1'
 KB_HARD_NEGATIVE_SCHEMA = 'natlang.kb-hard-negative/1'
+KB_CONTRASTIVE_SCHEMA = 'natlang.kb-contrastive-triplet/1'
 ROUTING_DECISION_SCHEMA = 'natlang.routing-decision/1'
 PIPELINE_SUMMARY_SCHEMA = 'natlang.matched-repair-fork-summary/1'
 BACKWARD_CHECKPOINT_SUMMARY_SCHEMA = 'natlang.backward-checkpoint-summary/1'
 BACKWARD_CHECKPOINT_GROUP_SCHEMA = 'natlang.backward-checkpoint-group/1'
 REPLAY_MODES: tuple[str, ...] = ('text_only', 'requires_native_state', 'requires_decision_scoring')
+ADMISSION_REPLAY_BUCKETS: tuple[str, ...] = (
+    'text_only',
+    'native_state',
+    'decision_scoring',
+    'skipped_unaligned',
+    'skipped_missing_endpoint',
+)
+
+_NATIVE_STATE_SENTINEL_ID_RE = re.compile(r'<__natlang_native_state:([A-Za-z0-9_.:-]+)>')
+_NATIVE_STATE_DIRECT_PATHS = frozenset({'/tokenize', '/detokenize', '/apply-template'})
+_LEXICAL_TOKEN_RE = re.compile(r'\w+|[^\w\s]', re.UNICODE)
 
 _NATIVE_STATE_SENTINELS: tuple[str, ...] = (
     '<__natlang_native_state:',
@@ -258,10 +279,16 @@ class ForkPoint:
     site: str
     scope: str
     task: dict[str, Any] | None = None
+    replay_mode: str = 'text_only'
+    native_state_ids: tuple[str, ...] = ()
 
     @property
     def fork_call_idx(self) -> int:
         return int(self.fork_turn_index)
+
+    @property
+    def replay_bucket(self) -> str:
+        return _replay_mode_bucket(self.replay_mode)
 
 
 @dataclass
@@ -313,6 +340,80 @@ class CounterfactualResult:
     utilities: dict[str, float | None]
     extra_tokens: dict[str, float]
     extra_latency_ms: dict[str, float]
+
+
+def _replay_mode_bucket(replay_mode: str) -> str:
+    if replay_mode == 'requires_native_state':
+        return 'native_state'
+    if replay_mode == 'requires_decision_scoring':
+        return 'decision_scoring'
+    if replay_mode in ('native_state', 'decision_scoring', 'text_only'):
+        return replay_mode
+    return 'text_only'
+
+
+def extract_native_state_ids(obj: Any) -> list[str]:
+    """Collect ordered unique native-state artifact/handle IDs from messages, turns, or rollouts."""
+    found: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in found:
+                found.append(s)
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            for match in _NATIVE_STATE_SENTINEL_ID_RE.finditer(node):
+                _add(match.group(1))
+            return
+        if isinstance(node, Mapping):
+            ntype = str(node.get('type') or node.get('kind') or '').strip().lower()
+            if ntype in ('native_state', 'neuralese', 'neuralese_block'):
+                _add(node.get('id') or node.get('native_state_id'))
+            for key in ('native_state_id',):
+                _add(node.get(key))
+            ns = node.get('native_state')
+            if isinstance(ns, Mapping):
+                _add(ns.get('id') or ns.get('native_state_id'))
+                for blk in (ns.get('blocks') or ()):
+                    if isinstance(blk, Mapping):
+                        _add(blk.get('id') or blk.get('native_state_id'))
+                    elif isinstance(blk, str):
+                        _add(blk)
+                for imp in (ns.get('imports') or ()):
+                    if isinstance(imp, Mapping):
+                        _add(imp.get('id') or imp.get('native_state_id'))
+                    elif isinstance(imp, str):
+                        _add(imp)
+            for list_key in ('native_imports', 'native_state_imports', 'consumed_native_states', 'native_states'):
+                vals = node.get(list_key)
+                if isinstance(vals, (list, tuple)):
+                    for item in vals:
+                        if isinstance(item, Mapping):
+                            _add(item.get('id') or item.get('native_state_id'))
+                        elif isinstance(item, str):
+                            _add(item)
+            rl_cap = node.get('x_natlang_rl_capture')
+            if isinstance(rl_cap, Mapping):
+                for seg in (rl_cap.get('prompt') or ()):
+                    if isinstance(seg, Mapping) and str(seg.get('kind') or '') == 'native_state':
+                        _add(seg.get('id') or seg.get('native_state_id'))
+                for wr in (rl_cap.get('writes') or ()):
+                    if isinstance(wr, Mapping):
+                        _add(wr.get('id') or wr.get('native_state_id'))
+                    elif isinstance(wr, str):
+                        _add(wr)
+            for key, val in node.items():
+                if key in ('content', 'messages', 'turns', 'tool_calls', 'target', 'assistant_message', 'prompt', 'segments'):
+                    _walk(val)
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return found
 
 
 def _has_native_state_in_message(msg: Mapping[str, Any]) -> bool:
@@ -422,11 +523,11 @@ def classify_rollout_replay_requirements(rollout: Mapping[str, Any]) -> str:
             or bool(turn.get('decision_scores'))
             or bool(turn.get('decision_objective'))
             or bool(turn.get('native_decision_capture'))
-            or bool(turn.get('prompt_logprobs'))
+            or ('prompt_logprobs' in turn and turn.get('prompt_logprobs') is not None and turn.get('prompt_logprobs') is not False)
         ):
             uses_decision = True
         dec = turn.get('decision')
-        if isinstance(dec, Mapping) and (dec.get('options') or dec.get('scores') or dec.get('log_probs')):
+        if isinstance(dec, Mapping) and (dec.get('options') or dec.get('scores') or dec.get('log_probs') or dec.get('field_steps')):
             uses_decision = True
 
     if uses_native:
@@ -540,6 +641,8 @@ def select_fork_point(
 
     seed_hex = _sha256_text(f'matched-fork:{int(base_seed)}:{task_id}:{ep_key}:{fork_idx}')[:8]
     seed = int(seed_hex, 16) % (2**31 - 1)
+    replay_mode = classify_rollout_replay_requirements(rollout)
+    ns_ids = tuple(extract_native_state_ids({'turns': turns[:fork_idx], 'messages': fork_messages}))
 
     return ForkPoint(
         task_id=task_id,
@@ -561,6 +664,8 @@ def select_fork_point(
         site=site,
         scope=scope,
         task=dict(rollout['task']) if isinstance(rollout.get('task'), Mapping) else None,
+        replay_mode=replay_mode,
+        native_state_ids=ns_ids,
     )
 
 
@@ -832,12 +937,108 @@ def build_repair_episode_row(
             'episode_key': fork.episode_key,
             'fork_turn_index': fork.fork_turn_index,
             'fork_reason': fork.fork_reason,
+            'replay_mode': fork.replay_bucket,
             'seed': fork.seed,
             'arm0_reward': float(res.arm0_local.oracle_reward),
             'arm2_reward': float(arm2.oracle_reward),
             'reward_gain': float(res.reward_gain),
             'teacher_think_as_context': True,
         },
+    }
+
+
+def _canonical_action_text(target: Mapping[str, Any] | None) -> str:
+    """Canonical comparable action string (content + tool_calls) with teacher think blocks stripped."""
+    if not isinstance(target, Mapping):
+        return ''
+    _rat, clean = _extract_reasoning_and_clean_target(target)
+    parts: list[str] = []
+    content = str(clean.get('content') or '').strip()
+    if content:
+        parts.append(content)
+    tcs = clean.get('tool_calls') or ()
+    if tcs:
+        calls: list[str] = []
+        for tc in tcs:
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get('function') if isinstance(tc.get('function'), Mapping) else {}
+            name = str(fn.get('name') or tc.get('name') or '').strip()
+            raw_args = fn.get('arguments') if 'arguments' in fn else tc.get('arguments')
+            if isinstance(raw_args, (dict, list)):
+                args_s = json.dumps(raw_args, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            else:
+                s = str(raw_args or '').strip()
+                try:
+                    args_s = json.dumps(json.loads(s), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+                except Exception:
+                    args_s = s
+            calls.append(f'{name}({args_s})')
+        if calls:
+            parts.append('\n'.join(calls))
+    return '\n'.join(parts).strip()
+
+
+def compute_action_divergence(
+    failed_target: Mapping[str, Any] | None,
+    repair_target: Mapping[str, Any] | None,
+    *,
+    tokenizer: Any | None = None,
+    divergence_boost: float = 4.0,
+    base_weight: float = 1.0,
+) -> dict[str, Any]:
+    """Compute exact divergence spans and per-token weights where ``repair_target`` flips ``failed_target``.
+
+    Marks every inserted or replaced token/span in the verified repair action so downstream KB trainers
+    (``run_t2.py`` / ``compiled_site.py``) can upweight decisive action-flipping tokens rather than boilerplate.
+    """
+    boost = max(float(base_weight), float(divergence_boost))
+    base_w = float(base_weight)
+    failed_text = _canonical_action_text(failed_target)
+    repair_text = _canonical_action_text(repair_target)
+
+    char_spans: list[list[int]] = []
+    sm_chars = difflib.SequenceMatcher(None, failed_text, repair_text, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in sm_chars.get_opcodes():
+        if tag in ('replace', 'insert') and j2 > j1:
+            char_spans.append([int(j1), int(j2)])
+
+    if tokenizer is not None and hasattr(tokenizer, 'encode'):
+        try:
+            f_toks = [int(t) for t in tokenizer.encode(failed_text, add_special_tokens=False)]
+            r_toks = [int(t) for t in tokenizer.encode(repair_text, add_special_tokens=False)]
+        except TypeError:
+            f_toks = [int(t) for t in tokenizer.encode(failed_text)]
+            r_toks = [int(t) for t in tokenizer.encode(repair_text)]
+        granularity = 'tokenizer'
+    else:
+        f_toks = _LEXICAL_TOKEN_RE.findall(failed_text)
+        r_toks = _LEXICAL_TOKEN_RE.findall(repair_text)
+        granularity = 'lexical'
+
+    div_indices: list[int] = []
+    sm_toks = difflib.SequenceMatcher(None, f_toks, r_toks, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in sm_toks.get_opcodes():
+        if tag in ('replace', 'insert') and j2 > j1:
+            div_indices.extend(range(int(j1), int(j2)))
+    if not div_indices and r_toks and failed_text != repair_text:
+        # Pure deletion/truncation flip: highlight the whole shortened repair action.
+        div_indices = list(range(len(r_toks)))
+
+    div_set = set(div_indices)
+    token_weights = [boost if idx in div_set else base_w for idx in range(len(r_toks))]
+    return {
+        'failed_action_text': failed_text,
+        'repair_action_text': repair_text,
+        'action_flipped': bool(failed_text != repair_text),
+        'granularity': granularity,
+        'total_tokens': len(r_toks),
+        'divergence_token_count': len(div_indices),
+        'divergence_token_indices': div_indices,
+        'divergence_token_weights': token_weights,
+        'divergence_char_spans': char_spans,
+        'divergence_boost': boost,
+        'base_weight': base_w,
     }
 
 
@@ -869,15 +1070,34 @@ def _format_privileged_repair_lesson(res: CounterfactualResult) -> tuple[str, st
     return lesson, hard_neg
 
 
-def build_privileged_kb_row(res: CounterfactualResult) -> dict[str, Any]:
+def build_privileged_kb_row(
+    res: CounterfactualResult,
+    *,
+    hard_negative_same_site_lesson: str | None = None,
+    hard_negative_kind: str = 'same_site_counterfactual_rule_flip',
+    divergence_boost: float = 4.0,
+    tokenizer: Any | None = None,
+) -> dict[str, Any]:
     """Build one ``privileged-kb-rows.jsonl`` row in ``train_inkling_kb_encoder.py`` / ``run_t2.py`` schema."""
     fork = res.fork
     arm2 = res.arm2_escalate
-    lesson, _hard_neg = _format_privileged_repair_lesson(res)
+    lesson, hard_neg_fallback = _format_privileged_repair_lesson(res)
     repair_target = dict((arm2.repair_turn or {}).get('target') or {})
     # Strip teacher reasoning from target content while keeping rationale strictly in privileged KB text.
     _rat, clean_target = _extract_reasoning_and_clean_target(repair_target)
     clean_target.pop('reasoning_content', None)
+
+    raw_failed_target = fork.failed_turn.get('target') or fork.failed_turn.get('assistant_message') or {}
+    _frat, clean_failed_target = _extract_reasoning_and_clean_target(raw_failed_target)
+    clean_failed_target.pop('reasoning_content', None)
+
+    divergence = compute_action_divergence(
+        clean_failed_target,
+        clean_target,
+        tokenizer=tokenizer,
+        divergence_boost=divergence_boost,
+    )
+    eff_same_site_neg = str(hard_negative_same_site_lesson or hard_neg_fallback)
 
     query_prefix = _extract_query_prefix(fork)
     row_key = _sha256_text(json.dumps([
@@ -900,6 +1120,17 @@ def build_privileged_kb_row(res: CounterfactualResult) -> dict[str, Any]:
         'messages': [dict(m) for m in fork.fork_messages],
         'tools': [dict(tc) for tc in fork.fork_tools],
         'target': clean_target,
+        'failed_target': clean_failed_target,
+        'divergence': divergence,
+        'divergence_token_indices': list(divergence['divergence_token_indices']),
+        'divergence_token_weights': list(divergence['divergence_token_weights']),
+        'contrastive_lessons': {
+            'positive_matched_repair_lesson': lesson,
+            'hard_negative_same_site_lesson': eff_same_site_neg,
+            'hard_negative_kind': str(hard_negative_kind),
+            'null_no_lesson': '',
+        },
+        'replay_mode': fork.replay_bucket,
         'source_kind': 'matched_repair_fork',
         'kb_mode': 'privileged_direct',
         'kb_experience_text': lesson,
@@ -912,17 +1143,36 @@ def build_privileged_kb_row(res: CounterfactualResult) -> dict[str, Any]:
             'reward_gain': float(res.reward_gain),
             'fork_turn_index': fork.fork_turn_index,
             'fork_reason': fork.fork_reason,
+            'replay_mode': fork.replay_bucket,
             'seed': fork.seed,
         },
     }
 
 
-def build_kb_hard_negative_row(res: CounterfactualResult) -> dict[str, Any]:
-    """Build one ``kb-hard-negatives.jsonl`` contrastive triple ``(query_prefix, positive_lesson, hard_negative_failed_attempt)``."""
+def build_kb_hard_negative_row(
+    res: CounterfactualResult,
+    *,
+    hard_negative_same_site_lesson: str | None = None,
+    hard_negative_kind: str = 'same_site_counterfactual_rule_flip',
+    divergence_boost: float = 4.0,
+    tokenizer: Any | None = None,
+) -> dict[str, Any]:
+    """Build one ``kb-hard-negatives.jsonl`` contrastive row with explicit divergence weights & same-site negative."""
     fork = res.fork
+    arm2 = res.arm2_escalate
     lesson, hard_neg = _format_privileged_repair_lesson(res)
+    eff_same_site_neg = str(hard_negative_same_site_lesson or hard_neg)
+    repair_target = (arm2.repair_turn or {}).get('target') or {}
+    failed_target = fork.failed_turn.get('target') or fork.failed_turn.get('assistant_message') or {}
+    divergence = compute_action_divergence(
+        failed_target,
+        repair_target,
+        tokenizer=tokenizer,
+        divergence_boost=divergence_boost,
+    )
     return {
         'schema': KB_HARD_NEGATIVE_SCHEMA,
+        'site': fork.site,
         'task_id': fork.task_id,
         'family': fork.family,
         'scope': fork.scope,
@@ -930,12 +1180,122 @@ def build_kb_hard_negative_row(res: CounterfactualResult) -> dict[str, Any]:
         'source_ids': list(fork.source_ids),
         'fork_turn_index': fork.fork_turn_index,
         'fork_reason': fork.fork_reason,
+        'replay_mode': fork.replay_bucket,
         'seed': fork.seed,
         'query_prefix': _extract_query_prefix(fork),
         'positive_lesson': lesson,
+        'positive_matched_repair_lesson': lesson,
         'hard_negative_failed_attempt': hard_neg,
+        'hard_negative_same_site_lesson': eff_same_site_neg,
+        'hard_negative_kind': str(hard_negative_kind),
+        'null_no_lesson': '',
+        'divergence_token_indices': list(divergence['divergence_token_indices']),
+        'divergence_token_weights': list(divergence['divergence_token_weights']),
+        'divergence_char_spans': list(divergence['divergence_char_spans']),
+        'action_flipped': bool(divergence['action_flipped']),
+        'divergence_boost': float(divergence['divergence_boost']),
         'reward_gain': float(res.reward_gain),
     }
+
+
+def build_kb_contrastive_row(
+    res: CounterfactualResult,
+    *,
+    hard_negative_same_site_lesson: str | None = None,
+    hard_negative_kind: str = 'same_site_counterfactual_rule_flip',
+    divergence_boost: float = 4.0,
+    tokenizer: Any | None = None,
+) -> dict[str, Any]:
+    """Build one ``kb-contrastive-rows.jsonl`` 4-tuple training row:
+    ``(query_prefix, positive_matched_repair_lesson, hard_negative_same_site_lesson, null_no_lesson)``
+    with explicit divergence-token indices & weights marking where the repair flipped the student's action.
+    """
+    fork = res.fork
+    arm2 = res.arm2_escalate
+    lesson, hard_neg_fallback = _format_privileged_repair_lesson(res)
+    eff_same_site_neg = str(hard_negative_same_site_lesson or hard_neg_fallback)
+    repair_target = dict((arm2.repair_turn or {}).get('target') or {})
+    _rat, clean_target = _extract_reasoning_and_clean_target(repair_target)
+    clean_target.pop('reasoning_content', None)
+
+    raw_failed_target = fork.failed_turn.get('target') or fork.failed_turn.get('assistant_message') or {}
+    _frat, clean_failed_target = _extract_reasoning_and_clean_target(raw_failed_target)
+    clean_failed_target.pop('reasoning_content', None)
+
+    divergence = compute_action_divergence(
+        clean_failed_target,
+        clean_target,
+        tokenizer=tokenizer,
+        divergence_boost=divergence_boost,
+    )
+    query_prefix = _extract_query_prefix(fork)
+    row_key = _sha256_text(json.dumps([
+        'kb_contrastive', fork.site, fork.task_id, fork.episode_key, fork.fork_turn_index,
+    ]))
+    return {
+        'schema': KB_CONTRASTIVE_SCHEMA,
+        'key': row_key,
+        'site': fork.site,
+        'header': fork.header or query_prefix,
+        'task_id': fork.task_id,
+        'family': fork.family,
+        'scope': fork.scope,
+        'source_groups': list(fork.source_groups),
+        'source_ids': list(fork.source_ids),
+        'fork_turn_index': fork.fork_turn_index,
+        'fork_reason': fork.fork_reason,
+        'replay_mode': fork.replay_bucket,
+        'seed': fork.seed,
+        'query_prefix': query_prefix,
+        'positive_matched_repair_lesson': lesson,
+        'hard_negative_same_site_lesson': eff_same_site_neg,
+        'hard_negative_kind': str(hard_negative_kind),
+        'null_no_lesson': '',
+        'messages': [dict(m) for m in fork.fork_messages],
+        'tools': [dict(tc) for tc in fork.fork_tools],
+        'target': clean_target,
+        'failed_target': clean_failed_target,
+        'divergence': divergence,
+        'divergence_token_indices': list(divergence['divergence_token_indices']),
+        'divergence_token_weights': list(divergence['divergence_token_weights']),
+        'reward_gain': float(res.reward_gain),
+    }
+
+
+def _select_same_site_hard_negative(
+    target_res: CounterfactualResult,
+    all_verified: Sequence[CounterfactualResult],
+) -> tuple[str, str]:
+    """Select the highest-contrast hard-negative lesson for ``target_res``.
+
+    Prefers a verified repair lesson from a *disjoint* task/source-group at the **same site** whose repair
+    action actually differs (forcing the KB reader to distinguish same-site rules/cases); falls back to a
+    same-family disjoint lesson with a different action, else the formatted same-site failed-attempt counterfactual.
+    """
+    fork = target_res.fork
+    own_ids = {fork.task_id, *fork.source_groups, *fork.source_ids}
+    own_action = _canonical_action_text((target_res.arm2_escalate.repair_turn or {}).get('target'))
+
+    same_family_cand: str | None = None
+    for other in all_verified:
+        ofork = other.fork
+        other_ids = {ofork.task_id, *ofork.source_groups, *ofork.source_ids}
+        if own_ids & other_ids:
+            continue
+        other_action = _canonical_action_text((other.arm2_escalate.repair_turn or {}).get('target'))
+        if other_action == own_action:
+            continue
+        other_lesson, _ = _format_privileged_repair_lesson(other)
+        if ofork.site == fork.site:
+            return other_lesson, 'same_site_sibling_lesson'
+        if same_family_cand is None and ofork.family == fork.family:
+            same_family_cand = other_lesson
+
+    if same_family_cand is not None:
+        return same_family_cand, 'same_family_sibling_lesson'
+
+    _lesson, hard_neg_failed = _format_privileged_repair_lesson(target_res)
+    return hard_neg_failed, 'same_site_counterfactual_rule_flip'
 
 
 def build_routing_decision_row(
@@ -982,6 +1342,7 @@ def build_routing_decision_row(
         'episode_key': fork.episode_key,
         'fork_turn_index': fork.fork_turn_index,
         'fork_reason': fork.fork_reason,
+        'replay_mode': fork.replay_bucket,
         'seed': fork.seed,
         'verified_repair': bool(res.verified_repair),
         'reward_gain': float(res.reward_gain),
@@ -1004,6 +1365,22 @@ def _atomic_write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     os.replace(tmp, path)
 
 
+def _replay_mode_admitted(
+    replay_mode: str,
+    *,
+    native_replay_enabled: bool,
+    decision_replay_enabled: bool,
+    allow_degraded_replay: bool,
+) -> bool:
+    if replay_mode == 'text_only' or allow_degraded_replay:
+        return True
+    if replay_mode == 'requires_native_state':
+        return bool(native_replay_enabled)
+    if replay_mode == 'requires_decision_scoring':
+        return bool(decision_replay_enabled)
+    return False
+
+
 def run_matched_repair_pipeline(
     failed_rollouts: Sequence[Mapping[str, Any]],
     out_dir: str | Path,
@@ -1022,11 +1399,16 @@ def run_matched_repair_pipeline(
     lambda_lat: float = 1e-5,
     clamp_savings: bool = False,
     allow_degraded_replay: bool = False,
+    enable_native_state_replay: bool | None = None,
+    enable_decision_replay: bool | None = None,
+    native_state_endpoint: str | None = None,
+    divergence_boost: float = 4.0,
+    tokenizer: Any | None = None,
     dev_site_percent: int = 10,
     limit: int = 0,
     teacher_label: str = 'tinker:Inkling-2-Mini',
 ) -> dict[str, Any]:
-    """Run the complete fail-closed matched failure->repair counterfactual pipeline and write all 4 artifacts."""
+    """Run the complete fail-closed matched failure->repair counterfactual pipeline and write all artifacts."""
     admitted_rollouts, excluded = filter_held_rows(
         failed_rollouts,
         held_manifest=held_manifest,
@@ -1035,9 +1417,21 @@ def run_matched_repair_pipeline(
         enrich_from_default_pools=enrich_from_default_pools,
     )
 
+    eff_native_replay = (
+        bool(enable_native_state_replay)
+        if enable_native_state_replay is not None
+        else (bool(native_state_endpoint) or bool(getattr(local_runner, '_supports_native_state_replay', False)))
+    )
+    eff_decision_replay = (
+        bool(enable_decision_replay)
+        if enable_decision_replay is not None
+        else bool(getattr(local_runner, '_supports_decision_replay', False))
+    )
+
     forks: list[ForkPoint] = []
     skipped_non_failure = 0
     replay_mode_counts: dict[str, int] = {m: 0 for m in REPLAY_MODES}
+    admission_by_replay_mode: dict[str, int] = {k: 0 for k in ADMISSION_REPLAY_BUCKETS}
     quarantined_by_replay_mode: dict[str, int] = {
         'requires_native_state': 0,
         'requires_decision_scoring': 0,
@@ -1046,9 +1440,15 @@ def run_matched_repair_pipeline(
     for r in admitted_rollouts:
         replay_mode = classify_rollout_replay_requirements(r)
         replay_mode_counts[replay_mode] = replay_mode_counts.get(replay_mode, 0) + 1
-        if replay_mode != 'text_only' and not allow_degraded_replay:
+        if not _replay_mode_admitted(
+            replay_mode,
+            native_replay_enabled=eff_native_replay,
+            decision_replay_enabled=eff_decision_replay,
+            allow_degraded_replay=allow_degraded_replay,
+        ):
             quarantined_degraded_replay += 1
             quarantined_by_replay_mode[replay_mode] = quarantined_by_replay_mode.get(replay_mode, 0) + 1
+            admission_by_replay_mode['skipped_missing_endpoint'] += 1
             continue
         fp = select_fork_point(r, base_seed=base_seed)
         if fp is None:
@@ -1059,8 +1459,7 @@ def run_matched_repair_pipeline(
             break
 
     repair_episodes: list[dict[str, Any]] = []
-    privileged_kb_rows: list[dict[str, Any]] = []
-    kb_hard_negatives: list[dict[str, Any]] = []
+    verified_results: list[CounterfactualResult] = []
     routing_rows: list[dict[str, Any]] = []
     routing_counts = {opt: 0 for opt in ROUTING_OPTIONS}
     skipped_unmatched = 0
@@ -1077,29 +1476,67 @@ def run_matched_repair_pipeline(
             lambda_lat=lambda_lat,
             clamp_savings=clamp_savings,
         )
-        if not res.arm0_local.available or not res.arm2_escalate.available or res.arm1_kb.metadata.get('prefix_replay_mismatch'):
+        prefix_mismatch = any(
+            arm.metadata.get('prefix_replay_mismatch') or arm.outcome == 'prefix_replay_mismatch'
+            for arm in (res.arm0_local, res.arm1_kb, res.arm2_escalate)
+        )
+        if not res.arm0_local.available or not res.arm2_escalate.available or prefix_mismatch:
             skipped_unmatched += 1
+            if prefix_mismatch:
+                admission_by_replay_mode['skipped_unaligned'] += 1
             continue
+        admission_by_replay_mode[fp.replay_bucket] += 1
         routing_rows.append(build_routing_decision_row(res, lambda_tok=lambda_tok, lambda_lat=lambda_lat))
         routing_counts[res.chosen_option] += 1
 
         if res.verified_repair:
+            verified_results.append(res)
             repair_episodes.append(build_repair_episode_row(res, teacher_label=teacher_label))
-            privileged_kb_rows.append(build_privileged_kb_row(res))
-            kb_hard_negatives.append(build_kb_hard_negative_row(res))
+
+    privileged_kb_rows: list[dict[str, Any]] = []
+    kb_hard_negatives: list[dict[str, Any]] = []
+    kb_contrastive_rows: list[dict[str, Any]] = []
+    for res in verified_results:
+        same_site_neg, neg_kind = _select_same_site_hard_negative(res, verified_results)
+        privileged_kb_rows.append(build_privileged_kb_row(
+            res,
+            hard_negative_same_site_lesson=same_site_neg,
+            hard_negative_kind=neg_kind,
+            divergence_boost=divergence_boost,
+            tokenizer=tokenizer,
+        ))
+        kb_hard_negatives.append(build_kb_hard_negative_row(
+            res,
+            hard_negative_same_site_lesson=same_site_neg,
+            hard_negative_kind=neg_kind,
+            divergence_boost=divergence_boost,
+            tokenizer=tokenizer,
+        ))
+        kb_contrastive_rows.append(build_kb_contrastive_row(
+            res,
+            hard_negative_same_site_lesson=same_site_neg,
+            hard_negative_kind=neg_kind,
+            divergence_boost=divergence_boost,
+            tokenizer=tokenizer,
+        ))
 
     privileged_kb_rows = assign_stratified_splits(privileged_kb_rows, dev_site_percent=int(dev_site_percent))
+    split_by_key = {str(r.get('key') or ''): str(r.get('split') or 'train') for r in privileged_kb_rows}
+    for crow, prow in zip(kb_contrastive_rows, privileged_kb_rows):
+        crow['split'] = split_by_key.get(str(prow.get('key') or ''), 'train')
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     p_repair = out / 'repair-episodes.jsonl'
     p_priv_kb = out / 'privileged-kb-rows.jsonl'
     p_hard_neg = out / 'kb-hard-negatives.jsonl'
+    p_contrastive = out / 'kb-contrastive-rows.jsonl'
     p_routing = out / 'routing-decision-rows.jsonl'
 
     _atomic_write_jsonl(p_repair, repair_episodes)
     _atomic_write_jsonl(p_priv_kb, privileged_kb_rows)
     _atomic_write_jsonl(p_hard_neg, kb_hard_negatives)
+    _atomic_write_jsonl(p_contrastive, kb_contrastive_rows)
     _atomic_write_jsonl(p_routing, routing_rows)
 
     summary = {
@@ -1108,24 +1545,30 @@ def run_matched_repair_pipeline(
         'admitted_rollouts': len(admitted_rollouts),
         'held_excluded_ids': len(excluded),
         'replay_mode_counts': replay_mode_counts,
+        'admission_by_replay_mode': admission_by_replay_mode,
         'quarantined_degraded_replay': quarantined_degraded_replay,
         'quarantined_by_replay_mode': quarantined_by_replay_mode,
         'allow_degraded_replay': bool(allow_degraded_replay),
+        'enable_native_state_replay': bool(eff_native_replay),
+        'enable_decision_replay': bool(eff_decision_replay),
         'skipped_non_failure': skipped_non_failure,
         'forks_evaluated': len(forks),
         'skipped_unmatched': skipped_unmatched,
         'verified_repairs': len(repair_episodes),
         'privileged_kb_rows': len(privileged_kb_rows),
         'kb_hard_negatives': len(kb_hard_negatives),
+        'kb_contrastive_rows': len(kb_contrastive_rows),
         'routing_decision_rows': len(routing_rows),
         'routing_label_counts': routing_counts,
         'lambda_tok': float(lambda_tok),
         'lambda_lat': float(lambda_lat),
         'clamp_savings': bool(clamp_savings),
+        'divergence_boost': float(divergence_boost),
         'artifacts': {
             'repair_episodes': str(p_repair),
             'privileged_kb_rows': str(p_priv_kb),
             'kb_hard_negatives': str(p_hard_neg),
+            'kb_contrastive_rows': str(p_contrastive),
             'routing_decision_rows': str(p_routing),
         },
     }
@@ -1227,6 +1670,8 @@ def build_backward_checkpoint_fork(
 
     seed_hex = _sha256_text(f'backward-checkpoint:{int(base_seed)}:{task_id}:{ep_key}:{fork_idx}')[:8]
     seed = int(seed_hex, 16) % (2**31 - 1)
+    replay_mode = classify_rollout_replay_requirements(rollout)
+    ns_ids = tuple(extract_native_state_ids({'turns': turns[:fork_idx], 'messages': fork_messages}))
 
     return ForkPoint(
         task_id=task_id,
@@ -1248,6 +1693,8 @@ def build_backward_checkpoint_fork(
         site=site,
         scope=scope,
         task=dict(rollout['task']) if isinstance(rollout.get('task'), Mapping) else None,
+        replay_mode=replay_mode,
+        native_state_ids=ns_ids,
     )
 
 
@@ -1579,6 +2026,9 @@ def run_backward_checkpoint_pipeline(
     enrich_from_default_pools: bool = True,
     unsafe_skip_held_check: bool = False,
     allow_degraded_replay: bool = False,
+    enable_native_state_replay: bool | None = None,
+    enable_decision_replay: bool | None = None,
+    native_state_endpoint: str | None = None,
     base_seed: int = 42,
     limit: int = 0,
     student_label: str = 'lfm3:backward_checkpoint',
@@ -1593,10 +2043,22 @@ def run_backward_checkpoint_pipeline(
         enrich_from_default_pools=enrich_from_default_pools,
     )
 
+    eff_native_replay = (
+        bool(enable_native_state_replay)
+        if enable_native_state_replay is not None
+        else (bool(native_state_endpoint) or bool(getattr(local_runner, '_supports_native_state_replay', False)))
+    )
+    eff_decision_replay = (
+        bool(enable_decision_replay)
+        if enable_decision_replay is not None
+        else bool(getattr(local_runner, '_supports_decision_replay', False))
+    )
+
     verified_episodes: list[dict[str, Any]] = []
     group_rows: list[dict[str, Any]] = []
     passes_by_offset: dict[str, int] = {str(k): 0 for k in sorted_offsets}
     replay_mode_counts: dict[str, int] = {m: 0 for m in REPLAY_MODES}
+    admission_by_replay_mode: dict[str, int] = {k: 0 for k in ADMISSION_REPLAY_BUCKETS}
     quarantined_by_replay_mode: dict[str, int] = {
         'requires_native_state': 0,
         'requires_decision_scoring': 0,
@@ -1611,9 +2073,15 @@ def run_backward_checkpoint_pipeline(
     for rollout in admitted_rollouts:
         replay_mode = classify_rollout_replay_requirements(rollout)
         replay_mode_counts[replay_mode] = replay_mode_counts.get(replay_mode, 0) + 1
-        if replay_mode != 'text_only' and not allow_degraded_replay:
+        if not _replay_mode_admitted(
+            replay_mode,
+            native_replay_enabled=eff_native_replay,
+            decision_replay_enabled=eff_decision_replay,
+            allow_degraded_replay=allow_degraded_replay,
+        ):
             quarantined_degraded_replay += 1
             quarantined_by_replay_mode[replay_mode] = quarantined_by_replay_mode.get(replay_mode, 0) + 1
+            admission_by_replay_mode['skipped_missing_endpoint'] += 1
             continue
         if not _valid_rollout_turns(rollout):
             skipped_empty_rollouts += 1
@@ -1630,13 +2098,16 @@ def run_backward_checkpoint_pipeline(
             student_label=student_label,
         )
         group_rows.extend(ep_res.group_rows)
+        bucket = _replay_mode_bucket(replay_mode)
         for att in ep_res.attempts:
             attempts_total += 1
             if att.verified_pass and att.episode_row is not None:
                 verified_episodes.append(att.episode_row)
                 passes_by_offset[str(att.backward_offset)] = passes_by_offset.get(str(att.backward_offset), 0) + 1
+                admission_by_replay_mode[bucket] += 1
             elif att.rejected_reason == 'prefix_replay_mismatch':
                 rejected_prefix_divergence += 1
+                admission_by_replay_mode['skipped_unaligned'] += 1
             else:
                 failed_attempts += 1
         if int(limit) > 0 and trajectories_evaluated >= int(limit):
@@ -1656,9 +2127,12 @@ def run_backward_checkpoint_pipeline(
         'admitted_rollouts': len(admitted_rollouts),
         'held_excluded_ids': len(excluded),
         'replay_mode_counts': replay_mode_counts,
+        'admission_by_replay_mode': admission_by_replay_mode,
         'quarantined_degraded_replay': quarantined_degraded_replay,
         'quarantined_by_replay_mode': quarantined_by_replay_mode,
         'allow_degraded_replay': bool(allow_degraded_replay),
+        'enable_native_state_replay': bool(eff_native_replay),
+        'enable_decision_replay': bool(eff_decision_replay),
         'skipped_empty_rollouts': skipped_empty_rollouts,
         'trajectories_evaluated': trajectories_evaluated,
         'group_size': int(group_size),
@@ -1840,7 +2314,176 @@ def _check_prefix_alignment(
                         'expected_excerpt': et[:200],
                         'actual_excerpt': at[:200],
                     }
+
+    # Verify ordered native-state handle identity across messages (prevents silent state-ID drift).
+    exp_ns = extract_native_state_ids(expected_messages)
+    act_ns = extract_native_state_ids(actual_messages)
+    if exp_ns or act_ns:
+        if exp_ns != act_ns:
+            return {
+                'call_idx': int(call_idx),
+                'reason': 'native_state_id_mismatch',
+                'expected_native_state_ids': exp_ns,
+                'actual_native_state_ids': act_ns,
+            }
     return None
+
+
+def _extract_archived_decision_replay(turn: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract canonical ``{options, log_probs, chosen_index, chosen_option, open_reply, reasoning, tokens,
+    prompt_tokens, native_decision_capture}`` from an archived decision turn, or ``None`` if not a decision turn."""
+    messages = list(turn.get('messages') or ())
+    target = turn.get('target') or turn.get('assistant_message') or {}
+    reply_text = str(target.get('content') or '').strip() if isinstance(target, Mapping) else ''
+
+    options: list[str] | None = None
+    log_probs: list[float] | None = None
+    chosen_idx: int | None = None
+    chosen_opt: str | None = None
+    open_reply = bool(turn.get('open_reply'))
+    reasoning = target.get('reasoning_content') if isinstance(target, Mapping) and isinstance(target.get('reasoning_content'), str) else None
+
+    dec = turn.get('decision')
+    if isinstance(dec, Mapping):
+        if isinstance(dec.get('options'), list) and len(dec['options']) >= 2:
+            options = [str(o) for o in dec['options']]
+        elif isinstance(dec.get('values'), list) and len(dec['values']) >= 2:
+            options = [str(o) for o in dec['values']]
+        if isinstance(dec.get('log_probs'), list):
+            log_probs = [float(x) for x in dec['log_probs']]
+        elif isinstance(dec.get('scores'), list):
+            log_probs = [float(x) for x in dec['scores']]
+        elif isinstance(dec.get('scores'), Mapping) and options is not None:
+            if all(opt in dec['scores'] for opt in options):
+                log_probs = [float(dec['scores'][opt]) for opt in options]
+        elif isinstance(dec.get('scores'), Mapping) and options is None and len(dec['scores']) >= 2:
+            options = [str(k) for k in dec['scores'].keys()]
+            log_probs = [float(dec['scores'][k]) for k in options]
+        if dec.get('chosen_index') is not None:
+            chosen_idx = int(dec['chosen_index'])
+        elif dec.get('label') is not None:
+            chosen_idx = int(dec['label'])
+        if dec.get('chosen_option') is not None:
+            chosen_opt = str(dec['chosen_option'])
+        if dec.get('open_reply') is True:
+            open_reply = True
+
+    dscores = turn.get('decision_scores')
+    if isinstance(dscores, Mapping) and len(dscores) >= 2:
+        if options is None:
+            options = [str(k) for k in dscores.keys()]
+        if log_probs is None and all(opt in dscores for opt in options):
+            log_probs = [float(dscores[opt]) for opt in options]
+    elif isinstance(dscores, list) and len(dscores) >= 2 and log_probs is None:
+        log_probs = [float(x) for x in dscores]
+
+    if options is None:
+        inferred = decision_replies(messages)
+        if inferred is not None:
+            options = list(inferred)
+
+    if options is None or len(options) < 2:
+        return None
+
+    if chosen_idx is None:
+        if chosen_opt is not None:
+            chosen_idx = decision_label(options, chosen_opt)
+        if chosen_idx is None and reply_text:
+            chosen_idx = decision_label(options, reply_text)
+        if chosen_idx is None and log_probs is not None and len(log_probs) == len(options):
+            chosen_idx = max(range(len(log_probs)), key=lambda i: log_probs[i])
+    if chosen_idx is not None and (chosen_idx < 0 or chosen_idx >= len(options)):
+        chosen_idx = None
+    if chosen_opt is None and chosen_idx is not None:
+        chosen_opt = options[chosen_idx]
+
+    if log_probs is None or len(log_probs) != len(options):
+        if chosen_idx is None:
+            return None
+        log_probs = [0.0 if i == chosen_idx else -20.0 for i in range(len(options))]
+
+    return {
+        'options': options,
+        'option_order': list(range(len(options))),
+        'log_probs': log_probs,
+        'chosen_index': chosen_idx,
+        'chosen_option': chosen_opt,
+        'open_reply': open_reply,
+        'reasoning': reasoning,
+        'tokens': list(turn.get('decision_tokens') or [1] * len(options)),
+        'prompt_tokens': int(turn.get('prompt_tokens') or 0),
+        'native_decision_capture': copy.deepcopy(turn['native_decision_capture']) if isinstance(turn.get('native_decision_capture'), Mapping) else None,
+        'scored': bool((dec.get('scored') if isinstance(dec, Mapping) else False) or dscores is not None or turn.get('native_decision_capture') is not None),
+    }
+
+
+def _check_decision_alignment(
+    expected_decision: Mapping[str, Any],
+    actual_options: Sequence[str],
+    *,
+    actual_chosen_option: str | None = None,
+    call_idx: int = 0,
+) -> dict[str, Any] | None:
+    """Verify exact decision option set, exact option ordering, and optional decision choice alignment."""
+    exp_opts = [str(o) for o in (expected_decision.get('options') or ())]
+    act_opts = [str(o) for o in actual_options]
+    if set(exp_opts) != set(act_opts) or len(exp_opts) != len(act_opts):
+        return {
+            'call_idx': int(call_idx),
+            'reason': 'decision_options_mismatch',
+            'expected_options': exp_opts,
+            'actual_options': act_opts,
+        }
+    if exp_opts != act_opts:
+        return {
+            'call_idx': int(call_idx),
+            'reason': 'decision_order_mismatch',
+            'expected_options': exp_opts,
+            'actual_options': act_opts,
+        }
+    exp_chosen = expected_decision.get('chosen_option')
+    if actual_chosen_option is not None and exp_chosen is not None:
+        exp_lbl = decision_label(exp_opts, str(exp_chosen))
+        act_lbl = decision_label(act_opts, str(actual_chosen_option))
+        if exp_lbl != act_lbl:
+            return {
+                'call_idx': int(call_idx),
+                'reason': 'decision_choice_mismatch',
+                'expected_choice': exp_chosen,
+                'actual_choice': actual_chosen_option,
+            }
+    return None
+
+
+def _normalize_server_root_url(endpoint: str) -> str:
+    ep = str(endpoint).strip().rstrip('/')
+    for suffix in ('/v1/chat/completions', '/chat/completions', '/v1/natlang/score', '/v1'):
+        if ep.endswith(suffix):
+            ep = ep[:-len(suffix)]
+            break
+    return ep.rstrip('/')
+
+
+def _is_native_state_proxy_path(path_only: str) -> bool:
+    return (
+        path_only == '/v1/neuralese/info'
+        or path_only.startswith('/v1/neuralese/native-states')
+        or path_only.startswith('/v1/neuralese/')
+        or path_only in _NATIVE_STATE_DIRECT_PATHS
+    )
+
+
+def _extract_state_id_from_path(path_only: str) -> str | None:
+    prefix = '/v1/neuralese/native-states/'
+    if not path_only.startswith(prefix):
+        return None
+    rest = path_only[len(prefix):].strip('/')
+    if not rest:
+        return None
+    head = rest.split('/', 1)[0]
+    if head in ('write-text', 'meta'):
+        return None
+    return head
 
 
 def _build_replay_assistant_message(target: Mapping[str, Any]) -> dict[str, Any]:
@@ -1963,6 +2606,13 @@ class ForkReplayProxy:
         inkling_timeout_s: float = 120.0,
         fallback_on_mismatch: bool = True,
         strict_content: bool = True,
+        native_state_endpoint: str | None = None,
+        native_state_timeout_s: float = 300.0,
+        native_state_http_fn: Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int, str, bytes]] | None = None,
+        native_state_store: Mapping[str, bytes] | None = None,
+        decision_score_endpoint: str | None = None,
+        lfm_score_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+        enable_decision_replay: bool = True,
     ) -> None:
         if arm not in ROUTING_OPTIONS:
             raise ValueError(f'Unsupported counterfactual arm {arm!r}; expected one of {ROUTING_OPTIONS}')
@@ -1981,16 +2631,38 @@ class ForkReplayProxy:
         self.injected_repair_turn = copy.deepcopy(dict(injected_repair_turn)) if injected_repair_turn is not None else None
         self.fallback_on_mismatch = bool(fallback_on_mismatch)
         self.strict_content = bool(strict_content)
+        self.enable_decision_replay = bool(enable_decision_replay)
+        self.native_state_endpoint = _normalize_server_root_url(native_state_endpoint) if native_state_endpoint else None
+        self.native_state_timeout_s = float(native_state_timeout_s)
+        self._native_state_http_fn = native_state_http_fn
+        self._native_state_store: dict[str, bytes] | None = (
+            {str(k): bytes(v) for k, v in native_state_store.items()} if native_state_store is not None else None
+        )
 
         self._lfm_chat_fn = lfm_chat_fn or _make_http_chat_fn(str(lfm_endpoint), timeout_s=lfm_timeout_s)
         self._inkling_chat_fn = inkling_chat_fn or (
             _make_http_chat_fn(str(inkling_endpoint), api_key=inkling_api_key, timeout_s=inkling_timeout_s)
             if inkling_endpoint else None
         )
+        if lfm_score_fn is not None:
+            self._lfm_score_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = lfm_score_fn
+        elif decision_score_endpoint:
+            score_url = str(decision_score_endpoint).strip().rstrip('/')
+            if not score_url.endswith('/natlang/score'):
+                score_url = _normalize_server_root_url(score_url) + '/v1/natlang/score'
+            self._lfm_score_fn = lambda payload, _u=score_url: _http_post_json(_u, payload, timeout_s=lfm_timeout_s)
+        elif lfm_endpoint:
+            score_url = _normalize_server_root_url(str(lfm_endpoint)) + '/v1/natlang/score'
+            self._lfm_score_fn = lambda payload, _u=score_url: _http_post_json(_u, payload, timeout_s=lfm_timeout_s)
+        else:
+            self._lfm_score_fn = None
 
         self._lock = threading.Lock()
         self.call_count: int = 0
         self.prefix_replayed: list[dict[str, Any]] = []
+        self.decision_replays: list[dict[str, Any]] = []
+        self.native_state_accesses: list[dict[str, Any]] = []
+        self.missing_native_state_ids: list[str] = []
         self.live_turns: list[dict[str, Any]] = []
         self.prefix_replay_mismatches: list[dict[str, Any]] = []
         self.prefix_replay_mismatch: bool = False
@@ -2052,23 +2724,287 @@ class ForkReplayProxy:
         lat_ms = (time.monotonic() - t0) * 1000.0
         return resp, lat_ms
 
-    def _handle_chat_completion(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        # Decline decision-scoring probes cleanly without consuming a replay/live call slot.
-        if 'items' in body and 'messages' not in body:
+    def _proxy_native_state_request(
+        self,
+        method: str,
+        raw_path: str,
+        req_headers: Mapping[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, str, bytes]:
+        """Serve or reverse-proxy ``/v1/neuralese/*`` and tokenizer routes, tracking native-state handle identity."""
+        path_only, sep, query = str(raw_path).partition('?')
+        state_id = _extract_state_id_from_path(path_only)
+        expected_ids = set(self.fork.native_state_ids)
+
+        if self._native_state_store is not None and state_id is not None:
+            if method == 'GET':
+                if path_only.endswith('/meta'):
+                    blob = self._native_state_store.get(state_id)
+                    if blob is not None:
+                        meta = {'id': state_id, 'bytes': len(blob)}
+                        status, ctype, payload = 200, 'application/json', json.dumps(meta).encode('utf-8')
+                    else:
+                        status, ctype, payload = 404, 'application/json', json.dumps({'error': {'code': 'not-found', 'id': state_id}}).encode('utf-8')
+                else:
+                    blob = self._native_state_store.get(state_id)
+                    if blob is not None:
+                        status, ctype, payload = 200, 'application/octet-stream', blob
+                    else:
+                        status, ctype, payload = 404, 'application/json', json.dumps({'error': {'code': 'not-found', 'id': state_id}}).encode('utf-8')
+                with self._lock:
+                    self.native_state_accesses.append({'method': method, 'path': path_only, 'state_id': state_id, 'status': status})
+                    if status != 200 and (state_id in expected_ids or self.call_count <= self.fork_call_idx):
+                        if state_id not in self.missing_native_state_ids:
+                            self.missing_native_state_ids.append(state_id)
+                        self.prefix_replay_mismatch = True
+                        self.prefix_replay_mismatches.append({
+                            'call_idx': int(self.call_count),
+                            'reason': 'native_state_missing',
+                            'state_id': state_id,
+                            'status': status,
+                        })
+                return status, ctype, payload
+            if method == 'PUT' and body is not None:
+                self._native_state_store[state_id] = bytes(body)
+                payload = json.dumps({'id': state_id, 'bytes': len(body), 'stored': True}).encode('utf-8')
+                with self._lock:
+                    self.native_state_accesses.append({'method': method, 'path': path_only, 'state_id': state_id, 'status': 200})
+                return 200, 'application/json', payload
+
+        if self._native_state_http_fn is not None:
+            status, ctype, payload = self._native_state_http_fn(method, raw_path, req_headers, body, self.native_state_timeout_s)
+        elif self.native_state_endpoint:
+            url = self.native_state_endpoint + path_only + (sep + query if sep else '')
+            fwd_headers: dict[str, str] = {}
+            for k, v in req_headers.items():
+                kl = k.lower()
+                if kl in ('content-type', 'accept', 'authorization') or kl.startswith('x-natlang-'):
+                    fwd_headers[k] = v
+            req = urllib.request.Request(
+                url,
+                data=body if method in ('POST', 'PUT') else None,
+                headers=fwd_headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.native_state_timeout_s) as resp:
+                    status = int(getattr(resp, 'status', 200))
+                    ctype = resp.headers.get('Content-Type') or 'application/octet-stream'
+                    payload = resp.read()
+            except urllib.error.HTTPError as exc:
+                ctype = (exc.headers.get('Content-Type') if exc.headers else None) or 'application/json'
+                try:
+                    payload = exc.read()
+                except Exception:
+                    payload = json.dumps({'error': {'message': str(exc)}}).encode('utf-8')
+                status = int(exc.code)
+            except TimeoutError as exc:
+                status, ctype, payload = 504, 'application/json', json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
+            except Exception as exc:
+                status, ctype, payload = 502, 'application/json', json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_bad_gateway'}}).encode('utf-8')
+        else:
+            status = 503
+            ctype = 'application/json'
+            payload = json.dumps({
+                'error': {
+                    'code': 'neuralese-unsupported-backend',
+                    'message': 'No upstream native-state endpoint configured on ForkReplayProxy',
+                },
+            }).encode('utf-8')
+            with self._lock:
+                self.native_state_accesses.append({'method': method, 'path': path_only, 'state_id': state_id, 'status': status})
+                self.prefix_replay_mismatch = True
+                self.prefix_replay_mismatches.append({
+                    'call_idx': int(self.call_count),
+                    'reason': 'missing_native_state_endpoint',
+                    'path': path_only,
+                    'state_id': state_id,
+                })
+            return status, ctype, payload
+
+        with self._lock:
+            self.native_state_accesses.append({'method': method, 'path': path_only, 'state_id': state_id, 'status': status})
+            if status >= 400 and state_id is not None and (state_id in expected_ids or self.call_count <= self.fork_call_idx):
+                if state_id not in self.missing_native_state_ids:
+                    self.missing_native_state_ids.append(state_id)
+                self.prefix_replay_mismatch = True
+                self.prefix_replay_mismatches.append({
+                    'call_idx': int(self.call_count),
+                    'reason': 'native_state_missing',
+                    'state_id': state_id,
+                    'status': status,
+                })
+        return status, ctype, payload
+
+    def _handle_decision_score(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Exact replay of ``POST /v1/natlang/score`` decision-scoring turns during prefix replay, and live
+        forwarding after the fork boundary. Verifies system prompt + messages + exact options & ordering."""
+        items = list(body.get('items') or ())
+        if not self.enable_decision_replay:
             return {
                 'results': [
-                    {'error': 'decision-unsupported: fork replay proxy serves chat completions'}
-                    for _ in (body.get('items') or ())
+                    {'error': 'decision-unsupported: decision replay disabled on ForkReplayProxy'}
+                    for _ in items
                 ],
             }
+
+        results: list[dict[str, Any]] = []
+        live_items: list[tuple[int, dict[str, Any], int]] = []
+        for idx_item, raw_item in enumerate(items):
+            if not isinstance(raw_item, Mapping):
+                results.append({'error': 'decision-unsupported: invalid score item'})
+                continue
+            item = copy.deepcopy(dict(raw_item))
+            item_msgs = [copy.deepcopy(dict(m)) for m in (item.get('messages') or ()) if isinstance(m, Mapping)]
+            item_opts = [str(o) for o in (item.get('continuations') or item.get('options') or ())]
+            with self._lock:
+                in_prefix = self.call_count < self.fork_call_idx and not self._prefix_diverged
+                if in_prefix:
+                    call_idx = self.call_count
+                    self.call_count += 1
+                    if call_idx >= len(self.fork.prefix_turns):
+                        self.prefix_replay_mismatch = True
+                        self.prefix_replay_mismatches.append({
+                            'call_idx': call_idx,
+                            'reason': 'missing_archived_prefix_turn',
+                            'prefix_turns_len': len(self.fork.prefix_turns),
+                        })
+                        if self.fallback_on_mismatch:
+                            self._prefix_diverged = True
+                        results.append({'error': 'decision-unsupported: missing archived prefix turn'})
+                        continue
+                    prefix_turn = self.fork.prefix_turns[call_idx]
+                    msg_mismatch = _check_prefix_alignment(
+                        prefix_turn.get('messages') or (),
+                        item_msgs,
+                        call_idx,
+                        strict_content=self.strict_content,
+                    )
+                    archived_dec = _extract_archived_decision_replay(prefix_turn)
+                    dec_mismatch: dict[str, Any] | None = None
+                    if msg_mismatch is None:
+                        if archived_dec is None:
+                            dec_mismatch = {
+                                'call_idx': call_idx,
+                                'reason': 'archived_turn_not_decision',
+                                'actual_options': item_opts,
+                            }
+                        else:
+                            dec_mismatch = _check_decision_alignment(archived_dec, item_opts, call_idx=call_idx)
+                    mismatch = msg_mismatch or dec_mismatch
+                    if mismatch is not None:
+                        self.prefix_replay_mismatch = True
+                        self.prefix_replay_mismatches.append(mismatch)
+                        if self.fallback_on_mismatch:
+                            self._prefix_diverged = True
+                        results.append({'error': f"decision-unsupported: prefix alignment mismatch ({mismatch['reason']})"})
+                        continue
+
+                    assert archived_dec is not None
+                    res_entry: dict[str, Any] = {
+                        'log_probs': list(archived_dec['log_probs']),
+                        'tokens': list(archived_dec['tokens']),
+                        'prompt_tokens': int(archived_dec['prompt_tokens']),
+                    }
+                    if item.get('open_reply') is True:
+                        res_entry['open_reply'] = True
+                    if isinstance(item.get('reasoning'), str):
+                        res_entry['reasoning'] = True
+                    if archived_dec.get('native_decision_capture') is not None:
+                        res_entry['native_decision_capture'] = copy.deepcopy(archived_dec['native_decision_capture'])
+                    rec_entry = {
+                        'call_idx': call_idx,
+                        'kind': 'decision_scoring',
+                        'options': list(archived_dec['options']),
+                        'option_order': list(archived_dec['option_order']),
+                        'log_probs': list(archived_dec['log_probs']),
+                        'chosen_index': archived_dec['chosen_index'],
+                        'chosen_option': archived_dec['chosen_option'],
+                        'latency_ms': 0.0,
+                        'replayed': True,
+                    }
+                    self.prefix_replayed.append(rec_entry)
+                    self.decision_replays.append(rec_entry)
+                    results.append(res_entry)
+                    continue
+                # At or after fork boundary: check boundary alignment on first live call if at fork_call_idx
+                call_idx = self.call_count
+                self.call_count += 1
+                if call_idx == self.fork_call_idx and not self._prefix_diverged:
+                    boundary_mm = _check_prefix_alignment(
+                        self.fork.fork_messages, item_msgs, call_idx, strict_content=self.strict_content,
+                    )
+                    if boundary_mm is not None:
+                        self.prefix_replay_mismatch = True
+                        self.prefix_replay_mismatches.append(boundary_mm)
+                        if self.fallback_on_mismatch:
+                            self._prefix_diverged = True
+                if call_idx >= self.fork_call_idx and not self._prefix_diverged and self.arm == 'retrieve_kb' and self.kb_lesson:
+                    item['messages'] = _inject_kb_lesson_into_messages(item_msgs, self.kb_lesson)
+                live_items.append((idx_item, item, call_idx))
+                results.append({})
+
+        if live_items:
+            if self._lfm_score_fn is None:
+                for idx_item, _item, _cidx in live_items:
+                    results[idx_item] = {'error': 'decision-unsupported: no upstream decision scorer configured'}
+            else:
+                t0 = time.monotonic()
+                try:
+                    live_resp = self._lfm_score_fn({'items': [it for _, it, _ in live_items]})
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    live_res = list(live_resp.get('results') or ())
+                except Exception as exc:
+                    lat_ms = (time.monotonic() - t0) * 1000.0
+                    live_res = [{'error': f'decision-unsupported: {type(exc).__name__}: {exc}'} for _ in live_items]
+                per_lat = lat_ms / max(1, len(live_items))
+                for pos, (idx_item, item, cidx) in enumerate(live_items):
+                    entry = live_res[pos] if pos < len(live_res) else {'error': 'decision-unsupported: missing score result'}
+                    results[idx_item] = entry
+                    if isinstance(entry, Mapping) and isinstance(entry.get('log_probs'), list):
+                        opts = [str(o) for o in (item.get('continuations') or item.get('options') or ())]
+                        lps = [float(x) for x in entry['log_probs']]
+                        chosen_i = max(range(len(lps)), key=lambda i: lps[i]) if lps else None
+                        chosen_o = opts[chosen_i] if (chosen_i is not None and chosen_i < len(opts)) else ''
+                        turn_rec = {
+                            'call_idx': cidx,
+                            'kind': 'decision_score',
+                            'messages': copy.deepcopy(item.get('messages') or []),
+                            'tools': [],
+                            'target': {'role': 'assistant', 'content': chosen_o},
+                            'actor_role': 'student',
+                            'prompt_tokens': int(entry.get('prompt_tokens') or 0),
+                            'completion_tokens': 0,
+                            'latency_ms': per_lat,
+                            'truncated': False,
+                            'decision': {
+                                'kind': 'replies',
+                                'options': opts,
+                                'option_order': list(range(len(opts))),
+                                'log_probs': lps,
+                                'chosen_index': chosen_i,
+                                'chosen_option': chosen_o,
+                                'scored': True,
+                            },
+                        }
+                        if isinstance(entry.get('native_decision_capture'), Mapping):
+                            turn_rec['native_decision_capture'] = copy.deepcopy(entry['native_decision_capture'])
+                        with self._lock:
+                            self.live_turns.append(turn_rec)
+        return {'results': results}
+
+    def _handle_chat_completion(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        # Route explicit-batch /v1/natlang/score bodies to exact decision-score replay/forwarding.
+        if 'items' in body and 'messages' not in body:
+            return self._handle_decision_score(body)
 
         raw_messages = body.get('messages') or []
         messages = [copy.deepcopy(dict(m)) for m in raw_messages if isinstance(m, Mapping)]
         tools = [copy.deepcopy(dict(tc)) for tc in (body.get('tools') or ()) if isinstance(tc, Mapping)]
 
         with self._lock:
-            # During prefix replay, decline prompt_logprobs probes cleanly as in ReplayEpisode.
-            if bool(body.get('prompt_logprobs')) and self.call_count < self.fork_call_idx and not self._prefix_diverged:
+            # Intercept prompt_logprobs (including prompt_logprobs: 0!) / add_generation_prompt=false scoring probes.
+            if is_scoring_probe_request(body) and self.call_count < self.fork_call_idx and not self._prefix_diverged:
                 return {
                     'id': 'chatcmpl-replay-unscored',
                     'object': 'chat.completion',
@@ -2089,6 +3025,12 @@ class ForkReplayProxy:
                     mismatch = _check_prefix_alignment(
                         expected_msgs, messages, call_idx, strict_content=self.strict_content
                     )
+                    if mismatch is None:
+                        act_opts = decision_replies(messages)
+                        if act_opts is not None:
+                            archived_dec = _extract_archived_decision_replay(prefix_turn)
+                            if archived_dec is not None:
+                                mismatch = _check_decision_alignment(archived_dec, act_opts, call_idx=call_idx)
                     if mismatch is not None:
                         self.prefix_replay_mismatch = True
                         self.prefix_replay_mismatches.append(mismatch)
@@ -2099,12 +3041,23 @@ class ForkReplayProxy:
                         raw_target = prefix_turn.get('target') or prefix_turn.get('assistant_message') or {}
                         msg = _build_replay_assistant_message(raw_target)
                         finish_reason = 'tool_calls' if msg.get('tool_calls') else 'stop'
-                        self.prefix_replayed.append({
+                        rep_entry: dict[str, Any] = {
                             'call_idx': call_idx,
                             'latency_ms': 0.0,
                             'replayed': True,
-                        })
-                        return {
+                        }
+                        archived_dec = _extract_archived_decision_replay(prefix_turn)
+                        if archived_dec is not None:
+                            rep_entry['kind'] = 'decision_generation'
+                            rep_entry['options'] = list(archived_dec['options'])
+                            rep_entry['chosen_option'] = archived_dec['chosen_option']
+                            rep_entry['chosen_index'] = archived_dec['chosen_index']
+                            self.decision_replays.append(rep_entry)
+                        ns_ids = extract_native_state_ids(prefix_turn)
+                        if ns_ids:
+                            rep_entry['native_state_ids'] = ns_ids
+                        self.prefix_replayed.append(rep_entry)
+                        resp_out: dict[str, Any] = {
                             'id': f'chatcmpl-fork-replay-{call_idx}',
                             'object': 'chat.completion',
                             'created': int(time.time()),
@@ -2112,6 +3065,12 @@ class ForkReplayProxy:
                             'choices': [{'index': 0, 'message': msg, 'finish_reason': finish_reason}],
                             'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
                         }
+                        # Preserve archived native_state / x_natlang_rl_capture artifact identities verbatim.
+                        if isinstance(prefix_turn.get('native_state'), Mapping):
+                            resp_out['native_state'] = copy.deepcopy(prefix_turn['native_state'])
+                        if isinstance(prefix_turn.get('x_natlang_rl_capture'), Mapping):
+                            resp_out['x_natlang_rl_capture'] = copy.deepcopy(prefix_turn['x_natlang_rl_capture'])
+                        return resp_out
                 else:
                     self.prefix_replay_mismatch = True
                     self.prefix_replay_mismatches.append({
@@ -2268,6 +3227,16 @@ class ForkReplayProxy:
                 except (BrokenPipeError, ConnectionResetError):
                     return
 
+            def _send_raw(self, status: int, content_type: str, data: bytes) -> None:
+                try:
+                    self.send_response(int(status))
+                    self.send_header('Content-Type', content_type)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split('?')[0].rstrip('/')
                 if path == '/health':
@@ -2279,15 +3248,45 @@ class ForkReplayProxy:
                         'data': [{'id': proxy.lfm_model_id, 'object': 'model'}],
                     })
                     return
+                if _is_native_state_proxy_path(path):
+                    status, ctype, payload = proxy._proxy_native_state_request('GET', self.path, self.headers, None)
+                    self._send_raw(status, ctype, payload)
+                    return
                 self._send_json(404, {'error': {'message': f'Unknown GET path: {path}', 'type': 'not_found'}})
+
+            def do_PUT(self) -> None:  # noqa: N802
+                try:
+                    length = int(self.headers.get('Content-Length') or '0')
+                    raw = self.rfile.read(length) if length > 0 else b''
+                    path = self.path.split('?')[0].rstrip('/')
+                    if _is_native_state_proxy_path(path):
+                        status, ctype, payload = proxy._proxy_native_state_request('PUT', self.path, self.headers, raw)
+                        self._send_raw(status, ctype, payload)
+                        return
+                    self._send_json(404, {'error': {'message': f'Unknown PUT path: {path}', 'type': 'not_found'}})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except TimeoutError as exc:
+                    self._send_json(504, {'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}})
+                except Exception as exc:
+                    self._send_json(500, {'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_error'}})
 
             def do_POST(self) -> None:  # noqa: N802
                 try:
                     length = int(self.headers.get('Content-Length') or '0')
                     raw = self.rfile.read(length) if length > 0 else b'{}'
-                    body = json.loads(raw.decode('utf-8') or '{}')
                     path = self.path.split('?')[0].rstrip('/')
-                    if path.endswith('/chat/completions') or path.endswith('/natlang/score'):
+                    if path.endswith('/natlang/score') or path.endswith('/neuralese/decide_many'):
+                        body = json.loads(raw.decode('utf-8') or '{}')
+                        resp = proxy._handle_decision_score(body)
+                        self._send_json(200, resp)
+                        return
+                    if _is_native_state_proxy_path(path):
+                        status, ctype, payload = proxy._proxy_native_state_request('POST', self.path, self.headers, raw)
+                        self._send_raw(status, ctype, payload)
+                        return
+                    body = json.loads(raw.decode('utf-8') or '{}')
+                    if path.endswith('/chat/completions'):
                         resp = proxy._handle_chat_completion(body)
                         self._send_json(200, resp)
                         return
@@ -2392,6 +3391,12 @@ def make_harness_arm_runner(
     request_retries: int = 1,
     lfm_timeout_s: float = 120.0,
     inkling_timeout_s: float = 120.0,
+    native_state_endpoint: str | None = None,
+    native_state_timeout_s: float = 300.0,
+    native_state_store: Mapping[str, bytes] | None = None,
+    decision_score_endpoint: str | None = None,
+    lfm_score_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    enable_decision_replay: bool = True,
     work_dir: str | Path | None = None,
     bonsai_script: str | Path | None = None,
     runtime_dir: str | Path | None = None,
@@ -2503,6 +3508,12 @@ def make_harness_arm_runner(
                 injected_repair_turn=injected_repair_turn,
                 lfm_timeout_s=lfm_timeout_s,
                 inkling_timeout_s=inkling_timeout_s,
+                native_state_endpoint=native_state_endpoint,
+                native_state_timeout_s=native_state_timeout_s,
+                native_state_store=native_state_store,
+                decision_score_endpoint=decision_score_endpoint,
+                lfm_score_fn=lfm_score_fn,
+                enable_decision_replay=enable_decision_replay,
             ) as proxy:
                 prepared_row: dict[str, Any] = task_row
                 sem = prepared_row.get('semantics') if isinstance(prepared_row.get('semantics'), Mapping) else {}
@@ -2599,6 +3610,9 @@ def make_harness_arm_runner(
                 total_lat_ms = sum(float(t.get('latency_ms') or 0.0) for t in live_turns)
                 end_to_end_lat_ms = max(total_lat_ms, wall_lat_ms)
                 prefix_replayed_calls = len(proxy.prefix_replayed)
+                decision_replayed_calls = len(proxy.decision_replays)
+                native_state_access_count = len(proxy.native_state_accesses)
+                missing_native_state_ids = list(proxy.missing_native_state_ids)
                 prefix_mismatch = bool(proxy.prefix_replay_mismatch)
                 prefix_diverged = bool(proxy._prefix_diverged)
                 prefix_mismatches = copy.deepcopy(proxy.prefix_replay_mismatches)
@@ -2680,6 +3694,10 @@ def make_harness_arm_runner(
                 'wall_latency_ms': wall_lat_ms,
                 'live_calls': len(live_turns),
                 'prefix_replayed_calls': prefix_replayed_calls,
+                'decision_replayed_calls': decision_replayed_calls,
+                'native_state_access_count': native_state_access_count,
+                'missing_native_state_ids': missing_native_state_ids,
+                'replay_mode': fork.replay_bucket,
                 'prefix_replay_mismatch': prefix_mismatch or prefix_diverged,
                 'prefix_replay_mismatches': prefix_mismatches,
                 'infrastructure_error': infra_error,
@@ -2719,6 +3737,8 @@ def make_harness_arm_runner(
             if temp_ctx is not None:
                 temp_ctx.cleanup()
 
+    setattr(_run_arm, '_supports_decision_replay', bool(enable_decision_replay))
+    setattr(_run_arm, '_supports_native_state_replay', bool(native_state_endpoint or native_state_store is not None))
     return _run_arm
 
 
@@ -2872,6 +3892,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help='Minimum measured pass rate at offset k required to advance backward to k+1 (default: 0.5)')
     ap.add_argument('--allow-degraded-replay', action='store_true', default=False,
                     help='Opt-out: allow rollouts requiring native-state or decision-scoring replay under text-only ForkReplayProxy')
+    ap.add_argument('--native-state-endpoint', default=None,
+                    help='Upstream native-state server root URL (e.g. llama-server / native engine) enabling exact native-state prefix replay & /v1/neuralese/native-states/* proxying')
+    ap.add_argument('--decision-replay', action=argparse.BooleanOptionalAction, default=True,
+                    help='Enable exact decision-scoring prefix replay in ForkReplayProxy (default: on; --no-decision-replay opts out)')
+    ap.add_argument('--divergence-boost', type=float, default=4.0,
+                    help='Token loss-weight boost applied to action-flipping divergence tokens in contrastive KB rows (default: 4.0; 1.0 opts out)')
     ap.add_argument('--clamp-routing-savings', action='store_true', default=False,
                     help='Opt-out: clamp negative token/latency savings to 0 in choose_routing_target (legacy behavior)')
     ap.add_argument('--out', type=Path, required=True, help='Output directory for artifacts + summary.json')
@@ -2958,6 +3984,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 temperature=float(args.temperature),
                 top_p=float(args.top_p),
                 lfm_timeout_s=float(args.lfm_timeout_s),
+                native_state_endpoint=args.native_state_endpoint,
+                enable_decision_replay=bool(args.decision_replay),
                 work_dir=args.work_dir,
             )
         else:
@@ -3022,6 +4050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             enrich_from_default_pools=not bool(args.no_default_pools),
             unsafe_skip_held_check=bool(args.unsafe_skip_held_check),
             allow_degraded_replay=bool(args.allow_degraded_replay),
+            native_state_endpoint=args.native_state_endpoint,
             base_seed=int(args.seed),
             limit=int(args.limit),
             student_label=f'lfm3:{args.lfm_model_id}',
@@ -3085,6 +4114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             top_p=float(args.top_p),
             lfm_timeout_s=float(args.lfm_timeout_s),
             inkling_timeout_s=float(args.inkling_timeout_s),
+            native_state_endpoint=args.native_state_endpoint,
+            enable_decision_replay=bool(args.decision_replay),
             work_dir=args.work_dir,
         )
         summary = run_matched_repair_pipeline(
@@ -3102,6 +4133,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             lambda_lat=float(args.lambda_lat),
             clamp_savings=bool(args.clamp_routing_savings),
             allow_degraded_replay=bool(args.allow_degraded_replay),
+            native_state_endpoint=args.native_state_endpoint,
+            divergence_boost=float(args.divergence_boost),
             dev_site_percent=int(args.dev_site_percent),
             limit=int(args.limit),
             teacher_label=str(args.teacher_label),
@@ -3211,6 +4244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lambda_lat=float(args.lambda_lat),
         clamp_savings=bool(args.clamp_routing_savings),
         allow_degraded_replay=bool(args.allow_degraded_replay),
+        divergence_boost=float(args.divergence_boost),
         dev_site_percent=int(args.dev_site_percent),
         limit=int(args.limit),
         teacher_label=str(args.teacher_label),

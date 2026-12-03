@@ -198,10 +198,47 @@ def _is_context_only_turn(turn: Mapping[str, Any]) -> bool:
     return False
 
 
+def is_scoring_probe_turn(turn: Mapping[str, Any]) -> bool:
+    """Return True if ``turn`` is a bogus captured ``promptLogprobRequest`` scoring probe turn."""
+    from natlang_neuralese.data.decision_graph import is_decision_scoring_probe_turn
+
+    return is_decision_scoring_probe_turn(turn)
+
+
+def is_probe_only_truncated_success(ep: Mapping[str, Any]) -> bool:
+    """Return True iff an episode achieved verified ``outcome == 'task_success'`` but was falsely flagged
+    ``timed_out=True, passed=False`` solely because legacy ``TinkerSamplingProxy`` sampled ``prompt_logprobs: 0``
+    scoring probes with ``max_tokens=1`` (``finish_reason='length'`` -> ``truncated=True``).
+
+    Fail-closed: returns False if there are zero probe turns, zero real turns, or ANY non-probe turn was truncated.
+    """
+    if str(ep.get('outcome') or '') != 'task_success':
+        return False
+    if bool(ep.get('passed')) or not bool(ep.get('timed_out')):
+        return False
+    turns = ep.get('turns') or ()
+    if not turns:
+        return False
+    probe_count = 0
+    non_probe_count = 0
+    for t in turns:
+        if not isinstance(t, Mapping):
+            continue
+        if is_scoring_probe_turn(t):
+            probe_count += 1
+        else:
+            non_probe_count += 1
+            if bool(t.get('truncated')):
+                return False
+    return probe_count > 0 and non_probe_count > 0
+
+
 def _turns_digest(turns: Sequence[Mapping[str, Any]]) -> str:
     """Canonical digest of an episode's assistant target actions for exact-duplicate removal."""
     sig = []
     for t in turns:
+        if is_scoring_probe_turn(t):
+            continue
         tgt = t.get('target') or {}
         entry: dict[str, Any] = {
             'content': tgt.get('content'),
@@ -543,6 +580,7 @@ def classify_episode(
     partial_weight_mode: str = 'reward',
     partial_weight_scale: float = 0.35,
     allow_truncated_success: bool = False,
+    recover_probe_truncated_success: bool = True,
 ) -> tuple[str | None, float, str | None]:
     """Classify one episode into ``('pass' | 'partial' | None, token_weight, drop_reason)``."""
     turns = ep.get('turns') or ()
@@ -554,6 +592,8 @@ def classify_episode(
     reward = float(ep.get('reward') or 0.0)
 
     if passed and not timed_out:
+        return 'pass', float(pass_weight), None
+    if recover_probe_truncated_success and is_probe_only_truncated_success(ep):
         return 'pass', float(pass_weight), None
     if allow_truncated_success and outcome == 'task_success':
         return 'pass', float(pass_weight), None
@@ -595,6 +635,7 @@ def render_episode_chains(
     stats = {
         'turns_total': 0,
         'turns_kept': 0,
+        'turns_scoring_probe_skipped': 0,
         'turns_context_only_skipped': 0,
         'turns_empty_reply': 0,
         'turns_partial_error_filtered': 0,
@@ -617,6 +658,9 @@ def render_episode_chains(
 
     for idx, turn in enumerate(turns):
         stats['turns_total'] += 1
+        if is_scoring_probe_turn(turn):
+            stats['turns_scoring_probe_skipped'] += 1
+            continue
         if _is_context_only_turn(turn):
             stats['turns_context_only_skipped'] += 1
             continue
@@ -638,10 +682,17 @@ def render_episode_chains(
             stats['turns_foreign_control_tokens_skipped'] += 1
             continue
         try:
+            call_payload: dict[str, Any] = {
+                'messages': clean_messages,
+                'tools': turn.get('tools') or [],
+                'target': target,
+            }
+            if isinstance(turn.get('decision_reasoning'), Mapping):
+                call_payload['decision_reasoning'] = turn['decision_reasoning']
             rendered = sft_sources.render_call(
                 renderer,
                 'teacher',
-                {'messages': clean_messages, 'tools': turn.get('tools') or [], 'target': target},
+                call_payload,
                 teacher_think='context',
                 lead_in='context',
                 own_empty_think='context',
@@ -654,6 +705,51 @@ def render_episode_chains(
         except Exception:
             stats['turns_render_error'] += 1
             continue
+
+        if use_decisions and isinstance(turn.get('decision'), Mapping):
+            rec_dec = turn['decision']
+            if row.get('decision') is None and row.get('decisions') is None:
+                # Fallback for explicitly recorded decision turns whose prompt omitted the prose suffix.
+                rec_opts = rec_dec.get('options')
+                if isinstance(rec_opts, list) and len(rec_opts) >= 2 and all(isinstance(o, str) for o in rec_opts):
+                    from natlang_neuralese.data.decision_graph import decision_label
+                    from natlang_neuralese.serve.native_learning import decision_sequences
+
+                    lbl = rec_dec.get('chosen_index')
+                    if lbl is None:
+                        lbl = rec_dec.get('label')
+                    if lbl is None:
+                        lbl = decision_label(rec_opts, str(target.get('content') or '').strip())
+                    if isinstance(lbl, int) and 0 <= lbl < len(rec_opts):
+                        try:
+                            split = os.environ.get('NATLANG_DECISION_TOKENIZATIONS', 'split') != 'canonical'
+                            before, continuations, alternatives = decision_sequences(
+                                renderer, list(clean_messages), turn.get('tools') or [], rec_opts, False, None, split,
+                            )
+                            scored_ids = [int(i) for _, i in before]
+                            row_prompt = [int(i) for i in row['prompt']]
+                            if all(k == 'tok' for k, _ in before) and scored_ids[:len(row_prompt)] == row_prompt:
+                                shared = scored_ids[len(row_prompt):]
+                                dec_obj: dict[str, Any] = {
+                                    'options': [np.asarray(ids, np.int32) for ids in continuations],
+                                    'label': int(lbl),
+                                    'values': list(rec_opts),
+                                    'label_source': 'verified-trajectory',
+                                }
+                                if shared:
+                                    dec_obj['prefix'] = np.asarray(shared, np.int32)
+                                if any(alternatives):
+                                    dec_obj['alternatives'] = [
+                                        [np.asarray(ids, np.int32) for ids in alts] for alts in alternatives
+                                    ]
+                                row['decision'] = dec_obj
+                        except Exception:
+                            pass
+            if isinstance(row.get('decision'), dict) and rec_dec.get('options') == row['decision'].get('values'):
+                if isinstance(rec_dec.get('log_probs'), list) and len(rec_dec['log_probs']) == len(row['decision']['values']):
+                    row['decision']['recorded_log_probs'] = [float(x) for x in rec_dec['log_probs']]
+                if isinstance(rec_dec.get('probabilities'), list) and len(rec_dec['probabilities']) == len(row['decision']['values']):
+                    row['decision']['recorded_probabilities'] = [float(x) for x in rec_dec['probabilities']]
 
         if row.get('field_step'):
             continue
@@ -853,7 +949,10 @@ def write_sft_episodes_zst(
     writer = sft_sources.ZstdWriter(path)
     written = 0
     for ep in episodes:
-        raw_turns = [t for t in (ep.get('turns') or ()) if not _is_context_only_turn(t)]
+        raw_turns = [
+            t for t in (ep.get('turns') or ())
+            if not _is_context_only_turn(t) and not is_scoring_probe_turn(t)
+        ]
         if allow_foreign_control_tokens:
             clean_turns = list(raw_turns)
         else:
@@ -907,6 +1006,7 @@ def ingest_tinker_trajectories(
     partial_weight_mode: str = 'reward',
     partial_weight_scale: float = 0.35,
     allow_truncated_success: bool = False,
+    recover_probe_truncated_success: bool = True,
     filter_partial_error_turns: bool = True,
     allow_foreign_control_tokens: bool = False,
     max_per_task: int = 4,
@@ -975,6 +1075,7 @@ def ingest_tinker_trajectories(
             if ep.get('task') is None:
                 ep['task'] = case_row
 
+        probe_recovered = bool(recover_probe_truncated_success) and is_probe_only_truncated_success(ep)
         tier, weight, drop_reason = classify_episode(
             ep,
             include_partial=include_partial,
@@ -983,6 +1084,7 @@ def ingest_tinker_trajectories(
             partial_weight_mode=partial_weight_mode,
             partial_weight_scale=partial_weight_scale,
             allow_truncated_success=allow_truncated_success,
+            recover_probe_truncated_success=recover_probe_truncated_success,
         )
         if tier is None:
             funnel[f'dropped_{drop_reason}'] += 1
@@ -997,7 +1099,21 @@ def ingest_tinker_trajectories(
             continue
         seen_digests.add(dedup_key)
 
-        admitted_candidates.append({**ep, 'tier': tier, 'episode_weight': weight, '_turn_count': len(ep['turns'])})
+        non_probe_turn_count = sum(1 for t in ep['turns'] if not is_scoring_probe_turn(t))
+        eff_ep = dict(ep)
+        if probe_recovered:
+            eff_ep['passed'] = True
+            eff_ep['timed_out'] = False
+            if float(eff_ep.get('reward') or 0.0) <= 0.0:
+                eff_ep['reward'] = 1.0
+            funnel['recovered_probe_truncated_pass'] += 1
+            per_archive[arch]['recovered_probe_truncated_pass'] += 1
+        admitted_candidates.append({
+            **eff_ep,
+            'tier': tier,
+            'episode_weight': weight,
+            '_turn_count': non_probe_turn_count,
+        })
         funnel[f'eligible_{tier}'] += 1
         per_archive[arch][f'eligible_{tier}'] += 1
 
@@ -1027,15 +1143,22 @@ def ingest_tinker_trajectories(
     unique_tasks_partial = len({ep['task_id'] for ep in selected_episodes if ep['tier'] == 'partial'})
     unique_tasks_total = len({ep['task_id'] for ep in selected_episodes})
     reasoning_turns_raw = sum(
-        1 for ep in selected_episodes for t in ep['turns'] if _has_reasoning_text(t.get('target') or {})
+        1 for ep in selected_episodes for t in ep['turns']
+        if not is_scoring_probe_turn(t) and _has_reasoning_text(t.get('target') or {})
+    )
+    scoring_probe_turns_raw = sum(
+        1 for ep in selected_episodes for t in ep['turns'] if is_scoring_probe_turn(t)
     )
     context_only_turns_raw = sum(
-        1 for ep in selected_episodes for t in ep['turns'] if _is_context_only_turn(t)
+        1 for ep in selected_episodes for t in ep['turns']
+        if not is_scoring_probe_turn(t) and _is_context_only_turn(t)
     )
     foreign_control_turns_raw = sum(
         1 for ep in selected_episodes for t in ep['turns']
-        if find_foreign_control_token(t.get('target') or {}) is not None
-        or find_foreign_control_token(strip_teacher_text_collection_prompt(t.get('messages') or [])) is not None
+        if not is_scoring_probe_turn(t) and (
+            find_foreign_control_token(t.get('target') or {}) is not None
+            or find_foreign_control_token(strip_teacher_text_collection_prompt(t.get('messages') or [])) is not None
+        )
     )
 
     # 3. Render with LFM3 tokenizer (if provided or not dry-run).
@@ -1085,6 +1208,7 @@ def ingest_tinker_trajectories(
             'partial_weight_mode': str(partial_weight_mode),
             'partial_weight_scale': float(partial_weight_scale),
             'allow_truncated_success': bool(allow_truncated_success),
+            'recover_probe_truncated_success': bool(recover_probe_truncated_success),
             'filter_partial_error_turns': bool(filter_partial_error_turns),
             'allow_foreign_control_tokens': bool(allow_foreign_control_tokens),
             'max_per_task': int(max_per_task),
@@ -1103,6 +1227,12 @@ def ingest_tinker_trajectories(
             'partial': unique_tasks_partial,
         },
         'raw_reasoning_turns_in_selected': reasoning_turns_raw,
+        'raw_scoring_probe_turns_in_selected': scoring_probe_turns_raw,
+        'turns_scoring_probe_skipped': int(
+            token_stats.get('turns_scoring_probe_skipped', 0)
+            if renderer is not None
+            else scoring_probe_turns_raw
+        ),
         'raw_context_only_turns_in_selected': context_only_turns_raw,
         'turns_context_only_skipped': int(
             token_stats.get('turns_context_only_skipped', 0)
@@ -1214,6 +1344,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Weight scale for partial trajectories (default: 0.35)')
     p.add_argument('--allow-truncated-success', action='store_true', default=False,
                    help='Admit task_success episodes that hit a turn truncation flag (default: off)')
+    p.add_argument('--recover-probe-truncated-success', action=argparse.BooleanOptionalAction, default=True,
+                   help='Recover verified task_success episodes whose timed_out flag came solely from legacy '
+                        'prompt_logprobs=0 scoring probes with zero real truncated turns (default: on; '
+                        '--no-recover-probe-truncated-success opts out)')
     p.add_argument('--filter-partial-error-turns', action=argparse.BooleanOptionalAction, default=True,
                    help='Filter out tool-call turns whose tool result was a runtime error on partial trajectories (default: on)')
     p.add_argument('--allow-foreign-control-tokens', action='store_true', default=False,
@@ -1259,6 +1393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         partial_weight_mode=args.partial_weight_mode,
         partial_weight_scale=args.partial_weight_scale,
         allow_truncated_success=args.allow_truncated_success,
+        recover_probe_truncated_success=args.recover_probe_truncated_success,
         filter_partial_error_turns=args.filter_partial_error_turns,
         allow_foreign_control_tokens=args.allow_foreign_control_tokens,
         max_per_task=args.max_per_task,

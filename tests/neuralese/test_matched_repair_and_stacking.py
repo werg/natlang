@@ -1983,4 +1983,317 @@ def test_prefix_alignment_system_and_assistant_content_and_replay_quarantine(tmp
         'requires_native_state': 1,
         'requires_decision_scoring': 1,
     }
+    assert bc_sum['admission_by_replay_mode']['skipped_missing_endpoint'] == 2
+
+
+def test_exact_decision_scoring_and_native_state_prefix_replay_and_admission_counts(tmp_path: Path):
+    """Verify ForkReplayProxy exact decision-scoring & native-state replay, strict alignment rejection,
+    /v1/neuralese/native-states/* proxying, and separate admission_by_replay_mode counters."""
+    import urllib.request
+    from natlang_neuralese.data.decision_graph import DECISION_SYSTEM_PROMPT, decision_prompt
+
+    # 1. Exact decision-scoring replay on /v1/natlang/score + strict order/options/system mismatch detection
+    dec_msgs = [
+        {'role': 'system', 'content': DECISION_SYSTEM_PROMPT},
+        {'role': 'user', 'content': 'Decide routing.'},
+        {'role': 'user', 'content': decision_prompt(['"allow"', '"block"'])},
+    ]
+    fork_dec = mrf.ForkPoint(
+        task_id='t_dec_replay',
+        family='routing',
+        source_groups=('grp_dec',),
+        source_ids=(),
+        episode_key='ep_dec',
+        fork_turn_index=1,
+        fork_reason='final_turn',
+        prefix_turns=[{
+            'messages': dec_msgs,
+            'tools': [],
+            'target': {'role': 'assistant', 'content': '"block"'},
+            'decision': {
+                'options': ['"allow"', '"block"'],
+                'log_probs': [-2.4, -0.1],
+                'chosen_index': 1,
+                'chosen_option': '"block"',
+                'scored': True,
+            },
+        }],
+        fork_messages=[
+            {'role': 'system', 'content': 'Root system'},
+            {'role': 'user', 'content': 'Proceed after block.'},
+        ],
+        fork_tools=[],
+        failed_turn={'messages': [{'role': 'system', 'content': 'Root system'}, {'role': 'user', 'content': 'Proceed after block.'}], 'target': {'role': 'assistant', 'content': 'wrong'}},
+        failed_tail_turns=[],
+        failed_outcome='semantic_mismatch',
+        failed_error='wrong',
+        seed=7,
+        header='Proceed after block.',
+        site='site_dec',
+        scope='group:routing',
+        replay_mode='requires_decision_scoring',
+    )
+
+    live_chat_seen: list[dict] = []
+
+    def _fake_lfm(payload):
+        live_chat_seen.append(dict(payload))
+        return {
+            'id': 'live-1',
+            'object': 'chat.completion',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'done'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 4, 'total_tokens': 14},
+        }
+
+    with mrf.ForkReplayProxy(fork_dec, arm='continue_local', lfm_chat_fn=_fake_lfm, enable_decision_replay=True) as proxy:
+        # prompt_logprobs=0 (falsy!) during prefix replay MUST be intercepted cleanly without consuming call slot!
+        probe_req = urllib.request.Request(
+            proxy.chat_completions_url,
+            data=json.dumps({
+                'messages': dec_msgs + [{'role': 'assistant', 'content': '"allow"'}],
+                'prompt_logprobs': 0,
+                'add_generation_prompt': False,
+                'max_tokens': 1,
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(probe_req, timeout=5.0) as resp:
+            pbody = json.loads(resp.read().decode('utf-8'))
+        assert 'prompt_logprobs' not in pbody
+        assert proxy.call_count == 0  # Slot NOT consumed!
+
+        # Exact aligned /v1/natlang/score replays archived log_probs cleanly
+        score_req = urllib.request.Request(
+            f'{proxy.base_url}/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': dec_msgs, 'continuations': ['"allow"', '"block"']}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(score_req, timeout=5.0) as resp:
+            sbody = json.loads(resp.read().decode('utf-8'))
+        assert sbody['results'][0]['log_probs'] == pytest.approx([-2.4, -0.1])
+        assert proxy.prefix_replay_mismatch is False
+        assert len(proxy.decision_replays) == 1
+        assert proxy.decision_replays[0]['chosen_option'] == '"block"'
+
+    # Reversed option ordering MUST fail prefix alignment cleanly!
+    with mrf.ForkReplayProxy(fork_dec, arm='continue_local', lfm_chat_fn=_fake_lfm, enable_decision_replay=True) as proxy_bad:
+        bad_req = urllib.request.Request(
+            f'{proxy_bad.base_url}/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': dec_msgs, 'continuations': ['"block"', '"allow"']}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(bad_req, timeout=5.0) as resp:
+            sbad = json.loads(resp.read().decode('utf-8'))
+        assert 'error' in sbad['results'][0]
+        assert proxy_bad.prefix_replay_mismatch is True
+        assert proxy_bad.prefix_replay_mismatches[0]['reason'] == 'decision_order_mismatch'
+
+    # 2. Exact native-state prefix replay + /v1/neuralese/native-states/* serving + ID-mismatch detection
+    ns_id = 'nzs1_' + 'b' * 52
+    ns_blob = b'NATLANG_NZS_TEST_PAYLOAD'
+    ns_msgs = [
+        {'role': 'system', 'content': 'Native sys'},
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'Read '}, {'type': 'native_state', 'id': ns_id}]},
+    ]
+    fork_ns = mrf.ForkPoint(
+        task_id='t_ns_replay',
+        family='native_fam',
+        source_groups=('grp_ns',),
+        source_ids=(),
+        episode_key='ep_ns',
+        fork_turn_index=1,
+        fork_reason='final_turn',
+        prefix_turns=[{
+            'messages': ns_msgs,
+            'tools': [],
+            'target': {'role': 'assistant', 'content': 'produced'},
+            'native_state': {'blocks': [{'id': ns_id}]},
+        }],
+        fork_messages=ns_msgs + [{'role': 'assistant', 'content': 'produced'}, {'role': 'user', 'content': 'next'}],
+        fork_tools=[],
+        failed_turn={'messages': ns_msgs, 'target': {'role': 'assistant', 'content': 'bad'}},
+        failed_tail_turns=[],
+        failed_outcome='semantic_mismatch',
+        failed_error='bad',
+        seed=11,
+        header='Native header',
+        site='site_ns',
+        scope='group:native_fam',
+        replay_mode='requires_native_state',
+        native_state_ids=(ns_id,),
+    )
+
+    with mrf.ForkReplayProxy(
+        fork_ns, arm='continue_local', lfm_chat_fn=_fake_lfm, native_state_store={ns_id: ns_blob},
+    ) as proxy_ns:
+        # GET /v1/neuralese/native-states/<id> returns exact artifact bytes
+        with urllib.request.urlopen(f'{proxy_ns.base_url}/v1/neuralese/native-states/{ns_id}', timeout=5.0) as r:
+            assert r.read() == ns_blob
+        # Replayed prefix turn preserves native_state artifact identity verbatim
+        chat_req = urllib.request.Request(
+            proxy_ns.chat_completions_url,
+            data=json.dumps({'messages': ns_msgs}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(chat_req, timeout=5.0) as r:
+            cresp = json.loads(r.read().decode('utf-8'))
+        assert cresp['native_state'] == {'blocks': [{'id': ns_id}]}
+        assert proxy_ns.prefix_replay_mismatch is False
+
+    # Wrong native_state_id in messages MUST trigger native_state_id_mismatch!
+    wrong_ns_msgs = copy.deepcopy(ns_msgs)
+    wrong_ns_msgs[1]['content'][1]['id'] = 'nzs1_' + 'c' * 52
+    mm_ns = mrf._check_prefix_alignment(ns_msgs, wrong_ns_msgs, 0)
+    assert mm_ns is not None and mm_ns['reason'] == 'native_state_id_mismatch'
+
+    # 3. Separate admission_by_replay_mode counters across text_only, native_state, decision_scoring, skipped_unaligned, skipped_missing_endpoint
+    r_text = _make_failed_rollout('t_adm_text', 'config', ['g_t'])
+    r_dec = copy.deepcopy(_make_failed_rollout('t_adm_dec', 'config', ['g_d']))
+    r_dec['turns'][0]['decision_scores'] = {'"yes"': -0.1, '"no"': -2.0}
+    r_ns = copy.deepcopy(_make_failed_rollout('t_adm_ns', 'config', ['g_n']))
+    r_ns['turns'][0]['messages'][1]['content'] = [{'type': 'native_state', 'id': ns_id}]
+    r_unaligned = _make_failed_rollout('t_adm_unaligned', 'config', ['g_u'])
+
+    def _cap_local(fork: mrf.ForkPoint, *, seed: int, **kw) -> mrf.ArmOutcome:
+        if fork.task_id == 't_adm_unaligned':
+            return mrf.ArmOutcome(
+                arm='continue_local', oracle_reward=0.0, passed=False, available=False,
+                outcome='prefix_replay_mismatch', metadata={'prefix_replay_mismatch': True},
+            )
+        return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=40, latency_ms=20.0)
+
+    def _cap_ink(fork: mrf.ForkPoint, *, seed: int) -> dict:
+        return {'target': {'role': 'assistant', 'content': 'repaired_action'}, 'prompt_tokens': 10, 'completion_tokens': 5, 'latency_ms': 10.0}
+
+    # Enable decision replay ONLY (no native-state endpoint): text_only + decision_scoring admitted, native skipped_missing_endpoint, unaligned skipped_unaligned!
+    sum_partial = mrf.run_matched_repair_pipeline(
+        [r_text, r_dec, r_ns, r_unaligned],
+        tmp_path / 'adm-partial',
+        local_runner=_cap_local,
+        inkling_repair_runner=_cap_ink,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        enable_decision_replay=True,
+        enable_native_state_replay=False,
+    )
+    assert sum_partial['admission_by_replay_mode'] == {
+        'text_only': 1,
+        'native_state': 0,
+        'decision_scoring': 1,
+        'skipped_unaligned': 1,
+        'skipped_missing_endpoint': 1,
+    }
+
+    # Enable BOTH decision + native-state replay: all 3 aligned modes counted separately!
+    sum_all = mrf.run_matched_repair_pipeline(
+        [r_text, r_dec, r_ns, r_unaligned],
+        tmp_path / 'adm-all',
+        local_runner=_cap_local,
+        inkling_repair_runner=_cap_ink,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        enable_decision_replay=True,
+        enable_native_state_replay=True,
+    )
+    assert sum_all['admission_by_replay_mode'] == {
+        'text_only': 1,
+        'native_state': 1,
+        'decision_scoring': 1,
+        'skipped_unaligned': 1,
+        'skipped_missing_endpoint': 0,
+    }
+
+
+def test_contrastive_divergence_weighted_kb_pairs_and_same_site_hard_negatives(tmp_path: Path):
+    """Verify matched-repair pipeline emits 4-tuple contrastive KB rows with same-site sibling rule-flip
+    hard negatives and exact divergence-token indices/weights marking action-flipping tokens."""
+    # Two disjoint tasks sharing the exact same call-site header (same site!), plus a third on a distinct site.
+    shared_header = 'def classify_policy(record): decide allow or block based on threshold.'
+
+    def _single_turn_failure(tid: str, fam: str, grp: str, header: str, failed_content: str) -> dict:
+        return {
+            'task_id': tid,
+            'family': fam,
+            'source_groups': [grp],
+            'split': 'train',
+            'passed': False,
+            'outcome': 'semantic_mismatch',
+            'reward': 0.0,
+            'turns': [{
+                'messages': [
+                    {'role': 'system', 'content': 'Judge policy.'},
+                    {'role': 'user', 'content': header},
+                ],
+                'tools': [],
+                'target': {'role': 'assistant', 'content': failed_content},
+            }],
+        }
+
+    r1 = _single_turn_failure('t_site_a1', 'policy', 'grp_a1', shared_header, 'status: allow region: us-east')
+    r2 = _single_turn_failure('t_site_a2', 'policy', 'grp_a2', shared_header, 'status: block region: eu-west')
+    r3 = _single_turn_failure('t_site_b1', 'other_fam', 'grp_b1', 'def unique_site(x): compute.', 'return 1')
+
+    repairs = {
+        't_site_a1': 'status: block region: us-east',  # flipped ONLY "block"!
+        't_site_a2': 'status: allow region: eu-west',  # flipped ONLY "allow"!
+        't_site_b1': 'return 42',
+    }
+
+    def _local_runner(fork: mrf.ForkPoint, *, seed: int, kb_lesson=None, injected_repair_turn=None) -> mrf.ArmOutcome:
+        if injected_repair_turn is not None:
+            return mrf.ArmOutcome(arm='escalate_inkling', oracle_reward=1.0, passed=True, tokens=60, latency_ms=40.0)
+        return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=60, latency_ms=40.0)
+
+    def _ink_runner(fork: mrf.ForkPoint, *, seed: int) -> dict:
+        return {
+            'target': {'role': 'assistant', 'content': f'<think>Flip rule for {fork.task_id}</think>{repairs[fork.task_id]}'},
+            'prompt_tokens': 20,
+            'completion_tokens': 12,
+            'latency_ms': 25.0,
+        }
+
+    out_dir = tmp_path / 'contrastive-out'
+    summary = mrf.run_matched_repair_pipeline(
+        [r1, r2, r3],
+        out_dir,
+        local_runner=_local_runner,
+        inkling_repair_runner=_ink_runner,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        divergence_boost=5.0,
+    )
+    assert summary['verified_repairs'] == 3
+    assert summary['kb_contrastive_rows'] == 3
+    c_rows = [json.loads(ln) for ln in (out_dir / 'kb-contrastive-rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(c_rows) == 3
+
+    by_tid = {r['task_id']: r for r in c_rows}
+    # Same-site disjoint pair MUST cross-pair each other's lesson as hard_negative_same_site_lesson!
+    assert by_tid['t_site_a1']['site'] == by_tid['t_site_a2']['site']
+    assert by_tid['t_site_a1']['hard_negative_kind'] == 'same_site_sibling_lesson'
+    assert by_tid['t_site_a2']['hard_negative_kind'] == 'same_site_sibling_lesson'
+    assert by_tid['t_site_a1']['hard_negative_same_site_lesson'] == by_tid['t_site_a2']['positive_matched_repair_lesson']
+    assert by_tid['t_site_a1']['null_no_lesson'] == ''
+    # Singleton site falls back cleanly to counterfactual rule-flip hard negative
+    assert by_tid['t_site_b1']['hard_negative_kind'] == 'same_site_counterfactual_rule_flip'
+
+    # Divergence weights MUST highlight the exact flipped token ("block" at index 2 of ['status', ':', 'block', 'region', ':', 'us', '-', 'east'])
+    div_a1 = by_tid['t_site_a1']['divergence']
+    assert div_a1['action_flipped'] is True
+    assert div_a1['divergence_token_indices'] == [2]
+    assert div_a1['divergence_token_weights'][2] == pytest.approx(5.0)
+    assert div_a1['divergence_token_weights'][0] == pytest.approx(1.0)
+    assert by_tid['t_site_a1']['failed_target']['content'] == 'status: allow region: us-east'
+
+    # privileged-kb-rows.jsonl also carries failed_target, divergence, and contrastive_lessons for run_t2.py!
+    priv_rows = [json.loads(ln) for ln in (out_dir / 'privileged-kb-rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    priv_a1 = next(r for r in priv_rows if r['task_id'] == 't_site_a1')
+    assert priv_a1['failed_target']['content'] == 'status: allow region: us-east'
+    assert priv_a1['divergence_token_indices'] == [2]
+    assert priv_a1['contrastive_lessons']['null_no_lesson'] == ''
+
 

@@ -968,4 +968,76 @@ def test_t2_dev_selection_kb_lift_visibility_and_guard(tmp_path):
     assert dev_sum_neg['improved'] is False
 
 
+def test_divergence_boost_and_token_weights_in_site_graph_and_run_t2(tmp_path):
+    """Verify compiled_site.site_graph / items_graph and run_t2.Sites apply divergence_boost / token_weights
+    exclusively to decisive action-flipping tokens, preserve total token mass, and remain a no-op by opt-out."""
+    from unittest import mock
+    from natlang_neuralese.compiler import run_t2
+    from natlang_neuralese.compiler.compiled_site import init_header_state, site_graph
+
+    engine, _writer, _ = _kb_fixture(tmp_path)
+    header = 't20\nt21 t22'
+    messages = [{'role': 'system', 'content': 't10 t11'}, {'role': 'user', 'content': 't12 ' + header + ' t13'}]
+    reply = {'role': 'assistant', 'content': 't4 t5 t6 t7'}
+    failed_reply = {'role': 'assistant', 'content': 't4 t5 t8 t7'}  # diverges at token "t6" vs "t8"
+    state_id = init_header_state(engine, messages, [], header)
+    block = engine.store.get_native_state(state_id).block
+
+    # 1. Baseline (divergence_boost=1.0): uniform 1.0 weights on all active target tokens
+    g_base = site_graph(
+        engine, messages, [], reply, header, state_id, len(block.token_ids),
+        graph_id='g_base', source_groups=['g0'], own=False, mask_context=False,
+        failed_target=failed_reply, divergence_boost=1.0,
+    )
+    w_base = g_base['nodes'][0]['target_weights']
+    active_base = [w for w in w_base if w > 0]
+    assert all(w == pytest.approx(1.0) for w in active_base)
+
+    # 2. Boosted (divergence_boost=4.0): flipped token strictly higher weight than boilerplate, total mass conserved!
+    g_boost = site_graph(
+        engine, messages, [], reply, header, state_id, len(block.token_ids),
+        graph_id='g_boost', source_groups=['g0'], own=False, mask_context=False,
+        failed_target=failed_reply, divergence_boost=4.0,
+    )
+    w_boost = g_boost['nodes'][0]['target_weights']
+    active_boost = [w for w in w_boost if w > 0]
+    assert len(active_boost) == len(active_base)
+    assert sum(active_boost) == pytest.approx(float(len(active_boost)))  # total token mass preserved!
+    assert max(active_boost) / min(active_boost) == pytest.approx(4.0)
+
+    # 3. run_t2.Sites propagates divergence_boost to rows with failed_target and is a no-op on plain rows
+    row_repair = {
+        'key': 'k_rep', 'site': 's0', 'header': header, 'messages': messages, 'tools': [],
+        'task_id': 't0', 'source_groups': ['g0'], 'source_kind': 'matched_repair_fork',
+        'target': reply, 'failed_target': failed_reply,
+    }
+    row_plain = {
+        'key': 'k_plain', 'site': 's0', 'header': header, 'messages': messages, 'tools': [],
+        'task_id': 't1', 'source_groups': ['g1'], 'source_kind': 'rollout',
+        'target': reply,
+    }
+    run_boost_dir = tmp_path / 'run-boost'
+    run_boost_dir.mkdir(parents=True, exist_ok=True)
+    sites_boost = run_t2.Sites(engine, run_boost_dir, mask_context=False, divergence_boost=4.0)
+    wb_rep = [w for w in sites_boost.row(row_repair)['graph']['nodes'][0]['target_weights'] if w > 0]
+    wb_plain = [w for w in sites_boost.row(row_plain)['graph']['nodes'][0]['target_weights'] if w > 0]
+    assert max(wb_rep) / min(wb_rep) == pytest.approx(4.0)
+    assert all(w == pytest.approx(1.0) for w in wb_plain)
+
+    # 4. CLI flags --divergence-boost and --no-divergence-boost parse cleanly
+    with mock.patch.object(run_t2, 'train', return_value=0) as m_train:
+        assert run_t2.main([
+            'train', '--rows', str(tmp_path / 'r.jsonl'), '--checkpoint', str(tmp_path / 'c.pt'),
+            '--base', str(tmp_path), '--out', str(tmp_path / 'o'), '--divergence-boost', '6.0',
+        ]) == 0
+        assert m_train.call_args[0][0].divergence_boost == pytest.approx(6.0)
+        assert m_train.call_args[0][0].use_divergence_boost is True
+        assert run_t2.main([
+            'train', '--rows', str(tmp_path / 'r.jsonl'), '--checkpoint', str(tmp_path / 'c.pt'),
+            '--base', str(tmp_path), '--out', str(tmp_path / 'o'), '--no-divergence-boost',
+        ]) == 0
+        assert m_train.call_args[0][0].use_divergence_boost is False
+
+
+
 

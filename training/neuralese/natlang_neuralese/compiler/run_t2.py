@@ -384,14 +384,33 @@ class Sites:
     while ``block(row)`` still returns the full ``N``-token text state for ``HeaderEncoder`` taps and ``full_row(row)``
     builds the unstripped ``N``-token reference graph for ``base_full`` ablation."""
 
-    def __init__(self, engine, run, *, mask_context=True, compressed_tokens: int = 0):
+    def __init__(self, engine, run, *, mask_context=True, compressed_tokens: int = 0, divergence_boost: float = 1.0):
         self.engine, self.path, self.mask_context = engine, Path(run) / 'sites.json', mask_context
         self.compressed_tokens = max(0, int(compressed_tokens or 0))
+        self.divergence_boost = max(1.0, float(divergence_boost or 1.0))
         self.cache = json.loads(self.path.read_text()) if self.path.exists() else {'states': {}}
         self.cache.setdefault('part_states', {})
         self.cache.setdefault('compressed_states', {})
         self.graphs = {}
         self.full_graphs = {}
+
+    def _row_divergence_kwargs(self, row) -> dict:
+        if self.divergence_boost <= 1.0 and row.get('token_weights') is None:
+            return {}
+        kw: dict = {}
+        if row.get('token_weights') is not None:
+            kw['token_weights'] = row['token_weights']
+        if self.divergence_boost > 1.0:
+            kw['divergence_boost'] = self.divergence_boost
+            if isinstance(row.get('failed_target'), dict):
+                kw['failed_target'] = row['failed_target']
+            elif (
+                isinstance(row.get('divergence'), dict)
+                and row['divergence'].get('granularity') == 'tokenizer'
+                and row['divergence'].get('divergence_token_indices')
+            ):
+                kw['divergence_indices'] = row['divergence']['divergence_token_indices']
+        return kw
 
     def _hydrate_episode_states(self, row):
         """Ensure admitted episode ``native_state`` blocks live in ``engine.store`` before rendering or graph build."""
@@ -463,7 +482,8 @@ class Sites:
                                len(block.token_ids), graph_id=f"t2full:{row['site'][:12]}:{row['key']}",
                                source_groups=row['source_groups'] or [row['task_id']],
                                own=row.get('source_kind') == 'rollout', mask_context=self.mask_context,
-                               extra_state_ids=row.get('native_state_refs') or ())
+                               extra_state_ids=row.get('native_state_refs') or (),
+                               **self._row_divergence_kwargs(row))
             self.full_graphs[cache_key] = {
                 'graph': graph, 'state_id': state, 'stub_block': block,
                 'header_tokens': len(block.token_ids), 'compiled_header_tokens': len(block.token_ids),
@@ -491,7 +511,8 @@ class Sites:
                                compiled_tokens, graph_id=f"t2:{row['site'][:12]}:{row['key']}",
                                source_groups=row['source_groups'] or [row['task_id']],
                                own=row.get('source_kind') == 'rollout', mask_context=self.mask_context,
-                               extra_state_ids=row.get('native_state_refs') or ())
+                               extra_state_ids=row.get('native_state_refs') or (),
+                               **self._row_divergence_kwargs(row))
             node = graph['nodes'][0]
             target_len = sum(1 for w in node['target_weights'] if w > 0)
             prompt_compiled = max(0, len(node['token_ids']) - target_len) + compiled_tokens
@@ -1425,16 +1446,23 @@ def train(args):
 
     kb_only = bool(getattr(args, 'kb_only', False))
     support_traces_k = max(0, int(getattr(args, 'support_traces', 0) or 0))
+    eff_div_boost = (
+        max(1.0, float(getattr(args, 'divergence_boost', 1.0) or 1.0))
+        if bool(getattr(args, 'use_divergence_boost', True))
+        else 1.0
+    )
     if saved is not None:
         config = CompiledSiteConfig.from_dict(saved['config'])
         adapter_id = saved['adapter_id']
         learn_basis = bool(saved.get('learn_basis', False))
         kb_only = bool(saved.get('kb_only', kb_only))
         sites = Sites(engine, run, mask_context=args.mask_non_student_context,
-                      compressed_tokens=int(config.compressed_tokens))
+                      compressed_tokens=int(config.compressed_tokens),
+                      divergence_boost=eff_div_boost)
     else:
         compressed_k = max(0, int(getattr(args, 'compressed_tokens', 0) or 0))
-        sites = Sites(engine, run, mask_context=args.mask_non_student_context, compressed_tokens=compressed_k)
+        sites = Sites(engine, run, mask_context=args.mask_non_student_context,
+                      compressed_tokens=compressed_k, divergence_boost=eff_div_boost)
         targets = tuple(sorted(target_parameters(engine.shared_model)))
         use_var_kb = bool(getattr(args, 'variational_kb', True)) and bool(args.live_kb)
         subspace_k = max(0, int(getattr(args, 'subspace_components', 0) or 0))
@@ -2425,6 +2453,11 @@ def main(argv=None):
     t.add_argument('--mask-non-student-context', action=argparse.BooleanOptionalAction, default=True,
                    help="a teacher reply's think block (empty or not) and lead-in, and an own reply's unsampled empty "
                         'think block, are zero-weight context (serve.targets.target_context_end)')
+    t.add_argument('--divergence-boost', type=float, default=4.0,
+                   help='Upweight decisive action-flipping tokens on matched-repair rows carrying failed_target or '
+                        'divergence indices (default: 4.0; 1.0 or --no-divergence-boost opts out; no-op on plain rows)')
+    t.add_argument('--no-divergence-boost', dest='use_divergence_boost', action='store_false', default=True,
+                   help='Opt-out: disable divergence-token upweighting on matched-repair rows')
     t.add_argument('--stratify-dev', action=argparse.BooleanOptionalAction, default=True,
                    help='Stratify --dev-rows evenly across source_kind buckets so seed_kb_agentic is always ablated (--no-stratify-dev opts out)')
     t.add_argument('--loss-weighting', choices=('tokens', 'rows'), default='tokens',

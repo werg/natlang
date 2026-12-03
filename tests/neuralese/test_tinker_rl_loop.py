@@ -1140,6 +1140,164 @@ def test_proxy_caps_max_tokens_by_default_with_opt_out_and_zero_retries_on_timeo
     assert seen_retries == [0, 0]
 
 
+def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metadata(monkeypatch) -> None:
+    """Verify TinkerSamplingProxy never samples/truncates prompt_logprobs=0 probes, handles /v1/natlang/score,
+    and attaches exact options, ordering, and sampled/scored choice onto recorded decision turns."""
+    import urllib.request
+    from natlang_neuralese.data.decision_graph import DECISION_SYSTEM_PROMPT, decision_prompt
+
+    sample_calls: list[dict] = []
+    compute_calls: list[list[int]] = []
+
+    class _FakeSeq:
+        def __init__(self, tokens, logprobs):
+            self.tokens = tokens
+            self.logprobs = logprobs
+
+    class _FakeResp:
+        def __init__(self, tokens, logprobs):
+            self.sequences = [_FakeSeq(tokens, logprobs)]
+
+    class _FakeFuture:
+        def __init__(self, val):
+            self._val = val
+
+        def result(self, timeout=None):
+            return self._val
+
+    class _FakeClient:
+        def sample(self, mi, num_samples=1, sampling_params=None):
+            sample_calls.append({'max_tokens': sampling_params.max_tokens})
+            return _FakeFuture(_FakeResp([101, 102], [-0.1, -0.2]))
+
+        def compute_logprobs(self, mi, prompt_logprobs_last_n=1):
+            ids = [int(t) for ch in mi.chunks for t in ch.tokens]
+            compute_calls.append(ids)
+            # Make first option higher logprob than second
+            score = -0.2 if len(compute_calls) % 2 == 1 else -1.5
+            return _FakeFuture([score / max(1, prompt_logprobs_last_n)] * prompt_logprobs_last_n)
+
+    class _FakeTok:
+        def encode(self, text, add_special_tokens=False):
+            return [ord(c) % 97 + 1 for c in str(text)] or [1]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return '"yes"'
+
+    monkeypatch.setattr(
+        trl,
+        'render_oai_request_to_inkling',
+        lambda messages, tools, renderer: (SimpleNamespace(chunks=[SimpleNamespace(tokens=[1, 2, 3])]), [1, 2, 3], None),
+    )
+    monkeypatch.setattr(
+        trl,
+        'parse_inkling_tokens_to_oai_message',
+        lambda comp_tokens, parser, tokenizer: {'role': 'assistant', 'content': '"yes"'},
+    )
+
+    # 1. Default mode (score_decisions=False): decline scoring probes cleanly, record generated decision metadata
+    proxy = trl.TinkerSamplingProxy(_FakeClient(), renderer=None, tokenizer=_FakeTok(), model_label='test-inkling')
+    port = proxy.start()
+    try:
+        proxy.configure_episode('ep_dec')
+        dec_msgs = [
+            {'role': 'system', 'content': DECISION_SYSTEM_PROMPT},
+            {'role': 'user', 'content': 'Judge whether item qualifies.'},
+            {'role': 'user', 'content': decision_prompt(['"yes"', '"no"'])},
+        ]
+        # Exact ts-host promptLogprobRequest: prompt_logprobs=0 (falsy!), add_generation_prompt=False, max_tokens=1
+        probe_body = {
+            'messages': dec_msgs + [{'role': 'assistant', 'content': '"yes"', 'reasoning': '', 'reasoning_content': ''}],
+            'add_generation_prompt': False,
+            'continue_final_message': False,
+            'prompt_logprobs': 0,
+            'max_tokens': 1,
+        }
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/ep_dec/v1/chat/completions',
+            data=json.dumps(probe_body).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            probe_resp = json.loads(resp.read().decode('utf-8'))
+        assert 'prompt_logprobs' not in probe_resp
+        assert len(sample_calls) == 0  # MUST NOT call Tinker sampler!
+
+        # Batch /v1/natlang/score route MUST also decline cleanly without calling sampler
+        score_req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/ep_dec/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': dec_msgs, 'continuations': ['"yes"', '"no"']}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(score_req, timeout=5.0) as resp:
+            score_resp = json.loads(resp.read().decode('utf-8'))
+        assert score_resp['results'][0]['error'].startswith('decision-unsupported')
+        assert len(sample_calls) == 0
+
+        # Fallback generation turn MUST sample cleanly and attach exact decision metadata
+        gen_req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/ep_dec/v1/chat/completions',
+            data=json.dumps({'messages': dec_msgs, 'max_tokens': 64}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(gen_req, timeout=5.0) as resp:
+            gen_resp = json.loads(resp.read().decode('utf-8'))
+        assert gen_resp['choices'][0]['message']['content'] == '"yes"'
+        assert len(sample_calls) == 1
+
+        caps, _ = proxy.pop_episode_captures('ep_dec')
+        assert len(caps) == 1  # Zero bogus probe turns recorded!
+        assert caps[0]['truncated'] is False
+        assert caps[0]['decision'] == {
+            'kind': 'replies',
+            'options': ['"yes"', '"no"'],
+            'option_order': [0, 1],
+            'chosen_option': '"yes"',
+            'chosen_index': 0,
+            'scored': False,
+        }
+    finally:
+        proxy.stop()
+
+    # 2. Opt-in score_decisions=True: /v1/natlang/score scores via compute_logprobs & records scored decision turn
+    fake_tinker = SimpleNamespace(ModelInput=SimpleNamespace(from_ints=lambda ids: SimpleNamespace(chunks=[SimpleNamespace(tokens=list(ids))])))
+    monkeypatch.setitem(sys.modules, 'tinker', fake_tinker)
+    proxy_score = trl.TinkerSamplingProxy(
+        _FakeClient(), renderer=None, tokenizer=_FakeTok(), model_label='test-inkling', score_decisions=True,
+    )
+    port2 = proxy_score.start()
+    try:
+        proxy_score.configure_episode('ep_scored')
+        dec_msgs = [
+            {'role': 'system', 'content': DECISION_SYSTEM_PROMPT},
+            {'role': 'user', 'content': decision_prompt(['"yes"', '"no"'])},
+        ]
+        score_req = urllib.request.Request(
+            f'http://127.0.0.1:{port2}/ep/ep_scored/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': dec_msgs, 'continuations': ['"yes"', '"no"']}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(score_req, timeout=5.0) as resp:
+            sresp = json.loads(resp.read().decode('utf-8'))
+        r0 = sresp['results'][0]
+        assert len(r0['log_probs']) == 2 and r0['log_probs'][0] > r0['log_probs'][1]
+        caps2, _ = proxy_score.pop_episode_captures('ep_scored')
+        assert len(caps2) == 1
+        assert caps2[0]['is_decision_score'] is True
+        assert caps2[0]['truncated'] is False
+        assert caps2[0]['decision']['scored'] is True
+        assert caps2[0]['decision']['options'] == ['"yes"', '"no"']
+        assert caps2[0]['decision']['chosen_option'] == '"yes"'
+        assert caps2[0]['decision']['chosen_index'] == 0
+    finally:
+        proxy_score.stop()
+
+
+
 
 
 
