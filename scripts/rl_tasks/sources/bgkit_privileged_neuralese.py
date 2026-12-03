@@ -2188,6 +2188,13 @@ def load_memory_verbatim(
                 if not (1 <= len(words) <= 6):
                     stats['rejected_non_verbatim_or_long'] += 1
                     continue
+                qa_tokens = [
+                    w for w in re.sub(r'[^a-z0-9\s]+', ' ', target.lower()).split()
+                    if w not in {'a', 'an', 'the'}
+                ]
+                if not qa_tokens:
+                    stats['rejected_non_verbatim_or_long'] += 1
+                    continue
                 if target.lower() not in str(r['context']).lower():
                     stats['rejected_non_verbatim_or_long'] += 1
                     continue
