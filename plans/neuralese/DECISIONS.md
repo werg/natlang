@@ -15736,5 +15736,20 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
   - DGX `grpo-v13`: Step 9 done (`reward=0.6495`, `kl=0.00467`, `reasoning_tok=827.7`, `0` sentinels), collecting **Step 10**.
   - Tinker Account 2 (`task-9456`, fixed `d7529d288` proxy): **Step 265/280** (`rl-state-000265` saved cleanly; Step 264 hit `68.75%` pass / `0.73` reward / `1` timeout).
 
+## 2026-12-03 (evening) — Colab Step-400 joint stacking proof, cross-task switchover, eval ergonomics & strict Neuralese bottleneck
+
+- **Colab L4 Point-4 compiler Step-400 readout & switchover to cross-task disjoint training:**
+  - Pre-fix run (`point4-1200`) reached Step 400 (first eval post-adapter-unlock) and proved **joint stacking on real rollouts**: overall `base_minus_joint` rose `4×` from `+0.0109` (Step 200) to **`+0.0417` nats** (`17.3%` header recovery); on real execution rollouts (`mean_ce_by_source.rollout`), CE dropped **`-0.0808` nats** (`0.8481 → 0.7673`, `31%` header recovery), beating both `kv_only` (`0.7958`) and `adapter_only` (`0.7985`) by ~`0.030` nats; live `kb_lift_nats` grew `+0.00515 → +0.00808`, `z_site_mean_cos` uncollapsed `0.9993 → 0.4533`, and joint beat shuffled headers `16/24` and shuffled slots `16/24`.
+  - Archived Step-400 best checkpoint and logs to Google Drive (`colab/point4-1200-l4/step400-pre-fix/`), synced the `9758b548a` cross-task disjoint FO-MAML + `d7529d288` divergence-weighted KB code onto `p4l4`, and launched a clean **600-step cross-task-disjoint run** (`point4-crosstask-v2`, `--warm-lr 0 --batch 4 --kb-warmup-steps 150 --eval-every 150 --steps 600 --seed 43`, `PID 162537`, Drive mirror `colab/point4-crosstask-v2-l4`).
+- **Eval sandbox ergonomics + strict Neuralese bottleneck (`eaf2b2482`, `164df47c2`):**
+  - `164df47c2`: Added permanent plain-English owner communication rule to `AGENTS.md`.
+  - `eaf2b2482`: Fixed two real sandbox defects uncovered in the cancelled Pop `contract_nli_audit` traces: (1) `JSON.stringify` inside `RealmEnvironment` (`ts-host/src/native/realm.ts`, shared by Node & Browser) now sanitizes `NeuraleseRef` via `neuraleseDisplayText` instead of leaking raw `{"$neuralese":{"id":"nzs1_..."}}` (opt-out `NATLANG_RAW_EVAL_JSON=1`), and (2) nested Promises inside arrays/objects display `UNAWAITED_DISPLAY` instead of `[object Promise]` (`22/22` TS tests pass). Added `bottleneck_mode='strict_handle'` (child returns only `{ section_id, relevant_clauses }` wrapped in `Neuralese<SectionAssessment>`, forcing polarity/carve-outs through hidden state) + parallel `Promise.all` ergonomics to `scripts/rl_tasks/sources/contract_nli.py` (`15/15` pytest + `verify.mjs` & `structure_smoke.mjs` green; materialized `/home/werg/data/workflow-contract-nli-20261203-strict/`).
+- **Live training & collection status (`19:00 CET`):**
+  - **DGX `grpo-v13`:** Step 11 completed cleanly with `reasoning_tokens_per_call` snapping back `1249.1 → 990.9` (`reasoning_shift=False`, `grad_spike=False`, `0` actor mismatch); collecting **Step 12/15**.
+  - **Pop RTX 4060:** Running early matched `held-v3` on `grpo-v13` Step 10 (`pin-d1418f14d`, series `2ff831318198` vs `59.67%` `grpo-v12-2` Step 15): `144/1,024` episodes done in `158` min.
+  - **Tinker Account 2 (`~/tinker2`):** Resumed Steps `266 → 280` after owner cleared storage (`20.7 GB` used); Step 266 passed **`75.0%` (`12/16`)**, `mean_reward=0.7895` (`delegation_steering: 100%`, `repo_swe: 100%`, `4/4` groups with spread).
+  - **Tinker Account 1 (`~/tinker`):** Running free-tier 60-NDA pure-train multi-input trajectory collector (`--model-concurrency 8`, `case_seconds=1800`, 2 concurrent NDAs; fixed initial `--model-concurrency 1` / `600s` serialization timeouts).
+
+
 
 
