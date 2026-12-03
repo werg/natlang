@@ -1044,19 +1044,94 @@ def _frozen(*modules):
     return scope()
 
 
+def _group_key_set(row: dict) -> set[str]:
+    """Return non-empty ``source_groups`` identity keys for ``row`` (sibling-leakage guard)."""
+    groups: set[str] = set()
+    for g in (row.get('source_groups') or ()):
+        s = str(g).strip()
+        if s:
+            groups.add(s)
+    return groups
+
+
+def _maml_rows_disjoint(query: dict, cand: dict) -> bool:
+    """True iff ``query`` and ``cand`` are strictly disjoint in both ``task_id`` and ``source_groups``."""
+    if query.get('key') is not None and query.get('key') == cand.get('key'):
+        return False
+    q_tid = str(query.get('task_id') or '').strip()
+    c_tid = str(cand.get('task_id') or '').strip()
+    if not q_tid or not c_tid or q_tid == c_tid:
+        return False
+    q_groups = _group_key_set(query)
+    c_groups = _group_key_set(cand)
+    if q_groups and c_groups and (q_groups & c_groups):
+        return False
+    if q_tid in c_groups or c_tid in q_groups:
+        return False
+    return True
+
+
+def _eligible_maml_episodes(
+    site_calls: list[dict],
+    *,
+    allow_same_task: bool = False,
+) -> list[tuple[dict, list[dict]]]:
+    """Build valid ``(query, support)`` FO-MAML episodes for one site.
+
+    When ``allow_same_task=False`` (default), every support call is strictly disjoint from ``query``
+    in both ``task_id`` and ``source_groups`` so inner-loop adaptation tests genuine cross-task transfer.
+    """
+    episodes: list[tuple[dict, list[dict]]] = []
+    for q_idx, query in enumerate(site_calls):
+        if allow_same_task:
+            support = [c for i, c in enumerate(site_calls) if i != q_idx]
+        else:
+            support = [c for i, c in enumerate(site_calls) if i != q_idx and _maml_rows_disjoint(query, c)]
+        if support:
+            episodes.append((query, support))
+    return episodes
+
+
+def _filter_cross_task_maml_sites(
+    train_by_site: dict[str, list[dict]],
+    *,
+    allow_same_task: bool = False,
+) -> tuple[list[list[dict]], dict]:
+    """Filter multi-call training sites to those with >= 1 valid cross-task FO-MAML episode.
+
+    Returns ``(eligible_sites, diagnostics)`` where ``diagnostics`` contains:
+    ``maml_sites``, ``maml_sites_total_multicall``, ``maml_sites_single_task_excluded``, and ``maml_allow_same_task``.
+    """
+    multicall = [calls for calls in train_by_site.values() if len(calls) >= 2]
+    if allow_same_task:
+        eligible = list(multicall)
+    else:
+        eligible = [calls for calls in multicall if _eligible_maml_episodes(calls, allow_same_task=False)]
+    stats = {
+        'maml_sites': len(eligible),
+        'maml_sites_total_multicall': len(multicall),
+        'maml_sites_single_task_excluded': len(multicall) - len(eligible),
+        'maml_allow_same_task': bool(allow_same_task),
+    }
+    return eligible, stats
+
+
 def _fo_maml_episode_step(engine, head, sites, site_calls, *, adapter_id, basis_module, inner_steps, inner_lr, prox_lambda,
-                          reptile_weight, scale):
+                          reptile_weight, scale, allow_same_task: bool = False, rng: random.Random | None = None):
     """One FO-MAML + Reptile episode over a multi-call site (``plans/NATLANG_COMPILER.md`` §9.4 part 4).
 
-    Support = every call but the last, query = the last. The inner loop runs SGD on ``z_site`` alone (head and basis
-    frozen) over the mean support loss with the proximal pull; the query loss is taken at ``z0 + sg(z_K - z0)``, so its
-    gradient reaches the header encoder through ``z0`` and the head and basis directly (first-order meta-gradient), and
-    a Reptile term pulls the encoder's ``z0`` toward ``z_K``. Returns the query loss."""
+    By default (``allow_same_task=False``), selects ``query`` among calls that have >= 1 support call strictly
+    disjoint in both ``task_id`` and ``source_groups`` (teaching cross-task few-shot adaptation rather than
+    same-episode memorization). The inner loop runs SGD on ``z_site`` alone (head and basis frozen) over the mean
+    support loss with the proximal pull; the query loss is taken at ``z0 + sg(z_K - z0)``, so its gradient reaches the
+    header encoder through ``z0`` and the head and basis directly (first-order meta-gradient), and a Reptile term pulls
+    the encoder's ``z0`` toward ``z_K``. Returns the query loss, or ``None`` if no eligible episode exists."""
     from .compiled_site import init_block_values, site_loss
-    import random as _rnd
-    q_idx = _rnd.randrange(len(site_calls))
-    query = site_calls[q_idx]
-    support = [c for i, c in enumerate(site_calls) if i != q_idx]
+    eligible = _eligible_maml_episodes(site_calls, allow_same_task=allow_same_task)
+    if not eligible:
+        return None
+    chooser = rng if rng is not None else random
+    query, support = eligible[chooser.randrange(len(eligible))]
     block = sites.block(query)
     z0 = head.encode(init_block_values(block))[0]
     with _frozen(head, basis_module):
@@ -1416,11 +1491,14 @@ def train(args):
     else:
         dev_rows = rng.sample(dev_rows, min(len(dev_rows), args.dev_rows)) if dev_rows else []
 
-    # multi-call training sites: the FO-MAML episodes
+    # multi-call training sites: cross-task disjoint FO-MAML episodes by default (--allow-same-task-maml opts out)
     train_by_site: dict[str, list[dict]] = {}
     for row in train_rows:
         train_by_site.setdefault(row['site'], []).append(row)
-    maml_sites = [calls for calls in train_by_site.values() if len(calls) >= 2]
+    allow_same_task_maml = bool(getattr(args, 'allow_same_task_maml', False))
+    maml_sites, maml_filter_stats = _filter_cross_task_maml_sites(
+        train_by_site, allow_same_task=allow_same_task_maml,
+    )
 
     engine = load_native_engine(str(args.checkpoint), base=str(args.base), device=args.device,
                                 dtype=getattr(torch, args.dtype), training_state=False)
@@ -1631,7 +1709,10 @@ def train(args):
         'checkpoint_sha256': args.checkpoint_sha256, 'base': str(args.base), 'rows': str(args.rows),
         'rows_sha256': sha256_file_hex(args.rows), 'rows_summary': _summary(args.rows), 'config': config.to_dict(),
         'adapter_id': adapter_id, 'learn_basis': learn_basis, 'live_kb': bool(args.live_kb),
-        'maml_sites': len(maml_sites),
+        'maml_sites': maml_filter_stats['maml_sites'],
+        'maml_sites_total_multicall': maml_filter_stats['maml_sites_total_multicall'],
+        'maml_sites_single_task_excluded': maml_filter_stats['maml_sites_single_task_excluded'],
+        'maml_allow_same_task': maml_filter_stats['maml_allow_same_task'],
         'args': {key: str(value) for key, value in vars(args).items() if key != 'func'},
         'parameters': sum(p.numel() for p in all_params),
         'parameter_dtypes': sorted({str(p.dtype) for p in all_params}),
@@ -1924,7 +2005,7 @@ def train(args):
                 engine, head, sites, episode_calls, adapter_id=adapter_id, basis_module=basis_module,
                 inner_steps=args.meta_inner_steps, inner_lr=args.meta_inner_lr,
                 prox_lambda=args.meta_prox_lambda, reptile_weight=args.reptile_weight,
-                scale=args.meta_weight,
+                scale=args.meta_weight, allow_same_task=allow_same_task_maml, rng=rng,
             )
 
         # compositional cores: C_scope + C_body (skipped in --kb-only)
@@ -2471,6 +2552,9 @@ def main(argv=None):
     t.add_argument('--meta-prox-lambda', type=float, default=0.01)
     t.add_argument('--meta-weight', type=float, default=0.5)
     t.add_argument('--reptile-weight', type=float, default=0.1)
+    t.add_argument('--allow-same-task-maml', action='store_true', default=False,
+                   help='Opt-out: allow same-task / overlapping-source_group support calls in FO-MAML episodes '
+                        '(default: strictly cross-task & source_group disjoint)')
     t.add_argument('--comp-every', type=int, default=4)
     t.add_argument('--comp-weight', type=float, default=0.5)
     t.add_argument('--em-every', type=int, default=16,

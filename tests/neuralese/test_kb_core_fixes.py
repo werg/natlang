@@ -942,4 +942,160 @@ def test_zero_warm_lr_freezes_warm_writer_params():
     assert w0.sigma.requires_grad is True
 
 
+# ---------------------------------------------------------------------------
+# Cross-Task Disjoint FO-MAML Episodes (run_t2.py)
+# ---------------------------------------------------------------------------
+def test_cross_task_disjoint_fo_maml_site_filtering_episode_step_and_opt_out(monkeypatch):
+    from natlang_neuralese.compiler import compiled_site as cs_mod
+    from natlang_neuralese.compiler import run_t2
+
+    assert run_t2._group_key_set({'source_groups': ['g1', '  ', '', 'g2']}) == {'g1', 'g2'}
+    assert run_t2._group_key_set({'source_groups': None}) == set()
+
+    # Site A: single-task multi-call (must be excluded by default)
+    site_single_task = [
+        {'key': 'a1', 'site': 's_single', 'task_id': 't1', 'source_groups': ['g1']},
+        {'key': 'a2', 'site': 's_single', 'task_id': 't1', 'source_groups': ['g1']},
+    ]
+    # Site B: different task_ids, but overlapping source_groups siblings (must be excluded by default)
+    site_sibling_only = [
+        {'key': 'b1', 'site': 's_sib', 'task_id': 't2', 'source_groups': ['shared_sg', 'g2']},
+        {'key': 'b2', 'site': 's_sib', 'task_id': 't3', 'source_groups': ['shared_sg', 'g3']},
+    ]
+    # Site C: mixed — two calls of t4 (sg_x), one sibling t5 (sg_x), and two disjoint tasks t6 (sg_y), t7 (sg_z)
+    site_cross_task = [
+        {'key': 'c1', 'site': 's_cross', 'task_id': 't4', 'source_groups': ['sg_x']},
+        {'key': 'c2', 'site': 's_cross', 'task_id': 't4', 'source_groups': ['sg_x']},
+        {'key': 'c3', 'site': 's_cross', 'task_id': 't5', 'source_groups': ['sg_x']},
+        {'key': 'c4', 'site': 's_cross', 'task_id': 't6', 'source_groups': ['sg_y']},
+        {'key': 'c5', 'site': 's_cross', 'task_id': 't7', 'source_groups': ['sg_z']},
+    ]
+    # Site D: singleton (never multicall)
+    site_singleton = [{'key': 'd1', 'site': 's_one', 'task_id': 't9', 'source_groups': ['sg_9']}]
+
+    train_by_site = {
+        's_single': site_single_task,
+        's_sib': site_sibling_only,
+        's_cross': site_cross_task,
+        's_one': site_singleton,
+    }
+
+    # 1. Default (allow_same_task=False): excludes single-task and overlapping-source_groups sites
+    eligible, stats = run_t2._filter_cross_task_maml_sites(train_by_site, allow_same_task=False)
+    assert len(eligible) == 1
+    assert eligible[0] is site_cross_task
+    assert stats == {
+        'maml_sites': 1,
+        'maml_sites_total_multicall': 3,
+        'maml_sites_single_task_excluded': 2,
+        'maml_allow_same_task': False,
+    }
+
+    # 2. Opt-out (allow_same_task=True): keeps all 3 multicall sites
+    eligible_opt, stats_opt = run_t2._filter_cross_task_maml_sites(train_by_site, allow_same_task=True)
+    assert len(eligible_opt) == 3
+    assert stats_opt == {
+        'maml_sites': 3,
+        'maml_sites_total_multicall': 3,
+        'maml_sites_single_task_excluded': 0,
+        'maml_allow_same_task': True,
+    }
+
+    # 3. _fo_maml_episode_step selects ONLY strictly task-disjoint & source_groups-disjoint support rows
+    cfg = CompiledSiteConfig(
+        layout=(('layers.0.gated_inputs', (4,)), ('layers.1.v', (4,))),
+        targets=('w',), rank=2, num_slots=2, value_dim=8, key_dim=8, num_heads=2,
+    )
+    head = CompiledSiteHead(cfg)
+
+    class _StubSites:
+        def block(self, r):
+            return {'key': r['key']}
+
+        def row(self, r):
+            return r
+
+    monkeypatch.setattr(
+        cs_mod,
+        'init_block_values',
+        lambda _blk: {'layers.0.gated_inputs': torch.ones(2, 4), 'layers.1.v': torch.ones(2, 4)},
+    )
+
+    recorded_calls: list[tuple[str, str, bool]] = []
+
+    def _recording_site_loss(_eng, _head, row_obj, *, z_slots=None, backward=False, scale=1.0, **_kw):
+        # Inner-loop support calls run with head frozen; outer query call runs with head unfrozen.
+        is_query = next(_head.parameters()).requires_grad
+        recorded_calls.append((row_obj['key'], row_obj['task_id'], is_query))
+        loss = (z_slots - 0.5).pow(2).mean()
+        if backward:
+            (float(scale) * loss).backward()
+        return float(loss.detach().item())
+
+    monkeypatch.setattr(cs_mod, 'site_loss', _recording_site_loss)
+
+    # Single-task and sibling-only sites return None by default (no valid disjoint episode)
+    assert run_t2._fo_maml_episode_step(
+        None, head, _StubSites(), site_single_task,
+        adapter_id='ad', basis_module=None, inner_steps=1, inner_lr=0.05,
+        prox_lambda=0.01, reptile_weight=0.0, scale=1.0, allow_same_task=False, rng=random.Random(0),
+    ) is None
+    assert run_t2._fo_maml_episode_step(
+        None, head, _StubSites(), site_sibling_only,
+        adapter_id='ad', basis_module=None, inner_steps=1, inner_lr=0.05,
+        prox_lambda=0.01, reptile_weight=0.0, scale=1.0, allow_same_task=False, rng=random.Random(0),
+    ) is None
+
+    # Cross-task site: across 20 seeded draws, every query's support set is strictly disjoint in task_id & source_groups!
+    by_key = {r['key']: r for r in site_cross_task}
+    rng = random.Random(123)
+    seen_queries: set[str] = set()
+    for _ in range(20):
+        recorded_calls.clear()
+        head.zero_grad()
+        q_loss = run_t2._fo_maml_episode_step(
+            None, head, _StubSites(), site_cross_task,
+            adapter_id='ad', basis_module=None, inner_steps=1, inner_lr=0.05,
+            prox_lambda=0.01, reptile_weight=0.1, scale=1.0, allow_same_task=False, rng=rng,
+        )
+        assert q_loss is not None
+        support_keys = [k for k, _tid, is_q in recorded_calls if not is_q]
+        query_keys = [k for k, _tid, is_q in recorded_calls if is_q]
+        assert len(query_keys) == 1 and len(support_keys) >= 1
+        q_row = by_key[query_keys[0]]
+        seen_queries.add(q_row['key'])
+        q_groups = run_t2._group_key_set(q_row)
+        for sk in support_keys:
+            s_row = by_key[sk]
+            assert s_row['task_id'] != q_row['task_id'], f'same-task leak: {q_row} vs {s_row}'
+            assert not (q_groups & run_t2._group_key_set(s_row)), f'source_groups sibling leak: {q_row} vs {s_row}'
+    assert len(seen_queries) >= 3
+
+    # Opt-out allow_same_task=True runs on single-task site cleanly
+    recorded_calls.clear()
+    q_opt = run_t2._fo_maml_episode_step(
+        None, head, _StubSites(), site_single_task,
+        adapter_id='ad', basis_module=None, inner_steps=1, inner_lr=0.05,
+        prox_lambda=0.01, reptile_weight=0.0, scale=1.0, allow_same_task=True, rng=random.Random(0),
+    )
+    assert q_opt is not None
+    assert len(recorded_calls) == 2
+
+    # CLI exposes --allow-same-task-maml defaulting to False and opting in cleanly
+    def _parse_train(extra: list[str]):
+        captured = {}
+
+        def _fake_train(ns):
+            captured['ns'] = ns
+            return 0
+
+        monkeypatch.setattr(run_t2, 'train', _fake_train)
+        run_t2.main(['train', '--rows', 'r.jsonl', '--checkpoint', 'c.pt', '--base', 'b', '--out', 'o', *extra])
+        return captured['ns']
+
+    assert _parse_train([]).allow_same_task_maml is False
+    assert _parse_train(['--allow-same-task-maml']).allow_same_task_maml is True
+
+
+
 

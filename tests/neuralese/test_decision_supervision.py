@@ -324,3 +324,151 @@ def test_behavior_probe_checks_every_decision_option_before_sgd(monkeypatch):
     with pytest.raises(ValueError,match='decision_action=1'):
         behavior_logprob_probe(None,torch.zeros(3,4),[],graph_id='g',policy={},limit=None,atol=1e-4,
                                decision_actions=decisions,decision_physical_rows=[2,1])
+
+
+def test_sft_decision_backward_neuralese_passthrough_changes_margin_and_flows_producer_gradients(monkeypatch):
+    """End-to-end CPU proof for Fix 2:
+    1. ``sft_sources.rendered_row`` & ``exp0_sft.chains_of`` preserve ``imports`` + ``producer_docs`` on decision chains
+       (with ``NATLANG_SFT_DECISION_PASSTHROUGH=0`` opt-out).
+    2. Swapping the producer's emitted Neuralese span changes the parent decision's correct-option margin.
+    3. ``exp0_sft.decision_backward`` disables single-pass on importing decisions, appends producer documents, and
+       computes non-zero gradients all the way back into the producer-only document/state parameters!
+    """
+    import sys
+    from pathlib import Path
+    import numpy as np
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / 'scripts' / 'neuralese_data')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import exp0_sft
+    import sft_sources
+
+    class _TinyPassthroughLM(torch.nn.Module):
+        def __init__(self, vocab: int = 32, dim: int = 12, seed: int = 7):
+            super().__init__()
+            g = torch.Generator().manual_seed(seed)
+            self.embed = torch.nn.Embedding(vocab, dim)
+            with torch.no_grad():
+                self.embed.weight.copy_(torch.randn(vocab, dim, generator=g) * 0.5)
+            # Producer-side state encoder & consumer-side mixer (separate parameters to verify exact grad flow)
+            self.producer_state_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.consumer_mix = torch.nn.Linear(dim, dim, bias=False)
+            self.lm_head = torch.nn.Linear(dim, vocab, bias=False)
+            with torch.no_grad():
+                self.producer_state_proj.weight.copy_(torch.randn(dim, dim, generator=g) * 0.4)
+                self.consumer_mix.weight.copy_(torch.randn(dim, dim, generator=g) * 0.4)
+                self.lm_head.weight.copy_(torch.randn(vocab, dim, generator=g) * 0.5)
+
+    seen_calls: list[dict] = []
+
+    def _passthrough_forward(mdl: _TinyPassthroughLM, ids: torch.Tensor, lengths=None, imports=None):
+        """Differentiable packed causal forward mirroring ``lfm3_fast.hidden`` pass-through splicing."""
+        seen_calls.append({'len_ids': int(len(ids)), 'lengths': list(lengths) if lengths is not None else None,
+                           'has_imports': imports is not None})
+        doc_lens = list(lengths) if lengths is not None else [int(len(ids))]
+        # Stage 1: per-document causal states (including producer documents appended at the end)
+        doc_states = []
+        for part in ids.split(doc_lens):
+            x = mdl.embed(part)
+            doc_states.append(mdl.producer_state_proj(torch.cumsum(x, dim=0) / max(1, len(part))))
+        state = torch.cat(doc_states, dim=0)
+        # Stage 2: splice producer states into consumer imported positions (honoring pass_frozen)
+        if imports is not None and 'pass_rows' in imports:
+            src = state[imports['pass_source']]
+            if 'pass_frozen' in imports:
+                src = torch.where(imports['pass_frozen'][:, None], src.detach(), src)
+            spliced = state.clone()
+            spliced[imports['pass_rows']] = src
+        else:
+            spliced = state
+        # Stage 3: consumer causal mixing over spliced states
+        out = []
+        for part in spliced.split(doc_lens):
+            out.append(part + torch.tanh(mdl.consumer_mix(torch.cumsum(part, dim=0))))
+        return torch.cat(out, dim=0)
+
+    # Disjoint token IDs: decision prompt/options use [1..7], producer A uses [12..16], producer B uses [22..26]
+    prompt_ids = np.asarray([1, 2, 3, 4, 5], dtype=np.int32)
+    option_0 = np.asarray([6], dtype=np.int32)
+    option_1 = np.asarray([7], dtype=np.int32)
+    producer_a = np.asarray([12, 13, 14, 15, 16], dtype=np.int32)
+    producer_b = np.asarray([22, 23, 24, 25, 26], dtype=np.int32)
+
+    decision_dict = {'options': [option_0, option_1], 'label': 0, 'values': ['"yes"', '"no"'], 'label_source': 'verified-trajectory'}
+    turn = {
+        'invocation_id': 'inv-dec',
+        'imports': [(2, 'prod_span')],
+        'producer_docs': {'prod_span': {'ids': producer_a, 'start': 1, 'stop': 3}},
+    }
+
+    # 1. sft_sources.rendered_row + exp0_sft.chains_of preserve imports & producer_docs on decision chains
+    row, _ = sft_sources.rendered_row((prompt_ids, option_0, 0, decision_dict), 'rl-own', 'k0', 0, turn)
+    assert row['imports'] == [(2, 'prod_span')]
+    assert 'prod_span' in row['sources'] and 'prod_span' in row['producer_docs']
+    chains = exp0_sft.chains_of([{'task_id': 't_dec_pt', 'round': 'rl:pt', 'rows': [row]}])
+    assert len(chains) == 1
+    chain_a = chains[0]
+    assert chain_a['imports'] == [(2, 'prod_span')]
+    assert 'prod_span' in chain_a['sources']
+    assert exp0_sft.mark_decision_objective([chain_a]) == 1
+    # Single-pass is disabled on importing decision chain; token count includes both option docs + producer doc
+    assert exp0_sft.decision_tokens(chain_a) == (len(prompt_ids) + 1) * 2 + len(producer_a)
+
+    # Build chain_b with a swapped producer Neuralese span (different producer document tokens)
+    chain_b = copy.deepcopy(chain_a)
+    chain_b['sources'] = {'prod_span': {'ids': producer_b, 'start': 1, 'stop': 3}}
+    chain_b['producer_docs'] = {'prod_span': {'ids': producer_b, 'start': 1, 'stop': 3}}
+
+    # 2. Swapping the producer's emitted Neuralese span MUST change the parent decision's correct-option margin!
+    model = _TinyPassthroughLM()
+    seen_calls.clear()
+    with torch.no_grad():
+        _, comp_a, rep_a = exp0_sft.decision_backward(
+            model, _passthrough_forward, [chain_a], 1.0, 128, 0.0, fast=True, backward=False, single_pass=True,
+        )
+        _, comp_b, rep_b = exp0_sft.decision_backward(
+            model, _passthrough_forward, [chain_b], 1.0, 128, 0.0, fast=True, backward=False, single_pass=True,
+        )
+    assert comp_a == (len(prompt_ids) + 1) * 2 + len(producer_a)
+    assert comp_b == (len(prompt_ids) + 1) * 2 + len(producer_b)
+    assert seen_calls[0]['has_imports'] is True
+    assert seen_calls[0]['lengths'] == [len(prompt_ids) + 1, len(prompt_ids) + 1, len(producer_a)]
+    assert abs(rep_a['margin'] - rep_b['margin']) > 1e-4, (
+        f'Swapping producer Neuralese span must change decision margin: {rep_a["margin"]} vs {rep_b["margin"]}'
+    )
+
+    # 3. Running exp0_sft.decision_backward computes NON-ZERO gradients into producer-only embedding & state params!
+    model.zero_grad()
+    loss_pt, _, _ = exp0_sft.decision_backward(
+        model, _passthrough_forward, [chain_a], 1.0, 128, 0.0, fast=True, backward=True, passthrough=True,
+    )
+    assert loss_pt > 0.0
+    assert model.embed.weight.grad is not None
+    # Tokens [12, 13, 14] ONLY exist in producer_a (up to stop=3), NEVER in decision prompt/options [1..7]!
+    prod_tok_grad = float(model.embed.weight.grad[12:15].abs().sum().item())
+    unused_tok_grad = float(model.embed.weight.grad[22:27].abs().sum().item())
+    assert prod_tok_grad > 1e-5, f'Expected non-zero gradient into producer document tokens, got {prod_tok_grad}'
+    assert unused_tok_grad == 0.0
+    assert float(model.producer_state_proj.weight.grad.abs().sum().item()) > 1e-5
+
+    # 4. Detached passthrough=False keeps exact same forward margin but blocks gradients to producer-only tokens!
+    model.zero_grad()
+    _, _, rep_det = exp0_sft.decision_backward(
+        model, _passthrough_forward, [chain_a], 1.0, 128, 0.0, fast=True, backward=True, passthrough=False,
+    )
+    assert rep_det['margin'] == pytest.approx(rep_a['margin'], abs=1e-6)
+    assert float(model.embed.weight.grad[12:15].abs().sum().item()) == 0.0
+
+    # 5. NATLANG_SFT_DECISION_PASSTHROUGH=0 opt-out drops imports in rendered_row/chains_of and skips passthrough
+    monkeypatch.setenv('NATLANG_SFT_DECISION_PASSTHROUGH', '0')
+    row_opt, _ = sft_sources.rendered_row((prompt_ids, option_0, 0, decision_dict), 'rl-own', 'k0', 0, turn)
+    assert 'imports' not in row_opt and 'producer_docs' not in row_opt
+    chains_opt = exp0_sft.chains_of([{'task_id': 't_dec_pt', 'round': 'rl:pt', 'rows': [row]}])
+    assert chains_opt[0]['imports'] == [] and chains_opt[0]['sources'] == {}
+    model.zero_grad()
+    seen_calls.clear()
+    exp0_sft.decision_backward(model, _passthrough_forward, [chain_a], 1.0, 128, 0.0, fast=True, backward=True)
+    assert seen_calls[0]['has_imports'] is False
+    assert float(model.embed.weight.grad[12:15].abs().sum().item()) == 0.0
+

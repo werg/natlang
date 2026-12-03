@@ -2622,6 +2622,18 @@ def rendered_row(rendered, source, key, index, turn, backend_workarounds='contex
         row['field_step'] = True   # trained by its record's turn (``render_decision``); ``admit`` drops the row
     elif decision:
         row['decision_error'] = decision['error']
+    is_decision_row = ('decision' in row) or ('decisions' in row)
+    preserve_dec_pt = os.environ.get('NATLANG_SFT_DECISION_PASSTHROUGH', '1') != '0'
+    if (not is_decision_row) or preserve_dec_pt:
+        if turn.get('imports'):
+            row['imports'] = [tuple(i) for i in turn['imports']]
+        if isinstance(turn.get('sources'), dict) and turn['sources']:
+            row['sources'] = dict(turn['sources'])
+        if isinstance(turn.get('producer_docs'), dict) and turn['producer_docs']:
+            row['producer_docs'] = dict(turn['producer_docs'])
+            row.setdefault('sources', {})
+            for _k, _v in turn['producer_docs'].items():
+                row['sources'].setdefault(_k, _v)
     return row, context
 
 

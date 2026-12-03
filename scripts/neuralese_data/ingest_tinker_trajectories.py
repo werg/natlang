@@ -751,6 +751,24 @@ def render_episode_chains(
                 if isinstance(rec_dec.get('probabilities'), list) and len(rec_dec['probabilities']) == len(row['decision']['values']):
                     row['decision']['recorded_probabilities'] = [float(x) for x in rec_dec['probabilities']]
 
+        if row.get('decision') is not None or row.get('decisions') is not None:
+            if os.environ.get('NATLANG_SFT_DECISION_PASSTHROUGH', '1') != '0':
+                if turn.get('imports') and not row.get('imports'):
+                    row['imports'] = [tuple(i) for i in turn['imports']]
+                if isinstance(turn.get('sources'), Mapping) and turn['sources']:
+                    row.setdefault('sources', {})
+                    for _k, _v in turn['sources'].items():
+                        row['sources'].setdefault(_k, _v)
+                if isinstance(turn.get('producer_docs'), Mapping) and turn['producer_docs']:
+                    row['producer_docs'] = dict(turn['producer_docs'])
+                    row.setdefault('sources', {})
+                    for _k, _v in turn['producer_docs'].items():
+                        row['sources'].setdefault(_k, _v)
+            else:
+                row.pop('imports', None)
+                row.pop('sources', None)
+                row.pop('producer_docs', None)
+
         if row.get('field_step'):
             continue
 
@@ -803,7 +821,7 @@ def render_episode_chains(
             chain['source_groups'] = list(ep['source_groups'])
         kept_chains.append(chain)
         stats['weighted_target_tokens'] += mass
-        stats['forward_tokens'] += int(len(chain['ids']))
+        stats['forward_tokens'] += int(len(chain['ids'])) + int(exp0_sft.source_tokens(chain))
         if chain.get('decision') is not None:
             stats['decision_chains'] += 1
 

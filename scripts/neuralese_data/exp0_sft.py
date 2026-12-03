@@ -80,12 +80,31 @@ def row_decisions(row):
     return list(row.get('decisions') or ())
 
 
+def decision_passthrough_enabled(passthrough=None):
+    """Whether SFT decision chains preserve and pass through imported Neuralese state & producer documents
+    (default: on; ``NATLANG_SFT_DECISION_PASSTHROUGH=0`` or ``passthrough=False`` opts out)."""
+    if passthrough is not None:
+        return bool(passthrough)
+    return os.environ.get('NATLANG_SFT_DECISION_PASSTHROUGH', '1') != '0'
+
+
+def _chain_sources(obj):
+    """Return merged producer document map from ``obj['sources']`` and/or ``obj['producer_docs']``."""
+    sources = dict(obj.get('sources') or {})
+    producer_docs = obj.get('producer_docs')
+    if isinstance(producer_docs, dict):
+        for key, value in producer_docs.items():
+            sources.setdefault(key, value)
+    return sources
+
+
 def chains_of(episodes, max_len=MAX_LEN):
     """Sequences: [{'ids': int32[], 'segs': [(start, length, row)], 'imports': [(start, key)], 'sources': {key:
     producer document}, 'task', 'round'}]; calls of one invocation whose prompt extends the previous call's full text,
     with the same imported native state at the same positions (``row['imports']``), share a sequence. ``sources``: the
     pass-through producer documents of the imports (``lower_rollout_turns.write_sources``)."""
     chains = []
+    preserve_decision_passthrough = decision_passthrough_enabled()
     for episode in episodes:
         by_invocation = collections.defaultdict(list)
         for row in episode['rows']:
@@ -95,6 +114,8 @@ def chains_of(episodes, max_len=MAX_LEN):
             current = None
             for row in rows:
                 ids, sample = row['prompt'], row['sample']
+                imports = [tuple(i) for i in row.get('imports') or ()]
+                sources = _chain_sources(row)
                 decisions = row_decisions(row)
                 if decisions:
                     # a decision readout is one choice over its option set: a chain of its own (``decision_backward``);
@@ -102,18 +123,22 @@ def chains_of(episodes, max_len=MAX_LEN):
                     if current is not None:
                         chains.append(current)
                     current = None
+                    dec_imports = list(imports) if preserve_decision_passthrough else []
+                    dec_sources = dict(sources) if preserve_decision_passthrough else {}
                     for step, decision in enumerate(decisions):
-                        chains.append({'ids': np.concatenate([ids, sample]), 'segs': [(len(ids), len(sample), row)],
-                                       'imports': [], 'sources': {}, 'task': episode['task_id'],
-                                       'round': episode['round'], 'decision': decision,
-                                       **({'decision_step': step} if step else {})})
+                        chain = {'ids': np.concatenate([ids, sample]), 'segs': [(len(ids), len(sample), row)],
+                                 'imports': list(dec_imports), 'sources': dict(dec_sources),
+                                 'task': episode['task_id'], 'round': episode['round'], 'decision': decision,
+                                 **({'decision_step': step} if step else {})}
+                        if preserve_decision_passthrough and isinstance(row.get('producer_docs'), dict) and row['producer_docs']:
+                            chain['producer_docs'] = dict(row['producer_docs'])
+                        chains.append(chain)
                     continue
                 if len(ids) + len(sample) > max_len:
                     if current is not None:
                         chains.append(current)
                     current = None
                     continue
-                imports = [tuple(i) for i in row.get('imports') or ()]
                 if current is not None:
                     full = current['ids']
                     if (len(ids) >= len(full) and np.array_equal(ids[:len(full)], full)
@@ -121,11 +146,11 @@ def chains_of(episodes, max_len=MAX_LEN):
                         current['ids'] = np.concatenate([ids, sample])
                         current['segs'].append((len(ids), len(sample), row))
                         current['imports'] = imports
-                        current['sources'].update(row.get('sources') or {})
+                        current['sources'].update(sources)
                         continue
                     chains.append(current)
                 current = {'ids': np.concatenate([ids, sample]), 'segs': [(len(ids), len(sample), row)],
-                           'imports': imports, 'sources': dict(row.get('sources') or {}),
+                           'imports': imports, 'sources': dict(sources),
                            'task': episode['task_id'], 'round': episode['round']}
             if current is not None:
                 chains.append(current)
@@ -527,7 +552,7 @@ def row_tensors(row, device, starts=None):
 
 def source_tokens(chain):
     """Tokens of the pass-through producer documents a chain's imports add to its forward."""
-    sources = chain.get('sources') or {}
+    sources = _chain_sources(chain)
     return sum(len(sources[key]['ids']) for key in {key for _, key in chain.get('imports') or ()} if key in sources)
 
 
@@ -541,7 +566,7 @@ def row_inputs(row, device, passthrough=True, fixed=None, starts=None):
         raise ValueError('a chain that imports Neuralese state is never a continuation of a shared prefix')
     ids, positions, targets, weights, lengths = row_tensors(row, device, starts)
     offsets = np.cumsum([0] + lengths[:-1])
-    plan = lfm3_fast_train.passthrough_plan([(int(o), chain.get('imports') or (), chain.get('sources'))
+    plan = lfm3_fast_train.passthrough_plan([(int(o), chain.get('imports') or (), _chain_sources(chain))
                                              for o, chain in zip(offsets, row)], len(ids), frozen_all=not passthrough)
     if plan['fixed'] and fixed is None:
         raise ValueError(f'{len(plan["fixed"])} imports without a producer document and no stored-state reader')
@@ -647,8 +672,6 @@ def mark_decision_objective(chains, on=True, reasoning=True):
     count = 0
     for chain in chains:
         if chain.get('decision') is not None:
-            if on and chain.get('imports'):
-                raise ValueError('a decision chain with imported Neuralese state trains in the native-graph trainer')
             chain['decision_objective'] = bool(on)
             span = chain['decision'].get('reasoning_span')
             chain['decision_reasoning'] = int(span[1] - span[0]) if on and reasoning and span is not None else 0
@@ -701,23 +724,30 @@ def decision_reasoning_span(chain):
 def decision_tokens(chain, single_pass=None):
     prompt, options, _ = decision_parts(chain)
     seqs = options + [a for alts in decision_alternatives(chain) for a in alts]
+    has_imports = decision_passthrough_enabled() and bool(chain.get('imports'))
     use_single = (os.environ.get('NATLANG_SFT_SINGLE_PASS_DECISION', '1') != '0'
                   if single_pass is None else bool(single_pass))
-    if use_single and len(prompt) > 0 and all(len(ids) == 1 for ids in seqs):
+    if use_single and not has_imports and len(prompt) > 0 and all(len(ids) == 1 for ids in seqs):
         return len(prompt)
-    return sum(len(prompt) + len(ids) for ids in seqs)
+    return sum(len(prompt) + len(ids) for ids in seqs) + (source_tokens(chain) if has_imports else 0)
 
 
 def decision_backward(model, forward, chains, denominator, pack_tokens, activation_gb, fast=True, mark=None,
                       backward=True, student_top_p=1., *, margin_weight=0.0, margin_target=2.0, brier_weight=0.0,
-                      hidden_distill_weight=0.0, single_pass=None, soft_margin_mode='scale_by_gap'):
+                      hidden_distill_weight=0.0, single_pass=None, soft_margin_mode='scale_by_gap',
+                      passthrough=True, fixed=None):
     """Forward and backward of the decision objective over ``chains`` (decision chains), the loss
     sum(DECISION_MASS * objective + reasoning NLL) / ``denominator``. Every option is its prompt followed by its closed
     continuation; a decision's options (and, on the fast path, several decisions up to ``pack_tokens``) run as packed
     documents of one forward, so its option scores share one graph. When all options (and alternatives) of a decision
-    are single tokens, the prompt runs ONCE and all option log-probabilities are gathered at position ``len(prompt) - 1``
-    (exact same scores and gradients as K packed copies; ``NATLANG_SFT_SINGLE_PASS_DECISION=0`` opts out). Scores use
-    the full softmax, as the readout does.
+    are single tokens (and the chain carries no imported Neuralese state), the prompt runs ONCE and all option
+    log-probabilities are gathered at position ``len(prompt) - 1`` (exact same scores and gradients as K packed copies;
+    ``NATLANG_SFT_SINGLE_PASS_DECISION=0`` opts out). When a decision chain carries ``imports`` and producer documents
+    (``sources`` / ``producer_docs``) and ``NATLANG_SFT_DECISION_PASSTHROUGH != '0'``, single-pass is disabled for that
+    chain and the producer documents + ``lfm3_fast_train.passthrough_tensors`` are forwarded through
+    ``forward(model, ids, lengths, imports)`` so gradients from ``decision_loss`` flow through the Neuralese span back
+    into the emitting producer (matching ``grpo.py::decision_inputs``; ``passthrough=False`` detaches imported spans).
+    Scores use the full softmax, as the readout does.
     A reasoned readout's chain (``decision_reasoning`` > 0, ``mark_decision_objective``) also takes the token NLL of
     its reasoning span (under ``student_top_p`` nucleus NLL when < 1 on the fast path, matching ``targets_nll``).
     When ``hidden_distill_weight > 0`` and a chain carries ``decision['teacher_hidden']``, adds
@@ -729,6 +759,7 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
     )
     use_single = (os.environ.get('NATLANG_SFT_SINGLE_PASS_DECISION', '1') != '0'
                   if single_pass is None else bool(single_pass))
+    use_dec_passthrough = decision_passthrough_enabled()
     mark = mark or (lambda name, since: time.time())
     device = model.lm_head.weight.device
     total, computed = 0., 0
@@ -764,11 +795,16 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
         # on its first option's document, then each option's continuation)
         documents, local, targets, spans, span_is_reasoning = [], [], [], [], []
         decision_doc_pos: list[tuple[int, int]] = []  # (doc_index, prompt_last_pos) per decision in group
-        for (prompt, _, _), options, span in zip(parts, sequences, reasoning):
+        plan_parts = []
+        doc_offset = 0
+        for chain, (prompt, _, _), options, span in zip(group, parts, sequences, reasoning):
             if span is not None and span[1] > len(prompt):
                 raise ValueError('a decision reasoning span lies in its prompt')
+            chain_imports = [tuple(i) for i in (chain.get('imports') or ())] if use_dec_passthrough else []
+            chain_sources = _chain_sources(chain) if chain_imports else {}
+            chain_use_single = use_single and not chain_imports
             decision_doc_pos.append((len(documents), len(prompt) - 1))
-            if use_single and len(prompt) > 0 and all(len(ids) == 1 for ids in options):
+            if chain_use_single and len(prompt) > 0 and all(len(ids) == 1 for ids in options):
                 at_rows, at_ids = [], []
                 if span is not None:
                     at_rows.append(np.arange(span[0] - 1, span[1] - 1))
@@ -781,6 +817,7 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                     spans.append(1)
                     span_is_reasoning.append(False)
                 documents.append(prompt)
+                doc_offset += len(prompt)
                 local.append(np.concatenate(at_rows))
                 targets.append(np.concatenate(at_ids))
                 continue
@@ -795,16 +832,32 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                 at_ids.append(ids)
                 spans.append(len(ids))
                 span_is_reasoning.append(False)
-                documents.append(np.concatenate([prompt, ids]))
+                doc = np.concatenate([prompt, ids])
+                if chain_imports:
+                    plan_parts.append((doc_offset, chain_imports, chain_sources))
+                documents.append(doc)
+                doc_offset += len(doc)
                 local.append(np.concatenate(at_rows))
                 targets.append(np.concatenate(at_ids))
         need_hidden = hidden_distill_weight > 0.0 and any(th is not None for th in teacher_hiddens)
         last_hidden_states: list[torch.Tensor | None] = [None] * len(group)
         if fast:
             ids = torch.from_numpy(np.concatenate(documents)).to(device)
+            lengths = [len(d) for d in documents]
+            imports = None
+            if plan_parts:
+                plan = lfm3_fast_train.passthrough_plan(plan_parts, len(ids), frozen_all=not passthrough)
+                if plan['fixed'] and fixed is None:
+                    raise ValueError(f'{len(plan["fixed"])} imports without a producer document and no stored-state reader')
+                if plan['documents']:
+                    ids = torch.cat([ids] + [torch.from_numpy(np.asarray(d, np.int64)).to(device) for d in plan['documents']])
+                    lengths = lengths + [len(d) for d in plan['documents']]
+                stored = fixed(plan['fixed']) if plan['fixed'] else None
+                imports = lfm3_fast_train.passthrough_tensors(plan, device, stored)
             if getattr(model, '_lfm3_fast', None) is not None:
                 set_checkpointing(model, len(ids), activation_gb)
-            h = forward(model, ids, [len(d) for d in documents])
+            h = forward(model, ids, lengths, imports) if imports is not None else forward(model, ids, lengths)
+            group_computed = int(len(ids))
             offsets = np.cumsum([0] + [len(d) for d in documents[:-1]])
             if need_hidden:
                 for idx, (doc_idx, pos_in_doc) in enumerate(decision_doc_pos):
@@ -819,6 +872,8 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
             else:
                 nll = token_nll(model, h, pos_t, tgt_t)
         else:                        # the stock path: one document per forward
+            if plan_parts:
+                raise ValueError('imported Neuralese state in decision_backward needs the fast path (lfm3_fast_train)')
             doc_nlls = []
             doc_to_decision = {doc_idx: (idx, pos_in_doc) for idx, (doc_idx, pos_in_doc) in enumerate(decision_doc_pos)}
             for doc_idx, (d, r, c) in enumerate(zip(documents, local, targets)):
@@ -829,6 +884,7 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                         last_hidden_states[dec_idx] = doc_h[int(pos_in_doc)]
                 doc_nlls.append(token_nll(model, doc_h, torch.from_numpy(r).to(device), torch.from_numpy(c).to(device)))
             nll = torch.cat(doc_nlls)
+            group_computed = sum(len(d) for d in documents)
         sums = -torch.stack([part.sum() for part in nll.split(spans)])
         t = mark('decision_forward', t)
         loss, at = sums.new_zeros((), dtype=torch.float32), 0
@@ -861,7 +917,7 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
             (loss / denominator).backward()
             mark('decision_backward', t)
         total += float(loss.detach())
-        computed += sum(len(d) for d in documents)
+        computed += group_computed
     return total, computed, report
 
 
@@ -1273,7 +1329,7 @@ def resumed_ambient_mode(args, wanted):
     return saved
 
 
-def decision_validation(model, forward, val_sets, pack_tokens=0, activation_gb=0.):
+def decision_validation(model, forward, val_sets, pack_tokens=0, activation_gb=0., passthrough=True):
     """Per validation set with decision chains: the mean decision log score and the share of decisions whose top
     option is the target (``decision_backward`` without backward)."""
     record = {}
@@ -1282,7 +1338,7 @@ def decision_validation(model, forward, val_sets, pack_tokens=0, activation_gb=0
             decided = [chain for chain in chains if chain.get('decision') is not None]
             if decided:
                 _, _, report = decision_backward(model, forward, decided, 1., pack_tokens, activation_gb,
-                                                 backward=False)
+                                                 backward=False, passthrough=passthrough)
                 record[f'val_decision_ce:{name}'] = report['ce'] / report['decisions']
                 record[f'val_decision_accuracy:{name}'] = report['correct'] / report['decisions']
     return record
@@ -1519,7 +1575,8 @@ def train(args):
     if val_sets and start_step == 0:
         model.eval()
         record = {'step': 0, **{f'val_loss:{name}': validation_loss(model, forward, c, pack_tokens, student_top_p) for name, c in val_sets.items()},
-                  **decision_validation(model, forward, val_sets, pack_tokens, args.activation_gb)}
+                  **decision_validation(model, forward, val_sets, pack_tokens, args.activation_gb,
+                                        passthrough=not args.no_neuralese_passthrough)}
         model.train()
         print(json.dumps(record), flush=True)
         log.write(json.dumps(record) + '\n')
@@ -1632,6 +1689,7 @@ def train(args):
                 decided = decision_backward(
                     model, forward, step_decisions, denominator, cur_pack_tokens, cur_act_gib,
                     mark=mark, student_top_p=student_top_p,
+                    passthrough=not args.no_neuralese_passthrough,
                     margin_weight=getattr(args, 'decision_margin_weight', 0.25),
                     margin_target=getattr(args, 'decision_margin_target', 2.0),
                     brier_weight=getattr(args, 'decision_brier_weight', 0.10),
@@ -1749,7 +1807,8 @@ def train(args):
         if val_sets and (completed_step % args.val_every == 0 or completed_step == len(steps)):
             model.eval()
             record.update({f'val_loss:{name}': validation_loss(model, forward, c, oom_plan.pack_tokens, student_top_p) for name, c in val_sets.items()})
-            record.update(decision_validation(model, forward, val_sets, oom_plan.pack_tokens, oom_plan.activation_gib))
+            record.update(decision_validation(model, forward, val_sets, oom_plan.pack_tokens, oom_plan.activation_gib,
+                                              passthrough=not args.no_neuralese_passthrough))
             model.train()
             if args.keep_best_val:
                 current = record[f'val_loss:{args.keep_best_val}']

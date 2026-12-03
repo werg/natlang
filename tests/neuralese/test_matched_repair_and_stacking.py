@@ -2186,6 +2186,7 @@ def test_exact_decision_scoring_and_native_state_prefix_replay_and_admission_cou
         'decision_scoring': 1,
         'skipped_unaligned': 1,
         'skipped_missing_endpoint': 1,
+        'skipped_missing_decision_scores': 0,
     }
 
     # Enable BOTH decision + native-state replay: all 3 aligned modes counted separately!
@@ -2205,6 +2206,7 @@ def test_exact_decision_scoring_and_native_state_prefix_replay_and_admission_cou
         'decision_scoring': 1,
         'skipped_unaligned': 1,
         'skipped_missing_endpoint': 0,
+        'skipped_missing_decision_scores': 0,
     }
 
 
@@ -2295,5 +2297,311 @@ def test_contrastive_divergence_weighted_kb_pairs_and_same_site_hard_negatives(t
     assert priv_a1['failed_target']['content'] == 'status: allow region: us-east'
     assert priv_a1['divergence_token_indices'] == [2]
     assert priv_a1['contrastive_lessons']['null_no_lesson'] == ''
+
+
+def test_self_lesson_zero_target_leak_and_cross_document_transfer_pairing(tmp_path: Path):
+    """Fix 3A:
+    1. By default (include_repair_action=False), self-row kb_experience_text omits verbatim 'Verified repair action:'
+       so it contains ONLY the failed pitfall + abstract Inkling rationale (zero target answer leakage!).
+    2. pair_cross_document_transfer_rows pairs verified Document A (WITH its concrete repair strategy) onto strictly
+       task_id-disjoint and source_groups-disjoint Document B at the same site/family, emitting kb-transfer-rows.jsonl.
+    3. --include-repair-action-in-self-lesson cleanly opts back into legacy self-row action inclusion.
+    """
+    shared_hdr = 'You are inside this call: patch_schema(cfg: string): boolean\nInstructions:\nValidate timeout.'
+
+    def _fail(tid: str, fam: str, sgs: list[str], hdr: str, bad: str) -> dict:
+        return {
+            'task_id': tid,
+            'family': fam,
+            'source_groups': sgs,
+            'split': 'train',
+            'passed': False,
+            'outcome': 'semantic_mismatch',
+            'reward': 0.0,
+            'turns': [{
+                'messages': [
+                    {'role': 'system', 'content': 'Execute call.'},
+                    {'role': 'user', 'content': hdr},
+                ],
+                'tools': [],
+                'target': {'role': 'assistant', 'content': bad},
+            }],
+        }
+
+    # doc_a and doc_b share site & are strictly disjoint -> MUST pair for cross-doc transfer!
+    # doc_a_sib shares source_group 'sg_shared' with doc_a -> MUST NEVER transfer with doc_a!
+    # doc_other_fam is on a different site & family -> MUST NOT pair with doc_a/doc_b!
+    r_a = _fail('doc_a', 'schema', ['sg_shared'], shared_hdr, 'bad_alpha()')
+    r_a_sib = _fail('doc_a_sib', 'schema', ['sg_shared'], shared_hdr, 'bad_alpha_sib()')
+    r_b = _fail('doc_b', 'schema', ['sg_disjoint'], shared_hdr, 'bad_beta()')
+    r_other = _fail('doc_other', 'unrelated', ['sg_other'], 'You are inside this call: other(): boolean', 'bad_other()')
+
+    repair_map = {
+        'doc_a': ('<think>Clamp timeout >= 100ms before save.</think>', 'SECRET_TARGET_ACTION_ALPHA_999'),
+        'doc_a_sib': ('<think>Clamp timeout >= 100ms for sibling.</think>', 'SECRET_TARGET_ACTION_SIB_888'),
+        'doc_b': ('<think>Enforce positive timeout bound.</think>', 'SECRET_TARGET_ACTION_BETA_777'),
+        'doc_other': ('<think>Use default fallback.</think>', 'SECRET_TARGET_ACTION_OTHER_666'),
+    }
+
+    def _local(fork: mrf.ForkPoint, *, seed: int, kb_lesson=None, injected_repair_turn=None) -> mrf.ArmOutcome:
+        if injected_repair_turn is not None:
+            return mrf.ArmOutcome(arm='escalate_inkling', oracle_reward=1.0, passed=True, tokens=50, latency_ms=20.0)
+        return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=50, latency_ms=20.0)
+
+    def _ink(fork: mrf.ForkPoint, *, seed: int) -> dict:
+        rat, act = repair_map[fork.task_id]
+        return {
+            'target': {'role': 'assistant', 'content': f'{rat}{act}'},
+            'prompt_tokens': 20,
+            'completion_tokens': 15,
+            'latency_ms': 10.0,
+        }
+
+    out_default = tmp_path / 'no-leak-default'
+    summary = mrf.run_matched_repair_pipeline(
+        [r_a, r_a_sib, r_b, r_other],
+        out_default,
+        local_runner=_local,
+        inkling_repair_runner=_ink,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+    )
+    assert summary['include_repair_action_in_self_lesson'] is False
+    assert summary['privileged_kb_rows'] == 4
+    assert summary['kb_transfer_rows'] == 3  # doc_a<-doc_b, doc_a_sib<-doc_b, doc_b<-doc_a (doc_other has no disjoint same-site/family peer)
+
+    # 1. Self-rows MUST NOT leak their own verbatim target repair action!
+    priv_rows = [json.loads(ln) for ln in (out_default / 'privileged-kb-rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    for row in priv_rows:
+        tid = row['task_id']
+        _rat, secret_target = repair_map[tid]
+        kb_txt = row['kb_experience_text']
+        assert 'Failed attempt pitfall:' in kb_txt
+        assert 'Inkling repair rationale:' in kb_txt
+        assert 'Verified repair action:' not in kb_txt
+        assert secret_target not in kb_txt, f'Self-row {tid} leaked verbatim target {secret_target} into kb_experience_text!'
+        assert row['target']['content'] == secret_target
+
+    # 2. Cross-document transfer rows carry donor's concrete repair action & strict task_id/source_groups disjointness!
+    t_rows = [json.loads(ln) for ln in (out_default / 'kb-transfer-rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(t_rows) == 3
+    by_target = {r['task_id']: r for r in t_rows}
+    assert set(by_target.keys()) == {'doc_a', 'doc_a_sib', 'doc_b'}
+    for target_tid, trow in by_target.items():
+        donor_tid = trow['transfer_source_task_id']
+        assert donor_tid != target_tid
+        assert not (set(trow['source_groups']) & set(trow['transfer_source_groups']))
+        assert trow['schema'] == mrf.KB_TRANSFER_SCHEMA
+        assert trow['transfer_match_kind'] == 'same_site'
+        assert trow['lesson_source_task_id'] == donor_tid
+        # Donor's concrete repair strategy IS included, while target's own secret answer is NOT in kb_experience_text!
+        _, donor_act = repair_map[donor_tid]
+        _, target_act = repair_map[target_tid]
+        assert f'Verified repair action: {donor_act}' in trow['kb_experience_text']
+        assert target_act not in trow['kb_experience_text']
+    # Specifically, doc_a and doc_a_sib share sg_shared so neither can donate to the other — both MUST receive doc_b!
+    assert by_target['doc_a']['transfer_source_task_id'] == 'doc_b'
+    assert by_target['doc_a_sib']['transfer_source_task_id'] == 'doc_b'
+    assert by_target['doc_b']['transfer_source_task_id'] in ('doc_a', 'doc_a_sib')
+
+    # 3. Opt-out include_repair_action_in_self_lesson=True (and CLI flag) restores self-row action text
+    out_opt = tmp_path / 'self-action-optout'
+    sum_opt = mrf.run_matched_repair_pipeline(
+        [r_a],
+        out_opt,
+        local_runner=_local,
+        inkling_repair_runner=_ink,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        include_repair_action_in_self_lesson=True,
+    )
+    assert sum_opt['include_repair_action_in_self_lesson'] is True
+    priv_opt = json.loads((out_opt / 'privileged-kb-rows.jsonl').read_text(encoding='utf-8').splitlines()[0])
+    assert 'Verified repair action: SECRET_TARGET_ACTION_ALPHA_999' in priv_opt['kb_experience_text']
+
+    ns_default = mrf.parse_args(['--failed-rollouts', str(out_default / 'repair-episodes.jsonl'), '--out', str(tmp_path / 'cli1')])
+    ns_opt = mrf.parse_args([
+        '--failed-rollouts', str(out_default / 'repair-episodes.jsonl'), '--out', str(tmp_path / 'cli2'),
+        '--include-repair-action-in-self-lesson', '--allow-synthetic-decision-scores',
+    ])
+    assert ns_default.include_repair_action_in_self_lesson is False
+    assert ns_default.allow_synthetic_decision_scores is False
+    assert ns_opt.include_repair_action_in_self_lesson is True
+    assert ns_opt.allow_synthetic_decision_scores is True
+
+
+def test_missing_decision_scores_fail_closed_and_synthetic_opt_in_marks_provenance(tmp_path: Path):
+    """Fix 3B:
+    1. _extract_archived_decision_replay returns score_provenance='archived_exact' when real scores exist,
+       'missing_scores' with log_probs=None by default when scores are absent (NEVER fabricating [0, -20]!),
+       and 'synthetic_label_only' only when allow_synthetic_decision_scores=True.
+    2. ForkReplayProxy fails closed on /v1/natlang/score when prefix archived decision lacks real scores,
+       and stamps score_provenance transparently on both exact and synthetic opt-in replays.
+    3. run_matched_repair_pipeline fails closed into admission_by_replay_mode['skipped_missing_decision_scores']
+       by default and marks score_provenance='synthetic_label_only' transparently across receipts when opted in.
+    """
+    import urllib.request
+    from natlang_neuralese.data.decision_graph import DECISION_SYSTEM_PROMPT, decision_prompt
+
+    dec_msgs = [
+        {'role': 'system', 'content': DECISION_SYSTEM_PROMPT},
+        {'role': 'user', 'content': 'Decide policy.'},
+        {'role': 'user', 'content': decision_prompt(['"allow"', '"block"'])},
+    ]
+    turn_exact = {
+        'messages': dec_msgs,
+        'tools': [],
+        'target': {'role': 'assistant', 'content': '"block"'},
+        'decision': {'options': ['"allow"', '"block"'], 'log_probs': [-1.8, -0.2], 'chosen_index': 1, 'scored': True},
+    }
+    turn_missing = {
+        'messages': dec_msgs,
+        'tools': [],
+        'target': {'role': 'assistant', 'content': '"block"'},
+        'decision': {'options': ['"allow"', '"block"'], 'chosen_index': 1, 'scored': True},
+    }
+
+    # 1. _extract_archived_decision_replay provenance separation
+    ex = mrf._extract_archived_decision_replay(turn_exact)
+    assert ex is not None
+    assert ex['score_provenance'] == 'archived_exact'
+    assert ex['log_probs'] == pytest.approx([-1.8, -0.2])
+
+    miss = mrf._extract_archived_decision_replay(turn_missing)
+    assert miss is not None
+    assert miss['score_provenance'] == 'missing_scores'
+    assert miss['log_probs'] is None
+
+    synth = mrf._extract_archived_decision_replay(turn_missing, allow_synthetic_decision_scores=True)
+    assert synth is not None
+    assert synth['score_provenance'] == 'synthetic_label_only'
+    assert synth['log_probs'] == pytest.approx([-20.0, 0.0])
+
+    # 2. ForkReplayProxy fails closed on missing scores by default; succeeds with synthetic_label_only when opted in
+    fork_missing = mrf.ForkPoint(
+        task_id='t_miss_dec',
+        family='routing',
+        source_groups=('grp_m',),
+        source_ids=(),
+        episode_key='ep_m',
+        fork_turn_index=1,
+        fork_reason='final_turn',
+        prefix_turns=[turn_missing],
+        fork_messages=[{'role': 'system', 'content': 'Root'}, {'role': 'user', 'content': 'Continue'}],
+        fork_tools=[],
+        failed_turn={'messages': [{'role': 'system', 'content': 'Root'}, {'role': 'user', 'content': 'Continue'}],
+                     'target': {'role': 'assistant', 'content': 'wrong'}},
+        failed_tail_turns=[],
+        failed_outcome='semantic_mismatch',
+        failed_error='wrong',
+        seed=9,
+        header='Continue',
+        site='site_m',
+        scope='group:routing',
+        replay_mode='requires_decision_scoring',
+    )
+
+    def _fake_lfm(_payload):
+        return {'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}]}
+
+    with mrf.ForkReplayProxy(fork_missing, arm='continue_local', lfm_chat_fn=_fake_lfm, enable_decision_replay=True) as p_strict:
+        req = urllib.request.Request(
+            f'{p_strict.base_url}/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': dec_msgs, 'continuations': ['"allow"', '"block"']}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            body = json.loads(r.read().decode('utf-8'))
+        assert 'error' in body['results'][0]
+        assert body['results'][0]['score_provenance'] == 'missing_scores'
+        assert p_strict.missing_decision_scores is True
+        assert p_strict.prefix_replay_mismatch is True
+        assert p_strict.prefix_replay_mismatches[0]['reason'] == 'missing_decision_scores'
+
+    with mrf.ForkReplayProxy(
+        fork_missing, arm='continue_local', lfm_chat_fn=_fake_lfm,
+        enable_decision_replay=True, allow_synthetic_decision_scores=True,
+    ) as p_opt:
+        req = urllib.request.Request(
+            f'{p_opt.base_url}/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': dec_msgs, 'continuations': ['"allow"', '"block"']}]}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            body = json.loads(r.read().decode('utf-8'))
+        assert body['results'][0]['log_probs'] == pytest.approx([-20.0, 0.0])
+        assert body['results'][0]['score_provenance'] == 'synthetic_label_only'
+        assert p_opt.missing_decision_scores is False
+        assert p_opt.prefix_replay_mismatch is False
+        assert p_opt.decision_replays[0]['score_provenance'] == 'synthetic_label_only'
+
+    # 3. run_matched_repair_pipeline fails closed into skipped_missing_decision_scores by default
+    r_exact = copy.deepcopy(_make_failed_rollout('t_dec_exact', 'routing', ['g_ex']))
+    r_exact['turns'][0] = copy.deepcopy(turn_exact)
+    r_miss = copy.deepcopy(_make_failed_rollout('t_dec_missing', 'routing', ['g_ms']))
+    r_miss['turns'][0] = copy.deepcopy(turn_missing)
+
+    def _local_pass_on_repair(fork, *, seed, kb_lesson=None, injected_repair_turn=None):
+        if injected_repair_turn is not None:
+            return mrf.ArmOutcome(arm='escalate_inkling', oracle_reward=1.0, passed=True, tokens=40, latency_ms=20.0)
+        return mrf.ArmOutcome(arm='continue_local', oracle_reward=0.0, passed=False, tokens=40, latency_ms=20.0)
+
+    def _ink_fix(fork, *, seed):
+        return {'target': {'role': 'assistant', 'content': '<think>Fix route.</think>fixed'}, 'prompt_tokens': 10, 'completion_tokens': 5, 'latency_ms': 10.0}
+
+    sum_strict = mrf.run_matched_repair_pipeline(
+        [r_exact, r_miss],
+        tmp_path / 'dec-strict',
+        local_runner=_local_pass_on_repair,
+        inkling_repair_runner=_ink_fix,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        enable_decision_replay=True,
+    )
+    assert sum_strict['allow_synthetic_decision_scores'] is False
+    assert sum_strict['skipped_missing_decision_scores'] == 1
+    assert sum_strict['admission_by_replay_mode']['decision_scoring'] == 1
+    assert sum_strict['admission_by_replay_mode']['skipped_missing_decision_scores'] == 1
+    assert sum_strict['decision_score_provenance_counts'] == {
+        'archived_exact': 1,
+        'synthetic_label_only': 0,
+        'missing_scores': 1,
+    }
+    routing_strict = [json.loads(ln) for ln in (tmp_path / 'dec-strict' / 'routing-decision-rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert [r['task_id'] for r in routing_strict] == ['t_dec_exact']
+    assert routing_strict[0]['score_provenance'] == 'archived_exact'
+
+    # Opt-in allow_synthetic_decision_scores=True admits t_dec_missing AND transparently marks synthetic_label_only in receipts!
+    sum_opt = mrf.run_matched_repair_pipeline(
+        [r_exact, r_miss],
+        tmp_path / 'dec-optin',
+        local_runner=_local_pass_on_repair,
+        inkling_repair_runner=_ink_fix,
+        unsafe_skip_held_check=True,
+        enrich_from_default_pools=False,
+        enable_decision_replay=True,
+        allow_synthetic_decision_scores=True,
+    )
+    assert sum_opt['allow_synthetic_decision_scores'] is True
+    assert sum_opt['skipped_missing_decision_scores'] == 0
+    assert sum_opt['admission_by_replay_mode']['decision_scoring'] == 2
+    assert sum_opt['admission_by_replay_mode']['skipped_missing_decision_scores'] == 0
+    assert sum_opt['decision_score_provenance_counts'] == {
+        'archived_exact': 1,
+        'synthetic_label_only': 1,
+        'missing_scores': 0,
+    }
+    routing_opt = {
+        r['task_id']: r for r in (json.loads(ln) for ln in (tmp_path / 'dec-optin' / 'routing-decision-rows.jsonl').read_text(encoding='utf-8').splitlines())
+    }
+    assert routing_opt['t_dec_exact']['score_provenance'] == 'archived_exact'
+    assert routing_opt['t_dec_missing']['score_provenance'] == 'synthetic_label_only'
+    priv_opt = {
+        r['task_id']: r for r in (json.loads(ln) for ln in (tmp_path / 'dec-optin' / 'privileged-kb-rows.jsonl').read_text(encoding='utf-8').splitlines())
+    }
+    assert priv_opt['t_dec_missing']['counterfactual']['score_provenance'] == 'synthetic_label_only'
+
 
 
