@@ -253,14 +253,297 @@ export function buildJitSupportTraceSummary(input: JitSupportTraceInput): string
   return joined.length <= maxChars ? joined : compactText(joined, maxChars);
 }
 
+export const DURABLE_SUPPORT_SCHEMA_VERSION = 1 as const;
+
+export type EvidenceSource =
+  | 'postcondition'
+  | 'oracle_verified'
+  | 'human_correction'
+  | 'matched_repair';
+
+export type VerificationOutcome = 'passed' | 'repaired' | 'failed_negative';
+
+export interface DurableSupportRecord {
+  schema_version: typeof DURABLE_SUPPORT_SCHEMA_VERSION;
+  record_id?: string;
+  trace_id?: string;
+  site_id: string;
+  header_hash: string;
+  model_identity: string;
+  evidence_source: EvidenceSource;
+  query_text: string;
+  verified_result: string;
+  lesson_text: string;
+  verification_outcome: VerificationOutcome;
+  task_id?: string;
+  source_group?: string;
+  rule_id?: string;
+  revision?: number;
+  scope?: string;
+  timestamp: string;
+}
+
+export interface PendingCallTraceRecord {
+  schema_version: typeof DURABLE_SUPPORT_SCHEMA_VERSION;
+  trace_id: string;
+  site_id: string;
+  name?: string;
+  header_hash: string;
+  model_identity: string;
+  query_text: string;
+  default_summary: string;
+  outcome: string;
+  detail?: string;
+  task_id?: string;
+  source_group?: string;
+  timestamp: string;
+}
+
+export interface DurableSupportQuery {
+  siteId: string;
+  modelIdentity?: string;
+  headerHash?: string;
+  excludeTaskIds?: readonly string[];
+  excludeSourceGroups?: readonly string[];
+  limit?: number;
+}
+
+export interface DelayedOutcomeInput {
+  verified: boolean;
+  verificationOutcome?: VerificationOutcome;
+  evidenceSource?: EvidenceSource;
+  lessonText?: string;
+  verifiedResult?: string;
+  taskId?: string;
+  sourceGroup?: string;
+  ruleId?: string;
+  revision?: number;
+  scope?: string;
+  modelIdentity?: string;
+  pushToKb?: boolean;
+}
+
+export interface RecordVerifiedSupportOptions {
+  headerHash?: string;
+  modelIdentity?: string;
+  evidenceSource?: EvidenceSource;
+  queryText?: string;
+  verifiedResult?: string;
+  verificationOutcome?: VerificationOutcome;
+  taskId?: string;
+  sourceGroup?: string;
+  ruleId?: string;
+  revision?: number;
+  scope?: string;
+  traceId?: string;
+  pushToKb?: boolean;
+}
+
+export interface DomainRuleRevisionInput {
+  siteId: string;
+  ruleId: string;
+  revision?: number;
+  lessonText: string;
+  verifiedResult?: string;
+  queryText?: string;
+  headerHash?: string;
+  modelIdentity?: string;
+  evidenceSource?: EvidenceSource;
+  verificationOutcome?: VerificationOutcome;
+  taskId?: string;
+  sourceGroup?: string;
+  scope?: string;
+  pushToKb?: boolean;
+}
+
+export interface RecordRemoteSupportResult {
+  ok: boolean;
+  admitted?: boolean;
+  kbWritten?: boolean;
+  retracted?: boolean;
+  superseded?: boolean;
+  recordId?: string | null;
+  ruleId?: string | null;
+  revision?: number | null;
+  kbGeneration?: string | number | null;
+  kbReloadCount?: number | null;
+}
+
 /**
- * Bounded per-runtime / per-site ring buffer of recent verified same-site trace summaries and recent error context.
+ * Durable cross-session store interface for verified JIT support records, versioned domain rules,
+ * and pending call traces awaiting delayed post-execution verification.
+ *
+ * Portable interface: `MemoryDurableJitSupportStore` runs anywhere; `FileDurableJitSupportStore`
+ * (`runtime/jit-support-store-node.ts`) provides atomic file-backed JSONL persistence on Node.
+ */
+export interface DurableJitSupportStore {
+  append(record: DurableSupportRecord): void;
+  loadVerified(query: DurableSupportQuery): DurableSupportRecord[];
+  allRecords?(): DurableSupportRecord[];
+  recordPendingTrace?(trace: PendingCallTraceRecord): void;
+  getPendingTrace?(traceId: string): PendingCallTraceRecord | undefined;
+  resolveRuleRevision?(siteId: string, ruleId: string, modelIdentity?: string): DurableSupportRecord | undefined;
+}
+
+const VALID_EVIDENCE_SOURCES = new Set<string>([
+  'postcondition',
+  'oracle_verified',
+  'human_correction',
+  'matched_repair',
+]);
+
+const VALID_VERIFICATION_OUTCOMES = new Set<string>([
+  'passed',
+  'repaired',
+  'failed_negative',
+]);
+
+export function isValidDurableSupportRecord(raw: unknown): raw is DurableSupportRecord {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Record<string, unknown>;
+  if (r.schema_version !== DURABLE_SUPPORT_SCHEMA_VERSION) return false;
+  if (typeof r.site_id !== 'string' || !r.site_id.trim()) return false;
+  if (typeof r.header_hash !== 'string') return false;
+  if (typeof r.model_identity !== 'string') return false;
+  if (typeof r.evidence_source !== 'string' || !VALID_EVIDENCE_SOURCES.has(r.evidence_source)) return false;
+  if (typeof r.verification_outcome !== 'string' || !VALID_VERIFICATION_OUTCOMES.has(r.verification_outcome)) return false;
+  if (typeof r.query_text !== 'string') return false;
+  if (typeof r.verified_result !== 'string' || typeof r.lesson_text !== 'string') return false;
+  if (typeof r.timestamp !== 'string' || !r.timestamp) return false;
+  if (r.revision !== undefined && (typeof r.revision !== 'number' || !Number.isFinite(r.revision))) return false;
+  return true;
+}
+
+/**
+ * Resolve active verified support records from a raw append-only log:
+ * 1. Filters by `site_id` (or wildcard `'*'`), `model_identity`, and optional `header_hash`.
+ * 2. Collapses versioned `rule_id` groups to the highest `revision` (ties broken by log order),
+ *    so a revised or retracted rule cleanly supersedes all older revisions.
+ * 3. Rejects any `failed_negative` records so failed/unverified calls never enter positive support.
+ * 4. Excludes records matching `excludeTaskIds` or `excludeSourceGroups` to prevent task/sibling leakage.
+ * 5. Deduplicates identical support text keeping the most recent entry and caps to `limit`.
+ */
+export function selectActiveVerifiedSupportRecords(
+  records: readonly DurableSupportRecord[],
+  query: DurableSupportQuery,
+): DurableSupportRecord[] {
+  const excludedTasks = new Set((query.excludeTaskIds ?? []).filter(Boolean));
+  const excludedGroups = new Set((query.excludeSourceGroups ?? []).filter(Boolean));
+
+  const matched: Array<{ idx: number; rec: DurableSupportRecord }> = [];
+  for (let idx = 0; idx < records.length; idx += 1) {
+    const rec = records[idx]!;
+    if (rec.site_id !== query.siteId && rec.site_id !== '*') continue;
+    if (query.modelIdentity && rec.model_identity !== query.modelIdentity) continue;
+    if (query.headerHash && rec.header_hash && rec.header_hash !== query.headerHash) continue;
+    matched.push({ idx, rec });
+  }
+
+  // Resolve latest winning revision per rule_id BEFORE dropping failed_negative,
+  // so a failed_negative retraction at a higher revision cleanly suppresses older revisions.
+  const latestRuleById = new Map<string, { idx: number; rev: number; rec: DurableSupportRecord }>();
+  for (const item of matched) {
+    const ruleId = item.rec.rule_id?.trim();
+    if (!ruleId) continue;
+    const rev = item.rec.revision ?? 0;
+    const prev = latestRuleById.get(ruleId);
+    if (!prev || rev > prev.rev || (rev === prev.rev && item.idx > prev.idx)) {
+      latestRuleById.set(ruleId, { idx: item.idx, rev, rec: item.rec });
+    }
+  }
+
+  const winningRuleIndices = new Set<number>();
+  for (const winner of latestRuleById.values()) {
+    winningRuleIndices.add(winner.idx);
+  }
+
+  const active: DurableSupportRecord[] = [];
+  for (const { idx, rec } of matched) {
+    if (rec.rule_id?.trim() && !winningRuleIndices.has(idx)) continue;
+    if (rec.verification_outcome !== 'passed' && rec.verification_outcome !== 'repaired') continue;
+    if (rec.task_id && excludedTasks.has(rec.task_id)) continue;
+    if (rec.source_group && excludedGroups.has(rec.source_group)) continue;
+    const text = (rec.lesson_text || rec.verified_result).trim();
+    if (!text) continue;
+    active.push(rec);
+  }
+
+  // Deduplicate by effective text keeping newest occurrence.
+  const dedupedReversed: DurableSupportRecord[] = [];
+  const seenText = new Set<string>();
+  for (let i = active.length - 1; i >= 0; i -= 1) {
+    const rec = active[i]!;
+    const text = (rec.lesson_text || rec.verified_result).trim();
+    if (seenText.has(text)) continue;
+    seenText.add(text);
+    dedupedReversed.push(rec);
+  }
+  const deduped = dedupedReversed.reverse();
+  if (query.limit !== undefined) {
+    const cap = Math.max(1, Math.floor(query.limit));
+    return deduped.slice(-cap);
+  }
+  return deduped;
+}
+
+/** Portable in-memory implementation of `DurableJitSupportStore` (for browser/workerd/unit tests). */
+export class MemoryDurableJitSupportStore implements DurableJitSupportStore {
+  private readonly records: DurableSupportRecord[] = [];
+  private readonly pendingTraces = new Map<string, PendingCallTraceRecord>();
+
+  append(record: DurableSupportRecord): void {
+    this.records.push({ ...record });
+  }
+
+  loadVerified(query: DurableSupportQuery): DurableSupportRecord[] {
+    return selectActiveVerifiedSupportRecords(this.records, query);
+  }
+
+  allRecords(): DurableSupportRecord[] {
+    return this.records.map(r => ({ ...r }));
+  }
+
+  recordPendingTrace(trace: PendingCallTraceRecord): void {
+    this.pendingTraces.set(trace.trace_id, { ...trace });
+    while (this.pendingTraces.size > 512) {
+      const oldest = this.pendingTraces.keys().next().value;
+      if (oldest !== undefined) this.pendingTraces.delete(oldest);
+    }
+  }
+
+  getPendingTrace(traceId: string): PendingCallTraceRecord | undefined {
+    const hit = this.pendingTraces.get(traceId);
+    return hit ? { ...hit } : undefined;
+  }
+
+  resolveRuleRevision(siteId: string, ruleId: string, modelIdentity?: string): DurableSupportRecord | undefined {
+    let best: { idx: number; rev: number; rec: DurableSupportRecord } | undefined;
+    for (let idx = 0; idx < this.records.length; idx += 1) {
+      const rec = this.records[idx]!;
+      if (rec.rule_id !== ruleId) continue;
+      if (rec.site_id !== siteId && rec.site_id !== '*') continue;
+      if (modelIdentity && rec.model_identity !== modelIdentity) continue;
+      const rev = rec.revision ?? 0;
+      if (!best || rev > best.rev || (rev === best.rev && idx > best.idx)) {
+        best = { idx, rev, rec };
+      }
+    }
+    return best ? { ...best.rec } : undefined;
+  }
+}
+
+/**
+ * Bounded per-runtime / per-site ring buffer of recent verified same-site trace summaries,
+ * versioned domain rules, pending call traces for delayed outcome attribution, and recent error context.
  */
 export class SiteSupportTraceBuffer {
   private readonly traces = new Map<string, string[]>();
+  private readonly rules = new Map<string, Map<string, { revision: number; summary: string; retracted: boolean; order: number }>>();
   private readonly errors = new Map<string, string>();
+  private readonly pendingTraces = new Map<string, PendingCallTraceRecord>();
   private readonly maxTracesPerSite: number;
   private readonly maxSites: number;
+  private ruleSeq = 0;
 
   constructor(maxTracesPerSite = DEFAULT_MAX_SUPPORT_TRACES, maxSites = DEFAULT_MAX_SITES_IN_BUFFER) {
     this.maxTracesPerSite = Math.max(1, Math.min(8, Math.floor(maxTracesPerSite)));
@@ -268,10 +551,30 @@ export class SiteSupportTraceBuffer {
   }
 
   getTraces(siteId: string, limit?: number): readonly string[] {
-    const existing = this.traces.get(siteId);
-    if (!existing?.length) return [];
     const cap = limit !== undefined ? Math.max(1, Math.min(this.maxTracesPerSite, Math.floor(limit))) : this.maxTracesPerSite;
-    return existing.slice(-cap);
+    const regular = this.traces.get(siteId) ?? [];
+    const activeRules: Array<{ order: number; summary: string }> = [];
+    for (const key of [siteId, '*']) {
+      const siteRules = this.rules.get(key);
+      if (!siteRules) continue;
+      for (const entry of siteRules.values()) {
+        if (!entry.retracted && entry.summary) {
+          activeRules.push({ order: entry.order, summary: entry.summary });
+        }
+      }
+    }
+    activeRules.sort((a, b) => a.order - b.order);
+    const combined = [...regular, ...activeRules.map(r => r.summary)];
+    if (!combined.length) return [];
+    const seen = new Set<string>();
+    const dedupedReversed: string[] = [];
+    for (let i = combined.length - 1; i >= 0; i -= 1) {
+      const text = combined[i]!;
+      if (seen.has(text)) continue;
+      seen.add(text);
+      dedupedReversed.push(text);
+    }
+    return dedupedReversed.reverse().slice(-cap);
   }
 
   recordSuccess(siteId: string, summary: string): void {
@@ -288,6 +591,46 @@ export class SiteSupportTraceBuffer {
       const oldest = this.traces.keys().next().value;
       if (oldest !== undefined) this.traces.delete(oldest);
     }
+  }
+
+  recordRuleSuccess(siteId: string, ruleId: string, revision: number, summary: string): boolean {
+    const clean = summary.trim();
+    if (!clean) return false;
+    let siteRules = this.rules.get(siteId);
+    if (!siteRules) {
+      siteRules = new Map();
+      this.rules.set(siteId, siteRules);
+    }
+    const prev = siteRules.get(ruleId);
+    if (prev && revision < prev.revision) return false;
+    siteRules.set(ruleId, { revision, summary: clean, retracted: false, order: ++this.ruleSeq });
+    this.errors.delete(siteId);
+    return true;
+  }
+
+  retractRule(siteId: string, ruleId: string, revision: number): boolean {
+    let siteRules = this.rules.get(siteId);
+    if (!siteRules) {
+      siteRules = new Map();
+      this.rules.set(siteId, siteRules);
+    }
+    const prev = siteRules.get(ruleId);
+    if (prev && revision < prev.revision) return false;
+    siteRules.set(ruleId, { revision, summary: '', retracted: true, order: ++this.ruleSeq });
+    return true;
+  }
+
+  recordPendingTrace(trace: PendingCallTraceRecord): void {
+    this.pendingTraces.set(trace.trace_id, { ...trace });
+    while (this.pendingTraces.size > 512) {
+      const oldest = this.pendingTraces.keys().next().value;
+      if (oldest !== undefined) this.pendingTraces.delete(oldest);
+    }
+  }
+
+  getPendingTrace(traceId: string): PendingCallTraceRecord | undefined {
+    const hit = this.pendingTraces.get(traceId);
+    return hit ? { ...hit } : undefined;
   }
 
   recordFailure(siteId: string, detail: string): void {
@@ -311,11 +654,23 @@ export class SiteSupportTraceBuffer {
 
   clear(): void {
     this.traces.clear();
+    this.rules.clear();
     this.errors.clear();
+    this.pendingTraces.clear();
   }
 }
 
 const jitSiteContexts = new WeakMap<object, SiteSupportTraceBuffer>();
+const runtimeDurableStores = new WeakMap<object, DurableJitSupportStore | null>();
+
+interface RuntimeLikeWithJit {
+  options?: {
+    compiler?: { jit?: JitCompilerConfig };
+  };
+  platform?: {
+    jitSupportStore?: (path?: string) => DurableJitSupportStore | undefined;
+  };
+}
 
 /** Internal accessor for a runtime's per-site JIT context/support-trace buffer. */
 export function jitContextStoreFor(runtimeObj: object, maxTraces?: number): SiteSupportTraceBuffer {
@@ -332,19 +687,247 @@ export function jitContextStorePeek(runtimeObj: object): SiteSupportTraceBuffer 
   return jitSiteContexts.get(runtimeObj);
 }
 
+/** Parse durable JIT support-store env flags (`NATLANG_JIT_SUPPORT_STORE`, opt-out `NATLANG_JIT_SUPPORT_PERSIST=0`). */
+export function parseDurableSupportStoreEnv(
+  env: Readonly<Record<string, string | undefined>> = readProcessEnv() ?? {},
+): { persist: boolean; storePath?: string } {
+  const persistFlag = parseBoolEnv(env.NATLANG_JIT_SUPPORT_PERSIST);
+  const persist = persistFlag !== false;
+  const rawPath = env.NATLANG_JIT_SUPPORT_STORE?.trim();
+  const disabledPath = rawPath && ['off', '0', 'false', 'none'].includes(rawPath.toLowerCase());
+  if (!persist || disabledPath) return { persist: false };
+  return {
+    persist: true,
+    ...(rawPath ? { storePath: rawPath } : {}),
+  };
+}
+
 /**
- * Record an externally verified (e.g. task-oracle-passed) execution trace summary into a runtime's
- * per-site JIT `SiteSupportTraceBuffer`, making it available as `supportTraces` for subsequent calls
- * at `siteId` under the default `'oracle_only'` policy.
+ * Resolve the active `DurableJitSupportStore` for a runtime (if configured and not opted out via
+ * `NATLANG_JIT_SUPPORT_PERSIST=0`, `jit.supportPersist: false`, or `jit.supportStore: false`).
+ */
+export function resolveDurableSupportStore(
+  runtimeObj: object,
+  env?: Readonly<Record<string, string | undefined>>,
+): DurableJitSupportStore | undefined {
+  const rt = runtimeObj as RuntimeLikeWithJit;
+  const jit = rt?.options?.compiler?.jit;
+  const effectiveEnv = env ?? readProcessEnv() ?? {};
+  const envCfg = parseDurableSupportStoreEnv(effectiveEnv);
+  if (!envCfg.persist || jit?.supportPersist === false || jit?.supportStore === false) {
+    return undefined;
+  }
+  if (jit?.supportStore && typeof jit.supportStore === 'object') {
+    return jit.supportStore;
+  }
+  const explicitPath = typeof jit?.supportStore === 'string' && jit.supportStore.trim()
+    ? jit.supportStore.trim()
+    : envCfg.storePath;
+  if (!explicitPath) return undefined;
+  if (env === undefined && runtimeDurableStores.has(runtimeObj)) {
+    return runtimeDurableStores.get(runtimeObj) ?? undefined;
+  }
+  const opened = rt?.platform?.jitSupportStore?.(explicitPath);
+  if (env === undefined) {
+    runtimeDurableStores.set(runtimeObj, opened ?? null);
+  }
+  return opened;
+}
+
+/**
+ * Record an externally verified (e.g. task-oracle-passed) execution trace summary or versioned domain rule
+ * into a runtime's per-site JIT `SiteSupportTraceBuffer` AND (when persistence is enabled) atomically into its
+ * `DurableJitSupportStore`, invalidating stale compiled closures for `siteId`.
  */
 export function recordVerifiedJitSupport(
   runtimeObj: object,
   siteId: string,
   summary: string,
-): void {
-  const maxTraces = (runtimeObj as { options?: { compiler?: { jit?: { maxSupportTraces?: number } } } })
-    ?.options?.compiler?.jit?.maxSupportTraces;
-  jitContextStoreFor(runtimeObj, maxTraces).recordSuccess(siteId, summary);
+  options: RecordVerifiedSupportOptions = {},
+): DurableSupportRecord | null {
+  const rt = runtimeObj as RuntimeLikeWithJit;
+  const jit = rt?.options?.compiler?.jit;
+  const maxTraces = jit?.maxSupportTraces;
+  const buffer = jitContextStoreFor(runtimeObj, maxTraces);
+  const durable = resolveDurableSupportStore(runtimeObj);
+  const cleanSummary = summary.trim();
+  const outcome: VerificationOutcome = options.verificationOutcome ?? 'passed';
+  const evidenceSource: EvidenceSource = options.evidenceSource ?? 'oracle_verified';
+  const modelIdentity = options.modelIdentity ?? jit?.modelIdentity ?? jit?.policySha ?? '';
+  const ruleId = options.ruleId?.trim() || undefined;
+  let revision = options.revision;
+  if (ruleId && revision === undefined) {
+    const prev = durable?.resolveRuleRevision?.(siteId, ruleId, modelIdentity || undefined);
+    revision = (prev?.revision ?? 0) + 1;
+  }
+
+  const record: DurableSupportRecord = {
+    schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+    ...(options.traceId ? { trace_id: options.traceId } : {}),
+    site_id: siteId,
+    header_hash: options.headerHash ?? '',
+    model_identity: modelIdentity,
+    evidence_source: evidenceSource,
+    query_text: options.queryText ?? '',
+    verified_result: (options.verifiedResult ?? cleanSummary).trim(),
+    lesson_text: cleanSummary,
+    verification_outcome: outcome,
+    ...(options.taskId ? { task_id: options.taskId } : {}),
+    ...(options.sourceGroup ? { source_group: options.sourceGroup } : {}),
+    ...(ruleId ? { rule_id: ruleId, revision: revision ?? 1 } : {}),
+    ...(options.scope ? { scope: options.scope } : {}),
+    timestamp: new Date().toISOString(),
+  };
+
+  if (outcome === 'failed_negative') {
+    if (ruleId) {
+      buffer.retractRule(siteId, ruleId, revision ?? 1);
+      jit?.cache?.invalidateSite(siteId);
+    }
+    durable?.append(record);
+    return record;
+  }
+
+  if (!cleanSummary) return null;
+  if (ruleId) {
+    const applied = buffer.recordRuleSuccess(siteId, ruleId, revision ?? 1, cleanSummary);
+    if (applied) jit?.cache?.invalidateSite(siteId);
+  } else {
+    buffer.recordSuccess(siteId, cleanSummary);
+    jit?.cache?.invalidateSite(siteId);
+  }
+  durable?.append(record);
+  if (jit?.recordSupportRemote && (options.pushToKb === true || (jit.syncSupportToKb && options.pushToKb !== false))) {
+    void Promise.resolve(jit.recordSupportRemote(record)).catch(() => { /* background KB sync never throws synchronously */ });
+  }
+  return record;
+}
+
+/**
+ * Attribute a delayed post-execution verification outcome (oracle pass, matched repair, human correction, or failure)
+ * to a previously recorded call trace ID (`callId`).
+ *
+ * - Verified passes and explicit repairs promote to the runtime's `SiteSupportTraceBuffer`, persist atomically to the
+ *   `DurableJitSupportStore` (when enabled), invalidate stale compiled closures for that site, and optionally push
+ *   through to the remote `ScopedExperienceKB` (`POST /v1/compiler/support/record`).
+ * - Unverified or failed outcomes (`verified: false` or `failed_negative`, or failed calls with no repair lesson)
+ *   are NEVER promoted to positive support (so wrong child returns cannot pollute support).
+ */
+export async function recordDelayedOutcome(
+  runtimeObj: object,
+  traceId: string,
+  outcome: DelayedOutcomeInput,
+): Promise<DurableSupportRecord | null> {
+  const rt = runtimeObj as RuntimeLikeWithJit;
+  const jit = rt?.options?.compiler?.jit;
+  const buffer = jitContextStoreFor(runtimeObj, jit?.maxSupportTraces);
+  const durable = resolveDurableSupportStore(runtimeObj);
+  const pending = buffer.getPendingTrace(traceId) ?? durable?.getPendingTrace?.(traceId);
+  if (!pending) return null;
+
+  const explicitLesson = outcome.lessonText?.trim() ?? '';
+  const explicitResult = outcome.verifiedResult?.trim() ?? '';
+  let effectiveOutcome: VerificationOutcome;
+  if (!outcome.verified || outcome.verificationOutcome === 'failed_negative') {
+    effectiveOutcome = 'failed_negative';
+  } else if (pending.outcome !== 'done') {
+    // A failed call can only promote if an explicit repair/correction lesson was supplied.
+    if (outcome.verificationOutcome === 'repaired' || explicitLesson || explicitResult) {
+      effectiveOutcome = 'repaired';
+    } else {
+      effectiveOutcome = 'failed_negative';
+    }
+  } else {
+    effectiveOutcome = outcome.verificationOutcome ?? 'passed';
+  }
+
+  const lessonText = explicitLesson || explicitResult || (effectiveOutcome === 'failed_negative' ? '' : pending.default_summary);
+  const verifiedResult = explicitResult || explicitLesson || (effectiveOutcome === 'failed_negative' ? '' : pending.default_summary);
+  const evidenceSource: EvidenceSource = outcome.evidenceSource
+    ?? (effectiveOutcome === 'repaired' ? 'matched_repair' : 'oracle_verified');
+  const modelIdentity = outcome.modelIdentity ?? pending.model_identity ?? jit?.modelIdentity ?? jit?.policySha ?? '';
+  const ruleId = outcome.ruleId?.trim() || undefined;
+  let revision = outcome.revision;
+  if (ruleId && revision === undefined) {
+    const prev = durable?.resolveRuleRevision?.(pending.site_id, ruleId, modelIdentity || undefined);
+    revision = (prev?.revision ?? 0) + 1;
+  }
+
+  const record: DurableSupportRecord = {
+    schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+    trace_id: pending.trace_id,
+    site_id: pending.site_id,
+    header_hash: pending.header_hash,
+    model_identity: modelIdentity,
+    evidence_source: evidenceSource,
+    query_text: pending.query_text,
+    verified_result: verifiedResult,
+    lesson_text: lessonText,
+    verification_outcome: effectiveOutcome,
+    ...(outcome.taskId ?? pending.task_id ? { task_id: outcome.taskId ?? pending.task_id } : {}),
+    ...(outcome.sourceGroup ?? pending.source_group ? { source_group: outcome.sourceGroup ?? pending.source_group } : {}),
+    ...(ruleId ? { rule_id: ruleId, revision: revision ?? 1 } : {}),
+    ...(outcome.scope ? { scope: outcome.scope } : {}),
+    timestamp: new Date().toISOString(),
+  };
+
+  durable?.append(record);
+
+  if (effectiveOutcome === 'passed' || effectiveOutcome === 'repaired') {
+    if (lessonText) {
+      if (ruleId) {
+        buffer.recordRuleSuccess(pending.site_id, ruleId, revision ?? 1, lessonText);
+      } else {
+        buffer.recordSuccess(pending.site_id, lessonText);
+      }
+      jit?.cache?.invalidateSite(pending.site_id);
+    }
+  } else if (ruleId) {
+    buffer.retractRule(pending.site_id, ruleId, revision ?? 1);
+    jit?.cache?.invalidateSite(pending.site_id);
+  }
+
+  if (
+    jit?.recordSupportRemote
+    && outcome.pushToKb !== false
+    && (effectiveOutcome === 'passed' || effectiveOutcome === 'repaired' || Boolean(ruleId))
+  ) {
+    await jit.recordSupportRemote(record);
+  }
+  return record;
+}
+
+/**
+ * Insert or revise a versioned domain rule (`rule_id` + `revision`) in the runtime's support buffer,
+ * durable store, and optional remote `ScopedExperienceKB` (cleanly superseding older revisions with frozen weights).
+ */
+export async function recordDomainRuleRevision(
+  runtimeObj: object,
+  input: DomainRuleRevisionInput,
+): Promise<DurableSupportRecord> {
+  const rt = runtimeObj as RuntimeLikeWithJit;
+  const jit = rt?.options?.compiler?.jit;
+  const record = recordVerifiedJitSupport(runtimeObj, input.siteId, input.lessonText, {
+    headerHash: input.headerHash,
+    modelIdentity: input.modelIdentity,
+    evidenceSource: input.evidenceSource ?? 'human_correction',
+    queryText: input.queryText,
+    verifiedResult: input.verifiedResult ?? input.lessonText,
+    verificationOutcome: input.verificationOutcome ?? 'passed',
+    taskId: input.taskId,
+    sourceGroup: input.sourceGroup,
+    ruleId: input.ruleId,
+    revision: input.revision,
+    scope: input.scope,
+    pushToKb: false,
+  });
+  if (!record) {
+    throw new Error(`recordDomainRuleRevision requires non-empty lessonText for rule ${input.ruleId}`);
+  }
+  if (jit?.recordSupportRemote && input.pushToKb !== false) {
+    await jit.recordSupportRemote(record);
+  }
+  return record;
 }
 
 export type SupportTracePolicy = 'oracle_only' | 'typed_return';
@@ -448,6 +1031,18 @@ export class CompiledSiteCache {
     let removed = 0;
     for (const [key, entry] of this.entries.entries()) {
       if (entry.provenance.policySha === policySha) {
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  invalidateSite(siteId: string): number {
+    if (siteId === '*') return this.invalidateAll();
+    let removed = 0;
+    for (const [key, entry] of this.entries.entries()) {
+      if (entry.provenance.siteId === siteId) {
         this.entries.delete(key);
         removed += 1;
       }
@@ -573,6 +1168,22 @@ export interface HttpJitCompilerOptions {
   maxSupportTraces?: number;
   /** Max characters in live call-context `queryText` (default: 1024). */
   maxQueryChars?: number;
+  /** Durable support store instance, JSONL file path (on Node), or `false` to opt out (`NATLANG_JIT_SUPPORT_STORE`). */
+  supportStore?: DurableJitSupportStore | string | false;
+  /** Toggle durable support persistence (default: true when store is configured; opt-out: `false` or `NATLANG_JIT_SUPPORT_PERSIST=0`). */
+  supportPersist?: boolean;
+  /** Model identity stamped on persisted support records and required on reload (default: `policySha`). */
+  modelIdentity?: string;
+  /** Current task ID stamped on persisted support records and excluded when loading durable support to prevent leakage. */
+  taskId?: string;
+  /** Current source group stamped on persisted support records and excluded when loading durable support. */
+  sourceGroup?: string;
+  /** Additional task IDs excluded when loading durable verified support. */
+  excludeTaskIds?: readonly string[];
+  /** Additional source groups excluded when loading durable verified support. */
+  excludeSourceGroups?: readonly string[];
+  /** Automatically write verified support through to remote `POST /v1/compiler/support/record` when server advertises it. */
+  syncSupportToKb?: boolean;
   onKbMeta?: (meta: { kbGeneration?: string; kbReloadCount?: number }) => void;
 }
 
@@ -595,6 +1206,24 @@ export interface JitCompilerConfig {
   maxSupportTraces?: number;
   /** Max characters in live call-context `queryText` (default: 1024). */
   maxQueryChars?: number;
+  /** Durable cross-session verified-support store instance, JSONL file path (Node), or `false` to opt out. */
+  supportStore?: DurableJitSupportStore | string | false;
+  /** Enable/disable durable support persistence (`false` or `NATLANG_JIT_SUPPORT_PERSIST=0` opts out). */
+  supportPersist?: boolean;
+  /** Model identity stamped on persisted support records and matched on reload (default: `policySha`). */
+  modelIdentity?: string;
+  /** Current task ID stamped on durable support records and excluded on reload to prevent leakage. */
+  taskId?: string;
+  /** Current source group stamped on durable support records and excluded on reload. */
+  sourceGroup?: string;
+  /** Additional task IDs excluded when loading durable verified support. */
+  excludeTaskIds?: readonly string[];
+  /** Additional source groups excluded when loading durable verified support. */
+  excludeSourceGroups?: readonly string[];
+  /** Automatically write verified support through to `recordSupportRemote` on postcondition/explicit verification. */
+  syncSupportToKb?: boolean;
+  /** Optional remote write-through hook pushing verified support/rules to `POST /v1/compiler/support/record`. */
+  recordSupportRemote?: (record: DurableSupportRecord) => Promise<RecordRemoteSupportResult | void>;
   compile: (args: {
     siteId: string;
     resolvedHeaderText: string;
@@ -637,6 +1266,8 @@ export interface CompileSiteEnvConfig {
   includeCallContext?: boolean;
   includeSupportTraces?: boolean;
   supportTracePolicy?: SupportTracePolicy;
+  supportStore?: string;
+  supportPersist?: boolean;
 }
 
 function splitCsvEnv(raw: string | undefined): string[] | undefined {
@@ -722,6 +1353,11 @@ export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefi
   const parsedSeed = rawSeed ? Number(rawSeed) : undefined;
   const sampleSeed = parsedSeed !== undefined && Number.isInteger(parsedSeed) ? parsedSeed : undefined;
   const ctxFlags = parseCompileSiteContextEnv(env);
+  const rawSupportPersist = parseBoolEnv(env.NATLANG_JIT_SUPPORT_PERSIST);
+  const rawSupportStore = env.NATLANG_JIT_SUPPORT_STORE?.trim();
+  const supportStoreEnv = rawSupportStore && !['off', '0', 'false', 'none'].includes(rawSupportStore.toLowerCase())
+    ? rawSupportStore
+    : undefined;
   return {
     endpoint,
     ...(scopes ? { scopes } : {}),
@@ -734,6 +1370,64 @@ export function parseCompileSiteEnv(env: Readonly<Record<string, string | undefi
     ...(ctxFlags.includeCallContext !== undefined ? { includeCallContext: ctxFlags.includeCallContext } : {}),
     ...(ctxFlags.includeSupportTraces !== undefined ? { includeSupportTraces: ctxFlags.includeSupportTraces } : {}),
     ...(ctxFlags.supportTracePolicy !== undefined ? { supportTracePolicy: ctxFlags.supportTracePolicy } : {}),
+    ...(supportStoreEnv !== undefined ? { supportStore: supportStoreEnv } : {}),
+    ...(rawSupportPersist !== undefined ? { supportPersist: rawSupportPersist } : {}),
+  };
+}
+
+/**
+ * Create an HTTP write-through recorder pushing verified support / rule revisions to
+ * `POST ${baseUrl}/v1/compiler/support/record`.
+ */
+export function createHttpSupportRecorder(
+  endpoint: string,
+  options: Pick<HttpJitCompilerOptions, 'timeoutMs' | 'fetchImpl' | 'onKbMeta'> = {},
+): NonNullable<JitCompilerConfig['recordSupportRemote']> {
+  const baseUrl = endpoint.replace(/\/+$/, '');
+  const doFetch = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  return async record => {
+    const controller = timeoutMs > 0 ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      const response = await doFetch(`${baseUrl}/v1/compiler/support/record`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          site_id: record.site_id,
+          header_hash: record.header_hash,
+          model_identity: record.model_identity,
+          evidence_source: record.evidence_source,
+          query_text: record.query_text,
+          verified_result: record.verified_result,
+          lesson_text: record.lesson_text,
+          verification_outcome: record.verification_outcome,
+          ...(record.task_id ? { task_id: record.task_id, task_ids: [record.task_id] } : {}),
+          ...(record.source_group ? { source_group: record.source_group } : {}),
+          ...(record.rule_id ? { rule_id: record.rule_id } : {}),
+          ...(record.revision !== undefined ? { revision: record.revision } : {}),
+          ...(record.trace_id ? { trace_id: record.trace_id } : {}),
+          ...(record.scope ? { scope: record.scope } : {}),
+          ...(record.record_id ? { record_id: record.record_id } : {}),
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`T3 support record failed (${response.status}): ${text.slice(0, 200)}`);
+      }
+      const payload = await response.json() as RecordRemoteSupportResult;
+      const kbGen = payload.kbGeneration !== undefined && payload.kbGeneration !== null
+        ? String(payload.kbGeneration)
+        : undefined;
+      const kbReloadCount = typeof payload.kbReloadCount === 'number' ? payload.kbReloadCount : undefined;
+      if (options.onKbMeta && (kbGen !== undefined || kbReloadCount !== undefined)) {
+        options.onKbMeta({ kbGeneration: kbGen, kbReloadCount });
+      }
+      return payload;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 }
 
@@ -816,6 +1510,7 @@ async function probeHealthEndpoint(
   policySha?: string;
   hasKb?: boolean;
   hasWriter?: boolean;
+  supportsRecordSupport?: boolean;
   kbGeneration?: string;
   kbReloadCount?: number;
 } | null> {
@@ -832,6 +1527,7 @@ async function probeHealthEndpoint(
       policySha?: unknown;
       hasKb?: unknown;
       hasWriter?: unknown;
+      supportsRecordSupport?: unknown;
       kbGeneration?: unknown;
       kbReloadCount?: unknown;
     };
@@ -840,6 +1536,7 @@ async function probeHealthEndpoint(
     if (!compilerSha && !policySha) return null;
     const hasKb = typeof payload?.hasKb === 'boolean' ? payload.hasKb : undefined;
     const hasWriter = typeof payload?.hasWriter === 'boolean' ? payload.hasWriter : undefined;
+    const supportsRecordSupport = typeof payload?.supportsRecordSupport === 'boolean' ? payload.supportsRecordSupport : undefined;
     const kbGeneration = (payload?.kbGeneration !== undefined && payload?.kbGeneration !== null)
       ? String(payload.kbGeneration) : undefined;
     const kbReloadCount = typeof payload?.kbReloadCount === 'number' ? payload.kbReloadCount : undefined;
@@ -848,6 +1545,7 @@ async function probeHealthEndpoint(
       ...(policySha ? { policySha } : {}),
       ...(hasKb !== undefined ? { hasKb } : {}),
       ...(hasWriter !== undefined ? { hasWriter } : {}),
+      ...(supportsRecordSupport !== undefined ? { supportsRecordSupport } : {}),
       ...(kbGeneration !== undefined ? { kbGeneration } : {}),
       ...(kbReloadCount !== undefined ? { kbReloadCount } : {}),
     };
@@ -876,6 +1574,7 @@ export async function createHttpJitConfig(
   let policySha = options.policySha;
   let discoveredHasKb = false;
   let discoveredHasWriter: boolean | undefined;
+  let discoveredSupportsRecordSupport = false;
   let lastKbGen: string | undefined;
   let lastKbReload: number | undefined;
   if (!compilerSha || !policySha) {
@@ -886,6 +1585,7 @@ export async function createHttpJitConfig(
     policySha ??= discovered?.policySha;
     discoveredHasKb = Boolean(discovered?.hasKb);
     discoveredHasWriter = discovered?.hasWriter;
+    discoveredSupportsRecordSupport = Boolean(discovered?.supportsRecordSupport);
     lastKbGen = discovered?.kbGeneration;
     lastKbReload = discovered?.kbReloadCount;
   }
@@ -902,6 +1602,16 @@ export async function createHttpJitConfig(
     ? options.includeSupportTraces
     : (discoveredHasWriter === false ? false : undefined);
   const cache = options.cache ?? new CompiledSiteCache(options.cacheMaxEntries ?? 1024, effectiveTtlMs);
+  const handleKbMeta = (meta: { kbGeneration?: string; kbReloadCount?: number }) => {
+    const genChanged = meta.kbGeneration !== undefined && lastKbGen !== undefined && meta.kbGeneration !== lastKbGen;
+    const reloadChanged = meta.kbReloadCount !== undefined && lastKbReload !== undefined && meta.kbReloadCount !== lastKbReload;
+    if (genChanged || reloadChanged) {
+      cache.invalidateAll();
+    }
+    if (meta.kbGeneration !== undefined) lastKbGen = meta.kbGeneration;
+    if (meta.kbReloadCount !== undefined) lastKbReload = meta.kbReloadCount;
+    if (options.onKbMeta) options.onKbMeta(meta);
+  };
   const compile = createHttpJitCompiler(baseUrl, {
     ...(options.scopes ? { scopes: options.scopes } : {}),
     ...(options.excludeTasks ? { excludeTasks: options.excludeTasks } : {}),
@@ -911,17 +1621,16 @@ export async function createHttpJitConfig(
     ...(options.sampleRetrieval !== undefined ? { sampleRetrieval: options.sampleRetrieval } : {}),
     ...(options.retrievalTemperature !== undefined ? { retrievalTemperature: options.retrievalTemperature } : {}),
     ...(options.sampleSeed !== undefined ? { sampleSeed: options.sampleSeed } : {}),
-    onKbMeta: meta => {
-      const genChanged = meta.kbGeneration !== undefined && lastKbGen !== undefined && meta.kbGeneration !== lastKbGen;
-      const reloadChanged = meta.kbReloadCount !== undefined && lastKbReload !== undefined && meta.kbReloadCount !== lastKbReload;
-      if (genChanged || reloadChanged) {
-        cache.invalidateAll();
-      }
-      if (meta.kbGeneration !== undefined) lastKbGen = meta.kbGeneration;
-      if (meta.kbReloadCount !== undefined) lastKbReload = meta.kbReloadCount;
-      if (options.onKbMeta) options.onKbMeta(meta);
-    },
+    onKbMeta: handleKbMeta,
   });
+  const enableRemoteSupport = Boolean(options.syncSupportToKb || discoveredSupportsRecordSupport);
+  const recordSupportRemote = enableRemoteSupport
+    ? createHttpSupportRecorder(baseUrl, {
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      onKbMeta: handleKbMeta,
+    })
+    : undefined;
   return {
     cache,
     compilerSha,
@@ -936,6 +1645,15 @@ export async function createHttpJitConfig(
     ...(options.supportTracePolicy !== undefined ? { supportTracePolicy: options.supportTracePolicy } : {}),
     ...(options.maxSupportTraces !== undefined ? { maxSupportTraces: options.maxSupportTraces } : {}),
     ...(options.maxQueryChars !== undefined ? { maxQueryChars: options.maxQueryChars } : {}),
+    ...(options.supportStore !== undefined ? { supportStore: options.supportStore } : {}),
+    ...(options.supportPersist !== undefined ? { supportPersist: options.supportPersist } : {}),
+    ...(options.modelIdentity ? { modelIdentity: options.modelIdentity } : {}),
+    ...(options.taskId ? { taskId: options.taskId } : {}),
+    ...(options.sourceGroup ? { sourceGroup: options.sourceGroup } : {}),
+    ...(options.excludeTaskIds ? { excludeTaskIds: options.excludeTaskIds } : {}),
+    ...(options.excludeSourceGroups ? { excludeSourceGroups: options.excludeSourceGroups } : {}),
+    ...(options.syncSupportToKb !== undefined ? { syncSupportToKb: options.syncSupportToKb } : {}),
+    ...(recordSupportRemote ? { recordSupportRemote } : {}),
     compile,
   };
 }
@@ -980,6 +1698,8 @@ export async function resolveHttpJitConfigFromEnv(
     ...(ctxEnv.includeCallContext !== undefined ? { includeCallContext: ctxEnv.includeCallContext } : {}),
     ...(ctxEnv.includeSupportTraces !== undefined ? { includeSupportTraces: ctxEnv.includeSupportTraces } : {}),
     ...(ctxEnv.supportTracePolicy !== undefined ? { supportTracePolicy: ctxEnv.supportTracePolicy } : {}),
+    ...(fromEnv?.supportStore !== undefined ? { supportStore: fromEnv.supportStore } : {}),
+    ...(fromEnv?.supportPersist !== undefined ? { supportPersist: fromEnv.supportPersist } : {}),
     ...rest,
   };
   if (explicitEndpoint) {
@@ -998,5 +1718,6 @@ export async function resolveHttpJitConfigFromEnv(
     policySha: shared.policySha ?? discovered.policySha,
     ...(shared.cacheTtlMs === undefined && discovered.hasKb ? { cacheTtlMs: 30_000 } : {}),
     ...(shared.includeSupportTraces === undefined && discovered.hasWriter === false ? { includeSupportTraces: false } : {}),
+    ...(shared.syncSupportToKb === undefined && discovered.supportsRecordSupport ? { syncSupportToKb: true } : {}),
   });
 }

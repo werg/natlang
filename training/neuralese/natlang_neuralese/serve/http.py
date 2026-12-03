@@ -405,6 +405,24 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     if compile_site_service is None:
                         return self._error(404, "not-found", self.path)
                     return self._json(200, compile_site_service.reload_kb())
+                if self.path in ("/v1/compiler/support/record", "/v1/natlang/compile-site/support/record"):
+                    if compile_site_service is None:
+                        return self._error(404, "not-found", self.path)
+                    body = self._object()
+                    from ..compiler.t3_server import record_verified_support_from_body
+                    try:
+                        return self._json(200, record_verified_support_from_body(compile_site_service, body))
+                    except ValueError as error:
+                        raise RequestError("natlang-compiler-support-invalid", str(error)) from error
+                if self.path in ("/v1/compiler/support/query", "/v1/natlang/compile-site/support/query"):
+                    if compile_site_service is None:
+                        return self._error(404, "not-found", self.path)
+                    body = self._object()
+                    from ..compiler.t3_server import query_support_from_body
+                    try:
+                        return self._json(200, query_support_from_body(compile_site_service, body))
+                    except ValueError as error:
+                        raise RequestError("natlang-compiler-support-invalid", str(error)) from error
                 if self.path == "/v1/natlang/compile-site":
                     if compile_site_service is None:
                         return self._error(404, "not-found", self.path)

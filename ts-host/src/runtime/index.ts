@@ -44,7 +44,45 @@ export type { FolderIterationResult } from './folder-iteration.js';
 export { Folder, FolderHandle, FileHandle, FolderSnapshot } from '../native/scoped-fs.js';
 export { SelectedEventQueue, foldSelectedEvents, mapSelectedEvents } from './selected-events.js';
 export type { SelectedEvent, EventReceipt, EventQueueSnapshot } from './selected-events.js';
-export { CompiledSiteCache, SiteSupportTraceBuffer, buildJitCallContextQuery, buildJitSupportTraceSummary, createHttpJitCompiler, createHttpJitConfig, parseCompileSiteEnv, recordVerifiedJitSupport, resolveHttpJitConfigFromEnv, resolveJitContextFlags } from './jit.js';
-export type { CompileSiteEnvConfig, HttpJitCompilerOptions, HttpJitConfigOptions, JitCallContextInput, JitCompilerConfig, JitSupportTraceInput, SupportTracePolicy } from './jit.js';
+export {
+  CompiledSiteCache,
+  DURABLE_SUPPORT_SCHEMA_VERSION,
+  MemoryDurableJitSupportStore,
+  SiteSupportTraceBuffer,
+  buildJitCallContextQuery,
+  buildJitSupportTraceSummary,
+  createHttpJitCompiler,
+  createHttpJitConfig,
+  createHttpSupportRecorder,
+  isValidDurableSupportRecord,
+  parseCompileSiteEnv,
+  parseDurableSupportStoreEnv,
+  recordDelayedOutcome,
+  recordDomainRuleRevision,
+  recordVerifiedJitSupport,
+  resolveDurableSupportStore,
+  resolveHttpJitConfigFromEnv,
+  resolveJitContextFlags,
+  selectActiveVerifiedSupportRecords,
+} from './jit.js';
+export type {
+  CompileSiteEnvConfig,
+  DelayedOutcomeInput,
+  DomainRuleRevisionInput,
+  DurableJitSupportStore,
+  DurableSupportQuery,
+  DurableSupportRecord,
+  EvidenceSource,
+  HttpJitCompilerOptions,
+  HttpJitConfigOptions,
+  JitCallContextInput,
+  JitCompilerConfig,
+  JitSupportTraceInput,
+  PendingCallTraceRecord,
+  RecordRemoteSupportResult,
+  RecordVerifiedSupportOptions,
+  SupportTracePolicy,
+  VerificationOutcome,
+} from './jit.js';
 export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './decision-head.js';
 export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './decision-head.js';

@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   CompiledSiteCache,
+  DURABLE_SUPPORT_SCHEMA_VERSION,
   SiteSupportTraceBuffer,
   buildJitCallContextQuery,
   chooseTierCrisp,
@@ -12,9 +16,13 @@ import {
   createHttpJitCompiler,
   createHttpJitConfig,
   parseCompileSiteEnv,
+  parseDurableSupportStoreEnv,
+  recordDelayedOutcome,
+  recordDomainRuleRevision,
   recordVerifiedJitSupport,
   resolveHttpJitConfigFromEnv,
 } from '../dist/runtime/jit.js';
+import { FileDurableJitSupportStore } from '../dist/runtime/jit-support-store-node.js';
 import {
   COMPILED_DECISION_SCHEMA,
   calibrateTemperature,
@@ -910,5 +918,367 @@ test('live JIT sends bounded call-context queryText, distinct cache keys, same-s
   assert.match(noWriterPosted[0].query_text, /alpha/);
   assert.match(noWriterPosted[1].query_text, /beta/);
   assert.equal(noWriterPosted[1].support_traces, undefined, 'writer-less server must not receive support_traces');
+});
+
+test('durable cross-session JIT support: delayed outcomes, restart reload, rule revisions, leakage guards, and opt-out', async () => {
+  const host = await import('../dist/index.js');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'natlang-jit-support-'));
+  const storePath = join(tmpDir, 'jit-support.jsonl');
+  const optOutStorePath = join(tmpDir, 'opt-out-support.jsonl');
+
+  const origStoreEnv = process.env.NATLANG_JIT_SUPPORT_STORE;
+  const origPersistEnv = process.env.NATLANG_JIT_SUPPORT_PERSIST;
+
+  try {
+    const app = host.compileVirtualProject({
+      files: {
+        'triage.nl': '---\nargs: { ticket: string }\nreturns: string\n---\nTriage the support ticket.\n',
+        'checked.nl': '---\nargs: { ticket: string }\nreturns: string\nensures:\n  - check: "result.length > 0"\n---\nChecked triage ticket.\n',
+        'main.ts': "import triage from './triage.nl'; import checked from './checked.nl'; export { triage, checked };",
+      },
+    }, host, { target: 'node' });
+    assert.equal(app.ok, true, host.formatDiagnostics(app.diagnostics));
+    const { triage, checked } = app.require('main.ts');
+
+    const actor = {
+      architecture: 'fixture-native',
+      checkpoint_sha256: 'd'.repeat(64),
+      tokenizer_fingerprint: 'e'.repeat(64),
+      embedding_weight_sha256: 'f'.repeat(64),
+      consumption_modes: [],
+    };
+    const S1 = 'nzs1_' + 'a'.repeat(52);
+    const states = new Map([
+      [S1, { id: S1, metadata: { schema: 'neuralese.native-state/1', text: 'Triage the support ticket.', ...actor } }],
+    ]);
+    const neuralese = {
+      store: { async pin() {}, async getNativeState(id) { return states.get(id); } },
+      nativeStateConsumerForCall: async () => actor,
+    };
+
+    const makeServerStub = (policySha = 'pol-durable-v1') => {
+      const compiles = [];
+      const remoteRecords = [];
+      let kbGen = 1;
+      const fetchImpl = async (url, init) => {
+        const sUrl = String(url);
+        if (sUrl.endsWith('/v1/natlang/compile-site/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              compilerSha: 'comp-durable-v1',
+              policySha,
+              hasWriter: true,
+              hasKb: true,
+              supportsRecordSupport: true,
+              kbGeneration: String(kbGen),
+              kbReloadCount: kbGen - 1,
+            }),
+          };
+        }
+        if (sUrl.endsWith('/v1/compiler/support/record')) {
+          const body = JSON.parse(init.body);
+          remoteRecords.push(body);
+          kbGen += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              admitted: body.verification_outcome !== 'failed_negative',
+              kbWritten: true,
+              recordId: `remote-${remoteRecords.length}`,
+              kbGeneration: String(kbGen),
+              kbReloadCount: kbGen - 1,
+            }),
+          };
+        }
+        const body = JSON.parse(init.body);
+        compiles.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            adapterId: `ad-${compiles.length}`,
+            nativeStateId: S1,
+            kbGeneration: String(kbGen),
+            kbReloadCount: kbGen - 1,
+          }),
+        };
+      };
+      return { compiles, remoteRecords, fetchImpl };
+    };
+
+    // (a) Unverified bare typed returns & failed calls MUST NOT promote to durable support
+    const srv1 = makeServerStub('pol-durable-v1');
+    const jit1 = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srv1.fetchImpl,
+      supportStore: storePath,
+      maxSupportTraces: 4,
+    });
+    const traces1 = [];
+    let failMode = false;
+    const driver = async () => {
+      if (failMode) return { calls: [['return_result', { status: 'failed', value: 'bad-parse' }]] };
+      return { calls: [['return_result', { status: 'success', value: 'billing' }]] };
+    };
+    driver.neuralese = true;
+    const runtime1 = host.createNatlangRuntime({
+      model: driver,
+      neuralese,
+      trace: t => traces1.push(t),
+      compiler: { jit: jit1 },
+    });
+
+    assert.equal(await runtime1.run(() => triage('invoice #101')), 'billing');
+    const unverifiedCallId = traces1[0].callId;
+    const siteId = srv1.compiles[0].site_id;
+
+    // Failed call
+    failMode = true;
+    await assert.rejects(() => runtime1.run(() => triage('broken payload')));
+    failMode = false;
+    const failedCallId = traces1[1].callId;
+
+    // Inspect durable store: neither the unverified call nor the failed call entered verified support
+    const fileStoreCheck = new FileDurableJitSupportStore(storePath);
+    assert.deepEqual(
+      fileStoreCheck.loadVerified({ siteId, modelIdentity: 'pol-durable-v1' }),
+      [],
+      'unverified typed returns and failed calls must never promote to durable verified support',
+    );
+
+    // Rejecting a failed call via delayed outcome with verified=true & NO repair lesson MUST NOT pollute support
+    const rejectedFailed = await runtime1.recordDelayedOutcome(failedCallId, {
+      verified: true,
+      evidenceSource: 'oracle_verified',
+    });
+    assert.equal(rejectedFailed?.verification_outcome, 'failed_negative');
+    assert.deepEqual(
+      fileStoreCheck.loadVerified({ siteId, modelIdentity: 'pol-durable-v1' }),
+      [],
+      'failed call without explicit repair lesson must be rejected as failed_negative',
+    );
+
+    // Explicitly marking unverifiedCallId verified=false also records failed_negative and never promotes
+    const negOutcome = await runtime1.recordDelayedOutcome(unverifiedCallId, {
+      verified: false,
+      evidenceSource: 'oracle_verified',
+      taskId: 'task-neg',
+    });
+    assert.equal(negOutcome?.verification_outcome, 'failed_negative');
+    assert.deepEqual(fileStoreCheck.loadVerified({ siteId, modelIdentity: 'pol-durable-v1' }), []);
+
+    // (b) Delayed post-run verification promotes a call trace to durable store + remote KB bridge
+    const promoted = await runtime1.recordDelayedOutcome(unverifiedCallId, {
+      verified: true,
+      evidenceSource: 'oracle_verified',
+      lessonText: 'Billing invoice #101 routes to billing queue.',
+      verifiedResult: 'billing',
+      taskId: 'task-donor-1',
+      sourceGroup: 'grp-donor-1',
+    });
+    assert.ok(promoted);
+    assert.equal(promoted.schema_version, DURABLE_SUPPORT_SCHEMA_VERSION);
+    assert.equal(promoted.site_id, siteId);
+    assert.equal(promoted.model_identity, 'pol-durable-v1');
+    assert.equal(promoted.evidence_source, 'oracle_verified');
+    assert.equal(promoted.verification_outcome, 'passed');
+    assert.equal(promoted.trace_id, unverifiedCallId);
+    assert.equal(promoted.task_id, 'task-donor-1');
+    assert.equal(promoted.source_group, 'grp-donor-1');
+    assert.ok(promoted.header_hash.length === 64);
+    assert.match(promoted.query_text, /invoice #101/);
+    assert.equal(srv1.remoteRecords.length, 1, 'delayed verified outcome must push to /v1/compiler/support/record');
+    assert.equal(srv1.remoteRecords[0].site_id, siteId);
+    assert.equal(srv1.remoteRecords[0].model_identity, 'pol-durable-v1');
+    assert.equal(srv1.remoteRecords[0].evidence_source, 'oracle_verified');
+    assert.equal(srv1.remoteRecords[0].verification_outcome, 'passed');
+
+    // Delayed matched repair on the earlier failed call DOES promote as 'repaired'
+    const repaired = await recordDelayedOutcome(runtime1, failedCallId, {
+      verified: true,
+      verificationOutcome: 'repaired',
+      evidenceSource: 'matched_repair',
+      lessonText: 'When payload is malformed, return fallback triage.',
+      taskId: 'task-repair-1',
+      sourceGroup: 'grp-repair-1',
+    });
+    assert.equal(repaired?.verification_outcome, 'repaired');
+    assert.equal(repaired?.evidence_source, 'matched_repair');
+
+    // Postcondition (`ensures:`) call persists automatically with evidence_source='postcondition'
+    assert.equal(await runtime1.run(() => checked('postcond ticket')), 'billing');
+    const checkedSiteId = srv1.compiles.at(-1).site_id;
+    const postcondRecords = fileStoreCheck.loadVerified({ siteId: checkedSiteId, modelIdentity: 'pol-durable-v1' });
+    assert.equal(postcondRecords.length, 1);
+    assert.equal(postcondRecords[0].evidence_source, 'postcondition');
+    assert.equal(postcondRecords[0].verification_outcome, 'passed');
+
+    // (c) Brand-new runtime instance after restart reloads persisted support and feeds it to JIT compile
+    const srv2 = makeServerStub('pol-durable-v1');
+    const jit2 = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srv2.fetchImpl,
+      supportStore: storePath,
+      maxSupportTraces: 4,
+      taskId: 'task-fresh-eval',
+      sourceGroup: 'grp-fresh-eval',
+    });
+    const traces2 = [];
+    const runtime2 = host.createNatlangRuntime({
+      model: driver,
+      neuralese,
+      trace: t => traces2.push(t),
+      compiler: { jit: jit2 },
+    });
+    assert.equal(await runtime2.run(() => triage('fresh session ticket')), 'billing');
+    assert.equal(srv2.compiles.length, 1);
+    assert.equal(srv2.compiles[0].support_traces?.length, 2);
+    assert.ok(srv2.compiles[0].support_traces.some(s => s.includes('invoice #101')));
+    assert.ok(srv2.compiles[0].support_traces.some(s => s.includes('payload is malformed')));
+    const bound2 = traces2.flatMap(t => t.events ?? []).find(e => e.kind === 'jit_compile_bound');
+    assert.equal(bound2?.durable_support_count, 2);
+
+    // Leakage separation: excluding task-donor-1 & grp-repair-1 filters them out cleanly on restart
+    const srvLeak = makeServerStub('pol-durable-v1');
+    const jitLeak = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvLeak.fetchImpl,
+      supportStore: storePath,
+      excludeTaskIds: ['task-donor-1'],
+      excludeSourceGroups: ['grp-repair-1'],
+    });
+    const runtimeLeak = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: jitLeak } });
+    await runtimeLeak.run(() => triage('held sibling check'));
+    assert.equal(srvLeak.compiles[0].support_traces, undefined, 'excluded task_id and source_group must not leak');
+
+    // Model-identity separation: a different policySha does not inherit pol-durable-v1 support
+    const srvOtherModel = makeServerStub('pol-other-model-v2');
+    const jitOtherModel = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvOtherModel.fetchImpl,
+      supportStore: storePath,
+    });
+    const runtimeOtherModel = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: jitOtherModel } });
+    await runtimeOtherModel.run(() => triage('other model ticket'));
+    assert.equal(srvOtherModel.compiles[0].support_traces, undefined, 'different model_identity must not inherit support');
+
+    // (d) Versioned domain rule revisions: revising a rule_id supersedes the prior version across restarts
+    const ruleStorePath = join(tmpDir, 'rules.jsonl');
+    const srvRule1 = makeServerStub('pol-durable-v1');
+    const jitRule1 = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvRule1.fetchImpl,
+      supportStore: ruleStorePath,
+      maxSupportTraces: 4,
+    });
+    const runtimeRule1 = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: jitRule1 } });
+    await recordDomainRuleRevision(runtimeRule1, {
+      siteId,
+      ruleId: 'refund-window',
+      revision: 1,
+      lessonText: 'RULE refund-window v1: standard refund window is 30 days.',
+      evidenceSource: 'human_correction',
+    });
+    await runtimeRule1.run(() => triage('refund question 1'));
+    assert.deepEqual(srvRule1.compiles[0].support_traces, [
+      'RULE refund-window v1: standard refund window is 30 days.',
+    ]);
+
+    // Revise rule_id='refund-window' to revision 2
+    await recordDomainRuleRevision(runtimeRule1, {
+      siteId,
+      ruleId: 'refund-window',
+      revision: 2,
+      lessonText: 'RULE refund-window v2: enterprise refund window is 14 days.',
+      evidenceSource: 'human_correction',
+    });
+    // Same runtime sees ONLY v2 (v1 superseded, cache invalidated)
+    await runtimeRule1.run(() => triage('refund question 1'));
+    assert.deepEqual(srvRule1.compiles[1].support_traces, [
+      'RULE refund-window v2: enterprise refund window is 14 days.',
+    ]);
+
+    // Brand-new runtime after restart also sees ONLY v2
+    const srvRule2 = makeServerStub('pol-durable-v1');
+    const jitRule2 = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvRule2.fetchImpl,
+      supportStore: ruleStorePath,
+      maxSupportTraces: 4,
+    });
+    const runtimeRule2 = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: jitRule2 } });
+    await runtimeRule2.run(() => triage('refund question after restart'));
+    assert.deepEqual(srvRule2.compiles[0].support_traces, [
+      'RULE refund-window v2: enterprise refund window is 14 days.',
+    ]);
+
+    // Retracting rule at revision 3 with failed_negative removes it cleanly across restarts
+    await recordDomainRuleRevision(runtimeRule2, {
+      siteId,
+      ruleId: 'refund-window',
+      revision: 3,
+      lessonText: 'retracted',
+      verificationOutcome: 'failed_negative',
+      evidenceSource: 'human_correction',
+    });
+    const srvRule3 = makeServerStub('pol-durable-v1');
+    const jitRule3 = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvRule3.fetchImpl,
+      supportStore: ruleStorePath,
+    });
+    const runtimeRule3 = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: jitRule3 } });
+    await runtimeRule3.run(() => triage('refund question after retraction'));
+    assert.equal(srvRule3.compiles[0].support_traces, undefined);
+
+    // (e) NATLANG_JIT_SUPPORT_PERSIST=0 cleanly opts out of both writing and loading persisted support
+    assert.deepEqual(
+      parseDurableSupportStoreEnv({ NATLANG_JIT_SUPPORT_STORE: optOutStorePath, NATLANG_JIT_SUPPORT_PERSIST: '0' }),
+      { persist: false },
+    );
+    process.env.NATLANG_JIT_SUPPORT_STORE = optOutStorePath;
+    process.env.NATLANG_JIT_SUPPORT_PERSIST = '0';
+
+    const srvOptOut = makeServerStub('pol-durable-v1');
+    const jitOptOut = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvOptOut.fetchImpl,
+      supportStore: optOutStorePath,
+    });
+    const tracesOptOut = [];
+    const runtimeOptOut = host.createNatlangRuntime({
+      model: driver,
+      neuralese,
+      trace: t => tracesOptOut.push(t),
+      compiler: { jit: jitOptOut },
+    });
+    await runtimeOptOut.run(() => checked('opt-out postcondition'));
+    await runtimeOptOut.recordDelayedOutcome(tracesOptOut[0].callId, {
+      verified: true,
+      lessonText: 'should not hit disk when opted out',
+      pushToKb: false,
+    });
+    assert.equal(existsSync(optOutStorePath), false, 'NATLANG_JIT_SUPPORT_PERSIST=0 must not create/write store file');
+
+    // Also verify opt-out prevents loading from an ALREADY populated durable store file
+    const srvOptOutLoad = makeServerStub('pol-durable-v1');
+    const jitOptOutLoad = await createHttpJitConfig('http://127.0.0.1:8775', {
+      fetchImpl: srvOptOutLoad.fetchImpl,
+      supportStore: storePath,
+    });
+    const runtimeOptOutLoad = host.createNatlangRuntime({ model: driver, neuralese, compiler: { jit: jitOptOutLoad } });
+    await runtimeOptOutLoad.run(() => triage('opt-out reload check'));
+    assert.equal(srvOptOutLoad.compiles[0].support_traces, undefined, 'NATLANG_JIT_SUPPORT_PERSIST=0 must not reload persisted support');
+
+    // Verify JSONL file contains valid JSON lines only (atomic writes left no corrupt lines)
+    const rawLines = readFileSync(storePath, 'utf8').trim().split('\n');
+    assert.ok(rawLines.length >= 4);
+    for (const line of rawLines) {
+      assert.doesNotThrow(() => JSON.parse(line));
+    }
+  } finally {
+    if (origStoreEnv === undefined) delete process.env.NATLANG_JIT_SUPPORT_STORE;
+    else process.env.NATLANG_JIT_SUPPORT_STORE = origStoreEnv;
+    if (origPersistEnv === undefined) delete process.env.NATLANG_JIT_SUPPORT_PERSIST;
+    else process.env.NATLANG_JIT_SUPPORT_PERSIST = origPersistEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 

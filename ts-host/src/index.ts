@@ -98,7 +98,45 @@ export { packageExportTarget } from './runtime/loader.js';
 
 export {sourceTypeContextMatches} from './runtime/source-type-context.js';
 export type {SourceTypeContext} from './runtime/source-type-context.js';
-export { CompiledSiteCache, SiteSupportTraceBuffer, buildJitCallContextQuery, buildJitSupportTraceSummary, createHttpJitCompiler, createHttpJitConfig, parseCompileSiteEnv, recordVerifiedJitSupport, resolveHttpJitConfigFromEnv, resolveJitContextFlags } from './runtime/jit.js';
-export type { CompileSiteEnvConfig, HttpJitCompilerOptions, HttpJitConfigOptions, JitCallContextInput, JitCompilerConfig, JitSupportTraceInput, SupportTracePolicy } from './runtime/jit.js';
+export {
+  CompiledSiteCache,
+  DURABLE_SUPPORT_SCHEMA_VERSION,
+  MemoryDurableJitSupportStore,
+  SiteSupportTraceBuffer,
+  buildJitCallContextQuery,
+  buildJitSupportTraceSummary,
+  createHttpJitCompiler,
+  createHttpJitConfig,
+  createHttpSupportRecorder,
+  isValidDurableSupportRecord,
+  parseCompileSiteEnv,
+  parseDurableSupportStoreEnv,
+  recordDelayedOutcome,
+  recordDomainRuleRevision,
+  recordVerifiedJitSupport,
+  resolveDurableSupportStore,
+  resolveHttpJitConfigFromEnv,
+  resolveJitContextFlags,
+  selectActiveVerifiedSupportRecords,
+} from './runtime/jit.js';
+export type {
+  CompileSiteEnvConfig,
+  DelayedOutcomeInput,
+  DomainRuleRevisionInput,
+  DurableJitSupportStore,
+  DurableSupportQuery,
+  DurableSupportRecord,
+  EvidenceSource,
+  HttpJitCompilerOptions,
+  HttpJitConfigOptions,
+  JitCallContextInput,
+  JitCompilerConfig,
+  JitSupportTraceInput,
+  PendingCallTraceRecord,
+  RecordRemoteSupportResult,
+  RecordVerifiedSupportOptions,
+  SupportTracePolicy,
+  VerificationOutcome,
+} from './runtime/jit.js';
 export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './runtime/decision-head.js';
 export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './runtime/decision-head.js';

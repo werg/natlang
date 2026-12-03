@@ -21,8 +21,10 @@ Stage A reads ``retrieve`` (records with their demonstration text, weights and t
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import math
+import os
 import re
 from pathlib import Path
 
@@ -40,6 +42,8 @@ from hindsight_kb.retrieval import Retriever  # noqa: E402
 
 SCOPE = re.compile(r'natlang:global|(group|repo|fn):[^\s\x00]+')
 KINDS = ('success', 'repair', 'doc', 'guidance')
+EVIDENCE_SOURCES = ('postcondition', 'oracle_verified', 'human_correction', 'matched_repair')
+VERIFICATION_OUTCOMES = ('passed', 'repaired', 'failed_negative')
 META = 'natlang_experience'   # the compiler's own fields inside a hindsight-kb record's metadata
 
 
@@ -69,6 +73,14 @@ class ExperienceEntry:
     compacted_state_id: str | None = None
     log_sigma: torch.Tensor | None = None  # optional [D_v] variational posterior log-std
     slot_index: int | None = None      # optional multi-slot index (0..M-1) when banked per slot
+    site_id: str | None = None
+    model_identity: str | None = None
+    evidence_source: str | None = None
+    verification_outcome: str | None = None
+    rule_id: str | None = None
+    revision: int | None = None
+    source_group: str | None = None
+    trace_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +99,14 @@ class RetrievedExperience:
     injections: int = 0
     ema_lift: float | None = None
     slot_index: int | None = None
+    site_id: str | None = None
+    model_identity: str | None = None
+    evidence_source: str | None = None
+    verification_outcome: str | None = None
+    rule_id: str | None = None
+    revision: int | None = None
+    source_group: str | None = None
+    trace_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +114,7 @@ class HeldAdmission:
     """The task rows records may come from, and the ids among them training must never take."""
     known: frozenset[str]
     excluded: frozenset[str]
+    excluded_source_groups: frozenset[str] = frozenset()
 
     @classmethod
     def from_rows(cls, rows, held_manifest=None, *, extra=(), repo=None) -> 'HeldAdmission':
@@ -104,15 +125,43 @@ class HeldAdmission:
             rows = list(held_eval.read_jsonl(rows))
         rows = list(rows)
         excluded = held_eval.training_exclusion_ids(rows, held_manifest, extra=extra, repo=repo)
-        return cls(frozenset(row['id'] for row in rows), frozenset(excluded))
+        excluded_groups: set[str] = set()
+        seen_paths = set()
+        for path in [held_manifest, *[p for _, p in held_eval.held_manifests(repo=repo)], *extra]:
+            if path is None:
+                continue
+            key = os.path.realpath(path) if isinstance(path, (str, Path)) else id(path)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            try:
+                excluded_groups |= set(held_eval.held_source_groups(path))
+            except Exception:
+                pass
+        for row in rows:
+            if row.get('id') in excluded:
+                for g in (row.get('source_groups') or ()):
+                    if g:
+                        excluded_groups.add(str(g))
+                sg = row.get('source_group')
+                if sg:
+                    excluded_groups.add(str(sg))
+        return cls(
+            frozenset(row['id'] for row in rows),
+            frozenset(excluded),
+            frozenset(excluded_groups),
+        )
 
-    def check(self, task_ids, *, what='record') -> None:
+    def check(self, task_ids, *, what='record', source_groups=()) -> None:
         for task in task_ids:
             if task in self.excluded:
                 raise ValueError(f'refusing {what}: task {task!r} is held or shares a held split/source group')
             if task not in self.known:
                 raise ValueError(f'refusing {what}: task {task!r} is not among the admission rows, so its held '
                                  'closure cannot be checked; build HeldAdmission.from_rows over the rows it comes from')
+        for group in source_groups:
+            if group and str(group) in self.excluded_source_groups:
+                raise ValueError(f'refusing {what}: source_group {group!r} belongs to a held split/source group')
 
 
 class ScopedExperienceKB:
@@ -159,6 +208,12 @@ class ScopedExperienceKB:
             'task_id TEXT, text TEXT NOT NULL, lift REAL NOT NULL, '
             'PRIMARY KEY (scope, record_id, view_index))'
         )
+        self.kb.conn.execute(
+            'CREATE TABLE IF NOT EXISTS experience_rules ('
+            'scope TEXT NOT NULL, rule_id TEXT NOT NULL, active_record_id TEXT NOT NULL, '
+            'revision INTEGER NOT NULL, model_identity TEXT, site_id TEXT, updated_at TEXT NOT NULL, '
+            'PRIMARY KEY (scope, rule_id))'
+        )
         self.kb.conn.commit()
 
     def _audit(self) -> None:
@@ -190,13 +245,25 @@ class ScopedExperienceKB:
         check_scope(entry.scope)
         if entry.kind not in KINDS:
             raise ValueError(f'experience kind is one of {KINDS}, not {entry.kind!r}')
+        if entry.evidence_source is not None and entry.evidence_source not in EVIDENCE_SOURCES:
+            raise ValueError(f'evidence_source is one of {EVIDENCE_SOURCES}, not {entry.evidence_source!r}')
+        if entry.verification_outcome is not None:
+            if entry.verification_outcome not in VERIFICATION_OUTCOMES:
+                raise ValueError(
+                    f'verification_outcome is one of {VERIFICATION_OUTCOMES}, not {entry.verification_outcome!r}'
+                )
+            if entry.verification_outcome == 'failed_negative':
+                raise ValueError(
+                    f'refusing record {entry.record_id!r}: failed_negative outcomes cannot be admitted as positive KB support'
+                )
         if not 0.0 < float(entry.strength) <= 1.0:
             raise ValueError(f'experience strength is in (0, 1], not {entry.strength!r}')
         if entry.key.shape != (self.key_dim,) or entry.value.shape != (self.value_dim,):
             raise ValueError(f'expected key ({self.key_dim},) and value ({self.value_dim},), '
                              f'got {tuple(entry.key.shape)} and {tuple(entry.value.shape)}')
         tasks = tuple(entry.task_ids)
-        self.admission.check(tasks, what=f'record {entry.record_id!r}')
+        source_groups = (entry.source_group,) if entry.source_group else ()
+        self.admission.check(tasks, what=f'record {entry.record_id!r}', source_groups=source_groups)
         meta_payload = {
             'record_id': entry.record_id,
             'kind': entry.kind,
@@ -205,6 +272,22 @@ class ScopedExperienceKB:
         }
         if entry.slot_index is not None:
             meta_payload['slot_index'] = int(entry.slot_index)
+        if entry.site_id is not None:
+            meta_payload['site_id'] = str(entry.site_id)
+        if entry.model_identity is not None:
+            meta_payload['model_identity'] = str(entry.model_identity)
+        if entry.evidence_source is not None:
+            meta_payload['evidence_source'] = str(entry.evidence_source)
+        if entry.verification_outcome is not None:
+            meta_payload['verification_outcome'] = str(entry.verification_outcome)
+        if entry.rule_id is not None:
+            meta_payload['rule_id'] = str(entry.rule_id)
+        if entry.revision is not None:
+            meta_payload['revision'] = int(entry.revision)
+        if entry.source_group is not None:
+            meta_payload['source_group'] = str(entry.source_group)
+        if entry.trace_id is not None:
+            meta_payload['trace_id'] = str(entry.trace_id)
         metadata = {KIND: 'factual' if entry.kind == 'doc' else 'experience', STRENGTH: float(entry.strength),
                     TASKS: sorted(set(tasks)),
                     META: meta_payload}
@@ -348,6 +431,236 @@ class ScopedExperienceKB:
     def add(self, entry: ExperienceEntry) -> bool:
         return self.add_many([entry]) == 1
 
+    def _has_rules_table(self) -> bool:
+        return bool(self.kb.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='experience_rules'"
+        ).fetchone())
+
+    def _delete_record_and_aux(self, scope: str, rid: str) -> None:
+        self.kb.delete([record_key(scope, rid)], scope=scope)
+        for table in ('experience_outcomes', 'experience_drift', 'experience_variational', 'experience_views'):
+            if self.kb.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name=?", (table,)
+            ).fetchone():
+                self.kb.conn.execute(
+                    f'DELETE FROM {table} WHERE scope=? AND record_id=?',
+                    (scope, rid),
+                )
+
+    def upsert_rule_or_support(
+        self,
+        entry: ExperienceEntry,
+        *,
+        expected_model_identity: str | None = None,
+    ) -> dict:
+        """Admit a verified support entry or versioned domain rule revision cleanly with strict provenance.
+
+        - Enforces ``HeldAdmission`` (tasks + source_group) and ``expected_model_identity`` before mutating any state.
+        - Never admits ``verification_outcome == 'failed_negative'`` as positive KB support (if ``rule_id`` is set with
+          a strictly newer revision, retracts/deletes the prior active revision cleanly instead).
+        - For versioned rules (``entry.rule_id`` set), a strictly higher ``revision`` deletes the superseded record from
+          SQLite so the old rule never returns on query, while stale revisions (``<= active_revision``) are ignored.
+        """
+        if self._readonly:
+            raise ValueError('cannot write verified support or rules on a readonly ScopedExperienceKB')
+        scope = check_scope(entry.scope)
+        if expected_model_identity is not None and entry.model_identity is not None:
+            if str(entry.model_identity) != str(expected_model_identity):
+                raise ValueError(
+                    f'refusing record {entry.record_id!r}: model_identity {entry.model_identity!r} '
+                    f'does not match expected {expected_model_identity!r}'
+                )
+        if entry.evidence_source is not None and entry.evidence_source not in EVIDENCE_SOURCES:
+            raise ValueError(f'evidence_source is one of {EVIDENCE_SOURCES}, not {entry.evidence_source!r}')
+        if entry.verification_outcome is not None and entry.verification_outcome not in VERIFICATION_OUTCOMES:
+            raise ValueError(
+                f'verification_outcome is one of {VERIFICATION_OUTCOMES}, not {entry.verification_outcome!r}'
+            )
+        source_groups = (entry.source_group,) if entry.source_group else ()
+        self.admission.check(tuple(entry.task_ids), what=f'record {entry.record_id!r}', source_groups=source_groups)
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+        if entry.rule_id is None:
+            if entry.verification_outcome == 'failed_negative':
+                return {
+                    'admitted': False,
+                    'retracted': False,
+                    'reason': 'failed_negative',
+                    'scope': scope,
+                    'record_id': entry.record_id,
+                    'generation': self.kb.generation,
+                }
+            admitted = self.add(entry)
+            return {
+                'admitted': bool(admitted),
+                'retracted': False,
+                'superseded': False,
+                'scope': scope,
+                'record_id': entry.record_id,
+                'rule_id': None,
+                'revision': entry.revision,
+                'superseded_record_id': None,
+                'generation': self.kb.generation,
+            }
+
+        rule_id = str(entry.rule_id).strip()
+        if not rule_id:
+            raise ValueError('rule_id must be a non-empty string when provided')
+        self._ensure_outcomes_table()
+        row = self.kb.conn.execute(
+            'SELECT active_record_id, revision FROM experience_rules WHERE scope=? AND rule_id=?',
+            (scope, rule_id),
+        ).fetchone()
+        prev_rid = str(row[0]) if row and row[0] else None
+        prev_rev = int(row[1]) if row is not None else 0
+        next_rev = int(entry.revision) if entry.revision is not None else (prev_rev + 1)
+        if row is not None and next_rev <= prev_rev:
+            return {
+                'admitted': False,
+                'retracted': False,
+                'superseded': True,
+                'scope': scope,
+                'record_id': entry.record_id,
+                'rule_id': rule_id,
+                'revision': next_rev,
+                'active_revision': prev_rev,
+                'active_record_id': prev_rid,
+                'superseded_record_id': None,
+                'generation': self.kb.generation,
+            }
+
+        if entry.verification_outcome == 'failed_negative':
+            if prev_rid:
+                self._delete_record_and_aux(scope, prev_rid)
+            self.kb.conn.execute(
+                'INSERT OR REPLACE INTO experience_rules '
+                '(scope, rule_id, active_record_id, revision, model_identity, site_id, updated_at) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (scope, rule_id, '', next_rev, entry.model_identity, entry.site_id, now_iso),
+            )
+            self.kb.conn.commit()
+            return {
+                'admitted': False,
+                'retracted': True,
+                'superseded': False,
+                'scope': scope,
+                'record_id': entry.record_id,
+                'rule_id': rule_id,
+                'revision': next_rev,
+                'superseded_record_id': prev_rid,
+                'generation': self.kb.generation,
+            }
+
+        effective_entry = entry if entry.revision == next_rev else ExperienceEntry(
+            record_id=entry.record_id,
+            scope=scope,
+            key=entry.key,
+            value=entry.value,
+            text=entry.text,
+            task_ids=entry.task_ids,
+            strength=entry.strength,
+            kind=entry.kind,
+            compacted_state_id=entry.compacted_state_id,
+            log_sigma=entry.log_sigma,
+            slot_index=entry.slot_index,
+            site_id=entry.site_id,
+            model_identity=entry.model_identity,
+            evidence_source=entry.evidence_source,
+            verification_outcome=entry.verification_outcome,
+            rule_id=rule_id,
+            revision=next_rev,
+            source_group=entry.source_group,
+            trace_id=entry.trace_id,
+        )
+        # Validate fully before deleting any previous revision so invalid inputs never drop the active rule.
+        if float(effective_entry.strength) <= 0.0:
+            return {
+                'admitted': False,
+                'retracted': False,
+                'superseded': False,
+                'scope': scope,
+                'record_id': effective_entry.record_id,
+                'rule_id': rule_id,
+                'revision': next_rev,
+                'superseded_record_id': None,
+                'generation': self.kb.generation,
+            }
+        self._record(effective_entry)
+        if prev_rid and prev_rid != effective_entry.record_id:
+            self._delete_record_and_aux(scope, prev_rid)
+        admitted = self.add(effective_entry)
+        self.kb.conn.execute(
+            'INSERT OR REPLACE INTO experience_rules '
+            '(scope, rule_id, active_record_id, revision, model_identity, site_id, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                scope,
+                rule_id,
+                effective_entry.record_id,
+                next_rev,
+                effective_entry.model_identity,
+                effective_entry.site_id,
+                now_iso,
+            ),
+        )
+        self.kb.conn.commit()
+        return {
+            'admitted': bool(admitted),
+            'retracted': False,
+            'superseded': False,
+            'scope': scope,
+            'record_id': effective_entry.record_id,
+            'rule_id': rule_id,
+            'revision': next_rev,
+            'superseded_record_id': prev_rid,
+            'generation': self.kb.generation,
+        }
+
+    def get_active_rule(self, scope: str, rule_id: str) -> RetrievedExperience | None:
+        """Return the currently active revision of ``(scope, rule_id)`` if present and not retracted."""
+        scope = check_scope(scope)
+        if not self._has_rules_table():
+            return None
+        row = self.kb.conn.execute(
+            'SELECT active_record_id FROM experience_rules WHERE scope=? AND rule_id=?',
+            (scope, str(rule_id)),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        rid = str(row[0])
+        fetched = self.kb.fetch_records([record_key(scope, rid)], scope=scope)
+        if not fetched:
+            return None
+        rec = fetched[0]
+        meta = rec.metadata[META]
+        var_info = self.get_entry_variational(rec.scope, meta['record_id'])
+        inj, ema_lift = self.get_entry_outcome(rec.scope, meta['record_id'])
+        return RetrievedExperience(
+            record_id=meta['record_id'],
+            scope=rec.scope,
+            text=meta['text'],
+            kind=meta['kind'],
+            task_ids=tuple(rec.metadata.get(TASKS, ())),
+            compacted_state_id=meta.get('compacted_state_id'),
+            similarity=1.0,
+            weight=1.0,
+            key=rec.key.detach().float(),
+            value=rec.value.detach().float(),
+            log_sigma=None if var_info is None else var_info['log_sigma'],
+            injections=inj,
+            ema_lift=ema_lift,
+            slot_index=None if meta.get('slot_index') is None else int(meta['slot_index']),
+            site_id=meta.get('site_id'),
+            model_identity=meta.get('model_identity'),
+            evidence_source=meta.get('evidence_source'),
+            verification_outcome=meta.get('verification_outcome'),
+            rule_id=meta.get('rule_id'),
+            revision=None if meta.get('revision') is None else int(meta['revision']),
+            source_group=meta.get('source_group'),
+            trace_id=meta.get('trace_id'),
+        )
+
     # ---- retrieval ---------------------------------------------------------------------------------------------------
     @torch.no_grad()
     def _search(self, query_key, *, scopes, exclude_tasks, top_k, threshold, null_mass):
@@ -378,61 +691,123 @@ class ScopedExperienceKB:
         return int(row[0] or 0), float(row[1])
 
     def retrieve(self, query_key: torch.Tensor, *, scopes, exclude_tasks=(), top_k: int = 16, threshold: float = 0.2,
-                 null_mass: float = 0.1) -> tuple[list[RetrievedExperience], float]:
+                 null_mass: float = 0.1, model_identity: str | None = None,
+                 strict_model_identity: bool = False,
+                 exclude_source_groups=()) -> tuple[list[RetrievedExperience], float]:
         """Stage A: the top-k records of ``scopes`` (tasks in ``exclude_tasks`` removed before selection) by
         hindsight-kb's thresholded evidence, with weights normalized against the null mass, and the evidence gate."""
-        records, scopes = self._search(query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=top_k,
+        excl_groups = {str(g) for g in (exclude_source_groups or ()) if g}
+        filtering = (model_identity is not None) or bool(excl_groups)
+        search_k = max(int(top_k) * 3, int(top_k) + 8) if filtering else int(top_k)
+        records, scopes = self._search(query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=search_k,
                                        threshold=threshold, null_mass=null_mass)
         if records is None or not bool(records.valid.any()):
             return [], 0.0
         n = int(records.valid.sum())
         ids = records.ids[:n].tolist()
         raw = records.weights[:n].float()
-        total = float(raw.sum())
-        denom = float(null_mass) + total
         found = {}
         for scope in scopes:
             for rec in self.kb.fetch_records(ids, scope=scope):
                 found[rec.id] = rec
+        kept_indices: list[tuple[int, object]] = []
+        for i, rid in enumerate(ids):
+            rec = found.get(rid)
+            if rec is None:
+                continue
+            meta = rec.metadata[META]
+            if model_identity is not None:
+                rec_mid = meta.get('model_identity')
+                if strict_model_identity:
+                    if rec_mid != model_identity:
+                        continue
+                elif rec_mid is not None and rec_mid != model_identity:
+                    continue
+            if excl_groups and meta.get('source_group') in excl_groups:
+                continue
+            kept_indices.append((i, rec))
+            if len(kept_indices) >= int(top_k):
+                break
+        if not kept_indices:
+            return [], 0.0
+        kept_raw = torch.tensor([float(raw[i]) for i, _ in kept_indices], dtype=torch.float32)
+        total = float(kept_raw.sum())
+        denom = float(null_mass) + total
         q = F.normalize(query_key.detach().float().cpu(), dim=-1)
         hits = []
-        for i, rid in enumerate(ids):
-            rec = found[rid]
+        for idx_pos, (i, rec) in enumerate(kept_indices):
             meta = rec.metadata[META]
             var_info = self.get_entry_variational(rec.scope, meta['record_id'])
             inj, ema_lift = self.get_entry_outcome(rec.scope, meta['record_id'])
             hits.append(RetrievedExperience(
                 record_id=meta['record_id'], scope=rec.scope, text=meta['text'], kind=meta['kind'],
                 task_ids=tuple(rec.metadata.get(TASKS, ())), compacted_state_id=meta.get('compacted_state_id'),
-                similarity=float(q @ F.normalize(rec.key.float(), dim=-1)), weight=float(raw[i]) / denom,
+                similarity=float(q @ F.normalize(rec.key.float(), dim=-1)), weight=float(kept_raw[idx_pos]) / denom,
                 key=records.keys[i].detach().float(), value=records.values[i].detach().float(),
                 log_sigma=None if var_info is None else var_info['log_sigma'],
                 injections=inj, ema_lift=ema_lift,
-                slot_index=None if meta.get('slot_index') is None else int(meta['slot_index'])))
+                slot_index=None if meta.get('slot_index') is None else int(meta['slot_index']),
+                site_id=meta.get('site_id'),
+                model_identity=meta.get('model_identity'),
+                evidence_source=meta.get('evidence_source'),
+                verification_outcome=meta.get('verification_outcome'),
+                rule_id=meta.get('rule_id'),
+                revision=None if meta.get('revision') is None else int(meta['revision']),
+                source_group=meta.get('source_group'),
+                trace_id=meta.get('trace_id')))
         return hits, total / denom
 
     def retrieve_unified_slots(self, query_key: torch.Tensor, *, scopes, exclude_tasks=(), max_slots: int = 16,
                                threshold: float = 0.2, null_mass: float = 0.1, device: torch.device | str = 'cpu',
-                               normalize: bool = True):
+                               normalize: bool = True, model_identity: str | None = None):
         """Stage C: padded ``(z_kb [1, M, Dv], k_kb [1, M, Dk], weights [1, M], valid [1, M])``, M = ``max_slots``.
 
         Pass ``normalize=False`` when feeding directly into ``CompiledSiteHead._assemble_unified_slots``, which
         applies ``null_mass`` itself (avoiding double null-mass gating)."""
-        records, _ = self._search(query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=max_slots,
-                                  threshold=threshold, null_mass=null_mass)
+        search_k = max(int(max_slots) * 3, int(max_slots) + 8) if model_identity is not None else int(max_slots)
+        records, checked_scopes = self._search(query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=search_k,
+                                               threshold=threshold, null_mass=null_mass)
         m = int(max_slots)
         z = torch.zeros((1, m, self.value_dim), dtype=torch.float32, device=device)
         k = torch.zeros((1, m, self.key_dim), dtype=torch.float32, device=device)
         w = torch.zeros((1, m), dtype=torch.float32, device=device)
         valid = torch.zeros((1, m), dtype=torch.bool, device=device)
-        if records is None:
+        if records is None or not bool(records.valid.any()):
             return z, k, w, valid
-        raw = records.weights.float() * records.valid
-        denom = float(null_mass) + float(raw.sum())
-        z[0] = records.values.float().to(device)
-        k[0] = records.keys.float().to(device)
-        w[0] = ((raw / denom) if normalize else raw).to(device)
-        valid[0] = records.valid.to(device)
+        if model_identity is None:
+            raw = records.weights.float() * records.valid
+            denom = float(null_mass) + float(raw.sum())
+            z[0] = records.values.float().to(device)
+            k[0] = records.keys.float().to(device)
+            w[0] = ((raw / denom) if normalize else raw).to(device)
+            valid[0] = records.valid.to(device)
+            return z, k, w, valid
+        n = int(records.valid.sum())
+        ids = records.ids[:n].tolist()
+        found = {}
+        for scope in checked_scopes:
+            for rec in self.kb.fetch_records(ids, scope=scope):
+                found[rec.id] = rec
+        kept = []
+        for i, int_id in enumerate(ids):
+            rec = found.get(int_id)
+            if rec is None:
+                continue
+            rec_mid = (rec.metadata.get(META) or {}).get('model_identity')
+            if rec_mid is not None and rec_mid != model_identity:
+                continue
+            kept.append(i)
+            if len(kept) >= m:
+                break
+        if not kept:
+            return z, k, w, valid
+        kept_raw = torch.tensor([float(records.weights[i]) for i in kept], dtype=torch.float32)
+        denom = float(null_mass) + float(kept_raw.sum())
+        for out_i, src_i in enumerate(kept):
+            z[0, out_i] = records.values[src_i].float().to(device)
+            k[0, out_i] = records.keys[src_i].float().to(device)
+            w[0, out_i] = ((kept_raw[out_i] / denom) if normalize else kept_raw[out_i]).to(device)
+            valid[0, out_i] = True
         return z, k, w, valid
 
     def retrieve_variational_slots(
@@ -448,14 +823,16 @@ class ScopedExperienceKB:
         normalize: bool = False,
         default_log_sigma: float = -1.4,
         return_meta: bool = False,
+        model_identity: str | None = None,
     ):
         """Variational Stage C retrieval: returns ``(mu_kb, k_kb, w_kb, valid, log_sigma_kb)``
         (or 6-tuple with ``slot_meta`` list of ``{'scope', 'record_id'}`` dicts when ``return_meta=True``).
 
         Entries with stored variational posteriors supply their learned ``log_sigma`` for precision gating and RL
         sampling; deterministic legacy entries fall back cleanly to ``default_log_sigma``."""
+        search_k = max(int(max_slots) * 3, int(max_slots) + 8) if model_identity is not None else int(max_slots)
         records, checked_scopes = self._search(
-            query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=max_slots,
+            query_key, scopes=scopes, exclude_tasks=exclude_tasks, top_k=search_k,
             threshold=threshold, null_mass=null_mass,
         )
         m = int(max_slots)
@@ -467,33 +844,70 @@ class ScopedExperienceKB:
         slot_meta: list[dict[str, str]] = []
         if records is None or not bool(records.valid.any()):
             return (z, k, w, valid, ls, slot_meta) if return_meta else (z, k, w, valid, ls)
-        raw = records.weights.float() * records.valid
-        denom = float(null_mass) + float(raw.sum())
-        z[0] = records.values.float().to(device)
-        k[0] = records.keys.float().to(device)
-        w[0] = ((raw / denom) if normalize else raw).to(device)
-        valid[0] = records.valid.to(device)
         has_var = self._has_variational_table()
-        if has_var or return_meta:
-            n = int(records.valid.sum())
-            ids = records.ids[:n].tolist()
-            found = {}
-            for scope in checked_scopes:
-                for rec in self.kb.fetch_records(ids, scope=scope):
-                    found[rec.id] = rec
-            for i, int_id in enumerate(ids):
-                rec = found.get(int_id)
-                if rec is None:
-                    slot_meta.append({'scope': '', 'record_id': ''})
-                    continue
-                meta = rec.metadata.get(META) or {}
-                rid = meta.get('record_id')
-                slot_meta.append({'scope': rec.scope, 'record_id': '' if rid is None else str(rid)})
-                if rid is None or not has_var:
-                    continue
+        if model_identity is None:
+            raw = records.weights.float() * records.valid
+            denom = float(null_mass) + float(raw.sum())
+            z[0] = records.values.float().to(device)
+            k[0] = records.keys.float().to(device)
+            w[0] = ((raw / denom) if normalize else raw).to(device)
+            valid[0] = records.valid.to(device)
+            if has_var or return_meta:
+                n = int(records.valid.sum())
+                ids = records.ids[:n].tolist()
+                found = {}
+                for scope in checked_scopes:
+                    for rec in self.kb.fetch_records(ids, scope=scope):
+                        found[rec.id] = rec
+                for i, int_id in enumerate(ids):
+                    rec = found.get(int_id)
+                    if rec is None:
+                        slot_meta.append({'scope': '', 'record_id': ''})
+                        continue
+                    meta = rec.metadata.get(META) or {}
+                    rid = meta.get('record_id')
+                    slot_meta.append({'scope': rec.scope, 'record_id': '' if rid is None else str(rid)})
+                    if rid is None or not has_var:
+                        continue
+                    var_info = self.get_entry_variational(rec.scope, rid)
+                    if var_info is not None and var_info['log_sigma'] is not None:
+                        ls[0, i] = var_info['log_sigma'].to(device=device, dtype=torch.float32)
+            return (z, k, w, valid, ls, slot_meta) if return_meta else (z, k, w, valid, ls)
+
+        n = int(records.valid.sum())
+        ids = records.ids[:n].tolist()
+        found = {}
+        for scope in checked_scopes:
+            for rec in self.kb.fetch_records(ids, scope=scope):
+                found[rec.id] = rec
+        kept: list[tuple[int, object]] = []
+        for i, int_id in enumerate(ids):
+            rec = found.get(int_id)
+            if rec is None:
+                continue
+            meta = rec.metadata.get(META) or {}
+            rec_mid = meta.get('model_identity')
+            if rec_mid is not None and rec_mid != model_identity:
+                continue
+            kept.append((i, rec))
+            if len(kept) >= m:
+                break
+        if not kept:
+            return (z, k, w, valid, ls, slot_meta) if return_meta else (z, k, w, valid, ls)
+        kept_raw = torch.tensor([float(records.weights[i]) for i, _ in kept], dtype=torch.float32)
+        denom = float(null_mass) + float(kept_raw.sum())
+        for out_i, (src_i, rec) in enumerate(kept):
+            z[0, out_i] = records.values[src_i].float().to(device)
+            k[0, out_i] = records.keys[src_i].float().to(device)
+            w[0, out_i] = ((kept_raw[out_i] / denom) if normalize else kept_raw[out_i]).to(device)
+            valid[0, out_i] = True
+            meta = rec.metadata.get(META) or {}
+            rid = meta.get('record_id')
+            slot_meta.append({'scope': rec.scope, 'record_id': '' if rid is None else str(rid)})
+            if rid is not None and has_var:
                 var_info = self.get_entry_variational(rec.scope, rid)
                 if var_info is not None and var_info['log_sigma'] is not None:
-                    ls[0, i] = var_info['log_sigma'].to(device=device, dtype=torch.float32)
+                    ls[0, out_i] = var_info['log_sigma'].to(device=device, dtype=torch.float32)
         return (z, k, w, valid, ls, slot_meta) if return_meta else (z, k, w, valid, ls)
 
     # ---- Stage-B Neuralese payloads & outcome-driven credit assignment ----------------------------------------------

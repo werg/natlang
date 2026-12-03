@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import inspect
 import json
 import shutil
 import time
@@ -255,10 +256,16 @@ class PerCallNeuralHKBCompiler:
                 )
                 if use_var_ret:
                     cand_slots = max(int(req.max_kb_slots) * 2, int(req.max_kb_slots) + 4) if req.sample_retrieval else int(req.max_kb_slots)
-                    lz, lk, lw, lv, lls, slot_meta = self.scoped_kb.retrieve_variational_slots(
-                        q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=cand_slots,
-                        normalize=False, return_meta=True,
-                    )
+                    var_kwargs = {
+                        'scopes': list(req.scopes),
+                        'exclude_tasks': set(req.exclude_tasks),
+                        'max_slots': cand_slots,
+                        'normalize': False,
+                        'return_meta': True,
+                    }
+                    if 'model_identity' in inspect.signature(self.scoped_kb.retrieve_variational_slots).parameters:
+                        var_kwargs['model_identity'] = req.policy_sha
+                    lz, lk, lw, lv, lls, slot_meta = self.scoped_kb.retrieve_variational_slots(q_vec, **var_kwargs)
                     if stochastic and bool(lv.any()):
                         from .variational_kb import gaussian_log_prob, reparameterize, sample_stochastic_retrieval
                         n_valid = int(lv[0].sum().item())
@@ -340,9 +347,15 @@ class PerCallNeuralHKBCompiler:
                         lz = z_used
                     z_parts.append(lz); k_parts.append(lk); w_parts.append(lw); v_parts.append(lv); ls_parts.append(lls)
                 else:
-                    lz, lk, lw, lv = self.scoped_kb.retrieve_unified_slots(
-                        q_vec, scopes=list(req.scopes), exclude_tasks=set(req.exclude_tasks), max_slots=req.max_kb_slots,
-                        normalize=False)
+                    uni_kwargs = {
+                        'scopes': list(req.scopes),
+                        'exclude_tasks': set(req.exclude_tasks),
+                        'max_slots': req.max_kb_slots,
+                        'normalize': False,
+                    }
+                    if 'model_identity' in inspect.signature(self.scoped_kb.retrieve_unified_slots).parameters:
+                        uni_kwargs['model_identity'] = req.policy_sha
+                    lz, lk, lw, lv = self.scoped_kb.retrieve_unified_slots(q_vec, **uni_kwargs)
                     z_parts.append(lz); k_parts.append(lk); w_parts.append(lw); v_parts.append(lv)
                     ls_parts.append(torch.full_like(lz, -1.4))
             if z_parts:

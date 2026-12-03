@@ -638,6 +638,17 @@ export class NatlangRuntime {
     const store = this.callStore();
     return store ? this.compiled ??= new CompilationCache(store, this.platform) : undefined;
   }
+  /**
+   * Attribute a delayed post-execution verification outcome to a previously recorded call trace ID (`callId`),
+   * promoting verified passes/repairs to durable JIT site support and rejecting unverified/failed returns.
+   */
+  async recordDelayedOutcome(
+    traceId: string,
+    outcome: import('./jit.js').DelayedOutcomeInput,
+  ): Promise<import('./jit.js').DurableSupportRecord | null> {
+    const { recordDelayedOutcome } = await import('./jit.js');
+    return recordDelayedOutcome(this, traceId, outcome);
+  }
   /** What this runtime runs on. */
   readonly platform: Platform;
   constructor(readonly options: NatlangRuntimeOptions = {}) {

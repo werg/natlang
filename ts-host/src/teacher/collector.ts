@@ -1879,6 +1879,18 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
         ...options.compiler,
         jit: {
           ...options.compiler.jit,
+          taskId: record.id,
+          excludeTaskIds: [...new Set([...(options.compiler.jit.excludeTaskIds ?? []), record.id])],
+          ...((record as { source_groups?: readonly string[] }).source_groups?.length
+            ? {
+              excludeSourceGroups: [
+                ...new Set([
+                  ...(options.compiler.jit.excludeSourceGroups ?? []),
+                  ...((record as { source_groups?: readonly string[] }).source_groups ?? []),
+                ]),
+              ],
+            }
+            : {}),
           compile: (args) => options.compiler!.jit!.compile({
             ...args,
             excludeTasks: [...new Set([...(args.excludeTasks ?? []), record.id])],

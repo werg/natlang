@@ -35,16 +35,22 @@ import type { DefinitionIdentity } from '../calls/types.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { weightBindingFor, type ResolvedWeightStack } from '../adaptation/weights/binding.js';
 import {
+  DURABLE_SUPPORT_SCHEMA_VERSION,
   buildJitCallContextQuery,
   buildJitSupportTraceSummary,
   compileOnCreateClosure,
   jitContextStoreFor,
   jitContextStorePeek,
+  recordDelayedOutcome,
   recordVerifiedJitSupport,
+  resolveDurableSupportStore,
   resolveJitContextFlags,
+  sha256Hex,
+  type DurableSupportRecord,
+  type PendingCallTraceRecord,
 } from './jit.js';
 
-export { recordVerifiedJitSupport };
+export { recordDelayedOutcome, recordVerifiedJitSupport };
 
 function extractJitToolNames(events: readonly Record<string, unknown>[]): string[] {
   const names: string[] = [];
@@ -934,6 +940,12 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
         realized_instruction: options.instructions ?? definition.body } } : {}) } });
   let outcome = 'failed', detail = '';
   let hostValue: unknown, hasValue = false;
+  let jitInstructions = '';
+  let jitLiveArgs: Array<{ name: string; value: unknown }> = [];
+  let jitQueryText = '';
+  let jitHeaderHash = '';
+  let jitModelIdentity = '';
+  let jitPendingRecorded = false;
   registerTrace(callId, runtime.trace, producerScopeForTrace(runtime.trace));
   const liveCall = task.live && { taskId: task.id, callId, parentCallId: frame.parentCallId ?? null, definitionId: definition.id, name: definition.name };
   if (liveCall) task.live!({ type: 'call_start', ...liveCall });
@@ -951,8 +963,13 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     // The instruction text as the call's opening message shows it (agent.ts `callHeading` trims its newlines): the text a
     // soft instruction state is primed from in training and stands for at serving.
     const instructions = node.body.replace(/^\n+|\n+$/g, '');
+    jitInstructions = instructions;
     Object.assign(childFrame.invocationTexts!, { instructions, ...(node.skills ? { skills: { ...node.skills.documents } } : {}) });
-    const jitLiveArgs = definition.params.map((param, index) => ({ name: param.name, value: normalizedInputs[index] }));
+    jitLiveArgs = definition.params.map((param, index) => ({ name: param.name, value: normalizedInputs[index] }));
+    if (compilerOpts?.jit) {
+      jitHeaderHash = sha256Hex(instructions);
+      jitModelIdentity = compilerOpts.jit.modelIdentity ?? compilerOpts.jit.policySha;
+    }
     let effectiveWeights = weights;
     if (!effectiveWeights && compilerOpts?.jit) {
       // Tier-1 JIT (plans/NATLANG_COMPILER.md §6): the compiled site serves as a tuned stack, its adapter and its
@@ -964,6 +981,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       const siteContextStore = (includeCallContext || includeSupportTraces)
         ? jitContextStoreFor(task.runtime, jit.maxSupportTraces)
         : undefined;
+      const durableStore = resolveDurableSupportStore(task.runtime);
       const queryText = includeCallContext
         ? buildJitCallContextQuery({
           siteId: definition.id,
@@ -977,10 +995,47 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           maxChars: jit.maxQueryChars,
         })
         : undefined;
-      const rawSupportTraces = includeSupportTraces
-        ? siteContextStore?.getTraces(definition.id, jit.maxSupportTraces)
-        : undefined;
-      const supportTraces = rawSupportTraces?.length ? rawSupportTraces : undefined;
+      jitQueryText = queryText ?? '';
+      let durableSupportCount = 0;
+      let supportTraces: readonly string[] | undefined;
+      if (includeSupportTraces) {
+        const excludeTaskIds = [
+          ...(jit.excludeTaskIds ?? []),
+          ...(jit.taskId ? [jit.taskId] : []),
+        ];
+        const excludeSourceGroups = [
+          ...(jit.excludeSourceGroups ?? []),
+          ...(jit.sourceGroup ? [jit.sourceGroup] : []),
+        ];
+        const durableRecords = durableStore?.loadVerified({
+          siteId: definition.id,
+          modelIdentity: jitModelIdentity || undefined,
+          excludeTaskIds: excludeTaskIds.length ? excludeTaskIds : undefined,
+          excludeSourceGroups: excludeSourceGroups.length ? excludeSourceGroups : undefined,
+          limit: jit.maxSupportTraces,
+        }) ?? [];
+        const durableTraces = durableRecords
+          .map(rec => (rec.lesson_text || rec.verified_result).trim())
+          .filter(Boolean);
+        durableSupportCount = durableTraces.length;
+        const sessionTraces = siteContextStore?.getTraces(definition.id, jit.maxSupportTraces) ?? [];
+        const merged = [...durableTraces, ...sessionTraces];
+        if (merged.length) {
+          const cap = jit.maxSupportTraces !== undefined
+            ? Math.max(1, Math.min(8, Math.floor(jit.maxSupportTraces)))
+            : 3;
+          const seen = new Set<string>();
+          const dedupedReversed: string[] = [];
+          for (let i = merged.length - 1; i >= 0; i -= 1) {
+            const item = merged[i]!;
+            if (seen.has(item)) continue;
+            seen.add(item);
+            dedupedReversed.push(item);
+          }
+          const finalTraces = dedupedReversed.reverse().slice(-cap);
+          if (finalTraces.length) supportTraces = finalTraces;
+        }
+      }
       const stochasticJit = Boolean(jit.sampleVariational || jit.sampleRetrieval);
       const callSampleSeed = stochasticJit
         ? parseInt(hexDigest(`${jit.sampleSeed ?? Date.now()}:${callId}:${definition.id}`).slice(0, 8), 16) & 0x7fffffff
@@ -1025,10 +1080,11 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           const manifestEvent = runtime.trace.events[0] as Record<string, unknown> | undefined;
           if (manifestEvent?.kind === 'manifest') manifestEvent.weight_stack = recorded;
           adaptationProvenance = { ...(adaptationProvenance ?? {}), weights: { ...recorded, requested: stackEntries, skipped: [] } };
-          runtime.trace.emit('jit_compile_bound', { call_id: callId, site_id: definition.id, cache_key: entry.cacheKey,
+          runtime.trace.emit('jit_compile_bound', { call_id: callId, trace_id: callId, site_id: definition.id, cache_key: entry.cacheKey,
             adapter_id: entry.adapterId, native_state_id: entry.nativeStateId, cache_hits: entry.hits,
             ...(entry.provenance.querySha ? { query_sha: entry.provenance.querySha } : {}),
             ...(supportTraces?.length ? { support_traces_count: supportTraces.length } : {}),
+            ...(durableSupportCount > 0 ? { durable_support_count: durableSupportCount } : {}),
             ...(callSampleSeed !== undefined ? { sample_seed: callSampleSeed } : {}),
             ...(entry.variationalRollout !== undefined ? { variational_rollout: entry.variationalRollout } : {}) });
         }
@@ -1097,18 +1153,59 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           supportTracePolicy === 'typed_return'
           || passedEnsuresOracle
         );
+        const toolNames = extractJitToolNames(runtime.trace.events as Record<string, unknown>[]);
+        const summary = buildJitSupportTraceSummary({
+          siteId: definition.id,
+          name: definition.name,
+          resolvedHeaderText: instructions,
+          args: jitLiveArgs,
+          output: hostValue,
+          hasOutput: true,
+          toolNames,
+        });
+        const siteStore = jitContextStoreFor(task.runtime, jit.maxSupportTraces);
+        const durableStore = resolveDurableSupportStore(task.runtime);
+        const pendingTrace: PendingCallTraceRecord = {
+          schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+          trace_id: callId,
+          site_id: definition.id,
+          name: definition.name,
+          header_hash: jitHeaderHash || sha256Hex(instructions),
+          model_identity: jitModelIdentity || jit.modelIdentity || jit.policySha,
+          query_text: jitQueryText,
+          default_summary: summary,
+          outcome: 'done',
+          ...(jit.taskId ? { task_id: jit.taskId } : {}),
+          ...(jit.sourceGroup ? { source_group: jit.sourceGroup } : {}),
+          timestamp: new Date().toISOString(),
+        };
+        siteStore.recordPendingTrace(pendingTrace);
+        durableStore?.recordPendingTrace?.(pendingTrace);
+        jitPendingRecorded = true;
         if (allowAutoRecord) {
-          const toolNames = extractJitToolNames(runtime.trace.events as Record<string, unknown>[]);
-          const summary = buildJitSupportTraceSummary({
-            siteId: definition.id,
-            name: definition.name,
-            resolvedHeaderText: instructions,
-            args: jitLiveArgs,
-            output: hostValue,
-            hasOutput: true,
-            toolNames,
-          });
-          jitContextStoreFor(task.runtime, jit.maxSupportTraces).recordSuccess(definition.id, summary);
+          siteStore.recordSuccess(definition.id, summary);
+          // Persist ONLY verified postcondition passes to durable support (never unverified bare typed returns).
+          if (passedEnsuresOracle && durableStore) {
+            const durableRecord: DurableSupportRecord = {
+              schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+              trace_id: callId,
+              site_id: definition.id,
+              header_hash: pendingTrace.header_hash,
+              model_identity: pendingTrace.model_identity,
+              evidence_source: 'postcondition',
+              query_text: pendingTrace.query_text,
+              verified_result: summary,
+              lesson_text: summary,
+              verification_outcome: 'passed',
+              ...(jit.taskId ? { task_id: jit.taskId } : {}),
+              ...(jit.sourceGroup ? { source_group: jit.sourceGroup } : {}),
+              timestamp: pendingTrace.timestamp,
+            };
+            durableStore.append(durableRecord);
+            if (jit.recordSupportRemote && jit.syncSupportToKb) {
+              void Promise.resolve(jit.recordSupportRemote(durableRecord)).catch(() => { /* never fail a call */ });
+            }
+          }
         } else if (includeCallContext) {
           jitContextStorePeek(task.runtime)?.clearError(definition.id);
         }
@@ -1140,8 +1237,30 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (outcome !== 'done' && compilerOpts?.jit) {
       try {
         const jit = compilerOpts.jit;
+        const siteStore = jitContextStoreFor(task.runtime, jit.maxSupportTraces);
         if (resolveJitContextFlags(jit).includeCallContext) {
-          jitContextStoreFor(task.runtime, jit.maxSupportTraces).recordFailure(definition.id, detail || outcome);
+          siteStore.recordFailure(definition.id, detail || outcome);
+        }
+        if (!jitPendingRecorded) {
+          const durableStore = resolveDurableSupportStore(task.runtime);
+          const failedTrace: PendingCallTraceRecord = {
+            schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+            trace_id: callId,
+            site_id: definition.id,
+            name: definition.name,
+            header_hash: jitHeaderHash || (jitInstructions ? sha256Hex(jitInstructions) : ''),
+            model_identity: jitModelIdentity || jit.modelIdentity || jit.policySha,
+            query_text: jitQueryText,
+            default_summary: '',
+            outcome,
+            detail: detail || outcome,
+            ...(jit.taskId ? { task_id: jit.taskId } : {}),
+            ...(jit.sourceGroup ? { source_group: jit.sourceGroup } : {}),
+            timestamp: new Date().toISOString(),
+          };
+          siteStore.recordPendingTrace(failedTrace);
+          durableStore?.recordPendingTrace?.(failedTrace);
+          jitPendingRecorded = true;
         }
       } catch { /* JIT error recording never fails a call */ }
     }

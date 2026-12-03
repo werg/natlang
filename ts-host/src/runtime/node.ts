@@ -20,6 +20,7 @@ import type { Folder } from '../native/scoped-fs.js';
 import { gepaModule } from '../gepa/index.js';
 import { selectedServiceSurface } from '../native/effects.js';
 import { selectedNativeIdentity, selectedNativeSurface, selectedNativeCleanup } from '../native/selected-surface.js';
+import { resolveNodeJitSupportStore } from './jit-support-store-node.js';
 
 const storage = new AsyncLocalStorage<Frame | undefined>();
 const nodeContextStore: ContextStore = { current: () => storage.getStore(), run: (frame, fn) => storage.run(frame, fn) };
@@ -48,6 +49,7 @@ function createNodePlatform(): Platform {
     // Every runtime records to the machine's call store unless it says otherwise (NATLANG_CALL_STORE=off disables it);
     // inside a collector episode, to the episode's own store (episode-call-store.ts runInEpisodeCallStore).
     callStore: () => { const root = episodeCallStoreRoot() ?? machineStoreRoot(); return root ? openMachineStore(root) : undefined; },
+    jitSupportStore: path => resolveNodeJitSupportStore(path),
     builtinModules: { 'natlang:learning': () => learningModule, 'natlang:neuralese': () => neuraleseModule, 'natlang:gepa': () => gepaModule },
     packageLoader: (specifier, task) => {
       const workspace = task?.runtime.options.workspace ?? findPackageWorkspace(process.cwd());
@@ -413,3 +415,4 @@ export * from '../calls/corpus.js';
 export { tracesService, TRACES_DECLARATIONS } from '../calls/service.js';
 export type { TraceCall } from '../calls/service.js';
 export { loadNatlang, loadCallables, applicationContextRecords, nodeSourceFiles, fileTraceSink } from './node-files.js';
+export { FileDurableJitSupportStore, openFileDurableJitSupportStore, resolveNodeJitSupportStore } from './jit-support-store-node.js';

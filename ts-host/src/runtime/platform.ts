@@ -28,6 +28,8 @@ export interface Platform {
   moduleRealm(): EvalEnvironment;
   /** The call record store of a runtime that names none; absent: calls are not recorded. */
   callStore?(): CallStoreLike | undefined;
+  /** Optional durable cross-session JIT support store factory (e.g. Node atomic JSONL store). */
+  jitSupportStore?(path?: string): import('./jit.js').DurableJitSupportStore | undefined;
   /** Platform modules callable-folder code can import (`natlang:neuralese`); a name that throws says why this platform lacks it. */
   readonly builtinModules?: Readonly<Record<string, () => unknown>>;
   /** Loads a package for callable-folder code of `task`; absent: package imports are unavailable. */
