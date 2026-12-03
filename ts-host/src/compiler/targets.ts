@@ -7,7 +7,7 @@ export type HostContract =
   | { kind: 'class'; name: string }              // instanceof against a constructor reachable at the call site
   | { kind: 'shape'; members: string[] }         // structural: required members exist
   | { kind: 'function' }
-  | { kind: 'folder' } | { kind: 'file' };
+  | { kind: 'folder' } | { kind: 'file' } | { kind: 'image' };
 
 /**
  * A resolved TypeScript target. `natlang` is the portable type text understood by the
@@ -47,7 +47,7 @@ const isLibFile = (file: ts.SourceFile, program: ts.Program) =>
   /[\\/]typescript[\\/]lib[\\/]/.test(file.fileName);
 const isIntrinsicFile = (file: ts.SourceFile) => file.text.includes('__natlangUnspecified');
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const RESERVED_NAMES = new Set(['string', 'number', 'boolean', 'null', 'Blob', 'Folder', 'FileHandle', 'Record']);
+const RESERVED_NAMES = new Set(['string', 'number', 'boolean', 'null', 'Blob', 'Folder', 'FileHandle', 'Image', 'Record']);
 
 /** Unwrap `Promise<T>` (and unions containing promises) to the awaited value type. */
 export function awaitedType(checker: ts.TypeChecker, type: ts.Type): { type: ts.Type; promised: boolean } {
@@ -92,6 +92,7 @@ export function describeTarget(program: ts.Program, checker: ts.TypeChecker, typ
     if (symbol && declaration && isIntrinsicFile(declaration.getSourceFile())) {
       if (symbol.name === 'Folder') return { kind: 'folder' };
       if (symbol.name === 'FileHandle') return { kind: 'file' };
+      if (symbol.name === 'Image') return { kind: 'image' };
     }
     if (candidate.getCallSignatures().length) return { kind: 'function' };
     if (symbol && declaration && isLibFile(declaration.getSourceFile(), program) && BUILTIN_TAGS[symbol.name])
@@ -285,6 +286,7 @@ export function describeTarget(program: ts.Program, checker: ts.TypeChecker, typ
       if (host) {
         if (host.kind === 'folder') return 'Folder';
         if (host.kind === 'file') return 'FileHandle';
+        if (host.kind === 'image') return 'Image';
         throw new HostTarget(host, depth);
       }
       const properties = checker.getPropertiesOfType(candidate);

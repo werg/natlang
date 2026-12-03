@@ -2,6 +2,7 @@ import { checkHost, DEFAULT_DIALECT, fitsType, formatType, NATLANG_SIGNATURE, pa
 import type { Type } from './types.js';
 import { FileHandle, Folder, FolderHandle, type FolderTransaction } from './scoped-fs.js';
 import { isNeuraleseRef, isNativeTensorRef, neuraleseRef, soleSentinelUse, isContentParts, partsToText } from './neuralese.js';
+import { asImageValue, imageMetadataDump, isImageValue, type NatlangImage } from './image.js';
 import { isFusedRef } from './fusion-blocks.js';
 import { isPlainObject } from '../runtime/plain-object.js';
 
@@ -10,7 +11,7 @@ export type Missing = typeof MISSING;
 /** A live host object (Date, Map, class instance, function, ...) carried by identity. */
 export interface LiveObject { readonly __natlangLive?: never }
 export type Value = null | boolean | number | string | Value[] | { [key: string]: Value } |
-  Pending | Missing | Folder | FolderHandle | FileHandle | LiveObject;
+  Pending | Missing | Folder | FolderHandle | FileHandle | NatlangImage | LiveObject;
 export type Status = 'unreduced' | 'running' | 'quiesced' | 'waiting' | 'done';
 
 /** Live captured binding of an inline lambda: read at each eval, written back when an eval succeeds. */
@@ -70,10 +71,10 @@ export const isPlainRecord = isPlainObject;
 const plain = isPlainRecord;
 export const isPending = (value: unknown): value is Pending => plain(value) && value.nodeKind === 'lambda';
 
-/** A value that is carried by identity: anything other than portable data, pending nodes, and folder/tree handles. */
+/** A value that is carried by identity: anything other than portable data, pending nodes, folder/tree handles, and binary Image values. */
 export const isLive = (value: unknown): value is LiveObject => typeof value === 'function' ||
   (value !== null && typeof value === 'object' && !Array.isArray(value) && !plain(value) &&
-    !(value instanceof Folder) && !(value instanceof FolderHandle) && !(value instanceof FileHandle));
+    !(value instanceof Folder) && !(value instanceof FolderHandle) && !(value instanceof FileHandle) && !isImageValue(value));
 
 const liveIds = new WeakMap<object, number>();
 let nextLiveId = 1;
@@ -120,6 +121,7 @@ function preview(value: unknown): string {
 
 /** Rebuild plain data in this realm (eval values come from the sandbox realm); live values keep identity. */
 export function hostCopy(value: unknown, seen = new Map<object, unknown>()): unknown {
+  if (isImageValue(value)) return asImageValue(value);
   if (!value || typeof value !== 'object' || isLive(value) || value instanceof Folder || value instanceof FolderHandle || value instanceof FileHandle) return value;
   if (seen.has(value)) return seen.get(value);
   if (Array.isArray(value)) { const out: unknown[] = []; seen.set(value, out); for (const item of value) out.push(hostCopy(item, seen)); return out; }
@@ -136,7 +138,7 @@ export function hostCopy(value: unknown, seen = new Map<object, unknown>()): unk
 export function mapCopiedParts(seen: Map<object, unknown>, copied: unknown, original: unknown, top = true): void {
   if (!copied || !original || typeof copied !== 'object' || typeof original !== 'object' || seen.has(copied) ||
       isLive(original) || isPending(original as Value) || original instanceof Folder || original instanceof FolderHandle ||
-      original instanceof FileHandle) return;
+      original instanceof FileHandle || isImageValue(original)) return;
   if (Array.isArray(copied) !== Array.isArray(original)) return;
   if (Array.isArray(copied)) {
     const items = original as unknown[];
@@ -302,6 +304,7 @@ export function coerce(raw: unknown, type: Type, env: TypeEnv, path = 'value', o
     if (wanted.name === 'null' && raw === null) return null;
     if (wanted.name === 'Folder' && (raw instanceof Folder || raw instanceof FolderHandle)) return raw;
     if (wanted.name === 'FileHandle' && raw instanceof FileHandle) return raw;
+    if (wanted.name === 'Image' && isImageValue(raw)) return asImageValue(raw);
     if (wanted.name === 'number' && typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw)))
       return reject(path, 'type-mismatch', 'number', `the string ${preview(raw)}; write the number itself, without quotes`);
     return reject(path, 'type-mismatch', wanted.name, preview(raw));
@@ -504,6 +507,7 @@ export function dump(value: Value, full = false, shared?: Map<object, unknown>):
   if (value instanceof Folder || value instanceof FolderHandle || value instanceof FileHandle)
     return { $host: { kind: value instanceof FileHandle ? 'file' : 'folder',
       path: value instanceof Folder ? '' : value.relativePath, reconstructable: false } };
+  if (isImageValue(value)) return imageMetadataDump(value);
   if (isLive(value)) return { $live: { type: liveLabel(value as object), id: liveId(value as object) } };
   // `shared` keeps an array or record reached twice as one copy (an eval scope's aliasing, native/runtime.ts).
   if (shared?.has(value as object)) return shared.get(value as object);

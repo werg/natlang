@@ -1,6 +1,6 @@
 /** Native port of natlang's structural type grammar and fit relation. */
 export type Type =
-  | { kind: 'prim'; name: 'string' | 'number' | 'boolean' | 'null' | 'Blob' | 'Folder' | 'FileHandle' | 'unknown' }
+  | { kind: 'prim'; name: 'string' | 'number' | 'boolean' | 'null' | 'Blob' | 'Folder' | 'FileHandle' | 'Image' | 'unknown' }
   | { kind: 'lit'; value: string | number }
   | { kind: 'record'; fields: { name: string; type: Type; optional: boolean }[] }
   | { kind: 'list'; element: Type }
@@ -85,7 +85,7 @@ const refinementInvalid = (got: string) => `refinement-predicate-invalid: Is<T, 
 type Token = { kind: 'str' | 'num' | 'id' | 'p'; value: string };
 // Whitespace and comments (field doc comments in types.ts aliases) separate tokens.
 const TOKEN = /(?:\s|\/\*[^]*?\*\/|\/\/[^\n]*)*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|(-?\d+(?:\.\d+)?)|([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)|(\[\]|=>)|([{}<>|&,;:?()\[\]]))/y;
-const PRIMS = new Set(['string', 'number', 'boolean', 'null', 'Blob', 'Folder', 'FileHandle', 'unknown']);
+const PRIMS = new Set(['string', 'number', 'boolean', 'null', 'Blob', 'Folder', 'FileHandle', 'Image', 'unknown']);
 
 function tokenize(source: string): Token[] {
   const text = source.trim(), result: Token[] = [];

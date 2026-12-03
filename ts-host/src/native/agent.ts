@@ -48,6 +48,7 @@ import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
 import { decodeTurnValue, displayLengthWithSentinels, encodeMessages, isContentParts, isNativeAdapterRef, isNeuraleseRef, neuraleseSentinel, neuraleseRefSentinel, nativeStateSentinel, NeuraleseUnsupportedError, supportsGuidance, supportsNeuralese,
   nativeStateSentinelIds, runtimeTextToParts, type NeuraleseRuntimeOptions } from './neuralese.js';
+import { imageSentinel, inlineImagesEnabled, isImageValue, supportsImages, type ImageRegistry } from './image.js';
 import type { NativeStateArtifact, NeuralesePort, NeuraleseStore } from './neuralese-store.js';
 import { blockInput, graphNode, hasProducerOccurrence, invocationNodeId, producerOccurrences, producerScopeForTrace } from './graph.js';
 import { failureFeedback, type RefinementChecker, type RefinementFailure, type RefinementJudge } from './refinement.js';
@@ -187,6 +188,9 @@ export type NativeModelDriver = ((request: ModelTurnRequest, signal?: AbortSigna
   decide?: DecisionScorer;
   /** The backend continues a cut-off reply (`ModelTurnRequest.continue`; runtime.ts `ModelDriver`). */
   readonly continuesReplies?: boolean;
+  /** The backend accepts inline OpenAI-compatible `image_url` content parts for `Image` values. */
+  readonly images?: boolean;
+  readonly supportsImages?: boolean;
   neuraleseRuntime?: () => Promise<NeuraleseRuntimeOptions | undefined> };
 
 const tool = (name: string, description: string, properties: Record<string, unknown>, required: string[]) => ({
@@ -209,7 +213,7 @@ export function inputsListing(session: NativeSession, views: Readonly<Record<str
     const value = Object.hasOwn(lam.args, field.name) ? lam.args[field.name]! : undefined;
     // A large value written as a view (the builtin view's Neuralese instance) shows the view; the variable holds the value itself.
     const text = () => renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name),
-      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted });
+      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
     // A sealed call sees the view's state and then the text as far as its budget allows (no variable to read the rest from).
     const shown = views[field.name] ? neuraleseSentinel(views[field.name]!) + (sealed ? viewNote() + '\n' + text() : viewNote(field.name)) : text();
     const opening = value instanceof FileHandle && value.folder === root ? (() => {
@@ -267,7 +271,7 @@ const FOLDER_DECLARATIONS = [
   '  /** Like mv: moveTo("done/") or moveTo(folder.dir("done")) moves into that folder; moveTo("done/a.md") renames. */',
   '  moveTo(destination: Folder | FileHandle | string): Promise<void>; }',
   'interface FileHandle extends Entry { readText(startLine?: number, endLine?: number): Promise<string>; readJson(): Promise<unknown>;',
-  '  readBytes(): Promise<Uint8Array>; writeText(content: string): Promise<void>; writeJson(value: unknown): Promise<void>;',
+  '  readBytes(): Promise<Uint8Array>; readImage(mimeType?: string): Promise<Image>; writeText(content: string): Promise<void>; writeJson(value: unknown): Promise<void>;',
   '  writeBytes(content: Uint8Array): Promise<void>; editText(find: string, replaceWith: string, fuzzy?: boolean): Promise<unknown>; }',
   'interface Folder extends Entry { file(path: string): FileHandle; dir(path: string): Folder; entries(pattern?: string): Promise<Entry[]>;',
   '  files(pattern?: string): Promise<FileHandle[]>; folders(pattern?: string): Promise<Folder[]>; diff(): Promise<unknown>;',
@@ -340,8 +344,9 @@ export function schemaOf(type: Type, env: TypeEnv, depth = 0): Record<string, un
   if (resolved.kind === 'refined' || resolved.kind === 'untrusted') return schemaOf(resolved.base, env, depth);
   if (resolved.kind === 'prim' && resolved.name === 'unknown') return {};
   if (resolved.kind === 'prim') return { type: { string: 'string', Blob: 'string', number: 'number',
-    boolean: 'boolean', null: 'null', Folder: 'object', FileHandle: 'object' }[resolved.name as Exclude<typeof resolved.name, 'unknown'>],
-    ...(['Folder', 'FileHandle'].includes(resolved.name) ? { 'x-natlang': `${resolved.name.toLowerCase()}-handle` } : {}) };
+    boolean: 'boolean', null: 'null', Folder: 'object', FileHandle: 'object', Image: 'object' }[resolved.name as Exclude<typeof resolved.name, 'unknown'>],
+    ...(['Folder', 'FileHandle'].includes(resolved.name) ? { 'x-natlang': `${resolved.name.toLowerCase()}-handle` } :
+      resolved.name === 'Image' ? { 'x-natlang': 'image' } : {}) };
   if (resolved.kind === 'lit') return { const: resolved.value };
   if (resolved.kind === 'union') return resolved.members.every(part => env.resolve(part).kind === 'lit') ?
     { enum: resolved.members.map(part => (env.resolve(part) as Extract<Type, { kind: 'lit' }>).value) } :
@@ -418,6 +423,7 @@ function largeCallableScope(codebase: Readonly<Record<string, unknown>>): boolea
  */
 export function renderValue(value: Value | unknown, options: { holder?: string; budget?: number; root?: Folder; liveIdentity?: (value: object) => number;
   /** Where untrusted text came from; a string it knows is shown as a quoted data block. */ untrusted?: UntrustedRegistry;
+  /** Per-session image registry backing compact inline image sentinels (`\uE004nzi1_...\uE005`). */ images?: ImageRegistry;
   /** Only the budget cuts (a call that cannot read its scope): a record shows every field the budget holds, not the
    * listing's first 24. */ whole?: boolean } = {}): string {
   if (value === undefined) return 'undefined';
@@ -425,7 +431,7 @@ export function renderValue(value: Value | unknown, options: { holder?: string; 
   const budget=Number.isFinite(requested)?Math.max(0,requested):Infinity;
   // Render once at the requested budget. Building the complete literal first made even a
   // 2,000-character scope preview allocate the entire value (including combinatorial arrays).
-  return scopeExpression(value, options.root, options.holder, budget, { nodes: 0, depth: 0, untrusted: options.untrusted, whole: options.whole }) ?? previewValue(value as Value, options.holder, options.liveIdentity);
+  return scopeExpression(value, options.root, options.holder, budget, { nodes: 0, depth: 0, untrusted: options.untrusted, images: options.images, whole: options.whole }) ?? previewValue(value as Value, options.holder, options.liveIdentity, options.images);
 }
 
 /** Native coefficient artifacts act on model weights and stay out of the text-space scope. */
@@ -442,8 +448,9 @@ function adapterCells(lam: { captures?: Record<string, { get(): unknown }> }): {
 const capturedValue = (cell: { get(): unknown }) => { try { return cell.get(); } catch { return undefined; } };
 
 /** A short preview of a value that has no literal form; `holder` names where all of it is (see cutoff.ts). */
-function previewValue(value: Value, holder?: string, identity?: (value: object) => number): string {
+function previewValue(value: Value, holder?: string, identity?: (value: object) => number, images?: ImageRegistry): string {
   if (isNeuraleseRef(value)) return neuraleseRefSentinel(value);
+  if (isImageValue(value)) return imageSentinel(value, images);
   if (isLive(value)) return livePreview(value as object, identity);
   if (typeof value === 'string') {
     const text = value.trimEnd(), lines = text.split('\n');
@@ -452,12 +459,12 @@ function previewValue(value: Value, holder?: string, identity?: (value: object) 
     return lines.length > 1 ? '\n' + lines.map(line => `      | ${line}`).join('\n') : JSON.stringify(text);
   }
   if (Array.isArray(value)) {
-    const head = value.slice(0, 3).map(item => previewValue(item, undefined, identity)).join(', ');
+    const head = value.slice(0, 3).map(item => previewValue(item, undefined, identity, images)).join(', ');
     return `[${head}${value.length > 3 ? `, ${cutNote(`cut off: ${value.length - 3} of ${value.length} items not shown`, { holder })}` : ''}]`;
   }
   if (value && typeof value === 'object') {
     const entries = Object.entries(value);
-    const head = entries.slice(0, 6).map(([key, item]) => `${key}: ${previewValue(item, undefined, identity)}`).join(', ');
+    const head = entries.slice(0, 6).map(([key, item]) => `${key}: ${previewValue(item, undefined, identity, images)}`).join(', ');
     return `{ ${head}${entries.length > 6 ? `, ${cutNote(`cut off: ${entries.length - 6} of ${entries.length} fields not shown`, { holder })}` : ''} }`;
   }
   if (value === null) return 'null';
@@ -495,7 +502,7 @@ const isPlainRecord = (value: object) => Object.prototype.toString.call(value) =
  * Undefined when no expression produces the value (an opaque host object).
  */
 function scopeExpression(value: unknown, root: Folder | undefined, holder?: string, budget = SHOWN_CHARS,
-  state: { nodes: number; depth: number; untrusted?: UntrustedRegistry; whole?: boolean } = { nodes: 0, depth: 0 }): string | undefined {
+  state: { nodes: number; depth: number; untrusted?: UntrustedRegistry; images?: ImageRegistry; whole?: boolean } = { nodes: 0, depth: 0 }): string | undefined {
   if (++state.nodes > 8192 || state.depth >= 64)
     return cutNote('inspection limit reached', { holder });
   // A small value is shown whole, whatever share of the budget is left for it.
@@ -555,6 +562,8 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   }
   // A soft value is shown as its literal: the model reads the block itself (the transport sends it as a part).
   if (isNeuraleseRef(value)) return neuraleseRefSentinel(value);
+  // A binary Image value is shown inline via its compact sentinel: encodeMessages expands it into an image_url part.
+  if (isImageValue(value)) return imageSentinel(value, state.images);
   if (!isPlainRecord(value)) return undefined;
   const entries: [string, unknown][] = [];
   let fieldCount = 0;
@@ -578,7 +587,7 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   // goes to the longer fields, so a record that fits is shown whole and a long field cannot hide the short ones.
   const budgets = fields.map(()=>budget);
   if (Number.isFinite(budget)) {
-    const probe = { nodes: state.nodes, depth: state.depth, untrusted: state.untrusted, whole: state.whole };
+    const probe = { nodes: state.nodes, depth: state.depth, untrusted: state.untrusted, images: state.images, whole: state.whole };
     const needs = fields.map(field=>{
       const text=scopeExpression(field.item,root,field.holder,Math.max(0,available),probe);
       return text===undefined?0:displayLengthWithSentinels(text);
@@ -1272,7 +1281,7 @@ export class NativeToolAgent {
       const argumentRefs = (value: unknown): Use[] => {
         if (Array.isArray(value)) {
           const parts = value.length > 0 && value.every(part => part && typeof part === 'object' &&
-            ['text','native_state','teacher_text'].includes((part as {type:string}).type));
+            ['text','native_state','teacher_text','image_url'].includes((part as {type:string}).type));
           return parts ? findRefs(value) : value.flatMap(argumentRefs);
         }
         if (value && typeof value === 'object') return Object.values(value).flatMap(argumentRefs);
@@ -1655,7 +1664,7 @@ export class NativeToolAgent {
       const shown = /^[a-z]+$/.test(type) && !['string', 'number', 'boolean', 'null'].includes(type) ? 'unknown' : modelTypeSource(type);
       const display = valueDisplay(session, sealed, kind, name);
       const expression = scopeExpression(value, root, display.holder, display.budget,
-        { nodes: 0, depth: 0, untrusted: session.runtime.untrusted, whole: display.whole });
+        { nodes: 0, depth: 0, untrusted: session.runtime.untrusted, images: session.runtime.images, whole: display.whole });
       names.push(name);
       return expression === undefined ?
         `declare ${keyword === 'let' ? 'let' : 'const'} ${name}: ${shown};  // live value ${previewValue(value, name, session.runtime.displayLiveId)}${note}` :
@@ -1688,7 +1697,7 @@ export class NativeToolAgent {
     section('// Your variables from earlier in this call:', Object.entries(lam.let).map(([name, value]) =>
       declared(session.localMutable(name) ? 'let' : 'const', name, formatType(lam.letTypes[name]!), value, '', 'let')));
     if (lam.return !== MISSING)
-      section('// Your staged result:', [`// ${renderValue(lam.return, { root, liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted })}`]);
+      section('// Your staged result:', [`// ${renderValue(lam.return, { root, liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images })}`]);
     if (!lines.length) return;
     // The arguments appear in the eval's result, not as literals in its code: they come from the caller.
     return { code: lines.join('\n'), text: (params.length ? inputsListing(session, views, sealed) + '\n' : '') +
@@ -1752,7 +1761,7 @@ export class NativeToolAgent {
     const seen = new Set<unknown>();
     const hasLiveOrHandle = (value: unknown, depth: number): boolean => {
       if (value === null || value === undefined || typeof value !== 'object' && typeof value !== 'function') return false;
-      if (isNeuraleseRef(value) || isNativeAdapterRef(value)) return false;
+      if (isNeuraleseRef(value) || isNativeAdapterRef(value) || isImageValue(value)) return false;
       if (typeof value === 'function' || value instanceof FileHandle || value instanceof FolderHandle || isLive(value)) return true;
       // Also guard Folder instances (non-plain objects whose constructor is Folder)
       const proto = Object.getPrototypeOf(value);
@@ -1802,7 +1811,7 @@ export class NativeToolAgent {
     for (const [name, value] of Object.entries(lam.let)) items.push([`let:${name}`, value]);
     const root = lam.projectTransaction?.folder;
     return sealedBudgets(items, sealedValuesChars(contextTokens), (value, budget) => renderValue(value, { root, budget, whole: true,
-      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted }));
+      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images }));
   }
 
   /**
@@ -1832,7 +1841,13 @@ export class NativeToolAgent {
     const system = this.options.decisionSystemPrompt?.() ?? DECISION_SYSTEM_PROMPT;
     const question = replies ? decisionPrompt(replies) : decisionFieldsPrompt(domain.arms.map(armForm));
     const messages = [{ role: 'system', content: system }, ...opening.slice(1), { role: 'user', content: question }];
-    const encoded = encodeMessages(this.softened(renderPromptMessages(messages, this.options.promptRendering)));
+    const encodeOpts = {
+      images: session.runtime.images,
+      inlineImages: supportsImages(this.driver) && inlineImagesEnabled(),
+      fallbackReason: supportsImages(this.driver) ? undefined : 'this model backend does not accept inline images; access .bytes/.width/.height in eval',
+      toolCallPartArrays: supportsNeuralese(this.driver),
+    };
+    const encoded = encodeMessages(this.softened(renderPromptMessages(messages, this.options.promptRendering)), encodeOpts);
     const training = this.options.trainingGuidance;
     const guidancePolicy = training?.policyOf(session.lam, callId);
     const capturedGuidance = training && callId && !guidancePolicy && !training.insidePolicy(session)
@@ -2702,7 +2717,12 @@ export class NativeToolAgent {
       // The consumer's guidance is written on its first model turn, from that turn's request text, before it is sent.
       if (guidanceConsumer && callId && !guidanceReady) {
         guidanceRequest = await trainingGuidance!.requestFor(session, callId,
-          encodeMessages(this.softened(renderPromptMessages(messages, this.options.promptRendering))).messages);
+          encodeMessages(this.softened(renderPromptMessages(messages, this.options.promptRendering)), {
+            images: session.runtime.images,
+            inlineImages: supportsImages(currentDriver) && inlineImagesEnabled(),
+            fallbackReason: supportsImages(currentDriver) ? undefined : 'this model backend does not accept inline images; access .bytes/.width/.height in eval',
+            toolCallPartArrays: supportsNeuralese(currentDriver),
+          }).messages);
         guidanceReady = true;
       }
       const started = performance.now();
@@ -2721,7 +2741,12 @@ export class NativeToolAgent {
       try {
         // Blocks in the conversation travel as content parts; a backend that cannot carry them fails the call.
         const rendered = renderPromptMessages(messages, currentRendering);
-        const encoded = encodeMessages(fallbackIndex ? rendered : this.softened(rendered));
+        const encoded = encodeMessages(fallbackIndex ? rendered : this.softened(rendered), {
+          images: session.runtime.images,
+          inlineImages: supportsImages(currentDriver) && inlineImagesEnabled(),
+          fallbackReason: supportsImages(currentDriver) ? undefined : 'this model backend does not accept inline images; access .bytes/.width/.height in eval',
+          toolCallPartArrays: supportsNeuralese(currentDriver),
+        });
         if (fallbackIndex && encoded.blocks) {
           const reencoded = await this.handoffText(session, encoded.messages, currentActor.id);
           encoded.messages = reencoded.messages; encoded.blocks = 0; reencodedInputs = reencoded.inputs;

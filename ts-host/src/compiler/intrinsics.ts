@@ -251,6 +251,7 @@ interface FileHandle {
   stat(): Promise<{ path: string; kind: "file" | "folder"; bytes: number; digest: string | null }>;
   readText(startLine?: number, endLine?: number): Promise<string>;
   readBytes(): Promise<Uint8Array>;
+  readImage(mimeType?: string): Promise<Image>;
   readJson<T = unknown>(): Promise<T>;
   writeText(content: string): Promise<void>;
   writeBytes(content: Uint8Array): Promise<void>;
@@ -259,6 +260,18 @@ interface FileHandle {
   remove(): Promise<void>;
   moveTo(destination: string | Folder | FileHandle): Promise<void>;
 }
+interface Image {
+  readonly id: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+  readonly width: number | undefined;
+  readonly height: number | undefined;
+  readonly byteLength: number;
+  readonly $image: Readonly<{ readonly id: string; readonly mimeType: string; readonly bytes: Uint8Array; readonly width?: number; readonly height?: number; readonly byteLength: number }>;
+  toDataUrl(): string;
+}
+declare function imageFromBytes(bytes: Uint8Array | ArrayBuffer, mimeType?: string): Image;
+declare const NatlangImage: { readonly fromBytes: (bytes: Uint8Array | ArrayBuffer, mimeType?: string) => Image };
 type Blob = string;
 
 /** The body of a soft function literal: a model-written Neuralese block in an \`nl\` template. */

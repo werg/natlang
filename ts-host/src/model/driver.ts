@@ -9,5 +9,6 @@ export function sessionDriver(session: ManagedModelSession): ModelDriver {
       contextWindow: () => session.contextWindow(),
       ...(session.guidance ? { guidance: true as const } : {}),
       ...(session.continuesReplies ? { continuesReplies: true as const } : {}),
+      ...(session.images ? { images: true as const } : {}),
       ...(session.neuralese ? { neuralese: true as const, neuraleseRuntime: () => session.neuraleseRuntime!() } : {}) });
 }

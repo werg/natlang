@@ -378,7 +378,7 @@ function isDeclarationName(node: ts.Identifier): boolean {
 const PERSISTENT_HELPER_TYPES = new Set(['any', 'unknown', 'never', 'void', 'string', 'number', 'boolean', 'bigint', 'symbol',
   'object', 'Function', 'Array', 'ReadonlyArray', 'Promise', 'PromiseLike', 'Record', 'Partial', 'Required', 'Readonly',
   'Pick', 'Omit', 'Exclude', 'Extract', 'NonNullable', 'ReturnType', 'Parameters', 'Awaited', 'Neuralese', 'FileHandle',
-  'Folder', 'FolderSnapshot', 'FolderProposal', 'Entry', 'Date', 'Map', 'Set', 'WeakMap', 'WeakSet', 'RegExp', 'Error',
+  'Folder', 'FolderSnapshot', 'FolderProposal', 'Entry', 'Image', 'Date', 'Map', 'Set', 'WeakMap', 'WeakSet', 'RegExp', 'Error',
   'Uint8Array', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Int16Array', 'Int32Array', 'Float32Array', 'Float64Array',
   'ArrayBuffer', 'Promise',
   // natlang's own ambient types, declared in every eval (compiler/intrinsics.ts); a helper annotated with them persists.

@@ -25,7 +25,7 @@ import base64
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..common.hashing import canonical_json_sha256_hex
 
@@ -284,11 +284,82 @@ def parse_xml_calls(text: str, tools=None) -> list[tuple[str, dict]]:
 
 
 class RequestError(ValueError):
-    """A malformed request (HTTP 400). `code` is a stable diagnostic name."""
+    """A malformed or unsupported request (default HTTP 400). `code` is a stable diagnostic name."""
 
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, status: int = 400):
         super().__init__(f"{code}: {detail}")
         self.code = code
+        self.status = status
+
+
+@dataclass(frozen=True)
+class ParsedImagePart:
+    """Validated inline `image_url` (`data:image/...;base64,...`) content part."""
+    mime_type: str
+    data: bytes
+    detail: str | None = None
+    message_index: int | None = None
+    part_index: int | None = None
+
+
+_IMAGE_DATA_URL = re.compile(r"^data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
+
+
+def parse_image_url_part(part: dict, *, message_index: int | None = None, part_index: int | None = None) -> ParsedImagePart:
+    """Parse and validate an OpenAI-compatible `{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}` part."""
+    if not isinstance(part, dict) or part.get("type") != "image_url":
+        raise RequestError("native-bad-image-part", f"invalid image_url part {part!r}")
+    payload = part.get("image_url")
+    detail = None
+    if isinstance(payload, dict):
+        url = payload.get("url")
+        detail = payload.get("detail")
+        if detail is not None and detail not in _IMAGE_DETAILS:
+            raise RequestError("native-bad-image-part", f"unsupported image_url detail {detail!r}; expected auto, low, or high")
+    elif isinstance(payload, str):
+        url = payload
+    else:
+        raise RequestError("native-bad-image-part", "image_url must be a {url} object or data URL string")
+    if not isinstance(url, str) or not url.strip():
+        raise RequestError("native-bad-image-part", "image_url.url must be a nonempty data:image/...;base64,... URL")
+    match = _IMAGE_DATA_URL.match(url.strip())
+    if not match:
+        raise RequestError("native-bad-image-part", "image_url.url must be a base64 data URL with an image/* MIME type")
+    mime_type = match.group(1).lower()
+    encoded = re.sub(r"\s+", "", match.group(2))
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except Exception as error:
+        raise RequestError("native-bad-image-part", f"invalid base64 payload in image_url: {error}") from error
+    if not raw:
+        raise RequestError("native-bad-image-part", "image_url base64 payload must not be empty")
+    return ParsedImagePart(mime_type=mime_type, data=raw, detail=detail, message_index=message_index, part_index=part_index)
+
+
+def extract_image_parts(messages: list[dict]) -> list[ParsedImagePart]:
+    """Extract and validate all inline `image_url` parts from request messages (content and tool-call argument part lists)."""
+    found: list[ParsedImagePart] = []
+    if not isinstance(messages, list):
+        return found
+    for message_index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            for part_index, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    found.append(parse_image_url_part(part, message_index=message_index, part_index=part_index))
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function", call)
+            arguments = fn.get("arguments") if isinstance(fn, dict) else None
+            if isinstance(arguments, list):
+                for part_index, part in enumerate(arguments):
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        found.append(parse_image_url_part(part, message_index=message_index, part_index=part_index))
+    return found
 
 
 def placeholder(index: int) -> str:
@@ -297,7 +368,7 @@ def placeholder(index: int) -> str:
 
 def _is_parts(value) -> bool:
     return isinstance(value, list) and value and all(
-        isinstance(p, dict) and p.get("type") in ("text", "native_state") for p in value)
+        isinstance(p, dict) and p.get("type") in ("text", "native_state", "image_url") for p in value)
 
 
 def _reject_projected_parts(value) -> None:
@@ -313,11 +384,12 @@ def _reject_projected_parts(value) -> None:
 
 @dataclass
 class Rendered:
-    segments: list  # str (template text) or int (index into `blocks`)
+    segments: list  # str (template text), int (index into `blocks`), or ("image", int) (index into `images`)
     blocks: list[str]  # native state IDs in order of appearance
     escape_nonce: str = ""
     block_stop_gradients: list[bool] | None = None
     block_source_occurrences: list[str | None] | None = None
+    images: list[ParsedImagePart] = field(default_factory=list)
 
 
 def escape_specials(text: str, specials, nonce: str = "") -> str:
@@ -413,6 +485,7 @@ def render_messages(messages: list[dict], tools: list | None, apply_template, sp
     blocks: list[str] = []
     block_stop_gradients: list[bool] = []
     block_source_occurrences = []
+    images: list[ParsedImagePart] = []
     native_values = set()
     # An input cannot manufacture our internal placeholders. Choose a nonce
     # absent from every supplied string; private-use characters remain ordinary text.
@@ -421,13 +494,19 @@ def render_messages(messages: list[dict], tools: list | None, apply_template, sp
     while nonce in supplied:
         nonce = secrets.token_hex(16)
     input_prefix = _PH_OPEN + nonce + ':'
+    image_prefix = _PH_OPEN + nonce + ':img:'
     input_pattern = re.compile(re.escape(input_prefix) + r'(\d+)' + re.escape(_PH_CLOSE))
+    segment_pattern = re.compile(re.escape(input_prefix) + r'(?:(img):)?(\d+)' + re.escape(_PH_CLOSE))
 
     def flatten(parts, escape: bool = True) -> str:
         out = []
         for part in parts:
             if part["type"] == "text":
                 out.append(escape_specials(part.get("text") or "", specials, nonce) if escape else (part.get("text") or ""))
+            elif part["type"] == "image_url":
+                parsed = parse_image_url_part(part)
+                out.append(f"{image_prefix}{len(images)}{_PH_CLOSE}")
+                images.append(parsed)
             else:
                 block_id = part.get("id")
                 if not isinstance(block_id, str) or not re.fullmatch(r"nzs1_[a-z2-7]{52}", block_id):
@@ -524,17 +603,23 @@ def render_messages(messages: list[dict], tools: list | None, apply_template, sp
             text = text.replace(escaped, marker)
     segments: list = []
     last = 0
-    for match in input_pattern.finditer(text):
+    for match in segment_pattern.finditer(text):
         if match.start() > last:
             segments.append(text[last:match.start()])
-        segments.append(int(match.group(1)))
+        if match.group(1) == "img":
+            segments.append(("image", int(match.group(2))))
+        else:
+            segments.append(int(match.group(2)))
         last = match.end()
     if last < len(text):
         segments.append(text[last:])
     seen = sorted(s for s in segments if isinstance(s, int))
     if seen != list(range(len(blocks))):
         raise RequestError("neuralese-render", f"the chat template dropped or duplicated a block (expected={len(blocks)}, observed={seen})")
-    return Rendered(segments, blocks, nonce, block_stop_gradients, block_source_occurrences)
+    seen_images = sorted(s[1] for s in segments if isinstance(s, tuple) and len(s) == 2 and s[0] == "image")
+    if seen_images != list(range(len(images))):
+        raise RequestError("native-bad-image-part", f"the chat template dropped or duplicated an image (expected={len(images)}, observed={seen_images})")
+    return Rendered(segments, blocks, nonce, block_stop_gradients, block_source_occurrences, images)
 
 
 _VALUE = "natlangValue7f3a9c"  # printable, so no template escapes it; stands for a call argument's value while the template renders the call

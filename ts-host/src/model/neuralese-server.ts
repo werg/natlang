@@ -27,6 +27,7 @@ import { serves } from './neuralese-info.js';
 import {validateCoefficientRuntime,requireCoefficientAttestation,coefficientBindings,coefficientStateModes} from './native-coefficient-policy.js';
 import { isContentParts, nativeStateSentinel, nativeStateSentinelIds,
   isNativeStateId, runtimeTextToParts, type RuntimeContentPart } from '../native/neuralese.js';
+import { isImageUrlPart } from '../native/image.js';
 import { localNativeOccurrences, nativeStateConsumerFromInfo } from '../native/neuralese.js';
 import { decodeNativeState, encodeNativeState, nativeStateContentId, nativeStateBlockMeta,
   decodeNativeTensorArtifact, encodeNativeTensorArtifact, nativeTensorArtifactContentId, nativeTensorArtifactDependencies, nativeStateArtifactDependencies, archiveNativeArtifactFrom, archiveNativeTensorFrom,
@@ -225,6 +226,8 @@ export type NeuraleseServerOptions = Omit<HttpChatOptions, 'stream'> & Pick<Chat
   nativeStateModes?: Record<string, 'same-base-adapter-state'>;
   /** Extra request fields. */
   request?: Json;
+  /** Whether the native server accepts inline `image_url` content parts (default true; server enforces `native-images-unavailable` if no vision bridge is loaded). */
+  images?: boolean;
 };
 
 function malformedNativePartList(value: unknown): boolean {
@@ -244,7 +247,8 @@ export function requestNativeStateIds(messages: readonly unknown[]): string[] {
     if (malformedNativePartList(value)) return;
     if (Array.isArray(value) && value.length && value.every(part => part && typeof part === 'object' &&
         (part.type === 'text' && typeof part.text === 'string' ||
-         part.type === 'native_state' && isNativeStateId(part.id)))) {
+         part.type === 'native_state' && isNativeStateId(part.id) ||
+         isImageUrlPart(part)))) {
       for (const part of value as RuntimeContentPart[]) if (part.type === 'native_state') ids.add(part.id);
       return;
     }
@@ -288,7 +292,8 @@ export function requestNativeStateBindings(messages: readonly unknown[]): Native
     if (malformedNativePartList(value)) return;
     if (Array.isArray(value) && value.length > 0 && value.every(part => part && typeof part === 'object' &&
         (part.type === 'text' && typeof part.text === 'string' ||
-         part.type === 'native_state' && isNativeStateId(part.id)))) {
+         part.type === 'native_state' && isNativeStateId(part.id) ||
+         isImageUrlPart(part)))) {
       value.forEach((part, index) => {
         if (part.type === 'native_state') add(part.id, part.source_occurrence, `${path}[${index}]`);
       });
@@ -333,7 +338,8 @@ export function materializeNativeStateSentinels(value: unknown, key?: string): u
   }
   if (Array.isArray(value) && value.length && value.every(part => part && typeof part === 'object' &&
       (part.type === 'text' && typeof part.text === 'string' ||
-       part.type === 'native_state' && isNativeStateId(part.id))))
+       part.type === 'native_state' && isNativeStateId(part.id) ||
+       isImageUrlPart(part))))
     return value.flatMap(part => {
       return part.type === 'text' ? runtimeTextToParts(part.text) : [part];
     });
@@ -442,8 +448,8 @@ function reasonedFields(item: Pick<DecisionRequest, 'reasoning' | 'reasoning_sam
 }
 
 export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
-    ((request: ModelTurnRequest, signal?: AbortSignal, options?: ModelTurnOptions) => Promise<ModelTurn>) & { neuralese: true; artifacts: HttpNeuraleseStore; decide: DecisionScorer; neuraleseRuntime: () => Promise<import('../native/neuralese.js').NeuraleseRuntimeOptions> } {
-  const { store, request: extra, onExchange, onTurn, owner, nativeStateModes,
+    ((request: ModelTurnRequest, signal?: AbortSignal, options?: ModelTurnOptions) => Promise<ModelTurn>) & { neuralese: true; images?: true; artifacts: HttpNeuraleseStore; decide: DecisionScorer; neuraleseRuntime: () => Promise<import('../native/neuralese.js').NeuraleseRuntimeOptions> } {
+  const { store, request: extra, onExchange, onTurn, owner, nativeStateModes, images,
     ...connection } = options;
   const http = { ...connection, headers: { ...connection.headers,
     ...(connection.apiKey ? { authorization: 'Bearer ' + connection.apiKey } : {}),
@@ -812,7 +818,7 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
     scopes.set(request, here());
     return coalesced(request, signal);
   }, { scoreMany: coalesced.scoreMany });
-  return Object.assign(driver, { neuralese: true as const, artifacts: remote, decide: scoped,
+  return Object.assign(driver, { neuralese: true as const, ...(images !== false ? { images: true as const } : {}), artifacts: remote, decide: scoped,
     contextWindow: async () => { const ctx = (await serverInfo())?.context; return typeof ctx === 'number' ? ctx : undefined; },
     neuraleseRuntime: async () => (await import('./native-state-client.js')).nativeStateRuntimeOptions(
       { endpoint: http.endpoint, headers: http.headers, store: remote }, { write: 'available' }) });

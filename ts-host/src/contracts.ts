@@ -72,7 +72,7 @@ export type ModelContentPart = { type: 'text'; text: string } | { type: 'native_
   /** This use is a constant in gradients and captures. */
   stop_gradient?: true;
   /** The producer occurrence that wrote the state, copied to the import receipt. */
-  source_occurrence?: string };
+  source_occurrence?: string } | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } };
 /** Calls are an ordered, non-atomic batch. Dependent calls belong in later turns. */
 /** A server-observed malformed native control turn, never executable model text. */
 export type NativeProtocolFailure = { schema: 'natlang.native-marker-failure/1';

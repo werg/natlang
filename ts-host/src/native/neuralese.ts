@@ -12,6 +12,8 @@
  */
 import { type NeuraleseBlockMeta, type NeuralesePort, type NeuraleseStore } from './neuralese-store.js';
 import type { DialectBinding, Type, TypeEnv } from './types.js';
+import { IMAGE_SENTINEL_DISPLAY_CHARS, hasImageSentinel, inlineImagesEnabled, isImageUrlPart,
+  lookupImage, replaceImageSentinelsWithText, type ImageRegistry, type ImageUrlContentPart } from './image.js';
 
 export const NEURALESE_OPEN = '<|neuralese|>';
 export const NEURALESE_CLOSE = '<|/neuralese|>';
@@ -47,8 +49,8 @@ export function nativeTensorRef(id: string, kind: NativeTensorRefKind): NativeTe
 export type NeuraleseTextPart = { type: 'text'; text: string };
 export type NativeStateContentPart = { type: 'native_state'; id: string; stop_gradient?: true; source_occurrence?:string };
 export type TeacherTextContentPart = { type: 'teacher_text'; id: string; value_type?: string; source_occurrence?: string };
-export type ContentPart = NeuraleseTextPart | NativeStateContentPart | TeacherTextContentPart;
-export type RuntimeContentPart = ContentPart;
+export type RuntimeContentPart = NeuraleseTextPart | NativeStateContentPart | TeacherTextContentPart;
+export type ContentPart = RuntimeContentPart | ImageUrlContentPart;
 
 const NATIVE_SENTINEL_OPEN = '', NATIVE_SENTINEL_CLOSE = '';
 const NATIVE_STATE_ID = /^nzs1_[a-z2-7]{52}$/;
@@ -202,12 +204,21 @@ export function rawSentinelBudgetEnabled(): boolean {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_RAW_SENTINEL_BUDGET === '1';
 }
 
-/** Character length of conversation text for preview budgets, charging each Neuralese sentinel a compact fixed width. */
+/** Character length of conversation text for preview budgets, charging each Neuralese or Image sentinel a compact fixed width. */
 export function displayLengthWithSentinels(text: string): number {
-  if (!hasNeuraleseSentinel(text) || rawSentinelBudgetEnabled()) return text.length;
+  const hasNeuralese = hasNeuraleseSentinel(text);
+  const hasImage = hasImageSentinel(text);
+  if ((!hasNeuralese && !hasImage) || rawSentinelBudgetEnabled()) return text.length;
   let total = 0;
   for (const part of runtimeTextToParts(text)) {
-    total += part.type === 'text' ? part.text.length : NEURALESE_SENTINEL_DISPLAY_CHARS;
+    if (part.type !== 'text') { total += NEURALESE_SENTINEL_DISPLAY_CHARS; continue; }
+    if (!hasImage || !hasImageSentinel(part.text)) { total += part.text.length; continue; }
+    let last = 0;
+    for (const match of part.text.matchAll(/\uE004(nzi1_[a-z2-7]{52})\uE005/g)) {
+      total += (match.index! - last) + IMAGE_SENTINEL_DISPLAY_CHARS;
+      last = match.index! + match[0].length;
+    }
+    total += part.text.length - last;
   }
   return total;
 }
@@ -215,19 +226,72 @@ export function displayLengthWithSentinels(text: string): number {
 /** Block IDs a text refers to. */
 export function sentinelIds(text: string): string[] { return runtimeTextToParts(text).filter(part=>part.type!=='text').map(part=>part.id); }
 
-/** Conversation text to content parts: text runs and Neuralese blocks. */
-export function textToParts(text: string): ContentPart[] { return runtimeTextToParts(text); }
+export type TextToPartsOptions = {
+  images?: ImageRegistry;
+  inlineImages?: boolean;
+  fallbackReason?: string;
+};
+
+/** Conversation text to content parts: text runs, Neuralese blocks, and inline image_url parts. */
+export function textToParts(text: string, options: TextToPartsOptions = {}): ContentPart[] {
+  const inline = options.inlineImages ?? inlineImagesEnabled();
+  if (!hasImageSentinel(text)) return runtimeTextToParts(text);
+  if (!inline) {
+    const replaced = replaceImageSentinelsWithText(text, { images: options.images, fallbackReason: options.fallbackReason });
+    return runtimeTextToParts(replaced);
+  }
+  const parts: ContentPart[] = [];
+  const pushText = (piece: string) => {
+    if (!piece) return;
+    const last = parts.at(-1);
+    if (last?.type === 'text') last.text += piece;
+    else parts.push({ type: 'text', text: piece });
+  };
+  const markers: { index: number; end: number; part: ContentPart }[] = [];
+  for (const match of text.matchAll(/(nzs1_[a-z2-7]{52})(!)?(?:@([^]+))?/g))
+    markers.push({ index: match.index!, end: match.index! + match[0].length, part: { type: 'native_state', id: match[1]!,
+      ...(match[2] ? { stop_gradient: true } : {}), ...(match[3] ? { source_occurrence: decodeURIComponent(match[3]) } : {}) } });
+  for (const match of text.matchAll(/(nzt1_[a-z2-7]{52})(?:@([^]+))?/g))
+    markers.push({ index: match.index!, end: match.index! + match[0].length, part: { type: 'teacher_text', id: match[1]!,
+      ...(match[2] ? { source_occurrence: decodeURIComponent(match[2]) } : {}) } });
+  for (const match of text.matchAll(/\uE004(nzi1_[a-z2-7]{52})\uE005/g)) {
+    const id = match[1]!;
+    const img = lookupImage(id, options.images);
+    const part: ContentPart = img
+      ? { type: 'image_url', image_url: { url: img.toDataUrl() } }
+      : { type: 'text', text: `[Image ${id}: binary image data unavailable]` };
+    markers.push({ index: match.index!, end: match.index! + match[0].length, part });
+  }
+  markers.sort((a, b) => a.index - b.index);
+  let last = 0;
+  for (const marker of markers) {
+    if (marker.index < last) continue;
+    if (marker.index > last) pushText(text.slice(last, marker.index));
+    if (marker.part.type === 'text') pushText(marker.part.text);
+    else parts.push(marker.part);
+    last = marker.end;
+  }
+  if (last < text.length) pushText(text.slice(last));
+  if (!parts.length) parts.push({ type: 'text', text: '' });
+  return parts;
+}
 
 export const isContentParts = (value: unknown): value is ContentPart[] => Array.isArray(value) && value.length > 0 &&
   value.every(part => part && typeof part === 'object' && ((part.type === 'text' && typeof part.text === 'string') ||
     (part.type === 'native_state' && isNativeStateId(part.id) && (part.stop_gradient===undefined||part.stop_gradient===true)&&
       (part.source_occurrence===undefined||typeof part.source_occurrence==='string'&&!!part.source_occurrence)) ||
     (part.type === 'teacher_text' && isTeacherTextNeuraleseId(part.id) &&
-      (part.source_occurrence===undefined||typeof part.source_occurrence==='string'&&!!part.source_occurrence))));
+      (part.source_occurrence===undefined||typeof part.source_occurrence==='string'&&!!part.source_occurrence)) ||
+    isImageUrlPart(part)));
 
 /** Content parts to conversation text. */
 export function partsToText(parts: readonly ContentPart[]): string {
-  return runtimePartsToText(parts);
+  return parts.map(part => {
+    if (part.type === 'text') return part.text;
+    if (part.type === 'image_url') return `[Image ${part.image_url.url.slice(0, 32)}...]`;
+    if (part.type === 'teacher_text') return neuraleseSentinel(part.id, false, part.source_occurrence);
+    return nativeStateSentinel(part.id, part.stop_gradient, part.source_occurrence);
+  }).join('');
 }
 
 /**
@@ -414,35 +478,50 @@ export const supportsNeuralese = (driver: unknown): boolean =>
 export const supportsGuidance = (driver: unknown): boolean =>
   supportsNeuralese(driver) || (typeof driver === 'function' && (driver as { guidance?: unknown }).guidance === true);
 
+export type EncodeMessagesOptions = TextToPartsOptions & {
+  /** When false, tool-call `arguments` with image sentinels stay valid JSON strings with crisp text summaries (for OpenAI-compatible endpoints). Default true. */
+  toolCallPartArrays?: boolean;
+};
+
 /**
  * Request messages with sentinels turned into content parts: message `content`, and each tool call's `arguments`,
- * become part arrays where they hold blocks. Messages without blocks are unchanged.
+ * become part arrays where they hold Neuralese blocks or inline images. Messages without blocks/images are unchanged.
  */
-export function encodeMessages(messages: readonly unknown[]): { messages: unknown[]; blocks: number } {
+export function encodeMessages(messages: readonly unknown[], options: EncodeMessagesOptions = {}): { messages: unknown[]; blocks: number; images: number } {
   let blocks = 0;
+  let images = 0;
+  const hasAnySentinel = (text: string) => hasNeuraleseSentinel(text) || hasImageSentinel(text);
   const encode = (text: string): string | ContentPart[] => {
-    if (!hasNeuraleseSentinel(text)) return text;
-    const parts = textToParts(text);
-    blocks += parts.filter(part => part.type !== 'text').length;
+    if (!hasAnySentinel(text)) return text;
+    const parts = textToParts(text, options);
+    const blockCount = parts.filter(part => part.type === 'native_state' || part.type === 'teacher_text').length;
+    const imageCount = parts.filter(part => part.type === 'image_url').length;
+    blocks += blockCount;
+    images += imageCount;
+    if (blockCount === 0 && imageCount === 0) return parts.map(part => (part as NeuraleseTextPart).text).join('');
     return parts;
   };
   const out = messages.map(message => {
     if (!message || typeof message !== 'object') return message;
     const record = message as Record<string, unknown>;
     let changed: Record<string, unknown> | undefined;
-    if (typeof record.content === 'string' && hasNeuraleseSentinel(record.content))
+    if (typeof record.content === 'string' && hasAnySentinel(record.content))
       changed = { ...record, content: encode(record.content) };
     if (Array.isArray(record.tool_calls) && record.tool_calls.some(call =>
         typeof (call as { function?: { arguments?: unknown } })?.function?.arguments === 'string' &&
-        hasNeuraleseSentinel((call as { function: { arguments: string } }).function.arguments)))
+        hasAnySentinel((call as { function: { arguments: string } }).function.arguments)))
       changed = { ...(changed ?? record), tool_calls: record.tool_calls.map(call => {
         const fn = (call as { function?: { arguments?: unknown } }).function;
-        return typeof fn?.arguments === 'string' && hasNeuraleseSentinel(fn.arguments) ?
-          { ...(call as object), function: { ...fn, arguments: encode(fn.arguments) } } : call;
+        if (typeof fn?.arguments !== 'string' || !hasAnySentinel(fn.arguments)) return call;
+        if (!hasNeuraleseSentinel(fn.arguments) && options.toolCallPartArrays === false) {
+          return { ...(call as object), function: { ...fn, arguments: replaceImageSentinelsWithText(fn.arguments,
+            { images: options.images, fallbackReason: options.fallbackReason, jsonEscape: true }) } };
+        }
+        return { ...(call as object), function: { ...fn, arguments: encode(fn.arguments) } };
       }) };
     return changed ?? message;
   });
-  return { messages: out, blocks };
+  return { messages: out, blocks, images };
 }
 
 /**

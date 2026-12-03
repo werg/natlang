@@ -18,7 +18,7 @@ import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .chat import RequestError, arguments_text
+from .chat import RequestError, arguments_text, extract_image_parts
 from .engine import Engine, GenerationRequest
 from .guidance import Settings
 from .native_guidance import REASONING_END
@@ -149,7 +149,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             try:
                 return handler()
             except RequestError as error:
-                self._error(400, error.code, str(error))
+                self._error(getattr(error, "status", 400), error.code, str(error))
             except _CLIENT_GONE:
                 # The client hung up (a poller's timeout): nothing to answer, nothing to log. Printing two tracebacks per
                 # dropped poll from hundreds of threads held the GIL and the log's lock and slowed the front further,
@@ -189,11 +189,13 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     routes = {name: dict(route_entry) for name in ("generation", "decision", "capture")}
                     routes["native_fallback"] = {**route_entry, "resident": True, "synchronized": True}
                     routes["lineage"] = dict(engine.native_identity)
+                vision_bridge_loaded = getattr(engine, "vision_bridge", None) is not None
                 return self._json(200, {"dialects": [engine.dialect], "width": engine.width,
                                         "dtype": getattr(engine, "native_dtype", None) or str(engine.backbone.embedding_weight.dtype).replace("torch.", ""),
                                         "store": {"owners": True, "persistent": engine.store.directory is not None},
                                         "max_block_length": engine.max_block, "context": engine.context,
                                         "grad": True, "grad_order": 2, "stream": True,
+                                        "native.images": bool(vision_bridge_loaded),
                                         "native_state": {"enabled": True, "format": 'neuralese.native-state/1',
                                                               "consumption_modes": ["exact-native-state",
                                                                                      "same-base-adapter-state",
@@ -214,6 +216,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                         "serving_config_identity_sha256": (getattr(engine, "serving_config", None) or {}).get("identity_sha256"),
                                         "capabilities": [c for c in NATIVE_CAPABILITIES
                                                          if c != "store.owners" or hasattr(engine.store, "hold")]
+                                                        + (["native.images"] if vision_bridge_loaded else [])
                                                         + (["compiler.compile-site"] if compile_site_service is not None else [])
                                                         + (["decision.head"] if decision_head is not None else []),
                                         **({"compile_site": compile_site_service.health_payload()}
@@ -395,10 +398,14 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                         return self._json(200, native_graph_gradient(engine, body, self._owner))
                 if self.path == "/v1/neuralese/decide":
                     body = self._object()
+                    self._check_image_parts(body.get("messages") or [])
                     from .native_learning import decide_native
                     return self._json(200, decide_native(engine, body))
                 if self.path in ("/v1/natlang/score", "/v1/neuralese/decide_many"):
                     body = self._object()
+                    for item in body.get("items") or []:
+                        if isinstance(item, dict):
+                            self._check_image_parts(item.get("messages") or [])
                     from .native_learning import decide_many_native
                     return self._json(200, decide_many_native(engine, body))
                 if self.path == "/v1/natlang/compile-site/reload-kb":
@@ -540,6 +547,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     rendered = engine.render_request(body.get("messages") or [], body.get("tools"),
                         template_kwargs=engine.template_kwargs(body.get("chat_template_kwargs")))
                     prompt = "".join("<block>" if isinstance(segment, int) else
+                                     "<image>" if isinstance(segment, tuple) and segment[:1] == ("image",) else
                                      "".join(run for run, _ in split_escaped(segment, rendered.escape_nonce))
                                      for segment in rendered.segments)
                     return self._json(201, {"prompt": prompt})
@@ -558,12 +566,23 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     return self._json(200, {"ok": True})
                 self._error(404, "not-found", self.path)
             except RequestError as error:
-                self._error(400, error.code, str(error))
+                self._error(getattr(error, "status", 400), error.code, str(error))
             except json.JSONDecodeError as error:
                 self._error(400, "bad-json", str(error))
             except Exception as error:  # noqa: BLE001 - every failure answers the error envelope, as the fork's
                 traceback.print_exc()
                 self._error(500, "internal", f"{type(error).__name__}: {error}")
+
+        def _check_image_parts(self, messages):
+            image_parts = extract_image_parts(messages)
+            if image_parts and getattr(engine, "vision_bridge", None) is None:
+                raise RequestError(
+                    "native-images-unavailable",
+                    "inline image_url parts require a loaded vision_bridge on this native server; "
+                    "start the server with a vision bridge or opt out with NATLANG_INLINE_IMAGES=0",
+                    status=501,
+                )
+            return image_parts
 
         def _chat(self, body: dict):
             retired_fields = {'x_natlang_forced', 'neuralese_temperature', 'neuralese_max_length',
@@ -628,9 +647,12 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             require_raw_state_splice = body.get('x_natlang_require_raw_state_splice', False)
             if type(require_raw_state_splice) is not bool:
                 raise RequestError('bad-request', 'x_natlang_require_raw_state_splice must be a boolean')
+            messages = body.get("messages") or []
+            image_parts = self._check_image_parts(messages)
             request = GenerationRequest(
-                messages=body.get("messages") or [], tools=body.get("tools"), tool_grammar=tool_grammar,
+                messages=messages, tools=body.get("tools"), tool_grammar=tool_grammar,
                 chat_template_kwargs=engine.template_kwargs(body.get('chat_template_kwargs')),
+                images=image_parts or None,
                 max_tokens=completion_limit(body),
                 temperature=float(body.get("temperature") or 0.0), top_p=top_p, seed=body.get("seed"),
                 template=body.get("neuralese_template"),
@@ -656,7 +678,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             try:
                 response = engine.submit(request).result()
             except RequestError as error:
-                return self._error(400, error.code, str(error))
+                return self._error(getattr(error, "status", 400), error.code, str(error))
             self._json(200, response)
 
         def _chunk(self, data: bytes):

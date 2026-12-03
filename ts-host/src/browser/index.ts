@@ -90,6 +90,11 @@ export type { NeuraleseServerOptions } from '../model/neuralese-server.js';
 export { neuraleseServerInfo, checkNeuraleseReader, type NeuraleseServerInfo } from '../model/neuralese-info.js';
 export { supportsNeuralese, NeuraleseUnsupportedError, textToParts, hasNeuraleseSentinel, nativeStateConsumerFromInfo,
   type NativeStateConsumer } from '../native/neuralese.js';
+export { NatlangImage, imageFromBytes, isImageValue, asImageValue, ImageRegistry, defaultImageRegistry,
+  imageSentinel, hasImageSentinel, imageSentinelIds, soleImageSentinel, imageDisplayText,
+  inlineImagesEnabled, rawImageDisplayEnabled, sniffImageHeader, supportsImages, isImageUrlPart,
+  IMAGE_SENTINEL_OPEN, IMAGE_SENTINEL_CLOSE, IMAGE_SENTINEL_DISPLAY_CHARS,
+  type ImageValue, type PortableImageShape, type ImageUrlContentPart, type SniffedImageHeader } from '../native/image.js';
 export { serverViewer, VIEW_TYPE, type Viewer, type ViewSite, type NativeViewTurn } from '../neuralese/view.js';
 // The standard library from and to bytes (Node's variants also take a path).
 export { COMBINATORS, loadStandardLibrary, createNeuraleseLibrary } from '../neuralese/combinators.js';

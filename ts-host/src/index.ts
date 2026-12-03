@@ -43,6 +43,11 @@ export type { NeuraleseServerOptions } from './model/neuralese-server.js';
 export { neuraleseServerInfo, checkNeuraleseReader, type NeuraleseServerInfo } from './model/neuralese-info.js';
 export { supportsNeuralese, NeuraleseUnsupportedError, textToParts, hasNeuraleseSentinel, nativeStateConsumerFromInfo,
   type NativeStateConsumer } from './native/neuralese.js';
+export { NatlangImage, imageFromBytes, isImageValue, asImageValue, ImageRegistry, defaultImageRegistry,
+  imageSentinel, hasImageSentinel, imageSentinelIds, soleImageSentinel, imageDisplayText,
+  inlineImagesEnabled, rawImageDisplayEnabled, sniffImageHeader, supportsImages, isImageUrlPart,
+  IMAGE_SENTINEL_OPEN, IMAGE_SENTINEL_CLOSE, IMAGE_SENTINEL_DISPLAY_CHARS,
+  type ImageValue, type PortableImageShape, type ImageUrlContentPart, type SniffedImageHeader } from './native/image.js';
 export { fetchModel, openAICompatibleModelTurn, chatCompletionModelTurn, httpChatTransport, assembleChatCompletion,
   modelTools, requestLimit, limitedTransport, createManagedModelSession, createResolvedModelSession, loadModelConfiguration,
   resolveModelChoice, localModelPrerequisites,

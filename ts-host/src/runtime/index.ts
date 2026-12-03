@@ -42,6 +42,8 @@ export { FolderIteration } from './folder-iteration.js';
 export type { FolderIterationResult } from './folder-iteration.js';
 
 export { Folder, FolderHandle, FileHandle, FolderSnapshot } from '../native/scoped-fs.js';
+export { NatlangImage, imageFromBytes, isImageValue, asImageValue, ImageRegistry, supportsImages,
+  type ImageValue, type PortableImageShape, type ImageUrlContentPart, type SniffedImageHeader } from '../native/image.js';
 export { SelectedEventQueue, foldSelectedEvents, mapSelectedEvents } from './selected-events.js';
 export type { SelectedEvent, EventReceipt, EventQueueSnapshot } from './selected-events.js';
 export {

@@ -61,7 +61,7 @@ export function typeScriptText(natlang: string, known: ReadonlySet<string>, sema
   });
 }
 const GLOBAL_TYPES = new Set(['Date', 'Map', 'Set', 'WeakMap', 'WeakSet', 'RegExp', 'Error', 'Promise', 'Uint8Array',
-  'ArrayBuffer', 'Folder', 'FileHandle', 'IterationTrajectory']);
+  'ArrayBuffer', 'Folder', 'FileHandle', 'Image', 'IterationTrajectory']);
 
 function importType(item: EvalImport, known: ReadonlySet<string>): string {
   const params = item.params.map(parameter => `${parameter.rest ? '...' : ''}${parameter.name}${parameter.optional ? '?' : ''}: ${typeScriptText(parameter.type, known, item.kind!=='TypeScript')}`);

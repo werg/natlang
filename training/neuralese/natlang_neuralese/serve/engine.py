@@ -140,6 +140,8 @@ class GenerationRequest:
     # of this request's prompt (its plan, a write template's prefix, a forced reply) applies them. A learned operator's
     # call sends {enable_thinking: false}: its prompt ends in an empty think block, as the operator rows train it.
     chat_template_kwargs: dict | None = None
+    # Parsed inline `image_url` (`data:image/...;base64,...`) content parts from the request, consumed by `vision_bridge`.
+    images: list | None = None
 
 
 # The chat-template switches a request may set; any other refuses the request (it would otherwise be ignored).
@@ -258,7 +260,7 @@ class Engine:
                  max_block: int = 64, model_name: str = "natlang-native", device: str = "cpu",
                  prefill_tokens: int | None = None, context: int | None = None,
                  prompt_rendering: str = "full", *, shared_model, role_tokens, model_config,
-                 checkpoint_sha256: str, embedding_weight_sha256: str):
+                 checkpoint_sha256: str, embedding_weight_sha256: str, vision_bridge=None):
         from .chat import bind_history_reasoning
         from ..data.prompt_rendering import PROMPT_RENDERINGS
         if shared_model is None or role_tokens is None or not checkpoint_sha256 or not embedding_weight_sha256:
@@ -270,6 +272,7 @@ class Engine:
             model_type=getattr(getattr(backbone, "config", None), "model_type", None))
         self.backbone, self.tokenizer, self.store = backbone, tokenizer, store
         self.shared_model, self.role_tokens = shared_model, role_tokens
+        self.vision_bridge = vision_bridge
         self.native_state_enabled = True
         self.native_execution_lock = threading.RLock()
         self.checkpoint_sha256 = checkpoint_sha256
@@ -607,6 +610,32 @@ class Engine:
         except ValueError as error:
             raise RequestError('bad-request', f'x_natlang_privileged_context: {error}') from error
 
+    @property
+    def vision_bridge_loaded(self) -> bool:
+        """Whether an optional vision bridge (`vision/bridge.py`) is loaded to encode inline `image_url` parts."""
+        return getattr(self, "vision_bridge", None) is not None
+
+    def _encode_image_part(self, image_part):
+        """Encode one inline `ParsedImagePart` through the optional `vision_bridge` hook.
+
+        Without a loaded vision bridge, raises `native-images-unavailable` (HTTP 501).
+        """
+        bridge = getattr(self, "vision_bridge", None)
+        if bridge is None:
+            raise RequestError(
+                "native-images-unavailable",
+                "inline image_url parts require a loaded vision_bridge on this native server; "
+                "start the server with a vision bridge or opt out with NATLANG_INLINE_IMAGES=0",
+                status=501,
+            )
+        if hasattr(bridge, "encode_image"):
+            return bridge.encode_image(image_part.data, mime_type=image_part.mime_type)
+        raise RequestError(
+            "native-images-unavailable",
+            "configured vision_bridge does not implement encode_image(bytes, mime_type=...)",
+            status=501,
+        )
+
     def _prompt_plan(self, messages, tools, template_kwargs=None) -> list:
         """Render and tokenize on the caller's CPU thread; preserve segment boundaries."""
         rendered = self.render_request(messages, tools, template_kwargs=template_kwargs)
@@ -614,6 +643,8 @@ class Engine:
         for segment in rendered.segments:
             if isinstance(segment, str):
                 plan.append(("tokens", self._template_tokens(segment, rendered.escape_nonce)))
+            elif isinstance(segment, tuple) and len(segment) == 2 and segment[0] == "image":
+                plan.append(("image", rendered.images[segment[1]]))
             else:
                 kind = 'native_state'
                 if rendered.block_stop_gradients and rendered.block_stop_gradients[segment]:
@@ -1170,6 +1201,18 @@ class Engine:
                 if privileged and capture_enabled(seq):
                     for segment in seq.native_rl_prompt[begin:]:
                         segment['privileged'] = True
+            elif kind == "image":
+                encoded = self._encode_image_part(value)
+                if isinstance(encoded, str):
+                    self._native_consume(seq, encoded, stop_gradient=True)
+                elif isinstance(encoded, dict) and isinstance(encoded.get("id"), str):
+                    self._native_consume(seq, encoded["id"], stop_gradient=True)
+                else:
+                    raise RequestError(
+                        "native-images-unavailable",
+                        "vision_bridge.encode_image returned an unsupported payload; expected native state id",
+                        status=501,
+                    )
             else:
                 raise ValueError(f"unsupported native prompt segment {kind!r}")
         if seq.cache is None or seq.logits is None:

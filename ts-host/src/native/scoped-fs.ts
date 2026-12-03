@@ -5,6 +5,7 @@ import { FolderIteration } from '../runtime/folder-iteration.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { folderFromData, type FolderDataLayout } from './data-layout.js';
 import { declareSelectedSurface } from './selected-surface.js';
+import { imageFromBytes, type NatlangImage } from './image.js';
 
 export type FolderAccess = 'read' | 'write' | 'overlay';
 export type FileContents = string | Uint8Array;
@@ -183,7 +184,7 @@ export class EntryHandle {
   constructor(folder: Folder, readonly path: string) {
     Object.defineProperty(this, 'folder', { value: folder, enumerable: false });
     const entry = { exists: 'promise', stat: 'promise', remove: 'promise', moveTo: 'promise' } as const;
-    const file = { readText: 'promise', readJson: 'promise', readBytes: 'promise', writeText: 'promise', writeJson: 'promise',
+    const file = { readText: 'promise', readJson: 'promise', readBytes: 'promise', readImage: 'promise', writeText: 'promise', writeJson: 'promise',
       writeBytes: 'promise', editText: 'promise' } as const;
     const directory = { file: 'synchronous', dir: 'synchronous', entry: 'synchronous', entries: 'promise', files: 'promise',
       folders: 'promise', snapshot: 'synchronous', at: 'synchronous', propose: 'promise', accept: 'promise', select: 'promise',
@@ -229,6 +230,7 @@ export class FileHandle extends EntryHandle {
     return this.folder.readText(this.path, startLine, endLine);
   }
   async readBytes(): Promise<Uint8Array> { return this.folder.readBytes(this.path); }
+  async readImage(mimeType?: string): Promise<NatlangImage> { return imageFromBytes(await this.readBytes(), mimeType); }
   async readJson<T = unknown>(): Promise<T> { return JSON.parse(await this.readText()) as T; }
   async writeText(content: string): Promise<void> { this.folder.writeText(this.path, content); }
   async writeBytes(content: Uint8Array): Promise<void> { this.folder.writeBytes(this.path, content); }

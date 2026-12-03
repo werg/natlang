@@ -29,6 +29,7 @@ import { NEURALESE_TYPE_DOCUMENTATION } from '../compiler/intrinsics.js';
 import { desugarNlCalls } from '../compiler/nl-call.js';
 import { dialectBinding, isNeuraleseRef, isNoNeuraleseWriterFault, isTeacherTextNeuraleseId, neuraleseRef, neuraleseSentinel, nativeLiteralArguments, NeuraleseNoWriterError, NeuraleseUnsupportedError, sourceWithLiteralCalls,
   type NeuraleseRuntimeOptions } from './neuralese.js';
+import { ImageRegistry, NatlangImage, asImageValue, imageFromBytes, imageMetadataDump, isImageValue } from './image.js';
 import { bindTraceScope, blockInput, FILE_CONTEXT, graphNode, invocationNodeId, producerScopeForTrace, valueInputs } from './graph.js';
 import { producingCall } from './operator-frames.js';
 import { canGenerateNl, currentFrame, racedCalls, startedCalls, runInFrame, type Frame } from '../runtime/context.js';
@@ -222,8 +223,8 @@ type Ref = { path: string; type?: Type; env: TypeEnv; deny?: string;
   get(): Value; set(value: Value): void; del(): void };
 
 /** A one-line summary of a value for status lines; `holder` names where all of it is (see renderValue). */
-const oneLine = (value: unknown, holder?: string, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry) =>
-  renderValue(value, { holder, budget: 80, liveIdentity, untrusted });
+const oneLine = (value: unknown, holder?: string, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry, images?: ImageRegistry) =>
+  renderValue(value, { holder, budget: 80, liveIdentity, untrusted, images });
 function diagnosticValue(value: Value, holder?: string, liveIdentity?: (value: object) => number): unknown {
   if (portableSizeAtMost(value, TRANSCRIPT_VALUE_CHARS) && !containsLive(value)) return dump(value);
   return { $diagnostic_preview: oneLine(value, holder, liveIdentity), complete: false, holder };
@@ -365,6 +366,17 @@ accept it. Returns { chosen, proposal, value, candidates }.`,
 };
 
 export const BUILT_IN_DOCS: Record<string, string> = {
+  Image: `Image: first-class binary image value visible inline to the model while remaining an ordinary binary structure in eval.
+  img.bytes       Uint8Array of raw encoded image bytes (PNG/JPEG/GIF/WebP)
+  img.mimeType    MIME type string (e.g. "image/png", "image/jpeg")
+  img.width       pixel width (number | undefined)
+  img.height      pixel height (number | undefined)
+  img.byteLength  byte length of img.bytes
+  img.id          content-addressed image id ("nzi1_...")
+  img.toDataUrl() RFC 2397 data URL ("data:<mime>;base64,...")
+Construct from bytes in eval with \`imageFromBytes(bytes, mimeType?)\` or \`NatlangImage.fromBytes(bytes, mimeType?)\`, or read a file via \`await file.readImage()\`.`,
+  imageFromBytes: `imageFromBytes(bytes: Uint8Array, mimeType?: string): Image — wrap raw PNG/JPEG/GIF/WebP bytes as a first-class Image value (MIME type and dimensions are sniffed from headers automatically when omitted).`,
+  NatlangImage: `NatlangImage.fromBytes(bytes: Uint8Array, mimeType?: string): Image — static constructor for first-class binary Image values.`,
   Neuralese: NEURALESE_TYPE_DOCUMENTATION,
   read: 'Read an opaque Neuralese<T> value using the configured typed reader. In eval, call `await read(value)`; it returns Promise<T> and records the ordinary typed readout in the execution graph. Already-crisp strings pass through unchanged; other non-reference values are rejected. Use FileHandle.readText() or FileHandle.readJson() for files.',
   'neuralese.read': 'Compatibility access through the configured neuralese service. Prefer the shared eval builtin `await read(value)` for Neuralese<T>; it returns Promise<T> and records the ordinary typed readout in the execution graph. Already-crisp strings pass through unchanged; other non-reference values are rejected. `neuralese.bodies.read` is only the configured reader body ID.',
@@ -638,21 +650,35 @@ function typedJsonSource(value: Value): string | undefined {
 }
 
 /** What the model is told when a value is staged as the call's result. */
-const stagedMessage = (value: Value, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry) =>
-  `\nStaged ${stagedText(value, liveIdentity, untrusted)}${STAGED_RESULT_NOTICE}`;
+const stagedMessage = (value: Value, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry, images?: ImageRegistry) =>
+  `\nStaged ${stagedText(value, liveIdentity, untrusted, images)}${STAGED_RESULT_NOTICE}`;
 
 /** A staged value, in full when it is small, so it can be checked (and never needs retyping); long ones are cut by structure. */
-function stagedText(value: Value, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry): string {
-  return renderValue(value, { budget: 1500, liveIdentity, untrusted });
+function stagedText(value: Value, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry, images?: ImageRegistry): string {
+  return renderValue(value, { budget: 1500, liveIdentity, untrusted, images });
 }
-/** A deep-frozen copy of portable data; live values and handles are kept by reference. */
+/** A deep-frozen copy of portable data; live values, handles, and binary Image values are kept by reference. */
 function frozenCopy(value: Record<string, Value>): Record<string, unknown> {
   const copy = (item: unknown): unknown => Array.isArray(item) ? Object.freeze(item.map(copy)) :
-    item && typeof item === 'object' && !isLive(item) && !isHandle(item) && isPlainRecord(item) ?
+    item && typeof item === 'object' && !isLive(item) && !isHandle(item) && !isImageValue(item) && isPlainRecord(item) ?
       Object.freeze(Object.fromEntries(Object.entries(item).map(([key, child]) => [key, copy(child)]))) : item;
   return copy(value) as Record<string, unknown>;
 }
 const isHandle = (value: unknown) => value instanceof Folder || value instanceof FolderHandle || value instanceof FileHandle;
+/** True when a value is, or contains, a binary `Image` value (which must cross the eval realm via `__live` to preserve `Uint8Array`). */
+function containsImage(value: unknown): boolean {
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const item = stack.pop();
+    if (isImageValue(item)) return true;
+    if (!item || typeof item !== 'object' || seen.has(item)) continue;
+    seen.add(item);
+    if (Array.isArray(item)) { for (const child of item) stack.push(child); }
+    else if (isPlainRecord(item)) { for (const key in item) if (Object.hasOwn(item, key)) stack.push((item as Record<string, unknown>)[key]); }
+  }
+  return false;
+}
 /** True when a value is, or contains, something that must be passed by reference. Iterative to avoid deep-scope recursion. */
 function containsLive(value: unknown): boolean {
   const seen = new Set<object>();
@@ -666,6 +692,7 @@ function containsLive(value: unknown): boolean {
     const next = stack.at(-1)!.next();
     if (next.done) { stack.pop(); continue; }
     const item = next.value;
+    if (isImageValue(item)) continue;
     if (isLive(item) || isHandle(item)) return true;
     if (!item || typeof item !== 'object' || seen.has(item)) continue;
     seen.add(item); stack.push(children(item));
@@ -677,7 +704,7 @@ function splitScope(values: Record<string, Value>, shared?: Map<object, unknown>
   const portable: Record<string, unknown> = {}, live: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(values)) {
     if (value === MISSING || isPending(value)) continue;
-    if (containsLive(value)) live[name] = value;
+    if (containsLive(value) || containsImage(value)) live[name] = value;
     else portable[name] = dump(value, false, shared);
   }
   return { portable, live };
@@ -695,6 +722,7 @@ function liveTypeText(value: object): string {
  * host that reads the fields around a handle, such as an eval cell's `scope`).
  */
 export function inferValueType(value: unknown, options: { liveFields?: boolean } = {}): string {
+  if (isImageValue(value)) return 'Image';
   if (isLive(value)) return liveTypeText(value as object);
   if (value instanceof Folder || value instanceof FolderHandle) return 'Folder';
   if (value instanceof FileHandle) return 'FileHandle';
@@ -1093,6 +1121,8 @@ export class NativeRuntime {
   readonly displayLiveId: (value: object) => number;
   /** Where untrusted text came from; shared by the calls of one task (native/untrusted.ts). */
   readonly untrusted: UntrustedRegistry;
+  /** Per-runtime registry backing compact inline image sentinels (`\uE004nzi1_...\uE005`). */
+  readonly images: ImageRegistry = new ImageRegistry();
   readonly hooks: NativeRuntimeHooks;
   readonly services: Record<string, object>;
   readonly neuralese?: NeuraleseRuntimeOptions;
@@ -1510,6 +1540,12 @@ function sameValueWithin(left: unknown, right: unknown, maxNodes = 4096): boolea
     if (++visited > maxNodes) return undefined;
     const [a, b] = pending.pop()!;
     if (Object.is(a, b)) continue;
+    if (isImageValue(a) || isImageValue(b)) {
+      if (!isImageValue(a) || !isImageValue(b)) return false;
+      const leftImg = asImageValue(a), rightImg = asImageValue(b);
+      if (leftImg.id !== rightImg.id || leftImg.mimeType !== rightImg.mimeType) return false;
+      continue;
+    }
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
     let rights = paired.get(a);
     if (rights?.has(b)) continue;
@@ -1897,11 +1933,11 @@ export class NativeSession {
   private showValue(value: unknown): string {
     const root = this.lam.projectTransaction?.folder;
     const holder = `transcript.entry(${this.transcript.length}).output`;
-    const shown = renderValue(value, { root, holder, budget: this.pages.budget, liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted });
+    const shown = renderValue(value, { root, holder, budget: this.pages.budget, liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted, images: this.runtime.images });
     // Preserve the existing page route for modest portable values, proven small by a bounded
     // estimator. Large/cyclic values remain intact in eval state but are not fully serialized.
     if (!portableSizeAtMost(value, TRANSCRIPT_VALUE_CHARS) || containsLive(value)) return shown;
-    const full = renderValue(value, { root, budget: Infinity, liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted });
+    const full = renderValue(value, { root, budget: Infinity, liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted, images: this.runtime.images });
     if (shown === full) return shown;
     const { id, count } = this.pages.add(full);
     const paged = shown + `\n<<full value: ${count} pages; read_page("${id}", 1) shows the first page>>`;
@@ -2302,7 +2338,7 @@ export class NativeSession {
   private notATool(name: string, args: Record<string, unknown>): { path: string; code: string; text?: string; expected?: string } {
     const root = name.split('.')[0]!;
     const hasCodebase = Object.keys(this.lam.codebase).length > 0;
-    const builtins = ['transcript', 'nl', 'iterateOn', 'decide', 'read', 'refine', 'assume', 'NatlangContext', ...(hasCodebase ? ['search_code'] : []),
+    const builtins = ['transcript', 'nl', 'iterateOn', 'decide', 'read', 'refine', 'assume', 'NatlangContext', 'imageFromBytes', 'NatlangImage', ...(hasCodebase ? ['search_code'] : []),
       ...this.stdCombinators()];
     const inputs = this.lam.type.kind === 'lambda' ? this.lam.type.params.fields.map(field => field.name) : [];
     const scope = new Set([...builtins, ...inputs, ...Object.keys(this.lam.captures ?? {}), ...Object.keys(this.lam.let),
@@ -2832,6 +2868,11 @@ export class NativeSession {
     // eval uses this name so that a program type named Context does not collide with it.
     const contextBinding = refinementBinding('NatlangContext');
     if (contextBinding) opaqueNames.push('NatlangContext');
+    // imageFromBytes / NatlangImage: construct first-class binary Image values inside eval (Node and Browser).
+    const imageFromBytesBinding = refinementBinding('imageFromBytes');
+    if (imageFromBytesBinding) opaqueNames.push('imageFromBytes');
+    const natlangImageBinding = refinementBinding('NatlangImage');
+    if (natlangImageBinding) opaqueNames.push('NatlangImage');
     // transcript: this call's earlier tool calls and their outputs, read-only, unless the name is taken (an input, a
     // local, a function of the call's folder, a service or a capture: theirs wins, as for read_code and decide).
     const transcriptBinding = !taken('transcript') && !callableNames.includes('transcript') && !serviceNames.includes('transcript') &&
@@ -2853,7 +2894,8 @@ export class NativeSession {
       .filter(entry => isPlainJson(entry[1])));
     // An example's inline nl copied into a call that has nothing to do with it (read_code's nl documentation; the system
     // prompt's before 2026-11-23): refused before running, or the copy runs as a child that answers an unrelated question.
-    const ownText = (this.lam.body) + '\n' + JSON.stringify(this.lam.args ?? {}) + '\n' + JSON.stringify(this.lam.let ?? {});
+    const compactJson = (value: unknown) => JSON.stringify(value, (_key, item) => isImageValue(item) ? imageMetadataDump(item) : item);
+    const ownText = (this.lam.body) + '\n' + compactJson(this.lam.args ?? {}) + '\n' + compactJson(this.lam.let ?? {});
     const copied = PROMPT_EXAMPLE_TEXTS.find(text => code.includes(text) && !ownText.includes(text));
     if (copied) {
       const own = inputNames.length ? `this call's own instructions and inputs (${inputNames.join(', ')})` : "this call's own instructions";
@@ -2976,6 +3018,8 @@ export class NativeSession {
         return import('../runtime/surface.js').then(module => runInFrame(frame, () => module.refine(value, predicate as string, options)));
       },
       NatlangContext: evalContextValue(),
+      imageFromBytes: (bytes: Uint8Array | ArrayBuffer, mimeType?: string) => imageFromBytes(bytes, mimeType),
+      NatlangImage,
       assume: (value: unknown, predicate: string | readonly string[]) => {
         const raw = Array.isArray(predicate) ? predicate : [predicate];
         const texts = raw.map(item => typeof item === 'string' ? item.replace(/\s+/g, ' ').trim() : '');
@@ -3031,6 +3075,8 @@ export class NativeSession {
       ...(searchCodeBinding ? ['const search_code = (query: string | { query: string; limit?: number }, limit?: number) => __live.searchCode(query, limit);'] : []),
       ...(refineBinding ? ['const refine = (value: any, predicate: string | string[], options?: any) => __live.refine(value, predicate, options);'] : []),
       ...(contextBinding ? ['const NatlangContext = __live.NatlangContext;'] : []),
+      ...(imageFromBytesBinding ? ['const imageFromBytes = __live.imageFromBytes;'] : []),
+      ...(natlangImageBinding ? ['const NatlangImage = __live.NatlangImage;'] : []),
       ...(assumeBinding ? ['const assume = (value: any, predicate: string | string[]) => __live.assume(value, predicate);'] : []),
       ...(decideBinding ? ['const decide = (fn: any, ...args: any[]) => __live.decide(fn, args);'] : []),
       ...stdNames.map(name => `const ${name} = __live.std.${name};`),
@@ -3180,11 +3226,11 @@ export class NativeSession {
       const rendered = isLive(output.result) || isHandle(output.result) ? livePreview(output.result as object, this.runtime.displayLiveId) :
         raw.valueless === true && !isHandle(output.result) ? 'undefined' : this.showValue(output.result ?? null);
       const status = functionResult !== undefined ?
-        stagedMessage(functionResult, this.runtime.displayLiveId, this.runtime.untrusted) : notResult;
+        stagedMessage(functionResult, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images) : notResult;
       const shownLogs = evaluated.logs?.length ? this.show(evaluated.logs.join('\n')) : '';
       const logStatus = shownLogs ? `console:\n${shownLogs}\n` : '';
       const stored = changed.map(([name, , value]) => {
-        const preview = oneLine(value, name, this.runtime.displayLiveId, this.runtime.untrusted);
+        const preview = oneLine(value, name, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images);
         const shown = typeof value === 'string' && preview.includes('<<cut off') && shownLogs && shownLogs.includes(value)
           ? `(full string printed above, ${value.length} chars)`
           : preview;

@@ -8,6 +8,7 @@ import { EvalFailure, consoleWriter, withinTimeout, type EnvironmentMode, type E
   type EvalResult, type HostEvent } from './evaluator.js';
 import { PRELUDE_BINDINGS, compileEval, evalRealmBody } from './eval-compile.js';
 import { isNeuraleseRef, neuraleseDisplayText } from './neuralese.js';
+import { imageDisplayText, isImageValue, rawImageDisplayEnabled } from './image.js';
 import { MEMORY_CHECK, combinedGuard, instrumentMemoryChecks, memoryGuard, segmentGuard, syncGuard, syncLimitMessage,
   type HeapProbe } from './eval-memory.js';
 
@@ -28,6 +29,7 @@ function isPlainObject(value: object): boolean {
 function sanitizeForDisplay(value: unknown, seen = new Set<object>()): unknown {
   if (isThenable(value)) return UNAWAITED_DISPLAY;
   if (isNeuraleseRef(value)) return neuraleseDisplayText(value);
+  if (!rawImageDisplayEnabled() && isImageValue(value)) return imageDisplayText(value);
   if (!value || typeof value !== 'object') return value;
   if (seen.has(value)) return value;
   if (Array.isArray(value)) {
@@ -55,12 +57,15 @@ const EVAL_SAFE_JSON = Object.freeze({
   [Symbol.toStringTag]: 'JSON',
   parse: JSON.parse,
   stringify(value: unknown, replacer?: ((this: unknown, key: string, value: unknown) => unknown) | (string | number)[] | null, space?: string | number): string | undefined {
+    const sanitizeImage = !rawImageDisplayEnabled();
     if (isThenable(value)) return JSON.stringify(UNAWAITED_DISPLAY);
     if (isNeuraleseRef(value)) return JSON.stringify(neuraleseDisplayText(value));
+    if (sanitizeImage && isImageValue(value)) return JSON.stringify(imageDisplayText(value));
     if (typeof replacer === 'function') {
       return JSON.stringify(value, function (this: unknown, key: string, item: unknown) {
         if (isThenable(item)) return UNAWAITED_DISPLAY;
         if (isNeuraleseRef(item)) return neuraleseDisplayText(item);
+        if (sanitizeImage && isImageValue(item)) return imageDisplayText(item);
         return replacer.call(this, key, item);
       }, space);
     }
@@ -70,6 +75,7 @@ const EVAL_SAFE_JSON = Object.freeze({
     return JSON.stringify(value, (_key, item) => {
       if (isThenable(item)) return UNAWAITED_DISPLAY;
       if (isNeuraleseRef(item)) return neuraleseDisplayText(item);
+      if (sanitizeImage && isImageValue(item)) return imageDisplayText(item);
       return item;
     }, space);
   },
@@ -264,6 +270,7 @@ export class RealmEnvironment implements EvalEnvironment {
     const write = consoleWriter(logs, value => {
       if (isThenable(value)) return UNAWAITED_DISPLAY;
       if (isNeuraleseRef(value)) return neuraleseDisplayText(value);
+      if (!rawImageDisplayEnabled() && isImageValue(value)) return imageDisplayText(value);
       try {
         const sanitized = sanitizeForDisplay(value);
         const data = portable(sanitized);

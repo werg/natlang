@@ -39,6 +39,9 @@ export type ModelDriver = ((request: ModelTurnRequest, signal?: AbortSignal, opt
    * cut reply where it stopped instead of starting a new turn. The managed llama.cpp server does (assistant prefill).
    */
   continuesReplies?: boolean;
+  /** The backend accepts inline OpenAI-compatible `image_url` content parts for `Image` values. */
+  images?: boolean;
+  supportsImages?: boolean;
 };
 export type ModelConfig = { driver: ModelDriver;
   promptRendering?: import('../native/system-prompts.js').PromptRendering;

@@ -9,6 +9,7 @@
  */
 
 import { NEURALESE_SENTINEL_DISPLAY_CHARS, displayLengthWithSentinels, hasNeuraleseSentinel, isNeuraleseRef, rawSentinelBudgetEnabled } from './neuralese.js';
+import { IMAGE_SENTINEL_CLOSE, IMAGE_SENTINEL_DISPLAY_CHARS, IMAGE_SENTINEL_OPEN, hasImageSentinel, isImageValue } from './image.js';
 
 /** The fewest characters of one output or value a message shows (the page size of a session with no context budget). */
 export const SHOWN_CHARS = 2000;
@@ -34,6 +35,7 @@ export function literalFits(value: unknown, limit: number): boolean {
     }
     if (typeof item !== 'object' || depth > 8) return false;
     if (isNeuraleseRef(item) && !rawSentinelBudgetEnabled()) { left -= NEURALESE_SENTINEL_DISPLAY_CHARS; return left >= 0; }
+    if (isImageValue(item) && !rawSentinelBudgetEnabled()) { left -= IMAGE_SENTINEL_DISPLAY_CHARS; return left >= 0; }
     if (Array.isArray(item)) {
       left -= 2;
       for (const element of item) { left -= 2; if (left < 0 || !visit(element, depth + 1)) return false; }
@@ -103,10 +105,10 @@ export function noteText(what: string, where: Where = {}): string {
 /** The note, the same in text and in code: `<<cut off: …; only this display is shortened, customers holds the complete value>>`. */
 export const note = (what: string, where: Where = {}) => `<<${noteText(what, where)}>>`;
 
-/** Move a slice boundary outside any Neuralese sentinel span (`\uE002...\uE003` or `\uE000...\uE001`). */
+/** Move a slice boundary outside any Neuralese or Image sentinel span (`\uE002...\uE003`, `\uE000...\uE001`, or `\uE004...\uE005`). */
 function avoidSentinelSplit(text: string, pos: number, side: 'head' | 'tail'): number {
-  if (!hasNeuraleseSentinel(text)) return pos;
-  for (const [open, close] of [['\uE002', '\uE003'], ['\uE000', '\uE001']] as const) {
+  if (!hasNeuraleseSentinel(text) && !hasImageSentinel(text)) return pos;
+  for (const [open, close] of [['\uE002', '\uE003'], ['\uE000', '\uE001'], [IMAGE_SENTINEL_OPEN, IMAGE_SENTINEL_CLOSE]] as const) {
     const lastOpen = text.lastIndexOf(open, Math.max(0, pos - 1));
     if (lastOpen < 0) continue;
     const nextClose = text.indexOf(close, lastOpen + 1);

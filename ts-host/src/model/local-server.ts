@@ -47,6 +47,8 @@ export type ManagedModelSession = { prepare(): Promise<ManagedModelStatus>;
   readonly guidance?: boolean;
   /** The backend continues a reply cut off at its length limit (`ModelTurnRequest.continue`): the managed llama.cpp server. */
   readonly continuesReplies?: boolean;
+  /** The backend accepts inline OpenAI-compatible `image_url` content parts for `Image` values. */
+  readonly images?: boolean;
   neuraleseRuntime?(): Promise<import('../native/neuralese.js').NeuraleseRuntimeOptions | undefined>;
   vllmStacks?(names: Iterable<string>): void;
   /** One turn; `options` carry the driver's turn options (`onDelta`) and, for a Pi provider backend, `onProgress`. */
@@ -165,7 +167,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const external_score = choice.kind === 'external' && choice.batching?.scoreEndpoint === undefined;
   const openai = (options: OpenAICompatibleOptions) => openAICompatibleModelTurn({ ...options, concurrency: scheduler,
     scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
-    ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true } : external_score ? { scoreAll: true } : {}),
+    ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: false } : external_score ? { scoreAll: true } : {}),
     ...(choice.kind === 'managed-local' ? { tunedRequest, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
   // One driver per server: its scheduler, request limit and decision coalescer are what turns and readouts that
   // arrive together share, so they are not rebuilt per request.
@@ -243,6 +245,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     neuralese: !!external?.neuraleseServer,
     guidance: !!external?.neuraleseServer || choice.kind === 'managed-local',
     continuesReplies: choice.kind === 'managed-local',
+    images: choice.kind === 'external',
     // A Pi provider never scores replies: its driver carries no decision scorer, so a readout generates its value
     // without first sampling reasoning for a score that cannot come, and refinement judges run as ordinary calls.
     scoresReplies: choice.kind !== 'pi-provider',

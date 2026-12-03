@@ -41,6 +41,8 @@ export type OpenAICompatibleOptions = HttpChatOptions & {
   nativeStates?: () => ReadonlySet<string>;
   /** The server continues a cut-off reply (chat-completion.ts `continuesReplies`; llama.cpp's assistant prefill). */
   continuesReplies?: boolean;
+  /** Whether the endpoint accepts OpenAI-compatible `image_url` content parts (default true; set false for text-only local servers). */
+  images?: boolean;
 };
 
 /** Messages whose text carries native state sentinels, as content-part arrays the llama.cpp fork consumes exactly. */
@@ -65,7 +67,7 @@ const isScheduler = (value: unknown): value is Scheduler => typeof (value as Sch
  */
 export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
   const { toolAliases, request, onExchange, onRequestStart, concurrency, scoreEndpoint, scoreCoalesceMs, scoreAll, tunedRequest, nativeStates,
-    continuesReplies, ...http } = options;
+    continuesReplies, images, ...http } = options;
   // A bare number keeps its plain FIFO limit; a scheduler adds priority, adjacency and batch records.
   const scheduler = isScheduler(concurrency) ? concurrency : undefined;
   const limit: RequestLimit | undefined = typeof concurrency === 'number' ? requestLimit(concurrency) : scheduler ? undefined : concurrency as RequestLimit | undefined;
@@ -108,7 +110,8 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
     return turns(tuned ? { ...states, ...tuned } : states, signal, meta);
   };
   return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies }),
-    { model: http.model, decide, contextWindow: () => window ??= serverContextWindow(http), ...(continuesReplies ? { continuesReplies: true as const } : {}) });
+    { model: http.model, decide, contextWindow: () => window ??= serverContextWindow(http), ...(continuesReplies ? { continuesReplies: true as const } : {}),
+      ...(images !== false ? { images: true as const } : {}) });
 }
 
 const tokens = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
