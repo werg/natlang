@@ -18,6 +18,13 @@ Agents decide and keep the work moving. Restarts, resets to base, objective or b
 or changing a plan are agents' decisions. Decide, record why in `plans/neuralese/DECISIONS.md` and keep going. Raise
 with the owner only what is truly theirs. Waiting for an OK on a technical course change is a defect.
 
+- **Talk to the owner in plain English (owner 2026-12-03).** In replies to the owner, explain what each piece actually
+  is and what is happening in ordinary words. Do not strew replies with internal identifiers, run codenames, task/job
+  IDs, commit hashes, CLI flags, sentinel names, or internal function/class names (use plain descriptions like "the
+  current RL run on the main GPU", "the contract-review benchmark", "the Colab compiler training run", "the main
+  held-out test set"). Only include an internal identifier or exact symbol when the owner asks for it or needs it to
+  take a specific action (like a file link or a checkpoint name they need to delete). Keep internal IDs in logs and
+  `DECISIONS.md`, not in owner conversation.
 - **A finding is not done until it is acted on.** A defect or a better setup enters the running work as soon as it
   is ready. A recommendation or a list of "proposed experiments" is unfinished work. Changes that are sound from
   first principles (harness and model-facing bug fixes, sampling, reward and loss-weighting fixes) ship as the new
