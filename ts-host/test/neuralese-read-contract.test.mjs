@@ -183,3 +183,53 @@ test('the wrong forms of using a Neuralese input fail fast with what to do inste
   assert.match(pending.text, /console:\n\[a Promise: not awaited yet; write await before the call to get its value\]/);
   assert.doesNotMatch(pending.text, /object Promise/);
 });
+
+test('arrays and records of Neuralese refs stay inline in scope listings without truncating on sentinel metadata', async () => {
+  const { renderValue } = await import('../dist/native/agent.js');
+  const { cutText, literalFits } = await import('../dist/native/cutoff.js');
+  const { textToParts } = await import('../dist/native/neuralese.js');
+
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'].map(ch => `nzs1_${ch.repeat(52)}`);
+  const refs = ids.map((id, i) => neuraleseRef('Neuralese<string>', id, false, `call:child-${i}#write-0`));
+
+  // All 6 refs fit in a compact Stored local preview (budget 80 -> bumped to SMALL_VALUE_CHARS=300 via literalFits)
+  assert.equal(literalFits(refs, 300), true);
+  const shown = renderValue(refs, { holder: 'notes', budget: 80 });
+  assert.doesNotMatch(shown, /<<cut off:/, shown);
+  const parts = textToParts(shown).filter(p => p.type === 'native_state');
+  assert.equal(parts.length, 6, `expected all 6 native_state parts inline, got ${parts.length}`);
+  assert.deepEqual(parts.map(p => p.id), ids);
+
+  // Stored local in live eval keeps all 6 refs inline
+  let n = 0;
+  const { session } = open({ type: '() => string', instructions: 'Collect six notes.' }, {
+    agent: child => {
+      const idx = n++;
+      child.lam.return = refs[idx % refs.length];
+    },
+  });
+  const result = await session.applyAsync('eval', { code: `
+    const child = nl<Neuralese<string>>\`Produce a soft note.\`;
+    const notes = await Promise.all([child({}), child({}), child({}), child({}), child({}), child({})]);
+  ` });
+  assert.equal(result.kind, 'ok', result.text);
+  assert.doesNotMatch(result.text, /cut off: \d+ of 6 items/, result.text);
+  const storedParts = textToParts(result.text).filter(p => p.type === 'native_state');
+  assert.equal(storedParts.length, 6);
+
+  // cutText never splits inside a Neuralese sentinel span
+  const longWithSentinel = 'x'.repeat(50) + renderValue(refs[0], { budget: 80 }) + 'y'.repeat(50);
+  const cut = cutText(longWithSentinel, {}, 70);
+  assert.doesNotMatch(cut, /\uE002[^\uE003]*<<cut off:/);
+  assert.doesNotMatch(cut, />>[^\uE002]*\uE003/);
+
+  // Opt-out NATLANG_RAW_SENTINEL_BUDGET=1 restores raw sentinel length accounting
+  process.env.NATLANG_RAW_SENTINEL_BUDGET = '1';
+  try {
+    assert.equal(literalFits(refs, 300), false);
+    const rawShown = renderValue(refs, { holder: 'notes', budget: 80 });
+    assert.match(rawShown, /<<cut off: 5 of 6 items/);
+  } finally {
+    delete process.env.NATLANG_RAW_SENTINEL_BUDGET;
+  }
+});

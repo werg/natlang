@@ -191,6 +191,27 @@ export function soleSentinelUse(text:string):{id:string;stop_gradient?:true;sour
 
 export const hasNeuraleseSentinel = (text: string): boolean => text.includes(NATIVE_SENTINEL_OPEN) || /nzt1_[a-z2-7]{52}/.test(text);
 
+/**
+ * Effective display width charged to one Neuralese sentinel in preview/scope budgets.
+ * Internal sentinels (`\uE002nzs1_...@...\uE003`) are ~60-110 chars of transport metadata,
+ * whereas the model sees one compact native-state block. Opt out with `NATLANG_RAW_SENTINEL_BUDGET=1`.
+ */
+export const NEURALESE_SENTINEL_DISPLAY_CHARS = 16;
+
+export function rawSentinelBudgetEnabled(): boolean {
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_RAW_SENTINEL_BUDGET === '1';
+}
+
+/** Character length of conversation text for preview budgets, charging each Neuralese sentinel a compact fixed width. */
+export function displayLengthWithSentinels(text: string): number {
+  if (!hasNeuraleseSentinel(text) || rawSentinelBudgetEnabled()) return text.length;
+  let total = 0;
+  for (const part of runtimeTextToParts(text)) {
+    total += part.type === 'text' ? part.text.length : NEURALESE_SENTINEL_DISPLAY_CHARS;
+  }
+  return total;
+}
+
 /** Block IDs a text refers to. */
 export function sentinelIds(text: string): string[] { return runtimeTextToParts(text).filter(part=>part.type!=='text').map(part=>part.id); }
 

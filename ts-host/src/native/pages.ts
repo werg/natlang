@@ -1,4 +1,5 @@
 import { SHOWN_CHARS, cutPoints, cutText, note } from './cutoff.js';
+import { displayLengthWithSentinels } from './neuralese.js';
 
 /** Short, common words: page IDs a tokenizer handles as one token each, handed out in this order. */
 const WORDS = ['amber', 'birch', 'cedar', 'delta', 'ember', 'fern', 'grove', 'harbor', 'iris', 'juniper', 'kelp',
@@ -20,7 +21,7 @@ export class PageStore {
    * `holder`, which holds all of it, and the read_page call that shows the next page.
    */
   show(text: string, holder?: string, budget = this.budget): string {
-    if (text.length <= budget) return text;
+    if (displayLengthWithSentinels(text) <= budget) return text;
     const { id } = this.add(text, budget);
     return cutText(text, { holder, next: `read_page("${id}", 2)` }, budget);
   }

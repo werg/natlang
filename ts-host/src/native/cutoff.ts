@@ -8,6 +8,8 @@
  * position here, keeping its start and its end, where logs usually say how things went.
  */
 
+import { NEURALESE_SENTINEL_DISPLAY_CHARS, displayLengthWithSentinels, hasNeuraleseSentinel, isNeuraleseRef, rawSentinelBudgetEnabled } from './neuralese.js';
+
 /** The fewest characters of one output or value a message shows (the page size of a session with no context budget). */
 export const SHOWN_CHARS = 2000;
 
@@ -31,6 +33,7 @@ export function literalFits(value: unknown, limit: number): boolean {
       left -= JSON.stringify(item).length; return left >= 0;
     }
     if (typeof item !== 'object' || depth > 8) return false;
+    if (isNeuraleseRef(item) && !rawSentinelBudgetEnabled()) { left -= NEURALESE_SENTINEL_DISPLAY_CHARS; return left >= 0; }
     if (Array.isArray(item)) {
       left -= 2;
       for (const element of item) { left -= 2; if (left < 0 || !visit(element, depth + 1)) return false; }
@@ -100,6 +103,18 @@ export function noteText(what: string, where: Where = {}): string {
 /** The note, the same in text and in code: `<<cut off: …; only this display is shortened, customers holds the complete value>>`. */
 export const note = (what: string, where: Where = {}) => `<<${noteText(what, where)}>>`;
 
+/** Move a slice boundary outside any Neuralese sentinel span (`\uE002...\uE003` or `\uE000...\uE001`). */
+function avoidSentinelSplit(text: string, pos: number, side: 'head' | 'tail'): number {
+  if (!hasNeuraleseSentinel(text)) return pos;
+  for (const [open, close] of [['\uE002', '\uE003'], ['\uE000', '\uE001']] as const) {
+    const lastOpen = text.lastIndexOf(open, Math.max(0, pos - 1));
+    if (lastOpen < 0) continue;
+    const nextClose = text.indexOf(close, lastOpen + 1);
+    if (nextClose >= pos) return side === 'head' ? lastOpen : nextClose + 1;
+  }
+  return pos;
+}
+
 /**
  * Where a long text is cut: it shows [0, head) and [tail, end). Cuts move to a nearby line break when there is one,
  * so lines are not split. read_page's first page is exactly the head.
@@ -109,12 +124,16 @@ export function cutPoints(text: string, budget = SHOWN_CHARS): { head: number; t
   const headBreak = text.lastIndexOf('\n', head), tailBreak = text.indexOf('\n', tail);
   if (headBreak > head - 200) head = headBreak;
   if (tailBreak >= 0 && tailBreak < tail + 200) tail = tailBreak + 1;
+  head = avoidSentinelSplit(text, head, 'head');
+  tail = avoidSentinelSplit(text, tail, 'tail');
+  if (tail < head) tail = head;
   return { head, tail };
 }
 
 /** A text as it fits in a message: whole if short, else its head and its tail with the note between them. */
 export function cutText(text: string, where: Where = {}, budget = SHOWN_CHARS): string {
-  if (text.length <= budget) return text;
+  if (displayLengthWithSentinels(text) <= budget) return text;
   const { head, tail } = cutPoints(text, budget);
+  if (head >= tail) return text;
   return `${text.slice(0, head)}\n${note(`cut off: ${tail - head} of ${text.length} characters not shown`, where)}\n${text.slice(tail)}`;
 }

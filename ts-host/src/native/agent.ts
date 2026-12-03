@@ -46,7 +46,7 @@ import { argumentInstructions, callContext, compactionPageChars, extractSiteMess
 import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
-import { decodeTurnValue, encodeMessages, isContentParts, isNativeAdapterRef, isNeuraleseRef, neuraleseSentinel, neuraleseRefSentinel, nativeStateSentinel, NeuraleseUnsupportedError, supportsGuidance, supportsNeuralese,
+import { decodeTurnValue, displayLengthWithSentinels, encodeMessages, isContentParts, isNativeAdapterRef, isNeuraleseRef, neuraleseSentinel, neuraleseRefSentinel, nativeStateSentinel, NeuraleseUnsupportedError, supportsGuidance, supportsNeuralese,
   nativeStateSentinelIds, runtimeTextToParts, type NeuraleseRuntimeOptions } from './neuralese.js';
 import type { NativeStateArtifact, NeuralesePort, NeuraleseStore } from './neuralese-store.js';
 import { blockInput, graphNode, hasProducerOccurrence, invocationNodeId, producerOccurrences, producerScopeForTrace } from './graph.js';
@@ -234,7 +234,7 @@ export type SealedValues = ReadonlyMap<string, number>;
 export function sealedBudgets(items: readonly [string, unknown][], total: number, render: (value: unknown, budget: number) => string): Map<string, number> {
   const out = new Map<string, number>();
   if (!Number.isFinite(total)) { for (const [key] of items) out.set(key, Infinity); return out; }
-  const needs = items.map(([, value]) => { const text = render(value, total); return /<<(?:cut off:|inspection limit)/.test(text) ? Infinity : text.length; });
+  const needs = items.map(([, value]) => { const text = render(value, total); return /<<(?:cut off:|inspection limit)/.test(text) ? Infinity : displayLengthWithSentinels(text); });
   let left = total, open = items.map((_, index) => index);
   while (open.length) {
     const share = Math.floor(left / open.length);
@@ -510,7 +510,7 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
       if (used >= budget || state.nodes >= 8192) break;
       const text = render(item, budget - used);
       if (text === undefined) return undefined;
-      shown.push(text); used += text.length + 2;
+      shown.push(text); used += displayLengthWithSentinels(text) + 2;
     }
     if (shown.length === count) return `${open}${shown.join(', ')}${close}`;
     return `${open}${shown.join(', ')}${shown.length ? ', ' : ''}${cutNote(`cut off: ${count - shown.length} of ${count} ${noun} not shown`, { holder })}${close}`;
@@ -544,7 +544,7 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   if (tag === '[object Map]') return sequence(value as Map<unknown, unknown>, (value as Map<unknown, unknown>).size,
     'new Map([', '])', 'entries', ([key, item], left) => {
     const keyText = scopeExpression(key, root, holder, left, state);
-    const itemText = keyText === undefined ? undefined : scopeExpression(item, root, holder, left - keyText.length, state);
+    const itemText = keyText === undefined ? undefined : scopeExpression(item, root, holder, left - displayLengthWithSentinels(keyText), state);
     return itemText === undefined ? undefined : `[${keyText}, ${itemText}]`;
   });
   if (Array.isArray(value)) {
@@ -581,7 +581,7 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
     const probe = { nodes: state.nodes, depth: state.depth, untrusted: state.untrusted, whole: state.whole };
     const needs = fields.map(field=>{
       const text=scopeExpression(field.item,root,field.holder,Math.max(0,available),probe);
-      return text===undefined?0:text.length;
+      return text===undefined?0:displayLengthWithSentinels(text);
     });
     let left = Math.max(0, available), open = fields.map((_,i)=>i);
     for (let settled = true; open.length; ) {
