@@ -14,6 +14,67 @@ import { MEMORY_CHECK, combinedGuard, instrumentMemoryChecks, memoryGuard, segme
 /** How console output shows a promise: what it is and the fix, never `[object Promise]`. */
 export const UNAWAITED_DISPLAY = '[a Promise: not awaited yet; write await before the call to get its value]';
 
+function isThenable(value: unknown): boolean {
+  return value !== null && (typeof value === 'object' || typeof value === 'function')
+    && typeof (value as { then?: unknown }).then === 'function';
+}
+
+function isPlainObject(value: object): boolean {
+  if (Object.prototype.toString.call(value) !== '[object Object]') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || (Object.getPrototypeOf(proto) === null && proto.constructor?.name === 'Object');
+}
+
+function sanitizeForDisplay(value: unknown, seen = new Set<object>()): unknown {
+  if (isThenable(value)) return UNAWAITED_DISPLAY;
+  if (isNeuraleseRef(value)) return neuraleseDisplayText(value);
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return value;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const out = value.map(item => sanitizeForDisplay(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (isPlainObject(value)) {
+    seen.add(value);
+    const out: Record<string, unknown> = Object.create(null);
+    for (const [k, v] of Object.entries(value)) out[k] = sanitizeForDisplay(v, seen);
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+function rawEvalJsonOptOut(): boolean {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return proc?.env?.NATLANG_RAW_EVAL_JSON === '1';
+}
+
+const EVAL_SAFE_JSON = Object.freeze({
+  [Symbol.toStringTag]: 'JSON',
+  parse: JSON.parse,
+  stringify(value: unknown, replacer?: ((this: unknown, key: string, value: unknown) => unknown) | (string | number)[] | null, space?: string | number): string | undefined {
+    if (isThenable(value)) return JSON.stringify(UNAWAITED_DISPLAY);
+    if (isNeuraleseRef(value)) return JSON.stringify(neuraleseDisplayText(value));
+    if (typeof replacer === 'function') {
+      return JSON.stringify(value, function (this: unknown, key: string, item: unknown) {
+        if (isThenable(item)) return UNAWAITED_DISPLAY;
+        if (isNeuraleseRef(item)) return neuraleseDisplayText(item);
+        return replacer.call(this, key, item);
+      }, space);
+    }
+    if (Array.isArray(replacer)) {
+      return JSON.stringify(sanitizeForDisplay(value), replacer, space);
+    }
+    return JSON.stringify(value, (_key, item) => {
+      if (isThenable(item)) return UNAWAITED_DISPLAY;
+      if (isNeuraleseRef(item)) return neuraleseDisplayText(item);
+      return item;
+    }, space);
+  },
+});
+
 /** Where compiled eval code runs: a JavaScript realm's global environment. */
 export interface Realm {
   /** Additional globals supplied by this realm, for eval preflight. */
@@ -197,22 +258,28 @@ export class RealmEnvironment implements EvalEnvironment {
     const compiled = compileEval(request.code, { body: request.body, asyncBody, imports: imports?.validate.bind(imports),
       restoreAfterAwait: !!this.options.bindAwait, memoryChecks: !!check });
     const realm = this.realm();
-    // A Neuralese value prints as one plain line, at any depth, never as its reference JSON. A promise prints as what
-    // it is: `read(x)` without await printed [object Promise] and the call kept probing (held-v3 after sft-v5).
+    // A Neuralese value prints as one plain line, at any depth, never as its reference JSON (including via JSON.stringify
+    // inside eval). A promise prints as what it is at any depth: `read(x)` or `items.map(async ...)` without await
+    // printed [object Promise] and the call kept probing (held-v3 after sft-v5; contract_nli_audit 2026-12-03).
     const write = consoleWriter(logs, value => {
-      if (value !== null && typeof value === 'object' && typeof (value as { then?: unknown }).then === 'function')
-        return UNAWAITED_DISPLAY;
+      if (isThenable(value)) return UNAWAITED_DISPLAY;
+      if (isNeuraleseRef(value)) return neuraleseDisplayText(value);
       try {
-        const data = portable(value);
-        return isNeuraleseRef(data) ? neuraleseDisplayText(data) :
-          JSON.stringify(data, (_key, item) => isNeuraleseRef(item) ? neuraleseDisplayText(item) : item);
-      } catch { return String(value); }
+        const sanitized = sanitizeForDisplay(value);
+        const data = portable(sanitized);
+        return JSON.stringify(data);
+      } catch {
+        try {
+          return EVAL_SAFE_JSON.stringify(value) ?? String(value);
+        } catch { return String(value); }
+      }
     });
     const logger = Object.freeze({ log: write, info: write, warn: write, error: write });
     const bound = { self: snapshot(request.scope), __live: request.live ?? {}, __natlang_import: (specifier: string) => {
       if (!imports) throw new Error(`cannot import ${specifier}: eval has no package imports here`);
       return imports.load(specifier);
-    }, console: logger, ...(this.options.bindAwait ? { __natlang_bindAwait: this.options.bindAwait } : {}),
+    }, console: logger, ...(rawEvalJsonOptOut() ? {} : { JSON: EVAL_SAFE_JSON }),
+      ...(this.options.bindAwait ? { __natlang_bindAwait: this.options.bindAwait } : {}),
       ...(check ? { [MEMORY_CHECK]: check } : {}), ...this.extraBindings() };
     // The realm's interrupt bounds the first synchronous stretch, a long builtin call included (a backtracking regex);
     // the guard calls bound every later one.

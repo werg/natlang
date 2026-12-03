@@ -721,3 +721,55 @@ def test_ts_host_verify_smoke_and_runtime_parent_blindness(tmp_path: Path, polic
     assert 'contract' in combined_tool_output
     assert 'callable-scope' in combined_tool_output
     assert 'unavailable in this call' in combined_tool_output
+
+
+def test_strict_handle_bottleneck_mode_omits_text_findings_and_passes_smoke(tmp_path: Path):
+    files = cn.build_program_files('v1', policy_delivery='kb', bottleneck_mode='strict_handle')
+    assert 'ClauseFinding' not in files['review_nda.nl']
+    assert 'ClauseFinding' not in files['review_nda/inspect_section.nl']
+    assert 'findings' not in files['review_nda/inspect_section.nl']
+    assert 'returns: "Neuralese<SectionAssessment>"' in files['review_nda/inspect_section.nl']
+    assert cn.STRICT_SECTION_ASSESSMENT_T in files['review_nda/inspect_section.nl']
+    assert 'Promise.all' in files['review_nda.nl']
+    assert 'Promise.all' in files['review_nda/inspect_section.nl']
+
+    node = _node_binary()
+    runtime = _ts_host_runtime_dir()
+    if not node or not runtime:
+        pytest.skip('Node or built ts-host/dist unavailable')
+    data_dir = _real_data_dir()
+
+    out = tmp_path / 'bench_strict'
+    manifest = cn.build_split(
+        out,
+        data_dir=data_dir,
+        support_size=2,
+        dev_size=2,
+        confirm_size=2,
+        policy_delivery='kb',
+        bottleneck_mode='strict_handle',
+    )
+    assert manifest['bottleneck_mode'] == 'strict_handle'
+    sample = out / 'confirm' / 'cases.jsonl'
+
+    # Program bytes stay identical across policy flips in strict_handle + kb mode.
+    case_v1 = json.loads(sample.read_text(encoding='utf-8').splitlines()[0])
+    case_v2a = cn.apply_policy_to_case(case_v1, 'v2a')
+    assert case_v2a['semantics']['files'] == case_v1['semantics']['files']
+    assert case_v2a['curriculum']['external']['contract_nli']['bottleneck_mode'] == 'strict_handle'
+
+    smoke_path = tmp_path / 'smoke_strict.json'
+    subprocess.run(
+        [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'structure_smoke.mjs'), str(runtime), str(sample), str(smoke_path), '2'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    smoke = json.loads(smoke_path.read_text(encoding='utf-8'))
+    assert smoke['summary']['runs'] == 2
+    assert smoke['summary']['accepted'] == 2
+    assert smoke['summary']['failed'] == []
+    for res in smoke['results']:
+        assert res['neuralese_refs_in_graph'] > 0
+        assert res['child_calls']['adjudicate_clause'] == len(cn.CLAUSES)
+        assert res['child_calls']['apply_intake_policy'] == 1

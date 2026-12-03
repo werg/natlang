@@ -141,11 +141,15 @@ test('a Neuralese value printed or stored in eval reads as one plain line', asyn
     const child = nl<Neuralese<string>>\`Return the answer as a soft string.\`;
     const note = await child({});
     console.log(note); console.log('note:', note); console.log({ notes: [note] });
+    console.log(JSON.stringify(note));
+    console.log(JSON.stringify({ list: [note] }, null, 2));
   ` });
   assert.equal(result.kind, 'ok', result.text);
   const line = '[Neuralese<string> value: opaque in code; its content is where it was given to you, so pass it on as is, ' +
     'or write await read(value) for an ordinary copy]';
   assert.ok(result.text.includes(`console:\n${line}\nnote: ${line}\n{"notes":["${line}"]}\n`), result.text);
+  assert.ok(result.text.includes(JSON.stringify(line)), result.text);
+  assert.ok(result.text.includes(JSON.stringify({ list: [line] }, null, 2)), result.text);
   assert.doesNotMatch(result.text.split('Stored local')[0], /\$neuralese|nzs1_/);
   assert.match(result.text, /local note = \S+ \(Neuralese<string>: pass it on as is, or write await read\(note\) for an ordinary copy\)/);
 });
@@ -165,8 +169,16 @@ test('the wrong forms of using a Neuralese input fail fast with what to do inste
     assert.equal(placeholder.kind, 'rejected', placeholder.text);
     assert.match(placeholder.text, /return_result fills in no placeholder, so write out the text or value you mean/);
   }
-  // a promise prints as what it is, not [object Promise]
-  const pending = await session.applyAsync('eval', { code: 'const p = Promise.resolve(1); console.log(p); await p;' });
+  // a promise prints as what it is, not [object Promise] (both top-level and nested in arrays/objects)
+  const pending = await session.applyAsync('eval', { code: `
+    const p1 = Promise.resolve(1);
+    const p2 = Promise.resolve(2);
+    console.log(p1);
+    console.log([p1, p2]);
+    console.log({ nested: p1 });
+    console.log(JSON.stringify([p1, p2]));
+    await Promise.all([p1, p2]);
+  ` });
   assert.equal(pending.kind, 'ok', pending.text);
   assert.match(pending.text, /console:\n\[a Promise: not awaited yet; write await before the call to get its value\]/);
   assert.doesNotMatch(pending.text, /object Promise/);

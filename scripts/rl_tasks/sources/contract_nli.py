@@ -80,10 +80,13 @@ CLAUSE_VERDICT_T = '"entailed" | "contradicted" | "not_mentioned"'
 DISPOSITION_T = '"approve" | "redline" | "reject"'
 CLAUSE_FINDING_T = '{ clause_id: string; stance: "supports" | "contradicts" | "irrelevant"; summary: string }'
 SECTION_ASSESSMENT_T = '{ section_id: string; relevant_clauses: string[]; findings: ClauseFinding[] }'
+STRICT_SECTION_ASSESSMENT_T = '{ section_id: string; relevant_clauses: string[] }'
 AUDIT_RESULT_T = '{ nda_id: string; verdicts: Record<string, ClauseVerdict>; disposition: Disposition }'
 
 POLICY_DELIVERY_MODES: tuple[str, ...] = ('kb', 'prompt_inline')
 DEFAULT_POLICY_DELIVERY = 'kb'
+BOTTLENECK_MODES: tuple[str, ...] = ('structured', 'strict_handle')
+DEFAULT_BOTTLENECK_MODE = 'structured'
 POLICY_RULE_ID = 'nda_intake_policy'
 POLICY_SITE_ID = 'nl:review_nda/apply_intake_policy.nl'
 POLICY_SCOPE = f'fn:{POLICY_SITE_ID}'
@@ -732,10 +735,19 @@ def _nl_file_with_header(
     return base[:pos] + '\n' + '\n'.join(extra_lines) + base[pos:]
 
 
+def _validate_bottleneck_mode(bottleneck_mode: str) -> str:
+    if bottleneck_mode not in BOTTLENECK_MODES:
+        raise ValueError(
+            f'unknown bottleneck_mode: {bottleneck_mode!r}; expected one of {BOTTLENECK_MODES}'
+        )
+    return bottleneck_mode
+
+
 def build_program_files(
     policy_version: str = 'v1',
     *,
     policy_delivery: str = DEFAULT_POLICY_DELIVERY,
+    bottleneck_mode: str = DEFAULT_BOTTLENECK_MODE,
 ) -> dict[str, str]:
     """Build the 5-file typed Natlang workflow program (`review_nda.nl` + children).
 
@@ -743,10 +755,15 @@ def build_program_files(
     policy-agnostic across `v1`, `v2a`, `v2b` (reading the active `nda_intake_policy` revision from
     the shared KB). `'prompt_inline'` is the explicit concise-text baseline that inlines the policy
     clauses into `apply_intake_policy.nl`.
+
+    In `'strict_handle'` bottleneck mode, `SectionAssessment` carries only `{ section_id, relevant_clauses }`
+    (omitting text `stance` and `summary`), forcing polarity, carve-outs, and cross-section legal
+    nuance to travel through the transmitted `Neuralese<SectionAssessment>` state rather than JSON text.
     """
     if policy_version not in POLICIES:
         raise ValueError(f'unknown policy version: {policy_version!r}')
     _validate_policy_delivery(policy_delivery)
+    _validate_bottleneck_mode(bottleneck_mode)
     if policy_delivery == 'kb':
         apply_policy_body = KB_APPLY_INTAKE_POLICY_BODY
     else:
@@ -757,18 +774,20 @@ def build_program_files(
             f'{policy_rule_text}'
         )
 
-    root_types = {
+    strict = bottleneck_mode == 'strict_handle'
+    section_assessment_t = STRICT_SECTION_ASSESSMENT_T if strict else SECTION_ASSESSMENT_T
+    root_types: dict[str, str] = {
         'ClauseSpec': CLAUSE_SPEC_T,
         'ClauseVerdict': CLAUSE_VERDICT_T,
         'Disposition': DISPOSITION_T,
-        'ClauseFinding': CLAUSE_FINDING_T,
-        'SectionAssessment': SECTION_ASSESSMENT_T,
+        **({} if strict else {'ClauseFinding': CLAUSE_FINDING_T}),
+        'SectionAssessment': section_assessment_t,
         'AuditResult': AUDIT_RESULT_T,
     }
-    section_types = {
+    section_types: dict[str, str] = {
         'ClauseSpec': CLAUSE_SPEC_T,
-        'ClauseFinding': CLAUSE_FINDING_T,
-        'SectionAssessment': SECTION_ASSESSMENT_T,
+        **({} if strict else {'ClauseFinding': CLAUSE_FINDING_T}),
+        'SectionAssessment': section_assessment_t,
     }
     clause_only_types = {
         'ClauseSpec': CLAUSE_SPEC_T,
@@ -785,32 +804,42 @@ def build_program_files(
             'Audit the non-disclosure agreement identified by nda_id against every legal hypothesis in clauses, '
             'and determine the intake disposition.\n\n'
             'You do NOT have direct access to raw NDA text (the read-only contract service is scoped exclusively '
-            'to inspect_section). Orchestrate the audit through the typed child functions:\n'
-            '1. For every section_id in section_ids, call `await inspect_section(nda_id, section_id, clauses)` to '
-            'obtain a private `Neuralese<SectionAssessment>` summary of that section.\n'
-            '2. For every clause in clauses, call `(await decide(adjudicate_clause, clause, assessments)).value` '
-            'passing ONLY the clause specification and the array of `Neuralese<SectionAssessment>` notes, and record '
-            'the verdict under `verdicts[clause.id]`.\n'
-            '3. Call `(await decide(apply_intake_policy, verdicts)).value` to apply the active company NDA intake '
-            'policy and obtain `disposition`.\n'
+            'to inspect_section). Orchestrate the audit in one eval through the typed child functions:\n'
+            '1. Run `const assessments = await Promise.all(section_ids.map(id => inspect_section(nda_id, id, clauses)));` '
+            'to obtain the array of `Neuralese<SectionAssessment>` notes in parallel.\n'
+            '2. Adjudicate all clauses in parallel with `Promise.all(clauses.map(async c => [c.id, (await decide(adjudicate_clause, c, assessments)).value]))` '
+            'passing ONLY each clause and `assessments`, and build `verdicts` from those entries.\n'
+            '3. Call `const disposition = (await decide(apply_intake_policy, verdicts)).value;` to apply the active '
+            'company NDA intake policy.\n'
             '4. Return `{ nda_id, verdicts, disposition }` with an entry for every clause in clauses.'
         ),
     )
+
+    if strict:
+        inspect_body = (
+            'Inspect one section of NDA nda_id and encode its legal substance into the returned private `Neuralese<SectionAssessment>`.\n\n'
+            '1. Read the raw section text using `await contract.read_section({ section_id })`.\n'
+            '2. Check all clauses in parallel with `Promise.all(clauses.map(async c => [c.id, (await decide(touches_clause, section_text, c)).value]))` '
+            'and collect every clause id marked `"relevant"` into `relevant_clauses`.\n'
+            '3. Return `{ section_id, relevant_clauses }`.'
+        )
+    else:
+        inspect_body = (
+            'Inspect one section of NDA nda_id and summarize its legal relevance as a private typed assessment.\n\n'
+            '1. Read the raw section text using `await contract.read_section({ section_id })`.\n'
+            '2. Check all clauses in parallel with `Promise.all(clauses.map(async c => [c.id, (await decide(touches_clause, section_text, c)).value]))` '
+            'to decide whether this section is `"relevant"` or `"irrelevant"` to each clause.\n'
+            '3. Collect every relevant clause id into `relevant_clauses`, and for each relevant clause record a '
+            'concise `ClauseFinding` (`{ clause_id, stance, summary }`) stating whether the section `"supports"` '
+            'or `"contradicts"` the hypothesis and citing the key contractual obligation or exception.\n'
+            '4. Return `{ section_id, relevant_clauses, findings }`.'
+        )
 
     inspect_section = _nl_file_with_header(
         args={'nda_id': 'string', 'section_id': 'string', 'clauses': 'ClauseSpec[]'},
         returns='Neuralese<SectionAssessment>',
         types=section_types,
-        body=(
-            'Inspect one section of NDA nda_id and summarize its legal relevance as a private typed assessment.\n\n'
-            '1. Read the raw section text using `await contract.read_section({ section_id })`.\n'
-            '2. For each clause in clauses, call `(await decide(touches_clause, section_text, clause)).value` to '
-            'decide whether this section is `"relevant"` or `"irrelevant"` to that clause.\n'
-            '3. Collect every relevant clause id into `relevant_clauses`, and for each relevant clause record a '
-            'concise `ClauseFinding` (`{ clause_id, stance, summary }`) stating whether the section `"supports"` '
-            'or `"contradicts"` the hypothesis and citing the key contractual obligation or exception.\n'
-            '4. Return `{ section_id, relevant_clauses, findings }`.'
-        ),
+        body=inspect_body,
     )
 
     touches_clause = _nl_file_with_header(
@@ -893,33 +922,39 @@ def _smoke_spec(
     verdicts: dict[str, str],
     evidence_sections: dict[str, list[str]],
     disposition: str,
+    *,
+    bottleneck_mode: str = DEFAULT_BOTTLENECK_MODE,
 ) -> dict[str, Any]:
     """Intended full multi-hop Neuralese orchestration for `scripts/rl_tasks/structure_smoke.mjs`."""
+    _validate_bottleneck_mode(bottleneck_mode)
     smoke_root_code = (
-        'const assessments = [];\n'
-        'for (const section_id of section_ids) {\n'
-        '  assessments.push(await inspect_section(nda_id, section_id, clauses));\n'
-        '}\n'
-        'const verdicts: Record<string, "entailed" | "contradicted" | "not_mentioned"> = {};\n'
-        'for (const clause of clauses) {\n'
-        '  verdicts[clause.id] = (await decide(adjudicate_clause, clause, assessments)).value;\n'
-        '}\n'
+        'const assessments = await Promise.all(section_ids.map(id => inspect_section(nda_id, id, clauses)));\n'
+        'const entries = await Promise.all(clauses.map(async c => [c.id, (await decide(adjudicate_clause, c, assessments)).value] as const));\n'
+        'const verdicts: Record<string, "entailed" | "contradicted" | "not_mentioned"> = Object.fromEntries(entries);\n'
         'const disposition = (await decide(apply_intake_policy, verdicts)).value;\n'
         'return { nda_id, verdicts, disposition };'
     )
-    inspect_code = (
-        'const section_text = await contract.read_section({ section_id });\n'
-        'const relevant_clauses: string[] = [];\n'
-        'const findings: { clause_id: string; stance: "supports" | "contradicts" | "irrelevant"; summary: string }[] = [];\n'
-        'for (const clause of clauses) {\n'
-        '  const d = await decide(touches_clause, section_text, clause);\n'
-        '  if (d.value === "relevant") {\n'
-        '    relevant_clauses.push(clause.id);\n'
-        '    findings.push({ clause_id: clause.id, stance: "supports", summary: `Relevant language in ${section_id}` });\n'
-        '  }\n'
-        '}\n'
-        'return { section_id, relevant_clauses, findings };'
-    )
+    if bottleneck_mode == 'strict_handle':
+        inspect_code = (
+            'const section_text = await contract.read_section({ section_id });\n'
+            'const checks = await Promise.all(clauses.map(async c => [c.id, (await decide(touches_clause, section_text, c)).value] as const));\n'
+            'const relevant_clauses = checks.filter(([, v]) => v === "relevant").map(([id]) => id);\n'
+            'return { section_id, relevant_clauses };'
+        )
+    else:
+        inspect_code = (
+            'const section_text = await contract.read_section({ section_id });\n'
+            'const checks = await Promise.all(clauses.map(async c => [c.id, (await decide(touches_clause, section_text, c)).value] as const));\n'
+            'const relevant_clauses: string[] = [];\n'
+            'const findings: { clause_id: string; stance: "supports" | "contradicts" | "irrelevant"; summary: string }[] = [];\n'
+            'for (const [id, v] of checks) {\n'
+            '  if (v === "relevant") {\n'
+            '    relevant_clauses.push(id);\n'
+            '    findings.push({ clause_id: id, stance: "supports", summary: `Relevant language in ${section_id}` });\n'
+            '  }\n'
+            '}\n'
+            'return { section_id, relevant_clauses, findings };'
+        )
 
     touches_matches: list[dict[str, Any]] = []
     for sec in sections:
@@ -961,9 +996,11 @@ def make_nda_case(
     split: str,
     policy_version: str = 'v1',
     policy_delivery: str = DEFAULT_POLICY_DELIVERY,
+    bottleneck_mode: str = DEFAULT_BOTTLENECK_MODE,
 ) -> dict[str, Any]:
     """Convert one deduplicated ContractNLI cluster into a `natlang.program/2` workflow case."""
     _validate_policy_delivery(policy_delivery)
+    _validate_bottleneck_mode(bottleneck_mode)
     doc = cluster['canonical']
     cluster_id = cluster['cluster_id']
     cluster_group = cluster['cluster_group']
@@ -995,7 +1032,11 @@ def make_nda_case(
         'disposition': disposition,
     }
 
-    program_files = build_program_files(policy_version, policy_delivery=policy_delivery)
+    program_files = build_program_files(
+        policy_version,
+        policy_delivery=policy_delivery,
+        bottleneck_mode=bottleneck_mode,
+    )
     root_text = program_files['review_nda.nl']
     extra_files = {k: v for k, v in program_files.items() if k != 'review_nda.nl'}
     clauses_input = [clause_specs[c] for c in CLAUSES]
@@ -1059,6 +1100,7 @@ def make_nda_case(
     case['curriculum']['external']['instruction_sha256'] = text_digest(root_text)[:16]
     case['curriculum']['external']['structure'] = _smoke_spec(
         nda_id, sections, verdicts, evidence_sections, disposition,
+        bottleneck_mode=bottleneck_mode,
     )
     case['curriculum']['external']['contract_nli'] = {
         'benchmark': BENCHMARK_NAME,
@@ -1069,6 +1111,7 @@ def make_nda_case(
         'upstream_split': doc['upstream_split'],
         'policy_version': policy_version,
         'policy_delivery': policy_delivery,
+        'bottleneck_mode': bottleneck_mode,
         'kb_rule_revision': build_kb_rule_record(policy_version),
         'clauses': list(CLAUSES),
         'verdicts': verdicts,
@@ -1109,6 +1152,7 @@ def apply_policy_to_case(
     meta = updated['curriculum']['external']['contract_nli']
     orig_delivery = meta.get('policy_delivery', DEFAULT_POLICY_DELIVERY)
     eff_delivery = _validate_policy_delivery(orig_delivery if policy_delivery is None else policy_delivery)
+    eff_bottleneck = _validate_bottleneck_mode(meta.get('bottleneck_mode', DEFAULT_BOTTLENECK_MODE))
     verdicts = meta['verdicts']
     new_disp = evaluate_intake_policy(verdicts, policy_version)
     new_expected = {
@@ -1118,11 +1162,11 @@ def apply_policy_to_case(
     }
     if eff_delivery == 'prompt_inline':
         updated['semantics']['files']['review_nda/apply_intake_policy.nl'] = build_program_files(
-            policy_version, policy_delivery='prompt_inline',
+            policy_version, policy_delivery='prompt_inline', bottleneck_mode=eff_bottleneck,
         )['review_nda/apply_intake_policy.nl']
     elif orig_delivery != 'kb':
         updated['semantics']['files']['review_nda/apply_intake_policy.nl'] = build_program_files(
-            policy_version, policy_delivery='kb',
+            policy_version, policy_delivery='kb', bottleneck_mode=eff_bottleneck,
         )['review_nda/apply_intake_policy.nl']
     updated['semantics']['expected'] = new_expected
     updated['curriculum']['reference']['root'] = [['return_result', {'status': 'success', 'value': new_expected}]]
@@ -1256,11 +1300,13 @@ def build_split(
     confirm_size: int | None = None,
     policy_version: str = 'v1',
     policy_delivery: str = DEFAULT_POLICY_DELIVERY,
+    bottleneck_mode: str = DEFAULT_BOTTLENECK_MODE,
     seed: int = 20261203,
     verify_held: bool = True,
 ) -> dict[str, Any]:
     """Generate the pinned benchmark directory (`support`, `dev`, `confirm`, `policies.json`, `split.json`)."""
     _validate_policy_delivery(policy_delivery)
+    _validate_bottleneck_mode(bottleneck_mode)
     out = Path(out_dir)
     documents, clause_specs, data_meta = load_contract_nli(data_dir)
     clusters, dedup_report = cluster_documents(documents)
@@ -1287,15 +1333,24 @@ def build_split(
             raise AssertionError(f'multi-split cluster leaked into {split_label}: {bad}')
 
     support_cases = [
-        make_nda_case(c, clause_specs, split='train', policy_version=policy_version, policy_delivery=policy_delivery)
+        make_nda_case(
+            c, clause_specs, split='train', policy_version=policy_version,
+            policy_delivery=policy_delivery, bottleneck_mode=bottleneck_mode,
+        )
         for c in chosen_support
     ]
     dev_cases = [
-        make_nda_case(c, clause_specs, split='dev', policy_version=policy_version, policy_delivery=policy_delivery)
+        make_nda_case(
+            c, clause_specs, split='dev', policy_version=policy_version,
+            policy_delivery=policy_delivery, bottleneck_mode=bottleneck_mode,
+        )
         for c in chosen_dev
     ]
     confirm_cases = [
-        make_nda_case(c, clause_specs, split='confirm', policy_version=policy_version, policy_delivery=policy_delivery)
+        make_nda_case(
+            c, clause_specs, split='confirm', policy_version=policy_version,
+            policy_delivery=policy_delivery, bottleneck_mode=bottleneck_mode,
+        )
         for c in chosen_confirm
     ]
 
@@ -1329,6 +1384,7 @@ def build_split(
         'family': FAMILY_ID,
         'policy_version': policy_version,
         'policy_delivery': policy_delivery,
+        'bottleneck_mode': bottleneck_mode,
         'kb_rule_id': POLICY_RULE_ID,
         'kb_site_id': POLICY_SITE_ID,
         'clauses': list(CLAUSES),
@@ -1385,10 +1441,12 @@ def cases(
     *,
     policy_version: str = 'v1',
     policy_delivery: str = DEFAULT_POLICY_DELIVERY,
+    bottleneck_mode: str = DEFAULT_BOTTLENECK_MODE,
     verify_held: bool = True,
 ) -> list[dict[str, Any]]:
     """Build all deduplicated ContractNLI cases across train, dev, and confirmation splits."""
     _validate_policy_delivery(policy_delivery)
+    _validate_bottleneck_mode(bottleneck_mode)
     documents, clause_specs, _ = load_contract_nli(data_dir)
     clusters, _ = cluster_documents(documents)
     out = [
@@ -1398,6 +1456,7 @@ def cases(
             split=cluster['assigned_split'],
             policy_version=policy_version,
             policy_delivery=policy_delivery,
+            bottleneck_mode=bottleneck_mode,
         )
         for cluster in clusters
     ]
@@ -1425,6 +1484,12 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=POLICY_DELIVERY_MODES,
         help='Policy delivery mode: "kb" (default, frozen program bytes) or "prompt_inline" (concise-text baseline)',
     )
+    sp.add_argument(
+        '--bottleneck-mode',
+        default=DEFAULT_BOTTLENECK_MODE,
+        choices=BOTTLENECK_MODES,
+        help='Child return surface: "structured" (default) or "strict_handle" (only section_id + relevant_clauses; forces polarity/nuance through Neuralese state)',
+    )
     sp.add_argument('--seed', type=int, default=20261203, help='Deterministic selection seed')
     sp.add_argument('--skip-held-check', action='store_true', help='Skip held_eval.training_exclusion_ids check')
     return ap
@@ -1441,6 +1506,7 @@ def main(argv: list[str] | None = None) -> int:
             confirm_size=args.confirm_size if args.confirm_size > 0 else None,
             policy_version=args.policy,
             policy_delivery=args.policy_delivery,
+            bottleneck_mode=args.bottleneck_mode,
             seed=args.seed,
             verify_held=not args.skip_held_check,
         )
