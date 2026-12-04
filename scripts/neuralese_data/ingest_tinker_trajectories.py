@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Ingest Thinking Machines Tinker (Inkling-2-Mini) trajectory archives into LFM3 SFT / Expert Iteration.
 
-Supports BOTH Tinker archive formats (read-only on every archive):
+Supports ALL Tinker archive formats (read-only on every archive):
   1. ``TrajectoryRecorder`` JSONL / ``.jsonl.zst`` files (e.g. ``recorded-rollouts.jsonl`` from
      ``tinker_rl_loop.py``, schema ``natlang.rollout/1``).
   2. ``teacher_gen.py`` pool directories containing ``manifest.jsonl`` and ``episodes/t*/rollouts.jsonl``
-     (e.g. ``tinker-teacher-gen-sft250/``).
+     (or ``.jsonl.zst``; e.g. ``tinker-teacher-gen-sft250/``).
+  3. S7 per-episode collector pool directories (e.g. ``collect_bgkit_tinker.py`` /
+     ``tinker-bgkit-privileged-*``) containing ``manifest.jsonl`` and
+     ``episodes/t*/{cases,packet,rewards,queue}.jsonl`` + ``row-*/sample-*/results.jsonl`` (or ``.jsonl.zst``).
 
 Standing invariants enforced fail-closed:
   - **Strict held-set separation:** excludes every task ID and source-group / split-group sibling in
@@ -361,40 +364,305 @@ def iter_recorded_episodes(paths: Sequence[str | Path]) -> Iterable[dict[str, An
             }
 
 
+def _present_jsonl_path(path: Path) -> Path | None:
+    """Return ``path`` if present as a file, else ``path + '.zst'`` if compacted, else ``None``."""
+    if path.is_file():
+        return path
+    zst = path.with_name(path.name + '.zst')
+    if zst.is_file():
+        return zst
+    return None
+
+
+def _teacher_from_metadata(
+    manifest_rec: Mapping[str, Any],
+    result_row: Mapping[str, Any] | None = None,
+) -> tuple[str, str | None]:
+    teacher_info = manifest_rec.get('teacher')
+    if isinstance(teacher_info, Mapping):
+        provider = str(teacher_info.get('provider') or 'tinker')
+        model_id = teacher_info.get('model_id')
+        return f'{provider}:{model_id or "unknown"}', (str(model_id) if model_id else None)
+    if isinstance(teacher_info, str) and teacher_info.strip():
+        return teacher_info.strip(), None
+    prov = (result_row or {}).get('provenance') if isinstance(result_row, Mapping) else None
+    prov_model = prov.get('model') if isinstance(prov, Mapping) else None
+    if isinstance(prov_model, str) and prov_model.strip():
+        model_str = prov_model.strip()
+        label = model_str if model_str.startswith('tinker:') else f'tinker:{model_str}'
+        return label, model_str
+    return 'tinker:unknown', None
+
+
+def _resolve_s7_episode_dir(pool_dir: Path, rec: Mapping[str, Any]) -> Path | None:
+    """Resolve an S7 per-episode directory (e.g. ``episodes/t000007``) from a pool ``manifest.jsonl`` record."""
+    for key in ('episode_dir', 'dir', 'run_dir'):
+        val = rec.get(key)
+        if isinstance(val, str) and val:
+            cand = Path(val)
+            if not cand.is_absolute():
+                cand = pool_dir / cand
+            if cand.is_dir():
+                return cand
+            alt = pool_dir / 'episodes' / Path(val).name
+            if alt.is_dir():
+                return alt
+    ep_name = rec.get('episode')
+    if isinstance(ep_name, str) and ep_name:
+        cand = pool_dir / 'episodes' / ep_name
+        if cand.is_dir():
+            return cand
+    idx = rec.get('index')
+    if idx is not None and not isinstance(idx, bool):
+        try:
+            idx_int = int(idx)
+        except (TypeError, ValueError):
+            idx_int = None
+        if idx_int is not None:
+            for name in (f't{idx_int:06d}', f't{idx_int}'):
+                cand = pool_dir / 'episodes' / name
+                if cand.is_dir():
+                    return cand
+    return None
+
+
+def _find_s7_results_file(
+    ep_dir: Path,
+    group_idx: int,
+    sample_idx: int,
+    queue_output: str | None = None,
+) -> Path | None:
+    """Locate an S7 sample's ``results.jsonl`` (or ``.jsonl.zst``), never matching ``.manifest.json``."""
+    direct = _present_jsonl_path(ep_dir / f'row-{group_idx:03d}' / f'sample-{sample_idx:02d}' / 'results.jsonl')
+    if direct is not None:
+        return direct
+    if isinstance(queue_output, str) and queue_output:
+        qpath = Path(queue_output)
+        found = _present_jsonl_path(qpath)
+        if found is not None:
+            return found
+        if len(qpath.parts) >= 3:
+            rel = ep_dir / qpath.parents[1].name / qpath.parent.name / qpath.name
+            found = _present_jsonl_path(rel)
+            if found is not None:
+                return found
+    if group_idx == 0 and sample_idx == 0:
+        sample_dirs = sorted(p for p in ep_dir.glob('row-*/sample-*') if p.is_dir())
+        if len(sample_dirs) == 1:
+            return _present_jsonl_path(sample_dirs[0] / 'results.jsonl')
+    return None
+
+
+def _load_first_jsonl_dict(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    for row in _iter_jsonl(path):
+        if isinstance(row, dict):
+            return row
+    return None
+
+
+def _iter_s7_episode_dir(
+    ep_dir: Path,
+    *,
+    archive: str,
+    manifest_rec: Mapping[str, Any],
+    manifest_idx: int,
+) -> Iterable[dict[str, Any]]:
+    """Yield normalized episode dicts from one S7 collector per-episode directory."""
+    from natlang_neuralese.rl.task_rollouts import (
+        classify_case,
+        graded_reward,
+        neuralese_exchanges,
+        reward_of,
+        rollout_turns,
+    )
+
+    local_cases: dict[str, dict[str, Any]] = {}
+    packet_rows: list[dict[str, Any]] = []
+    for fname in ('cases.jsonl', 'packet.jsonl'):
+        fpath = _present_jsonl_path(ep_dir / fname)
+        if fpath is None:
+            continue
+        for crow in _iter_jsonl(fpath):
+            if not isinstance(crow, dict):
+                continue
+            if fname == 'packet.jsonl':
+                packet_rows.append(crow)
+            if crow.get('id') and str(crow['id']) not in local_cases:
+                local_cases[str(crow['id'])] = crow
+    if not packet_rows and local_cases:
+        packet_rows = list(local_cases.values())
+
+    queue_by_gs: dict[tuple[int, int], dict[str, Any]] = {}
+    queue_by_ts: dict[tuple[str, int], dict[str, Any]] = {}
+    queue_path = _present_jsonl_path(ep_dir / 'queue.jsonl')
+    if queue_path is not None:
+        for qrow in _iter_jsonl(queue_path):
+            if not isinstance(qrow, dict):
+                continue
+            q_sample = int(qrow.get('sample', 0))
+            q_group = int(qrow.get('group', qrow.get('index', 0)))
+            queue_by_gs[(q_group, q_sample)] = qrow
+            if qrow.get('task_id'):
+                queue_by_ts[(str(qrow['task_id']), q_sample)] = qrow
+
+    rewards_path = _present_jsonl_path(ep_dir / 'rewards.jsonl')
+    if rewards_path is not None:
+        for r_idx, rew_row in enumerate(_iter_jsonl(rewards_path)):
+            if not isinstance(rew_row, dict):
+                continue
+            group_idx = int(rew_row.get('group', 0))
+            sample_idx = int(rew_row.get('sample', r_idx))
+            tid = str(rew_row.get('task_id') or manifest_rec.get('task_id') or '')
+            if not tid and 0 <= group_idx < len(packet_rows):
+                tid = str(packet_rows[group_idx].get('id') or '')
+            if not tid:
+                continue
+            case_row = local_cases.get(tid)
+            if case_row is None and 0 <= group_idx < len(packet_rows) and str(packet_rows[group_idx].get('id') or '') == tid:
+                case_row = packet_rows[group_idx]
+            q_entry = queue_by_gs.get((group_idx, sample_idx)) or queue_by_ts.get((tid, sample_idx))
+            results_path = _find_s7_results_file(
+                ep_dir, group_idx, sample_idx, (q_entry or {}).get('output'),
+            )
+            result_row = _load_first_jsonl_dict(results_path)
+            turns = rollout_turns(result_row) if result_row is not None else []
+
+            outcome = str(rew_row.get('outcome') or 'unknown')
+            raw_reward = rew_row.get('reward')
+            raw_graded = rew_row.get('graded_reward')
+            unscored = raw_reward is None
+            quality = float(raw_reward) if raw_reward is not None else 0.0
+            graded = float(raw_graded) if raw_graded is not None else quality
+            finish_status = rew_row.get('finish_status')
+            timed_out = bool(
+                unscored
+                or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded', 'unresolved')
+                or finish_status in ('timeout', 'timed_out')
+            )
+            passed = (outcome == 'task_success') and (quality >= 1.0) and (not timed_out)
+            eff_reward = 1.0 if passed else (0.0 if timed_out else max(0.0, min(1.0, graded)))
+            teacher_label, checkpoint_path = _teacher_from_metadata(manifest_rec, result_row)
+            nl_exchanges = int(
+                rew_row.get('neuralese_exchanges')
+                if rew_row.get('neuralese_exchanges') is not None
+                else ((manifest_rec.get('report') or {}).get('neuralese_exchanges') or 0)
+            )
+            yield {
+                'key': f'{archive}:{ep_dir.name}:r{group_idx}:s{sample_idx}:m{manifest_idx}',
+                'archive': archive,
+                'archive_path': str(results_path or ep_dir),
+                'archive_kind': 'teacher_pool_s7',
+                'task_id': tid,
+                'family': str(rew_row.get('family') or manifest_rec.get('family') or (case_row or {}).get('family') or ''),
+                'source_groups': list((case_row or {}).get('source_groups') or ()),
+                'source_ids': list((case_row or {}).get('source_ids') or ()),
+                'teacher': teacher_label,
+                'checkpoint_path': checkpoint_path,
+                'training_step': 0,
+                'outcome': outcome,
+                'reward': eff_reward,
+                'passed': passed,
+                'timed_out': timed_out,
+                'neuralese_exchanges': nl_exchanges,
+                'turns': turns,
+                'task': case_row,
+            }
+        return
+
+    # Fallback when rewards.jsonl is absent: scan row-*/sample-*/results.jsonl[.zst] and classify via task_rollouts.
+    sample_dirs = sorted(p for p in ep_dir.glob('row-*/sample-*') if p.is_dir())
+    for s_idx, sample_dir in enumerate(sample_dirs):
+        results_path = _present_jsonl_path(sample_dir / 'results.jsonl')
+        if results_path is None:
+            continue
+        row_match = re.fullmatch(r'row-(\d+)', sample_dir.parent.name)
+        sample_match = re.fullmatch(r'sample-(\d+)', sample_dir.name)
+        group_idx = int(row_match.group(1)) if row_match else 0
+        sample_idx = int(sample_match.group(1)) if sample_match else s_idx
+        case_row = packet_rows[group_idx] if 0 <= group_idx < len(packet_rows) else None
+        tid = str((case_row or {}).get('id') or manifest_rec.get('task_id') or '')
+        if not tid:
+            continue
+        if case_row is None:
+            case_row = local_cases.get(tid)
+        result_row = _load_first_jsonl_dict(results_path)
+        turns = rollout_turns(result_row) if result_row is not None else []
+        outcome = str(classify_case(result_row, None))
+        raw_reward = reward_of(outcome, None)
+        raw_graded = graded_reward(outcome, raw_reward, result_row, (case_row or {}).get('semantics'))
+        unscored = raw_reward is None
+        quality = float(raw_reward) if raw_reward is not None else 0.0
+        graded = float(raw_graded) if raw_graded is not None else quality
+        timed_out = bool(
+            unscored
+            or outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded', 'unresolved')
+        )
+        passed = (outcome == 'task_success') and (quality >= 1.0) and (not timed_out)
+        eff_reward = 1.0 if passed else (0.0 if timed_out else max(0.0, min(1.0, graded)))
+        teacher_label, checkpoint_path = _teacher_from_metadata(manifest_rec, result_row)
+        exec_graph = ((result_row or {}).get('outcome') or {}).get('execution_graph') or []
+        nl_exchanges = (
+            int(neuralese_exchanges({'turns': turns, 'execution_graph': exec_graph}, captured=any('sampling' in t for t in turns)))
+            if turns else 0
+        )
+        yield {
+            'key': f'{archive}:{ep_dir.name}:r{group_idx}:s{sample_idx}:m{manifest_idx}',
+            'archive': archive,
+            'archive_path': str(results_path),
+            'archive_kind': 'teacher_pool_s7',
+            'task_id': tid,
+            'family': str(manifest_rec.get('family') or (case_row or {}).get('family') or ''),
+            'source_groups': list((case_row or {}).get('source_groups') or ()),
+            'source_ids': list((case_row or {}).get('source_ids') or ()),
+            'teacher': teacher_label,
+            'checkpoint_path': checkpoint_path,
+            'training_step': 0,
+            'outcome': outcome,
+            'reward': eff_reward,
+            'passed': passed,
+            'timed_out': timed_out,
+            'neuralese_exchanges': nl_exchanges,
+            'turns': turns,
+            'task': case_row,
+        }
+
+
 def iter_teacher_pool_episodes(pool_dirs: Sequence[str | Path]) -> Iterable[dict[str, Any]]:
-    """Yield normalized episode dicts from ``teacher_gen.py`` pool directories (``manifest.jsonl`` + ``episodes/``)."""
+    """Yield normalized episode dicts from ``teacher_gen.py`` or S7 per-episode pool directories."""
     for raw_dir in pool_dirs:
         pool_dir = Path(raw_dir)
         manifest_path = pool_dir / 'manifest.jsonl'
         if not manifest_path.is_file():
             raise FileNotFoundError(f'{manifest_path}: teacher pool is missing manifest.jsonl')
         archive = pool_dir.name
+        s7_latest: dict[Path, tuple[int, Path, dict[str, Any]]] = {}
         for m_idx, rec in enumerate(_iter_jsonl(manifest_path)):
             if not isinstance(rec, dict):
                 continue
             rollouts_ref = rec.get('rollouts')
             if not rollouts_ref:
+                ep_dir = _resolve_s7_episode_dir(pool_dir, rec)
+                if ep_dir is not None:
+                    # Retries append to manifest.jsonl and overwrite episodes/tNNNNNN on disk; keep the latest row.
+                    s7_latest[ep_dir.resolve()] = (m_idx, ep_dir, rec)
                 continue
-            rpath = Path(rollouts_ref)
-            if not rpath.is_file():
-                # Support relocated pool directories by falling back to relative episodes/<ep>/rollouts.jsonl.
-                alt = pool_dir / 'episodes' / rpath.parent.name / rpath.name
-                if alt.is_file():
-                    rpath = alt
-                else:
+            rpath = _present_jsonl_path(Path(rollouts_ref))
+            if rpath is None:
+                # Support relocated pool directories by falling back to relative episodes/<ep>/rollouts.jsonl[.zst].
+                ref_path = Path(rollouts_ref)
+                rpath = _present_jsonl_path(pool_dir / 'episodes' / ref_path.parent.name / ref_path.name)
+                if rpath is None:
                     continue
             ep_dir = rpath.parent
             local_cases: dict[str, dict[str, Any]] = {}
-            cases_file = ep_dir / 'cases.jsonl'
-            if cases_file.is_file():
+            cases_file = _present_jsonl_path(ep_dir / 'cases.jsonl')
+            if cases_file is not None:
                 for crow in _iter_jsonl(cases_file):
                     if isinstance(crow, dict) and crow.get('id'):
                         local_cases[str(crow['id'])] = crow
-            teacher_info = rec.get('teacher')
-            if isinstance(teacher_info, dict):
-                teacher_label = f"{teacher_info.get('provider', 'tinker')}:{teacher_info.get('model_id', 'unknown')}"
-            else:
-                teacher_label = str(teacher_info or 'tinker:unknown')
+            teacher_label, checkpoint_path = _teacher_from_metadata(rec)
             for r_idx, row in enumerate(_iter_jsonl(rpath)):
                 if not isinstance(row, dict) or not row.get('task_id'):
                     continue
@@ -431,17 +699,18 @@ def iter_teacher_pool_episodes(pool_dirs: Sequence[str | Path]) -> Iterable[dict
                     ),
                     'source_ids': list(row.get('source_ids') or (case_row or {}).get('source_ids') or ()),
                     'teacher': teacher_label,
-                    'checkpoint_path': (
-                        teacher_info.get('model_id') if isinstance(teacher_info, dict) else None
-                    ),
+                    'checkpoint_path': checkpoint_path,
                     'training_step': 0,
                     'outcome': outcome,
                     'reward': eff_reward,
                     'passed': passed,
                     'timed_out': timed_out,
+                    'neuralese_exchanges': int(row.get('neuralese_exchanges') or 0),
                     'turns': row.get('turns') or [],
                     'task': case_row,
                 }
+        for _, (m_idx, ep_dir, rec) in sorted(s7_latest.items(), key=lambda kv: (kv[1][1].name, kv[1][0])):
+            yield from _iter_s7_episode_dir(ep_dir, archive=archive, manifest_rec=rec, manifest_idx=m_idx)
 
 
 # --------------------------------------------------------------------------- Held Exclusion Closure
@@ -635,6 +904,8 @@ def render_episode_chains(
     stats = {
         'turns_total': 0,
         'turns_kept': 0,
+        'turns_root_kept': 0,
+        'turns_child_kept': 0,
         'turns_scoring_probe_skipped': 0,
         'turns_context_only_skipped': 0,
         'turns_empty_reply': 0,
@@ -791,6 +1062,11 @@ def render_episode_chains(
         stats['masked_context_tokens'] += int((weight == 0.0).sum())
         rows.append(row)
         stats['turns_kept'] += 1
+        inv_role = turn.get('invocation_role')
+        if inv_role == 'root':
+            stats['turns_root_kept'] += 1
+        elif inv_role == 'child':
+            stats['turns_child_kept'] += 1
 
     if not rows:
         return [], stats
@@ -819,6 +1095,8 @@ def render_episode_chains(
             chain['family'] = ep['family']
         if ep.get('source_groups'):
             chain['source_groups'] = list(ep['source_groups'])
+        if int(ep.get('neuralese_exchanges') or 0) > 0:
+            chain['neuralese_exchanges'] = int(ep['neuralese_exchanges'])
         kept_chains.append(chain)
         stats['weighted_target_tokens'] += mass
         stats['forward_tokens'] += int(len(chain['ids'])) + int(exp0_sft.source_tokens(chain))
@@ -967,18 +1245,22 @@ def write_sft_episodes_zst(
     writer = sft_sources.ZstdWriter(path)
     written = 0
     for ep in episodes:
-        raw_turns = [
-            t for t in (ep.get('turns') or ())
-            if not _is_context_only_turn(t) and not is_scoring_probe_turn(t)
-        ]
-        if allow_foreign_control_tokens:
-            clean_turns = list(raw_turns)
-        else:
-            clean_turns = [
-                t for t in raw_turns
-                if find_foreign_control_token(t.get('target') or {}) is None
-                and find_foreign_control_token(strip_teacher_text_collection_prompt(t.get('messages') or [])) is None
-            ]
+        clean_turns: list[dict[str, Any]] = []
+        for t in (ep.get('turns') or ()):
+            if _is_context_only_turn(t) or is_scoring_probe_turn(t):
+                continue
+            target = t.get('target') or {}
+            if _is_empty_reply(target):
+                continue
+            clean_messages = strip_teacher_text_collection_prompt(t.get('messages') or [])
+            if sft_sources._has_teacher_text_pollution(clean_messages, target) is not None:
+                continue
+            if not allow_foreign_control_tokens and (
+                find_foreign_control_token(target) is not None
+                or find_foreign_control_token(clean_messages) is not None
+            ):
+                continue
+            clean_turns.append({**t, 'messages': clean_messages})
         if not clean_turns:
             continue
         row = {
@@ -1157,9 +1439,33 @@ def ingest_tinker_trajectories(
         per_archive[ep['archive']][f"selected_{ep['tier']}"] += 1
         per_archive[ep['archive']]['selected_turns'] += len(ep['turns'])
 
+    import sft_sources
+
     unique_tasks_pass = len({ep['task_id'] for ep in selected_episodes if ep['tier'] == 'pass'})
     unique_tasks_partial = len({ep['task_id'] for ep in selected_episodes if ep['tier'] == 'partial'})
     unique_tasks_total = len({ep['task_id'] for ep in selected_episodes})
+    selected_neuralese_episodes = sum(
+        1 for ep in selected_episodes
+        if int(ep.get('neuralese_exchanges') or 0) > 0
+        or any(t.get('invocation_role') == 'child' for t in (ep.get('turns') or ()))
+    )
+    selected_flat_episodes = len(selected_episodes) - selected_neuralese_episodes
+    raw_root_turns = sum(
+        1 for ep in selected_episodes for t in ep['turns']
+        if not is_scoring_probe_turn(t) and t.get('invocation_role') == 'root'
+    )
+    raw_child_turns = sum(
+        1 for ep in selected_episodes for t in ep['turns']
+        if not is_scoring_probe_turn(t) and t.get('invocation_role') == 'child'
+    )
+    teacher_text_stub_turns_raw = sum(
+        1 for ep in selected_episodes for t in ep['turns']
+        if not is_scoring_probe_turn(t)
+        and sft_sources._has_teacher_text_pollution(
+            strip_teacher_text_collection_prompt(t.get('messages') or []),
+            t.get('target') or {},
+        ) is not None
+    )
     reasoning_turns_raw = sum(
         1 for ep in selected_episodes for t in ep['turns']
         if not is_scoring_probe_turn(t) and _has_reasoning_text(t.get('target') or {})
@@ -1244,6 +1550,16 @@ def ingest_tinker_trajectories(
             'pass': unique_tasks_pass,
             'partial': unique_tasks_partial,
         },
+        'selected_neuralese_episodes': selected_neuralese_episodes,
+        'selected_flat_episodes': selected_flat_episodes,
+        'raw_root_turns_in_selected': raw_root_turns,
+        'raw_child_turns_in_selected': raw_child_turns,
+        'raw_teacher_text_stub_turns_in_selected': teacher_text_stub_turns_raw,
+        'turns_teacher_text_stub_skipped': int(
+            token_stats.get('turns_teacher_text_stub_skipped', 0)
+            if renderer is not None
+            else teacher_text_stub_turns_raw
+        ),
         'raw_reasoning_turns_in_selected': reasoning_turns_raw,
         'raw_scoring_probe_turns_in_selected': scoring_probe_turns_raw,
         'turns_scoring_probe_skipped': int(
@@ -1337,7 +1653,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--recorded', nargs='*', default=[],
                    help='TrajectoryRecorder JSONL / .jsonl.zst files (e.g. recorded-rollouts.jsonl)')
     p.add_argument('--teacher-pool', nargs='*', default=[],
-                   help='teacher_gen.py pool directories containing manifest.jsonl and episodes/')
+                   help='teacher_gen.py or S7 per-episode pool directories containing manifest.jsonl and episodes/')
     p.add_argument('--base', type=Path, default=None,
                    help='HF base model or tokenizer directory (for LFM3 chat-template rendering)')
     p.add_argument('--out', type=Path, default=None,

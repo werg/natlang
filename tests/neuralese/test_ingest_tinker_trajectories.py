@@ -813,5 +813,381 @@ def test_recovers_probe_truncated_task_success_and_emits_decision_chains(tmp_pat
     monkeypatch.setattr(sft_sources, 'render_decision', orig_render_decision)
 
 
+def _write_s7_episode(
+    pool_dir: Path,
+    ep_name: str,
+    *,
+    case_row: dict,
+    reward_row: dict | None,
+    result_row: dict | None,
+    write_empty_results: bool = False,
+) -> Path:
+    ep_dir = pool_dir / 'episodes' / ep_name
+    sample_dir = ep_dir / 'row-000' / 'sample-00'
+    sample_dir.mkdir(parents=True)
+    case_line = json.dumps(case_row) + '\n'
+    (ep_dir / 'cases.jsonl').write_text(case_line, encoding='utf-8')
+    (ep_dir / 'packet.jsonl').write_text(case_line, encoding='utf-8')
+    (ep_dir / 'queue.jsonl').write_text(
+        json.dumps({
+            'key': f's7-{ep_name}-00',
+            'task_id': case_row['id'],
+            'index': 0,
+            'group': 0,
+            'sample': 0,
+            'output': str(sample_dir / 'results.jsonl'),
+        }) + '\n',
+        encoding='utf-8',
+    )
+    if reward_row is not None:
+        (ep_dir / 'rewards.jsonl').write_text(json.dumps(reward_row) + '\n', encoding='utf-8')
+        (ep_dir / 'score.json').write_text(
+            json.dumps({
+                'schema': 'natlang.s7-task-rollout-score/1',
+                'rollouts': 1,
+                'scored': 0 if reward_row.get('reward') is None else 1,
+                'successes': 1 if reward_row.get('reward') == 1.0 else 0,
+                'outcome_counts': {reward_row['outcome']: 1},
+            }) + '\n',
+            encoding='utf-8',
+        )
+    if result_row is not None:
+        (sample_dir / 'results.jsonl').write_text(json.dumps(result_row) + '\n', encoding='utf-8')
+    elif write_empty_results:
+        (sample_dir / 'results.jsonl').write_text('', encoding='utf-8')
+    # Decoy manifest sidecar that must NEVER be read as results.jsonl.
+    (sample_dir / 'results.jsonl.manifest.json').write_text('{"decoy": true}\n', encoding='utf-8')
+    return ep_dir
+
+
+def test_s7_per_episode_pool_layout_end_to_end(tmp_path: Path):
+    """Verify S7 collector per-episode pools (collect_bgkit_tinker.py layout: manifest.jsonl +
+    episodes/t*/row-*/sample-*/results.jsonl + rewards.jsonl + cases.jsonl/packet.jsonl) uphold all
+    invariants: retry dedup, failing/unresolved skipping, strict held-v3/v2 exclusion, teacher <think>
+    zero-weighting, collection-suffix stripping, teacher_text stub & foreign-token refusal, and clean
+    child-invocation & episodes.jsonl.zst export."""
+    import sft_sources
+
+    held_v3 = _write_held_manifests(tmp_path)
+    cases_pool = _make_cases_pool(tmp_path)
+    pool_dir = tmp_path / 'tinker-bgkit-privileged-test'
+    pool_dir.mkdir()
+
+    coll_suffix = (
+        '\n\nExplicit teacher text-Neuralese transport for this collection only: '
+        'each teacher-text Neuralese value is displayed as a labeled block.'
+    )
+    model_id = 'thinkingmachines/Inkling-2-Mini:peft:65536:free'
+
+    # t000000: Passing multi-hop Neuralese episode (root + child + polluted consumer + leaked foreign token)
+    nl_case = {
+        'id': 'bgkit_nl_pass',
+        'family': 'ext_bgkit_privileged_memory_verbatim',
+        'source_groups': ['sg_bgkit_nl_1'],
+        'source_ids': ['src_bgkit_nl_1'],
+        'curriculum': {'split_group': 'sg_bgkit_nl_1'},
+    }
+    nl_result = {
+        'provenance': {'model': model_id, 'collection_role': 'teacher'},
+        'outcome': {
+            'status': 'done',
+            'accepted': True,
+            'checks': {'answer': True},
+            'invocation_ledger': [
+                {'invocation_id': 'root-0/execution-1', 'name': 'solve', 'parent_invocation_id': None},
+                {'invocation_id': 'child-0/1', 'name': 'inspect_chunk', 'parent_invocation_id': 'root-0/execution-1'},
+            ],
+            'execution_graph': [],
+        },
+        'trajectory': [
+            # Turn 0 (root): clean after stripping collection suffix; has teacher reasoning + raw_calls
+            {
+                'phase': 'action',
+                'invocation_id': 'root-0/execution-1',
+                'context': [
+                    {'role': 'system', 'content': 'You are a Natlang runtime.' + coll_suffix},
+                    {'role': 'user', 'content': 'Find the verbatim fact across chunks.'},
+                ],
+                'tools_offered': [{'type': 'function', 'function': {'name': 'eval'}}],
+                'assistant': {'content': 'Let me inspect chunk 1.', 'reasoning': 'Secret teacher plan for root.', 'calls': []},
+                'model_response': {
+                    'raw_calls': [{'id': 'functions.eval:1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code":"inspect_chunk(1)"}'}}],
+                    'completion_tokens': 24,
+                },
+            },
+            # Turn 1 (child): clean child call with teacher reasoning -> kept as child turn!
+            {
+                'phase': 'action',
+                'invocation_id': 'child-0/1',
+                'context': [
+                    {'role': 'system', 'content': 'Inspect chunk.' + coll_suffix},
+                    {'role': 'user', 'content': 'Chunk 1 text.'},
+                ],
+                'tools_offered': [],
+                'assistant': {'content': 'relevant: true', 'reasoning': 'Secret teacher child reasoning.', 'calls': []},
+                'model_response': {'raw_calls': [], 'completion_tokens': 16},
+            },
+            # Turn 2 (root consumer): carries opaque teacher_text stub -> MUST be skipped!
+            {
+                'phase': 'action',
+                'invocation_id': 'root-0/execution-1',
+                'context': [
+                    {'role': 'system', 'content': 'You are a Natlang runtime.' + coll_suffix},
+                    {'role': 'user', 'content': [{'type': 'text', 'text': 'Notes: '}, {'type': 'teacher_text', 'id': 'nzt1_stub123'}]},
+                ],
+                'tools_offered': [],
+                'assistant': {'content': 'ch-1', 'reasoning': 'Read stub.', 'calls': []},
+                'model_response': {'raw_calls': [], 'completion_tokens': 10},
+            },
+            # Turn 3 (child): leaked Inkling foreign control token -> MUST be skipped!
+            {
+                'phase': 'action',
+                'invocation_id': 'child-0/1',
+                'context': [
+                    {'role': 'system', 'content': 'Inspect chunk.'},
+                    {'role': 'user', 'content': 'Follow up.'},
+                ],
+                'tools_offered': [],
+                'assistant': {'content': 'done <|message_model|> extra', 'reasoning': '', 'calls': []},
+                'model_response': {'raw_calls': [], 'completion_tokens': 8},
+            },
+        ],
+    }
+    _write_s7_episode(
+        pool_dir,
+        't000000',
+        case_row=nl_case,
+        reward_row={
+            'task_id': nl_case['id'],
+            'family': nl_case['family'],
+            'group': 0,
+            'sample': 0,
+            'outcome': 'task_success',
+            'reward': 1.0,
+            'graded_reward': 1.0,
+            'neuralese_exchanges': 4,
+        },
+        result_row=nl_result,
+    )
+
+    # t000001: Failing episode (semantic_mismatch, reward=0.0) -> MUST be skipped
+    fail_case = {
+        'id': 'bgkit_fail',
+        'family': 'ext_bgkit_privileged_memory_verbatim_flat',
+        'source_groups': ['sg_bgkit_fail'],
+        'curriculum': {'split_group': 'sg_bgkit_fail'},
+    }
+    _write_s7_episode(
+        pool_dir,
+        't000001',
+        case_row=fail_case,
+        reward_row={
+            'task_id': fail_case['id'],
+            'family': fail_case['family'],
+            'group': 0,
+            'sample': 0,
+            'outcome': 'semantic_mismatch',
+            'reward': 0.0,
+            'graded_reward': 0.0,
+            'neuralese_exchanges': 0,
+        },
+        result_row={
+            'provenance': {'model': model_id},
+            'outcome': {'status': 'completed', 'accepted': False, 'invocation_ledger': [{'invocation_id': 'r1', 'parent_invocation_id': None}]},
+            'trajectory': [{
+                'phase': 'action',
+                'invocation_id': 'r1',
+                'context': [{'role': 'user', 'content': 'q'}],
+                'tools_offered': [],
+                'assistant': {'content': 'wrong answer', 'reasoning': 'wrong thought', 'calls': []},
+                'model_response': {'raw_calls': []},
+            }],
+        },
+    )
+
+    # t000002: Unresolved / timed-out episode with empty results.jsonl -> MUST be skipped cleanly
+    unres_case = {
+        'id': 'bgkit_unresolved',
+        'family': 'ext_bgkit_privileged_pubmed_adjudication',
+        'source_groups': ['sg_bgkit_unres'],
+        'curriculum': {'split_group': 'sg_bgkit_unres'},
+    }
+    _write_s7_episode(
+        pool_dir,
+        't000002',
+        case_row=unres_case,
+        reward_row={
+            'task_id': unres_case['id'],
+            'family': unres_case['family'],
+            'group': 0,
+            'sample': 0,
+            'outcome': 'unresolved',
+            'reward': None,
+            'graded_reward': None,
+            'neuralese_exchanges': 0,
+        },
+        result_row=None,
+        write_empty_results=True,
+    )
+
+    # t000003: Held-v3 source_group sibling passing episode -> MUST be strictly excluded fail-closed!
+    held_sib_case = {
+        'id': 'bgkit_held_leak_sibling',
+        'family': 'ext_bgkit_privileged_repo_localisation_flat',
+        'source_groups': ['src_held_v3'],
+        'curriculum': {'split_group': 'sg_other_bgkit'},
+    }
+    _write_s7_episode(
+        pool_dir,
+        't000003',
+        case_row=held_sib_case,
+        reward_row={
+            'task_id': held_sib_case['id'],
+            'family': held_sib_case['family'],
+            'group': 0,
+            'sample': 0,
+            'outcome': 'task_success',
+            'reward': 1.0,
+            'graded_reward': 1.0,
+            'neuralese_exchanges': 0,
+        },
+        result_row={
+            'provenance': {'model': model_id},
+            'outcome': {'status': 'completed', 'accepted': True, 'invocation_ledger': [{'invocation_id': 'r3', 'parent_invocation_id': None}]},
+            'trajectory': [{
+                'phase': 'action',
+                'invocation_id': 'r3',
+                'context': [{'role': 'user', 'content': 'held question'}],
+                'tools_offered': [],
+                'assistant': {'content': 'leaked answer', 'reasoning': '', 'calls': []},
+                'model_response': {'raw_calls': []},
+            }],
+        },
+    )
+
+    # t000004: Flat passing episode WITHOUT rewards.jsonl (exercises fallback classification via task_rollouts)
+    flat_case = {
+        'id': 'bgkit_flat_pass_no_rewards',
+        'family': 'ext_bgkit_privileged_repo_localisation_flat',
+        'source_groups': ['sg_bgkit_flat_1'],
+        'curriculum': {'split_group': 'sg_bgkit_flat_1'},
+    }
+    _write_s7_episode(
+        pool_dir,
+        't000004',
+        case_row=flat_case,
+        reward_row=None,
+        result_row={
+            'provenance': {'model': model_id},
+            'outcome': {
+                'status': 'done',
+                'accepted': True,
+                'checks': {'answer': True},
+                'invocation_ledger': [{'invocation_id': 'r4', 'name': 'solve', 'parent_invocation_id': None}],
+                'execution_graph': [],
+            },
+            'trajectory': [{
+                'phase': 'action',
+                'invocation_id': 'r4',
+                'context': [
+                    {'role': 'system', 'content': 'Flat system prompt.' + coll_suffix},
+                    {'role': 'user', 'content': 'Localize bug.'},
+                ],
+                'tools_offered': [],
+                'assistant': {'content': 'src/app.py:42', 'reasoning': 'Teacher reasoning to mask.', 'calls': []},
+                'model_response': {'raw_calls': [], 'completion_tokens': 12},
+            }],
+        },
+    )
+
+    # Write manifest.jsonl with a retried duplicate for index 0 (failed earlier row + passing retry row)
+    manifest_rows = [
+        {'index': 0, 'task_id': nl_case['id'], 'family': nl_case['family'], 'returncode': -15,
+         'report': {'successes': 0, 'scored': 0, 'outcome_counts': {'unresolved': 1}, 'neuralese_exchanges': 0, 'model_calls': 0}},
+        {'index': 1, 'task_id': fail_case['id'], 'family': fail_case['family'], 'returncode': 0,
+         'report': {'successes': 0, 'scored': 1, 'outcome_counts': {'semantic_mismatch': 1}, 'neuralese_exchanges': 0, 'model_calls': 1}},
+        {'index': 2, 'task_id': unres_case['id'], 'family': unres_case['family'], 'returncode': -15,
+         'report': {'successes': 0, 'scored': 0, 'outcome_counts': {'unresolved': 1}, 'neuralese_exchanges': 0, 'model_calls': 0}},
+        {'index': 3, 'task_id': held_sib_case['id'], 'family': held_sib_case['family'], 'returncode': 0,
+         'report': {'successes': 1, 'scored': 1, 'outcome_counts': {'task_success': 1}, 'neuralese_exchanges': 0, 'model_calls': 1}},
+        {'index': 0, 'task_id': nl_case['id'], 'family': nl_case['family'], 'returncode': 0,
+         'report': {'successes': 1, 'scored': 1, 'outcome_counts': {'task_success': 1}, 'neuralese_exchanges': 4, 'model_calls': 4}},
+        {'index': 4, 'task_id': flat_case['id'], 'family': flat_case['family'], 'returncode': 0,
+         'report': {'successes': 1, 'scored': 1, 'outcome_counts': {'task_success': 1}, 'neuralese_exchanges': 0, 'model_calls': 1}},
+    ]
+    (pool_dir / 'manifest.jsonl').write_text(
+        '\n'.join(json.dumps(r) for r in manifest_rows) + '\n',
+        encoding='utf-8',
+    )
+
+    out_dir = tmp_path / 'out-s7'
+    renderer = _StubRenderer()
+    manifest = itt.ingest_tinker_trajectories(
+        teacher_pools=[pool_dir],
+        out_dir=out_dir,
+        held_manifest=held_v3,
+        cases_pools=[cases_pool],
+        use_default_pools=False,
+        decision_objective=False,
+        val_fraction=0.0,
+        write_sft_episodes=True,
+        register=False,
+        renderer=renderer,
+    )
+
+    # Duplicate retry for index 0 deduplicated -> exactly 5 unique episodes processed.
+    assert manifest['funnel']['total_episodes'] == 5
+    assert manifest['funnel']['selected_pass'] == 2
+    assert manifest['funnel']['dropped_failed'] == 1
+    assert manifest['funnel']['dropped_empty_turns'] == 1
+    assert manifest['funnel']['blocked_held_source_group'] == 1
+    assert manifest['selected_neuralese_episodes'] == 1
+    assert manifest['selected_flat_episodes'] == 1
+    assert manifest['raw_teacher_text_stub_turns_in_selected'] == 1
+    assert manifest['turns_teacher_text_stub_skipped'] == 1
+    assert manifest['turns_foreign_control_tokens_skipped'] == 1
+    assert manifest['tokenized']['turns_total'] == 5
+    assert manifest['tokenized']['turns_kept'] == 3
+    assert manifest['tokenized']['turns_root_kept'] == 2
+    assert manifest['tokenized']['turns_child_kept'] == 1
+    assert manifest['tokenized']['turns_teacher_text_stub_skipped'] == 1
+    assert manifest['tokenized']['turns_foreign_control_tokens_skipped'] == 1
+    assert manifest['tokenized']['turns_reasoning_masked'] == 3
+
+    bundle = exp0_sft.load_chain_bundle(str(out_dir / 'chains.pkl'))
+    chains = bundle['chains']
+    # Root + child invocations of nl_pass produce separate chains + flat_pass chain = 3 chains.
+    assert len(chains) == 3
+    assert {c['task'] for c in chains} == {'bgkit_nl_pass', 'bgkit_flat_pass_no_rewards'}
+    assert 'bgkit_held_leak_sibling' not in {c['task'] for c in chains}
+    assert all(c['teacher'] == f'tinker:{model_id}' for c in chains)
+    nl_chains = [c for c in chains if c['task'] == 'bgkit_nl_pass']
+    assert len(nl_chains) == 2
+    assert all(c.get('neuralese_exchanges') == 4 for c in nl_chains)
+
+    # Verify ZERO weight on teacher reasoning / </think> / narration across every chain!
+    tok = renderer.tokenizer
+    forbidden_positive = {tok._ids['plan'], tok._ids['</think>'], tok._ids['narration']}
+    for ch in chains:
+        for _, _, seg_row in ch['segs']:
+            for tid, w in zip(seg_row['sample'], seg_row['weight']):
+                if int(tid) in forbidden_positive:
+                    assert float(w) == 0.0, f'Teacher reasoning/narration token {tok.vocab[int(tid)]} got weight {w}'
+            assert float(seg_row['weight'].sum()) > 0.0
+
+    # Verify written episodes.jsonl.zst has clean turns only (suffix stripped, stubs & foreign tokens removed).
+    ep_rows = list(itt._iter_jsonl(out_dir / 'episodes.jsonl.zst'))
+    assert {r['task_id'] for r in ep_rows} == {'bgkit_nl_pass', 'bgkit_flat_pass_no_rewards'}
+    nl_ep_row = next(r for r in ep_rows if r['task_id'] == 'bgkit_nl_pass')
+    assert len(nl_ep_row['turns']) == 2
+    assert {t['invocation_role'] for t in nl_ep_row['turns']} == {'root', 'child'}
+    for erow in ep_rows:
+        for t in erow['turns']:
+            assert sft_sources._has_teacher_text_pollution(t.get('messages'), t.get('target')) is None
+            assert itt.find_foreign_control_token(t.get('messages')) is None
+            assert itt.find_foreign_control_token(t.get('target')) is None
+
+
+
 
 
