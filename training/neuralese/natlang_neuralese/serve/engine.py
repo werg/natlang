@@ -629,7 +629,16 @@ class Engine:
                 status=501,
             )
         if hasattr(bridge, "encode_image"):
-            return bridge.encode_image(image_part.data, mime_type=image_part.mime_type)
+            try:
+                return bridge.encode_image(image_part.data, mime_type=image_part.mime_type)
+            except RequestError:
+                raise
+            except (ValueError, OSError) as error:
+                raise RequestError(
+                    "native-bad-image-part",
+                    f"failed to decode image_url payload: {error}",
+                    status=400,
+                ) from error
         raise RequestError(
             "native-images-unavailable",
             "configured vision_bridge does not implement encode_image(bytes, mime_type=...)",
@@ -661,6 +670,34 @@ class Engine:
         for kind, value in self._prompt_plan(messages, tools):
             if kind == 'tokens':
                 positions += len(value)
+            elif kind == 'image':
+                encoded = self._encode_image_part(value)
+                if isinstance(encoded, dict) and encoded.get('kind') == 'vision_embeddings':
+                    embeddings = encoded.get('embeddings')
+                    if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2 or embeddings.shape[0] <= 0:
+                        raise RequestError(
+                            'native-bad-image-part',
+                            'vision_bridge vision_embeddings payload must contain a non-empty 2D [N, D] tensor',
+                            status=400,
+                        )
+                    positions += int(embeddings.shape[0])
+                    if encoded.get('vision_start_token_id') is not None:
+                        positions += 1
+                    if encoded.get('vision_end_token_id') is not None:
+                        positions += 1
+                elif isinstance(encoded, str) or (isinstance(encoded, dict) and isinstance(encoded.get('id'), str)):
+                    block_id = encoded if isinstance(encoded, str) else encoded['id']
+                    record = self.stored_native_state(block_id)
+                    if record is None:
+                        raise RequestError('neuralese-unknown-native-state', f'{block_id} is not in this server store; restore it first')
+                    positions += 2 + (len(record.block.token_ids) if self._native_exact(record.block)
+                                      else len(self._tokens(record.block.text)))
+                else:
+                    raise RequestError(
+                        'native-images-unavailable',
+                        'vision_bridge.encode_image returned an unsupported payload; expected vision_embeddings or native state id',
+                        status=501,
+                    )
             else:
                 record = self.stored_native_state(value['id'] if isinstance(value,dict) else value)
                 if record is None:
@@ -716,6 +753,28 @@ class Engine:
             if start + self.prefill_tokens < len(ids):
                 # Do not retain the preceding chunk's raw captures/hidden state
                 # while allocating the next chunk's layer workspace.
+                del output
+        return output
+
+    def _native_forward_embeds_impl(self, ids, embeddings, cache, *, producing=False):
+        from ..model.shared_state import native_step
+        token_ids = torch.tensor([ids], dtype=torch.long, device=embeddings.device)
+        return native_step(self.shared_model, token_ids, cache, producing=producing, embeddings=embeddings)
+
+    def _native_prefill_embeds(self, ids, embeddings, cache):
+        """Chunked prefill over explicit embeddings (e.g. projected vision tokens), preserving every positional state."""
+        if not ids or embeddings.ndim != 3 or embeddings.shape[:2] != (1, len(ids)):
+            raise ValueError('native embedding prefill needs matching non-empty token IDs and [1, L, D] embeddings')
+        if type(self.prefill_tokens) is not int or self.prefill_tokens <= 0:
+            raise ValueError('native prefill_tokens must be a positive integer')
+        for start in range(0, len(ids), self.prefill_tokens):
+            stop = min(start + self.prefill_tokens, len(ids))
+            chunk_ids = ids[start:stop]
+            chunk_embeds = embeddings[:, start:stop, :]
+            output = self._native_run(lambda: self._native_forward_embeds_impl(chunk_ids, chunk_embeds, cache))
+            self._native_prefill_tokens += len(chunk_ids)
+            cache = output['cache']
+            if stop < len(ids):
                 del output
         return output
 
@@ -937,6 +996,87 @@ class Engine:
             seq.logits = self._native_logits(out["h_final"])
         seq.native_imports.append({"id": block_id, "mode": TEXT_IN_CONTEXT_MODE, "observed_native_state_id": block_id,
                                    **({'state_derivation': block.derivation} if block.derivation is not None else {})})
+
+    def _vision_embeddings_sequence(self, payload: dict):
+        """Validate a ``vision_embeddings`` payload and build ``(token_ids, embeddings[1, L, D], meta)``."""
+        embeddings = payload.get("embeddings")
+        if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2 or embeddings.shape[0] <= 0:
+            raise RequestError(
+                "native-bad-image-part",
+                "vision_bridge vision_embeddings payload must contain a non-empty 2D [N, D] tensor",
+                status=400,
+            )
+        emb_weight = self.backbone.embedding_weight
+        vocab_size, width = int(emb_weight.shape[0]), int(emb_weight.shape[1])
+        if int(embeddings.shape[1]) != width:
+            raise RequestError(
+                "native-bad-image-part",
+                f"vision_bridge embedding width {int(embeddings.shape[1])} != model hidden size {width}",
+                status=400,
+            )
+        if not bool(torch.isfinite(embeddings).all()):
+            raise RequestError(
+                "native-bad-image-part",
+                "vision_bridge vision_embeddings contains non-finite values",
+                status=400,
+            )
+        start_id = payload.get("vision_start_token_id")
+        end_id = payload.get("vision_end_token_id")
+        image_tok_id = payload.get("image_token_id")
+        for label, tid in (("vision_start_token_id", start_id), ("vision_end_token_id", end_id)):
+            if tid is not None and (type(tid) is not int or not 0 <= tid < vocab_size):
+                raise RequestError(
+                    "native-bad-image-part",
+                    f"vision_bridge {label}={tid!r} is outside model vocabulary [0, {vocab_size})",
+                    status=400,
+                )
+        placeholder_id = int(image_tok_id) if (type(image_tok_id) is int and 0 <= image_tok_id < vocab_size) else 0
+        device, dtype = emb_weight.device, emb_weight.dtype
+        n_img = int(embeddings.shape[0])
+        pieces: list[torch.Tensor] = []
+        ids: list[int] = []
+        if start_id is not None:
+            start_ids = torch.tensor([[start_id]], dtype=torch.long, device=device)
+            pieces.append(self.shared_model.embed(start_ids).to(device=device, dtype=dtype))
+            ids.append(start_id)
+        pieces.append(embeddings.to(device=device, dtype=dtype).unsqueeze(0))
+        ids.extend([placeholder_id] * n_img)
+        if end_id is not None:
+            end_ids = torch.tensor([[end_id]], dtype=torch.long, device=device)
+            pieces.append(self.shared_model.embed(end_ids).to(device=device, dtype=dtype))
+            ids.append(end_id)
+        combined = torch.cat(pieces, dim=1)
+        meta = {
+            "token_count": len(ids),
+            "image_token_count": n_img,
+            "vision_start_token_id": start_id,
+            "vision_end_token_id": end_id,
+            **({"image_token_id": placeholder_id} if image_tok_id is not None else {}),
+            **({"grid_thw": [int(v) for v in payload["grid_thw"]]} if payload.get("grid_thw") is not None else {}),
+            **({"mime_type": str(payload["mime_type"])} if payload.get("mime_type") is not None else {}),
+        }
+        return ids, combined, meta
+
+    def _native_consume_vision_embeddings(self, seq, payload: dict, *, privileged: bool = False):
+        """Prefill `[vision_start, image_embeds, vision_end]` sequentially through `shared_model`."""
+        ids, combined, meta = self._vision_embeddings_sequence(payload)
+        current_positions = int(seq.cache.lengths[0]) if seq.cache is not None else 0
+        if current_positions + len(ids) >= self.context:
+            raise RequestError(
+                "context-length",
+                f"prompt uses {current_positions + len(ids)} positions (including {len(ids)} vision tokens), "
+                f"context is {self.context}",
+            )
+        output = self._native_prefill_embeds(ids, combined, seq.cache)
+        seq.cache = output["cache"]
+        seq.logits = self._native_logits(output["h_final"])
+        seq.native_own_position += len(ids)
+        if capture_enabled(seq):
+            seq.native_rl_prompt.append({
+                "kind": "vision_embeddings",
+                **meta,
+                **({"privileged": True} if privileged else {}),
+            })
 
     def stored_native_state(self, block_id):
         """A stored native state for its identity, text and token ids: the verified store file (`NativeStateFile`, no
@@ -1207,10 +1347,12 @@ class Engine:
                     self._native_consume(seq, encoded, stop_gradient=True)
                 elif isinstance(encoded, dict) and isinstance(encoded.get("id"), str):
                     self._native_consume(seq, encoded["id"], stop_gradient=True)
+                elif isinstance(encoded, dict) and encoded.get("kind") == "vision_embeddings":
+                    self._native_consume_vision_embeddings(seq, encoded, privileged=privileged)
                 else:
                     raise RequestError(
                         "native-images-unavailable",
-                        "vision_bridge.encode_image returned an unsupported payload; expected native state id",
+                        "vision_bridge.encode_image returned an unsupported payload; expected vision_embeddings or native state id",
                         status=501,
                     )
             else:
@@ -1590,6 +1732,12 @@ class Engine:
             if kind == "tokens":
                 segments.append({"kind": "tokens", "token_ids": [int(t) for t in value]})
                 continue
+            if kind == "image":
+                raise RequestError(
+                    "native-images-unavailable",
+                    "native write-text capture context does not yet support inline image parts",
+                    status=501,
+                )
             ident = value["id"] if isinstance(value, dict) else value
             record = self.stored_native_state(ident)
             if record is None:

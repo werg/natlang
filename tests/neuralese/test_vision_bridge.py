@@ -509,6 +509,44 @@ def test_vision_bridge_checkpoint_provenance_roundtrip(tmp_path: Path):
         assert torch.equal(pa, pb)
 
 
+def test_vision_bridge_encode_image_serving_payload(tmp_path: Path):
+    wrapped, _ = _make_tiny_bridge(trainable_mode="frozen")
+    bridge = wrapped.vision_bridge
+
+    img_a = tmp_path / "a.ppm"
+    img_b = tmp_path / "b.ppm"
+    _write_ppm(img_a, render_bitmap_text_image(["TOTAL: $10.00"], height=64, width=64, scale=1, margin_x=4, margin_y=8))
+    _write_ppm(img_b, render_bitmap_text_image(["PAID: $99.50"], height=64, width=64, scale=1, margin_x=4, margin_y=8))
+
+    out_a = bridge.encode_image(
+        img_a.read_bytes(),
+        mime_type="image/x-portable-pixmap",
+        min_pixels=4096,
+        max_pixels=64 * 64,
+    )
+    out_b = bridge.encode_image(
+        img_b.read_bytes(),
+        mime_type="image/x-portable-pixmap",
+        min_pixels=4096,
+        max_pixels=64 * 64,
+    )
+
+    assert out_a["kind"] == "vision_embeddings"
+    assert out_a["vision_start_token_id"] == 6
+    assert out_a["vision_end_token_id"] == 7
+    assert out_a["image_token_id"] == 8
+    assert out_a["grid_thw"] == (1, 4, 4)
+    assert out_a["mime_type"] == "image/x-portable-pixmap"
+    assert isinstance(out_a["embeddings"], torch.Tensor)
+    assert out_a["embeddings"].shape == (4, 64)
+    assert out_a["embeddings"].requires_grad is False
+    assert torch.isfinite(out_a["embeddings"]).all()
+    assert (out_a["embeddings"] - out_b["embeddings"]).abs().max().item() > 0.0
+
+    with pytest.raises(ValueError, match="non-empty raw image bytes"):
+        bridge.encode_image(b"")
+
+
 # ---- 6. Dataset prep license enforcement & row builders (offline) ----------------------------------------------------
 
 

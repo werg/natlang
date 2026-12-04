@@ -3,11 +3,13 @@
 from .chat import RequestError, opens_thinking, render_with_empty_thought
 
 
-def _items(engine, segments, blocks, escape_nonce="", block_stop_gradients=None, block_source_occurrences=None):
+def _items(engine, segments, blocks, escape_nonce="", block_stop_gradients=None, block_source_occurrences=None, images=None):
     items = []
     for segment in segments:
         if isinstance(segment, str):
             items.extend(("tok", token) for token in engine._template_tokens(segment, escape_nonce))
+        elif isinstance(segment, tuple) and len(segment) == 2 and segment[0] == "image":
+            items.append(("image", images[segment[1]]))
         else:
             occurrence = block_source_occurrences[segment] if block_source_occurrences else None
             value = {"id": blocks[segment], "source_occurrence": occurrence} if occurrence else blocks[segment]
@@ -48,7 +50,7 @@ def opening_items(engine, messages, tools):
     prompt that continues these messages starts with, when the template renders append-only (callers check)."""
     rendered = engine.render_request(list(messages), tools, template=_closed_template(engine))
     return _items(engine, rendered.segments, rendered.blocks, rendered.escape_nonce,
-                  rendered.block_stop_gradients, rendered.block_source_occurrences)
+                  rendered.block_stop_gradients, rendered.block_source_occurrences, rendered.images)
 
 
 def target_items(engine, messages, tools, target, *, response_tools=None):
@@ -61,9 +63,9 @@ def target_items(engine, messages, tools, target, *, response_tools=None):
     full = engine.render_request(list(messages) + [target], tools, template=_closed_template(engine),
                                  **({'response_tools':response_tools} if response_tools is not None else {}))
     before = _items(engine, prompt.segments, prompt.blocks, prompt.escape_nonce,
-                    prompt.block_stop_gradients, prompt.block_source_occurrences)
+                    prompt.block_stop_gradients, prompt.block_source_occurrences, prompt.images)
     after = _items(engine, full.segments, full.blocks, full.escape_nonce,
-                   full.block_stop_gradients, full.block_source_occurrences)
+                   full.block_stop_gradients, full.block_source_occurrences, full.images)
     im_start = engine.tokenizer.convert_tokens_to_ids("<|im_start|>")
     starts = [index for index, item in enumerate(before) if item == ("tok", im_start)]
     if not starts:

@@ -261,3 +261,331 @@ def test_http_info_and_chat_accept_images_when_vision_bridge_is_loaded():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _ppm_bytes(rgb_chw: torch.Tensor) -> bytes:
+    assert rgb_chw.dtype == torch.uint8 and rgb_chw.ndim == 3 and rgb_chw.shape[0] == 3
+    _, h, w = rgb_chw.shape
+    header = f"P6\n{w} {h}\n255\n".encode("ascii")
+    payload = rgb_chw.permute(1, 2, 0).contiguous().numpy().tobytes()
+    return header + payload
+
+
+def _ppm_data_url(rgb_chw: torch.Tensor) -> str:
+    return "data:image/x-portable-pixmap;base64," + base64.b64encode(_ppm_bytes(rgb_chw)).decode("ascii")
+
+
+def _build_tiny_lfm3_engine(*, vision_bridge=None, context: int = 128, prefill_tokens: int = 64):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from natlang_neuralese.data.text_corpus import tokenizer_fingerprint
+    from natlang_neuralese.model.native_model import native_identity
+    from natlang_neuralese.model.shared_state import ROLE_MARKERS, RoleTokens, SharedStateModel
+    from natlang_neuralese.serve.engine import Engine
+    from natlang_neuralese.serve.store import TensorStore
+    from test_lfm3_port import tiny_lfm3
+
+    port = tiny_lfm3(seed=31)
+    model = SharedStateModel(port, (60, 61, 62, 63), rank=4).eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+
+    vocab = {f"t{i}": i for i in range(port.embedding_weight.shape[0])}
+    for marker, tok_id in zip(ROLE_MARKERS, model.marker_ids):
+        del vocab[f"t{tok_id}"]
+        vocab[marker] = tok_id
+    for spelling, tok_id in (("<|im_start|>", 4), ("<|im_end|>", 10), ("user", 11), ("assistant", 12)):
+        del vocab[f"t{tok_id}"]
+        vocab[spelling] = tok_id
+    raw_tok = Tokenizer(WordLevel(vocab, unk_token="t0"))
+    raw_tok.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=raw_tok,
+        unk_token="t0",
+        bos_token="t1",
+        eos_token="t2",
+        pad_token="t3",
+        additional_special_tokens=list(ROLE_MARKERS) + ["<|im_start|>", "<|im_end|>"],
+    )
+    tokenizer.chat_template = (
+        "{% for message in messages %}<|im_start|> {{ message['role'] }} "
+        "{% if message['role'] == 'assistant' and message.get('reasoning_content') %}{{ message['reasoning_content'] }} {% endif %}"
+        "{{ message['content'] }} <|im_end|> {% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|> assistant {% endif %}"
+    )
+    config = {"architecture": port.config.model_type, "tokenizer_fingerprint": tokenizer_fingerprint(tokenizer)}
+    identity = native_identity(model, config, checkpoint_sha256="1" * 64)
+    engine = Engine(
+        port,
+        tokenizer,
+        TensorStore(),
+        f"native-state/{config['architecture']}",
+        device="cpu",
+        prefill_tokens=prefill_tokens,
+        context=context,
+        shared_model=model,
+        role_tokens=RoleTokens(*model.marker_ids),
+        model_config=config,
+        checkpoint_sha256=identity["checkpoint_sha256"],
+        embedding_weight_sha256=identity["embedding_weight_sha256"],
+        vision_bridge=vision_bridge,
+    )
+    engine.native_identity = identity
+    return engine
+
+
+def _build_tiny_real_vision_bridge(text_hidden: int = 32):
+    from natlang_neuralese.vision import Lfm3VisionBridge
+    from test_vision_bridge import _TinyProjector, _TinyVisionTower
+
+    torch.manual_seed(17)
+    patch_dim = 3 * 2 * 16 * 16
+    cfg = SimpleNamespace(
+        image_token_id=8,
+        vision_start_token_id=6,
+        vision_end_token_id=7,
+        video_token_id=9,
+        vision_config=SimpleNamespace(
+            patch_size=16,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            min_pixels=4096,
+            max_pixels=64 * 64,
+        ),
+        text_config=SimpleNamespace(hidden_size=text_hidden),
+    )
+    vt = _TinyVisionTower(patch_dim=patch_dim, hidden=16, num_layers=2).to(dtype=torch.float32)
+    proj = _TinyProjector(vision_hidden=16, merge_size=2, proj_hidden=24, text_hidden=text_hidden).to(dtype=torch.float32)
+    return Lfm3VisionBridge(
+        vt,
+        proj,
+        cfg,
+        base_vl_model="mock/LFM3-VL-tiny",
+        trainable_mode="frozen",
+        projector_dtype=torch.float32,
+    )
+
+
+def test_engine_end_to_end_vision_bridge_chat_logits_text_invariance_and_overflow():
+    from natlang_neuralese.serve.engine import GenerationRequest, Sequence
+
+    bridge = _build_tiny_real_vision_bridge(text_hidden=32)
+    engine_with = _build_tiny_lfm3_engine(vision_bridge=bridge, context=128, prefill_tokens=64)
+    engine_without = _build_tiny_lfm3_engine(vision_bridge=None, context=128, prefill_tokens=64)
+    engine_chunked = _build_tiny_lfm3_engine(vision_bridge=bridge, context=128, prefill_tokens=2)
+
+    img_a = torch.full((3, 64, 64), 32, dtype=torch.uint8)
+    img_b = torch.full((3, 64, 64), 220, dtype=torch.uint8)
+    img_b[:, :32, :32] = 10
+    url_a = _ppm_data_url(img_a)
+    url_b = _ppm_data_url(img_b)
+
+    # 1. Text-only invariance: bit-identical logits with vs without vision_bridge (max_diff == 0.0).
+    text_messages = [{"role": "user", "content": "t15 t16 t17"}]
+    req_text = GenerationRequest(messages=text_messages, max_tokens=2, temperature=0.0)
+    seq_with_text = Sequence(req_text, None, prompt_plan=engine_with._prompt_plan(text_messages, None))
+    seq_without_text = Sequence(req_text, None, prompt_plan=engine_without._prompt_plan(text_messages, None))
+    with torch.inference_mode():
+        engine_with._native_prefill(seq_with_text)
+        engine_without._native_prefill(seq_without_text)
+    assert torch.equal(seq_with_text.logits, seq_without_text.logits)
+    assert (seq_with_text.logits - seq_without_text.logits).abs().max().item() == 0.0
+
+    # 2. Direct prefill with two different images produces different next-token logits, exact position accounting,
+    #    and identical logits under chunked prefill (prefill_tokens=2 vs 64).
+    msg_a = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "t15 "},
+                {"type": "image_url", "image_url": {"url": url_a}},
+                {"type": "text", "text": " t16"},
+            ],
+        }
+    ]
+    msg_b = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "t15 "},
+                {"type": "image_url", "image_url": {"url": url_b}},
+                {"type": "text", "text": " t16"},
+            ],
+        }
+    ]
+    req_a = GenerationRequest(messages=msg_a, max_tokens=2, temperature=0.0, rl_capture=True, native_recording=True)
+    req_b = GenerationRequest(messages=msg_b, max_tokens=2, temperature=0.0)
+    plan_a = engine_with._prompt_plan(msg_a, None)
+    plan_b = engine_with._prompt_plan(msg_b, None)
+    text_only_tok_count = sum(len(v) for k, v in plan_a if k == "tokens")
+
+    seq_a = Sequence(req_a, None, prompt_plan=plan_a)
+    seq_b = Sequence(req_b, None, prompt_plan=plan_b)
+    seq_a_chunked = Sequence(req_a, None, prompt_plan=engine_chunked._prompt_plan(msg_a, None))
+    with torch.inference_mode():
+        engine_with._native_prefill(seq_a)
+        engine_with._native_prefill(seq_b)
+        engine_chunked._native_prefill(seq_a_chunked)
+
+    # 64x64 with patch=16, merge=2 -> 4 image embeddings + vision_start + vision_end = 6 vision positions.
+    expected_positions = text_only_tok_count + 6
+    assert seq_a.prompt_positions == expected_positions
+    assert seq_a.native_own_position == expected_positions
+    assert engine_with.prompt_positions(msg_a, None) == expected_positions
+    assert (seq_a.logits - seq_b.logits).abs().max().item() > 1e-4
+    torch.testing.assert_close(seq_a_chunked.logits, seq_a.logits, atol=1e-5, rtol=1e-5)
+
+    vision_rl_segments = [seg for seg in seq_a.native_rl_prompt if seg.get("kind") == "vision_embeddings"]
+    assert len(vision_rl_segments) == 1
+    assert vision_rl_segments[0]["token_count"] == 6
+    assert vision_rl_segments[0]["image_token_count"] == 4
+    assert vision_rl_segments[0]["vision_start_token_id"] == 6
+    assert vision_rl_segments[0]["vision_end_token_id"] == 7
+    assert vision_rl_segments[0]["grid_thw"] == [1, 4, 4]
+    json.dumps(seq_a.native_rl_prompt)
+
+    # 3. End-to-end HTTP /v1/neuralese/info, /v1/chat/completions, and /v1/neuralese/decide.
+    engine_with.start()
+    server, base = _start_server(engine_with)
+    try:
+        status, info = _http_json(f"{base}/v1/neuralese/info")
+        assert status == 200
+        assert info["native.images"] is True
+        assert "native.images" in info["capabilities"]
+
+        status, resp = _http_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": msg_a,
+                "max_tokens": 2,
+                "temperature": 0.0,
+                "x_natlang_native_recording": True,
+            },
+        )
+        assert status == 200
+        assert resp["usage"]["prompt_tokens"] == expected_positions
+        capture_segments = resp["x_natlang_rl_capture"]["prompt"]
+        assert any(seg.get("kind") == "vision_embeddings" and seg["token_count"] == 6 for seg in capture_segments)
+
+        # Decision scoring with inline images also works and distinguishes the two images.
+        status_da, dec_a = _http_json(f"{base}/v1/neuralese/decide", {"messages": msg_a, "options": ["t15", "t16"]})
+        status_db, dec_b = _http_json(f"{base}/v1/neuralese/decide", {"messages": msg_b, "options": ["t15", "t16"]})
+        assert status_da == 200 and status_db == 200
+        assert dec_a["log_probs"] != dec_b["log_probs"]
+
+        # Context overflow fails cleanly with 400 context-length.
+        prev_ctx = engine_with.context
+        engine_with.context = text_only_tok_count + 3
+        try:
+            status_ov, err_ov = _http_json(f"{base}/v1/chat/completions", {"messages": msg_a, "max_tokens": 2})
+            assert status_ov == 400
+            assert err_ov["error"]["code"] == "context-length"
+        finally:
+            engine_with.context = prev_ctx
+    finally:
+        server.shutdown()
+        server.server_close()
+        engine_with.stop()
+
+
+def test_engine_preserves_legacy_native_state_id_image_bridge_payload():
+    from natlang_neuralese.serve.engine import GenerationRequest, Sequence
+
+    engine = _build_tiny_lfm3_engine(vision_bridge=None, context=128)
+    written = engine.native_write_text("t15 t16")
+    state_id = written["id"]
+
+    for payload in (state_id, {"id": state_id}):
+        engine.vision_bridge = SimpleNamespace(encode_image=lambda _raw, *, mime_type=None, _p=payload: _p)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "t17 "},
+                    {"type": "image_url", "image_url": {"url": PNG_DATA_URL}},
+                ],
+            }
+        ]
+        req = GenerationRequest(messages=messages, max_tokens=2, temperature=0.0)
+        seq = Sequence(req, None, prompt_plan=engine._prompt_plan(messages, None))
+        with torch.inference_mode():
+            engine._native_prefill(seq)
+        assert any(imp["id"] == state_id for imp in seq.native_imports)
+
+
+def test_serve_native_checkpoint_vision_bridge_flags_and_sglang_fail_closed(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    scripts_dir = str(repo / "scripts" / "neuralese_data")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import serve_native_checkpoint as snc
+
+    fake_ckpt = tmp_path / "ckpt.pt"
+    fake_ckpt.write_bytes(b"ckpt")
+    fake_bridge = tmp_path / "vision-bridge.pt"
+    fake_bridge.write_bytes(b"bridge")
+
+    parser = snc.build_parser()
+    parsed = parser.parse_args(
+        [
+            "--checkpoint",
+            str(fake_ckpt),
+            "--checkpoint-sha256",
+            "0" * 64,
+            "--engine",
+            "native",
+            "--vision-bridge",
+            str(fake_bridge),
+            "--vl-base",
+            str(tmp_path),
+            "--vision-bridge-strict-sha",
+        ]
+    )
+    assert parsed.vision_bridge == fake_bridge
+    assert parsed.vl_base == tmp_path
+    assert parsed.vision_bridge_strict_sha is True
+
+    sglang_args = parser.parse_args(
+        [
+            "--checkpoint",
+            str(fake_ckpt),
+            "--checkpoint-sha256",
+            "0" * 64,
+            "--engine",
+            "sglang",
+            "--vision-bridge",
+            str(fake_bridge),
+        ]
+    )
+    with pytest.raises(ValueError, match="SGLang multimodal vision bridge forwarding is not yet wired"):
+        snc.load_vision_bridge_for_args(sglang_args)
+
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo / "scripts" / "neuralese_data" / "serve_native_checkpoint.py"),
+            "--checkpoint",
+            str(fake_ckpt),
+            "--checkpoint-sha256",
+            "0" * 64,
+            "--engine",
+            "sglang",
+            "--vision-bridge",
+            str(fake_bridge),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 2
+    assert "SGLang multimodal vision bridge forwarding is not yet wired" in proc.stderr

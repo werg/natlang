@@ -499,6 +499,8 @@ class Lfm3VisionBridge(nn.Module):
         self.patch_size = int(getattr(vision_cfg, "patch_size", DEFAULT_PATCH_SIZE))
         self.merge_size = int(getattr(vision_cfg, "spatial_merge_size", DEFAULT_MERGE_SIZE))
         self.temporal_patch_size = int(getattr(vision_cfg, "temporal_patch_size", DEFAULT_TEMPORAL_PATCH_SIZE))
+        self.min_pixels = int(getattr(vision_cfg, "min_pixels", DEFAULT_MIN_PIXELS))
+        self.max_pixels = int(getattr(vision_cfg, "max_pixels", DEFAULT_MAX_PIXELS))
         text_cfg = getattr(config, "text_config", None)
         self.text_hidden_size = int(
             getattr(text_cfg, "hidden_size", getattr(multi_modal_projector.linear_2, "out_features", 2048))
@@ -661,6 +663,42 @@ class Lfm3VisionBridge(nn.Module):
                 f"unexpected projected shape {tuple(projected.shape)}; expected ({expected_tokens}, {self.text_hidden_size})"
             )
         return projected
+
+    @torch.no_grad()
+    def encode_image(
+        self,
+        raw_bytes: bytes,
+        *,
+        mime_type: str | None = None,
+        min_pixels: int | None = None,
+        max_pixels: int | None = None,
+    ) -> dict[str, Any]:
+        """Decode raw image bytes and project them into language-space embeddings for native serving.
+
+        Runs ``patchify_image`` + ``vision_tower`` + ``multi_modal_projector`` under ``torch.no_grad()``
+        on the bridge's device/dtype and returns a structured ``vision_embeddings`` payload consumed by
+        ``serve.engine.Engine``.
+        """
+        if not isinstance(raw_bytes, (bytes, bytearray, memoryview)) or len(raw_bytes) == 0:
+            raise ValueError("encode_image requires non-empty raw image bytes")
+        pixel_values, image_grid_thw = patchify_image(
+            bytes(raw_bytes),
+            patch_size=self.patch_size,
+            merge_size=self.merge_size,
+            temporal_patch_size=self.temporal_patch_size,
+            min_pixels=self.min_pixels if min_pixels is None else int(min_pixels),
+            max_pixels=self.max_pixels if max_pixels is None else int(max_pixels),
+        )
+        embeddings = self.encode_images(pixel_values, image_grid_thw).detach()
+        return {
+            "kind": "vision_embeddings",
+            "embeddings": embeddings,
+            "vision_start_token_id": self.vision_start_token_id,
+            "vision_end_token_id": self.vision_end_token_id,
+            "image_token_id": self.image_token_id,
+            "grid_thw": tuple(int(v) for v in image_grid_thw[0].tolist()),
+            **({"mime_type": str(mime_type)} if mime_type is not None else {}),
+        }
 
     def splice_image_embeddings(
         self,

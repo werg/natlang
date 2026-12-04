@@ -165,13 +165,59 @@ def build_parser():
                         help='optional trained Decision Head run dir (containing decision_head.json + '
                              'decision_lora.safetensors) or decision_head.json file; registers the switchable '
                              'Decision LoRA into engine.store and advertises GET /v1/natlang/decision-head')
+    parser.add_argument('--vision-bridge', type=Path, default=None,
+                        help='optional trained vision-bridge.pt checkpoint enabling inline image_url parts on '
+                             '--engine native (fails closed with --engine sglang)')
+    parser.add_argument('--vl-base', type=Path, default=None,
+                        help='optional local LFM3-VL-2B snapshot directory for --vision-bridge '
+                             '(default: resolve_vl_base())')
+    parser.add_argument('--vision-bridge-strict-sha', action='store_true', default=False,
+                        help='refuse --vision-bridge when its recorded target_policy_sha256 differs from '
+                             '--checkpoint-sha256')
     return parser
+
+
+def load_vision_bridge_for_args(args, *, expected_policy_sha256: str | None = None,
+                                vision_dtype=None, projector_dtype=None):
+    """Load an optional ``Lfm3VisionBridge`` from ``--vision-bridge`` for ``--engine native``.
+
+    Fails closed when ``--vision-bridge`` is combined with ``--engine sglang`` because SGLang multimodal
+    vision-bridge forwarding is not yet wired.
+    """
+    bridge_path = getattr(args, 'vision_bridge', None)
+    if bridge_path is None:
+        return None
+    if getattr(args, 'engine', 'native') == 'sglang':
+        raise ValueError(
+            '--vision-bridge is not supported with --engine sglang: SGLang multimodal vision bridge '
+            'forwarding is not yet wired; use --engine native'
+        )
+    import torch
+    from natlang_neuralese.vision.bridge import Lfm3VisionBridge
+
+    resolved_bridge = Path(bridge_path).resolve(strict=True)
+    vl_base = getattr(args, 'vl_base', None)
+    return Lfm3VisionBridge.from_vl_pretrained(
+        vl_model_path=str(vl_base) if vl_base is not None else None,
+        bridge_checkpoint=resolved_bridge,
+        device=args.device,
+        vision_dtype=torch.bfloat16 if vision_dtype is None else vision_dtype,
+        projector_dtype=torch.float32 if projector_dtype is None else projector_dtype,
+        trainable_mode='frozen',
+        expected_policy_sha256=expected_policy_sha256,
+        strict_policy_sha=bool(getattr(args, 'vision_bridge_strict_sha', False)),
+    )
 
 
 def main() -> None:
     bound_host_heap()
     parser = build_parser()
     args = parser.parse_args()
+    if args.vision_bridge is not None and args.engine == 'sglang':
+        parser.error(
+            '--vision-bridge is not supported with --engine sglang: SGLang multimodal vision bridge '
+            'forwarding is not yet wired; use --engine native'
+        )
     from natlang_neuralese.common.cuda_context import ensure_context
     ensure_context(args.device)   # GB10: a context can fail to create under host-memory fragmentation; retried
     if bool(args.native_actor_view) != bool(args.native_actor_view_sha256):
@@ -215,10 +261,13 @@ def main() -> None:
     if args.engine == 'sglang':
         from natlang_neuralese.serve.sglang_actor import SglangEngine
         view_options['engine_class'] = SglangEngine
+    expected_policy_sha256 = args.training_source_sha256 if args.transport_receipt else args.checkpoint_sha256
+    vision_bridge = load_vision_bridge_for_args(args, expected_policy_sha256=expected_policy_sha256)
     engine = load_native_engine(str(checkpoint), base=str(args.base) if args.base else None,
         prompt_rendering=args.prompt_rendering, participant=args.native_participant,
         device=args.device,
         prefill_tokens=args.prefill_tokens,
+        vision_bridge=vision_bridge,
         **view_options)
     from natlang_neuralese.serve import configure_native_prefix_cache
     configure_native_prefix_cache(engine, args.prefix_cache_gb, args.prefix_block)
@@ -253,6 +302,7 @@ def main() -> None:
         'prompt_rendering': args.prompt_rendering,
         **({'compile_site': compile_site_service.health_payload()} if compile_site_service is not None else {}),
         **({'decision_head': {k: v for k, v in decision_head.items() if k != 'labels'}} if decision_head is not None else {}),
+        **({'vision_bridge': str(args.vision_bridge.resolve())} if vision_bridge is not None else {}),
         'listening': f'http://{server.server_address[0]}:{server.server_address[1]}'}), flush=True)
     try:
         server.serve_forever()
