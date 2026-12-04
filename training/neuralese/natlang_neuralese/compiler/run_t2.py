@@ -1917,6 +1917,26 @@ def train(args):
     if distill_manifest:
         distill_items = json.loads(Path(distill_manifest).read_text(encoding='utf-8'))
 
+    kb_teacher_samples: list = []
+    kb_teacher_manifest = getattr(args, 'kb_teacher_manifest', None)
+    kb_teacher_flag = getattr(args, 'kb_teacher_distill', None)
+    kb_teacher_enabled = bool(kb_teacher_manifest) and (kb_teacher_flag is not False)
+    if kb_teacher_enabled:
+        from .kb_distill import load_kb_teacher_cache
+        kb_teacher_samples = load_kb_teacher_cache(
+            kb_teacher_manifest,
+            expected_decoder_identity=engine.native_identity,
+            allow_unverified_teacher=bool(getattr(args, 'allow_unverified_kb_teacher', False)),
+            split='train',
+        )
+    kb_teacher_rows_by_key = {str(r['key']): r for r in train_rows if r.get('key')} if kb_teacher_samples else {}
+    kb_teacher_rows_by_header: dict[str, list[dict]] = {}
+    if kb_teacher_samples:
+        for r in train_rows:
+            hdr = r.get('header')
+            if hdr:
+                kb_teacher_rows_by_header.setdefault(str(hdr), []).append(r)
+
     seed_kb_slots = int(getattr(args, 'seed_kb_slots', 4) or 0)
 
     # When --seed-kb is active with an unfrozen writer/query_Q, cache step-0 warmstart normalized query vectors
@@ -2218,6 +2238,41 @@ def train(args):
                 (distill_weight * d_loss).backward()
                 distill_loss_val = float(d_loss.detach().item())
 
+        kb_teacher_kl_val = None
+        kb_teacher_every = int(getattr(args, 'kb_teacher_every', 2) or 0)
+        kb_teacher_kl_w = float(getattr(args, 'kb_teacher_kl_weight', 1.0) or 0.0)
+        kb_teacher_ce_w = float(getattr(args, 'kb_teacher_ce_weight', 0.25) or 0.0)
+        kb_teacher_temp = float(getattr(args, 'kb_teacher_temperature', 1.5) or 1.5)
+        if kb_teacher_samples and kb_teacher_every > 0 and (kb_teacher_kl_w > 0.0 or kb_teacher_ce_w > 0.0) and (step + 1) % kb_teacher_every == 0:
+            from .kb_distill import KBDistillItem, kb_teacher_distill_step
+            ksamp = rng.choice(kb_teacher_samples)
+            kitem = None
+            if ksamp.site is not None and 'state_id' in ksamp.site and 'graph' in ksamp.site:
+                rec = engine.store.get_native_state(ksamp.site['state_id'])
+                if rec is not None:
+                    kitem = KBDistillItem(
+                        site=ksamp.site, init_block=rec.block, sample=ksamp,
+                        program_id=ksamp.program_id, scope=ksamp.scope,
+                    )
+            if kitem is None:
+                matched_row = kb_teacher_rows_by_key.get(str(ksamp.site_key)) if ksamp.site_key else None
+                if matched_row is None and ksamp.header and ksamp.header in kb_teacher_rows_by_header:
+                    matched_row = rng.choice(kb_teacher_rows_by_header[ksamp.header])
+                if matched_row is not None:
+                    kitem = KBDistillItem(
+                        site=sites.row(matched_row), init_block=sites.block(matched_row), sample=ksamp,
+                        program_id=ksamp.program_id, scope=ksamp.scope,
+                    )
+            if kitem is not None:
+                kmetrics = kb_teacher_distill_step(
+                    engine, head, kitem,
+                    adapter_id=adapter_id, basis_module=basis_module,
+                    temperature=kb_teacher_temp, kl_weight=kb_teacher_kl_w, ce_weight=kb_teacher_ce_w,
+                    allow_unverified_teacher=bool(getattr(args, 'allow_unverified_kb_teacher', False)),
+                    adapter=(not kb_only), apply_dropout=False, backward=True, scale=1.0,
+                )
+                kb_teacher_kl_val = float(kmetrics['kl_loss'])
+
         em_report = None
         em_repro_pairs: list[tuple[str, str]] = []
         if em_kb is not None and not freeze_writer and em_every > 0 and (step + 1) >= em_start_step and (step + 1) % em_every == 0:
@@ -2265,6 +2320,7 @@ def train(args):
             'site_var_loss': site_var_loss_val,
             'maml_loss': maml_loss_val, 'comp_loss': comp_loss_val,
             'distill_adapter_loss': distill_loss_val,
+            'kb_teacher_kl_loss': kb_teacher_kl_val,
             'kb_kl_loss': (sum(kb_kl_vals) / len(kb_kl_vals)) if kb_kl_vals else None,
             'kb_mean_sigma': (sum(kb_sigma_vals) / len(kb_sigma_vals)) if kb_sigma_vals else None,
             'kb_mean_precision': (sum(kb_prec_vals) / len(kb_prec_vals)) if kb_prec_vals else None,
@@ -2667,6 +2723,16 @@ def main(argv=None):
                    help='JSON list of {"family"|"header", "factor_dir"} verified RL LoRAs for 2nd-Futamura adapter distillation')
     t.add_argument('--distill-adapter-every', type=int, default=4)
     t.add_argument('--distill-adapter-weight', type=float, default=1.0)
+    t.add_argument('--kb-teacher-manifest', type=Path, default=None,
+                   help='Opt-in natlang.kb-distill-teacher/1 JSONL manifest (+ .pt sidecar) for auxiliary KB-teacher KL distillation (default: off)')
+    t.add_argument('--kb-teacher-distill', action=argparse.BooleanOptionalAction, default=None,
+                   help='Enable/disable KB-teacher distillation hook (defaults to on iff --kb-teacher-manifest is supplied)')
+    t.add_argument('--kb-teacher-every', type=int, default=2)
+    t.add_argument('--kb-teacher-kl-weight', type=float, default=1.0)
+    t.add_argument('--kb-teacher-ce-weight', type=float, default=0.25)
+    t.add_argument('--kb-teacher-temperature', type=float, default=1.5)
+    t.add_argument('--allow-unverified-kb-teacher', action='store_true', default=False,
+                   help='Opt-out: allow KB teachers with kb_swapped_minus_real_nats <= 0 in --kb-teacher-manifest')
     t.add_argument('--tap-source', choices=('state', 'hidden'), default='state',
                    help='HeaderEncoder input taps: .nzs state rows (default) or LFM3 residual-stream hidden states')
     t.add_argument('--live-kb', action=argparse.BooleanOptionalAction, default=True)
