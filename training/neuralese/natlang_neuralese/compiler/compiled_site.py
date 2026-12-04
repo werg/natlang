@@ -638,11 +638,12 @@ class CompiledSiteConfig:
     precision_gate: bool = True        # attenuate KB slot evidence weight by Bayesian precision 1/(1 + mean(sigma^2)/ref_sigma^2)
     kb_detach_precision_gate: bool = True  # detach log_sigma inside precision_gate so noisy slots cannot self-mute via CE grad
     kb_kl_beta: float = 1e-3           # VIB KL weight on KB slots
-    kb_free_bits: float = 0.1          # per-dim KL free bits (nats)
+    kb_free_bits: float = 0.002        # per-dim KL free bits (nats); 0.002 keeps kl_dim live around prior_sigma=0.25
     kb_prior_sigma: float = 0.25       # target exploration prior std for unit-RMS VIB KL
     kb_max_log_sigma: float = -0.5     # upper clamp on log_sigma during SFT (sigma <= 0.606)
     kb_precision_ref_sigma: float = 1.0  # unit-RMS signal std reference for precision_confidence
     use_site: bool = True              # False (--kb-only): omit z_site slots so frozen/random site slots never compete with z_kb
+    normalize_site_slots: bool = True  # RMS-normalize z_site in HeaderEncoder to match unit-RMS z_kb (legacy checkpoints default False)
     compressed_tokens: int = 0         # >0: prompt-compression bottleneck replacing N header tokens with K<=N latent tokens (0: legacy full residual)
     subspace_components: int = 0       # >0: low-DOF subspace prediction c in R^K over shared [K, r, r] component cores (0: legacy per-target cores)
     learn_subspace_components: bool = True  # whether shared [K, r, r] subspace component cores are trainable parameters
@@ -682,6 +683,7 @@ class CompiledSiteConfig:
             'kb_max_log_sigma': float(self.kb_max_log_sigma),
             'kb_precision_ref_sigma': float(self.kb_precision_ref_sigma),
             'use_site': bool(self.use_site),
+            'normalize_site_slots': bool(self.normalize_site_slots),
             'compressed_tokens': int(self.compressed_tokens),
             'subspace_components': int(self.subspace_components),
             'learn_subspace_components': bool(self.learn_subspace_components),
@@ -710,6 +712,8 @@ class CompiledSiteConfig:
         extra.setdefault('kb_max_log_sigma', 2.0)
         extra.setdefault('kb_precision_ref_sigma', 1.0)
         extra.setdefault('use_site', True)
+        # Legacy saved configs predating normalize_site_slots did not RMS-normalize z_site.
+        extra.setdefault('normalize_site_slots', False)
         extra.setdefault('compressed_tokens', 0)
         extra.setdefault('subspace_components', 0)
         extra.setdefault('learn_subspace_components', True)
@@ -752,9 +756,12 @@ class CompiledSiteHead(nn.Module):
             tap_dims = tuple(int(d) for d in config.hidden_tap_dims)
         else:
             tap_dims = tuple(math.prod(shapes[name]) for name in self.taps)
-        self.encoder = HeaderEncoder(HeaderEncoderConfig(tap_dims=tap_dims, num_slots=config.num_slots,
-                                                         value_dim=config.value_dim, key_dim=config.key_dim,
-                                                         num_heads=config.num_heads))
+        self.encoder = HeaderEncoder(HeaderEncoderConfig(
+            tap_dims=tap_dims, num_slots=config.num_slots,
+            value_dim=config.value_dim, key_dim=config.key_dim,
+            num_heads=config.num_heads,
+            normalize_slots=bool(getattr(config, 'normalize_site_slots', False)),
+        ))
         d = config.value_dim
         # Learned null-memory slot & slot-type embeddings (site=0, kb=1, null=2)
         self.null_slot = nn.Parameter(torch.zeros(1, 1, d))

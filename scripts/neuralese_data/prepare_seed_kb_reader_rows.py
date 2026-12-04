@@ -52,6 +52,7 @@ def convert_agentic_record(
     max_header_chars: int = 1800,
     max_turn_chars: int = 6000,
     max_turns_per_record: int = 2,
+    close_by_hkb_group: bool = False,
 ) -> list[dict]:
     """Convert one ``000000002`` ``data/agentic/*.jsonl`` row into 0..N ``run_t2.py`` rows."""
     blocks = record.get('blocks') or []
@@ -96,6 +97,9 @@ def convert_agentic_record(
             continue
         row_key = _sha(f'{site_id}\x00{task_id}\x00{idx}')
         exp_text = f'{header[:600]}\nVerified reply: {reply_text[:800]}'
+        source_groups = [f'hkb_source:{source_id}']
+        if close_by_hkb_group:
+            source_groups.append(f'hkb_group:{group_id}')
         out.append({
             'site': site_id,
             'binding': f'{group_id}#{idx}',
@@ -106,7 +110,7 @@ def convert_agentic_record(
             'source_kind': 'seed_kb_agentic',
             'task_id': task_id,
             'family': family,
-            'source_groups': [f'hkb_source:{source_id}', f'hkb_group:{group_id}'],
+            'source_groups': source_groups,
             'policy': 'hkb-000000002',
             'messages': msgs,
             'tools': [],
@@ -158,6 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0.1,
         help='Fraction of sites deterministically held out as dev-unseen when --split train (0.0 opts out).',
     )
+    ap.add_argument(
+        '--close-by-hkb-group',
+        action='store_true',
+        default=False,
+        help='Opt-out: include dataset-wide hkb_group:<group_id> in source_groups (blocks cross-document peers in the same family).',
+    )
     args = ap.parse_args(argv)
 
     in_path = Path(args.input)
@@ -173,7 +183,12 @@ def main(argv: list[str] | None = None) -> int:
             gid = str(rec.get('group_id') or 'agentic')
             if by_group.get(gid, 0) >= int(args.max_per_group):
                 continue
-            rows = convert_agentic_record(rec, split=args.split, dev_fraction=float(args.dev_fraction))
+            rows = convert_agentic_record(
+                rec,
+                split=args.split,
+                dev_fraction=float(args.dev_fraction),
+                close_by_hkb_group=bool(args.close_by_hkb_group),
+            )
             for row in rows:
                 pair = (row['site'], row['key'])
                 if pair in seen_keys:

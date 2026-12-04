@@ -26,7 +26,7 @@ import torch.nn.functional as F
 class VariationalKBConfig:
     enabled: bool = True
     kl_beta: float = 1e-3
-    free_bits: float = 0.1
+    free_bits: float = 0.002
     init_log_sigma: float = -1.4
     min_log_sigma: float = -6.0
     max_log_sigma: float = -0.5

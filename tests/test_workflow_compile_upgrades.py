@@ -451,7 +451,7 @@ def test_compiler_fixes_1_to_5(tmp_path):
         hidden_tap_dims=(16, 16),
     )
     head = CompiledSiteHead(cfg)
-    h_opt = torch.optim.AdamW(head.parameters(), lr=2e-2)
+    h_opt = torch.optim.AdamW(head.parameters(), lr=5e-3)
     init_vals = {'layers.0.v': torch.zeros(3, 8)}
     hidden_taps = [torch.randn(1, 3, 16), torch.randn(1, 3, 16)]
     loss0 = float(adapter_distillation_loss(head, init_vals, tgt_cores, hidden_taps=hidden_taps).item())

@@ -40,6 +40,7 @@ class HeaderEncoderConfig:
     key_dim: int = 128
     num_heads: int = 4
     dropout: float = 0.0
+    normalize_slots: bool = True
 
     def __post_init__(self):
         if self.num_slots <= 0 or (not self.tap_dims and (self.hidden_dim <= 0 or self.num_tap_layers <= 0)) or any(
@@ -120,7 +121,11 @@ class HeaderEncoder(nn.Module):
         for block in self.blocks:
             queries = block(queries, ctx, key_padding_mask=pad_mask)
         h = self.out_norm(queries)
-        return self.value_head(h), F.normalize(self.key_head(h), dim=-1), F.softplus(self.weight_head(h)).squeeze(-1)
+        z = self.value_head(h)
+        if bool(getattr(self.config, 'normalize_slots', False)):
+            from .variational_kb import rms_normalize_slots
+            z = rms_normalize_slots(z)
+        return z, F.normalize(self.key_head(h), dim=-1), F.softplus(self.weight_head(h)).squeeze(-1)
 
     def forward(
         self,

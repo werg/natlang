@@ -453,9 +453,15 @@ def test_live_kb_fills_positives_by_similarity_and_trains_distractors(tmp_path):
     engine, writer, pool = _kb_fixture(tmp_path)
     row = {'key': 'r', 'task_id': 'r', 'family': 'lonely', 'site': 'sr', 'source_groups': [], 'header': 't20 t21'}
     index = KbIndex(engine, writer, pool)
+    # With default min_fallback_sim=sim_threshold (0.15), sub-threshold unrelated peers are NOT blindly injected
+    chosen_strict = []
+    build_live_kb_slots(engine, writer, row, pool, k_pos=2, k_neg=2, index=index, chosen=chosen_strict)
+    assert len(chosen_strict) == 2  # only the 2 distractors; no sub-threshold hub fallback
+    # With opt-out min_fallback_sim=-1.0: both positives come from the index (nearest by query), then 2 distractors
     chosen = []
-    z, _, _, _ = build_live_kb_slots(engine, writer, row, pool, k_pos=2, k_neg=2, index=index, chosen=chosen)
-    # no same-family or same-site peer: both positives come from the index (the nearest by query), then 2 distractors
+    z, _, _, _ = build_live_kb_slots(
+        engine, writer, row, pool, k_pos=2, k_neg=2, index=index, chosen=chosen, min_fallback_sim=-1.0,
+    )
     q = writer.encode_query_texts(engine, [row['header']]).detach()
     assert chosen[:2] == [p['key'] for p in index.nearest(q, pool, 2)]
     assert z.shape[1] == 4 and len(set(chosen)) == 4

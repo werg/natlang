@@ -35,7 +35,7 @@ class HindsightEncodeConfig:
     clip_norm: float = 1.0
     variational: bool = True
     kl_beta: float = 1e-3
-    free_bits: float = 0.1
+    free_bits: float = 0.002
     prior_sigma: float = 0.25
 
 
@@ -304,6 +304,47 @@ class ReproductionConfig:
     superposition_pairs: int = 2
     held_fraction: float = 0.0
     seed: int = 0
+    min_repro_sigma: float = 0.5
+
+
+def _variational_repro_val_loss(
+    target_mu: torch.Tensor,
+    target_log_sigma: torch.Tensor,
+    pred_mu: torch.Tensor,
+    pred_log_sigma: torch.Tensor,
+    *,
+    min_repro_sigma: float = 0.5,
+) -> torch.Tensor:
+    """Scale-stabilized variational M-step reproduction loss (per-dim mean).
+
+    When ``min_repro_sigma <= 0.0`` (opt-out), computes raw analytical forward KL ``KL(target || pred) / D``.
+    When ``min_repro_sigma > 0.0`` (default ``0.5``), clamps the mean-term variance denominator at
+    ``sigma_eff = sigma_pred.clamp(min=min_repro_sigma)`` and applies a C1-smooth linear tail on the variance KL
+    above ``ls_t - ls_p = 1.0`` so small ``sigma_pred`` cannot cause ``1/sigma^2`` (16x..100x+) gradient explosions
+    that drown main CE gradients, while preserving live gradients to both ``pred_mu`` and ``log_sigma_head``.
+    """
+    from .variational_kb import clamp_log_sigma, kl_divergence
+
+    if float(min_repro_sigma) <= 0.0:
+        return kl_divergence(
+            target_mu.unsqueeze(0), target_log_sigma.unsqueeze(0),
+            prior_mu=pred_mu.unsqueeze(0), prior_log_sigma=pred_log_sigma.unsqueeze(0),
+            reduction='none',
+        ).squeeze(0) / float(max(1, target_mu.shape[-1]))
+
+    ls_p = clamp_log_sigma(pred_log_sigma)
+    ls_t = clamp_log_sigma(target_log_sigma)
+    sigma_eff = torch.exp(ls_p).clamp(min=float(min_repro_sigma))
+    mean_term = 0.5 * (target_mu.float() - pred_mu.float()).pow(2) / sigma_eff.pow(2)
+    x = ls_t - ls_p
+    x_quad = x.clamp(max=1.0)
+    e2 = math.exp(2.0)
+    var_term = torch.where(
+        x <= 1.0,
+        0.5 * (torch.exp(2.0 * x_quad) - 1.0 - 2.0 * x_quad),
+        0.5 * (e2 - 3.0) + (e2 - 1.0) * (x - 1.0),
+    )
+    return (mean_term + var_term).mean().clamp_min(0.0)
 
 
 def _sample_changing_view(entry: dict, rng, *, span_drop_prob: float = 0.25) -> str:
@@ -335,6 +376,7 @@ def superposition_reproduction_loss(
     pairs_count: int = 2,
     key_weight: float = 0.5,
     max_tokens: int = 256,
+    min_repro_sigma: float = 0.5,
 ) -> torch.Tensor | None:
     """Multi-doc superposition M-step term: concatenate 2 distinct entries' changing views into one combined document,
     run multi-block encoding, and match each entry's target ``(mu, log_sigma, key)`` to its best-matching output slot.
@@ -350,7 +392,6 @@ def superposition_reproduction_loss(
     r = rng if rng is not None else _rnd.Random(0)
     device = next(writer.parameters()).device
     has_var = bool(getattr(writer, 'variational', False))
-    from .variational_kb import kl_divergence
 
     pair_losses = []
     n_pairs = min(int(pairs_count), len(entries) // 2)
@@ -375,12 +416,9 @@ def superposition_reproduction_loss(
             key_err = 1.0 - sims[best_idx]
             if has_var and target_e.get('log_sigma') is not None:
                 tls = target_e['log_sigma'].to(device=device, dtype=torch.float32)
-                val_err = kl_divergence(
-                    tz.unsqueeze(0), tls.unsqueeze(0),
-                    prior_mu=mus[best_idx:best_idx + 1],
-                    prior_log_sigma=lss[best_idx:best_idx + 1],
-                    reduction='none',
-                ).squeeze(0) / float(max(1, tz.shape[-1]))
+                val_err = _variational_repro_val_loss(
+                    tz, tls, mus[best_idx], lss[best_idx], min_repro_sigma=min_repro_sigma,
+                )
             else:
                 val_err = (mus[best_idx] - tz).pow(2).mean()
             pair_losses.append(val_err + float(key_weight) * key_err)
@@ -409,6 +447,7 @@ def _eval_repro_batch(
     *,
     key_weight: float = 0.5,
     max_tokens: int = 128,
+    min_repro_sigma: float = 0.5,
 ) -> tuple[torch.Tensor, bool]:
     """Return ``(per_item_loss [N], used_variational)`` for a batch of drifted/replay entries."""
     device = next(writer.parameters()).device
@@ -420,17 +459,14 @@ def _eval_repro_batch(
         and any(e.get('log_sigma') is not None for e in entries)
     )
     if has_var:
-        from .variational_kb import kl_divergence
         pred_mu, pred_ls, pred_k = writer.encode_experience_distribution(engine, texts, max_tokens=max_tokens)
         val_errs = []
         for idx, e in enumerate(entries):
             if e.get('log_sigma') is not None:
                 t_ls = e['log_sigma'].to(device=device, dtype=torch.float32)
-                kl_i = kl_divergence(
-                    target_z[idx:idx + 1], t_ls.unsqueeze(0),
-                    prior_mu=pred_mu[idx:idx + 1], prior_log_sigma=pred_ls[idx:idx + 1],
-                    reduction='none',
-                ).squeeze(0) / float(max(1, target_z.shape[-1]))
+                kl_i = _variational_repro_val_loss(
+                    target_z[idx], t_ls, pred_mu[idx], pred_ls[idx], min_repro_sigma=min_repro_sigma,
+                )
                 val_errs.append(kl_i)
             else:
                 val_errs.append((pred_mu[idx] - target_z[idx]).pow(2).mean())
@@ -505,6 +541,7 @@ def reproduction_loss(
     superposition_weight: float = 0.25,
     superposition_pairs: int = 2,
     converge_tol: float | None = 0.05,
+    min_repro_sigma: float = 0.5,
     rng=None,
 ) -> tuple[torch.Tensor | None, list[tuple[str, str]], dict[str, float]]:
     """Differentiable Wake-Sleep M-step loss with changing multi-views, replay, and multi-doc superposition.
@@ -534,14 +571,17 @@ def reproduction_loss(
     ]
     device = next(writer.parameters()).device
     weights = _entry_repro_weights(all_entries, device)
-    per_item, has_var = _eval_repro_batch(writer, engine, all_entries, texts, key_weight=key_weight, max_tokens=max_tokens)
+    per_item, has_var = _eval_repro_batch(
+        writer, engine, all_entries, texts, key_weight=key_weight, max_tokens=max_tokens,
+        min_repro_sigma=min_repro_sigma,
+    )
     loss = (weights * per_item).sum()
 
     sup_val = 0.0
     if float(superposition_weight) > 0.0 and len(all_entries) >= 2:
         sup_loss = superposition_reproduction_loss(
             writer, engine, all_entries, rng=r, pairs_count=superposition_pairs,
-            key_weight=key_weight, max_tokens=max(max_tokens, 256),
+            key_weight=key_weight, max_tokens=max(max_tokens, 256), min_repro_sigma=min_repro_sigma,
         )
         if sup_loss is not None:
             loss = loss + float(superposition_weight) * sup_loss
@@ -617,12 +657,14 @@ def reproduction_step(
         ]
         per_item, _has_var = _eval_repro_batch(
             writer, engine, all_entries, texts, key_weight=cfg.key_weight, max_tokens=cfg.max_tokens,
+            min_repro_sigma=cfg.min_repro_sigma,
         )
         loss = (weights * per_item).sum()
         if float(cfg.superposition_weight) > 0.0 and len(all_entries) >= 2:
             sup_loss = superposition_reproduction_loss(
                 writer, engine, all_entries, rng=r, pairs_count=cfg.superposition_pairs,
                 key_weight=cfg.key_weight, max_tokens=max(cfg.max_tokens, 256),
+                min_repro_sigma=cfg.min_repro_sigma,
             )
             if sup_loss is not None:
                 loss = loss + float(cfg.superposition_weight) * sup_loss
@@ -820,7 +862,7 @@ def kb_forward_only_grpo_step(
 @dataclass(frozen=True)
 class KBActionDistillConfig:
     kl_beta: float = 1e-3
-    free_bits: float = 0.1
+    free_bits: float = 0.002
     prior_sigma: float = 0.25
     adv_clip: float = 5.0
     mode: str = 'reverse_kl_pg'   # 'reverse_kl_pg' | 'logp_mse'

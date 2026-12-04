@@ -772,7 +772,8 @@ def _merge_seed_kb_slots(seed_kb, writer, engine, row, kb_args: dict, *, max_slo
 
 
 def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_module=None, writer=None, peer_pool=(),
-             seed=0, index=None, k_pos=2, k_neg=2, sim_threshold=0.15, seed_kb=None, seed_kb_slots=4, k_support=0):
+             seed=0, index=None, k_pos=2, k_neg=2, sim_threshold=0.15, temperature=0.05, min_fallback_sim=None,
+             seed_kb=None, seed_kb_slots=4, k_support=0):
     """Mean dev CE per arm, overall, by ``source_kind`` and token-weighted.
 
     - ``base_full`` (when ``compressed_tokens > 0``): the unstripped ``N``-token text state with a zero core (0% token
@@ -830,10 +831,12 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                 if use_var_kb:
                     vb = build_live_kb_slots_variational(
                         engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
+                        temperature=float(temperature),
                         sim_threshold=float(sim_threshold),
+                        min_fallback_sim=min_fallback_sim,
                         rng=eval_rng(seed, row), index=index, chosen=chosen, sample=False,
                         prior_sigma=float(getattr(head.config, 'kb_prior_sigma', 0.25)),
-                        free_bits=float(getattr(head.config, 'kb_free_bits', 0.1)),
+                        free_bits=float(getattr(head.config, 'kb_free_bits', 0.002)),
                         max_log_sigma=float(getattr(head.config, 'kb_max_log_sigma', -0.5)),
                     )
                     kb[row['key']] = (vb['z_kb'], vb['k_kb'], vb['w_kb'], vb['kb_valid'])
@@ -848,7 +851,9 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                         ).mean().item()))
                 else:
                     tup = build_live_kb_slots(engine, writer, row, list(peer_pool), k_pos=k_pos, k_neg=k_neg,
+                                              temperature=float(temperature),
                                               sim_threshold=float(sim_threshold),
+                                              min_fallback_sim=min_fallback_sim,
                                               rng=eval_rng(seed, row), index=index, chosen=chosen)
                     kb[row['key']] = tup
                     z, k, w, v = tup
@@ -880,6 +885,7 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                       **kb_args_of.get(row['key'], {})).cores for row in rows]
         mean_core = {name: sum(c[name] for c in cores) / len(cores) for name in cores[0]} if cores else None
     unavailable = []
+    shuffled_kb_overlap_rows = 0
     for index_row, row in enumerate(rows):
         site = sites.row(row)
         block = sites.block(row)
@@ -936,8 +942,18 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
                 # Always measure live-parity no-KB arm alongside KB-conditioned joint so dev ablation
                 # transparently records kb_lift_nats = without_kb_ce - with_kb_ce.
                 losses['joint_no_kb'] = site_loss(engine, head, site, **common, **sup_args)
-            kb_other = next((o for o in rotation if o['key'] != row['key'] and o['key'] in kb
-                             and kb[o['key']][0].shape[1] > 0 and peers[o['key']] != peers[row['key']]), None)
+            row_peers = peers.get(row['key'], frozenset())
+            kb_cands = [
+                o for o in rotation
+                if o['key'] != row['key'] and o['key'] in kb and kb[o['key']][0].shape[1] > 0
+            ]
+            # Prefer a strictly disjoint peer set so shuffled_kb cannot accidentally leak the row's own peers;
+            # fall back to != only if no strictly disjoint donor exists (counted in shuffled_kb_overlap_rows).
+            kb_other = next((o for o in kb_cands if peers[o['key']].isdisjoint(row_peers)), None)
+            if kb_other is None:
+                kb_other = next((o for o in kb_cands if peers[o['key']] != row_peers), None)
+                if kb_other is not None:
+                    shuffled_kb_overlap_rows += 1
             if kb_other is None:
                 unavailable.append(row['key'])
             else:
@@ -1010,7 +1026,8 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
            'seed_kb_hit_rate': (float(seed_hits) / float(seed_total)) if seed_total > 0 else None,
            'seed_kb_mean_sigma': (sum(seed_sigmas) / len(seed_sigmas)) if seed_sigmas else None,
            'seed_kb_mean_precision': (sum(seed_precs) / len(seed_precs)) if seed_precs else None,
-           'shuffled_kb_unavailable': unavailable}
+           'shuffled_kb_unavailable': unavailable,
+           'shuffled_kb_overlap_rows': shuffled_kb_overlap_rows}
     for arm in ('shuffled', 'shuffled_slots', 'shuffled_kb', 'shuffled_support', 'mean_core'):
         rows_, delta = paired(arm)
         out[f'{arm}_minus_joint'] = delta
@@ -1021,6 +1038,13 @@ def ablation(engine, head, sites, rows, adapter_id, step, others, *, basis_modul
     out['kb_lift_nats'] = kb_lift_nats
     out['kb_lift_positive'] = None if kb_lift_nats is None else bool(kb_lift_nats > 0.0)
     out['joint_beats_no_kb'] = f"{sum(1 for r in no_kb_rows if r['joint'] < r['joint_no_kb'])}/{len(no_kb_rows)}"
+    no_sup_rows, support_lift_nats = paired('joint_no_support')
+    out['support_rows'] = len(no_sup_rows)
+    out['joint_no_support_minus_joint'] = support_lift_nats
+    out['support_lift_nats'] = support_lift_nats
+    out['with_support_ce'] = (sum(r['joint'] for r in no_sup_rows) / len(no_sup_rows)) if no_sup_rows else None
+    out['without_support_ce'] = (sum(r['joint_no_support'] for r in no_sup_rows) / len(no_sup_rows)) if no_sup_rows else None
+    out['joint_beats_no_support'] = f"{sum(1 for r in no_sup_rows if r['joint'] < r['joint_no_support'])}/{len(no_sup_rows)}"
     rows_, _ = paired('mean_core')
     out['adapter_only_beats_mean_core'] = f"{sum(1 for r in rows_ if r['adapter_only'] < r['mean_core'])}/{len(rows_)}"
     out['per_row'] = per_row
@@ -1199,12 +1223,15 @@ def _em_entry_drift_and_repro(
     repro_weight: float = 0.5,
     repro_key_weight: float = 0.5,
     repro_converge_tol: float | None = 0.05,
+    repro_min_sigma: float = 0.5,
     variational: bool = False,
     prior_kl_beta: float = 1e-2,
     sim_threshold: float = 0.15,
-    temperature: float = 0.25,
+    temperature: float = 0.05,
     max_log_sigma: float = -0.5,
     adapter: bool = True,
+    unit_rms_mu: bool | None = None,
+    keys_trainable: bool | None = None,
 ) -> tuple[dict, list[tuple[str, str]]]:
     """Mode-2 EM cycle inside ``run_t2`` using the main loop's SINGLE ``MasterAdamW`` (zero dual-master conflict).
 
@@ -1212,16 +1239,19 @@ def _em_entry_drift_and_repro(
        peers), optimize ``(z_entry, k_entry)`` (and variational ``log_sigma`` when ``variational=True``) across all
        support peers with ``w_kb = softplus((max(q @ k_opt) - sim_threshold) / temperature)`` and proximal/KL anchor,
        persisting ``(new_value, new_key, new_log_sigma)`` to ``em_kb`` strictly when mean held-out query loss improves.
-    2. M-step: compute differentiable ``reproduction_loss`` (forward KL when variational, else MSE + cosine key loss)
-       over all unreproduced drifted entries and backprop ``repro_weight * loss`` straight into ``writer`` so the main
-       single ``optimizer.step()`` updates both ``value_head`` and ``writer_H`` keys.
+       When ``unit_rms_mu`` is enabled (default in variational mode), re-normalizes ``z_opt`` to unit RMS after each
+       inner gradient step so ``z_opt`` stays on the unit-RMS sphere.
+    2. M-step: compute differentiable ``reproduction_loss`` (scale-stabilized forward KL when variational, else MSE
+       + cosine key loss) over all unreproduced drifted entries and backprop ``repro_weight * loss`` straight into
+       ``writer`` so the main single ``optimizer.step()`` updates both ``value_head`` and ``writer_H`` keys.
+       Automatically zeros ``repro_key_weight`` when key parameters are frozen (``not keys_trainable``).
     Returns ``(report_dict, pairs_to_mark_reproduced_after_step)``.
     """
     import torch.nn.functional as F
     from .compiled_site import site_loss
     from .hkb_bridge import ExperienceEntry, record_key
     from .hkb_em import reproduction_loss
-    from .variational_kb import clamp_log_sigma, kl_divergence, reparameterize
+    from .variational_kb import clamp_log_sigma, kl_divergence, reparameterize, rms_normalize_slots
 
     e_accepted = False
     e_query_gain = 0.0
@@ -1230,6 +1260,9 @@ def _em_entry_drift_and_repro(
     e_sup_n = 0
     e_qry_n = 0
     use_var = bool(variational) and hasattr(writer, 'encode_experience_distribution') and bool(getattr(writer, 'variational', False))
+    eff_unit_rms = bool(use_var) if unit_rms_mu is None else bool(unit_rms_mu)
+    eff_keys_trainable = _writer_keys_trainable(writer) if keys_trainable is None else bool(keys_trainable)
+    eff_repro_key_weight = float(repro_key_weight) if eff_keys_trainable else 0.0
 
     if peer_clusters:
         from .live_kb_writer import _shares_closure
@@ -1355,6 +1388,8 @@ def _em_entry_drift_and_repro(
                         anchor.backward()
                     z_optim.step()
                     with torch.no_grad():
+                        if eff_unit_rms:
+                            z_opt.copy_(rms_normalize_slots(z_opt))
                         k_opt.copy_(F.normalize(k_opt, dim=-1))
                         if ls_opt is not None:
                             ls_opt.copy_(clamp_log_sigma(ls_opt, max_log_sigma=max_log_sigma))
@@ -1383,10 +1418,10 @@ def _em_entry_drift_and_repro(
     # M-step: backprop changing-view + replay + superposition reproduction loss directly into the single MasterAdamW.
     # Only mark entries reproduced once their per-entry reproduction error falls <= repro_converge_tol.
     r_loss, repro_pairs, r_stats = reproduction_loss(
-        writer, engine, em_kb, key_weight=float(repro_key_weight),
-        converge_tol=repro_converge_tol, rng=rng,
+        writer, engine, em_kb, key_weight=eff_repro_key_weight,
+        converge_tol=repro_converge_tol, min_repro_sigma=float(repro_min_sigma), rng=rng,
     )
-    if r_loss is not None and float(repro_weight) > 0.0:
+    if r_loss is not None and float(repro_weight) > 0.0 and r_loss.requires_grad:
         (float(repro_weight) * r_loss).backward()
 
     return {
@@ -1399,6 +1434,7 @@ def _em_entry_drift_and_repro(
         'm_entries': int(r_stats['entries']),
         'm_converged': int(r_stats.get('converged', len(repro_pairs))),
         'm_loss': round(float(r_stats['loss']), 6),
+        'm_key_weight': eff_repro_key_weight,
         'variational': use_var,
     }, repro_pairs
 
@@ -1436,6 +1472,39 @@ def _sample_stratified_dev_rows(dev_rows: list[dict], limit: int, rng: random.Ra
     return chosen
 
 
+def _writer_keys_trainable(writer) -> bool:
+    """Whether the writer's retrieval key/query projection parameters have ``requires_grad=True``."""
+    if writer is None:
+        return False
+    # For PplxWarmstartWriter-like modules with writer_encoder / query_encoder, check their key projections
+    # (or encoder backbone if projection is absent) so pool_query alone doesn't mask frozen block keys.
+    if hasattr(writer, 'writer_encoder') or hasattr(writer, 'query_encoder'):
+        proj_params = []
+        for enc_name in ('writer_encoder', 'query_encoder'):
+            enc = getattr(writer, enc_name, None)
+            if enc is None:
+                continue
+            proj = getattr(enc, 'projection', None)
+            if proj is not None:
+                proj_params.extend(proj.parameters())
+        if proj_params:
+            return any(p.requires_grad for p in proj_params)
+        val_head = getattr(getattr(writer, 'writer_encoder', None), 'value_head', None)
+        val_ids = {id(p) for p in val_head.parameters()} if val_head is not None else set()
+        enc_params = []
+        for enc_name in ('writer_encoder', 'query_encoder'):
+            enc = getattr(writer, enc_name, None)
+            if enc is not None:
+                enc_params.extend(p for p in enc.parameters() if id(p) not in val_ids)
+        if enc_params:
+            return any(p.requires_grad for p in enc_params)
+    if hasattr(writer, 'key_head_parameters'):
+        kh = writer.key_head_parameters()
+        if kh:
+            return any(p.requires_grad for p in kh)
+    return any(p.requires_grad for p in writer.parameters())
+
+
 def _append_writer_param_groups(
     param_groups: list[dict],
     writer,
@@ -1443,17 +1512,37 @@ def _append_writer_param_groups(
     lr: float,
     warm_lr: float,
     kb_sigma_lr_scale: float = 0.1,
+    freeze_key_heads_with_warm: bool = False,
 ) -> None:
-    """Append fresh/sigma/warm writer optimizer groups; freeze warm_parameters when warm_lr <= 0."""
+    """Append fresh/sigma/key_head/warm writer optimizer groups; freeze warm_parameters when warm_lr <= 0.
+
+    Tiny key/query projection heads (``writer.key_head_parameters()``) stay trainable even when ``warm_lr <= 0``
+    so ``kb_key_nce_loss`` and ``KbIndex`` retrieval remain alive at ~0 extra VRAM unless
+    ``freeze_key_heads_with_warm=True`` opts out.
+    """
     sigma_w = writer.sigma_parameters() if hasattr(writer, 'sigma_parameters') else []
     sigma_ids = {id(p) for p in sigma_w}
     fresh_w = [p for p in writer.fresh_parameters() if id(p) not in sigma_ids]
-    warm_w = [p for p in writer.warm_parameters() if id(p) not in sigma_ids]
+    fresh_ids = {id(p) for p in fresh_w}
+    key_heads_raw = writer.key_head_parameters() if hasattr(writer, 'key_head_parameters') else []
+    key_head_w = [p for p in key_heads_raw if id(p) not in sigma_ids and id(p) not in fresh_ids]
+    key_head_ids = {id(p) for p in key_head_w}
+    warm_w = [
+        p for p in writer.warm_parameters()
+        if id(p) not in sigma_ids and id(p) not in fresh_ids and id(p) not in key_head_ids
+    ]
     if fresh_w:
         param_groups.append({'params': fresh_w, 'lr': float(lr), 'base_lr': float(lr), 'name': 'writer_fresh'})
     if sigma_w:
         sigma_lr = float(lr) * float(kb_sigma_lr_scale)
         param_groups.append({'params': sigma_w, 'lr': sigma_lr, 'base_lr': sigma_lr, 'name': 'writer_sigma'})
+    if key_head_w:
+        if float(warm_lr) <= 0.0 and freeze_key_heads_with_warm:
+            for p in key_head_w:
+                p.requires_grad_(False)
+        else:
+            key_lr = float(warm_lr) if float(warm_lr) > 0.0 else float(lr) * float(kb_sigma_lr_scale)
+            param_groups.append({'params': key_head_w, 'lr': key_lr, 'base_lr': key_lr, 'name': 'writer_key_heads'})
     if warm_w:
         if float(warm_lr) > 0.0:
             param_groups.append({'params': warm_w, 'lr': float(warm_lr), 'base_lr': float(warm_lr), 'name': 'writer_warm'})
@@ -1558,10 +1647,11 @@ def train(args):
             precision_gate=bool(getattr(args, 'precision_gate', True)),
             kb_detach_precision_gate=bool(getattr(args, 'kb_detach_precision_gate', True)),
             kb_kl_beta=float(getattr(args, 'kb_kl_beta', 1e-3)),
-            kb_free_bits=float(getattr(args, 'kb_free_bits', 0.1)),
+            kb_free_bits=float(getattr(args, 'kb_free_bits', 0.002)),
             kb_prior_sigma=float(getattr(args, 'kb_prior_sigma', 0.25)),
             kb_max_log_sigma=float(getattr(args, 'kb_max_log_sigma', -0.5)),
             use_site=(not kb_only),
+            normalize_site_slots=bool(getattr(args, 'normalize_site_slots', True)),
             compressed_tokens=compressed_k,
             subspace_components=subspace_k,
             learn_subspace_components=bool(getattr(args, 'learn_subspace_components', True)),
@@ -1677,7 +1767,9 @@ def train(args):
             lr=float(args.lr),
             warm_lr=float(getattr(args, 'warm_lr', 2e-5)),
             kb_sigma_lr_scale=float(getattr(args, 'kb_sigma_lr_scale', 0.1)),
+            freeze_key_heads_with_warm=bool(getattr(args, 'freeze_key_heads_with_warm', False)),
         )
+    writer_keys_trainable = _writer_keys_trainable(writer) if (writer is not None and not freeze_writer) else False
     # FP32 master weights and moments for every parameter (AGENTS.md "Precision"): the pplx encoders' parameters are
     # BF16, so a plain AdamW would round each 2e-5 update away; MasterAdamW is plain AdamW on FP32 parameters.
     from .hkb_dependency import require as _require_hkb
@@ -1702,6 +1794,26 @@ def train(args):
     else:
         rng.shuffle(order)
 
+    kb_sim_threshold = float(getattr(args, 'kb_sim_threshold', 0.15))
+    kb_sim_temp = float(getattr(args, 'kb_sim_temp', 0.05))
+    kb_min_fallback_sim = getattr(args, 'kb_min_fallback_sim', None)
+    empty_kb_prob = float(getattr(args, 'empty_kb_prob', 0.25))
+    kb_key_nce_weight = float(getattr(args, 'kb_key_nce_weight', 0.05))
+    kb_key_nce_temp = float(getattr(args, 'kb_key_nce_temp', 0.1))
+    seed_kb_key_anchor = float(getattr(args, 'seed_kb_key_anchor', 0.1))
+    allow_unselective_kb_lift = bool(getattr(args, 'allow_unselective_kb_lift', False))
+    em_repro_min_sigma = float(getattr(args, 'em_repro_min_sigma', 0.5))
+    kb_key_nce_dead_warning = bool(
+        writer is not None and args.live_kb and not freeze_writer
+        and kb_key_nce_weight > 0.0 and not writer_keys_trainable
+    )
+    if kb_key_nce_dead_warning:
+        print(
+            f'[t2-warn] kb_key_nce_weight={kb_key_nce_weight} > 0 but writer key/query projections are frozen '
+            '(kb_key_nce_loss will have requires_grad=False)',
+            flush=True,
+        )
+
     all_params = [p for g in param_groups for p in g['params']]
     receipt = {
         'schema': RECEIPT_SCHEMA, 'code': code_provenance(), 'hindsight_kb': _hkb_provenance(),
@@ -1720,9 +1832,15 @@ def train(args):
         'objective': OBJECTIVE,
         'writer_backend': writer_backend if writer is not None else None,
         'writer_warmstart': getattr(writer, 'warmstart', None),
+        'writer_keys_trainable': writer_keys_trainable,
+        'kb_key_nce_dead_warning': kb_key_nce_dead_warning,
         'target_context': 'masked' if args.mask_non_student_context else 'trained',
         'loss_weighting': {'kind': args.loss_weighting, 'row_token_cap': args.row_token_cap},
-        'kb_rule': {'index_every': args.kb_index_every, 'neg_grad': args.kb_neg_grad},
+        'kb_rule': {
+            'index_every': args.kb_index_every, 'neg_grad': args.kb_neg_grad,
+            'empty_kb_prob': empty_kb_prob, 'sim_threshold': kb_sim_threshold,
+            'sim_temp': kb_sim_temp, 'min_fallback_sim': kb_min_fallback_sim,
+        },
     }
     _write_json(run / ('receipt.json' if not resumed else f'receipt-resume-{step}.json'), receipt)
     log = (run / 'train.jsonl').open('a', encoding='utf-8')
@@ -1750,7 +1868,7 @@ def train(args):
         int(getattr(args, 'kb_warmup_steps', 0) or 0),
         allow_unscaled=bool(getattr(args, 'allow_unscaled_warmup', False)),
     )
-    freeze_site_during_kb_warmup = bool(getattr(args, 'freeze_site_during_kb_warmup', True))
+    freeze_site_during_kb_warmup = bool(getattr(args, 'freeze_site_during_kb_warmup', False))
     if warmup_scaled:
         print(
             f'[t2-warmup] scaled warmup to fit --steps {args.steps}: '
@@ -1800,10 +1918,6 @@ def train(args):
         distill_items = json.loads(Path(distill_manifest).read_text(encoding='utf-8'))
 
     seed_kb_slots = int(getattr(args, 'seed_kb_slots', 4) or 0)
-    kb_sim_threshold = float(getattr(args, 'kb_sim_threshold', 0.15))
-    kb_key_nce_weight = float(getattr(args, 'kb_key_nce_weight', 0.05))
-    kb_key_nce_temp = float(getattr(args, 'kb_key_nce_temp', 0.1))
-    seed_kb_key_anchor = float(getattr(args, 'seed_kb_key_anchor', 0.1))
 
     # When --seed-kb is active with an unfrozen writer/query_Q, cache step-0 warmstart normalized query vectors
     # on CPU RAM (tiny: ~5 MB per 10k rows, zero extra GPU VRAM) so query_Q cannot rotate out of the frozen IVF space.
@@ -1827,6 +1941,7 @@ def train(args):
 
     abl_args = dict(basis_module=basis_module, writer=writer, peer_pool=train_rows, seed=args.seed, index=index,
                     k_pos=args.kb_pos, k_neg=args.kb_neg, sim_threshold=kb_sim_threshold,
+                    temperature=kb_sim_temp, min_fallback_sim=kb_min_fallback_sim,
                     seed_kb=seed_kb, seed_kb_slots=seed_kb_slots, k_support=support_traces_k)
     if step == 0 and not resumed and dev_rows:
         result = ablation(engine, head, sites, dev_rows, adapter_id, 0, dev_rows, **abl_args)
@@ -1840,6 +1955,7 @@ def train(args):
             kb_warmup_steps=kb_warmup_steps,
             live_kb_active=live_kb_active,
             require_positive_kb_lift=require_positive_kb_lift,
+            allow_unselective_kb_lift=allow_unselective_kb_lift,
         )
         result['dev_selection'] = sel0['dev_selection']
         _write_json(dev_summary_path, {'step': 0, **sel0['dev_selection']})
@@ -1851,6 +1967,7 @@ def train(args):
     head.train()
     if writer is not None:
         writer.train()
+    warned_nce_no_grad = kb_key_nce_dead_warning
     while step < args.steps:
         started = time.time()
         lr_mult = _lr_scale(step, eff_warmup, args.steps)
@@ -1870,6 +1987,8 @@ def train(args):
         batch_sites = [sites.row(row) for row in batch_rows]
         scales = row_loss_scales([target_tokens(site) for site in batch_sites], args.loss_weighting, args.row_token_cap)
         kb_warmup_active = kb_only or (writer is not None and args.live_kb and step < kb_warmup_steps)
+        site_frozen_step = kb_only or (kb_warmup_active and freeze_site_during_kb_warmup)
+        use_site_step = not site_frozen_step
         skip_null_restraint = (not kb_only) and (writer is not None and args.live_kb and step < kb_warmup_steps)
         use_var_kb = (
             writer is not None
@@ -1881,6 +2000,8 @@ def train(args):
         kb_sigma_vals: list[float] = []
         kb_prec_vals: list[float] = []
         kb_nce_vals: list[float] = []
+        kb_nce_no_grad_rows = 0
+        empty_kb_rows = 0
         seed_anchor_vals: list[float] = []
         seed_hit_count = 0
         seed_row_count = 0
@@ -1896,14 +2017,25 @@ def train(args):
                     engine, writer, row, train_rows, k_support=support_traces_k, rng=rng,
                 )
             kb_args = {}
-            if writer is not None and args.live_kb:
+            kb_enabled_row = (writer is not None and args.live_kb) or (seed_kb is not None and writer is not None)
+            # True empty-KB dropout (independent of distractor null_kb_prob): pass zero KB slots (z_kb=None, exact
+            # match with eval joint_no_kb) so AdapterReader and state_out cannot use KB presence as a global-adapter
+            # carrier. Skipped when site is frozen (kb_only or freeze_site_during_kb_warmup) since KB is the sole channel.
+            empty_kb_step = bool(
+                kb_enabled_row and use_site_step and empty_kb_prob > 0.0 and (rng.random() < empty_kb_prob)
+            )
+            if empty_kb_step:
+                empty_kb_rows += 1
+            elif writer is not None and args.live_kb:
                 null_step = False if skip_null_restraint else (rng.random() < args.null_kb_prob)
                 if use_var_kb:
                     from .live_kb_writer import build_live_kb_slots_variational, kb_key_nce_loss
                     from .variational_kb import precision_confidence
                     vb = build_live_kb_slots_variational(
                         engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        temperature=kb_sim_temp,
                         sim_threshold=kb_sim_threshold,
+                        min_fallback_sim=kb_min_fallback_sim,
                         null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
                         sample=True, prior_sigma=float(config.kb_prior_sigma),
                         free_bits=float(config.kb_free_bits),
@@ -1922,17 +2054,27 @@ def train(args):
                             nce = kb_key_nce_loss(
                                 vb['q_blocks'], vb['k_pos'], vb['k_neg'], temperature=kb_key_nce_temp,
                             )
-                            if nce is not None and nce.requires_grad:
-                                # Also train writer.query_pool (when multi-block) so serving encode_query_texts stays aligned
-                                if hasattr(writer, 'query_pool') and hasattr(writer, '_pool_kv') and vb['q_blocks'].shape[0] > 1:
-                                    q_pooled, _ = writer._pool_kv(vb['q_blocks'], None, writer.query_pool)
-                                    nce_pool = kb_key_nce_loss(
-                                        q_pooled.unsqueeze(0), vb['k_pos'], vb['k_neg'], temperature=kb_key_nce_temp,
-                                    )
-                                    if nce_pool is not None:
-                                        nce = 0.75 * nce + 0.25 * nce_pool
-                                aux_loss = aux_loss + kb_key_nce_weight * row_scale * nce
-                                kb_nce_vals.append(float(nce.detach().item()))
+                            if nce is not None:
+                                if nce.requires_grad:
+                                    # Also train writer.query_pool (when multi-block) so serving encode_query_texts stays aligned
+                                    if hasattr(writer, 'query_pool') and hasattr(writer, '_pool_kv') and vb['q_blocks'].shape[0] > 1:
+                                        q_pooled, _ = writer._pool_kv(vb['q_blocks'], None, writer.query_pool)
+                                        nce_pool = kb_key_nce_loss(
+                                            q_pooled.unsqueeze(0), vb['k_pos'], vb['k_neg'], temperature=kb_key_nce_temp,
+                                        )
+                                        if nce_pool is not None:
+                                            nce = 0.75 * nce + 0.25 * nce_pool
+                                    aux_loss = aux_loss + kb_key_nce_weight * row_scale * nce
+                                    kb_nce_vals.append(float(nce.detach().item()))
+                                else:
+                                    kb_nce_no_grad_rows += 1
+                                    if not warned_nce_no_grad:
+                                        warned_nce_no_grad = True
+                                        print(
+                                            f'[t2-warn step={step + 1}] kb_key_nce_weight={kb_key_nce_weight} > 0 '
+                                            'but kb_key_nce_loss has requires_grad=False (writer key/query heads are frozen)',
+                                            flush=True,
+                                        )
                         if aux_loss.requires_grad:
                             aux_loss.backward(retain_graph=True)
                         kb_kl_vals.append(float(vb['kl_loss'].detach().item()))
@@ -1943,7 +2085,9 @@ def train(args):
                 else:
                     z_kb, k_kb, w_kb, v_kb = build_live_kb_slots(
                         engine, writer, row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        temperature=kb_sim_temp,
                         sim_threshold=kb_sim_threshold,
+                        min_fallback_sim=kb_min_fallback_sim,
                         null_restraint=null_step, rng=rng, index=index, neg_grad=args.kb_neg_grad,
                     )
                     kb_args = {'z_kb': z_kb, 'k_kb': k_kb, 'w_kb': w_kb, 'kb_valid': v_kb}
@@ -1968,10 +2112,9 @@ def train(args):
                     if a_loss.requires_grad:
                         (seed_kb_key_anchor * row_scale * a_loss).backward()
                     seed_anchor_vals.append(float(a_loss.detach().item()))
-            # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader and (by default) the
-            # site-header channel so z_kb -> Mode-P position state residuals cannot be bypassed by header/adapter paths.
+            # During dedicated KB-to-position warmup (or --kb-only mode), disable AdapterReader and (when
+            # --freeze-site-during-kb-warmup is set) the site-header channel.
             # Also bypass precision_gate during early KB warmup so noisy early slots cannot self-mute.
-            use_site_step = (not kb_only) and (not (kb_warmup_active and freeze_site_during_kb_warmup))
             losses.append(site_loss(
                 engine, head, site, adapter_id=adapter_id, init_block=sites.block(row),
                 basis_module=basis_module, **sup_args, **kb_args,
@@ -1983,10 +2126,7 @@ def train(args):
 
         # Site-distinctness regularizer across distinct sites in the batch (skipped when site channel is disabled)
         site_var_loss_val = None
-        site_var_weight = (
-            0.0 if (kb_only or (kb_warmup_active and freeze_site_during_kb_warmup))
-            else float(getattr(args, 'site_var_weight', 0.05))
-        )
+        site_var_weight = 0.0 if site_frozen_step else float(getattr(args, 'site_var_weight', 0.05))
         if site_var_weight > 0.0:
             from .compiled_site import init_block_values
             seen_sites = {}
@@ -1998,8 +2138,9 @@ def train(args):
                 (reg * site_var_weight).backward()
                 site_var_loss_val = float(reg.detach())
 
-        # FO-MAML episode: z_site meta-trained for few-shot Tier-1.5 refinement (skipped in --kb-only)
-        if not kb_only and args.meta_every > 0 and maml_sites and (step + 1) % args.meta_every == 0:
+        # FO-MAML episode: z_site meta-trained for few-shot Tier-1.5 refinement
+        # Gated whenever site is frozen (kb_only or freeze_site_during_kb_warmup) so z_site cannot collapse with site_var_weight=0.
+        if not site_frozen_step and args.meta_every > 0 and maml_sites and (step + 1) % args.meta_every == 0:
             episode_calls = rng.choice(maml_sites)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -2019,16 +2160,18 @@ def train(args):
                     torch.cuda.empty_cache()
                 maml_loss_val = None
 
-        # compositional cores: C_scope + C_body (skipped in --kb-only)
-        if not kb_only and args.comp_every > 0 and (step + 1) % args.comp_every == 0:
+        # compositional cores: C_scope + C_body (gated whenever site is frozen to prevent unregularized z_site collapse)
+        if not site_frozen_step and args.comp_every > 0 and (step + 1) % args.comp_every == 0:
             comp_row = rng.choice(train_rows)
             comp_kb = {}
-            if writer is not None:
+            if writer is not None and not (empty_kb_prob > 0.0 and rng.random() < empty_kb_prob):
                 if use_var_kb:
                     from .live_kb_writer import build_live_kb_slots_variational
                     cvb = build_live_kb_slots_variational(
                         engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        temperature=kb_sim_temp,
                         sim_threshold=kb_sim_threshold,
+                        min_fallback_sim=kb_min_fallback_sim,
                         null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
                         neg_grad=args.kb_neg_grad, sample=True,
                         prior_sigma=float(config.kb_prior_sigma), free_bits=float(config.kb_free_bits),
@@ -2041,7 +2184,9 @@ def train(args):
                 else:
                     cz, ck, cw, cv = build_live_kb_slots(
                         engine, writer, comp_row, train_rows, k_pos=args.kb_pos, k_neg=args.kb_neg,
+                        temperature=kb_sim_temp,
                         sim_threshold=kb_sim_threshold,
+                        min_fallback_sim=kb_min_fallback_sim,
                         null_restraint=(rng.random() < args.null_kb_prob), rng=rng, index=index,
                         neg_grad=args.kb_neg_grad,
                     )
@@ -2090,10 +2235,13 @@ def train(args):
                     None if float(getattr(args, 'em_repro_converge_tol', 0.05)) <= 0.0
                     else float(getattr(args, 'em_repro_converge_tol', 0.05))
                 ),
+                repro_min_sigma=em_repro_min_sigma,
                 variational=use_var_kb,
                 sim_threshold=kb_sim_threshold,
+                temperature=kb_sim_temp,
                 max_log_sigma=max_log_sigma,
                 adapter=(not kb_only),
+                keys_trainable=writer_keys_trainable,
             )
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(all_params, args.clip))
@@ -2121,6 +2269,8 @@ def train(args):
             'kb_mean_sigma': (sum(kb_sigma_vals) / len(kb_sigma_vals)) if kb_sigma_vals else None,
             'kb_mean_precision': (sum(kb_prec_vals) / len(kb_prec_vals)) if kb_prec_vals else None,
             'kb_key_nce_loss': (sum(kb_nce_vals) / len(kb_nce_vals)) if kb_nce_vals else None,
+            'kb_key_nce_no_grad_rows': kb_nce_no_grad_rows,
+            'empty_kb_rows': empty_kb_rows,
             'seed_kb_hit_rate': (float(seed_hit_count) / float(seed_row_count)) if seed_row_count > 0 else None,
             'seed_kb_mean_sigma': (sum(seed_sigma_vals) / len(seed_sigma_vals)) if seed_sigma_vals else None,
             'seed_kb_mean_precision': (sum(seed_prec_vals) / len(seed_prec_vals)) if seed_prec_vals else None,
@@ -2166,6 +2316,7 @@ def train(args):
                 kb_warmup_steps=kb_warmup_steps,
                 live_kb_active=live_kb_active,
                 require_positive_kb_lift=require_positive_kb_lift,
+                allow_unselective_kb_lift=allow_unselective_kb_lift,
             )
             best_dev_ce = sel['best_dev_ce']
             best_dev_step = sel['best_dev_step']
@@ -2182,6 +2333,7 @@ def train(args):
                     'dev_ce': sel['dev_selection']['dev_ce'],
                     'kb_lift_nats': sel['dev_selection']['kb_lift_nats'],
                     'kb_lift_positive': sel['dev_selection']['kb_lift_positive'],
+                    'kb_selectivity_nats': sel['dev_selection']['kb_selectivity_nats'],
                     'with_kb_ce': sel['dev_selection']['with_kb_ce'],
                     'without_kb_ce': sel['dev_selection']['without_kb_ce'],
                     'config': config.to_dict(),
@@ -2267,6 +2419,16 @@ def _dev_selection_kb_lift(result: dict) -> float | None:
     return None
 
 
+def _dev_selection_kb_selectivity(result: dict) -> float | None:
+    """Dev KB content selectivity in nats (``shuffled_kb_minus_joint``; positive means real KB beats shuffled KB)."""
+    if result.get('shuffled_kb_minus_joint') is not None:
+        return float(result['shuffled_kb_minus_joint'])
+    mean_ce = result.get('mean_ce') or {}
+    if mean_ce.get('joint') is not None and mean_ce.get('shuffled_kb') is not None:
+        return float(mean_ce['shuffled_kb'] - mean_ce['joint'])
+    return None
+
+
 def _evaluate_dev_checkpoint_selection(
     result: dict,
     *,
@@ -2278,24 +2440,35 @@ def _evaluate_dev_checkpoint_selection(
     kb_warmup_steps: int = 0,
     live_kb_active: bool = False,
     require_positive_kb_lift: bool = False,
+    allow_unselective_kb_lift: bool = False,
     min_improvement: float = 1e-6,
 ) -> dict:
     """Evaluate whether a dev ablation step should promote ``best-compiler-state.pt``.
 
-    Always computes and exposes ``kb_lift_nats = without_kb_ce - with_kb_ce`` and ``kb_lift_positive``.
-    When ``require_positive_kb_lift`` is enabled and a live KB is active (or ``kb_lift_nats`` was measured),
-    promotion requires both lower ``dev_ce`` AND ``kb_lift_nats > 0.0``.
+    Always computes and exposes ``kb_lift_nats = without_kb_ce - with_kb_ce``, ``kb_lift_positive``, and
+    ``kb_selectivity_nats = shuffled_kb_minus_joint``. When ``require_positive_kb_lift`` is enabled and a live KB is
+    active (or ``kb_lift_nats`` was measured), promotion requires lower ``dev_ce``, ``kb_lift_nats > 0.0``, AND
+    ``kb_selectivity_nats > 0.0`` (whenever ``shuffled_kb_minus_joint`` was measured and
+    ``allow_unselective_kb_lift`` is False) so KB-presence shortcuts cannot pass the KB lift gate.
     """
     dev_ce = _dev_selection_ce(result)
     with_kb_ce, without_kb_ce = _dev_selection_kb_ces(result)
     kb_lift_nats = _dev_selection_kb_lift(result)
     kb_lift_positive = None if kb_lift_nats is None else bool(kb_lift_nats > 0.0)
+    kb_selectivity_nats = _dev_selection_kb_selectivity(result)
+    kb_selectivity_positive = None if kb_selectivity_nats is None else bool(kb_selectivity_nats > 0.0)
     eligible = dev_ce is not None and step > kb_warmup_steps
     ce_improved = bool(eligible and dev_ce < best_dev_ce - float(min_improvement))
     kb_gate_active = bool(require_positive_kb_lift) and (bool(live_kb_active) or kb_lift_nats is not None)
     kb_lift_ok = True if not kb_gate_active else (kb_lift_nats is not None and kb_lift_nats > 0.0)
-    blocked_by_kb_lift = bool(ce_improved and not kb_lift_ok)
-    promote = bool(ce_improved and kb_lift_ok)
+    kb_selectivity_ok = (
+        True if (not kb_gate_active or bool(allow_unselective_kb_lift) or kb_selectivity_nats is None)
+        else bool(kb_selectivity_nats > 0.0)
+    )
+    kb_gate_ok = bool(kb_lift_ok and kb_selectivity_ok)
+    blocked_by_kb_selectivity = bool(ce_improved and kb_lift_ok and not kb_selectivity_ok)
+    blocked_by_kb_lift = bool(ce_improved and not kb_gate_ok)
+    promote = bool(ce_improved and kb_gate_ok)
 
     new_best_ce = best_dev_ce
     new_best_step = best_dev_step
@@ -2317,11 +2490,15 @@ def _evaluate_dev_checkpoint_selection(
         'best_dev_step': new_best_step,
         'kb_lift_nats': kb_lift_nats,
         'kb_lift_positive': kb_lift_positive,
+        'kb_selectivity_nats': kb_selectivity_nats,
+        'kb_selectivity_positive': kb_selectivity_positive,
         'best_kb_lift_nats': new_best_kb_lift,
         'with_kb_ce': with_kb_ce,
         'without_kb_ce': without_kb_ce,
         'require_positive_kb_lift': bool(require_positive_kb_lift),
+        'allow_unselective_kb_lift': bool(allow_unselective_kb_lift),
         'blocked_by_kb_lift': blocked_by_kb_lift,
+        'blocked_by_kb_selectivity': blocked_by_kb_selectivity,
         'improved': promote,
         'no_improve_evals': new_no_improve,
     }
@@ -2339,6 +2516,7 @@ def _evaluate_dev_checkpoint_selection(
 def _format_dev_selection_log(step: int, dev_selection: dict, *, live_kb_active: bool = False) -> str | None:
     """Concise human-readable log line for live-KB dev lift visibility and promotion gating."""
     kb_lift = dev_selection.get('kb_lift_nats')
+    kb_sel = dev_selection.get('kb_selectivity_nats')
     with_kb = dev_selection.get('with_kb_ce')
     without_kb = dev_selection.get('without_kb_ce')
     if not live_kb_active and kb_lift is None:
@@ -2355,9 +2533,10 @@ def _format_dev_selection_log(step: int, dev_selection: dict, *, live_kb_active:
         'PROMOTED' if dev_selection.get('improved')
         else ('BLOCKED_BY_KB_LIFT' if dev_selection.get('blocked_by_kb_lift') else 'kept_best')
     )
+    sel_part = '' if kb_sel is None else f' kb_selectivity_nats={kb_sel:+.4f}'
     return (
         f"[t2 dev step={step}] with_kb_ce={with_kb:.4f} without_kb_ce={without_kb:.4f} "
-        f"kb_lift_nats={kb_lift:+.4f} ({sign}) status={status}"
+        f"kb_lift_nats={kb_lift:+.4f} ({sign}){sel_part} status={status}"
     )
 
 
@@ -2479,6 +2658,8 @@ def main(argv=None):
                    help='Initial scale of tanh-bounded KV/conv state residual (0: legacy unbounded residual).')
     t.add_argument('--site-var-weight', type=float, default=0.05,
                    help='Batch site-decorrelation/variance regularization weight preventing z_site collapse (0 opts out).')
+    t.add_argument('--normalize-site-slots', action=argparse.BooleanOptionalAction, default=True,
+                   help='RMS-normalize HeaderEncoder z_site slots to unit RMS matching z_kb (default: on; --no-normalize-site-slots opts out)')
     t.add_argument('--learn-basis', action=argparse.BooleanOptionalAction, default=True)
     t.add_argument('--init-basis-factors', nargs='*', default=[],
                    help='verified Mode-P LoRA factor dirs to warm-start LearnedBankBasis from real adaptation deltas (instead of base weight SVD)')
@@ -2496,12 +2677,19 @@ def main(argv=None):
     t.add_argument('--kb-detach-precision-gate', action=argparse.BooleanOptionalAction, default=True,
                    help='Detach log_sigma inside precision_gate so noisy early slots cannot self-mute via CE gradient (default: on)')
     t.add_argument('--kb-kl-beta', type=float, default=1e-3, help='VIB KL weight on variational KB slots')
-    t.add_argument('--kb-free-bits', type=float, default=0.1, help='Per-dim KL free bits (nats) preventing posterior collapse')
+    t.add_argument('--kb-free-bits', type=float, default=0.002,
+                   help='Per-dim KL free bits (nats) preventing posterior collapse (default: 0.002 so kl_dim around prior_sigma=0.25 has live gradient; opt-out: 0.1)')
     t.add_argument('--kb-prior-sigma', type=float, default=0.25, help='Target exploration prior std for unit-RMS VIB KL (opt-out: 1.0)')
     t.add_argument('--kb-init-log-sigma', type=float, default=-1.4, help='Initial log_sigma bias on writer log_sigma_head (default: -1.4)')
     t.add_argument('--kb-max-log-sigma', type=float, default=-0.5, help='Upper clamp on log_sigma during SFT (default: -0.5, sigma<=0.606)')
     t.add_argument('--kb-sigma-lr-scale', type=float, default=0.1, help='LR multiplier on log_sigma_head relative to --lr (default: 0.1)')
     t.add_argument('--kb-sim-threshold', type=float, default=0.15, help='Similarity threshold for softplus KB evidence gate (default: 0.15; opt-out: -0.25)')
+    t.add_argument('--kb-sim-temp', type=float, default=0.05,
+                   help='Temperature for softplus KB similarity gate (default: 0.05 so sim=0 gives w_kb<=0.05 < null_mass=0.1; opt-out: 0.25)')
+    t.add_argument('--kb-min-fallback-sim', type=float, default=None,
+                   help='Minimum cosine similarity for KbIndex fallback peer injection when no related peer exists (default: --kb-sim-threshold; opt-out: -1.0)')
+    t.add_argument('--freeze-key-heads-with-warm', action='store_true', default=False,
+                   help='Opt-out: also freeze tiny writer/query key projection heads when --warm-lr 0 (default: keep key heads trainable so kb_key_nce_loss stays alive)')
     t.add_argument('--kb-key-nce-weight', type=float, default=0.05, help='Contrastive InfoNCE key alignment loss weight (default: 0.05; 0.0 opts out)')
     t.add_argument('--kb-key-nce-temp', type=float, default=0.1, help='InfoNCE temperature for contrastive key alignment (default: 0.1)')
     t.add_argument('--stochastic-retrieval', action=argparse.BooleanOptionalAction, default=False,
@@ -2534,9 +2722,9 @@ def main(argv=None):
                         '(auto-scaled when >= --steps unless --allow-unscaled-warmup; 0: off)')
     t.add_argument('--allow-unscaled-warmup', action='store_true', default=False,
                    help='Opt-out: keep raw --warmup and --kb-warmup-steps even when they exceed --steps')
-    t.add_argument('--freeze-site-during-kb-warmup', action=argparse.BooleanOptionalAction, default=True,
-                   help='Disable the site-header channel during KB warmup so KB slots have an identifiable job '
-                        '(default: on; --no-freeze-site-during-kb-warmup opts out)')
+    t.add_argument('--freeze-site-during-kb-warmup', action=argparse.BooleanOptionalAction, default=False,
+                   help='Disable the site-header channel (and gate FO-MAML / compositional steps) during KB warmup '
+                        '(default: off so z_site + site_var_weight train from step 1; --freeze-site-during-kb-warmup opts in)')
     t.add_argument('--kb-index-every', type=int, default=250,
                    help="refresh the writer's key index of the train pool every N steps; positives are filled by "
                         'similarity from it where a row has too few same-family/same-site peers (0: no fill)')
@@ -2557,6 +2745,9 @@ def main(argv=None):
     t.add_argument('--row-token-cap', type=int, default=512,
                    help='with --loss-weighting tokens, a row counts as at most this many target tokens (0: no cap)')
     t.add_argument('--null-kb-prob', type=float, default=0.2, help='rows that see distractors only (plan: 20%%)')
+    t.add_argument('--empty-kb-prob', type=float, default=0.25,
+                   help='Probability of dropping all KB slots (z_kb=None, matching eval joint_no_kb) on a training row '
+                        'so AdapterReader and state_out cannot use KB presence as a global-adapter carrier (default: 0.25; 0.0 opts out)')
     t.add_argument('--meta-every', type=int, default=4)
     t.add_argument('--meta-inner-steps', type=int, default=2)
     t.add_argument('--meta-inner-lr', type=float, default=0.05)
@@ -2582,6 +2773,8 @@ def main(argv=None):
     t.add_argument('--em-repro-key-weight', type=float, default=0.5)
     t.add_argument('--em-repro-converge-tol', type=float, default=0.05,
                    help='per-entry reproduction error threshold required before marking a drifted entry reproduced (<=0: mark immediately)')
+    t.add_argument('--em-repro-min-sigma', type=float, default=0.5,
+                   help='minimum effective sigma floor in variational EM M-step reproduction_loss preventing 1/sigma^2 gradient explosions (default: 0.5; 0.0 opts out)')
     t.add_argument('--dev-rows', type=int, default=24)
     t.add_argument('--eval-every', type=int, default=50)
     t.add_argument('--early-stop-patience', type=int, default=3,
@@ -2590,7 +2783,9 @@ def main(argv=None):
                    help='export release/ from best-compiler-state.pt (best held-out rollout/joint dev CE) instead of final step')
     t.add_argument('--require-positive-kb-lift', action=argparse.BooleanOptionalAction, default=False,
                    help='when a live KB is attached, only promote best-compiler-state.pt when dev kb_lift_nats > 0 '
-                        '(without_kb_ce - with_kb_ce > 0); default: off (kb_lift_nats is always recorded and logged)')
+                        'AND shuffled_kb_minus_joint > 0 (default: off; both metrics are always recorded and logged)')
+    t.add_argument('--allow-unselective-kb-lift', action='store_true', default=False,
+                   help='Opt-out: allow --require-positive-kb-lift to promote when kb_lift_nats > 0 even if shuffled_kb_minus_joint <= 0')
     t.add_argument('--state-every', type=int, default=100)
     t.add_argument('--seed', type=int, default=0)
     t.set_defaults(func=train)

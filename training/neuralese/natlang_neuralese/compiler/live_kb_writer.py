@@ -177,6 +177,9 @@ class LiveExperienceWriter(nn.Module):
     def sigma_parameters(self) -> list[nn.Parameter]:
         return list(self.log_sigma_head.parameters()) if self.log_sigma_head is not None else []
 
+    def key_head_parameters(self) -> list[nn.Parameter]:
+        return [*self.key_head.parameters(), *self.query_head.parameters()]
+
 
 class PplxWarmstartWriter(nn.Module):
     """Production Live-KB writer wrapping hindsight-kb's ``PPLXBlockEncoder`` (`pplx-embed-v2-late-0.6b`)
@@ -385,6 +388,19 @@ class PplxWarmstartWriter(nn.Module):
         mu_n = rms_normalize_slots(mu)
         return mu_n, self._predict_log_sigma(mu_n), k
 
+    def key_head_parameters(self) -> list[nn.Parameter]:
+        """Tiny (<1 MB) key/query projection heads mapping frozen backbone features into the 128-d retrieval key space.
+
+        Kept trainable even when ``warm_lr=0`` freezes the 0.6B backbone so ``kb_key_nce_loss`` and ``KbIndex``
+        retrieval stay alive at ~0 extra VRAM (opt out via ``--freeze-key-heads-with-warm``).
+        """
+        params: list[nn.Parameter] = [self.pool_query, self.query_pool]
+        for enc in (self.writer_encoder, self.query_encoder):
+            proj = getattr(enc, 'projection', None)
+            if proj is not None:
+                params.extend(proj.parameters())
+        return params
+
     def fresh_parameters(self) -> list[nn.Parameter]:
         """Re-fit ``value_head``, ``log_sigma_head``, and pool vectors at fresh LR (2e-4) for LFM3-1.7B."""
         fresh = [self.pool_query, self.query_pool]
@@ -395,9 +411,9 @@ class PplxWarmstartWriter(nn.Module):
         return fresh
 
     def warm_parameters(self) -> list[nn.Parameter]:
-        """Warm-started 000000002 ``H_key``/backbone & ``Q`` parameters trained at ``warm_lr`` (2e-5)."""
-        fresh_ids = {id(p) for p in self.fresh_parameters()}
-        return [p for p in self.parameters() if id(p) not in fresh_ids]
+        """Warm-started 000000002 backbone parameters (excluding fresh heads and tiny key/query projections)."""
+        excluded_ids = {id(p) for p in self.fresh_parameters()} | {id(p) for p in self.key_head_parameters()}
+        return [p for p in self.parameters() if id(p) not in excluded_ids]
 
     def sigma_parameters(self) -> list[nn.Parameter]:
         """Variational ``log_sigma_head`` parameters (trained at ``0.1 * lr`` so sigma cannot outrun ``value_head``)."""
@@ -471,8 +487,12 @@ class KbIndex:
                     self.keys[key] = F.normalize(ks.detach().float(), dim=-1)  # [M_p, Dk]
         writer.train(was_training)
 
-    def nearest(self, query, peers, k):
-        """The ``k`` peers with highest MaxSim against ``query`` (``[M_q, Dk]`` or ``[Dk]``, detached)."""
+    def nearest(self, query, peers, k, *, min_sim: float | None = None):
+        """The ``k`` peers with highest MaxSim against ``query`` (``[M_q, Dk]`` or ``[Dk]``, detached).
+
+        When ``min_sim`` is set, peers with MaxSim strictly below ``min_sim`` are excluded so unrelated hub
+        documents are never blindly injected when no genuinely similar peer exists.
+        """
         peers = [p for p in peers if p['key'] in self.keys]
         if not peers or k <= 0:
             return []
@@ -481,8 +501,15 @@ class KbIndex:
         for p in peers:
             pk = self.keys[p['key']].to(q.device)  # [M_p, Dk]
             scores.append(float((pk @ q.T).max().item()))
-        order = torch.argsort(torch.tensor(scores), descending=True)[:k].tolist()
-        return [peers[i] for i in order]
+        order = torch.argsort(torch.tensor(scores), descending=True).tolist()
+        out = []
+        for i in order:
+            if min_sim is not None and scores[i] < float(min_sim):
+                break
+            out.append(peers[i])
+            if len(out) >= k:
+                break
+        return out
 
 
 def kb_key_nce_loss(
@@ -528,8 +555,10 @@ def build_live_kb_slots(
     k_pos: int = 2,
     k_neg: int = 2,
     max_slots_per_peer: int = 4,
-    temperature: float = 0.25,
+    temperature: float = 0.05,
+    kb_sim_temp: float | None = None,
     sim_threshold: float = 0.15,
+    min_fallback_sim: float | None = None,
     null_restraint: bool = False,
     rng=None,
     index: KbIndex | None = None,
@@ -543,6 +572,8 @@ def build_live_kb_slots(
     (scoring each retrieved block by MaxSim across the query's blocks so fine-grained span alignment isn't washed out).
     """
     device = writer.pool_query.device
+    eff_sim_temp = float(temperature) if kb_sim_temp is None else float(kb_sim_temp)
+    eff_min_fallback_sim = float(sim_threshold) if min_fallback_sim is None else float(min_fallback_sim)
     query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
     q_blocks = writer.encode_query_blocks(engine, [query_text])[0]  # [M_q, Dk]
     usable = [p for p in peer_pool if p.get('experience_text') and not _shares_closure(p, row)]
@@ -553,7 +584,7 @@ def build_live_kb_slots(
     peer_k_pos = max(0, int(k_pos) - (1 if row_priv_text else 0))
     pos_rows = [] if null_restraint else pick(related, peer_k_pos)
     if not null_restraint and index is not None and len(pos_rows) < peer_k_pos:
-        pos_rows += index.nearest(q_blocks, unrelated, peer_k_pos - len(pos_rows))
+        pos_rows += index.nearest(q_blocks, unrelated, peer_k_pos - len(pos_rows), min_sim=eff_min_fallback_sim)
     taken = {p['key'] for p in pos_rows}
     neg_rows = pick([p for p in unrelated if p['key'] not in taken], k_neg)
     if chosen is not None:
@@ -582,7 +613,7 @@ def build_live_kb_slots(
     k_all = torch.cat(k_parts, dim=0).unsqueeze(0)  # [1, M, Dk]
     # Differentiable MaxSim across query blocks: [1, M, M_q] -> max over query blocks -> [1, M]
     sims = torch.matmul(k_all, q_blocks.T.unsqueeze(0)).max(dim=-1).values
-    w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, float(temperature)))
+    w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, eff_sim_temp))
     valid = torch.ones((1, z_all.shape[1]), device=device, dtype=torch.bool)
     return z_all, k_all, w_all, valid
 
@@ -596,8 +627,11 @@ def build_live_kb_slots_variational(
     k_pos: int = 2,
     k_neg: int = 2,
     max_slots_per_peer: int = 4,
-    temperature: float = 0.25,
+    temperature: float = 0.05,
+    kb_sim_temp: float | None = None,
+    retrieval_temperature: float = 0.25,
     sim_threshold: float = 0.15,
+    min_fallback_sim: float | None = None,
     null_restraint: bool = False,
     rng=None,
     index: KbIndex | None = None,
@@ -605,7 +639,7 @@ def build_live_kb_slots_variational(
     chosen: list | None = None,
     sample: bool | None = None,
     prior_sigma: float = 0.25,
-    free_bits: float = 0.1,
+    free_bits: float = 0.002,
     max_log_sigma: float | None = None,
     stochastic_retrieval: bool = False,
     use_row_kb_experience: bool = True,
@@ -621,6 +655,8 @@ def build_live_kb_slots_variational(
 
     device = writer.pool_query.device
     do_sample = bool(writer.training) if sample is None else bool(sample)
+    eff_sim_temp = float(temperature) if kb_sim_temp is None else float(kb_sim_temp)
+    eff_min_fallback_sim = float(sim_threshold) if min_fallback_sim is None else float(min_fallback_sim)
     eff_max_ls = float(getattr(writer, 'max_log_sigma', -0.5)) if max_log_sigma is None else float(max_log_sigma)
     query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
     q_blocks = writer.encode_query_blocks(engine, [query_text])[0]  # [M_q, Dk]
@@ -642,12 +678,17 @@ def build_live_kb_slots_variational(
                 scores = torch.stack([
                     (index.keys[p['key']].to(q_det.device) @ q_det.T).max() for p in cands
                 ])
-                idxs, ret_log_p = sample_stochastic_retrieval(
-                    scores, need, temperature=temperature, sample=do_sample,
-                )
-                pos_rows += [cands[int(i)] for i in idxs.tolist()]
+                keep_mask = scores >= eff_min_fallback_sim
+                keep_idxs = [i for i, ok in enumerate(keep_mask.tolist()) if ok]
+                if keep_idxs:
+                    cands_f = [cands[i] for i in keep_idxs]
+                    scores_f = scores[keep_mask]
+                    idxs, ret_log_p = sample_stochastic_retrieval(
+                        scores_f, need, temperature=retrieval_temperature, sample=do_sample,
+                    )
+                    pos_rows += [cands_f[int(i)] for i in idxs.tolist()]
         else:
-            pos_rows += index.nearest(q_blocks, unrelated, need)
+            pos_rows += index.nearest(q_blocks, unrelated, need, min_sim=eff_min_fallback_sim)
     taken = {p['key'] for p in pos_rows}
     neg_rows = pick([p for p in unrelated if p['key'] not in taken], k_neg)
     if chosen is not None:
@@ -703,7 +744,7 @@ def build_live_kb_slots_variational(
         max_log_sigma=eff_max_ls, reduction='mean', dim_reduction='mean', unit_rms_mu=True,
     )
     sims = torch.matmul(k_all, q_blocks.T.unsqueeze(0)).max(dim=-1).values
-    w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, float(temperature)))
+    w_all = F.softplus((sims - float(sim_threshold)) / max(1e-3, eff_sim_temp))
     valid = torch.ones((1, z_all.shape[1]), device=device, dtype=torch.bool)
     return {
         'z_kb': z_all,
