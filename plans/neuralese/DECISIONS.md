@@ -15814,6 +15814,20 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
   - Implemented and tested (`1,141` passed, `24/24` in `test_position_reader.py`) all 5 upgrades in `/home/werg/hindsight-kb@268b9fd`: separate `--stage1-steps`/`--stage2-steps`/`--seesaw-steps`/`--stage1-anchors`, cross-document negative key bank (`--neg-bank-size 256`) + squared hinge threshold margin push-down (`--neg-margin 0.15`), Stage-1 swapped-value control (`--swapped-control-prob 0.25`) + explicit `phase="local-warmup"` held eval gate, Stage-2 `--threshold 0.45` + `--control-every 2` (50% swapped control) + `--empty-call-prob 0.15` + distractor key margin push-down, and batched SQLite authoring (`commit_batch=16`, `--sqlite-synchronous normal`).
   - Built 100% real verified multi-turn Natlang teacher splits on local NVMe (`/home/werg/data/lfm3-rl-dgx-20261029/ops/hindsight-posmem-v2/data/`: `87` sources / `51` linked consumers / `34` unlinked held across `10` balanced program/codebase/multi-hop clusters inside ONE shared `natlang_teacher` scope, `0` held leaks, `0` teacher-think tokens supervised, all `51/51` consumers linked strictly to same-cluster sources against same-format different-cluster distractors) and launched `hindsight-posmem-v2.service` (`--stage1-steps 256 --stage1-anchors 8 --stage2-steps 160 --seesaw-steps 96 --cycles 2 --stride 32 --threshold 0.45 --control-every 2 --query-layer 3`).
 
+## 2026-12-04 18:07 CET — `hindsight-posmem-v2` Forensic Audit, Per-Program Overlay + Compiler Distillation Shipped & Clean Zero-Preamble `hindsight-posmem-v3-clean` Launched
+
+- **Per-Program Micro-KB Overlays + KB-to-Compiler Distillation Shipped (`087c515` in `hindsight-kb`, `4822b6982` + `f10491f5c` on `origin/main`):**
+  - Published unified 4-track recipe (`plans/neuralese/TRAINING_RECIPE_20261204.md`).
+  - Shipped `program_overlay.py` + `compile_program_overlay.py` + overlay-first serving integration in `hindsight-kb` (`feat/program-kb-overlay@087c515`, `42/42` CPU tests green).
+  - Shipped `compiler/kb_distill.py` + `distill_kb_to_compiled_site.py` + opt-in `run_t2.py --kb-teacher-manifest` + 4-engine parity documentation in `docs/ENGINE_PARITY.md` (`4822b6982` on `origin/main`, `68/68` compiler/KB tests + `check-main.sh --quick` green).
+- **1,359 New Real-Data RL Tasks Qualified 100% (`verify.mjs`):**
+  - Materialized and qualified `/home/werg/data/rl-tasks-new-20261204/`: `360/360` `structured_extraction` (`1,500/1,500` wrong rejected, `0` held overlap) and `999/999` `real_repo_tracing` (`3,958/3,958` wrong rejected, `0` held overlap), including `407` strict blind-parent Neuralese bottleneck tasks.
+- **`hindsight-posmem-v2` Complete Run & Forensic Preamble Audit:**
+  - Finished all phases cleanly (`exit 0`, NVMe authoring `24.1s` for `12,221` records — `30×` faster than HDD): `local-warmup` (`+0.893` vs empty, `+0.362` vs swapped), `initial` (`+0.970` / `+0.799`), `optimized-1` (`+0.970` / `+0.889`), `rebuilt-1` (`+0.925` / `+0.811`, `value_mse 5.83 -> 0.83`), `optimized-2` (`+0.928` / `+0.861`), `rebuilt-2` (`+0.907` / `+0.811`, `value_mse 0.349`).
+  - **Forensic audit caught a critical split-builder masking bug:** `msg[2]` (the synthetic host-injected setup preamble `// Provided by the host:` / `// This call's arguments`) had been marked `train=True`, accounting for `79%` of supervised tokens (`6,532/8,285`). Re-evaluating `writer_H.pt` + `position-memory.pt` + `knowledge-2.sqlite` strictly on the `1,753` real model-generated assistant tokens (`held_clean_no_preamble.jsonl`) gave `empty=0.4331`, `swapped=0.4303`, `real=0.4345` (`empty-real=-0.0014`, `swapped-real=-0.0042`) because training spent `~79%` of its capacity on the host preamble.
+- **Launched Clean Zero-Preamble `hindsight-posmem-v3-clean` on DGX NVMe (`hindsight-kb@087c515`):**
+  - Rebuilt strictly zero-preamble splits (`/home/werg/data/lfm3-rl-dgx-20261029/ops/hindsight-posmem-v3-clean/data/`: `165` sources / `78` linked consumers / `62` unlinked held across `15` clusters — `12` verified Natlang teacher clusters + `3` broad non-Natlang agentic SWE/tool-use clusters in one shared `shared_agentic` scope, `0` host preambles marked `train=True`, `0` teacher `<think>` supervised, `0` held-v3 leaks, `>= 120` chars real model-generated target per trajectory).
+  - Launched `hindsight-posmem-v3-clean.service` (`--budget-gb 58 --stage1-steps 256 --stage1-anchors 8 --stage2-steps 200 --seesaw-steps 128 --cycles 2 --stride 32 --threshold 0.45 --control-every 2 --query-layer 3`) to get the clean, uncontaminated measurement of real model-action cross-task + broad agentic KB learning.
 
 
 
@@ -15821,3 +15835,15 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
 
 
 
+
+
+
+## 2026-12-04 — Position-memory controls and compiler release review
+
+Continue position-memory v2 on its original training settings. Its 87 source, 51 consumer and 34 held trajectories have pairwise-disjoint declared lineage. The original source rotation pairs 77 of 87 sources with another positive for at least one of the same training calls. Preserve that comparison. Also evaluate the final export with values from separate connected groups of positive sources. On these files the new mapping covers all 87 sources with 87 distinct donors and zero shared positive calls. The local warm-up score measures forced injection at known anchors.
+
+For the KB-to-compiler experiment, compare candidate and baseline on the same tokens and weights. Verify cross-program drift against logits collected on an independently identified program before training. Treat a missing comparison as unmeasured. Apply the same unambiguous teacher-to-call binding in the standalone trainer and the optional joint compiler training path. These checks run in the trainer and release evaluator before serializing a compiled site.
+
+The Hindsight inline log-probability export is a separate format from Natlang's native teacher manifest and tensor sidecar. A production handoff still needs matched native execution identity, call graphs, and target alignment. A shared backbone checkpoint digest alone does not establish those properties.
+
+The v13 held result contains one unrun sample. On the 1,023 identifiers completed by both policies, v13 succeeds on 600 (58.65%) and v12-2 on 592 (57.87%). There are 117 switches in favor of v13 and 109 against it, a gain of 0.78 percentage points. The exact two-sided paired McNemar p-value is 0.642 when treating each sample as a pair. Keep the existing policy. The Vision Bridge step-500 result measures CE on 64 examples and exact generation on 16 (6 correct). Its text-invariance check covered three prompts and 36 tokens.
