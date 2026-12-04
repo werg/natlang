@@ -224,6 +224,8 @@ class Sequence:
     tool_grammar: object = None
     tool_grammar_law: dict | None = None
     tool_grammar_prefix: list = field(default_factory=list)
+    # True once prefill detects inline `vision_embeddings`, keeping visual-gated LoRA active strictly for this call.
+    has_vision_embeddings: bool = False
 
 
 def select_search_start(reply_ids, think_close) -> int:
@@ -273,6 +275,20 @@ class Engine:
         self.backbone, self.tokenizer, self.store = backbone, tokenizer, store
         self.shared_model, self.role_tokens = shared_model, role_tokens
         self.vision_bridge = vision_bridge
+        if (
+            self.vision_bridge is not None
+            and (
+                getattr(self.vision_bridge, "visual_lora_rank", 0) > 0
+                or bool(getattr(self.vision_bridge, "_pending_visual_lora_state", None))
+            )
+            and hasattr(self.vision_bridge, "attach_visual_lora")
+            and getattr(self.backbone, "hf", None) is not None
+        ):
+            self.vision_bridge.attach_visual_lora(
+                self.backbone.hf,
+                trainable=False,
+                use_native_linear=True,
+            )
         self.native_state_enabled = True
         self.native_execution_lock = threading.RLock()
         self.checkpoint_sha256 = checkpoint_sha256
@@ -615,6 +631,18 @@ class Engine:
         """Whether an optional vision bridge (`vision/bridge.py`) is loaded to encode inline `image_url` parts."""
         return getattr(self, "vision_bridge", None) is not None
 
+    def _visual_lora_is_active(self) -> bool:
+        bridge = getattr(self, "vision_bridge", None)
+        return bool(bridge is not None and getattr(bridge, "visual_lora_enabled", False))
+
+    def _visual_lora_context(self, active: bool):
+        from contextlib import nullcontext
+
+        bridge = getattr(self, "vision_bridge", None)
+        if bridge is not None and hasattr(bridge, "visual_lora_active"):
+            return bridge.visual_lora_active(bool(active))
+        return nullcontext()
+
     def _encode_image_part(self, image_part):
         """Encode one inline `ParsedImagePart` through the optional `vision_bridge` hook.
 
@@ -782,7 +810,10 @@ class Engine:
         """A fresh prompt prefilled on the prefix cache's block grid, resuming from its longest stored prefix."""
         from ..model.native_adapters import execution_binding
         prefix = self.prefix_cache
-        digests = prefix.digests({'adapters': execution_binding(self), 'identity': self.native_identity}, ids)
+        cache_key = {'adapters': execution_binding(self), 'identity': self.native_identity}
+        if self._visual_lora_is_active():
+            cache_key['visual_lora'] = True
+        digests = prefix.digests(cache_key, ids)
         start, cache, output = 0, None, None
         hit = prefix.lookup(digests)
         if hit is not None:
@@ -1312,83 +1343,92 @@ class Engine:
         if seq.request.privileged_context is not None:
             insert_at, pieces, seq.native_guidance_receipt = self._guidance(seq.request, plan)
             plan = _insert_privileged(plan, insert_at, pieces)
-        for kind, value in plan:
-            if kind == 'insertion_point':
-                # The renderer chose the cut in plan-token space; the receipt, learner and student form index the
-                # captured own tokens (consume markers and re-encoded import text included).
-                seq.native_guidance_receipt['insert_at'] = seq.native_own_position
-                continue
-            privileged = kind in ('privileged', 'privileged_state')
-            if kind == 'privileged':
-                kind = 'tokens'
-            elif kind == 'privileged_state':
-                kind = 'native_state'
-            if kind == "tokens":
-                if capture_enabled(seq) and value:
-                    seq.native_rl_prompt.append({"kind": "tokens", "token_ids": list(value),
-                                                 "producing": [False] * len(value),
-                                                 **({'privileged': True} if privileged else {})})
-                seq.native_own_position += len(value)
-                self._native_spec_extend(seq, value)
-                if value:
-                    output = self._native_prefill_forward(value, seq.cache)
-                    seq.cache = output["cache"]
-                    seq.logits = self._native_logits(output["h_final"])
-            elif kind in ("native_state","native_state_constant"):
-                begin = len(seq.native_rl_prompt)
-                self._native_consume(seq, value['id'] if isinstance(value,dict) else value,stop_gradient=kind=='native_state_constant',
-                    source_occurrence=value.get('source_occurrence') if isinstance(value,dict) else None)
-                if privileged and capture_enabled(seq):
-                    for segment in seq.native_rl_prompt[begin:]:
-                        segment['privileged'] = True
-            elif kind == "image":
-                encoded = self._encode_image_part(value)
-                if isinstance(encoded, str):
-                    self._native_consume(seq, encoded, stop_gradient=True)
-                elif isinstance(encoded, dict) and isinstance(encoded.get("id"), str):
-                    self._native_consume(seq, encoded["id"], stop_gradient=True)
-                elif isinstance(encoded, dict) and encoded.get("kind") == "vision_embeddings":
-                    self._native_consume_vision_embeddings(seq, encoded, privileged=privileged)
+        encoded_images = {}
+        for idx, (kind, value) in enumerate(plan):
+            if kind == "image":
+                encoded_images[idx] = self._encode_image_part(value)
+        seq.has_vision_embeddings = any(
+            isinstance(enc, dict) and enc.get("kind") == "vision_embeddings"
+            for enc in encoded_images.values()
+        )
+        with self._visual_lora_context(seq.has_vision_embeddings):
+            for idx, (kind, value) in enumerate(plan):
+                if kind == 'insertion_point':
+                    # The renderer chose the cut in plan-token space; the receipt, learner and student form index the
+                    # captured own tokens (consume markers and re-encoded import text included).
+                    seq.native_guidance_receipt['insert_at'] = seq.native_own_position
+                    continue
+                privileged = kind in ('privileged', 'privileged_state')
+                if kind == 'privileged':
+                    kind = 'tokens'
+                elif kind == 'privileged_state':
+                    kind = 'native_state'
+                if kind == "tokens":
+                    if capture_enabled(seq) and value:
+                        seq.native_rl_prompt.append({"kind": "tokens", "token_ids": list(value),
+                                                     "producing": [False] * len(value),
+                                                     **({'privileged': True} if privileged else {})})
+                    seq.native_own_position += len(value)
+                    self._native_spec_extend(seq, value)
+                    if value:
+                        output = self._native_prefill_forward(value, seq.cache)
+                        seq.cache = output["cache"]
+                        seq.logits = self._native_logits(output["h_final"])
+                elif kind in ("native_state","native_state_constant"):
+                    begin = len(seq.native_rl_prompt)
+                    self._native_consume(seq, value['id'] if isinstance(value,dict) else value,stop_gradient=kind=='native_state_constant',
+                        source_occurrence=value.get('source_occurrence') if isinstance(value,dict) else None)
+                    if privileged and capture_enabled(seq):
+                        for segment in seq.native_rl_prompt[begin:]:
+                            segment['privileged'] = True
+                elif kind == "image":
+                    encoded = encoded_images[idx]
+                    if isinstance(encoded, str):
+                        self._native_consume(seq, encoded, stop_gradient=True)
+                    elif isinstance(encoded, dict) and isinstance(encoded.get("id"), str):
+                        self._native_consume(seq, encoded["id"], stop_gradient=True)
+                    elif isinstance(encoded, dict) and encoded.get("kind") == "vision_embeddings":
+                        self._native_consume_vision_embeddings(seq, encoded, privileged=privileged)
+                    else:
+                        raise RequestError(
+                            "native-images-unavailable",
+                            "vision_bridge.encode_image returned an unsupported payload; expected vision_embeddings or native state id",
+                            status=501,
+                        )
                 else:
-                    raise RequestError(
-                        "native-images-unavailable",
-                        "vision_bridge.encode_image returned an unsupported payload; expected vision_embeddings or native state id",
-                        status=501,
-                    )
-            else:
-                raise ValueError(f"unsupported native prompt segment {kind!r}")
-        if seq.cache is None or seq.logits is None:
-            raise RequestError("empty-prompt", "native serving needs at least one prompt token")
-        seq.prompt_positions = seq.cache.lengths[0]
-        if seq.prompt_positions >= self.context:
-            raise RequestError("context-length", f"prompt uses {seq.prompt_positions} positions, context is {self.context}")
-        if seq.request.forced_message is None and seq.request.max_tokens > self.context - seq.prompt_positions:
-            # The completion allowance never exceeds what the context leaves after the prompt (the SGLang actor does the
-            # same); the reply then ends with finish_reason "length" instead of decoding past the context window.
-            seq.request = dataclass_replace(seq.request, max_tokens=self.context - seq.prompt_positions)
-        self._tool_grammar_begin(seq, template_prefix)
-        if template_prefix is not None:
-            needed = len(template_prefix) + (1 if seq.request.template.get('value') == 'write' else 0)
-            if seq.prompt_positions + seq.generated_positions + needed >= self.context:
-                raise RequestError('context-length', 'templated native reply prefix exceeds remaining context')
-            for token in template_prefix:
-                output = self._native_forward([token], seq.cache)
-                seq.cache, seq.logits = output['cache'], self._native_logits(output['h_final'])
-                seq.items.append(token)
-                seq.native_item_positions.append(seq.native_own_position)
-                seq.generated_positions += 1
-                self._native_record_input(seq, token, producing=False)
-            if seq.request.template.get('value') == 'write':
-                seq.native_write_start_own = seq.native_own_position
-                seq.native_write_open_sample = None
-                opened = self._native_forward([self.role_tokens.produce_open], seq.cache)
-                seq.cache, seq.logits = opened['cache'], self._native_logits(opened['h_final'])
-                seq.generated_positions += 1
-                seq.native_capture_open = True
-                seq.native_capture_chunks = []
-                seq.native_capture_ids = []
-                seq.native_template_suffix = template_suffix
-                self._native_record_input(seq, self.role_tokens.produce_open, producing=False)
+                    raise ValueError(f"unsupported native prompt segment {kind!r}")
+            if seq.cache is None or seq.logits is None:
+                raise RequestError("empty-prompt", "native serving needs at least one prompt token")
+            seq.prompt_positions = seq.cache.lengths[0]
+            if seq.prompt_positions >= self.context:
+                raise RequestError("context-length", f"prompt uses {seq.prompt_positions} positions, context is {self.context}")
+            if seq.request.forced_message is None and seq.request.max_tokens > self.context - seq.prompt_positions:
+                # The completion allowance never exceeds what the context leaves after the prompt (the SGLang actor does the
+                # same); the reply then ends with finish_reason "length" instead of decoding past the context window.
+                seq.request = dataclass_replace(seq.request, max_tokens=self.context - seq.prompt_positions)
+            self._tool_grammar_begin(seq, template_prefix)
+            if template_prefix is not None:
+                needed = len(template_prefix) + (1 if seq.request.template.get('value') == 'write' else 0)
+                if seq.prompt_positions + seq.generated_positions + needed >= self.context:
+                    raise RequestError('context-length', 'templated native reply prefix exceeds remaining context')
+                for token in template_prefix:
+                    output = self._native_forward([token], seq.cache)
+                    seq.cache, seq.logits = output['cache'], self._native_logits(output['h_final'])
+                    seq.items.append(token)
+                    seq.native_item_positions.append(seq.native_own_position)
+                    seq.generated_positions += 1
+                    self._native_record_input(seq, token, producing=False)
+                if seq.request.template.get('value') == 'write':
+                    seq.native_write_start_own = seq.native_own_position
+                    seq.native_write_open_sample = None
+                    opened = self._native_forward([self.role_tokens.produce_open], seq.cache)
+                    seq.cache, seq.logits = opened['cache'], self._native_logits(opened['h_final'])
+                    seq.generated_positions += 1
+                    seq.native_capture_open = True
+                    seq.native_capture_chunks = []
+                    seq.native_capture_ids = []
+                    seq.native_template_suffix = template_suffix
+                    self._native_record_input(seq, self.role_tokens.produce_open, producing=False)
         if seq.request.guidance is not None:
             from .native_guidance import initialize
             initialize(self, seq)
@@ -2098,19 +2138,23 @@ class Engine:
         return output['logits'] if 'logits' in output else self._native_logits(output['h_final'])
 
     def _native_round(self, sequences):
-        # Exact adapter declarations define disjoint model executions. An absent
-        # declaration inherits defaults; an explicit empty one does not.
+        # Exact adapter declarations and visual-presence mode define disjoint model executions so
+        # text-only sequences never batch with or observe visual-gated LoRA.
         from ..common.hashing import canonical_json_sha256_hex
         groups = {}
         for seq in sequences:
             try:
-                key = canonical_json_sha256_hex(seq.request.adapters)
+                key = (canonical_json_sha256_hex(seq.request.adapters), bool(seq.has_vision_embeddings))
                 groups.setdefault(key, []).append(seq)
             except Exception as error:
                 self._fail(seq, error)
-        for group in groups.values():
+        for (_, visual_active), group in groups.items():
             try:
-                self._native_run(lambda: self._native_round_group(group), group[0].request.adapters)
+                def run_group(group=group, visual_active=visual_active):
+                    with self._visual_lora_context(visual_active):
+                        return self._native_round_group(group)
+
+                self._native_run(run_group, group[0].request.adapters)
             except Exception as error:
                 for seq in group:
                     if not seq.future.done(): self._native_protocol_fail(seq, error)
@@ -2165,14 +2209,15 @@ class Engine:
     def _native_round_impl(self, sequences):
         """Independent cached reference for the same single-token state machine."""
         for seq in sequences:
-            step = self._native_sequence_step(seq)
-            try:
-                ids, cache, producing = next(step)
-                step.send(self._native_forward(ids, cache, producing=producing))
-            except StopIteration:
-                pass
-            finally:
-                step.close()
+            with self._visual_lora_context(bool(seq.has_vision_embeddings)):
+                step = self._native_sequence_step(seq)
+                try:
+                    ids, cache, producing = next(step)
+                    step.send(self._native_forward(ids, cache, producing=producing))
+                except StopIteration:
+                    pass
+                finally:
+                    step.close()
 
     def _native_sequence_step(self, seq):
         """Preserve per-request sampling, protocol, forced turns and capture."""

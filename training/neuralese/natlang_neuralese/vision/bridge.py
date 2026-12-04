@@ -1,18 +1,21 @@
-"""Projector-only Vision Bridge attaching LFM3-VL-2B's vision encoder onto frozen LFM3-1.7B backbones.
+"""Vision Bridge attaching LFM3-VL-2B's vision encoder onto frozen LFM3-1.7B backbones.
 
 Design guarantees:
 - Zero torchvision dependency: ``smart_resize`` and ``patchify_image`` are pure PyTorch, matching
   ``Lfm3VlImageProcessor`` (patch=16, merge=2, temporal=2, mean=std=0.5, rescale=1/255).
-- Zero text-only regression: when ``pixel_values is None``, ``splice_image_embeddings`` returns
-  ``inputs_embeds`` unchanged (identity) and ``Lfm3WithVisionBridge`` executes the frozen language
-  backbone unmodified (bit-exact ``max_diff == 0.0``).
+- Zero text-only regression: when ``pixel_values is None`` (or no vision embeddings are consumed),
+  ``splice_image_embeddings`` returns ``inputs_embeds`` unchanged (identity) and any attached
+  visual-presence-gated LoRA adapters are strictly bypassed with zero extra arithmetic, so the frozen
+  language backbone produces bit-exact text logits (``max_diff == 0.0``).
 - Vision special tokens (125009, 125010, 125029, 125030) sit strictly below Natlang's Neuralese
   row block (``FIRST_UNUSED_ROW = 125033``).
-- Lightweight ``vision-bridge.pt`` (~50 MB in BF16) stores projector weights (plus optional unfrozen
-  vision layers) with ``common.code_provenance`` commit/dirty metadata and ``target_policy_sha256``.
+- Lightweight ``vision-bridge.pt`` stores projector weights plus optional visual-gated LoRA weights
+  and optional unfrozen vision layers with ``common.code_provenance`` commit/dirty metadata and
+  ``target_policy_sha256``.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import math
@@ -56,6 +59,23 @@ DEFAULT_MAX_PIXELS = 16_777_216
 VISION_BRIDGE_SCHEMA = "natlang.vision-bridge/1"
 VISION_PREFIX = "model.vision_tower."
 PROJECTOR_PREFIX = "model.multi_modal_projector."
+
+# Canonical 9 LFM3 linear projection targets (verified against third_party/lfm3/modeling_lfm3.py & tune/targets.py):
+# - Attention: self_attn.{q_proj, k_proj, v_proj, o_proj} (16-head gate_proj excluded by default)
+# - Short-conv: conv.{in_proj, out_proj}
+# - MLP: feed_forward.{w1, w2, w3}
+DEFAULT_VISUAL_LORA_TARGETS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj",
+    "out_proj",
+    "w1",
+    "w2",
+    "w3",
+)
+DEFAULT_VISUAL_LORA_ALPHA = 64.0
 
 _SYSTEM_DIST_PACKAGES = (
     "/usr/lib/python3/dist-packages",
@@ -472,8 +492,137 @@ def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
         raise
 
 
+def parse_visual_lora_targets(targets: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize visual-LoRA target names from CLI string or sequence into an ordered unique tuple."""
+    if targets is None:
+        return DEFAULT_VISUAL_LORA_TARGETS
+    if isinstance(targets, str):
+        raw = [part.strip() for part in targets.split(",")]
+    else:
+        raw = [str(part).strip() for part in targets]
+    cleaned = tuple(dict.fromkeys(part for part in raw if part))
+    if not cleaned:
+        raise ValueError("visual_lora_targets must contain at least one target module name")
+    return cleaned
+
+
+def _module_matches_target(module_name: str, targets: Sequence[str]) -> bool:
+    for pat in targets:
+        if module_name == pat or module_name.endswith("." + pat):
+            return True
+    return False
+
+
+def _sanitize_lora_key(module_name: str) -> str:
+    # nn.ModuleDict forbids '.' in keys; escape '_' first so mapping is strictly injective.
+    return module_name.replace("_", "_u").replace(".", "__")
+
+
+class _VisualLoRAGate:
+    """Mutable visual-presence gate shared between an ``Lfm3VisionBridge`` and wrapped linear layers."""
+
+    __slots__ = ("active",)
+
+    def __init__(self, active: bool = False) -> None:
+        self.active = bool(active)
+
+
+class VisualLoRAAdapter(nn.Module):
+    """Lightweight pure-PyTorch LoRA residual owned by ``Lfm3VisionBridge`` (FP32 master precision)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int,
+        alpha: float = DEFAULT_VISUAL_LORA_ALPHA,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        if int(rank) <= 0:
+            raise ValueError(f"visual LoRA rank must be positive, got {rank}")
+        if float(alpha) <= 0.0:
+            raise ValueError(f"visual LoRA alpha must be positive, got {alpha}")
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.rank = int(rank)
+        self.alpha = float(alpha)
+        self.scaling = self.alpha / float(self.rank)
+        self.lora_A = nn.Parameter(torch.empty((self.rank, self.in_features), device=device, dtype=dtype))
+        self.lora_B = nn.Parameter(torch.zeros((self.out_features, self.rank), device=device, dtype=dtype))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if torch.is_autocast_enabled(x.device.type):
+            low = F.linear(x, self.lora_A)
+            return F.linear(low, self.lora_B) * self.scaling
+        w_dtype = self.lora_A.dtype
+        x_in = x if x.dtype == w_dtype else x.to(dtype=w_dtype)
+        low = F.linear(x_in, self.lora_A)
+        b_w = self.lora_B if self.lora_B.dtype == w_dtype else self.lora_B.to(dtype=w_dtype)
+        return F.linear(low, b_w) * self.scaling
+
+
+class VisualGatedLoRALinear(nn.Linear):
+    """Wrap a frozen ``nn.Linear`` so text-only calls execute ``base(x)`` with ZERO extra arithmetic.
+
+    Subclasses ``nn.Linear`` (for compatibility with ``FactoredLoRALinear`` / ``isinstance(..., nn.Linear)``)
+    while keeping ``type(self) is not nn.Linear`` so ``SharedStateModel._linear`` dispatches through
+    ``self.forward``. Neither ``base`` nor ``_adapter`` is registered as a child submodule, and
+    ``weight``/``bias`` alias the original parameter objects, leaving ``language_model.named_parameters()``
+    and ``language_model.state_dict()`` 100% unchanged and frozen.
+    """
+
+    def __init__(
+        self,
+        base: nn.Linear,
+        adapter: VisualLoRAAdapter,
+        gate: _VisualLoRAGate,
+        *,
+        use_native_linear: bool = False,
+    ) -> None:
+        nn.Module.__init__(self)
+        object.__setattr__(self, "base", base)
+        object.__setattr__(self, "_adapter", adapter)
+        object.__setattr__(self, "_gate", gate)
+        object.__setattr__(self, "_use_native_linear", bool(use_native_linear))
+        self.in_features = base.in_features
+        self.out_features = base.out_features
+        self.register_parameter("weight", base.weight)
+        self.register_parameter("bias", base.bias)
+
+    def _base_forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._use_native_linear and not hasattr(self.base, "_native_shared_source_forward"):
+            from ..model.shared_state import _linear
+
+            return _linear(self.base, x)
+        return self.base(x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self._gate.active:
+            return self._base_forward(x)
+        base_out = self._base_forward(x)
+        delta = self._adapter(x)
+        return base_out + (delta if delta.dtype == base_out.dtype else delta.to(dtype=base_out.dtype))
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, visual_lora_rank={self._adapter.rank}"
+        )
+
+
+def _set_submodule(root: nn.Module, path: str, module: nn.Module) -> None:
+    parent_name, _, child_name = path.rpartition(".")
+    parent = root.get_submodule(parent_name) if parent_name else root
+    parent._modules[child_name] = module
+
+
 class Lfm3VisionBridge(nn.Module):
-    """Attachable LFM3-VL vision encoder (164M) + multimodal projector (25M) bridge."""
+    """Attachable LFM3-VL vision encoder (164M) + multimodal projector (25M) + optional visual-gated LoRA."""
 
     def __init__(
         self,
@@ -485,8 +634,15 @@ class Lfm3VisionBridge(nn.Module):
         trainable_mode: str = "projector_only",
         train_vision_top_layers: int = 0,
         projector_dtype: torch.dtype = torch.float32,
+        visual_lora_rank: int = 0,
+        visual_lora_alpha: float = DEFAULT_VISUAL_LORA_ALPHA,
+        visual_lora_targets: str | Sequence[str] | None = None,
     ) -> None:
         super().__init__()
+        if int(visual_lora_rank) < 0:
+            raise ValueError(f"visual_lora_rank must be >= 0, got {visual_lora_rank}")
+        if float(visual_lora_alpha) <= 0.0:
+            raise ValueError(f"visual_lora_alpha must be > 0, got {visual_lora_alpha}")
         self.vision_tower = vision_tower
         self.multi_modal_projector = multi_modal_projector
         self.config = config
@@ -505,6 +661,15 @@ class Lfm3VisionBridge(nn.Module):
         self.text_hidden_size = int(
             getattr(text_cfg, "hidden_size", getattr(multi_modal_projector.linear_2, "out_features", 2048))
         )
+        self.visual_lora_rank = int(visual_lora_rank)
+        self.visual_lora_alpha = float(visual_lora_alpha)
+        self.visual_lora_targets: tuple[str, ...] = parse_visual_lora_targets(visual_lora_targets)
+        self.visual_lora_adapters: nn.ModuleDict = nn.ModuleDict()
+        self._visual_lora_module_to_key: dict[str, str] = {}
+        self._visual_lora_key_to_module: dict[str, str] = {}
+        self._visual_lora_gate = _VisualLoRAGate(active=False)
+        self._pending_visual_lora_state: dict[str, torch.Tensor] | None = None
+        self._trainable_dtype: torch.dtype = projector_dtype
         self.trainable_mode = "frozen"
         self.train_vision_top_layers = 0
         self.configure_trainable(
@@ -512,6 +677,18 @@ class Lfm3VisionBridge(nn.Module):
             train_vision_top_layers=train_vision_top_layers,
             trainable_dtype=projector_dtype,
         )
+
+    def _refresh_trainable_mode_label(self) -> None:
+        if self.trainable_mode == "frozen":
+            return
+        has_vlora = self.visual_lora_rank > 0 and any(
+            p.requires_grad for p in self.visual_lora_adapters.parameters()
+        )
+        if self.train_vision_top_layers > 0:
+            base = f"projector_and_vision_top_{self.train_vision_top_layers}"
+        else:
+            base = "projector_only"
+        self.trainable_mode = f"{base}_visual_lora_r{self.visual_lora_rank}" if has_vlora else base
 
     def configure_trainable(
         self,
@@ -523,6 +700,7 @@ class Lfm3VisionBridge(nn.Module):
         """Freeze vision tower by default; keep trainable parameters in FP32 master precision."""
         if train_vision_top_layers < 0:
             raise ValueError(f"train_vision_top_layers must be >= 0, got {train_vision_top_layers}")
+        self._trainable_dtype = trainable_dtype
         for param in self.vision_tower.parameters():
             param.requires_grad_(False)
         self.vision_tower.eval()
@@ -531,6 +709,9 @@ class Lfm3VisionBridge(nn.Module):
             for param in self.multi_modal_projector.parameters():
                 param.requires_grad_(False)
             self.multi_modal_projector.eval()
+            for param in self.visual_lora_adapters.parameters():
+                param.requires_grad_(False)
+            self.visual_lora_adapters.eval()
             self.trainable_mode = "frozen"
             self.train_vision_top_layers = 0
             return
@@ -544,6 +725,12 @@ class Lfm3VisionBridge(nn.Module):
         for param in self.multi_modal_projector.parameters():
             param.requires_grad_(True)
         self.multi_modal_projector.train()
+
+        if len(self.visual_lora_adapters) > 0:
+            self.visual_lora_adapters.to(dtype=trainable_dtype)
+            for param in self.visual_lora_adapters.parameters():
+                param.requires_grad_(True)
+            self.visual_lora_adapters.train()
 
         if train_vision_top_layers > 0:
             layers = getattr(self.vision_tower, "layers", None)
@@ -562,13 +749,247 @@ class Lfm3VisionBridge(nn.Module):
         else:
             self.trainable_mode = "projector_only"
             self.train_vision_top_layers = 0
+        self._refresh_trainable_mode_label()
 
     @property
     def vision_tower_frozen(self) -> bool:
         return not any(p.requires_grad for p in self.vision_tower.parameters())
 
+    @property
+    def has_visual_lora(self) -> bool:
+        return self.visual_lora_rank > 0 and (
+            len(self.visual_lora_adapters) > 0 or bool(self._pending_visual_lora_state)
+        )
+
+    @property
+    def visual_lora_enabled(self) -> bool:
+        return bool(self._visual_lora_gate.active)
+
+    @contextmanager
+    def visual_lora_active(self, active: bool = True):
+        """Strictly gate visual LoRA on/off; restores previous state in ``finally``."""
+        prev = self._visual_lora_gate.active
+        self._visual_lora_gate.active = bool(active) and self.has_visual_lora
+        try:
+            yield
+        finally:
+            self._visual_lora_gate.active = prev
+
+    def visual_lora_config(self) -> dict[str, Any]:
+        if self._visual_lora_module_to_key:
+            modules = sorted(self._visual_lora_module_to_key.keys())
+        elif self._pending_visual_lora_state:
+            modules = sorted({k.rsplit(".", 1)[0] for k in self._pending_visual_lora_state})
+        else:
+            modules = []
+        return {
+            "rank": int(self.visual_lora_rank),
+            "alpha": float(self.visual_lora_alpha),
+            "targets": list(self.visual_lora_targets),
+            "modules": modules,
+        }
+
+    def visual_lora_state_dict(self, save_dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
+        """Return canonical ``{module_path.lora_A, module_path.lora_B}`` detached CPU clones."""
+        if len(self.visual_lora_adapters) > 0:
+            out: dict[str, torch.Tensor] = {}
+            for mod_name in sorted(self._visual_lora_module_to_key.keys()):
+                adapter: VisualLoRAAdapter = self.visual_lora_adapters[self._visual_lora_module_to_key[mod_name]]
+                a_t = adapter.lora_A.detach().cpu()
+                b_t = adapter.lora_B.detach().cpu()
+                if save_dtype is not None:
+                    a_t = a_t.to(dtype=save_dtype)
+                    b_t = b_t.to(dtype=save_dtype)
+                out[f"{mod_name}.lora_A"] = a_t.clone()
+                out[f"{mod_name}.lora_B"] = b_t.clone()
+            return out
+        if self._pending_visual_lora_state:
+            return {
+                k: (
+                    v.detach().cpu().to(dtype=save_dtype).clone()
+                    if save_dtype is not None
+                    else v.detach().cpu().clone()
+                )
+                for k, v in sorted(self._pending_visual_lora_state.items())
+            }
+        return {}
+
+    def load_visual_lora_state_dict(
+        self,
+        state: dict[str, torch.Tensor],
+        *,
+        alpha: float | None = None,
+        strict: bool = True,
+    ) -> None:
+        """Copy visual LoRA tensors into attached adapters preserving device & master dtype."""
+        if not state:
+            return
+        if len(self.visual_lora_adapters) == 0:
+            self._pending_visual_lora_state = {k: v.detach().cpu() for k, v in state.items()}
+            if alpha is not None:
+                self.visual_lora_alpha = float(alpha)
+            return
+        expected_keys = {
+            f"{mod}.{suffix}"
+            for mod in self._visual_lora_module_to_key
+            for suffix in ("lora_A", "lora_B")
+        }
+        actual_keys = set(state.keys())
+        if strict and expected_keys != actual_keys:
+            missing = sorted(expected_keys - actual_keys)
+            unexpected = sorted(actual_keys - expected_keys)
+            raise ValueError(f"visual_lora_state key mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+        with torch.no_grad():
+            for mod_name, safe_key in self._visual_lora_module_to_key.items():
+                adapter: VisualLoRAAdapter = self.visual_lora_adapters[safe_key]
+                a_key = f"{mod_name}.lora_A"
+                b_key = f"{mod_name}.lora_B"
+                if a_key in state:
+                    src_a = state[a_key]
+                    if tuple(src_a.shape) != tuple(adapter.lora_A.shape):
+                        raise ValueError(
+                            f"visual_lora_state shape mismatch for {a_key}: got {tuple(src_a.shape)}, "
+                            f"expected {tuple(adapter.lora_A.shape)}"
+                        )
+                    adapter.lora_A.copy_(src_a.to(device=adapter.lora_A.device, dtype=adapter.lora_A.dtype))
+                if b_key in state:
+                    src_b = state[b_key]
+                    if tuple(src_b.shape) != tuple(adapter.lora_B.shape):
+                        raise ValueError(
+                            f"visual_lora_state shape mismatch for {b_key}: got {tuple(src_b.shape)}, "
+                            f"expected {tuple(adapter.lora_B.shape)}"
+                        )
+                    adapter.lora_B.copy_(src_b.to(device=adapter.lora_B.device, dtype=adapter.lora_B.dtype))
+                if alpha is not None:
+                    adapter.alpha = float(alpha)
+                    adapter.scaling = adapter.alpha / float(adapter.rank)
+        if alpha is not None:
+            self.visual_lora_alpha = float(alpha)
+
+    def attach_visual_lora(
+        self,
+        language_model: nn.Module,
+        *,
+        rank: int | None = None,
+        alpha: float | None = None,
+        targets: str | Sequence[str] | None = None,
+        dtype: torch.dtype | None = None,
+        trainable: bool | None = None,
+        use_native_linear: bool = False,
+    ) -> list[str]:
+        """Wrap targeted ``nn.Linear`` modules on ``language_model`` with ``VisualGatedLoRALinear``.
+
+        Idempotent on re-attachment and safe when one ``Lfm3VisionBridge`` is shared across multiple
+        language-model instances of identical architecture. Keeps ``language_model`` parameters 100% frozen.
+        """
+        eff_rank = self.visual_lora_rank if rank is None else int(rank)
+        if eff_rank < 0:
+            raise ValueError(f"visual_lora_rank must be >= 0, got {eff_rank}")
+        if eff_rank == 0 and not self._pending_visual_lora_state:
+            return []
+        eff_alpha = self.visual_lora_alpha if alpha is None else float(alpha)
+        eff_targets = self.visual_lora_targets if targets is None else parse_visual_lora_targets(targets)
+        eff_dtype = self._trainable_dtype if dtype is None else dtype
+        eff_trainable = (self.trainable_mode != "frozen") if trainable is None else bool(trainable)
+
+        self.visual_lora_rank = eff_rank
+        self.visual_lora_alpha = eff_alpha
+        self.visual_lora_targets = eff_targets
+
+        pending = self._pending_visual_lora_state
+        explicit_modules: list[str] | None = None
+        if pending:
+            explicit_modules = sorted({k.rsplit(".", 1)[0] for k in pending})
+        elif self._visual_lora_module_to_key:
+            explicit_modules = sorted(self._visual_lora_module_to_key.keys())
+
+        matched: list[tuple[str, nn.Linear]] = []
+        for mod_name, mod in list(language_model.named_modules()):
+            if not mod_name:
+                continue
+            raw_linear = mod.base if isinstance(mod, VisualGatedLoRALinear) else mod
+            if not isinstance(raw_linear, nn.Linear):
+                continue
+            if explicit_modules is not None:
+                if mod_name in explicit_modules:
+                    matched.append((mod_name, raw_linear))
+            elif _module_matches_target(mod_name, eff_targets):
+                matched.append((mod_name, raw_linear))
+
+        if explicit_modules is not None:
+            found_names = {name for name, _ in matched}
+            missing = sorted(set(explicit_modules) - found_names)
+            if missing:
+                raise ValueError(
+                    f"visual LoRA modules missing from {type(language_model).__name__}: {missing[:8]}"
+                )
+        elif not matched:
+            raise ValueError(
+                f"visual_lora_targets={list(eff_targets)} matched no nn.Linear modules on {type(language_model).__name__}"
+            )
+
+        attached_names: list[str] = []
+        for mod_name, base_linear in matched:
+            safe_key = _sanitize_lora_key(mod_name)
+            if safe_key in self.visual_lora_adapters:
+                adapter: VisualLoRAAdapter = self.visual_lora_adapters[safe_key]
+                if adapter.in_features != base_linear.in_features or adapter.out_features != base_linear.out_features:
+                    raise ValueError(
+                        f"visual LoRA shape mismatch on {mod_name}: adapter=({adapter.in_features}, {adapter.out_features}) "
+                        f"vs linear=({base_linear.in_features}, {base_linear.out_features})"
+                    )
+            else:
+                adapter = VisualLoRAAdapter(
+                    base_linear.in_features,
+                    base_linear.out_features,
+                    rank=eff_rank,
+                    alpha=eff_alpha,
+                    device=base_linear.weight.device,
+                    dtype=eff_dtype,
+                )
+                self.visual_lora_adapters[safe_key] = adapter
+                self._visual_lora_module_to_key[mod_name] = safe_key
+                self._visual_lora_key_to_module[safe_key] = mod_name
+            adapter.requires_grad_(eff_trainable)
+            adapter.train(eff_trainable)
+            wrapper = VisualGatedLoRALinear(
+                base_linear,
+                adapter,
+                self._visual_lora_gate,
+                use_native_linear=use_native_linear,
+            )
+            _set_submodule(language_model, mod_name, wrapper)
+            attached_names.append(mod_name)
+
+        if pending:
+            self.load_visual_lora_state_dict(pending, alpha=eff_alpha, strict=True)
+            self._pending_visual_lora_state = None
+            for adapter in self.visual_lora_adapters.values():
+                adapter.requires_grad_(eff_trainable)
+                adapter.train(eff_trainable)
+
+        self._refresh_trainable_mode_label()
+        return attached_names
+
+    @staticmethod
+    def detach_visual_lora(language_model: nn.Module) -> list[str]:
+        """Restore every ``VisualGatedLoRALinear`` on ``language_model`` back to its unwrapped ``nn.Linear``."""
+        restored: list[str] = []
+        for mod_name, mod in list(language_model.named_modules()):
+            if isinstance(mod, VisualGatedLoRALinear):
+                _set_submodule(language_model, mod_name, mod.base)
+                restored.append(mod_name)
+        return restored
+
     def trainable_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
+
+    def visual_lora_trainable_parameters(self) -> list[nn.Parameter]:
+        return [p for p in self.visual_lora_adapters.parameters() if p.requires_grad]
+
+    def projector_and_vision_trainable_parameters(self) -> list[nn.Parameter]:
+        vlora_ids = {id(p) for p in self.visual_lora_adapters.parameters()}
+        return [p for p in self.parameters() if p.requires_grad and id(p) not in vlora_ids]
 
     @classmethod
     def from_vl_pretrained(
@@ -581,6 +1002,9 @@ class Lfm3VisionBridge(nn.Module):
         projector_dtype: torch.dtype = torch.float32,
         trainable_mode: str = "projector_only",
         train_vision_top_layers: int = 0,
+        visual_lora_rank: int = 0,
+        visual_lora_alpha: float = DEFAULT_VISUAL_LORA_ALPHA,
+        visual_lora_targets: str | Sequence[str] | None = None,
         expected_policy_sha256: str | None = None,
         strict_policy_sha: bool = False,
     ) -> "Lfm3VisionBridge":
@@ -613,6 +1037,9 @@ class Lfm3VisionBridge(nn.Module):
             trainable_mode=trainable_mode,
             train_vision_top_layers=train_vision_top_layers,
             projector_dtype=projector_dtype,
+            visual_lora_rank=visual_lora_rank,
+            visual_lora_alpha=visual_lora_alpha,
+            visual_lora_targets=visual_lora_targets,
         )
         if bridge_checkpoint is not None:
             bridge.load_checkpoint(
@@ -737,7 +1164,8 @@ class Lfm3VisionBridge(nn.Module):
         save_dtype: torch.dtype = torch.bfloat16,
         extra_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Save a lightweight projector-only ``vision-bridge.pt`` checkpoint with code provenance."""
+        """Save a lightweight ``vision-bridge.pt`` checkpoint (projector + optional visual LoRA) with code provenance."""
+        vlora_state = self.visual_lora_state_dict(save_dtype=save_dtype)
         payload = {
             "schema": VISION_BRIDGE_SCHEMA,
             "code_provenance": code_provenance(),
@@ -757,10 +1185,16 @@ class Lfm3VisionBridge(nn.Module):
                 for k, v in self.multi_modal_projector.state_dict().items()
             },
             "vision_layer_state": self._trainable_vision_state(save_dtype),
+            "visual_lora_config": self.visual_lora_config(),
+            "visual_lora_state": vlora_state,
             "metadata": dict(extra_metadata or {}),
         }
         _atomic_torch_save(payload, Path(path))
-        return {k: v for k, v in payload.items() if k not in ("projector_state", "vision_layer_state")}
+        return {
+            k: v
+            for k, v in payload.items()
+            if k not in ("projector_state", "vision_layer_state", "visual_lora_state")
+        }
 
     def load_checkpoint(
         self,
@@ -769,7 +1203,10 @@ class Lfm3VisionBridge(nn.Module):
         expected_policy_sha256: str | None = None,
         strict_policy_sha: bool = False,
     ) -> dict[str, Any]:
-        """Load a ``vision-bridge.pt`` checkpoint, preserving current parameter dtypes and devices."""
+        """Load a ``vision-bridge.pt`` checkpoint, preserving current parameter dtypes and devices.
+
+        Backward-compatible with existing projector-only checkpoints where ``visual_lora_state`` is absent or empty.
+        """
         payload = torch.load(Path(path), map_location="cpu", weights_only=False)
         if not isinstance(payload, dict) or payload.get("schema") != VISION_BRIDGE_SCHEMA:
             raise ValueError(
@@ -812,7 +1249,37 @@ class Lfm3VisionBridge(nn.Module):
                         raise ValueError(f"unexpected vision_layer_state key {name!r} in {path}")
                     vis_params[name].copy_(tensor.to(device=vis_params[name].device, dtype=vis_params[name].dtype))
 
-        return {k: v for k, v in payload.items() if k not in ("projector_state", "vision_layer_state")}
+        vlora_state = payload.get("visual_lora_state") or {}
+        vlora_cfg = payload.get("visual_lora_config") or {}
+        if vlora_state:
+            if not isinstance(vlora_state, dict):
+                raise ValueError(f"vision-bridge checkpoint {path} has malformed visual_lora_state")
+            inferred_rank = None
+            for k, tensor in vlora_state.items():
+                if k.endswith(".lora_A") and isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+                    inferred_rank = int(tensor.shape[0])
+                    break
+            ckpt_rank = int(vlora_cfg.get("rank") or inferred_rank or 0)
+            if ckpt_rank <= 0:
+                raise ValueError(f"vision-bridge checkpoint {path} has visual_lora_state with invalid rank {ckpt_rank}")
+            ckpt_alpha = float(vlora_cfg.get("alpha", self.visual_lora_alpha))
+            ckpt_targets = vlora_cfg.get("targets")
+            self.visual_lora_rank = ckpt_rank
+            self.visual_lora_alpha = ckpt_alpha
+            if ckpt_targets:
+                self.visual_lora_targets = parse_visual_lora_targets(ckpt_targets)
+            self.load_visual_lora_state_dict(vlora_state, alpha=ckpt_alpha, strict=True)
+        elif len(self.visual_lora_adapters) > 0:
+            # Loading a projector-only checkpoint into a bridge with already-attached visual LoRA resets B to zero.
+            with torch.no_grad():
+                for adapter in self.visual_lora_adapters.values():
+                    adapter.lora_B.zero_()
+
+        return {
+            k: v
+            for k, v in payload.items()
+            if k not in ("projector_state", "vision_layer_state", "visual_lora_state")
+        }
 
 
 def load_language_backbone_frozen(
@@ -868,8 +1335,8 @@ def load_language_backbone_frozen(
 class Lfm3WithVisionBridge(nn.Module):
     """Compose a 100%-frozen LFM3 language backbone with an attachable ``Lfm3VisionBridge``.
 
-    Text-only calls (``pixel_values=None``) bypass the bridge completely so text logits are bit-identical
-    to the unmodified language backbone.
+    Text-only calls (``pixel_values=None``) bypass both image splicing and visual-gated LoRA completely
+    so text logits remain bit-identical (``max_diff == 0.0``) to the unmodified language backbone.
     """
 
     def __init__(self, language_model: nn.Module, vision_bridge: Lfm3VisionBridge) -> None:
@@ -879,6 +1346,13 @@ class Lfm3WithVisionBridge(nn.Module):
         for param in self.language_model.parameters():
             param.requires_grad_(False)
         self.language_model.eval()
+        if self.vision_bridge.visual_lora_rank > 0 or self.vision_bridge._pending_visual_lora_state:
+            self.vision_bridge.attach_visual_lora(
+                self.language_model,
+                dtype=self.vision_bridge._trainable_dtype,
+                trainable=(self.vision_bridge.trainable_mode != "frozen"),
+                use_native_linear=False,
+            )
 
     def train(self, mode: bool = True) -> "Lfm3WithVisionBridge":
         super().train(mode)
@@ -904,16 +1378,17 @@ class Lfm3WithVisionBridge(nn.Module):
         if pixel_values is None:
             if image_grid_thw is not None:
                 raise ValueError("image_grid_thw was provided with pixel_values=None")
-            return self.language_model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                inputs_embeds=inputs_embeds,
-                labels=labels,
-                use_cache=use_cache,
-                **kwargs,
-            )
+            with self.vision_bridge.visual_lora_active(False):
+                return self.language_model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    inputs_embeds=inputs_embeds,
+                    labels=labels,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
 
         if input_ids is None:
             raise ValueError("input_ids must be provided when pixel_values is not None")
@@ -925,15 +1400,16 @@ class Lfm3WithVisionBridge(nn.Module):
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
         )
-        return self.language_model(
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=spliced,
-            labels=labels,
-            use_cache=use_cache,
-            **kwargs,
-        )
+        with self.vision_bridge.visual_lora_active(True):
+            return self.language_model(
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=spliced,
+                labels=labels,
+                use_cache=use_cache,
+                **kwargs,
+            )
 
     @torch.no_grad()
     def generate(
@@ -948,11 +1424,12 @@ class Lfm3WithVisionBridge(nn.Module):
         if pixel_values is None:
             if image_grid_thw is not None:
                 raise ValueError("image_grid_thw was provided with pixel_values=None")
-            return self.language_model.generate(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                **generate_kwargs,
-            )
+            with self.vision_bridge.visual_lora_active(False):
+                return self.language_model.generate(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    **generate_kwargs,
+                )
         inputs_embeds = self.language_model.get_input_embeddings()(input_ids)
         spliced = self.vision_bridge.splice_image_embeddings(
             input_ids=input_ids,
@@ -960,8 +1437,11 @@ class Lfm3WithVisionBridge(nn.Module):
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
         )
-        return self.language_model.generate(
-            inputs_embeds=spliced,
-            attention_mask=attention_mask,
-            **generate_kwargs,
-        )
+        # Keep visual LoRA active across BOTH the visual prefill AND all autoregressive decode steps;
+        # `visual_lora_active` guarantees restoration in its `finally` block.
+        with self.vision_bridge.visual_lora_active(True):
+            return self.language_model.generate(
+                inputs_embeds=spliced,
+                attention_mask=attention_mask,
+                **generate_kwargs,
+            )

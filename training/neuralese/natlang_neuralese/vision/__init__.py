@@ -1,4 +1,4 @@
-"""Projector-only Vision Bridge for attaching LFM3-VL-2B vision onto LFM3-1.7B Natlang checkpoints."""
+"""Vision Bridge (projector + optional visual-presence-gated LoRA) for LFM3-1.7B Natlang checkpoints."""
 from __future__ import annotations
 
 from .bridge import (
@@ -10,6 +10,8 @@ from .bridge import (
     DEFAULT_PATCH_SIZE,
     DEFAULT_RESCALE_FACTOR,
     DEFAULT_TEMPORAL_PATCH_SIZE,
+    DEFAULT_VISUAL_LORA_ALPHA,
+    DEFAULT_VISUAL_LORA_TARGETS,
     DEFAULT_VL_MODEL,
     DEFAULT_VL_REVISION,
     IMAGE_TOKEN_ID,
@@ -19,9 +21,12 @@ from .bridge import (
     VISION_START_TOKEN_ID,
     Lfm3VisionBridge,
     Lfm3WithVisionBridge,
+    VisualGatedLoRALinear,
+    VisualLoRAAdapter,
     count_image_tokens,
     load_image_tensor,
     load_language_backbone_frozen,
+    parse_visual_lora_targets,
     patchify_image,
     preprocess_images,
     resolve_vl_base,
@@ -38,6 +43,8 @@ __all__ = [
     "DEFAULT_PATCH_SIZE",
     "DEFAULT_RESCALE_FACTOR",
     "DEFAULT_TEMPORAL_PATCH_SIZE",
+    "DEFAULT_VISUAL_LORA_ALPHA",
+    "DEFAULT_VISUAL_LORA_TARGETS",
     "DEFAULT_VL_MODEL",
     "DEFAULT_VL_REVISION",
     "IMAGE_TOKEN_ID",
@@ -47,9 +54,12 @@ __all__ = [
     "VISION_START_TOKEN_ID",
     "Lfm3VisionBridge",
     "Lfm3WithVisionBridge",
+    "VisualGatedLoRALinear",
+    "VisualLoRAAdapter",
     "count_image_tokens",
     "load_image_tensor",
     "load_language_backbone_frozen",
+    "parse_visual_lora_targets",
     "patchify_image",
     "preprocess_images",
     "resolve_vl_base",

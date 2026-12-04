@@ -589,3 +589,157 @@ def test_serve_native_checkpoint_vision_bridge_flags_and_sglang_fail_closed(tmp_
     )
     assert proc.returncode == 2
     assert "SGLang multimodal vision bridge forwarding is not yet wired" in proc.stderr
+
+
+def test_engine_visual_gated_lora_strict_multimodal_activation_batched_isolation_and_bit_exact_text(tmp_path):
+    from natlang_neuralese.serve import configure_native_prefix_cache
+    from natlang_neuralese.serve.engine import GenerationRequest, Sequence
+    from natlang_neuralese.serve.native_learning import decide_native
+    from natlang_neuralese.vision import Lfm3VisionBridge, VisualGatedLoRALinear
+    from test_vision_bridge import _TinyProjector, _TinyVisionTower
+
+    # 1. Build a visual-LoRA bridge with large randomized A & B, save to vision-bridge.pt, then load into a fresh
+    #    frozen bridge (matching the exact `serve_native_checkpoint.py` load order before Engine.__init__).
+    proj_only_bridge = _build_tiny_real_vision_bridge(text_hidden=32)
+
+    engine_seed = _build_tiny_lfm3_engine(vision_bridge=None, context=128, prefill_tokens=64)
+    torch.manual_seed(17)
+    patch_dim = 3 * 2 * 16 * 16
+    cfg = SimpleNamespace(
+        image_token_id=8,
+        vision_start_token_id=6,
+        vision_end_token_id=7,
+        video_token_id=9,
+        vision_config=SimpleNamespace(
+            patch_size=16,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            min_pixels=4096,
+            max_pixels=64 * 64,
+        ),
+        text_config=SimpleNamespace(hidden_size=32),
+    )
+    bridge_src = Lfm3VisionBridge(
+        _TinyVisionTower(patch_dim=patch_dim, hidden=16, num_layers=2).to(dtype=torch.float32),
+        _TinyProjector(vision_hidden=16, merge_size=2, proj_hidden=24, text_hidden=32).to(dtype=torch.float32),
+        cfg,
+        base_vl_model="mock/LFM3-VL-tiny",
+        trainable_mode="frozen",
+        projector_dtype=torch.float32,
+        visual_lora_rank=4,
+        visual_lora_alpha=16.0,
+    )
+    # Copy exact projector/vision weights from proj_only_bridge so the ONLY difference is visual LoRA.
+    bridge_src.vision_tower.load_state_dict(proj_only_bridge.vision_tower.state_dict(), strict=True)
+    bridge_src.multi_modal_projector.load_state_dict(proj_only_bridge.multi_modal_projector.state_dict(), strict=True)
+    bridge_src.attach_visual_lora(engine_seed.backbone.hf, trainable=False, use_native_linear=True)
+    torch.manual_seed(123)
+    with torch.no_grad():
+        for adapter in bridge_src.visual_lora_adapters.values():
+            adapter.lora_A.copy_(torch.randn_like(adapter.lora_A) * 2.5)
+            adapter.lora_B.copy_(torch.randn_like(adapter.lora_B) * 2.5)
+
+    ckpt_path = tmp_path / "vision-bridge.pt"
+    bridge_src.save_checkpoint(ckpt_path, target_policy_sha256="1" * 64, step=10, save_dtype=torch.float32)
+
+    bridge_loaded = _build_tiny_real_vision_bridge(text_hidden=32)
+    bridge_loaded.load_checkpoint(ckpt_path, expected_policy_sha256="1" * 64, strict_policy_sha=True)
+    assert bridge_loaded.has_visual_lora is True
+    assert bridge_loaded.visual_lora_rank == 4
+
+    engine_vlora = _build_tiny_lfm3_engine(vision_bridge=bridge_loaded, context=128, prefill_tokens=64)
+    engine_proj = _build_tiny_lfm3_engine(vision_bridge=proj_only_bridge, context=128, prefill_tokens=64)
+    engine_plain = _build_tiny_lfm3_engine(vision_bridge=None, context=128, prefill_tokens=64)
+    configure_native_prefix_cache(engine_vlora, budget_gb=0.05, block=4)
+
+    assert any(isinstance(m, VisualGatedLoRALinear) for m in engine_vlora.backbone.hf.modules())
+    assert bridge_loaded.visual_lora_enabled is False
+
+    img = torch.full((3, 64, 64), 180, dtype=torch.uint8)
+    img[:, :32, :32] = 20
+    img_url = _ppm_data_url(img)
+    text_messages = [{"role": "user", "content": "t15 t16 t17 t18"}]
+    vis_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "t15 t16 "},
+                {"type": "image_url", "image_url": {"url": img_url}},
+                {"type": "text", "text": " t17"},
+            ],
+        }
+    ]
+
+    # 2. Run a multimodal prefill FIRST (with prefix cache enabled), then verify text-only prefill is BIT-EXACT (0.0).
+    seq_vis_vlora = Sequence(
+        GenerationRequest(messages=vis_messages, max_tokens=3, temperature=0.0),
+        Future(),
+        prompt_plan=engine_vlora._prompt_plan(vis_messages, None),
+    )
+    seq_vis_proj = Sequence(
+        GenerationRequest(messages=vis_messages, max_tokens=3, temperature=0.0),
+        Future(),
+        prompt_plan=engine_proj._prompt_plan(vis_messages, None),
+    )
+    with torch.inference_mode():
+        engine_vlora._native_prefill(seq_vis_vlora)
+        engine_proj._native_prefill(seq_vis_proj)
+    assert seq_vis_vlora.has_vision_embeddings is True
+    assert bridge_loaded.visual_lora_enabled is False
+    # Multimodal prefill MUST reflect the non-zero visual LoRA delta.
+    assert (seq_vis_vlora.logits - seq_vis_proj.logits).abs().max().item() > 1e-2
+
+    seq_text_vlora = Sequence(
+        GenerationRequest(messages=text_messages, max_tokens=3, temperature=0.0),
+        Future(),
+        prompt_plan=engine_vlora._prompt_plan(text_messages, None),
+    )
+    seq_text_plain = Sequence(
+        GenerationRequest(messages=text_messages, max_tokens=3, temperature=0.0),
+        Future(),
+        prompt_plan=engine_plain._prompt_plan(text_messages, None),
+    )
+    with torch.inference_mode():
+        engine_vlora._native_prefill(seq_text_vlora)
+        engine_plain._native_prefill(seq_text_plain)
+    assert seq_text_vlora.has_vision_embeddings is False
+    assert torch.equal(seq_text_vlora.logits, seq_text_plain.logits)
+    assert (seq_text_vlora.logits - seq_text_plain.logits).abs().max().item() == 0.0
+
+    # 3. Interleaved decode round (`_native_round`) running BOTH a text-only sequence AND a multimodal sequence
+    #    in the same round: text-only decode stays bit-exact (0.0), multimodal decode uses visual LoRA!
+    with torch.inference_mode():
+        for _ in range(3):
+            engine_vlora._native_round([seq_text_vlora, seq_vis_vlora])
+            engine_plain._native_round([seq_text_plain])
+            engine_proj._native_round([seq_vis_proj])
+            if seq_text_vlora.logits is not None and seq_text_plain.logits is not None:
+                assert torch.equal(seq_text_vlora.logits, seq_text_plain.logits)
+                assert (seq_text_vlora.logits - seq_text_plain.logits).abs().max().item() == 0.0
+    assert bridge_loaded.visual_lora_enabled is False
+    assert seq_text_vlora.items == seq_text_plain.items
+    assert (seq_vis_vlora.logits - seq_vis_proj.logits).abs().max().item() > 1e-2
+
+    # 4. Multi-token decision scoring: text-only is bit-exact (0.0); multimodal activates visual LoRA.
+    multi_options = ["t15 t16", "t17 t18"]
+    dec_text_vlora = decide_native(engine_vlora, {"messages": text_messages, "options": multi_options})
+    dec_text_plain = decide_native(engine_plain, {"messages": text_messages, "options": multi_options})
+    assert dec_text_vlora["log_probs"] == dec_text_plain["log_probs"]
+
+    dec_vis_vlora = decide_native(engine_vlora, {"messages": vis_messages, "options": multi_options})
+    dec_vis_proj = decide_native(engine_proj, {"messages": vis_messages, "options": multi_options})
+    assert dec_vis_vlora["log_probs"] != dec_vis_proj["log_probs"]
+    assert bridge_loaded.visual_lora_enabled is False
+
+    # 5. HTTP `/v1/neuralese/info` reports `vision_bridge.visual_lora_rank == 4`.
+    engine_vlora.start()
+    server, base = _start_server(engine_vlora)
+    try:
+        status, info = _http_json(f"{base}/v1/neuralese/info")
+        assert status == 200
+        assert info["native.images"] is True
+        assert info["vision_bridge"] == {"visual_lora_rank": 4}
+    finally:
+        server.shutdown()
+        server.server_close()
+        engine_vlora.stop()

@@ -302,7 +302,9 @@ def main() -> None:
         'prompt_rendering': args.prompt_rendering,
         **({'compile_site': compile_site_service.health_payload()} if compile_site_service is not None else {}),
         **({'decision_head': {k: v for k, v in decision_head.items() if k != 'labels'}} if decision_head is not None else {}),
-        **({'vision_bridge': str(args.vision_bridge.resolve())} if vision_bridge is not None else {}),
+        **({'vision_bridge': str(args.vision_bridge.resolve()),
+            'vision_bridge_visual_lora_rank': int(getattr(vision_bridge, 'visual_lora_rank', 0))}
+           if vision_bridge is not None else {}),
         'listening': f'http://{server.server_address[0]}:{server.server_address[1]}'}), flush=True)
     try:
         server.serve_forever()

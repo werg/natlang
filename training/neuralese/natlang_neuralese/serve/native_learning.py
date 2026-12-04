@@ -394,7 +394,14 @@ def _score_rendered(engine, item, plan, continuations, bindings, alternatives=No
             by_token = {tok: float(lp) for tok, lp in zip(unique_tokens, logps.tolist())}
         results = [(by_token[int(own[0])], 1) for own in sequences]
     else:
-        results = [_score_from_cache(engine, base_cache, base_logits, own) for own in sequences]
+        from contextlib import nullcontext
+        ctx = (
+            engine._visual_lora_context(sequence.has_vision_embeddings)
+            if hasattr(engine, "_visual_lora_context")
+            else nullcontext()
+        )
+        with ctx:
+            results = [_score_from_cache(engine, base_cache, base_logits, own) for own in sequences]
     return decision_response(item, sequence, continuations, results, alternatives)
 
 

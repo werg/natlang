@@ -1,14 +1,16 @@
-"""Resumable projector-only Vision Bridge alignment trainer (FP32 master weights, BF16 compute).
+"""Resumable Vision Bridge alignment trainer (projector + visual-presence-gated LoRA; FP32 master, BF16 compute).
 
-Aligns ``LFM3-VL-2B``'s 25M multimodal projector onto any frozen ``LFM3-1.7B`` / Natlang ``checkpoint.pt``
-with zero mutation to language weights and bit-exact text-only invariance (``max_text_logit_diff == 0.0``).
+Aligns ``LFM3-VL-2B``'s 25M multimodal projector plus optional visual-presence-gated LoRA adapters
+onto any frozen ``LFM3-1.7B`` / Natlang ``checkpoint.pt`` with zero mutation to base language weights
+and bit-exact text-only invariance (``max_text_logit_diff == 0.0``).
 
 Supports:
 - Cross-entropy alignment on real-image JSONL manifests (``image_path``, ``prompt``, ``answer``).
 - Online KL distillation from frozen unmodified ``LFM3-VL-2B`` (``--teacher-vl-model``).
 - Offline sparse top-K KL distillation (``teacher_topk_ids`` / ``teacher_topk_logprobs`` in manifest or ``.pt`` sidecar).
-- Built-in held-out visual CE & exact-match eval, deterministic synthetic invoice sanity check, and
-  bit-exact text-only logit invariance check (``--eval-every``, ``--eval-only``).
+- Built-in held-out visual CE & exact-match eval, deterministic synthetic invoice sanity check with
+  real-vs-blank visual sensitivity (``real_vs_blank_ce_delta``), and bit-exact text-only logit
+  invariance check (``--eval-every``, ``--eval-only``).
 
 Run via ``python -m natlang_neuralese.vision.align_projector --help``.
 """
@@ -34,6 +36,8 @@ from ..common.jsonio import json_line, read_jsonl, utc_now_iso, write_json_durab
 from .bridge import (
     DEFAULT_MAX_PIXELS,
     DEFAULT_MIN_PIXELS,
+    DEFAULT_VISUAL_LORA_ALPHA,
+    DEFAULT_VISUAL_LORA_TARGETS,
     IMAGE_TOKEN_ID,
     VISION_END_TOKEN_ID,
     VISION_START_TOKEN_ID,
@@ -42,6 +46,7 @@ from .bridge import (
     _atomic_torch_save,
     count_image_tokens,
     load_language_backbone_frozen,
+    parse_visual_lora_targets,
     patchify_image,
     resolve_vl_base,
 )
@@ -379,14 +384,17 @@ def measure_text_invariance(
             ids = [1, 2, 3, 4]
         input_ids = torch.tensor([ids], dtype=torch.long, device=dev)
         with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16_autocast):
-            direct_logits = wrapped.language_model(input_ids=input_ids).logits.float()
+            with wrapped.vision_bridge.visual_lora_active(False):
+                direct_logits = wrapped.language_model(input_ids=input_ids).logits.float()
             bridge_logits = wrapped(input_ids=input_ids, pixel_values=None, image_grid_thw=None).logits.float()
         diff = float((bridge_logits - direct_logits).abs().max().item())
         max_diff = max(max_diff, diff)
         checked_tokens += len(ids)
+    gate_leaked = bool(wrapped.vision_bridge.visual_lora_enabled)
     return {
         "max_text_logit_diff": max_diff,
-        "bit_exact": max_diff == 0.0,
+        "bit_exact": (max_diff == 0.0) and (not gate_leaked),
+        "visual_lora_active_after": gate_leaked,
         "prompts_checked": len(test_prompts),
         "tokens_checked": checked_tokens,
     }
@@ -531,9 +539,11 @@ def evaluate_visual_alignment(
             },
         }
 
-    # (b) Synthetic invoice sanity check
+    # (b) Synthetic invoice sanity check + real-vs-blank visual sensitivity check
     sanity_cases = render_synthetic_invoice_sanity_cases()
     sanity_results = []
+    blank_ce_sum = 0.0
+    blank_tok_sum = 0
     for case in sanity_cases:
         res = _eval_case(
             case["image"],
@@ -542,8 +552,29 @@ def evaluate_visual_alignment(
             case["answers"],
             do_generate=eval_generate,
         )
-        sanity_results.append({"id": case["id"], "target": case["answer"], **res})
+        blank_image = torch.zeros_like(case["image"])
+        blank_res = _eval_case(
+            blank_image,
+            case["prompt"],
+            case["answer"],
+            case["answers"],
+            do_generate=False,
+        )
+        blank_ce_sum += blank_res["ce_loss"] * blank_res["tokens"]
+        blank_tok_sum += blank_res["tokens"]
+        case_delta = blank_res["ce_loss"] - res["ce_loss"]
+        sanity_results.append(
+            {
+                "id": case["id"],
+                "target": case["answer"],
+                **res,
+                "blank_ce_loss": blank_res["ce_loss"],
+                "real_vs_blank_ce_delta": case_delta,
+            }
+        )
     sanity_ce = sum(r["ce_loss"] * r["tokens"] for r in sanity_results) / max(sum(r["tokens"] for r in sanity_results), 1)
+    blank_sanity_ce = blank_ce_sum / max(blank_tok_sum, 1)
+    real_vs_blank_ce_delta = blank_sanity_ce - sanity_ce
     sanity_em = (
         sum(1 for r in sanity_results if r["exact_match"]) / len(sanity_results)
         if all(r["exact_match"] is not None for r in sanity_results)
@@ -562,6 +593,9 @@ def evaluate_visual_alignment(
         "held_visual": held_report,
         "synthetic_invoice_sanity": {
             "visual_ce": sanity_ce,
+            "blank_visual_ce": blank_sanity_ce,
+            "real_vs_blank_ce_delta": real_vs_blank_ce_delta,
+            "visual_delta_ce": real_vs_blank_ce_delta,
             "exact_match": sanity_em,
             "cases": sanity_results,
         },
@@ -582,6 +616,10 @@ class AlignConfig:
     resume: bool = False
     eval_only: bool = False
     train_vision_top_layers: int = 0
+    visual_lora_rank: int = 32
+    visual_lora_alpha: float = DEFAULT_VISUAL_LORA_ALPHA
+    visual_lora_lr: float | None = None
+    visual_lora_targets: tuple[str, ...] = DEFAULT_VISUAL_LORA_TARGETS
     ce_weight: float = 1.0
     kl_weight: float = 0.0
     kl_temperature: float = 1.0
@@ -684,6 +722,8 @@ def _save_trainer_state(
             for k, v in bridge.multi_modal_projector.state_dict().items()
         },
         "vision_layer_fp32_state": bridge._trainable_vision_state(torch.float32),
+        "visual_lora_config": bridge.visual_lora_config(),
+        "visual_lora_fp32_state": bridge.visual_lora_state_dict(save_dtype=torch.float32),
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict(),
         "rng_state": _capture_rng_state(device),
@@ -717,6 +757,20 @@ def _load_trainer_state(
             vis_params = dict(bridge.vision_tower.named_parameters())
             for name, tensor in vis_override.items():
                 vis_params[name].copy_(tensor.to(device=vis_params[name].device, dtype=torch.float32))
+    vlora_override = payload.get("visual_lora_fp32_state") or {}
+    if bridge.has_visual_lora:
+        if not vlora_override:
+            raise ValueError(f"refusing resume: trainer state {path} is missing visual_lora_fp32_state")
+        vlora_cfg = payload.get("visual_lora_config") or {}
+        bridge.load_visual_lora_state_dict(
+            vlora_override,
+            alpha=vlora_cfg.get("alpha"),
+            strict=True,
+        )
+    elif vlora_override:
+        raise ValueError(
+            f"refusing resume: trainer state {path} has visual_lora_fp32_state but bridge has visual_lora_rank=0"
+        )
     optimizer.load_state_dict(payload["optimizer_state"])
     scheduler.load_state_dict(payload["scheduler_state"])
     _restore_rng_state(payload.get("rng_state") or {}, device)
@@ -768,13 +822,16 @@ def run_projector_alignment(
             projector_dtype=torch.float32,
             trainable_mode=trainable_mode,
             train_vision_top_layers=0 if cfg.eval_only else cfg.train_vision_top_layers,
+            visual_lora_rank=0 if cfg.eval_only else cfg.visual_lora_rank,
+            visual_lora_alpha=cfg.visual_lora_alpha,
+            visual_lora_targets=cfg.visual_lora_targets,
         )
         wrapped = Lfm3WithVisionBridge(lang_model, bridge)
     else:
         target_policy_sha256 = target_policy_sha256 or "in-memory"
         wrapped.to(device=device)
 
-    # Hard guard: language backbone MUST be 100% frozen.
+    # Hard guard: language backbone base weights MUST be 100% frozen.
     unfrozen_lang = [n for n, p in wrapped.language_model.named_parameters() if p.requires_grad]
     if unfrozen_lang:
         raise RuntimeError(f"language backbone has unfrozen parameters: {unfrozen_lang[:8]}")
@@ -796,6 +853,7 @@ def run_projector_alignment(
         )
         report["code_provenance"] = code_provenance()
         report["target_policy_sha256"] = target_policy_sha256
+        report["visual_lora_config"] = wrapped.vision_bridge.visual_lora_config()
         write_json_durable(out_dir / "eval_report.json", report)
         if not report["text_invariance"]["bit_exact"]:
             raise RuntimeError(
@@ -825,8 +883,16 @@ def run_projector_alignment(
     if teacher_model is None and cfg.teacher_vl_model and cfg.kl_weight > 0.0:
         teacher_model = _load_frozen_teacher_vl(cfg.teacher_vl_model, device=device)
 
+    proj_params = wrapped.vision_bridge.projector_and_vision_trainable_parameters()
+    vlora_params = wrapped.vision_bridge.visual_lora_trainable_parameters()
+    param_groups: list[dict[str, Any]] = []
+    if proj_params:
+        param_groups.append({"params": proj_params, "lr": cfg.lr})
+    if vlora_params:
+        vlora_lr = cfg.lr if cfg.visual_lora_lr is None else float(cfg.visual_lora_lr)
+        param_groups.append({"params": vlora_params, "lr": vlora_lr})
     optimizer = torch.optim.AdamW(
-        trainable_params,
+        param_groups,
         lr=cfg.lr,
         betas=(0.9, 0.95),
         weight_decay=cfg.weight_decay,
@@ -957,10 +1023,12 @@ def run_projector_alignment(
         scheduler.step()
         step += 1
 
+        last_lrs = scheduler.get_last_lr()
         record = {
             "step": step,
             "epoch": epoch,
-            "lr": float(scheduler.get_last_lr()[0]),
+            "lr": float(last_lrs[0]),
+            **({"visual_lora_lr": float(last_lrs[-1])} if vlora_params else {}),
             "loss": accum_loss / micro_used,
             "ce_loss": accum_ce / micro_used,
             "kl_loss": accum_kl / micro_used,
@@ -1036,6 +1104,7 @@ def run_projector_alignment(
         "code_provenance": code_provenance(),
         "target_policy_sha256": target_policy_sha256,
         "trainable_mode": wrapped.vision_bridge.trainable_mode,
+        "visual_lora_config": wrapped.vision_bridge.visual_lora_config(),
         "final_step": step,
         "best_eval_ce": best_eval_ce,
         "bridge_checkpoint": str(bridge_path),
@@ -1049,7 +1118,7 @@ def run_projector_alignment(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Projector-only Vision Bridge alignment trainer (FP32 master weights, BF16 compute)."
+        description="Vision Bridge alignment trainer (projector + visual-presence-gated LoRA; FP32 master, BF16 compute)."
     )
     p.add_argument("--train-manifest", type=str, default=None, help="JSONL training manifest path.")
     p.add_argument("--eval-manifest", type=str, default=None, help="JSONL held-out eval manifest path.")
@@ -1066,7 +1135,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--init-bridge-checkpoint",
         type=str,
         default=None,
-        help="Optional existing vision-bridge.pt to initialize projector weights from.",
+        help="Optional existing vision-bridge.pt to initialize projector (and visual LoRA) weights from.",
     )
     p.add_argument(
         "--teacher-vl-model",
@@ -1080,7 +1149,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--train-vision-top-layers",
         type=int,
         default=0,
-        help="Opt-in: unfreeze top N vision encoder layers in FP32 (default 0 = projector-only).",
+        help="Opt-in: unfreeze top N vision encoder layers in FP32 (default 0 = frozen vision tower).",
+    )
+    p.add_argument(
+        "--visual-lora-rank",
+        type=int,
+        default=32,
+        help="Rank for visual-presence-gated LoRA on language backbone (default 32; 0 opts out to projector-only).",
+    )
+    p.add_argument(
+        "--visual-lora-alpha",
+        type=float,
+        default=DEFAULT_VISUAL_LORA_ALPHA,
+        help="LoRA scaling alpha for visual-presence-gated LoRA (default 64.0).",
+    )
+    p.add_argument(
+        "--visual-lora-lr",
+        type=float,
+        default=None,
+        help="Optional separate peak learning rate for visual-presence-gated LoRA parameters (default: same as --lr).",
+    )
+    p.add_argument(
+        "--visual-lora-targets",
+        type=str,
+        default=",".join(DEFAULT_VISUAL_LORA_TARGETS),
+        help="Comma-separated linear projection target names for visual-presence-gated LoRA.",
     )
     p.add_argument("--ce-weight", type=float, default=1.0)
     p.add_argument("--kl-weight", type=float, default=0.0)
@@ -1122,6 +1215,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         resume=args.resume,
         eval_only=args.eval_only,
         train_vision_top_layers=args.train_vision_top_layers,
+        visual_lora_rank=args.visual_lora_rank,
+        visual_lora_alpha=args.visual_lora_alpha,
+        visual_lora_lr=args.visual_lora_lr,
+        visual_lora_targets=parse_visual_lora_targets(args.visual_lora_targets),
         ce_weight=args.ce_weight,
         kl_weight=args.kl_weight,
         kl_temperature=args.kl_temperature,

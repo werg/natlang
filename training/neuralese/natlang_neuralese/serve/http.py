@@ -189,13 +189,20 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     routes = {name: dict(route_entry) for name in ("generation", "decision", "capture")}
                     routes["native_fallback"] = {**route_entry, "resident": True, "synchronized": True}
                     routes["lineage"] = dict(engine.native_identity)
-                vision_bridge_loaded = getattr(engine, "vision_bridge", None) is not None
+                vision_bridge = getattr(engine, "vision_bridge", None)
+                vision_bridge_loaded = vision_bridge is not None
+                vision_bridge_info = (
+                    {"visual_lora_rank": int(getattr(vision_bridge, "visual_lora_rank", 0))}
+                    if vision_bridge_loaded and hasattr(vision_bridge, "visual_lora_config")
+                    else None
+                )
                 return self._json(200, {"dialects": [engine.dialect], "width": engine.width,
                                         "dtype": getattr(engine, "native_dtype", None) or str(engine.backbone.embedding_weight.dtype).replace("torch.", ""),
                                         "store": {"owners": True, "persistent": engine.store.directory is not None},
                                         "max_block_length": engine.max_block, "context": engine.context,
                                         "grad": True, "grad_order": 2, "stream": True,
                                         "native.images": bool(vision_bridge_loaded),
+                                        **({"vision_bridge": vision_bridge_info} if vision_bridge_info is not None else {}),
                                         "native_state": {"enabled": True, "format": 'neuralese.native-state/1',
                                                               "consumption_modes": ["exact-native-state",
                                                                                      "same-base-adapter-state",
