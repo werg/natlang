@@ -2001,12 +2001,23 @@ def train(args):
         # FO-MAML episode: z_site meta-trained for few-shot Tier-1.5 refinement (skipped in --kb-only)
         if not kb_only and args.meta_every > 0 and maml_sites and (step + 1) % args.meta_every == 0:
             episode_calls = rng.choice(maml_sites)
-            maml_loss_val = _fo_maml_episode_step(
-                engine, head, sites, episode_calls, adapter_id=adapter_id, basis_module=basis_module,
-                inner_steps=args.meta_inner_steps, inner_lr=args.meta_inner_lr,
-                prox_lambda=args.meta_prox_lambda, reptile_weight=args.reptile_weight,
-                scale=args.meta_weight, allow_same_task=allow_same_task_maml, rng=rng,
-            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            try:
+                maml_loss_val = _fo_maml_episode_step(
+                    engine, head, sites, episode_calls, adapter_id=adapter_id, basis_module=basis_module,
+                    inner_steps=args.meta_inner_steps, inner_lr=args.meta_inner_lr,
+                    prox_lambda=args.meta_prox_lambda, reptile_weight=args.reptile_weight,
+                    scale=args.meta_weight, allow_same_task=allow_same_task_maml, rng=rng,
+                )
+            except Exception as exc:
+                is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or 'CUDA out of memory' in str(exc)
+                if not is_oom or os.environ.get('NATLANG_MAML_FAIL_ON_OOM') == '1':
+                    raise
+                print(f'[t2 step={step + 1}] FO-MAML episode OOM skipped: {exc}', flush=True)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                maml_loss_val = None
 
         # compositional cores: C_scope + C_body (skipped in --kb-only)
         if not kb_only and args.comp_every > 0 and (step + 1) % args.comp_every == 0:
