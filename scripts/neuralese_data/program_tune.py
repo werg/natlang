@@ -1009,6 +1009,7 @@ def grpo_program(args):
         '--lr-reference-spread', str(args.lr_reference_spread),
         '--sd-weight', str(args.sd_weight),
         '--concise-pass-bonus', str(args.concise_pass_bonus),
+        '--budget-exhaustion-penalty', str(args.budget_exhaustion_penalty),
         '--min-groups', str(args.min_groups),
         '--max-groups', str(args.max_groups),
         '--group', str(args.group),
@@ -1151,7 +1152,9 @@ def adapt_subspace_cmd(args):
             turns = [t for t in turns if (len(t['prompt']) + len(t['sample'])) <= max_turn_tokens]
         if not turns:
             continue
-        r_val = episode_training_reward(rew.get('quality', 0.0), rew.get('graded'), mode=args.reward)
+        r_val = episode_training_reward(
+            rew.get('quality', 0.0), rew.get('graded'), mode=args.reward, outcome=row.get('outcome'),
+        )
         examples.append({
             'group': str(row.get('task_id') or f'task-{idx}'),
             'reward': float(r_val),
@@ -1670,6 +1673,7 @@ def main(argv=None):
     gp.add_argument('--lr-reference-spread', type=int, default=6)
     gp.add_argument('--sd-weight', type=float, default=0.1)
     gp.add_argument('--concise-pass-bonus', type=float, default=0.05)
+    gp.add_argument('--budget-exhaustion-penalty', type=float, default=0.10)
     gp.add_argument('--min-groups', type=int, default=12)
     gp.add_argument('--max-groups', type=int, default=24)
     gp.add_argument('--group', type=int, default=8)

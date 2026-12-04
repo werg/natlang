@@ -395,6 +395,9 @@ def _episode_has_delegation(ep: Mapping[str, Any]) -> bool:
     return False
 
 
+BUDGET_EXHAUSTION_OUTCOMES = frozenset(('budget_exhaustion', 'repetition'))
+
+
 def apply_tinker_reward_shaping(
     episodes: Sequence[dict[str, Any]],
     *,
@@ -403,8 +406,9 @@ def apply_tinker_reward_shaping(
     concise_all_pass: bool = False,
     max_total_shaping_bonus: float = 0.15,
     gate_redundant_delegation: bool = True,
+    budget_exhaustion_penalty: float = 0.10,
 ) -> list[dict[str, Any]]:
-    """Apply pass-only token/call conciseness, idiomatic Natlang shaping, and mixed-delegation gating to one group.
+    """Apply pass-only token/call conciseness, idiomatic Natlang shaping, mixed-delegation gating, and budget-exhaustion penalty to one group.
 
     Invariants preserved:
       1. Pass-only: failing and timed-out episodes receive 0.0 shaping bonus.
@@ -415,8 +419,12 @@ def apply_tinker_reward_shaping(
       3. Concise pass bonus ranks passing episodes on combined fewer model calls (50%) and fewer completion tokens
          (50%), applied strictly on mixed (pass + fail) groups by default (``concise_all_pass=False``) so all-pass
          groups never suffer ``</think>`` collapse (matching ``grpo.apply_concise_pass_bonus``).
-      4. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) are never shifted by pass-only shaping.
-      5. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
+      4. Budget exhaustion / repetition penalty (``budget_exhaustion_penalty=0.10`` default, ``0.0`` opt-out): when a
+         group contains >= 1 failing ``budget_exhaustion``/``repetition`` episode AND >= 1 non-exhausted episode,
+         subtracts ``budget_exhaustion_penalty`` from the exhausted/looping episodes so hitting the call limit ranks
+         strictly below concise wrong answers without fabricating spread on all-exhausted groups.
+      5. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) and memetic anchor groups are never shifted.
+      6. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
          dominates every partial failure.
     """
     if not episodes:
@@ -457,6 +465,35 @@ def apply_tinker_reward_shaping(
                             timed_out=sc.timed_out,
                             components=new_comps,
                         )
+
+    # 0b. Explicit budget_exhaustion / repetition penalty (mixed groups only; skips all-exhausted groups).
+    b_pen = max(0.0, float(budget_exhaustion_penalty or 0.0))
+    penalized_ids: set[int] = set()
+    if b_pen > 0.0 and len(episodes) >= 2:
+        exhausted = [
+            ep for ep in episodes
+            if (not bool(ep.get('passed')) or bool(ep.get('timed_out')))
+            and str(ep.get('outcome') or '') in BUDGET_EXHAUSTION_OUTCOMES
+        ]
+        if exhausted and len(exhausted) < len(episodes):
+            penalized_ids = {id(ep) for ep in exhausted}
+            for ep in exhausted:
+                ep['reward'] = float(ep['reward']) - b_pen
+                ep['budget_exhaustion_penalty'] = round(b_pen, 6)
+                sc = ep.get('rubric_score')
+                if isinstance(sc, RubricScore):
+                    new_comps = dict(sc.components)
+                    new_comps['budget_exhaustion_penalty'] = round(b_pen, 6)
+                    ep['rubric_score'] = RubricScore(
+                        family=sc.family,
+                        reward=float(ep['reward']),
+                        passed=sc.passed,
+                        timed_out=sc.timed_out,
+                        components=new_comps,
+                    )
+    for ep in episodes:
+        if id(ep) not in penalized_ids:
+            ep['budget_exhaustion_penalty'] = 0.0
 
     c_cap = max(0.0, float(concise_pass_bonus or 0.0))
     i_cap = max(0.0, float(idiomatic_bonus or 0.0))
@@ -795,6 +832,8 @@ def _extract_outcome_fields(
         graded = quality
     is_to = bool(timed_out or any_truncated)
     passed = (not is_to) and (quality >= 1.0 or outcome == 'task_success')
+    if not passed and outcome in BUDGET_EXHAUSTION_OUTCOMES:
+        graded = 0.0
     return outcome, quality, graded, passed, is_to
 
 

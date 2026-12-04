@@ -1974,6 +1974,7 @@ def run_task_group(
     concise_pass_bonus: float = 0.0,
     idiomatic_bonus: float = 0.0,
     concise_all_pass: bool = False,
+    budget_exhaustion_penalty: float = 0.10,
     inkling_token_budget: int = 12000,
     authoring_char_budget: int = 4000,
     native_state_endpoint: str | None = None,
@@ -2261,12 +2262,13 @@ def run_task_group(
                 'truncated': any_trunc,
             })
 
-    # Apply pass-only concise & idiomatic Natlang shaping at group level and sync back into grpo_turns.
+    # Apply pass-only concise & idiomatic Natlang shaping and budget-exhaustion penalty at group level, then sync back into grpo_turns.
     apply_tinker_reward_shaping(
         episodes_out,
         concise_pass_bonus=float(concise_pass_bonus),
         idiomatic_bonus=float(idiomatic_bonus),
         concise_all_pass=bool(concise_all_pass),
+        budget_exhaustion_penalty=float(budget_exhaustion_penalty),
     )
     reward_by_ep = {ep['full_episode_key']: float(ep['reward']) for ep in episodes_out}
     for gt in grpo_turns:
@@ -2327,6 +2329,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Pass-only capped bonus for idiomatic Natlang / Neuralese / sub-call usage (e.g. 0.05; 0.0 opts out)')
     p.add_argument('--no-idiomatic-bonus', action='store_true', default=False,
                    help='Explicit opt-out switch forcing idiomatic-bonus to 0.0')
+    p.add_argument('--budget-exhaustion-penalty', type=float, default=0.10,
+                   help='Penalty subtracted from failing budget_exhaustion/repetition episodes in groups with >=1 '
+                        'non-exhausted episode (default 0.10; 0.0 opts out)')
+    p.add_argument('--no-budget-exhaustion-penalty', action='store_true', default=False,
+                   help='Explicit opt-out switch forcing budget-exhaustion-penalty to 0.0')
 
     # 4-rubric mix & specialized task pools (default-safe: unset = legacy natlang_grpo)
     p.add_argument('--rubric-mix', default=None,
@@ -2385,10 +2392,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.concise_pass_bonus = 0.0
     if args.no_idiomatic_bonus:
         args.idiomatic_bonus = 0.0
+    if args.no_budget_exhaustion_penalty:
+        args.budget_exhaustion_penalty = 0.0
     if float(args.concise_pass_bonus) < 0.0:
         p.error('--concise-pass-bonus must be >= 0')
     if float(args.idiomatic_bonus) < 0.0:
         p.error('--idiomatic-bonus must be >= 0')
+    if float(args.budget_exhaustion_penalty) < 0.0:
+        p.error('--budget-exhaustion-penalty must be >= 0')
     # Validate --rubric-mix and mutually exclusive native-state flags eagerly at parse time.
     parsed_mix = parse_rubric_mix(args.rubric_mix)
     if args.memetic_llama_model and args.memetic_student_checkpoint:
@@ -2503,6 +2514,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             'scheduler_resumed_from': scheduler_resumed_from,
             'concise_pass_bonus': float(args.concise_pass_bonus),
             'idiomatic_bonus': float(args.idiomatic_bonus),
+            'budget_exhaustion_penalty': float(args.budget_exhaustion_penalty),
             'worker_endpoint': bool(args.worker_endpoint),
             'kb_consumer_endpoint': bool(args.kb_consumer_endpoint),
             'native_state_endpoint': bool(effective_native_state_endpoint),
@@ -2571,6 +2583,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'rubric_mix': scheduler.active_mix,
                 'concise_pass_bonus': float(args.concise_pass_bonus),
                 'idiomatic_bonus': float(args.idiomatic_bonus),
+                'budget_exhaustion_penalty': float(args.budget_exhaustion_penalty),
                 'step': last_state_step,
                 'state_step': last_state_step,
                 'loop_step': step,
@@ -2613,6 +2626,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     concise_pass_bonus=float(args.concise_pass_bonus),
                     idiomatic_bonus=float(args.idiomatic_bonus),
                     concise_all_pass=bool(args.concise_all_pass),
+                    budget_exhaustion_penalty=float(args.budget_exhaustion_penalty),
                     inkling_token_budget=int(args.inkling_token_budget),
                     authoring_char_budget=int(args.authoring_char_budget),
                     native_state_endpoint=effective_native_state_endpoint,
@@ -2749,6 +2763,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mean_reward': round(sum(float(e['reward']) for e in all_eps) / n_eps, 4),
                 'mean_concise_bonus': round(sum(float(e.get('concise_pass_bonus') or 0.0) for e in all_eps) / n_eps, 5),
                 'mean_idiomatic_bonus': round(sum(float(e.get('idiomatic_bonus') or 0.0) for e in all_eps) / n_eps, 5),
+                'mean_budget_exhaustion_penalty': round(
+                    sum(float(e.get('budget_exhaustion_penalty') or 0.0) for e in all_eps) / n_eps, 5
+                ),
                 'mean_calls': round(sum(int(e.get('model_calls') or 0) for e in all_eps) / n_eps, 2),
                 'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),
                 'worker_calls': sum(int(e.get('worker_calls') or 0) for e in all_eps),

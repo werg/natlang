@@ -266,6 +266,7 @@ def test_program_tune_extract_basis_and_grpo_dry_run(tmp_path):
     assert '--reward' in cmd and 'bounded-graded' in cmd
     assert '--lora-rank' in cmd and '8' in cmd
     assert '--concise-pass-bonus' in cmd and '0.05' in cmd
+    assert '--budget-exhaustion-penalty' in cmd and '0.1' in cmd
 
 
 class _TinyTokenizer:

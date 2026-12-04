@@ -465,20 +465,23 @@ def test_rubric_scheduler_held_exclusion_and_cli_opt_outs(tmp_path: Path):
     seen_kinds = {k for k, _ in drawn}
     assert seen_kinds == {'repo_swe', 'program_authoring', 'delegation_steering', 'counterfactual_lift'}
 
-    # CLI defaults are default-safe (legacy natlang_grpo, 0.0 shaping) and opt-outs override positive values
+    # CLI defaults and opt-outs override positive values
     args_def = trl.parse_args(['--work', str(tmp_path)])
     assert args_def.rubric_mix is None
     assert args_def.concise_pass_bonus == 0.0
     assert args_def.idiomatic_bonus == 0.0
+    assert args_def.budget_exhaustion_penalty == pytest.approx(0.10)
 
     args_optin = trl.parse_args([
         '--work', str(tmp_path),
         '--rubric-mix', 'repo_swe=0.35,program_authoring=0.25,delegation_steering=0.25,counterfactual_lift=0.15',
         '--concise-pass-bonus', '0.05',
         '--idiomatic-bonus', '0.05',
+        '--budget-exhaustion-penalty', '0.15',
     ])
     assert args_optin.concise_pass_bonus == pytest.approx(0.05)
     assert args_optin.idiomatic_bonus == pytest.approx(0.05)
+    assert args_optin.budget_exhaustion_penalty == pytest.approx(0.15)
 
     args_optout = trl.parse_args([
         '--work', str(tmp_path),
@@ -486,9 +489,12 @@ def test_rubric_scheduler_held_exclusion_and_cli_opt_outs(tmp_path: Path):
         '--no-concise-pass-bonus',
         '--idiomatic-bonus', '0.05',
         '--no-idiomatic-bonus',
+        '--budget-exhaustion-penalty', '0.15',
+        '--no-budget-exhaustion-penalty',
     ])
     assert args_optout.concise_pass_bonus == 0.0
     assert args_optout.idiomatic_bonus == 0.0
+    assert args_optout.budget_exhaustion_penalty == 0.0
 
 
 def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

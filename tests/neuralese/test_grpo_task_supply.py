@@ -53,9 +53,15 @@ def test_training_and_held_eval_share_one_episode_budget(monkeypatch):
     assert seen['max_model_requests'] == held_eval.EPISODE_MODEL_CALLS
 
 
-def test_reward_defaults_to_graded_with_a_binary_opt_out(monkeypatch):
-    assert parsed(monkeypatch).reward == 'graded'
+def test_reward_defaults_to_bounded_graded_with_opt_outs(monkeypatch):
+    default = parsed(monkeypatch)
+    assert default.reward == 'bounded-graded'
+    assert default.concise_pass_bonus == pytest.approx(0.05)
+    assert default.budget_exhaustion_penalty == pytest.approx(0.10)
+    assert parsed(monkeypatch, '--reward', 'graded').reward == 'graded'
     assert parsed(monkeypatch, '--reward', 'binary').reward == 'binary'
+    assert parsed(monkeypatch, '--concise-pass-bonus', '0.0').concise_pass_bonus == 0.0
+    assert parsed(monkeypatch, '--budget-exhaustion-penalty', '0.0').budget_exhaustion_penalty == 0.0
 
 
 def test_explore_order_defaults_to_rows_and_family_round_robin_visits_families_in_turn(monkeypatch):

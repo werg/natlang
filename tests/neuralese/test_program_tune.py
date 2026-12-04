@@ -582,7 +582,9 @@ def test_grpo_program_dry_run_wires_leak_free_support_and_dev_eval(tmp_path):
     launch = json.loads((prog / 'grpo' / 'launch.json').read_text())
     assert json.loads((prog / 'grpo' / 'support-task-ids.json').read_text()) == support_ids
     cmd = launch['command']
-    assert cmd[cmd.index('--reward') + 1] == 'binary'
+    assert cmd[cmd.index('--reward') + 1] == 'bounded-graded'
+    assert cmd[cmd.index('--concise-pass-bonus') + 1] == '0.05'
+    assert cmd[cmd.index('--budget-exhaustion-penalty') + 1] == '0.1'
     assert cmd[cmd.index('--held-manifest') + 1].endswith('dev64/manifest.json')
     assert cmd[cmd.index('--exclude-manifest') + 1].endswith('confirm/manifest.json')
     assert cmd[cmd.index('--held-remote') + 1] == 'pop'

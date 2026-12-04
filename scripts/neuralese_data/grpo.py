@@ -744,11 +744,20 @@ class Collector:
                                if r.get('event') == 'finish' and r.get('key') == entry['key']), None)
                 outcomes.append(entry_outcome(entry, packet[entry['index']], finish))
             binary = {reward for _, reward, _ in outcomes}
-            reward_mode = getattr(self.args, 'reward', 'graded')
-            advantage_rewards = {
-                None if b is None else episode_training_reward(b, g, mode=reward_mode)
-                for _, b, g in outcomes
-            }
+            reward_mode = getattr(self.args, 'reward', 'bounded-graded')
+            budget_penalty = getattr(self.args, 'budget_exhaustion_penalty', None)
+            budget_penalty = 0.10 if budget_penalty is None else float(budget_penalty)
+            if None in binary:
+                advantage_rewards = {None}
+            else:
+                wave_eps = [
+                    {'quality': float(b),
+                     'reward': episode_training_reward(b, g, mode=reward_mode, outcome=o),
+                     'outcome': o}
+                    for o, b, g in outcomes
+                ]
+                apply_budget_exhaustion_penalty(wave_eps, budget_penalty)
+                advantage_rewards = {e['reward'] for e in wave_eps}
             if len(binary) == 1 and None not in binary and len(advantage_rewards) == 1 and self.prior is not None:
                 success = binary.pop() == 1.0
                 a, b = self.prior.beta(info['task_id'])
@@ -1546,16 +1555,24 @@ def think_close_id(collector):
     return collector.think_close
 
 
-def episode_training_reward(quality, graded, *, mode='graded'):
+BUDGET_EXHAUSTION_OUTCOMES = ('budget_exhaustion', 'repetition')
+
+
+def episode_training_reward(quality, graded, *, mode='bounded-graded', outcome=None):
     """Map an episode's binary acceptance ``quality`` and optional ``graded`` partial credit to its RL training reward.
 
     - ``binary``: exact binary acceptance (0.0 or 1.0).
     - ``graded``: raw ``graded`` reward when present, else ``quality``.
-    - ``bounded-graded``: exact full pass always earns 1.0, while partial failures stay strictly bounded in [0.0, 0.49]
-      (``min(0.49, max(0.0, graded * 0.49))``), giving dense signal on multi-item workflows while guaranteeing every
-      passing episode strictly dominates every partial failure.
+    - ``bounded-graded`` (default): exact full pass always earns 1.0, while partial failures stay strictly bounded in
+      [0.0, 0.49] (``min(0.49, max(0.0, graded * 0.49))``), giving dense signal on multi-item workflows while
+      guaranteeing every passing episode strictly dominates every partial failure.
+
+    Failing episodes (``quality < 1.0``) that ended on ``budget_exhaustion`` or ``repetition`` always earn ``0.0``
+    so exhausting the call budget or looping never collects partial graded credit.
     """
     q = float(quality)
+    if q < 1.0 and outcome in BUDGET_EXHAUSTION_OUTCOMES:
+        return 0.0
     if mode == 'binary':
         return q
     if mode == 'bounded-graded':
@@ -1568,12 +1585,14 @@ def episode_training_reward(quality, graded, *, mode='graded'):
 
 
 def apply_concise_pass_bonus(episodes, bonus):
-    """Reward token-efficient passing rollouts strictly among passing episodes in a mixed (pass + fail) group.
+    """Reward call- and token-efficient passing rollouts strictly among passing episodes in a mixed (pass + fail) group.
 
-    Ranks passing episodes by total episode tokens (``prompt_tokens + sampled_tokens`` when available, else
-    ``sampled_tokens``) so both concise reasoning AND prompt-token savings from Neuralese/compaction earn positive
-    tie-breaker credit. Applied ONLY when a group has >= 2 passing episodes AND >= 1 failing episode (never on
-    all-pass groups or memetic anchor groups), so it can never induce ``</think>`` collapse or reward-hack unused writes.
+    Ranks passing episodes on normalized call efficiency (``model_calls`` when present with spread) blended 50/50 with
+    normalized token efficiency (``total_tokens`` when available, else ``sampled_tokens``). When only one axis has
+    spread (or ``model_calls`` is omitted), uses the axis with spread so both concise reasoning, fewer model rounds,
+    and prompt-token savings from Neuralese/compaction earn positive tie-breaker credit. Applied ONLY when a group has
+    >= 2 passing episodes AND >= 1 failing episode (never on all-pass groups or memetic anchor groups), so it can
+    never induce ``</think>`` collapse or reward-hack unused writes.
     """
     b = float(bonus or 0.0)
     if b <= 0.0 or len(episodes) < 3 or any(e.get('anchor') is not None for e in episodes):
@@ -1583,12 +1602,51 @@ def apply_concise_pass_bonus(episodes, bonus):
     if len(passing) < 2 or not failing:
         return
     tokens = [int(e.get('total_tokens', e.get('sampled_tokens', 0))) for e in passing]
-    lo, hi = min(tokens), max(tokens)
-    if hi <= lo:
+    lo_tok, hi_tok = min(tokens), max(tokens)
+    has_tok_span = hi_tok > lo_tok
+    has_calls = all(e.get('model_calls') is not None for e in passing)
+    calls = [int(e['model_calls']) for e in passing] if has_calls else []
+    lo_calls, hi_calls = (min(calls), max(calls)) if has_calls else (0, 0)
+    has_call_span = has_calls and hi_calls > lo_calls
+    if not has_tok_span and not has_call_span:
         return
-    span = float(hi - lo)
-    for ep, tok in zip(passing, tokens):
-        ep['reward'] = float(ep['reward']) + b * ((hi - tok) / span)
+    tok_span = float(hi_tok - lo_tok) if has_tok_span else 1.0
+    call_span = float(hi_calls - lo_calls) if has_call_span else 1.0
+    for idx, (ep, tok) in enumerate(zip(passing, tokens)):
+        tok_eff = ((hi_tok - tok) / tok_span) if has_tok_span else 0.0
+        call_eff = ((hi_calls - calls[idx]) / call_span) if has_call_span else 0.0
+        if has_tok_span and has_call_span:
+            frac = 0.5 * call_eff + 0.5 * tok_eff
+        elif has_call_span:
+            frac = call_eff
+        else:
+            frac = tok_eff
+        ep['reward'] = float(ep['reward']) + b * frac
+
+
+def apply_budget_exhaustion_penalty(episodes, penalty, stats=None):
+    """Penalize failing ``budget_exhaustion`` / ``repetition`` episodes strictly below non-exhausted attempts.
+
+    Applies ONLY when a group has >= 1 failing episode with ``outcome in ('budget_exhaustion', 'repetition')`` AND
+    >= 1 episode that did NOT exhaust/loop, and skips memetic anchor groups so it never creates artificial spread on
+    all-exhausted groups or distorts memetic anchor comparisons.
+    """
+    p = float(penalty or 0.0)
+    if p <= 0.0 or len(episodes) < 2 or any(e.get('anchor') is not None for e in episodes):
+        return 0
+    exhausted = [
+        e for e in episodes
+        if float(e.get('quality', 0.0)) < 1.0 and e.get('outcome') in BUDGET_EXHAUSTION_OUTCOMES
+    ]
+    if not exhausted or len(exhausted) == len(episodes):
+        return 0
+    for ep in exhausted:
+        ep['reward'] = float(ep['reward']) - p
+        ep['budget_exhaustion_penalty'] = p
+    if stats is not None:
+        stats['budget_exhaustion_penalty_episodes'] += len(exhausted)
+        stats['budget_exhaustion_penalty_groups'] += 1
+    return len(exhausted)
 
 
 def load_group(collector, group, stats):
@@ -1638,18 +1696,24 @@ def load_group(collector, group, stats):
             continue
         quality = float(reward['quality'])
         graded = reward.get('graded')
-        reward_mode = getattr(getattr(collector, 'args', None), 'reward', 'graded')
+        outcome = row.get('outcome')
+        reward_mode = getattr(getattr(collector, 'args', None), 'reward', 'bounded-graded')
         memetic = reward.get('memetic') or {}
-        episodes.append({'reward': episode_training_reward(quality, graded, mode=reward_mode),
+        episodes.append({'reward': episode_training_reward(quality, graded, mode=reward_mode, outcome=outcome),
                          **({'anchor': float(memetic['anchor'])} if 'anchor' in memetic else {}),
                          **({'memetic': memetic} if memetic else {}),
                          'quality': quality, 'sampled_tokens': sampled,
-                         'total_tokens': prompt_toks + sampled, 'consumed_native_states': consumed_states,
+                         'total_tokens': prompt_toks + sampled, 'model_calls': len(rows),
+                         'consumed_native_states': consumed_states,
                          'rows': rows, 'decisions': decisions,
                          'task_id': row['task_id'], 'round': group,
-                         'outcome': row.get('outcome'), 'role': role})
-    concise_bonus = float(getattr(getattr(collector, 'args', None), 'concise_pass_bonus', 0.0) or 0.0)
+                         'outcome': outcome, 'role': role})
+    concise_bonus = getattr(getattr(collector, 'args', None), 'concise_pass_bonus', None)
+    concise_bonus = 0.05 if concise_bonus is None else float(concise_bonus)
     apply_concise_pass_bonus(episodes, concise_bonus)
+    budget_penalty = getattr(getattr(collector, 'args', None), 'budget_exhaustion_penalty', None)
+    budget_penalty = 0.10 if budget_penalty is None else float(budget_penalty)
+    apply_budget_exhaustion_penalty(episodes, budget_penalty, stats=stats)
     return info['task_id'], episodes, info['versions']
 
 
@@ -6772,13 +6836,19 @@ def build_parser():
                         'episodes (--no-memetic-nested-slots opts out)')
     t.add_argument('--memetic-group', type=int, default=4)
     t.add_argument('--memetic-model-requests', type=int, default=64)
-    t.add_argument('--reward', choices=('graded', 'binary', 'bounded-graded'), default='graded',
-                   help='advantage reward: graded (task_rollouts.graded_reward), binary acceptance, or bounded-graded '
-                        '(exact full pass = 1.0, partial failure capped in [0.0, 0.49] so passes always dominate '
-                        'partial failures while preserving multi-item gradient signal). Selection stays binary')
-    t.add_argument('--concise-pass-bonus', type=float, default=0.0,
-                   help='optional pass-only conciseness tiebreaker (e.g. 0.05) added strictly among >=2 passing '
-                        'episodes in mixed pass+fail groups; never fires on all-pass groups or failing episodes')
+    t.add_argument('--reward', choices=('graded', 'binary', 'bounded-graded'), default='bounded-graded',
+                   help='advantage reward: bounded-graded (default: exact full pass = 1.0, partial failure capped in '
+                        '[0.0, 0.49] so passes always dominate partial failures while preserving multi-item gradient '
+                        'signal; budget_exhaustion/repetition earn 0.0), graded (task_rollouts.graded_reward), or '
+                        'binary acceptance. Selection stays binary')
+    t.add_argument('--concise-pass-bonus', type=float, default=0.05,
+                   help='pass-only 50/50 call+token conciseness tiebreaker (default 0.05; 0.0 opts out) added strictly '
+                        'among >=2 passing episodes in mixed pass+fail groups; never fires on all-pass groups, '
+                        'memetic anchor groups, or failing episodes')
+    t.add_argument('--budget-exhaustion-penalty', type=float, default=0.10,
+                   help='penalty subtracted from failing budget_exhaustion/repetition episodes in groups with >=1 '
+                        'non-exhausted episode (default 0.10; 0.0 opts out), ranking budget exhaustion strictly below '
+                        'concise wrong answers without creating bogus spread on all-exhausted or memetic groups')
     t.add_argument('--exclude-ids', action='append', default=[],
                    help='JSONL of pool rows never selected ({"id": ...} per line; wrong oracles, garbled tasks); '
                         'default: every ops/pool-errata/*.jsonl')
