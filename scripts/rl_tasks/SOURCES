@@ -59,3 +59,5 @@ bgkit-narrative bgkit_reading:narrative
 bgkit-memory bgkit_reading:memory
 git-history git_history:cases
 searchswarm web_research:cases
+structured-extraction structured_extraction:cases
+real-repo-tracing real_repo_tracing:cases
