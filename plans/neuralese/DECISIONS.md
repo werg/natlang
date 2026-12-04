@@ -15769,6 +15769,22 @@ Neuralese communication**, and absorb coding/domain know-how into a **variationa
   - **Tinker Account 2 (`~/tinker2`):** Completed Steps `266 → 280` (`75%` pass at Step 280, exported `exported-lora-step280` & pruned temp remote pointer), now running Steps `281 → 300` (past Step `291/300`, `rl-state-000290` saved).
   - **Tinker Account 1 (`~/tinker`):** Free-tier 240-task privileged-info `bgkit` collector at `169/240` done, `73` passed (`43.2%`), across all 6 deep+flat families.
 
+## 2026-12-04 08:50 CET — Vision Bridge Native Serving Wired (`0567da24a`) & Compiler Step-450 Global-Prior Collapse Root-Caused and Fixed (`919d1299f`)
+
+- **Python Native Vision Bridge Serving Wired End-to-End (`0567da24a`):**
+  - Added `Lfm3VisionBridge.encode_image(...)` returning framed `[vision_start, projected_embeds, vision_end]` payloads, wired `_native_prefill_embeds` / `_native_consume_vision_embeddings` in `serve/engine.py`, propagated inline image parts through `serve/targets.py` and `serve/native_learning.py`, added `--vision-bridge` / `--vl-base` / `--vision-bridge-strict-sha` to `serve_native_checkpoint.py` (failing closed on `--engine sglang`), and updated `docs/ENGINE_PARITY.md`.
+  - Verified bit-identical text-only invariance (`max_diff == 0.0`), image-sensitive logits, chunked prefill parity, context-length overflow rejection, `52/52` CPU pytests + `check-main.sh --quick` green.
+- **Compiler Step-450 Shuffled-Control Audit & All Six First-Principles Fixes Shipped (`919d1299f`):**
+  - Independent audit of `point4-crosstask-v2` Step-450 (`ablation.jsonl`, `train.jsonl`, `receipt.json`, `rows-v12-plus-seed-kb-clean.jsonl`) proved that `99.9%` of `base -> joint` (`+0.0842` nats) and `98.9%` of `kb_lift_nats` (`+0.0348` nats) was a **site-blind, KB-content-blind global adapter carried by KB presence** (`shuffled = 0.43188 == joint = 0.43193`, `shuffled_kb = 0.43231`, `mean_core = 0.44714 == adapter_only = 0.44664`), and that `joint_no_support = 1.1678` was an `N = 1` unpaired hard-row artifact (`joint = 1.1679`, delta `-0.0001`).
+  - Shipped all 6 fixes as new defaults with clean opt-outs (`68/68` CPU pytests + `check-main.sh --quick` green):
+    1. True empty-KB dropout (`--empty-kb-prob 0.25`, `z_kb=None` matching `joint_no_kb`), sharper `w_kb` softplus cutoff (`--kb-sim-temp 0.05` so `sim=0.0 -> 0.0486 < null_mass=0.1`), and unit-RMS `z_site` normalization (`HeaderEncoderConfig.normalize_slots=True`).
+    2. Gated `_fo_maml_episode_step` / `_compositional_step` during `kb_warmup` and defaulted `--freeze-site-during-kb-warmup` to `False` so `z_site` trains with `site_var_weight=0.05` from step 1 while `adapter=False`.
+    3. Split tiny `key_head_parameters()` out of `PplxWarmstartWriter.warm_parameters()` so `--warm-lr 0` freezes only the 0.6B backbone while keeping `kb_key_nce_loss` and `KbIndex` retrieval alive at ~0 extra VRAM (plus loud dead-NCE warning and `--kb-neg-grad` on by default).
+    4. Removed dataset-wide `hkb_group:` from `source_groups` in `prepare_seed_kb_reader_rows.py` (restoring disjoint same-family peers for all `2,548` `seed_kb_agentic` rows) and added `min_fallback_sim` (`sim_threshold`) to `KbIndex.nearest` to stop hub collapse.
+    5. Re-normalized EM `z_opt` to unit RMS, zeroed `repro_key_weight` when keys are frozen, bounded `_variational_repro_val_loss` (`min_repro_sigma=0.5`) to eliminate 75× EM gradient spikes, and lowered default `kb_free_bits` `0.1 -> 0.002` so VIB KL trains live.
+    6. Required strictly disjoint donors first for `shuffled_kb`, added paired `support_lift_nats` + `support_rows`, and gated `--require-positive-kb-lift` on **both** `kb_lift_nats > 0` AND `shuffled_kb_minus_joint > 0`.
+
+
 
 
 
