@@ -61,3 +61,4 @@ git-history git_history:cases
 searchswarm web_research:cases
 structured-extraction structured_extraction:cases
 real-repo-tracing real_repo_tracing:cases
+strict-repo-pipeline strict_repo_pipeline:cases
