@@ -162,11 +162,9 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     headers: external!.headers, apiKey: storedApiKey(external!.apiKeyEnv, environment), owner: randomUUID(),
     request: runtimeOptions.rlCapture ? { ...external!.request, x_natlang_rl_capture: true,
       ...(runtimeOptions.rlTopK !== undefined ? { x_natlang_rl_top_k: runtimeOptions.rlTopK } : {}) } : external!.request });
-  // The managed llama.cpp fork scores decisions at /v1/natlang/score (single readouts and per-call LoRA scales too);
-  // an upstream server answers 404 there and decisions fall back to prompt_logprobs, which it does not serve. An
-  // external endpoint is asked there first too (single readouts included): natlang's Python servers (native engine,
-  // the SGLang actor's front, e.g. a Colab actor) serve it and not prompt_logprobs; any other server's client error
-  // there falls back to prompt_logprobs (vLLM) for the session.
+  // Managed and external servers are asked at /v1/natlang/score first (single readouts included). Python native
+  // and SGLang servers provide it; HTTP 404/405/501 without explicit score-failure evidence fall back to prompt
+  // log-probabilities. Other failures stay errors and do not permanently disable scoring for the session.
   const external_score = choice.kind === 'external' && choice.batching?.scoreEndpoint === undefined;
   const openai = (options: OpenAICompatibleOptions) => openAICompatibleModelTurn({ ...options, concurrency: scheduler,
     scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),

@@ -139,10 +139,10 @@ export type ModelTurnOptions = { onDelta?: (delta: ModelTurnDelta) => void;
  * This is an optional capability of any model driver, not of a particular backend: a driver carries a
  * `decide: DecisionScorer` property (`Object.assign(driver, { decide })`; wrappers copy it with the driver). The runtime
  * uses it for `readout: decision` functions, `decisionReadout: 'finite-returns'`, refinement judges and `decide(fn, ...)`
- * in eval, wherever the call's result type is finite. A driver without it, or whose `decide` fails with
- * `decision-unsupported`, generates one offered JSON value on the same decision prompt; no other error is swallowed. Endpoint drivers
- * implement it through `prompt_logprobs` (chat-completion.ts) or the llama.cpp fork's score endpoint (scoring.ts); a
- * gateway driver implements it by asking whatever service owns the model, and may declare `scoreMany` to batch.
+ * in eval, wherever the call's result type is finite. A missing scorer or a pre-inference capability decline fails
+ * with decision-model-required; configure a separate decisionModel when the executor cannot score. JSON generation
+ * never substitutes for scored evidence. Endpoint drivers implement scoring through prompt_logprobs or the native
+ * score endpoint; a gateway asks the service that owns the model and may declare scoreMany to batch.
  * `log_probs[i]` is the log score of `options[i]`. An autoregressive scorer returns the total log-probability of
  * the reply, end of message included, and `tokens[i]` counts the tokens scored. A native decision model may return
  * the log of its normalized option probability instead (no token counts): these scores describe that finite choice
@@ -151,7 +151,9 @@ export type ModelTurnOptions = { onDelta?: (delta: ModelTurnDelta) => void;
  * An autoregressive scorer may leave out the tokens
  * every option shares at the start (the chat-completion scorer does; the native server scores each whole reply):
  * that changes every option's score by the same amount, so normalized scores and the choice agree.
- * A backend that cannot score replies fails with an error whose message starts with `decision-unsupported`.
+ * A backend that declines before inference uses decision-unsupported. Failed or incomplete returned evidence uses
+ * decision-score-failed; HTTP/transport failures preserve their operational error. Dispatched failures must never
+ * be relabelled as a no-work capability decline. Missing usage remains unknown rather than being reported as zero.
  */
 export type DecisionRequest = { messages: unknown[]; options: string[]; adapters?: { id: string; scale: number }[];
   /** Exact native input contracts/capture; transport metadata, never model instructions. */

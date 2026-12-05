@@ -1,4 +1,6 @@
 import { modelConnectionAttemptTimeout } from './node-connection-policy.js';
+import { modelTools } from './tool-schema.js';
+export { modelTools, publicSchema } from './tool-schema.js';
 /**
  * The one chat-completions adapter between the runtime's model turns and an OpenAI-style chat endpoint, shared by
  * every host. A transport only moves a request body to a model and yields what comes back: streamed chunks, or one
@@ -21,6 +23,21 @@ export function providerErrorBody(body: unknown): Record<string, unknown> | unde
   if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
   const root=body as Record<string, unknown>, nested=root.error;
   return nested && typeof nested === 'object' && !Array.isArray(nested) ? nested as Record<string, unknown> : root;
+}
+
+/** One HTTP failure shape for chat and scoring, including the provider's operational identifiers. */
+export function modelHttpError(status: number, headers: Headers, text: string, label = 'model'): Error {
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { body = undefined; }
+  const errorBody = providerErrorBody(body) ?? {};
+  return Object.assign(new Error(label + ' HTTP ' + status + ': ' + text.slice(0, 2000)), {
+    status, headers,
+    ...(typeof errorBody.code === 'string' ? { providerCode: errorBody.code } : {}),
+    ...(typeof errorBody.provider_retryable === 'boolean' ? { providerRetryable: errorBody.provider_retryable } :
+      typeof errorBody.providerRetryable === 'boolean' ? { providerRetryable: errorBody.providerRetryable } : {}),
+    ...(Number.isFinite(errorBody.retry_after_ms) ? { retry_after_ms: errorBody.retry_after_ms } : {}),
+    ...(Number.isFinite(errorBody.retry_after) ? { retry_after: errorBody.retry_after } : {}),
+  });
 }
 
 export type ChatTransport = (body: Json, signal?: AbortSignal, meta?: ChatRequestMeta) => Promise<AsyncIterable<Json> | Json>;
@@ -249,23 +266,6 @@ function contentText(value: unknown): string {
   throw new Error('model content contains unsupported structured parts');
 }
 
-/** Tool schemas as the model sees them: the runtime's private annotations (`x-natlang…`, `x-optional`) removed. */
-export function publicSchema(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(publicSchema);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => !key.startsWith('x-natlang') && key !== 'x-optional')
-    .map(([key, item]) => [key, publicSchema(item)]));
-  return value;
-}
-
-/** Tool definitions checked and reduced to what the model sees. */
-export function modelTools(rawTools: unknown[]): Array<{ type: 'function'; function: { name: string } & Json }> {
-  return rawTools.map((raw, index) => {
-    const tool = raw as { type?: unknown; function?: { name?: unknown } };
-    if (tool?.type !== 'function' || typeof tool.function?.name !== 'string') throw new TypeError(`model tool ${index} is invalid`);
-    return publicSchema(tool) as { type: 'function'; function: { name: string } & Json };
-  });
-}
 
 function decodeArguments(value: unknown): Json {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value as Json;
@@ -563,19 +563,9 @@ export function promptLogprobDecider(transport: ChatTransport, options: { reques
     if (!replies.length) throw new Error('a decision needs at least one option');
     const itemExtra = options.extraFor?.(item);
     const responses = await Promise.all(replies.map(async reply => {
-      let raw;
-      try {
-        raw = await transport({ ...promptLogprobRequest(messages, reply, { ...extra, ...itemExtra }, item.open_reply === true, item.reasoning) }, signal);
-      } catch (error) {
-        // A hosted server without prompt scoring refuses the request itself (an unknown `prompt_logprobs` or
-        // `continue_final_message`: 400/404/422) rather than answering without `prompt_logprobs`: the same verdict, so
-        // the runtime reads this function's decisions by generation instead of failing the call. Rate limits, overload
-        // and transport faults stay errors (retried by the caller).
-        const status = (error as { status?: unknown }).status;
-        if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429)
-          throw new Error(`decision-unsupported: the server refused prompt scoring (${(error as Error).message.slice(0, 300)})`);
-        throw error;
-      }
+      // These requests have been dispatched. Preserve HTTP/transport failures so usage remains unknown; a remote
+      // refusal is not a local no-work capability decline.
+      const raw = await transport(promptLogprobRequest(messages, reply, { ...extra, ...itemExtra }, item.open_reply === true, item.reasoning), signal);
       return (isStream(raw) ? await assembleChatCompletion(raw) : raw) as PromptLogprobResponse;
     }));
     return scoresFromPromptLogprobs(responses);
@@ -668,20 +658,7 @@ export function httpChatTransport(options: HttpChatOptions): ChatTransport {
       throw new Error(`model request to ${url} failed: ${cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause)}`,
         { cause: error });
     }
-    if (!response.ok) {
-      const text = await response.text();
-      let body: any;
-      try { body = JSON.parse(text); } catch { body = undefined; }
-      const errorBody = providerErrorBody(body) ?? {};
-      throw Object.assign(new Error(`model HTTP ${response.status}: ${text.slice(0, 2000)}`), {
-        status: response.status, headers: response.headers,
-        ...(typeof errorBody?.code === 'string' ? { providerCode: errorBody.code } : {}),
-        ...(typeof errorBody?.provider_retryable === 'boolean' ? { providerRetryable: errorBody.provider_retryable } :
-          typeof errorBody?.providerRetryable === 'boolean' ? { providerRetryable: errorBody.providerRetryable } : {}),
-        ...(Number.isFinite(errorBody?.retry_after_ms) ? { retry_after_ms: errorBody.retry_after_ms } : {}),
-        ...(Number.isFinite(errorBody?.retry_after) ? { retry_after: errorBody.retry_after } : {}),
-      });
-    }
+    if (!response.ok) throw modelHttpError(response.status, response.headers, await response.text());
     // A server that ignores `stream` answers with one JSON body.
     if (stream && response.body && /text\/event-stream/.test(response.headers.get('content-type') ?? ''))
       return serverSentChunks(response.body);

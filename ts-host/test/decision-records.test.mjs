@@ -164,13 +164,13 @@ test('every engine route carries open_reply and an engine that ignores it is ref
   assert.match(framed.messages[0].content, /^Answer this call now, without tools\. Reply with exactly one JSON object \{"result": VALUE\} and nothing else, where VALUE is a JSON value of this form and nothing else: \{"a":<1 \| 2>/);
 });
 
-test('a discovered score endpoint falls back on any client error; a natlang server is asked first', async () => {
+test('an absent score endpoint falls back once and remembers the endpoint absence', async () => {
   const calls = [];
   const fallback = async items => { calls.push('fallback'); return items.map(() => ({ status: 'fulfilled', value: { log_probs: [-1, -2] } })); };
   const original = globalThis.fetch;
   try {
-    globalThis.fetch = async () => { calls.push('score'); return new Response('{"error":"unknown route"}', { status: 400 }); };
-    const many = explicitBatchScoreMany({ url: 'http://x/v1/natlang/score', minItems: 1, discovered: true }, fallback);
+    globalThis.fetch = async () => { calls.push('score'); return new Response('{"error":"unknown route"}', { status: 404 }); };
+    const many = explicitBatchScoreMany({ url: 'http://x/v1/natlang/score', minItems: 1 }, fallback);
     const [first] = await many([{ messages: [], options: ['"a"', '"b"'] }]);
     assert.equal(first.status, 'fulfilled');
     await many([{ messages: [], options: ['"a"', '"b"'] }]);

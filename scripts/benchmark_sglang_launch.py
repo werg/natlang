@@ -12,6 +12,8 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -25,6 +27,46 @@ def digest(path: Path) -> str:
     return value.hexdigest()
 
 
+def private_api_key(path: Path) -> str:
+    """Read an owner-only credential without returning its value in errors."""
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("upstream API key must be an owner-only regular file")
+    value = path.read_text().strip()
+    if len(value) < 32 or not value.isascii() or any(char.isspace() for char in value):
+        raise ValueError("upstream API key must be a nonempty private ASCII token of at least 32 characters")
+    return value
+
+
+def run_private_server(command: list[str], key: str) -> int:
+    """Keep the upstream's unredacted argument logger out of the journal.
+
+    All child output, including subprocess stderr, shares this pipe. The raw
+    credential is never included in our identity, launch event, or exceptions.
+    """
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    handlers = {}
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        handlers[signum] = signal.signal(signum, lambda signum, _frame: child.send_signal(signum))
+    try:
+        assert child.stdout is not None
+        needle = key.encode()
+        for line in child.stdout:
+            sys.stdout.buffer.write(line.replace(needle, b"<redacted-upstream-key>"))
+            sys.stdout.buffer.flush()
+        return child.wait()
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=25)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
@@ -32,6 +74,7 @@ def main():
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--source-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--api-key-file", type=Path, required=True)
     parser.add_argument("--port", type=int, default=9540)
     parser.add_argument("--context-tokens", type=int, default=16384)
     parser.add_argument("--max-running", type=int, default=2)
@@ -40,6 +83,9 @@ def main():
     args = parser.parse_args()
     if args.max_seconds < 1:
         raise ValueError("a positive bounded server lifetime is required")
+    key = private_api_key(args.api_key_file)
+    # Public health endpoints must not perform unaccounted model work.
+    os.environ["SGLANG_DIAG_BYPASS_HEALTH_GENERATE"] = "1"
     snapshot, source = args.snapshot.resolve(), args.source_dir.resolve()
     files = ("model.safetensors", "config.json", "tokenizer.json",
              "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
@@ -75,6 +121,7 @@ def main():
     command = [sys.executable, "-m", "sglang.launch_server",
                "--model-path", str(snapshot), "--served-model-name", args.model_id,
                "--host", "127.0.0.1", "--port", str(args.port),
+               "--api-key", "<private-upstream-key>", "--tokenizer-worker-num", "1",
                "--trust-remote-code", "--dtype", "bfloat16", "--context-length", str(args.context_tokens),
                "--max-running-requests", str(args.max_running),
                "--max-total-tokens", str(args.context_tokens * args.max_running),
@@ -95,6 +142,7 @@ def main():
                 "command": command, "launcher_sha256": digest(Path(__file__)),
                 "context_tokens": args.context_tokens, "max_running": args.max_running,
                 "enable_thinking": False, "port": args.port,
+                "upstream_auth": "private-file-bearer", "health_generation": False,
                 "lifetime_seconds": args.max_seconds, "launched_at_unix": launched_at,
                 "expires_at_unix": launched_at + args.max_seconds, "supervisor": supervisor}
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +150,10 @@ def main():
     print(json.dumps({"event": "benchmark-sglang-launch", "identity": str(args.output),
                       "model_id": args.model_id, "revision": args.revision,
                       "model_sha256": hashes["model.safetensors"]["sha256"]}), flush=True)
-    os.execvp(supervisor[0], supervisor)
+    private_command = list(supervisor)
+    private_command[private_command.index("--api-key") + 1] = key
+    returncode = run_private_server(private_command, key)
+    raise SystemExit(returncode if returncode >= 0 else 128 - returncode)
 
 
 if __name__ == "__main__":

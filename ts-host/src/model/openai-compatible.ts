@@ -17,9 +17,9 @@ export type OpenAICompatibleOptions = HttpChatOptions & {
    * a model scheduler (model/scheduler.ts), which also orders the queue and records each request's batch.
    */
   concurrency?: number | RequestLimit | Scheduler;
-  /** Optional explicit-batch scoring endpoint (see model/scoring.ts): a URL, or true for `{endpoint}/v1/natlang/score`;
-   * `'discover'` asks `{endpoint}/v1/natlang/score` first and treats any client error there as no endpoint (an
-   * external server that may or may not be natlang's), falling back to prompt_logprobs. */
+  /** Optional explicit-batch scoring endpoint: a URL, or true/'discover' for {endpoint}/v1/natlang/score.
+   * Only HTTP 404/405/501 without explicit score-failure evidence fall back to prompt_logprobs. Other HTTP failures
+   * and malformed successful responses fail the readout; they never disable the endpoint for later requests. */
   scoreEndpoint?: string | boolean | 'discover';
   /** Decision readouts arriving within this many ms are scored together (default 0: the same tick). */
   scoreCoalesceMs?: number;
@@ -62,7 +62,7 @@ const isScheduler = (value: unknown): value is Scheduler => typeof (value as Sch
 
 /**
  * Configurable OpenAI chat-completions transport; natlang policy stays in the runtime. Its `decide` scores finite
- * replies through `prompt_logprobs` (servers without them fail with `decision-unsupported`); its `contextWindow` asks
+ * replies through `prompt_logprobs` (missing or invalid score evidence fails the call); its `contextWindow` asks
  * the server how many tokens the model's context holds (undefined when the server does not say).
  */
 export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
@@ -84,7 +84,7 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
   const url = scoreEndpoint === true || scoreEndpoint === 'discover' ? openAIEndpointRoot(http.endpoint) + '/v1/natlang/score' : scoreEndpoint || undefined;
   const concurrent = concurrentScoreMany(single);
   const explicit = url ? explicitBatchScoreMany({ url, headers: { ...(http.apiKey ? { authorization: `Bearer ${http.apiKey}` } : {}), ...http.headers },
-    extra: { model: http.model, ...(request ? { request: withoutClientControls(request) } : {}) }, scheduler, ...(scoreEndpoint === 'discover' ? { discovered: true } : {}),
+    extra: { model: http.model, ...(request ? { request: withoutClientControls(request) } : {}) }, scheduler,
     ...(scoreAll ? { minItems: 1, itemExtra: (item: object) => (item as Tuned)[TUNED] } : {}) }, concurrent) : concurrent;
   // Without per-item fields on the explicit-batch endpoint, tuned items are scored as individual requests.
   const many: typeof explicit = items => !scoreAll && items.some(item => (item as Tuned)[TUNED]) ? concurrent(items) : explicit(items);

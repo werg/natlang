@@ -3,6 +3,24 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-05 — require actual finite scoring evidence and preserve dispatched failures
+
+The prompt-logprob adapter previously treated missing or malformed token rows as zero log scores, and classified
+many dispatched HTTP failures as no-work capability declines. Guessed native endpoints also swallowed arbitrary
+client errors and malformed successful responses by switching transports. These paths now fail explicitly:
+only a causal first-token null is unscored, every actual token score is finite, and every native option has a finite
+score. Valid shared-prefix cancellation and shorter open replies retain their mathematical meaning.
+
+Generation and native scoring now share HTTP failure decoding, preserving provider status and retry metadata.
+Only an absent native endpoint (404/405/501 without explicit score-failure evidence) permits prompt-logprob scoring.
+A failed or incomplete dispatched readout retains unknown usage; it cannot report a free decline or invented
+confidence. The Node and Pi prompt decoders and the Node/browser batch decoder share this implementation.
+No prompt, tokenizer, model release, training run or native engine behavior is changed.
+
+Inventory, precise remaining successful-fallback physical-usage limitation, and verification:
+[SCORE_EVIDENCE_20261205.md](SCORE_EVIDENCE_20261205.md). Existing native benchmark physical receipts remain
+authoritative; historical quality measurements are not reinterpreted as measurements of this correction.
+
 ### 2026-12-05 — score Inkling options inside the native assistant answer channel
 
 The Tinker sampling proxy's optional finite scorer appended answer labels immediately after the user message

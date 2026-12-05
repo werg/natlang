@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Bounded OpenAI + real continuation-scoring bridge to one frozen SGLang model.
 
-The optional SSH tunnel only exposes an existing loopback listener. No training,
-weight update or model download endpoint is forwarded. Use the memory ledger.
+The optional SSH tunnel exposes an authenticated loopback listener. Its private
+upstream credential stays on the host; actors receive only guarded chat/scoring
+routes. Use the memory ledger.
 """
 from __future__ import annotations
 
@@ -23,17 +24,40 @@ import urllib.parse
 import urllib.request
 
 from benchmark_backends import CaseAdmission, RequestBudget, process_identity, write_json
+from benchmark_sglang_launch import private_api_key
 
 
-def post(url, body, timeout):
+def post(url, body, timeout, *, api_key):
     request = urllib.request.Request(url, json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
+                                     {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        detail = exc.read(8192).decode("utf-8", errors="replace")
+        detail = exc.read(8192).decode("utf-8", errors="replace").replace(api_key, "<redacted-upstream-key>")
         raise RuntimeError(f"SGLang HTTP {exc.code}: {detail}") from exc
+
+
+def verify_upstream_auth(upstream, api_key, timeout=3):
+    """Fail before serving if actors could reach a raw, unmetered model route."""
+    denied = {}
+    for route in ("/generate", "/v1/chat/completions"):
+        request = urllib.request.Request(upstream + route, b"{}",
+                                         {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout):
+                pass
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (401, 403):
+                raise RuntimeError(f"raw upstream route is not authentication protected: {route} ({exc.code})") from None
+            denied[route] = exc.code
+        else:
+            raise RuntimeError(f"raw upstream route is not authentication protected: {route}")
+    request = urllib.request.Request(upstream + "/model_info",
+                                     headers={"Authorization": f"Bearer {api_key}"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        live_info = json.load(response)
+    return live_info, denied
 
 
 def free_port():
@@ -43,8 +67,9 @@ def free_port():
 
 
 class SGLangBridge:
-    def __init__(self, *, upstream, tokenizer, identity, budget, max_output_tokens, context_tokens):
+    def __init__(self, *, upstream, tokenizer, identity, budget, max_output_tokens, context_tokens, upstream_key):
         self.upstream = upstream.rstrip("/")
+        self._upstream_key = upstream_key
         self.tokenizer, self.identity, self.budget = tokenizer, identity, budget
         self.max_output_tokens, self.context_tokens = max_output_tokens, context_tokens
 
@@ -82,7 +107,7 @@ class SGLangBridge:
     def call(self, kind, path, body, prompt_tokens, output_tokens):
         record = self.budget.reserve(kind, prompt_tokens, output_tokens)
         try:
-            response = post(self.upstream + path, body, self.budget.timeout_s)
+            response = post(self.upstream + path, body, self.budget.timeout_s, api_key=self._upstream_key)
             with self.budget.lock:
                 record["status"] = "completed"
                 record["elapsed_s"] = time.time() - record["started_at"]
@@ -189,6 +214,7 @@ def main():
     parser.add_argument("--ssh-target")
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--identity", type=Path, required=True)
+    parser.add_argument("--upstream-api-key-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-requests", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=20_000_000)
@@ -197,6 +223,9 @@ def main():
     parser.add_argument("--max-seconds", type=float, default=3600.0)
     args = parser.parse_args()
     identity = json.loads(args.identity.read_text())
+    upstream_key = private_api_key(args.upstream_api_key_file)
+    if identity.get("upstream_auth") != "private-file-bearer" or identity.get("health_generation") is not False:
+        raise ValueError("frozen upstream must require private authentication with health generation disabled")
     for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "config.json",
                  "configuration_lfm3.py"):
         digest = hashlib.sha256((args.snapshot / name).read_bytes()).hexdigest()
@@ -226,8 +255,7 @@ def main():
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not stop.is_set():
             try:
-                with urllib.request.urlopen(upstream + "/model_info", timeout=3) as response:
-                    live_info = json.load(response)
+                live_info, denied = verify_upstream_auth(upstream, upstream_key)
                 break
             except (OSError, urllib.error.URLError):
                 if tunnel is not None and tunnel.poll() is not None:
@@ -242,7 +270,8 @@ def main():
         budget = RequestBudget(args.max_requests, args.max_total_tokens, args.timeout,
                                report_path=args.output.with_suffix(".usage.json"), admission=admission)
         bridge = SGLangBridge(upstream=upstream, tokenizer=tokenizer, identity=identity, budget=budget,
-                              max_output_tokens=args.max_output_tokens, context_tokens=identity["context_tokens"])
+                              max_output_tokens=args.max_output_tokens, context_tokens=identity["context_tokens"],
+                              upstream_key=upstream_key)
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -300,6 +329,7 @@ def main():
                     "score_url": f"http://127.0.0.1:{port}/v1/natlang/score",
                     "usage_path": str(budget.report_path), "active_case_path": str(admission.path),
                     "input_truncation": False, "scoring_accounting": "aggregate-forward-work-v2",
+                    "upstream_unauthenticated_status": denied,
                     "scoring": "native-assistant-prefix-input-logprobs; one unused generated token per option",
                     "limits": {"max_requests": args.max_requests, "max_reserved_tokens": args.max_total_tokens,
                                "per_case_requests": 32, "per_case_reserved_tokens": 500_000,

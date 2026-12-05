@@ -136,7 +136,7 @@ Publish charts with case counts, denominators, uncertainty, costs, and exact ver
 
 The first NatLang finite workflow and flat control make six independent decisions over the complete text, with no generated reasoning. They share the clause instruction and section rendering (`[section_id]\ntext`, separated by blank lines), while their runtime prompt envelopes differ. They test a typed finite workflow, not an already demonstrated benefit from recursive execution.
 
-Run generated-code workers in an admitted container with a native-architecture pinned Python image, a nonroot UID/GID, read-only root, no capabilities, no-new-privileges, and bounded memory/PIDs. Mount only the single solver file, worker script, pinned dependencies, and that worker's output directory. Gold, the source repository, model credentials, and data roots stay outside. The authorized loopback proxy supplies the model connection. Keep pip's install report, the resolved dependency list, and image digest/architecture in the run receipt.
+Run generated-code workers in an admitted container with a native-architecture pinned Python image, a nonroot UID/GID, read-only root, no capabilities, no-new-privileges, bounded memory/PIDs, and `--network none`. Mount only the single solver file, standalone worker/transport scripts, pinned dependencies, that worker's output directory, and its private Unix socket directory. Gold, the source repository, model credentials, and data roots stay outside. A host relay permits only the assigned case's chat, score, and model-list paths on its fixed guarded proxy; a worker loopback adapter keeps official clients unchanged. Raw host ports and external networking are unavailable. Keep pip's install report, the resolved dependency list, and image digest/architecture in the run receipt.
 
 ### Coordinator configuration and launch
 
@@ -162,13 +162,13 @@ Run generated-code workers in an admitted container with a native-architecture p
     "max_steps": 20,
     "max_output_tokens": 1024,
     "context_tokens": 16384,
-    "timeout_s": 180,
+    "timeout_s": 600,
     "request_timeout_s": 120
   }
 }
 ```
 
-The standalone worker's four-step default was used only for fixture transport checks. The real support and development protocols both allow twenty steps while the same graph-wide proxy budget bounds all arms: native requests, reserved tokens, and generated tokens. A worker step may contain several decision options or recursive calls.
+The standalone worker's four-step default was used only for fixture transport checks. The real support and development protocols both allow twenty steps while the same graph-wide proxy budget bounds all arms: native requests, reserved tokens, and generated tokens. A worker step may contain several decision options or recursive calls. smolagents makes an official final-answer call after its action-step limit; a valid deliverable returned within the shared graph and wall budgets is graded, with `max_steps_error` retained as a diagnostic. An exhausted shared budget, deadline, model/transport error, or malformed final output remains a failure.
 
 Launch the coordinator through the memory ledger, declaring the same container name in both commands:
 

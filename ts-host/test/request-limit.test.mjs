@@ -11,7 +11,12 @@ async function slowServer({ scores = true } = {}) {
     let text = '';
     for await (const chunk of request) text += chunk;
     const body = JSON.parse(text);
-    seen.requests++; seen.active++; seen.most = Math.max(seen.most, seen.active);
+    seen.requests++;
+    if (request.url === '/v1/natlang/score') {
+      response.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"unknown route"}');
+      return;
+    }
+    seen.active++; seen.most = Math.max(seen.most, seen.active);
     await new Promise(resolve => setTimeout(resolve, 25));
     seen.active--;
     const reply = body.prompt_logprobs === undefined
@@ -38,7 +43,7 @@ test('one request limit covers turns and decision scoring together', async () =>
   } finally { await server.close(); }
 });
 
-test('a model session scores decisions under its profile limit and stops asking a server that cannot', async () => {
+test('a model session limits scoring requests and does not cache failed response evidence as missing capability', async () => {
   const scoring = await slowServer(), plain = await slowServer({ scores: false });
   try {
     const session = createResolvedModelSession(resolveModelChoice({ endpoint: scoring.endpoint, model: 'm', concurrency: 1 }), {});
@@ -47,10 +52,10 @@ test('a model session scores decisions under its profile limit and stops asking 
     assert.equal(scoring.seen.most, 1);
     await session.close();
     const unscored = createResolvedModelSession(resolveModelChoice({ endpoint: plain.endpoint, model: 'm' }), {});
-    await assert.rejects(unscored.decide(decision), /^Error: decision-unsupported/);
+    await assert.rejects(unscored.decide(decision), /^Error: decision-score-failed/);
     const asked = plain.seen.requests;
-    await assert.rejects(unscored.decide(decision), /^Error: decision-unsupported/);
-    assert.equal(plain.seen.requests, asked, 'not asked again');
+    await assert.rejects(unscored.decide(decision), /^Error: decision-score-failed/);
+    assert.equal(plain.seen.requests, asked + decision.options.length, 'failed evidence does not permanently disable scoring');
     await unscored.close();
   } finally { await scoring.close(); await plain.close(); }
 });

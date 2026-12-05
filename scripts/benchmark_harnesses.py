@@ -311,6 +311,23 @@ def run_flat_scored(case: dict[str, Any], args: argparse.Namespace, tools: dict)
                                "worker_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}}
 
 
+@contextmanager
+def model_transport(args: argparse.Namespace):
+    if not args.transport_socket:
+        yield
+        return
+    # This standalone helper is mounted beside the worker, never the source repo.
+    from benchmark_transport import worker_relay
+
+    original = args.base_url, args.score_url
+    with worker_relay(args.transport_socket, *original, args.request_timeout) as endpoints:
+        args.base_url, args.score_url = endpoints
+        try:
+            yield
+        finally:
+            args.base_url, args.score_url = original
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", type=Path, required=True)
@@ -319,6 +336,7 @@ def main() -> int:
     parser.add_argument("--base-url", type=loopback_url, required=True)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--score-url", type=loopback_url)
+    parser.add_argument("--transport-socket", help="private host relay socket in a network-none worker")
     parser.add_argument("--access", choices=("inline", "tools"), default="inline")
     parser.add_argument("--max-steps", type=int, default=4)
     parser.add_argument("--max-output-tokens", type=int, default=1024)
@@ -346,15 +364,21 @@ def main() -> int:
         "case_sha256": hashlib.sha256(args.case.read_bytes()).hexdigest(),
         "status": "error", "prediction": None,
     }
+    if args.transport_socket:
+        record["transport"] = {"kind": "private-unix-http-relay", "container_network": "none"}
     try:
-        with deadline(args.timeout):
+        with deadline(args.timeout), model_transport(args):
             tool_functions = make_tools(case, args, tool_records)
             result = {"smolagents": run_smolagents, "rlm": run_rlm,
                       "direct": run_direct, "flat-scored": run_flat_scored}[args.harness](
                 case, args, tool_functions,
             )
             record.update(result)
-            if result["harness_state"] != "success":
+            # smolagents makes an official final-answer call after its action-step
+            # limit. Grade that deliverable if it fits the shared proxy/wall budget;
+            # retain max_steps_error as a diagnostic rather than discarding it.
+            accepted_states = {"success", "max_steps_error"} if args.harness == "smolagents" else {"success"}
+            if result["harness_state"] not in accepted_states:
                 raise RuntimeError(f"harness terminated with {result['harness_state']}")
             record["prediction"] = parse_prediction(result["raw_prediction"])
             record["status"] = "success"

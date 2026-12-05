@@ -288,7 +288,7 @@ test('explicit-batch scoring posts prefix and continuations once, then falls bac
     const results = await many(items);
     assert.equal(posts.length, 1);
     assert.equal(posts[0].model, 'm');
-    assert.deepEqual(posts[0].items[0], { messages: [{ role: 'user', content: 'p' }], continuations: ['a', 'b', 'c'] });
+    assert.deepEqual(posts[0].items[0], { messages: [{ role: 'user', content: 'p' }], continuations: ['a', 'b', 'c'], split_tokenization: true });
     assert.deepEqual(results[0].value, { log_probs: [0, -1, -2], tokens: [2, 2, 2] });
     assert.equal(results[1].status, 'rejected');
     assert.deepEqual(fallbackCalls, []);

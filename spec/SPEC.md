@@ -453,6 +453,10 @@ that record readout. A model config with `decisionReadout: 'finite-returns'` app
 call. Decision readouts require actual scores. A missing scorer, or one that declines scoring, raises
 `decision-model-required`; configure the selected profile's `decisionModel` or supply a scoring driver. There is no
 generated-choice or tool-loop fallback, and `decide` never invents a probability for a generated answer.
+Returned scoring evidence must cover every option with a finite log score. Missing, partial, ambiguous or nonfinite
+prompt log-probabilities fail with decision-score-failed; only the causal first token may have no log-probability.
+A failed scoring request keeps its provider error and unknown usage when complete usage is unavailable. It is not
+a no-work capability decline. Correct the scoring endpoint or select a supported decision model before retrying.
 A separate decision model owns its inference settings, calibration and context limit. A score-only model runs
 instant readouts without reasoning generation. Dedicated decision models provide a distribution over the offered
 values directly; language-model scorers derive it from their option log-probabilities. Neither kind's probabilities

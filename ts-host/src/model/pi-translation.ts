@@ -10,7 +10,7 @@
  * Values returned for Pi (`PiContext`, `PiMessage`) are assignable to pi-ai's `Context` and `Message`, except that a
  * tool's `parameters` is a JSON schema where Pi types a TypeBox schema: the caller's one cast at the boundary.
  */
-import { modelTools } from './chat-completion.js';
+import { modelTools } from './tool-schema.js';
 import type { ModelTurn, ModelTurnDelta, ModelTurnRequest } from '../protocol/model.js';
 
 export type PiJsonValue = null | boolean | number | string | readonly PiJsonValue[] | { [key: string]: PiJsonValue };

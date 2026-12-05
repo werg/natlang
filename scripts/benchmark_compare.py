@@ -8,10 +8,11 @@ failures; resume fills unstarted cells, never silently retries selected failures
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
 import hashlib
 import itertools
 import json
@@ -31,26 +32,25 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 from scripts.benchmark_contractnli import grade_rows, read_jsonl
 from scripts.benchmark_harnesses import loopback_url
+from scripts.benchmark_transport import HostRelay
+
+COMMON_ROOT = REPO / "training/neuralese"
+if str(COMMON_ROOT) not in sys.path:
+    sys.path.insert(0, str(COMMON_ROOT))
+from natlang_neuralese.common.hashing import sha256_file_hex as sha
+from natlang_neuralese.common.jsonio import canonical_json_bytes
+
+canonical = partial(canonical_json_bytes, allow_nan=False)
 
 HARNESS_NAMES = {"direct", "smolagents", "rlm", "flat-scored", "natlang-finite"}
 SOURCE_FILES = (
     "scripts/benchmark_compare.py", "scripts/benchmark_contractnli.py",
     "scripts/benchmark_harnesses.py", "scripts/benchmark_natlang.mjs",
-    "scripts/benchmark_backends.py",
+    "scripts/benchmark_backends.py", "scripts/benchmark_transport.py",
+    "training/neuralese/natlang_neuralese/common/hashing.py",
+    "training/neuralese/natlang_neuralese/common/jsonio.py",
 )
 SECRET_KEYS = {"api_key", "apiKey", "authorization", "password", "secret", "key_file", "access_token"}
-
-
-def canonical(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-
-
-def sha(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
 
 
 def read_json(path: Path) -> Any:
@@ -229,7 +229,7 @@ def prepare(config_path: Path, node_override: str | None) -> tuple[dict[str, Any
         "node_sha256": sha(Path(config["node"])),
         "dependency_receipts": dependency_receipts, "image": {"id": image["Id"], "architecture": image["Architecture"]},
         "code_revision": current_commit, "initial_dirty_state": dirty,
-        "custody": "Only solver files enter actors. Gold stays in parent grader. Runtime call collection is off.",
+        "custody": "Solver-only actors have no network; a private Unix relay permits only current-case model routes. Gold stays in parent grader. Runtime call collection is off.",
         "resume_policy": "Skip terminal attempts; count interrupted attempts as failures; run only unstarted cells.",
     }
     identity["manifest_id"] = hashlib.sha256(canonical(identity)).hexdigest()
@@ -328,6 +328,9 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
     loopback_url(score)
     identity_name = model["identity"].get("model_id") or model["identity"].get("label", model["id"])
     prediction_path = directory / "prediction.json"
+    relay = None if arm["harness"] == "natlang-finite" else HostRelay(
+        base, score if arm.get("decision_access") else None, limits["request_timeout_s"],
+    )
     if arm["harness"] == "natlang-finite":
         command = [
             config["node"], str(REPO / "scripts/benchmark_natlang.mjs"),
@@ -340,18 +343,21 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
         command = [
             "docker", "run", "--name", container_name, "--rm",
             "--label", "natlang.benchmark_manifest=" + manifest["manifest_id"],
-            "--user", f"{os.getuid()}:{os.getgid()}", "--network", "host", "--read-only",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--network", "none", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--memory", "1536m", "--pids-limit", "128", "--cpus", "1",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
             "--mount", f"type=bind,src={case_path},dst=/input/case.json,readonly",
             "--mount", f"type=bind,src={REPO / 'scripts/benchmark_harnesses.py'},dst=/worker.py,readonly",
+            "--mount", f"type=bind,src={REPO / 'scripts/benchmark_transport.py'},dst=/benchmark_transport.py,readonly",
+            "--mount", f"type=bind,src={relay.directory},dst=/transport,readonly",
             "--mount", f"type=bind,src={Path(config['dependencies_dir']) / 'site-packages'},dst=/deps,readonly",
             "--mount", f"type=bind,src={directory},dst=/output",
             "--env", "PYTHONPATH=/deps", "--env", "PYTHONDONTWRITEBYTECODE=1",
             "--env", "NATLANG_CALL_STORE=off", "--env", "OMP_NUM_THREADS=1",
             config["python_image_id"], "python", "/worker.py",
             "--case", "/input/case.json", "--output", "/output/prediction.json",
+            "--transport-socket", "/transport/model.sock",
             "--harness", arm["harness"], "--base-url", base, "--model-id", identity_name,
             "--access", "inline", "--max-steps", str(limits["max_steps"]),
             "--max-output-tokens", str(limits["max_output_tokens"]),
@@ -372,10 +378,11 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
         try:
             with admitted_case(manifest, model, case_key) as prior_count:
                 prior_native_count = prior_count
-                process = subprocess.run(command, cwd=REPO, stdout=stdout, stderr=stderr,
-                                         env={**os.environ, "NATLANG_CALL_STORE": "off", "OMP_NUM_THREADS": "1"},
-                                         timeout=limits["timeout_s"] + 30)
-                record["exit_code"] = process.returncode
+                with relay if relay is not None else nullcontext():
+                    process = subprocess.run(command, cwd=REPO, stdout=stdout, stderr=stderr,
+                                             env={**os.environ, "NATLANG_CALL_STORE": "off", "OMP_NUM_THREADS": "1"},
+                                             timeout=limits["timeout_s"] + 30)
+                    record["exit_code"] = process.returncode
         except subprocess.TimeoutExpired:
             record["exit_code"] = None
             record["orchestration_error"] = "worker-wall-timeout"
@@ -384,6 +391,10 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
         except Exception as exc:
             record["exit_code"] = None
             record["orchestration_error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            if relay is not None:
+                relay.close()
+                record["transport"] = relay.receipt()
     record["wall_time_s"] = time.monotonic() - started
     tail = native_records(model)[prior_native_count:] if prior_native_count is not None else []
     foreign = [request for request in tail if request.get("case_key") != case_key]

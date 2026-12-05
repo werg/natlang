@@ -5,8 +5,8 @@
  */
 import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
 import type { Scheduler } from './scheduler.js';
-import { fetchModel } from './chat-completion.js';
-import { batchScoreItem, scoresFromBatchResult } from './decision-scoring.js';
+import { fetchModel, modelHttpError } from './chat-completion.js';
+import { batchScoreItem, scoresFromBatchResult, type BatchScoreResult } from './decision-scoring.js';
 
 type Settled = PromiseSettledResult<DecisionScores>;
 type ScoreOne = (request: DecisionRequest, signal?: AbortSignal) => Promise<DecisionScores>;
@@ -64,7 +64,9 @@ export function coalescingScorer(base: DecisionScorer, options: { windowMs?: num
  *
  * `continuations[k]` is the k-th option written as the closed final assistant message after `messages`. The server
  * prefills each item's prompt once and scores its K continuations from it. `log_probs[k]` and `tokens[k]` mean what
- * they mean in `DecisionScores`, as does `prompt_tokens` (the tokens the item's continuations evaluate in full). 404, 405 and 501 mean the server has no such endpoint; the caller then falls back to concurrent scoring.
+ * they mean in `DecisionScores`, as does `prompt_tokens` (the tokens the item's continuations evaluate in full).
+ * 404, 405 and 501 without explicit score-failure evidence mean the server has no such endpoint; only then does
+ * the caller fall back to concurrent scoring.
  */
 export type ExplicitBatchOptions = { url: string; headers?: Record<string, string>; extra?: Record<string, unknown>;
   scheduler?: Scheduler; maxItems?: number;
@@ -72,9 +74,7 @@ export type ExplicitBatchOptions = { url: string; headers?: Record<string, strin
   minItems?: number;
   /** Per-item request fields (the llama.cpp fork's `lora` scales of the item's own call). */
   itemExtra?: (item: DecisionRequest) => Record<string, unknown> | undefined;
-  /** The endpoint is a guess (an external server that may not be natlang's): any client error (4xx but 408 and 429) or
-   * 501 means it has none, as 404/405/501 do otherwise. */
-  discovered?: boolean };
+};
 export class ScoreEndpointMissing extends Error {}
 
 export async function postExplicitBatch(options: ExplicitBatchOptions, items: DecisionRequest[], signal?: AbortSignal): Promise<Settled[]> {
@@ -83,16 +83,17 @@ export async function postExplicitBatch(options: ExplicitBatchOptions, items: De
     const response = await fetchModel(options.url, { method: 'POST', signal,
       headers: { 'content-type': 'application/json', ...options.headers },
       body: JSON.stringify({ ...options.extra, items: items.map(item => batchScoreItem(item, options.itemExtra?.(item))) }) });
-    const absent = [404, 405, 501].includes(response.status) ||
-      (options.discovered === true && response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429);
-    if (absent) throw new ScoreEndpointMissing(`no scoring endpoint at ${options.url}`);
-    if (!response.ok) throw new Error(`batched scoring HTTP ${response.status}: ${(await response.text()).slice(0, 2000)}`);
-    const body = await response.json().catch(() => ({})) as { results?: ({ log_probs?: number[]; tokens?: number[]; prompt_tokens?: number; error?: string; native_decision_capture?: Record<string,unknown> } | null)[] };
-    // A guessed endpoint that answers with something other than score results (a server that routes every POST to its
-    // chat completions) is not natlang's score endpoint either.
-    if (options.discovered === true && !Array.isArray(body.results)) throw new ScoreEndpointMissing(`no scoring endpoint at ${options.url}`);
-    if (!Array.isArray(body.results) || body.results.length !== items.length)
-      throw new Error('batched scoring returned a different number of results than items');
+    const payload = await response.text();
+    // An explicit post-dispatch failure is not an absent endpoint, even if a provider gives it an absence status.
+    if ([404, 405, 501].includes(response.status) && !payload.includes('decision-score-failed'))
+      throw new ScoreEndpointMissing('no scoring endpoint at ' + options.url);
+    if (!response.ok) throw modelHttpError(response.status, response.headers, payload, 'batched scoring');
+    let body: { results?: BatchScoreResult[]; error?: unknown } | undefined;
+    try { body = JSON.parse(payload); } catch { /* Invalid evidence is a scoring failure below. */ }
+    if (typeof body?.error === 'string')
+      throw new Error(body.error.startsWith('decision-score-failed') ? body.error : 'decision-score-failed: ' + body.error);
+    if (!Array.isArray(body?.results) || body.results.length !== items.length)
+      throw new Error('decision-score-failed: batched scoring returned missing or incomplete results');
     return body.results.map((result, index): Settled => {
       try { return { status: 'fulfilled', value: scoresFromBatchResult(result, items[index]!) }; }
       catch (reason) { return { status: 'rejected', reason }; }

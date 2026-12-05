@@ -74,7 +74,7 @@ test('a backend that declines to score is no request: the ledger is not charged 
 
 test('a scorer reports the prompt tokens its readout evaluated, where the server says', async () => {
   const row = (id, logprob) => ({ [id]: { logprob, rank: 1 } });
-  const transport = usage => async () => ({ prompt_logprobs: [null, row('1', -0.1), row('2', -0.2)], ...(usage ? { usage: { prompt_tokens: 40 } } : {}) });
+  const transport = usage => async body => ({ prompt_logprobs: [null, row('1', -0.1), row(body.messages.at(-1).content, -0.2)], ...(usage ? { usage: { prompt_tokens: 40 } } : {}) });
   const request = { messages: [{ role: 'user', content: 'q' }], options: ['"a"', '"b"'] };
   assert.equal((await promptLogprobDecider(transport(true))(request)).prompt_tokens, 80, 'each option evaluates the prompt');
   assert.equal('prompt_tokens' in await promptLogprobDecider(transport(false))(request), false, 'unknown when the server does not say');

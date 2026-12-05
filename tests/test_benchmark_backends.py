@@ -11,6 +11,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import benchmark_backends as backends
 import benchmark_sglang_proxy as sglang
+import benchmark_sglang_launch as launch
 
 
 def test_native_request_budgets_are_per_case_and_global_without_resets(tmp_path):
@@ -72,12 +73,12 @@ def bridge(tmp_path):
     return sglang.SGLangBridge(upstream="http://unused", tokenizer=Tokenizer(),
                               identity={"model_id": "fixed"},
                               budget=backends.RequestBudget(10, 100, 1, report_path=tmp_path / "usage.json"),
-                              max_output_tokens=8, context_tokens=20)
+                              max_output_tokens=8, context_tokens=20, upstream_key="private-upstream-test-key")
 
 
 def test_sglang_scores_exact_ordered_continuations_with_native_seed(monkeypatch, tmp_path):
     calls = []
-    def native(url, body, timeout):
+    def native(url, body, timeout, *, api_key):
         calls.append(body)
         assert "seed" not in body["sampling_params"]
         assert body["sampling_params"]["sampling_seed"] == 42
@@ -103,7 +104,7 @@ def test_sglang_scores_exact_ordered_continuations_with_native_seed(monkeypatch,
 
 
 def test_sglang_rejects_misaligned_logprobs_without_generated_choice(monkeypatch, tmp_path):
-    def native(*args):
+    def native(*args, **kwargs):
         return {"meta_info": {"input_token_logprobs": [[None, 11, None], [-0.1, 999, None]],
                              "prompt_tokens": 3, "completion_tokens": 1}}
     monkeypatch.setattr(sglang, "post", native)
@@ -116,7 +117,7 @@ def test_sglang_rejects_misaligned_logprobs_without_generated_choice(monkeypatch
 def test_sglang_chat_rejects_context_overflow_without_truncating(monkeypatch, tmp_path):
     adapter = bridge(tmp_path)
     adapter.context_tokens = 3
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         raise AssertionError("overflow must be detected before dispatch")
     monkeypatch.setattr(sglang, "post", forbidden)
     with pytest.raises(ValueError, match="input was not truncated"):
@@ -127,7 +128,7 @@ def test_sglang_chat_rejects_context_overflow_without_truncating(monkeypatch, tm
 @pytest.mark.parametrize("failure_mode", ["budget", "transport"])
 def test_sglang_partial_score_failures_keep_physical_work(monkeypatch, tmp_path, failure_mode):
     native_calls = []
-    def native(url, body, timeout):
+    def native(url, body, timeout, *, api_key):
         native_calls.append(body)
         if len(native_calls) == 2:
             raise OSError("transport failed after dispatch")
@@ -204,7 +205,7 @@ def test_sglang_score_stops_remaining_options_when_case_lease_changes(monkeypatc
     adapter = bridge(tmp_path)
     adapter.budget.admission = gate
     native_calls = []
-    def native(url, body, timeout):
+    def native(url, body, timeout, *, api_key):
         native_calls.append(body)
         gate.path.write_text(json.dumps({"case_key": "next", "manifest_id": "manifest"}))
         ids = body["input_ids"]
@@ -219,3 +220,84 @@ def test_sglang_score_stops_remaining_options_when_case_lease_changes(monkeypatc
     assert "not-admitted" in result["error"]
     assert result["model_requests"] == 1
     assert len(native_calls) == len(adapter.budget.records) == 1
+
+
+
+def test_upstream_key_file_requires_owner_only_permissions(tmp_path):
+    path = tmp_path / "upstream.key"
+    secret = "private-test-token-" + "7" * 48
+    path.write_text(secret + "\n")
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="owner-only"):
+        launch.private_api_key(path)
+    path.chmod(0o600)
+    assert launch.private_api_key(path) == secret
+    path.write_text("invalid short token")
+    with pytest.raises(ValueError, match="private ASCII token"):
+        launch.private_api_key(path)
+
+
+def test_launcher_redacts_upstream_key_from_child_stdout_and_stderr(capsys):
+    secret = "private-test-token-" + "8" * 48
+    command = [sys.executable, "-c",
+               "import sys; print('api_key=' + sys.argv[1]); print('stderr=' + sys.argv[1], file=sys.stderr)",
+               secret]
+    assert launch.run_private_server(command, secret) == 0
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err
+    assert captured.out.count("<redacted-upstream-key>") == 2
+
+
+@pytest.mark.parametrize("unprotected_status", [200, 422])
+def test_sglang_bridge_refuses_unprotected_upstream(monkeypatch, unprotected_status):
+    import io
+    import urllib.error
+
+    def request(req, timeout):
+        assert req.get_header("Authorization") is None
+        if unprotected_status == 422:
+            raise urllib.error.HTTPError(req.full_url, 422, "validation error", {}, io.BytesIO(b"{}"))
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(sglang.urllib.request, "urlopen", request)
+    with pytest.raises(RuntimeError, match="not authentication protected"):
+        sglang.verify_upstream_auth("http://upstream", "private-test-key")
+
+
+def test_sglang_bridge_checks_raw_routes_and_authenticates_model_info(monkeypatch):
+    import io
+    import urllib.error
+    seen = []
+
+    def request(req, timeout):
+        seen.append((req.full_url, req.get_header("Authorization"), req.data))
+        if not req.full_url.endswith("/model_info"):
+            assert req.get_header("Authorization") is None
+            raise urllib.error.HTTPError(req.full_url, 401, "unauthorized", {}, io.BytesIO(b"{}"))
+        assert req.get_header("Authorization") == "Bearer private-test-key"
+        return io.BytesIO(b'{"model_path":"frozen-model"}')
+
+    monkeypatch.setattr(sglang.urllib.request, "urlopen", request)
+    live, denied = sglang.verify_upstream_auth("http://upstream", "private-test-key")
+    assert live == {"model_path": "frozen-model"}
+    assert denied == {"/generate": 401, "/v1/chat/completions": 401}
+    assert [row[0] for row in seen] == [
+        "http://upstream/generate", "http://upstream/v1/chat/completions", "http://upstream/model_info"]
+
+
+def test_sglang_transport_keeps_private_auth_out_of_model_body_and_errors(monkeypatch):
+    import io
+    import urllib.error
+    secret = "private-test-key"
+
+    def request(req, timeout):
+        assert req.get_header("Authorization") == "Bearer " + secret
+        assert json.loads(req.data) == {"input_ids": [1, 2]}
+        raise urllib.error.HTTPError(req.full_url, 503, "failed", {},
+                                     io.BytesIO(("unexpected server echo: " + secret).encode()))
+
+    monkeypatch.setattr(sglang.urllib.request, "urlopen", request)
+    with pytest.raises(RuntimeError, match="SGLang HTTP 503") as caught:
+        sglang.post("http://upstream/generate", {"input_ids": [1, 2]}, 1, api_key=secret)
+    assert secret not in str(caught.value)
+    assert "<redacted-upstream-key>" in str(caught.value)

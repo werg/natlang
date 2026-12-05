@@ -35,32 +35,48 @@ export function promptLogprobRequest(messages: readonly unknown[], reply: string
 export type PromptLogprobResponse = { prompt_logprobs?: unknown; usage?: { prompt_tokens?: number } };
 
 /**
- * The scores of replies from their responses (in reply order). Each response's rows map token ID to its entry; with
- * `prompt_logprobs: 0` the prompt's own token is the only (first) key. A reply's score is the sum of its tokens'
- * log-probabilities after the prefix all replies share. A server that returns no `prompt_logprobs` cannot score.
+ * The scores of replies from their responses (in reply order). With prompt_logprobs: 0 each row identifies exactly
+ * the evaluated token. Only the causal first token may have no log-probability (a null first row); missing or
+ * ambiguous later evidence is a failed score, never zero probability mass. Shared leading token IDs cancel before
+ * the remaining scores are summed, even when separate requests report slightly different scores for that prefix.
  */
 export function scoresFromPromptLogprobs(responses: readonly PromptLogprobResponse[]): DecisionScores {
-  const sequences = responses.map(body => {
-    const rows = body.prompt_logprobs;
-    if (!Array.isArray(rows)) throw new Error('decision-unsupported: the server returned no prompt_logprobs');
+  function failed(detail: string): never { throw new Error('decision-score-failed: ' + detail); }
+  if (!responses.length) failed('the server returned no prompt score responses');
+  const sequences = responses.map((body, reply) => {
+    const rows = body?.prompt_logprobs;
+    if (!Array.isArray(rows) || !rows.length) failed('the server returned no prompt_logprobs for option ' + reply);
     const promptTokens = body.usage?.prompt_tokens;
-    const tokens = rows.map(row => {
-      if (!row || typeof row !== 'object') return null;
-      const [id, entry] = Object.entries(row as Record<string, { logprob?: number }>)[0] ?? [];
-      return id === undefined || typeof entry?.logprob !== 'number' ? null : { id, logprob: entry.logprob };
+    const tokens = Array.from(rows, (row: unknown, index) => {
+      if (row === null && index === 0) return null;
+      if (!row || typeof row !== 'object' || Array.isArray(row))
+        return failed('invalid prompt_logprobs row ' + index + ' for option ' + reply);
+      const entries = Object.entries(row);
+      if (entries.length !== 1)
+        return failed('prompt_logprobs must identify one evaluated token at row ' + index + ' for option ' + reply);
+      const [id, entry] = entries[0]!;
+      const logprob = (entry as { logprob?: unknown } | null)?.logprob;
+      if (typeof logprob !== 'number' || !Number.isFinite(logprob))
+        return failed('nonfinite or missing prompt log-probability at row ' + index + ' for option ' + reply);
+      return { id, logprob };
     });
+    if (!tokens.some(token => token !== null)) failed('the server returned no scored tokens for option ' + reply);
     return { tokens, promptTokens: typeof promptTokens === 'number' ? promptTokens : undefined };
   });
   const rowsOf = sequences.map(item => item.tokens);
-  // Every reply's request evaluates the whole prompt again, and the sum is what the readout used (unknown if any request does not say).
+  // Every reply evaluates the whole prompt again; unknown usage on one request makes the sum unknown.
   const promptTokens = sequences.every(item => item.promptTokens !== undefined) ? sequences.reduce((sum, item) => sum + item.promptTokens!, 0) : undefined;
   let shared = 0;
   const shortest = Math.min(...rowsOf.map(sequence => sequence.length));
   while (shared < shortest && rowsOf.every(sequence => sequence[shared]?.id === rowsOf[0]![shared]?.id)) shared++;
-  // With a single reply nothing differs; its score is the whole reply after the shared prompt.
+  if (responses.length > 1 && rowsOf.every(sequence => sequence.length === shared))
+    failed('the server returned identical complete token sequences for every option');
+  // One response cannot establish the prompt/reply boundary: retain all computable scores, excluding an unscored BOS.
   if (responses.length === 1) shared = 0;
-  return { log_probs: rowsOf.map(sequence => sequence.slice(shared).reduce((sum, row) => sum + (row?.logprob ?? 0), 0)),
-    tokens: rowsOf.map(sequence => sequence.length - shared),
+  const suffixes = rowsOf.map(sequence => sequence.slice(shared).filter(row => row !== null));
+  const log_probs = suffixes.map(sequence => sequence.reduce((sum, row) => sum + row.logprob, 0));
+  if (log_probs.some(value => !Number.isFinite(value))) failed('the prompt log-probabilities do not sum to finite scores');
+  return { log_probs, tokens: suffixes.map(sequence => sequence.length),
     ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}) };
 }
 
@@ -107,8 +123,10 @@ export type BatchScoreResult = { log_probs?: number[]; tokens?: number[]; prompt
  * server that ignored `open_reply` scored them closed, which is refused as `decision-open-unsupported`; likewise an
  * item with reasoning (`decision-reasoning-unsupported`: a server that ignored it scored the replies without it). */
 export function scoresFromBatchResult(result: BatchScoreResult, item: Pick<DecisionRequest, 'options' | 'open_reply' | 'reasoning'>): DecisionScores {
-  if (!result || typeof result.error === 'string' || !Array.isArray(result.log_probs) || result.log_probs.length !== item.options.length)
-    throw new Error(result?.error ?? 'batched scoring returned no scores for an item');
+  if (typeof result?.error === 'string') throw new Error(result.error);
+  if (!result || !Array.isArray(result.log_probs) || result.log_probs.length !== item.options.length ||
+      Array.from(result.log_probs).some(value => typeof value !== 'number' || !Number.isFinite(value)))
+    throw new Error('decision-score-failed: batched scoring returned missing, incomplete or nonfinite scores for an item');
   if (item.open_reply === true && result.open_reply !== true)
     throw new Error('decision-open-unsupported: the server scored the replies of a field-by-field decision as closed (open_reply not served)');
   if (typeof item.reasoning === 'string' && result.reasoning !== true)

@@ -104,16 +104,14 @@ findings, actual published changes and genuine blockers; avoid recurring message
 
 ## Verified model state
 
-Both existing Tinker accounts were inventoried read-only with complete pagination. Account one had 28 saved checkpoints
-and 170 historical training-run records; account two had 30 and 146. The retained NatLang RL step-300 sampler and full
-training state are in account two. The sampler passed real generation and continuation-scoring health checks. The old
-SFT and export runs exist but have no retained remote checkpoints; the local adapter export still exists. Do not treat
-wrong-account not-found responses as proof that the RL candidate is missing.
+The existing hosted accounts were inventoried read-only with complete pagination. The retained NatLang RL candidate
+and full training state were located, and the sampler passed real generation and continuation-scoring health checks.
+The local adapter export also exists. Resolve the correct configured account before interpreting a checkpoint's
+not-found response; saved run records and active sessions are different evidence.
 
-The known NatLang Inkling training sessions were absent from the active-session query. Two other active training
-sessions in account two do not match that lineage. Our new base/trained services are sampler-only. The local Neuralese
-GRPO service remains active and was not changed. Private account inventories, active-session snapshots and health
-receipts are outside Git under the locally configured benchmark artifact root.
+Keep account routing, checkpoint URIs, inventory totals, concurrent-job status and private health receipts outside Git
+under the locally configured benchmark artifact root. The benchmark uses sampler-only services and must preserve
+unrelated training. Hosted availability does not establish a portable release or automation quality.
 
 ## Evidence still needed
 

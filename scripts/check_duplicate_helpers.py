@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Ratchet: duplicate helper definitions outside natlang_neuralese/common and tests/ may only fall.
 
-Counts `def` lines named sha, sha<digits>*, sha_*, canonical*, write_json* or utc_now (not e.g. shaped_*) per tracked
-.py file and compares with scripts/duplicate-helpers-baseline.json ({"files": {path: count}}).
+Counts `def` lines named sha, sha<digits>*, sha_*, canonical*, write_json* or utc_now (not e.g. shaped_*) in tracked
+and untracked nonignored .py files, before staging, and compares with scripts/duplicate-helpers-baseline.json
+({"files": {path: count}}).
 A file's count growing, or a new file appearing, fails. Falling counts print "shrink the baseline".
 --update rewrites the baseline from the current tree.
 """
@@ -21,7 +22,8 @@ EXCLUDED_PREFIXES = ("training/neuralese/natlang_neuralese/common/", "tests/")
 
 
 def counts(root: Path = ROOT) -> dict[str, int]:
-    out = subprocess.run(["git", "ls-files", "*.py"], cwd=root, capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+                         cwd=root, capture_output=True, text=True, check=True).stdout
     result = {}
     for rel in filter(None, out.splitlines()):
         if rel.startswith(EXCLUDED_PREFIXES):

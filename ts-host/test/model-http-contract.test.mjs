@@ -316,7 +316,7 @@ test('decide scores options from prompt_logprobs over a non-streaming request, a
     assert.equal(sent.stream, undefined, 'decisions are not streamed');
     assert.deepEqual([sent.prompt_logprobs, sent.max_tokens, sent.add_generation_prompt, sent.temperature], [0, 1, false, undefined]);
     assert.deepEqual(sent.chat_template_kwargs, { think: false }, 'extra request fields still apply');
-    await assert.rejects(model.decide({ messages: Array(6).fill({ role: 'user', content: 'x' }), options: ['a'] }), /decision-unsupported/);
+    await assert.rejects(model.decide({ messages: Array(6).fill({ role: 'user', content: 'x' }), options: ['a'] }), /decision-score-failed/);
     await assert.rejects(model.decide({ messages: [], options: [] }), /at least one option/);
   } finally { await server.close(); }
 });

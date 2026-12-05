@@ -37,10 +37,10 @@ test('the prompt-logprob decider scores where the options differ, through the en
   assert.equal(bodies[0].max_tokens, 1);
   assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
   await assert.rejects(promptLogprobDecider(async () => ({ choices: [] }))({ messages: [], options: ['1', '2'] }),
-    /^Error: decision-unsupported/);
+    /^Error: decision-score-failed/);
 });
 
-test('prompt scoring sends no client-side collection controls, and a hosted server that refuses it is decision-unsupported', async () => {
+test('prompt scoring sends no client-side collection controls and preserves the dispatched provider failure', async () => {
   const bodies = [];
   const refusing = status => async body => {
     bodies.push(body);
@@ -49,7 +49,7 @@ test('prompt scoring sends no client-side collection controls, and a hosted serv
   const request = { x_natlang_omit_seed: true, x_natlang_host_call_fields: { a: 1 }, x_natlang_history_reasoning: 'none',
     x_natlang_include_thoughts: true, top_p: 0.95 };
   await assert.rejects(promptLogprobDecider(refusing(400), { request })({ messages: [], options: ['1', '2'] }),
-    /^Error: decision-unsupported: the server refused prompt scoring/);
+    error => error.status === 400 && /^model HTTP 400: Unsupported parameter/.test(error.message));
   assert.equal(bodies[0].top_p, 0.95);
   assert.deepEqual(Object.keys(bodies[0]).filter(key => key.startsWith('x_natlang')), []);
   for (const status of [429, 503])

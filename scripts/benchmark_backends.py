@@ -25,6 +25,10 @@ from typing import Any
 import urllib.request
 
 REPO = Path(os.environ.get("NATLANG_REPO", Path(__file__).resolve().parents[1])).resolve()
+if str(REPO / "training/neuralese") not in sys.path:
+    sys.path.insert(0, str(REPO / "training/neuralese"))
+from natlang_neuralese.common.jsonio import write_json_durable as write_json
+
 FREE_BASE = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 
 
@@ -44,13 +48,6 @@ def process_identity(pid: int | None = None) -> dict[str, Any]:
     stat = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()
     return {"pid": pid, "start_ticks": int(stat[19]),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
-
-
-def write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    temporary.replace(path)
 
 
 class CaseAdmission:
@@ -99,6 +96,10 @@ class RequestBudget:
     admission: CaseAdmission | None = None
     local: threading.local = field(default_factory=threading.local, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.report_path is not None:
+            self.report_path.parent.mkdir(parents=True, exist_ok=True)
 
     def persist(self) -> None:
         if self.report_path is not None:
@@ -304,6 +305,7 @@ def tinker_backend(*, model_path: str | None = None, label: str = "inkling-base"
 
 def check(args):
     """Metadata, generation, and the same two-option scoring API used by NatLang."""
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     tinker, _, key_loader, _, _ = _dependencies()
     api_key = key_loader(args.key_file)
     capabilities = tinker.RestClient(api_key=api_key).get_server_capabilities().result(timeout=args.timeout)
@@ -366,6 +368,7 @@ def check(args):
 
 
 def serve(args):
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
