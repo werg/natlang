@@ -59,8 +59,10 @@ kept in the history (the settings of the base evaluation). Use the runtime pinne
 configured compatible binary (`NATLANG_LLAMA_SERVER`, `local.server`). `natlang runtime status --json` reports
 runtime discovery and compatibility.
 
-The browser library/local workbench default (`ts-host/src/model-default.ts`, `BROWSER_MODEL_RELEASE`) is an
-experimental LFM3 step-0 Q8_0 export. The public Pages build selects stock LFM3 Q4_K_M separately; see
+The browser library's built-in fallback (`ts-host/src/model-default.ts`, `BROWSER_MODEL_RELEASE`) is the pinned
+stock LFM3 Q4_K_M model, matching the public Pages build. An explicitly published local catalog retains precedence.
+Use `node scripts/publish_browser_model.mjs --stock-default lfm3-1.7b-q4_k_m` to regenerate the stock fallback from
+its verified catalog metadata without downloading weights or uploading a release. See
 [browser setup](../ts-host/playground/README.md). Neither publication nor successful loading establishes model quality.
 To publish a reviewed browser export, replace the example export directory and release name with the actual local
 artifact and intended release identity:

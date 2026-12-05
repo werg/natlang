@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promoteBrowserModel, publishNativeDefault } from '../../scripts/publish_browser_model.mjs';
+import { promoteBrowserModel, publishNativeDefault, selectStockBrowserDefault } from '../../scripts/publish_browser_model.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'natlang-browser-publish-'));
@@ -57,6 +57,9 @@ test('browser catalog falls back only when no publication exists', async () => {
     async () => ({ status: 404 }));
   assert.equal(fallback.source, 'builtin');
   assert.equal(fallback.defaultId, fallback.models[0].id);
+  assert.equal(fallback.defaultId, 'lfm3-1.7b-q4_k_m');
+  assert.match(fallback.models[0].url, /^https:\/\/huggingface.co\/LiquidAI\/LFM3-1.7B-GGUF\/resolve\/[a-f0-9]{40}\//);
+  assert.doesNotMatch(fallback.models[0].label, /step|neuralese/i);
   const empty = await loadBrowserModelCatalog('/models/browser-catalog.json', async () => ({
     ok: true, json: async () => ({ schema: 'natlang.browser-model-catalog/1',
       defaultId: '', models: [] }),
@@ -76,7 +79,7 @@ test('invalid artifact cannot replace the published pointer', async (t) => {
   await assert.rejects(readFile(join(root, 'models/browser-catalog.json')), /ENOENT/);
 });
 
-test('a native GGUF export becomes the CLI default with its serving settings and download URL', async () => {
+test('a reviewed native GGUF export becomes the browser fallback with its serving settings and download URL', async () => {
   const root = await mkdtemp(join(tmpdir(), 'native-default-')), directory = join(root, 'export');
   await mkdir(join(root, 'ts-host/src'), { recursive: true }); await mkdir(directory);
   const gguf = Buffer.alloc(1_000_001); gguf.write('GGUF', 0, 'ascii'); gguf.writeUInt32LE(3, 4);
@@ -103,4 +106,22 @@ test('a native GGUF export becomes the CLI default with its serving settings and
   await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest));
   await assert.rejects(publishNativeDefault({ root, directory, tag: 'x', upload: async () => 'https://x' }), /differs from its manifest/);
   await rm(root, { recursive: true, force: true });
+});
+
+
+test('selecting a stock browser fallback preserves explicit publication and uses the pinned catalog', async t => {
+  const root = await fixture(t);
+  await writeFile(join(root, 'models/templates/LFM3-1.7B.jinja'), 'stock template fixture');
+  const published = JSON.stringify({ schema: 'natlang.browser-model-catalog/1',
+    defaultId: 'explicit-reviewed-model', models: [{ id: 'explicit-reviewed-model' }] });
+  await writeFile(join(root, 'models/browser-catalog.json'), published);
+  const selected = await selectStockBrowserDefault({ root, model: 'lfm3-1.7b-q4_k_m' });
+  assert.equal(selected.id, 'lfm3-1.7b-q4_k_m');
+  assert.equal(selected.sha256, '3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4');
+  assert.equal(selected.source.revision, 'b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf');
+  assert.equal(await readFile(join(root, 'models/browser-catalog.json'), 'utf8'), published);
+  const source = await readFile(join(root, 'ts-host/src/model-default.ts'), 'utf8');
+  assert.ok(source.includes(selected.sha256) && source.includes(selected.downloadUrl));
+  await assert.rejects(selectStockBrowserDefault({ root, model: 'not-a-catalog-model' }), /stock model/);
+  assert.equal(await readFile(join(root, 'ts-host/src/model-default.ts'), 'utf8'), source);
 });

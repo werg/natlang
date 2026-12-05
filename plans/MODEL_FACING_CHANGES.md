@@ -3723,3 +3723,13 @@ mismatch; the actual Tinker stop reason preserves truncation evidence. Partial
 official-framework traces survive failed calls. These changes do not reinterpret
 archived training or v1 support results. Protocol, costs and validation:
 [GENERIC_HARNESS_BENCHMARK_V2.md](GENERIC_HARNESS_BENCHMARK_V2.md).
+
+
+## 2026-12-05 — stock browser fallback
+
+The browser library's missing-catalog fallback now selects the pinned stock LFM3
+Q4_K_M model, matching the public page's generic model family. Its revision,
+template and request defaults come from the existing stock catalog. An explicit
+published catalog still takes precedence, and the Node CLI's model choice is
+unchanged. No research checkpoint quality or native-state support is implied.
+See [BROWSER_GENERIC_DEFAULT_20261205.md](BROWSER_GENERIC_DEFAULT_20261205.md).

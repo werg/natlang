@@ -72,6 +72,12 @@ NatLang applies that control pattern to a typed programming interface:
 and termination. The RLM paper's long-context and quality results are evidence for that evaluated system; NatLang's
 models and workflows require their own measurements.
 
+[DSPy](https://dspy.ai/) is also a relevant comparison: its Python framework offers typed modules,
+[an RLM](https://dspy.ai/current/diving-deeper/rlm/) and
+[optimization of program structure](https://dspy.ai/current/diving-deeper/flex/). NatLang emphasizes
+natural-language lambdas embedded directly in JS/TS and a strict contract for score-backed finite decisions.
+The [benchmark guide](docs/HARNESS_BENCHMARKS.md) separates these architectural and decision-model comparisons.
+
 ## Install
 
 The examples below target current `main`. Build the checkout once with Node.js 22.13 or newer:

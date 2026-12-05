@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import hashlib
 import importlib.metadata
 import json
 import math
 from pathlib import Path
+import platform
 import signal
+import sysconfig
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 import urllib.request
 
 SMOLAGENTS_VERSION = "1.26.0"
+DSPY_VERSION = "3.5.0"
 RLM_VERSION = "0.1.3"
 RLM_COMMIT = "e11f1a8f8ee4490686e16dd6463233abe08a07eb"
 CLAUSES = ("nda-1", "nda-2", "nda-7", "nda-16", "nda-19", "nda-20")
@@ -50,6 +54,37 @@ def package_receipt(name: str, expected: str) -> dict[str, Any]:
     direct = distribution.read_text("direct_url.json")
     return {"package": name, "version": distribution.version,
             "direct_url": json.loads(direct) if direct else None}
+
+
+
+def verify_python_runtime(path: Path) -> dict[str, Any]:
+    """Verify the dependency mount used by isolated framework subprocesses."""
+    receipt = json.loads(path.read_text())
+    if receipt.get("schema") != "natlang.benchmark-python-runtime/1":
+        raise ValueError("unsupported dependency runtime receipt")
+    actual = {"python_version": platform.python_version(),
+              "implementation": platform.python_implementation(),
+              "machine": platform.machine(), "purelib": sysconfig.get_path("purelib")}
+    for key, value in actual.items():
+        if receipt.get(key) != value:
+            raise ValueError(f"dependency runtime mismatch: {key}")
+    root = Path(actual["purelib"])
+    files = receipt.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError("dependency runtime receipt needs installed-file hashes")
+    for relative, expected in files.items():
+        location = root / relative
+        if (not isinstance(relative, str) or Path(relative).is_absolute()
+                or ".." in Path(relative).parts or location.is_symlink()
+                or not location.is_file()):
+            raise ValueError("invalid or missing dependency file: " + str(relative))
+        if hashlib.sha256(location.read_bytes()).hexdigest() != expected:
+            raise ValueError("dependency file changed: " + relative)
+    installed = {item.relative_to(root).as_posix() for item in root.rglob("*") if item.is_file()}
+    if installed != set(files):
+        raise ValueError("dependency file inventory changed")
+    return {**actual, "image_id": receipt["image_id"], "packages": receipt["packages"],
+            "receipt_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def jsonable(value: Any) -> Any:
@@ -304,6 +339,69 @@ def run_rlm(case: dict[str, Any], args: argparse.Namespace, tools: dict) -> dict
             "implementation": {**receipt, "commit": RLM_COMMIT}, "error": result.error}
 
 
+
+def run_dspy_rlm(case: dict[str, Any], args: argparse.Namespace, tools: dict) -> dict[str, Any]:
+    """The released typed RLM, unoptimized, inside the container's local interpreter."""
+    import dspy
+    from dspy.utils.callback import BaseCallback
+
+    receipt = {**package_receipt("dspy", DSPY_VERSION), "module": "dspy.RLM",
+               "interpreter": "dspy.LocalInterpreter", "adapter": "dspy.XMLAdapter",
+               "engine": "lm15", "optimization": "none"}
+    events: list[dict[str, Any]] = []
+
+    class OfficialTrace(BaseCallback):
+        def on_lm_start(self, call_id, instance, inputs):
+            events.append({"kind": "lm", "phase": "start", "call_id": call_id,
+                           "inputs": jsonable(inputs)})
+
+        def on_lm_end(self, call_id, outputs, exception=None):
+            events.append({"kind": "lm", "phase": "end", "call_id": call_id,
+                           "outputs": jsonable(outputs), "error": str(exception) if exception else None})
+
+        def on_interpreter_execute_start(self, call_id, instance, inputs):
+            events.append({"kind": "interpreter", "phase": "start", "call_id": call_id,
+                           "inputs": jsonable(inputs)})
+
+        def on_interpreter_execute_end(self, call_id, outputs, exception=None):
+            events.append({"kind": "interpreter", "phase": "end", "call_id": call_id,
+                           "outputs": jsonable(outputs), "error": str(exception) if exception else None})
+
+    signature = dspy.Signature({
+        "task": (str, dspy.InputField(desc="The complete supplied NDA, hypotheses and public intake policy.")),
+        "nda_id": (str, dspy.OutputField(desc="The supplied NDA identifier.")),
+        "verdicts": (dict[Literal[CLAUSES], Literal[VALUES]],
+                     dspy.OutputField(desc="One verdict for each of the six supplied hypothesis IDs.")),
+        "disposition": (Literal["approve", "redline", "reject"],
+                        dspy.OutputField(desc="Apply the supplied intake policy to the six verdicts.")),
+    }, "Complete the supplied NDA review using only the supplied document and public policy.")
+    lm = dspy.LM(
+        "openai/" + args.model_id, model_type="chat", engine="lm15",
+        api_base=args.base_url, api_key="benchmark-local", timeout=args.request_timeout,
+        cache=False, num_retries=0, temperature=args.temperature, max_tokens=args.max_output_tokens,
+    )
+    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+    program = dspy.RLM(
+        signature, tools=list(tools.values()), sub_lm=lm,
+        max_iters=args.max_steps, max_llm_calls=args.max_subcalls,
+        interpreter_factory=partial(dspy.LocalInterpreter, execution_timeout=args.timeout),
+    )
+    try:
+        with dspy.context(lm=lm, adapter=dspy.XMLAdapter(), callbacks=[OfficialTrace()], track_usage=True):
+            result = program(task=task_text(case, args))
+    except (Exception, CaseDeadline) as exc:
+        raise HarnessInvocationError(
+            exc, implementation=receipt,
+            trace_reader=lambda: {"callbacks": events, "lm_history": lm.history},
+            usage_reader=lambda: [row.get("usage") for row in lm.history],
+        ) from exc
+    return {"raw_prediction": {name: getattr(result, name) for name in ("nda_id", "verdicts", "disposition")},
+            "harness_state": "success", "usage": jsonable(result.get_lm_usage()),
+            "trace": {"trajectory": jsonable(result.trajectory), "history": jsonable(result.history),
+                      "callbacks": events, "lm_history": jsonable(lm.history)},
+            "implementation": receipt}
+
+
 def run_direct(case: dict[str, Any], args: argparse.Namespace, tools: dict) -> dict[str, Any]:
     from openai import OpenAI
 
@@ -374,7 +472,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--harness", choices=("smolagents", "rlm", "direct", "flat-scored"), required=True)
+    parser.add_argument("--harness", choices=("smolagents", "rlm", "dspy-rlm", "direct", "flat-scored"), required=True)
     parser.add_argument("--base-url", type=loopback_url, required=True)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--score-url", type=loopback_url)
@@ -382,6 +480,8 @@ def main() -> int:
     parser.add_argument("--transport-socket", help="private host relay socket in a network-none worker")
     parser.add_argument("--access", choices=("inline", "tools"), default="inline")
     parser.add_argument("--max-steps", type=int, default=4)
+    parser.add_argument("--max-subcalls", type=int, default=50, help="DSPy recursive-call ceiling; total graph admission remains external")
+    parser.add_argument("--python-runtime", type=Path, help="frozen purelib/Python/dependency receipt")
     parser.add_argument("--max-output-tokens", type=int, default=1024)
     parser.add_argument("--max-total-tokens", type=int, default=128000)
     parser.add_argument("--max-score-options", type=int, default=24)
@@ -391,7 +491,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.instruction_file and args.harness != "flat-scored":
         parser.error("--instruction-file applies only to the flat scored control")
-    if min(args.max_steps, args.max_output_tokens, args.max_total_tokens,
+    if min(args.max_steps, args.max_subcalls, args.max_output_tokens, args.max_total_tokens,
            args.max_score_options, args.timeout, args.request_timeout) <= 0:
         parser.error("budgets and timeouts must be positive")
     case = json.loads(args.case.read_text())
@@ -413,8 +513,12 @@ def main() -> int:
         record["transport"] = {"kind": "private-unix-http-relay", "container_network": "none"}
     try:
         with deadline(args.timeout), model_transport(args):
+            if args.harness == "dspy-rlm" and args.python_runtime is None:
+                raise ValueError("dspy-rlm requires --python-runtime from its frozen dependency bundle")
+            if args.python_runtime is not None:
+                record["dependency_runtime"] = verify_python_runtime(args.python_runtime)
             tool_functions = make_tools(case, args, tool_records)
-            result = {"smolagents": run_smolagents, "rlm": run_rlm,
+            result = {"smolagents": run_smolagents, "rlm": run_rlm, "dspy-rlm": run_dspy_rlm,
                       "direct": run_direct, "flat-scored": run_flat_scored}[args.harness](
                 case, args, tool_functions,
             )

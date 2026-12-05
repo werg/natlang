@@ -42,7 +42,7 @@ from natlang_neuralese.common.jsonio import canonical_json_bytes
 
 canonical = partial(canonical_json_bytes, allow_nan=False)
 
-HARNESS_NAMES = {"direct", "smolagents", "rlm", "flat-scored", "natlang-finite"}
+HARNESS_NAMES = {"direct", "smolagents", "rlm", "dspy-rlm", "flat-scored", "natlang-finite"}
 SOURCE_FILES = (
     "scripts/benchmark_compare.py", "scripts/benchmark_contractnli.py",
     "scripts/benchmark_harnesses.py", "scripts/benchmark_natlang.mjs",
@@ -94,6 +94,37 @@ def runtime_hash() -> str:
     if not files or not (REPO / "ts-host/dist/index.js").is_file():
         raise ValueError("build the public Node runtime before freezing a comparison")
     return hashlib.sha256(canonical({str(path.relative_to(REPO)): sha(path) for path in files})).hexdigest()
+
+
+
+def dependency_bundle(directory: Path, image: dict[str, Any]) -> dict[str, Any]:
+    """One frozen Python dependency mount, shared by every arm that selects it."""
+    names = ["install-report.json", "frozen-requirements.txt", "python-image.json"]
+    declared_image = read_json(directory / "python-image.json")[0]
+    if declared_image["Id"] != image["Id"] or declared_image["Architecture"] != image["Architecture"]:
+        raise ValueError("dependency image identity changed")
+    runtime_path = directory / "python-runtime.json"
+    mount = "/deps"
+    if runtime_path.is_file():
+        names.append("python-runtime.json")
+        runtime = read_json(runtime_path)
+        if runtime.get("schema") != "natlang.benchmark-python-runtime/1" or runtime.get("image_id") != image["Id"]:
+            raise ValueError("dependency runtime does not identify the configured image")
+        mount = runtime.get("purelib", "")
+        version = runtime.get("python_version", "")
+        if (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                or not re.fullmatch(r"/(?:usr|opt)/(?:[^/]+/)*python[0-9]+\.[0-9]+/site-packages", mount)
+                or ".." in Path(mount).parts
+                or Path(mount).parent.name != "python" + ".".join(version.split(".")[:2])):
+            raise ValueError("invalid dependency purelib/Python identity")
+        image_version = next((value.split("=", 1)[1] for value in image.get("Config", {}).get("Env", [])
+                              if value.startswith("PYTHON_VERSION=")), None)
+        if image_version is not None and version != image_version:
+            raise ValueError("dependency Python version differs from the configured image")
+        if not isinstance(runtime.get("files"), dict) or not runtime["files"]:
+            raise ValueError("dependency runtime needs installed-file hashes")
+    return {"directory": str(directory), "mount": mount,
+            "hashes": {name: sha(directory / name) for name in names}}
 
 
 def prepare(config_path: Path, node_override: str | None) -> tuple[dict[str, Any], list[dict], list[dict]]:
@@ -151,6 +182,8 @@ def prepare(config_path: Path, node_override: str | None) -> tuple[dict[str, Any
             raise ValueError("finite arms require real decision access")
         if entry["harness"] == "direct" and entry.get("decision_access"):
             raise ValueError("direct arm is generation-only")
+        if "max_subcalls" in entry and entry["harness"] != "dspy-rlm":
+            raise ValueError("max_subcalls applies only to the DSPy RLM arm")
         if "decision_samples" in entry and entry["harness"] != "natlang-finite":
             raise ValueError("decision_samples is only valid for the NatLang arm")
         if entry["harness"] == "natlang-finite":
@@ -219,18 +252,31 @@ def prepare(config_path: Path, node_override: str | None) -> tuple[dict[str, Any
                            "identity_sha256": sha(path)})
     if not identities or len({model["id"] for model in identities}) != len(identities):
         raise ValueError("declare distinct nonempty models")
+    for arm in arms:
+        if arm["harness"] == "dspy-rlm":
+            maximum = common_budget["per_case_requests"]
+            value = arm.setdefault("max_subcalls", maximum)
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+                raise ValueError("max_subcalls must fit the shared physical request allowance")
     dependencies = Path(config["dependencies_dir"])
-    dependency_receipts = {
-        name: sha(dependencies / name)
-        for name in ("install-report.json", "frozen-requirements.txt", "python-image.json")
-    }
-    image = read_json(dependencies / "python-image.json")[0]
-    if config["python_image_id"] != image["Id"]:
-        raise ValueError("configured image differs from the dependency image")
-    actual_image = json.loads(subprocess.check_output(
+    image = json.loads(subprocess.check_output(
         ["docker", "image", "inspect", config["python_image_id"]], text=True))[0]
-    if actual_image["Id"] != image["Id"] or actual_image["Architecture"] != image["Architecture"]:
-        raise ValueError("dependency image identity changed")
+    if config["python_image_id"] != image["Id"]:
+        raise ValueError("configured image must be its immutable image ID")
+    dependency_bundles = {"default": dependency_bundle(dependencies, image)}
+    overrides = config.setdefault("harness_dependencies", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("harness_dependencies must map harness names to frozen directories")
+    for harness, location in list(overrides.items()):
+        if harness not in HARNESS_NAMES - {"natlang-finite"}:
+            raise ValueError("dependency override must select a Python harness")
+        directory = (config_path.parent / location).resolve()
+        overrides[harness] = str(directory)
+        dependency_bundles[harness] = dependency_bundle(directory, image)
+    for arm in arms:
+        bundle = dependency_bundles.get(arm["harness"], dependency_bundles["default"])
+        if arm["harness"] == "dspy-rlm" and "python-runtime.json" not in bundle["hashes"]:
+            raise ValueError("dspy-rlm needs a frozen dependency bundle with python-runtime.json")
     dirty = subprocess.check_output(
         ["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=normal"], text=True)
     identity = {
@@ -241,7 +287,7 @@ def prepare(config_path: Path, node_override: str | None) -> tuple[dict[str, Any
         "source_hashes": {relative: sha(REPO / relative) for relative in SOURCE_FILES},
         "runtime_javascript_sha256": runtime_hash(), "node_version": node_version,
         "node_sha256": sha(Path(config["node"])),
-        "dependency_receipts": dependency_receipts, "image": {"id": image["Id"], "architecture": image["Architecture"]},
+        "dependency_bundles": dependency_bundles, "image": {"id": image["Id"], "architecture": image["Architecture"]},
         "code_revision": current_commit, "initial_dirty_state": dirty,
         "custody": "Solver-only actors have no network; a private Unix relay permits only current-case model routes. Gold stays in parent grader. Runtime call collection is off.",
         "resume_policy": "Skip terminal attempts; count interrupted attempts as failures; run only unstarted cells.",
@@ -259,6 +305,10 @@ def check_live(manifest: dict[str, Any]) -> None:
             raise RuntimeError(f"comparison-source-changed: {relative}")
     if runtime_hash() != manifest["runtime_javascript_sha256"]:
         raise RuntimeError("comparison-built-runtime-changed")
+    for bundle in manifest["dependency_bundles"].values():
+        for name, expected in bundle["hashes"].items():
+            if sha(Path(bundle["directory"]) / name) != expected:
+                raise RuntimeError("comparison-dependencies-changed: " + name)
     for arm in manifest["configuration"]["arms"]:
         if arm.get("instruction_file") and sha(Path(arm["instruction_file"])) != arm["instruction_sha256"]:
             raise RuntimeError("comparison-authored-instruction-changed")
@@ -367,6 +417,10 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
         if instruction_path is not None:
             command += ["--instruction-file", str(instruction_path)]
     else:
+        bundles = manifest["dependency_bundles"]
+        bundle = bundles.get(arm["harness"], bundles["default"])
+        dependency_root = Path(bundle["directory"])
+        has_runtime = "python-runtime.json" in bundle["hashes"]
         command = [
             "docker", "run", "--name", container_name, "--rm",
             "--label", "natlang.benchmark_manifest=" + manifest["manifest_id"],
@@ -380,9 +434,12 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
             "--mount", f"type=bind,src={REPO / 'scripts/benchmark_harnesses.py'},dst=/worker.py,readonly",
             "--mount", f"type=bind,src={REPO / 'scripts/benchmark_transport.py'},dst=/benchmark_transport.py,readonly",
             "--mount", f"type=bind,src={relay.directory},dst=/transport,readonly",
-            "--mount", f"type=bind,src={Path(config['dependencies_dir']) / 'site-packages'},dst=/deps,readonly",
+            "--mount", f"type=bind,src={dependency_root / 'site-packages'},dst={bundle['mount']},readonly",
+            *(["--mount", f"type=bind,src={dependency_root / 'python-runtime.json'},dst=/input/python-runtime.json,readonly"]
+              if has_runtime else []),
             "--mount", f"type=bind,src={directory},dst=/output",
-            "--env", "PYTHONPATH=/deps", "--env", "PYTHONDONTWRITEBYTECODE=1",
+            "--env", "PYTHONPATH=" + bundle["mount"], "--env", "PYTHONDONTWRITEBYTECODE=1",
+            "--env", "DSPY_CACHEDIR=/tmp/dspy-cache",
             "--env", "NATLANG_CALL_STORE=off", "--env", "OMP_NUM_THREADS=1",
             config["python_image_id"], "python", "/worker.py",
             "--case", "/input/case.json", "--output", "/output/prediction.json",
@@ -395,6 +452,10 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
             "--temperature", str(limits["temperature"]), "--timeout", str(limits["timeout_s"]),
             "--request-timeout", str(limits["request_timeout_s"]),
         ]
+        if has_runtime:
+            command += ["--python-runtime", "/input/python-runtime.json"]
+        if arm["harness"] == "dspy-rlm":
+            command += ["--max-subcalls", str(arm["max_subcalls"])]
         if arm.get("decision_access"):
             command += ["--score-url", score]
         if instruction_path is not None:

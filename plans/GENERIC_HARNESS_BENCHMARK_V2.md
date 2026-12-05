@@ -107,3 +107,15 @@ observed latency with explicit denominators and split. Eight development documen
 are diagnostic evidence, not a held performance headline. Preserve author failures
 and costs. Do not add a README lift chart unless a separately frozen confirmation
 supports the claim, with paired uncertainty and the full cost boundary.
+
+
+## Separately frozen confirmation gate
+
+The [104-group confirmation preregistration](GENERIC_HARNESS_CONFIRMATION_20261205.md)
+was prepared and frozen before any v2 development cell was dispatched or graded.
+It keeps the execution pin and both author instructions unchanged. After the
+declared pilots, a deterministic timing-only rule selects all four author-workflow
+arms, the already-declared primary trained-author pair, or explicit deferral.
+Every admitted branch retains all 104 original groups. The separate registration,
+its commit and root's recorded operational release are required before unlocking
+confirmation; pilot results alone do not release it.

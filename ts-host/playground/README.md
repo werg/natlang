@@ -4,10 +4,10 @@ From `ts-host`, run `npm ci` once and then `npm run playground`. This builds the
 
 The public playground at <https://werg.github.io/natlang/play/> is this page's public edition: `node scripts/build-playground-site.mjs --out SITE` (after `npm run build`) writes it to `SITE/play/` with the browser runtime in `SITE/dist/browser/`, marks it `data-edition="public"` (no case and training workbench, no local pipeline API) and gives it a model catalog with the stock LFM3 1.7B Q4_K_M GGUF, which the browser downloads from Hugging Face. `.github/workflows/pages.yml` builds and deploys it with the website; `node scripts/playground-site-smoke.mjs [--network]` checks it in Chromium, served like GitHub Pages.
 
-The local workbench and the public site have different defaults. The browser library's
-pinned local default is the repository's experimental step-0 Q8_0 checkpoint
-(`natlang-lfm3-1p7b-step0-5ff07638bbed-q8_0`); the public build selects stock LFM3
-Q4_K_M as described above. A loaded model or a working UI does not establish model
+The browser library's built-in fallback and the public site both select pinned stock
+LFM3 Q4_K_M. The fallback uses its revision-pinned Hugging Face URL, so a fresh page
+does not depend on a locally exported research checkpoint. An explicitly published
+local catalog still selects its own reviewed model. A loaded model or a working UI does not establish model
 accuracy or readiness. Finite judgments require a real scorer; missing or unsupported
 scoring is an error. For ordinary executor and decision-model configuration, see
 [model setup](../../NATIVE_PACKAGES.md#a-separate-decision-model).
