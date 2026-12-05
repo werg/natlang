@@ -39,6 +39,12 @@ Mechanical guards:
   nats); the page's grammar-forced state has the server's text, tokens and identity, reads back as stored, and the
   server accepts it and consumes it exactly. Its default tolerance is 2.5 nats (next section).
 
+The SDK accepts the optional physical scoring `work` receipt through the same score-result decoder for managed
+llama-server and browser wllama, and through the native client for Python/SGLang. Pinned engines that omit it retain
+unknown physical counts; one batch envelope does not establish a request count or zero sampled tokens. The SGLang
+score path can generate unused tokens. Prompt-logprob and System One adapters report the work their protocols expose.
+This accounting extension changes no engine request fields, inference policy, native instrumentation or release pins.
+
 ## Numerics: a score is reproducible only under a fixed cache layout
 
 **Q8_0 engines differ by up to ~2 nats per decision score, and that is the int8 rounding of the activations.** On the

@@ -20,7 +20,7 @@ The 2026-11-17 hosted-teacher finding in `neuralese/ENGINEERING_FINDINGS.md` exp
 fallback; the owner's current actual-score requirement is recorded in `GENERIC_DECISION_MODELS_20261205.md`.
 Engine parity is a shared client decoder change: the Node, browser and Pi consumers use the same validation.
 
-## Exact remaining accounting limitation
+## Accounting limitation at the score-evidence checkpoint
 
 A successful prompt-logprob fallback sends one physical chat request per option, each requesting one output token.
 The present `DecisionScores`/`decisionUsage` contract exposes one logical readout, total reported prompt tokens and
@@ -61,3 +61,42 @@ Final checkpoint gate `natlang-generic-fourth-push-gate-20261205` passed: all 17
 helpers were consolidated without baseline growth. The helper ratchet now includes untracked nonignored Python so
 new files are checked before staging. Separate actual-framework fixtures verified the network-none Unix relay,
 per-case custody and resume rules, and smolagents final-answer grading. Those fixtures made no real model calls.
+
+## Subsequent measured scoring accounting patch
+
+Approved after checkpoint6. This is exact receipt validation, accumulation and transport plumbing; it does not
+choose a model action or introduce a natural-language policy. No prompts, model pins, benchmark sources or native
+engine instrumentation change.
+
+The shared dependency-free `protocol/decision-usage.ts` validates optional `DecisionScores.work.requests` and
+`work.completion_tokens`, and the existing prompt count. Each known dimension is a nonnegative safe integer;
+unknown propagates independently across a sum. The helper is included through the actual Pi bundle's import closure.
+Prompt-logprob responses retain every forced option request and reported sampled output; System One records one
+classifier request and zero generation. Generic native/browser score envelopes carry explicit canonical receipts
+and otherwise preserve unknown physical counts.
+
+Automatic framing sums every joint and singleton probe. Runtime `decision_request` events record each actual
+scorer operation; final summaries combine those receipts. Reusing an instant fast prefill does not emit another
+request. Compiled probes, symmetric reads, reasoning conditionals, field steps and refinement checks retain their
+own work. The call store uses those operation events for logical counts and adds an exact nullable scoring subtotal
+alongside its legacy known-token columns.
+
+Evaluation gateway roles, fresh workers, reports and the independent source evaluator preserve a separate nullable
+`scoringRequests` subtotal. Their logical `modelCalls` count is unchanged. Actual returned scoring tokens contribute
+to token/cost reports. A post-dispatch receipt is not a pre-dispatch reservation: graph limits and current evaluation
+reservations do not establish physical scoring hard caps. Backend admission is explicitly outside this patch.
+
+Verification:
+
+- `natlang-scoring-usage-gate-20261205`: Node build, browser type check and layering passed (153 core modules;
+  37 directory edges, baseline unchanged). All 158 executable focused Node cases passed, including nine new physical
+  usage regressions and the actual dependency-free Pi bundle. Seventeen browser cases were blocked by an outdated
+  browser bundle because the wrapper omitted its build; the unit exited 1, with no cancelled cases.
+- `natlang-scoring-usage-gate-20261205b`: rebuilt the browser; all 17 browser cases and all 12 selected evaluation/source
+  worker cases passed. The required quick gate passed its source-review manifest, 18 Python ratchets (one intentional
+  deselection) and TypeScript check. Unit exit 0; peak memory 1.1 GiB. Thus all 175 original focused cases plus the 12
+  worker cases passed across these runs.
+- `natlang-scoring-usage-gate-20261205c`: after the final comment-only correction, Node and browser builds passed;
+  all five model-call-kind inventory checks and the required quick gate passed (source-review manifest, 18 Python
+  ratchets with one intentional deselection, TypeScript check). Unit exit 0; journal-reported peak memory 1.4 GiB.
+  No inference, GPU work, release change or benchmark modification was used in this verification.

@@ -54,7 +54,8 @@ export function renderTrace(store: CallStore, call: { record?: CallRecord; runni
   if (record) {
     const value = (ref: Parameters<CallStore['value']>[0]) => ref?.complete ? store.value(ref) : ref ? `(not recorded: ${ref.reason ?? 'incomplete'})` : undefined;
     lines.push(`${record.definition.name} (${record.definition.source ?? record.definition.site}): ${record.outcome} in ${seconds(record.cost.wall_ms)}, ` +
-      `${record.cost.model_requests} model request${record.cost.model_requests === 1 ? '' : 's'}, ${record.cost.tokens_in}+${record.cost.tokens_out} tokens`);
+      `${record.cost.model_requests} logical model call${record.cost.model_requests === 1 ? '' : 's'}, ${record.cost.tokens_in}+${record.cost.tokens_out} known tokens`);
+    if (record.cost.scoring) lines.push(`scoring work: ${record.cost.scoring.requests ?? 'unknown'} physical model requests, ${record.cost.scoring.tokens_in ?? 'unknown'} input + ${record.cost.scoring.tokens_out ?? 'unknown'} sampled tokens`);
     lines.push(`call ${record.call_id}${record.parent_call_id ? ` (inside ${record.parent_call_id})` : ''}; ${record.executor.kind}` +
       `${record.executor.model_id ? ` ${record.executor.model_id}` : ''}${record.executor.case_hash ? ` case ${record.executor.case_hash}` : ''}` +
       `${record.program_root ? `; program ${record.program_root}` : ''}; started ${record.started_at}`);

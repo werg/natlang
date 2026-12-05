@@ -23,6 +23,9 @@ test('the pi bundle imports nothing and scores replies', async () => {
     ]);
     assert.deepEqual(scores.log_probs, [-2, -0.25]);
     assert.equal(scores.prompt_tokens, 8);
+    assert.deepEqual(scores.work, { requests: 2 });
+    assert.deepEqual(pi.aggregateDecisionUsage([{ work: { requests: 2, completion_tokens: 1 } }, { work: { requests: 3 } }]),
+      { work: { requests: 5 } });
     assert.deepEqual(pi.promptLogprobRequest([{ role: 'user', content: 'q' }], 'yes').messages.at(-1), { role: 'assistant', content: 'yes' });
     assert.ok(Math.abs(pi.softmax([0, 0]).reduce((a, b) => a + b) - 1) < 1e-12);
     assert.throws(() => pi.scoresFromPromptLogprobs([{}]), /decision-score-failed/);

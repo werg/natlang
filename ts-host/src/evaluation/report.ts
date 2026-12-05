@@ -23,6 +23,8 @@ export function evaluationSummary(batch: EvaluationBatch, cases: readonly Evalua
   return { quality: batch.quality, cases: batch.results.length, gatesPassed: batch.gatesPassed, outcomes, gates, slices,
     meanLatencyMs: batch.results.length ? batch.results.reduce((sum, result) => sum + result.latencyMs, 0) / batch.results.length : null,
     modelCalls: batch.results.reduce((sum, result) => sum + result.usage.modelCalls, 0),
+    scoringRequests: batch.results.every(result => typeof result.usage.scoringRequests === 'number') ?
+      batch.results.reduce((sum, result) => sum + result.usage.scoringRequests!, 0) : null,
     coverage: [...new Set(batch.results.flatMap(result => [...result.coverage]))].sort() };
 }
 export function replicateUncertainty(batches: readonly EvaluationBatch[]) {

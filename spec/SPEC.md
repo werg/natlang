@@ -457,6 +457,12 @@ Returned scoring evidence must cover every option with a finite log score. Missi
 prompt log-probabilities fail with decision-score-failed; only the causal first token may have no log-probability.
 A failed scoring request keeps its provider error and unknown usage when complete usage is unavailable. It is not
 a no-work capability decline. Correct the scoring endpoint or select a supported decision model before retrying.
+Scoring usage is independent of the selected answer: `prompt_tokens` totals actual reported input tokens, and the
+optional `work: { requests?, completion_tokens? }` receipt records underlying model-serving requests and every
+sampled token, including unused output from prompt-logprob scoring. Supplied counts are nonnegative safe integers;
+missing dimensions remain unknown. Reply framing, symmetric probes, reasoning conditionals and record steps include
+all executed work, without counting reused scores twice. Logical driver-call limits remain separate from this
+post-dispatch physical accounting and do not guarantee a physical scoring hard cap.
 A separate decision model owns its inference settings, calibration and context limit. A score-only model runs
 instant readouts without reasoning generation. Dedicated decision models provide a distribution over the offered
 values directly; language-model scorers derive it from their option log-probabilities. Neither kind's probabilities

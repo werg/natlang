@@ -32,7 +32,7 @@ export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: Usag
       ...(decision ? { decisionModel: { ...decisionSettings, scoresReplies: typeof decision.driver.decide === 'function',
         continuesReplies: decision.driver.continuesReplies === true, images: decision.driver.images === true || decision.driver.supportsImages === true } } : {}) } });
     let result: EvaluationResult | undefined, finished = false, transportError: Error | undefined;
-    const usage = { modelCalls: 0, inputTokens: 0 as number | null, outputTokens: 0 as number | null, cost: gateway.limits.pricing ? 0 as number | null : null };
+    const usage = { modelCalls: 0, inputTokens: 0 as number | null, outputTokens: 0 as number | null, cost: gateway.limits.pricing ? 0 as number | null : null, scoringRequests: 0 as number | null };
     const fail = (error: Error) => { if (finished) return; finished = true; lifetime.abort(error); cleanup(); void worker.terminate(); reject(error); };
     const onAbort = () => { worker.postMessage({ type: 'cancel' }); fail(signal?.reason instanceof Error ? signal.reason : new Error('evaluation cancelled')); };
     const timer = setTimeout(() => fail(new Error('evaluation worker timed out')), timeoutMs);
@@ -40,20 +40,23 @@ export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: Usag
     signal?.addEventListener('abort', onAbort, { once: true }); if (signal?.aborted) { onAbort(); return; }
     worker.on('message', async message => {
       if (message.type === 'request') {
+        const call = message.call as DriverCall;
         try {
           const role: ModelRole = message.role === 'judge' ? 'judge' : message.role === 'decision' ? 'decision' : 'executor';
           const selectedDriver = role === 'judge' ? judge : role === 'decision' ? decision?.driver : driver;
           if (!selectedDriver) throw new Error('fixture requested ' + role + ' but no corresponding model is configured');
           const before = gateway.ledger.usage.modelCalls;
-          const call = message.call as DriverCall;
           const scorer = call.kind === 'decision' ? selectedDriver.decide : undefined;
           if (call.kind === 'decision' && !scorer) throw new Error('worker requested a decision readout from a driver that cannot score replies');
           const response: Promise<ModelTurn | DecisionScores> = scorer ? gateway.score(scorer, call.request as DecisionRequest, requestSignal, role)
             : gateway.request(selectedDriver, call.request as ModelTurnRequest, requestSignal, role);
           if (gateway.ledger.usage.modelCalls > before) usage.modelCalls++;
           const value = await response;
-          // A decision generates nothing, so only the prompt side of its usage is reported.
-          const reported = scorer ? decisionUsage(value as DecisionScores) : value as ModelTurn;
+          // Logical calls and measured physical scoring work are separate; absent evidence stays unknown.
+          const scoredUsage = scorer ? decisionUsage(value as DecisionScores) : undefined;
+          const reported = scoredUsage ?? value as ModelTurn;
+          if (scoredUsage) usage.scoringRequests = scoredUsage.scoringRequests === undefined || usage.scoringRequests === null ? null :
+            usage.scoringRequests + scoredUsage.scoringRequests;
           if (reported.prompt_tokens === undefined) usage.inputTokens = null; else if (usage.inputTokens !== null) usage.inputTokens += reported.prompt_tokens;
           if (reported.completion_tokens === undefined) usage.outputTokens = null; else if (usage.outputTokens !== null) usage.outputTokens += reported.completion_tokens;
           const pricing = gateway.limits.pricing;
@@ -63,7 +66,7 @@ export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: Usag
         } catch (error) {
           const failure = error instanceof Error ? error : new Error(String(error));
           // A backend that declines before scoring is a failed decision, not a billed request or transport failure.
-          if (decisionDeclined(failure)) usage.modelCalls--; else transportError = failure;
+          if (decisionDeclined(failure)) usage.modelCalls--; else { transportError = failure; if (call.kind === 'decision') usage.scoringRequests = null; }
           if (!finished) worker.postMessage({ type: 'response', id: message.id, error: failure.message });
         }
       } else if (message.type === 'result') result = message.result;

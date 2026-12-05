@@ -189,8 +189,12 @@ natlang: classify handed off from lfm-latest to teacher
 ```
 
 A wrong but well-typed answer is not a failure; escalation does not catch it. A handoff does not reset limits:
-`limits.maxModelRequests` and `limits.maxModelTokens` bound ordinary model requests and generated tokens across a task's
-invocation graph, including concurrent children; forced source-text writes count as requests with zero sampled tokens.
+`limits.maxModelRequests` and `limits.maxModelTokens` reserve logical model calls and generation tokens across a task's
+invocation graph, including concurrent children; forced source-text writes count as calls with zero sampled tokens.
+A decision scorer can dispatch multiple underlying requests and generate unused tokens while obtaining scores.
+Its optional `DecisionScores.work` receipt reports that physical work after execution; these graph limits do not
+admit or cap scorer-internal work. The trace and call record keep physical scoring totals separate, with missing
+counts shown as unknown. Use a serving gateway that admits each underlying request when a physical hard cap is required.
 Native views reserve the remaining shared allowance, limit each chunk or combine write, and return exact usage even
 when the allowance ends partway through a view. Servers must advertise `view.budget/1` to run views under these limits;
 an older server keeps the ordinary argument preview. Cross-model soft inputs are rendered from their exact stored

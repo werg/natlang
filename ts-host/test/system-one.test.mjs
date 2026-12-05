@@ -55,7 +55,7 @@ test('System One preserves complete typed alternatives, conversation structure, 
     const recovered = softmax(scores.log_probs);
     assert.equal(recovered[0], 0, 'a zero probability does not acquire fabricated epsilon mass');
     recovered.forEach((value, index) => assert.ok(Math.abs(value - [0, 0.05, 0.1, 0.2, 0.65][index]) < 1e-14));
-    assert.deepEqual(scores, { log_probs: scores.log_probs, prompt_tokens: 37 }, 'no token counts, sampled choice or confidence are invented');
+    assert.deepEqual(scores, { log_probs: scores.log_probs, prompt_tokens: 37, work: { requests: 1, completion_tokens: 0 } }, 'no token counts, sampled choice or confidence are invented');
     const sent = server.seen[0];
     assert.equal(sent.path, '/v1/systemone'); assert.equal(sent.method, 'POST');
     assert.equal(sent.headers.authorization, 'Bearer secret'); assert.equal(sent.headers['x-trace'], 'readout');
@@ -122,7 +122,7 @@ test('missing usage stays unknown, and floating-point normalization noise preser
   const server = await mock(({ res }) => { const body = response(probabilities); delete body.usage; json(res, body); });
   try {
     const scores = await systemOneDecisionScorer({ endpoint: server.root, model: 'decision' })(request());
-    assert.deepEqual(scores, { log_probs: [Math.log(probabilities.option_000), Math.log(0.25)] });
+    assert.deepEqual(scores, { log_probs: [Math.log(probabilities.option_000), Math.log(0.25)], work: { requests: 1, completion_tokens: 0 } });
   } finally { await server.close(); }
 });
 

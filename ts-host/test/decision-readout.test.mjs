@@ -101,7 +101,7 @@ test('a call store counts a scored readout as one model request with the prompt 
   store.writeSettings({ minFreeBytes: 0 }); // Disposable test evidence must survive a low-disk host.
   try {
     const driver = Object.assign(async () => { throw new Error('the tool loop must not run'); }, {
-      decide: async () => ({ log_probs: [Math.log(0.3), Math.log(0.7)], tokens: [2, 2], prompt_tokens: 812 }) });
+      decide: async () => ({ log_probs: [Math.log(0.3), Math.log(0.7)], tokens: [2, 2], prompt_tokens: 812, work: { requests: 1, completion_tokens: 0 } }) });
     const runtime = createNatlangRuntime({ model: { driver }, seed: { mode: 'backend' }, calls: store });
     const fn = loadVirtualNatlang({ 'verdict.nl': VERDICT }, 'verdict.nl');
     assert.equal(await runtime.run(() => fn('I always lie.')), 'knave');
@@ -110,6 +110,7 @@ test('a call store counts a scored readout as one model request with the prompt 
     assert.equal(record.cost.model_requests, 1);
     assert.equal(record.cost.tokens_in, 812);
     assert.equal(record.cost.tokens_out, 0);
+    assert.deepEqual(record.cost.scoring, { requests: 1, tokens_in: 812, tokens_out: 0 });
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

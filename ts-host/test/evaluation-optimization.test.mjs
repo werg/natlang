@@ -295,7 +295,7 @@ test('evaluation retains a score-only decision model, its identity and separate 
   const prepared = await loadEvaluationSuite(fixture.path);
   const seen = [];
   const decisionModel = { id: 'cpu-classifier', contextTokens: 4096,
-    decide: async request => { seen.push(request); return { log_probs: [-0.1, -3], prompt_tokens: 17 }; } };
+    decide: async request => { seen.push(request); return { log_probs: [-0.1, -3], prompt_tokens: 17, work: { requests: 1, completion_tokens: 0 } }; } };
   const driver = () => { throw new Error('a separate decision must not call the executor'); };
   const gateway = new UsageGateway(limits({ maxModelCalls: 1 }));
   const batch = await evaluate(prepared, { driver, decisionModel, gateway });
@@ -304,6 +304,8 @@ test('evaluation retains a score-only decision model, its identity and separate 
   assert.equal(gateway.ledger.roles.decision.modelCalls, 1);
   assert.equal(gateway.ledger.roles.decision.inputTokens, 17);
   assert.equal(gateway.ledger.roles.decision.outputTokens, 0);
+  assert.equal(batch.results[0].usage.scoringRequests, 1);
+  assert.equal(gateway.ledger.roles.decision.scoringRequests, 1);
   assert.equal(gateway.ledger.roles.executor, undefined);
   assert.equal(batch.results[0].usage.modelCalls, 1);
   const changed = await evaluate(prepared, { driver, decisionModel: { ...decisionModel, id: 'cpu-classifier-v2' } });
@@ -320,7 +322,7 @@ test('evaluation routes decision reasoning and scoring together with the decisio
   const generated = [], scored = [];
   const decisionDriver = Object.assign(async request => { generated.push(request); return {
     text: '"ordinary"', reasoning: 'The input is ordinary.', prompt_tokens: 11, completion_tokens: 3 }; },
-    { decide: async request => { scored.push(request); return { log_probs: [-0.1, -3], prompt_tokens: 13 }; } });
+    { decide: async request => { scored.push(request); return { log_probs: [-0.1, -3], prompt_tokens: 13, work: { requests: 2, completion_tokens: 1 } }; } });
   const gateway = new UsageGateway(limits({ maxModelCalls: 2 }));
   const batch = await evaluate(prepared, { gateway, driver: () => { throw new Error('wrong executor'); },
     decisionModel: { id: 'decision-reasoner', driver: decisionDriver, temperature: 0.25, decisionSamples: 1, contextTokens: 4096 } });
@@ -331,7 +333,9 @@ test('evaluation routes decision reasoning and scoring together with the decisio
   assert.equal(scored[0].reasoning, 'The input is ordinary.');
   assert.equal(gateway.ledger.roles.decision.modelCalls, 2);
   assert.equal(gateway.ledger.roles.decision.inputTokens, 24);
-  assert.equal(gateway.ledger.roles.decision.outputTokens, 3);
+  assert.equal(gateway.ledger.roles.decision.outputTokens, 4);
+  assert.equal(batch.results[0].usage.scoringRequests, 2);
+  assert.equal(batch.results[0].usage.outputTokens, 4);
   assert.equal(gateway.ledger.roles.executor, undefined);
 });
 
@@ -615,14 +619,14 @@ test('source suite execution preserves its separate decision model and measured 
  const prepared=await loadEvaluationSuite(fixture.path);
  const folder=Folder.fromFiles(Object.fromEntries(Object.entries(prepared.program.sources).filter(([path])=>!path.startsWith('@'))));
  const driver=()=>{throw Error('wrong executor');};
- const decisionModel={id:'fixture-classifier',decide:async()=>({log_probs:[-0.1,-3],prompt_tokens:5})};
+ const decisionModel={id:'fixture-classifier',decide:async()=>({log_probs:[-0.1,-3],prompt_tokens:5,work:{requests:2,completion_tokens:1}})};
  const executeCase=suiteExecution(prepared,join(fixture.root,'decision-source-evaluations'),driver,{decisionModel});
  const changed=suiteExecution(prepared,join(fixture.root,'decision-source-evaluations'),driver,{decisionModel:{...decisionModel,id:'fixture-classifier-v2'}});
  assert.notEqual(changed.identity,executeCase.identity);
  const gateway=new UsageGateway({...prepared.suite.budget,maxModelCalls:1});
  const evaluator=new SourceEvaluator({entry:'main.ts',exportName:'run',programId:'fixture'},prepared.cases.map(row=>({...row,args:[row.input]})),driver,gateway,{executorId:'generic',executeCase});
  const report=await evaluator.evaluate(folder.snapshot(),{split:'validation'});
- assert.equal(report.quality,1);assert.equal(report.modelCalls,1);
+ assert.equal(report.quality,1);assert.equal(report.modelCalls,1);assert.equal(report.scoringRequests,2);
  assert.equal(gateway.ledger.roles.decision.modelCalls,1);assert.equal(gateway.ledger.roles.executor,undefined);
 });
 

@@ -24,14 +24,17 @@ export class UsageGateway {
   onUpdate?: (ledger: BudgetLedger) => void;
   constructor(readonly limits: BudgetLimits, previous?: BudgetLedger) {
     this.ledger = previous ? structuredClone(previous) : { rollouts: 0, proposals: 0,
-      usage: { modelCalls: 0, inputTokens: 0, outputTokens: 0, cost: null }, elapsedMs: 0, unknownRequests: 0, overrun: [] };
+      usage: { modelCalls: 0, inputTokens: 0, outputTokens: 0, cost: null, scoringRequests: 0 }, elapsedMs: 0, unknownRequests: 0, overrun: [] };
     if (limits.maxCost !== undefined && (!limits.pricing || !limits.requestBounds)) throw new Error('hard monetary caps require configured pricing and bounded requests');
     this.ledger.roles ??= {};
+    if (this.ledger.usage.scoringRequests === undefined) this.ledger.usage.scoringRequests = null;
+    for (const use of Object.values(this.ledger.roles)) if (use && use.scoringRequests === undefined) use.scoringRequests = null;
     // A crashed coordinator cannot know what the provider billed for outstanding requests.
     if (previous?.reserved?.modelCalls) {
       this.ledger.unknownRequests += previous.reserved.modelCalls;
       this.ledger.usage.inputTokens = this.ledger.usage.outputTokens = this.ledger.usage.cost = null;
-      for (const use of Object.values(this.ledger.roles)) if (use) use.inputTokens = use.outputTokens = use.cost = null;
+      this.ledger.usage.scoringRequests = null;
+      for (const use of Object.values(this.ledger.roles)) if (use) use.inputTokens = use.outputTokens = use.cost = use.scoringRequests = null;
     }
     delete this.ledger.reserved;
     if (!previous && limits.pricing) this.ledger.usage.cost = 0;
@@ -59,12 +62,12 @@ export class UsageGateway {
     });
   }
   /**
-   * One metered decision readout (contracts.ts `DecisionRequest`): a model request like a turn, so it counts against
-   * the same limits. It generates nothing, so its output bound is zero; its input is the `prompt_tokens` the scorer
-   * reports (unknown when it does not, as for a turn).
+   * One logical decision call. Report actual scoring work, including unused sampled tokens, when supplied.
+   * The legacy reservation covers a logical readout, not the scorer's internal fan-out: returned physical usage is
+   * post-dispatch accounting and cannot guarantee a physical request, token or monetary cap.
    */
   score(scorer: DecisionScorer, request: DecisionRequest, signal?: AbortSignal, role: ModelRole = 'executor'): Promise<DecisionScores> {
-    return this.meter(role, signal, 0, () => scorer(request, signal), { usageOf: decisionUsage, declined: decisionDeclined });
+    return this.meter(role, signal, 0, () => scorer(request, signal), { usageOf: decisionUsage, declined: decisionDeclined, scoring: true });
   }
   /** `driver` as a driver of this gateway's `role`: its turns and, where it scores replies, its decisions are metered. */
   driver(driver: ModelDriver, role: ModelRole, signal?: AbortSignal): ModelDriver {
@@ -73,8 +76,8 @@ export class UsageGateway {
       decide: scorer => (request, callSignal) => this.score(scorer, request, callSignal ?? signal, role) });
   }
   private async meter<T>(role: ModelRole, signal: AbortSignal | undefined, outputBound: number, run: () => Promise<T> | T, reading: {
-    usageOf?: (result: T) => { prompt_tokens?: number; completion_tokens?: number }; declined?: (error: unknown) => boolean } = {}): Promise<T> {
-    const usageOf = reading.usageOf ?? ((result: T) => result as { prompt_tokens?: number; completion_tokens?: number });
+    usageOf?: (result: T) => { prompt_tokens?: number; completion_tokens?: number; scoringRequests?: number }; declined?: (error: unknown) => boolean; scoring?: boolean } = {}): Promise<T> {
+    const usageOf = reading.usageOf ?? ((result: T) => result as { prompt_tokens?: number; completion_tokens?: number; scoringRequests?: number });
     this.check(signal); if (this.ledger.usage.modelCalls >= this.limits.maxModelCalls - (this.protectedCapacity.modelCalls ?? 0)) throw new BudgetExhausted('modelCalls');
     const bounds = this.limits.requestBounds;
     const inputBound = bounds?.maxInputTokens ?? 0;
@@ -84,7 +87,7 @@ export class UsageGateway {
       if (this.limits.maxOutputTokens !== undefined && this.ledger.usage.outputTokens! + this.reservedOutput + outputBound > this.limits.maxOutputTokens - (this.protectedCapacity.outputTokens ?? 0)) throw new BudgetExhausted('outputTokens (reserved)');
       if (this.limits.maxCost !== undefined && this.ledger.usage.cost! + this.reservedCost + costBound > this.limits.maxCost - (this.protectedCapacity.cost ?? 0)) throw new BudgetExhausted('cost (reserved)');
     }
-    const roleUsage = this.ledger.roles![role] ??= { modelCalls: 0, inputTokens: 0, outputTokens: 0, cost: this.limits.pricing ? 0 : null };
+    const roleUsage = this.ledger.roles![role] ??= { modelCalls: 0, inputTokens: 0, outputTokens: 0, cost: this.limits.pricing ? 0 : null, scoringRequests: 0 };
     roleUsage.modelCalls++;
     this.reservedInput += inputBound; this.reservedOutput += outputBound; this.reservedCost += costBound;
     this.ledger.usage.modelCalls++; this.inFlight++; this.onUpdate?.(this.snapshot());
@@ -104,6 +107,13 @@ export class UsageGateway {
       }
       finally { if (stop) signal?.removeEventListener('abort', stop); }
       const used = usageOf(result);
+      if (reading.scoring) {
+        const reported = used.scoringRequests;
+        if (reported !== undefined && (!Number.isSafeInteger(reported) || reported < 0)) throw new Error('malformed model usage');
+        this.ledger.usage.scoringRequests = reported === undefined || this.ledger.usage.scoringRequests == null ? null :
+          this.ledger.usage.scoringRequests + reported;
+        roleUsage.scoringRequests = reported === undefined || roleUsage.scoringRequests == null ? null : roleUsage.scoringRequests + reported;
+      }
       for (const [field, reported] of [['inputTokens', used.prompt_tokens], ['outputTokens', used.completion_tokens]] as const) {
         if (reported === undefined) this.ledger.usage[field] = null;
         else if (!Number.isSafeInteger(reported) || reported < 0) throw new Error('malformed model usage');
@@ -117,6 +127,7 @@ export class UsageGateway {
       return result;
     } catch (error) {
       if (reading.declined?.(error)) { this.ledger.usage.modelCalls--; roleUsage.modelCalls--; throw error; }
+      if (reading.scoring) this.ledger.usage.scoringRequests = roleUsage.scoringRequests = null;
       this.ledger.unknownRequests++; this.ledger.usage.inputTokens = this.ledger.usage.outputTokens = this.ledger.usage.cost = null;
       roleUsage.inputTokens = roleUsage.outputTokens = roleUsage.cost = null; throw error;
     }

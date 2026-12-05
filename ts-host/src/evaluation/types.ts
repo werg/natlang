@@ -5,7 +5,10 @@ export type Split = 'train' | 'validation' | 'test';
 export type EvaluationCase<I = unknown, E = unknown> = { id: string; group: string; split: Split; input: I; expected?: E; slices?: readonly string[] };
 export type MetricResult = { quality: number; gates?: Record<string, boolean>; metrics?: Record<string, number>; feedback?: string;
   judge?: 'accepted' | 'rejected' | 'uncertain' | 'unavailable' };
-export type Usage = { modelCalls: number; inputTokens: number | null; outputTokens: number | null; cost: number | null };
+export type Usage = { modelCalls: number; inputTokens: number | null; outputTokens: number | null; cost: number | null;
+  /** Physical model-serving requests spent on scoring only. Missing in older results; null means unavailable.
+   * modelCalls remains the logical driver-invocation count, including generation and scoring. */
+  scoringRequests?: number | null };
 /** A real executor exchange, captured before scoring; judge exchanges are never training targets. */
 export type EvaluationModelTurn = { invocation_id: string | null; parent_call_id: string | null; turn: number;
   request: ModelTurnRequest; reply: ModelTurn };

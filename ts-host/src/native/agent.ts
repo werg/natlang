@@ -1,4 +1,6 @@
 import {providerFailureEvidence} from '../protocol/operational-error.js';
+import { aggregateDecisionUsage, decisionUsageTrace, withDecisionUsage, type DecisionUsage } from '../protocol/decision-usage.js';
+import { decisionRequestTrace, type DecisionScoreObserver } from './decision.js';
 import { nativeProtocolFailure, nativeProtocolFeedback } from './native-protocol.js';
 import { aliasDeclaration } from './type-aliases.js';
 import { renderAuthoredTextGuidance } from '../guidance/program.js';
@@ -183,7 +185,7 @@ export function modelTurnsSoFar(messages: readonly Record<string, unknown>[]): n
 export type NativeModelDriver = ((request: ModelTurnRequest, signal?: AbortSignal, options?: ModelTurnOptions) => Promise<ModelTurn> | ModelTurn) & {
   /** Scripted host drivers may ask to route fixed answers by the actual native return contract. */
   readonly requiresResultContract?: boolean;
-  /** Optional scored decision readout; without it finite calls generate one JSON choice. */
+  /** Optional real scoring capability; a finite decision requires this or a separate configured decision model. */
   decide?: DecisionScorer;
   /** The backend continues a cut-off reply (`ModelTurnRequest.continue`; runtime.ts `ModelDriver`). */
   readonly continuesReplies?: boolean;
@@ -1767,9 +1769,9 @@ export class NativeToolAgent {
   }
 
   /** Real scoring remains available under graph request and completion-token budgets. */
-  private readoutScorer() {
+  private readoutScorer(observer?: DecisionScoreObserver) {
     const scorer = decisionScorer(this.driver);
-    return scorer ? budgetDecisionScorer(scorer, this.options.modelBudget) : undefined;
+    return scorer ? budgetDecisionScorer(scorer, this.options.modelBudget, observer) : undefined;
   }
 
   /** Whether an implicit `decisionReadout: 'finite-returns'` call is pure & self-contained (plain data and Neuralese
@@ -1827,7 +1829,12 @@ export class NativeToolAgent {
     const domain = decisionDomain(lam.type.returns, session.env);
     if (domain?.size === 0) return 'decision-empty-domain: the result type has no possible value.';
     const callId = session.runtime.currentCallId ?? null;
-    const decide = this.readoutScorer();
+    const scoringWork: DecisionUsage[] = [];
+    const decide = this.readoutScorer((_request, result) => {
+      if (result.status === 'fulfilled') scoringWork.push(result.value);
+      session.runtime.trace.emit('decision_request', { call_id: callId, ...decisionRequestTrace(result) });
+    });
+    const usageTrace = () => decisionUsageTrace(aggregateDecisionUsage(scoringWork));
     if (!domain) {
       if (explicit) throw new Error('decision-domain-required: a decision readout needs a finite result type.');
       return false;
@@ -1889,7 +1896,6 @@ export class NativeToolAgent {
       let rawLogProbs: number[] | undefined;
       let probs: number[] | undefined;
       let fastTokens: number[] | undefined;
-      let fastPromptTokens: number | undefined;
       const isValidScore = (s: Awaited<ReturnType<typeof decide>> | undefined) =>
         !!s && s.log_probs.length === replies.length && s.log_probs.every(v => Number.isFinite(v));
 
@@ -1925,8 +1931,6 @@ export class NativeToolAgent {
               probs = Array.from({ length: k }, (_, i) => 0.5 * (probsFwd[i]! + probsRev[k - 1 - i]!));
               rawLogProbs = Array.from({ length: k }, (_, i) => 0.5 * (fwd!.log_probs[i]! + rev!.log_probs[k - 1 - i]!));
               fastTokens = fwd!.tokens;
-              fastPromptTokens = (fwd!.prompt_tokens !== undefined && rev!.prompt_tokens !== undefined)
-                ? fwd!.prompt_tokens + rev!.prompt_tokens : fwd!.prompt_tokens;
             }
           } else {
             const scoredFast = await runInFrame(session.runtime.frame, () => decide(fwdReq, session.runtime.signal));
@@ -1934,7 +1938,6 @@ export class NativeToolAgent {
               rawLogProbs = scoredFast.log_probs;
               probs = softmax(rawLogProbs.map(lp => lp / temp));
               fastTokens = scoredFast.tokens;
-              fastPromptTokens = scoredFast.prompt_tokens;
             }
           }
         }
@@ -1948,7 +1951,6 @@ export class NativeToolAgent {
           rawLogProbs = scoredFast.log_probs;
           probs = softmax(rawLogProbs.map(lp => lp / temp));
           fastTokens = scoredFast.tokens;
-          fastPromptTokens = scoredFast.prompt_tokens;
         }
       }
 
@@ -1987,7 +1989,7 @@ export class NativeToolAgent {
             ...(compiledDecision.orderSymmetric ? { order_symmetric: true } : {}),
             options: replies, log_probs: rawLogProbs, probabilities: probs, tokens: fastTokens ?? null, chosen: bestIdx,
             ...(fields ? { fields } : {}),
-            ...(fastPromptTokens !== undefined ? { prompt_tokens: fastPromptTokens } : {}),
+            ...usageTrace(),
             duration_ms: Math.round(performance.now() - started),
           });
           lam.return = joint[bestIdx]!.value as Value;
@@ -2008,7 +2010,7 @@ export class NativeToolAgent {
           call_id: callId, phase: 'fast_path_escalated', fast_path_escalated: escalationReason,
           fast_path_mode: fastMode, temperature: temp, bucket,
           max_prob: maxProb, prob_margin: probMargin, logit_margin: logitMargin, confidence,
-          chosen: bestIdx, options: replies, probabilities: probs,
+          chosen: bestIdx, options: replies, probabilities: probs, ...usageTrace(),
           ...(compiledDecision.adapter ? { fast_path_adapter: compiledDecision.adapter } : {}),
         });
       }
@@ -2082,9 +2084,8 @@ export class NativeToolAgent {
       }
       const each = await Promise.all(reasonings.map(reasoning => scoreOne(options, open, reasoning)));
       const probabilities = options.map((_, index) => each.reduce((sum, item) => sum + item.probabilities[index]!, 0) / each.length);
-      const scores = { ...each[action]!.scores, log_probs: probabilities.map(probability => Math.log(probability)),
-        prompt_tokens: each.every(item => item.scores.prompt_tokens !== undefined) ?
-          each.reduce((sum, item) => sum + item.scores.prompt_tokens!, 0) : undefined };
+      const scores = withDecisionUsage({ ...each[action]!.scores,
+        log_probs: probabilities.map(probability => Math.log(probability)) }, each.map(item => item.scores));
       const sampled = each[action]!.scores.chosen;
       return { scores, probabilities, chosen: sampled ?? chooseOption(probabilities, each.map(item => item.scores.log_probs), options),
         reasoned: { samples: each.length, action, conditionals: each.map(item => item.probabilities),
@@ -2115,7 +2116,7 @@ export class NativeToolAgent {
         log_probs: scores.log_probs, probabilities, tokens: scores.tokens ?? null, chosen,
         ...(fields ? { fields } : {}), ...('reasoned' in result ? { reasoned: result.reasoned, ...reasoningTrace() } : {}),
         ...(scores.reply_frame ? { reply_frame: scores.reply_frame, reply_masses: scores.reply_masses } : {}),
-        ...(scores.prompt_tokens !== undefined ? { prompt_tokens: scores.prompt_tokens } : {}),
+        ...usageTrace(),
         duration_ms: Math.round(performance.now() - started),
         ...(scores.batch ? { batch_id: scores.batch.batch_id, batch_size: scores.batch.batch_size } : {}) });
       lam.return = joint[chosen]!.value as Value;
@@ -2128,7 +2129,7 @@ export class NativeToolAgent {
     let paths: DecisionPath[] = domain.arms.map((_, arm) => ({ arm, chosen: [] }));
     const steps: Record<string, unknown>[] = [];
     const fields: Record<string, { value: string; probability: number }[]> = {};
-    let confidence = 1, promptTokens: number | undefined = 0, finished: DecisionPath | undefined;
+    let confidence = 1, finished: DecisionPath | undefined;
     while (!finished) {
       const candidates = stepCandidates(domain, paths);
       let chosen = 0, probabilities = [1];
@@ -2136,9 +2137,8 @@ export class NativeToolAgent {
         let result;
         try { result = await score(candidates.map(candidate => candidate.text), true); } catch (error) { return unavailable(error); }
         ({ chosen, probabilities } = result);
-        promptTokens = promptTokens !== undefined && result.scores.prompt_tokens !== undefined ? promptTokens + result.scores.prompt_tokens : undefined;
         steps.push({ options: candidates.map(candidate => candidate.text), log_probs: result.scores.log_probs, probabilities, chosen,
-          tokens: result.scores.tokens ?? null, ...('reasoned' in result ? { reasoned: result.reasoned } : {}) });
+          tokens: result.scores.tokens ?? null, ...decisionUsageTrace(result.scores), ...('reasoned' in result ? { reasoned: result.reasoned } : {}) });
       }
       confidence *= probabilities[chosen]!;
       candidates.forEach((candidate, index) => {
@@ -2152,7 +2152,7 @@ export class NativeToolAgent {
     const value = pathValue(domain, finished), text = domainMatch(domain, value)!.text;
     session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'scored', mode: 'fields', options: [text],
       probabilities: [confidence], chosen: 0, steps, fields, ...reasoningTrace(),
-      ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}), duration_ms: Math.round(performance.now() - started) });
+      ...usageTrace(), duration_ms: Math.round(performance.now() - started) });
     lam.return = value as Value;
     lam.note = JSON.stringify({ readout: 'decision', mode: 'fields', ...(reasonings.length ? { reasoned: reasonings.length } : {}),
       probability: confidence, fields });

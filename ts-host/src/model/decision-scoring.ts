@@ -10,7 +10,8 @@
  *   - `open_reply` (a field-by-field step of a record decision) scores each reply as the start of the message: continued
  *     rather than closed on the chat-completions route, the item's `open_reply` on the batch endpoint, echoed back.
  */
-import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores, DecisionWork } from '../protocol/model.js';
+import { aggregateDecisionUsage, decisionUsageFields } from '../protocol/decision-usage.js';
 
 type Json = Record<string, unknown>;
 
@@ -32,7 +33,7 @@ export function promptLogprobRequest(messages: readonly unknown[], reply: string
 }
 
 /** What one reply's response is read for: the server's `prompt_logprobs` rows and the prompt tokens it evaluated. */
-export type PromptLogprobResponse = { prompt_logprobs?: unknown; usage?: { prompt_tokens?: number } };
+export type PromptLogprobResponse = { prompt_logprobs?: unknown; usage?: { prompt_tokens?: number; completion_tokens?: number } };
 
 /**
  * The scores of replies from their responses (in reply order). With prompt_logprobs: 0 each row identifies exactly
@@ -46,7 +47,8 @@ export function scoresFromPromptLogprobs(responses: readonly PromptLogprobRespon
   const sequences = responses.map((body, reply) => {
     const rows = body?.prompt_logprobs;
     if (!Array.isArray(rows) || !rows.length) failed('the server returned no prompt_logprobs for option ' + reply);
-    const promptTokens = body.usage?.prompt_tokens;
+    const usage = decisionUsageFields({ prompt_tokens: body.usage?.prompt_tokens,
+      work: { requests: 1, completion_tokens: body.usage?.completion_tokens } });
     const tokens = Array.from(rows, (row: unknown, index) => {
       if (row === null && index === 0) return null;
       if (!row || typeof row !== 'object' || Array.isArray(row))
@@ -61,11 +63,11 @@ export function scoresFromPromptLogprobs(responses: readonly PromptLogprobRespon
       return { id, logprob };
     });
     if (!tokens.some(token => token !== null)) failed('the server returned no scored tokens for option ' + reply);
-    return { tokens, promptTokens: typeof promptTokens === 'number' ? promptTokens : undefined };
+    return { tokens, usage };
   });
   const rowsOf = sequences.map(item => item.tokens);
   // Every reply evaluates the whole prompt again; unknown usage on one request makes the sum unknown.
-  const promptTokens = sequences.every(item => item.promptTokens !== undefined) ? sequences.reduce((sum, item) => sum + item.promptTokens!, 0) : undefined;
+  const usage = aggregateDecisionUsage(sequences.map(item => item.usage));
   let shared = 0;
   const shortest = Math.min(...rowsOf.map(sequence => sequence.length));
   while (shared < shortest && rowsOf.every(sequence => sequence[shared]?.id === rowsOf[0]![shared]?.id)) shared++;
@@ -76,8 +78,7 @@ export function scoresFromPromptLogprobs(responses: readonly PromptLogprobRespon
   const suffixes = rowsOf.map(sequence => sequence.slice(shared).filter(row => row !== null));
   const log_probs = suffixes.map(sequence => sequence.reduce((sum, row) => sum + row.logprob, 0));
   if (log_probs.some(value => !Number.isFinite(value))) failed('the prompt log-probabilities do not sum to finite scores');
-  return { log_probs, tokens: suffixes.map(sequence => sequence.length),
-    ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}) };
+  return { log_probs, tokens: suffixes.map(sequence => sequence.length), ...usage };
 }
 
 /**
@@ -116,7 +117,7 @@ export function batchScoreItem(item: Pick<DecisionRequest, 'messages' | 'options
 }
 
 /** One result of the explicit-batch endpoint's response, for an item of `replyCount` replies. */
-export type BatchScoreResult = { log_probs?: number[]; tokens?: number[]; prompt_tokens?: number; error?: string; open_reply?: boolean; reasoning?: boolean;
+export type BatchScoreResult = { log_probs?: number[]; tokens?: number[]; prompt_tokens?: number; work?: DecisionWork; error?: string; open_reply?: boolean; reasoning?: boolean;
   native_decision_capture?: Record<string, unknown> } | null | undefined;
 
 /** The scores of a batch result for `item`, or the failure it reports. An item scored as open replies must say so: a
@@ -132,7 +133,7 @@ export function scoresFromBatchResult(result: BatchScoreResult, item: Pick<Decis
   if (typeof item.reasoning === 'string' && result.reasoning !== true)
     throw new Error('decision-reasoning-unsupported: the server scored the replies without the reasoning before them (reasoning not served)');
   return { log_probs: result.log_probs, ...(result.tokens ? { tokens: result.tokens } : {}),
-    ...(Number.isSafeInteger(result.prompt_tokens) ? { prompt_tokens: result.prompt_tokens } : {}),
+    ...decisionUsageFields(result),
     ...(result.native_decision_capture ? { native_decision_capture: result.native_decision_capture } : {}) };
 }
 

@@ -1,5 +1,5 @@
 /**
- * The reply a decision readout scores, as pure functions with no import (staged with the Pi target): the runtime asks for
+ * The reply a decision readout scores, as dependency-free functions (staged with the Pi target): the runtime asks for
  * each allowed value as one JSON value (`decisionPrompt`), and the scorer of a model that does not answer in that form
  * asks for and scores the form it does (`framedDecision`).
  *
@@ -12,6 +12,8 @@
  *     each is listed and how its first token is merged (plans/MODEL_FACING_CHANGES.md, 2026-11-12). Scoring the form
  *     the model writes puts the choice at the token where the options differ.
  */
+import { withDecisionUsage, type DecisionUsage } from '../protocol/decision-usage.js';
+
 export type DecisionReply = 'value' | 'result-object' | 'label';
 export const DECISION_REPLIES: readonly DecisionReply[] = ['value', 'result-object', 'label'];
 const AUTO_FRAMED_REPLIES: readonly ('value' | 'result-object')[] = ['value', 'result-object'];
@@ -156,12 +158,12 @@ const logSumExp = (values: readonly number[]) => {
  * (natural log). One round of 2 + 2K items, which a batching server scores together.
  */
 export async function autoFramedScores<T extends { messages: unknown[]; options: string[]; open_reply?: boolean; reasoning?: string },
-  S extends { log_probs: number[] }>(request: T, reply: DecisionReplySetting | undefined, scoreAll: (items: T[]) => Promise<S[]>):
+  S extends { log_probs: number[] } & DecisionUsage>(request: T, reply: DecisionReplySetting | undefined, scoreAll: (items: T[]) => Promise<S[]>):
     Promise<S & { reply_frame?: 'value' | 'result-object'; reply_masses?: Record<'value' | 'result-object', number> }> {
   const last = request.messages.at(-1) as { role?: unknown; content?: unknown } | undefined;
   const readout = last?.role === 'user' && last.content === decisionPrompt(request.options);
   if (reply !== 'auto' || !readout || request.open_reply || typeof request.reasoning === 'string' || request.options.length < 2)
-    return (await scoreAll([framedDecision(request, reply === 'auto' ? 'value' : reply)]))[0]!;
+    return withDecisionUsage((await scoreAll([framedDecision(request, reply === 'auto' ? 'value' : reply)]))[0]!);
   const frames = AUTO_FRAMED_REPLIES.map(frame => framedDecision(request, frame));
   const alone = frames.flatMap(item => item.options.map(option => ({ ...item, options: [option] })));
   const scored = await scoreAll([...frames, ...alone]);
@@ -169,6 +171,6 @@ export async function autoFramedScores<T extends { messages: unknown[]; options:
   const masses = AUTO_FRAMED_REPLIES.map((_, index) => logSumExp(scored.slice(frames.length + index * k, frames.length + (index + 1) * k)
     .map(scores => scores.log_probs[0]!)));
   const pick = masses[1]! > masses[0]! ? 1 : 0;
-  return { ...scored[pick]!, reply_frame: AUTO_FRAMED_REPLIES[pick]!,
+  return { ...withDecisionUsage(scored[pick]!, scored), reply_frame: AUTO_FRAMED_REPLIES[pick]!,
     reply_masses: Object.fromEntries(AUTO_FRAMED_REPLIES.map((frame, index) => [frame, masses[index]!])) as Record<'value' | 'result-object', number> };
 }

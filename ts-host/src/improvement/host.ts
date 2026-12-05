@@ -19,7 +19,7 @@ import { checkConstrainedSource } from '../compiler/policy.js';
 import { fingerprint, immutable } from '../adaptation/identity.js';
 import { validateCases } from '../evaluation/suite.js';
 import { UsageGateway } from '../evaluation/usage.js';
-import { decisionDeclined } from '../native/decision.js';
+import { decisionDeclined, decisionUsage } from '../native/decision.js';
 import type { CheckReport, EvaluationReport, ImprovementCase, Outcome, ProgramContract, ProgramEvaluator } from './types.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { checkSkillMetadataOnlyEdit } from '../skills/edit-policy.js';
@@ -47,7 +47,7 @@ function authoredOutcome(outcome: Outcome): Outcome {
   };
 }
 /** Compiler and finite case execution only. Experiment selection belongs in authored source. */
-export type SourceCaseResult = { files?:Record<string,string>; value?: unknown; modelCalls?:number; modelTrace?:{calls:unknown;observation:string;skillUse?:SkillUseEvent[]}[]; skillUseTrace?:SkillUseEvent[]; modelTraceTruncated?:boolean; failureKind?:'fixture'|'target'|'timeout'; error?: string; score?: {quality:number;gates:Record<string,boolean>} };
+export type SourceCaseResult = { files?:Record<string,string>; value?: unknown; modelCalls?:number; scoringRequests?:number|null; modelTrace?:{calls:unknown;observation:string;skillUse?:SkillUseEvent[]}[]; skillUseTrace?:SkillUseEvent[]; modelTraceTruncated?:boolean; failureKind?:'fixture'|'target'|'timeout'; error?: string; score?: {quality:number;gates:Record<string,boolean>} };
 export type SourceCaseExecution = ((folder: FolderSnapshot, row: ImprovementCase, seed: number, gateway: UsageGateway) => Promise<SourceCaseResult>) & {readonly identity:string;readonly evaluationLevel:1|2};
 /** Host-owned scoring of actual outputs. Never supplied by the target or editor. */
 export type SourceResultScoring = { readonly identity: string;
@@ -223,16 +223,17 @@ export class SourceEvaluator implements ProgramEvaluator {
       if(!execution){execution=this.options.journal?this.options.journal.run(key,execute,execute):execute();this.executions.set(key,execution);}
       let result:SourceCaseResult;try{result=await execution;}catch(error){this.executions.delete(key);throw error;}
       if(result.modelCalls!==undefined&&(!Number.isSafeInteger(result.modelCalls)||result.modelCalls<0))throw new Error('invalid independent request count');
+      if(result.scoringRequests!=null&&(!Number.isSafeInteger(result.scoringRequests)||result.scoringRequests<0))throw new Error('invalid independent physical scoring request count');
       const exact = !result.error && isDeepStrictEqual(result.value, row.expected) && (!row.expectedFiles || isDeepStrictEqual(result.files,row.expectedFiles));
       const scored = this.options.scoring?.score(row, result) ?? result.score;
       const quality = scored?.quality ?? (exact ? 1 : 0), gates = scored?.gates ?? {compiles:true,completed:!result.error,requiredCorrect:!row.required||exact};
       if (!Number.isFinite(quality) || quality < 0 || quality > 1 || Object.values(gates).some(value => typeof value !== 'boolean')) throw new Error('invalid independent fixture score');
-      outcomes.push({ caseId: row.id, passed:quality===1 && Object.values(gates).every(Boolean), quality, gates, ...(serviceDeclarations?{serviceDeclarations}:{}), ...(result.modelCalls!==undefined?{modelCalls:result.modelCalls}:{}), ...(result.skillUseTrace?{skillUseTrace:result.skillUseTrace}:{}), ...(request.split==='train'&&result.modelTrace?{modelTrace:result.modelTrace,modelTraceTruncated:result.modelTraceTruncated??false}:{}), ...(result.value !== undefined ? {value:result.value} : {}), ...(result.error !== undefined ? {error:result.error,...(result.failureKind?{failureKind:result.failureKind}:{})} : {}), evidence: reference + ':' + row.id,...(request.split==='train'?{args:row.args,expected:row.expected,...(row.expectedFiles?{expectedFiles:row.expectedFiles,...(result.files?{files:result.files}:{})}:{})}:{}) });
+      outcomes.push({ caseId: row.id, passed:quality===1 && Object.values(gates).every(Boolean), quality, gates, ...(serviceDeclarations?{serviceDeclarations}:{}), ...(result.modelCalls!==undefined?{modelCalls:result.modelCalls}:{}), ...(result.scoringRequests!==undefined?{scoringRequests:result.scoringRequests}:{}), ...(result.skillUseTrace?{skillUseTrace:result.skillUseTrace}:{}), ...(request.split==='train'&&result.modelTrace?{modelTrace:result.modelTrace,modelTraceTruncated:result.modelTraceTruncated??false}:{}), ...(result.value !== undefined ? {value:result.value} : {}), ...(result.error !== undefined ? {error:result.error,...(result.failureKind?{failureKind:result.failureKind}:{})} : {}), evidence: reference + ':' + row.id,...(request.split==='train'?{args:row.args,expected:row.expected,...(row.expectedFiles?{expectedFiles:row.expectedFiles,...(result.files?{files:result.files}:{})}:{})}:{}) });
     }
     // Only training evidence can expose case outputs through the injected reader.
     if (request.split === 'train') this.evidence.set(reference, outcomes);
     const passed = outcomes.filter(row => row.passed).length;
-    return immutable({ source: folder.digest, split: request.split, suiteVersion: this.suiteVersion, quality: outcomes.reduce((sum,row)=>sum+row.quality,0) / outcomes.length, ...(outcomes.every(row=>row.modelCalls!==undefined)?{modelCalls:outcomes.reduce((sum,row)=>sum+row.modelCalls!,0)}:{}), gatesPassed:outcomes.every(row=>Object.values(row.gates).every(Boolean)), passed, total: outcomes.length, evidence: reference,sourceBytes:folder.filePaths().reduce((sum,path)=>sum+folder.readBytesSync(path).length,0),
+    return immutable({ source: folder.digest, split: request.split, suiteVersion: this.suiteVersion, quality: outcomes.reduce((sum,row)=>sum+row.quality,0) / outcomes.length, ...(outcomes.every(row=>row.modelCalls!==undefined)?{modelCalls:outcomes.reduce((sum,row)=>sum+row.modelCalls!,0)}:{}), scoringRequests:outcomes.every(row=>typeof row.scoringRequests==='number')?outcomes.reduce((sum,row)=>sum+row.scoringRequests!,0):null, gatesPassed:outcomes.every(row=>Object.values(row.gates).every(Boolean)), passed, total: outcomes.length, evidence: reference,sourceBytes:folder.filePaths().reduce((sum,path)=>sum+folder.readBytesSync(path).length,0),
       ...(request.split === 'train' || request.split === 'test' ? { outcomes: request.split === 'train' ? outcomes.map(authoredOutcome) : outcomes } : request.split === 'validation' ? { scores: outcomes.map(row => ({ caseId: row.caseId, quality: row.quality })) } : {}) });
   }
   private runCase(folder: FolderSnapshot, row: ImprovementCase, seed: number): Promise<SourceCaseResult> {
@@ -250,6 +251,7 @@ export class SourceEvaluator implements ProgramEvaluator {
       const lifetime = new AbortController();
       const signal = this.options.signal ? AbortSignal.any([lifetime.signal, this.options.signal]) : lifetime.signal;
       let closed = false,modelCalls=0;
+      let scoringRequests: number | null = 0, pendingScores = 0;
       // This explicit collection policy counts local execution, excluding queued/inference time.
       let timer: ReturnType<typeof setTimeout> | undefined;
       let remainingMs = this.options.timeoutMs ?? 120000, runningSince = performance.now(), pendingModels = 0;
@@ -271,12 +273,12 @@ export class SourceEvaluator implements ProgramEvaluator {
         error ? reject(error) : resolve(result!);
       };
       const abort = () => close(new Error('source evaluation cancelled'));
-      const timedOut = () => close(undefined,{error:'source evaluation timed out',failureKind:'timeout',modelCalls,skillUseTrace,...(row.split==='train'?{modelTrace:modelTrace.slice(-6),modelTraceTruncated:modelTrace.length>6}:{})});
+      const timedOut = () => close(undefined,{error:'source evaluation timed out',failureKind:'timeout',modelCalls,scoringRequests:pendingScores?null:scoringRequests,skillUseTrace,...(row.split==='train'?{modelTrace:modelTrace.slice(-6),modelTraceTruncated:modelTrace.length>6}:{})});
       timer = setTimeout(timedOut, remainingMs);
       this.options.signal?.addEventListener('abort', abort, { once: true });
       if (this.options.signal?.aborted) { abort(); return; }
       worker.on('message', async message => {
-        if (message.type === 'result') close(undefined, { modelCalls,skillUseTrace,...(row.split==='train'?{modelTrace:modelTrace.slice(-6),modelTraceTruncated:modelTrace.length>6}:{}), ...(message.error ? { error: message.error,failureKind:message.failureKind } : { value: message.value,files:message.files }) });
+        if (message.type === 'result') close(undefined, { modelCalls,scoringRequests:pendingScores?null:scoringRequests,skillUseTrace,...(row.split==='train'?{modelTrace:modelTrace.slice(-6),modelTraceTruncated:modelTrace.length>6}:{}), ...(message.error ? { error: message.error,failureKind:message.failureKind } : { value: message.value,files:message.files }) });
         else if(message.type==='trace'){
           const events=message.events as Record<string,unknown>[];
           const skillEvents=events.filter(event=>event.kind==='skill_use') as SkillUseEvent[];skillUseTrace.push(...skillEvents);
@@ -291,15 +293,17 @@ export class SourceEvaluator implements ProgramEvaluator {
           // The case's own request ids, so concurrent cases never share an invocation.
           const scoped = (id: string) => 'case:'+fingerprint({source:folder.digest,caseId:row.id,seed})+'/'+id;
           if (call.kind === 'decision') {
-            modelCalls++; pauseTimer();
+            modelCalls++; pendingScores++; pauseTimer();
             try { const scores = await this.gateway.score(driver.decide!, {...call.request,...(call.request.invocation_id?{invocation_id:scoped(call.request.invocation_id)}:{})}, signal, role);
+              const used = decisionUsage(scores).scoringRequests;
+              scoringRequests = used === undefined || scoringRequests === null ? null : scoringRequests + used;
               if (!closed) worker.postMessage({ id: message.id, value: scores }); }
             catch (error) {
               // A backend that declines before scoring made no request; the worker reports the decision error.
               if (decisionDeclined(error)) { modelCalls--; if (!closed) worker.postMessage({ id: message.id, error: (error as Error).message }); }
               else close(error instanceof Error ? error : new Error(String(error)));
             }
-            finally { resumeTimer(); }
+            finally { pendingScores--; resumeTimer(); }
             return;
           }
           const pending=pendingTrace.get(call.request.invocation_id);

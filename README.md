@@ -78,6 +78,11 @@ models and workflows require their own measurements.
 natural-language lambdas embedded directly in JS/TS and a strict contract for score-backed finite decisions.
 The [benchmark guide](docs/HARNESS_BENCHMARKS.md) separates these architectural and decision-model comparisons.
 
+[JAZ](https://github.com/jaz-lang/jaz) explores a closely related language primitive: `invoke` asks a model to
+provide a function's implementation at call time, with inputs and interaction history available as Python
+variables and recursive calls available from code. These projects make useful comparisons for semantic
+programming; the [benchmark guide](docs/HARNESS_BENCHMARKS.md) records their different evaluation settings.
+
 ## Install
 
 The examples below target current `main`. Build the checkout once with Node.js 22.13 or newer:

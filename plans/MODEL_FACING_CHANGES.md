@@ -3733,3 +3733,15 @@ template and request defaults come from the existing stock catalog. An explicit
 published catalog still takes precedence, and the Node CLI's model choice is
 unchanged. No research checkpoint quality or native-state support is implied.
 See [BROWSER_GENERIC_DEFAULT_20261205.md](BROWSER_GENERIC_DEFAULT_20261205.md).
+
+### 2026-12-05: preserve measured physical work behind scored decisions
+
+A successful prompt-logprob readout dispatched one chat request per option and requested an unused generated token,
+but its SDK receipt omitted both costs. Automatic reply framing also returned only the chosen frame's prompt use
+after executing all probes. Exact shared accounting now carries optional measured physical work, sums every
+executed probe/conditioning step, and propagates unknown dimensions. Separate request events prevent final decision
+summaries or reused fast prefills from double-counting work. Refinement, fresh evaluation workers and call records
+retain the same receipts. Logical call limits keep their existing meaning; physical scoring hard caps require
+backend admission and are not claimed from post-hoc usage. No prompt, decision distribution, engine release or
+benchmark pin changes. Invalid supplied counts fail with recovery guidance to fix the receipt or omit unknown data.
+See `plans/SCORE_EVIDENCE_20261205.md` for inventory, scope and verification.

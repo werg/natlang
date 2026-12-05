@@ -21,6 +21,7 @@ import { assembleChatCompletion, chatCompletionModelTurn, fetchModel, httpChatTr
   type HttpChatOptions } from './chat-completion.js';
 import { coalescingScorer, explicitBatchScoreMany } from './scoring.js';
 import { sendReasoningIds, splitTokenization } from './decision-scoring.js';
+import { withDecisionUsage } from '../protocol/decision-usage.js';
 import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import { activeNativeAdapters, activeNativeStates, activeRecorder, activeSoftStates, type NativeAdapterBinding, type TurnRecorder } from '../native/model-recording.js';
 import { serves } from './neuralese-info.js';
@@ -775,7 +776,7 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
       throw new Error('decision-open-unsupported: the server scored the replies of a field-by-field decision as closed (open_reply not served)');
     if(typeof item.reasoning==='string'&&scores.reasoning!==true)
       throw new Error('decision-reasoning-unsupported: the server scored the replies without the reasoning before them (reasoning not served)');
-    return scores;
+    return withDecisionUsage(scores);
   });
   // A decision readout's training guidance, like a generated turn's, goes only to a server that renders it.
   const guidanceServed=async(item:Item):Promise<Item>=>{

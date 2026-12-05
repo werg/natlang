@@ -182,13 +182,14 @@ test('source evaluation preserves a score-only decision role across its fresh wo
  const row={id:'decision',group:'decision',split:'train',args:['normal work'],expected:'ordinary'};
  const gateway=new UsageGateway({...budget,maxModelCalls:1});
  let scores=0;
- const decisionModel={id:'cpu-classifier',contextTokens:4096,decide:async request=>{scores++;assert.deepEqual(request.options,['"ordinary"','"urgent"']);return {log_probs:[-0.1,-3],prompt_tokens:7};}};
+ const decisionModel={id:'cpu-classifier',contextTokens:4096,decide:async request=>{scores++;assert.deepEqual(request.options,['"ordinary"','"urgent"']);return {log_probs:[-0.1,-3],prompt_tokens:7,work:{requests:3,completion_tokens:2}};}};
  const driver=()=>{throw Error('the executor must not generate for the separate decision model');};
  const contract={entry:'classify.nl',exportName:'default',programId:'separate-source-decision'};
  const evaluator=new SourceEvaluator(contract,[row],driver,gateway,{executorId:'generic',decisionModel});
  const report=await evaluator.evaluate(folder,{split:'train'});
  assert.equal(report.quality,1,JSON.stringify(report.outcomes));assert.equal(report.modelCalls,1);assert.equal(scores,1);
- assert.equal(gateway.ledger.roles.decision.modelCalls,1);assert.equal(gateway.ledger.roles.decision.inputTokens,7);assert.equal(gateway.ledger.roles.decision.outputTokens,0);assert.equal(gateway.ledger.roles.executor,undefined);
+ assert.equal(gateway.ledger.roles.decision.modelCalls,1);assert.equal(gateway.ledger.roles.decision.inputTokens,7);assert.equal(gateway.ledger.roles.decision.outputTokens,2);assert.equal(gateway.ledger.roles.executor,undefined);
+ assert.equal(report.scoringRequests,3);assert.equal(report.outcomes[0].scoringRequests,3);
  assert.deepEqual(await evaluator.evaluate(folder,{split:'train'}),report);assert.equal(scores,1);
  const other=new SourceEvaluator(contract,[row],driver,new UsageGateway(budget),{executorId:'generic',decisionModel:{...decisionModel,id:'cpu-classifier-v2'}});
  assert.notEqual(other.suiteVersion,evaluator.suiteVersion);

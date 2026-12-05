@@ -134,7 +134,7 @@ export type ModelTurnOptions = { onDelta?: (delta: ModelTurnDelta) => void;
 
 
 /**
- * Decision readout (single pass over the prompt): score a finite set of assistant replies after `messages`.
+ * Decision readout: score a finite set of assistant replies after `messages`.
  *
  * This is an optional capability of any model driver, not of a particular backend: a driver carries a
  * `decide: DecisionScorer` property (`Object.assign(driver, { decide })`; wrappers copy it with the driver). The runtime
@@ -187,7 +187,16 @@ export type DecisionRequest = { messages: unknown[]; options: string[]; adapters
   reasoning_sample?: { index: number; samples: number; action: boolean };
   /** Set by the transport for a JOLT+ teacher attempt: the server renders this invocation's privileged block. */
   x_natlang_privileged_context?: Record<string, unknown> };
+/** Measured physical scoring work. Each present count covers the whole scorer operation; omitted means unknown.
+ * These are model-serving requests, not HTTP batch envelopes or internal GPU forward passes. This receipt reports
+ * completed work and does not provide pre-dispatch admission or change logical graph request limits. */
+export type DecisionWork = {
+  requests?: number;
+  /** All sampled output tokens, including unused tokens generated while requesting prompt log probabilities. */
+  completion_tokens?: number;
+};
 export type DecisionScores = { log_probs: number[]; tokens?: number[];
+  work?: DecisionWork;
   /** The prompt tokens the scorer processed for this readout, when the backend reports them (usage accounting). */
   prompt_tokens?: number;
   /** Set only by an RL collection scorer that samples the readout for exploration: the option the call returns

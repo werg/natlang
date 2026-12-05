@@ -4,6 +4,7 @@
  * never fails a call: a store error is reported once per store and dropped.
  */
 import { hexDigest } from '../native/hash.js';
+import { aggregateDecisionUsage, decisionUsageTrace } from '../protocol/decision-usage.js';
 import { graphCustodyDigest } from './graph-custody.js';
 import { dataEntries, inputFeatures, snapshot } from './snapshot.js';
 import { approachHash } from './normalize.js';
@@ -258,9 +259,18 @@ export class CallCapture {
         return { code: typeof code === 'string' ? code : JSON.stringify(code ?? null), ok: !['error', 'rejected'].includes(String(event.outcome)) };
       });
       const evals = actions.map(action => action.code);
-      // A scored decision readout is one model request too: it evaluates its prompt and generates nothing.
-      const requests = events.filter(event => (event.kind === 'model_request' && event.phase === 'end') ||
-        (event.kind === 'decision_readout' && event.phase === 'scored'));
+      // The final decision may aggregate or reuse scores; only actual scorer operations count as requests.
+      // Keep reading older traces whose only evidence was the final decision summary.
+      const scoringEvents = events.filter(event => event.kind === 'decision_request' && ['end', 'error'].includes(String(event.phase)));
+      const hasScoringEvents = events.some(event => event.kind === 'decision_request');
+      const decisions = hasScoringEvents ? scoringEvents :
+        events.filter(event => event.kind === 'decision_readout' && event.phase === 'scored');
+      const requests = [...events.filter(event => event.kind === 'model_request' && event.phase === 'end'), ...decisions];
+      const scoring = decisionUsageTrace(aggregateDecisionUsage(decisions.map(event => ({
+        prompt_tokens: typeof event.prompt_tokens === 'number' ? event.prompt_tokens : undefined,
+        work: { requests: typeof event.physical_requests === 'number' ? event.physical_requests : undefined,
+          completion_tokens: typeof event.completion_tokens === 'number' ? event.completion_tokens : undefined }
+      }))));
       const definition = this.base.definition;
       const output = result.hasOutput ? this.ref(result.output,
         excluded(this.base.exclude, { name: definition.name, source: definition.source }, 'return')) : null;
@@ -281,7 +291,9 @@ export class CallCapture {
         approach: { evals, hash: this.executor.kind === 'agent' && result.outcome === 'done' ? approachHash(actions.filter(action => action.ok).map(action => action.code), this.hostInputs) : null },
         cost: { model_requests: requests.length, turns: requests.length, evals: evals.length, wall_ms: Date.now() - this.started,
           tokens_in: requests.reduce((sum, event) => sum + (Number(event.prompt_tokens) || 0), 0),
-          tokens_out: requests.reduce((sum, event) => sum + (Number(event.completion_tokens) || 0), 0) },
+          tokens_out: requests.reduce((sum, event) => sum + (Number(event.completion_tokens) || 0), 0),
+          ...(decisions.length ? { scoring: { requests: scoring.physical_requests, tokens_in: scoring.prompt_tokens,
+            tokens_out: scoring.completion_tokens } } : {}) },
         features: this.features, audit_of: this.auditOf, events: null };
       this.store.record(record, this.blobs, events.length ? events.map(event => JSON.stringify(event)).join('\n') + '\n' : undefined);
       return record;

@@ -13,12 +13,14 @@
  * after each reasoning. A value's probability is the mean over the samples of its softmax after that reasoning: the
  * model's probability of answering with it when it reasons first, as it does when it generates (temperature shapes
  * the reasoning drawn; the scores are the model's own log-probabilities, not tempered). `readout: instant` scores the
- * options right after the request, without reasoning: one forward pass, for latency-critical calls; its
+ * options right after the request, without reasoning: one logical readout, for latency-critical calls; its
  * probabilities describe the model answering without reasoning.
  * A decision requires an actual scoring model; unavailable scoring is an error.
  * A call opts in through frontmatter, or every finite-typed call does when the model config sets `decisionReadout: 'finite-returns'`.
  */
 import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
+import { decisionUsageTrace, withDecisionUsage } from '../protocol/decision-usage.js';
+export { decisionUsage } from '../protocol/decision-usage.js';
 import type { Type, TypeEnv } from './types.js';
 import type { ModelBudget } from './model-budget.js';
 
@@ -27,9 +29,24 @@ export const decisionDeclined = (error: unknown): boolean => {
   const message = String((error as Error)?.message);
   return message.startsWith('decision-unsupported') || message.startsWith('systemone-decision-unsupported');
 };
-/** What a decision readout used: its prompt tokens as the scorer reports them, and no generated tokens. */
-export const decisionUsage = (scores: DecisionScores): { prompt_tokens?: number; completion_tokens: number } =>
-  ({ prompt_tokens: scores.prompt_tokens, completion_tokens: 0 });
+export type DecisionScoreObserver = (request: DecisionRequest, result: PromiseSettledResult<DecisionScores>) => void;
+
+/** Observe one actual scoring operation once, including a failure, while preserving the original error. */
+export async function observeDecisionScore(run: () => Promise<DecisionScores>,
+  observer?: (result: PromiseSettledResult<DecisionScores>) => void): Promise<DecisionScores> {
+  let value: DecisionScores;
+  try { value = withDecisionUsage(await run()); }
+  catch (reason) { observer?.({ status: 'rejected', reason }); throw reason; }
+  observer?.({ status: 'fulfilled', value });
+  return value;
+}
+
+/** Separate request telemetry from the final decision summary, which can reuse or aggregate scored work. */
+export function decisionRequestTrace(result: PromiseSettledResult<DecisionScores>): Record<string, unknown> {
+  return result.status === 'fulfilled' ? { phase: 'end', ...decisionUsageTrace(result.value) } :
+    { phase: decisionDeclined(result.reason) ? 'declined' : 'error', ...decisionUsageTrace({}),
+      error: String(result.reason instanceof Error ? result.reason.message : result.reason) };
+}
 
 export type DecisionValue = string | number | boolean | null;
 export const DECISION_READOUT_MODES = ['decision', 'instant'] as const;
@@ -260,8 +277,8 @@ export function decisionModelRequired(detail = 'Configure a decisionModel with a
   return Object.assign(new Error(`decision-model-required: ${detail}`), { code: 'decision-model-required' });
 }
 
-/** Scoring consumes one model request and zero generated tokens, including in bounded task graphs. */
-export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudget): DecisionScorer {
+/** Reserve one logical scoring call. Returned physical work is telemetry, not pre-dispatch graph admission. */
+export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudget, observer?: DecisionScoreObserver): DecisionScorer {
   const required = (error: unknown): unknown => {
     const message = error instanceof Error ? error.message : String(error);
     if (!message.startsWith('decision-unsupported') && !message.startsWith('decision-open-unsupported') &&
@@ -274,14 +291,21 @@ export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudge
   };
   const wrapped: DecisionScorer = async (request, signal) => {
     await reserve(signal);
-    try { return await scorer(request, signal); } catch (error) { throw required(error); }
+    try { return await observeDecisionScore(() => scorer(request, signal), result => observer?.(request, result)); }
+    catch (error) { throw required(error); }
   };
   wrapped.scoreMany = async (items, signal) => {
     const admitted = await Promise.allSettled(items.map(() => reserve(signal)));
     const selected = items.filter((_, index) => admitted[index]!.status === 'fulfilled');
     let results: PromiseSettledResult<DecisionScores>[];
     try { results = selected.length ? await scoreMany(scorer, selected, signal) : []; }
-    catch (error) { throw required(error); }
+    catch (reason) { results = selected.map(() => ({ status: 'rejected' as const, reason })); }
+    results = await Promise.allSettled(selected.map((request, index) => observeDecisionScore(async () => {
+      const result = results[index];
+      if (!result) throw new Error('decision-score-failed: scoreMany returned too few results');
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    }, result => observer?.(request, result))));
     let next = 0;
     return admitted.map(item => {
       const result = item.status === 'rejected' ? item : results[next++]!;

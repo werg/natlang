@@ -32,7 +32,7 @@ export function suiteExecution(prepared:PreparedSuite,directory:string,driver:Mo
     const result=await runWorker({moduleURL:prepared.moduleURL,compiledEntry:built.compiledEntry,program:built.program,programRoot:prepared.programRoot,testCase,artifact:null,seed,replicate:0,
       id:fingerprint({source:folder.digest,suite:prepared.suiteHash,case:row.id,seed,decisionModel:decisionSettings??null})},driver,gateway,options.signal,options.timeoutMs,options.judge,decision);
     if(result.status!=='scored' || result.quality===null)throw new Error('fixture execution did not produce an independent score');
-    return {value:result.outcome.value,...(result.usage?{modelCalls:result.usage.modelCalls}:{}),...(result.outcome.kind==='threw'?{error:result.outcome.error?.message}:{}),score:{quality:result.quality,gates:result.gates}};
+    return {value:result.outcome.value,...(result.usage?{modelCalls:result.usage.modelCalls,scoringRequests:result.usage.scoringRequests??null}:{}),...(result.outcome.kind==='threw'?{error:result.outcome.error?.message}:{}),score:{quality:result.quality,gates:result.gates}};
   },{evaluationLevel:1 as const,identity:fingerprint({suite:prepared.suiteHash,judge:options.judgeIdentity??null,decisionModel:decisionSettings??null,timeout:options.timeoutMs??120000})});
   return execute;
 }

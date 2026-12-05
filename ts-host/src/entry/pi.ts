@@ -6,4 +6,5 @@
 export * from '../model/pi-translation.js';
 export * from '../model/decision-scoring.js';
 export * from '../native/decision-frame.js';
-export type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnDelta, ModelTurnRequest } from '../protocol/model.js';
+export * from '../protocol/decision-usage.js';
+export type { DecisionRequest, DecisionScores, DecisionWork, ModelTurn, ModelTurnDelta, ModelTurnRequest } from '../protocol/model.js';

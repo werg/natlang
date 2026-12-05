@@ -362,7 +362,8 @@ test('the in-page model scores decision readouts in one engine request and carri
     async createNatlangScore(request) {
       scored.push(request);
       return { results: request.items.map(item => item.continuations.includes('bad') ? { error: 'cannot render' }
-        : { log_probs: item.continuations.map((_, index) => -index - 1), tokens: item.continuations.map(() => 2) }) };
+        : { log_probs: item.continuations.map((_, index) => -index - 1), tokens: item.continuations.map(() => 2),
+          ...(item.continuations[0] === 'true' ? { work: { requests: 3, completion_tokens: 2 } } : {}) }) };
     } };
   const engine = { engine: fake, gpuProbe: async () => ({ usable: false, reason: 'test' }) };
   const { model } = await api.loadBrowserLocalModel({ kind: 'url', url: 'https://example.test/base.gguf' },
@@ -374,8 +375,9 @@ test('the in-page model scores decision readouts in one engine request and carri
       model.decide({ messages: [{ role: 'user', content: 'plain' }], options: ['"a"', '"b"', '"c"'], cache_messages: 1 }),
       model.decide({ messages, options: ['bad'] })]);
     assert.equal(scored.length, 1, 'readouts arriving together are one engine request');
-    assert.deepEqual(first.value, { log_probs: [-1, -2], tokens: [2, 2], batch: { batch_id: 'd1', batch_size: 3 } });
+    assert.deepEqual(first.value, { log_probs: [-1, -2], tokens: [2, 2], work: { requests: 3, completion_tokens: 2 }, batch: { batch_id: 'd1', batch_size: 3 } });
     assert.deepEqual(second.value.log_probs, [-1, -2, -3]);
+    assert.equal(second.value.work, undefined, 'one engine batch does not establish physical work for an unreported item');
     assert.match(String(failed.reason), /cannot render/, 'an item fails alone');
     assert.deepEqual(scored[0].items[0].messages[0].content, [{ type: 'text', text: 'Rules: ' }, { type: 'native_state', id: state }]);
     assert.deepEqual(scored[0].items[0].continuations, ['true', 'false']);

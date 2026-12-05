@@ -144,7 +144,8 @@ export type Decision<T> = { value: T; probabilities: { value: T; probability: nu
   fields?: Record<string, { value: unknown; probability: number }[]> };
 
 export type NatlangLimits = { maxEpisodes?: number; maxDepth?: number; maxActions?: number; maxToolCalls?: number;
-  /** Total model requests and completion tokens across this task's complete invocation graph. */
+  /** Logical model calls and generation-token reservations across this task's invocation graph.
+   * Scorer-internal requests and unused sampled tokens are reported separately after dispatch, not bounded here. */
   maxModelRequests?: number; maxModelTokens?: number;
   /** Wall-clock limit for one task. */
   timeoutMs?: number };

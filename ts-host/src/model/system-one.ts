@@ -103,7 +103,7 @@ function responseScores(raw: unknown, keys: string[]): DecisionScores {
   if (usage?.output_tokens !== undefined && usage.output_tokens !== 0)
     throw invalid('a decision service must not generate output tokens');
   return {
-    log_probs: values.map(logProbability),
+    log_probs: values.map(logProbability), work: { requests: 1, completion_tokens: 0 },
     ...(usage?.input_tokens !== undefined ? { prompt_tokens: usage.input_tokens as number } : {})
   };
 }

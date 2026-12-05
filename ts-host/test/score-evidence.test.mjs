@@ -27,6 +27,7 @@ function assertUnknownReadout(usage) {
   assert.equal(usage.ledger.unknownRequests, 1);
   assert.equal(usage.ledger.usage.inputTokens, null);
   assert.equal(usage.ledger.usage.outputTokens, null);
+  assert.equal(usage.ledger.usage.scoringRequests, null);
 }
 
 test('prompt scores reject absent, partial, ambiguous and nonfinite token evidence', () => {
@@ -49,12 +50,12 @@ test('prompt scores reject absent, partial, ambiguous and nonfinite token eviden
 
 test('causal first-token null and a real open-reply prefix retain their scored evidence', () => {
   const singleton = scoresFromPromptLogprobs([{ prompt_logprobs: [null, row('a', -1), row('b', -2)], usage: { prompt_tokens: 3 } }]);
-  assert.deepEqual(singleton, { log_probs: [-3], tokens: [2], prompt_tokens: 3 });
+  assert.deepEqual(singleton, { log_probs: [-3], tokens: [2], prompt_tokens: 3, work: { requests: 1 } });
   const prefix = scoresFromPromptLogprobs([
     { prompt_logprobs: [null, row('prefix', -3), row('a', -1)] },
     { prompt_logprobs: [null, row('prefix', -4), row('a', -2), row('b', -0.5)] },
   ]);
-  assert.deepEqual(prefix, { log_probs: [0, -0.5], tokens: [0, 1] });
+  assert.deepEqual(prefix, { log_probs: [0, -0.5], tokens: [0, 1], work: { requests: 2 } });
 });
 
 test('the shared native and browser batch decoder requires one finite score per option', () => {

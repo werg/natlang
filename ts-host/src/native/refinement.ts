@@ -16,7 +16,7 @@ import { hexDigest } from './hash.js';
 import { normalizePredicate as normalize, type BandPolicy, type PredicateSettings, type RefinementMode, type RefinementSettings } from './refinement-settings.js';
 export { parseRefinementSettings } from './refinement-settings.js';
 export type { BandPolicy, PredicateSettings, RefinementMode, RefinementSettings } from './refinement-settings.js';
-import { softmax } from './decision.js';
+import { decisionRequestTrace, observeDecisionScore, softmax } from './decision.js';
 import { untrustedBlock } from './untrusted.js';
 import { Reject, coerce, isPlainRecord as plain, type Value } from './values.js';
 import { TypeEnv, containsRefinement, refinementChain, refinements as builtinCrisp, type Type } from './types.js';
@@ -126,8 +126,9 @@ export function decisionJudge(scorer: DecisionScorer, options: { id: string; sys
         { role: 'user', content: `Value, between the markers:\n<<<value\n${renderForJudge(value)}\nvalue>>>\n\n${given}` +
           `Property: the value is ${normalize(predicate)}\n\nDoes the value satisfy the property? Reply with exactly one of these JSON values and nothing else: true, false.` }];
       // model-call-kind: refinement-judge-scored -- training/model-call-kinds.json
-      const scores = await scorer({ messages, options: ['true', 'false'],
-        ...(turn ? { invocation_id: turn.invocationId, invocation_role: 'child' as const } : {}) }, signal);
+      const scores = await observeDecisionScore(() => scorer({ messages, options: ['true', 'false'],
+        ...(turn ? { invocation_id: turn.invocationId, invocation_role: 'child' as const } : {}) }, signal),
+        result => turn?.trace?.emit('decision_request', { call_id: turn.invocationId, judge: 'refinement', ...decisionRequestTrace(result) }));
       if (scores.log_probs.length !== 2 || scores.log_probs.some(item => !Number.isFinite(item)))
         throw new Error('refinement judge returned no finite score for true and false');
       // A scored judgement is a model turn (a decision readout) of the judged call's execution graph.

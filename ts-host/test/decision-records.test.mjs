@@ -88,7 +88,8 @@ test('a record decision above the joint limit is scored field by field on open r
     decide: async request => {
       requests.push(request);
       // the option whose newest field has the wanted value scores highest
-      return { log_probs: request.options.map(option => Object.values(pick).some(value => option.endsWith(`:${value},"`) || option.endsWith(`:${value}}`)) ? -0.2 : -2) };
+      return { log_probs: request.options.map(option => Object.values(pick).some(value => option.endsWith(`:${value},"`) || option.endsWith(`:${value}}`)) ? -0.2 : -2),
+        prompt_tokens: 5, work: { requests: request.options.length, completion_tokens: 1 } };
     } });
   const traces = [];
   const runtime = createNatlangRuntime({ model: { driver }, seed: { mode: 'backend' }, trace: trace => traces.push(trace) });
@@ -107,6 +108,8 @@ test('a record decision above the joint limit is scored field by field on open r
   assert.deepEqual(decision.probabilities.map(item => item.value), [{ label: 'ham', urgency: 'high', route: 'tech' }]);
   const event = traces.flatMap(trace => trace.events).find(item => item.kind === 'decision_readout' && item.phase === 'scored');
   assert.equal(event.mode, 'fields'); assert.equal(event.steps.length, 3);
+  assert.equal(event.prompt_tokens, 15); assert.equal(event.physical_requests, 10); assert.equal(event.completion_tokens, 3);
+  assert.equal(traces.flatMap(trace => trace.events).filter(event => event.kind === 'decision_request').length, 3);
 });
 
 test('a sampled record reports the probability of that record rather than the argmax confidence', async () => {

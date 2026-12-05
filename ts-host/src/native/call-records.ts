@@ -34,7 +34,9 @@ export type DefinitionIdentity = { id: string; name: string; source: string | nu
   generic?: { name: string; constraint: string };
   representation?: import('./representation.js').Representation };
 
-export type CallCost = { model_requests: number; tokens_in: number; tokens_out: number; wall_ms: number; turns: number; evals: number };
+export type CallCost = { model_requests: number; tokens_in: number; tokens_out: number; wall_ms: number; turns: number; evals: number;
+  /** Exact scoring subtotal, separate from legacy logical-call and known-token columns. */
+  scoring?: { requests: number | null; tokens_in: number | null; tokens_out: number | null } };
 
 /**
  * Whether a recorded agent call shows what a model did: it spent model tokens, and its executor declared a model
