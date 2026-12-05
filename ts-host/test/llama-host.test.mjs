@@ -90,7 +90,7 @@ test('a host that supervises llama-server itself launches it; the package plans 
   const root = mkdtempSync(join(tmpdir(), 'natlang-llama-launch-'));
   const { host, spawned } = fixtureHost(root);
   const launches = []; let stopped = 0;
-  const server = createLlamaServer(host, { local: { parallel: 2 }, loraAdapters: () => [{ id: 'a'.repeat(8), path: '/a.gguf' }],
+  const server = createLlamaServer(host, { local: { parallel: 2, contextTokens: 8192 }, loraAdapters: () => [{ id: 'a'.repeat(8), path: '/a.gguf' }],
     launch: async (launch, signal) => { launches.push(launch); assert.equal(signal.aborted, false); return { stop: async () => { stopped++; } }; } });
   assert.equal(await server.start(), 'http://127.0.0.1:45678');
   assert.equal(spawned.length, 0, 'the package spawned nothing');
@@ -102,7 +102,7 @@ test('a host that supervises llama-server itself launches it; the package plans 
   assert.equal(stopped, 1);
   // closing while it starts aborts the launch the host is running
   let seen;
-  const slow = createLlamaServer(host, { launch: (_launch, signal) => new Promise((_resolve, reject) => {
+  const slow = createLlamaServer(host, { local: { contextTokens: 8192 }, launch: (_launch, signal) => new Promise((_resolve, reject) => {
     seen = signal; signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true }); }) });
   const starting = slow.start();
   starting.catch(() => undefined);
@@ -120,7 +120,7 @@ test('a server that exits while starting fails the start with its error output',
     const exit = new Promise(resolve => setTimeout(() => { exited = true; resolve(); }, 30));
     return { pid: 1, hasExited: () => exited, exited: exit, kill() {} };
   }, fetch: async () => { throw new Error('connection refused'); } });
-  const server = createLlamaServer(host);
+  const server = createLlamaServer(host, { local: { contextTokens: 8192 } });
   await assert.rejects(server.start(), /exited during startup\nerror: unknown model architecture/);
   await server.close();
 });
@@ -147,7 +147,7 @@ test('an attached server is planned and warmed through the host\'s fetch, with i
   mkdirSync(host.directories.warmPrefixes, { recursive: true });
   const sha = createHash('sha256').update('supervised weights').digest('hex');
   const server = createLlamaServer(host, { headers: { authorization: 'Bearer secret' },
-    attach: { endpoint: 'http://127.0.0.1:9000', slots: 2, contextPerSlot: 8192, modelSha256: sha, runtime: 'b12076gcab27bf', warm: true } });
+    attach: { endpoint: 'http://127.0.0.1:9000', slots: 2, contextPerSlot: 8192, modelSha256: sha, runtime: 'b12076gcab27bf', warm: true, renderingIdentity: 'fixture-template-and-defaults-v1' } });
   assert.equal(await server.start(), 'http://127.0.0.1:9000');
   assert.equal(spawned.length, 0);
   assert.equal(server.plan().slots, 2); assert.equal(server.plan().totalContext, 16384);
@@ -161,25 +161,25 @@ test('an attached server is planned and warmed through the host\'s fetch, with i
   assert.ok(posts.every(post => post.authorization === 'Bearer secret'), 'every request to the server carries the host\'s credentials');
   const warmed = server.status().warm;
   assert.equal(warmed.length, 1); assert.equal(warmed[0].prefilled, 321); assert.equal(warmed[0].restoredSlots, 2); assert.equal(warmed[0].created, true);
-  assert.match(warmed[0].file, new RegExp(`-${sha.slice(0, 12)}-b12076gcab27bf-p2x8192\\.slot$`), 'keyed by the model, the build and the slot layout');
+  assert.match(warmed[0].file, new RegExp(`-${sha.slice(0, 12)}-b12076gcab27bf-p2x8192-r[0-9a-f]{16}\\.slot$`), 'keyed by the model, build, slot layout and rendering configuration');
   assert.ok(readdirSync(host.directories.warmPrefixes).some(name => name.endsWith('.slot')));
   assert.match(log.join(''), new RegExp(`prefilled the ${warmed[0].tokens}-token prompt opening`));
   // a second server over the same states restores instead of prefilling
   const again = createLlamaServer(host, { headers: { authorization: 'Bearer secret' },
-    attach: { endpoint: 'http://127.0.0.1:9000', slots: 2, contextPerSlot: 8192, modelSha256: sha, runtime: 'b12076gcab27bf', warm: true } });
+    attach: { endpoint: 'http://127.0.0.1:9000', slots: 2, contextPerSlot: 8192, modelSha256: sha, runtime: 'b12076gcab27bf', warm: true, renderingIdentity: 'fixture-template-and-defaults-v1' } });
   posts.length = 0;
   (await again.admit(request)).release();
   assert.equal(again.status().warm[0].created, false);
   assert.deepEqual(posts.map(post => post.path), ['/slots', '/slots/0?action=restore', '/slots/1?action=restore']);
   // a busy server is not warmed
   const busy = createLlamaServer({ ...host, fetch: async url => new Response(String(url).endsWith('/slots') ? '[{"is_processing":true}]' : '{}') },
-    { attach: { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: sha, runtime: null, warm: true } });
+    { attach: { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: sha, runtime: null, warm: true, renderingIdentity: 'fixture-template-and-defaults-v1' } });
   (await busy.admit(request)).release();
   assert.equal(busy.status().warm.length, 0);
   assert.match(log.join(''), /prompt warming skipped: the server is serving other requests/, 'a skipped warm-up says why');
   // a server that cannot list its slots is reported with its error, not taken for busy; the request is still served
   const unreadable = createLlamaServer({ ...host, fetch: async url => String(url).endsWith('/slots') ? new Response('loading', { status: 503 }) : new Response('{}') },
-    { attach: { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: sha, runtime: null, warm: true } });
+    { attach: { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: sha, runtime: null, warm: true, renderingIdentity: 'fixture-template-and-defaults-v1' } });
   (await unreadable.admit(request)).release();
   assert.equal(unreadable.status().warm.length, 0);
   assert.match(log.join(''), /prompt warming skipped: the server's \/slots listing answered HTTP 503/);
@@ -189,7 +189,7 @@ test('an attached server is planned and warmed through the host\'s fetch, with i
     assert.equal(init?.signal, undefined, 'the /slots request carries no deadline');
     await new Promise(resolveWait => setTimeout(resolveWait, 2500));
     return new Response('[{"is_processing":true}]');
-  } }, { attach: { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: sha, runtime: null, warm: true } });
+  } }, { attach: { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: sha, runtime: null, warm: true, renderingIdentity: 'fixture-template-and-defaults-v1' } });
   (await slow.admit(request)).release();
   await server.close(); await again.close(); await busy.close(); await unreadable.close(); await slow.close();
 });
@@ -217,7 +217,7 @@ test('openings that differ only in their last tool share a saved base: a new one
     return new Response('{}');
   } });
   mkdirSync(host.directories.warmPrefixes, { recursive: true });
-  const attach = { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: 'a'.repeat(64), runtime: 'b12076gcab27bf', warm: true };
+  const attach = { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 8192, modelSha256: 'a'.repeat(64), runtime: 'b12076gcab27bf', warm: true, renderingIdentity: 'fixture-template-and-defaults-v1' };
   const tool = (name, extra = {}) => ({ type: 'function', function: { name, description: `The ${name} tool. `.repeat(20), ...extra } });
   const opening = returns => ({ messages: [{ role: 'system', content: 'You run one call. '.repeat(40) }, { role: 'user', content: 'hi' }],
     tools: [tool('eval'), tool('read_page'), tool('return_result', { parameters: { value: { enum: returns } } })] });
@@ -275,7 +275,7 @@ test('a stock release with sliding-window layers is served with --swa-full; a co
     if (!configured) { delete host.environment.NATLANG_MODEL_PATH; delete host.environment.NATLANG_TEMPLATE; }
     mkdirSync(host.directories.models, { recursive: true });
     writeFileSync(stockModelPath(host, release), bytes);
-    const server = createLlamaServer(host, { release: stock, local: { parallel: 2 } });
+    const server = createLlamaServer(host, { release: stock, local: { parallel: 2, ...(configured ? { contextTokens: 512 } : {}) } });
     await server.start();
     await server.close();
     return spawned[0].args;
@@ -291,16 +291,25 @@ test('a release\'s chat-template switches are the server\'s defaults, so scoring
     sha256: createHash('sha256').update(bytes).digest('hex'), contextTokens: 2048, kvBytesPerToken: 1000,
     downloadUrl: 'https://models.invalid/kw.gguf', template: 'template.jinja', source: { repository: 'x/y', revision: 'r' },
     request: { temperature: 0, chat_template_kwargs: { preserve_thinking: true } } };
-  const serve = async stock => {
+  const serve = async (stock, { custom = false, ...options } = {}) => {
     const { host, spawned } = fixtureHost(mkdtempSync(join(tmpdir(), 'natlang-llama-kw-')));
-    const server = createLlamaServer(host, { release: stock, local: { parallel: 2 } });
+    if (!custom) {
+      delete host.environment.NATLANG_MODEL_PATH; delete host.environment.NATLANG_TEMPLATE;
+      mkdirSync(host.directories.models, { recursive: true }); writeFileSync(stockModelPath(host, stock), bytes);
+    }
+    const server = createLlamaServer(host, { release: stock, local: { parallel: 2, ...(custom ? { contextTokens: 512 } : {}) }, ...options });
     await server.start();
     await server.close();
+    assert.equal(server.plan().contextPerSlot, custom ? 512 : stock.contextTokens);
     return spawned[0].args;
   };
   const args = await serve(release);
   assert.deepEqual(JSON.parse(args[args.indexOf('--chat-template-kwargs') + 1]), { preserve_thinking: true });
   assert.equal((await serve({ ...release, request: { temperature: 0 } })).includes('--chat-template-kwargs'), false);
+  assert.equal((await serve(release, { custom: true })).includes('--chat-template-kwargs'), false, 'a custom GGUF inherits no stock switches');
+  const overridden = await serve(release, { chatTemplateKwargs: { preserve_thinking: false, custom: 'configured' } });
+  assert.deepEqual(JSON.parse(overridden[overridden.indexOf('--chat-template-kwargs') + 1]), { preserve_thinking: false, custom: 'configured' });
+  assert.equal((await serve(release, { chatTemplateKwargs: null })).includes('--chat-template-kwargs'), false, 'explicit null clears server defaults');
 });
 
 test('stock model download and verification go through the host\'s fetch, directories and log', async () => {
@@ -355,4 +364,51 @@ test('the llama entry bundles on its own: its closure is the llama directory and
   const inputs = Object.keys(result.metafile.inputs).filter(file => !file.startsWith('node:')).map(file => file.replace(/^.*?dist\//, ''));
   assert.deepEqual(inputs.filter(file => !file.startsWith('llama/')).sort(),
     ['package/directories.js']);
+});
+
+
+test('attached warm states require an explicit rendering identity; cold attachments need none', async () => {
+  const { host, spawned } = fixtureHost(mkdtempSync(join(tmpdir(), 'natlang-attach-identity-')));
+  const attach = { endpoint: 'http://127.0.0.1:9000', slots: 1, contextPerSlot: 512, modelSha256: 'a'.repeat(64), runtime: 'fixture' };
+  for (const renderingIdentity of [undefined, '', '  ']) {
+    const server = createLlamaServer(host, { attach: { ...attach, warm: true, renderingIdentity } });
+    await assert.rejects(server.start(), /warm-rendering-identity-required:.*warm:false/);
+    await server.close();
+  }
+  const cold = createLlamaServer(host, { attach: { ...attach, warm: false } });
+  assert.equal(await cold.start(), attach.endpoint); assert.equal(spawned.length, 0);
+  await cold.close();
+});
+
+test('managed warm states bind to the effective template contents and keyword arguments', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-warm-rendering-'));
+  const { host, spawned } = fixtureHost(root, { fetch: async (url, init) => {
+    const path = new URL(url).pathname, body = init?.body ? JSON.parse(init.body) : undefined;
+    if (path === '/health') return new Response('{"status":"ok"}');
+    if (path === '/apply-template') return new Response(JSON.stringify({ prompt:
+      `<|im_start|>system\n${body.messages[0].content}<|im_end|>\n<|im_start|>user\n${body.messages[1].content}<|im_end|>\n` }));
+    if (path === '/tokenize') return new Response(JSON.stringify({ tokens: [...body.content].map(c => c.charCodeAt(0)) }));
+    if (path === '/completion') return new Response(JSON.stringify({ timings: { prompt_n: 321 } }));
+    if (new URL(url).searchParams.get('action') === 'save') writeFileSync(join(host.directories.warmPrefixes, body.filename), 'slot state');
+    return new Response('{}');
+  } });
+  const request = { messages: [{ role: 'system', content: 'Use the tools. '.repeat(40) }, { role: 'user', content: 'hi' }], tools: [] };
+  const run = async chatTemplateKwargs => {
+    const server = createLlamaServer(host, { useSharedServer: false, local: { parallel: 1, contextTokens: 8192 }, chatTemplateKwargs });
+    try {
+      (await server.admit(request)).release();
+      const args = spawned.at(-1).args;
+      assert.deepEqual(JSON.parse(args[args.indexOf('--chat-template-kwargs') + 1]), chatTemplateKwargs);
+      assert.equal(server.status().warm.length, 1);
+      return server.status().warm[0];
+    } finally { await server.close(); }
+  };
+  const first = await run({ preserve_thinking: false });
+  const same = await run({ preserve_thinking: false });
+  assert.equal(first.created, true); assert.equal(same.created, false); assert.equal(same.file, first.file);
+  const switched = await run({ preserve_thinking: true });
+  assert.equal(switched.created, true); assert.notEqual(switched.file, first.file);
+  writeFileSync(host.environment.NATLANG_TEMPLATE, 'changed template contents');
+  const changedTemplate = await run({ preserve_thinking: true });
+  assert.equal(changedTemplate.created, true); assert.notEqual(changedTemplate.file, switched.file);
 });

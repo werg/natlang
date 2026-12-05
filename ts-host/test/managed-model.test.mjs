@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createManagedModelSession, inspectLlamaServer, executorIdentityForChoice } from '../dist/model/index.js';
+import { createManagedModelSession, inspectLlamaServer, executorIdentityForChoice, LLAMA_RUNTIME_RELEASE } from '../dist/model/index.js';
 
 test('executor identities redact credentials and fingerprint behavior headers', () => {
   const choice = { kind: 'external', model: 'deployment-v1', endpoint: 'https://user:password@example.test/v1?access_token=private',
@@ -40,7 +40,7 @@ process.on('SIGTERM', () => { fs.appendFileSync(${JSON.stringify(marker)}, 'stop
 `);
   chmodSync(executable, 0o755);
   const environment = { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_SHARED_SERVER: 'off',
-    NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
+    NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_CONTEXT_TOKENS: '8192', NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
   const session = createManagedModelSession({}, environment);
   assert.equal(existsSync(marker), false);
   const prepared = await session.prepare();
@@ -67,7 +67,7 @@ test('a host can grant managed runtime installation at the first semantic turn',
   const template = join(root, 'template.jinja');
   writeFileSync(model, 'fixture'); writeFileSync(template, 'fixture');
   writeFileSync(executable, `#!${process.execPath}
-if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
+if (process.argv.includes('--version')) { console.log('version: ${LLAMA_RUNTIME_RELEASE.version} (build ${LLAMA_RUNTIME_RELEASE.build}, commit ${LLAMA_RUNTIME_RELEASE.commit})'); process.exit(0); }
 const http = require('node:http'), fs = require('node:fs');
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
 fs.appendFileSync(${JSON.stringify(marker)}, 'started\\n');
@@ -77,7 +77,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `);
   chmodSync(executable, 0o755);
   const environment = { ...process.env, PATH: '', NATLANG_RUNTIME_HOME: join(root, 'runtime'), NATLANG_SHARED_SERVER: 'off',
-    NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
+    NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_CONTEXT_TOKENS: '8192', NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
   let requests = 0;
   const session = createManagedModelSession({}, environment, process.stderr, { ensureRuntime: async discovery => {
     requests++; assert.equal(discovery.selected, null);
@@ -120,7 +120,7 @@ server.listen(port, '127.0.0.1');
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `);
     chmodSync(executable, 0o755);
-    return { log, environment: { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template,
+    return { log, environment: { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_CONTEXT_TOKENS: '8192',
       NATLANG_MODEL_START_TIMEOUT_MS: '5000', NATLANG_SHARED_SERVER: 'off' } };
   };
   const fork = fake(true);
@@ -157,7 +157,7 @@ s.listen(port, '127.0.0.1');
 process.on('SIGTERM', () => s.close(() => process.exit(0)));
 `);
   chmodSync(executable, 0o755);
-  const environment = { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template,
+  const environment = { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_CONTEXT_TOKENS: '8192',
     NATLANG_STATE_HOME: join(root, 'state'), NATLANG_CACHE_HOME: join(root, 'cache'), NATLANG_MODEL_START_TIMEOUT_MS: '5000',
     NATLANG_SHARED_SERVER_IDLE_S: '1', NATLANG_WARM_PREFIXES: 'off' };
   const quiet = { write: () => true };
@@ -197,6 +197,16 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
   assert.equal(readFileSync(starts, 'utf8').trim().split('\n').length, 3);
   await Promise.all([tunedOne.close(), tunedTwo.close(), tunedOther.close()]);
   await until(() => listSharedServers(environment).length === 0, 'the tuned servers to stop');
+  // Server-side scoring uses its template defaults: profiles with different defaults must not share a process.
+  const rendering = preserve_thinking => ({ request: { chat_template_kwargs: { preserve_thinking } } });
+  const renderedOne = createManagedModelSession(rendering(false), environment, quiet);
+  const renderedSame = createManagedModelSession(rendering(false), environment, quiet);
+  const renderedOther = createManagedModelSession(rendering(true), environment, quiet);
+  try {
+    const [one, same, other] = await Promise.all([renderedOne.prepare(), renderedSame.prepare(), renderedOther.prepare()]);
+    assert.equal(one.endpoint, same.endpoint); assert.notEqual(one.endpoint, other.endpoint);
+  } finally { await Promise.all([renderedOne.close(), renderedSame.close(), renderedOther.close()]); }
+  await until(() => listSharedServers(environment).length === 0, 'the differently rendered servers to stop');
   // Another model file is another server; a private session (NATLANG_SHARED_SERVER=off) starts its own.
   const priv = createManagedModelSession({}, { ...environment, NATLANG_SHARED_SERVER: 'off' }, quiet);
   assert.equal((await priv.prepare()).shared, undefined);
@@ -216,20 +226,23 @@ test('a profile request refines the stock model request field by field', async (
   assert.deepEqual(resolveModelChoice({}).request, { temperature: 0, chat_template_kwargs: { preserve_thinking: true } });
 });
 
-test('a managed stock model is asked for and scored on {"result": VALUE}; a profile can keep the bare value', async () => {
+test('a custom GGUF defaults to automatic decision framing; a profile can select an explicit frame', async () => {
   const root = mkdtempSync(join(tmpdir(), 'natlang-managed-decide-'));
   const executable = join(root, 'fake-llama-server'), marker = join(root, 'scores.jsonl'), model = join(root, 'model.gguf');
+  const serverArgs = join(root, 'server-args.json');
   const template = join(root, 'template.jinja');
   writeFileSync(model, 'fixture'); writeFileSync(template, 'fixture');
   writeFileSync(executable, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
 const http = require('node:http'), fs = require('node:fs');
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
+fs.writeFileSync(${JSON.stringify(serverArgs)}, JSON.stringify(args));
 const server = http.createServer((request, response) => {
   response.setHeader('content-type', 'application/json');
   if (request.url === '/health') return response.end(JSON.stringify({ status: 'ok' }));
   let body = ''; request.on('data', chunk => body += chunk); request.on('end', () => {
     fs.appendFileSync(${JSON.stringify(marker)}, body + '\\n');
+    if (request.url === '/v1/chat/completions') return response.end(JSON.stringify({ choices: [{ message: { content: 'ready' } }] }));
     const items = JSON.parse(body).items ?? [];
     response.end(JSON.stringify({ results: items.map(item => ({ log_probs: item.continuations.map((_, index) => -index), tokens: item.continuations.map(() => 1) })) }));
   });
@@ -239,7 +252,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `);
   chmodSync(executable, 0o755);
   const environment = { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_SHARED_SERVER: 'off',
-    NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
+    NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_CONTEXT_TOKENS: '8192', NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
   const { decisionPrompt } = await import('../dist/native/decision-frame.js');
   const options = ['"knight"', '"knave"'];
   const request = { messages: [{ role: 'system', content: 's' }, { role: 'user', content: decisionPrompt(options) }], options };
@@ -251,19 +264,32 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
     writeFileSync(marker, '');
     return bodies.at(-1).items[0];
   };
-  const stock = await sent({});
+  const stock = await sent({ decisionReply: 'result-object' });
   assert.deepEqual(stock.continuations ?? stock.options, ['{"result": "knight"}', '{"result": "knave"}']);
   assert.match(stock.messages.at(-1).content, /exactly one JSON object \{"result": VALUE\}/);
   const bare = await sent({ decisionReply: 'value' });
   assert.deepEqual(bare.continuations ?? bare.options, options);
   assert.equal(bare.messages.at(-1).content, decisionPrompt(options));
   // auto (the default of every profile but a managed stock model): both forms and each option alone, in one batch
-  const session = createManagedModelSession({ decisionReply: 'auto' }, environment);
+  const session = createManagedModelSession({}, environment);
   try { await session.prepare(); const scores = await session.decide(request); assert.deepEqual(scores.log_probs, [0, -1]); assert.equal(scores.reply_frame, 'value'); }
   finally { await session.close(); }
   const batches = readFileSync(marker, 'utf8').trim().split('\n').map(line => JSON.parse(line).items);
   assert.deepEqual(batches.flat().map(item => item.continuations), [options, ['{"result": "knight"}', '{"result": "knave"}'],
     ['"knight"'], ['"knave"'], ['{"result": "knight"}'], ['{"result": "knave"}']]);
+  // The actual generation request and the server rendering used by native scores share the same explicit kwargs.
+  writeFileSync(marker, '');
+  const kwargs = { preserve_thinking: false, custom_mode: 'compact' };
+  const configured = createManagedModelSession({ decisionReply: 'value', request: { chat_template_kwargs: kwargs } }, environment);
+  try {
+    await configured.turn({ messages: [], tools: [], temperature: 0, seed: 1, max_tokens: 4 });
+    await configured.decide(request);
+    const args = JSON.parse(readFileSync(serverArgs, 'utf8'));
+    assert.deepEqual(JSON.parse(args[args.indexOf('--chat-template-kwargs') + 1]), kwargs);
+    const sent = readFileSync(marker, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(sent.find(body => !body.items).chat_template_kwargs, kwargs);
+    assert.deepEqual(sent.find(body => body.items).items[0].continuations, options);
+  } finally { await configured.close(); }
 });
 
 test('the shared-server supervisor keeps a server whose /slots goes unanswered (busy), and stops it once idle', async () => {

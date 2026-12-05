@@ -216,9 +216,10 @@ then `NATLANG_MODEL` override the profile's model ID. Provider selection takes
 precedence over `NATLANG_SERVER`. Switching backend through an override drops
 settings specific to the previous backend; shared `headers`, `apiKeyEnv`, and
 `runtime` settings remain. A model ID without a provider or endpoint is invalid;
-the managed local profile uses its pinned model. `NATLANG_MODEL_PATH`,
-`NATLANG_TEMPLATE`, and `NATLANG_LLAMA_SERVER` customize managed local
-execution. Secrets remain in environment variables.
+the managed local profile uses its selected GGUF. `NATLANG_MODEL_PATH`,
+`NATLANG_TEMPLATE`, `NATLANG_LLAMA_SERVER` and `NATLANG_MODEL_CONTEXT_TOKENS`
+customize managed local execution before defaults and compatibility identity are
+computed. Secrets remain in environment variables.
 
 | Profile field | Managed local | OpenAI-compatible endpoint | Pi provider |
 | --- | --- | --- | --- |
@@ -391,12 +392,59 @@ its differing limits in `modelOptions`.
 These runtime settings apply to CLI `run`, `call`, and `ask` commands using that
 profile. `runtime.review.driver` can only be supplied programmatically.
 
-Managed local profiles can set `request` fields for llama.cpp chat completions,
-plus a `local` object with `contextTokens`, `gpuLayers`, `parallel`,
-`cacheRamMiB`, and extra llama-server `args`. The managed model path, loopback
-host, port, and process lifecycle remain owned by natlang. The same `runtime`
-controls apply. Endpoint profiles also accept `request` for raw chat-completion
-body fields.
+### A custom local GGUF
+
+Managed local profiles can set `local.modelPath`, an optional `local.template`
+(the GGUF's embedded template is used when omitted), `local.modelId`, and an
+optional `local.server` executable. A stock profile instead names `local.stock`
+or uses the pinned default. Model-file, template, executable and context environment
+overrides are resolved before stock request defaults are merged, so a custom file
+never inherits the stock model's temperature, template switches or decision framing.
+Replacing a configured file also drops that file's template and model alias unless
+the replacement explicitly supplies its own template. Explicit `request` settings
+remain the user's settings.
+
+A custom file requires `local.contextTokens` or `NATLANG_MODEL_CONTEXT_TOKENS`
+before startup. Set the positive whole-number per-slot capacity supported by that
+model; Natlang does not assume the stock model's capacity for an arbitrary GGUF.
+`model-context-required` means this setting is missing. Stock models continue to
+use their catalog capacity when no explicit limit is configured. The environment
+value overrides `local.contextTokens`. `natlang doctor --json` and `natlang setup`
+inspect the same effective files, executable and capacity as execution.
+
+```json
+{
+  "local": {
+    "modelPath": "/path/to/model.gguf",
+    "contextTokens": 8192,
+    "parallel": 1
+  },
+  "request": { "chat_template_kwargs": { "enable_thinking": false } }
+}
+```
+
+Only include template switches supported by the selected model. The resolved
+`request.chat_template_kwargs` also becomes the server's rendering default for
+decision scoring. It participates in shared-server and warm-state identity, so a
+server or saved prompt state cannot be reused under different template contents
+or switches. `local.args` cannot override `--chat-template-kwargs`; use the
+request setting. Other local settings include `gpuLayers`, `cacheRamMiB`,
+`memoryBudgetMiB`, `kvBytesPerToken` and extra llama-server `args`.
+
+In the SDK, `resolveModelChoice(profile)` is deterministic and ignores ambient
+model-selection variables. Pass `resolveModelChoice(profile, environment)` when
+the environment should customize the profile, or use
+`createManagedModelSession(profile, environment)`. A choice already passed to
+`createResolvedModelSession(choice, environment)` is authoritative:
+`model-configuration-changed` means a late environment override would change it.
+Resolve again with the intended environment instead of reusing the old choice.
+Named decision and escalation profiles keep their own model, template, context
+and decision framing; initial-executor selectors do not rewrite these roles.
+A tuned program's automatic native-checkpoint selection also respects an explicit
+`NATLANG_MODEL_PATH`.
+
+The same `runtime` controls apply. Endpoint profiles also accept `request` for
+raw chat-completion body fields.
 
 The Pi backend translates natlang's model turns and tool calls to provider
 formats. Natlang still owns planning, guided tool selection, retries, execution,

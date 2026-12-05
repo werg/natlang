@@ -86,6 +86,28 @@ class CaseDeadline(BaseException):
     """Escape agent loops that catch ordinary tool/model Exceptions."""
 
 
+class HarnessInvocationError(RuntimeError):
+    """Keep framework diagnostics when an invocation fails before returning."""
+
+    def __init__(self, error: BaseException, *, implementation: dict,
+                 trace_reader, usage_reader=None):
+        super().__init__(str(error))
+        self.original_error = error
+        self.partial_result = {
+            "harness_state": "error", "partial_trace": True, "usage_partial": True,
+            "trace": None, "usage": None, "implementation": implementation,
+        }
+        for key, reader in (("trace", trace_reader), ("usage", usage_reader)):
+            if reader is None:
+                continue
+            try:
+                self.partial_result[key] = jsonable(reader())
+            except Exception as capture_error:
+                self.partial_result[key + "_capture_error"] = {
+                    "type": type(capture_error).__name__, "message": str(capture_error)[:2000],
+                }
+
+
 @contextmanager
 def deadline(seconds: float):
     def expired(_signum, _frame):
@@ -228,7 +250,13 @@ def run_smolagents(case: dict[str, Any], args: argparse.Namespace, tools: dict) 
         max_steps=args.max_steps, verbosity_level=0, add_base_tools=False,
         executor_type="local", stream_outputs=False,
     )
-    result = agent.run(task_text(case, args), return_full_result=True)
+    try:
+        result = agent.run(task_text(case, args), return_full_result=True)
+    except (Exception, CaseDeadline) as exc:
+        raise HarnessInvocationError(
+            exc, implementation=receipt, trace_reader=agent.memory.get_full_steps,
+            usage_reader=agent.monitor.get_total_token_counts,
+        ) from exc
     full = result.dict()
     return {"raw_prediction": jsonable(result.output), "harness_state": result.state,
             "usage": jsonable(result.token_usage), "trace": jsonable(full["steps"]),
@@ -244,6 +272,7 @@ def run_rlm(case: dict[str, Any], args: argparse.Namespace, tools: dict) -> dict
     origin = direct.get("url", "") + str(direct.get("vcs_info", {}))
     if RLM_COMMIT not in origin:
         raise ValueError("official RLM must be installed from the pinned commit archive")
+    logger = RLMLogger()
     instance = RLM(
         backend="openai",
         backend_kwargs={
@@ -256,12 +285,20 @@ def run_rlm(case: dict[str, Any], args: argparse.Namespace, tools: dict) -> dict
         max_concurrent_subcalls=1, custom_tools=tools, custom_sub_tools=tools,
         sampling_args={"temperature": args.temperature, "max_tokens": args.max_output_tokens},
         sub_sampling_args={"temperature": args.temperature, "max_tokens": args.max_output_tokens},
-        verbose=False, logger=RLMLogger(),
+        verbose=False, logger=logger,
     )
-    result = instance.completion(task_text(case, args), root_prompt=(
-        "Review the NDA in context according to its hypotheses and policy. Return only "
-        "the required JSON object. apply_intake_policy is available as a deterministic helper."
-    ))
+    try:
+        result = instance.completion(task_text(case, args), root_prompt=(
+            "Review the NDA in context according to its hypotheses and policy. Return only "
+            "the required JSON object. apply_intake_policy is available as a deterministic helper."
+        ))
+    except (Exception, CaseDeadline) as exc:
+        # The logger owns completed iterations even if completion never returns.
+        # Native backend receipts remain authoritative for all physical usage.
+        raise HarnessInvocationError(
+            exc, implementation={**receipt, "commit": RLM_COMMIT},
+            trace_reader=logger.get_trajectory,
+        ) from exc
     return {"raw_prediction": result.response, "harness_state": "error" if result.error else "success",
             "usage": jsonable(result.usage_summary), "trace": jsonable(result.metadata),
             "implementation": {**receipt, "commit": RLM_COMMIT}, "error": result.error}
@@ -288,11 +325,15 @@ def run_flat_scored(case: dict[str, Any], args: argparse.Namespace, tools: dict)
     if args.access != "inline" or not args.score_url:
         raise ValueError("flat-scored requires inline evidence and a real score endpoint")
     document = "\n\n".join(f'[{section["section_id"]}]\n{section["text"]}' for section in case["sections"])
+    instruction_path = getattr(args, "instruction_file", None)
+    instruction = instruction_path.read_text() if instruction_path else CLAUSE_INSTRUCTION
+    if not 20 <= len(instruction.strip()) <= 12000:
+        raise ValueError("instruction artifact must contain 20 to 12000 characters")
     verdicts = {}
     traces = []
     for clause in case["clauses"]:
         context = (
-            CLAUSE_INSTRUCTION + "\n\nDocument:\n" + document
+            instruction + "\n\nDocument:\n" + document
             + "\n\nHypothesis:\n" + clause["hypothesis"]
             + "\n\nAllowed answers: " + json.dumps(list(VALUES))
             + "\n\nAnswer:\n"
@@ -308,6 +349,7 @@ def run_flat_scored(case: dict[str, Any], args: argparse.Namespace, tools: dict)
                       "scored_options": len(traces) * len(VALUES)},
             "trace": traces,
             "implementation": {"kind": "plain-host-finite-score-control",
+                               "instruction_sha256": hashlib.sha256(instruction.encode("utf-8")).hexdigest(),
                                "worker_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}}
 
 
@@ -336,6 +378,7 @@ def main() -> int:
     parser.add_argument("--base-url", type=loopback_url, required=True)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--score-url", type=loopback_url)
+    parser.add_argument("--instruction-file", type=Path, help="frozen reusable instruction for the flat scored control")
     parser.add_argument("--transport-socket", help="private host relay socket in a network-none worker")
     parser.add_argument("--access", choices=("inline", "tools"), default="inline")
     parser.add_argument("--max-steps", type=int, default=4)
@@ -346,6 +389,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--request-timeout", type=float, default=120)
     args = parser.parse_args()
+    if args.instruction_file and args.harness != "flat-scored":
+        parser.error("--instruction-file applies only to the flat scored control")
     if min(args.max_steps, args.max_output_tokens, args.max_total_tokens,
            args.max_score_options, args.timeout, args.request_timeout) <= 0:
         parser.error("budgets and timeouts must be positive")
@@ -383,6 +428,9 @@ def main() -> int:
             record["prediction"] = parse_prediction(result["raw_prediction"])
             record["status"] = "success"
     except (Exception, CaseDeadline) as exc:
+        if isinstance(exc, HarnessInvocationError):
+            record.update(exc.partial_result)
+            exc = exc.original_error
         record["error"] = {"type": type(exc).__name__, "message": str(exc)[:2000]}
     record["tool_calls"] = tool_records
     record["wall_time_s"] = time.monotonic() - started

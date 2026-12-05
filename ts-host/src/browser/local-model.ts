@@ -313,7 +313,8 @@ export class BrowserLocalModel {
     if (!store) return null;
     const tag = await warmTag({ modelSha256: options.modelSha256!, engineBuild, compat: engine.getWorkerResources?.().compat ?? false,
       contextTokens: engine.getLoadedContextInfo?.().n_ctx ?? params.n_ctx, slots: params.n_parallel, gpu: (params.n_gpu_layers ?? 0) > 0,
-      fullSlidingWindowCache: params.swa_full === true, chatTemplate: params.chat_template ?? null });
+      fullSlidingWindowCache: params.swa_full === true, chatTemplate: params.chat_template ?? null,
+      chatTemplateKwargs: params.default_template_kwargs ?? null });
     return pageWarmOpenings(engine as WarmSlotEngine, store, tag, params.n_parallel, warm => {
       const index = this.warmOpenings.findIndex(entry => entry.sha256 === warm.sha256);
       if (index >= 0) this.warmOpenings[index] = warm; else this.warmOpenings.push(warm);

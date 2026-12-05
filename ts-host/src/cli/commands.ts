@@ -31,6 +31,7 @@ import { createResolvedModelSession, loadModelConfiguration, describeLlamaRuntim
   installManagedLlamaRuntime, buildForkLlamaRuntime, LLAMA_RUNTIME_RELEASE, localModelPrerequisites, localSlotPlan, ensureStockModel,
   type LlamaRuntimeDiscovery, type LlamaServerInspection, type LoadedModelConfiguration,
   type ResolvedModelChoice } from '../model/index.js';
+import { namedModelEnvironment, profileEnvironment } from '../model/config.js';
 import type { AuthPrompt } from '@earendil-works/pi-ai';
 import { openFolder, saveFolder } from '../native/node-files.js';
 import { executeNatlangAsk, executeNatlangCall } from '../native/natlang-command.js';
@@ -77,10 +78,19 @@ const HOSTED_INSTEAD = 'or use a hosted model with --provider ID (natlang models
  * (exit 3). Returns false when the question is declined. `runtimeOnly` installs the managed llama.cpp build alone.
  */
 async function ensureLocalModel(choice: ManagedChoice | undefined, assumeYes: boolean, runtimeOnly = false): Promise<boolean> {
-  const discovery = discoverLlamaRuntime();
+  const environment = choice ? profileEnvironment(choice, process.env) : process.env;
+  const discovery = discoverLlamaRuntime(environment);
   const needRuntime = !discovery.selected || (runtimeOnly && discovery.selected.source !== 'managed');
-  const release = choice && !runtimeOnly && !process.env.NATLANG_MODEL_PATH && !choice.local?.modelPath ? choice.release : undefined;
-  const needModel = !!release && !localModelPrerequisites(process.env, release).modelPath;
+  const release = choice && !runtimeOnly ? choice.release : undefined;
+  if (choice && !runtimeOnly) localSlotPlan(choice.local, environment, undefined, choice.release);
+  return ensureLocalDependencies({ environment, discovery, needRuntime, release }, assumeYes);
+}
+
+/** Consent and installation share one path; a named role supplies its own discovery and stock release. */
+async function ensureLocalDependencies({ environment, discovery, needRuntime, release }: {
+  environment: NodeJS.ProcessEnv; discovery: LlamaRuntimeDiscovery; needRuntime: boolean; release?: LocalModelRelease;
+}, assumeYes: boolean): Promise<boolean> {
+  const needModel = !!release && !localModelPrerequisites(environment, release).modelPath;
   if (!needRuntime && !needModel) return true;
   const artifact = discovery.artifact;
   if (needRuntime) {
@@ -99,16 +109,19 @@ async function ensureLocalModel(choice: ManagedChoice | undefined, assumeYes: bo
       'and without a terminal natlang cannot ask first',
       EXIT.unavailable, `Run natlang setup --yes, pass --yes to this command, ${HOSTED_INSTEAD}.`);
   if (!assumeYes && !await confirm(`${found}Download ${listing}${parts.length > 1 ? `, ${megabytes(total)} in all` : ''}?`)) return false;
-  if (needRuntime) await installManagedLlamaRuntime({ error: process.stderr });
-  if (needModel) await ensureStockModel(release!);
+  if (needRuntime) await installManagedLlamaRuntime({ environment, error: process.stderr });
+  if (needModel) await ensureStockModel(release!, environment);
   return true;
 }
 /** The managed session's own runtime check (a server started by a command that did not preflight its model). */
-const sessionRuntime = (assumeYes: boolean) => async (_discovery: LlamaRuntimeDiscovery): Promise<LlamaServerInspection | null> =>
-  await ensureLocalModel(undefined, assumeYes) ? discoverLlamaRuntime().selected : null;
-/** The managed session's own model check: download a missing stock model after asking (--yes answers). */
-const sessionModel = (assumeYes: boolean) => async (release: LocalModelRelease): Promise<boolean> =>
-  ensureLocalModel({ kind: 'managed-local', release } as ManagedChoice, assumeYes);
+const sessionRuntime = (assumeYes: boolean) => async (discovery: LlamaRuntimeDiscovery): Promise<LlamaServerInspection | null> =>
+  await ensureLocalDependencies({ environment: process.env, discovery, needRuntime: !discovery.selected }, assumeYes) ?
+    discovery.selected ?? discoverLlamaRuntime().selected : null;
+/** The session supplies the stock release it actually serves; initial-actor file selectors cannot rewrite it. */
+const sessionModel = (assumeYes: boolean) => async (release: LocalModelRelease): Promise<boolean> => {
+  const environment = namedModelEnvironment(process.env);
+  return ensureLocalDependencies({ environment, discovery: discoverLlamaRuntime(environment), needRuntime: false, release }, assumeYes);
+};
 
 /** The environment variable that holds a hosted provider's API key (pi-ai's own table), when it has one. */
 async function providerKeyName(provider: string): Promise<string | undefined> {
@@ -359,8 +372,8 @@ function commandAvailable(command: string): boolean {
 
 
 /** Which llama.cpp build serves managed models, and what natlang's fork would add when it is not the one. */
-function llamaRuntimeNote(): string {
-  const selected = discoverLlamaRuntime().selected;
+function llamaRuntimeNote(environment: NodeJS.ProcessEnv = process.env): string {
+  const selected = discoverLlamaRuntime(environment).selected;
   if (!selected) return 'not installed: natlang setup';
   if (selected.source === 'fork') return `natlang fork ${LLAMA_FORK_SOURCE.commit.slice(0, 12)}, built from source`;
   if (selected.source === 'managed') return `natlang fork release b${selected.build}`;
@@ -368,8 +381,13 @@ function llamaRuntimeNote(): string {
 }
 async function doctorReport(parsed: Parsed, store: NatlangPackageStore): Promise<{ report: Record<string, unknown>; okay: boolean }> {
   const selected = modelSelection(parsed), choice = selected.choice;
-  const local = choice.kind === 'managed-local' ? localModelPrerequisites(process.env, choice.release) : null;
-  const slotPlan = choice.kind === 'managed-local' ? localSlotPlan(choice.local, process.env, local?.modelPath ?? null, choice.release) : null;
+  const environment = profileEnvironment(choice, process.env);
+  const local = choice.kind === 'managed-local' ? localModelPrerequisites(environment, choice.release) : null;
+  let slotPlan: ReturnType<typeof localSlotPlan> | null = null, localConfigurationError: string | undefined;
+  if (choice.kind === 'managed-local') {
+    try { slotPlan = localSlotPlan(choice.local, environment, local?.modelPath ?? null, choice.release); }
+    catch (error) { localConfigurationError = (error as Error).message; }
+  }
   let piReady = false;
   if (choice.kind === 'pi-provider') {
     let session: ReturnType<typeof createResolvedModelSession> | undefined;
@@ -384,6 +402,8 @@ async function doctorReport(parsed: Parsed, store: NatlangPackageStore): Promise
     checked: false, reachable: null, detail: 'Not contacted; local model files and runtime are checked without starting a server.' };
   if (choice.kind === 'managed-local' && (!local?.available || !local.modelPath)) connection = {
     checked: false, reachable: null, detail: 'Local model setup is incomplete.', next: 'Run natlang setup to install the runtime and download the model.' };
+  if (localConfigurationError) connection = { checked: false, reachable: null, detail: localConfigurationError,
+    next: 'Set local.contextTokens or NATLANG_MODEL_CONTEXT_TOKENS to the per-slot capacity supported by this GGUF, then run natlang doctor again.' };
   if (choice.kind === 'pi-provider') connection = { checked: false, reachable: null,
     detail: piReady ? 'Provider credentials are configured; inference has not been tested.' : 'Provider credentials are unavailable.',
     ...(!piReady ? { next: (await missingCredentials(choice.provider, choice.apiKeyEnv)).next! } : {}) };
@@ -394,18 +414,18 @@ async function doctorReport(parsed: Parsed, store: NatlangPackageStore): Promise
         next: 'Check the endpoint URL and credentials, then test the profile in Models.' } :
       { checked: true, reachable: false, detail: 'Could not reach the model endpoint.', next: 'Start the server or correct the endpoint URL, then run natlang doctor again.' };
   }
-  const modelOkay = choice.kind === 'pi-provider' ? piReady : choice.kind === 'external' ? connection.reachable === true : Boolean(local?.available && local.modelPath);
+  const modelOkay = choice.kind === 'pi-provider' ? piReady : choice.kind === 'external' ? connection.reachable === true : Boolean(local?.available && local.modelPath && !localConfigurationError);
   const okay = Boolean(modelOkay);
   // Native models, tuning and the program (cli/status.ts): pin, newer checkpoints, server, release base, pending examples.
   const status = await modelStatus(selected, readConfigFile().profiles ?? {}, programForStatus(option(parsed, '--program')));
   return { okay, report: { ok: okay, node: process.version, packageStore: store.root,
     cacheDirectory: defaultNatlangCacheDirectory(), runtimeDirectory: defaultNatlangRuntimeDirectory(),
-    installedPackages: store.list().length, config: selected.configPath, profile: selected.name, configurationValid: true, connection,
+    installedPackages: store.list().length, config: selected.configPath, profile: selected.name, configurationValid: !localConfigurationError, connection,
     inferenceTested: false,
     modelSource: choice.kind, endpoint: choice.kind === 'external' ? choice.endpoint : null,
     model: choice.model, provider: choice.kind === 'pi-provider' ? choice.provider : null,
     modelPath: local?.modelPath ?? null, modelServer: local?.executable ?? null,
-    ...(choice.kind === 'managed-local' ? { llamaRuntime: llamaRuntimeNote() } : {}),
+    ...(choice.kind === 'managed-local' ? { llamaRuntime: llamaRuntimeNote(environment) } : {}),
     modelDownloadAvailable: local?.downloadable ?? null,
     apiKey: choice.kind === 'external' ? Boolean(process.env[choice.apiKeyEnv]) : null,
     providerAuthConfigured: choice.kind === 'pi-provider' ? piReady : null,
@@ -1241,11 +1261,13 @@ export async function runCommand(command: string, words: string[], parsed: Parse
           'or configure a hosted model with natlang dashboard (Models).', json);
         return EXIT.unavailable;
       }
-      const release = managed && !process.env.NATLANG_MODEL_PATH && !managed.local?.modelPath ? managed.release : undefined;
-      const modelPath = release ? await ensureStockModel(release) : undefined;
+      const environment = managed ? profileEnvironment(managed, process.env) : process.env;
+      const release = managed?.release;
+      const modelPath = release ? await ensureStockModel(release, environment) : managed?.local?.modelPath;
       if (managed) await prewarmStarter(managed);
-      if (json) output({ ...runtimeReport(), ...(release ? { model: release.id, modelPath } : {}) }, true);
-      else { outputRuntime(discoverLlamaRuntime(), false); if (release) output(`model: ${release.label} (${modelPath})`, false); }
+      const discovery = discoverLlamaRuntime(environment);
+      if (json) output({ ...runtimeReport(discovery), ...(managed ? { model: managed.model, modelPath } : {}) }, true);
+      else { outputRuntime(discovery, false); if (managed) output(`model: ${release?.label ?? managed.model} (${modelPath})`, false); }
       return 0;
     }
     throw usageError('usage: natlang runtime status|install|build');

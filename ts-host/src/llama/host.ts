@@ -55,7 +55,7 @@ export type LlamaHost = {
   /**
    * The settings the package reads (`NATLANG_MODEL_PATH`, `NATLANG_TEMPLATE`, `NATLANG_LLAMA_SERVER`,
    * `NATLANG_WARM_PREFIXES`, `NATLANG_SHARED_SERVER`, `NATLANG_SHARED_SERVER_IDLE_S`, `NATLANG_MODEL_START_TIMEOUT_MS`, `NATLANG_MODEL`,
-   * `NATLANG_MODEL_KV_BYTES_PER_TOKEN`, `NATLANG_MODEL_MEMORY_BUDGET_MIB`) and the environment child processes run in
+   * `NATLANG_MODEL_CONTEXT_TOKENS`, `NATLANG_MODEL_KV_BYTES_PER_TOKEN`, `NATLANG_MODEL_MEMORY_BUDGET_MIB`) and the environment child processes run in
    * (`PATH`, `PATHEXT`).
    */
   environment: NodeJS.ProcessEnv;

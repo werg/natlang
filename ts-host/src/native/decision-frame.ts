@@ -130,8 +130,9 @@ export function framedDecision<T extends { messages: unknown[]; options: string[
 }
 
 /** The `decisionReply` in force: `NATLANG_DECISION_REPLY` (value, result-object or auto) overrides the profile's. */
-export function decisionReplySetting(configured: DecisionReplySetting | undefined): DecisionReplySetting | undefined {
-  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_DECISION_REPLY;
+export function decisionReplySetting(configured: DecisionReplySetting | undefined,
+  environment: Record<string, string | undefined> = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}): DecisionReplySetting | undefined {
+  const env = environment.NATLANG_DECISION_REPLY;
   if (env === undefined || env === '') return configured;
   if (!(DECISION_REPLY_SETTINGS as readonly string[]).includes(env))
     throw new Error(`NATLANG_DECISION_REPLY must be ${DECISION_REPLY_SETTINGS.join(', ')}, not ${env}`);

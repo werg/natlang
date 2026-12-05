@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
@@ -142,4 +142,44 @@ test('progress reports a failed call once, without the request error it failed o
   silent.live({ type: 'call_end', ...call, callId: 'r', outcome: 'failed', detail: 'x' });
   silent.close();
   assert.equal(written, '', 'natlang test prints root outcomes itself');
+});
+
+
+test('doctor and setup inspect the effective custom files, server and explicit capacity', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-cli-custom-model-'));
+  try {
+    const modelPath = join(root, 'custom.gguf'), template = join(root, 'custom.jinja'), server = join(root, 'custom-server');
+    writeFileSync(modelPath, 'fixture model'); writeFileSync(template, 'fixture template');
+    writeFileSync(server, `#!${process.execPath}\nif (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }\nprocess.exit(8);\n`);
+    chmodSync(server, 0o755);
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ defaultProfile: 'custom', profiles: {
+      custom: { local: { modelPath, template, server, modelId: 'custom-model', contextTokens: 512 } }
+    } }));
+    const environment = { ...isolated(root), PATH: '', NATLANG_CACHE_HOME: join(root, 'cache'),
+      NATLANG_RUNTIME_HOME: join(root, 'runtime'), NATLANG_WARM_PREFIXES: 'off' };
+    const checked = await run(['doctor', '--json'], root, environment);
+    assert.equal(checked.code, 0, checked.err);
+    const report = JSON.parse(checked.out);
+    assert.equal(report.modelPath, modelPath); assert.equal(report.modelServer, server);
+    assert.equal(report.slotPlan.contextPerSlot, 512); assert.equal(report.modelDownloadAvailable, false);
+    const setup = await run(['setup', '--yes', '--json'], root, environment);
+    assert.equal(setup.code, 0, setup.err);
+    assert.equal(JSON.parse(setup.out).model, 'custom-model');
+    assert.equal(JSON.parse(setup.out).modelPath, modelPath);
+    // Environment replacement has a new file/alias and its explicit capacity, without the prior file's template.
+    const replacement = join(root, 'other.gguf'); writeFileSync(replacement, 'other model');
+    const overridden = await run(['doctor', '--json'], root, { ...environment,
+      NATLANG_MODEL_PATH: replacement, NATLANG_MODEL_CONTEXT_TOKENS: '768' });
+    assert.equal(overridden.code, 0, overridden.err);
+    assert.equal(JSON.parse(overridden.out).model, 'local-gguf');
+    assert.equal(JSON.parse(overridden.out).modelPath, replacement);
+    assert.equal(JSON.parse(overridden.out).slotPlan.contextPerSlot, 768);
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ profiles: { default: { local: { modelPath, server } } } }));
+    const undeclared = await run(['doctor', '--json'], root, environment);
+    assert.equal(undeclared.code, 1, undeclared.err);
+    assert.equal(JSON.parse(undeclared.out).configurationValid, false);
+    assert.match(JSON.parse(undeclared.out).connection.detail, /model-context-required/);
+    const refused = await run(['setup', '--yes', '--json'], root, environment);
+    assert.notEqual(refused.code, 0); assert.match(refused.out + refused.err, /model-context-required/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

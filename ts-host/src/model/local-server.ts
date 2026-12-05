@@ -10,15 +10,16 @@ import { schedulerForSettings } from './scheduler.js';
 import type { Scheduler } from './scheduler.js';
 import type { SlotPlan } from '../llama/slots.js';
 import type { WarmPrefix } from '../package/warm.js';
-import { autoFramedScores, decisionReplySetting } from '../native/decision-frame.js';
+import { autoFramedScores } from '../native/decision-frame.js';
 import { scoreAll } from './decision-scoring.js';
 import { systemOneDecisionScorer } from './system-one.js';
 import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../protocol/model.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from '../llama/runtime.js';
 import * as models from '../llama/models.js';
-import { createLlamaServer, supportsNativeStates as supportsStates } from '../llama/server.js';
+import { createLlamaServer, templateKwargs, supportsNativeStates as supportsStates } from '../llama/server.js';
 import { nodeLlamaHost } from '../llama/node.js';
-import { resolveModelChoice, storedApiKey, type ModelProfile, type ResolvedModelChoice } from './config.js';
+import { profileEnvironment, resolveModelChoice, storedApiKey, type ModelProfile, type ResolvedModelChoice } from './config.js';
+export { profileEnvironment } from './config.js';
 
 export { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel, type LocalModelRelease } from '../llama/model-catalog.js';
 export { runtimeLabel, warmTag } from '../llama/models.js';
@@ -115,17 +116,7 @@ export const supportsNativeStates = (executable: string, environment: NodeJS.Pro
 export function createManagedModelSession(profile: ModelProfile,
   environment: NodeJS.ProcessEnv = process.env, error: NodeJS.WritableStream = process.stderr,
   runtimeOptions: ManagedModelRuntimeOptions = {}): ManagedModelSession {
-  return createResolvedModelSession(resolveModelChoice(profile), environment, error, runtimeOptions);
-}
-
-/** The environment a managed local profile runs in: its own GGUF, template and server stand where NATLANG_MODEL_PATH,
- * NATLANG_TEMPLATE and NATLANG_LLAMA_SERVER would; those still override. */
-export function profileEnvironment(choice: ResolvedModelChoice, environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const profileModel = choice.kind === 'managed-local' ? choice.local : undefined;
-  if (profileModel?.modelPath && !environment.NATLANG_MODEL_PATH) environment = { ...environment, NATLANG_MODEL_PATH: profileModel.modelPath,
-    ...(profileModel.template && !environment.NATLANG_TEMPLATE ? { NATLANG_TEMPLATE: profileModel.template } : {}) };
-  if (profileModel?.server && !environment.NATLANG_LLAMA_SERVER) environment = { ...environment, NATLANG_LLAMA_SERVER: profileModel.server };
-  return environment;
+  return createResolvedModelSession(resolveModelChoice(profile, environment), environment, error, runtimeOptions);
 }
 
 export function createResolvedModelSession(choice: ResolvedModelChoice,
@@ -145,7 +136,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   let closed = false;
   const release = managed?.release ?? DEFAULT_LOCAL_MODEL;
   // The managed llama.cpp server (llama/server.ts), over the Node host.
-  const llama = managed ? createLlamaServer(nodeLlamaHost(environment, error), { release, local: managed.local,
+  const llama = managed ? createLlamaServer(nodeLlamaHost(environment, error), { release, local: managed.local, chatTemplateKwargs: templateKwargs(managed),
     ...(runtimeOptions.ensureRuntime ? { ensureRuntime: runtimeOptions.ensureRuntime } : {}),
     ...(runtimeOptions.ensureModel ? { ensureModel: runtimeOptions.ensureModel } : {}),
     ...(runtimeOptions.loraAdapters ? { loraAdapters: runtimeOptions.loraAdapters } : {}),
@@ -194,7 +185,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       if (scheduler && managed!.batching?.maxConcurrent === undefined && managed!.concurrency === undefined) scheduler.setMaxConcurrent(llama!.plan()!.slots);
     }
     // Prefix caching: a slot keeps the previous prompt's KV, so calls that share a prefix skip its prefill.
-    return { endpoint, model: environment.NATLANG_MODEL ?? choice.model, headers: choice.headers,
+    return { endpoint, model: choice.model, headers: choice.headers,
       request: { cache_prompt: true, ...managed!.request } };
   };
 
@@ -224,7 +215,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       const options = await start();
       // The readout asks for a bare JSON value; a model that answers in another form is asked for, and scored on, the
       // form it answers in: the profile's `decisionReply`, by default `auto` (the form the model puts more probability on).
-      try { return await autoFramedScores(request, decisionReplySetting(choice.decisionReply), items => scoreAll(driver(options).decide, items, signal)); }
+      try { return await autoFramedScores(request, choice.decisionReply ?? 'auto', items => scoreAll(driver(options).decide, items, signal)); }
       catch (error) { if (String((error as Error)?.message).startsWith('decision-unsupported')) unscored = (error as Error).message; throw error; }
     },
     contextWindow() {
@@ -238,7 +229,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       if (external) return { source: 'external', endpoint: external.endpoint, model: external.model,
         executable: null, modelPath: null, running: false };
       const server = llama!.status();
-      return { source: 'managed-local', endpoint: server.endpoint, model: environment.NATLANG_MODEL ?? choice.model, executable: server.executable,
+      return { source: 'managed-local', endpoint: server.endpoint, model: choice.model, executable: server.executable,
         modelPath: environment.NATLANG_MODEL_PATH ? resolve(environment.NATLANG_MODEL_PATH) : null, running: server.running,
         ...(environment.NATLANG_MODEL_PATH ? {} : { release }), runtimeBuild: server.runtimeBuild, runtime: server.runtime, warm: server.warm,
         ...(server.shared ? { shared: true } : {}) };

@@ -116,10 +116,11 @@ def test_sglang_rejects_misaligned_logprobs_without_generated_choice(monkeypatch
 
 def test_sglang_chat_rejects_context_overflow_without_truncating(monkeypatch, tmp_path):
     adapter = bridge(tmp_path)
-    adapter.context_tokens = 3
-    def forbidden(*args, **kwargs):
-        raise AssertionError("overflow must be detected before dispatch")
-    monkeypatch.setattr(sglang, "post", forbidden)
+    adapter.context_tokens = 1
+    def tokenizer_only(url, body, timeout, *, api_key):
+        assert url.endswith("/v1/tokenize"), "overflow must be detected before model dispatch"
+        return {"tokens": [10, 11], "count": 2}
+    monkeypatch.setattr(sglang, "post", tokenizer_only)
     with pytest.raises(ValueError, match="input was not truncated"):
         adapter.chat({"messages": [{"role": "user", "content": "Question"}], "max_tokens": 8})
     assert adapter.budget.records == []
@@ -301,3 +302,131 @@ def test_sglang_transport_keeps_private_auth_out_of_model_body_and_errors(monkey
         sglang.post("http://upstream/generate", {"input_ids": [1, 2]}, 1, api_key=secret)
     assert secret not in str(caught.value)
     assert "<redacted-upstream-key>" in str(caught.value)
+
+
+
+def test_sampling_output_clamp_is_atomic_for_concurrent_requests(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    budget = backends.RequestBudget(10, 100, 1, max_case_output_tokens=10,
+                                    report_path=tmp_path / "usage.json")
+    barrier = threading.Barrier(2)
+
+    def reserve():
+        with budget.case("shared"):
+            barrier.wait(timeout=5)
+            return budget.reserve("sample", 1, 8)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(reserve) for _ in range(2)]
+        records = [future.result(timeout=5) for future in futures]
+    assert sorted(row["output_token_limit"] for row in records) == [2, 8]
+    assert all(row["requested_output_token_limit"] == 8 for row in records)
+    assert budget.reserved_tokens == 12
+    with budget.case("shared"):
+        with pytest.raises(RuntimeError, match="case-output-budget"):
+            budget.reserve("sample", 1, 8)
+        with pytest.raises(RuntimeError, match="case-output-budget"):
+            budget.reserve("score", 1, 1)
+    assert len(budget.records) == 2
+
+
+@pytest.mark.parametrize("global_limit,case_limit,expected", [(14, 100, 4), (100, 16, 6)])
+def test_sampling_clamp_respects_reserved_token_limits(global_limit, case_limit, expected):
+    budget = backends.RequestBudget(10, global_limit, 1, max_case_tokens=case_limit)
+    with budget.case("case"):
+        record = budget.reserve("sample", 10, 8)
+    assert record["requested_output_token_limit"] == 8
+    assert record["output_token_limit"] == expected
+    assert budget.reserved_tokens == 10 + expected
+
+
+def test_tinker_sampling_receives_effective_limit_without_mutating_request(tmp_path):
+    budget = backends.RequestBudget(10, 100, 1, max_case_output_tokens=3,
+                                    report_path=tmp_path / "usage.json")
+    seen = []
+
+    class Future:
+        def result(self, timeout=None):
+            return SimpleNamespace(sequences=[SimpleNamespace(tokens=[7, 8, 9])])
+
+    class Client:
+        def sample(self, prompt, *, num_samples, sampling_params):
+            seen.append(sampling_params.max_tokens)
+            return Future()
+
+    wrapped = backends.BudgetedSampler(Client(), budget)
+    tinker = pytest.importorskip("tinker")
+    params = tinker.types.SamplingParams(max_tokens=8, temperature=0.0)
+    with budget.case("case"):
+        wrapped.sample(SimpleNamespace(to_ints=lambda: [10, 11]),
+                       num_samples=1, sampling_params=params).result()
+    assert seen == [3]
+    assert params.max_tokens == 8
+    assert budget.records[0]["requested_output_token_limit"] == 8
+    assert budget.records[0]["output_token_limit"] == 3
+    assert budget.records[0]["completion_tokens"] == 3
+
+
+def test_sglang_chat_uses_canonical_tokenization_and_effective_generation_limit(monkeypatch, tmp_path):
+    adapter = bridge(tmp_path)
+    adapter.budget.max_case_output_tokens = 5
+    calls = []
+    messages = [{"role": "user", "content": "Question"},
+                {"role": "assistant", "content": "Please provide a final answer."}]
+
+    def native(url, body, timeout, *, api_key):
+        calls.append((url, body))
+        assert api_key == "private-upstream-test-key"
+        assert body["messages"] == messages
+        if url.endswith("/v1/tokenize"):
+            assert adapter.budget.records == []
+            return {"tokens": [20, 21, 22, 23], "count": 4}
+        assert url.endswith("/v1/chat/completions")
+        assert body["max_tokens"] == 5
+        return {"usage": {"prompt_tokens": 4, "completion_tokens": 5},
+                "choices": [{"finish_reason": "length", "message": {"content": "partial"}}]}
+
+    monkeypatch.setattr(sglang, "post", native)
+    result = adapter.chat({"messages": messages, "max_completion_tokens": 8})
+    assert result["choices"][0]["finish_reason"] == "length"
+    assert len(calls) == 2
+    assert len(adapter.budget.records) == 1
+    record = adapter.budget.records[0]
+    assert record["prompt_tokens"] == record["observed_prompt_tokens"] == 4
+    assert record["requested_output_token_limit"] == 8
+    assert record["output_token_limit"] == record["completion_tokens"] == 5
+
+
+def test_sglang_chat_clamps_output_to_context_without_truncating_input(monkeypatch, tmp_path):
+    adapter = bridge(tmp_path)
+    adapter.context_tokens = 5
+
+    def native(url, body, timeout, *, api_key):
+        if url.endswith("/v1/tokenize"):
+            return {"tokens": [20, 21, 22, 23], "count": 4}
+        assert body["messages"] == [{"role": "user", "content": "Full input"}]
+        assert body["max_tokens"] == 1
+        return {"usage": {"prompt_tokens": 4, "completion_tokens": 1}}
+
+    monkeypatch.setattr(sglang, "post", native)
+    adapter.chat({"messages": [{"role": "user", "content": "Full input"}], "max_tokens": 8})
+    assert adapter.budget.records[0]["requested_output_token_limit"] == 8
+    assert adapter.budget.records[0]["output_token_limit"] == 1
+
+
+def test_sglang_chat_keeps_post_dispatch_template_check_and_cost(monkeypatch, tmp_path):
+    adapter = bridge(tmp_path)
+
+    def native(url, body, timeout, *, api_key):
+        if url.endswith("/v1/tokenize"):
+            return {"tokens": [20, 21, 22, 23], "count": 4}
+        return {"usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+    monkeypatch.setattr(sglang, "post", native)
+    with pytest.raises(RuntimeError, match="token-accounting-mismatch"):
+        adapter.chat({"messages": [{"role": "user", "content": "Question"}], "max_tokens": 8})
+    assert len(adapter.budget.records) == 1
+    assert adapter.budget.records[0]["status"] == "completed"
+    assert adapter.budget.records[0]["observed_prompt_tokens"] == 3
+    assert adapter.budget.records[0]["completion_tokens"] == 1

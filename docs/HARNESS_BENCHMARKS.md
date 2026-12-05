@@ -1,6 +1,6 @@
 # Harness benchmarks for repeatable semantic work
 
-Research snapshot: **2026-12-05**. This document proposes and tracks comparisons; it does not claim that NatLang has outperformed another harness. Record actual runs and their immutable manifests separately.
+Research snapshot: **2026-12-05**. This document proposes and tracks comparisons; it does not claim that NatLang has outperformed another harness. Record actual runs and their immutable manifests separately. The [first live support diagnostic](CONTRACTNLI_SUPPORT_DIAGNOSTIC.md) completed 15 cells and identified output-allowance and backend-accounting corrections before development evaluation.
 
 ## First comparison
 
@@ -85,7 +85,8 @@ The first useful arms are:
 | Direct prompt | Detect whether orchestration is needed at all. |
 | Official smolagents CodeAgent | Conventional reusable code/tool agent baseline. |
 | Plain host scored choices | Six authored per-hypothesis contexts, the same real scorer, and the same crisp policy; no generated agent loop. |
-| NatLang text workflow | Typed authored decomposition with real finite scoring. |
+| NatLang instant workflow | Typed authored decomposition with real finite scoring and no generated reasoning. |
+| NatLang reasoned workflow | The same typed six-clause graph with one reasoning draw per clause before real conditional scoring. |
 | Official RLM, when transport is verified | Recursive model/code baseline. |
 
 Use an explicit per-case request/token budget and wall timeout. Equal turn counts alone are insufficient: one NatLang turn may call several helpers, while one code-agent turn may batch work. Report actual resource use and quality together. Start with a low output-token cap, then change it only as a new, declared protocol if traces show truncation.
@@ -134,18 +135,18 @@ Publish charts with case counts, denominators, uncertainty, costs, and exact ver
 - [Official harness worker](../scripts/benchmark_harnesses.py): `--harness smolagents|rlm|direct|flat-scored --case FILE --output FILE --base-url URL --model-id ID`. The finite control requires `--score-url`; agent baselines can use the same real score service as a tool. `--access inline` is the first protocol; `tools` is a distinct follow-up.
 - [Frozen backend adapter](../scripts/benchmark_backends.py): the parent controls native requests and token reservations, including each likelihood continuation. Do not equate one HTTP scoring request with one native model call.
 
-The first NatLang finite workflow and flat control make six independent decisions over the complete text, with no generated reasoning. They share the clause instruction and section rendering (`[section_id]\ntext`, separated by blank lines), while their runtime prompt envelopes differ. They test a typed finite workflow, not an already demonstrated benefit from recursive execution.
+The NatLang instant workflow and flat control make six independent decisions over the complete text, with no generated reasoning. They share the clause instruction and section rendering (`[section_id]\ntext`, separated by blank lines), while their runtime prompt envelopes differ. The reasoned NatLang arm adds one reasoning draw per clause before genuine conditional scoring. These test a typed authored workflow and its reasoning readout, not an already demonstrated benefit from recursive execution.
 
 Run generated-code workers in an admitted container with a native-architecture pinned Python image, a nonroot UID/GID, read-only root, no capabilities, no-new-privileges, bounded memory/PIDs, and `--network none`. Mount only the single solver file, standalone worker/transport scripts, pinned dependencies, that worker's output directory, and its private Unix socket directory. Gold, the source repository, model credentials, and data roots stay outside. A host relay permits only the assigned case's chat, score, and model-list paths on its fixed guarded proxy; a worker loopback adapter keeps official clients unchanged. Raw host ports and external networking are unavailable. Keep pip's install report, the resolved dependency list, and image digest/architecture in the run receipt.
 
 ### Coordinator configuration and launch
 
-[The coordinator](../scripts/benchmark_compare.py) freezes the selected cases, source/runtime hashes, package receipts, image, model identities, and process identities. A minimal development configuration is below; replace paths, the image ID, and the code revision with the actual prepared artifacts. The declared development slice contains eight source groups. Run the separate one-case support smoke first; inspect early development blocks without selecting away later cases.
+[The coordinator](../scripts/benchmark_compare.py) freezes the selected cases, source/runtime hashes, package receipts, image, model identities, and process identities. A minimal development configuration is below; replace paths, the image ID, and the code revision with the actual prepared artifacts. Use a separate config for each model so backend lifetime requirements stay independent; keep cases, arms, and per-case budgets identical. The declared development slice contains eight source groups. Run the separate one-case support smoke first; inspect early development blocks without selecting away later cases.
 
 ```json
 {
   "schema": "natlang.harness-comparison-config/1",
-  "name": "contractnli-dev-diagnostic-v1",
+  "name": "contractnli-dev-lfm3-v2",
   "code_revision": "<full current Git commit>",
   "projection_dir": "/path/to/task/contractnli-text/dev",
   "case_indices": [0, 1, 2, 3, 4, 5, 6, 7],
@@ -153,14 +154,16 @@ Run generated-code workers in an admitted container with a native-architecture p
   "python_image_id": "<Id from dependencies/python-image.json>",
   "node": "/path/to/official-node/bin/node",
   "models": [
-    {"id": "lfm3-stock", "identity_file": "/path/to/task/lfm3-stock-backend.json"},
-    {"id": "inkling-base", "identity_file": "/path/to/task/inkling-base-backend.json"},
-    {"id": "inkling-trained", "identity_file": "/path/to/task/inkling-trained-backend.json"}
+    {"id": "lfm3-stock", "identity_file": "/path/to/task/lfm3-stock-backend-v2.json"}
   ],
-  "arms": ["direct", "smolagents", "rlm", "flat-scored", "natlang-finite"],
+  "arms": [
+    "direct", "smolagents", "rlm", "flat-scored",
+    {"id": "natlang-instant", "harness": "natlang-finite", "decision_access": true, "decision_samples": 0},
+    {"id": "natlang-reasoned", "harness": "natlang-finite", "decision_access": true, "decision_samples": 1}
+  ],
   "limits": {
     "max_steps": 20,
-    "max_output_tokens": 1024,
+    "max_output_tokens": 4096,
     "context_tokens": 16384,
     "timeout_s": 600,
     "request_timeout_s": 120
@@ -168,17 +171,17 @@ Run generated-code workers in an admitted container with a native-architecture p
 }
 ```
 
-The standalone worker's four-step default was used only for fixture transport checks. The real support and development protocols both allow twenty steps while the same graph-wide proxy budget bounds all arms: native requests, reserved tokens, and generated tokens. A worker step may contain several decision options or recursive calls. smolagents makes an official final-answer call after its action-step limit; a valid deliverable returned within the shared graph and wall budgets is graded, with `max_steps_error` retained as a diagnostic. An exhausted shared budget, deadline, model/transport error, or malformed final output remains a failure.
+The corrected v2 protocol declares 4,096 generated tokens per call and 16,384 per case, with 32 native calls, 500,000 reserved tokens, and a 600-second wall deadline per case. Its service envelopes allow 1,800 native calls and 30 million reserved tokens per model; these shared ceilings must cover the whole declared matrix without favoring early arms. Keep v1 identities and ledgers immutable. The standalone worker's four-step default was used only for fixture transport checks. The real support and development protocols both allow twenty steps while the same graph-wide proxy budget bounds all arms: native requests, reserved tokens, and generated tokens. A worker step may contain several decision options or recursive calls. smolagents makes an official final-answer call after its action-step limit; a valid deliverable returned within the shared graph and wall budgets is graded, with `max_steps_error` retained as a diagnostic. An exhausted shared budget, deadline, model/transport error, or malformed final output remains a failure.
 
 Launch the coordinator through the memory ledger, declaring the same container name in both commands:
 
 ```bash
 python scripts/memory_ledger.py run \
-  --unit natlang-bench-dev-v1 --container natlang-bench-dev-v1 \
+  --unit natlang-bench-dev-v2 --container natlang-bench-dev-v2 \
   --budget-gb 3 --priority medium --no-resumable --workdir "$PWD" -- \
   /path/to/python scripts/benchmark_compare.py \
   --config /path/to/comparison.json --output-dir /path/to/new-run \
-  --container-name natlang-bench-dev-v1
+  --container-name natlang-bench-dev-v2
 ```
 
 Wait for the asynchronous unit and inspect its completed status and logs. The run writes `manifest.json`, solver-only `actors/`, host-only `grader/`, immutable cell receipts, `summary.json`, and `summary.csv`. The summary retains failed cases and reports paired source-group bootstrap intervals; this small development slice is diagnostic, regardless of apparent separation. Native usage receipts remain the authority for physical work.

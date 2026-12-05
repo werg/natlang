@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Ratchet: tracked .py files may not gain absolute machine paths.
+"""Ratchet: source .py files may not gain absolute machine paths.
 
-Lists tracked .py files containing `/home/werg`, `/mnt/external`, or the hostnames
+Lists tracked and untracked nonignored .py files containing `/home/werg`, `/mnt/external`, or the hostnames
 `pop-os`/`mltick` and compares against scripts/machine-paths-baseline.json.
 A file not in the baseline fails; a baseline file that is now clean prints
 "shrink the baseline" (and fails only with --strict). Use --update to rewrite the
@@ -28,8 +28,9 @@ EXEMPT = {
 
 
 def tracked_py(root: Path = ROOT) -> list[str]:
-    out = subprocess.run(["git", "ls-files", "*.py"], cwd=root, capture_output=True, text=True, check=True).stdout
-    return [line for line in out.splitlines() if line]
+    out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+                         cwd=root, capture_output=True, text=True, check=True).stdout
+    return sorted(set(filter(None, out.split("\0"))))
 
 
 def offenders(root: Path = ROOT) -> list[str]:

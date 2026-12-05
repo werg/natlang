@@ -18,10 +18,10 @@ import type { ModelTurnRequest } from '../protocol/model.js';
 import type { WarmPrefix } from '../package/warm.js';
 import type { LlamaHost, LlamaProcess } from './host.js';
 import { describeLlamaRuntime, type LlamaRuntimeDiscovery, type LlamaServerInspection } from './runtime.js';
-import { ensureModel, localModelPrerequisites, stockModelDownload, localSlotPlan, managedModelSha256, runtimeLabel, templatePath, warmTag } from './models.js';
+import { ensureModel, localModelPrerequisites, stockModelDownload, localModelContextTokens, localSlotPlan, managedModelSha256, runtimeLabel, templatePath, warmTag } from './models.js';
 import { acquireSharedServer, sharedIdleSeconds, sharedServerKey, sharedServersDirectory, sharingEnabled, type SupervisedServer } from './shared.js';
 import { createHash } from 'node:crypto';
-import type { LocalServerSettings, SlotPlan } from './slots.js';
+import { configuredContextTokens, type LocalServerSettings, type SlotPlan } from './slots.js';
 import { openingOf, pruneWarmStates, warmOpening } from './warm.js';
 
 /** A llama-server invocation the package has decided on. */
@@ -36,11 +36,17 @@ export type LlamaAttachment = { endpoint: string; slots: number; contextPerSlot:
   /** The GGUF it serves and its llama-server build as `runtimeLabel` writes it: a warm state restores only into the same pair. */
   modelSha256: string; runtime: string | null;
   /** It was started with `--slot-save-path` set to `host.directories.warmPrefixes`, so warm openings can be saved and restored. */
-  warm?: boolean };
+  warm?: boolean;
+  /** Required with warm:true: a stable identity of its exact chat template, template arguments and cache-affecting
+   * server settings. Use warm:false when the host cannot declare these; no identity is guessed from the endpoint. */
+  renderingIdentity?: string };
 
 export type LlamaServerOptions = {
   release?: LocalModelRelease;
   local?: LocalServerSettings;
+  /** Effective chat-template arguments for generation and scoring. Unset, only a stock model inherits its release's
+   * defaults; a configured GGUF inherits none. An explicit null or empty object clears the defaults. */
+  chatTemplateKwargs?: Record<string, unknown> | null;
   /** Tuned weight adapters (GGUF LoRA exports) to load at start, keyed by artifact ID; see `LlamaServer.loraIndex`. */
   loraAdapters?: () => readonly { readonly id: string; readonly path: string }[];
   /** Native state span files (tuned soft states) to load with `--native-state` (the llama.cpp fork). */
@@ -172,6 +178,7 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
   const loraIndex = new Map<string, number>(), nativeStatesLoaded = new Set<string>();
   // Warm openings: each distinct system prompt and tool list is prefilled once per machine and model, then restored.
   let warming = false, inflight = 0, contended = false, sharedServer = false, modelSha256: string | null = null, runtime: string | null = null;
+  let renderingIdentity: string | undefined;
   const openings = new Map<string, Promise<WarmPrefix | undefined>>(), warmed: WarmPrefix[] = [];
 
   const warmFor = async (request: ModelTurnRequest): Promise<void> => {
@@ -191,7 +198,7 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
         }
         const sha = modelSha256 ?? await managedModelSha256(host, release);
         const state = await warmOpening(host, { endpoint: base, ...(headers ? { headers } : {}) }, host.directories.warmPrefixes, opening,
-          warmTag(sha, runtime ?? runtimeLabel(prerequisites.runtime.selected), plan!), plan?.slots ?? 1);
+          warmTag(sha, runtime ?? runtimeLabel(prerequisites.runtime.selected), plan!, renderingIdentity), plan?.slots ?? 1);
         if (state) {
           warmed.push(state);
           log.write(state.created ? `natlang: prefilled the ${state.tokens}-token prompt opening once for this model${state.base && state.prefilled !== undefined ? ` (${state.prefilled} new tokens on its saved shared base)` : ''}; later calls and runs restore it\n` :
@@ -208,6 +215,10 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
   const startServer = async (): Promise<string> => {
     const { attach } = options;
     if (attach) {
+      if (attach.warm === true && (typeof attach.renderingIdentity !== 'string' || !attach.renderingIdentity.trim()))
+        throw new Error('warm-rendering-identity-required: an attached server with warm:true needs its exact renderingIdentity; ' +
+          'declare the template, template arguments and cache settings identity, or use warm:false.');
+      renderingIdentity = attach.warm === true ? sharedServerKey({ rendering: attach.renderingIdentity }) : undefined;
       plan = { budgetSource: 'configured-parallel', slots: attach.slots, contextPerSlot: attach.contextPerSlot,
         totalContext: attach.slots * attach.contextPerSlot, source: 'configured', budgetBytes: null, modelBytes: 0, kvBytesPerToken: 0,
         formula: 'server supervised by the host' };
@@ -215,6 +226,8 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
       contended = true; modelSha256 = attach.modelSha256; runtime = attach.runtime;
       return attach.endpoint;
     }
+    // Refuse an undeclared custom capacity before installing a runtime, downloading or starting anything.
+    localModelContextTokens(host, options.local, release);
     if (!prerequisites.executable && options.ensureRuntime) {
       const installed = await options.ensureRuntime(prerequisites.runtime);
       if (installed?.compatible) prerequisites = { ...localModelPrerequisites(host, release), executable: installed.path };
@@ -242,19 +255,23 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
       throw new Error(`weights-unavailable: ${executable} cannot import native state spans (tuned soft states need the llama.cpp fork's --native-state)`);
     // Warm openings are saved and restored under --slot-save-path (llama/warm.ts); not with adapters or states, whose KV differs.
     const warmAllowed = environment.NATLANG_WARM_PREFIXES !== 'off' && !tuned;
-    // The release's chat-template switches (LFM3: preserve_thinking) are the server's defaults, not only fields of its
-    // chat requests: POST /v1/natlang/score renders every item with the server's defaults, and without the switch a
-    // readout's opening assistant turn lost its reasoning there, unlike generation and the Python engines.
-    const kwargs = templateKwargs(release);
+    // Scoring renders with server defaults. Generation, shared servers and warm states must name those same effective
+    // switches, including explicit profile overrides; a custom file never inherits another model's switches.
+    const kwargs = options.chatTemplateKwargs !== undefined ? templateKwargs({ request: { chat_template_kwargs: options.chatTemplateKwargs } }) :
+      environment.NATLANG_MODEL_PATH ? null : templateKwargs(release);
+    const template = templatePath(host, release);
+    const rendering = { template: template ? createHash('sha256').update(readFileSync(template)).digest('hex') : null,
+      templateKwargs: kwargs, swaFull: !!release.fullSlidingWindowCache && !environment.NATLANG_MODEL_PATH,
+      args: options.local?.args ?? [] };
+    renderingIdentity = sharedServerKey(rendering);
     // The llama-server command for a model file, port and slot plan.
     const command = (modelPath: string, port: number, slotPlan: SlotPlan) => {
-      const template = templatePath(host, release);
       const args = ['-m', modelPath, '--host', '127.0.0.1', '--port', String(port), '--parallel', String(slotPlan.slots),
         '-c', String(slotPlan.totalContext), '-ngl', String(options.local?.gpuLayers ?? 99), '--cache-ram', String(options.local?.cacheRamMiB ?? 256),
         '--no-webui', '--jinja', ...(template ? ['--chat-template-file', template] : []),
         ...(kwargs ? ['--chat-template-kwargs', JSON.stringify(kwargs)] : []),
         // The stock file's sliding-window layers need the full cache for a warm opening or earlier prompt to be reused.
-        ...(release.fullSlidingWindowCache && !environment.NATLANG_MODEL_PATH ? ['--swa-full'] : []), ...(options.local?.args ?? []),
+        ...(rendering.swaFull ? ['--swa-full'] : []), ...rendering.args,
         ...(warmAllowed ? ['--slot-save-path', host.directories.warmPrefixes] : [])];
       // Adapters load off; each request sets its own stack's scales. A server with per-sequence scales (the llama.cpp
       // fork) also batches requests whose stacks differ; others serialize them.
@@ -273,16 +290,14 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
     // launcher supervises its own servers.
     if (!options.launch && options.useSharedServer !== false && sharingEnabled(environment)) {
       const sha = await managedModelSha256(host, release), label = runtimeLabel(prerequisites.runtime.selected);
-      const template = templatePath(host, release);
       const local = options.local ?? {};
       // A tuned file is identified by its artifact ID and the file's path, size and modification time.
       const file = (item: { id: string; path: string }) => {
         try { const stat = statSync(item.path); return [item.id, item.path, stat.size, stat.mtimeMs]; } catch { return [item.id, item.path]; }
       };
-      const key = sharedServerKey({ model: sha, runtime: label, template: template ? createHash('sha256').update(readFileSync(template)).digest('hex') : null,
-        templateKwargs: kwargs,
-        swaFull: !!release.fullSlidingWindowCache && !environment.NATLANG_MODEL_PATH, gpuLayers: local.gpuLayers ?? null, cacheRamMiB: local.cacheRamMiB ?? null,
-        args: local.args ?? [], parallel: local.parallel ?? null, contextTokens: local.contextTokens ?? null, memoryBudgetMiB: local.memoryBudgetMiB ?? null,
+      const key = sharedServerKey({ model: sha, runtime: label, template: rendering.template, templateKwargs: rendering.templateKwargs,
+        swaFull: rendering.swaFull, gpuLayers: local.gpuLayers ?? null, cacheRamMiB: local.cacheRamMiB ?? null,
+        args: rendering.args, parallel: local.parallel ?? null, contextTokens: configuredContextTokens(local, environment) ?? null, memoryBudgetMiB: local.memoryBudgetMiB ?? null,
         kvBytesPerToken: local.kvBytesPerToken ?? null, budgetEnv: environment.NATLANG_MODEL_MEMORY_BUDGET_MIB ?? null,
         warm: warmAllowed ? host.directories.warmPrefixes : null, adapters: adapters.map(file), states: states.map(file) });
       const startTimeoutMs = Number(environment.NATLANG_MODEL_START_TIMEOUT_MS ?? 120000);
@@ -370,8 +385,8 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
   };
 }
 
-/** A release's chat-template keyword arguments (its `request.chat_template_kwargs`), or null when it declares none. */
-export function templateKwargs(release: { readonly request?: Readonly<Record<string, unknown>> }): Record<string, unknown> | null {
-  const kwargs = release.request?.chat_template_kwargs;
+/** A resolved profile or release's chat-template keyword arguments, or null when it declares none. */
+export function templateKwargs(configuration: { readonly request?: Readonly<Record<string, unknown>> }): Record<string, unknown> | null {
+  const kwargs = configuration.request?.chat_template_kwargs;
   return kwargs && typeof kwargs === 'object' && !Array.isArray(kwargs) && Object.keys(kwargs).length ? { ...kwargs as Record<string, unknown> } : null;
 }

@@ -114,26 +114,50 @@ class RequestBudget:
         finally:
             self.local.case_key = previous
 
-    def reserve(self, kind: str, prompt_tokens: int, output_tokens: int) -> dict[str, Any]:
+    def reserve(self, kind: str, prompt_tokens: int, output_tokens: int, *,
+                output_cap: int | None = None) -> dict[str, Any]:
         with self.lock:
             case_key = getattr(self.local, "case_key", "default")
             if self.admission is not None:
                 self.admission.require(case_key)
             if len(self.records) >= self.max_requests:
                 raise RuntimeError("benchmark-request-budget-exhausted")
-            if self.reserved_tokens + prompt_tokens + output_tokens > self.max_tokens:
-                raise RuntimeError("benchmark-token-budget-exhausted")
-            case_key = getattr(self.local, "case_key", "default")
             prior = [row for row in self.records if row["case_key"] == case_key]
             if len(prior) >= self.max_case_requests:
                 raise RuntimeError("benchmark-case-request-budget-exhausted")
-            if sum(row["prompt_tokens"] + row["output_token_limit"] for row in prior) + prompt_tokens + output_tokens > self.max_case_tokens:
-                raise RuntimeError("benchmark-case-token-budget-exhausted")
+            remaining_tokens = self.max_tokens - self.reserved_tokens - prompt_tokens
+            remaining_case_tokens = self.max_case_tokens - prompt_tokens - sum(
+                row["prompt_tokens"] + row["output_token_limit"] for row in prior)
             used_output = sum(row.get("completion_tokens", row["output_token_limit"]) for row in prior)
-            if used_output + output_tokens > self.max_case_output_tokens:
-                raise RuntimeError("benchmark-case-output-budget-exhausted")
+            remaining_output = self.max_case_output_tokens - used_output
+            requested_output = output_tokens
+            if kind == "sample":
+                if output_tokens < 1:
+                    raise ValueError("benchmark sampling requires a positive output limit")
+                # Reserve the effective limit under the same lock as all checks.
+                # Concurrent and unfinished calls retain their full reservation.
+                output_tokens = min(output_tokens, remaining_tokens, remaining_case_tokens, remaining_output)
+                if output_cap is not None:
+                    output_tokens = min(output_tokens, output_cap)
+                if output_tokens < 1:
+                    if remaining_tokens < 1:
+                        raise RuntimeError("benchmark-token-budget-exhausted")
+                    if remaining_case_tokens < 1:
+                        raise RuntimeError("benchmark-case-token-budget-exhausted")
+                    if remaining_output < 1:
+                        raise RuntimeError("benchmark-case-output-budget-exhausted")
+                    raise RuntimeError("benchmark-output-capacity-exhausted")
+            else:
+                # A score forward is indivisible, including SGLang's trigger token.
+                if remaining_tokens < output_tokens:
+                    raise RuntimeError("benchmark-token-budget-exhausted")
+                if remaining_case_tokens < output_tokens:
+                    raise RuntimeError("benchmark-case-token-budget-exhausted")
+                if remaining_output < output_tokens:
+                    raise RuntimeError("benchmark-case-output-budget-exhausted")
             record = {"request": len(self.records) + 1, "case_key": case_key, "kind": kind,
-                      "prompt_tokens": prompt_tokens, "output_token_limit": output_tokens,
+                      "prompt_tokens": prompt_tokens, "requested_output_token_limit": requested_output,
+                      "output_token_limit": output_tokens,
                       "status": "dispatched", "started_at": time.time()}
             self.reserved_tokens += prompt_tokens + output_tokens
             self.records.append(record)
@@ -186,8 +210,9 @@ class BudgetedSampler:
         if num_samples != 1:
             raise ValueError("benchmark supports one sample per dispatch")
         record = self.budget.reserve("sample", len(prompt.to_ints()), int(sampling_params.max_tokens))
+        effective = sampling_params.model_copy(update={"max_tokens": record["output_token_limit"]})
         return _BoundedFuture(self.client.sample(
-            prompt, num_samples=num_samples, sampling_params=sampling_params, **kwargs), self.budget, record)
+            prompt, num_samples=num_samples, sampling_params=effective, **kwargs), self.budget, record)
 
     def compute_logprobs(self, prompt, **kwargs):
         record = self.budget.reserve("score", len(prompt.to_ints()), 0)
@@ -277,6 +302,7 @@ def tinker_backend(*, model_path: str | None = None, label: str = "inkling-base"
                         (REPO / "scripts/neuralese_data/score_decision_teacher.py").read_bytes()).hexdigest(),
                     "scoring_frame": "native-assistant-text-v2",
                     "scoring_accounting": "aggregate-forward-work-v2",
+                    "output_budget_policy": "atomic-sampling-clamp-v2; score forwards remain indivisible",
                     "repo_commit": subprocess.check_output(
                         ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip(),
                     "base_url": f"http://127.0.0.1:{proxy.port}/v1",

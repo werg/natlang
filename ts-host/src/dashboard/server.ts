@@ -129,8 +129,8 @@ export async function startDashboard(options: DashboardOptions): Promise<{ url: 
     let model: Record<string, unknown>;
     const name = config.defaultProfile ?? 'default';
     try {
-      const choice = resolveModelChoice(config.profiles?.[name] ?? {});
-      model = { profile: name, kind: choice.kind, model: choice.model,
+      const selected = loadModelConfiguration(undefined, {}, environment), choice = selected.choice;
+      model = { profile: selected.name, kind: choice.kind, model: choice.model,
         ...(choice.kind === 'managed-local' && choice.release ? { release: stock(choice.release) } : {}),
         ...(choice.kind === 'external' ? { endpoint: choice.endpoint } : {}), ...(choice.kind === 'pi-provider' ? { provider: choice.provider } : {}) };
     } catch (error) { model = { profile: name, error: (error as Error).message }; }

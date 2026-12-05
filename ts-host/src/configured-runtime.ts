@@ -19,7 +19,7 @@ import { bindAdaptation } from './adaptation/compatibility.js';
 import type { AdaptationArtifact } from './adaptation/types.js';
 import type { DecisionRequest, ModelTurnOptions, ModelTurnRequest } from './protocol/model.js';
 import { buildProject } from './compiler/node-project.js';
-import { executorIdentityForChoice, loadModelConfiguration, resolveModelChoice, type LoadedModelConfiguration,
+import { executorIdentityForChoice, loadModelConfiguration, namedModelEnvironment, resolveModelChoice, type LoadedModelConfiguration,
   type ModelProfile, type ModelSelectionOverrides, type ResolvedModelChoice } from './model/config.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from './model/llama-runtime.js';
 import { createResolvedModelSession, type ManagedModelSession } from './model/local-server.js';
@@ -129,7 +129,7 @@ export async function bindTunedModel(selected: LoadedModelConfiguration, program
   if (native?.sha256 === sha256) return selected;
   // A llama.cpp profile whose base GGUF the release's adapters were exported for serves it as tuned, much faster.
   if (await llamaServesRelease(release.manifest, choice, environment)) return selected;
-  const explicit = options.explicit || environment.NATLANG_SERVER || environment.NATLANG_PROVIDER || environment.NATLANG_PROFILE;
+  const explicit = options.explicit || environment.NATLANG_SERVER || environment.NATLANG_PROVIDER || environment.NATLANG_PROFILE || environment.NATLANG_MODEL_PATH;
   // An unmanaged native server checks its own identity in weight binding; an explicit other backend is the user's call.
   if (!native && (explicit || (choice.kind === 'external' && choice.neuraleseServer))) return selected;
   const program = basename(programRoot!);
@@ -184,10 +184,8 @@ export async function configuredDecisionModel(selected: LoadedModelConfiguration
   const config = existsSync(selected.configPath) ? JSON.parse(readFileSync(selected.configPath, 'utf8')) as ConfigFile : {};
   if (!config.profiles || !Object.hasOwn(config.profiles, name))
     throw new Error(`decision-model-required: decisionModel profile ${JSON.stringify(name)} is not explicitly configured`);
-  const environment: NodeJS.ProcessEnv = { ...(configuration.environment ?? process.env), NATLANG_COMPILE_SITE: '0' };
+  const environment: NodeJS.ProcessEnv = { ...namedModelEnvironment(configuration.environment ?? process.env), NATLANG_COMPILE_SITE: '0' };
   // Process-level selection chooses the executor. A named CPU or remote decision profile retains its own model.
-  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
-    'NATLANG_MODEL_PATH', 'NATLANG_TEMPLATE', 'NATLANG_DECISION_REPLY']) delete environment[key];
   const resolved = await natlangRuntime({ ...configuration, profile: name, decisionModel: false, weights: false,
     escalate: false, environment, runtime: { calls: false } });
   const selectedModel = resolved.runtime.options.model;
@@ -211,8 +209,7 @@ async function escalation(name: string | undefined, selected: LoadedModelConfigu
   const names: string[] = [], closers: (() => Promise<void>)[] = [];
   const environment = configuration.environment ?? process.env;
   // Process-level selection overrides choose the initial actor only. They must not rewrite an explicitly named fallback.
-  const fallbackEnvironment = { ...environment };
-  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY']) delete fallbackEnvironment[key];
+  const fallbackEnvironment = namedModelEnvironment(environment);
   try {
     while (name && name !== 'none') {
       if (seen.has(name)) throw new Error(`escalation profile cycle at ${JSON.stringify(name)}`);

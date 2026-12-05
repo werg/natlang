@@ -1448,3 +1448,26 @@ def test_tinker_score_invalid_later_option_is_declined_before_any_model_work():
     assert result['error'].startswith('decision-unsupported')
     assert result['prompt_tokens'] == 0
     assert result['model_requests'] == 0
+
+
+
+@pytest.mark.parametrize("native_reason,token_count,requested", [("length", 1, 8), ("stop", 2, 2)])
+def test_tinker_generation_preserves_native_stop_reason_after_budget_clamp(monkeypatch, native_reason, token_count, requested):
+    class Client:
+        def sample(self, _prompt, *, num_samples, sampling_params):
+            return _FakeFuture(SimpleNamespace(sequences=[SimpleNamespace(
+                tokens=[5] * token_count, logprobs=[-0.1] * token_count,
+                stop_reason=native_reason)]))
+
+    monkeypatch.setattr(trl, 'render_oai_request_to_inkling',
+                        lambda *_: (SimpleNamespace(), [1, 2, 3], SimpleNamespace()))
+    monkeypatch.setattr(trl, 'parse_inkling_tokens_to_oai_message',
+                        lambda *_: {'role': 'assistant', 'content': 'sampled text'})
+    proxy = trl.TinkerSamplingProxy(Client(), SimpleNamespace(stop=lambda: []), object(),
+                                   default_max_tokens=8)
+    response = proxy._handle_chat_completion('clamped', {
+        'messages': [{'role': 'user', 'content': 'Reply.'}], 'max_tokens': requested})
+    assert response['choices'][0]['finish_reason'] == native_reason
+    capture = proxy.pop_captures('clamped')[0]
+    assert capture['truncated'] == (native_reason == 'length')
+    assert capture['completion_tokens'] == token_count

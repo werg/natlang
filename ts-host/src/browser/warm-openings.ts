@@ -9,7 +9,7 @@
  *
  * A state is found only under its exact key: the opening's SHA-256 and a tag naming everything that makes a slot state
  * restorable and equal (`warmTag`: model SHA-256, engine build, worker build, context size, slots, GPU or CPU, full
- * sliding-window cache, chat template). A stored file repeats its key and the SHA-256 of its state, so a truncated, corrupted or foreign file is
+ * sliding-window cache, chat template and its arguments). A stored file repeats its key and the SHA-256 of its state, so a truncated, corrupted or foreign file is
  * refused and removed. Storage is a convenience: every read, write and restore failure (no OPFS, private mode, quota,
  * a state the engine refuses) leaves the page on its cold path, silently.
  *
@@ -48,9 +48,9 @@ const textDigest = (text: string) => hexDigest(new TextEncoder().encode(text));
 
 /** What makes a saved slot state restorable into this load and equal to a fresh prefill. */
 export type WarmTagParts = { modelSha256: string; engineBuild: string; compat: boolean; contextTokens: number; slots: number;
-  gpu: boolean; fullSlidingWindowCache: boolean; chatTemplate: string | null };
+  gpu: boolean; fullSlidingWindowCache: boolean; chatTemplate: string | null; chatTemplateKwargs?: Record<string, unknown> | null };
 export const warmTag = (parts: WarmTagParts) => textDigest(JSON.stringify([SCHEMA, parts.modelSha256, parts.engineBuild, parts.compat,
-  parts.contextTokens, parts.slots, parts.gpu, parts.fullSlidingWindowCache, parts.chatTemplate]));
+  parts.contextTokens, parts.slots, parts.gpu, parts.fullSlidingWindowCache, parts.chatTemplate, parts.chatTemplateKwargs ?? null]));
 
 /** The page's OPFS directory of warm states, or null where the page has no OPFS. */
 export function opfsWarmStateStore(storage: { getDirectory?(): Promise<unknown> } | undefined =

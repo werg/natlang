@@ -10,7 +10,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from './model-catalog.js';
 import { discoverLlamaRuntime } from './runtime.js';
-import { planServerSlots, type LocalServerSettings, type SlotPlan } from './slots.js';
+import { configuredContextTokens, planServerSlots, type LocalServerSettings, type SlotPlan } from './slots.js';
 import type { LlamaHost } from './host.js';
 
 /** Where a stock model is downloaded to (the checkout's models/ directory is used first when it holds the file). */
@@ -39,13 +39,24 @@ export function localModelPrerequisites(host: LlamaHost, release: LocalModelRele
     downloadable: !explicitModel && Boolean(release.downloadUrl), downloadBytes: explicitModel ? null : release.bytes };
 }
 
+/** A custom file has no catalog capacity; the caller must declare its per-slot context before startup. */
+export function localModelContextTokens(host: LlamaHost, local: LocalServerSettings | undefined,
+  release: LocalModelRelease = DEFAULT_LOCAL_MODEL): number {
+  const configured = configuredContextTokens(local, host.environment);
+  if (configured !== undefined) return configured;
+  if (host.environment.NATLANG_MODEL_PATH)
+    throw new Error('model-context-required: a custom GGUF needs local.contextTokens or NATLANG_MODEL_CONTEXT_TOKENS; ' +
+      'set the positive whole-number per-slot capacity supported by that model.');
+  return release.contextTokens;
+}
+
 /** The slot count a managed local server would start with, and why (`natlang doctor`). */
 export function localSlotPlan(host: LlamaHost, local: LocalServerSettings | undefined,
   modelPath: string | null = localModelPrerequisites(host).modelPath, release: LocalModelRelease = DEFAULT_LOCAL_MODEL): SlotPlan {
-  const modelBytes = modelPath && existsSync(modelPath) ? statSync(modelPath).size : release.bytes;
+  const modelBytes = modelPath && existsSync(modelPath) ? statSync(modelPath).size : host.environment.NATLANG_MODEL_PATH ? 0 : release.bytes;
   // A configured GGUF is another model: only the stock file's measured cache size applies to it.
   const stock = !host.environment.NATLANG_MODEL_PATH;
-  return planServerSlots({ local, modelBytes, defaultContextTokens: release.contextTokens, environment: host.environment,
+  return planServerSlots({ local, modelBytes, defaultContextTokens: localModelContextTokens(host, local, release), environment: host.environment,
     ...(stock ? { defaultKvBytesPerToken: release.kvBytesPerToken } : {}) });
 }
 
@@ -172,8 +183,9 @@ export function templatePath(host: LlamaHost, release: LocalModelRelease): strin
 export const runtimeLabel = (runtime: { build: number | null; commit: string | null } | null | undefined) =>
   runtime ? `b${runtime.build ?? 'x'}${runtime.commit ? `g${runtime.commit.slice(0, 7)}` : ''}` : 'bx';
 /**
- * The key part of a warm state for this model file, llama.cpp build and slot layout: a saved slot state restores only
- * into a server with the same number of slots and context per slot.
+ * The key part of a warm state for this model file, llama.cpp build, slot layout and rendering configuration. Managed
+ * servers always supply the rendering identity; older tags without it cannot restore into those servers.
  */
-export const warmTag = (modelSha256: string, runtime: string, plan: Pick<SlotPlan, 'slots' | 'contextPerSlot'>) =>
-  `${modelSha256.slice(0, 12)}-${runtime}-p${plan.slots}x${plan.contextPerSlot}`;
+export const warmTag = (modelSha256: string, runtime: string, plan: Pick<SlotPlan, 'slots' | 'contextPerSlot'>,
+  renderingIdentity?: string) =>
+  `${modelSha256.slice(0, 12)}-${runtime}-p${plan.slots}x${plan.contextPerSlot}${renderingIdentity ? `-r${renderingIdentity}` : ''}`;

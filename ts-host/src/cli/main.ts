@@ -96,7 +96,7 @@ Setup reuses a compatible explicit, managed, or PATH llama-server. If none is
 compatible, interactive use asks before installing the verified managed build and
 downloading the model; without a terminal, pass --yes. Profiles live in
 ~/.config/natlang/config.json. Environment overrides are NATLANG_SERVER,
-NATLANG_MODEL, NATLANG_MODEL_PATH, NATLANG_LLAMA_SERVER, NATLANG_RUNTIME_HOME,
+NATLANG_MODEL, NATLANG_MODEL_PATH, NATLANG_MODEL_CONTEXT_TOKENS, NATLANG_LLAMA_SERVER, NATLANG_RUNTIME_HOME,
 NATLANG_PROVIDER, and NATLANG_API_KEY.
 
 runtime build compiles natlang's llama.cpp fork (werg/llama.cpp-neuralese, at

@@ -3,6 +3,24 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-05 — keep custom GGUF serving configuration and warm states bound to the selected model
+
+Custom files selected by environment variables previously acquired stock request defaults and compatibility metadata
+before the file was applied. A custom file also inherited the stock context capacity; server scoring used stock
+template switches even when generation used explicit profile overrides. Resolution now applies explicit file,
+template, executable, context and decision-framing settings first. A custom file requires declared per-slot capacity
+at startup and inherits no stock switches. Pre-resolved sessions refuse conflicting late overrides with recovery
+advice. Named decision and escalation roles keep their own file, template, capacity and framing.
+
+Managed generation, native scoring defaults, shared-server selection and saved warm states use one effective
+rendering configuration. Persistent Node states include template contents/arguments; warm attachments must declare
+their rendering identity. Browser warm tags include the actual engine template arguments. Unknown old bindings
+are not reused. No model or runtime release pins, learned weights, training runs or engine protocols change.
+The existing page scoring-template fork limitation remains explicitly recorded in ENGINE_PARITY.
+
+Inventory, public API choices and CPU fixture verification:
+[GENERIC_GGUF_CONFIGURATION_20261205.md](GENERIC_GGUF_CONFIGURATION_20261205.md).
+
 ### 2026-12-05 — require actual finite scoring evidence and preserve dispatched failures
 
 The prompt-logprob adapter previously treated missing or malformed token rows as zero log scores, and classified
@@ -3689,3 +3707,19 @@ rendering of the request: prompt plan, guidance span, write-template prefix, for
 objective replay; unknown switches are refused), the fork's llama-server (`server-common.cpp` per-request
 `chat_template_kwargs`) and wllama (`createChatCompletion` merges them). The grammar capture re-renders and forces the
 call with the same switch. Opt-out: none needed beyond the call site (a request without `thinking` renders as before).
+
+
+## 2026-12-05 — corrected generic benchmark protocol and frozen instruction authoring
+
+The next generic harness series uses the existing reasoned decision readout as an
+explicit arm alongside instant scoring. Both still require real model scores.
+A one-shot support-only author can produce a reusable instruction; the coordinator
+freezes its bytes and gives identical instructions to NatLang and the flat scored
+control. No development or confirmation answers reach the author or executors.
+
+Generation allowances are declared anew and clamped atomically to remaining
+capacity. Canonical upstream chat tokenization fixes the final-assistant accounting
+mismatch; the actual Tinker stop reason preserves truncation evidence. Partial
+official-framework traces survive failed calls. These changes do not reinterpret
+archived training or v1 support results. Protocol, costs and validation:
+[GENERIC_HARNESS_BENCHMARK_V2.md](GENERIC_HARNESS_BENCHMARK_V2.md).

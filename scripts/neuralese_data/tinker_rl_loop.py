@@ -902,7 +902,9 @@ class TinkerSamplingProxy:
             comp_logprobs = []
 
         assistant_msg = parse_inkling_tokens_to_oai_message(comp_tokens, parser, self.tokenizer)
+        native_stop = getattr(seq, 'stop_reason', None)
         finish_reason = 'tool_calls' if assistant_msg.get('tool_calls') else (
+            native_stop if native_stop in ('length', 'stop') else
             'length' if len(comp_tokens) >= eff_max_tokens else 'stop'
         )
         turn_rec = {

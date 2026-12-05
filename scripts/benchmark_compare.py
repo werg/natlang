@@ -151,6 +151,20 @@ def prepare(config_path: Path, node_override: str | None) -> tuple[dict[str, Any
             raise ValueError("finite arms require real decision access")
         if entry["harness"] == "direct" and entry.get("decision_access"):
             raise ValueError("direct arm is generation-only")
+        if "decision_samples" in entry and entry["harness"] != "natlang-finite":
+            raise ValueError("decision_samples is only valid for the NatLang arm")
+        if entry["harness"] == "natlang-finite":
+            samples = entry.setdefault("decision_samples", 0)
+            if isinstance(samples, bool) or not isinstance(samples, int) or samples not in (0, 1):
+                raise ValueError("decision_samples must be 0 (instant) or 1 (reasoned)")
+        if entry.get("instruction_file"):
+            if entry["harness"] not in ("flat-scored", "natlang-finite"):
+                raise ValueError("authored clause instructions require a finite workflow arm")
+            instruction = (config_path.parent / entry["instruction_file"]).resolve()
+            if not 20 <= len(instruction.read_text().strip()) <= 12000:
+                raise ValueError("instruction artifact must contain 20 to 12000 characters")
+            entry["instruction_file"] = str(instruction)
+            entry["instruction_sha256"] = sha(instruction)
         arms.append(entry)
     if not arms or len({arm["id"] for arm in arms}) != len(arms):
         raise ValueError("declare distinct nonempty arms")
@@ -245,6 +259,9 @@ def check_live(manifest: dict[str, Any]) -> None:
             raise RuntimeError(f"comparison-source-changed: {relative}")
     if runtime_hash() != manifest["runtime_javascript_sha256"]:
         raise RuntimeError("comparison-built-runtime-changed")
+    for arm in manifest["configuration"]["arms"]:
+        if arm.get("instruction_file") and sha(Path(arm["instruction_file"])) != arm["instruction_sha256"]:
+            raise RuntimeError("comparison-authored-instruction-changed")
     for model in manifest["models"]:
         if sha(Path(model["identity_file"])) != model["identity_sha256"]:
             raise RuntimeError(f"backend-identity-changed: {model['id']}")
@@ -262,6 +279,9 @@ def check_actor_custody(manifest: dict, output: Path, gold: list[dict]) -> None:
             raise RuntimeError("comparison-actor-copy-hash-mismatch")
     if canonical(read_json(output / "grader/gold.json")) != canonical(gold):
         raise RuntimeError("comparison-grader-copy-mismatch")
+    for arm in manifest["configuration"]["arms"]:
+        if arm.get("instruction_file") and sha(output / "instructions" / (arm["id"] + ".txt")) != arm["instruction_sha256"]:
+            raise RuntimeError("comparison-instruction-copy-hash-mismatch")
 
 
 def native_records(model: dict) -> list[dict]:
@@ -328,6 +348,9 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
     loopback_url(score)
     identity_name = model["identity"].get("model_id") or model["identity"].get("label", model["id"])
     prediction_path = directory / "prediction.json"
+    instruction_path = output / "instructions" / (arm["id"] + ".txt") if arm.get("instruction_file") else None
+    if instruction_path is not None and sha(instruction_path) != arm["instruction_sha256"]:
+        raise RuntimeError("comparison-instruction-copy-hash-mismatch")
     relay = None if arm["harness"] == "natlang-finite" else HostRelay(
         base, score if arm.get("decision_access") else None, limits["request_timeout_s"],
     )
@@ -338,7 +361,11 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
             "--base-url", base, "--score-url", score, "--model-id", identity_name,
             "--model-identity", model["identity_sha256"], "--context-tokens", str(limits["context_tokens"]),
             "--max-score-options", str(limits["max_score_options"]), "--timeout", str(limits["timeout_s"]),
+            "--max-output-tokens", str(limits["max_output_tokens"]),
+            "--decision-samples", str(arm["decision_samples"]),
         ]
+        if instruction_path is not None:
+            command += ["--instruction-file", str(instruction_path)]
     else:
         command = [
             "docker", "run", "--name", container_name, "--rm",
@@ -348,6 +375,8 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
             "--memory", "1536m", "--pids-limit", "128", "--cpus", "1",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
             "--mount", f"type=bind,src={case_path},dst=/input/case.json,readonly",
+            *(["--mount", f"type=bind,src={instruction_path},dst=/input/instruction.txt,readonly"]
+              if instruction_path is not None else []),
             "--mount", f"type=bind,src={REPO / 'scripts/benchmark_harnesses.py'},dst=/worker.py,readonly",
             "--mount", f"type=bind,src={REPO / 'scripts/benchmark_transport.py'},dst=/benchmark_transport.py,readonly",
             "--mount", f"type=bind,src={relay.directory},dst=/transport,readonly",
@@ -368,6 +397,8 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
         ]
         if arm.get("decision_access"):
             command += ["--score-url", score]
+        if instruction_path is not None:
+            command += ["--instruction-file", "/input/instruction.txt"]
     started = time.monotonic()
     record = {"schema": "natlang.harness-attempt/1", "manifest_id": manifest["manifest_id"],
               "id": case["id"], "model": model["id"], "arm": arm["id"], "repetition": repetition,
@@ -523,6 +554,10 @@ def main() -> int:
         else:
             (output / "actors").mkdir(exist_ok=True)
             (output / "grader").mkdir(exist_ok=True)
+            (output / "instructions").mkdir(exist_ok=True)
+            for arm in manifest["configuration"]["arms"]:
+                if arm.get("instruction_file"):
+                    shutil.copyfile(arm["instruction_file"], output / "instructions" / (arm["id"] + ".txt"))
             for position, case in enumerate(manifest["cases"]):
                 shutil.copyfile(case["source"], output / "actors" / f"{position:03d}.json")
             atomic_json(output / "grader/gold.json", gold)

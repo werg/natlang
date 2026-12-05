@@ -15,6 +15,24 @@ and their `NATLANG_HOME`, `NATLANG_STATE_HOME` and `NATLANG_CACHE_HOME` override
 resolved setup. See [Development setup](../DEV_SETUP.md#model-lifecycle) for profiles and provider authentication.
 Keep credentials in their supported local store or environment variables.
 
+For a custom managed GGUF, declare its per-slot context explicitly with `local.contextTokens` or
+`NATLANG_MODEL_CONTEXT_TOKENS`; it must be a positive whole number supported by that file. A custom file does not
+inherit the stock model's context capacity or request/template defaults. Model profiles and their environment
+overrides resolve together before startup and compatibility identity:
+
+| Managed setting | Environment override |
+| --- | --- |
+| `local.modelPath` | `NATLANG_MODEL_PATH` |
+| `local.template` | `NATLANG_TEMPLATE` |
+| `local.server` | `NATLANG_LLAMA_SERVER` |
+| `local.contextTokens` | `NATLANG_MODEL_CONTEXT_TOKENS` |
+| `decisionReply` | `NATLANG_DECISION_REPLY` |
+
+A GGUF without an explicit template uses its embedded template. Set `request.chat_template_kwargs` for switches
+that model supports; the server uses those same defaults for scoring. Named decision and escalation profiles keep
+their own file, template, context and framing. See [custom local GGUFs](../NATIVE_PACKAGES.md#a-custom-local-gguf)
+for SDK resolution and recovery from missing context or conflicting late overrides.
+
 ## Research data and optional dependencies
 
 Research scripts use `natlang_neuralese.common.paths`. Each logical root resolves in this order:

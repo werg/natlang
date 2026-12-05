@@ -1,12 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { defaultNatlangConfigDirectory } from '../package/store.js';
 import { DEFAULT_LOCAL_MODEL, stockModel, type LocalModelRelease } from '../llama/model-catalog.js';
 import { fingerprint } from '../adaptation/identity.js';
-import { DECISION_REPLY_SETTINGS } from '../native/decision-frame.js';
+import { DECISION_REPLY_SETTINGS, decisionReplySetting } from '../native/decision-frame.js';
 import type { ProgramModel } from '../package/manifest.js';
 import type { ModelConfig, NatlangRuntimeOptions } from '../runtime/runtime.js';
-import type { LocalServerSettings } from '../llama/slots.js';
+import { configuredContextTokens, type LocalServerSettings } from '../llama/slots.js';
 import { nativeEndpoint, validateNativeSettings, type NativeModelSettings } from './native-managed.js';
 
 export type BatchingSettings = {
@@ -89,7 +89,43 @@ function mergeRequest(defaults: Record<string, unknown>, request: Record<string,
   return merged;
 }
 
-export function resolveModelChoice(profile: ModelProfile): ResolvedModelChoice {
+/** Model selectors choose the initial executor only; explicitly named roles keep their own model and framing. */
+export function namedModelEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const selected = { ...environment };
+  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
+    'NATLANG_MODEL_PATH', 'NATLANG_TEMPLATE', 'NATLANG_MODEL_CONTEXT_TOKENS', 'NATLANG_DECISION_REPLY']) delete selected[key];
+  return selected;
+}
+
+const executablePath = (value: string): string => /[/\\]/.test(value) ? resolve(value) : value;
+
+/** Resolve explicit serving inputs before stock defaults or model identity are computed. */
+function effectiveModelProfile(profile: ModelProfile, environment: NodeJS.ProcessEnv): ModelProfile {
+  const decisionReply = decisionReplySetting(profile.decisionReply, environment);
+  const selected = { ...profile, ...(decisionReply !== undefined ? { decisionReply } : {}) };
+  if (profile.provider || profile.endpoint || profile.native) return selected;
+  if (profile.local !== undefined && !plainObject(profile.local)) throw new TypeError('local must be an object');
+  const local = { ...profile.local };
+  for (const key of ['modelPath', 'template'] as const)
+    if (typeof local[key] === 'string' && local[key]) local[key] = resolve(local[key]);
+  if (typeof local.server === 'string' && local.server) local.server = executablePath(local.server);
+  if (environment.NATLANG_MODEL_PATH) {
+    const modelPath = resolve(environment.NATLANG_MODEL_PATH);
+    // A template and alias attached to another file do not describe the replacement file.
+    if (modelPath !== local.modelPath) { delete local.template; delete local.modelId; }
+    delete local.stock;
+    local.modelPath = modelPath;
+  }
+  if (environment.NATLANG_TEMPLATE) local.template = resolve(environment.NATLANG_TEMPLATE);
+  if (environment.NATLANG_LLAMA_SERVER) local.server = executablePath(environment.NATLANG_LLAMA_SERVER);
+  const contextTokens = configuredContextTokens(local, environment);
+  if (contextTokens !== undefined) local.contextTokens = contextTokens;
+  return { ...selected, ...(profile.local !== undefined || Object.keys(local).length ? { local } : {}) };
+}
+
+/** A pure resolution unless an environment is supplied explicitly. */
+export function resolveModelChoice(profile: ModelProfile, environment: NodeJS.ProcessEnv = {}): ResolvedModelChoice {
+  profile = effectiveModelProfile(profile, environment);
   if (profile.promptRendering !== undefined && !['full', 'program-header'].includes(profile.promptRendering))
     throw new Error('promptRendering must be full or program-header');
   if (profile.decisionReply !== undefined && !DECISION_REPLY_SETTINGS.includes(profile.decisionReply))
@@ -146,7 +182,7 @@ export function resolveModelChoice(profile: ModelProfile): ResolvedModelChoice {
   if (profile.local && (profile.provider || profile.endpoint || profile.chatCompletionsUrl))
     throw new Error('local server options require a managed-local profile');
   if (profile.local) {
-    for (const [key, minimum] of [['contextTokens', 1024], ['gpuLayers', 0], ['parallel', 1], ['cacheRamMiB', 0],
+    for (const [key, minimum] of [['gpuLayers', 0], ['parallel', 1], ['cacheRamMiB', 0],
       ['memoryBudgetMiB', 1], ['kvBytesPerToken', 1]] as const) {
       const value = profile.local[key];
       if (value !== undefined && (!Number.isSafeInteger(value) || value < minimum))
@@ -155,8 +191,8 @@ export function resolveModelChoice(profile: ModelProfile): ResolvedModelChoice {
     for (const key of ['modelPath', 'template', 'modelId', 'server', 'stock'] as const)
       if (profile.local[key] !== undefined && (typeof profile.local[key] !== 'string' || !profile.local[key]))
         throw new Error(`local.${key} must be a nonempty string`);
-    if ((profile.local.template || profile.local.modelId) && !profile.local.modelPath)
-      throw new Error('local.template and local.modelId describe local.modelPath; set it too');
+    if (profile.local.modelId && !profile.local.modelPath)
+      throw new Error('local.modelId describes local.modelPath; set it too');
     if (profile.local.stock !== undefined) {
       if (profile.local.modelPath) throw new Error('local.stock and local.modelPath are alternatives; set one');
       stockModel(profile.local.stock);
@@ -164,7 +200,7 @@ export function resolveModelChoice(profile: ModelProfile): ResolvedModelChoice {
     if (profile.local.args && (!Array.isArray(profile.local.args) ||
       profile.local.args.some(value => typeof value !== 'string')))
       throw new Error('local.args must be an array of strings');
-    const ownedFlags = new Set(['-m', '--model', '--model-url', '--host', '--port', '--chat-template-file',
+    const ownedFlags = new Set(['-m', '--model', '--model-url', '--host', '--port', '--chat-template-file', '--chat-template-kwargs',
       '-c', '--ctx-size', '-ngl', '--n-gpu-layers', '--parallel', '-np', '--cache-ram']);
     for (const arg of profile.local.args ?? []) if (ownedFlags.has(arg.split('=')[0]!))
       throw new Error(`local.args cannot override managed flag ${arg}; use the dedicated local setting where available`);
@@ -235,13 +271,39 @@ export function loadModelConfiguration(name?: string, overrides: ModelSelectionO
   const configured = declared?.profile ?? config.profiles?.[selected] ?? {};
   const provider = overrides.provider ?? environment.NATLANG_PROVIDER;
   const endpoint = environment.NATLANG_SERVER;
-  const profile: ModelProfile = { ...configured,
+  const profile: ModelProfile = effectiveModelProfile({ ...configured,
     ...(provider ? { provider, endpoint: undefined, chatCompletionsUrl: undefined, local: undefined, request: undefined, native: undefined } : {}),
     ...(endpoint && !provider ? { endpoint, provider: undefined, piOptions: undefined, native: undefined,
       chatCompletionsUrl: undefined, piPayload: undefined, piMode: undefined, modelOptions: undefined, local: undefined } : {}),
     ...(overrides.model ?? environment.NATLANG_MODEL ? { model: overrides.model ?? environment.NATLANG_MODEL } : {}),
-    ...(environment.NATLANG_CONCURRENCY ? { concurrency: Number(environment.NATLANG_CONCURRENCY) } : {}) };
+    ...(environment.NATLANG_CONCURRENCY ? { concurrency: Number(environment.NATLANG_CONCURRENCY) } : {}) }, environment);
   return { name: selected, configPath, profile, choice: resolveModelChoice(profile), nativeSources: config.nativeSources ?? {} };
+}
+
+/**
+ * Materialize an already resolved choice without changing what it identifies. Late local overrides must be resolved
+ * before stock defaults are merged; they cannot be separated from an explicit request after the fact.
+ */
+export function profileEnvironment(choice: ResolvedModelChoice, environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const changed = (setting: string): never => {
+    throw new Error(`model-configuration-changed: ${setting} differs from the resolved model choice; ` +
+      'call resolveModelChoice(profile, environment) first, or use createManagedModelSession(profile, environment).');
+  };
+  if (environment.NATLANG_DECISION_REPLY && environment.NATLANG_DECISION_REPLY !== (choice.decisionReply ?? 'auto'))
+    changed('NATLANG_DECISION_REPLY');
+  if (choice.kind !== 'managed-local') return environment;
+  const profile = effectiveModelProfile({ local: choice.local, decisionReply: choice.decisionReply }, {});
+  const effective = effectiveModelProfile(profile, environment);
+  const fields = { NATLANG_MODEL_PATH: 'modelPath', NATLANG_TEMPLATE: 'template', NATLANG_LLAMA_SERVER: 'server',
+    NATLANG_MODEL_CONTEXT_TOKENS: 'contextTokens' } as const;
+  for (const [key, field] of Object.entries(fields))
+    if (profile.local?.[field] !== effective.local?.[field]) changed(key);
+  const materialized = { ...environment };
+  for (const [key, field] of Object.entries(fields)) {
+    const value = profile.local?.[field];
+    if (value !== undefined) materialized[key] = String(value);
+  }
+  return materialized;
 }
 
 /** Explicit compatibility identity without authentication material. Profiles are caller-declared metadata. */

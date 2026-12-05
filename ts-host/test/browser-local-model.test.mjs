@@ -788,3 +788,27 @@ test('in-page neuraleseRuntime binds port and capture via writeTextNativeState /
     assert.equal(await legacyModel.getNeuraleseInfo(), undefined);
   } finally { await legacyModel.close(); }
 });
+
+
+test('page warm states include the effective engine template arguments', async () => {
+  const api = await browserApi(), store = memoryWarmStore();
+  const request = { messages: [{ role: 'system', content: 'Classify the ticket. '.repeat(20) }, { role: 'user', content: 'one' }],
+    options: ['"a"', '"b"'], cache_messages: 1 };
+  const run = async chatTemplateKwargs => {
+    const log = [], engine = slotEngine(log);
+    const { model } = await api.loadBrowserLocalModel({ kind: 'url', url: 'https://example.test/m.gguf', sha256: 'f'.repeat(64) },
+      { engine: { engine, gpuProbe: async () => ({ usable: false, reason: 'test' }) }, gpuLayers: 0,
+        warmOpenings: store, chatTemplateKwargs });
+    try {
+      assert.deepEqual(engine.params.default_template_kwargs, chatTemplateKwargs);
+      await model.decide(request); await model.warmStatesWritten();
+      return { log, restored: model.warmOpenings[0].restored };
+    } finally { await model.close(); }
+  };
+  assert.equal((await run({ preserve_thinking: false })).restored, false);
+  assert.equal((await run({ preserve_thinking: false })).restored, true);
+  const changed = await run({ preserve_thinking: true });
+  assert.equal(changed.restored, false); assert.equal(changed.log.some(([kind]) => kind === 'restore'), false);
+  assert.equal((await run({ preserve_thinking: true })).restored, true);
+  assert.equal(store.files.size, 2);
+});

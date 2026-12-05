@@ -104,8 +104,10 @@ class SGLangBridge:
             raise ValueError("chat template produced an empty prompt")
         return [int(token) for token in rendered]
 
-    def call(self, kind, path, body, prompt_tokens, output_tokens):
-        record = self.budget.reserve(kind, prompt_tokens, output_tokens)
+    def call(self, kind, path, body, prompt_tokens, output_tokens, *, output_cap=None):
+        record = self.budget.reserve(kind, prompt_tokens, output_tokens, output_cap=output_cap)
+        if kind == "sample":
+            body = {**body, "max_tokens": record["output_token_limit"]}
         try:
             response = post(self.upstream + path, body, self.budget.timeout_s, api_key=self._upstream_key)
             with self.budget.lock:
@@ -131,17 +133,28 @@ class SGLangBridge:
         request["model"] = self.identity["model_id"]
         requested = int(request.pop("max_completion_tokens", 0) or request.get("max_tokens") or self.max_output_tokens)
         request["max_tokens"] = min(requested, self.max_output_tokens)
-        if request["max_tokens"] < 1:
+        if requested < 1:
             raise ValueError("positive output limit required")
         request.setdefault("temperature", 0.0)
         request.setdefault("top_p", 1.0)
         request.setdefault("repetition_penalty", 1.0)
         request.setdefault("seed", 42)
         request["chat_template_kwargs"] = {"enable_thinking": False}
-        ids = self.prompt_ids(request.get("messages") or [], tools=request.get("tools"))
-        if len(ids) + request["max_tokens"] > self.context_tokens:
+        # This CPU-only endpoint calls the same OpenAIServingChat normalization
+        # and renderer as generation, including final-assistant/prefill handling.
+        # It does not generate tokens or consume a native model-request allowance.
+        tokenized = post(self.upstream + "/v1/tokenize", request, self.budget.timeout_s,
+                         api_key=self._upstream_key)
+        ids = tokenized.get("tokens")
+        if (not isinstance(ids, list) or not ids
+                or any(not isinstance(token, int) or isinstance(token, bool) for token in ids)
+                or tokenized.get("count") != len(ids)):
+            raise ValueError("benchmark-canonical-chat-tokenization-invalid")
+        available_output = self.context_tokens - len(ids)
+        if available_output < 1:
             raise ValueError("benchmark-context-capacity-exceeded; input was not truncated")
-        response = self.call("sample", "/v1/chat/completions", request, len(ids), request["max_tokens"])
+        response = self.call("sample", "/v1/chat/completions", request, len(ids), requested,
+                             output_cap=min(self.max_output_tokens, available_output))
         if response.get("usage", {}).get("prompt_tokens") != len(ids):
             raise RuntimeError("benchmark-chat-template-token-accounting-mismatch")
         return response
@@ -219,6 +232,9 @@ def main():
     parser.add_argument("--max-requests", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=20_000_000)
     parser.add_argument("--max-output-tokens", type=int, default=1024)
+    parser.add_argument("--max-case-requests", type=int, default=32)
+    parser.add_argument("--max-case-tokens", type=int, default=500_000)
+    parser.add_argument("--max-case-output-tokens", type=int, default=4096)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--max-seconds", type=float, default=3600.0)
     args = parser.parse_args()
@@ -268,6 +284,8 @@ def main():
             raise ValueError("live model path differs from recorded frozen server")
         admission = CaseAdmission(args.output.with_suffix(".active-case.json"))
         budget = RequestBudget(args.max_requests, args.max_total_tokens, args.timeout,
+                               max_case_requests=args.max_case_requests, max_case_tokens=args.max_case_tokens,
+                               max_case_output_tokens=args.max_case_output_tokens,
                                report_path=args.output.with_suffix(".usage.json"), admission=admission)
         bridge = SGLangBridge(upstream=upstream, tokenizer=tokenizer, identity=identity, budget=budget,
                               max_output_tokens=args.max_output_tokens, context_tokens=identity["context_tokens"],
@@ -330,10 +348,16 @@ def main():
                     "usage_path": str(budget.report_path), "active_case_path": str(admission.path),
                     "input_truncation": False, "scoring_accounting": "aggregate-forward-work-v2",
                     "upstream_unauthenticated_status": denied,
+                    "chat_tokenization": "authenticated-upstream-v1-tokenize-v2; CPU only",
+                    "output_budget_policy": "atomic-sampling-clamp-v2; score forwards remain indivisible",
+                    "reasoning_mode": "enable_thinking=false requests an empty thinking prefix; generated reasoning remains possible",
+                    "upstream_expires_at_unix": identity.get("expires_at_unix"),
                     "scoring": "native-assistant-prefix-input-logprobs; one unused generated token per option",
                     "limits": {"max_requests": args.max_requests, "max_reserved_tokens": args.max_total_tokens,
-                               "per_case_requests": 32, "per_case_reserved_tokens": 500_000,
-                               "per_case_generated_tokens": 4096, "max_output_tokens": args.max_output_tokens}}
+                               "per_case_requests": args.max_case_requests,
+                               "per_case_reserved_tokens": args.max_case_tokens,
+                               "per_case_generated_tokens": args.max_case_output_tokens,
+                               "max_output_tokens": args.max_output_tokens}}
         ready_at = time.time()
         metadata.update({"ready_at_unix": ready_at, "expires_at_unix": ready_at + args.max_seconds,
                          "lifetime_seconds": args.max_seconds})

@@ -32,11 +32,21 @@ export const DEFAULT_MAX_SLOTS = 8;
 /** The default KV budget never exceeds this, so a server started from momentary free memory cannot crowd out later jobs. */
 export const DEFAULT_KV_BUDGET_CAP_BYTES = 4 * 2 ** 30;
 
+/** Explicit per-slot capacity, shared by profile resolution and direct llama hosts. No model capacity is inferred. */
+export function configuredContextTokens(local: Pick<LocalServerSettings, 'contextTokens'> | undefined,
+  environment: NodeJS.ProcessEnv = {}): number | undefined {
+  const fromEnvironment = environment.NATLANG_MODEL_CONTEXT_TOKENS;
+  const value = fromEnvironment === undefined ? local?.contextTokens : Number(fromEnvironment);
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < 1))
+    throw new Error(`${fromEnvironment === undefined ? 'local.contextTokens' : 'NATLANG_MODEL_CONTEXT_TOKENS'} must be an integer >= 1`);
+  return value;
+}
+
 export function planServerSlots(input: { local?: LocalServerSettings; modelBytes: number; defaultContextTokens: number;
   /** The served model's measured figure (model-catalog.ts), used before the generic default. */
   defaultKvBytesPerToken?: number; availableMemoryBytes?: number; environment?: NodeJS.ProcessEnv }): SlotPlan {
   const { local, modelBytes } = input, environment = input.environment ?? process.env;
-  const contextPerSlot = local?.contextTokens ?? input.defaultContextTokens;
+  const contextPerSlot = configuredContextTokens(local, environment) ?? input.defaultContextTokens;
   const kvBytesPerToken = local?.kvBytesPerToken ?? (Number(environment.NATLANG_MODEL_KV_BYTES_PER_TOKEN) || input.defaultKvBytesPerToken || DEFAULT_KV_BYTES_PER_TOKEN);
   const envBudget = Number(environment.NATLANG_MODEL_MEMORY_BUDGET_MIB) || 0;
   const budgetMiB = local?.memoryBudgetMiB ?? (envBudget > 0 ? envBudget : undefined);

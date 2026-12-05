@@ -211,3 +211,26 @@ test('System One profile configuration rejects generative framing, reasoning and
   assert.throws(() => resolveModelChoice({ ...base, runtime: { decisionGeneration: 'json' } }), /decisionGeneration is no longer supported/);
   assert.throws(() => resolveModelChoice({ decisionProtocol: 'systemone' }), /requires an external endpoint/);
 });
+
+
+test('named local decision and escalation models do not inherit the executor file, template or capacity', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'natlang-local-roles-'));
+  let configured;
+  try {
+    const local = name => ({ modelPath: join(directory, `${name}.gguf`), template: join(directory, `${name}.jinja`),
+      modelId: name, contextTokens: 512 });
+    writeFileSync(join(directory, 'config.json'), JSON.stringify({ defaultProfile: 'executor', profiles: {
+      executor: { endpoint: 'http://127.0.0.1:1', model: 'executor', decisionModel: 'cpu', escalate: 'expert' },
+      cpu: { local: local('cpu'), decisionReply: 'value' }, expert: { local: local('expert'), decisionReply: 'value' }
+    } }));
+    const environment = { ...process.env, PATH: '', NATLANG_CONFIG_HOME: directory, NATLANG_CALL_STORE: 'off',
+      NATLANG_MODEL_PATH: join(directory, 'actor.gguf'), NATLANG_TEMPLATE: join(directory, 'actor.jinja'),
+      NATLANG_MODEL_CONTEXT_TOKENS: '4096', NATLANG_DECISION_REPLY: 'result-object', NATLANG_COMPILE_SITE: '0', NATLANG_DECISION_HEAD: '0' };
+    configured = await natlangRuntime({ environment, log: collect().stream, runtime: { calls: false } });
+    assert.equal(configured.runtime.options.models.expert.id, 'managed-local:expert');
+    const decision = configured.runtime.options.decisionModel;
+    assert.equal(decision.id, 'managed-local:cpu');
+    assert.deepEqual(decision.identity.configuration.local, local('cpu'));
+    assert.equal(decision.identity.configuration.decisionReply, 'value');
+  } finally { await configured?.close(); rmSync(directory, { recursive: true, force: true }); }
+});
