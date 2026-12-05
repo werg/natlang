@@ -273,6 +273,22 @@ test('a classifier refusing an unsupported decision before transport incurs no m
   assert.equal(gateway.ledger.roles.decision.modelCalls, 0);
 });
 
+test('evaluation rejects different anonymous decision scorers before reserving or dispatching work', async () => {
+  const fixture = fixtureSuite();
+  const prepared = await loadEvaluationSuite(fixture.path);
+  let requests = 0;
+  const driver = async () => { requests++; throw new Error('no executor dispatch'); };
+  const scorers = [async () => { requests++; return { log_probs: [-0.1, -3] }; },
+    async () => { requests++; return { log_probs: [-3, -0.1] }; }];
+  for (const decide of scorers) {
+    const gateway = new UsageGateway(prepared.suite.budget);
+    await assert.rejects(evaluate(prepared, { driver, decisionModel: { decide }, gateway }), /decision-model-identity-required/);
+    assert.equal(gateway.ledger.rollouts, 0);
+    assert.equal(gateway.ledger.usage.modelCalls, 0);
+  }
+  assert.equal(requests, 0);
+});
+
 test('evaluation retains a score-only decision model, its identity and separate usage', async () => {
   const fixture = fixtureSuite();
   writeFileSync(join(fixture.root, 'classify.nl'), '---\nreadout: decision\nargs: { value: string }\nreturns: \'"ordinary" | "urgent"\'\n---\nAnswer urgent when value asks for help, otherwise ordinary.\n');
@@ -400,6 +416,11 @@ test('GEPA and reflection search evaluate real runtime, retain baseline, persist
     assert.equal(JSON.parse(readFileSync(join(result.directory, 'checkpoint.json'), 'utf8')).incumbent, result.state.incumbent);
     await assert.rejects(() => resumeOptimization(suite, result.directory, { ...options, seed: 12 }), /fingerprint mismatch/);
     await assert.rejects(() => resumeOptimization(suite, result.directory, { ...options, decisionModel: {id:'different-decision-model',decide:async()=>({log_probs:[0]})} }), /fingerprint mismatch/);
+    for (const decisionModel of [{ decide: async () => ({ log_probs: [-0.1, -3] }) },
+      { decide: async () => ({ log_probs: [-3, -0.1] }) }]) {
+      await assert.rejects(() => resumeOptimization(suite, result.directory, { ...options, decisionModel }), /decision-model-identity-required/);
+    }
+    assert.equal(model.openings.length, before, 'anonymous resumed scorers cannot reuse or replace saved evaluations');
   }
 });
 

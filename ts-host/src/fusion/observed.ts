@@ -5,7 +5,7 @@
  * count again. Node only (the store is SQLite).
  */
 import { hexDigest } from '../native/hash.js';
-import { isModelEvidence } from '../calls/types.js';
+import { isModelEvidence } from '../native/call-records.js';
 import type { CallStore } from '../calls/store.js';
 import type { ObservedRun, ObservedSource } from './facts.js';
 

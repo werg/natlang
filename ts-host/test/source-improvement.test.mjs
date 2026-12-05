@@ -194,6 +194,25 @@ test('source evaluation preserves a score-only decision role across its fresh wo
  assert.notEqual(other.suiteVersion,evaluator.suiteVersion);
 });
 
+test('source evaluation journals reject anonymous scorers while reusing declared frozen identity',async()=>{
+ const {mkdtempSync}=await import('node:fs');const {tmpdir}=await import('node:os');const {join}=await import('node:path');
+ const {OperationJournal}=await import('../dist/index.js');
+ const journal=new OperationJournal(mkdtempSync(join(tmpdir(),'natlang-decision-identity-')));
+ const folder=Folder.fromFiles({'classify.nl':'---\nreadout: instant\nargs: {value: string}\nreturns: \'"ordinary" | "urgent"\'\n---\nClassify the input.\n'}).snapshot();
+ const row={id:'decision',group:'decision',split:'train',args:['normal work'],expected:'ordinary'};
+ const contract={entry:'classify.nl',exportName:'default',programId:'frozen-decision-journal'};
+ const driver=()=>{throw Error('no executor dispatch');};
+ let scores=0;
+ const decisionModel={id:'cpu-classifier-v1',decide:async()=>{scores++;return {log_probs:[-0.1,-3],prompt_tokens:7};}};
+ const make=model=>new SourceEvaluator(contract,[row],driver,new UsageGateway(budget),{executorId:'generic',decisionModel:model,journal});
+ const first=await make(decisionModel).evaluate(folder,{split:'train'});
+ assert.equal(first.quality,1);assert.equal(scores,1);
+ const resumed=await make({...decisionModel,decide:async()=>{throw Error('same frozen identity should reuse saved evidence');}}).evaluate(folder,{split:'train'});
+ assert.deepEqual(resumed,first);assert.equal(scores,1);
+ for(const decide of [async()=>({log_probs:[-0.1,-3]}),async()=>({log_probs:[-3,-0.1]})])
+   assert.throws(()=>make({decide}),/decision-model-identity-required/);
+});
+
 test('independent fixture errors expose diagnostics without claiming target model failure',async()=>{
  const folder=Folder.fromFiles({'solve.nl':'---\nargs: {}\nreturns: number\n---\nReturn 1.\n'}).snapshot();
  const row={id:'bad-fixture',group:'fixture',split:'train',args:[],expected:1,services:{data:'const ROWS=[{status:"late"}]; export function page():{status:"late"}[]{return ROWS;}'}};

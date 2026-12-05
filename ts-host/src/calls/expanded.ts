@@ -1,5 +1,5 @@
 import type { CallStore } from './store.js';
-import type { CallRecord } from './types.js';
+import type { CallRecord } from '../native/call-records.js';
 
 /** A record with its values in place of their references. */
 export function expandedRecord(store: CallStore, record: CallRecord): Record<string, unknown> {

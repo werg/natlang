@@ -7,7 +7,7 @@
  * between them with `pluggable()` under the store setting `promotionPolicy`. A case and a tier are judged by the same
  * policy over the same counters, so one meaning of compared, worse, live, audited and handed off applies to both.
  */
-import type { CallStoreSettings } from './types.js';
+import type { CallStoreSettings } from '../native/call-records.js';
 
 /** What a case or a tier has shown. Counts are since the subject was created, or since it was last demoted (tiers). */
 export type Evidence = {

@@ -3,7 +3,7 @@
  * when it throws gives the agent one note saying what the case already did.
  */
 import type { LoadedCase, LoadedCompilation } from './compilations.js';
-import type { EffectRecord } from './types.js';
+import type { EffectRecord } from '../native/call-records.js';
 
 /** A case declines an input its guard admitted; the call goes to the agent as if no case had admitted it. */
 export class Deopt extends Error {

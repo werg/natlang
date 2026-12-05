@@ -8,7 +8,7 @@ import {currentFrame,runInFrame} from '../dist/runtime/context.js';
 import {resolveBoundFrame} from '../dist/runtime/runtime.js';
 import {loadVirtualNatlang} from '../dist/runtime/virtual-project.js';
 import {namedCallable,recordOf,makeCallable} from '../dist/runtime/callable.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 function store(){const records=new Map();return{records,settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:r=>records.set(r.call_id,r),version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};}
 for(const mode of ['node','workerd'])test(`${mode} escaped functions retain lexical grants with live caller ancestry`,async()=>{
  const platform=mode==='node'?core.nodePlatform():workerdPlatform({realm:{call(body,params,args){return Function(...params,body)(...args);}}});

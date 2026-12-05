@@ -32,7 +32,7 @@ import { Deopt, admit, handoffNote, isDeopt } from '../calls/dispatch.js';
 import type { LoadedCase } from '../calls/compilations.js';
 import { runTiered, type TierAttempt } from '../calls/tiers.js';
 import { specializerOutput } from '../calls/compilations.js';
-import type { DefinitionIdentity } from '../calls/types.js';
+import type { DefinitionIdentity } from '../native/call-records.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { weightBindingFor, type ResolvedWeightStack } from '../adaptation/weights/binding.js';
 import {
@@ -1353,7 +1353,7 @@ function liveDeltas(live: LiveSink, call: Omit<Extract<LiveEvent, { type: 'model
 /** The model named by the runtime's executor identity (the CLI's profile), when there is one. */
 /**
  * A driver that declares no model (a scripted test agent, an ad-hoc function) is recorded by its function name under
- * `undeclared:`, so mining never learns from it as if a model had run (calls/types.ts isModelExecutor).
+ * `undeclared:`, so mining never learns from it as if a model had run (native/call-records.ts isModelEvidence).
  */
 function undeclaredExecutor(name: string): string {
   return `undeclared:${name || 'anonymous'}`;

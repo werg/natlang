@@ -5,7 +5,7 @@ import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {currentFrame,runInFrame} from '../dist/runtime/context.js';
 import {itemValue} from '../dist/runtime/callable.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 import {ONCE_EFFECTS} from '../dist/native/effects.js';
 const header=(args,returns,body)=>`---\nargs: ${args}\nreturns: '${returns}'\n---\n${body}`;
 function store(){const records=new Map(),blobs=new Map();return{records,blobs,settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:(r,values)=>{records.set(r.call_id,r);for(const[k,v]of values)blobs.set(k,v);},version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};}

@@ -22,7 +22,7 @@ import {
   rollbackSource,
   TypeEnv,
 } from '../dist/index.js';
-import { CALLS_VERSION } from '../dist/calls/types.js';
+import { CALLS_VERSION } from '../dist/native/call-records.js';
 import { hexDigest } from '../dist/native/hash.js';
 import { compileScopeSnippet } from '../dist/scope-compiler.js';
 import { literalText } from '../dist/native/pseudo-call.js';

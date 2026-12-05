@@ -3,7 +3,7 @@ import test from 'node:test';
 import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {currentFrame,runInFrame} from '../dist/runtime/context.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 
 for(const mode of ['node','workerd'])for(const grant of ['narrow','empty','task-default'])
 test(`${mode} authored native entry preserves ${grant} lexical service grants and actual effect recording`,async()=>{

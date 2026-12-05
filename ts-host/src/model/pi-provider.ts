@@ -1,5 +1,5 @@
 import { configureNodeModelConnections } from './node-connection-runtime.js';
-import {operationalErrorMetadata} from './operational-error.js';
+import {operationalErrorMetadata} from '../native/operational-error.js';
 /** Optional provider backend. Natlang retains the conversation, tools, retries, and execution loop. */
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';

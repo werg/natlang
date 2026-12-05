@@ -9,7 +9,7 @@ import { builtinDefinition } from '../runtime/builtin.js';
 import { currentFrame } from '../runtime/context.js';
 import type { NatlangRuntime } from '../runtime/runtime.js';
 import { sameData, subtreeEffects, type ObservedEffect, type ValueSource } from './replay.js';
-import type { CallRecord, Verdict } from './types.js';
+import type { CallRecord, Verdict } from '../native/call-records.js';
 
 /** What one execution did: its value or error, its service calls, the captures it wrote and the files it changed. */
 export type Behavior = { value?: unknown; error?: string; effects: ObservedEffect[]; captureWrites?: Record<string, unknown>;

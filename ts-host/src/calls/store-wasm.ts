@@ -4,7 +4,7 @@
  * OPFS (browser/call-store-worker.ts); tests use the in-memory database of the package's Node build.
  */
 import { byteLength, CallStore, type SqlDatabase, type SqlValue, type StoreMedium } from './store-core.js';
-import type { CallStoreSettings } from './types.js';
+import type { CallStoreSettings } from '../native/call-records.js';
 
 /** The part of sqlite-wasm's `oo1.DB` used here. */
 export type WasmDb = {

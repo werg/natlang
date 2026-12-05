@@ -1,5 +1,5 @@
 import { hexDigest } from '../native/hash.js';
-import type { CallRecord, EffectRecord } from './types.js';
+import type { CallRecord, EffectRecord } from '../native/call-records.js';
 
 /** Exact per-call binding for child inventory and observed task-wide service requests. */
 export function graphCustodyDigest(taskId: string, callId: string, parentCallId: string | null,

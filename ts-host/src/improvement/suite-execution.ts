@@ -13,7 +13,7 @@ import {sourceFiles,type SourceCaseExecution} from './host.js';
 /** Only the top-level host owns this adapter; target code never receives it. */
 export function suiteExecution(prepared:PreparedSuite,directory:string,driver:ModelDriver,options:{signal?:AbortSignal;judge?:ModelDriver;decisionModel?:DecisionModel;timeoutMs?:number;judgeIdentity?:string}={}):SourceCaseExecution {
   if(options.judge && !options.judgeIdentity)throw new Error('declare the frozen judge identity');
-  const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel);
+  const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings=decision&&(({driver:_driver,...settings})=>settings)(decision);
   const builds=new Map<string,{program:PreparedSuite['program'];compiledEntry:string}>();
   const execute: SourceCaseExecution = Object.assign(async(folder:import('../native/scoped-fs.js').FolderSnapshot,row:import('./types.js').ImprovementCase,seed:number,gateway:import('../evaluation/usage.js').UsageGateway)=>{

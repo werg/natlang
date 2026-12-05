@@ -1,6 +1,6 @@
 /** Trace an authored TypeScript entry as native execution, with its actual NL descendants. */
 import {CallCapture,definitionKey,interfaceHash,reportStoreFailure} from '../calls/recorder.js';
-import type {DefinitionIdentity} from '../calls/types.js';
+import type {DefinitionIdentity} from '../native/call-records.js';
 import {NativeEffectOwner,recordingServices} from '../native/effects.js';
 import {currentFrame,runInFrame} from './context.js';
 import {resolveFrame} from './runtime.js';

@@ -16,8 +16,7 @@ import type { Platform } from './platform.js';
 import type { IterationStatisticsStore, ProgressJudgeFunction } from './iterate.js';
 import type { CallStoreLike } from '../calls/recorder.js';
 import { CompilationCache } from '../calls/compilations.js';
-import { budgetDecisionScorer, decisionModelRequired, decisionScorer, declineScorer } from '../native/decision.js';
-import { decisionDeclined } from '../evaluation/usage.js';
+import { budgetDecisionScorer, decisionDeclined, decisionModelRequired, decisionScorer, declineScorer } from '../native/decision.js';
 import { readerDialect } from '../native/neuralese.js';
 import { RefinementChecker, decisionJudge, type RefinementJudge, type RefinementSettings, type VerdictCache } from '../native/refinement.js';
 import { ModelBudget } from '../native/model-budget.js';
@@ -74,8 +73,12 @@ export type DecisionModel = ModelDriver | ModelConfig | {
   decide: DecisionScorer; id?: string; revision?: string; identity?: ExecutorIdentity; contextTokens?: number | null;
 };
 
-/** Normalize a decision role without borrowing generation settings or calibration from the executor. */
-export function decisionModelConfig(value: DecisionModel): ModelConfig {
+/**
+ * Normalize a decision role without borrowing settings from the executor. Evaluators require a declared frozen
+ * identity because function names cannot identify the model behind persisted evidence, caches or resumed runs.
+ * Ordinary runtime calls may leave identity unspecified.
+ */
+export function decisionModelConfig(value: DecisionModel, options: { requireIdentity?: boolean } = {}): ModelConfig {
   let config: ModelConfig;
   if (typeof value === 'function') config = { driver: value };
   else if ('driver' in value && typeof value.driver === 'function') config = value;
@@ -94,10 +97,16 @@ export function decisionModelConfig(value: DecisionModel): ModelConfig {
     try { fingerprint(config.identity, 'natlang.decision-model-identity/v1'); }
     catch (error) { throw new TypeError('decisionModel.identity must contain only finite JSON values', { cause: error }); }
   }
+  const declaredId = (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0 && !id.trim().startsWith('undeclared:');
+  const declaredIdentity = config.identity && declaredId(config.identity.id) &&
+    config.identity.configuration !== null && typeof config.identity.configuration === 'object' && !Array.isArray(config.identity.configuration);
+  if (options.requireIdentity && !declaredId(config.id) && !declaredIdentity)
+    throw new TypeError('decision-model-identity-required: evaluation and saved evidence require a stable decisionModel.id or a full decisionModel.identity with id and configuration. Declare the frozen model revision and backend settings; anonymous scorers remain usable in createNatlangRuntime.');
   // Optional settings are absent in worker/cache metadata, never explicit undefined values.
   const present = Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)) as ModelConfig;
   const driverModel = (config.driver as { model?: unknown }).model;
-  return { ...present, id: config.id ?? (typeof driverModel === 'string' ? driverModel : `undeclared:${config.driver.name || 'decision-model'}`) };
+  return { ...present, id: config.id ?? (declaredIdentity ? config.identity!.id : undefined) ??
+    (typeof driverModel === 'string' ? driverModel : `undeclared:${config.driver.name || 'decision-model'}`) };
 }
 
 /** One natlang invocation's trace, delivered to the runtime's trace sink when the invocation ends. */

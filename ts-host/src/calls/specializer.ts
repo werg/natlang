@@ -12,7 +12,7 @@ import { approaches, behaviorLabel, induceRules, splitOf, type Approach, type Ex
 import { definitionFor, replayCaseOn, signatureOf, verdictFor } from './offline.js';
 import { recordedArguments } from './replay.js';
 import type { CallStore } from './store.js';
-import { isModelEvidence, type CallRecord, type CaseRole, type DeclineReason, type Verdict } from './types.js';
+import { isModelEvidence, type CallRecord, type CaseRole, type DeclineReason, type Verdict } from '../native/call-records.js';
 
 /** Everything the specializer knows about one definition revision. */
 export type Study = { key: string; definition: CallableDefinition; loaded: boolean; records: Map<string, CallRecord>; examples: Example[];

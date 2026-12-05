@@ -63,8 +63,8 @@ export async function improveProgram(options: ImproveProgramOptions) {
   // can reach them.
   const lifecycle = (loadVirtualCallables(authored) as { improveStep?: { lifecycle?: { step?: (...args: unknown[]) => Promise<ImprovementState> } } }).improveStep?.lifecycle;
   if (typeof lifecycle?.step !== 'function') throw new TypeError('the authored program-improver has no improveStep/lifecycle.ts step');
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const journal = options.directory ? new OperationJournal(options.directory) : undefined;
-  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const identity = fingerprint({ runtime:6,compiler:NATLANG_COMPILE_VERSION,evaluation:SOURCE_EVALUATION_VERSION,authored, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384,limits:{maxTurns:16,maxTokens:24000,turnTokens:2048,maxFailureRepairs:4,maxRequests:options.budget.maxModelCalls}}, seed: options.seed ?? 0, source: options.folder.snapshot().digest, contract: options.contract, cases: options.cases, policy: options.policy, transformation:options.transformation??null, executor: options.executorId, decisionModel: decisionSettings ?? null, executorTimeoutMs:options.executorTimeoutMs??120000, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout??false, metadataOnlySkillFiles:options.metadataOnlySkillFiles??null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, budget: options.budget });
   const savedIdentity = journal?.read<string>('run-identity')?.value;

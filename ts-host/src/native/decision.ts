@@ -22,6 +22,15 @@ import type { DecisionRequest, DecisionScorer, DecisionScores } from '../contrac
 import type { Type, TypeEnv } from './types.js';
 import type { ModelBudget } from './model-budget.js';
 
+/** A backend that cannot score replies declines before doing any work; the failed decision is not a billed score request. */
+export const decisionDeclined = (error: unknown): boolean => {
+  const message = String((error as Error)?.message);
+  return message.startsWith('decision-unsupported') || message.startsWith('systemone-decision-unsupported');
+};
+/** What a decision readout used: its prompt tokens as the scorer reports them, and no generated tokens. */
+export const decisionUsage = (scores: DecisionScores): { prompt_tokens?: number; completion_tokens: number } =>
+  ({ prompt_tokens: scores.prompt_tokens, completion_tokens: 0 });
+
 export type DecisionValue = string | number | boolean | null;
 export const DECISION_READOUT_MODES = ['decision', 'instant'] as const;
 export type DecisionReadout = typeof DECISION_READOUT_MODES[number];

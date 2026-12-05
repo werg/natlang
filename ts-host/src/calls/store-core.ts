@@ -8,7 +8,7 @@ import { hexDigest } from '../native/hash.js';
 import type { IterationStatisticsStore, SiteStatistics } from '../runtime/iterate.js';
 import { applyDecision, crispPolicy, ruleOf, RECENT, type EvidenceSummary, type PromotionDecision } from './evidence.js';
 import { DEFAULT_SETTINGS, type CallRecord, type CallStoreSettings, type CaseRole, type CaseStats, type CaseTier,
-  type CompilationRow, type DeclineReason, type DeclineRow, type ValueRef, type Verdict } from './types.js';
+  type CompilationRow, type DeclineReason, type DeclineRow, type ValueRef, type Verdict } from '../native/call-records.js';
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
 /** The part of a synchronous SQLite binding the store uses (node:sqlite's DatabaseSync has it). */

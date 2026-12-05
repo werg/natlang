@@ -18,7 +18,8 @@ import { decisionModelConfig, type DecisionModel, type ModelConfig, type ModelDr
 import { checkConstrainedSource } from '../compiler/policy.js';
 import { fingerprint, immutable } from '../adaptation/identity.js';
 import { validateCases } from '../evaluation/suite.js';
-import { UsageGateway, decisionDeclined } from '../evaluation/usage.js';
+import { UsageGateway } from '../evaluation/usage.js';
+import { decisionDeclined } from '../native/decision.js';
 import type { CheckReport, EvaluationReport, ImprovementCase, Outcome, ProgramContract, ProgramEvaluator } from './types.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { checkSkillMetadataOnlyEdit } from '../skills/edit-policy.js';
@@ -67,7 +68,7 @@ export class SourceEvaluator implements ProgramEvaluator {
     // Compile-only checks need no cases. Evaluation itself still requires a nonempty named split.
     if(cases.length)validateCases(cases.map(row => ({ ...row, input: row.args })));
     this.cases = structuredClone(cases);
-    this.decisionModel = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+    this.decisionModel = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
     this.decisionSettings = this.decisionModel && (({ driver: _driver, ...settings }) => settings)(this.decisionModel);
     this.suiteVersion = fingerprint({ api:SOURCE_EVALUATION_VERSION,cases, contract, executor: options.executorId, decisionModel: this.decisionSettings ?? null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, compiler: NATLANG_COMPILE_VERSION, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}, policy: { network: false, codeEdits: 'deny', maxEpisodes: 30, maxActions: 100, timeoutMs: options.timeoutMs ?? 120000, excludeModelWaitFromTimeout: options.excludeModelWaitFromTimeout ?? false } });
   }

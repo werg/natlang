@@ -49,7 +49,7 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
   const strategy = options.strategy ?? 'gepa', seed = options.seed ?? 0;
   const limits = options.budget ?? prepared.suite.budget;
   validateBudget(limits);
-  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const settings = { strategy, seed, limits, authored: fingerprint(AUTHORED_IMPROVER), opening:fingerprint({prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}), minibatchSize: options.minibatchSize ?? 4, maxPopulation: options.maxPopulation ?? 16,
     maxHistory: options.maxHistory ?? 1000,

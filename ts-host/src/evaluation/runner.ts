@@ -39,7 +39,7 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
   const cases = prepared.cases.filter(testCase => options.caseIds ? options.caseIds.includes(testCase.id) : testCase.split === (options.split ?? 'validation'));
   if (!cases.length || options.caseIds?.some(id => !cases.some(testCase => testCase.id === id))) throw new Error('requested evaluation cases are missing');
   const candidate = options.candidate;
-  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const artifact = candidate ? candidateArtifact(prepared, candidate, options.runId) : null;
   const gateway = options.gateway ?? new UsageGateway(prepared.suite.budget); const results: EvaluationResult[] = [];

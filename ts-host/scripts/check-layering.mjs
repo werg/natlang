@@ -6,6 +6,7 @@ import { readdirSync, readFileSync, writeFileSync, existsSync, statSync } from '
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { coreGraphProblems } from './vendor-build.mjs';
+import { relativeImportSpecifiers } from './source-imports.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcRoot = resolve(here, '../src');
@@ -24,7 +25,6 @@ const groupOf = file => {
   const parts = relative(srcRoot, file).split(sep);
   return parts.length === 1 ? '(root)' : parts[0];
 };
-const specifier = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]*|\.{1,2})['"]/g;
 const resolveTarget = (from, spec) => {
   const base = resolve(dirname(from), spec);
   const stem = base.replace(/\.(js|mjs|ts)$/, '');
@@ -37,9 +37,8 @@ const resolveTarget = (from, spec) => {
 // edge "a -> b" => importing files (relative to src)
 const edges = new Map();
 for (const file of files) {
-  const text = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  for (const m of text.matchAll(specifier)) {
-    const target = resolveTarget(file, m[1]);
+  for (const specifier of relativeImportSpecifiers(readFileSync(file, 'utf8'), file)) {
+    const target = resolveTarget(file, specifier);
     if (!target || !target.startsWith(srcRoot)) continue;
     const a = groupOf(file), b = groupOf(target);
     if (a === b) continue;

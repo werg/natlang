@@ -13,7 +13,7 @@ import { Deopt, isDeopt } from './dispatch.js';
 import { canonicalValue } from '../native/refinement.js';
 import { crispPolicy, failureKind, foldEvent, moveTier, newTierEvidence, ruleOf, setTierState, summaryOfTier, type Evidence, type EvidenceRule,
   type EvidenceState, type PromotionDecision, type TierEvidence } from './evidence.js';
-import { DEFAULT_SETTINGS, type CallStoreSettings } from './types.js';
+import { DEFAULT_SETTINGS, type CallStoreSettings } from '../native/call-records.js';
 
 /**
  * 0 the teacher model, 1 the student model, 2 specialized natural language (trace-specialized guidance for the student),

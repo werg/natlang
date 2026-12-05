@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CallStore, buildProject, compileProject } from '../dist/index.js';
-import { CALLS_VERSION } from '../dist/calls/types.js';
+import { CALLS_VERSION } from '../dist/native/call-records.js';
 import { hexDigest } from '../dist/native/hash.js';
 import { profileStore, renderProfileReport } from '../dist/cli/profile.js';
 import { loadRewriteGate } from '../dist/compiler/project.js';

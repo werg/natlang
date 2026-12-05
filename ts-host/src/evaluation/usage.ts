@@ -1,6 +1,7 @@
 import type { ModelDriver } from '../runtime/runtime.js';
 import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
 import { wrapDriver } from '../runtime/driver.js';
+import { decisionDeclined, decisionUsage } from '../native/decision.js';
 import type { BudgetLimits, Usage } from './types.js';
 export class BudgetExhausted extends Error { constructor(readonly dimension: string) { super('adaptation budget exhausted: ' + dimension); this.name = 'BudgetExhausted'; } }
 export type ModelRole = 'executor' | 'reflection' | 'judge' | 'decision';
@@ -8,14 +9,6 @@ export type RequestReservation = Partial<Record<'modelCalls' | 'inputTokens' | '
 export type BudgetLedger = { rollouts: number; proposals: number; usage: Usage; elapsedMs: number; unknownRequests: number; overrun: readonly string[];
   roles?: Partial<Record<ModelRole, Usage>>;
   reserved?: { modelCalls: number; inputTokens: number; outputTokens: number; cost: number } };
-/** A backend that cannot score replies declines before doing any work; the failed decision is not a billed score request. */
-export const decisionDeclined = (error: unknown): boolean => {
-  const message = String((error as Error)?.message);
-  return message.startsWith('decision-unsupported') || message.startsWith('systemone-decision-unsupported');
-};
-/** What a decision readout used: its prompt tokens as the scorer reports them, and no generated tokens. */
-export const decisionUsage = (scores: DecisionScores): { prompt_tokens?: number; completion_tokens: number } =>
-  ({ prompt_tokens: scores.prompt_tokens, completion_tokens: 0 });
 export class UsageGateway {
   readonly ledger: BudgetLedger;
   private readonly started = Date.now();

@@ -85,6 +85,21 @@ test('scorer-only configuration rejects missing scoring and honors zero-token gr
   assert.equal(calls, 1);
 });
 
+test('durable decision identity is explicit while direct runtime normalization stays anonymous', () => {
+  const score = async () => scores([0.9, 0.1]);
+  const namedDriver = Object.assign(async function namedClassifier() { throw new Error('no generation'); }, { decide: score });
+  for (const model of [{ decide: score }, namedDriver, { id: '', decide: score }, { id: 'undeclared:classifier', decide: score },
+    { decide: score, identity: { id: 'classifier' } }]) {
+    assert.doesNotThrow(() => decisionModelConfig(model));
+    assert.throws(() => decisionModelConfig(model, { requireIdentity: true }), /decision-model-identity-required/);
+  }
+  assert.equal(decisionModelConfig({ id: 'frozen-classifier-v1', decide: score }, { requireIdentity: true }).id, 'frozen-classifier-v1');
+  const identity = { id: 'cpu-classifier', configuration: { checkpoint: 'frozen-checkpoint', endpoint: 'http://example.invalid' } };
+  const identified = decisionModelConfig({ identity, decide: score }, { requireIdentity: true });
+  assert.deepEqual(identified.identity, identity);
+  assert.equal(identified.id, identity.id, 'a declared full identity must not be recorded as an undeclared actor');
+});
+
 test('confidence helpers require actual scores and respect the independent model distribution', async () => {
   let generated = 0;
   const executor = async () => { generated++; return { text: 'true', calls: [] }; };

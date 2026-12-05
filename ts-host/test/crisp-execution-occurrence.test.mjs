@@ -3,7 +3,7 @@ import test from 'node:test';
 import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {loadVirtualNatlang} from '../dist/runtime/virtual-project.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 for(const mode of ['node','workerd'])test(`${mode} real repeated TS ancestors produce distinct source-grounded NL occurrences`,async()=>{
  const platform=mode==='node'?core.nodePlatform():workerdPlatform({realm:{call(body,params,args){return Function(...params,body)(...args);}}});
  const records=new Map(),store={settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:r=>records.set(r.call_id,r),version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};

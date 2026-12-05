@@ -3,7 +3,7 @@ import test from 'node:test';
 import {createNatlangRuntime,nodePlatform} from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {loadVirtualNatlang} from '../dist/runtime/virtual-project.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 for(const mode of ['node','workerd'])test(`${mode} actual model driver failure keeps operational cause in durable call events`,async()=>{
  const records=[],events=[],blobs=new Map();const store={settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){},record(record,values,text){records.push(record);for(const [k,v]of values)blobs.set(k,v);events.push(...(text??'').trim().split('\n').filter(Boolean).map(JSON.parse));}};
  const failure=new TypeError('fetch failed',{cause:Object.assign(new Error('private request'),{code:'ECONNRESET',syscall:'read'})});let requested=0;

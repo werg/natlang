@@ -10,7 +10,7 @@ import YAML from 'yaml';
 import { Folder } from '../native/scoped-fs.js';
 import { hexDigest } from '../native/hash.js';
 import { isProtectedSource, protectedSources } from '../runtime/loader.js';
-import type { CallRecord, CodeRevisionRecord } from '../calls/types.js';
+import type { CallRecord, CodeRevisionRecord } from '../native/call-records.js';
 import { adoptSource, type AdoptionRecord, type SourceManifest } from './adoption.js';
 
 /** What `natlang check` and `natlang test` said about the proposed source (materialized at `directory`). */

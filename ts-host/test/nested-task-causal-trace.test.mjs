@@ -4,7 +4,7 @@ import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {currentFrame} from '../dist/runtime/context.js';
 import {loadVirtualNatlang} from '../dist/runtime/virtual-project.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 function memory(){const records=new Map(),events=new Map();return{records,events,settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:(r,_blobs,text)=>{records.set(r.call_id,r);events.set(r.call_id,(text??"").trim().split("\n").filter(Boolean).map(line=>JSON.parse(line)));},version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};}
 const nl=body=>`---\nargs: {}\nreturns: string\n---\n${body}`;
 for(const mode of ['node','workerd'])for(const independent of [false,true])test(`${mode} nested service task preserves causal trace with fresh authority (independent=${independent})`,async()=>{

@@ -17,7 +17,7 @@ import { TRACES_HELP } from './traces-help.js';
 import { usageError } from './args.js';
 import { closestName } from '../compiler/suggest.js';
 import { emptyEvidence, foldEvent, newTierEvidence, setTierState, type Evidence, type EvidenceState, type TierEvidence } from '../calls/evidence.js';
-import type { CallRecord, CallStoreSettings, CaseRole, CaseTier } from '../calls/types.js';
+import type { CallRecord, CallStoreSettings, CaseRole, CaseTier } from '../native/call-records.js';
 
 /** A mistake in how a command was called: printed as `natlang: MESSAGE` and exit code 2. */
 

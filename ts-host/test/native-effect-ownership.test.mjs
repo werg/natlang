@@ -4,7 +4,7 @@ import test from 'node:test';
 import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {currentFrame,runInFrame} from '../dist/runtime/context.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 import {recordingServices,unrecordedServices,ONCE_EFFECTS} from '../dist/native/effects.js';
 import {checkServiceResults} from '../dist/native/refinement.js';
 

@@ -8,7 +8,7 @@ import type {ImprovementCase,ProgramContract} from './types.js';
 export type ImproverCase = {id:string;files:Record<string,string>;contract:ProgramContract;cases:ImprovementCase[];policy:ImprovementPolicy};
 export function improverExecution(cases:readonly ImproverCase[],models:{improver:ModelDriver;executor:ModelDriver;improverId:string;executorId:string},options:{signal?:AbortSignal;executorTimeoutMs?:number;decisionModel?:DecisionModel}={}):SourceCaseExecution {
   const frozen=structuredClone(cases);
-  const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel);
+  const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings=decision&&(({driver:_driver,...settings})=>settings)(decision);
   const execute:SourceCaseExecution=Object.assign(async(source:import('../native/scoped-fs.js').FolderSnapshot,row:ImprovementCase,seed:number,gateway:import('../evaluation/usage.js').UsageGateway)=>{
     const target=frozen.find(target=>target.id===row.id);if(!target)throw new Error('foreign meta-evaluation case');

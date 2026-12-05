@@ -58,7 +58,7 @@ export function exportAdaptationPatch(artifact: AdaptationArtifact, program: Pro
 export async function revalidateAdaptation(old: AdaptationArtifact, prepared: PreparedSuite, driver: ModelDriver,
   mapping: Readonly<Record<string, string>> = {}, options: { judge?: ModelDriver; decisionModel?: import('../runtime/runtime.js').DecisionModel; signal?: AbortSignal } = {}): Promise<AdaptationArtifact> {
   old = validateAdaptation(old);
-  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const candidate: Record<string, Candidate[string]> = {};
   const selected = prepared.program.components.filter(component => prepared.components.includes(component.key));

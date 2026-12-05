@@ -4,7 +4,7 @@
  * so `natlang traces` nests them under the combinator and concurrent combinators never bleed call IDs across stages.
  */
 import {CallCapture,definitionKey,interfaceHash,reportStoreFailure} from '../calls/recorder.js';
-import type {DefinitionIdentity} from '../calls/types.js';
+import type {DefinitionIdentity} from '../native/call-records.js';
 import {traceFor} from '../native/graph.js';
 import {openCrispTrace} from '../runtime/crisp-trace.js';
 import {hexDigest} from '../native/hash.js';

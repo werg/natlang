@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CallStore, rollbackSource } from '../dist/index.js';
-import { CALLS_VERSION } from '../dist/calls/types.js';
+import { CALLS_VERSION } from '../dist/native/call-records.js';
 import { hexDigest } from '../dist/native/hash.js';
 import { buildDirectoryCasePack, improveDirectory } from '../dist/improvement/program.js';
 import { gatherRunEvidence, trustedCallOutput } from '../dist/improvement/run-evidence.js';

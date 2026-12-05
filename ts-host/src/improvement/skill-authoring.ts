@@ -102,7 +102,7 @@ export type SkillAuthoringOptions = {
 
 export async function authorSkillEpisode(options: SkillAuthoringOptions) {
   const { episode } = options;
-  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const maxAblations = options.maxAblations ?? 0;
   if (!Number.isSafeInteger(maxAblations) || maxAblations < 0 || maxAblations > 12) throw Error('maxAblations must be 0..12');

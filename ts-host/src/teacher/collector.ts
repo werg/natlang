@@ -1,4 +1,4 @@
-import {providerFailureEvidence} from '../model/operational-error.js';
+import {providerFailureEvidence} from '../native/operational-error.js';
 import { buildJitCallContextQuery, resolveJitContextFlags } from '../runtime/jit.js';
 import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import { createEpisodeCallStore, episodeCallStoreShared } from '../machine-store.js';

@@ -17,7 +17,7 @@ import { judge, recordedBehavior, type Behavior } from './judge.js';
 import { definitionKey } from './recorder.js';
 import { recordedArguments, replay, subtreeEffects } from './replay.js';
 import type { AuditJob, CallStore } from './store.js';
-import { isModelEvidence, type CallRecord, type Verdict } from './types.js';
+import { isModelEvidence, type CallRecord, type Verdict } from '../native/call-records.js';
 
 /** The definition a record ran: loaded from its program when the source still matches, else rebuilt from the record. */
 export function definitionFor(store: CallStore, record: CallRecord): { definition: CallableDefinition; loaded: boolean } {

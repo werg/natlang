@@ -4,7 +4,7 @@ import {snapshot,inputFeatures,inputLeaves} from '../dist/calls/index.js';
 import {CallCapture} from '../dist/calls/recorder.js';
 import {createNatlangRuntime} from '../dist/index.js';
 import {semanticMap} from '../dist/std/index.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 
 const forbidden=()=>{throw Error('Application observer hook must not execute');};
 test('recording refuses enumerable getters and never invokes constructor or conversion hooks',()=>{

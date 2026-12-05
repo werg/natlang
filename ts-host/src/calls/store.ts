@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, 
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync as Database } from 'node:sqlite';
 import { CallStore, type StoreMedium } from './store-core.js';
-import type { CallStoreSettings } from './types.js';
+import type { CallStoreSettings } from '../native/call-records.js';
 
 export { CallStore } from './store-core.js';
 export type { AuditJob, CallFilter, CallSummary, FindingInput, FindingRow, HotDefinition, SavingsRow, SqlDatabase, StoreMedium } from './store-core.js';

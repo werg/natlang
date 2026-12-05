@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as browser from '../dist/browser/index.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 const h=(args,returns,body)=>`---\nargs: ${args}\nreturns: '${returns}'\n---\n${body}`;
 for(const variant of ['native-callback','escaped-effectful-lambda'])test(`browser slot ${variant} preserves caller observation after await`,async()=>{
  const records=[];let physical=0;const calls={settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:r=>records.push(r),version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};

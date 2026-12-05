@@ -32,7 +32,7 @@ export type DefinitionIdentity = { id: string; name: string; source: string | nu
    * the instance's.
    */
   generic?: { name: string; constraint: string };
-  representation?: import('../native/representation.js').Representation };
+  representation?: import('./representation.js').Representation };
 
 export type CallCost = { model_requests: number; tokens_in: number; tokens_out: number; wall_ms: number; turns: number; evals: number };
 

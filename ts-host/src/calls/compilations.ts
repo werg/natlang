@@ -9,7 +9,7 @@ import { parseModule, PATH_ONLY, type ItemRecord, type ModuleRecord } from '../r
 import { moduleInstance } from '../runtime/modules.js';
 import type { Platform } from '../runtime/platform.js';
 import type { CallStoreLike } from './recorder.js';
-import type { CaseTier } from './types.js';
+import type { CaseTier } from '../native/call-records.js';
 
 /** One crisp case of a compilation, ready to run. */
 export type LoadedCase = { hash: string; position: number; tier: CaseTier;

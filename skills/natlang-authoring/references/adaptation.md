@@ -45,6 +45,12 @@ binding's text must already contain the program-wide part, since it replaces it.
 
 Finite decision readouts and refinement judgments require a real scorer. For a generic executor, configure a separate existing model profile with `decisionModel`, `NATLANG_DECISION_MODEL`, or the evaluation CLI's `--decision-model`. A suite can set `models.decision`. The SDK passes `decisionModel` explicitly to evaluation and optimization APIs; fresh workers preserve its own settings, requests are charged to the `decision` role, and its identity participates in cache and resume checks. A missing or unsupported scorer is an error, never a generated answer with synthetic confidence. Capture workflows that cannot preserve scored evidence fail before inference.
 
+An SDK decision role used in evaluation or optimization must declare a stable `id` or full
+`identity: { id, configuration }`. `decision-model-identity-required` means that declaration is missing: add it before
+retrying, and keep it bound to the frozen checkpoint and backend configuration. Change the ID, revision or configuration
+when the underlying scorer changes. Function names and anonymous callbacks cannot identify cached evidence or a resumed
+run. Direct runtime calls can still use an anonymous scorer.
+
 ## Define independent evidence
 
 Use typed cases grouped by source family into training, validation and locked test

@@ -55,6 +55,13 @@ const report = await runtime.run(() => handle(ticket));
 
 For a generic executor, pass a separate `decisionModel` to `createNatlangRuntime`: a driver/configuration, or a score-only `{ decide: cpuScorer, id: 'cpu-decisions-v1', contextTokens: 8192 }`. The score-only form runs without generated reasoning. Configured CLI runtimes read `decisionModel: 'profile-name'` from the executor profile; `NATLANG_DECISION_MODEL` and `natlangRuntime({ decisionModel: 'profile-name' })` override it. The named profile must exist and support scoring. A native CPU System One service uses an endpoint profile with `decisionProtocol: 'systemone'`; see [model configuration](https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model). Keep model-specific calibration and native state with the model that owns them.
 
+Evaluation, optimization and source-improvement APIs require a stable explicit `decisionModel.id`, or a full
+`identity: { id, configuration }`, before creating saved evidence or dispatching work. If
+`decision-model-identity-required` is raised, declare that identity rather than relying on a JavaScript function name.
+Freeze the actual checkpoint and backend settings; change the ID, revision or identity configuration when they change.
+These fields are the caller's provenance declaration, not proof that a remote provider has kept its weights fixed.
+Anonymous scorers remain usable for direct `createNatlangRuntime` calls.
+
 `models: { small: driver }` names further models: a named function whose frontmatter says `model: small` runs on that one, and on `model` when no entry has its name.
 
 `decide(fn, ...args)` (from `@natlang/node` or `@natlang/browser`) runs a `readout: decision` function in the current task, and `runtime.decide(fn, ...args)` in a task of its own; both return `{ value, probabilities: [{ value, probability }], confidence, scored: true }`, so the host can act on probability floors. Without actual scores they throw `decision-model-required`. Configure a separate decision model when the executor cannot score; a generated answer never becomes a probability distribution.

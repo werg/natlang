@@ -15,7 +15,7 @@ export async function counterexampleGuidedImprove(options:ImproveProgramOptions 
  if(!Number.isSafeInteger(options.maxRounds)||options.maxRounds<1)throw Error('finite counterexample rounds required');
  let suite=new CounterexampleSuite(options.cases,options.oracle,options.maxChecks);
  const gateway=options.gateway??new UsageGateway(options.budget);
- const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel);
+ const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel, { requireIdentity: true });
  const evaluator=()=>new SourceEvaluator(options.contract,[...suite.cases],options.executor,gateway,{executorId:options.executorId,decisionModel:decision,signal:options.signal,executeCase:options.executeCase});
  // What the host measured this round: the stop policy reads these, never the model's report of them.
  let round:Omit<CounterexampleStopFacts,'search'|'round'>={admitted:0,remainingChecks:suite.remainingChecks};

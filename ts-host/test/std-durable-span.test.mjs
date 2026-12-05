@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {loadVirtualNatlang} from '../dist/runtime/virtual-project.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 import {semanticMap} from '../dist/std/index.js';
 function memory(){const records=new Map(),blobs=new Map(),events=new Map();return{records,blobs,events,settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:(r,values,text)=>{records.set(r.call_id,r);events.set(r.call_id,(text??"").trim().split("\n").filter(Boolean).map(line=>JSON.parse(line)));for(const [key,value]of values)blobs.set(key,value);},version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};}
 const platformFor=mode=>mode==='node'?core.nodePlatform():workerdPlatform({realm:{call(body,params,args){return Function(...params,body)(...args);}}});

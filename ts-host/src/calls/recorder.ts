@@ -8,7 +8,7 @@ import { graphCustodyDigest } from './graph-custody.js';
 import { dataEntries, inputFeatures, snapshot } from './snapshot.js';
 import { approachHash } from './normalize.js';
 import { CALLS_VERSION, type CallRecord, type CallStoreSettings, type CaseStats, type CompilationRow, type DefinitionIdentity,
-  type CodeRevisionRecord, type EffectRecord, type ExecutorKind, type FolderRecord, type ValueRef } from './types.js';
+  type CodeRevisionRecord, type EffectRecord, type ExecutorKind, type FolderRecord, type ValueRef } from '../native/call-records.js';
 import type { ItemRecord } from '../runtime/loader.js';
 
 /** What the runtime needs of a call store. `CallStore` (Node) implements it; tests may pass their own. */

@@ -3,7 +3,7 @@ import {registerTrace,releaseTrace,producerScopeForTrace} from './native/graph.j
 import { TypeScriptEnvironment } from './environment.js';
 import { NativeRuntime as PlatformRuntime, runIdentity, type NativeOutcome, type NativeRuntimeOptions } from './native/runtime.js';
 import { CallCapture, definitionKey, interfaceHash, type CallStoreLike } from './calls/recorder.js';
-import type { DefinitionIdentity } from './calls/types.js';
+import type { DefinitionIdentity } from './native/call-records.js';
 import { formatType } from './native/types.js';
 import type { LambdaNode, Value } from './native/values.js';
 import { toHost } from './runtime/kernel.js';

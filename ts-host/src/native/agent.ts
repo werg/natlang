@@ -1,4 +1,4 @@
-import {providerFailureEvidence} from '../model/operational-error.js';
+import {providerFailureEvidence} from './operational-error.js';
 import { nativeProtocolFailure, nativeProtocolFeedback } from './native-protocol.js';
 import { aliasDeclaration } from './type-aliases.js';
 import { renderAuthoredTextGuidance } from '../guidance/program.js';

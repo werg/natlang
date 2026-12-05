@@ -8,7 +8,7 @@ import { hexDigest } from '../native/hash.js';
 import { graphCustodyMatches } from './graph-custody.js';
 import { currentFrame, runInFrame } from '../runtime/context.js';
 import type { NatlangRuntime } from '../runtime/runtime.js';
-import type { CallRecord, EffectRecord, ValueRef } from './types.js';
+import type { CallRecord, EffectRecord, ValueRef } from '../native/call-records.js';
 
 /** What a replay needs of the store. */
 export interface ValueSource { value(ref: ValueRef | null | undefined): unknown; call(callId: string): CallRecord | undefined;

@@ -3,7 +3,7 @@
  * diagnosis) read records through `natlang:services` like any other capability. Values come back inlined. Node only.
  */
 import type { CallStore, CallSummary, HotDefinition } from './store.js';
-import type { CaseRole, CaseStats } from './types.js';
+import type { CaseRole, CaseStats } from '../native/call-records.js';
 
 export type TraceCall = { call: string; definition: string; executor: string; outcome: string; started: string; ms: number;
   inputs: Record<string, unknown>; result: unknown; effects: { call: string; args: unknown; result?: unknown; error?: string }[];

@@ -5,8 +5,8 @@
  */
 import type { CallStoreLike } from '../calls/recorder.js';
 import type { CallStore } from '../calls/store-core.js';
-import type { CallRecord, CallStoreSettings, CaseStats, CompilationRow } from '../calls/types.js';
-import { DEFAULT_SETTINGS } from '../calls/types.js';
+import type { CallRecord, CallStoreSettings, CaseStats, CompilationRow } from '../native/call-records.js';
+import { DEFAULT_SETTINGS } from '../native/call-records.js';
 import type { IterationStatisticsStore, SiteStatistics } from '../runtime/iterate.js';
 import type { FromWorker, QueryMethod, Snapshot, ToWorker } from './call-store-protocol.js';
 

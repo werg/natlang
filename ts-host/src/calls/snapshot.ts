@@ -3,7 +3,7 @@
  * Platform-neutral: the store decides where the bytes go.
  */
 import { hexDigest } from '../native/hash.js';
-import type { ValueRef } from './types.js';
+import type { ValueRef } from '../native/call-records.js';
 
 /** A snapshot ready to store: the reference, and the JSON text when it is complete. */
 export type Snapshot = { ref: ValueRef; text?: string };

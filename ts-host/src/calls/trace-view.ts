@@ -4,7 +4,7 @@
  * are cut at a sensible size unless `full`; `--events` and `--json` stay the raw views.
  */
 import type { CallStore, CallSummary } from './store.js';
-import type { CallRecord } from './types.js';
+import type { CallRecord } from '../native/call-records.js';
 
 type Event = Record<string, unknown>;
 export type TraceViewOptions = { full?: boolean };

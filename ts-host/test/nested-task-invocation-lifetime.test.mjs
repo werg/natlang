@@ -3,7 +3,7 @@ import test from 'node:test';
 import * as core from '../dist/index.js';
 import {workerdPlatform} from '../dist/core/workerd.js';
 import {currentFrame,runInFrame} from '../dist/runtime/context.js';
-import {DEFAULT_SETTINGS} from '../dist/calls/types.js';
+import {DEFAULT_SETTINGS} from '../dist/native/call-records.js';
 import {NodeNativeRuntime} from '../dist/node-runtime.js';
 const nl='---\nargs: {value: number}\nreturns: number\n---\nRead the actual own service.';
 function store(){const records=new Map();return{records,settings:()=>({...DEFAULT_SETTINGS,specialization:'off'}),record:r=>records.set(r.call_id,r),version:()=>0,currentCompilation:()=>undefined,caseServed(){},enqueue(){}};}

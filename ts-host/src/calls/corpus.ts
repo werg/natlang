@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { caseServices, caseSources } from './compilations.js';
 import type { CallStore } from './store.js';
-import type { CallRecord } from './types.js';
+import type { CallRecord } from '../native/call-records.js';
 
 export type CorpusSummary = { cases: number; declines: number; findings: number; calls: number; files: string[] };
 

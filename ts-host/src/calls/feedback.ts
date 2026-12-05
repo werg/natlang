@@ -10,7 +10,7 @@ import { hostname, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { saveExample, type SavedExample } from './examples.js';
 import type { CallStore } from './store.js';
-import type { CallRecord } from './types.js';
+import type { CallRecord } from '../native/call-records.js';
 
 export type Verdict = 'good' | 'bad' | 'fix';
 export type FeedbackOptions = { verdict: Verdict; call: string; expected?: string; group?: string; program?: string; dryRun: boolean;

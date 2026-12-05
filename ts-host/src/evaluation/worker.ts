@@ -5,7 +5,8 @@ import { decisionModelConfig, type ModelDriver, type ModelConfig, type NatlangRu
 import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest } from '../contracts.js';
 import type { DriverCall } from '../runtime/driver.js';
 import type { EvaluationCase, EvaluationResult, FixtureEntryBinding } from './types.js';
-import { UsageGateway, decisionDeclined, decisionUsage, type ModelRole } from './usage.js';
+import { UsageGateway, type ModelRole } from './usage.js';
+import { decisionDeclined, decisionUsage } from '../native/decision.js';
 export type WorkerInput = { moduleURL: string; compiledEntry: string; testCase: EvaluationCase; program: ProgramDescriptor;
   artifact: AdaptationArtifact | null; seed: number; replicate: number; id: string; preflight?: boolean;
   programRoot?: string;
@@ -20,7 +21,7 @@ export type WorkerInput = { moduleURL: string; compiledEntry: string; testCase: 
   decisionModel?: Omit<ModelConfig, 'driver'> & { scoresReplies: boolean; continuesReplies: boolean; images: boolean } };
 export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: UsageGateway,
   signal?: AbortSignal, timeoutMs = 120000, judge?: ModelDriver, decisionModel?: NatlangRuntimeOptions['decisionModel']): Promise<EvaluationResult> {
-  const decision = decisionModel === undefined ? undefined : decisionModelConfig(decisionModel);
+  const decision = decisionModel === undefined ? undefined : decisionModelConfig(decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   return new Promise((resolve, reject) => {
     const lifetime = new AbortController();
