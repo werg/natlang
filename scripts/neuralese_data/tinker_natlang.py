@@ -47,6 +47,98 @@ from score_decision_teacher import (  # noqa: E402
 TINKER_OAI_BASE_URL = 'https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1'
 DEFAULT_MAX_SEQ_LEN = 61440  # Safely below the 65,536-token free-tier context cap.
 _THINK_CLOSE_MARKERS = ('</think>', '<|/think|>', '</thought>')
+RL_THINK_WEIGHT_DEFAULT = 0.20
+
+
+def check_rl_think_weight(value: float) -> float:
+    """Validate ``--rl-think-weight`` in ``[0.0, 1.0]`` (default ``0.20``; ``1.0`` opts out)."""
+    w = float(value)
+    if not math.isfinite(w) or not (0.0 <= w <= 1.0):
+        raise ValueError(f'--rl-think-weight must be a finite float in [0.0, 1.0], got {value!r}')
+    return w
+
+
+def _resolve_think_close_id(tokenizer: Any) -> int | None:
+    """Resolve a single-token ``</think>`` (or equivalent) closing id from ``tokenizer``, if present."""
+    if tokenizer is None:
+        return None
+    special = _encode_special_any(tokenizer, _THINK_CLOSE_MARKERS)
+    if special is not None:
+        return special
+    if hasattr(tokenizer, 'token_to_id'):
+        for marker in _THINK_CLOSE_MARKERS:
+            try:
+                tid = tokenizer.token_to_id(marker)
+            except Exception:
+                tid = None
+            if isinstance(tid, int) and tid >= 0:
+                return int(tid)
+    if hasattr(tokenizer, 'convert_tokens_to_ids'):
+        unk_id = getattr(tokenizer, 'unk_token_id', None)
+        for marker in _THINK_CLOSE_MARKERS:
+            try:
+                tid = tokenizer.convert_tokens_to_ids(marker)
+            except Exception:
+                tid = None
+            if isinstance(tid, int) and tid >= 0 and (unk_id is None or tid != unk_id):
+                return int(tid)
+    return None
+
+
+def _completion_think_mask(
+    completion_ids: Sequence[int],
+    *,
+    prompt_ids: Sequence[int] | None = None,
+    tokenizer: Any | None = None,
+    think_close_id: int | None = None,
+) -> list[bool] | None:
+    """Boolean mask over ``completion_ids``: True on thinking tokens, False on post-think action/answer tokens.
+
+    Supports both explicit ``</think>`` token IDs (matching ``grpo.think_mask``: up to and including the first
+    closing token, or all True when unclosed) and Inkling ``<|content_thinking|>...<|end_message|>`` spans.
+    Returns ``None`` when neither ``think_close_id`` nor a tokenizer with recognizable thinking tokens is supplied.
+    """
+    n = len(completion_ids)
+    if think_close_id is not None:
+        close_int = int(think_close_id)
+        mask = [True] * n
+        for idx, tid in enumerate(completion_ids):
+            if int(tid) == close_int:
+                for j in range(idx + 1, n):
+                    mask[j] = False
+                break
+        return mask
+    if tokenizer is None:
+        return None
+    think_tok = _encode_special_any(tokenizer, ('content_thinking', '<|content_thinking|>'))
+    end_tok = _encode_special_any(tokenizer, ('end_message', '<|end_message|>'))
+    msg_model_tok = _encode_special_any(tokenizer, ('message_model', '<|message_model|>'))
+    if think_tok is not None and end_tok is not None:
+        in_think = False
+        if prompt_ids:
+            for tid in prompt_ids:
+                t_int = int(tid)
+                if t_int == think_tok:
+                    in_think = True
+                elif t_int == end_tok:
+                    in_think = False
+        mask = [False] * n
+        for idx, tid in enumerate(completion_ids):
+            t_int = int(tid)
+            if t_int == think_tok:
+                in_think = True
+                mask[idx] = True
+                if msg_model_tok is not None and idx > 0 and int(completion_ids[idx - 1]) == msg_model_tok:
+                    mask[idx - 1] = True
+            elif in_think:
+                mask[idx] = True
+                if t_int == end_tok:
+                    in_think = False
+        return mask
+    resolved_close = _resolve_think_close_id(tokenizer)
+    if resolved_close is not None:
+        return _completion_think_mask(completion_ids, think_close_id=resolved_close)
+    return None
 
 
 # --------------------------------------------------------------------------- Held Exclusion & Provenance
@@ -462,13 +554,20 @@ def build_grpo_datums(
     score_timed_out_zero: bool = True,
     adv_eps: float = 1e-6,
     loss_fn: str = 'importance_sampling',
+    rl_think_weight: float = RL_THINK_WEIGHT_DEFAULT,
+    tokenizer: Any | None = None,
+    think_close_id: int | None = None,
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, int | float]]:
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
 
     Timed-out and truncated episodes are scored as ``0.0`` by default (never dropped), ensuring runaway reasoning
-    receives negative advantage signal.
+    receives negative advantage signal. When ``tokenizer`` or ``think_close_id`` is provided and
+    ``rl_think_weight < 1.0``, thinking tokens are multiplied by ``rl_think_weight * renorm`` and post-think tokens by
+    ``1.0 * renorm`` (per-episode ``renorm = n_tokens / (w_think * n_think + n_post_think)``) so total episode PG
+    weight stays invariant while boosting action/answer gradient share.
     """
+    w_think = check_rl_think_weight(rl_think_weight)
     if tinker_mod is None:
         import tinker as tinker_mod
 
@@ -484,6 +583,9 @@ def build_grpo_datums(
         'groups_with_spread': 0,
         'datums_built': 0,
         'reward_mean': 0.0,
+        'rl_think_weight': float(w_think),
+        'think_tokens': 0,
+        'post_think_tokens': 0,
     }
 
     for row in rollouts:
@@ -547,14 +649,55 @@ def build_grpo_datums(
         if std_r <= float(adv_eps):
             continue
         stats['groups_with_spread'] = int(stats['groups_with_spread']) + 1
-        for x in items:
+        item_keys = [
+            x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
+            for idx_i, x in enumerate(items)
+        ]
+        item_masks: list[list[bool] | None] = [
+            _completion_think_mask(
+                x['completion_ids'],
+                prompt_ids=x['prompt_ids'],
+                tokenizer=tokenizer,
+                think_close_id=think_close_id,
+            )
+            if (tokenizer is not None or think_close_id is not None)
+            else None
+            for x in items
+        ]
+        ep_think_counts: dict[str, list[int]] = {}
+        for ekey, tmask in zip(item_keys, item_masks):
+            if tmask is None:
+                continue
+            n_t = sum(1 for flag in tmask if flag)
+            n_p = len(tmask) - n_t
+            stats['think_tokens'] = int(stats['think_tokens']) + n_t
+            stats['post_think_tokens'] = int(stats['post_think_tokens']) + n_p
+            bucket = ep_think_counts.setdefault(ekey, [0, 0])
+            bucket[0] += n_t
+            bucket[1] += n_p
+        ep_renorm: dict[str, float] = {}
+        if w_think < 1.0:
+            for ekey, (n_t, n_p) in ep_think_counts.items():
+                n_tok = n_t + n_p
+                eff = w_think * n_t + n_p
+                ep_renorm[ekey] = (n_tok / eff) if (n_tok > 0 and eff > 0.0) else 0.0
+
+        for ekey, x, tmask in zip(item_keys, items, item_masks):
             adv = (x['reward'] - mean_r) / max(std_r, float(adv_eps))
             full_ids = x['prompt_ids'] + x['completion_ids']
             input_ids = full_ids[:-1]
             target_ids = full_ids[1:]
             pad_len = len(x['prompt_ids']) - 1
             logprobs = [0.0] * pad_len + x['sampling_logprobs']
-            advantages = [0.0] * pad_len + [float(adv)] * len(x['completion_ids'])
+            if w_think < 1.0 and tmask is not None and ekey in ep_renorm:
+                renorm = ep_renorm[ekey]
+                comp_adv = [
+                    float(adv) * ((w_think * renorm) if is_t else renorm)
+                    for is_t in tmask
+                ]
+            else:
+                comp_adv = [float(adv)] * len(x['completion_ids'])
+            advantages = [0.0] * pad_len + comp_adv
             lf_inputs: dict[str, Any] = {
                 'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
                 'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(logprobs, dtype=torch.float32)),
@@ -830,6 +973,7 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
 def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
     import tinker
 
+    args.rl_think_weight = check_rl_think_weight(getattr(args, 'rl_think_weight', RL_THINK_WEIGHT_DEFAULT))
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
     excluded = load_held_exclusions(args.held_manifest, allow_unverified=bool(args.allow_unverified_held))
     work = Path(args.work)
@@ -838,16 +982,8 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
     latest_path = work / 'latest.json'
 
     rollouts = list(iter_jsonl_rows(args.rollouts))
-    datums, stats = build_grpo_datums(
-        rollouts,
-        excluded=excluded,
-        max_seq_len=int(args.max_seq_len),
-        score_timed_out_zero=not bool(args.drop_timed_out),
-        loss_fn=str(args.loss_fn),
-        tinker_mod=tinker,
-    )
-    if not datums:
-        summary = {'event': 'tinker_grpo_noop', 'stats': stats}
+    if not rollouts:
+        summary = {'event': 'tinker_grpo_noop', 'stats': {'total_rollouts': 0, 'datums_built': 0}}
         print(json.dumps(summary, sort_keys=True), flush=True)
         return summary
 
@@ -864,6 +1000,22 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
             train_unembed=bool(args.train_unembed),
             user_metadata={'project': 'natlang', 'mode': 'grpo', 'commit': _git_commit()},
         ).result()
+
+    _renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
+    datums, stats = build_grpo_datums(
+        rollouts,
+        excluded=excluded,
+        max_seq_len=int(args.max_seq_len),
+        score_timed_out_zero=not bool(args.drop_timed_out),
+        loss_fn=str(args.loss_fn),
+        rl_think_weight=float(args.rl_think_weight),
+        tokenizer=tokenizer,
+        tinker_mod=tinker,
+    )
+    if not datums:
+        summary = {'event': 'tinker_grpo_noop', 'stats': stats}
+        print(json.dumps(summary, sort_keys=True), flush=True)
+        return summary
 
     step = int(args.start_step)
     bs = max(1, int(args.batch_size))
@@ -886,6 +1038,7 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
             'event': 'tinker_grpo_step',
             'step': step,
             'loss_fn': args.loss_fn,
+            'rl_think_weight': float(args.rl_think_weight),
             'batch_size': len(chunk),
             'metrics': dict(getattr(fb, 'metrics', None) or {}),
         }
@@ -1044,6 +1197,9 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument('--seed', type=int, default=42)
     pg.add_argument('--drop-timed-out', action='store_true', default=False,
                     help='Opt-out of scoring timed-out/truncated episodes as reward=0.0')
+    pg.add_argument('--rl-think-weight', type=float, default=RL_THINK_WEIGHT_DEFAULT,
+                    help='Per-token PG multiplier on thinking tokens with per-episode renormalization '
+                         '(default 0.20, 1.0 opts out; validated in [0.0, 1.0])')
     pg.add_argument('--held-manifest', default=None)
     pg.add_argument('--allow-unverified-held', action='store_true', default=False)
     pg.set_defaults(func=cmd_grpo)

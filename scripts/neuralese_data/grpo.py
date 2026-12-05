@@ -516,7 +516,8 @@ def memetic_rows_held_free(rows, args):
 class Collector:
     """Work-stealing slots over an endless stream of task groups; finished groups are scored and queued for the learner."""
 
-    def __init__(self, args, tasks, work, policy_sha, runtime, first_group=0, cursor=0):
+    def __init__(self, args, tasks, work, policy_sha, runtime, first_group=0, cursor=0,
+                 priority_tasks=None, priority_cursor=0):
         self.args, self.tasks, self.work, self.policy_sha, self.runtime = args, tasks, work, policy_sha, runtime
         self.actor_endpoints = parse_actor_specs(getattr(args, 'actor', None),
                                                  getattr(args, 'extra_actor', ()),
@@ -532,6 +533,12 @@ class Collector:
         # actor whose publication failed keeps its last version and its slots idle once it lags past --max-staleness
         self.actor_versions = {}
         self.by_id = {row['id']: row for row in tasks}
+        self.priority_tasks = list(priority_tasks) if priority_tasks else []
+        for row in self.priority_tasks:
+            self.by_id.setdefault(row['id'], row)
+        self.priority_ids = {row['id'] for row in self.priority_tasks}
+        self.priority_pool_share = resolve_priority_pool_share(args, has_priority=bool(self.priority_tasks))
+        self.priority_cursor = int(priority_cursor)
         self.walk = ExploreWalk(tasks, getattr(args, 'explore_wrapper_share', 1.), getattr(args, 'explore_held_weight', 1.),
                                 getattr(args, 'explore_shape_cap', 0.))
         if work is not None:
@@ -853,10 +860,50 @@ class Collector:
             print(json.dumps({'event': 'learnable tasks', 'count': len(ids), 'measured': len(self.measured),
                               'own_measured': len(self.own), 'own_in_band': len(ids & set(self.own))}), flush=True)
 
+    def _priority_eligible(self, task_id):
+        """Whether a priority-pool task is eligible under pass-band filtering: unmeasured (or fewer than
+        ``--pass-min-scored`` scored samples) OR measured with pass rate inside ``--pass-band``."""
+        a = self.args
+        measured = self.own.get(task_id)
+        if measured is None:
+            base = self.base_rates.get(task_id)
+            if base and base.get('scored'):
+                measured = (base['successes'], base['scored'])
+        if measured is None:
+            return True
+        successes, scored = measured
+        min_scored = getattr(a, 'pass_min_scored', 2)
+        if scored < min_scored:
+            return True
+        low, high = getattr(a, 'pass_band', (0.1, 0.9))
+        return low <= successes / scored <= high
+
+    def _pick_priority(self):
+        """Next eligible task from ``self.priority_tasks`` (family-balanced round-robin), skipping measured
+        out-of-band tasks while any unmeasured or in-band priority task exists, cycling cleanly when exhausted."""
+        n = len(self.priority_tasks)
+        start = self.priority_cursor
+        for _ in range(n):
+            row = self.priority_tasks[self.priority_cursor % n]
+            self.priority_cursor += 1
+            if self._priority_eligible(row['id']):
+                self.dynamic['priority_groups_picked'] += 1
+                return row
+        # All priority tasks are measured and outside the pass band: cycle cleanly without stalling.
+        row = self.priority_tasks[start % n]
+        self.priority_cursor = start + 1
+        self.dynamic['priority_groups_picked'] += 1
+        return row
+
     def _pick(self):
-        """A learnable task (``1 - explore`` of groups, cycling a reshuffled list that no program shape takes more than
-        ``--explore-shape-cap`` of any prefix of), else the next unmeasured pool task."""
+        """A priority-pool task (``--priority-pool-share`` of groups, family-balanced round-robin respecting pass-band
+        filtering), else a learnable task (``1 - explore`` of groups, cycling a reshuffled list that no program shape
+        takes more than ``--explore-shape-cap`` of any prefix of), else the next unmeasured pool task."""
         self._learnable()
+        priority_tasks = getattr(self, 'priority_tasks', None)
+        priority_share = float(getattr(self, 'priority_pool_share', 0.0) or 0.0)
+        if priority_tasks and priority_share > 0.0 and self.rng.random() < priority_share:
+            return self._pick_priority()
         if self.learnable_ids and self.rng.random() >= self.args.explore:
             if not self.learnable_order:
                 order = list(self.learnable_ids)
@@ -1875,6 +1922,7 @@ def preflight_registry_inputs(args) -> list[str]:
     paths: list[str] = []
     for item in (
         list(getattr(args, 'pool', None) or ())
+        + list(getattr(args, 'priority_pool', None) or ())
         + list(dict.fromkeys([
             getattr(args, 'held_manifest', None),
             *held_role_paths(),
@@ -1920,6 +1968,8 @@ def registry_run_records(args, work, rollouts_archive, collector, teacher_demos,
     run = data_registry.run_name('grpo', work)
     reads = [('GRPO task pool', list(args.pool), eligible), ('held exclusion', list(dict.fromkeys([args.held_manifest, *held_role_paths(), *args.exclude_manifest])), None),
              ('errata (excluded ids)', errata_files(args), None), ('selection pass rates', [args.pass_rates], None)]
+    if getattr(args, 'priority_pool', None):
+        reads.append(('GRPO priority task pool', list(args.priority_pool), len(getattr(collector, 'priority_tasks', ()))))
     if not args.replay and args.memetic_share > 0:
         reads.append(('memetic tasks', [args.memetic_tasks], None))
     if getattr(collector, 'variants', None) and args.neuralese_variants:
@@ -1939,7 +1989,8 @@ def registry_run_records(args, work, rollouts_archive, collector, teacher_demos,
     inputs = []
     for how, items, amount in reads:
         refs = data_registry.consume([i for i in items if i], run=run, how=how, amount=amount)
-        if how in ('GRPO task pool', 'teacher demonstrations (self-distillation)', 'Neuralese task variants', 'memetic tasks') \
+        if how in ('GRPO task pool', 'GRPO priority task pool', 'teacher demonstrations (self-distillation)',
+                   'Neuralese task variants', 'memetic tasks') \
                 or how.startswith('replay corpus'):
             inputs += [r for r in refs if r.get('id')]
     try:
@@ -4625,6 +4676,33 @@ def save_step_chains(directory, step, chains, scales, keep):
     return round(len(data) / 2**20, 1)
 
 
+RL_THINK_WEIGHT_DEFAULT = 0.20
+RL_THINK_WEIGHT_EXEMPT_ROLES = frozenset({'replay', 'sd_teacher', 'teacher', RRL_ROLE})
+PRIORITY_POOL_SHARE_DEFAULT = 0.25
+
+
+def check_rl_think_weight(value):
+    """Validate ``--rl-think-weight`` in ``[0.0, 1.0]`` (default ``0.20``; ``1.0`` opts out)."""
+    w = float(value)
+    if not math.isfinite(w) or not (0.0 <= w <= 1.0):
+        raise ValueError(f'--rl-think-weight must be a finite float in [0.0, 1.0], got {value!r}')
+    return w
+
+
+def resolve_priority_pool_share(args, *, has_priority=None):
+    """Resolve and validate ``--priority-pool-share`` in ``[0.0, 1.0]`` (default ``0.25`` when any
+    ``--priority-pool`` is supplied, else ``0.0``; ``0.0`` opts out)."""
+    if has_priority is None:
+        has_priority = bool(getattr(args, 'priority_pool', None))
+    raw = getattr(args, 'priority_pool_share', None)
+    if raw is None:
+        return PRIORITY_POOL_SHARE_DEFAULT if has_priority else 0.0
+    share = float(raw)
+    if not math.isfinite(share) or not (0.0 <= share <= 1.0):
+        raise ValueError(f'--priority-pool-share must be a finite float in [0.0, 1.0], got {raw!r}')
+    return share
+
+
 def think_mask(sample, close_id):
     """True for a sampled reply's reasoning tokens: up to and including the first ``</think>`` (all, when it has none)."""
     mask = np.ones(len(sample), dtype=bool)
@@ -4633,6 +4711,113 @@ def think_mask(sample, close_id):
         if len(found):
             mask[found[0] + 1:] = False
     return mask
+
+
+def chain_think_mask(chain, close_id):
+    """Bool numpy array over all target tokens of ``chain``: True on thinking tokens (``think_mask``)."""
+    parts = [think_mask(row['sample'], close_id) for _, _, row in chain['segs']]
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
+
+
+def episode_think_renorms(chains, think_close, rl_think_weight):
+    """Per-episode PG renormalization factors for ``--rl-think-weight``.
+
+    For each student RL episode (chains whose role is not in ``RL_THINK_WEIGHT_EXEMPT_ROLES``), computes
+    ``renorm = n_tokens / (w_think * n_think + 1.0 * n_post_think)`` summed across all chains of that episode so the
+    episode's total PG token weight stays invariant to ``rl_think_weight`` while boosting post-think action/answer
+    gradient share without shrinking overall step size.
+
+    Edge cases:
+      - ``rl_think_weight == 1.0`` or ``think_close is None``: returns ``{}`` (all multipliers 1.0).
+      - Exempt roles (``replay``, ``sd_teacher``, ``teacher``, ``reasoning_rl``): omitted (factor 1.0).
+      - All-think episode with ``w_think > 0``: ``renorm = 1 / w_think`` so every token gets ``w_think * renorm == 1.0``.
+      - All-think episode with ``w_think == 0`` (or zero active tokens): ``renorm = 0.0`` (no div-by-zero / NaN).
+    """
+    w_think = check_rl_think_weight(rl_think_weight)
+    if w_think == 1.0 or think_close is None:
+        return {}
+    counts = {}   # episode -> [active_think, active_post_think]
+    for chain in chains:
+        if (chain.get('role') or 'student') in RL_THINK_WEIGHT_EXEMPT_ROLES:
+            continue
+        ep = chain['episode']
+        bucket = counts.setdefault(ep, [0.0, 0.0])
+        for _, n, row in chain['segs']:
+            n_int = int(n)
+            if n_int <= 0:
+                continue
+            tm = think_mask(row['sample'], think_close)
+            if 'weights' in row:
+                active = np.asarray(row['weights'], dtype=np.float64) > 0.0
+            else:
+                active = np.ones(n_int, dtype=bool)
+            bucket[0] += float(np.sum(active & tm))
+            bucket[1] += float(np.sum(active & ~tm))
+    renorms = {}
+    for ep, (n_think, n_post) in counts.items():
+        n_tok = n_think + n_post
+        eff = w_think * n_think + n_post
+        renorms[ep] = (n_tok / eff) if (n_tok > 0.0 and eff > 0.0) else 0.0
+    return renorms
+
+
+def rl_think_token_multipliers(chain, thinking, think_close, rl_think_weight, renorms):
+    """Per-token PG multiplier tensor matching ``thinking`` (float32 on ``thinking.device``), or ``None`` when no
+    reweighting applies (``rl_think_weight == 1.0``, ``think_close is None``, or exempt role)."""
+    import torch
+    w_think = float(rl_think_weight)
+    if w_think == 1.0 or think_close is None:
+        return None
+    if (chain.get('role') or 'student') in RL_THINK_WEIGHT_EXEMPT_ROLES:
+        return None
+    renorm = float(renorms.get(chain['episode'], 1.0))
+    return torch.where(
+        thinking,
+        torch.full(thinking.shape, w_think * renorm, device=thinking.device, dtype=torch.float32),
+        torch.full(thinking.shape, renorm, device=thinking.device, dtype=torch.float32),
+    )
+
+
+def chain_pg_kl_terms(
+    chain, logp, policy_logp, weight, advantage, token_scale,
+    *, think_close=None, rl_think_weight=1.0, think_renorms=None,
+    ref=None, row_weight=None, kl_beta=0.0, kl_estimator='k2', sums=None,
+):
+    """Compute one chain's policy-gradient + reverse-KL loss and grad-mass telemetry.
+
+    Student RL chains (role not in ``RL_THINK_WEIGHT_EXEMPT_ROLES``) weight thinking tokens by
+    ``rl_think_weight * renorm`` and post-think tokens by ``1.0 * renorm`` so total episode PG weight stays invariant.
+    Reverse-KL (``kl_beta * kl``) stays unweighted (1.0 on all student-sampled tokens) so thinking stays anchored to
+    the reference policy.
+    """
+    import torch
+    thinking = torch.from_numpy(chain_think_mask(chain, think_close)).to(logp.device)
+    with torch.no_grad():
+        think_mult = rl_think_token_multipliers(chain, thinking, think_close, rl_think_weight, think_renorms or {})
+        pg_weight = weight if think_mult is None else (weight * think_mult.to(weight.dtype))
+        mass = token_scale * abs(advantage) * pg_weight * (1 - policy_logp.detach().exp())
+        if sums is not None:
+            sums['mass_think'] += mass[thinking].sum().item()
+            sums['mass_post_think'] += mass[~thinking].sum().item()
+    loss_terms = -(pg_weight * advantage * policy_logp)
+    kl_pull = None
+    # Only apply reverse-KL penalty & KL telemetry to student-sampled tokens: applying k2 KL on
+    # off-policy teacher/replay/JOLT+ tokens (A=0.05 vs kl_beta=0.02) hard-caps novel teacher tokens
+    # at exp(2.5)*p_ref (~12% if p_ref=1%) and corrupts logged KL statistics.
+    # Reverse-KL stays unweighted (1.0 on all student-sampled tokens) regardless of --rl-think-weight
+    # so thinking remains anchored to the reference policy.
+    if ref is not None and chain.get('role') not in ('sd_teacher', 'replay', 'teacher'):
+        kl_mask = torch.from_numpy(student_sampled_targets(chain)).to(logp.device)
+        if row_weight is not None:
+            kl_mask = kl_mask & (row_weight > 0)
+        if bool(kl_mask.any()):
+            d = ref - logp
+            kl = kl_term(d, kl_estimator) * kl_mask.to(logp.dtype)
+            loss_terms = loss_terms + kl_beta * kl
+            if sums is not None:
+                kl_stats(sums, d[kl_mask])
+            kl_pull = (d.detach() if kl_estimator == 'k2' else d.detach().exp() - 1) * kl_mask.to(logp.dtype)
+    return loss_terms.sum() * token_scale, pg_weight, thinking, kl_pull
 
 
 def moment_cosine(parameters, optimizer):
@@ -4777,18 +4962,27 @@ def task_shapes(rows):
 
 
 def load_tasks(args, work=None):
-    """The shuffled train tasks of the pools (first occurrence of an id wins) minus the held set: its tasks, every row of
-    a held ``split_group`` (``held_eval.exclusion_ids``) and every row sharing a ``source_groups`` entry with those.
-    Writes ``WORK/pool.json`` (pool sha256s, counts, sha256 of the eligible ids)."""
+    """The shuffled train tasks of the pools (first occurrence of an id wins, including any ``--priority-pool``) minus
+    the held set: its tasks, every row of a held ``split_group`` (``held_eval.exclusion_ids``) and every row sharing a
+    ``source_groups`` entry with those. Writes ``WORK/pool.json`` (pool sha256s, counts, sha256 of the eligible ids)."""
     import hashlib
     from natlang_neuralese.common.hashing import sha256_file_hex_cached
     from natlang_neuralese.common.jsonio import read_jsonl
     from natlang_neuralese.rl.held_eval import training_exclusion_ids
+    priority_paths = list(getattr(args, 'priority_pool', None) or ())
     rows, seen = [], set()
     for path in args.pool:
         for row in read_jsonl(path):
             if row['id'] not in seen:
                 seen.add(row['id'])
+                rows.append(row)
+    priority_seen = set()
+    for path in priority_paths:
+        for row in read_jsonl(path):
+            rid = row['id']
+            priority_seen.add(rid)
+            if rid not in seen:
+                seen.add(rid)
                 rows.append(row)
     # every held set (held-v3 and every other `held-eval*` registry role: held-v4 and its reservations) and --exclude-manifest
     excluded = set(training_exclusion_ids(rows, args.held_manifest, extra=args.exclude_manifest))
@@ -4814,7 +5008,17 @@ def load_tasks(args, work=None):
     if getattr(args, 'explore_order', 'row') == 'family':
         eligible = family_round_robin(eligible, random.Random(args.seed))
     if work is not None:
+        priority_eligible = [r for r in eligible if r['id'] in priority_seen] if priority_paths else []
         record = {'pools': [{'path': str(p), 'sha256': sha256_file_hex_cached(Path(p))} for p in args.pool],
+                  **({'priority_pools': [{'path': str(p), 'sha256': sha256_file_hex_cached(Path(p))}
+                                         for p in priority_paths],
+                      'priority_pool_share': resolve_priority_pool_share(args, has_priority=bool(priority_paths)),
+                      'priority_union_rows': len(priority_seen),
+                      'priority_eligible': len(priority_eligible),
+                      'priority_eligible_ids_sha256': hashlib.sha256(
+                          '\n'.join(sorted(r['id'] for r in priority_eligible)).encode()).hexdigest(),
+                      'priority_families': len({r.get('family') for r in priority_eligible})}
+                     if priority_paths else {}),
                   'held_manifest': args.held_manifest, 'held_manifest_sha256': sha256_file_hex_cached(Path(args.held_manifest)),
                   'held_sets': [{'path': p, 'sha256': sha256_file_hex_cached(Path(p))}
                                 for p in dict.fromkeys([*held_role_paths(), *args.exclude_manifest])],
@@ -4832,6 +5036,29 @@ def load_tasks(args, work=None):
                                      'generated_tokens': None}}
         (Path(work) / 'pool.json').write_text(json.dumps(record, indent=1) + '\n')
     return eligible, len(excluded)
+
+
+def load_priority_tasks(args, eligible_tasks):
+    """Eligible ``--priority-pool`` rows in family-balanced round-robin order (shuffled with ``args.seed``).
+
+    Draws strictly from ``eligible_tasks`` produced by ``load_tasks(args, work)``, so every priority task has already
+    passed the exact same held-exclusion (``training_exclusion_ids`` + ``source_groups`` closure), split, errata,
+    family-regex and curriculum qualification filters as ``--pool``.
+    """
+    priority_paths = list(getattr(args, 'priority_pool', None) or ())
+    if not priority_paths:
+        return []
+    from natlang_neuralese.common.jsonio import read_jsonl
+    eligible_by_id = {r['id']: r for r in eligible_tasks}
+    rows, seen = [], set()
+    for path in priority_paths:
+        for row in read_jsonl(path):
+            rid = row['id']
+            if rid not in seen and rid in eligible_by_id:
+                seen.add(rid)
+                rows.append(eligible_by_id[rid])
+    random.Random(args.seed).shuffle(rows)
+    return family_round_robin(rows, random.Random(args.seed))
 
 
 def load_variants(args, tasks, work):
@@ -4972,18 +5199,30 @@ def train(args):
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
     log = open(work / 'train.jsonl', 'a')
+    args.rl_think_weight = check_rl_think_weight(getattr(args, 'rl_think_weight', RL_THINK_WEIGHT_DEFAULT))
+    priority_pool_share = resolve_priority_pool_share(args)
     tasks, excluded = load_tasks(args, work)
+    priority_tasks = load_priority_tasks(args, tasks)
     source_sha = args.checkpoint_sha256 or sha256_file_hex_cached(Path(args.checkpoint))
     code = git_pin()
     pin = check_pin(work, code['git_commit'], args.unpinned)
     runtime = REPO / 'ts-host'
     from natlang_neuralese.rl.held_eval import series
     run = {'started': time.time(), 'code': code, 'pin': pin, 'runtime': str(runtime), 'series': series(), 'argv': sys.argv, 'checkpoint': args.checkpoint,
-           'checkpoint_sha256': source_sha, 'pool': args.pool, 'held_manifest': args.held_manifest,
+           'checkpoint_sha256': source_sha, 'pool': args.pool,
+           'priority_pool': list(getattr(args, 'priority_pool', None) or ()),
+           'priority_pool_share': priority_pool_share, 'priority_pool_tasks': len(priority_tasks),
+           'priority_pool_families': len({r.get('family') for r in priority_tasks}),
+           'rl_think_weight': float(args.rl_think_weight),
+           'held_manifest': args.held_manifest,
            'excluded_ids': excluded, 'eligible_tasks': len(tasks), 'args': vars(args)}
     with (work / 'runs.jsonl').open('a') as handle:
         handle.write(json.dumps(run, default=str) + '\n')
-    log_line(log, {'event': 'start', 'code': run['code'], 'eligible_tasks': len(tasks), 'excluded_ids': excluded})
+    log_line(log, {'event': 'start', 'code': run['code'], 'eligible_tasks': len(tasks), 'excluded_ids': excluded,
+                   'rl_think_weight': float(args.rl_think_weight),
+                   'priority_pool_tasks': len(priority_tasks),
+                   'priority_pool_families': len({r.get('family') for r in priority_tasks}),
+                   'priority_pool_share': priority_pool_share})
 
     t0 = time.time()
     actor_ready = {}
@@ -5091,7 +5330,7 @@ def train(args):
                                         row_lr_scale=args.row_lr_scale,
                                         token_override_lr_scale=args.token_override_lr_scale)
 
-    step, cursor, first_group = 0, 0, 0
+    step, cursor, first_group, priority_cursor = 0, 0, 0, 0
     consumed_groups = set()
     if args.resume and (resume_dir / 'learner_manifest.json').exists():
         resumed = load_learner_state(resume_dir, learner, optimizer=optimizer, restore_rng=True,
@@ -5100,6 +5339,7 @@ def train(args):
         step = int(manifest.get('learner_step', 0))
         ledger = manifest.get('rl_rollout_ledger') or {}
         cursor = int(ledger.get('cursor', 0))
+        priority_cursor = int(ledger.get('priority_cursor', 0))
         first_group = int(ledger.get('next_group', 0))
         consumed_groups = set(int(g) for g in (ledger.get('consumed_groups') or ()))
         if reference_active:
@@ -5151,8 +5391,13 @@ def train(args):
     if args.replay:
         collector = ReplayCollector(args, work, first_group=first_group)
     else:
-        collector = Collector(args, tasks, work, source_sha, runtime, first_group=first_group, cursor=cursor)
+        collector = Collector(args, tasks, work, source_sha, runtime, first_group=first_group, cursor=cursor,
+                              priority_tasks=priority_tasks, priority_cursor=priority_cursor)
         collector.variants = load_variants(args, tasks, work)
+    priority_track_ids = set(getattr(collector, 'priority_ids', ()))
+    for orig_id, var_row in getattr(collector, 'variants', {}).items():
+        if orig_id in priority_track_ids:
+            priority_track_ids.add(var_row['id'])
     teacher_demos = None
     sd_teacher_on = args.sd_teacher_weight > 0 and args.sd_teacher_episodes > 0
     reasoning_rl_on = args.reasoning_rl_weight > 0 and args.reasoning_rl_groups > 0 and not args.replay
@@ -5171,7 +5416,8 @@ def train(args):
         from natlang_neuralese.rl.held_eval import exclusion_ids, training_exclusion_ids
         # the held manifest's own closure, plus every held-eval* set's (and reservation's) rows among the pools
         held = set(exclusion_ids(args.held_manifest))
-        held |= training_exclusion_ids([row for path in args.pool for row in read_jsonl(path)], args.held_manifest,
+        all_pool_paths = [*args.pool, *(getattr(args, 'priority_pool', None) or ())]
+        held |= training_exclusion_ids([row for path in all_pool_paths for row in read_jsonl(path)], args.held_manifest,
                                        extra=args.exclude_manifest)
         from transformers import AutoTokenizer
         corpus_tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
@@ -5770,6 +6016,7 @@ def train(args):
         t = time.time()
         stats = collections.Counter()
         chains, decisions, rewards, spread, dropped_stale, staleness, task_rewards = [], [], [], 0, 0, [], []
+        priority_groups, priority_spread = 0, 0
         episode_units = {}   # trained episode -> [sampled tokens, calls, decisions] (loss_scales)
         episode_advantage = {}
         spread_keys = []     # per group with spread: its trained episodes' keys (spread_data)
@@ -5785,6 +6032,9 @@ def train(args):
             prune_group(collector, group, keep=args.keep_rollouts, archive=rollouts_archive, stats=stats)
             if not episodes:
                 continue
+            is_priority = task_id in priority_track_ids
+            if is_priority:
+                priority_groups += 1
             if reasoning_rl is not None:   # JOLT+ teacher successes: their actions are reasoning RL targets
                 reasoning_rl.offer(episodes)
             if args.synthetic_reward:
@@ -5807,6 +6057,8 @@ def train(args):
             if advantages is None:
                 continue
             spread += 1
+            if is_priority:
+                priority_spread += 1
             spread_keys.append([])
             for index, (episode, advantage) in enumerate(zip(episodes, advantages)):
                 if advantage is None:
@@ -5912,6 +6164,7 @@ def train(args):
                           if args.aux_episode_unit_floor else ())
         scales = loss_scales(episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap,
                              floor_keys=aux_floor_keys)
+        think_renorms = episode_think_renorms(chains, think_close, args.rl_think_weight)
         unit_counts = episode_unit_counts(episode_units, args.decision_weight, args.decision_unit_cap)
         step_data = spread_data([sum(unit_counts[k][0] for k in keys) for keys in spread_keys],
                                 args.lr_reference_group_units)
@@ -5932,7 +6185,12 @@ def train(args):
                   'reward_mean': round(sum(rewards) / max(1, len(rewards)), 4), 'sequences': len(chains),
                   'loss_tokens': loss_tokens, 'masked_zero_tokens': masked_zero_tokens,
                   'decisions': len(decisions), 'lowering': dict(stats),
-                  'loss_norm': args.loss_norm, 'decision_weight': args.decision_weight, 'episodes_trained': episodes_trained,
+                  'loss_norm': args.loss_norm, 'decision_weight': args.decision_weight,
+                  'rl_think_weight': float(args.rl_think_weight),
+                  'episodes_trained': episodes_trained,
+                  **({'priority_groups': priority_groups, 'priority_groups_with_spread': priority_spread,
+                      'priority_pool_share': getattr(collector, 'priority_pool_share', 0.0)}
+                     if priority_track_ids else {}),
                   'rollouts_archive_free_gib': round(shutil.disk_usage(rollouts_archive).free / 2**30, 1)
                   if rollouts_archive is not None and rollouts_archive.exists() else None,
                   'actor_version': versions_live['actor'], 'imported_state_mb': round(imported_state_mb, 1),
@@ -6180,34 +6438,22 @@ def train(args):
                             if bad is not None:
                                 weight = weight.masked_fill(bad.to(weight.device), 0.)
                                 sums['second_close_masked'] += int(bad.sum())
-                        mass = token_scale * abs(advantage) * weight * (1 - policy_logp.detach().exp())
-                        thinking = torch.from_numpy(np.concatenate([think_mask(row['sample'], think_close)
-                                                                    for _, _, row in chain['segs']])).cuda()
-                        sums['mass_think'] += mass[thinking].sum().item()
-                        sums['mass_post_think'] += mass[~thinking].sum().item()
                         sums['tail_masked'] += int(tail.sum())
-                        if p_close_rows is not None:
+                    chain_loss, pg_weight, thinking, kl_pull = chain_pg_kl_terms(
+                        chain, logp, policy_logp, weight, advantage, token_scale,
+                        think_close=think_close, rl_think_weight=args.rl_think_weight, think_renorms=think_renorms,
+                        ref=ref, row_weight=row_weight, kl_beta=args.kl_beta, kl_estimator=args.kl_estimator,
+                        sums=sums,
+                    )
+                    if p_close_rows is not None:
+                        with torch.no_grad():
                             chain_targets, chain_p_close = targets.split(counts)[k], p_close_rows.split(counts)[k]
                             sums['close_push:' + (chain.get('role') or 'student')] += close_push(
-                                token_scale * advantage * weight, chain_targets, chain_p_close, think_close, thinking)
-                    loss_terms = -(weight * advantage * policy_logp)
-                    # Only apply reverse-KL penalty & KL telemetry to student-sampled tokens: applying k2 KL on
-                    # off-policy teacher/replay/JOLT+ tokens (A=0.05 vs kl_beta=0.02) hard-caps novel teacher tokens
-                    # at exp(2.5)*p_ref (~12% if p_ref=1%) and corrupts logged KL statistics.
-                    if ref is not None and chain.get('role') not in ('sd_teacher', 'replay', 'teacher'):
-                        kl_mask = torch.from_numpy(student_sampled_targets(chain)).to(logp.device)
-                        if row_weight is not None:
-                            kl_mask = kl_mask & (row_weight > 0)
-                        if bool(kl_mask.any()):
-                            d = ref - logp
-                            kl = kl_term(d, args.kl_estimator) * kl_mask.to(logp.dtype)
-                            loss_terms = loss_terms + args.kl_beta * kl
-                            kl_stats(sums, d[kl_mask])
-                            if p_close_rows is not None:
-                                pull = (d.detach() if args.kl_estimator == 'k2' else d.detach().exp() - 1) * kl_mask.to(logp.dtype)
-                                sums['close_push:kl'] += close_push(token_scale * args.kl_beta * pull, chain_targets,
+                                token_scale * advantage * pg_weight, chain_targets, chain_p_close, think_close, thinking)
+                            if kl_pull is not None:
+                                sums['close_push:kl'] += close_push(token_scale * args.kl_beta * kl_pull, chain_targets,
                                                                     chain_p_close, think_close, thinking)
-                    loss = loss + loss_terms.sum() * token_scale
+                    loss = loss + chain_loss
                     twin = twin_rows(chain, logp.device) if chain.get('role') == RRL_ROLE else None
                     if twin is not None:
                         t_ids, t_logp, t_scale = twin
@@ -6453,7 +6699,9 @@ def train(args):
                                   'marker_lr_scale': float(args.row_lr_scale),
                                   'token_override_lr_scale': float(args.token_override_lr_scale)},
                 batch_cursor={'step': step, 'cursor': collector.cursor, 'next_group': collector.next_group},
-                rl_rollout_ledger={'cursor': collector.cursor, 'next_group': collector.next_group,
+                rl_rollout_ledger={'cursor': collector.cursor,
+                                   'priority_cursor': getattr(collector, 'priority_cursor', 0),
+                                   'next_group': collector.next_group,
                                    'consumed_groups': sorted(consumed_groups),
                                    'actor_version': versions_live['actor']},
                 ref_bundles=ref_bundles, ref_rows=ref_rows,
@@ -6576,6 +6824,12 @@ def build_parser():
                    'read their imported Neuralese state from it')
     t.add_argument('--actor-export', help="the actor's HF export dir (layout and frozen tables; default WORK/actor/sglang-hf)")
     t.add_argument('--pool', action='append', help='task pool cases.jsonl (repeatable; default: the registry role grpo-pool)')
+    t.add_argument('--priority-pool', action='append', default=[],
+                   help='priority task pool cases.jsonl (repeatable; sampled at --priority-pool-share in family-balanced '
+                        'round-robin order through the exact same held-exclusion and qualification filters as --pool)')
+    t.add_argument('--priority-pool-share', type=float, default=None,
+                   help='share of non-memetic groups drawn from --priority-pool (default 0.25 when any --priority-pool '
+                        'is supplied, 0.0 opts out; validated in [0.0, 1.0])')
     t.add_argument('--held-manifest', help='held-out manifest (default: the registry role held-eval, held-v3)')
     t.add_argument('--exclude-manifest', action='append', default=[], help='more held manifests to exclude')
     t.add_argument('--task-ids', help='JSON list: train only on these pool ids (smoke)')
@@ -6905,6 +7159,12 @@ def build_parser():
     t.add_argument('--weight-decay', type=float, default=0.)
     t.add_argument('--clip', type=float, default=1.0)
     t.add_argument('--kl-beta', type=float, default=0.02)
+    t.add_argument('--rl-think-weight', type=float, default=RL_THINK_WEIGHT_DEFAULT,
+                   help='per-token policy-gradient multiplier on <think>...</think> tokens in student RL chains '
+                        '(default 0.20, 1.0 opts out; validated in [0.0, 1.0]). Per-episode renormalization keeps total '
+                        'episode PG weight invariant while boosting post-think action/answer gradient share; reverse-KL '
+                        'remains unweighted (1.0) on all student-sampled tokens and replay/sd_teacher/teacher/rrl '
+                        'chains are unaffected')
     t.add_argument('--kl-estimator', choices=('k2', 'k3'), default='k2',
                    help='KL penalty as a loss: k2 = d^2/2 (gradient linear in d = logp_ref - logp), k3 = e^d - d - 1 '
                         '(unbounded gradient on rare tail tokens; grpo-v2-run1 step 7). The logged kl_mean is k3 either way')
@@ -7067,6 +7327,8 @@ def main():
         from natlang_neuralese.common.host_heap import bound_host_heap
         bound_host_heap()      # collector slot threads + learner: the arenas never keep their peaks (common/host_heap.py)
         args.top_p = check_top_p(args.top_p)
+        args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
+        args.priority_pool_share = resolve_priority_pool_share(args)
         from natlang_neuralese.common.cuda_context import ensure_context
         ensure_context()   # GB10: a context can fail to create under host-memory fragmentation; retried
         args.pool = args.pool or default_pools()

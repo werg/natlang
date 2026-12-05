@@ -244,10 +244,12 @@ def data_closure(collect_argv, cache=None, pin=None):
                                                          if n.startswith('held-eval')})]
     role_paths = {name: role_files(reg, name) for name in roles}
     pools = options(collect_argv, '--pool') or role_paths['grpo-pool']
+    priority_pools = options(collect_argv, '--priority-pool')
     memetic = option(collect_argv, '--memetic-tasks') or next(iter(role_paths['grpo-memetic-tasks']), None)
     for name in roles:
         paths.update(role_paths[name])
     paths.update(pools)
+    paths.update(priority_pools)
     held = option(collect_argv, '--held-manifest') or grpo.default_held()
     for manifest in [held, *role_paths.get('held-eval', ()), *[p for n in roles if n.startswith('held-eval')
                                                                 for p in role_paths[n]]]:
@@ -283,7 +285,7 @@ def data_closure(collect_argv, cache=None, pin=None):
     for name in ('NATLANG_RL_TASK_ASSETS',):
         if os.environ.get(name):
             paths.add(os.environ[name])
-    texts = [p for p in [*pools, memetic, variants] if p]
+    texts = [p for p in [*pools, *priority_pools, memetic, variants] if p]
     paths.update(scan_paths(texts, cache))
     return sorted(str(p) for p in paths if p and mirrored(p) and os.path.lexists(p))
 

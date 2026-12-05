@@ -69,11 +69,13 @@ from score_decision_teacher import (  # noqa: E402
 )
 from tinker_natlang import (  # noqa: E402
     DEFAULT_MAX_SEQ_LEN,
+    RL_THINK_WEIGHT_DEFAULT,
     TINKER_OAI_BASE_URL,
     _git_commit,
     _normalize_message_for_renderer,
     _publish_recovery_pointer,
     build_grpo_datums,
+    check_rl_think_weight,
     iter_jsonl_rows,
     load_held_exclusions,
     row_is_held,
@@ -2292,6 +2294,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--held-manifest', default=None)
     p.add_argument('--loss-fn', default='importance_sampling',
                    choices=('importance_sampling', 'gspo', 'ppo', 'cispo', 'stable_reinforce'))
+    p.add_argument('--rl-think-weight', type=float, default=RL_THINK_WEIGHT_DEFAULT,
+                   help='Per-token PG multiplier on thinking tokens with per-episode renormalization '
+                        '(default 0.20, 1.0 opts out; validated in [0.0, 1.0])')
     p.add_argument('--lora-rank', type=int, default=64)
     p.add_argument('--lr', type=float, default=1e-5)
     p.add_argument('--grad-clip-norm', type=float, default=1.0)
@@ -2400,6 +2405,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--idiomatic-bonus must be >= 0')
     if float(args.budget_exhaustion_penalty) < 0.0:
         p.error('--budget-exhaustion-penalty must be >= 0')
+    try:
+        args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
+    except ValueError as exc:
+        p.error(str(exc))
     # Validate --rubric-mix and mutually exclusive native-state flags eagerly at parse time.
     parsed_mix = parse_rubric_mix(args.rubric_mix)
     if args.memetic_llama_model and args.memetic_student_checkpoint:
@@ -2713,6 +2722,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 max_seq_len=DEFAULT_MAX_SEQ_LEN,
                 score_timed_out_zero=True,
                 loss_fn=str(args.loss_fn),
+                rl_think_weight=float(args.rl_think_weight),
+                tokenizer=tokenizer,
                 tinker_mod=tinker,
             )
 
@@ -2752,6 +2763,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'step': step,
                 'updated': updated,
                 'loss_fn': args.loss_fn,
+                'rl_think_weight': float(args.rl_think_weight),
                 'episodes': len(all_eps),
                 'passed': pass_cnt,
                 'pass_rate': round(pass_cnt / n_eps, 4),
