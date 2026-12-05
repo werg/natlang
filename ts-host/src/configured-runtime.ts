@@ -26,8 +26,9 @@ import { createResolvedModelSession, type ManagedModelSession } from './model/lo
 import { defaultNativePython, ensureNativeServer, findNativeCheckpoint, newerNativeCheckpoint, pinNativeCheckpoint,
   type NativeModelSettings } from './model/native-managed.js';
 import { defaultNatlangConfigDirectory } from './package/store.js';
-import type { InvocationTrace, ModelDriver, NatlangRuntime, NatlangRuntimeOptions, TraceSink } from './runtime/runtime.js';
+import type { InvocationTrace, ModelConfig, ModelDriver, NatlangRuntime, NatlangRuntimeOptions, TraceSink } from './runtime/runtime.js';
 import { createNatlangRuntime } from './runtime/node.js';
+import { decisionModelConfig } from './runtime/runtime.js';
 import { llamaServesRelease, tunedServing, type TunedServing } from './tuned-serving.js';
 import type { CallStore } from './calls/store.js';
 import { machineStoreRoot, openMachineStore } from './machine-store.js';
@@ -40,6 +41,8 @@ import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime
 export type NatlangRuntimeConfiguration = {
   /** Model selection: a profile name, or a Pi provider / model override (as `--profile`, `--provider`, `--model`). */
   profile?: string; provider?: string; model?: string;
+  /** A separately configured decision profile; false selects only the executor's own scorer. */
+  decisionModel?: string | false;
   /** Optional live Mode-P T3 compile-site endpoint (`--compile-site-url` or `NATLANG_COMPILE_SITE_URL`); auto-discovered on compile-capable model servers (`NATLANG_COMPILE_SITE=0` opts out). */
   compileSiteUrl?: string;
   compileSiteScopes?: readonly string[];
@@ -69,7 +72,7 @@ export type NatlangRuntimeConfiguration = {
   /** One-line notices (tuned binding, newer checkpoints, escalations, server starts). Default: stderr. */
   log?: NodeJS.WritableStream;
   /** Further runtime options (services, trace, programRoot, refinements, ...). */
-  runtime?: Omit<NatlangRuntimeOptions, 'model' | 'models' | 'tiers' | 'weights' | 'neuralese' | 'seed' | 'executorIdentity'
+  runtime?: Omit<NatlangRuntimeOptions, 'model' | 'models' | 'decisionModel' | 'tiers' | 'weights' | 'neuralese' | 'seed' | 'executorIdentity'
     | 'program' | 'adaptation'>;
 };
 
@@ -144,7 +147,8 @@ export async function bindTunedModel(selected: LoadedModelConfiguration, program
   const step = pin.step ?? found.step;
   const profile: ModelProfile = { ...(native ? selected.profile : {}), native: { ...defaultNativePython(environment), ...settings,
     checkpoint: pin.checkpoint, sha256, sourceSha256: sha256, ...(step !== undefined ? { step } : {}), ...(pin.actorView ? { actorView: pin.actorView } : {}) },
-    ...(selected.profile.escalate ? { escalate: selected.profile.escalate } : {}) };
+    ...(selected.profile.escalate ? { escalate: selected.profile.escalate } : {}),
+    ...(selected.profile.decisionModel ? { decisionModel: selected.profile.decisionModel } : {}) };
   const current = native?.step !== undefined && step !== undefined && native.step > step
     ? `; ${selected.name} is at step ${native.step}: natlang tune ${programRoot} retunes on it` : '';
   log.write(`natlang: ${program} runs its tuned release ${release.manifest.digest.slice(0, 12)} on the checkpoint it was tuned on ` +
@@ -159,7 +163,40 @@ export async function runtimeModel(choice: ResolvedModelChoice, driver: ModelDri
   // Guided generation is on wherever the backend applies it, unless the profile's runtime settings say otherwise.
   const guidance = settings.guidance ?? (supportsGuidance(driver) || undefined);
   return { ...(neuralese ? { neuralese } : {}), model: { ...settings, ...(guidance !== undefined ? { guidance } : {}),
-    promptRendering: choice.promptRendering ?? 'full', driver }, ...(seed ? { seed } : {}) };
+    promptRendering: choice.promptRendering ?? 'full', ...(choice.decisionProtocol === 'systemone' ? { decisionSamples: 0 } : {}), driver }, ...(seed ? { seed } : {}) };
+}
+
+type DecisionConfiguration = Pick<NatlangRuntimeConfiguration, 'decisionModel' | 'environment' | 'log' | 'ensureRuntime' | 'ensureModel' | 'decisionHead'>;
+
+function decisionProfileName(selected: LoadedModelConfiguration, configuration: DecisionConfiguration): string | undefined {
+  if (configuration.decisionModel === false) return undefined;
+  const name = configuration.decisionModel ?? (configuration.environment ?? process.env).NATLANG_DECISION_MODEL ?? selected.profile.decisionModel;
+  if (name !== undefined && (typeof name !== 'string' || !name.trim())) throw new Error('decisionModel must name an existing model profile');
+  return name?.trim();
+}
+
+/** Resolve and own only the independent decision profile, with its own settings and decision-head lifecycle. */
+export async function configuredDecisionModel(selected: LoadedModelConfiguration, configuration: DecisionConfiguration = {}): Promise<{
+  model: ModelConfig; prepare(): Promise<void>; close(): Promise<void>;
+} | undefined> {
+  const name = decisionProfileName(selected, configuration);
+  if (!name) return undefined;
+  const config = existsSync(selected.configPath) ? JSON.parse(readFileSync(selected.configPath, 'utf8')) as ConfigFile : {};
+  if (!config.profiles || !Object.hasOwn(config.profiles, name))
+    throw new Error(`decision-model-required: decisionModel profile ${JSON.stringify(name)} is not explicitly configured`);
+  const environment: NodeJS.ProcessEnv = { ...(configuration.environment ?? process.env), NATLANG_COMPILE_SITE: '0' };
+  // Process-level selection chooses the executor. A named CPU or remote decision profile retains its own model.
+  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
+    'NATLANG_MODEL_PATH', 'NATLANG_TEMPLATE', 'NATLANG_DECISION_REPLY']) delete environment[key];
+  const resolved = await natlangRuntime({ ...configuration, profile: name, decisionModel: false, weights: false,
+    escalate: false, environment, runtime: { calls: false } });
+  const selectedModel = resolved.runtime.options.model;
+  if (!selectedModel) { await resolved.close(); throw new Error('decision-model-required: the decision profile has no model'); }
+  try {
+    const model = decisionModelConfig(selectedModel);
+    return { model: { ...model, id: (typeof selectedModel === 'function' ? undefined : selectedModel.id) ?? resolved.executorIdentity.id,
+      identity: resolved.executorIdentity }, prepare: resolved.prepare, close: resolved.close };
+  } catch (error) { await resolved.close(); throw error; }
 }
 
 /** Load only explicitly named profiles, following their bounded, cycle-free handoff chain. */
@@ -226,6 +263,10 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   const selection = await bindTunedModel(selectModel({ ...configuration, environment, log }), weights ? root : undefined,
     { explicit, environment, log });
   const { choice } = selection;
+  const separateDecision = !!decisionProfileName(selection, configuration);
+  const decisionHeadApplies = !separateDecision && choice.decisionProtocol !== 'systemone';
+  if (choice.decisionProtocol === 'systemone' && (configuration.decisionHead || environment.NATLANG_DECISION_HEAD_PATH || environment.NATLANG_DECISION_HEAD_URL))
+    throw new Error('decisionProtocol systemone cannot use a language-model decision head or calibration');
   const executorIdentity = executorIdentityForChoice(choice);
   const release = weights && root ? currentRelease(root) : undefined;
   let program = configuration.program;
@@ -254,7 +295,7 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   };
   const explicitDecisionSource = configuration.decisionHead?.trim() || environment.NATLANG_DECISION_HEAD_URL?.trim() || environment.NATLANG_DECISION_HEAD_PATH?.trim();
   let resolvedDecisionHead: ResolvedDecisionHead | undefined;
-  if (explicitDecisionSource && !/^https?:\/\//i.test(explicitDecisionSource)) {
+  if (decisionHeadApplies && explicitDecisionSource && !/^https?:\/\//i.test(explicitDecisionSource)) {
     resolvedDecisionHead = await resolveDecisionHeadFromEnv(environment, {
       source: explicitDecisionSource,
       loadLocalFile: loadLocalDecisionHead,
@@ -278,13 +319,15 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   try {
     const driver = sessionDriver(session);
     const student = await runtimeModel(choice, driver);
+    const decision = await configuredDecisionModel(selection, configuration);
+    if (decision) closers.push(decision.close);
     const escalateTo = configuration.escalate === false ? undefined : configuration.escalate ?? selection.profile.escalate;
     const escalating = await escalation(escalateTo === 'none' ? undefined : escalateTo, selection, student.model, configuration, log);
     if (escalating) closers.push(escalating.close);
     const adaptation = configuration.adaptation && program ? bindAdaptation(configuration.adaptation, program, executorIdentity) : null;
     // An explicit environment chooses the call store too (NATLANG_CALL_STORE), not this process's.
     const calls = configuration.runtime?.calls !== undefined || !configuration.environment ? undefined : machineStoreRoot(environment);
-    if (!resolvedDecisionHead) {
+    if (decisionHeadApplies && !resolvedDecisionHead) {
       resolvedDecisionHead = await resolveDecisionHeadFromEnv(environment, {
         ...(configuration.decisionHead ? { source: configuration.decisionHead } : {}),
         ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
@@ -314,13 +357,13 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     }
     const compiler = resolvedJit ? { ...configuration.runtime?.compiler, jit: resolvedJit } : configuration.runtime?.compiler;
     const runtime = createNatlangRuntime({ ...(calls !== undefined ? { calls: calls === null ? false as const : openMachineStore(calls, environment) } : {}),
-      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...student, ...(program ? { program } : {}), adaptation, executorIdentity,
+      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...student, ...(decision ? { decisionModel: decision.model } : {}), ...(program ? { program } : {}), adaptation, executorIdentity,
       ...(root ? { programRoot: configuration.runtime?.programRoot ?? root } : {}),
       ...traceSinks(configuration.runtime?.trace, escalating?.notice), ...escalating?.options,
       ...(tuned.weights ? { weights: tuned.weights } : {}) });
     let closed = false;
     return { runtime, driver, selection, executorIdentity, ...(program ? { program } : {}), adaptation, tuned,
-      prepare: async () => { await session.prepare(); }, modelStatus: () => session.status(),
+      prepare: async () => { await session.prepare(); await decision?.prepare(); }, modelStatus: () => session.status(),
       close: async () => {
         if (closed) return;
         closed = true;

@@ -65,9 +65,10 @@ export type { VirtualProject, VirtualProjectProduct, VirtualProjectProductOption
 
 export * from './adaptation/index.js';
 // A runtime configured like `natlang run`: profile, tuned release on its own checkpoint, managed servers, escalation.
-export { natlangRuntime, selectModel, bindTunedModel, type NatlangRuntimeConfiguration,
+export { natlangRuntime, selectModel, bindTunedModel, configuredDecisionModel, type NatlangRuntimeConfiguration,
   type ConfiguredNatlangRuntime } from './configured-runtime.js';
 export { sessionDriver } from './model/driver.js';
+export { systemOneDecisionScorer, type SystemOneDecisionOptions } from './model/system-one.js';
 export { storeRelease, readRelease, readActive, activateRelease, rollbackRelease, currentManifest, currentRelease, tuneStatus, activeWeights,
   tuneDirectory, tuneJobLock, ACTIVE_SCHEMA, type ActiveRecord, type TuneStatus } from './adaptation/weights/release.js';
 

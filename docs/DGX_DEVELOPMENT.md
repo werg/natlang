@@ -1,46 +1,82 @@
 # DGX development checkout and pipeline data
 
-The checkout is `/home/werg/natlang` on `ssh dgx`, matching the home machine's
-repository path. Source is updated through Git fast-forwards, independently of
-data replication. The initial setup updated the user's clean clone; subsequent
-code synchronization must preserve development edits on either machine.
+A DGX development checkout can live at any path. Use the deployment's configured
+SSH destination, storage roots and model profiles; see [local configuration](LOCAL_CONFIGURATION.md).
+Source is updated through Git independently of data replication. Preserve existing
+development edits and follow the shared-checkout rules in [AGENTS.md](../AGENTS.md).
 
-## Environment
+## Current setup
 
-- Node 24.0.1 ARM64 lives in `~/.local/share/natlang-dev/`, with commands in
-  `~/.local/bin`. It is separate from sealed generation runtimes. Other development machines put an official
-  Node 24 build in the same place (tick: `node-v24.22.1-linux-x64`, checksum from nodejs.org's SHASUMS256.txt):
-  `scripts/check-main.sh` and `scripts/pin_checkout.py` use the newest `node-v24*` there before PATH's node.
-  Distribution packages such as Ubuntu's `nodejs` (+dfsg) cannot load TypeScript source, which tests for skill
-  objectives and design-brief codebases import; `check-main.sh` refuses such a Node with that reason.
-- `ripgrep` 14.1.0 ARM64 is installed in user tooling without replacing system packages.
-- Pinned npm dependencies are installed with the workspace lockfile; Node and
-  browser outputs are built. Python checkout tools use `~/natlang/.venv`.
-- `~/.local/bin/natlang` points to this checkout's wrapper. `uv` is installed in
-  the Python environment at version 0.9.26.
-- The `dgx-qwen` profile uses the existing NVFP4 Qwen server on port 8082. It is
-  externally owned; development commands do not launch another GPU server.
+Connect through the SSH destination configured for your deployment, then discover
+the checkout from any directory inside it:
 
 ```bash
-ssh dgx
-cd ~/natlang
-export PATH="$HOME/.local/bin:$PATH"
-natlang doctor --json
-npm run build
-source .venv/bin/activate
+natlang_checkout="$(git rev-parse --show-toplevel)"
+cd "$natlang_checkout"
 ```
 
-The Python distribution is dependency metadata for checkout scripts. Explicit
-empty package discovery prevents setuptools from treating source datasets,
-`runs`, and project plans as importable Python packages.
+Follow [development setup](../DEV_SETUP.md) for a compatible official Node build,
+lockfile dependencies and the checkout's Python environment. Select the interpreter
+with `NATLANG_PYTHON` where needed. Keep development tools separate from sealed
+research runtimes; archived x64 binaries cannot run on an ARM DGX host.
 
-## Uncommitted development work
+Model endpoints and credentials belong in local model profiles. Reuse an existing
+externally owned service when configured; a development command must not launch
+another GPU server merely because an old example named a particular profile.
+For ordinary programs, configure both the executor and real decision scorer as
+shown in [model setup](../NATIVE_PACKAGES.md#a-separate-decision-model).
+
+On a DGX shared with training or serving, **every build, test and probe, including
+CPU-only checks and model diagnostics, runs through `scripts/memory_ledger.py`**.
+Use a fresh unit name, a measured memory budget and the appropriate priority; keep
+the configured reserve. Pass the checkout, `PATH`, interpreter and any custom
+machine-profile path explicitly because ledger units do not inherit the launching
+shell's environment. Wait for completion and read the unit's logs before reporting
+success. [Shared training hosts](../DEV_SETUP.md#shared-training-hosts) gives the
+submission example. Unified-memory GB10 hosts retain the 15 GiB default reserve;
+see [memory policy](LOCAL_CONFIGURATION.md#memory-policy).
+
+Before operating training data or research services, read
+[research operations](RESEARCH_OPERATIONS.md) and the active deployment's launch
+record, registry and service inventory. Resolve model/data roots through
+`natlang_neuralese.common.paths`; do not infer them from this document's historical
+paths. The Python distribution supplies dependency metadata for checkout scripts;
+empty package discovery keeps datasets, `runs` and plans out of Python packaging.
+
+## Container paths
+
+Mount the discovered checkout into the container and make every resolved data-link
+target available at the same absolute path inside it. For example, after setting
+`natlang_data_root` to the actual mirror root from local configuration, prepare these
+Bash arguments and pass `"${natlang_mount_args[@]}"` to the deployment's container command:
+
+```bash
+natlang_mount_args=(
+  --mount "type=bind,src=$natlang_checkout,dst=/work"
+  --mount "type=bind,src=$natlang_data_root,dst=$natlang_data_root,readonly"
+)
+```
+
+Mount a dedicated output directory separately with write access, preserve source
+read-only mounts, and rebuild architecture-dependent environments on ARM. Submit
+the container through the memory ledger with `--container NAME`, and use the same
+`NAME` for the container's `--name`. A relative converter link inside the checkout
+remains valid when that checkout is mounted at `/work`.
+
+## Historical replication record: 2026-10-03
+
+The rest of this document records that deployment, including its original sync
+service names, storage layout, artifact hashes and receipt paths. These are
+provenance references, not current prerequisites or a statement that those services
+are still enabled. Verify the active deployment before reusing a recipe.
+
+### Uncommitted development work
 
 The initial Git fast-forward carries the committed runtime, adapters, builders,
-training tools, launchers, and documentation. Current uncommitted adapter fixes,
+training tools, launchers, and documentation. The recorded uncommitted adapter fixes,
 prototypes, and the pending handoff controller are also preserved, with exact
 file hashes and a patch, at
-`/home/werg/natlang/.development-source-snapshots/working-source-20261003/`. They are review snapshots,
+`.development-source-snapshots/working-source-20261003/`. They are review snapshots,
 not changes automatically applied over DGX development edits or approved
 production runtime changes. Their source manifest records the base commit.
 
@@ -50,15 +86,15 @@ The sparse llama.cpp conversion source is also available through
 adds LFM3; see `training/neuralese/llama-cpp-fork.json`). Its source lives in
 `.development-source-snapshots/llama.cpp-85a2e716/`, with a replication receipt;
 Git metadata was omitted. This supplies HF/GGUF and LoRA conversion tools without
-copying the home machine's x64 inference binaries. Local Bonsai serving remains
-stopped as requested.
+copying the coordinator's x64 inference binaries. The record noted that local
+Bonsai serving was stopped.
 
 The fork is published privately at https://github.com/werg/llama.cpp-neuralese.
 Its default branch `neuralese` carries all fork work merged with current upstream
 (record: `published` in the pin file). `NATLANG_FORK.md` there describes
 the additions and the CPU/CUDA builds for other machines.
 
-## Replicated pipeline
+### Replicated pipeline
 
 Large untracked branches within `data/`, `runs/` and source-dataset directories
 are linked into `/mnt/external/natlang-development-data`. Git-tracked parent
@@ -73,37 +109,27 @@ audits, rendered training data, and sealed runtime evidence. A copied candidate
 or rejected trajectory remains a candidate or rejection; existence in the
 checkout does not grant training admission.
 
-Full run runtime dependencies/toolchains are retained for provenance. Archived
-x64 binaries are not ARM execution entrypoints. The live DGX generation runtime
-remains the separately sealed ARM runtime under `~/natlang-remote`; development
-uses the ARM checkout dependencies.
+Full run runtime dependencies/toolchains were retained for provenance. Archived
+x64 binaries are not ARM execution entrypoints. This deployment used a separately
+sealed ARM generation runtime under `~/natlang-remote`; development used the ARM
+checkout dependencies.
 
-Base-model downloads in the home machine's `models/` and unrelated Python
-environments are omitted. Model revisions remain pinned in the pipeline plans;
-use the existing DGX external model store when running model-dependent tools.
+Base-model downloads in the coordinator's `models/` and unrelated Python
+environments were omitted. Model revisions were pinned in the pipeline plans;
+model-dependent tools used the deployment's external model store.
 Credentials, coordination locks and temporary files are excluded. Public source
 `yarn.lock` dependency files and the Git-tracked deno-std dotenv test fixture
 are explicit reviewed filter exceptions; they are reproducibility inputs. Historical source and
 review records needed for replacement lineage are retained.
 
-## Container paths
+### Synchronization and ownership
 
-The checkout data links point to the external mirror. For development containers,
-mount that mirror at its same absolute path as well as mounting the checkout:
-`-v /home/werg/natlang:/work`
-`-v /mnt/external/natlang-development-data:/mnt/external/natlang-development-data:ro`.
-Mount the dedicated development output directory separately with write access
-when generating from a container. Rebuild architecture-dependent environments
-on ARM. The llama.cpp converter link uses a relative path within the checkout,
-so it remains valid under `/work`.
+This deployment installed the definitions from `scripts/systemd/` into the
+coordinator's `~/.config/systemd/user/`. Its reviewed sync plan was recorded under
+the run directory. Recreating a service requires checking the current local
+configuration and preserving existing service authority.
 
-## Ongoing synchronization and ownership
-
-Service definitions are retained in `scripts/systemd/`. Install them in
-`~/.config/systemd/user/` on the home machine and reload the user manager when
-recreating this setup; their reviewed sync plan remains under the run directory.
-
-The **home machine** runs the enabled user service
+The **coordinator** ran the user service
 `natlang-dgx-development-data-sync.service`. Its plan and status are in
 `runs/dgx-development-sync-20261003/`. After each complete copy it waits five
 minutes, then repeats. A failed transfer is logged and retried. The first full
@@ -121,27 +147,24 @@ unchanged. That proof
 does not mark the larger mirror complete; its completion is recorded separately
 in `sync-status.json`.
 
-```bash
-# Run on the home machine.
-systemctl --user status natlang-dgx-development-data-sync.service
-cat runs/dgx-development-sync-20261003/sync-status.json
-tail -n 25 runs/dgx-development-sync-20261003/push.log
-```
+The status and log receipts were
+`runs/dgx-development-sync-20261003/sync-status.json` and `push.log` in the same
+directory. Current status must come from the deployment's actual service inventory.
 
-Home owns the mirrored corpus and imported campaign paths. DGX development
-generation should write to **`runs/dgx-development-generated/<unique-run>/`**.
-That namespace is pulled back to the same home-relative path before each push
-and is excluded from pushes. Keep experiments under unique names; do not write
+The coordinator owned the mirrored corpus and imported campaign paths. DGX development
+generation wrote to **`runs/dgx-development-generated/<unique-run>/`**.
+That namespace was pulled back to the same coordinator-relative path before each
+push and was excluded from pushes. Keep experiments under unique names; do not write
 new development results into a mirrored production campaign directory.
 
-Production DGX campaigns under `~/natlang-remote` continue through the existing
-exact-assignment importer. The resulting local exports and raw evidence are
-then replicated into this checkout. This preserves model/runtime/source
+Production DGX campaigns under `~/natlang-remote` used the exact-assignment
+importer. The resulting local exports and raw evidence were then replicated
+into this checkout. This preserves model/runtime/source
 provenance and keeps failed jobs distinct from complete results.
 
 The data service does not synchronize source code, delete files, or change
 training/generation service authority. Destination revisions replaced by a
-home mirror update are preserved outside the checkout under
+coordinator mirror update are preserved outside the checkout under
 `/mnt/external/natlang-development-data/.sync-history/`. Files are staged and
 renamed rather than updated in place. Before a retry, exclusively owned files
 in the two private rsync staging directories are made owner-writable to avoid

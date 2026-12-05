@@ -4,6 +4,7 @@
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fingerprint, canonical } from '../adaptation/identity.js';
+import { artifactDigest } from '../adaptation/schema.js';
 import { validateCandidate } from '../adaptation/compatibility.js';
 import type { Candidate } from '../adaptation/types.js';
 import type { EvaluationBatch, PreparedSuite } from '../evaluation/types.js';
@@ -11,6 +12,7 @@ import { evaluate, candidateArtifact } from '../evaluation/runner.js';
 import { validateBudget } from '../evaluation/suite.js';
 import { trainingFeedback, EvaluationFeedbackError } from '../evaluation/feedback.js';
 import { UsageGateway, BudgetExhausted } from '../evaluation/usage.js';
+import { decisionModelConfig } from '../runtime/runtime.js';
 import { pairedChanges, evaluationSummary } from '../evaluation/report.js';
 import { summarize } from '../evaluation/metrics.js';
 import { runAuthoredSearch } from './authored-engine.js';
@@ -33,7 +35,7 @@ function nativeTarget(prepared: PreparedSuite, options: OptimizationOptions): Op
       exportAdaptationPatch(candidateArtifact(prepared, candidate), prepared.program, prepared.suite.executorIdentity, prepared.suite.program.root);
       return { valid: true }; }
       catch (error) { return { valid: false, feedback: String(error) }; } },
-    evaluate: (candidate, caseIds, context) => evaluate(prepared, { driver: options.executor, judge: options.judge, candidate, caseIds,
+    evaluate: (candidate, caseIds, context) => evaluate(prepared, { driver: options.executor, judge: options.judge, decisionModel: options.decisionModel, candidate, caseIds,
       signal: context.signal, gateway: context.gateway, runId: context.runId, seed: context.seed }),
     feedback: async (batch, keys) => trainingFeedback(prepared, batch, keys) };
 }
@@ -47,10 +49,12 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
   const strategy = options.strategy ?? 'gepa', seed = options.seed ?? 0;
   const limits = options.budget ?? prepared.suite.budget;
   validateBudget(limits);
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const settings = { strategy, seed, limits, authored: fingerprint(AUTHORED_IMPROVER), opening:fingerprint({prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}), minibatchSize: options.minibatchSize ?? 4, maxPopulation: options.maxPopulation ?? 16,
     maxHistory: options.maxHistory ?? 1000,
     maxRepairs: options.maxRepairs ?? 1, policies: checkPolicySettings(options.policies), dependencies: options.dependencies ?? {}, finalTest: options.finalTest ?? true,
-    reflectionIdentity: options.reflectionIdentity ?? null, judgeIdentity: options.judgeIdentity ?? null,
+    reflectionIdentity: options.reflectionIdentity ?? null, judgeIdentity: options.judgeIdentity ?? null, decisionModel: decisionSettings ?? null,
     selection: prepared.suite.selection ?? null, holdoutReservation: options.holdoutReservation ?? {} };
   if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(settings.minibatchSize) || settings.minibatchSize < 1 ||
     !Number.isSafeInteger(settings.maxPopulation) || settings.maxPopulation < 2 ||
@@ -85,7 +89,7 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
     const batch = async (candidate: Candidate, ids: readonly string[]): Promise<EvaluationBatch> => {
       options.signal?.throwIfAborted();
       const key = fingerprint({ candidate, ids, seed, suite: prepared.suiteHash, program: prepared.program.buildHash,
-        executor: prepared.suite.executorIdentity, policy: prepared.suite.policy ?? null, trace: 'complete' });
+        executor: prepared.suite.executorIdentity, decisionModel: settings.decisionModel, policy: prepared.suite.policy ?? null, trace: 'complete' });
       const cacheFile = 'cache-' + key + '.json';
       if (store.has(cacheFile)) {
         const cached = store.read<EvaluationBatch>(cacheFile);
@@ -152,6 +156,10 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
     const holdoutPassed = state.lockedTest?.gatesPassed ?? true;
     const finalized = state.selected && holdoutComplete && holdoutPassed;
     const artifact = promote(prepared, state, finalized);
+    if (settings.decisionModel) {
+      artifact.provenance = {...artifact.provenance, evidence: {...artifact.provenance.evidence, decisionModel: settings.decisionModel}};
+      artifact.digest = artifactDigest(artifact);
+    }
     const report = { runId: state.runId, strategy, stopReason: state.stopReason, improvement: selected.validation.quality! - state.baseline.validation.quality!,
       baseline: state.baseline.validation, selectedValidation: selected.validation, lockedTest: state.lockedTest ?? null,
       pairedChanges: pairedChanges(state.baseline.validation, selected.validation),
@@ -159,7 +167,7 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
         lockedTest: state.lockedTest ? evaluationSummary(state.lockedTest, prepared.cases) : null },
       promptLengths: Object.fromEntries(Object.entries(selected.value).map(([key, value]) => [key, value.kind === 'program.guidance' ? value.text.length : value.template.segments.join('').length])),
       uncovered, ledger: state.ledger, history: state.history, historyTruncated: state.historyTruncated ?? 0, executor: prepared.suite.executorIdentity,
-      reflection: settings.reflectionIdentity, judge: settings.judgeIdentity,
+      reflection: settings.reflectionIdentity, judge: settings.judgeIdentity, decisionModel: settings.decisionModel,
       randomness: { searchSeed: seed, caseSeeds: 'case ID and replicate', modelSeeding: 'Requested; provider support is caller declared.' },
       instructions: { baseline: state.baseline.value, selected: selected.value }, compatibility: 'validated',
       promotion: artifact.provenance.promotion, holdoutComplete,

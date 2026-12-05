@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { executeProgram } from '../dist/teacher/collector.js';
 
 // A helper with a refined return, called from the root's eval: the collector (agent-driven, no model config) must
-// decide it on its own driver, by decision scoring or by a scripted `holds` child.
+// score it on its own driver; a missing scorer must fail instead of generating a `holds` verdict.
 const record = { version: 'natlang.program/2', id: 'collector-refinement-judge', kind: 'lambda_source', split: 'test',
   source_ids: ['collector-refinement-judge'], source_groups: ['synthetic-only'], semantics: { root: 'summary.nl',
     files: {
@@ -37,24 +37,18 @@ for (const verdict of [true, false]) test(`a refined helper return is decided by
   if (!verdict) assert.match(traceText(run), /refinement-unsatisfied/);
 });
 
-for (const verdict of [true, false]) test(`a refined helper return is decided by a scripted holds child (${verdict})`, async () => {
+test('a collector with no decision scorer refuses refined results without a generated holds child', async () => {
   const holds = [];
   const driver = async request => {
     const name = callName(request);
     if (name === 'summary') return root;
-    if (name === 'holds') {
-      holds.push(request);
-      // A finite (boolean) call without a scorer generates its choice as JSON text on a tool-free request.
-      return Array.isArray(request.tools) && request.tools.length === 0 ? { text: JSON.stringify(verdict), calls: [] } :
-        { calls: [['return_result', { status: 'success', value: verdict }]] };
-    }
+    if (name === 'holds') holds.push(request);
     return answer;
   };
-  const run = await executeProgram(record, driver, options(`refine-scripted-${verdict}`));
-  assert.ok(holds.length >= 1, 'the judge ran as a holds call through the scripted driver');
-  assert.match(JSON.stringify(holds[0].messages), /Decide whether value satisfies predicate/);
-  assert.doesNotMatch(traceText(run), /refinement-undecided/);
-  assert.equal(run.outcome.accepted, verdict);
+  const run = await executeProgram(record, driver, options('refine-unscored'));
+  assert.equal(holds.length, 0);
+  assert.equal(run.outcome.accepted, false);
+  assert.match(traceText(run), /decision-model-required/);
 });
 
 test('NATLANG_COLLECTOR_REFINEMENT_JUDGE=0 restores the judge-less collector', async () => {
@@ -93,7 +87,7 @@ const refinedShapes = {
 };
 const helperValue = id => id === 'refine-field' ? { id: 'A-1', n: 1 } : id === 'refine-array' ? ['A-1'] : 'A-1';
 for (const [shape, { record: shaped, code }] of Object.entries(refinedShapes)) for (const scorer of [false, true]) for (const verdict of [true, false])
-  test(`a refined helper result in ${shape} is judged by ${scorer ? 'the scorer' : 'a holds child'} (${verdict})`, async () => {
+  test(`a refined helper result in ${shape} ${scorer ? 'uses its scorer' : 'requires a scorer'} (${verdict})`, async () => {
     let judged = 0;
     const reply = request => {
       const name = callName(request);
@@ -108,8 +102,14 @@ for (const [shape, { record: shaped, code }] of Object.entries(refinedShapes)) f
     const driver = scorer ? Object.assign(async request => reply(request), { model: 'test-policy',
       decide: async () => { judged += 1; return { log_probs: verdict ? [0, -6] : [-6, 0] }; } }) : async request => reply(request);
     const run = await executeProgram(shaped, driver, options(`${shaped.id}-${scorer}-${verdict}`));
-    assert.ok(judged >= 1, 'a judge ran');
-    assert.doesNotMatch(traceText(run), /refinement-undecided/);
-    assert.equal(run.outcome.accepted, verdict);
-    if (!verdict) assert.match(traceText(run), /refinement-unsatisfied/);
+    if (scorer) {
+      assert.ok(judged >= 1, 'the real scorer ran');
+      assert.doesNotMatch(traceText(run), /refinement-undecided/);
+      assert.equal(run.outcome.accepted, verdict);
+      if (!verdict) assert.match(traceText(run), /refinement-unsatisfied/);
+    } else {
+      assert.equal(judged, 0, 'there is no generated holds fallback');
+      assert.equal(run.outcome.accepted, false);
+      assert.match(traceText(run), /decision-model-required/);
+    }
   });

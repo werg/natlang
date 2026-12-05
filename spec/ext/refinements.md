@@ -37,8 +37,9 @@ the value is shown as data, the predicate as the question, and P(true) is read f
 `false`. A verdict is cached by `(sha256 of the canonical value, normalized predicate, judge id)`, so the same value
 is not judged twice. The value passes at P(true) at or above `threshold` (default 0.5). Inside an optional
 uncertainty `band` the `policy` applies: `accept`, `reject` (fail with `refinement-undecided`), or `escalate`
-to the model named by `escalate`. A model that cannot score replies judges with an ordinary natural-language
-call returning a boolean (traced as `judge: "call"`). A result eval returns or finishes, and a refined local, are
+to the model named by `escalate`. A generic executor uses its configured `decisionModel` for scored judgments.
+If the selected judge cannot score, the call fails with `decision-model-required`; configure a scoring model or a
+crisp checker. Generated booleans never replace decision probabilities. A result eval returns or finishes, and a refined local, are
 judged before they are kept, so a failure is repaired like any rejected eval. `refine<Is<T, "p">>(value)` and
 `assume<R>(value)` read the predicate from the type.
 

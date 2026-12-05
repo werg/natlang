@@ -127,7 +127,8 @@ test('S3 escalate gates on confidence floor and asymmetric risk floors, recordin
     return options.map(o => JSON.parse(o) === 'approve' ? 0.6 : 0.4);
   });
   const teacherCalls = [];
-  const teacher = async req => { teacherCalls.push(req); return { text: '"block"', calls: [] }; };
+  const teacher = { driver: Object.assign(async () => { throw new Error('the teacher decision must score'); }, {
+    decide: async req => { teacherCalls.push(req); return { log_probs: req.options.map(value => JSON.parse(value) === 'block' ? Math.log(0.99) : Math.log(0.01)) }; } }), decisionSamples: 0 };
   const traces = [];
   const runtime = createNatlangRuntime({ model: local.driver, models: { teacher }, trace: t => traces.push(t) });
   const safeVerdict = escalate(verdict, { to: 'teacher', floor: 0.7, risk: { block: 0.25 } });

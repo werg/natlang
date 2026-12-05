@@ -94,6 +94,8 @@ test('a sampling scorer chooses on the action sample only; that choice is the an
   const fn = loadVirtualNatlang({ 'invite.nl': source('decision') }, 'invite.nl');
   const decision = await createNatlangRuntime({ model: { driver }, seed: { mode: 'backend' } }).run(() => decide(fn, 'x'));
   assert.equal(decision.value, 'decline', 'the sampled choice of the action sample, not the mixture argmax');
+  assert.ok(Math.abs(decision.confidence - 0.1) < 1e-12, 'confidence is the probability of the returned non-argmax answer');
+  assert.ok(Math.abs(decision.probabilities.find(item => item.value === 'accept').probability - 0.9) < 1e-12);
   assert.equal(scored.length, 4);
 });
 

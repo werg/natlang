@@ -8,11 +8,13 @@ import {fingerprint} from '../adaptation/identity.js';
 import {runWorker} from '../evaluation/worker.js';
 import {evaluationProjectFiles} from '../evaluation/project-files.js';
 import type {PreparedSuite} from '../evaluation/types.js';
-import type {ModelDriver} from '../runtime/runtime.js';
+import {decisionModelConfig,type DecisionModel,type ModelDriver} from '../runtime/runtime.js';
 import {sourceFiles,type SourceCaseExecution} from './host.js';
 /** Only the top-level host owns this adapter; target code never receives it. */
-export function suiteExecution(prepared:PreparedSuite,directory:string,driver:ModelDriver,options:{signal?:AbortSignal;judge?:ModelDriver;timeoutMs?:number;judgeIdentity?:string}={}):SourceCaseExecution {
+export function suiteExecution(prepared:PreparedSuite,directory:string,driver:ModelDriver,options:{signal?:AbortSignal;judge?:ModelDriver;decisionModel?:DecisionModel;timeoutMs?:number;judgeIdentity?:string}={}):SourceCaseExecution {
   if(options.judge && !options.judgeIdentity)throw new Error('declare the frozen judge identity');
+  const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel);
+  const decisionSettings=decision&&(({driver:_driver,...settings})=>settings)(decision);
   const builds=new Map<string,{program:PreparedSuite['program'];compiledEntry:string}>();
   const execute: SourceCaseExecution = Object.assign(async(folder:import('../native/scoped-fs.js').FolderSnapshot,row:import('./types.js').ImprovementCase,seed:number,gateway:import('../evaluation/usage.js').UsageGateway)=>{
     const testCase=prepared.cases.find(testCase=>testCase.id===row.id);
@@ -28,9 +30,9 @@ export function suiteExecution(prepared:PreparedSuite,directory:string,driver:Mo
       built={program:result.manifest.adaptation!,compiledEntry:pathToFileURL(join(outDir,prepared.suite.program.entry.replace(/\.m?ts$/,'.js'))).href};builds.set(folder.digest,built);
     }
     const result=await runWorker({moduleURL:prepared.moduleURL,compiledEntry:built.compiledEntry,program:built.program,programRoot:prepared.programRoot,testCase,artifact:null,seed,replicate:0,
-      id:fingerprint({source:folder.digest,suite:prepared.suiteHash,case:row.id,seed})},driver,gateway,options.signal,options.timeoutMs,options.judge);
+      id:fingerprint({source:folder.digest,suite:prepared.suiteHash,case:row.id,seed,decisionModel:decisionSettings??null})},driver,gateway,options.signal,options.timeoutMs,options.judge,decision);
     if(result.status!=='scored' || result.quality===null)throw new Error('fixture execution did not produce an independent score');
-    return {value:result.outcome.value,...(result.outcome.kind==='threw'?{error:result.outcome.error?.message}:{}),score:{quality:result.quality,gates:result.gates}};
-  },{evaluationLevel:1 as const,identity:fingerprint({suite:prepared.suiteHash,judge:options.judgeIdentity??null,timeout:options.timeoutMs??120000})});
+    return {value:result.outcome.value,...(result.usage?{modelCalls:result.usage.modelCalls}:{}),...(result.outcome.kind==='threw'?{error:result.outcome.error?.message}:{}),score:{quality:result.quality,gates:result.gates}};
+  },{evaluationLevel:1 as const,identity:fingerprint({suite:prepared.suiteHash,judge:options.judgeIdentity??null,decisionModel:decisionSettings??null,timeout:options.timeoutMs??120000})});
   return execute;
 }

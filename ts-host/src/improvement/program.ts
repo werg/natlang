@@ -13,6 +13,7 @@ import { trustedCallOutput } from './run-evidence.js';
 import { OperationJournal } from './operations.js';
 import { fingerprint } from '../adaptation/identity.js';
 import { Folder, FolderSnapshot } from '../native/scoped-fs.js';
+import { decisionModelConfig, type DecisionModel } from '../runtime/runtime.js';
 import { __natlang, createNatlangRuntime, type InvocationTrace, type ModelDriver } from '../runtime/node.js';
 import { loadVirtualCallables } from '../runtime/virtual-project.js';
 import { AUTHORED_IMPROVER } from './authored-source.js';
@@ -31,7 +32,7 @@ export type ImprovementPolicy = { maxExperiments: number; mode: 'instruction' | 
 export type ImprovementState = { iteration: number; done: boolean; incumbent: string; quality: number; population: { source: string; quality: number; parent: string }[];
   history: { source: string; parent: string; accepted: boolean; selected: boolean; reason: string }[]; stopReason: string };
 export type ImproveProgramOptions = { folder: Folder; contract: ProgramContract; cases: ImprovementCase[]; policy: ImprovementPolicy;
-  improver: ModelDriver; executor: ModelDriver; executorId: string; executorTimeoutMs?:number; excludeModelWaitFromTimeout?:boolean; metadataOnlySkillFiles?:string[]; budget: BudgetLimits; signal?: AbortSignal; trace?: (trace: InvocationTrace) => void; seed?: number; directory?: string; improverSource?: FolderSnapshot; gateway?:UsageGateway; evaluationLevel?:1|2; executeCase?: import('./host.js').SourceCaseExecution; singleStep?:boolean; scoring?:import('./host.js').SourceResultScoring; transformation?:TransformationSpec;
+  improver: ModelDriver; executor: ModelDriver; decisionModel?: DecisionModel; executorId: string; executorTimeoutMs?:number; excludeModelWaitFromTimeout?:boolean; metadataOnlySkillFiles?:string[]; budget: BudgetLimits; signal?: AbortSignal; trace?: (trace: InvocationTrace) => void; seed?: number; directory?: string; improverSource?: FolderSnapshot; gateway?:UsageGateway; evaluationLevel?:1|2; executeCase?: import('./host.js').SourceCaseExecution; singleStep?:boolean; scoring?:import('./host.js').SourceResultScoring; transformation?:TransformationSpec;
   captureExactRewriteIO?: boolean };
 class InvalidImprovementState extends Error {}
 /**
@@ -63,14 +64,16 @@ export async function improveProgram(options: ImproveProgramOptions) {
   const lifecycle = (loadVirtualCallables(authored) as { improveStep?: { lifecycle?: { step?: (...args: unknown[]) => Promise<ImprovementState> } } }).improveStep?.lifecycle;
   if (typeof lifecycle?.step !== 'function') throw new TypeError('the authored program-improver has no improveStep/lifecycle.ts step');
   const journal = options.directory ? new OperationJournal(options.directory) : undefined;
-  const identity = fingerprint({ runtime:6,compiler:NATLANG_COMPILE_VERSION,evaluation:SOURCE_EVALUATION_VERSION,authored, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384,limits:{maxTurns:16,maxTokens:24000,turnTokens:2048,maxFailureRepairs:4,maxRequests:options.budget.maxModelCalls}}, seed: options.seed ?? 0, source: options.folder.snapshot().digest, contract: options.contract, cases: options.cases, policy: options.policy, transformation:options.transformation??null, executor: options.executorId, executorTimeoutMs:options.executorTimeoutMs??120000, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout??false, metadataOnlySkillFiles:options.metadataOnlySkillFiles??null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, budget: options.budget });
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
+  const identity = fingerprint({ runtime:6,compiler:NATLANG_COMPILE_VERSION,evaluation:SOURCE_EVALUATION_VERSION,authored, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384,limits:{maxTurns:16,maxTokens:24000,turnTokens:2048,maxFailureRepairs:4,maxRequests:options.budget.maxModelCalls}}, seed: options.seed ?? 0, source: options.folder.snapshot().digest, contract: options.contract, cases: options.cases, policy: options.policy, transformation:options.transformation??null, executor: options.executorId, decisionModel: decisionSettings ?? null, executorTimeoutMs:options.executorTimeoutMs??120000, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout??false, metadataOnlySkillFiles:options.metadataOnlySkillFiles??null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, budget: options.budget });
   const savedIdentity = journal?.read<string>('run-identity')?.value;
   if (savedIdentity && savedIdentity !== identity) throw new Error('resume requires the same frozen source, cases, policy, executor and allocation');
   journal?.record('run-identity', identity);
   if (options.gateway && fingerprint(options.gateway.limits) !== fingerprint(options.budget)) throw new Error('nested improvement must use the parent allocation');
   const gateway = options.gateway ?? new UsageGateway(options.budget, journal?.read<import('../evaluation/usage.js').BudgetLedger>('ledger')?.value);
   if (journal && !options.gateway) gateway.onUpdate = ledger => journal.record('ledger', ledger);
-  const evaluator = new SourceEvaluator(options.contract, options.cases, options.executor, gateway, { signal: options.signal, timeoutMs:options.executorTimeoutMs, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout, executorId: options.executorId, journal, executeCase: options.executeCase, scoring: options.scoring, evaluationLevel:options.evaluationLevel??1, sourcePolicy: { baseline: sourceFiles(options.folder.snapshot()), mode: options.policy.mode, allowedFiles: options.policy.allowedFiles, metadataOnlySkillFiles:options.metadataOnlySkillFiles } });
+  const evaluator = new SourceEvaluator(options.contract, options.cases, options.executor, gateway, { signal: options.signal, timeoutMs:options.executorTimeoutMs, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout, executorId: options.executorId, decisionModel: decision, journal, executeCase: options.executeCase, scoring: options.scoring, evaluationLevel:options.evaluationLevel??1, sourcePolicy: { baseline: sourceFiles(options.folder.snapshot()), mode: options.policy.mode, allowedFiles: options.policy.allowedFiles, metadataOnlySkillFiles:options.metadataOnlySkillFiles } });
   const baselineSource=options.folder.snapshot();
   const restore=(id:string):FolderSnapshot=>{
     try{return options.folder.at(id);}catch(error){
@@ -87,6 +90,7 @@ export async function improveProgram(options: ImproveProgramOptions) {
     return evaluator.evaluate(folder,{...request,seed});
   };
   const task = createNatlangRuntime({ model: { driver: gateway.driver(options.improver,'reflection',options.signal), maxTurns: 16, maxTokens: 24000, turnTokens: 2048, maxFailureRepairs: 4 }, signal: options.signal, seed:{mode:'derived',root:options.seed??0},codeEdits: 'deny', network: false,
+    decisionModel: decision ? {...decision, driver: gateway.driver(decision.driver, 'decision', options.signal)} : undefined,
     exactHostTraceCapture: options.captureExactRewriteIO ? exactStageCapture(authored) : undefined,
     trace: options.trace, onFolderProposal: () => gateway.reserve('proposals', 1, options.signal), limits: { maxEpisodes: options.budget.maxModelCalls, timeoutMs: options.budget.maxElapsedMs } });
   const stepEvaluator = { check: evaluator.check.bind(evaluator), evaluate, page: evaluator.page.bind(evaluator) };
@@ -234,6 +238,8 @@ export type ImproveDirectoryOptions = {
   evaluateSplit?: (directory: string, cases: readonly DirectoryImprovementCase[]) => Promise<DirectorySplitResult>;
   /** Model driver used by the default split evaluator when `evaluateSplit` is not supplied. */
   model?: ModelDriver;
+  /** Separate scored-decision backend used by the default split evaluator. */
+  decisionModel?: DecisionModel;
   /** Where to write the adoption record (defaults to `<DIR>/.natlang/adoptions/improve-<timestamp>.json`). */
   recordPath?: string;
   /** Verify without modifying `directory`. */
@@ -578,6 +584,7 @@ export async function evaluateDirectorySplitWithModel(
   directory: string,
   cases: readonly DirectoryImprovementCase[],
   model: ModelDriver,
+  decisionModel?: DecisionModel,
 ): Promise<DirectorySplitResult> {
   if (!cases.length) return { passed: 0, total: 0, passRate: 1, results: [] };
   const files = nodeSourceFilesFor(directory);
@@ -597,7 +604,7 @@ export async function evaluateDirectorySplitWithModel(
     const args = entry.params.map(name => item.inputs[name]);
     try {
       const runtime = createNatlangRuntime({
-        model,
+        model, decisionModel,
         calls: false,
         workspace: directory,
         ...(guidance ? { programGuidance: { ...guidance, programId: `dir:${basename(directory)}` } } : {}),
@@ -693,7 +700,7 @@ export async function improveDirectory(options: ImproveDirectoryOptions): Promis
   const runSplit = options.evaluateSplit ?? (async (dir: string, cases: readonly DirectoryImprovementCase[]) => {
     if (!cases.length) return { passed: 0, total: 0, passRate: 1, results: [] };
     if (!options.model) throw new Error('evaluating examples requires a model driver or an evaluateSplit callback');
-    return evaluateDirectorySplitWithModel(dir, cases, options.model);
+    return evaluateDirectorySplitWithModel(dir, cases, options.model, options.decisionModel);
   });
 
   const emptySplit = (): DirectorySplitResult => ({ passed: 0, total: 0, passRate: 1, results: [] });

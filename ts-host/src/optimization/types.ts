@@ -1,6 +1,6 @@
 import type { Candidate, ComponentDescriptor, AdaptationArtifact } from '../adaptation/types.js';
 import type { EvaluationBatch, BudgetLimits, PreparedSuite } from '../evaluation/types.js';
-import type { ModelDriver } from '../runtime/runtime.js';
+import type { ModelDriver, DecisionModel } from '../runtime/runtime.js';
 import type { BudgetLedger, UsageGateway } from '../evaluation/usage.js';
 export type ValidationResult = { valid: boolean; feedback?: string };
 export type EvaluationContext = { runId: string; evaluationId: string; seed: number; signal?: AbortSignal; gateway: UsageGateway };
@@ -11,7 +11,7 @@ export interface OptimizationTarget {
   feedback(batch: EvaluationBatch, keys: readonly string[]): Promise<readonly unknown[]>;
 }
 export type OptimizationOptions = { executor: ModelDriver; reflection: ModelDriver; strategy?: 'gepa' | 'reflection';
-  judge?: ModelDriver; reflectionIdentity?: import('../adaptation/types.js').ExecutorIdentity; judgeIdentity?: import('../adaptation/types.js').ExecutorIdentity;
+  judge?: ModelDriver; decisionModel?: DecisionModel; reflectionIdentity?: import('../adaptation/types.js').ExecutorIdentity; judgeIdentity?: import('../adaptation/types.js').ExecutorIdentity;
   seed?: number; out?: string; runId?: string; signal?: AbortSignal; budget?: BudgetLimits;
   minibatchSize?: number; maxPopulation?: number; maxHistory?: number; maxRepairs?: number; target?: OptimizationTarget;
   dependencies?: Readonly<Record<string, readonly string[]>>; finalTest?: boolean;

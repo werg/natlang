@@ -29,16 +29,34 @@ same pages with its own `DashboardApi` and `RunHost`; see [RUNNING_PROGRAMS.md](
 
 ## Use
 
+Use ordinary local or hosted models for repeatable workflows. Configure an existing
+decision model for finite judgments: either the selected driver's supported scorer
+or a separate `decisionModel`. Missing or unsupported scoring raises
+`decision-model-required`. This example pairs an ordinary executor with an
+independently running CPU decision service:
+
 ```ts
 import { createNatlangRuntime, loadNatlang, openAICompatibleModelTurn } from '@natlang/node';
+import { systemOneDecisionScorer } from '@natlang/node/model';
 import { handle } from './app.js';                       // compiled with `natlang build`
 
-const runtime = createNatlangRuntime({ model: openAICompatibleModelTurn({ endpoint, model }), services: { wiki } });
+const cpuScorer = systemOneDecisionScorer({
+  endpoint: 'http://127.0.0.1:8082', model: 'cpu-decisions',
+});
+const runtime = createNatlangRuntime({
+  model: openAICompatibleModelTurn({ endpoint, model }),
+  decisionModel: { decide: cpuScorer, id: 'cpu-decisions-v1', contextTokens: 8192 },
+  services: { wiki },
+});
 const report = await runtime.run(() => handle(ticket));   // natlang calls inside find this task
 
 const review = loadNatlang('review/review.nl');           // a named function, without a build
 await runtime.run(() => review(observations, criterion));
 ```
+
+The CPU service must expose `/v1/systemone` for an actual decision checkpoint; this
+example does not install or start it. Its model alias and context limit must match
+the configuration. See [model setup](../NATIVE_PACKAGES.md#a-separate-decision-model).
 
 - `natlang build` / `buildProject` compile a project: they check types and callable folders, plan `nl` calls, generate `foo.d.nl.ts`, and emit JavaScript bound to a runtime. `compileVirtualProject` does the same in memory (browser pages, workers, tests).
 - `createNatlangRuntime({ systemPrompt: "App instructions…" })` appends application instructions to the shared runtime prompt. A callback is also supported. Additions retain the ordinary tools and call-specific language guidance.
@@ -47,15 +65,6 @@ await runtime.run(() => review(observations, criterion));
 - `defineNatlang(source)` creates a natural-language function from `.nl` text at run time.
 - A runtime runs on a `Platform` (`createNatlangRuntime({ platform })`): `@natlang/node` and `@natlang/browser` pass `nodePlatform()` / `browserPlatform()` when you pass none, and nothing is registered process-wide, so runtimes on different platforms coexist in one process. The kernel reads no environment; the Node platform reads `NATLANG_CALL_STORE`, `NATLANG_SPECIALIZATION` and `NATLANG_RETURN_ERROR_TEXT`.
 - A host that runs natlang elsewhere supplies a `Realm` (run a function body with named parameters in its global scope) and uses the platform-neutral core: `npm run build:core` writes `dist/core/natlang-core.js` for workerd with `nodejs_compat` (`workerdPlatform({ realm })`; npm packages stay external), and `npm run stage:vibestudio -- --out DIR` stages the core, the llama package, the evaluation APIs and the dashboard modules (`--only core|llama|eval|dashboard`) with a `natlang-pin.json` for vendoring (`--check DIR` verifies a vendored copy against a fresh build of its commit).
-
-Pass the memetic export's `natlang.memetic-program-guidance/1` object as `nativeProgramGuidance` in runtime or task
-options together with the matching program descriptor. Its `program_id` must equal the descriptor's ID; only that
-program's calls receive the state. `nativeProgramGuidance(binding)` also validates and projects it for direct
-`NativeToolAgent` use. When the exact
-stored state is available, the runtime binds its ID into the actual system prompt. When the current student's checkpoint
-differs, it refreshes the server identity, writes the original guidance through that student's native producer port and verifies checkpoint, tokenizer,
-embedding and architecture identity. A missing writer or identity mismatch fails the call without a text, projection or
-adapter fallback.
 
 ### Function-local skills and topic knowledge
 
@@ -138,13 +147,31 @@ it the incumbent. Locked test confirmation is available only at the top and
 cannot be repeated with a revised candidate. Unknown transformation obligations
 remain unverified, and a requested change requires changed source.
 
+## Experimental native-state research
+
+Neuralese model training and native-state guidance remain research work. The APIs
+below require compatible experimental checkpoints and backends; their presence
+does not establish model accuracy, calibration, or readiness. Ordinary skill
+files use text descriptions and instructions. See [checkpoint tooling and
+evidence](../docs/NATIVE_MODELS.md) and the [research specification](../spec/ext/neuralese.md).
+
+### Program guidance
+
+Pass the memetic export's `natlang.memetic-program-guidance/1` object as `nativeProgramGuidance` in runtime or task
+options together with the matching program descriptor. Its `program_id` must equal the descriptor's ID; only that
+program's calls receive the state. `nativeProgramGuidance(binding)` also validates and projects it for direct
+`NativeToolAgent` use. When the exact
+stored state is available, the runtime binds its ID into the actual system prompt. When the current student's checkpoint
+differs, it refreshes the server identity, writes the original guidance through that student's native producer port and verifies checkpoint, tokenizer,
+embedding and architecture identity. A missing writer or identity mismatch fails the call without a text, projection or
+adapter fallback.
+
 ### Soft skill discovery metadata
 
-Skill `description` and optional `summary` accept either text or a canonical
-`Neuralese<string>` reference (also dialect-qualified). Use soft descriptions by
-default when authoring soft skills. Names, file paths, revisions and helper
-interfaces stay crisp. For example, skill frontmatter or `.nz` skill metadata can
-contain:
+For research integrations, skill `description` and optional `summary` accept a
+canonical `Neuralese<string>` reference (also dialect-qualified). Names, file
+paths, revisions and helper interfaces stay crisp. For example, skill frontmatter
+or `.nz` skill metadata can contain:
 
 ```json
 {

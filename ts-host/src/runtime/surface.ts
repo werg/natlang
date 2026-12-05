@@ -103,7 +103,7 @@ export function iterateOn<T, A extends unknown[]>(step: (state: T, ...args: A) =
 /**
  * Call `fn` with `args` and return its answer with the probability of every allowed value: `{ value, probabilities,
  * confidence, scored }`. A function with `readout: decision` on a finite result (a literal union or `boolean`) is scored
- * in one pass; any other result has probability 1 and `scored: false`. The same `decide` eval code calls, here for
+ * from its actual model scores; a missing decision scorer or unscored result is an error. The same `decide` eval code calls, here for
  * host code: `const { value, confidence } = await decide(route, message)`.
  */
 export async function decide<A extends unknown[], T>(fn: (...args: A) => Promise<T>, ...args: A): Promise<Decision<T>> {

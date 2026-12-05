@@ -9,7 +9,8 @@ import {openCrispTrace} from './crisp-trace.js';
 import { authoredTextGuidance, guidanceForCall, programGuidanceProgram, type AuthoredTextGuidance } from '../guidance/program.js';
 import { writesContainsRefinement, writesFields, writesProblem } from './writes.js';
 import { hexDigest } from '../native/hash.js';
-import { NativeToolAgent } from '../native/agent.js';
+import { NativeToolAgent, pureDecisionValues } from '../native/agent.js';
+import { decisionDomain } from '../native/decision.js';
 import { NativeRuntime, inferValueType } from '../native/runtime.js';
 import { Folder, FolderHandle, FileHandle, type FolderTransaction } from '../native/scoped-fs.js';
 import { DEFAULT_DIALECT, formatType, TypeEnv, containsRefinement, parseAliases, parseTypeCached, type DialectBinding, type Type } from '../native/types.js';
@@ -782,7 +783,26 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     ...(weights ? { weights } : {}), invocationTexts: {},
     ...(frame.scopedHandleReplacements ? { scopedHandleReplacements: frame.scopedHandleReplacements } : {}),
     ...(options.manifest?.inline ? { inline: true } : {}) };
-  const model = task.model(definition.model);
+  const executor = task.model(definition.model);
+  // An explicitly named actor (including escalation) keeps its own scoring identity.
+  const configuredDecision = definition.model ? undefined : task.runtime.options.decisionModel;
+  const explicitDecision = definition.readout === 'decision' || definition.readout === 'instant';
+  const decisionMode = executor?.decisionReadout ?? (configuredDecision && typeof configuredDecision !== 'function' &&
+    'driver' in configuredDecision ? configuredDecision.decisionReadout : undefined);
+  let implicitDecision = false;
+  if (!explicitDecision && decisionMode === 'finite-returns' && definition.subtype === 'function' && !folder &&
+      !Object.keys(definition.codebase).length && pureDecisionValues([...inputs, ...Object.values(options.captures ?? {}).map(cell => cell.get())])) {
+    const env = signature?.env ?? new TypeEnv(parseAliases(definition.types, false));
+    const domain = decisionDomain(signature?.returns ?? parseTypeCached(definition.returns), env);
+    implicitDecision = !!domain && domain.size > 0;
+  }
+  const separateDecision = !!configuredDecision && (explicitDecision || implicitDecision);
+  const model = separateDecision ? task.decisionModel() : executor;
+  if (separateDecision && implicitDecision) definition = { ...definition, readout: 'decision' };
+  // Native adapters and stored guidance are bound to their executor checkpoint. Never send or strip them on rerouting.
+  if (separateDecision && (weights?.effective.length || task.nativeProgramGuidance))
+    throw new NeuraleseUnsupportedError('the separate decision model cannot inherit native weights or stored guidance from the executor; configure compatible decision inputs explicitly');
+  const decisionNative = separateDecision ? await model?.driver.neuraleseRuntime?.() : undefined;
   const store = task.runtime.callStore();
   const capture = store ? openCapture(store, task, frame, callId, definition, options, inputs, folder, model) : undefined;
   if(capture)task.markInvocationRecorded(callId);
@@ -815,7 +835,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   }
   // A strict tier attempt serves from crisp cases only: with none, the engine goes on to the next tier and no model runs.
   if (attempt?.strict && !handoff) { capture?.discard(); task.discardGraphCall(callId, frame.parentCallId); throw new Deopt(attempt.declined ?? 'no crisp case of this tier served the call'); }
-  const compilerOpts = task.runtime.options.compiler;
+  // Compiler adapters, native states, calibration and JIT feedback belong to the executor identity.
+  const compilerOpts = separateDecision ? undefined : task.runtime.options.compiler;
   const environment = task.environment();
   let runtime: NativeRuntime | undefined;
   const lexicalServices = unrecordedServices(frame.services ?? task.services);
@@ -829,8 +850,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   const services = recordingServices(checkedServices(task, childFrame, lexicalServices, model, callId, (kind, data) => { runtime?.trace.emit(kind, data); }, frame.signal ?? task.signal) as Record<string, object>, observeEffect, lexicalServices, {task,callId});
   // A stopping predicate of iterateOn runs under its own addition to the system prompt (runtime/iterate.ts).
   const addendum = [frame.systemAddendum, attempt?.guidance].filter(Boolean).join('\n\n') || undefined;
-  const nativeReader = !!(task.runtime.options.neuralese?.nativeStateConsumer ||
-    task.runtime.options.neuralese?.nativeStateConsumerForCall);
+  const callNative = separateDecision ? decisionNative : task.runtime.options.neuralese;
+  const nativeReader = !!(callNative?.nativeStateConsumer || callNative?.nativeStateConsumerForCall);
   // Bound stored guidance of this program replaces the view's: the call imports its function's binding, else the
   // program-wide one, else none (guidance/program.ts guidanceForCall).
   const guidanceBound = !!owner && programGuidanceProgram(task.nativeProgramGuidance) === owner;
@@ -862,10 +883,10 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   if (fallbacks.some((fallback, index) => fallbacks.slice(0, index).some(previous =>
     previous.id === fallback.id || previous.driver === fallback.driver)))
     throw new Error('escalation model chain repeats an actor');
-  const primaryActorId = model ? model.id ?? (model.driver as { model?: string }).model ?? executorModel(task) ?? (model.driver.name || 'model') : undefined;  // an arrow driver's name is ''
+  const primaryActorId = model ? model.id ?? (model.driver as { model?: string }).model ?? (separateDecision ? 'decision-model' : executorModel(task)) ?? (model.driver.name || 'model') : undefined;  // an arrow driver's name is ''
   const currentFallback = fallbacks.findIndex(fallback => fallback.driver === model?.driver || fallback.id === primaryActorId);
   const remainingFallbacks = fallbacks.slice(currentFallback + 1).filter(fallback => fallback.driver !== model?.driver && fallback.id !== primaryActorId);
-  const nativeOptions = task.runtime.options.neuralese;
+  const nativeOptions = callNative;
   const nativePort = nativeOptions?.port;
   const boundedModels = task.modelBudget.maxRequests !== undefined || task.modelBudget.maxTokens !== undefined;
   const budgetedNeuralese = nativePort && boundedModels && !nativeOptions.teacherText ? { ...nativeOptions,
@@ -879,7 +900,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   const agent = model ? new NativeToolAgent(model.driver, {
     actor: { id: primaryActorId!,
       revision: model.revision ?? null },
-    fallbacks: remainingFallbacks, modelBudget: task.modelBudget,
+    fallbacks: separateDecision ? [] : remainingFallbacks, modelBudget: task.modelBudget,
     systemPrompt: () => task.systemPrompt(), callAddendum: addendum,
     neuralese: budgetedNeuralese,
     programGuidance: selectedNativeGuidance,
@@ -887,7 +908,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     maxTurns: definition.budget?.maxTurns ?? model.maxTurns, maxTokens: definition.budget?.maxTokens ?? model.maxTokens,
     turnTokens: definition.budget?.turnTokens ?? model.turnTokens, temperature: model.temperature,
     maxSeconds: model.maxSeconds, contextTokens: definition.budget?.contextTokens ?? model.contextTokens,
-    maxFailureRepairs: model.maxFailureRepairs, decisionReadout: model.decisionReadout, decisionGeneration: model.decisionGeneration, decisionSamples: model.decisionSamples,
+    maxFailureRepairs: model.maxFailureRepairs, decisionReadout: model.decisionReadout, decisionSamples: model.decisionSamples,
     guidance: model.guidance, promptRendering: model.promptRendering,
     ...(() => {
       const fromOpts = compilerOpts?.compiledDecisions?.get(definition.id) ?? compilerOpts?.compiledDecisions?.get(definition.name);
@@ -897,7 +918,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           ?? binding.manifest.decisionCalibration?.[definition.name];
         if (hit) { fromManifest = hit; break; }
       }
-      const cal = fromOpts ?? fromManifest ?? model.compiledDecision;
+      const cal = separateDecision ? model.compiledDecision : fromOpts ?? fromManifest ?? model.compiledDecision;
       return cal ? { compiledDecision: cal } : {};
     })(),
     ...(compilerOpts?.branchSearch ? { branchSearch: compilerOpts.branchSearch } : {}),
@@ -913,7 +934,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     checkEvalBindings: task.runtime.options.checkEvalBindings,
       checkAwaitedFields: task.runtime.options.checkAwaitedFields,
       settleNativeEffects: task.runtime.options.settleNativeEffects,
-    agent: task.runtime.options.agent ?? (agent ? session => agent.run(session) : undefined),
+    agent: separateDecision ? (agent ? session => agent.run(session) : undefined) : task.runtime.options.agent ?? (agent ? session => agent.run(session) : undefined),
     maxActions: limits.maxActions, maxToolCalls: limits.maxToolCalls,
     sharedEpisodeBudget: task.episodeBudget,
     sharedProducerScope: producerScopeForTrace(traceFor(frame.parentCallId)),
@@ -929,7 +950,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       ...(definition.representation ? { representation: definition.representation } : {}),
       context_id: definition.contextId ?? FILE_CONTEXT,
       graph: graphManifest({ model: model ? { id: model.id ?? (model.driver as { model?: string }).model ?? (model.driver.name || null),
-        revision: model.revision ?? null } : undefined, dialect: readerDialect(task.runtime.options.neuralese),
+        revision: model.revision ?? null } : undefined, dialect: readerDialect(callNative),
         rewrites: task.runtime.options.rewrites?.enabledRules() ?? [], rootContext: frame.parentCallId ? undefined : definition.contextId,
         seeds: { policy: task.runtime.options.seed ?? null } }),
       ...(definition.source ? { definition_source: definition.source } : {}),
@@ -1113,8 +1134,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (extraTransactions.length) node.extraTransactions = extraTransactions;
     const result = await runInFrame(childFrame, () => runtime!.run(node));
     outcome = result.outcome.kind; detail = result.outcome.detail;
-    const scored = frame.readout && runtime.trace.events.find(item => item.kind === 'decision_readout' && item.phase === 'scored');
-    if (scored) frame.readout!({ options: scored.options as string[], probabilities: scored.probabilities as number[],
+    const scored = frame.readout && runtime.trace.events.find(item => item.kind === 'decision_readout' && item.phase === 'scored' && item.call_id === callId);
+    if (scored) frame.readout!({ options: scored.options as string[], probabilities: scored.probabilities as number[], chosen: scored.chosen as number,
       ...(scored.fields ? { fields: scored.fields as NonNullable<DecisionReadout['fields']> } : {}),
       ...(Array.isArray(scored.reasoning) ? { reasoned: scored.reasoning.length } : {}) });
     if (outcome !== 'done') {

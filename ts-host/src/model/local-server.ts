@@ -12,6 +12,7 @@ import type { SlotPlan } from '../llama/slots.js';
 import type { WarmPrefix } from '../package/warm.js';
 import { autoFramedScores, decisionReplySetting } from '../decision-frame.js';
 import { scoreAll } from './decision-scoring.js';
+import { systemOneDecisionScorer } from './system-one.js';
 import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../contracts.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from '../llama/runtime.js';
 import * as models from '../llama/models.js';
@@ -152,6 +153,8 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   // One scheduler over every request of the session; a server found unable to score is not asked again. A managed
   // server's concurrency is its slot count unless configured, and is set once the server has started.
   const scheduler = choice.kind === 'pi-provider' ? undefined : schedulerForSettings(choice);
+  const systemOne = external?.decisionProtocol === 'systemone' ? systemOneDecisionScorer({ endpoint: external.endpoint,
+    model: external.model, headers: external.headers, apiKey: storedApiKey(external.apiKeyEnv, environment), concurrency: scheduler }) : undefined;
   const tunedRequest = () => perRequestLora(llama!.loraIndex, 'the managed model server');
   // A native reference server: one driver whose requests carry the exact native adapter stack and state parts.
   let native: ReturnType<typeof neuraleseServerModelTurn> | undefined;
@@ -202,6 +205,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     async prepare() { if (choice.kind === 'pi-provider') await (await piBackend()).prepare(); else await start(); return this.status(); },
     async turn(request, signal, turnOptions) {
       signal?.throwIfAborted();
+      if (systemOne) throw new Error('decision-model-required: this System One profile only scores decisions and cannot generate text or use tools');
       if (choice.kind === 'pi-provider') return (await piBackend()).turn(request, signal, turnOptions);
       const options = await start(); signal?.throwIfAborted();
       const admitted = llama ? await llama.admit(request, signal) : undefined;
@@ -218,6 +222,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       signal?.throwIfAborted();
       if (choice.kind === 'pi-provider') throw new Error('decision-unsupported: Pi provider backends cannot score replies');
       if (unscored) throw new Error(unscored);
+      if (systemOne) { await start(); return systemOne(request, signal); }
       const options = await start();
       // The readout asks for a bare JSON value; a model that answers in another form is asked for, and scored on, the
       // form it answers in: the profile's `decisionReply`, by default `auto` (the form the model puts more probability on).
@@ -225,7 +230,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       catch (error) { if (String((error as Error)?.message).startsWith('decision-unsupported')) unscored = (error as Error).message; throw error; }
     },
     contextWindow() {
-      if (choice.kind === 'pi-provider') return Promise.resolve(undefined);
+      if (choice.kind === 'pi-provider' || systemOne) return Promise.resolve(undefined);
       return window ??= start().then(options => driver(options).contextWindow(), () => undefined);
     },
     status() {
@@ -245,9 +250,8 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     neuralese: !!external?.neuraleseServer,
     guidance: !!external?.neuraleseServer || choice.kind === 'managed-local',
     continuesReplies: choice.kind === 'managed-local',
-    images: choice.kind === 'external',
-    // A Pi provider never scores replies: its driver carries no decision scorer, so a readout generates its value
-    // without first sampling reasoning for a score that cannot come, and refinement judges run as ordinary calls.
+    images: choice.kind === 'external' && !systemOne,
+    // A Pi provider has no scorer. A decision needs a separately configured scoring model.
     scoresReplies: choice.kind !== 'pi-provider',
     async neuraleseRuntime() {
       if (!external?.neuraleseServer) return undefined;

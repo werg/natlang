@@ -29,6 +29,10 @@ export type ModelProfile = {
    * form the model puts more probability on. A managed stock model's default is `result-object`, anything else's `auto`
    * (`NATLANG_DECISION_REPLY` overrides it). */
   decisionReply?: import('../decision-frame.js').DecisionReplySetting;
+  /** Optional separately configured profile for finite decisions. */
+  decisionModel?: string;
+  /** Native discriminative decision endpoint on an externally managed server. */
+  decisionProtocol?: 'systemone';
   endpoint?: string; chatCompletionsUrl?: string; provider?: string; model?: string; apiKeyEnv?: string;
   /** The endpoint is a native Neuralese reference server: tuned weights, native state and soft instruction/skill
    * states run through its exact native path (docs/TUNING.md). */
@@ -61,7 +65,7 @@ export type ModelProfile = {
   runtime?: Omit<ModelConfig, 'driver'> & { seed?: NatlangRuntimeOptions['seed'] };
 };
 
-type Common = { promptRendering?: ModelProfile['promptRendering']; decisionReply?: ModelProfile['decisionReply']; headers?: Record<string, string>; runtime?: ModelProfile['runtime']; concurrency?: number; batching?: BatchingSettings };
+type Common = { promptRendering?: ModelProfile['promptRendering']; decisionReply?: ModelProfile['decisionReply']; decisionProtocol?: ModelProfile['decisionProtocol']; headers?: Record<string, string>; runtime?: ModelProfile['runtime']; concurrency?: number; batching?: BatchingSettings };
 export type ResolvedModelChoice =
   | (Common & { kind: 'managed-local'; model: string; request?: Record<string, unknown>; local?: ModelProfile['local'];
     /** The stock model served (undefined for a configured local.modelPath). */
@@ -92,6 +96,24 @@ export function resolveModelChoice(profile: ModelProfile): ResolvedModelChoice {
     throw new Error(`decisionReply must be ${DECISION_REPLY_SETTINGS.join(', ')}`);
   if (profile.runtime && (typeof profile.runtime !== 'object' || Array.isArray(profile.runtime)))
     throw new TypeError('profile.runtime must be an object');
+  if (profile.runtime && 'decisionGeneration' in profile.runtime)
+    throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
+  if (profile.decisionModel !== undefined && (typeof profile.decisionModel !== 'string' || !profile.decisionModel.trim()))
+    throw new Error('decisionModel must name an existing model profile');
+  if (profile.decisionProtocol !== undefined && profile.decisionProtocol !== 'systemone')
+    throw new Error('decisionProtocol must be systemone when specified');
+  if (profile.decisionProtocol === 'systemone') {
+    if (!profile.endpoint || !profile.model || profile.provider || profile.native || profile.neuraleseServer || profile.local)
+      throw new Error('decisionProtocol systemone requires an external endpoint and explicit decision model ID');
+    if (profile.decisionReply !== undefined && profile.decisionReply !== 'value')
+      throw new Error('decisionProtocol systemone scores complete values; decisionReply must be value');
+    if (profile.runtime?.decisionSamples !== undefined && profile.runtime.decisionSamples !== 0)
+      throw new Error('decisionProtocol systemone only scores choices; runtime.decisionSamples must be 0');
+    if (profile.runtime?.compiledDecision)
+      throw new Error('decisionProtocol systemone cannot use a language-model decision head or calibration');
+    if (profile.batching?.scoreEndpoint || profile.chatCompletionsUrl || profile.request)
+      throw new Error('decisionProtocol systemone uses its own endpoint contract; omit chatCompletionsUrl, request and batching.scoreEndpoint');
+  }
   if (profile.runtime && 'review' in profile.runtime)
     throw new Error('profile.runtime.review is no longer supported: careful review was removed; delete the setting');
   if (profile.provider && profile.endpoint) throw new Error('model profile cannot set both provider and endpoint');
@@ -162,7 +184,8 @@ export function resolveModelChoice(profile: ModelProfile): ResolvedModelChoice {
       throw new Error('batching.scoreEndpoint requires batching.mode explicit-batch');
   }
   const common = { promptRendering: profile.promptRendering ?? 'full', headers: profile.headers, runtime: profile.runtime,
-    decisionReply: profile.decisionReply ?? 'auto',
+    decisionReply: profile.decisionReply ?? (profile.decisionProtocol === 'systemone' ? 'value' : 'auto'),
+    ...(profile.decisionProtocol ? { decisionProtocol: profile.decisionProtocol } : {}),
     ...(profile.concurrency === undefined ? {} : { concurrency: profile.concurrency }),
     ...(batching === undefined ? {} : { batching }) };
   if (profile.provider) return { ...common, kind: 'pi-provider', provider: profile.provider, model: profile.model!,

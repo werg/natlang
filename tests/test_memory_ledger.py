@@ -26,7 +26,7 @@ def no_real_machine_effects(monkeypatch, tmp_path):
         raise AssertionError('a ledger test reached the real machine (balloon_reclaim)')
     monkeypatch.setattr(ledger, 'balloon_reclaim', refuse)
     monkeypatch.setattr(ledger, 'has_gb10', lambda: False)
-    monkeypatch.setattr(ledger, 'known_dgx_host', lambda: False)
+    monkeypatch.setenv('NATLANG_MACHINE_TOML', str(tmp_path / 'machine.toml'))
     ledger.dgx_reserve_required.cache_clear()
 
 
@@ -1571,13 +1571,27 @@ def test_reserve_policy_caches_only_verified_machine_identity(monkeypatch):
     assert probes == [True]
 
 
-def test_known_dgx_keeps_reserve_when_gpu_discovery_is_unavailable(monkeypatch):
-    monkeypatch.setattr(ledger, 'known_dgx_host', lambda: True)
+def test_configured_unified_memory_keeps_reserve_when_gpu_discovery_is_unavailable(monkeypatch, tmp_path):
+    (tmp_path / 'machine.toml').write_text('[memory]\nunified_memory = true\n')
     def unavailable():
-        raise AssertionError('known DGX reserve must not depend on a healthy NVIDIA driver')
+        raise AssertionError('configured unified-memory reserve must not depend on a healthy NVIDIA driver')
     monkeypatch.setattr(ledger, 'has_gb10', unavailable)
     assert ledger.default_reserve(3 * GIB) == 15 * GIB
+    assert ledger.spec_reserve({'reserve': GIB}, 3 * GIB) == 15 * GIB
     assert ledger.spec_reserve({'reserve': 0, 'reserve_explicit': True}, GIB) == 0
+
+
+def test_explicit_false_cannot_disable_the_detected_gb10_reserve(monkeypatch, tmp_path):
+    (tmp_path / 'machine.toml').write_text('[memory]\nunified_memory = false\n')
+    monkeypatch.setattr(ledger, 'has_gb10', lambda: True)
+    assert ledger.default_reserve(3 * GIB) == 15 * GIB
+
+
+@pytest.mark.parametrize('content', ['[memory]\nunified_memory = "yes"\n', 'memory = "unknown"\n', '[memory'])
+def test_broken_machine_memory_configuration_fails_before_admission(tmp_path, content):
+    (tmp_path / 'machine.toml').write_text(content)
+    with pytest.raises(ValueError, match='machine configuration'):
+        ledger.default_reserve(3 * GIB)
 
 
 @pytest.fixture

@@ -41,6 +41,10 @@ one, else none. Inline children import the program-wide binding. A function
 binding's text must already contain the program-wide part, since it replaces it. Component selection accepts exact keys,
 `lambda-only`, `guidance-only`, or `joint`.
 
+## Preserve the decision model
+
+Finite decision readouts and refinement judgments require a real scorer. For a generic executor, configure a separate existing model profile with `decisionModel`, `NATLANG_DECISION_MODEL`, or the evaluation CLI's `--decision-model`. A suite can set `models.decision`. The SDK passes `decisionModel` explicitly to evaluation and optimization APIs; fresh workers preserve its own settings, requests are charged to the `decision` role, and its identity participates in cache and resume checks. A missing or unsupported scorer is an error, never a generated answer with synthetic confidence. Capture workflows that cannot preserve scored evidence fail before inference.
+
 ## Define independent evidence
 
 Use typed cases grouped by source family into training, validation and locked test
@@ -88,8 +92,9 @@ failures and malformed scoring are infrastructure errors; do not score them as
 incorrect answers. `EvaluationInfrastructureError` exposes the case, attempt and
 incurred ledger. An explicit `UsageGateway` passed to `evaluate()` retains usage on
 success, failure or cancellation. A `readout: decision` function is scored by the executor
-driver's `decide` inside the evaluation and counted as one model request; give custom
-drivers a `decide` (or wrap them with `wrapDriver`) or those calls run the tool loop.
+driver's `decide` or the explicitly configured decision model inside the evaluation and counted as a model request.
+Preserve the scorer with `wrapDriver`, or pass the separate decision role and its identity. Missing or unsupported
+scoring raises `decision-model-required`; it never switches the case to generated choices.
 
 If helper behavior is part of the objective, exercise and observe those helpers;
 correct final answers alone do not prove local behavior. Changed guidance requires

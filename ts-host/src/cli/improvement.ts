@@ -4,6 +4,8 @@ import {Folder} from '../native/scoped-fs.js';
 import {buildDirectoryCasePack,evaluateDirectorySplitWithModel,improveDirectory,improveProgram,protectedProgramPaths,type DirectoryProposal} from '../improvement/program.js';
 import {proposeFromRuns,type FunctionDecision} from '../improvement/propose-from-runs.js';
 import {createNatlangRuntime} from '../runtime/node.js';
+import {configuredDecisionModel} from '../configured-runtime.js';
+import {loadModelConfiguration} from '../model/config.js';
 import {SourceEvaluator} from '../improvement/host.js';
 import {adoptSource,rollbackSource,recoverAdoption,type SourceManifest,type AdoptionRecord} from '../improvement/adoption.js';
 import {adoptCall,type AdoptionVerdict} from '../improvement/adopt-call.js';
@@ -62,28 +64,34 @@ export async function improvementCommand(args:string[]):Promise<number>{
  const executorModel=option('--executor-model',recorded?.executorModel??model),executorProvider=option('--executor-provider',recorded?.executorProvider??provider),executorServer=option('--executor-server',recorded?.executorServer??server);
  const executorTimeoutMs=Number(option('--executor-timeout-ms',String(recorded?.executorTimeoutMs??fixture.executorTimeoutMs??120000)));
  const budget=fixture.budget??{maxModelCalls:104,maxRollouts:40,maxProposals:6,maxElapsedMs:600000};validateBudget(budget);
+ const selected=loadModelConfiguration(undefined,{provider:executorProvider,model:executorModel},{...process.env,...(executorProvider?{}:{NATLANG_SERVER:executorServer})});
+ const decisionName=option('--decision-model',recorded?.decisionModel)??process.env.NATLANG_DECISION_MODEL??selected.profile.decisionModel;
  if(flags.includes('--dry-run')){
   const evaluator=new SourceEvaluator(fixture.contract,fixture.cases,()=>{throw Error('dry run');},new UsageGateway(budget),{executorId:'preflight'});
-  const checked=await evaluator.check(Folder.fromFiles(fixture.files).snapshot());console.log(JSON.stringify({checked,cases:fixture.cases.length,budget},null,2));return checked.valid&&fixture.cases.length?0:2;
+  const decision=await configuredDecisionModel(selected,{decisionModel:decisionName});
+  try {const checked=await evaluator.check(Folder.fromFiles(fixture.files).snapshot());console.log(JSON.stringify({checked,cases:fixture.cases.length,budget,decisionModel:decision?.model.id??null},null,2));return checked.valid&&fixture.cases.length?0:2;} finally {await decision?.close();}
  }
  if(!model||!executorModel)throw Error('--model is required');
- const profile={fixture,provider:provider??null,model,server,executorProvider:executorProvider??null,executorModel,executorServer,executorTimeoutMs};
+ const profile={fixture,provider:provider??null,model,server,executorProvider:executorProvider??null,executorModel,executorServer,executorTimeoutMs,...(decisionName?{decisionModel:decisionName}:{})};
  if(recorded&&fingerprint(recorded)!==fingerprint(profile))throw Error('resume requires the recorded model configuration and fixture');
  const cancellation=new AbortController();const stop=()=>cancellation.abort(new Error('user interrupted improvement'));
  process.on('SIGINT',stop);process.on('SIGTERM',stop);
  const improverBackend=provider?createPiModelBackend(provider,model):undefined;
  const executorBackend=executorProvider?createPiModelBackend(executorProvider,executorModel):undefined;
+ let decision:Awaited<ReturnType<typeof configuredDecisionModel>>;
  try{
+  decision=await configuredDecisionModel(selected,{decisionModel:decisionName});
+  await decision?.prepare();
   await improverBackend?.prepare();await executorBackend?.prepare();
   const improver=improverBackend?(request:ModelTurnRequest,signal?:AbortSignal,options?:ModelTurnOptions)=>improverBackend.turn(request,signal,options):openAICompatibleModelTurn({endpoint:server!,model});
   const executor=executorBackend?(request:ModelTurnRequest,signal?:AbortSignal,options?:ModelTurnOptions)=>executorBackend.turn(request,signal,options):openAICompatibleModelTurn({endpoint:executorServer!,model:executorModel});
   if(!recorded)write(join(output,'run.json'),profile);
-  const result=await improveProgram({folder:Folder.fromFiles(fixture.files),contract:fixture.contract,cases:fixture.cases,policy:fixture.policy,improver,executor,executorTimeoutMs,executorId:`${executorProvider??executorServer}/${executorModel}`,budget,signal:cancellation.signal,directory:join(output,'journal'),transformation:fixture.transformation,singleStep:command==='step',trace:trace=>write(join(output,'traces',encodeURIComponent(trace.callId)+'.json'),trace)});
+  const result=await improveProgram({folder:Folder.fromFiles(fixture.files),contract:fixture.contract,cases:fixture.cases,policy:fixture.policy,improver,executor,decisionModel:decision?.model,executorTimeoutMs,executorId:`${executorProvider??executorServer}/${executorModel}`,budget,signal:cancellation.signal,directory:join(output,'journal'),transformation:fixture.transformation,singleStep:command==='step',trace:trace=>write(join(output,'traces',encodeURIComponent(trace.callId)+'.json'),trace)});
   write(join(output,'source.json'),result.sourceManifest);
   write(join(output,'result.json'),{source:result.folder.digest,state:result.state,validation:result.validation,baseline:result.baseline,disposition:result.disposition,sourceDiff:result.sourceDiff,ledger:result.ledger,transformation:'transformation'in result?result.transformation:undefined,...('error'in result?{error:result.error}:{})});
   console.log(JSON.stringify({directory:output,source:result.folder.digest,disposition:result.disposition,quality:result.validation?.quality??null}));
   return result.disposition==='infrastructure-failure'?3:result.disposition==='interrupted'?4:result.disposition==='incomplete-search'||result.disposition==='no-eligible-promotion'?2:0;
- }finally{process.off('SIGINT',stop);process.off('SIGTERM',stop);improverBackend?.close();executorBackend?.close();}
+ }finally{process.off('SIGINT',stop);process.off('SIGTERM',stop);await decision?.close();improverBackend?.close();executorBackend?.close();}
 }
 
 const CLI=fileURLToPath(new URL('./main.js',import.meta.url));
@@ -151,6 +159,7 @@ async function improveDirectoryCommand(directory:string,option:(name:string,fall
  const proposalPath=option('--proposal'),recordPath=option('--record');
  const provider=option('--provider'),model=option('--model'),server=option('--server','http://127.0.0.1:8081');
  const backend=provider&&model?createPiModelBackend(provider,model):undefined;
+ let decision:Awaited<ReturnType<typeof configuredDecisionModel>>;
  try{
   // --dry-run without a change set or a model to propose one: show the case splits the gate would use.
   if(!proposalPath&&!model&&dryRun){
@@ -173,19 +182,22 @@ async function improveDirectoryCommand(directory:string,option:(name:string,fall
    '(with --server URL or --provider ID), or --proposal FILE ({ "files": { "PATH": "new text" or null } }) to check and adopt a change set you wrote');
   const maxRaw=option('--max-functions','3')!,maxFunctions=Number(maxRaw);
   if(!Number.isSafeInteger(maxFunctions)||maxFunctions<1)throw Error(`--max-functions must be a positive whole number, got ${maxRaw}`);
+  const selected=loadModelConfiguration(undefined,{provider,model},{...process.env,...(provider?{}:{NATLANG_SERVER:server})});
+  decision=await configuredDecisionModel(selected,{decisionModel:option('--decision-model')});
+  await decision?.prepare();
   await backend?.prepare();
   const driver=model?(backend?(request:ModelTurnRequest,signal?:AbortSignal,options?:ModelTurnOptions)=>backend.turn(request,signal,options):openAICompatibleModelTurn({endpoint:server!,model})):undefined;
   let decisions:FunctionDecision[]=[];
   const propose=proposal?undefined:async(context:Parameters<NonNullable<Parameters<typeof improveDirectory>[0]['propose']>>[0])=>{
    // The improver's calls are ordinary recorded calls (training data for its stages), on the same model.
-   const runtime=createNatlangRuntime({model:driver!});
+   const runtime=createNatlangRuntime({model:driver!,decisionModel:decision?.model});
    const mode=flags.includes('--guidance')?'guidance':'instructions';
    const proposed=await runtime.run(()=>proposeFromRuns(context,{store:store as never,maxFunctions,mode,protectedPaths:protectedProgramPaths(directory),
-    evaluateSupport:cases=>evaluateDirectorySplitWithModel(directory,cases,driver!)}));
+    evaluateSupport:cases=>evaluateDirectorySplitWithModel(directory,cases,driver!,decision?.model)}));
    decisions=proposed?.decisions??[];
    return proposed;
   };
-  const result=await improveDirectory({directory,store,seed,...(proposal?{proposal}:{propose}),model:driver,recordPath,dryRun});
+  const result=await improveDirectory({directory,store,seed,...(proposal?{proposal}:{propose}),model:driver,decisionModel:decision?.model,recordPath,dryRun});
   if(json){
    console.log(JSON.stringify({status:result.status,directory:result.directory,changed:result.changed,reasons:result.reasons,summary:result.summary??null,
     splits:{support:result.casePack.splits.support.length,dev:result.casePack.splits.dev.length,confirmation:result.casePack.splits.confirmation.length},
@@ -204,5 +216,5 @@ async function improveDirectoryCommand(directory:string,option:(name:string,fall
    console.log(`rejected: ${result.reasons.join('; ')}`);
   }
   return result.status==='rejected'?1:0;
- }finally{store?.close();backend?.close();}
+ }finally{await decision?.close();store?.close();backend?.close();}
 }

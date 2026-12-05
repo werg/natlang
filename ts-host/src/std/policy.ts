@@ -269,14 +269,15 @@ export function escalate<A extends unknown[], R>(fn: NatlangFunction<A, R>, opti
       }
       span.emit('decision_escalate', { to, reason, confidence: decision.confidence, initial_value: decision.value });
       const fallbackStarted = Date.now();
-      const value = await span.run(() => fallback(...args));
+      const fallbackDecision = await decideInFrame(span.frame, fallback, args);
+      const value = fallbackDecision.value;
       const fallbackMs = Date.now() - fallbackStarted;
       // Whether the fallback agreed with the local answer: the history the nl policy reads (a disagreement is a
       // labelled hard case for this function).
       const agreed = stableHash(value) === stableHash(decision.value);
       const [fallbackCall] = span.stage('escalate', { to, reason, agreed, ms: fallbackMs }).slice(-1);
       note({ escalated: true, reason, to, agreed, fallback_ms: fallbackMs, ...(fallbackCall ? { fallback_call: fallbackCall } : {}) });
-      return { ...decision, value, escalated: true, reason, initialValue: decision.value };
+      return { ...fallbackDecision, escalated: true, reason, initialValue: decision.value };
     }, result => result.escalated ? `escalated to ${to} (${result.reason})` : `local (p=${result.confidence.toFixed(2)})`);
   };
 }

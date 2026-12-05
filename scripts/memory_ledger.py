@@ -59,6 +59,10 @@ import subprocess
 import sys
 import time
 
+# The lightweight local profile reader is shared with deployment roots and imports no model code.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'training', 'neuralese'))
+from natlang_neuralese.common.paths import machine_profile  # noqa: E402
+
 STATE = os.path.expanduser(os.environ.get('NATLANG_MEMORY_LEDGER', '~/.local/state/natlang/memory-ledger.json'))
 # Higher is killed first by the kernel. Unprivileged units can only raise their score, so protection of the
 # campaign and the vLLM server (score 0) comes from every admitted job ranking above them.
@@ -122,7 +126,7 @@ DEFAULT_THROUGHPUT = 150e6  # bytes/s when nothing was measured yet (v3: 46.8 GB
 
 
 def _systemd_run_expands_environment():
-    """systemd-run 254+ expands $VAR in the command unless told not to; older managers (Pop: 249) have neither the
+    """systemd-run 254+ expands $VAR in the command unless told not to; older managers (for example 249) have neither the
     expansion nor the option, so the argv already reaches the unit verbatim."""
     try:
         out = (subprocess.run(['systemd-run', '--version'], capture_output=True, text=True).stdout or "")
@@ -158,7 +162,7 @@ def mem_free():
     raise RuntimeError('MemFree missing from /proc/meminfo')
 
 
-# The external HDD is left out (2026-10-12: a walk of /mnt/external sat in uncommitted D state for 80 min and held the lock);
+# Bulk archive volumes are left out (2026-10-12: a full-volume walk sat in uncommitted D state for 80 min and held the lock);
 # balloon_reclaim evicts what the walk cannot reach. Add roots with NATLANG_CACHE_ROOTS.
 CACHE_ROOTS = ['~/natlang', '~/data', '~/natlang-data-nvme', '~/.cache']
 RELEASE_SECONDS = 240  # a walk stops itself after this long; a lock older than twice this is taken over
@@ -850,19 +854,25 @@ def plan_launch(state, head, wanted, backfill, free, cuda_free=None):
                 and not any(container_running(n) for n in entry.get('containers', ())))
 
 
-def known_dgx_host():
-    """The local hostname mapping also used by scripts/coord.py; independent of CUDA/driver health."""
-    return os.uname().nodename.split('.')[0] == 'mltick'
+def configured_unified_memory():
+    """An explicit local hardware policy keeps the reserve intact when GPU discovery is unavailable."""
+    memory = machine_profile(strict=True).get('memory', {})
+    if not isinstance(memory, dict):
+        raise ValueError('machine configuration [memory] must be a table')
+    unified = memory.get('unified_memory', False)
+    if not isinstance(unified, bool):
+        raise ValueError('machine configuration memory.unified_memory must be true or false')
+    return unified
 
 
 @functools.lru_cache(maxsize=1)
 def dgx_reserve_required():
-    """Identify the actual unified-memory DGX once per ledger process, using the existing GPU probe.
+    """Identify local unified-memory policy once per ledger process, without a hostname assumption.
 
-    Execution-profile/environment labels can describe a remote job; they are not local machine identity.
-    has_gb10 requires the actual NVIDIA GB10 device, never architecture alone.
+    The local machine profile or an actual NVIDIA GB10 keeps the 15 GiB reserve.
+    Remote execution-profile labels and CPU architecture alone are not hardware evidence.
     """
-    return known_dgx_host() or has_gb10()
+    return configured_unified_memory() or has_gb10()
 
 
 def default_reserve(budget):

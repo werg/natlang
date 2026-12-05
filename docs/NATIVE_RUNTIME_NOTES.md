@@ -603,20 +603,19 @@ source identities. Actual `entry.export_path` calls are checked against JSON inp
 arguments explicitly named in `service_inputs`. Wrong inputs fail before model execution; missing or unsupported
 contracts require correcting the descriptor/source, never constructing a forwarding root.
 
-Hosted fixture teachers use generated turns even when a provider exposes decision scoring. The collector driver
-carries the actual configured model identity through this wrapper. Absent collection overrides preserve authored
-prompt/settings; supplied overrides and their system-prompt hash are applied together. The output remains the existing
-canonical program row and rollout, consumed by shared replay/SFT tooling. This is not native on-policy receipt evidence,
-and collection does not itself admit data into training. Live native state/guidance and module-valued call stores are
-explicitly unsupported across this evaluation worker boundary; ordinary generation teachers and `calls: false` work.
+Hosted fixture teachers capture generated turns for ordinary generation. The collector driver carries the actual
+configured model identity through this wrapper. Absent collection overrides preserve authored prompt/settings;
+supplied overrides and their system-prompt hash are applied together. The output remains the existing canonical program
+row and rollout, consumed by shared replay/SFT tooling. Collection does not itself admit data into training. Live native
+state/guidance and module-valued call stores are explicitly unsupported across this evaluation worker boundary;
+ordinary generation teachers and `calls: false` work.
 
-Finite teacher decisions without a scorer now generate one actual JSON choice on the student's same encoded short
-decision messages, with no tools. They retain real text/generation captures and graph request/token reservations.
-`decision_readout` phase `generated` carries `scored: false`, never inferred option probabilities; the associated model
-turn remains a generation node so native generation receipts link correctly. Invalid/missing/truncated/unoffered replies
-fail explicitly with `decision-generation-invalid`. The diagnostic opt-out is `model.decisionGeneration: 'tool-loop'`.
-The existing explicit multi-model handoff/fallback loop retains its prior behavior. No new serving fields are needed on
-managed llama-server, wllama, Python native or SGLang: all use the existing tool-free generation request protocol.
+Finite decisions and refinement judgments require actual model scoring. A generation-only collector or scripted
+reference cannot replace a missing scorer with a generated JSON choice, and a captured generated answer does not
+establish probabilities. Unsupported capture fails explicitly before inference; a call with no usable scorer raises
+`decision-model-required`. The retired `decisionGeneration` option is rejected. Ordinary evaluation can configure a
+separate `decisionModel`; its worker preserves the scorer and records its requests as the decision role. Capture support
+must preserve the scored evidence before such calls can be admitted as complete training targets.
 
 Learned compaction's sampled operator call uses the task's shared model request/token reservation. A zero allowance
 prevents dispatch; token caps and reported completion usage follow the same contract as ordinary generation. A response

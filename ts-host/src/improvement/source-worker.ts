@@ -7,7 +7,7 @@ import ts from 'typescript';
 import { Folder,APPLY_TO_FOLDER } from '../native/scoped-fs.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
 import { compileVirtualProject } from '../runtime/node.js';
-import { remoteDriver } from '../runtime/driver.js';
+import { remoteDriver, type DriverCall } from '../runtime/driver.js';
 // A worker started inside a collector episode records to that episode's store (runtime/episode-call-store.ts).
 enterEpisodeCallStore(workerData.episodeCallStore);
 class FixtureError extends Error {}
@@ -28,9 +28,15 @@ try {
     return [name, serviceBuild.require('service.ts')];
   }));
   if (typeof target !== 'function') throw new Error('target entry is not callable');
-  const task = runtime.createNatlangRuntime({ model: {driver: remoteDriver(call => new Promise((resolve, reject) => {
-    const id = sequence++; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, call });
-  }), workerData.decisions === true, workerData.continuesReplies === true)}, trace:trace=>parentPort!.postMessage({type:'trace',callId:trace.callId,events:trace.events.filter(event=>event.kind==='action'||event.kind==='model_request'||event.kind==='skill_use')}), services, serviceDeclarations, network: false, codeEdits: 'deny', seed: { mode: 'derived', root: workerData.seed }, limits: workerData.limits });
+  const request = (role: 'executor' | 'decision', call: DriverCall) => new Promise<unknown>((resolve, reject) => {
+    const id = sequence++; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, role, call });
+  });
+  const decision = workerData.decisionModel;
+  const decisionModel = decision && (() => {
+    const {scoresReplies, continuesReplies, images, ...settings} = decision;
+    return {...settings, driver: Object.assign(remoteDriver(call => request('decision', call), scoresReplies, continuesReplies), images ? {images: true as const} : {})};
+  })();
+  const task = runtime.createNatlangRuntime({ model: {driver: remoteDriver(call => request('executor', call), workerData.decisions === true, workerData.continuesReplies === true)}, decisionModel, trace:trace=>parentPort!.postMessage({type:'trace',callId:trace.callId,events:trace.events.filter(event=>event.kind==='action'||event.kind==='model_request'||event.kind==='skill_use')}), services, serviceDeclarations, network: false, codeEdits: 'deny', seed: { mode: 'derived', root: workerData.seed }, limits: workerData.limits });
   const folder=workerData.folder?Folder.fromFiles(workerData.folder):undefined;
   const value = await task.run(() => folder ? (typeof (target as unknown as Record<PropertyKey,unknown>)[APPLY_TO_FOLDER]==='function'?folder.apply(target, ...workerData.args):target(folder,...workerData.args)) : target(...workerData.args));
   parentPort!.postMessage({ type: 'result', value: JSON.parse(JSON.stringify(value)),...(folder?{files:Object.fromEntries(folder.filePaths().map(path=>[path,new TextDecoder().decode(folder.readBytesSync(path))]))}:{}) });

@@ -16,10 +16,10 @@ import type { Platform } from './platform.js';
 import type { IterationStatisticsStore, ProgressJudgeFunction } from './iterate.js';
 import type { CallStoreLike } from '../calls/recorder.js';
 import { CompilationCache } from '../calls/compilations.js';
-import { decisionScorer, declineScorer } from '../native/decision.js';
+import { budgetDecisionScorer, decisionModelRequired, decisionScorer, declineScorer } from '../native/decision.js';
 import { decisionDeclined } from '../evaluation/usage.js';
 import { readerDialect } from '../native/neuralese.js';
-import { RefinementChecker, JUDGE_CALL_INSTRUCTIONS, JUDGE_CALL_CONTEXT_INSTRUCTIONS, callJudge, decisionJudge, type RefinementJudge, type RefinementSettings, type VerdictCache } from '../native/refinement.js';
+import { RefinementChecker, decisionJudge, type RefinementJudge, type RefinementSettings, type VerdictCache } from '../native/refinement.js';
 import { ModelBudget } from '../native/model-budget.js';
 
 /** How far stored compilations may serve calls: not at all, compared in the background only, or served. */
@@ -29,7 +29,7 @@ const MODE_RANK: Record<SpecializationMode, number> = { off: 0, shadow: 1, on: 2
 export type ModelDriver = ((request: ModelTurnRequest, signal?: AbortSignal, options?: ModelTurnOptions) => Promise<ModelTurn> | ModelTurn) & {
   /**
    * Optional decision readout (`DecisionScorer`, contracts.ts): score a finite set of replies instead of generating one.
-   * Any driver may carry it; without it, or when it fails with `decision-unsupported`, a finite readout generates one offered JSON value on the same short decision prompt.
+   * Finite readouts require this capability on the executor or a separately configured decision model.
    */
   decide?: DecisionScorer;
   /** The backend's complete native store, reader identity and available writer; wrappers retain this binding. */
@@ -47,17 +47,17 @@ export type ModelConfig = { driver: ModelDriver;
   promptRendering?: import('../native/system-prompts.js').PromptRendering;
   /** Model identity and revision, recorded in execution-graph manifests (spec/NEURALESE_GRAPH.md). */
   id?: string; revision?: string;
+  /** Full sanitized configured backend identity, retained by evaluation caches independently of weight revision. */
+  identity?: ExecutorIdentity;
   maxTurns?: number; maxTokens?: number; turnTokens?: number;
   temperature?: number; maxSeconds?: number;
   /** Context budget in prompt tokens before old tool outputs are elided (default: the context window the model server reports, less an eighth for the reply; 16384 when it does not say; null never compacts). */
   contextTokens?: number | null;
   /** Failed evals or rejected tool calls in a row before the call stops; unlimited unless set. */
   maxFailureRepairs?: number;
-  /** `finite-returns`: every call with a finite result type uses the decision readout when the driver can score
-   * replies; `declared` (default): only functions whose frontmatter says `readout: decision`. */
+  /** `finite-returns`: every pure call with a finite result type requires a real decision readout;
+   * `declared` (default): only functions whose frontmatter declares a decision readout. */
   decisionReadout?: 'declared' | 'finite-returns';
-  /** Explicit diagnostic opt-out from JSON generation when scoring is unavailable. */
-  decisionGeneration?: 'json' | 'tool-loop';
   /** Reasoning samples per `readout: decision` call before its values are scored (default 4, NATLANG_DECISION_SAMPLES;
    * 1 at temperature 0); 0 reads every decision out without reasoning, as `readout: instant` does. */
   decisionSamples?: number;
@@ -68,6 +68,37 @@ export type ModelConfig = { driver: ModelDriver;
    * the page). A configured runtime (`natlang run`, natlangRuntime()) turns it on for those backends unless the profile's
    * `runtime.guidance` says otherwise; set directly, it is off unless given. Other backends ignore the field. */
   guidance?: boolean | { repeat?: number; syntax?: boolean; retries?: number; tools?: string[] } };
+
+/** A separate decision model may only score; it need not implement chat or tools. */
+export type DecisionModel = ModelDriver | ModelConfig | {
+  decide: DecisionScorer; id?: string; revision?: string; identity?: ExecutorIdentity; contextTokens?: number | null;
+};
+
+/** Normalize a decision role without borrowing generation settings or calibration from the executor. */
+export function decisionModelConfig(value: DecisionModel): ModelConfig {
+  let config: ModelConfig;
+  if (typeof value === 'function') config = { driver: value };
+  else if ('driver' in value && typeof value.driver === 'function') config = value;
+  else {
+    const scorer = 'decide' in value ? value.decide : undefined;
+    if (typeof scorer !== 'function') throw decisionModelRequired('The configured decisionModel must provide a real decision scorer.');
+    const driver: ModelDriver = Object.assign(() => { throw decisionModelRequired('This decision model only scores choices; it cannot generate text.'); }, { decide: scorer });
+    config = { driver, decisionSamples: 0,
+      ...(value.id !== undefined ? { id: value.id } : {}), ...(value.revision !== undefined ? { revision: value.revision } : {}),
+      ...(value.identity !== undefined ? { identity: value.identity } : {}),
+      ...(value.contextTokens !== undefined ? { contextTokens: value.contextTokens } : {}) };
+  }
+  if ('decisionGeneration' in config) throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
+  if (!decisionScorer(config.driver)) throw decisionModelRequired('The configured decisionModel does not support decision scoring.');
+  if (config.identity !== undefined) {
+    try { fingerprint(config.identity, 'natlang.decision-model-identity/v1'); }
+    catch (error) { throw new TypeError('decisionModel.identity must contain only finite JSON values', { cause: error }); }
+  }
+  // Optional settings are absent in worker/cache metadata, never explicit undefined values.
+  const present = Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)) as ModelConfig;
+  const driverModel = (config.driver as { model?: unknown }).model;
+  return { ...present, id: config.id ?? (typeof driverModel === 'string' ? driverModel : `undeclared:${config.driver.name || 'decision-model'}`) };
+}
 
 /** One natlang invocation's trace, delivered to the runtime's trace sink when the invocation ends. */
 export type InvocationTrace = { callId: string; parentCallId: string | null; taskId: string;
@@ -91,7 +122,8 @@ export type LiveEvent = (LiveCall & { type: 'model_delta'; turn: number; delta: 
   (LiveCall & { type: 'trace'; event: Record<string, unknown> });
 /** Receives live events synchronously as they occur; it must be quick, and what it throws is ignored. */
 export type LiveSink = (event: LiveEvent) => void;
-/** A decision with its distribution (`runtime.decide`): every allowed value's probability, highest is `value`. For a
+/** A decision with its distribution (`runtime.decide`): `confidence` is the probability of the returned `value`,
+ * including when an exploration scorer samples a non-argmax value. For a
  * `readout: decision` call a probability is the model's chance of answering with that value after reasoning first:
  * the mean, over `reasoned` reasoning samples, of the value's softmax after each; for `readout: instant` it is the
  * softmax of the values scored without reasoning. */
@@ -135,6 +167,8 @@ export type NatlangRuntimeOptions = {
   evaluation?: { id: string; caseId: string; replicate: number };
   codeEdits?: 'allow' | 'deny';
   model?: ModelDriver | ModelConfig;
+  /** Optional independent scorer for finite decisions and refinement probabilities. */
+  decisionModel?: DecisionModel;
   /**
    * Further models by name. A named function whose frontmatter says `model: NAME` runs on this one (a small model
    * for judgments, a large one for authoring); without an entry of that name it runs on `model`.
@@ -146,7 +180,7 @@ export type NatlangRuntimeOptions = {
   agent?: import('../native/runtime.js').NativeAgent;
   /**
    * The model driver behind `agent` (the teacher collector's policy or teacher, a scripted replay). With no `model`,
-   * refinement judges score with its `decide`, else a `holds` call runs through `agent`; without it there is no judge.
+   * refinement judges require its `decide` or the separate decision model; a generated boolean is not a probability.
    */
   agentDriver?: { decide?: DecisionScorer; model?: unknown; name?: string };
   /** Typed host services, available to callable-folder code via `natlang:services` and to eval as named bindings. */
@@ -534,49 +568,38 @@ export class NatlangTask {
   /** The refinement checker of this task's runtime: shared settings and verdict cache. */
   refinementChecker(): RefinementChecker { return this.runtime.refinementChecker(); }
   /**
-   * The judge and the escalation judge for a call running on `model`: the configured `refinements.judge` model when
-   * there is one, else the call's own. A task driven by `agent` with no model judges on the agent's driver
-   * (`agentDriver`): its scorer, else `holds` through the agent. Undefined when there is neither.
+   * Refinement probabilities use the explicit judge, independent decision role, or selected actor's real scorer.
+   * A task driven by a custom agent can provide its scoring capability through agentDriver.
    */
-  refinementJudges(model: ModelConfig | undefined, frame?: Frame): { judge?: RefinementJudge; escalation?: RefinementJudge } {
+  refinementJudges(model: ModelConfig | undefined, _frame?: Frame): { judge?: RefinementJudge; escalation?: RefinementJudge } {
     const settings = this.runtime.options.refinements;
-    const judgeOf = (name: string | undefined, config: ModelConfig | undefined): RefinementJudge | undefined => {
+    const judgeOf = (config: ModelConfig | undefined): RefinementJudge | undefined => {
       const agentDriver = this.runtime.options.agent ? this.runtime.options.agentDriver : undefined;
       const driver: { decide?: DecisionScorer; model?: unknown; name?: string } | undefined = config?.driver ?? agentDriver;
       if (!driver) return undefined;
-      const driverModel = typeof driver.model === 'string' && driver.model ? driver.model : undefined;
-      const id = config?.id ?? driverModel ?? (driver.name || (config ? 'model' : 'agent'));
-      // A scorer cannot reserve a bounded completion allowance. Route bounded graphs through an ordinary child call.
-      const scorer = this.modelBudget.maxRequests === undefined && this.modelBudget.maxTokens === undefined ? decisionScorer(driver) : undefined;
-      // No scoring: run `holds` as an ordinary natural-language call on that model (needs the calling frame).
-      const called = frame ? callJudge(async (value, predicate, signal, context) => {
-        const { invokeDefinition } = await import('./kernel.js');
-        // A relational property (an `ensures:` predicate) also takes the values it names, as `context`.
-        // model-call-kind: runtime-authored-call (refinement:holds without a scoring driver) -- training/model-call-kinds.json
-        const result = await invokeDefinition({ ...frame, ...(signal ? { signal } : {}) }, { id: context ? 'refinement:holds-given' : 'refinement:holds', name: 'holds',
-          body: context ? JUDGE_CALL_CONTEXT_INSTRUCTIONS : JUDGE_CALL_INSTRUCTIONS, params: [{ name: 'value', type: 'unknown' }, { name: 'predicate', type: 'string' },
-            ...(context ? [{ name: 'context', type: 'unknown' }] : [])], returns: 'boolean',
-          types: {}, codebase: {}, subtype: 'function', ...(name ? { model: name } : {}) }, context ? [value, predicate, context] : [value, predicate], { manifest: { internal: true } });
-        return result === true;
-      }, `call:${id}`) : undefined;
-      if (!scorer) return called;
-      const scored = decisionJudge(scorer, { id });
-      if (!called) return scored;
-      // A driver may carry a scorer that declines (`decision-unsupported`: an unscoring server or wllama build). Like a
-      // finite readout (agent.ts), the judge then runs as the ordinary call, from then on for that scorer.
-      const declined = () => decisionScorer(driver) !== scorer;
-      return { get id() { return declined() ? called.id : scored.id; }, get kind() { return declined() ? 'call' as const : 'scorer' as const; },
-        async probability(value, predicate, signal, turn, context) {
-          if (!declined()) {
-            try { return await scored.probability(value, predicate, signal, turn, context); }
-            catch (error) { if (!decisionDeclined(error)) throw error; declineScorer(scorer); }
-          }
-          return called.probability(value, predicate, signal, turn, context);
-        } };
+      const id = config?.id ?? (typeof driver.model === 'string' ? driver.model : undefined) ?? (driver.name || 'model');
+      const scorer = decisionScorer(driver);
+      if (!scorer) return { id, kind: 'scorer', async probability() { throw decisionModelRequired('Refinement probabilities require a configured decision scorer.'); } };
+      const scored = decisionJudge(budgetDecisionScorer(scorer, this.modelBudget), { id });
+      return { id: scored.id, kind: 'scorer', async probability(...args) {
+        if (!decisionScorer(driver)) throw decisionModelRequired('The configured refinement model does not support decision scoring.');
+        try { return await scored.probability(...args); }
+        catch (error) {
+          if (!decisionDeclined(error)) throw error;
+          declineScorer(scorer);
+          throw decisionModelRequired(`The configured refinement scorer declined scoring: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      } };
     };
-    const judge = judgeOf(settings?.judge, settings?.judge ? this.model(settings.judge) : model);
-    const escalation = settings?.escalate ? judgeOf(settings.escalate, this.model(settings.escalate)) : undefined;
+    const primary = this.model();
+    const defaultActor = !model || (model.driver === primary?.driver && model.id === primary.id);
+    const judge = judgeOf(settings?.judge ? this.model(settings.judge) : defaultActor ? this.decisionModel() ?? model : model);
+    const escalation = settings?.escalate ? judgeOf(this.model(settings.escalate)) : undefined;
     return { ...(judge ? { judge } : {}), ...(escalation ? { escalation } : {}) };
+  }
+  decisionModel(): ModelConfig | undefined {
+    const model = this.runtime.options.decisionModel;
+    return model ? decisionModelConfig(model) : undefined;
   }
   model(name?: string): ModelConfig | undefined {
     const model = (name && this.runtime.options.models?.[name]) || this.runtime.options.model;
@@ -656,6 +679,9 @@ export class NatlangRuntime {
   readonly platform: Platform;
   constructor(readonly options: NatlangRuntimeOptions = {}) {
     if (!options.platform) throw new NatlangPlatformUnavailableError();
+    for (const model of [options.model, ...Object.values(options.models ?? {}), options.decisionModel])
+      if (model && typeof model !== 'function' && 'decisionGeneration' in model)
+        throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
     this.platform = options.platform;
     useContextStore(this.platform.contextStore);
     const capture = options.exactHostTraceCapture;
@@ -695,9 +721,8 @@ export class NatlangRuntime {
   /**
    * Call a natural-language function with a finite result type and return its answer with the probability of every
    * allowed value, so code can act on confidence (escalate below a floor, ask before an irreversible step). The
-   * probabilities come from the decision readout (`readout: decision`, or `decisionReadout: 'finite-returns'`); when
-   * the call did not score (no readout, or a backend that cannot score), the answer has probability 1 and `scored`
-   * is false.
+   * probabilities come from the exact target's actual decision readout (`readout: decision`, or
+   * `decisionReadout: 'finite-returns'`). A missing scorer, unscored target or orchestration wrapper is an error.
    */
   async decide<A extends unknown[], T>(fn: (...args: A) => Promise<T>, ...args: A): Promise<Decision<T>> {
     return this.run(() => decideInFrame(currentFrame()!, fn, args));
@@ -719,19 +744,26 @@ export function createNatlangRuntime(options: NatlangRuntimeOptions & { platform
 
 /**
  * Call fn in frame and return its answer with the distribution its decision readout scored: runtime.decide on the
- * host, decide(...) in eval. Without a scored readout the answer has probability 1 and `scored` is false.
+ * host, decide(...) in eval. A call without actual scoring fails instead of inventing a probability.
  */
-export async function decideInFrame<A extends unknown[], T>(frame: Frame, fn: (...args: A) => Promise<T>, args: A): Promise<Decision<T>> {
+export async function decideInFrame<A extends unknown[], T>(frame: Frame, fn: (...args: A) => T | Promise<T>, args: A): Promise<Decision<T>> {
   if (typeof fn !== 'function') throw new TypeError('decide(fn, ...args) needs a callable function in scope, such as `const verdict = nl<boolean>`...`; await decide(verdict, item)`. Pass the function first and its arguments afterward.');
+  const { callableMeta } = await import('./callable.js');
+  if (!callableMeta(fn)) throw decisionModelRequired('decide(...) must receive the actual finite Natlang function, not a JavaScript wrapper or orchestration function. Pass its arguments after the function.');
   let readout: DecisionReadout | undefined;
-  const value = await runInFrame({ ...frame, readout: scored => { readout ??= scored; } }, () => fn(...args));
+  const value = await runInFrame({ ...frame, readout: scored => {
+    if (readout) throw decisionModelRequired('decide(...) received more than one decision readout for its target function.');
+    readout = scored;
+  } }, () => fn(...args));
   const scored = readout as DecisionReadout | undefined;
-  const probabilities = scored
-    ? scored.options.map((option, index) => ({ value: JSON.parse(option) as T, probability: scored.probabilities[index]! }))
-    : [{ value, probability: 1 }];
+  if (!scored) throw decisionModelRequired('decide(...) requires a finite decision readout with actual model scores. Declare readout: decision or instant and configure a scoring model.');
+  if (!Number.isSafeInteger(scored.chosen) || scored.chosen < 0 || scored.chosen >= scored.options.length ||
+      scored.probabilities.length !== scored.options.length || !Number.isFinite(scored.probabilities[scored.chosen]))
+    throw decisionModelRequired('The decision readout did not identify a valid scored option for its returned value.');
+  const probabilities = scored.options.map((option, index) => ({ value: JSON.parse(option) as T, probability: scored.probabilities[index]! }));
   const fields = scored?.fields && Object.fromEntries(Object.entries(scored.fields).map(([key, items]) =>
     [key, items.map(item => ({ value: JSON.parse(item.value) as unknown, probability: item.probability }))]));
-  return { value, probabilities, confidence: Math.max(...probabilities.map(item => item.probability)), scored: scored !== undefined,
+  return { value, probabilities, confidence: probabilities[scored.chosen]!.probability, scored: true,
     ...(fields ? { fields } : {}), ...(scored?.reasoned ? { reasoned: scored.reasoned } : {}) };
 }
 

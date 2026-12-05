@@ -1,12 +1,12 @@
 /** Platform-neutral natlang runtime API. A runtime runs on the `Platform` it is created with (runtime/platform.ts). */
 import * as lowered from './lowered.js';
-export { createNatlangRuntime, NatlangRuntime, NatlangTask, NatlangPlatformUnavailableError, recordingServices, resolveFrame } from './runtime.js';
+export { createNatlangRuntime, NatlangRuntime, NatlangTask, NatlangPlatformUnavailableError, recordingServices, resolveFrame, decisionModelConfig } from './runtime.js';
 export { realmPlatform } from './platform.js';
 export type { Platform } from './platform.js';
 export { RealmEnvironment, constructorRealm } from '../native/realm.js';
 export type { Realm, RealmEnvironmentOptions, EvalImports } from '../native/realm.js';
 export { ModuleUnavailableError } from './modules.js';
-export type { ModelDriver, ModelConfig, NatlangRuntimeOptions, NatlangLimits, TaskOptions, TraceSink, Decision,
+export type { ModelDriver, ModelConfig, DecisionModel, NatlangRuntimeOptions, NatlangLimits, TaskOptions, TraceSink, Decision,
   InvocationTrace, LiveEvent, LiveSink, Services, SpecializationMode } from './runtime.js';
 export { modelTurnsSoFar } from '../native/agent.js';
 export { NatlangContextError, NatlangRecursionError, SlotContextStore, currentFrame } from './context.js';

@@ -4,6 +4,14 @@ From `ts-host`, run `npm ci` once and then `npm run playground`. This builds the
 
 The public playground at <https://werg.github.io/natlang/play/> is this page's public edition: `node scripts/build-playground-site.mjs --out SITE` (after `npm run build`) writes it to `SITE/play/` with the browser runtime in `SITE/dist/browser/`, marks it `data-edition="public"` (no case and training workbench, no local pipeline API) and gives it a model catalog with the stock LFM3 1.7B Q4_K_M GGUF, which the browser downloads from Hugging Face. `.github/workflows/pages.yml` builds and deploys it with the website; `node scripts/playground-site-smoke.mjs [--network]` checks it in Chromium, served like GitHub Pages.
 
+The local workbench and the public site have different defaults. The browser library's
+pinned local default is the repository's experimental step-0 Q8_0 checkpoint
+(`natlang-lfm3-1p7b-step0-5ff07638bbed-q8_0`); the public build selects stock LFM3
+Q4_K_M as described above. A loaded model or a working UI does not establish model
+accuracy or readiness. Finite judgments require a real scorer; missing or unsupported
+scoring is an error. For ordinary executor and decision-model configuration, see
+[model setup](../../NATIVE_PACKAGES.md#a-separate-decision-model).
+
 ## Playground layout
 
 The file explorer opens beside the editor and selected output view. Its header collapses it to a narrow left rail, which also reopens it. The top bar selects a project, opens the example library, reveals case/training tools, and runs the current program. A compact help menu holds each example's description. Inputs, entry function, and expected value sit below the editor; output, live UI, and trace use the adjacent pane. On small screens, the panes stack.
@@ -33,7 +41,11 @@ The browser runs the native TypeScript interpreter through the reusable [browser
 
 Every run pins its source, inputs, revision, outcome, emitted values, and reduction trace. Runs are stored locally and can be downloaded. The Result panel compares any two runs from the same project, including outcome, value, duration, model turns, token counts, and retries. The Trace panel navigates captured events and reconstructed state without executing recorded actions or effects. Fork source creates a new editable project from the recorded revision; it does not resume execution from a trace event.
 
-## Cases and training
+## Local research workbench: cases and training
+
+These tools are experimental and are excluded from the public edition. Publishing
+a checkpoint makes an artifact available to the loader; qualification on independent
+tasks is a separate step. See [checkpoint tooling and evidence](../../docs/NATIVE_MODELS.md).
 
 Save a run as a case, or create a scenario directly from the current project. Edit its expected outcome and ordered action/effect/call obligations, then use Run case to execute its frozen source and inputs. A new observation returns the case to draft review. Accept checks the captured trace against the case contract. Cases remain browser-local until exported as JSONL or sent to the local pipeline. Import retains their source and trace. Sending accepted cases freezes a JSONL batch in `data/` with a digest and split manifest. The `cases_ir` job converts representable cases into shared `natlang.program/1` IR and writes a rejects JSONL for cases it cannot represent. Currently this adapter admits natural-language leaf functions with successful root actions and no host effects; linked child calls or richer traces are explicitly rejected. No rejected case silently becomes training gold.
 

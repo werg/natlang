@@ -1,10 +1,13 @@
 # natlang
 
-natlang lets you automate work you would hand to an AI agent with a program you own, running on a small local
-model. TypeScript holds the types, the data and every exact step; each judgment is a typed natural-language
-function. Finite judgments are scored decisions with probabilities, outside text is fenced by its type, results are
-checked against their declared properties, repeated paths compile to plain code, and the program improves from its
-own runs.
+natlang turns repeatable agent work into a program you own. TypeScript holds the types, data, exact steps and
+workflow; ordinary local or hosted models carry out focused natural-language functions. A configured decision
+model scores finite judgments over their allowed answers. Outside text is fenced by its type, results are checked
+against their declared properties, and recorded runs supply examples for testing and improving the program.
+
+Use a small executor for the narrow tasks it can handle, and configure an existing decision model for scored
+choices. The managed local model has a scorer; a generic executor can use a separate CPU decision service.
+Missing or unsupported scoring is an error. See [model setup](NATIVE_PACKAGES.md#a-separate-decision-model).
 
 <!-- from: examples/triage/classify.nl -->
 ```yaml
@@ -48,11 +51,12 @@ export async function triage(tickets: Untrusted<string>[], rubric: string): Prom
   const draft: Summary = await nl`Write one paragraph saying what is going wrong across tickets, most severe first.`(tickets);
 ```
 
-`classify.nl` is a natural-language function with `readout: decision`: the model reasons, then scores the three labels,
-and `escalate` (from `@natlang/node/std`) settles high-confidence tickets locally while sending unsure ones to
+`classify.nl` is a natural-language function with `readout: decision`: the configured decision model scores the three
+labels, and `escalate` (from `@natlang/node/std`) settles high-confidence tickets locally while sending unsure ones to
 `classify.on({ model: 'teacher' })` (`teacher` is the profile that your model profile names as `escalate`; without one,
 `escalate` keeps the local answer with `escalated: false` and `reason: 'unavailable:...'`). External ticket text is `Untrusted<string>` (fenced as data). Counting is code.
 The summary's type is a property the runtime checks on every draft, shortened via `semanticRepair`.
+The threshold in this example is illustrative; evaluate and calibrate it on independent examples for your workflow.
 
 The compiler plans every `nl` call before the model runs — its parameters,
 return type, and the variables its instructions mention — so natural-language
@@ -62,12 +66,12 @@ nearest `natlang.d/` folder. Host capabilities are typed services, and every
 invocation is traced.
 
 [natlang, explained](https://werg.github.io/natlang/) is an illustrated, interactive
-introduction in nine chapters; its source is in [`website/`](website/).
+introduction in eight chapters; its source is in [`website/`](website/).
 
 ## Get started
 
-[Try natlang in your browser](https://werg.github.io/natlang/play/): the example
-gallery, an editor and a small model that runs in the page, with nothing to install.
+Install the CLI below and choose an ordinary executor plus a real decision model.
+The stock local setup provides both; external and hosted executors can use a separate CPU scoring service.
 
 ### Install
 
@@ -93,7 +97,9 @@ chooses another directory).
 
 ### Your first program
 
-Work in an empty directory outside the clone:
+Work in an empty directory outside the clone. The commands below use the managed stock local model and its scorer.
+For an ordinary hosted or external executor, configure its profile and an existing decision model using the
+[model setup guide](NATIVE_PACKAGES.md#a-separate-decision-model) before `run`; `natlang setup` is optional for that path.
 
 ```sh
 natlang init my-program && cd my-program
@@ -106,8 +112,8 @@ natlang dev                            # reruns after source or input edits; Ctr
 
 `natlang init` writes an inbox planner, the paradigm in one screen. `types.ts` holds the data: a `Message` whose body
 is `Untrusted<string>` (fenced as data, never followed) and a `Reply` typed `Is<string, "...">` (a property the runtime
-checks on every draft). `route.nl` is a typed function with `readout: decision`: the model reasons, then scores `reply`, `fyi`
-and `ignore`. `main.ts` maps it over the messages with `decide(route, message)`, keeps each confidence, and
+checks on every draft). `route.nl` is a typed function with `readout: decision`: the configured decision model scores
+`reply`, `fyi` and `ignore`. `main.ts` maps it over the messages with `decide(route, message)`, keeps each confidence, and
 drafts a reply with an inline `nl<Reply>` only where one is needed. `examples.json` holds the `route.nl` cases,
 `messages.json` the sample input, `natlang.json` the run target, and `AGENTS.md` (with `CLAUDE.md`) guides coding
 agents. `natlang init DIR --template classifier` writes the one-function program instead: `answer.nl`, a three-label
@@ -116,9 +122,16 @@ classifier.
 `natlang setup` is optional: for a hosted model, configure a profile on the dashboard's Models page
 (`natlang dashboard --open`) or pass `--provider ID --model ID`. The CLI can use its managed local model (by default
 the stock `LiquidAI/LFM3-1.7B`), an OpenAI-compatible endpoint, or a Pi provider with an API key or supported
-subscription login. While calls run, the terminal shows which function is working, its turn and token counts; a call
-that fails is always reported. See [model configuration](NATIVE_PACKAGES.md#authority-and-the-model-runtime) for
-profiles and overrides.
+subscription login. Configure a real scorer for decision functions, either the selected model's scorer or a separate
+`decisionModel` profile, including a CPU decision service. Missing or unsupported scoring raises `decision-model-required`.
+While calls run, the terminal shows which function is working, its turn and token counts; a call that fails is always
+reported. See [model configuration](NATIVE_PACKAGES.md#authority-and-the-model-runtime) for profiles and overrides.
+
+### Browser demo
+
+The [browser playground](https://werg.github.io/natlang/play/) provides an example gallery, editor and traces.
+The public site build uses stock LFM3 1.7B Q4_K_M (about 1.1 GB, kept by the browser). It is an integration demo;
+evaluate the selected model on your workflow before relying on its results.
 
 ### A second program
 
@@ -184,9 +197,9 @@ Read these programs first; each is the paradigm in working code:
 | [`examples/release`](examples/release/) | `@natlang/node/std` convergence & workspaces: `semanticRepair`, `fixedPoint`, `semanticMerge`, `proposeAndVerify` over CHANGELOG/MIGRATION, and `branchAndSelect` |
 | [`examples/screening`](examples/screening/) | Higher-order semantic functions: `meets.partial(req)` and a `.nl` function that returns a typed judgment function |
 | [`examples/outline`](examples/outline/) | Bottom-up structural recursion (`recursive: structural`) with relational `ensures:` contracts |
-| [`applications/pr-shepherd`](applications/pr-shepherd/) | Flagship PR review: crisp routine-hunk skipping, calibrated finite-record decisions, quote verification, debiased ranking, asymmetric escalation, verified doc-fix transactions |
+| [`applications/pr-shepherd`](applications/pr-shepherd/) | Flagship PR review: crisp routine-hunk skipping, scored finite-record decisions, quote verification, debiased ranking, asymmetric escalation, verified doc-fix transactions |
 | [`applications/semantic-etl`](applications/semantic-etl/) | Drifting vendor feed ETL: synthesizes a verified crisp transform once per drift, bulk TS rows with leaf `.nl` anomaly fallback, conservation invariants, `semanticMatch` entity linking |
-| [`applications/sem-sheet`](applications/sem-sheet/) | Reactive spreadsheet mixing crisp formulas with concurrent semantic columns, calibrated decision columns, tree summaries, `pluggable` promotion, and `semanticMerge` |
+| [`applications/sem-sheet`](applications/sem-sheet/) | Reactive spreadsheet mixing crisp formulas with concurrent semantic columns, scored decision columns, tree summaries, `pluggable` promotion, and `semanticMerge` |
 | [`applications/inbox-pilot`](applications/inbox-pilot/) | Email and notification triage: zero-token `pluggable` header fast-path, `Untrusted<string>` boundaries, standing prose rules |
 | [`applications/ci-doctor`](applications/ci-doctor/) | CI failure triage: crisp flake fast-path, confidence-gated `semanticPartition`, `semanticMatch` root-cause clustering, and verified candidate fixes |
 | [`applications/sem-merge`](applications/sem-merge/) | Intent-preserving three-way file merging: deterministic TS merge for clean hunks, key-by-key `semanticMerge` for structured conflicts |
@@ -201,7 +214,7 @@ The authoring skill's [composition reference](skills/natlang-authoring/reference
 
 | Guide | Contents |
 |---|---|
-| [Running programs](docs/RUNNING_PROGRAMS.md) | The default model, profiles, progress, compiled programs with warm starts, the dashboard |
+| [Running programs](docs/RUNNING_PROGRAMS.md) | Executor and decision-model setup, profiles, progress, compiled programs with warm starts, the dashboard |
 | [Language specification](spec/SPEC.md) | Functions, callable folders, captures, iteration, services, the model surface |
 | [Skills](skills/README.md) | Authoring and integration guidance for coding agents |
 | [Native packages](NATIVE_PACKAGES.md) | `@natlang/node`, `@natlang/browser`, the CLI, and distribution packages |
@@ -211,11 +224,16 @@ The authoring skill's [composition reference](skills/natlang-authoring/reference
 | [Adaptation](docs/ADAPTATION.md) | Evaluation suites, native GEPA/reflection, resumable runs, artifact deployment and rollback |
 | [Applications](applications/) | Wiki, notebook, evidence, logs, terminal, publisher, games, and more (run them from a clone) |
 
-### Research and training
+### Experimental research and training
+
+Neuralese and repository-trained checkpoints are research work. Training artifacts and runtime support do not by
+themselves establish model readiness; use the recorded evaluation evidence for each checkpoint and workflow.
+The local browser workbench's pinned default is an experimental repository step-0 checkpoint; the public site's
+build selects the stock model described above. See [browser setup](ts-host/playground/README.md).
 
 | Guide | Contents |
 |---|---|
-| [Our trained models](docs/NATIVE_MODELS.md) | Pin a trained checkpoint, native server or GGUF, prefix reuse, escalation, feedback to tuning |
+| [Experimental checkpoint tooling](docs/NATIVE_MODELS.md) | Checkpoint profiles, native servers or GGUF exports, prefix reuse, escalation and qualification evidence |
 | [Research notes](docs/research/) | Design plans, experiment reports and the historical training pipeline |
 | [Training](docs/research/TRAINING.md), [teacher setup](docs/research/TEACHER_SETUP.md), [program IR](docs/research/PROGRAM_IR_PIPELINE.md) | Teacher data, student training, and evaluation |
 | [`plans/`](plans/) | Current research plans; `plans/neuralese/` holds the model training work |

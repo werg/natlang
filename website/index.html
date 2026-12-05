@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>natlang, explained</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="description" content="An illustrated, interactive explanation of natlang: TypeScript with natural-language functions. Nine chapters cover typing, inference, closures, the interpreter, termination, judgment, call specialization, Neuralese and program design.">
+<meta name="description" content="An illustrated, interactive explanation of natlang: TypeScript with natural-language functions. Eight chapters cover typing, inference, closures, the interpreter, termination, judgment, call specialization and repeatable automation.">
 <meta property="og:title" content="natlang, explained">
-<meta property="og:description" content="TypeScript with natural-language functions, explained in nine illustrated chapters, each with a working exhibit.">
+<meta property="og:description" content="TypeScript with natural-language functions, explained in eight illustrated chapters, each with a working exhibit.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://werg.github.io/natlang/">
 <meta property="og:image" content="https://werg.github.io/natlang/og.png">
@@ -109,8 +109,7 @@
     <a href="#termination" style="--c: #9cc8d6" aria-label="V. Termination"></a>
     <a href="#judgment" class="cream" style="--c: #f2e9d6" aria-label="VI. Judgment, typed"></a>
     <a href="#jit" style="--c: #1d2840" aria-label="VII. A JIT for English"></a>
-    <a href="#neuralese" style="--c: #6a4c93" aria-label="VIII. Neuralese"></a>
-    <a href="#policy" style="--c: #efb02e" aria-label="IX. Policy and mechanism"></a>
+    <a href="#policy" style="--c: #efb02e" aria-label="VIII. Policy and mechanism"></a>
   </nav>
   <nav class="barlinks" aria-label="Site">
     <a href="#plates">Contents</a>
@@ -130,12 +129,12 @@
   <div class="hero">
     <div class="htext">
       <h1>TypeScript with <em>natural-language functions.</em></h1>
-      <p class="lead">natlang lets you write the parts of a program that need judgment, such as labelling a support ticket or summarizing a report, as typed functions whose bodies are instructions in plain English. A model, often a small local one, carries out the instructions. The compiler fixes each function's types before the model runs, and the runtime checks that what comes back has those types. Everything else is ordinary TypeScript.</p>
+      <p class="lead">natlang turns repeatable agent work into a program you own. TypeScript holds the workflow, data and exact steps; focused natural-language functions label tickets, summarize reports and make other judgments. Ordinary local or hosted models carry out the instructions, and a configured decision model scores finite choices. The compiler fixes each function's types before the model runs, and the runtime checks its results.</p>
       <div class="actions">
         <a class="pillbtn primary" href="#contract">Start with chapter I</a>
         <a class="pillbtn" href="https://github.com/werg/natlang/blob/main/spec/SPEC.md">Read the specification</a>
       </div>
-      <p class="smallnote">The page has nine short chapters. Each ends with an exhibit you can operate: a small JavaScript model of one rule from the specification (version 0.5, a draft). No language model is called.</p>
+      <p class="smallnote">The page has eight short chapters. Each ends with an exhibit you can operate: a small JavaScript model of one rule from the specification (version 0.5, a draft). No language model is called.</p>
     </div>
 
     <div class="plate codeplate" style="--pb: #1d2840; --pt: #f2e9d6">
@@ -163,17 +162,17 @@ export async function triage(
   // labels: Label[], checked locally and escalated only when unsure
   …
 }</pre>
-      <p class="plate-cap"><b>0</b><span>classify.nl is a calibrated natural-language function. triage.ts composes it with @natlang/node/std like any other async function.</span></p>
+      <p class="plate-cap"><b>0</b><span>classify.nl is a scored natural-language function. triage.ts composes it with @natlang/node/std like any other async function.</span></p>
     </div>
   </div>
 
   <div class="facts">
     <div style="--fc: #efb02e"><b>Model calls are typed function calls.</b> The compiler works out each call's argument and result types before the model runs. A wrong-shaped answer goes back to the model as an error, never to your code. <a href="#contract">Chapters I and II</a></div>
-    <div style="--fc: #2f9c92"><b>Small models are enough.</b> The program holds the algorithm and the data flow. Each natural-language function makes one narrow judgment, which a small local model can carry out. <a href="#policy">Chapter IX</a></div>
+    <div style="--fc: #2f9c92"><b>Give small models focused tasks.</b> The program holds the algorithm and data flow. Each natural-language function makes one narrow judgment; test the selected model on the workflow's examples. <a href="#policy">Chapter VIII</a></div>
     <div style="--fc: #9cc8d6"><b>Programs end by construction.</b> There are no while loops and no recursion between natural-language functions, and open-ended loops need a decreasing measure or an English stopping test. No budgets are set by default. <a href="#termination">Chapter V</a></div>
-    <div style="--fc: #c4421f"><b>Variables are captured by name.</b> Mention a variable in the instructions and the function reads its current value. Text from outside the program can be marked untrusted, and then it can never become instructions. <a href="#captures">Chapter III</a></div>
+    <div style="--fc: #c4421f"><b>Variables are captured by name.</b> Mention a variable in the instructions and the function reads its current value. Text from outside the program can be marked untrusted and kept separate from the function's instructions. <a href="#captures">Chapter III</a></div>
     <div style="--fc: #1d2840"><b>Every call is recorded.</b> Traces show what the model did. Inputs that always lead to the same code are compiled into plain TypeScript cases that answer without the model. <a href="#jit">Chapters IV and VII</a></div>
-    <div style="--fc: #6a4c93"><b>Judgments are measurable.</b> Finite answers come back as probability distributions, and a type can carry an English predicate that is checked at run time. <a href="#judgment">Chapter VI</a></div>
+    <div style="--fc: #6a4c93"><b>Judgments are measurable.</b> An existing decision model scores the allowed answers; missing scoring is an error. Evaluate accuracy and probability thresholds on independent examples. A type can also carry an English predicate checked at run time. <a href="#judgment">Chapter VI</a></div>
   </div>
 
   <p style="margin: 56px 0 0; max-width: 46em">Another function from the same example decides whether a ticket is urgent. Click a ticket to call it. You can also replace its English body with a regular expression, or run both side by side in shadow mode to see where they disagree; the caller's code does not change.</p>
@@ -198,13 +197,13 @@ export async function triage(
 const flags = await Promise.all(
   tickets.map(t =&gt; isUrgent(t)));
 <span class="c1">// boolean[], whichever body runs</span></pre>
-      <p style="margin: 0; font-size: 16px">The body can be swapped without touching callers because both versions have the same signature. natlang provides this as <code class="plate-inline">pluggable({ crisp, nl }, mode)</code>, described in chapter IX.</p>
+      <p style="margin: 0; font-size: 16px">The body can be swapped without touching callers because both versions have the same signature. natlang provides this as <code class="plate-inline">pluggable({ crisp, nl }, mode)</code>, described in chapter VIII.</p>
     </div>
   </div>
 </section>
 
 <section class="wrap" id="plates">
-  <div class="sechead"><h2>Contents</h2><p>Nine chapters, each with an exhibit you can operate.</p></div>
+  <div class="sechead"><h2>Contents</h2><p>Eight chapters, each with an exhibit you can operate.</p></div>
   <div class="plates">
     <a class="plate" href="#contract" style="--pb: #1d2840; --pt: #f2e9d6"><div class="plate-top"><span class="plate-title">The contract</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-1"/></svg><p class="plate-cap"><b>I</b><span>How a natural-language call is typed and checked.</span></p></a>
     <a class="plate" href="#inference" style="--pb: #efb02e; --pt: #1d2840"><div class="plate-top"><span class="plate-title">Typed holes</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-2"/></svg><p class="plate-cap"><b>II</b><span>How the compiler infers a result type from later uses.</span></p></a>
@@ -213,8 +212,7 @@ const flags = await Promise.all(
     <a class="plate" href="#termination" style="--pb: #9cc8d6; --pt: #1d2840"><div class="plate-top"><span class="plate-title">Termination</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-5"/></svg><p class="plate-cap"><b>V</b><span>Why programs end without turn or token budgets.</span></p></a>
     <a class="plate light" href="#judgment" style="--pb: #f2e9d6; --pt: #1d2840"><div class="plate-top"><span class="plate-title">Judgment, typed</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-6"/></svg><p class="plate-cap"><b>VI</b><span>Decisions as probabilities, and predicates as types.</span></p></a>
     <a class="plate" href="#jit" style="--pb: #1d2840; --pt: #f2e9d6"><div class="plate-top"><span class="plate-title">A JIT for English</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-7"/></svg><p class="plate-cap"><b>VII</b><span>How recorded calls become code that skips the model.</span></p></a>
-    <a class="plate" href="#neuralese" style="--pb: #6a4c93; --pt: #f2e9d6"><div class="plate-top"><span class="plate-title">Neuralese</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-8"/></svg><p class="plate-cap"><b>VIII</b><span>Typed values kept as a model's internal state.</span></p></a>
-    <a class="plate" href="#policy" style="--pb: #efb02e; --pt: #1d2840"><div class="plate-top"><span class="plate-title">Policy &amp; mechanism</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-9"/></svg><p class="plate-cap"><b>IX</b><span>How natlang programs divide work between prose and code.</span></p></a>
+    <a class="plate" href="#policy" style="--pb: #efb02e; --pt: #1d2840"><div class="plate-top"><span class="plate-title">Policy &amp; mechanism</span></div><svg class="emblem" viewBox="0 0 300 180" aria-hidden="true"><use href="#em-9"/></svg><p class="plate-cap"><b>VIII</b><span>How natlang programs divide work between prose and code.</span></p></a>
   </div>
 </section>
 
@@ -494,7 +492,7 @@ Pick the label from rubric that fits ticket.</pre>
   </header>
   <div class="cols">
     <div class="read">
-      <p>When a function returns a finite type (a literal union, <code>boolean</code>, or a finite record), it can declare <code>readout: decision</code>. The model reasons, then scores every allowed value (use <code>readout: instant</code> on hot paths to skip reasoning), and <code>decide</code> returns the most likely value together with calibrated probabilities:</p>
+      <p>When a function returns a finite type (a literal union, <code>boolean</code>, or a finite record), it can declare <code>readout: decision</code>. The configured decision model scores every allowed value, and <code>decide</code> returns the highest-scoring value and its probability distribution. A score-only model answers directly; a generative scorer can reason first, with <code>readout: instant</code> to skip reasoning. Missing or unsupported scoring is an error. Evaluate accuracy and calibrate probability thresholds on independent examples:</p>
       <pre class="code" data-hl>const d = await decide(classify, ticket, rubric);
 // { value, probabilities: [{ value, probability }],
 //   confidence, scored, fields? }</pre>
@@ -590,16 +588,86 @@ Pick the label from rubric that fits ticket.</pre>
 </section>
 
 <!-- ================================================================ VIII -->
-<section class="wrap" id="neuralese">
-  <header class="plate chead" style="--pb: #6a4c93; --pt: #f2e9d6; --nc: #efb02e">
-    <div class="ctext"><span class="numeral">VIII</span><h2>Neuralese</h2></div>
-    <div class="cemb"><svg viewBox="0 0 300 180" aria-hidden="true"><use href="#em-8"/></svg></div>
-    <p class="plate-cap"><b>VIII</b><span>A research extension: typed values kept as a model's internal state, which only a model can read.</span></p>
+<section class="wrap" id="policy">
+  <header class="plate chead" style="--pb: #efb02e; --pt: #1d2840; --nc: #c4421f">
+    <div class="ctext"><span class="numeral">VIII</span><h2>Policy &amp; mechanism</h2></div>
+    <div class="cemb"><svg viewBox="0 0 300 180" aria-hidden="true"><use href="#em-9"/></svg></div>
+    <p class="plate-cap"><b>VIII</b><span>Decisions are written as natural-language functions; exact work stays in TypeScript.</span></p>
   </header>
   <div class="cols">
     <div class="read">
-      <p>When one model call's output goes straight into another call, turning it into text and reading it again throws away the work the model did. <code>Neuralese&lt;T&gt;</code> is a value of type <code>T</code> kept as the model's own state. The producing call writes it between <code>&lt;|neuralese_produce|&gt;</code> markers, and the runtime keeps the attention keys and values for that span, plus the convolution and recurrent state on hybrid models such as LFM. A consuming call splices that state in, at its original positions, between <code>&lt;|neuralese_consume|&gt;</code> markers.</p>
-      <p>Your code can store and pass such a value but cannot look inside; <code>read()</code> turns it back into a checked <code>T</code>. The value also keeps its text and the tokenizer it came from. Its state is reused only by the same checkpoint, tokenizer and architecture. Any other reader gets the text, tokenized again with its own tokenizer, which is a best effort; a model of another architecture must declare that it accepts this, or use a learned adapter. Using Neuralese on a backend that does not support it is an error; there is no silent fallback to text.</p>
+      <p>natlang projects follow one rule: write decisions as natural-language functions and keep exact work in TypeScript. Choosing a model, deciding what to merge or how to recover from an error are decisions. Services, storage and checking what the decisions produced are exact work. natlang's own runtime is built this way too.</p>
+      <p>When a decision is performance-sensitive, it gets both versions behind one switch. The <code>isUrgent</code> example at the top of the page uses this:</p>
+      <pre class="code" data-hl>import { pluggable } from '@natlang/node';
+const choose = pluggable(
+  { crisp: chooseTierCrisp, nl: chooseTier },
+  settings.tier,
+);
+// 'crisp' | 'nl' | 'shadow': shadow runs both, serves one,
+// and records whether they agreed.</pre>
+    </div>
+    <div class="read">
+      <p>Rules the project follows when writing for models:</p>
+      <ul class="plain">
+        <li>Never show a wrong form in a prompt, because it primes the model to produce it. Handle it in the runtime and explain the fix in a one-line error.</li>
+        <li>Add a resource limit only after a real problem; termination comes from structure (chapter V).</li>
+        <li>Record changes the model sees, such as prompts and error messages. Evaluate them on independent workflow examples before making accuracy or reliability claims.</li>
+        <li>Assume the model is small: keep algorithms, exact checks, and collection/retry loops in TypeScript and <code>@natlang/node/std</code> (<code>semanticFilter</code>, <code>semanticRank</code>, <code>semanticRepair</code>, <code>semanticMerge</code>, <code>escalate</code>, <code>proposeAndVerify</code>), and give each natural-language function one narrow typed judgment.</li>
+        <li>Make ordinary JavaScript idioms work rather than inventing new names.</li>
+      </ul>
+      <p>Most applications in the repository record, part by part, what became an English function and what stayed code, in a <code>DECOMPOSITION.md</code>.</p>
+    </div>
+  </div>
+  <div class="apps">
+    <div class="app"><h3>pr-shepherd</h3><p>Automated pull-request review: crisp routine-hunk skipping, scored finite-record decisions, verbatim quote verification, debiased <code>semanticRank</code>, asymmetric risk <code>escalate</code>, and verified doc-fix transactions.</p><div class="files">applications/pr-shepherd · review.ts · check_hunk.nl</div></div>
+    <div class="app"><h3>semantic-etl</h3><p>Maps drifting vendor feeds into strict target schemas by synthesizing a verified crisp transform once per drift, running bulk rows in TypeScript with leaf <code>.nl</code> anomaly fallbacks and <code>semanticMatch</code> entity linking.</p><div class="files">applications/semantic-etl · synthesize.nl · match.ts</div></div>
+    <div class="app"><h3>sem-sheet</h3><p>Browser-compatible reactive spreadsheet mixing crisp formulas with concurrent semantic columns, scored decision columns, tree summaries, <code>pluggable</code> column promotion, and <code>semanticMerge</code>.</p><div class="files">applications/sem-sheet · sheet.ts · DECOMPOSITION.md</div></div>
+    <div class="app"><h3>inbox-pilot &amp; ci-doctor</h3><p>Zero-token <code>pluggable</code> fast-paths paired with <code>Untrusted&lt;string&gt;</code> boundaries, confidence-gated <code>semanticPartition</code>, root-cause clustering via <code>semanticMatch</code>, and verified fixes.</p><div class="files">applications/inbox-pilot · applications/ci-doctor</div></div>
+    <div class="app"><h3>sem-merge &amp; runbook-engine</h3><p>Intent-preserving three-way merges (crisp hunks + key-by-key <code>semanticMerge</code>) and Markdown operational runbooks with exact DAG execution and asymmetric <code>escalate</code> safety gates.</p><div class="files">applications/sem-merge · applications/runbook-engine</div></div>
+    <div class="app"><h3>nldb, migration &amp; diligence</h3><p>Natural-language database and semantic grep over a folder format, verified repository codemods, and recursive vendor diligence with verbatim citation postconditions — plus <code>examples/</code> (hello, triage, pr-review, refunds, release, screening, outline).</p><div class="files">applications/nldb · migration · diligence · examples/</div></div>
+  </div>
+</section>
+
+<!-- ================================================================ TRY -->
+<section class="wrap" id="try">
+  <div class="coda">
+    <div style="flex: 1 1 340px">
+      <h2>Try it</h2>
+      <p style="margin: 0 0 12px">To run natlang on your machine, install the <code>natlang</code> command (it needs Node.js 22.13 or newer) and create a program in an empty directory. <code>natlang setup</code> prepares the stock local model and its scorer. For another ordinary executor, configure an existing decision model as described in <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model">model setup</a>; a CPU decision service can fill that role. Missing or unsupported scoring is an error. To run the applications in the repository, install from a clone with <code>scripts/setup_dev.sh --node-only</code>.</p>
+      <p style="margin: 0"><a class="btn" href="play/">Browser demo</a> offers an editor, examples and traces with an in-page model. The public site build uses stock LFM3 1.7B Q4_K_M (about 1.1 GB, kept by the browser). This integration demo does not establish accuracy or performance on your workflow; evaluate the model on independent examples.</p>
+    </div>
+    <div class="copywrap"><button class="btn copy" id="copy-cmds" type="button">Copy</button><pre class="code" data-hl="sh" id="cmds">curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
+natlang init my-program
+cd my-program
+natlang setup
+natlang run</pre></div>
+  </div>
+  <div class="links">
+    <a href="https://github.com/werg/natlang/blob/main/spec/SPEC.md"><b>spec/SPEC.md</b><span>Functions, contexts, captures, iteration, services and the model's tools</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/spec/ERRORS.md"><b>spec/ERRORS.md</b><span>Every error code, its rule and when it fires</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/docs/research/inline-natlang-lambdas.md"><b>Inline lambdas</b><span>Capture by mention and inference with typed holes</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/docs/research/ITERATE_ON_PLAN.md"><b>iterateOn</b><span>Measures, progress judges and per-site statistics</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model"><b>Model setup</b><span>Ordinary executors and existing decision models, including CPU services</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/spec/ext/refinements.md"><b>ext/refinements.md</b><span>Is&lt;T, P&gt;, the judge and Untrusted&lt;T&gt;</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/plans/TRACE_SPECIALIZATION.md"><b>Trace specialization</b><span>The design of the call-store compiler</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/skills/natlang-authoring/SKILL.md"><b>Authoring guide</b><span>How to write natlang that small models can execute</span></a>
+  </div>
+</section>
+
+<!-- ================================================================ RESEARCH -->
+<details class="wrap" id="neuralese" style="padding-bottom: 48px">
+  <summary>Experimental research appendix</summary>
+  <p>Neuralese model training is ongoing research. The following exhibits explain a technical design; they do not demonstrate a trained model's readiness, accuracy or benefit. Ordinary programs use the executor and decision-model setup above. See the <a href="https://github.com/werg/natlang/blob/main/docs/NATIVE_MODELS.md">checkpoint evidence and tooling</a> and <a href="https://github.com/werg/natlang/blob/main/spec/ext/neuralese.md">experimental native-state specification</a>.</p>
+<section>
+  <header class="plate chead" style="--pb: #6a4c93; --pt: #f2e9d6; --nc: #efb02e">
+    <div class="ctext"><span class="numeral">R</span><h2>Neuralese research</h2></div>
+    <div class="cemb"><svg viewBox="0 0 300 180" aria-hidden="true"><use href="#em-8"/></svg></div>
+    <p class="plate-cap"><b>R</b><span>A research extension: typed values kept as a model's internal state, which only a model can read.</span></p>
+  </header>
+  <div class="cols">
+    <div class="read">
+      <p>This research explores passing a model's internal state between calls. <code>Neuralese&lt;T&gt;</code> represents a value of type <code>T</code> kept as model state. The experimental runtime needs a compatible checkpoint and backend. The producing call writes it between <code>&lt;|neuralese_produce|&gt;</code> markers, and the runtime keeps the attention keys and values for that span, plus the convolution and recurrent state on hybrid models such as LFM. A consuming call splices that state in, at its original positions, between <code>&lt;|neuralese_consume|&gt;</code> markers.</p>
+      <p>Your code can store and pass such a value but cannot look inside; <code>read()</code> turns it back into a checked <code>T</code>. Native-state reuse requires compatible checkpoint, tokenizer and architecture identities. Unsupported consumers fail explicitly; the runtime does not silently replace state with a text summary. The technical specification defines the supported producer and consumer paths.</p>
       <div class="rule"><div class="frac">
         <div class="pre"><span>v : <span class="t">Neuralese&lt;T&gt;</span></span><span><span class="t">v.f</span>, <span class="t">v + 1</span>, <span class="t">if (v)</span>: rejected</span></div>
         <div class="post"><span class="t">read(v) : Promise&lt;T&gt;</span></div>
@@ -625,8 +693,8 @@ Pick the label from rubric that fits ticket.</pre>
   </div>
   <div class="cols full" style="margin-top: 48px">
     <div class="read">
-      <p>The operations on these values (<code>map</code>, <code>zip</code>, <code>combine</code>, <code>split</code>, <code>read</code>, <code>ask</code>) are themselves trainable natural-language functions. They roughly obey algebraic laws, such as map fusion: <code>map(map(v, g), f) ≈ map(v, compose(f, g))</code>.</p>
-      <p>The compiler uses these laws to remove model calls, like GHC's rewrite rules. A rule fires only where the intermediate value is used once, never across a side effect, and only after a test on held-out programs shows it does no harm. Click a highlighted expression to apply a rule.</p>
+      <p>The design expresses operations on these values (<code>map</code>, <code>zip</code>, <code>combine</code>, <code>split</code>, <code>read</code>, <code>ask</code>) as trainable natural-language functions. It proposes approximate algebraic laws, such as map fusion: <code>map(map(v, g), f) ≈ map(v, compose(f, g))</code>.</p>
+      <p>The exhibit shows how these laws could remove model calls, like GHC's rewrite rules. It restricts a rule to an intermediate value used once and never crosses a side effect. Any use with a trained model needs evidence on held-out programs. Click a highlighted expression to apply an illustrative rule.</p>
     </div>
     <div class="ex">
       <div class="panel" id="rw">
@@ -650,8 +718,8 @@ Pick the label from rubric that fits ticket.</pre>
   </div>
   <div class="cols full" style="margin-top: 48px">
     <div class="read">
-      <p>You get this without writing Neuralese yourself. If one stage's result goes only into the next stage, as in <code>analyze(parse(source))</code>, the runtime may pass it as model state. Any other reader, such as a log line or a field access, keeps it as text.</p>
-      <p>For multi-document folds and maps, <code>@natlang/node/std</code> combinators accept <code>{ carry: 'neuralese' }</code>: <code>semanticReduce(sections, init, step, { mode: 'tree', combine, carry: 'neuralese' })</code> compacts each intermediate state through the builtin <code>view(value, instructions?)</code> operator and reads back once at the boundary.</p>
+      <p>The research also explores state hand-offs for pipelines such as <code>analyze(parse(source))</code>. This exhibit illustrates which intermediate values have no other readers; it does not establish that automatic state transfer is qualified for a trained model.</p>
+      <p>On a compatible experimental backend, multi-document folds and maps in <code>@natlang/node/std</code> accept <code>{ carry: 'neuralese' }</code>: <code>semanticReduce(sections, init, step, { mode: 'tree', combine, carry: 'neuralese' })</code> compacts each intermediate state through the builtin <code>view(value, instructions?)</code> operator and reads back once at the boundary.</p>
       <p>Passing state between different models needs a learned translation: a shared space that turns one model's per-token codes into another model's state. That is the next stage of the research and has no results yet.</p>
     </div>
     <div class="ex">
@@ -668,73 +736,7 @@ Pick the label from rubric that fits ticket.</pre>
     </div>
   </div>
 </section>
-
-<!-- ================================================================ IX -->
-<section class="wrap" id="policy">
-  <header class="plate chead" style="--pb: #efb02e; --pt: #1d2840; --nc: #c4421f">
-    <div class="ctext"><span class="numeral">IX</span><h2>Policy &amp; mechanism</h2></div>
-    <div class="cemb"><svg viewBox="0 0 300 180" aria-hidden="true"><use href="#em-9"/></svg></div>
-    <p class="plate-cap"><b>IX</b><span>Decisions are written as natural-language functions; exact work stays in TypeScript.</span></p>
-  </header>
-  <div class="cols">
-    <div class="read">
-      <p>natlang projects follow one rule: write decisions as natural-language functions and keep exact work in TypeScript. Choosing a model, deciding what to merge or how to recover from an error are decisions. Services, storage and checking what the decisions produced are exact work. natlang's own runtime is built this way too.</p>
-      <p>When a decision is performance-sensitive, it gets both versions behind one switch. The <code>isUrgent</code> example at the top of the page uses this:</p>
-      <pre class="code" data-hl>import { pluggable } from '@natlang/node';
-const choose = pluggable(
-  { crisp: chooseTierCrisp, nl: chooseTier },
-  settings.tier,
-);
-// 'crisp' | 'nl' | 'shadow': shadow runs both, serves one,
-// and records whether they agreed.</pre>
-    </div>
-    <div class="read">
-      <p>Rules the project follows when writing for models:</p>
-      <ul class="plain">
-        <li>Never show a wrong form in a prompt, because it primes the model to produce it. Handle it in the runtime and explain the fix in a one-line error.</li>
-        <li>Add a resource limit only after a real problem; termination comes from structure (chapter V).</li>
-        <li>Test any change the model sees, such as a prompt or an error message, on the live model, about 48 samples per variant, before adopting it.</li>
-        <li>Assume the model is small: keep algorithms, exact checks, and collection/retry loops in TypeScript and <code>@natlang/node/std</code> (<code>semanticFilter</code>, <code>semanticRank</code>, <code>semanticRepair</code>, <code>semanticMerge</code>, <code>escalate</code>, <code>proposeAndVerify</code>), and give each natural-language function one narrow typed judgment.</li>
-        <li>Make ordinary JavaScript idioms work rather than inventing new names.</li>
-      </ul>
-      <p>Most applications in the repository record, part by part, what became an English function and what stayed code, in a <code>DECOMPOSITION.md</code>.</p>
-    </div>
-  </div>
-  <div class="apps">
-    <div class="app"><h3>pr-shepherd</h3><p>Automated pull-request review: crisp routine-hunk skipping, calibrated finite-record decisions, verbatim quote verification, debiased <code>semanticRank</code>, asymmetric risk <code>escalate</code>, and verified doc-fix transactions.</p><div class="files">applications/pr-shepherd · review.ts · check_hunk.nl</div></div>
-    <div class="app"><h3>semantic-etl</h3><p>Maps drifting vendor feeds into strict target schemas by synthesizing a verified crisp transform once per drift, running bulk rows in TypeScript with leaf <code>.nl</code> anomaly fallbacks and <code>semanticMatch</code> entity linking.</p><div class="files">applications/semantic-etl · synthesize.nl · match.ts</div></div>
-    <div class="app"><h3>sem-sheet</h3><p>Browser-compatible reactive spreadsheet mixing crisp formulas with concurrent semantic columns, calibrated decision columns, tree summaries, <code>pluggable</code> column promotion, and <code>semanticMerge</code>.</p><div class="files">applications/sem-sheet · sheet.ts · DECOMPOSITION.md</div></div>
-    <div class="app"><h3>inbox-pilot &amp; ci-doctor</h3><p>Zero-token <code>pluggable</code> fast-paths paired with <code>Untrusted&lt;string&gt;</code> boundaries, confidence-gated <code>semanticPartition</code>, root-cause clustering via <code>semanticMatch</code>, and verified fixes.</p><div class="files">applications/inbox-pilot · applications/ci-doctor</div></div>
-    <div class="app"><h3>sem-merge &amp; runbook-engine</h3><p>Intent-preserving three-way merges (crisp hunks + key-by-key <code>semanticMerge</code>) and Markdown operational runbooks with exact DAG execution and asymmetric <code>escalate</code> safety gates.</p><div class="files">applications/sem-merge · applications/runbook-engine</div></div>
-    <div class="app"><h3>nldb, migration &amp; diligence</h3><p>Natural-language database and semantic grep over a folder format, verified repository codemods, and recursive vendor diligence with verbatim citation postconditions — plus <code>examples/</code> (hello, triage, pr-review, refunds, release, screening, outline).</p><div class="files">applications/nldb · migration · diligence · examples/</div></div>
-  </div>
-</section>
-
-<!-- ================================================================ TRY -->
-<section class="wrap" id="try">
-  <div class="coda">
-    <div style="flex: 1 1 340px">
-      <h2>Try it</h2>
-      <p style="margin: 0 0 12px"><a class="btn primary" href="play/">Open the playground</a> runs the examples in your browser, with nothing to install: edit a program, load a small model into the page (about 1.1 GB, kept by the browser) and inspect each run's trace.</p>
-      <p style="margin: 0">To run natlang on your machine, install the <code>natlang</code> command (it needs Node.js 22.13 or newer) and create a program in an empty directory. <code>natlang setup</code> prepares the local model once; the dashboard lets you choose an API provider or another backend instead. To run the applications in the repository, install from a clone with <code>scripts/setup_dev.sh --node-only</code>.</p>
-    </div>
-    <div class="copywrap"><button class="btn copy" id="copy-cmds" type="button">Copy</button><pre class="code" data-hl="sh" id="cmds">curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
-natlang init my-program
-cd my-program
-natlang setup
-natlang run</pre></div>
-  </div>
-  <div class="links">
-    <a href="https://github.com/werg/natlang/blob/main/spec/SPEC.md"><b>spec/SPEC.md</b><span>Functions, contexts, captures, iteration, services and the model's tools</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/spec/ERRORS.md"><b>spec/ERRORS.md</b><span>Every error code, its rule and when it fires</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/docs/research/inline-natlang-lambdas.md"><b>Inline lambdas</b><span>Capture by mention and inference with typed holes</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/docs/research/ITERATE_ON_PLAN.md"><b>iterateOn</b><span>Measures, progress judges and per-site statistics</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/spec/ext/neuralese.md"><b>ext/neuralese.md</b><span>Soft values, combinators, laws and .nz files</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/spec/ext/refinements.md"><b>ext/refinements.md</b><span>Is&lt;T, P&gt;, the judge and Untrusted&lt;T&gt;</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/plans/TRACE_SPECIALIZATION.md"><b>Trace specialization</b><span>The design of the call-store compiler</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/skills/natlang-authoring/SKILL.md"><b>Authoring guide</b><span>How to write natlang that small models can execute</span></a>
-  </div>
-</section>
+</details>
 
 </main>
 

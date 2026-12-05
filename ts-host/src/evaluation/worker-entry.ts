@@ -30,9 +30,9 @@ async function run(): Promise<void> {
   const counters = new Map<string, number>();
   let captureError: Error | undefined;
   let fixtureEntryCalls = 0;
-  const requestModel = async (role: 'executor' | 'judge', call: DriverCall): Promise<unknown> => {
-    if (input.capture && role === 'executor' && call.kind !== 'turn') {
-      captureError = new Error('teacher capture needs generated executor turns; use a teacher driver without decision scoring');
+  const requestModel = async (role: 'executor' | 'judge' | 'decision', call: DriverCall): Promise<unknown> => {
+    if (input.capture && (role === 'decision' || role === 'executor' && call.kind !== 'turn')) {
+      captureError = new Error('teacher capture needs generated executor turns; scored or separate decision-model calls are not executor generation');
       abort.abort(captureError);
       throw captureError;
     }
@@ -49,10 +49,16 @@ async function run(): Promise<void> {
     return reply;
   };
   const executorIdentity = input.executorIdentity ?? suite.executorIdentity;
+  const decision = input.decisionModel;
+  const decisionModel = decision && (() => {
+    const { scoresReplies, continuesReplies, images, ...settings } = decision;
+    return { ...settings, driver: Object.assign(remoteDriver(call => requestModel('decision', call), scoresReplies, continuesReplies),
+      images ? { images: true as const } : {}) };
+  })();
   const runtime = createNatlangRuntime({ program: input.program, adaptation: input.artifact ? bindAdaptation(input.artifact, input.program, suite.executorIdentity) : null,
     ...(input.calls === false ? { calls: false } : {}), limits: suite.policy?.limits, systemPrompt: suite.systemPrompt,
     evaluation: { id: input.id, caseId: input.testCase.id, replicate: input.replicate },
-    executorIdentity, serviceDeclarations: suite.services?.declarations,
+    executorIdentity, ...(decisionModel ? { decisionModel } : {}), serviceDeclarations: suite.services?.declarations,
     serviceScopes: suite.services?.scopes as Record<string, string[]> | undefined,
     signal: abort.signal, isolateModules: true, codeEdits: suite.policy?.codeEdits ?? 'deny', trace: trace => traces.push(trace),
     seed: { mode: 'derived', root: input.seed }, model: { ...suite.policy?.settings, driver: remoteDriver(call => requestModel('executor', call), input.decisions === true, input.continuesReplies === true) } });

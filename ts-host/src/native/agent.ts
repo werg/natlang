@@ -1,7 +1,6 @@
 import {providerFailureEvidence} from '../model/operational-error.js';
 import { nativeProtocolFailure, nativeProtocolFeedback } from './native-protocol.js';
 import { aliasDeclaration } from './type-aliases.js';
-import { SECOND_THINK_CLOSE } from './tool-markup.js';
 import { renderAuthoredTextGuidance } from '../guidance/program.js';
 import { fingerprint } from '../adaptation/identity.js';
 import { guidanceForCall, type AuthoredTextGuidance, type NativeProgramGuidance, type ProgramGuidance } from '../guidance/program.js';
@@ -53,7 +52,7 @@ import type { NativeStateArtifact, NeuralesePort, NeuraleseStore } from './neura
 import { blockInput, graphNode, hasProducerOccurrence, invocationNodeId, producerOccurrences, producerScopeForTrace } from './graph.js';
 import { failureFeedback, type RefinementChecker, type RefinementFailure, type RefinementJudge } from './refinement.js';
 import { containsRefinement } from './types.js';
-import { DECISION_SYSTEM_PROMPT, armForm, decisionDomain, decisionPrompt, decisionReasoningTemperature, decisionSamples, decisionScorer, declineScorer, domainMatch, domainValues,
+import { DECISION_SYSTEM_PROMPT, armForm, decisionDomain, decisionPrompt, decisionReasoningTemperature, decisionSamples, decisionScorer, declineScorer, budgetDecisionScorer, decisionModelRequired, domainMatch, domainValues,
   pathValue, scoreMany, scoredJointly, softmax, stepCandidates, type DecisionDomain, type DecisionPath } from './decision.js';
 import { DECISION_LABEL_CODES, decisionFieldsPrompt, decisionOptionBucket, labelDecisionPrompt } from '../decision-frame.js';
 import type { NeuraleseBlockMeta } from './neuralese-store.js';
@@ -615,6 +614,27 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
 const STAGED_ANSWER = 'A complete typed result is staged. Call return_result with {status: "success"} and omit value to return that exact result.';
 
 /** The native model loop. Program state stays in NativeSession, never in the model history. */
+/** Shared routing predicate: a finite readout cannot execute tools or inspect live capabilities. */
+export function pureDecisionValues(values: readonly unknown[]): boolean {
+    const seen = new Set<unknown>();
+    const hasLiveOrHandle = (value: unknown, depth: number): boolean => {
+      if (value === null || value === undefined || typeof value !== 'object' && typeof value !== 'function') return false;
+      if (isNeuraleseRef(value) || isNativeAdapterRef(value) || isImageValue(value)) return false;
+      if (typeof value === 'function' || value instanceof FileHandle || value instanceof FolderHandle || isLive(value)) return true;
+      // Also guard Folder instances (non-plain objects whose constructor is Folder)
+      const proto = Object.getPrototypeOf(value);
+      if (!Array.isArray(value) && proto !== null && proto !== Object.prototype) return true;
+      if (depth > 8 || seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) return value.some(item => hasLiveOrHandle(item, depth + 1));
+      for (const item of Object.values(value as Record<string, unknown>)) {
+        if (hasLiveOrHandle(item, depth + 1)) return true;
+      }
+      return false;
+    };
+    return values.every(value => isAdapterValue(value) || !hasLiveOrHandle(value, 0));
+}
+
 export class NativeToolAgent {
   readonly proposals: Record<string, unknown>[] = [];
   constructor(readonly driver: NativeModelDriver,
@@ -636,8 +656,6 @@ export class NativeToolAgent {
       callAddendum?: string;
       /** Which finite-typed calls answer by decision readout (native/decision.ts); default `declared`. */
       decisionReadout?: 'declared' | 'finite-returns';
-      /** Diagnostic opt-out: retain the ordinary tool loop when the backend cannot score decisions. */
-      decisionGeneration?: 'json' | 'tool-loop';
       /** Reasoning samples per `readout: decision` call (native/decision.ts `decisionSamples`; default
        * DECISION_SAMPLES, `NATLANG_DECISION_SAMPLES`); 0 reads every decision out without reasoning, as `readout: instant`. */
       decisionSamples?: number;
@@ -1746,10 +1764,10 @@ export class NativeToolAgent {
     return failures.length ? failures : undefined;
   }
 
-  /** The driver's scorer for this agent's readouts: none when a bounded graph budget routes them through generation. */
+  /** Real scoring remains available under graph request and completion-token budgets. */
   private readoutScorer() {
-    const bounded = this.options.modelBudget?.maxRequests !== undefined || this.options.modelBudget?.maxTokens !== undefined;
-    return bounded ? undefined : decisionScorer(this.driver);
+    const scorer = decisionScorer(this.driver);
+    return scorer ? budgetDecisionScorer(scorer, this.options.modelBudget) : undefined;
   }
 
   /** Whether an implicit `decisionReadout: 'finite-returns'` call is pure & self-contained (plain data and Neuralese
@@ -1758,29 +1776,8 @@ export class NativeToolAgent {
     const lam = session.lam;
     if (lam.projectTransaction) return false;
     if (lam.codebase && Object.keys(lam.codebase).length > 0) return false;
-    const seen = new Set<unknown>();
-    const hasLiveOrHandle = (value: unknown, depth: number): boolean => {
-      if (value === null || value === undefined || typeof value !== 'object' && typeof value !== 'function') return false;
-      if (isNeuraleseRef(value) || isNativeAdapterRef(value) || isImageValue(value)) return false;
-      if (typeof value === 'function' || value instanceof FileHandle || value instanceof FolderHandle || isLive(value)) return true;
-      // Also guard Folder instances (non-plain objects whose constructor is Folder)
-      const proto = Object.getPrototypeOf(value);
-      if (!Array.isArray(value) && proto !== null && proto !== Object.prototype) return true;
-      if (depth > 8 || seen.has(value)) return false;
-      seen.add(value);
-      if (Array.isArray(value)) return value.some(item => hasLiveOrHandle(item, depth + 1));
-      for (const item of Object.values(value as Record<string, unknown>)) {
-        if (hasLiveOrHandle(item, depth + 1)) return true;
-      }
-      return false;
-    };
-    for (const val of Object.values(lam.args ?? {})) if (hasLiveOrHandle(val, 0)) return false;
-    for (const cell of Object.values(lam.captures ?? {})) {
-      const val = capturedValue(cell);
-      if (!isAdapterValue(val) && hasLiveOrHandle(val, 0)) return false;
-    }
-    for (const val of Object.values(lam.let ?? {})) if (hasLiveOrHandle(val, 0)) return false;
-    return true;
+    return pureDecisionValues([...Object.values(lam.args ?? {}),
+      ...Object.values(lam.captures ?? {}).map(capturedValue), ...Object.values(lam.let ?? {})]);
   }
 
   /** Whether `decisionReadout` answers this call (no tools: it cannot read its eval scope). Mirrors its conditions. */
@@ -1788,10 +1785,10 @@ export class NativeToolAgent {
     const lam = session.lam;
     const explicit = lam.readout === 'decision' || lam.readout === 'instant';
     const implicit = !explicit && this.options.decisionReadout === 'finite-returns' && this.isPureDecisionCall(session);
-    if ((!explicit && !implicit) || this.options.fallbacks?.length || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
+    if ((!explicit && !implicit) || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
     let domain: DecisionDomain | null;
     try { domain = decisionDomain(lam.type.returns, session.env); } catch { return false; }
-    return !!domain && domain.size >= 2 && (!!this.readoutScorer() || this.options.decisionGeneration !== 'tool-loop');
+    return !!domain && domain.size >= 1;
   }
 
   /**
@@ -1829,11 +1826,11 @@ export class NativeToolAgent {
     if (domain?.size === 0) return 'decision-empty-domain: the result type has no possible value.';
     const callId = session.runtime.currentCallId ?? null;
     const decide = this.readoutScorer();
-    if (!domain || domain.size < 2 || (!decide && this.options.decisionGeneration === 'tool-loop')) {
-      if (lam.readout === 'decision' || lam.readout === 'instant') session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable',
-        reason: decide ? 'result type is not finite' : 'model driver cannot score replies' });
+    if (!domain) {
+      if (explicit) throw new Error('decision-domain-required: a decision readout needs a finite result type.');
       return false;
     }
+    if (!decide) throw decisionModelRequired();
     const joint = scoredJointly(domain) ? [...domainValues(domain)] : undefined;
     const replies = joint?.map(item => item.text);
     // The readout offers no tools, so its system turn is the short decision prompt; the tool manual of the opening's
@@ -1855,8 +1852,6 @@ export class NativeToolAgent {
     if (encoded.blocks && !supportsNeuralese(this.driver))
       throw new NeuraleseUnsupportedError('this model backend cannot carry Neuralese blocks');
     const started = performance.now();
-    const generate = () => this.generatedDecision(session, encoded.messages, domain, capturedGuidance, guidancePolicy);
-    if (!decide) return generate();
     const adapters = adapterCells(lam);
     if (adapters.length && !supportsNeuralese(this.driver))
       throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
@@ -2105,9 +2100,9 @@ export class NativeToolAgent {
         return this.decisionReadout(session, opening);
       }
       if (!message.startsWith('decision-unsupported') && !message.startsWith('decision-open-unsupported')) throw error;
-      if (message.startsWith('decision-unsupported')) declineScorer(decide);
+      if (message.startsWith('decision-unsupported') && this.driver.decide) declineScorer(this.driver.decide);
       session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message });
-      return this.options.decisionGeneration === 'tool-loop' ? false : generate();
+      throw decisionModelRequired(`The configured model cannot score this decision: ${message}`);
     };
     if (joint) {
       let result;
@@ -2243,74 +2238,6 @@ export class NativeToolAgent {
     return failed !== undefined ? failed as string : sampled as DecisionReasoning[];
   }
 
-  /** Generate on the very same short JSON decision surface used by the scored student. No probabilities are inferred. */
-  private async generatedDecision(session: NativeSession, messages: unknown[], domain: DecisionDomain,
-    privilegedContext?: ModelTurnRequest['privileged_context'], guidancePolicy?: ModelTurnRequest['guidance_policy']): Promise<string | void> {
-    const callId = session.runtime.currentCallId ?? null;
-    const fail = (detail: string): string => {
-      const message = `decision-generation-invalid: ${detail} Reply with one of the offered JSON values and nothing else.`;
-      session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'rejected', reason: message });
-      return message;
-    };
-    const budgetStop = (): string => {
-      session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: 0, reason: 'budget_exhausted', evidence: 'decision generation model budget exhausted' });
-      return 'budget: decision generation model budget exhausted';
-    };
-    if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
-    const adapters = adapterCells(session.lam);
-    if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
-    const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
-    const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
-    const request: ModelTurnRequest = { messages, tools: [], max_tokens: limit,
-      ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
-      ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
-      ...(privilegedContext ? { privileged_context: privilegedContext } : {}), ...(guidancePolicy ? { guidance_policy: guidancePolicy } : {}),
-      ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
-      seed: session.runtime.seedPolicy.mode === 'backend' ? null : deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts, 'model-turn', 0) };
-    const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
-    if (this.options.modelBudget && !reservation) return budgetStop();
-    if (reservation) request.max_tokens = reservation.limit;
-    const started = performance.now();
-    let response: ModelTurn;
-    session.runtime.trace.emit('model_request', { call_id: callId, phase: 'start', turn: 1, actor: this.options.actor });
-    try {
-      // model-call-kind: decision-generation -- training/model-call-kinds.json
-      response = await runInFrame(session.runtime.frame, () => this.driver(request, session.runtime.signal,
-        this.options.onDelta ? { onDelta: delta => this.options.onDelta!(1, delta) } : undefined));
-      reservation?.finish(response.completion_tokens);
-    } catch (error) {
-      reservation?.finish();
-      session.runtime.trace.emit('model_request', { call_id: callId, phase: 'error', turn: 1,
-        duration_ms: Math.round(performance.now() - started), error: String(error) });
-      throw error;
-    }
-    session.runtime.trace.emit('model_request', { call_id: callId, phase: 'end', turn: 1, actor: this.options.actor,
-      duration_ms: Math.round(performance.now() - started), prompt_tokens: response.prompt_tokens ?? null,
-      completion_tokens: response.completion_tokens ?? null, ...(response.cached_tokens === undefined ? {} : { cached_tokens: response.cached_tokens }) });
-    const turnNode = await this.modelTurnNode(session, messages, response, 1, undefined, this.options.actor ?? { id: this.driver.name || 'model', revision: null });
-    this.recordGeneratedTurn(messages, [], response, 1, turnNode);
-    await this.nativeWriteOrigins(response, session, 1, turnNode);
-    const recorded = response.raw_response?.x_natlang_native_recorded_turn;
-    if (turnNode && typeof recorded === 'string') activeRecorder()?.linkNativeTurn?.(recorded, turnNode);
-    session.runtime.checkInterruption();
-    if (reservation?.limit != null && response.completion_tokens !== undefined && response.completion_tokens > reservation.limit) return budgetStop();
-    if (response.malformed_call) return fail(response.malformed_call === SECOND_THINK_CLOSE ?
-      'the generated choice closed its reasoning a second time.' : 'the generated choice held tool-call markup.');
-    if (response.truncated || response.protocol_failure || response.calls?.length || response.raw_calls?.length || typeof response.text !== 'string')
-      return fail('the generated choice must be complete JSON text');
-    let value: unknown;
-    try { value = JSON.parse(response.text); } catch { return fail('the generated choice is not valid JSON'); }
-    const match = domainMatch(domain, value);
-    if (!match) return fail('the generated choice is outside the offered values');
-    const offered = scoredJointly(domain) ? [...domainValues(domain)].map(item => item.text) : undefined;
-    session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'generated',
-      ...(offered ? { options: offered, chosen: offered.indexOf(match.text) } : { options: [match.text], chosen: 0, mode: 'fields' }),
-      duration_ms: Math.round(performance.now() - started), scored: false });
-    session.lam.return = match.value as Value;
-    session.lam.note = JSON.stringify({ readout: 'decision', source: 'generated', scored: false });
-    if (!session.finish()) return fail('the generated choice does not satisfy the declared return type');
-  }
-
   /** How program guidance states are primed: `call` (default: at their real position in the call that uses them) or
    * `text` (written from the text alone, from position 0): the agent option, else NATLANG_GUIDANCE_PRIMING. */
   private guidancePriming(): 'call' | 'text' {
@@ -2432,6 +2359,8 @@ export class NativeToolAgent {
   }
 
   async run(session: NativeSession): Promise<string | void> {
+    if ('decisionGeneration' in this.options)
+      throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
     if (this.options.programGuidance && this.options.authoredTextGuidance)
       throw new TypeError('native and authored text guidance cannot both apply to one model call');
     if (this.options.authoredTextGuidance &&
@@ -2511,8 +2440,8 @@ export class NativeToolAgent {
     const guidancePolicy = trainingGuidance?.policyOf(session.lam, session.runtime.currentCallId ?? null);
     const guidanceConsumer = !!trainingGuidance && !guidancePolicy && !trainingGuidance.insidePolicy(session);
     let guidanceRequest: Record<string, unknown> | undefined, guidanceReady = false;
-    // Bounded decisions use generation reservations; explicit multi-model handoffs retain their ordinary loop.
-    const decided = this.options.fallbacks?.length ? false : await this.decisionReadout(session, messages);
+    // Every declared decision uses actual scores, including bounded graphs and actors with a handoff chain.
+    const decided = await this.decisionReadout(session, messages);
     if (decided !== false) return decided;
     const openingLength = messages.length;
     // Prompt tokens per character of request, calibrated from the server's reported prompt size.
@@ -2817,6 +2746,7 @@ export class NativeToolAgent {
           const validateReturnValue = branchCfg.validateReturnValue ?? (hoisted ? (value: unknown) => hoisted.fastCheck(value) : undefined);
           const searched = await runPrefixSharedBranchSearch(
             turnRequest,
+            // model-call-kind: tool-loop-turn -- training/model-call-kinds.json
             (req) => runInFrame(session.runtime.frame, () => turnOptions ? currentDriver(req, session.runtime.signal, turnOptions) : currentDriver(req, session.runtime.signal)),
             { ...branchCfg, ...(validateReturnValue ? { validateReturnValue } : {}) },
             { callId, turnNumber: turn },

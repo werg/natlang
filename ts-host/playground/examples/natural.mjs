@@ -15,7 +15,7 @@ returns: number
 ---
 Return the number 7.`, expected: 7 }),
   natural({ id: 'feedback-tone', name: 'Feedback tone', category: 'Classification', level: 'Beginner',
-    description: 'Classify outside customer text with a calibrated decision readout.',
+    description: 'Classify outside customer text with a scored decision readout.',
     concepts: ['readout: decision', 'Untrusted', 'literal union'], root: 'feedback/tone.nl',
     source: `---
 description: Classify the tone of an external customer comment.
@@ -59,7 +59,7 @@ Choose urgency "high" only for an active outage or data loss; otherwise "normal"
     inputs: { message: 'From Northwind: checkout is down for every customer right now.' },
     expected: { area: 'checkout', urgency: 'high', customer: 'Northwind' } }),
   natural({ id: 'policy-decision', name: 'Policy decision', category: 'Decisions', level: 'Intermediate',
-    description: 'Score a finite policy verdict with calibrated probabilities and a grounded reason.',
+    description: 'Score a finite policy verdict with model probabilities and a grounded reason.',
     concepts: ['readout: decision', 'structured decision', 'Untrusted'], root: 'policy/decide.nl',
     source: `---
 description: Decide whether a request is allowed under a rule, and whether it needs human review.
@@ -88,7 +88,7 @@ List only the explicit next actions committed to in notes, in the order they app
     inputs: { notes: 'Maya will draft the proposal. We discussed pricing. Leo will send the test report.' },
     expected: ['Maya will draft the proposal.', 'Leo will send the test report.'] }),
   natural({ id: 'sql-risk', name: 'SQL risk triage', category: 'Classification', level: 'Intermediate',
-    description: 'Triage untrusted query input with a calibrated decision readout.',
+    description: 'Triage untrusted query input with a scored decision readout.',
     concepts: ['security triage', 'readout: decision', 'Untrusted'], root: 'security/sql_risk.nl',
     source: `---
 description: Decide whether an external query fragment attempts SQL injection.
@@ -117,7 +117,7 @@ Answer claim using only evidence. If evidence is insufficient, say so plainly.`,
     inputs: { claim: 'Did the service recover?', evidence: ['Errors fell to zero at 14:05 UTC.', 'The health check passed at 14:07 UTC.'] },
     expected: 'The service recovered by 14:07 UTC, when the health check passed after errors fell to zero.' }),
   semanticProgram({ id: 'support-triage', name: 'Support triage', category: 'Semantic FP',
-    level: 'Advanced', description: 'TypeScript orchestrates two calibrated decision functions in parallel with exact assembly.',
+    level: 'Advanced', description: 'TypeScript orchestrates two scored decision functions in parallel with exact assembly.',
     concepts: ['TS orchestration', 'readout: decision', 'decide', 'Untrusted'], root: 'support/main.ts',
     files: {
       'support/types.ts': `export type Team = 'billing' | 'technical';
@@ -158,7 +158,7 @@ export async function main(input: { ticket: string }): Promise<Triage> {
     inputs: { ticket: 'The app is down for all users.' },
     expected: { team: 'technical', priority: 'urgent', settled: true } }),
   semanticProgram({ id: 'incident-brief', name: 'Incident brief', category: 'Semantic FP',
-    level: 'Advanced', description: 'Combine a calibrated severity decision with an inline refined headline.',
+    level: 'Advanced', description: 'Combine a scored severity decision with an inline refined headline.',
     concepts: ['inline nl', 'Is<T, P>', 'readout: decision'], root: 'incident/main.ts',
     files: {
       'incident/types.ts': `export type Severity = 'critical' | 'minor';
@@ -280,7 +280,7 @@ export async function main(input: { request: string }): Promise<Comparison> {
     inputs: { request: 'I opened the backpack 20 days ago and would like a refund.' },
     expected: { strict: 'deny', generous: 'allow' } }),
   semanticProgram({ id: 'inbox-planner', name: 'Inbox planner', category: 'Semantic FP',
-    level: 'Beginner', description: 'The natlang init default: route every message with a calibrated decision and draft replies only where needed.',
+    level: 'Beginner', description: 'The natlang init default: route every message with a scored decision and draft replies only where needed.',
     concepts: ['readout: decision', 'decide', 'inline nl', 'Untrusted', 'Is<T, P>'], root: 'inbox/main.ts',
     files: {
       'inbox/types.ts': `export type Message = { from: string; subject: string; body: Untrusted<string> };
@@ -324,7 +324,7 @@ export async function main(input: { messages: { from: string; subject: string; b
       { from: 'lee@example.com', subject: 'New designer', route: 'fyi', confidence: 0.9 },
       { from: 'deals@shop.example', subject: '50% off this weekend', route: 'ignore', confidence: 0.9 },
     ] }),
-  semanticProgram({ id: 'calibrated-gate', name: 'Calibrated gate (escalate)', category: 'Semantic FP',
+  semanticProgram({ id: 'calibrated-gate', name: 'Scored gate (escalate)', category: 'Semantic FP',
     level: 'Intermediate', description: 'Gate a local decision with @natlang/browser/std escalate using both a confidence floor and an asymmetric risk floor.',
     concepts: ['@natlang/std', 'escalate', 'readout: decision', 'Untrusted'], root: 'gate/main.ts',
     files: {
@@ -479,8 +479,8 @@ export async function main(input: { rule: string; items: string[] }): Promise<Po
       items: ['Hotel room for engineering conference', 'Home espresso machine'],
     },
     expected: { allowed: ['Hotel room for engineering conference'], summary: 'Only the conference hotel room passed the expense policy.' } }),
-  semanticProgram({ id: 'soft-summary', name: 'Soft-state reduce (Neuralese)', category: 'Semantic FP',
-    level: 'Advanced', description: 'Tree-reduce sections with semanticReduce({ carry: "neuralese" }) so intermediate views stay compressed until final readout.',
+  semanticProgram({ id: 'soft-summary', name: 'Experimental soft-state reduce', category: 'Semantic FP',
+    level: 'Advanced', description: 'Research example requiring a compatible native-state model and backend. Neuralese training and qualification are ongoing.',
     concepts: ['@natlang/std', 'semanticReduce', 'carry: neuralese', 'view'], root: 'digest/main.ts',
     files: {
       'digest/types.ts': `export type DigestReport = { sectionCount: number; summary: string };

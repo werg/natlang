@@ -143,8 +143,12 @@ export type ModelTurnOptions = { onDelta?: (delta: ModelTurnDelta) => void;
  * `decision-unsupported`, generates one offered JSON value on the same decision prompt; no other error is swallowed. Endpoint drivers
  * implement it through `prompt_logprobs` (chat-completion.ts) or the llama.cpp fork's score endpoint (scoring.ts); a
  * gateway driver implements it by asking whatever service owns the model, and may declare `scoreMany` to batch.
- * `log_probs[i]` is the total log-probability of `options[i]`
- * as the reply, end of message included, and `tokens[i]` counts the tokens scored. A scorer may leave out the tokens
+ * `log_probs[i]` is the log score of `options[i]`. An autoregressive scorer returns the total log-probability of
+ * the reply, end of message included, and `tokens[i]` counts the tokens scored. A native decision model may return
+ * the log of its normalized option probability instead (no token counts): these scores describe that finite choice
+ * set, not sequence likelihoods, and cannot compare the total mass of differently framed domains. Exact zero
+ * probabilities use -Number.MAX_VALUE so the finite-score contract and stable softmax preserve zero mass.
+ * An autoregressive scorer may leave out the tokens
  * every option shares at the start (the chat-completion scorer does; the native server scores each whole reply):
  * that changes every option's score by the same amount, so normalized scores and the choice agree.
  * A backend that cannot score replies fails with an error whose message starts with `decision-unsupported`.

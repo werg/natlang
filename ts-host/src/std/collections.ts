@@ -146,7 +146,9 @@ export async function semanticFilter<T>(items: readonly T[], predicate: string |
         return prob >= (floor ?? 0.5);
       }
       if (floor !== undefined) {
-        const decision = await decideInFrame(span.frame, async (x: T, i: number) => callback(predicate, x, i), [item, index]);
+        const definition = callableMeta(predicate)?.definition;
+        const args: [T, number?] = definition && !definition.openParameters && definition.params.length < 2 ? [item] : [item, index];
+        const decision = await decideInFrame(span.frame, predicate as (item: T, index?: number) => Maybe<boolean>, args);
         const prob = decision.probabilities.find(entry => entry.value === true)?.probability ?? (decision.value === true ? decision.confidence : 0);
         return prob >= floor;
       }
@@ -185,7 +187,7 @@ export async function semanticPartition<T, K extends string = string>(items: rea
   return span.around(async () => {
     const decisions = await mapBounded(items, concurrency, async item => {
       if (floor !== undefined) {
-        const decision = await decideInFrame(span.frame, async (x: T) => classifier(x), [item]);
+        const decision = await decideInFrame(span.frame, classifier, [item]);
         return { label: decision.value, confidence: decision.confidence };
       }
       const label = await span.run(() => classifier(item));
@@ -326,7 +328,7 @@ export async function semanticMatch<L, R>(left: readonly L[], right: readonly R[
     span.stage('block', { candidates: candidates.length, totalPairs: left.length * right.length });
     const judged = await mapBounded(candidates, concurrency, async candidate => {
       if (options.match) {
-        const decision = await decideInFrame(span.frame, async (l: L, r: R) => options.match!(l, r), [candidate.left, candidate.right]);
+        const decision = await decideInFrame(span.frame, options.match, [candidate.left, candidate.right]);
         const confidence = decision.probabilities.find(entry => entry.value === true)?.probability ?? (decision.value === true ? decision.confidence : 0);
         return { ...candidate, confidence };
       }

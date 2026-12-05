@@ -1,8 +1,11 @@
 # natlang packages and executables
 
-For ordinary work in this repository, start with [DEV_SETUP.md](DEV_SETUP.md);
-`natlang run` builds and runs source directories directly. This document covers
-the npm distribution and the optional `.nlpkg` archive workflow.
+The npm packages run repeatable automation programs with ordinary local or hosted
+models. Configure an executor and a real decision model for finite judgments;
+[model setup](#authority-and-the-model-runtime) covers both roles. `natlang run`
+builds and runs source directories directly. This document also covers the
+optional `.nlpkg` archive workflow. To work on natlang itself, start with
+[DEV_SETUP.md](DEV_SETUP.md).
 
 For instruction adaptation APIs and their current implementation status, see
 [ADAPTATION.md](docs/ADAPTATION.md).
@@ -180,6 +183,13 @@ Entry modules are trusted application code. The manifest's `authority` and
 `commands` fields make native access inspectable and let `natlang doctor` check
 engines and executables; they are declarations, not a sandbox.
 
+Model profiles in the platform config directory select an ordinary local model,
+an OpenAI-compatible endpoint, or a hosted provider. For a generic executor,
+configure an existing scoring model with `decisionModel`; see the
+[complete executor and CPU decision-service example](#a-separate-decision-model).
+A model with its own supported scorer can fill both roles. A missing or
+unsupported scorer raises `decision-model-required`.
+
 Without a profile, the CLI checks explicit, managed, and PATH llama.cpp
 executables against its tested version range. If none is compatible, an
 interactive run asks before installing the pinned official archive under the
@@ -187,17 +197,7 @@ user data directory; downloads are checked against a static byte length and
 SHA-256 digest and never alter a system installation. `natlang setup` does this
 ahead of time (`--yes` for unattended installs), and `natlang runtime status
 --json` explains resolution. A run starts an owned server when its first model
-turn needs one and closes it with the command. Model profiles in the platform
-config directory select a backend. For an externally owned service:
-
-```json
-{
-  "defaultProfile": "remote",
-  "profiles": {
-    "remote": { "endpoint": "http://127.0.0.1:8081", "model": "MODEL_ID", "apiKeyEnv": "NATLANG_API_KEY" }
-  }
-}
-```
+turn needs one and closes it with the command.
 
 Adaptation uses `executorIdentityForChoice(choice)` from `@natlang/node/model`
 to record the resolved executor configuration without authentication material.
@@ -218,8 +218,7 @@ settings specific to the previous backend; shared `headers`, `apiKeyEnv`, and
 `runtime` settings remain. A model ID without a provider or endpoint is invalid;
 the managed local profile uses its pinned model. `NATLANG_MODEL_PATH`,
 `NATLANG_TEMPLATE`, and `NATLANG_LLAMA_SERVER` customize managed local
-execution. Secrets remain in environment variables. Trained native checkpoints get
-their profiles from `natlang setup --native SOURCE`; see [our trained models](docs/NATIVE_MODELS.md).
+execution. Secrets remain in environment variables.
 
 | Profile field | Managed local | OpenAI-compatible endpoint | Pi provider |
 | --- | --- | --- | --- |
@@ -233,19 +232,79 @@ configures natlang's managed llama-server. `runtime` configures natlang's own
 generation loop, independent of the backend. `concurrency` (or
 `NATLANG_CONCURRENCY`) caps the model requests one process has in flight,
 turns and decision scoring together, for a server shared with other work; it is
-not part of the executor identity. Decision readouts score replies through the
-endpoint's `prompt_logprobs`; a server without them is asked once, and those
-calls then run as ordinary calls. Pi's JSON fields cannot specify
-JavaScript callbacks or SDK clients.
+not part of the executor identity. Decision readouts require actual scoring: the
+selected model's scorer or a separate `decisionModel` profile. An endpoint can use
+`prompt_logprobs` or Natlang's native scoring API; an explicitly configured System One
+decision profile uses `/v1/systemone`. Missing or unsupported scoring raises
+`decision-model-required`; calls never fall back to generated JSON or a tool loop.
+Pi's JSON fields cannot specify JavaScript callbacks or SDK clients.
+
+### A separate decision model
+
+For a generic executor, name an existing decision-model profile with `decisionModel`.
+The referenced service must provide actual scoring for the allowed options.
+`NATLANG_DECISION_MODEL` or `natlangRuntime({ decisionModel: 'cpu-decisions' })`
+overrides that selection. Ordinary generation stays on the executor; finite decision
+readouts use the scoring model's own settings, context limit and calibration.
+A score-only service needs no text-generation route.
+
+For example, point a generic executor at an independently running CPU decision service:
+
+```json
+{
+  "defaultProfile": "executor",
+  "profiles": {
+    "executor": {
+      "endpoint": "http://127.0.0.1:8081",
+      "model": "YOUR_EXECUTOR_MODEL",
+      "decisionModel": "cpu-decisions"
+    },
+    "cpu-decisions": {
+      "endpoint": "http://127.0.0.1:8082",
+      "model": "cpu-decisions",
+      "decisionProtocol": "systemone",
+      "runtime": { "decisionSamples": 0, "contextTokens": 8192 }
+    }
+  }
+}
+```
+
+`systemone` selects the native decision API (`POST /v1/systemone`), not chat completions.
+Use a server that supports that API and an actual decision checkpoint, such as
+[LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF). Its official card
+documents CPU support with current upstream llama.cpp; compatibility of an existing
+Natlang-managed binary is not implied. The external server's model alias must match
+`model`. This configuration does not install weights or start the external service.
+Set the context limit to the capacity actually configured on that service.
+
+The adapter preserves the option probability vector and checks its schema; it does
+not turn arbitrary generated answers into confidence. Errors name missing scoring or
+unsupported inputs. Calibrate confidence thresholds on independent examples for the
+intended workflow. The retired `decisionGeneration` setting is rejected: remove it
+and configure scoring instead.
+
+SDK and browser hosts can pass `decisionModel: { decide: cpuScorer, id: 'cpu-decisions-v1',
+contextTokens: 8192 }` to `createNatlangRuntime`, or pass a model driver/configuration.
+`cpuScorer` must implement the existing `DecisionScorer` contract. The score-only form
+runs instant decisions and never requests generated reasoning.
+
+### Hosted generation providers
 
 For a provider with a native API or a supported subscription, set `provider`
-and `model` instead of `endpoint`:
+and `model` instead of `endpoint`. This example also configures the required
+scorer for finite decisions, using an independently running CPU service:
 
 ```json
 {
   "defaultProfile": "hosted",
   "profiles": {
-    "hosted": { "provider": "anthropic", "model": "MODEL_ID" }
+    "hosted": { "provider": "anthropic", "model": "MODEL_ID", "decisionModel": "cpu-decisions" },
+    "cpu-decisions": {
+      "endpoint": "http://127.0.0.1:8082",
+      "model": "cpu-decisions",
+      "decisionProtocol": "systemone",
+      "runtime": { "decisionSamples": 0, "contextTokens": 8192 }
+    }
   }
 }
 ```
@@ -266,7 +325,8 @@ depends on the provider account.
 and `--model ID` for a single invocation.
 
 Profiles can also set `piOptions` (Pi request options), `modelOptions` (catalog
-model overrides), and `runtime` (natlang generation controls):
+model overrides), and `runtime` (natlang generation controls). The following
+profile reuses the `cpu-decisions` profile above:
 
 ```json
 {
@@ -274,6 +334,7 @@ model overrides), and `runtime` (natlang generation controls):
     "reasoning": {
       "provider": "openai-codex",
       "model": "MODEL_ID",
+      "decisionModel": "cpu-decisions",
       "piOptions": {
         "reasoningEffort": "high",
         "reasoningSummary": "auto",
@@ -357,3 +418,11 @@ Four applications in `applications/` ship as packages:
 
 Each opens with useful starter state; `/help` lists its commands, and file flags
 and stdin stay available for scripted use.
+
+## Experimental checkpoint tooling
+
+`natlang setup --native SOURCE` can prepare profiles for research checkpoints and
+exports; see [native model tooling and evidence](docs/NATIVE_MODELS.md). Neuralese
+training and native-state experiments remain research work. An export or working
+server does not establish accuracy, calibration, or readiness for an automation
+workflow; qualify a checkpoint on independent tasks before presenting it as ready.

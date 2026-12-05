@@ -3,7 +3,7 @@ import { Folder } from '../native/scoped-fs.js';
 import { fingerprint } from '../adaptation/identity.js';
 import { UsageGateway } from '../evaluation/usage.js';
 import type { BudgetLimits } from '../evaluation/types.js';
-import type { ModelDriver } from '../runtime/runtime.js';
+import { decisionModelConfig, type DecisionModel, type ModelDriver } from '../runtime/runtime.js';
 import type { InvocationTrace } from '../runtime/node.js';
 import { validateEpisode, evaluationTicket, type SkillEpisode, type EpisodeCase } from '../skills/episode.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
@@ -79,6 +79,7 @@ export type SkillAuthoringOptions = {
   episode: SkillEpisode;
   author: ModelDriver;
   executor: ModelDriver;
+  decisionModel?: DecisionModel;
   executorId: string;
   searchBudget: BudgetLimits;
   evaluationBudget: BudgetLimits;
@@ -101,6 +102,8 @@ export type SkillAuthoringOptions = {
 
 export async function authorSkillEpisode(options: SkillAuthoringOptions) {
   const { episode } = options;
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const maxAblations = options.maxAblations ?? 0;
   if (!Number.isSafeInteger(maxAblations) || maxAblations < 0 || maxAblations > 12) throw Error('maxAblations must be 0..12');
   const baselineFiles = skillEpisodeFiles(episode), root = skillRoot(episode.target.entry);
@@ -129,10 +132,10 @@ export async function authorSkillEpisode(options: SkillAuthoringOptions) {
     budget: options.searchBudget, sourceGroups: [...new Set(support.map(row => row.group))],
     executionIdentity: options.executeCase?.identity ?? null, executionDescriptor: options.executionDescriptor ?? null,
     scoringIdentity: options.scoring?.identity ?? null, scoringDescriptor: options.scoringDescriptor ?? {kind:'exact-return-and-files'},
-    executorId: options.executorId, metadataOnlySkillFiles: metadataOnlySkillFiles ?? null, seed: 0, authoredFiles: authored, authoredDigest: Folder.fromFiles(authored).snapshot().digest };
+    executorId: options.executorId, decisionModel: decisionSettings ?? null, metadataOnlySkillFiles: metadataOnlySkillFiles ?? null, seed: 0, authoredFiles: authored, authoredDigest: Folder.fromFiles(authored).snapshot().digest };
   const traces: InvocationTrace[] = [];
   const searched = await improveProgram({ folder: baseline.branch(), contract: contractFor(episode), cases: support, policy,
-    improverSource: Folder.fromFiles(authored).snapshot(), improver: options.author, executor: options.executor,
+    improverSource: Folder.fromFiles(authored).snapshot(), improver: options.author, executor: options.executor, decisionModel: decision,
     executorId: options.executorId, budget: options.searchBudget, signal: options.signal,
     metadataOnlySkillFiles, executeCase: options.executeCase, scoring: options.scoring, trace: trace => { traces.push(trace); options.trace?.(trace); },
     captureExactRewriteIO: true,
@@ -144,7 +147,7 @@ export async function authorSkillEpisode(options: SkillAuthoringOptions) {
   const skills = await loadSkills(memorySkillSource(selectedFiles), { root });
   const skillErrors = skills.diagnostics.filter(item => item.severity === 'error');
   const finalIdentity = fingerprint({ episode, baseline: baseline.digest, selected: selected.digest,
-    executor: options.executorId, execution: options.executeCase?.identity ?? null, transferExecution: options.transferExecuteCase?.identity ?? null, executionDescriptor: options.executionDescriptor ?? null, evaluationBudget: options.evaluationBudget, scoring: options.scoring?.identity ?? null, transferScoring: options.transferScoring?.identity ?? null, maxAblations:options.maxAblations??0, seed: 0 });
+    executor: options.executorId, decisionModel: decisionSettings ?? null, execution: options.executeCase?.identity ?? null, transferExecution: options.transferExecuteCase?.identity ?? null, executionDescriptor: options.executionDescriptor ?? null, evaluationBudget: options.evaluationBudget, scoring: options.scoring?.identity ?? null, transferScoring: options.transferScoring?.identity ?? null, maxAblations:options.maxAblations??0, seed: 0 });
   const resultBase = { version: 'natlang.skill-authoring-trajectory/1', episode: episode.id, split: episode.split,
     family: episode.family, source_groups: episode.source_groups, license: episode.license,
     evaluation_ticket: evaluationTicket(episode), baseline: baseline.digest, selected: selected.digest,
@@ -168,7 +171,7 @@ export async function authorSkillEpisode(options: SkillAuthoringOptions) {
     journal.read<import('../evaluation/usage.js').BudgetLedger>('ledger')?.value);
   gateway.onUpdate = ledger => journal.record('ledger', ledger);
   const evaluator = new SourceEvaluator(contractFor(episode), sealedCases(episode.query.cases), options.executor,
-    gateway, { executorId: options.executorId, signal: options.signal, executeCase: options.executeCase, scoring: options.scoring, excludeModelWaitFromTimeout: true, journal });
+    gateway, { executorId: options.executorId, decisionModel: decision, signal: options.signal, executeCase: options.executeCase, scoring: options.scoring, excludeModelWaitFromTimeout: true, journal });
   const query = await evaluator.confirmQuality(baseline, selected, episode.id);
   let transfer = null;
   if (episode.transfer) {
@@ -180,7 +183,7 @@ export async function authorSkillEpisode(options: SkillAuthoringOptions) {
       after[transferRoot + path.slice(root.length)] = text;
     const transferJournal = new OperationJournal(options.directory + '/sealed-transfer');
     const transferEvaluator = new SourceEvaluator(contractFor(episode, true), sealedCases(episode.transfer.cases),
-      options.executor, gateway, { executorId: options.executorId, signal: options.signal, executeCase: options.transferExecuteCase ?? options.executeCase, scoring: options.transferScoring ?? options.scoring, excludeModelWaitFromTimeout: true, journal: transferJournal });
+      options.executor, gateway, { executorId: options.executorId, decisionModel: decision, signal: options.signal, executeCase: options.transferExecuteCase ?? options.executeCase, scoring: options.transferScoring ?? options.scoring, excludeModelWaitFromTimeout: true, journal: transferJournal });
     transfer = await transferEvaluator.confirmQuality(Folder.fromFiles(before).snapshot(), Folder.fromFiles(after).snapshot(), episode.id + ':transfer');
   }
   const ablations: unknown[] = [];
@@ -193,7 +196,7 @@ export async function authorSkillEpisode(options: SkillAuthoringOptions) {
       const ablationJournal = new OperationJournal(options.directory + '/sealed-ablation-' + index);
       try {
         const paired = await new SourceEvaluator(contractFor(episode), sealedCases(episode.query.cases), options.executor,
-          gateway, {executorId:options.executorId,signal:options.signal,executeCase:options.executeCase,scoring:options.scoring,
+          gateway, {executorId:options.executorId,decisionModel:decision,signal:options.signal,executeCase:options.executeCase,scoring:options.scoring,
             excludeModelWaitFromTimeout:true,journal:ablationJournal}).confirmQuality(selected,
               Folder.fromFiles(candidate.files).snapshot(), episode.id + ':ablation:' + index);
         const before = new Map(paired.baseline.outcomes?.map(row => [row.caseId,row]));

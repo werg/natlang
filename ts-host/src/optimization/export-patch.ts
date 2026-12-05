@@ -10,7 +10,7 @@ import { formatDiagnostics } from '../compiler/project.js';
 import { evaluate, candidateArtifact } from '../evaluation/runner.js';
 import type { PreparedSuite } from '../evaluation/types.js';
 import { pairedChanges } from '../evaluation/report.js';
-import type { ModelDriver } from '../runtime/runtime.js';
+import { decisionModelConfig, type ModelDriver } from '../runtime/runtime.js';
 import { UsageGateway } from '../evaluation/usage.js';
 import { selectionEligible } from './strategies/gepa.js';
 export function exportAdaptationPatch(artifact: AdaptationArtifact, program: ProgramDescriptor, executor: ExecutorIdentity,
@@ -56,8 +56,10 @@ export function exportAdaptationPatch(artifact: AdaptationArtifact, program: Pro
 }
 /** Explicit contract mapping plus new regression evidence; executor/source changes issue a new artifact. */
 export async function revalidateAdaptation(old: AdaptationArtifact, prepared: PreparedSuite, driver: ModelDriver,
-  mapping: Readonly<Record<string, string>> = {}, options: { judge?: ModelDriver; signal?: AbortSignal } = {}): Promise<AdaptationArtifact> {
+  mapping: Readonly<Record<string, string>> = {}, options: { judge?: ModelDriver; decisionModel?: import('../runtime/runtime.js').DecisionModel; signal?: AbortSignal } = {}): Promise<AdaptationArtifact> {
   old = validateAdaptation(old);
+  const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+  const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   const candidate: Record<string, Candidate[string]> = {};
   const selected = prepared.program.components.filter(component => prepared.components.includes(component.key));
   const mapped = new Set<string>();
@@ -83,7 +85,7 @@ export async function revalidateAdaptation(old: AdaptationArtifact, prepared: Pr
     batch.quality === null || baseline.quality !== null && batch.quality < baseline.quality)
     throw new Error('revalidation failed required regression gates or paired baseline quality');
   const artifact = candidateArtifact(prepared, candidate, 'revalidate-' + old.digest.slice(0, 12));
-  artifact.provenance = { ...artifact.provenance, promotion: 'revalidated', evidence: { previous: old.digest,
+  artifact.provenance = { ...artifact.provenance, promotion: 'revalidated', evidence: { previous: old.digest, ...(decisionSettings ? {decisionModel: decisionSettings} : {}),
     baseline: baseline.digest, validation: batch.digest, quality: batch.quality, ledger: gateway.snapshot(), pairedChanges: pairedChanges(baseline, batch) } };
   artifact.digest = artifactDigest(artifact); return artifact;
 }

@@ -1,5 +1,12 @@
 # Development setup
 
+Use any checkout location and user account. Run the commands below from the repository root; discover it with
+`git rev-parse --show-toplevel`. Model profiles, training-data roots, remote hosts and resource policies belong in
+local configuration, described in [Local configuration](docs/LOCAL_CONFIGURATION.md).
+
+On a host shared with training or model serving, follow [Shared training hosts](#shared-training-hosts) before
+setup, building or running tests. Do not replace an installed dependency tree while another process is using it.
+
 From the repository root, prepare everything with:
 
 ```bash
@@ -8,7 +15,13 @@ scripts/setup_dev.sh
 
 Use `scripts/setup_dev.sh --node-only` to install just the CLI and Node runtime;
 this skips model setup, browser, bundled-application and Python builds. Both forms are safe to repeat. Node 22.13 or newer is required;
-full setup also needs `uv` and Python 3.12.
+full setup also needs `uv` and Python 3.12. Full repository checks use an official Node 24 build with TypeScript
+stripping; verify the selected executable with `command -v node` and `node --version`. `scripts/check-main.sh`
+uses an installed development Node under `~/.local/share/natlang-dev/` when present, then the current `PATH`.
+
+Standalone process guards require a host interpreter with `os.pidfd_open`. Python 3.11 and newer include the reader
+for `machine.toml`; a Python 3.10 host needs `tomli` when that profile exists. Use the same configured interpreter
+and machine-profile path for the ledger and its guard processes.
 
 Setup installs the pinned TypeScript dependencies and builds the Node output,
 including the CLI and dashboard, and stages the `@natlang/node` package. Full setup
@@ -152,7 +165,9 @@ export NATLANG_MODEL=MODEL_ID
 export NATLANG_API_KEY=KEY_IF_NEEDED
 ```
 
-Persistent profiles live in `~/.config/natlang/config.json`:
+Persistent profiles live in the platform's natlang configuration directory (`~/.config/natlang/config.json` on
+Linux by default). `NATLANG_CONFIG_HOME` overrides that directory; `natlang doctor --json` reports the resolved
+configuration. Machine-specific values stay in that local file:
 
 ```json
 {
@@ -240,7 +255,8 @@ distribution details.
 
 ## Builds and tests
 
-The wrapper performs a fast Node build after TypeScript edits. Build the browser
+The wrapper performs a fast Node build after TypeScript edits. Use `npm ci` for a fresh, unshared checkout;
+coordinate dependency changes in an existing shared checkout. Build the browser
 bundle explicitly after browser, worker, bundler, or WASM changes, and the
 repository applications after changing them:
 
@@ -255,7 +271,7 @@ The `build:node` target stages `npm-packages/node/dist` automatically. The
 package's `prepack` hook verifies that staged output instead of staging a
 second copy.
 
-Run the test suites with:
+Run the targeted tests for a change first. The full suites are:
 
 ```bash
 npm --prefix ts-host test                   # runtime, applications, conformance
@@ -265,6 +281,33 @@ npm --prefix ts-host run test:browser       # Chromium smoke; set NATLANG_CHROMI
 
 Checkout package objects, application state, caches, and traces live under
 `.natlang/` and are ignored by Git.
+
+## Shared training hosts
+
+Discover the current checkout, compatible interpreters and running workloads. Configure deployment roots in the
+local machine profile before running research tooling. Use the existing memory ledger for every build, test,
+probe or source-wrapper command that can start a build. CPU checks use low priority and an explicit budget;
+training keeps its existing priority and recovery state.
+
+For example, after putting the appropriate Node on `PATH`, this submits the quick push gate with a 3 GiB budget:
+
+```bash
+export NATLANG_REPO="$(git rev-parse --show-toplevel)"
+python3 scripts/memory_ledger.py run \
+  --unit "natlang-check-$(date +%Y%m%d-%H%M%S)" \
+  --budget-gb 3 --priority low --workdir "$NATLANG_REPO" \
+  --env "PATH=$PATH" --env "NATLANG_REPO=$NATLANG_REPO" \
+  -- scripts/check-main.sh --quick
+```
+
+The command returns after submission. Use the printed unit name to inspect its status and journal; a submitted or
+interrupted run is not a pass. If admission refuses the job, wait or reduce its workload. Keep the default reserve:
+shared unified-memory hardware requires headroom even for CPU work. The local machine profile can preserve that
+policy during a GPU-driver outage, as documented in [Local configuration](docs/LOCAL_CONFIGURATION.md#memory-policy).
+Set `NATLANG_PYTHON` explicitly through `--env` if the intended environment is not discovered by the gate.
+
+`scripts/check-main.sh --quick` is required before a push. Full repository checks are scheduled separately and do
+not replace the quick gate. Stop or change unrelated training only as part of an authorized operations task.
 
 ## External curriculum data and system tools
 

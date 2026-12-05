@@ -144,3 +144,5 @@ export { nativeStateWritePort, nativeStateRuntimeOptions, nativeTextOperation, t
 
 export {sourceTypeContextMatches} from '../runtime/source-type-context.js';
 export type {SourceTypeContext} from '../runtime/source-type-context.js';
+
+export { systemOneDecisionScorer, type SystemOneDecisionOptions } from '../model/system-one.js';

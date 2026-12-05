@@ -17,7 +17,7 @@ HTTP = ROOT / 'training/neuralese/natlang_neuralese/serve/http.py'
 AUDIT = ROOT / REGISTRY['audit']
 
 # Lines that issue a request to the executing model, or author a natlang call the runtime runs on it.
-MODEL_ENDPOINT = r'/v1/(?:chat/completions|natlang/score|neuralese/(?:decide|decide_many|view|operator|native-states/))'
+MODEL_ENDPOINT = r'/v1/(?:chat/completions|natlang/score|systemone|neuralese/(?:decide|decide_many|view|operator|native-states/))'
 SITE_PATTERNS = (
     re.compile(r'\b(?:this\.driver|currentDriver)\('),     # the executing actor, including live handoffs
     re.compile(r'\.driver \?\? this\.driver\)\('),       # a turn on an optional second driver
@@ -28,7 +28,7 @@ SITE_PATTERNS = (
 )
 # Transports carry requests built elsewhere; they are not call kinds.
 TRANSPORTS = {'model/chat-completion.ts', 'model/scoring.ts', 'model/neuralese-server.ts', 'model/openai-compatible.ts',
-              'model/local-server.ts', 'model/neuralese-info.ts', 'browser'}
+              'model/local-server.ts', 'model/neuralese-info.ts', 'model/system-one.ts', 'browser'}
 ANNOTATION = re.compile(r'model-call-kind:\s*([a-z0-9-]+)')
 COLUMNS = ('sft', 'rl', 'parity')
 
@@ -84,8 +84,14 @@ def test_every_serving_route_is_declared():
     routes = set(re.findall(r'"(/v1/[^"]+|/health|/metrics)"', HTTP.read_text(encoding='utf-8')))
     declared = REGISTRY['endpoints']
     assert routes <= set(declared), f'serve/http.py routes missing from training/model-call-kinds.json: {sorted(routes - set(declared))}'
-    assert set(declared) <= routes, f'declared routes the server no longer has: {sorted(set(declared) - routes)}'
+    internal = {route for route, entry in declared.items() if not entry.get('external')}
+    assert internal <= routes, f'declared routes the server no longer has: {sorted(internal - routes)}'
     for route, entry in declared.items():
+        if entry.get('external'):
+            # External pretrained decision models use their own protocol, without adding routes to our server.
+            transport = ROOT / entry.get('transport', '')
+            assert route not in routes and transport.is_file(), (route, entry)
+            assert route in transport.read_text(encoding='utf-8'), (route, transport)
         if entry.get('model_facing') is False:
             assert entry.get('reason'), route
             continue

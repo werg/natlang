@@ -67,8 +67,8 @@ in host code or eval, or instructions that state the floors. nldb's server asks 
 probability at least 0.5; the refund desk escalates a verdict below 0.8. Set a floor per action and escalate below
 it: refuse at p(destructive) >= 0.7, ask the user at p(review or worse) >= 0.5, run otherwise. A judgment about a
 stronger model's work is advice: add it to the tool result in brackets, say it comes from a quick check, and send a
-final answer back at most once. Without a scoring driver `decide` reports the sampled value with probability 1 and
-`scored: false`.
+final answer back at most once. Configure a real scorer, using a separate `decisionModel` when the executor cannot
+score. Without one, `decide` fails with `decision-model-required`; a generated answer is never treated as certain.
 
 ## Iteration with a measure
 

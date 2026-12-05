@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { test } from 'node:test';
-import { loadNatlang, natlangRuntime } from '../dist/index.js';
+import { decide, loadNatlang, natlangRuntime, resolveModelChoice } from '../dist/index.js';
 
 async function chatServer(reply) {
   const requests = [];
@@ -126,5 +126,88 @@ test('a managed stock model reads its decisions as {"result": VALUE}; any other 
   assert.equal(resolveModelChoice({ local: { modelPath: '/models/natlang.gguf' } }).decisionReply, 'auto');
   assert.equal(resolveModelChoice({ endpoint: 'http://x', model: 'm' }).decisionReply, 'auto');
   assert.equal(resolveModelChoice({ endpoint: 'http://x', model: 'm', decisionReply: 'result-object' }).decisionReply, 'result-object');
-  assert.throws(() => resolveModelChoice({ decisionReply: 'object' }), /decisionReply must be value, result-object, auto/);
+  assert.throws(() => resolveModelChoice({ decisionReply: 'object' }), /decisionReply must be value, result-object, label, auto/);
+});
+
+
+test('a configured System One decision profile is independent of the generic executor and its environment overrides', async () => {
+  const executor = await chatServer(() => '"done"');
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', chunk => { body += chunk; });
+    request.on('end', () => {
+      requests.push({ path: request.url, body: body ? JSON.parse(body) : undefined });
+      if (request.url !== '/v1/systemone') { response.writeHead(404); response.end('{}'); return; }
+      const sent = requests.at(-1).body;
+      const [question, config] = Object.entries(sent.questions)[0];
+      const keys = Object.keys(config.criteria);
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ model: sent.model,
+        answers: { [question]: { type: 'choice', choice: keys[1], probabilities: { [keys[0]]: 0.2, [keys[1]]: 0.8 } } },
+        usage: { input_tokens: 31, output_tokens: 0 } }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${server.address().port}/v1`;
+  const directory = mkdtempSync(join(tmpdir(), 'natlang-decision-role-'));
+  try {
+    writeFileSync(join(directory, 'route.nl'), '---\nargs: { message: string }\nreturns: "accept" | "review"\nreadout: decision\n---\nRoute the message.\n');
+    writeFileSync(join(directory, 'work.nl'), '---\nreturns: string\n---\nDo the work.\n');
+    writeFileSync(join(directory, 'config.json'), JSON.stringify({ defaultProfile: 'executor', profiles: {
+      executor: { endpoint: executor.endpoint, model: 'profile-executor', decisionModel: 'cpu' },
+      cpu: { endpoint, model: 'cpu-decider', decisionProtocol: 'systemone' },
+      alternate: { endpoint, model: 'alternate-decider', decisionProtocol: 'systemone' }
+    } }));
+    const environment = { ...process.env, NATLANG_CONFIG_HOME: directory, NATLANG_CALL_STORE: 'off',
+      NATLANG_SERVER: executor.endpoint, NATLANG_MODEL: 'environment-executor', NATLANG_COMPILE_SITE: '0', NATLANG_DECISION_HEAD: '0' };
+    const configured = await natlangRuntime({ environment, log: collect().stream, runtime: { calls: false } });
+    try {
+      await configured.prepare();
+      assert.equal(configured.selection.choice.model, 'environment-executor');
+      assert.equal(configured.runtime.options.decisionModel.id, 'external:cpu-decider');
+      assert.equal(configured.runtime.options.decisionModel.identity.configuration.endpoint, endpoint);
+      assert.equal(configured.runtime.options.decisionModel.identity.configuration.decisionProtocol, 'systemone');
+      assert.equal(configured.runtime.options.decisionModel.decisionSamples, 0);
+      const result = await configured.runtime.run(() => decide(loadNatlang(join(directory, 'route.nl')), 'Check this'));
+      assert.equal(result.value, 'review'); assert.equal(result.scored, true);
+      assert.ok(Math.abs(result.confidence - 0.8) < 1e-12);
+      assert.equal(executor.requests.length, 0, 'the generic executor did not generate or reason for the decision');
+      assert.equal(requests.length, 1); assert.equal(requests[0].path, '/v1/systemone');
+      assert.equal(requests[0].body.model, 'cpu-decider');
+      assert.deepEqual(Object.values(requests[0].body.questions.return_value.criteria), ['"accept"', '"review"']);
+      assert.equal(await configured.runtime.run(() => loadNatlang(join(directory, 'work.nl'))()), 'done');
+      assert.equal(executor.requests.length, 1); assert.equal(requests.length, 1);
+    } finally { await configured.close(); }
+    const overridden = await natlangRuntime({ environment: { ...environment, NATLANG_DECISION_MODEL: 'alternate' },
+      log: collect().stream, runtime: { calls: false } });
+    assert.equal(overridden.runtime.options.decisionModel.id, 'external:alternate-decider'); await overridden.close();
+    const explicit = await natlangRuntime({ decisionModel: 'cpu', environment: { ...environment, NATLANG_DECISION_MODEL: 'alternate' },
+      log: collect().stream, runtime: { calls: false } });
+    assert.equal(explicit.runtime.options.decisionModel.id, 'external:cpu-decider'); await explicit.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true }); await executor.close();
+    await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
+  }
+});
+
+test('an unknown decision profile fails instead of silently selecting the default model', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'natlang-decision-missing-'));
+  try {
+    writeFileSync(join(directory, 'config.json'), JSON.stringify({ defaultProfile: 'executor', profiles: {
+      executor: { endpoint: 'http://127.0.0.1:1', model: 'generic', decisionModel: 'missing' }
+    } }));
+    await assert.rejects(natlangRuntime({ environment: { ...process.env, NATLANG_CONFIG_HOME: directory }, log: collect().stream }),
+      /decision-model-required.*profile "missing" is not explicitly configured/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('System One profile configuration rejects generative framing, reasoning and foreign calibration', () => {
+  const base = { endpoint: 'http://127.0.0.1:1', model: 'cpu-decider', decisionProtocol: 'systemone' };
+  assert.equal(resolveModelChoice(base).decisionReply, 'value');
+  assert.throws(() => resolveModelChoice({ ...base, decisionReply: 'auto' }), /complete values/);
+  assert.throws(() => resolveModelChoice({ ...base, runtime: { decisionSamples: 4 } }), /decisionSamples must be 0/);
+  assert.throws(() => resolveModelChoice({ ...base, runtime: { compiledDecision: { temperature: 1 } } }), /cannot use.*calibration/);
+  assert.throws(() => resolveModelChoice({ ...base, runtime: { decisionGeneration: 'json' } }), /decisionGeneration is no longer supported/);
+  assert.throws(() => resolveModelChoice({ decisionProtocol: 'systemone' }), /requires an external endpoint/);
 });

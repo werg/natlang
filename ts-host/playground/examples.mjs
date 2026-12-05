@@ -12,7 +12,6 @@ const featured = [
   'release-review',
   'semantic-join-rank',
   'policy-compiler',
-  'soft-summary',
   'extract-contact',
   'feedback-tone',
   'policy-decision',

@@ -3,13 +3,16 @@ import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelT
 import { wrapDriver } from '../runtime/driver.js';
 import type { BudgetLimits, Usage } from './types.js';
 export class BudgetExhausted extends Error { constructor(readonly dimension: string) { super('adaptation budget exhausted: ' + dimension); this.name = 'BudgetExhausted'; } }
-export type ModelRole = 'executor' | 'reflection' | 'judge';
+export type ModelRole = 'executor' | 'reflection' | 'judge' | 'decision';
 export type RequestReservation = Partial<Record<'modelCalls' | 'inputTokens' | 'outputTokens' | 'cost', number>>;
 export type BudgetLedger = { rollouts: number; proposals: number; usage: Usage; elapsedMs: number; unknownRequests: number; overrun: readonly string[];
   roles?: Partial<Record<ModelRole, Usage>>;
   reserved?: { modelCalls: number; inputTokens: number; outputTokens: number; cost: number } };
-/** A backend that cannot score replies declines with this error before doing any work; the runtime can generate the decision without charging a declined score request. */
-export const decisionDeclined = (error: unknown): boolean => String((error as Error)?.message).startsWith('decision-unsupported');
+/** A backend that cannot score replies declines before doing any work; the failed decision is not a billed score request. */
+export const decisionDeclined = (error: unknown): boolean => {
+  const message = String((error as Error)?.message);
+  return message.startsWith('decision-unsupported') || message.startsWith('systemone-decision-unsupported');
+};
 /** What a decision readout used: its prompt tokens as the scorer reports them, and no generated tokens. */
 export const decisionUsage = (scores: DecisionScores): { prompt_tokens?: number; completion_tokens: number } =>
   ({ prompt_tokens: scores.prompt_tokens, completion_tokens: 0 });

@@ -1,6 +1,4 @@
-// Scripted drivers (reference replay, authoring oracle) answer a decision readout's tool-free generation request with
-// the value's JSON text, the surface agent.ts generatedDecision reads since 61c6c3614; a return_result call there is
-// rejected as decision-generation-invalid. The fixture is an authored folder task whose reference eval calls decide.
+// A scripted reference is not a decision model and cannot invent scored confidence from its expected value.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -16,32 +14,30 @@ test('scriptedSuccess answers a tool-free request with JSON text and a tool-loop
     { calls: [['return_result', { status: 'success', value: { a: 1 } }]] });
 });
 
-test('a reference that calls decide on a readout child replays to the expected folder and result', async () => {
+test('a reference that calls decide fails without a real scoring model', async () => {
   const { run } = await replayReference(record, TOOLS_PROMPT);
-  assert.equal(run.outcome.accepted, true, JSON.stringify(run.outcome.detail ?? run.outcome.status).slice(0, 600));
-  assert.deepEqual(run.outcome.value, { keep: 1, toss: 1 });
+  assert.equal(run.outcome.accepted, false);
+  assert.match(JSON.stringify(run.outcome), /decision-model-required/);
 });
 
-test('a decision-readout root replays its scripted return_result value as the decision text', async () => {
+test('a decision-readout root cannot turn its scripted answer into a scored probability', async () => {
   const root = '---\nargs:\n  note: string\nreturns: \'"keep" | "toss"\'\nreadout: decision\n---\nDecide whether note is worth keeping.\n';
   const stage = { version: 'natlang.program/2', id: 'stage-root', kind: 'lambda_source', source: 'fixture', split: 'train',
     source_ids: ['stage-root'], source_groups: ['stage-root'], license: 'test', family: 'fixture',
     semantics: { root: 'judge/keep.nl', files: { 'judge.nl': '---\nargs: {}\nreturns: string\n---\nReturn "x".\n', 'judge/keep.nl': root },
       inputs: { note: 'a receipt for the tax return' }, expected: 'keep', oracle: 'exact' },
     curriculum: { reference: { root: [['return_result', { status: 'success', value: 'keep' }]] } } };
-  const { run } = await replayReference(stage, TOOLS_PROMPT);
-  assert.equal(run.outcome.accepted, true, JSON.stringify(run.outcome.detail ?? run.outcome.status).slice(0, 600));
-  assert.equal(run.outcome.value, 'keep');
+  await assert.rejects(replayReference(stage, TOOLS_PROMPT), /decision-model-required/);
 });
 
-test('onTurn sees every request with the scripted reply, a readout child answered by its JSON text', async () => {
+test('onTurn never observes a generated replacement for an unscored readout', async () => {
   const turns = [];
   const { run } = await replayReference(record, TOOLS_PROMPT, () => '',
     { onTurn: (request, response) => turns.push({ request, response }) });
-  assert.equal(run.outcome.accepted, true);
-  assert.ok(turns.length >= 2);
+  assert.equal(run.outcome.accepted, false);
+  assert.ok(turns.length >= 1);
   assert.ok(turns.every(({ request }) => Array.isArray(request.messages) && request.messages.length > 0));
   const readouts = turns.filter(({ request }) => Array.isArray(request.tools) && request.tools.length === 0);
-  assert.ok(readouts.length > 0 && readouts.every(({ response }) => typeof response.text === 'string' && !response.calls?.length));
+  assert.equal(readouts.length, 0);
   assert.ok(turns.some(({ response }) => response.calls?.length));
 });

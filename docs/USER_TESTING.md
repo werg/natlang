@@ -16,12 +16,15 @@ root, `natlang dashboard --root examples --open`, choose **hello** under Program
 label; **Execution** shows the active lambdas, and expanding a lambda and one of its steps shows how it arrived at the
 result. Record the fallback and the install failure as a finding.
 
-Choose the model before the session and keep it for every participant in a round. A hosted model (a Pi provider
+Choose the executor and decision model before the session and keep both fixed for every participant in a round.
+Configure an existing scorer for finite judgments; a missing or unsupported scorer is an explicit error. See
+[model setup](../NATIVE_PACKAGES.md#a-separate-decision-model). A hosted model (a Pi provider
 or an OpenAI-compatible endpoint, configured on the Models page) tests the language, CLI and dashboard without
 model latency dominating the session. The managed local model is a separate track: on a CPU-only machine its
 first call can take minutes (a 1.8 GB download, then a prompt of several thousand tokens to prefill), so time
 it on the participant's hardware and report it apart from the authoring tasks. A new program's `route.nl`
-uses `readout: decision`, so the model reasons and then scores its routes with calibrated probabilities, and the bundled messages need
+uses `readout: decision`, so the configured decision model scores its allowed routes. A score-only service needs
+no generated reasoning. Those probabilities need workflow-specific evaluation and calibration. The bundled messages need
 no drafted reply: keep them for the timed first run. A participant's own function that writes free text
 or code takes as long as the model needs on that hardware; time it with a hosted model unless the local track is the
 subject.
@@ -29,7 +32,7 @@ subject.
 For a usability session, ask a developer unfamiliar with natlang to think aloud.
 Avoid giving commands unless they get stuck, and record each intervention.
 Do not change or lower the model's reasoning settings mid-session: record the
-model/profile used so failures and delays can be interpreted.
+executor and decision-model profiles used so failures and delays can be interpreted.
 
 Give these tasks in order:
 
@@ -67,7 +70,7 @@ Use this record for each participant:
 | Measure | Result |
 |---|---|
 | OS, Node version, CLI revision | |
-| Model/profile and machine | |
+| Executor profile, decision-model profile and machine | |
 | Install and download time | |
 | First result after setup | |
 | First successful behavioral edit | |

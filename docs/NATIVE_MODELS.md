@@ -1,7 +1,11 @@
-# Running natlang on our trained models
+# Experimental checkpoint deployment
 
-How to run natlang programs on a trained native checkpoint (LFM3, LFM2.5, Mellum), for user testing and everyday use.
-Everything below is ordinary `natlang` CLI use; nothing needs a hand-written server command or profile.
+This research guide describes loading and exporting native checkpoints. A successful export or model load does not
+establish task quality or release readiness; the experimental trained models are not presented as supported automation
+releases. For ordinary use with existing models, start with [Running programs](RUNNING_PROGRAMS.md) and configure a real
+decision model for finite decisions.
+
+The commands below use the ordinary CLI, with checkpoint sources supplied by the local research environment.
 
 ## One-time setup
 
@@ -13,12 +17,13 @@ natlang call triage/classify.nl --profile lfm-latest-gguf --inputs ticket.json
 ```
 
 `SOURCE` for `--native` is a checkpoint file, a JSON pointer to one, or a name from `nativeSources` in
-`~/.config/natlang/config.json`:
+the local model-profile configuration (`~/.config/natlang/config.json` on Linux;
+see [local configuration](LOCAL_CONFIGURATION.md)):
 
 ```json
 { "nativeSources": {
-    "lfm-latest": "/home/werg/data/lfm-local-recovery-20261024/current-recovery.json",
-    "mellum-latest": "/home/werg/data/mellum-cloud-resume-20261025/current-local-recovery.json" } }
+    "lfm-latest": "/path/to/lfm/current-recovery.json",
+    "mellum-latest": "/path/to/mellum/current-recovery.json" } }
 ```
 
 A pointer names its file as `local_full_state`, `checkpoint` or `path` (with `sha256`, `bytes`, `global_step`), the
@@ -46,23 +51,30 @@ Rerun the same command to move to a newer checkpoint. Every run says when the so
 ## The default model of a fresh install
 
 Without a configured profile, natlang runs the stock instruction model `LiquidAI/LFM3-1.7B` (Q8_0) on managed
-llama.cpp while our own LFM3 checkpoints train. The stock GGUFs are listed in `ts-host/src/model-catalog.ts`, pinned to
+llama.cpp. Repository-trained checkpoints remain an explicit research choice. The stock GGUFs are listed in `ts-host/src/model-catalog.ts`, pinned to
 one repository revision and checked by size and SHA-256 (Q4_K_M, Q5_K_M, Q6_K, Q8_0, BF16); a profile picks another
 with `"local": { "stock": "lfm3-1.7b-q4_k_m" }`, and `natlang setup` downloads the selected one. Their chat template is
 the GGUF's own, extracted verbatim to `models/templates/LFM3-1.7B.jinja`, and they are served greedily with reasoning
-kept in the history (the settings of the base evaluation). LFM3 needs llama.cpp build 11938 or later; the managed
-runtime is natlang's fork release natlang-b12076 (llama.cpp 0.8.0). An explicitly chosen older build
-(`NATLANG_LLAMA_SERVER`, `local.server`) still runs, with a warning.
+kept in the history (the settings of the base evaluation). Use the runtime pinned by this checkout or an explicitly
+configured compatible binary (`NATLANG_LLAMA_SERVER`, `local.server`). `natlang runtime status --json` reports
+runtime discovery and compatibility.
 
-The browser default (`ts-host/src/model-default.ts`, `BROWSER_MODEL_RELEASE`) stays the published LFM2.5 export:
-the vendored wllama build predates LFM3. Publish a newer browser export with
+The browser library/local workbench default (`ts-host/src/model-default.ts`, `BROWSER_MODEL_RELEASE`) is an
+experimental LFM3 step-0 Q8_0 export. The public Pages build selects stock LFM3 Q4_K_M separately; see
+[browser setup](../ts-host/playground/README.md). Neither publication nor successful loading establishes model quality.
+To publish a reviewed browser export, replace the example export directory and release name with the actual local
+artifact and intended release identity:
 
 ```sh
-node scripts/publish_browser_model.mjs --native-gguf ~/.local/share/natlang/native-models/gguf-<sha12> --release natlang-lfm-step<STEP>
+node scripts/publish_browser_model.mjs \
+  --native-gguf "/path/to/native-models/gguf-SHA12" \
+  --release "natlang-lfm-step-STEP"
 ```
 
-which verifies the file against its export manifest, uploads it, and regenerates `model-default.ts`; commit that and
-the template. Tuned programs still run on the checkpoint they were tuned on.
+This verifies the file against its export manifest, uploads it, and regenerates `model-default.ts`; the generated
+file and template belong in the same reviewed change. On a shared machine, run the publication command through the
+memory ledger with its required environment and credentials explicitly passed. Tuned programs still run on the
+checkpoint they were tuned on.
 
 ## From a TypeScript host
 
@@ -95,10 +107,13 @@ hosts that wire the model themselves.
 reuses a server already serving exactly that checkpoint (identity from `/v1/neuralese/info`); the command that
 started it stops it. Loading takes about two minutes for LFM, so `natlang serve` keeps it running for later commands
 until Ctrl-C. On a shared machine, `native.launcher` and `native.stop` start it through a service manager, e.g. the
-DGX memory ledger:
+DGX memory ledger. Replace the interpreter and checkout placeholders below with absolute paths from your local
+configuration; JSON command arrays do not expand shell variables. Choose a measured memory budget for the model
+and preserve the deployment's reserve (the value shown is illustrative). Pass required environment explicitly as
+described in [shared training hosts](../DEV_SETUP.md#shared-training-hosts).
 
 ```json
-"launcher": ["/usr/bin/python3", "/home/werg/natlang/scripts/memory_ledger.py", "run", "--unit", "{unit}",
+"launcher": ["/path/to/python", "/path/to/natlang/scripts/memory_ledger.py", "run", "--unit", "{unit}",
              "--budget-gb", "14", "--wait", "900", "--"],
 "stop": ["systemctl", "--user", "stop", "{unit}.service"]
 ```
@@ -157,17 +172,18 @@ own explicit setting.
 ## When the student fails: escalation
 
 ```json
-"lfm-latest": { "native": { ... }, "escalate": "dgx-qwen" }
+"lfm-latest": { "native": { ... }, "escalate": "teacher" }
 ```
 
-With `escalate` (or `--escalate PROFILE`; `--escalate none` turns it off), the running model can call `escalate`
+`teacher` is an existing local model profile; its endpoint, credentials and decision scorer are configured for
+that deployment. With `escalate` (or `--escalate PROFILE`; `--escalate none` turns it off), the running model can call `escalate`
 with its reason, evidence, attempted work and remaining subproblem. An explicit `blocked` or `failed` result with a reason, a failed model request, or four identical actions
 with identical failures also hands off when a fallback is available. The next explicitly configured profile continues the same invocation, scope and transcript;
 committed effects are not replayed. A profile may name its own fallback, forming a bounded, cycle-free chain. Each
 handoff prints one line and records the actors and report in the call graph:
 
 ```
-natlang: classify handed off from lfm-latest to dgx-qwen
+natlang: classify handed off from lfm-latest to teacher
 ```
 
 A wrong but well-typed answer is not a failure; escalation does not catch it. A handoff does not reset limits:
@@ -236,7 +252,7 @@ checkpoint it was tuned on (the release's `base`). `natlang run` and `natlang ca
 checkpoint, whatever the default profile names:
 
 ```
-natlang: ticket-routing runs its tuned release b0a4faf8b5e7 on the checkpoint it was tuned on (fe6740d1cda3) instead of dgx-qwen; --no-weights runs dgx-qwen untuned
+natlang: ticket-routing runs its tuned release b0a4faf8b5e7 on the checkpoint it was tuned on (fe6740d1cda3) instead of teacher; --no-weights runs teacher untuned
 ```
 
 The checkpoint is found as a pin, through the program's own tune job plans (which record the student checkpoint),
@@ -279,10 +295,10 @@ source file in `setup --native` points at; the identities each lineage records (
 `lfm3:<inventory sha>`, tokenizer fingerprints, production directories) are declared in one place,
 `natlang_neuralese/common/line_backbones.py`, so LFM2.5 checkpoints and their data keep validating.
 
-- The CLI default is already the stock LFM3-1.7B (above). The GGUF path (`--gguf`) and the browser default release
-  (`ts-host/src/model-default.ts`) stay on the published LFM2.5 file until an LFM3 GGUF is exported by the llama.cpp fork and published with
-  `scripts/publish_browser_model.mjs`. That script derives the producer-marker `logit_bias` from the exported
-  manifest, so an LFM3 release carries its own marker id (125033 for the LFM3 role markers) rather than LFM2.5's 64402.
+- The CLI default is stock LFM3-1.7B. The browser library's pinned LFM3 step-0 export and the public site's stock
+  model are separate selections, described above. `scripts/publish_browser_model.mjs` derives the producer-marker
+  `logit_bias` from the exported manifest, so an LFM3 release carries its own marker id (125033 for the LFM3 role
+  markers) rather than LFM2.5's 64402.
 - LFM3 tool calls are XML (`<tool_call><function=NAME><parameter=K>VALUE</parameter></function></tool_call>`), not the
   Pythonic calls of LFM2.5; that format and the history-reasoning policy of LFM3 live with the serving renderer
   (`serve/chat.py`), not here.

@@ -1,5 +1,5 @@
 import type { Candidate, ExecutorIdentity, InferencePolicy, ProgramDescriptor } from '../adaptation/types.js';
-import type { NatlangRuntime, InvocationTrace, ModelDriver } from '../runtime/runtime.js';
+import type { NatlangRuntime, InvocationTrace, ModelDriver, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import type { ModelTurnRequest, ModelTurn } from '../contracts.js';
 export type Split = 'train' | 'validation' | 'test';
 export type EvaluationCase<I = unknown, E = unknown> = { id: string; group: string; split: Split; input: I; expected?: E; slices?: readonly string[] };
@@ -35,7 +35,7 @@ export type EvaluationSuite<I = unknown, E = unknown> = {
   id: string; program: { root: string; id: string; entry: string; guidance?: string };
   components: readonly string[] | 'lambda-only' | 'guidance-only' | 'joint';
   cases: string | readonly EvaluationCase<I, E>[];
-  models?: { executor: string; reflection?: string; judge?: string };
+  models?: { executor: string; reflection?: string; judge?: string; decision?: string };
   executorIdentity: ExecutorIdentity; policy?: InferencePolicy; budget: BudgetLimits;
   services?: ProgramDescriptor['services'];
   systemPrompt?: string;
@@ -57,4 +57,6 @@ export type EvaluateOptions = { split?: Split; caseIds?: readonly string[]; cand
   fixtureEntry?: FixtureEntryBinding;
   calls?: false;
   judge?: ModelDriver;
+  /** Separate scored-decision backend and its own readout settings, retained across worker execution. */
+  decisionModel?: NatlangRuntimeOptions['decisionModel'];
   gateway?: import('./usage.js').UsageGateway };

@@ -1,10 +1,13 @@
 # Running natlang programs
 
-How to run natlang programs and functions, what a compiled program carries, and the dashboard that supervises it all.
+Run repeatable automation with ordinary local or hosted models: TypeScript handles the workflow and exact steps,
+natural-language functions handle focused judgments, and a configured decision model scores finite choices.
+This guide covers model setup, running and inspecting programs, compiled programs, and the dashboard.
 
 ## First result and first edit
 
-From the root of a natlang clone after `scripts/setup_dev.sh --node-only` (see the [README](../README.md#install)):
+Choose an executor and a real decision model first; see [model setup](#model-setup). Then, from the root of a natlang
+clone after `scripts/setup_dev.sh --node-only` (see the [README](../README.md#install)):
 
 ```sh
 natlang run examples/hello
@@ -56,7 +59,8 @@ messages with `decide(route, message)` and drafts replies with an inline `nl<Rep
 `messages.json` (the sample input), `natlang.json` (its `main` target, whose `messages` argument takes your own
 messages as JSON), `examples.json` (the `route.nl` cases), `README.md`, `AGENTS.md` and `CLAUDE.md` for coding agents,
 `tsconfig.json`, `.gitignore` and `package.json`. The bundled messages need no reply, so the first run is three scored decisions; a message of your own that asks
-something (`natlang run . -- '[{...}]'`) also gets a drafted reply, a generative call that takes minutes on a CPU.
+something (`natlang run . -- '[{...}]'`) also gets a drafted reply. Its latency depends on the selected executor,
+settings and hardware.
 `natlang init DIR --template classifier` writes the one-function program instead (`answer.nl` with its sample input
 as the target's default). Edit any file while `dev` runs; it stops the previous run
 before starting a replacement and ignores generated files. Ctrl+C stops both
@@ -77,14 +81,20 @@ configuration from connection checks: an external model catalog must respond
 successfully, while provider credentials and local files are checked without
 an inference request. **Models → Test** executes a real request.
 
-## The default model
+## Model setup
 
-A fresh install runs every natural-language call on the stock instruction model `LiquidAI/LFM3-1.7B` (Q8_0, 1.8 GB)
-on natlang's managed llama.cpp server. Our own LFM3 checkpoints replace it once they are trained.
+Choose an ordinary executor for text and tool calls and an existing decision model for finite judgments.
+A generic executor names its scoring profile with `decisionModel`; a model with its own supported scorer can fill
+both roles. See the [complete configuration example](../NATIVE_PACKAGES.md#a-separate-decision-model) for an
+external executor plus a CPU decision service. Missing or unsupported scoring raises `decision-model-required`.
+A returned probability is a model score; evaluate its accuracy and calibrate thresholds on independent examples.
+
+With no profile selected, the managed local option is the stock instruction model `LiquidAI/LFM3-1.7B` (Q8_0, 1.8 GB)
+on natlang's llama.cpp server, which provides scoring as well as generation:
 
 ```sh
 natlang setup --yes     # natlang's llama.cpp build (natlang-b12092) and the model, verified by SHA-256
-natlang doctor          # what would run, and whether it is ready
+natlang doctor          # inspect configuration and availability; not a model-quality evaluation
 ```
 
 Other choices are model profiles in `~/.config/natlang/config.json`, edited by hand or on the dashboard's Models page:
@@ -94,19 +104,17 @@ Other choices are model profiles in `~/.config/natlang/config.json`, edited by h
 | Another stock quantization | `{ "local": { "stock": "lfm3-1.7b-q4_k_m" } }` (Q4_K_M, Q5_K_M, Q6_K, Q8_0, BF16) |
 | A GGUF of your own | `{ "local": { "modelPath": "/models/x.gguf" } }` (served with the template it carries) |
 | A GPU build of llama.cpp | `{ "local": { "server": "/opt/llama.cpp/build/bin/llama-server" } }` |
-| An API provider | `{ "provider": "anthropic", "model": "claude-opus-5-5" }` (key: `natlang auth`, the dashboard, or the provider's variable) |
-| An OpenAI-compatible server | `{ "endpoint": "http://127.0.0.1:8080", "model": "m", "apiKeyEnv": "MY_KEY" }` |
-| Our trained checkpoints | `natlang setup --native SOURCE` ([native models](NATIVE_MODELS.md)) |
+| An API provider | `{ "provider": "anthropic", "model": "MODEL_ID", "decisionModel": "cpu-decisions" }` (configure the referenced scoring profile) |
+| An OpenAI-compatible server | `{ "endpoint": "http://127.0.0.1:8080", "model": "m", "apiKeyEnv": "MY_KEY", "decisionModel": "cpu-decisions" }` (configure the referenced scoring profile) |
 
 `--profile NAME`, `--provider ID --model ID`, `NATLANG_PROFILE`, `NATLANG_SERVER` and `NATLANG_PROVIDER` select one
 for a single command.
 
 A local profile's `request` refines the stock model's serving settings (greedy decoding, reasoning kept in the
-history) field by field. The stock model reasons before every action, which is slow on a CPU (about 10 generated tokens
-a second for Q4_K_M on four cores, and a turn often thinks for 1,500 tokens). `"request": { "thinking_budget_tokens":
-256 }` caps each turn's reasoning (0 turns it off); the dashboard's profile editor sets it as **Thinking**. Unlimited
-is the default. On the triage example 256 kept every answer right and cut the urgency check's generated tokens by about
-40%, though classification took more turns; 0 made the model write broken code and take three to four times the turns.
+history) field by field. On the managed stock generation path, `"request": { "thinking_budget_tokens": 256 }` caps
+each turn's reasoning (0 turns it off); the dashboard's profile editor sets it as **Thinking**. Unlimited is the
+default. Measure the effect of this setting on your workflow. A separately configured decision model has its own
+settings; a score-only CPU service makes finite decisions without generating reasoning.
 
 ## Running
 
@@ -150,7 +158,8 @@ Additional review, profiling, and run-driven improvement commands:
 
 ## A compiled program carries its model and a warm start
 
-A program states what it runs on in `natlang.json`:
+A program states what it runs on in `natlang.json`. This example uses the managed stock model and its scorer;
+external executors can instead name a profile with its configured decision model:
 
 ```json
 {
@@ -170,7 +179,7 @@ release and base checkpoint, and the program's functions.
 `natlang build --warm` is the ahead-of-time tracing run. Each `warmup` call runs on that model, with its traces kept
 under `.natlang/build/warm/traces` and in the call store; the lock records each call's outcome, time and tokens.
 
-The warm start matters because every call opens with the same long system prompt and tool list (about 4,300 LFM3
+For the managed LFM3 generation path, the warm start matters because calls open with the same long system prompt and tool list (about 4,300 LFM3
 tokens), and llama.cpp cannot reuse a hybrid model's cached prefix in the ordinary way: it restores LFM3's recurrent
 and sliding-window state only from a checkpoint at least 256 tokens before the point where two prompts differ, and it
 creates none there. Without help each call prefills the whole opening again, minutes on a CPU. The managed server
@@ -210,12 +219,15 @@ changes what a run computes, only its wall time, since runs on one server share 
 ## llama.cpp
 
 The managed runtime is a release of natlang's llama.cpp fork
-[werg/llama.cpp-neuralese](https://github.com/werg/llama.cpp-neuralese), currently natlang-b12092 (llama.cpp 0.8.0):
+[managed llama.cpp runtime](https://github.com/werg/llama.cpp-neuralese), currently natlang-b12092 (llama.cpp 0.8.0):
 prebuilt CPU builds for Linux and Windows (x64, arm64) and Metal builds for macOS, checked by SHA-256. The release also
 carries the Vulkan, ROCm and Windows CUDA builds that Vibestudio's local-models engine installs; natlang's pin selects
 the CPU or Metal archive of each platform from the release manifest's `os`, `arch` and `backends`. The fork adds
-decision scoring, guided generation (whose reasoning streams live), native states, RL capture and backend sampling; an
-upstream llama.cpp serves the same programs without those. Its `natlang-runtime` workflow publishes a release and
+decision scoring, guided generation (whose reasoning streams live), and backend sampling. It also contains experimental
+native-state and training-capture extensions; their presence does not establish trained-model readiness.
+Ordinary text programs can use another server; decision functions require its scoring capability or a separately
+configured `decisionModel`. Missing scoring is an error. CPU decision checkpoints served through upstream llama.cpp's
+`/v1/systemone` use an endpoint profile with `decisionProtocol: 'systemone'` (see [configuration](../NATIVE_PACKAGES.md#a-separate-decision-model)). Its `natlang-runtime` workflow publishes a release and
 `node scripts/update_llama_runtime.mjs --fork natlang-bNNNN` pins it. For a GPU, or a fork commit newer than the
 release, `natlang runtime build` compiles the commit this natlang pins (`ts-host/src/llama-fork-source.ts`; it needs
 git, cmake and a C++ compiler, and uses CUDA when `nvcc` is on PATH) into the runtime directory, and managed sessions
@@ -280,3 +292,9 @@ const dispose = page.mount(element, { ...host, arg: runId });   // dispose() whe
 `npm run test:dashboard-embed` (in `ts-host`) mounts every page into a bare element with fixtures and an in-process run host,
 checks that disposing leaves no interval, pending timer, document listener, run watcher or dialog, and that a host without
 a capability is not offered the pages that need it.
+
+## Experimental research checkpoints
+
+`natlang setup --native SOURCE` prepares checkpoint profiles and exports for research use; see
+[native model tooling and evidence](NATIVE_MODELS.md). Neuralese model training remains experimental. Runtime support,
+a saved checkpoint, or a successful export is not a qualification result for repeatable automation.

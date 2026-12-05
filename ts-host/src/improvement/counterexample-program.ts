@@ -1,5 +1,6 @@
 import {Folder} from '../native/scoped-fs.js';
 import {createNatlangRuntime} from '../runtime/node.js';
+import {decisionModelConfig} from '../runtime/runtime.js';
 import {loadVirtualNatlang} from '../runtime/virtual-project.js';
 import {AUTHORED_IMPROVER} from './authored-source.js';
 import {TOOLS_PROMPT} from '../native/prompt.js';
@@ -14,11 +15,12 @@ export async function counterexampleGuidedImprove(options:ImproveProgramOptions 
  if(!Number.isSafeInteger(options.maxRounds)||options.maxRounds<1)throw Error('finite counterexample rounds required');
  let suite=new CounterexampleSuite(options.cases,options.oracle,options.maxChecks);
  const gateway=options.gateway??new UsageGateway(options.budget);
- const evaluator=()=>new SourceEvaluator(options.contract,[...suite.cases],options.executor,gateway,{executorId:options.executorId,signal:options.signal,executeCase:options.executeCase});
+ const decision=options.decisionModel===undefined?undefined:decisionModelConfig(options.decisionModel);
+ const evaluator=()=>new SourceEvaluator(options.contract,[...suite.cases],options.executor,gateway,{executorId:options.executorId,decisionModel:decision,signal:options.signal,executeCase:options.executeCase});
  // What the host measured this round: the stop policy reads these, never the model's report of them.
  let round:Omit<CounterexampleStopFacts,'search'|'round'>={admitted:0,remainingChecks:suite.remainingChecks};
  let rounds=0;
- const task=createNatlangRuntime({model:{driver:gateway.driver(options.improver,'reflection',options.signal)},signal:options.signal,network:false,codeEdits:'deny',seed:{mode:'derived',root:options.seed??0},
+ const task=createNatlangRuntime({decisionModel:decision?{...decision,driver:gateway.driver(decision.driver,'decision',options.signal)}:undefined,model:{driver:gateway.driver(options.improver,'reflection',options.signal)},signal:options.signal,network:false,codeEdits:'deny',seed:{mode:'derived',root:options.seed??0},
   services:{counterexamples:{evidence:async(source:import('../native/scoped-fs.js').FolderSnapshot)=>{const e=evaluator(),report=await e.evaluate(source,{split:'train'});return e.page(report.evidence);},
    admit:async(inputs:unknown[][])=>{const admitted=await suite.admit(inputs);suite=admitted.suite;round={admitted:admitted.admission.accepted.length,remainingChecks:suite.remainingChecks};return {suite:suite.version,admitted:round.admitted,remainingChecks:suite.remainingChecks};},
    repair:async(source:import('../native/scoped-fs.js').FolderSnapshot)=>{const result=await improveProgram({...options,folder:source.branch(),cases:[...suite.cases],gateway,directory:undefined,singleStep:false});const training=result.validation?await evaluator().evaluate(result.folder,{split:'train'}):null;const eligible=!!result.validation?.gatesPassed&&result.state.done;round={...round,repair:{eligible,trainingQuality:training?.quality??0,disposition:result.disposition}};return {folder:result.folder,quality:training?.quality??0,eligible,disposition:result.disposition};},

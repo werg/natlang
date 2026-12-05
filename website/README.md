@@ -5,7 +5,7 @@ build step and no dependencies beyond three Google Fonts.
 
 | File | Contents |
 |---|---|
-| `index.html` | The page: an introduction with a complete example, then nine chapters. Each chapter opens with a poster plate, explains one part of the language and ends in a working exhibit |
+| `index.html` | The page: an introduction with a complete example, then eight chapters and a collapsed experimental research appendix. Each chapter opens with a poster plate, explains one part of the language and ends in a working exhibit |
 | `style.css` | Flat poster palette with fixed meanings (mustard is prose, sky is types, plum is soft values, vermilion is the λ, actions and errors), light and dark themes, layout |
 | `app.js` | The exhibits. Each one is a small re-implementation of one rule from the specification |
 | `og.png` | The preview image that links to the site show, rendered from the page by `scripts/website-dev/social-card.mjs` |

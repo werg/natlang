@@ -123,8 +123,10 @@ history and measured tier cost from the call store. For a direct one-off retry w
 runs the same function on another runtime model (under `natlang run`, the profile that the selected profile names as
 `escalate`; a name the runtime lacks runs on its default model). In a `.nl` body the same floors are instructions:
 nldb's `database.nl` says "decide(classify, request, catalog) ... When its answer is unclear, or no answer has
-probability at least 0.5, change nothing". A driver without a scorer still answers a decision function, with
-`scored: false` and probability 1.
+probability at least 0.5, change nothing". Every decision needs a real scorer. A generic executor can use a separate
+configured `decisionModel`; without a suitable scorer the call fails with `decision-model-required`. Configure the
+model before retrying. `decide` returns actual scored probabilities or throws; it never substitutes a generated
+answer with probability 1. Check confidence floors on held-out examples from the intended workload.
 
 ## One function, another context: `.in`
 

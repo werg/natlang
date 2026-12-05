@@ -15,11 +15,12 @@
  * the reasoning drawn; the scores are the model's own log-probabilities, not tempered). `readout: instant` scores the
  * options right after the request, without reasoning: one forward pass, for latency-critical calls; its
  * probabilities describe the model answering without reasoning.
- * Without scoring, the same prompt generates one actual JSON choice, with no inferred probabilities.
+ * A decision requires an actual scoring model; unavailable scoring is an error.
  * A call opts in through frontmatter, or every finite-typed call does when the model config sets `decisionReadout: 'finite-returns'`.
  */
 import type { DecisionRequest, DecisionScorer, DecisionScores } from '../contracts.js';
 import type { Type, TypeEnv } from './types.js';
+import type { ModelBudget } from './model-budget.js';
 
 export type DecisionValue = string | number | boolean | null;
 export const DECISION_READOUT_MODES = ['decision', 'instant'] as const;
@@ -237,8 +238,7 @@ export function decisionReasoningTemperature(callTemperature?: number): number |
 /** Scorers that declined (`decision-unsupported`: a backend that cannot score replies). */
 const declinedScorers = new WeakSet<DecisionScorer>();
 
-/** Record that a scorer declined: from then on it is no scorer, so readouts generate their value without first sampling
- * reasoning for a score that never comes, and refinement judges run as ordinary calls. */
+/** Record that a backend declined scoring, so later decisions fail before sampling unused reasoning. */
 export function declineScorer(scorer: DecisionScorer): void { declinedScorers.add(scorer); }
 
 /** The driver's decision scorer (contracts.ts `DecisionRequest`), if it carries the capability and has not declined it. */
@@ -246,10 +246,45 @@ export function decisionScorer(driver: { decide?: DecisionScorer } | null | unde
   return typeof driver?.decide === 'function' && !declinedScorers.has(driver.decide) ? driver.decide : undefined;
 }
 
+/** A finite decision never substitutes generated text or fabricated confidence for model scores. */
+export function decisionModelRequired(detail = 'Configure a decisionModel with a real decision scorer, or use an executor that supports scoring.'): Error & { code: string } {
+  return Object.assign(new Error(`decision-model-required: ${detail}`), { code: 'decision-model-required' });
+}
+
+/** Scoring consumes one model request and zero generated tokens, including in bounded task graphs. */
+export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudget): DecisionScorer {
+  const required = (error: unknown): unknown => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.startsWith('decision-unsupported') && !message.startsWith('decision-open-unsupported') &&
+        !message.startsWith('systemone-decision-unsupported')) return error;
+    if (message.startsWith('decision-unsupported')) declineScorer(scorer);
+    return decisionModelRequired(`The configured model cannot score this decision: ${message}`);
+  };
+  const reserve = async (signal?: AbortSignal) => {
+    if (budget && !await budget.reserveForcedText(signal)) throw new Error('budget: graph model request budget exhausted before decision scoring');
+  };
+  const wrapped: DecisionScorer = async (request, signal) => {
+    await reserve(signal);
+    try { return await scorer(request, signal); } catch (error) { throw required(error); }
+  };
+  wrapped.scoreMany = async (items, signal) => {
+    const admitted = await Promise.allSettled(items.map(() => reserve(signal)));
+    const selected = items.filter((_, index) => admitted[index]!.status === 'fulfilled');
+    let results: PromiseSettledResult<DecisionScores>[];
+    try { results = selected.length ? await scoreMany(scorer, selected, signal) : []; }
+    catch (error) { throw required(error); }
+    let next = 0;
+    return admitted.map(item => {
+      const result = item.status === 'rejected' ? item : results[next++]!;
+      return result.status === 'rejected' ? { status: 'rejected' as const, reason: required(result.reason) } : result;
+    });
+  };
+  return wrapped;
+}
+
 /**
- * A scripted (non-model) driver's successful answer to one call. A decision readout run without a scoring driver
- * generates its choice on a tool-free request and reads it as JSON text (agent.ts `generatedDecision`), so a scripted
- * answer there is the value's JSON text; every other call returns through `return_result`.
+ * A scripted (non-model) driver's successful answer to a text or tool request. Decision fixtures must supply
+ * an explicit scorer separately; this helper does not create probabilities.
  */
 export function scriptedSuccess(request: { tools?: readonly unknown[] }, value: unknown):
     { text: string; calls: [] } | { calls: [string, Record<string, unknown>][] } {

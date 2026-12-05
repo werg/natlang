@@ -3,6 +3,22 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-05 — real decision scores required with generic executors
+
+Owner direction: a generic model must use an existing decision model, configured explicitly when the executor cannot
+score, or fail. The prior generated-choice fallback reported `scored: false` but public `decide` supplied confidence 1;
+confidence-based helpers could consequently keep an unscored answer. Decision readouts and model-backed refinement
+judges now require actual scoring. Separate `decisionModel` profiles and SDK score-only roles preserve their own
+settings and identity, and evaluation carries and meters the role. The System One transport supports an externally
+managed CPU decision service without changing the research engine or downloading weights. The retired
+`decisionGeneration` option gives migration guidance instead of selecting a fallback.
+
+Mechanism inventory and decomposition: [GENERIC_DECISION_MODELS_20261205.md](GENERIC_DECISION_MODELS_20261205.md).
+Checkpoint validation: Node build, 182 focused Node tests, 150 Python inventory/configuration/memory tests, browser
+type checking, gallery syntax and the main quick gate passed. A separate layering ratchet still requires cleanup;
+its core platform graph passed. Model accuracy and calibration on the intended automation workloads remain empirical
+work. No model inference, download or new training outcome is claimed.
+
 ### 2026-11-26 — forensic audit (ddd97a765): tool-value typing, reasoning rendering and parsing, leaked markup, context window
 
 Recorded after the fact by the review of ddd97a765 (DECISIONS 2026-11-26 11:55 and 13:40). All are first-principles

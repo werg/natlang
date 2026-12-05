@@ -408,9 +408,9 @@ declare that value already satisfies predicate without calling the judge, record
   decision.probabilities            { value, probability }[] for its finite result choices
   decision.confidence               probability of the returned answer
   decision.scored                   whether the model supplied a scored distribution
-The first argument must be a callable function in scope, such as a natural-language function with a finite result
-type; the remaining arguments are passed to it in order. When the model driver has no decision scorer, the function
-still runs normally and the result has one probability-1 answer with scored=false.`,
+The first argument must be the actual finite natural-language function in scope; pass its arguments afterward.
+A JavaScript wrapper or orchestration function cannot borrow a child's confidence. A decision needs a real scorer
+on the selected model or a configured decisionModel; missing or unsupported scoring raises decision-model-required.`,
   nl: `nl: create a natural-language function inside eval code. Calling it runs another call like this one, with its own
 instructions, on the arguments you pass; await the call.
   nl\`instructions\`(arg, ...)        a one-off judgment, extraction or transformation on these arguments

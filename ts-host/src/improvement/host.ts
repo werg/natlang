@@ -14,7 +14,7 @@ import {parseType,formatType} from '../native/types.js';
 import {inlineDeclaredTypes} from '../native/eval-types.js';
 import {declarationNamespace} from '../native/external.js';
 import * as runtime from '../runtime/node.js';
-import type { ModelDriver } from '../runtime/runtime.js';
+import { decisionModelConfig, type DecisionModel, type ModelConfig, type ModelDriver } from '../runtime/runtime.js';
 import { checkConstrainedSource } from '../compiler/policy.js';
 import { fingerprint, immutable } from '../adaptation/identity.js';
 import { validateCases } from '../evaluation/suite.js';
@@ -24,7 +24,7 @@ import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { checkSkillMetadataOnlyEdit } from '../skills/edit-policy.js';
 import type { SkillUseEvent } from '../skills/observability.js';
 
-export const SOURCE_EVALUATION_VERSION='source-evaluation/24';
+export const SOURCE_EVALUATION_VERSION='source-evaluation/25';
 /** These records carry diagnostics, not observations of target answer quality. */
 export function hasUnscoredEvaluationFailure(report: {outcomes?: Outcome[]}): boolean {
   return report.outcomes?.some(row => row.failureKind === 'fixture' || row.failureKind === 'timeout') ?? false;
@@ -56,16 +56,20 @@ export class SourceEvaluator implements ProgramEvaluator {
   private readonly executions = new Map<string,Promise<SourceCaseResult>>();
   private readonly checks = new Map<string, CheckReport>();
   readonly suiteVersion: string;
+  private readonly decisionModel: ModelConfig | undefined;
+  private readonly decisionSettings: Omit<ModelConfig, 'driver'> | undefined;
   private confirmed = false;
   constructor(readonly contract: ProgramContract, private cases: ImprovementCase[], readonly driver: ModelDriver,
-    readonly gateway: UsageGateway, readonly options: { signal?: AbortSignal; timeoutMs?: number; excludeModelWaitFromTimeout?: boolean; maxCasesPerRequest?: number; executorId: string; evaluationLevel?:1|2; executeCase?: SourceCaseExecution; scoring?: SourceResultScoring; journal?: OperationJournal; sourcePolicy?: { baseline: Record<string, string>; mode: 'instruction' | 'structural'; allowedFiles: string[]; metadataOnlySkillFiles?: string[] } } ) {
+    readonly gateway: UsageGateway, readonly options: { signal?: AbortSignal; timeoutMs?: number; excludeModelWaitFromTimeout?: boolean; maxCasesPerRequest?: number; decisionModel?: DecisionModel; executorId: string; evaluationLevel?:1|2; executeCase?: SourceCaseExecution; scoring?: SourceResultScoring; journal?: OperationJournal; sourcePolicy?: { baseline: Record<string, string>; mode: 'instruction' | 'structural'; allowedFiles: string[]; metadataOnlySkillFiles?: string[] } } ) {
     if ((options.executeCase?.evaluationLevel ?? 1) > (options.evaluationLevel ?? 1)) throw new Error('evaluation level cannot be increased by a target');
     if (options.executeCase && !options.executeCase.identity) throw new Error('independent execution requires a frozen identity');
     if (options.scoring && !options.scoring.identity) throw new Error('independent scoring requires a frozen identity');
     // Compile-only checks need no cases. Evaluation itself still requires a nonempty named split.
     if(cases.length)validateCases(cases.map(row => ({ ...row, input: row.args })));
     this.cases = structuredClone(cases);
-    this.suiteVersion = fingerprint({ api:SOURCE_EVALUATION_VERSION,cases, contract, executor: options.executorId, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, compiler: NATLANG_COMPILE_VERSION, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}, policy: { network: false, codeEdits: 'deny', maxEpisodes: 30, maxActions: 100, timeoutMs: options.timeoutMs ?? 120000, excludeModelWaitFromTimeout: options.excludeModelWaitFromTimeout ?? false } });
+    this.decisionModel = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel);
+    this.decisionSettings = this.decisionModel && (({ driver: _driver, ...settings }) => settings)(this.decisionModel);
+    this.suiteVersion = fingerprint({ api:SOURCE_EVALUATION_VERSION,cases, contract, executor: options.executorId, decisionModel: this.decisionSettings ?? null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, compiler: NATLANG_COMPILE_VERSION, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}, policy: { network: false, codeEdits: 'deny', maxEpisodes: 30, maxActions: 100, timeoutMs: options.timeoutMs ?? 120000, excludeModelWaitFromTimeout: options.excludeModelWaitFromTimeout ?? false } });
   }
   async check(folder: FolderSnapshot): Promise<CheckReport> {
     const found = this.checks.get(folder.digest); if (found) return found;
@@ -239,7 +243,9 @@ export class SourceEvaluator implements ProgramEvaluator {
       const bootstrap = new URL('data:text/javascript,' + encodeURIComponent('import ' + JSON.stringify(entry) + ';'));
       const worker = new Worker(bootstrap, { workerData: { episodeCallStore: episodeCallStoreRoot(), files: sourceFiles(folder), contract: this.contract, args: row.args, services: row.services, folder: row.folder, seed,
         limits: { maxEpisodes: 30, maxActions: 100, ...(this.options.excludeModelWaitFromTimeout ? {} : {timeoutMs: this.options.timeoutMs ?? 120000}) },
-        decisions: typeof this.driver.decide === 'function', continuesReplies: this.driver.continuesReplies === true } });
+        decisions: typeof this.driver.decide === 'function', continuesReplies: this.driver.continuesReplies === true,
+        ...(this.decisionModel ? {decisionModel: {...this.decisionSettings, scoresReplies: typeof this.decisionModel.driver.decide === 'function',
+          continuesReplies: this.decisionModel.driver.continuesReplies === true, images: this.decisionModel.driver.images === true || this.decisionModel.driver.supportsImages === true}} : {}) } });
       const lifetime = new AbortController();
       const signal = this.options.signal ? AbortSignal.any([lifetime.signal, this.options.signal]) : lifetime.signal;
       let closed = false,modelCalls=0;
@@ -278,14 +284,17 @@ export class SourceEvaluator implements ProgramEvaluator {
         }
         else if (message.type === 'request') {
           const call = message.call as { kind: 'turn' | 'decision'; request: any };
+          const role = message.role === 'decision' ? 'decision' : 'executor';
+          const driver = role === 'decision' ? this.decisionModel?.driver : this.driver;
+          if (!driver) { close(new Error('source worker requested an unconfigured decision model')); return; }
           // The case's own request ids, so concurrent cases never share an invocation.
           const scoped = (id: string) => 'case:'+fingerprint({source:folder.digest,caseId:row.id,seed})+'/'+id;
           if (call.kind === 'decision') {
             modelCalls++; pauseTimer();
-            try { const scores = await this.gateway.score(this.driver.decide!, {...call.request,...(call.request.invocation_id?{invocation_id:scoped(call.request.invocation_id)}:{})}, signal, 'executor');
+            try { const scores = await this.gateway.score(driver.decide!, {...call.request,...(call.request.invocation_id?{invocation_id:scoped(call.request.invocation_id)}:{})}, signal, role);
               if (!closed) worker.postMessage({ id: message.id, value: scores }); }
             catch (error) {
-              // A driver that declines to score made no request; the worker's call runs its tool loop.
+              // A backend that declines before scoring made no request; the worker reports the decision error.
               if (decisionDeclined(error)) { modelCalls--; if (!closed) worker.postMessage({ id: message.id, error: (error as Error).message }); }
               else close(error instanceof Error ? error : new Error(String(error)));
             }
@@ -295,7 +304,7 @@ export class SourceEvaluator implements ProgramEvaluator {
           const pending=pendingTrace.get(call.request.invocation_id);
           if(pending){const messages=call.request.messages;let last=-1;for(let index=messages.length-1;index>=0;index--)if(messages[index].role==='assistant'&&messages[index].tool_calls?.length){last=index;break;}if(last>=0)pending.entry.observation=messages.slice(last+1).filter((item:{role:string})=>item.role==='tool').map((item:{content:unknown})=>String(item.content)).join('\n').slice(0,1000);}
           modelCalls++; pauseTimer();
-          try { const turn = await this.gateway.request(this.driver, {...call.request,invocation_id:scoped(call.request.invocation_id)}, signal, 'executor');
+          try { const turn = await this.gateway.request(driver, {...call.request,invocation_id:scoped(call.request.invocation_id)}, signal, role);
             if(row.split==='train'){const entry={calls:(turn.calls??[]).map(([name,args])=>({name,arguments:Object.fromEntries(Object.entries(args).map(([key,value])=>[key,typeof value==='string'?value.slice(0,1500):value])),truncated:Object.values(args).some(value=>typeof value==='string'&&value.length>1500)})),observation:''};modelTrace.push(entry);pendingTrace.set(call.request.invocation_id,{entry});}
             if (!closed) worker.postMessage({ id: message.id, value: turn }); }
           catch (error) { close(error instanceof Error ? error : new Error(String(error))); }

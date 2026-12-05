@@ -177,6 +177,23 @@ test('measured target request counts survive repeated immutable evaluations',asy
  const independent=await evaluator.evaluate(folder,{split:'validation',seed:1});assert.equal(independent.modelCalls,4);assert.equal(gateway.ledger.usage.modelCalls,8);
 });
 
+test('source evaluation preserves a score-only decision role across its fresh worker and cache identity',async()=>{
+ const folder=Folder.fromFiles({'classify.nl':'---\nreadout: decision\nargs: {value: string}\nreturns: \'"ordinary" | "urgent"\'\n---\nClassify the input.\n'}).snapshot();
+ const row={id:'decision',group:'decision',split:'train',args:['normal work'],expected:'ordinary'};
+ const gateway=new UsageGateway({...budget,maxModelCalls:1});
+ let scores=0;
+ const decisionModel={id:'cpu-classifier',contextTokens:4096,decide:async request=>{scores++;assert.deepEqual(request.options,['"ordinary"','"urgent"']);return {log_probs:[-0.1,-3],prompt_tokens:7};}};
+ const driver=()=>{throw Error('the executor must not generate for the separate decision model');};
+ const contract={entry:'classify.nl',exportName:'default',programId:'separate-source-decision'};
+ const evaluator=new SourceEvaluator(contract,[row],driver,gateway,{executorId:'generic',decisionModel});
+ const report=await evaluator.evaluate(folder,{split:'train'});
+ assert.equal(report.quality,1,JSON.stringify(report.outcomes));assert.equal(report.modelCalls,1);assert.equal(scores,1);
+ assert.equal(gateway.ledger.roles.decision.modelCalls,1);assert.equal(gateway.ledger.roles.decision.inputTokens,7);assert.equal(gateway.ledger.roles.decision.outputTokens,0);assert.equal(gateway.ledger.roles.executor,undefined);
+ assert.deepEqual(await evaluator.evaluate(folder,{split:'train'}),report);assert.equal(scores,1);
+ const other=new SourceEvaluator(contract,[row],driver,new UsageGateway(budget),{executorId:'generic',decisionModel:{...decisionModel,id:'cpu-classifier-v2'}});
+ assert.notEqual(other.suiteVersion,evaluator.suiteVersion);
+});
+
 test('independent fixture errors expose diagnostics without claiming target model failure',async()=>{
  const folder=Folder.fromFiles({'solve.nl':'---\nargs: {}\nreturns: number\n---\nReturn 1.\n'}).snapshot();
  const row={id:'bad-fixture',group:'fixture',split:'train',args:[],expected:1,services:{data:'const ROWS=[{status:"late"}]; export function page():{status:"late"}[]{return ROWS;}'}};

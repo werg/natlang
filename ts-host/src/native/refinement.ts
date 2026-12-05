@@ -135,10 +135,9 @@ export function decisionJudge(scorer: DecisionScorer, options: { id: string; sys
         judge: 'refinement', temperature: null, seed: null }, [{ node: invocationNodeId(turn.callId), port: 'invocation' }],
         `${turn.invocationId}#turn1`);
       if (node && scores.x_natlang_native_recorded_turn) activeRecorder()?.linkNativeTurn?.(scores.x_natlang_native_recorded_turn, node);
-      if (scores.chosen !== undefined) {
-        if (scores.chosen !== 0 && scores.chosen !== 1) throw new Error('refinement judge sampled an option outside true/false');
-        return scores.chosen === 0 ? 1 : 0;  // an RL collection scorer's sampled verdict
-      }
+      if (scores.chosen !== undefined && scores.chosen !== 0 && scores.chosen !== 1)
+        throw new Error('refinement judge sampled an option outside true/false');
+      // A sampled label is a choice, not certainty: thresholds use the scorer's actual probability of true.
       return softmax(scores.log_probs)[0]!;
     },
   };

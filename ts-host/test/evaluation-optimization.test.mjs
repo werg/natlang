@@ -246,20 +246,77 @@ test('the CLI evaluation driver of a model session scores decision readouts in t
   assert.deepEqual(scored, [['"ordinary"', '"urgent"']]);
 });
 
-test('a driver that declines to score generates a JSON decision, charged for the actual request only', async () => {
+test('a driver that declines to score fails the decision without generating or charging a replacement', async () => {
   const fixture = fixtureSuite();
   writeFileSync(join(fixture.root, 'classify.nl'), '---\nreadout: instant\nargs: { value: string }\nreturns: \'"ordinary" | "urgent"\'\n---\nAnswer urgent when value asks for help, otherwise ordinary.\n');
   const suite = await loadEvaluationSuite(fixture.path);
-  const model = scriptedModel(() => 'return "ordinary"');
   let turns = 0;
-  const driver = Object.assign((...args) => { turns++; return args[0].tools.length ? model.driver(...args) : {text:'"ordinary"',calls:[],prompt_tokens:10,completion_tokens:3}; },
+  const driver = Object.assign(() => { turns++; throw new Error('decision fallback generation is forbidden'); },
     { decide: async () => { throw new Error('decision-unsupported: this backend cannot score replies'); } });
   const gateway = new UsageGateway(limits({ maxModelCalls: 20 }));
   const batch = await evaluate(suite, { split: 'validation', driver, gateway });
-  assert.equal(batch.results[0].status, 'scored');
-  assert.ok(turns > 0, 'the call generated its actual choice');
-  assert.equal(batch.results[0].usage.modelCalls, turns, 'only the turns were requests');
-  assert.equal(gateway.ledger.usage.modelCalls, turns);
+  assert.equal(batch.quality, 0);
+  assert.equal(batch.results[0].outcome.kind, 'threw');
+  assert.match(batch.results[0].outcome.error.message, /decision-(?:unsupported|model-required)/);
+  assert.equal(turns, 0);
+  assert.equal(batch.results[0].usage.modelCalls, 0);
+  assert.equal(gateway.ledger.usage.modelCalls, 0);
+});
+
+test('a classifier refusing an unsupported decision before transport incurs no model usage', async () => {
+  const {systemOneDecisionScorer} = await import('../dist/model/system-one.js');
+  const scorer = systemOneDecisionScorer({endpoint:'http://127.0.0.1:1',model:'classifier'});
+  const gateway = new UsageGateway(limits({maxModelCalls:1}));
+  await assert.rejects(gateway.score(scorer, {messages:[],options:['a','b'],open_reply:true}, undefined, 'decision'), /systemone-decision-unsupported/);
+  assert.equal(gateway.ledger.usage.modelCalls, 0);
+  assert.equal(gateway.ledger.unknownRequests, 0);
+  assert.equal(gateway.ledger.roles.decision.modelCalls, 0);
+});
+
+test('evaluation retains a score-only decision model, its identity and separate usage', async () => {
+  const fixture = fixtureSuite();
+  writeFileSync(join(fixture.root, 'classify.nl'), '---\nreadout: decision\nargs: { value: string }\nreturns: \'"ordinary" | "urgent"\'\n---\nAnswer urgent when value asks for help, otherwise ordinary.\n');
+  const prepared = await loadEvaluationSuite(fixture.path);
+  const seen = [];
+  const decisionModel = { id: 'cpu-classifier', contextTokens: 4096,
+    decide: async request => { seen.push(request); return { log_probs: [-0.1, -3], prompt_tokens: 17 }; } };
+  const driver = () => { throw new Error('a separate decision must not call the executor'); };
+  const gateway = new UsageGateway(limits({ maxModelCalls: 1 }));
+  const batch = await evaluate(prepared, { driver, decisionModel, gateway });
+  assert.equal(batch.quality, 1);
+  assert.equal(seen.length, 1, 'a score-only classifier needs no generation/reasoning turn');
+  assert.equal(gateway.ledger.roles.decision.modelCalls, 1);
+  assert.equal(gateway.ledger.roles.decision.inputTokens, 17);
+  assert.equal(gateway.ledger.roles.decision.outputTokens, 0);
+  assert.equal(gateway.ledger.roles.executor, undefined);
+  assert.equal(batch.results[0].usage.modelCalls, 1);
+  const changed = await evaluate(prepared, { driver, decisionModel: { ...decisionModel, id: 'cpu-classifier-v2' } });
+  assert.notEqual(changed.results[0].id, batch.results[0].id, 'decision identity contributes to result provenance');
+  const before = seen.length;
+  await assert.rejects(evaluate(prepared, { driver, decisionModel, capture: true }), /teacher capture needs generated executor turns/);
+  assert.equal(seen.length, before, 'mixed-model capture fails before the decision request');
+});
+
+test('evaluation routes decision reasoning and scoring together with the decision models settings', async () => {
+  const fixture = fixtureSuite();
+  writeFileSync(join(fixture.root, 'classify.nl'), '---\nreadout: decision\nargs: { value: string }\nreturns: \'"ordinary" | "urgent"\'\n---\nAnswer urgent when value asks for help, otherwise ordinary.\n');
+  const prepared = await loadEvaluationSuite(fixture.path);
+  const generated = [], scored = [];
+  const decisionDriver = Object.assign(async request => { generated.push(request); return {
+    text: '"ordinary"', reasoning: 'The input is ordinary.', prompt_tokens: 11, completion_tokens: 3 }; },
+    { decide: async request => { scored.push(request); return { log_probs: [-0.1, -3], prompt_tokens: 13 }; } });
+  const gateway = new UsageGateway(limits({ maxModelCalls: 2 }));
+  const batch = await evaluate(prepared, { gateway, driver: () => { throw new Error('wrong executor'); },
+    decisionModel: { id: 'decision-reasoner', driver: decisionDriver, temperature: 0.25, decisionSamples: 1, contextTokens: 4096 } });
+  assert.equal(batch.quality, 1);
+  assert.equal(generated.length, 1);
+  assert.equal(generated[0].temperature, 0.25);
+  assert.equal(scored.length, 1);
+  assert.equal(scored[0].reasoning, 'The input is ordinary.');
+  assert.equal(gateway.ledger.roles.decision.modelCalls, 2);
+  assert.equal(gateway.ledger.roles.decision.inputTokens, 24);
+  assert.equal(gateway.ledger.roles.decision.outputTokens, 3);
+  assert.equal(gateway.ledger.roles.executor, undefined);
 });
 
 test('fixture disposal and model transport failures remain infrastructure failures', async () => {
@@ -342,6 +399,7 @@ test('GEPA and reflection search evaluate real runtime, retain baseline, persist
     assert.equal(model.openings.length, before);
     assert.equal(JSON.parse(readFileSync(join(result.directory, 'checkpoint.json'), 'utf8')).incumbent, result.state.incumbent);
     await assert.rejects(() => resumeOptimization(suite, result.directory, { ...options, seed: 12 }), /fingerprint mismatch/);
+    await assert.rejects(() => resumeOptimization(suite, result.directory, { ...options, decisionModel: {id:'different-decision-model',decide:async()=>({log_probs:[0]})} }), /fingerprint mismatch/);
   }
 });
 
@@ -527,6 +585,24 @@ test('source evaluator reuses native fixtures and executes the edited program, n
  assert.equal((await evaluator.evaluate(folder.snapshot(),{split:'train'})).quality,0);
  folder.writeText('classify.nl','---\nargs: { value: string }\nreturns: string\n---\nReturn the first word of value.\n');
  const report=await evaluator.evaluate(folder.snapshot(),{split:'validation'});assert.equal(report.quality,1);assert.equal(report.gatesPassed,true);
+});
+
+test('source suite execution preserves its separate decision model and measured request count',async()=>{
+ const {SourceEvaluator,Folder,suiteExecution}=await import('../dist/index.js');
+ const fixture=fixtureSuite();
+ writeFileSync(join(fixture.root,'classify.nl'),'---\nreadout: decision\nargs: {value: string}\nreturns: \'"ordinary" | "urgent"\'\n---\nClassify the input.\n');
+ const prepared=await loadEvaluationSuite(fixture.path);
+ const folder=Folder.fromFiles(Object.fromEntries(Object.entries(prepared.program.sources).filter(([path])=>!path.startsWith('@'))));
+ const driver=()=>{throw Error('wrong executor');};
+ const decisionModel={id:'fixture-classifier',decide:async()=>({log_probs:[-0.1,-3],prompt_tokens:5})};
+ const executeCase=suiteExecution(prepared,join(fixture.root,'decision-source-evaluations'),driver,{decisionModel});
+ const changed=suiteExecution(prepared,join(fixture.root,'decision-source-evaluations'),driver,{decisionModel:{...decisionModel,id:'fixture-classifier-v2'}});
+ assert.notEqual(changed.identity,executeCase.identity);
+ const gateway=new UsageGateway({...prepared.suite.budget,maxModelCalls:1});
+ const evaluator=new SourceEvaluator({entry:'main.ts',exportName:'run',programId:'fixture'},prepared.cases.map(row=>({...row,args:[row.input]})),driver,gateway,{executorId:'generic',executeCase});
+ const report=await evaluator.evaluate(folder.snapshot(),{split:'validation'});
+ assert.equal(report.quality,1);assert.equal(report.modelCalls,1);
+ assert.equal(gateway.ledger.roles.decision.modelCalls,1);assert.equal(gateway.ledger.roles.executor,undefined);
 });
 
 // --- Pluggable search policies of the component-search engine (src/optimization/policies.ts) ---

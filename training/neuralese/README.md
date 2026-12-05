@@ -1,5 +1,11 @@
 # natlang_neuralese: shared native training, serving and tuning
 
+**Experimental research.** Neuralese model training is ongoing; a checkpoint or
+working serving/export path does not establish model readiness. For ordinary
+programs, start with [executor and decision-model setup](../../NATIVE_PACKAGES.md#a-separate-decision-model).
+See [checkpoint tooling and qualification evidence](../../docs/NATIVE_MODELS.md)
+for the status of research artifacts.
+
 The shared PyTorch package behind the native Neuralese lines: shared positional KV and hybrid-state spans with
 distinct producer/consumer markers (`model/shared_state.py`), native checkpoints and their loader
 (`train/checkpoint_policy.py`), the RL collector, scorer, task selection and held-out evaluation (`rl/`), serving

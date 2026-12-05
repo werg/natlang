@@ -448,12 +448,16 @@ JSON, fields in declaration order) one reply, and `fields` holds each field's ma
 field: the prompt shows the type's forms with each field's values written `<A | B>`, and each step scores the replies
 that continue the fields chosen so far through the next field, as the start of the reply; `fields` holds each step's
 distribution given the earlier choices, `probabilities` the chosen record alone, and `confidence` its probability (the
-product of the steps). A backend that cannot score open replies generates the record instead. A model config with
-`decisionReadout: 'finite-returns'` applies the readout to every finite-typed
-call. A backend that cannot score replies generates one offered JSON value on the same short decision messages,
-without tools. This is a sampled choice with `scored: false`, not a score distribution. A missing, truncated, malformed
-or unoffered choice fails with `decision-generation-invalid`; return one complete offered JSON value. The model setting
-`decisionGeneration: 'tool-loop'` explicitly restores the prior unscored tool loop for controlled diagnosis.
+product of the steps). A backend that cannot score open replies fails explicitly; configure a scorer that supports
+that record readout. A model config with `decisionReadout: 'finite-returns'` applies the readout to every finite-typed
+call. Decision readouts require actual scores. A missing scorer, or one that declines scoring, raises
+`decision-model-required`; configure the selected profile's `decisionModel` or supply a scoring driver. There is no
+generated-choice or tool-loop fallback, and `decide` never invents a probability for a generated answer.
+A separate decision model owns its inference settings, calibration and context limit. A score-only model runs
+instant readouts without reasoning generation. Dedicated decision models provide a distribution over the offered
+values directly; language-model scorers derive it from their option log-probabilities. Neither kind's probabilities
+are an empirical accuracy guarantee on a new workload. The retired `decisionGeneration` setting is rejected with
+migration guidance.
 The loader rejects `readout: decision` and `readout: instant` on a type that is not finite.
 
 ## Eval

@@ -8,11 +8,12 @@ import { loadEvaluationSuite } from '../evaluation/suite.js';
 import { evaluate, preflightEvaluation } from '../evaluation/runner.js';
 import { loadAdaptation, exportAdaptationPatch, revalidateAdaptation } from '../optimization/export-patch.js';
 import { optimize, resumeOptimization } from '../optimization/optimize.js';
+import { configuredDecisionModel } from '../configured-runtime.js';
 import { loadModelConfiguration, createResolvedModelSession, executorIdentityForChoice, localModelPrerequisites, sessionDriver } from '../model/index.js';
 export async function adaptationCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv; const words: string[] = [], flags = new Map<string, string | true>();
   const boolean = new Set(['--json', '--baseline', '--dry-run', '--preflight']);
-  const valued = new Set(['--project', '--out', '--suite', '--artifact', '--split', '--strategy', '--seed', '--mapping']);
+  const valued = new Set(['--project', '--out', '--suite', '--artifact', '--split', '--strategy', '--seed', '--mapping', '--decision-model']);
   try {
   for (let at = 0; at < args.length; at++) {
     const value = args[at]!;
@@ -27,9 +28,9 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
   const action = command === 'adapt' ? words[0] : command;
   const allowed: Record<string, readonly string[]> = {
     inspect: ['--json', '--project'], 'export-source': ['--json', '--project', '--out'],
-    revalidate: ['--json', '--suite', '--mapping', '--out', '--dry-run', '--preflight'],
-    eval: ['--json', '--baseline', '--artifact', '--split', '--dry-run', '--preflight'],
-    optimize: ['--json', '--strategy', '--out', '--seed', '--suite', '--dry-run', '--preflight'],
+    revalidate: ['--json', '--suite', '--mapping', '--out', '--dry-run', '--preflight', '--decision-model'],
+    eval: ['--json', '--baseline', '--artifact', '--split', '--dry-run', '--preflight', '--decision-model'],
+    optimize: ['--json', '--strategy', '--out', '--seed', '--suite', '--dry-run', '--preflight', '--decision-model'],
   };
   if (!action || !allowed[action] || !['adapt', 'eval', 'optimize'].includes(command!)) throw new Error('unknown adaptation command');
   for (const flag of flags.keys()) if (!allowed[action]!.includes(flag)) throw new Error('option is unsupported for ' + action + ': ' + flag);
@@ -68,16 +69,22 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     const prepared = await loadEvaluationSuite(suitePath);
     const executorConfig = loadModelConfiguration(prepared.suite.models?.executor);
     const executorIdentity = executorIdentityForChoice(executorConfig.choice);
+    const decisionSelection = option('--decision-model') ?? prepared.suite.models?.decision;
     if (fingerprint(executorIdentity) !== fingerprint(prepared.suite.executorIdentity)) throw new Error('suite executorIdentity does not match resolved profile; inspect executorIdentityForChoice');
     if (flags.has('--dry-run') || flags.has('--preflight')) {
       const models = [executorConfig, ...(prepared.suite.models?.reflection ? [loadModelConfiguration(prepared.suite.models.reflection)] : []),
         ...(prepared.suite.models?.judge ? [loadModelConfiguration(prepared.suite.models.judge)] : [])];
       if (models.some(model => model.choice.kind === 'managed-local') && !localModelPrerequisites().available) throw new Error('managed model is unavailable; run natlang setup --yes');
-      const fixtures = await preflightEvaluation(prepared);
-      output({ ok: true, suite: prepared.suite.id, suiteHash: prepared.suiteHash, fixtures,
-        components: prepared.components, cases: prepared.cases.map(testCase => ({ id: testCase.id, split: testCase.split })), executorIdentity }); return 0;
+      const decision = await configuredDecisionModel(executorConfig, { decisionModel: decisionSelection });
+      try {
+        const fixtures = await preflightEvaluation(prepared);
+        output({ ok: true, suite: prepared.suite.id, suiteHash: prepared.suiteHash, fixtures,
+          components: prepared.components, cases: prepared.cases.map(testCase => ({ id: testCase.id, split: testCase.split })), executorIdentity,
+          decisionModel: decision?.model.id ?? null }); return 0;
+      } finally { await decision?.close(); }
     }
     const executor = createResolvedModelSession(executorConfig.choice, process.env, process.stderr);
+    let decision: Awaited<ReturnType<typeof configuredDecisionModel>>;
     let reflection: ReturnType<typeof createResolvedModelSession> | undefined;
     let judge: ReturnType<typeof createResolvedModelSession> | undefined;
     const judgeConfig = prepared.suite.models?.judge ? loadModelConfiguration(prepared.suite.models.judge) : undefined;
@@ -85,6 +92,8 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     const abort = new AbortController(); const interrupt = () => abort.abort(new Error('optimization interrupted'));
     process.once('SIGINT', interrupt);
     try {
+      decision = await configuredDecisionModel(executorConfig, { decisionModel: decisionSelection });
+      await decision?.prepare();
       const driver = sessionDriver(executor);
       const judgeDriver = judge ? sessionDriver(judge) : undefined;
       if (command === 'eval') {
@@ -92,12 +101,12 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
         const artifact = artifactPath ? loadAdaptation(artifactPath) : null;
         const candidate = artifact ? bindAdaptation(artifact, prepared.program, executorIdentity).candidate : undefined;
         const split = option('--split') ?? 'validation'; if (!['train', 'validation', 'test'].includes(split)) throw new Error('invalid evaluation split');
-        const batch = await evaluate(prepared, { split: split as 'validation', candidate, driver, judge: judgeDriver, signal: abort.signal }); output(batch); return batch.gatesPassed ? 0 : 3;
+        const batch = await evaluate(prepared, { split: split as 'validation', candidate, driver, judge: judgeDriver, decisionModel: decision?.model, signal: abort.signal }); output(batch); return batch.gatesPassed ? 0 : 3;
       }
       if (command === 'adapt' && words[0] === 'revalidate') {
         const old = loadAdaptation(words[1]!); const mapping = option('--mapping');
         const artifact = await revalidateAdaptation(old, prepared, driver, mapping ? JSON.parse(readFileSync(mapping, 'utf8')) : {},
-          { signal: abort.signal, judge: judgeDriver });
+          { signal: abort.signal, judge: judgeDriver, decisionModel: decision?.model });
         const out = resolve(option('--out') ?? 'revalidated.json'); mkdirSync(dirname(out), { recursive: true }); writeFileSync(out, canonical(artifact)); output({ artifact: out, digest: artifact.digest }); return 0;
       }
       if (command !== 'optimize') throw new Error('unknown adaptation command');
@@ -106,12 +115,12 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
       const strategy = option('--strategy') ?? 'gepa'; if (strategy !== 'gepa' && strategy !== 'reflection') throw new Error('unknown optimization strategy');
       const options = { executor: driver, reflection: sessionDriver(reflection), strategy,
         reflectionIdentity: executorIdentityForChoice(reflectionConfig.choice), judgeIdentity: judgeConfig ? executorIdentityForChoice(judgeConfig.choice) : undefined,
-        judge: judgeDriver,
+        judge: judgeDriver, decisionModel: decision?.model,
         out: option('--out'), seed: Number(option('--seed') ?? 0), signal: abort.signal,
         progress: (event: Record<string, unknown>) => process.stderr.write(JSON.stringify(event) + '\n') } as const;
       const result = resume ? await resumeOptimization(prepared, words[1]!, options) : await optimize(prepared, options);
       output({ directory: result.directory, artifact: result.artifact.digest, report: result.report }); return abort.signal.aborted ? 130 : 0;
-    } finally { process.removeListener('SIGINT', interrupt); await judge?.close(); await reflection?.close(); await executor.close(); }
+    } finally { process.removeListener('SIGINT', interrupt); await decision?.close(); await judge?.close(); await reflection?.close(); await executor.close(); }
   } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
     return /interrupted|cancelled/.test(String(error)) ? 130 : /regression|revalidation failed/.test(String(error)) ? 3 : /infrastructure|worker/.test(String(error)) ? 4 : 2;

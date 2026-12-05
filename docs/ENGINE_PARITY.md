@@ -117,8 +117,8 @@ the one client (`model/decision-scoring.ts`, `native/agent.ts` `decisionReadout`
 every record is one closed continuation of one score item, as a flat decision is. Above, each step is one score item
 whose continuations are open (`open_reply: true`): the reply's start through the next field, cut where the next key's
 name starts. An engine must echo `open_reply: true` in each result of such an item; the client refuses one that does
-not (`decision-open-unsupported`: the call generates its record instead), so an engine that ignores the field is never
-read as having scored open replies.
+not (`decision-open-unsupported`: the call fails and needs a scorer supporting open replies), so an engine that ignores
+the field is never read as having scored open replies.
 
 | Engine | Open replies | How |
 |---|---|---|
