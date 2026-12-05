@@ -1933,13 +1933,11 @@ def train(args):
             allow_unverified_teacher=bool(getattr(args, 'allow_unverified_kb_teacher', False)),
             split='train',
         )
-    kb_teacher_rows_by_key = {str(r['key']): r for r in train_rows if r.get('key')} if kb_teacher_samples else {}
-    kb_teacher_rows_by_header: dict[str, list[dict]] = {}
-    if kb_teacher_samples:
-        for r in train_rows:
-            hdr = r.get('header')
-            if hdr:
-                kb_teacher_rows_by_header.setdefault(str(hdr), []).append(r)
+    if kb_teacher_enabled:
+        from .kb_distill import index_teacher_rows, resolve_teacher_site
+        if not kb_teacher_samples:
+            raise ValueError('KB teacher manifest has no training samples')
+        kb_teacher_rows = index_teacher_rows(train_rows)
 
     seed_kb_slots = int(getattr(args, 'seed_kb_slots', 4) or 0)
 
@@ -2248,34 +2246,17 @@ def train(args):
         kb_teacher_ce_w = float(getattr(args, 'kb_teacher_ce_weight', 0.25) or 0.0)
         kb_teacher_temp = float(getattr(args, 'kb_teacher_temperature', 1.5) or 1.5)
         if kb_teacher_samples and kb_teacher_every > 0 and (kb_teacher_kl_w > 0.0 or kb_teacher_ce_w > 0.0) and (step + 1) % kb_teacher_every == 0:
-            from .kb_distill import KBDistillItem, kb_teacher_distill_step
+            from .kb_distill import kb_teacher_distill_step
             ksamp = rng.choice(kb_teacher_samples)
-            kitem = None
-            if ksamp.site is not None and 'state_id' in ksamp.site and 'graph' in ksamp.site:
-                rec = engine.store.get_native_state(ksamp.site['state_id'])
-                if rec is not None:
-                    kitem = KBDistillItem(
-                        site=ksamp.site, init_block=rec.block, sample=ksamp,
-                        program_id=ksamp.program_id, scope=ksamp.scope,
-                    )
-            if kitem is None:
-                matched_row = kb_teacher_rows_by_key.get(str(ksamp.site_key)) if ksamp.site_key else None
-                if matched_row is None and ksamp.header and ksamp.header in kb_teacher_rows_by_header:
-                    matched_row = rng.choice(kb_teacher_rows_by_header[ksamp.header])
-                if matched_row is not None:
-                    kitem = KBDistillItem(
-                        site=sites.row(matched_row), init_block=sites.block(matched_row), sample=ksamp,
-                        program_id=ksamp.program_id, scope=ksamp.scope,
-                    )
-            if kitem is not None:
-                kmetrics = kb_teacher_distill_step(
-                    engine, head, kitem,
-                    adapter_id=adapter_id, basis_module=basis_module,
-                    temperature=kb_teacher_temp, kl_weight=kb_teacher_kl_w, ce_weight=kb_teacher_ce_w,
-                    allow_unverified_teacher=bool(getattr(args, 'allow_unverified_kb_teacher', False)),
-                    adapter=(not kb_only), apply_dropout=False, backward=True, scale=1.0,
-                )
-                kb_teacher_kl_val = float(kmetrics['kl_loss'])
+            kitem = resolve_teacher_site(engine, sites, ksamp, *kb_teacher_rows)
+            kmetrics = kb_teacher_distill_step(
+                engine, head, kitem,
+                adapter_id=adapter_id, basis_module=basis_module,
+                temperature=kb_teacher_temp, kl_weight=kb_teacher_kl_w, ce_weight=kb_teacher_ce_w,
+                allow_unverified_teacher=bool(getattr(args, 'allow_unverified_kb_teacher', False)),
+                adapter=(not kb_only), apply_dropout=False, backward=True, scale=1.0,
+            )
+            kb_teacher_kl_val = float(kmetrics['kl_loss'])
 
         em_report = None
         em_repro_pairs: list[tuple[str, str]] = []
@@ -2736,7 +2717,7 @@ def main(argv=None):
     t.add_argument('--kb-teacher-ce-weight', type=float, default=0.25)
     t.add_argument('--kb-teacher-temperature', type=float, default=1.5)
     t.add_argument('--allow-unverified-kb-teacher', action='store_true', default=False,
-                   help='Opt-out: allow KB teachers with kb_swapped_minus_real_nats <= 0 in --kb-teacher-manifest')
+                   help='Opt-out: allow KB teachers without positive gains over both controls in --kb-teacher-manifest')
     t.add_argument('--tap-source', choices=('state', 'hidden'), default='state',
                    help='HeaderEncoder input taps: .nzs state rows (default) or LFM3 residual-stream hidden states')
     t.add_argument('--live-kb', action=argparse.BooleanOptionalAction, default=True)

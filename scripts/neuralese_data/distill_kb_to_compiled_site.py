@@ -36,6 +36,8 @@ from natlang_neuralese.compiler.kb_distill import (  # noqa: E402
     KBDistillItem,
     distill_compiled_site_from_kb_teacher,
     load_kb_teacher_cache,
+    index_teacher_rows,
+    resolve_teacher_site,
 )
 from natlang_neuralese.compiler.run_t2 import Sites, _jsonl  # noqa: E402
 from natlang_neuralese.model.native_adapters import target_parameters  # noqa: E402
@@ -52,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--rows', type=Path, default=None,
                    help='Optional run_t2 prepared rows JSONL(.zst) used to resolve site_key/header when manifest rows omit inline site')
     p.add_argument('--cross-program-rows', type=Path, default=None,
-                   help='Optional unrelated-program run_t2 rows JSONL(.zst) for explicit cross-program drift verification')
+                   help='Prepared rows from another program, each with a program_id, for release drift verification')
     p.add_argument('--checkpoint', type=Path, required=True, help='Frozen LFM3 native checkpoint directory')
     p.add_argument('--base', type=Path, default=None, help='Optional HF base directory for native checkpoint')
     p.add_argument('--t2-state', type=Path, default=None,
@@ -78,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--kv', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--adapter', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--allow-unverified-teacher', action='store_true', default=False,
-                   help='Opt-out: allow teachers with kb_swapped_minus_real_nats <= 0')
+                   help='Opt-out: allow teachers without positive gains over both controls')
     p.add_argument('--export-release', action=argparse.BooleanOptionalAction, default=True,
                    help='Export Mode-P compiled-site release/ (soft:instructions + xs adapter) when gate passes')
     p.add_argument('--export-unverified-release', action='store_true', default=False,
@@ -87,52 +89,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--dtype', default='float32')
     p.add_argument('--seed', type=int, default=0)
     return p
-
-
-def _index_rows(rows_path: Path | None) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    by_key: dict[str, dict[str, Any]] = {}
-    by_header: dict[str, dict[str, Any]] = {}
-    if rows_path is None:
-        return by_key, by_header
-    for row in _jsonl(rows_path):
-        if row.get('key'):
-            by_key[str(row['key'])] = row
-        if row.get('header') and str(row['header']) not in by_header:
-            by_header[str(row['header'])] = row
-    return by_key, by_header
-
-
-def _sample_to_item(engine, sites: Sites, sample, by_key: dict[str, dict], by_header: dict[str, dict]) -> KBDistillItem:
-    if sample.site is not None and 'state_id' in sample.site and 'graph' in sample.site:
-        rec = engine.store.get_native_state(sample.site['state_id'])
-        if rec is None:
-            raise ValueError(f'sample {sample.sample_id!r} references missing native state {sample.site["state_id"]!r}')
-        return KBDistillItem(
-            site=sample.site,
-            init_block=rec.block,
-            sample=sample,
-            program_id=sample.program_id,
-            scope=sample.scope,
-        )
-    matched = None
-    if sample.site_key and sample.site_key in by_key:
-        matched = by_key[sample.site_key]
-    elif sample.header and sample.header in by_header:
-        matched = by_header[sample.header]
-    if matched is None:
-        raise ValueError(
-            f'sample {sample.sample_id!r} has no inline site and matched no row in --rows '
-            f'(site_key={sample.site_key!r}, header_present={bool(sample.header)})'
-        )
-    site_dict = sites.row(matched)
-    block = sites.block(matched)
-    return KBDistillItem(
-        site=site_dict,
-        init_block=block,
-        sample=sample,
-        program_id=sample.program_id,
-        scope=sample.scope,
-    )
 
 
 def run_cli(args: argparse.Namespace, *, engine=None) -> dict[str, Any]:
@@ -168,24 +124,31 @@ def run_cli(args: argparse.Namespace, *, engine=None) -> dict[str, Any]:
 
     if not train_samples:
         raise ValueError(f'{args.teacher_manifest}: no train samples matched filter program_id={args.program_id!r}')
+    if any(s.split == 'train' for s in confirm_samples):
+        raise ValueError('confirmation manifest includes training rows')
+    if len({(s.program_id, s.scope, s.overlay_sha256) for s in [*train_samples, *confirm_samples]}) != 1:
+        raise ValueError('one compiled release requires a single program, scope, and teacher overlay')
 
-    by_key, by_header = _index_rows(args.rows)
+    by_key, by_header = index_teacher_rows(_jsonl(args.rows) if args.rows else ())
     sites = Sites(engine, out)
     sites.path.parent.mkdir(parents=True, exist_ok=True)
-    train_items = [_sample_to_item(engine, sites, s, by_key, by_header) for s in train_samples]
+    train_items = [resolve_teacher_site(engine, sites, s, by_key, by_header) for s in train_samples]
     confirm_items = (
-        [_sample_to_item(engine, sites, s, by_key, by_header) for s in confirm_samples]
+        [resolve_teacher_site(engine, sites, s, by_key, by_header) for s in confirm_samples]
         if confirm_samples else None
     )
 
     cross_items = None
     if args.cross_program_rows is not None:
         cross_rows = list(_jsonl(args.cross_program_rows))
+        if any(not isinstance(r.get('program_id'), str) or not r['program_id'].strip()
+               or r['program_id'] == train_samples[0].program_id for r in cross_rows):
+            raise ValueError('cross-program rows must identify an unrelated program_id')
         cross_items = [
             KBDistillItem(
                 site=sites.row(r),
                 init_block=sites.block(r),
-                program_id=str(r.get('family') or r.get('site') or 'cross'),
+                program_id=r['program_id'],
                 scope=str(r.get('site') or 'cross'),
             )
             for r in cross_rows
@@ -200,9 +163,10 @@ def run_cli(args: argparse.Namespace, *, engine=None) -> dict[str, Any]:
         config = CompiledSiteConfig.from_dict(state_payload['config'])
         head = CompiledSiteHead(config).to(engine.device)
         head.load_state_dict(state_payload['head'], strict=True)
-        if state_payload.get('basis') is not None and bool(args.learn_basis):
+        if state_payload.get('basis') is not None:
             basis_module = create_learned_compiler_basis(engine, config.targets, config.rank).to(engine.device)
             basis_module.load_state_dict(state_payload['basis'], strict=True)
+            basis_module.requires_grad_(bool(args.learn_basis))
             adapter_id = basis_module.adapter_id
         else:
             adapter_id = create_compiler_adapter(engine, config.targets, config.rank)
@@ -264,6 +228,9 @@ def run_cli(args: argparse.Namespace, *, engine=None) -> dict[str, Any]:
     }, state_out)
 
     release_result = None
+    if result.eval_report and len({i.site['state_id'] for i in [*train_items, *(confirm_items or ())]}) > 1:
+        result.eval_report.passed = False
+        result.eval_report.failure_reasons.append('one static release requires the same header state on train and confirmation calls')
     gate_passed = (result.eval_report is not None and result.eval_report.passed)
     if bool(args.export_release) and (gate_passed or bool(args.export_unverified_release)):
         release_result = compile_release(

@@ -326,6 +326,16 @@ def test_fail_closed_decoder_identity_mismatch_and_unverified_teacher_rejection(
     )
     manifest_ok, sidecar_ok = save_kb_teacher_cache(tmp_path / 'good.jsonl', [good])
     assert manifest_ok.is_file() and sidecar_ok.is_file()
+    from dataclasses import replace
+    from natlang_neuralese.compiler.kb_distill import index_teacher_rows, resolve_teacher_site, validate_kb_teacher_sample
+
+    with pytest.raises(ValueError, match='kb_empty_minus_real_nats'):
+        validate_kb_teacher_sample(replace(good, kb_empty_minus_real_nats=-0.1))
+    rows = index_teacher_rows([{'key': key, 'header': 'shared'} for key in ('one', 'two')])
+    with pytest.raises(ValueError, match='unambiguous'):
+        resolve_teacher_site(None, None, replace(good, header='shared'), *rows)
+    with pytest.raises(ValueError, match='unambiguous'):
+        resolve_teacher_site(None, None, replace(good, site_key='absent', header='shared'), *rows)
 
     # Exact identity + positive kb_swapped_minus_real_nats loads cleanly.
     loaded = load_kb_teacher_cache(manifest_ok, expected_decoder_identity=identity_ok)
@@ -550,11 +560,19 @@ def test_end_to_end_online_and_offline_distillation_with_frozen_backbone_and_zer
         '--device', 'cpu',
     ])
     report = cli_mod.run_cli(cli_args, engine=engine)
-    assert report['eval_report']['passed'] is True, f"CLI eval gate failed: {report['eval_report']}"
-    assert report['eval_report']['cross_program_drift'] == 0.0
-    assert report['release_exported'] is True
+    assert report['eval_report']['passed'] is False
+    assert report['eval_report']['cross_program_drift'] is None
+    assert report['eval_report']['num_cross_program_items'] == 0
+    assert report['release_exported'] is False
     assert (tmp_path / 'cli-out' / 'distilled-state.pt').is_file()
-    assert (tmp_path / 'cli-out' / 'release' / 'result.json').is_file()
+    assert not (tmp_path / 'cli-out' / 'release' / 'result.json').exists()
+    cli_args.cross_program_rows = tmp_path / 'unidentified-control.jsonl'
+    cli_args.cross_program_rows.write_text(json.dumps({'family': 'topic'}) + '\n')
+    with pytest.raises(ValueError, match='unrelated program_id'):
+        cli_mod.run_cli(cli_args, engine=engine)
+    with pytest.raises(ValueError, match='overlaps training'):
+        distill_compiled_site_from_kb_teacher(engine, head_online, [item_train],
+            adapter_id=basis_online.adapter_id, confirm_items=[item_train], teacher_fn=online_teacher)
 
     # Still bit-identical frozen backbone after offline + CLI distillation.
     for name, param in engine.shared_model.named_parameters():

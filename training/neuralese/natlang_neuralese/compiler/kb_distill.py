@@ -11,12 +11,13 @@ Teacher targets (schema ``natlang.kb-distill-teacher/1``) support BOTH:
   1. Online callable teachers returning dense logits ``(B, S, V)`` / ``(S, V)`` / ``(N_sup, V)`` (or a
      ``KBTeacherLogitSample``) on the exact same frozen backbone weights.
   2. Offline sparse top-K caches stored as JSONL manifests + ``.pt`` tensor sidecars, fail-closed on
-     ``decoder_identity`` mismatch and rejecting unverified teachers (``kb_swapped_minus_real_nats <= 0``) unless
+     ``decoder_identity`` mismatch and requiring positive gains over both empty and swapped controls unless
      explicitly opted out via ``allow_unverified_teacher=True``.
 """
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -57,13 +58,15 @@ def validate_decoder_identity(
     """Fail-closed exact comparison of two native decoder identities."""
     if not isinstance(actual, dict) or not actual:
         raise ValueError('decoder_identity must be a non-empty mapping')
+    missing = [k for k in DECODER_IDENTITY_KEYS if not actual.get(k)]
+    if missing:
+        raise ValueError(f'decoder_identity missing required fields: {missing}')
     if expected is None:
-        missing = [k for k in DECODER_IDENTITY_KEYS if not actual.get(k)]
-        if missing:
-            raise ValueError(f'decoder_identity missing required fields: {missing}')
         return
     if not isinstance(expected, dict) or not expected:
         raise ValueError('expected_decoder_identity must be a non-empty mapping')
+    if any(not expected.get(key) for key in DECODER_IDENTITY_KEYS):
+        raise ValueError('expected_decoder_identity must contain all native identity fields')
     keys = list(dict.fromkeys([*DECODER_IDENTITY_KEYS, *expected.keys()]))
     for key in keys:
         if key not in expected:
@@ -202,6 +205,8 @@ def validate_kb_teacher_sample(
         raise ValueError(f'kb_empty_minus_real_nats must be finite, got {sample.kb_empty_minus_real_nats!r}')
     if not math.isfinite(swapped_delta):
         raise ValueError(f'kb_swapped_minus_real_nats must be finite, got {sample.kb_swapped_minus_real_nats!r}')
+    if not allow_unverified_teacher and empty_delta <= 0.0:
+        raise ValueError(f'kb_empty_minus_real_nats must be positive for a verified teacher, got {empty_delta}')
     if not allow_unverified_teacher and swapped_delta <= 0.0:
         raise ValueError(
             f'rejecting unverified KB teacher for program={sample.program_id!r} scope={sample.scope!r}: '
@@ -598,6 +603,54 @@ class KBDistillItem:
     target_cores: dict[str, torch.Tensor] | None = None
 
 
+def index_teacher_rows(rows) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any] | None]]:
+    by_key: dict[str, dict[str, Any]] = {}
+    by_header: dict[str, dict[str, Any] | None] = {}
+    for row in rows:
+        if row.get('key'):
+            key = str(row['key'])
+            if key in by_key:
+                raise ValueError(f'duplicate prepared row key {key!r}')
+            by_key[key] = row
+        if row.get('header'):
+            header = str(row['header'])
+            by_header[header] = None if header in by_header else row
+    return by_key, by_header
+
+
+def resolve_teacher_site(engine, sites, sample, by_key, by_header) -> KBDistillItem:
+    if sample.site is not None and 'state_id' in sample.site and 'graph' in sample.site:
+        rec = engine.store.get_native_state(sample.site['state_id'])
+        if rec is None:
+            raise ValueError(f'sample {sample.sample_id!r} references missing native state {sample.site["state_id"]!r}')
+        return KBDistillItem(
+            site=sample.site,
+            init_block=rec.block,
+            sample=sample,
+            program_id=sample.program_id,
+            scope=sample.scope,
+        )
+    matched = None
+    if sample.site_key:
+        matched = by_key.get(sample.site_key)
+    elif sample.header and sample.header in by_header:
+        matched = by_header[sample.header]
+    if matched is None:
+        raise ValueError(
+            f'sample {sample.sample_id!r} has no inline site and requires an unambiguous prepared row '
+            f'(site_key={sample.site_key!r}, header_present={bool(sample.header)})'
+        )
+    site_dict = sites.row(matched)
+    block = sites.block(matched)
+    return KBDistillItem(
+        site=site_dict,
+        init_block=block,
+        sample=sample,
+        program_id=sample.program_id,
+        scope=sample.scope,
+    )
+
+
 @dataclass(frozen=True)
 class KBDistillConfig:
     """Hyperparameters and opt-outs for KB-teacher -> ``CompiledSiteHead`` distillation."""
@@ -645,7 +698,7 @@ class KBDistillEvalReport:
     teacher_ce: float | None
     student_minus_base_nats: float
     teacher_recovery_frac: float | None
-    cross_program_drift: float
+    cross_program_drift: float | None
     num_confirm_items: int
     num_cross_program_items: int
     per_item: list[dict[str, Any]] = field(default_factory=list)
@@ -661,7 +714,7 @@ class KBDistillEvalReport:
             'teacher_recovery_frac': (
                 None if self.teacher_recovery_frac is None else float(self.teacher_recovery_frac)
             ),
-            'cross_program_drift': float(self.cross_program_drift),
+            'cross_program_drift': self.cross_program_drift,
             'num_confirm_items': int(self.num_confirm_items),
             'num_cross_program_items': int(self.num_cross_program_items),
             'per_item': list(self.per_item),
@@ -1062,6 +1115,9 @@ def kb_teacher_distill_step(
             metrics['total_loss'] = float(total_loss.detach().item())
             metrics['adapter_distill_loss'] = ad_val
             metrics['teacher_ce'] = resolved['teacher_ce']
+            if not backward:
+                metrics['effective_labels'] = resolved['labels']
+                metrics['effective_weights'] = resolved['weights']
             return metrics
 
         return _run_site_graph_objective(
@@ -1078,7 +1134,9 @@ def kb_teacher_distill_step(
 def _compute_recovery_frac(base_ce: float, student_ce: float, teacher_ce: float | None) -> float | None:
     if teacher_ce is None or not math.isfinite(teacher_ce):
         return None
-    denom = max(float(base_ce) - float(teacher_ce), 1e-6)
+    denom = float(base_ce) - float(teacher_ce)
+    if denom <= 0:
+        return None
     return float((float(base_ce) - float(student_ce)) / denom)
 
 
@@ -1099,7 +1157,7 @@ def evaluate_kb_distillation(
 ) -> KBDistillEvalReport:
     """Confirmation-split gate verifying:
       1. ``student_ce < base_ce`` (compiled site beats untouched frozen base on confirmation invocations),
-      2. ``teacher_recovery_frac = (base_ce - student_ce) / max(base_ce - teacher_ce, 1e-6)``, and
+      2. ``teacher_recovery_frac = (base_ce - student_ce) / (base_ce - teacher_ce) for positive teacher gains``, and
       3. ``cross_program_drift == 0.0`` (bit-exact zero drift when compiled site is not attached to other programs).
     """
     if not confirm_items:
@@ -1108,7 +1166,7 @@ def evaluate_kb_distillation(
     was_training = head.training
     head.eval()
     try:
-        total_tokens = 0
+        total_weight = 0.0
         base_ce_sum = 0.0
         student_ce_sum = 0.0
         teacher_ce_sum = 0.0
@@ -1116,7 +1174,7 @@ def evaluate_kb_distillation(
         per_item: list[dict[str, Any]] = []
 
         for idx, item in enumerate(confirm_items):
-            _, base_ce_i, n_sup = _frozen_base_logits_and_ce(engine, item)
+            base_logits, _, _ = _frozen_base_logits_and_ce(engine, item)
             metrics = kb_teacher_distill_step(
                 engine,
                 head,
@@ -1135,12 +1193,21 @@ def evaluate_kb_distillation(
             student_ce_i = float(metrics['ce_loss'])
             teacher_ce_i = metrics.get('teacher_ce')
             tok_i = int(metrics['supervised_tokens'])
-            total_tokens += tok_i
-            base_ce_sum += base_ce_i * tok_i
-            student_ce_sum += student_ce_i * tok_i
+            weight = float(metrics['weight_sum'])
+            if weight <= 0 or tok_i == 0:
+                raise ValueError('confirmation item has no effective supervision')
+            _, base_metrics = kb_teacher_kl_loss(
+                base_logits, torch.tensor(metrics['effective_labels']),
+                token_weights=torch.tensor(metrics['effective_weights']),
+                kl_weight=0, ce_weight=1, return_metrics=True,
+            )
+            base_ce_i = base_metrics['ce_loss']
+            total_weight += weight
+            base_ce_sum += base_ce_i * weight
+            student_ce_sum += student_ce_i * weight
             if teacher_ce_i is not None and math.isfinite(float(teacher_ce_i)):
-                teacher_ce_sum += float(teacher_ce_i) * tok_i
-                teacher_tokens += tok_i
+                teacher_ce_sum += float(teacher_ce_i) * weight
+                teacher_tokens += weight
             per_item.append({
                 'index': idx,
                 'program_id': item.program_id or (item.sample.program_id if item.sample is not None else ''),
@@ -1153,27 +1220,33 @@ def evaluate_kb_distillation(
                 'supervised_tokens': tok_i,
             })
 
-        base_ce = base_ce_sum / max(1, total_tokens)
-        student_ce = student_ce_sum / max(1, total_tokens)
-        teacher_ce = (teacher_ce_sum / teacher_tokens) if teacher_tokens > 0 else None
+        base_ce = base_ce_sum / total_weight
+        student_ce = student_ce_sum / total_weight
+        teacher_ce = teacher_ce_sum / total_weight if teacher_tokens == total_weight else None
         student_minus_base = student_ce - base_ce
         recovery = _compute_recovery_frac(base_ce, student_ce, teacher_ce)
 
         # Verify bit-exact zero cross-program drift when compiled site is NOT attached.
-        drift_items = list(cross_program_items) if cross_program_items is not None else list(confirm_items)
-        max_drift = 0.0
-        for idx, item in enumerate(drift_items):
+        drift_items = list(cross_program_items or ())
+        if baseline_cross_logits is not None and len(baseline_cross_logits) != len(drift_items):
+            raise ValueError('cross-program items and pre-training references must match')
+        measured = bool(drift_items) and baseline_cross_logits is not None
+        max_drift = 0.0 if measured else None
+        programs = {i.program_id or (i.sample.program_id if i.sample else '') for i in confirm_items}
+        for idx, item in enumerate(drift_items if measured else ()):
+            program = item.program_id or (item.sample.program_id if item.sample else '')
+            if not program or program in programs:
+                raise ValueError('cross-program drift requires an independently identified program')
             detached_logits, _, _ = _frozen_base_logits_and_ce(engine, item)
-            if baseline_cross_logits is not None and idx < len(baseline_cross_logits):
-                ref_logits = baseline_cross_logits[idx].detach().cpu().to(torch.float32)
-            else:
-                ref_logits, _, _ = _frozen_base_logits_and_ce(engine, item)
+            ref_logits = baseline_cross_logits[idx].detach().cpu().to(torch.float32)
             if detached_logits.shape != ref_logits.shape:
                 raise ValueError(
                     f'cross-program logit shape mismatch at index {idx}: '
                     f'{tuple(detached_logits.shape)} != {tuple(ref_logits.shape)}'
                 )
             diff = float((detached_logits - ref_logits).abs().max().item()) if detached_logits.numel() else 0.0
+            if not math.isfinite(diff):
+                raise ValueError('nonfinite cross-program logit difference')
             if diff > max_drift:
                 max_drift = diff
 
@@ -1182,7 +1255,9 @@ def evaluate_kb_distillation(
             failures.append(
                 f'confirmation student_ce ({student_ce:.6f}) >= base_ce ({base_ce:.6f})'
             )
-        if max_drift != 0.0:
+        if not measured:
+            failures.append('cross-program drift requires an independent program and pre-training reference')
+        elif max_drift != 0.0:
             failures.append(f'cross_program_drift ({max_drift:.3e}) != 0.0')
 
         return KBDistillEvalReport(
@@ -1194,7 +1269,7 @@ def evaluate_kb_distillation(
             teacher_recovery_frac=recovery,
             cross_program_drift=max_drift,
             num_confirm_items=len(confirm_items),
-            num_cross_program_items=len(drift_items),
+            num_cross_program_items=len(drift_items) if measured else 0,
             per_item=per_item,
             failure_reasons=failures,
         )
@@ -1245,6 +1320,21 @@ def distill_compiled_site_from_kb_teacher(
                 require_targets=(teacher_fn is None),
             )
 
+    def graph_lineage(item):
+        graph = item.site['graph']
+        content = {k: v for k, v in graph.items() if k not in ('id', 'split', 'source_groups')}
+        fingerprint = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(',', ':')).encode()).digest()
+        return {key for key in (fingerprint, graph.get('id'), *(graph.get('source_groups') or ()),
+                                item.sample.sample_id if item.sample else None) if key}
+
+    training_ids = set().union(*(graph_lineage(item) for item in train_items))
+    for item in [*(confirm_items or ()), *(cross_program_items or ())]:
+        if training_ids.intersection(graph_lineage(item)):
+            raise ValueError('confirmation graph overlaps training data')
+    confirm_ids = set().union(*(graph_lineage(item) for item in confirm_items or ()))
+    if any(confirm_ids.intersection(graph_lineage(item)) for item in cross_program_items or ()):
+        raise ValueError('cross-program control overlaps confirmation data')
+
     # 2. Explicitly freeze the language backbone and enforce FP32 master weights on trainable compiler modules.
     backbone_param_ids: set[int] = set()
     for param in engine.shared_model.parameters():
@@ -1290,7 +1380,7 @@ def distill_compiled_site_from_kb_teacher(
             _, b_ce, _ = _frozen_base_logits_and_ce(engine, item)
             base_ce_by_idx.append(b_ce)
 
-        drift_targets = list(cross_program_items) if cross_program_items is not None else list(confirm_items or ())
+        drift_targets = list(cross_program_items or ())
         baseline_cross_logits: list[torch.Tensor] = [
             _frozen_base_logits_and_ce(engine, item)[0] for item in drift_targets
         ]
