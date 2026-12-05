@@ -1,10 +1,10 @@
 import ts from 'typescript';
-import { createNatlangCompilerHost } from './compiler/host.js';
-import type { InlineLambdaPlan, InlineRebindSite, NatlangDiagnostic } from './compiler/inline.js';
-import type { GenericInstantiation, NeuraleseLiteral, NeuraleseReadout } from './compiler/neuralese.js';
-import { authoredCallables, finiteCounterComparison, loopLabel, checkConstrainedSource, guardArguments, makesCalls } from './compiler/policy.js';
-import { TOOL_MARKUP } from './native/tool-markup.js';
-import { STD_SPECIFIERS } from './compiler/intrinsics.js';
+import { createNatlangCompilerHost } from './host.js';
+import type { InlineLambdaPlan, InlineRebindSite, NatlangDiagnostic } from './inline.js';
+import type { GenericInstantiation, NeuraleseLiteral, NeuraleseReadout } from './neuralese.js';
+import { authoredCallables, finiteCounterComparison, loopLabel, checkConstrainedSource, guardArguments, makesCalls } from './policy.js';
+import { TOOL_MARKUP } from '../native/tool-markup.js';
+import { STD_SPECIFIERS } from './intrinsics.js';
 
 /** Stable front-end contract for model-authored scope eval snippets. */
 export const SCOPE_COMPILE_VERSION = 3 as const;

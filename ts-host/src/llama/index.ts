@@ -13,8 +13,8 @@ export { LLAMA_RUNTIME_RELEASE, LLAMA_FORK_SOURCE, isCompatibleLlamaVersion, ins
   installManagedLlamaRuntime, buildForkLlamaRuntime, describeLlamaRuntime } from './runtime.js';
 export type { LlamaRuntimeArtifact, LlamaRuntimeRelease, LlamaServerInspection, LlamaRuntimeDiscovery } from './runtime.js';
 
-export { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel } from '../model-catalog.js';
-export type { LocalModelRelease } from '../model-catalog.js';
+export { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel } from './model-catalog.js';
+export type { LocalModelRelease } from './model-catalog.js';
 export { stockModelPath, stockModelDownload, ensureStockModel, ensureModel, localModelPrerequisites, localSlotPlan,
   managedModelSha256, templatePath, runtimeLabel, warmTag } from './models.js';
 

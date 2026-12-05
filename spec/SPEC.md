@@ -561,8 +561,9 @@ copied into an eval fails to compile rather than running on part of the data.
 ## Conversation length
 
 A call keeps one conversation. Past three quarters of its context budget
-(`contextTokens`; by default the context window the model's server reports,
-less an eighth for the reply, or 16,384 prompt tokens when it does not say) the next turn offers only
+(`contextTokens`; by default the context window reported by the model's server or provider catalog,
+less an eighth for the reply, reserving at least 2,048 tokens but never more than half of a known window;
+16,384 prompt tokens only when the window is unknown) the next turn offers only
 `compact_history`, with a tool call required. Its `note` (at most 600 characters:
 what the model is doing, what it found, what is left) is kept after the opening,
 replacing any earlier note, and every older tool output and eval code is replaced

@@ -1,12 +1,12 @@
 import * as wllamaRuntime from '@wllama/wllama/esm/index.js';
-import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { chatCompletionModelTurn, modelTools, type ChatTransport, type ChatTurnStats } from '../model/chat-completion.js';
 import { probeBrowserGpu, type BrowserGpuCapability } from './gpu.js';
 import { perRequestLora } from '../model/lora-scales.js';
 import { nativeStateMessages } from '../model/openai-compatible.js';
 import { coalescingScorer } from '../model/scoring.js';
 import { batchScoreItem, scoreAll, scoresFromBatchResult, type BatchScoreResult } from '../model/decision-scoring.js';
-import { autoFramedScores, decisionReplySetting, type DecisionReplySetting } from '../decision-frame.js';
+import { autoFramedScores, decisionReplySetting, type DecisionReplySetting } from '../native/decision-frame.js';
 import { archiveNeuraleseReplyArtifacts, requestNativeStateIds, restoreNativeStates,
   type NativeStateEngineStore } from '../model/neuralese-server.js';
 import { decodeNativeState, encodeNativeStateWire, nativeStateBlockMeta, type NativeArtifactSource,

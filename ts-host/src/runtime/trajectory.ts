@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>)

@@ -3,7 +3,7 @@
 /**
  * Starts a timer outside the interpreter's thread that sets the interrupt flag (`buffer`, an Int32Array's) to 2 after
  * `ms` (Pyodide then raises KeyboardInterrupt). A platform supplies one (`Platform.pythonWatchdog`): browsers use a
- * Web Worker (`webWorkerWatchdog`), Node worker_threads (runtime/node.ts).
+ * Web Worker (`webWorkerWatchdog`), Node worker_threads (platform/node.ts).
  */
 export type PythonWatchdog = (buffer: SharedArrayBuffer, ms: number) => { terminate(): Promise<unknown> | unknown } | undefined;
 // Pyodide consumes and clears the signal slot. Keep requesting interruption

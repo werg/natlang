@@ -1,5 +1,5 @@
 import type { ModelDriver } from '../runtime/runtime.js';
-import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import { wrapDriver } from '../runtime/driver.js';
 import { decisionDeclined, decisionUsage } from '../native/decision.js';
 import type { BudgetLimits, Usage } from './types.js';

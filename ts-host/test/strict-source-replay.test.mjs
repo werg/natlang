@@ -36,7 +36,7 @@ test('public replay propagates strict sequencing to runtime services', async () 
   const { replay } = await import('../dist/calls/replay.js');
   const { currentFrame } = await import('../dist/runtime/context.js');
   const { createNatlangRuntime } = await import('../dist/runtime/runtime.js');
-  const { nodePlatform } = await import('../dist/runtime/node.js');
+  const { nodePlatform } = await import('../dist/platform/node.js');
   const runtime = createNatlangRuntime({ platform:nodePlatform(), model: async () => { throw new Error('unexpected model'); }, calls: false });
   const effects = [
     { service:'browser', method:'open', args:[{id:1}], result:'first', async:false, complete:true },

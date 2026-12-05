@@ -102,7 +102,7 @@ export function project(record, index = 0, options = {}) {
 
 /** Executes trusted code. CLI isolates each invocation in a time-limited child, not a security sandbox. */
 export async function replayCase(record, index = 0, options = {}) {
-  const { TypeScriptEnvironment } = await import('../../dist/environment.js');
+  const { TypeScriptEnvironment } = await import('../../dist/platform/node-environment.js');
   const { NativeToolAgent } = await import('../../dist/native/agent.js');
   const { TOOLS_PROMPT } = await import('../../dist/native/prompt.js');
   const { NodeNativeRuntime } = await import('../../dist/node-runtime.js');
@@ -162,7 +162,7 @@ export function replayIsolated(record, index, timeout = 10000, options = {}) {
     { record, index, options: { ...options, evalTimeoutMs: options.evalTimeoutMs ?? timeout } }, { timeout: timeout * 6, name: 'replay' });
 }
 if (process.argv.includes('--worker')) await serveIsolated(({ record, index, options }) => replayCase(record, index, options),
-  () => Promise.all(['environment.js', 'native/agent.js', 'native/prompt.js', 'node-runtime.js', 'native/values.js',
+  () => Promise.all(['platform/node-environment.js', 'native/agent.js', 'native/prompt.js', 'node-runtime.js', 'native/values.js',
     'teacher/program.js'].map(path => import(`../../dist/${path}`))));
 else if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2);

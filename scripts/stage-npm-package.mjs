@@ -21,7 +21,7 @@ function copyTree(from, to, keep, skip = []) {
 }
 
 if (kind === 'node') {
-  const { STOCK_MODELS } = await import(new URL('../ts-host/dist/model-catalog.js', import.meta.url));
+  const { STOCK_MODELS } = await import(new URL('../ts-host/dist/llama/model-catalog.js', import.meta.url));
   if (STOCK_MODELS.some(model => new URL(model.downloadUrl).protocol !== 'https:'))
     throw new Error('every stock model needs an HTTPS downloadUrl before @natlang/node can be packed');
   const adaptationExamples = join(root, 'npm-packages', 'node', 'examples', 'adaptation');

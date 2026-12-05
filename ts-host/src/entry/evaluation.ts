@@ -13,4 +13,4 @@ export { loadModelConfiguration, createResolvedModelSession, localModelPrerequis
   sessionDriver } from '../model/index.js';
 // The runtime a suite's compiled program imports from the package root: `nl`, `iterateOn`, the lowering support
 // (`__natlang`), `createNatlangRuntime`, the Node platform.
-export * from '../runtime/node.js';
+export * from '../platform/node.js';

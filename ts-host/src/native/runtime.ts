@@ -21,7 +21,7 @@ import { changes, NativeTraceRecorder } from './trace.js';
 import { FileHandle, Folder, FolderHandle, editTextContent, fileListingText, type EntryStat } from './scoped-fs.js';
 import { fileDiffPreview } from './file-diff-preview.js';
 import type { PythonHost } from './folder-python.js';
-import { compileScopeSnippet, evalDeclaredNames, SCOPE_RUNTIME_PRELUDE, type PersistentScopeHelper } from '../scope-compiler.js';
+import { compileScopeSnippet, evalDeclaredNames, SCOPE_RUNTIME_PRELUDE, type PersistentScopeHelper } from '../compiler/scope.js';
 import { livePreview, renderValue } from './agent.js';
 import { UntrustedRegistry, containsUntrusted, hostUntrusted, scopedUntrusted } from './untrusted.js';
 import type { InlineLambdaPlan, NatlangDiagnostic } from '../compiler/inline.js';
@@ -1718,11 +1718,11 @@ export class NativeSession {
       !this.persistentScopeHelpers.has(name) && !declared.has(name));
   }
 
-  executionOccurrence(): import('../contracts.js').NativeExecutionOccurrence | undefined {
+  executionOccurrence(): import('../protocol/model.js').NativeExecutionOccurrence | undefined {
     const event=this.runtime.trace.events.find(item=>item.kind==='invocation'&&item.phase==='start'&&
       item.call_id===this.runtime.options.runId);
     const occurrence=event?.native_occurrence;
-    return occurrence&&typeof occurrence==='object'?structuredClone(occurrence) as import('../contracts.js').NativeExecutionOccurrence:undefined;
+    return occurrence&&typeof occurrence==='object'?structuredClone(occurrence) as import('../protocol/model.js').NativeExecutionOccurrence:undefined;
   }
 
   /**

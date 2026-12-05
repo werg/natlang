@@ -5,7 +5,7 @@ import { cpSync, mkdtempSync, readFileSync, writeFileSync, readdirSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createNatlangRuntime } from '../dist/runtime/node.js';
+import { createNatlangRuntime } from '../dist/platform/node.js';
 import { builtinNames } from '../dist/builtin/index.js';
 import { SOURCE_REVIEWS } from '../dist/teacher/source-review.js';
 import { canonicalJson, checkItemRecommendation, checkRowVerdict, chooseSourcePrecedents, recommendationsAgree, reviewSourceItem,

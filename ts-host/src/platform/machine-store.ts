@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { CallStore } from './calls/store.js';
+import { CallStore } from '../calls/store.js';
 
 type Environment = Record<string, string | undefined>;
 

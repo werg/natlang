@@ -1,6 +1,6 @@
 /** @natlang/browser: natural-language functions in browser applications. */
 import { SlotContextStore, markRaces, propagateSlotFrames } from '../runtime/context.js';
-import { platformDefaults } from '../platform-defaults.js';
+import { platformDefaults } from '../platform/defaults.js';
 import type { Platform } from '../runtime/platform.js';
 import { BrowserCallStore, browserCallStoreAvailable } from './call-store.js';
 import { ModuleUnavailableError } from '../runtime/modules.js';
@@ -134,7 +134,7 @@ export async function runFolderPython(folder: Parameters<typeof runPython>[0], s
   return (await import('../native/folder-python.js')).runFolderPython(folder, source, { watchdog: webWorkerWatchdog, ...host }, timeoutMs);
 }
 export { TypeEnv, parseType, formatType, fitsType } from '../native/types.js';
-export type { ModelTurn, ModelTurnRequest, ModelTurnDelta, ModelTurnOptions, ModelContentPart } from '../contracts.js';
+export type { ModelTurn, ModelTurnRequest, ModelTurnDelta, ModelTurnOptions, ModelContentPart } from '../protocol/model.js';
 
 export * from '../adaptation/index.js';
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
   selectedSemanticPlatform,createNatlangRuntime,currentFrame
-} from '../dist/runtime/node.js';
+} from '../dist/platform/node.js';
 import {moduleInstance,moduleInstanceAsync} from '../dist/runtime/modules.js';
 import {parseModule,PATH_ONLY} from '../dist/runtime/loader.js';
 import {itemValue} from '../dist/runtime/callable.js';

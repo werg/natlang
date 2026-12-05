@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createNatlangRuntime, loadNatlang } from '../dist/index.js';
 import { openAICompatibleModelTurn } from '../dist/model/openai-compatible.js';
-import { fileTraceSink } from '../dist/runtime/node-files.js';
+import { fileTraceSink } from '../dist/platform/node-files.js';
 import { scriptedModel } from './support/natlang.mjs';
 
 const chunk = (delta, finish = null) => ({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm',

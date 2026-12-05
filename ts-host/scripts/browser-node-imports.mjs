@@ -52,7 +52,7 @@ export function browserNodeImports({ tolerated = TOLERATED_NODE_IMPORTS } = {}) 
       const found = [...forbidden].sort().map(specifier => `${specifier}, reached by\n` +
         importChains(result.metafile, `browser-node-forbidden:${specifier}`, entries).map(chain => '  ' + [...chain, specifier].join('\n    -> ')).join('\n'));
       return { errors: [{ text: `Node built-ins reachable from the browser bundle (${entries.join(', ')}):\n${found.join('\n')}\n` +
-        'Keep the Node-only module out of the browser graph (import it from a Node entry point such as src/runtime/node.ts, ' +
+        'Keep the Node-only module out of the browser graph (import it from a Node entry point such as src/platform/node.ts, ' +
         'or inject the Node behavior through a hook), or, when a browser stand-in is genuinely correct, add a rule to ' +
         'TOLERATED_NODE_IMPORTS in scripts/browser-node-imports.mjs.' }] };
     });

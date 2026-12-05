@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, extname, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
-import { packageNameFromSpecifier } from '../../dist/package-specifier.js';
+import { packageNameFromSpecifier } from '../../dist/package/specifier.js';
 
 const identifier = /^[A-Za-z_$][\w$]*$/;
 const sourceFile = (name, source) => ts.createSourceFile(name, source, ts.ScriptTarget.Latest, true,

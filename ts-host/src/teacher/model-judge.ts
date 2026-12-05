@@ -1,5 +1,5 @@
 /** A reproducible rubric judge for `judged` program oracles. */
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 
 export type JudgeTurn = (request: ModelTurnRequest) => Promise<ModelTurn>;
 export type JudgeInput = { actual: unknown; expected: unknown; rubric: string };

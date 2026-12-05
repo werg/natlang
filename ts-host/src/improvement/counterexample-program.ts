@@ -1,5 +1,5 @@
 import {Folder} from '../native/scoped-fs.js';
-import {createNatlangRuntime} from '../runtime/node.js';
+import {createNatlangRuntime} from '../platform/node.js';
 import {decisionModelConfig} from '../runtime/runtime.js';
 import {loadVirtualNatlang} from '../runtime/virtual-project.js';
 import {AUTHORED_IMPROVER} from './authored-source.js';

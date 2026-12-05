@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { canonical } from '../native/canonical-data.js';
 import { executeProgram, trajectoryTurn, type ExecuteOptions, type ProgramRecord, type ProgramRun } from './collector.js';
 

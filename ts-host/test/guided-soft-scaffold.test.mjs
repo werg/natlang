@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { analyzeEvalSnippet } from '../dist/compiler/eval-check.js';
 import { compileModule } from '../dist/runtime/modules.js';
-import { compileScopeSnippet, SCOPE_RUNTIME_PRELUDE } from '../dist/scope-compiler.js';
+import { compileScopeSnippet, SCOPE_RUNTIME_PRELUDE } from '../dist/compiler/scope.js';
 import ts from 'typescript';
 import { neuraleseRef } from '../dist/native/neuralese.js';
 import { makeGuidedSoftIterateCase } from '../scripts/inline-curriculum/semantic-iterate-worlds-v15-soft-guided-builder.mjs';

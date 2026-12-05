@@ -1,8 +1,8 @@
 import { builtinSource } from '../builtin/index.js';
 import { fingerprint } from '../adaptation/identity.js';
-import { createNatlangRuntime, type ModelDriver } from '../runtime/node.js';
+import { createNatlangRuntime, type ModelDriver } from '../platform/node.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
-import type { InvocationTrace } from '../runtime/node.js';
+import type { InvocationTrace } from '../platform/node.js';
 import type { GameDecision, GamePolicy } from './types.js';
 
 /** The game policy's source: the built-in program builtin/gamePolicy.nl, played as `play.nl` in a match's files. */

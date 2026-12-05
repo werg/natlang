@@ -1,4 +1,4 @@
-import {providerFailureEvidence} from './operational-error.js';
+import {providerFailureEvidence} from '../protocol/operational-error.js';
 import { nativeProtocolFailure, nativeProtocolFeedback } from './native-protocol.js';
 import { aliasDeclaration } from './type-aliases.js';
 import { renderAuthoredTextGuidance } from '../guidance/program.js';
@@ -10,7 +10,7 @@ import { MISSING, Reject, coerce, isLive, liveId, liveLabel, problems } from './
 import type { Value } from './values.js';
 import { COMPACTION_NOTE_CHARS, runSeedKey, type NativeResult, type NativeSession } from './runtime.js';
 import { undeclaredServiceType } from './introspection.js';
-import type { DecisionRequest, DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import { deriveSeed } from './trace.js';
 import { AUTOMATIC_NOTE, COMPACTION_NOTICE, directoryReducerPrompt, scopedFileToolNames, FUNCTION_TOOLS_PROMPT, HANDOVER_NOTE_CLOSE, HANDOVER_NOTE_OPEN,
   functionResultNote, LAST_TURN_NOTICE, NL_DEPTH_LIMIT_NOTICE, SYSTEM_PROMPT, type FileToolSurface } from './prompt.js';
@@ -54,7 +54,7 @@ import { failureFeedback, type RefinementChecker, type RefinementFailure, type R
 import { containsRefinement } from './types.js';
 import { DECISION_SYSTEM_PROMPT, armForm, decisionDomain, decisionPrompt, decisionReasoningTemperature, decisionSamples, decisionScorer, declineScorer, budgetDecisionScorer, decisionModelRequired, domainMatch, domainValues,
   pathValue, scoreMany, scoredJointly, softmax, stepCandidates, type DecisionDomain, type DecisionPath } from './decision.js';
-import { DECISION_LABEL_CODES, decisionFieldsPrompt, decisionOptionBucket, labelDecisionPrompt } from '../decision-frame.js';
+import { DECISION_LABEL_CODES, decisionFieldsPrompt, decisionOptionBucket, labelDecisionPrompt } from './decision-frame.js';
 import type { NeuraleseBlockMeta } from './neuralese-store.js';
 import {activeRecorder, activeNativeAdapters, activeNativeStates} from './model-recording.js';
 import { hexDigest } from './hash.js';
@@ -286,7 +286,8 @@ const DEFAULT_CONTEXT_TOKENS = 16384;
 
 /**
  * The context budget when none is configured: the model's context window as its server reports it (a driver's
- * `contextWindow()`), less an eighth (at least 2048 tokens) for the reply; DEFAULT_CONTEXT_TOKENS when unknown.
+ * `contextWindow()`), less an eighth (at least 2048 tokens, at most half the window) for the reply;
+ * DEFAULT_CONTEXT_TOKENS when unknown. A known small window must never acquire the larger unknown-window default.
  */
 /** Tokens kept free between the estimated prompt and the reply limit once the window is known. */
 const REPLY_MARGIN = 64;
@@ -315,8 +316,9 @@ export async function defaultContextBudget(driver: unknown): Promise<number> {
   const ask = (driver as { contextWindow?: unknown } | null)?.contextWindow;
   let window: unknown;
   try { window = typeof ask === 'function' ? await (ask as () => Promise<unknown>).call(driver) : undefined; } catch { window = undefined; }
-  if (typeof window !== 'number' || !Number.isInteger(window) || window < 4096) return DEFAULT_CONTEXT_TOKENS;
-  return window - Math.max(2048, Math.floor(window / 8));
+  if (typeof window !== 'number' || !Number.isSafeInteger(window) || window <= 0) return DEFAULT_CONTEXT_TOKENS;
+  const replyReserve = Math.min(Math.max(2048, Math.floor(window / 8)), Math.floor(window / 2));
+  return window - replyReserve;
 }
 
 /**

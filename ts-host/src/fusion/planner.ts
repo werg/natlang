@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { FusionFacts, EdgeFacts } from './facts.js';
 import { FUSION_PLAN_SCHEMA, crispPlan, repairedPlan, verifyPlan, type EdgeDecision, type FusionPlan, type PlanOptions, type PlanProblem } from './plan.js';
 import { pluggable, type PluggableMode } from '../runtime/pluggable.js';
-import { loadNatlang } from '../runtime/node-files.js';
+import { loadNatlang } from '../platform/node-files.js';
 import type { NatlangRuntime } from '../runtime/runtime.js';
 
 export type FusionPlannerMode = PluggableMode;

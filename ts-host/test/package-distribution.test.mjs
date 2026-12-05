@@ -43,10 +43,10 @@ test('staged Node npm contents include Ax provenance and license notices', { ski
   assert.ok(manifest.sourcePaths.some(entry => entry.path === 'LICENSE'));
 });
 
-test('installed self-teaching resolves its shipped guidance-writer definitions', { skip: !isStaged(nodeRoot, 'dist/runtime/node-guidance-writer.js') }, async () => {
+test('installed self-teaching resolves its shipped guidance-writer definitions', { skip: !isStaged(nodeRoot, 'dist/node-guidance-writer.js') }, async () => {
   const pkg = JSON.parse(readFileSync(join(nodeRoot, 'package.json'), 'utf8'));
   assert.ok(pkg.files.includes('applications'));
-  const writer = await import(pathToFileURL(join(nodeRoot, 'dist/runtime/node-guidance-writer.js')));
+  const writer = await import(pathToFileURL(join(nodeRoot, 'dist/node-guidance-writer.js')));
   const override = process.env.NATLANG_GUIDANCE_WRITER;
   delete process.env.NATLANG_GUIDANCE_WRITER;
   try {

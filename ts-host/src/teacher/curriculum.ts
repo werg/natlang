@@ -7,7 +7,7 @@
  * does not show, which techniques a reference demonstrates, and a reference solution that the
  * builder replays through the collector's execution path before the case is admitted as a seed.
  */
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { executeProgram, graphShowsMarker, recordDigest, sha256, type ProgramRun } from './collector.js';
 import { PROGRAM_VERSION, type ProgramRecord } from './program.js';
 import { DATA_QUALITY_VERSION, csvRows } from './oracle.js';

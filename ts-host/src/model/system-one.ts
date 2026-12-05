@@ -4,7 +4,7 @@
  * No generated answer, token likelihood, Neuralese state, or model-reported confidence is substituted for its
  * returned option probabilities. See llama.cpp tools/server/README.md, POST /v1/systemone.
  */
-import type { DecisionRequest, DecisionScorer, DecisionScores } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
 import { httpChatTransport, isStream, limitedTransport, openAIEndpointRoot, requestLimit,
   type HttpChatOptions, type RequestLimit } from './chat-completion.js';
 import type { Scheduler } from './scheduler.js';

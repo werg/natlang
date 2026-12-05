@@ -1,6 +1,6 @@
 /** Canonical source-graph occurrence identity, shared by interpreted and crisp calls. */
 import {hexDigest} from './hash.js';
-import type {NativeExecutionOccurrence} from '../contracts.js';
+import type {NativeExecutionOccurrence} from '../protocol/model.js';
 export function stableOccurrenceBinding(value:unknown):string {
   const normalize=(item:unknown):unknown=>{
     if(Array.isArray(item))return item.map(normalize);

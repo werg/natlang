@@ -8,7 +8,7 @@ import {OperationJournal,Folder} from '../dist/index.js';
 import {fingerprint} from '../dist/adaptation/identity.js';
 import {AUTHORED_IMPROVER} from '../dist/improvement/authored-source.js';
 import {compileVirtualProject} from '../dist/index.js';
-import * as runtime from '../dist/runtime/node.js';
+import * as runtime from '../dist/platform/node.js';
 import {gepaModule} from '../dist/gepa/index.js';
 
 test('native bookkeeping treats correct multi-request executions as efficiency opportunities',()=>{

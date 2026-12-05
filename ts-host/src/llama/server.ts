@@ -11,10 +11,10 @@
  *   once the server answers (the package still plans slots and warm states around it);
  * - a host that already runs a server passes `attach` and nothing is started.
  */
-import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from '../model-catalog.js';
+import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from './model-catalog.js';
 import { basename } from 'node:path';
 import { mkdirSync, readFileSync, statSync } from 'node:fs';
-import type { ModelTurnRequest } from '../contracts.js';
+import type { ModelTurnRequest } from '../protocol/model.js';
 import type { WarmPrefix } from '../package/warm.js';
 import type { LlamaHost, LlamaProcess } from './host.js';
 import { describeLlamaRuntime, type LlamaRuntimeDiscovery, type LlamaServerInspection } from './runtime.js';

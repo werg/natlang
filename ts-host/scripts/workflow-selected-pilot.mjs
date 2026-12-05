@@ -108,7 +108,7 @@ export async function runSelectedPolicyOrder({select,origin='model',seed=17,chec
     throw new Error('Selected policy source differs from the application crisp.ts source');
   const {WorkflowService}=await workflowApp();
   const {createNatlangSelectedEnvironment}=await import('tracing-js-self/natlang-selected');
-  const {selectedSemanticPlatform}=await import('../dist/runtime/node.js');
+  const {selectedSemanticPlatform}=await import('../dist/platform/node.js');
   const {moduleInstanceAsync}=await import('../dist/runtime/modules.js');
   const {parseModule,PATH_ONLY}=await import('../dist/runtime/loader.js');
   const temporary=root?null:await mkdtemp(join(repoRoot,'.workflow-selected-'));

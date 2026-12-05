@@ -51,7 +51,7 @@ Rerun the same command to move to a newer checkpoint. Every run says when the so
 ## The default model of a fresh install
 
 Without a configured profile, natlang runs the stock instruction model `LiquidAI/LFM3-1.7B` (Q8_0) on managed
-llama.cpp. Repository-trained checkpoints remain an explicit research choice. The stock GGUFs are listed in `ts-host/src/model-catalog.ts`, pinned to
+llama.cpp. Repository-trained checkpoints remain an explicit research choice. The stock GGUFs are listed in `ts-host/src/llama/model-catalog.ts`, pinned to
 one repository revision and checked by size and SHA-256 (Q4_K_M, Q5_K_M, Q6_K, Q8_0, BF16); a profile picks another
 with `"local": { "stock": "lfm3-1.7b-q4_k_m" }`, and `natlang setup` downloads the selected one. Their chat template is
 the GGUF's own, extracted verbatim to `models/templates/LFM3-1.7B.jinja`, and they are served greedily with reasoning

@@ -147,7 +147,7 @@
     "model": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The model the program is built, warmed and run with unless the command or environment selects one (natlang build writes it into .natlang/build/natlang.lock.json): a machine profile by name, a stock model (ts-host/src/model-catalog.ts), an OpenAI-compatible endpoint or a Pi provider model, with request and slot settings.",
+      "description": "The model the program is built, warmed and run with unless the command or environment selects one (natlang build writes it into .natlang/build/natlang.lock.json): a machine profile by name, a stock model (ts-host/src/llama/model-catalog.ts), an OpenAI-compatible endpoint or a Pi provider model, with request and slot settings.",
       "properties": {
         "profile": {
           "type": "string",

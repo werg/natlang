@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as core from '../dist/index.js';
 import { workerdPlatform } from '../dist/core/workerd.js';
-import { compileScopeSnippet, evalDeclaredNames } from '../dist/scope-compiler.js';
+import { compileScopeSnippet, evalDeclaredNames } from '../dist/compiler/scope.js';
 import { readTypeAliases } from '../dist/native/type-aliases.js';
 
 const platforms = {

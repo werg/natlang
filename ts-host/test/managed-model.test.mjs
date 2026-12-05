@@ -240,7 +240,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
   chmodSync(executable, 0o755);
   const environment = { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_SHARED_SERVER: 'off',
     NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_START_TIMEOUT_MS: '5000' };
-  const { decisionPrompt } = await import('../dist/decision-frame.js');
+  const { decisionPrompt } = await import('../dist/native/decision-frame.js');
   const options = ['"knight"', '"knave"'];
   const request = { messages: [{ role: 'system', content: 's' }, { role: 'user', content: decisionPrompt(options) }], options };
   const sent = async profile => {

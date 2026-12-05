@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { executeProgram } from '../dist/teacher/collector.js';
-import { openMachineStore } from '../dist/machine-store.js';
+import { openMachineStore } from '../dist/platform/machine-store.js';
 import { episodeCallStoreRoot } from '../dist/runtime/episode-call-store.js';
 import { currentFrame } from '../dist/runtime/context.js';
 import { caseHashes, createNatlangRuntime, loadVirtualNatlang } from '../dist/index.js';

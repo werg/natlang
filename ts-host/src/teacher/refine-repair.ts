@@ -19,7 +19,7 @@
  * turns frames (from the wrapper, or the `trajectory` of a collector row) into records.
  */
 import { createHash } from 'node:crypto';
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { trajectoryTurn } from './collector.js';
 
 export const REFINE_REPAIR_VERSION = 'natlang.refine-repair/1';

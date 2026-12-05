@@ -12,7 +12,7 @@ import { cpus, freemem, totalmem } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CallStore } from '../calls/store.js';
-import { machineStoreRoot, openMachineStore } from '../machine-store.js';
+import { machineStoreRoot, openMachineStore } from '../platform/machine-store.js';
 import { expandedRecord } from '../calls/expanded.js';
 import { programFunctions, readProgramManifest } from '../build-lock.js';
 import { createFunction, createProgram } from '../package/authoring.js';
@@ -20,12 +20,12 @@ import { readExamples, saveExample, type SavedExample } from '../calls/examples.
 import { currentRelease } from '../adaptation/weights/release.js';
 import { loadModelConfiguration, resolveModelChoice, type ModelProfile } from '../model/config.js';
 import { recommendedProviderModel } from '../model/provider-recommendations.js';
-import { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel, type LocalModelRelease } from '../model-catalog.js';
+import { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel, type LocalModelRelease } from '../llama/model-catalog.js';
 import { createResolvedModelSession, ensureStockModel, profileEnvironment, stockModelDownload, stockModelPath, localModelPrerequisites, supportsNativeStates,
   type ManagedModelSession } from '../model/local-server.js';
 import { listSharedServers, sharedServerLeases, stopSharedServer } from '../model/shared-server.js';
 import { discoverLlamaRuntime, LLAMA_RUNTIME_RELEASE } from '../model/llama-runtime.js';
-import { LLAMA_FORK_SOURCE } from '../llama-fork-source.js';
+import { LLAMA_FORK_SOURCE } from '../llama/fork-source.js';
 import { discoverLocalApplications } from '../package/discover.js';
 import { defaultNatlangCacheDirectory, defaultNatlangConfigDirectory, defaultNatlangStateDirectory } from '../package/store.js';
 import { readBuildLock } from '../package/warm.js';

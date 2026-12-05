@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { natlangDefinition } from '../runtime/callable.js';
 import { loadNamedFunction } from '../runtime/loader.js';
-import { nodeSourceFiles } from '../runtime/node-files.js';
+import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import { invokeDefinition, type CallableDefinition, type CaptureCell } from '../runtime/kernel.js';
 import { currentFrame } from '../runtime/context.js';
 import type { NatlangRuntime } from '../runtime/runtime.js';

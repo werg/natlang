@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createNatlangRuntime, pluggable, pluggableMode } from '../dist/runtime/node.js';
+import { createNatlangRuntime, pluggable, pluggableMode } from '../dist/platform/node.js';
 
 const parts = (calls = []) => ({
   crisp: n => { calls.push('crisp'); return { total: n * 2 }; },

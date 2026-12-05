@@ -69,7 +69,7 @@ const SAMPLE_FUNCTION = 'Translate the text into French.';
 /**
  * Initialize every combinator body in context from its description on a native-state server and return the library and
  * its typed `.nz` bytes. On Node, `buildStandardLibrary` from `@natlang/node`
- * (neuralese/node-files.ts) also writes them to `path`. Each body keeps its exact native source capture and text digest
+ * (neuralese-files.ts) also writes them to `path`. Each body keeps its exact native source capture and text digest
  * in archive provenance.
  */
 export async function buildStandardLibrary(options: { endpoint: string; headers?: Record<string, string>;
@@ -140,7 +140,7 @@ export async function buildStandardLibrary(options: { endpoint: string; headers?
 }
 /**
  * Read a standard-library `.nz` file from its bytes, registering its blocks in `store`. On Node, `loadStandardLibrary`
- * from `@natlang/node` (neuralese/node-files.ts) also takes a path.
+ * from `@natlang/node` (neuralese-files.ts) also takes a path.
  */
 export async function loadStandardLibrary(bytes: Uint8Array, store?: NeuraleseStore): Promise<StandardLibrary> {
   if (typeof bytes === 'string')

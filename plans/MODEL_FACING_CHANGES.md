@@ -3,6 +3,50 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-05 — score Inkling options inside the native assistant answer channel
+
+The Tinker sampling proxy's optional finite scorer appended answer labels immediately after the user message
+terminator. Those requests returned finite logprobs, but scored labels at a message boundary rather than inside
+the assistant answer. The shared proxy now uses the existing decision-teacher prefix renderer, opens the native
+assistant text channel, and checks its prompt limit before dispatch. Fixed reasoning uses native renderer channel
+boundaries and belongs to the prompt; only option tokens contribute to option likelihoods. No generated answer
+substitutes for a score, and the incoming option order stays unchanged.
+
+Mechanism inventory: `score_decision_teacher._render_tinker_prompt_ids` already opened the answer channel for
+`score_rows_with_tinker`; `TinkerSamplingProxy._handle_natlang_score` was the missing consumer and now shares it.
+The proxy's chat sampler intentionally still renders a complete next message, including model-selected channels.
+The standalone Tinker command's raw `Hello world` logprob health probe is a text probe, not a choice scorer.
+A scoped search of the scripts found no other Tinker choice scorer using the incomplete prefix.
+
+Validation adds HTTP score-route tests against independently rendered native assistant responses, with ordered
+unequal-length options, fixed/empty/absent reasoning, both `open_reply` states, and a pre-dispatch context limit.
+The first benchmark health receipt proved transport availability only and is retained as an invalid scoring-frame
+receipt. New benchmark identities record `native-assistant-text-v2` and hashes of the proxy and canonical scorer.
+Archived training rewards and earlier evaluation records are unchanged and must not be interpreted as remeasured
+with this correction. The active unrelated training run was not restarted.
+
+The benchmark review also corrected physical-work accounting: each option is a separate forward pass, so
+`prompt_tokens` sums every full prompt-plus-option input; `context_tokens` retains one logical prefix length.
+The SGLang bridge records the otherwise unused one-token generation needed to retrieve input logprobs in
+`physical_completion_tokens` and the native request receipts. Unsupported capability and malformed requests are
+declined before any dispatch. A budget/transport/numerical failure after work begins uses
+`decision-score-failed`, retains completed work as a lower bound, and marks usage incomplete instead of claiming
+a no-work capability decline. The Tinker proxy's episode/capture summaries consume its corrected prompt counts;
+scored turns remain excluded from policy-gradient token examples. The offline decision teacher emits probability
+labels and progress counts, rather than a runtime usage response, and already propagates operational errors.
+New partial-failure regressions exercise budget exhaustion and transport errors after the first option succeeds.
+
+### 2026-12-05 — honor generic-model context capacity
+
+Known windows below 4,096 tokens previously became the 16,384-token unknown-window fallback. The shared runtime
+now retains every valid positive window and reserves reply space at no more than half the capacity. The Pi backend
+exposes the selected catalog/model override window, and configured sessions forward it instead of always reporting
+unknown. Explicit prompt budgets still take precedence. The shared calculation applies to Node, browser and workerd;
+HTTP and native drivers already provide window metadata, while score-only System One profiles use their explicit
+context setting. No server protocol, weight, tokenizer or research-engine change is needed. The specification,
+integration guidance and HTTP/Pi regression cases describe the same behavior. This is a capacity correctness fix;
+new automation runs on this revision measure any quality effect.
+
 ### 2026-12-05 — real decision scores required with generic executors
 
 Owner direction: a generic model must use an existing decision model, configured explicitly when the executor cannot

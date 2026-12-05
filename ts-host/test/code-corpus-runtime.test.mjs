@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {compileScopeSnippet} from '../dist/scope-compiler.js';
+import {compileScopeSnippet} from '../dist/compiler/scope.js';
 import {replayIsolated} from '../scripts/code-corpus/replay.mjs';
 test('library throw guards and try/catch compile',()=>{
  assert.equal(compileScopeSnippet('if (x < 0) throw new RangeError("negative"); return x;', {inputBindings:['x']}).ok,true);

@@ -29,7 +29,7 @@ export type { ItemRecord, NatlangRecord, ModuleRecord, NamespaceRecord, SourceFi
 export * from '../compiler/host-cell.js';
 
 // Model drivers, and Pi's request and reply translation as pure functions over a structural Pi type.
-export type { ModelTurn, ModelTurnRequest, ModelTurnDelta, ModelTurnOptions, ModelContentPart } from '../contracts.js';
+export type { ModelTurn, ModelTurnRequest, ModelTurnDelta, ModelTurnOptions, ModelContentPart } from '../protocol/model.js';
 export * from '../model/pi-translation.js';
 
 export type { CallStoreLike } from '../calls/recorder.js';

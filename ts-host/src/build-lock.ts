@@ -3,13 +3,13 @@
  * tracing run (package/warm.ts). `natlang run` reads the lock: the program's model is used unless the command selects
  * one, and the warm prefixes are restored when they were prefilled for exactly the model file and llama.cpp build.
  */
-import type { LocalModelRelease } from './model-catalog.js';
+import type { LocalModelRelease } from './llama/model-catalog.js';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { currentRelease } from './adaptation/weights/release.js';
 import { natlangRuntime, type ConfiguredNatlangRuntime } from './configured-runtime.js';
 import { readNatlangFrontmatter } from './runtime/loader.js';
-import { fileTraceSink, loadNatlang } from './runtime/node-files.js';
+import { fileTraceSink, loadNatlang } from './platform/node-files.js';
 import type { LiveSink } from './runtime/runtime.js';
 import { parsePackageManifest, type NatlangPackageManifest } from './package/manifest.js';
 import { BUILD_LOCK_SCHEMA, readBuildLock, writeBuildLock, type BuildLock, type WarmCaseResult } from './package/warm.js';

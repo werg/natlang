@@ -9,7 +9,7 @@ import type { ProgramDescriptor, AdaptationBinding, ExecutorIdentity } from '../
 import type { AuthoredTextGuidance, ProgramGuidance, ProgramGuidanceInput } from '../guidance/program.js';
 import { declarationNamespace } from '../native/external.js';
 import type { EvalEnvironment } from '../native/evaluator.js';
-import type { DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import { SYSTEM_PROMPT } from '../native/prompt.js';
 import { NatlangContextError, SlotContextStore, currentFrame, runInFrame, useContextStore, type DecisionReadout, type Frame } from './context.js';
 import type { Platform } from './platform.js';
@@ -50,7 +50,7 @@ export type ModelConfig = { driver: ModelDriver;
   identity?: ExecutorIdentity;
   maxTurns?: number; maxTokens?: number; turnTokens?: number;
   temperature?: number; maxSeconds?: number;
-  /** Context budget in prompt tokens before old tool outputs are elided (default: the context window the model server reports, less an eighth for the reply; 16384 when it does not say; null never compacts). */
+  /** Prompt-token budget before old tool outputs are elided. By default, reserve up to half of a known model window for the reply (normally at least 2048 tokens or an eighth); use 16384 only when the window is unknown. null never compacts. */
   contextTokens?: number | null;
   /** Failed evals or rejected tool calls in a row before the call stops; unlimited unless set. */
   maxFailureRepairs?: number;

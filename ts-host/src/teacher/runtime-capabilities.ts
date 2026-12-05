@@ -1,7 +1,7 @@
 import { externalModule } from '../native/external.js';
 import { createNatlangRuntime } from '../runtime/runtime.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
-import { nodePlatform } from '../runtime/node.js';
+import { nodePlatform } from '../platform/node.js';
 import { bindServiceAliases } from './service-aliases.js';
 import { checkReportCompleteness } from './report-completeness.js';
 import { executeProgram } from './collector.js';

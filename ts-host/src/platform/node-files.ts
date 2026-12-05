@@ -1,20 +1,13 @@
 /** Node filesystem access for the natlang loader and compiler. */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
-import { callableMeta, callableTree, makeCallable, namedCallable, recordOf, rememberRecord, type NatlangCallable } from './callable.js';
-import type { Platform } from './platform.js';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { callableMeta, callableTree, makeCallable, namedCallable, recordOf, rememberRecord, type NatlangCallable } from '../runtime/callable.js';
+import type { Platform } from '../runtime/platform.js';
 import { nodePlatform } from './node.js';
-import { findApplicationContext, loadCallableFolder, loadNamedFunction, type ItemRecord, type SourceFiles } from './loader.js';
+import { findApplicationContext, loadCallableFolder, loadNamedFunction, type ItemRecord, type SourceFiles } from '../runtime/loader.js';
 
-/** Node source access; display paths are relative to `root`. */
-export function nodeSourceFiles(root = process.cwd()): SourceFiles {
-  const base = resolve(root);
-  return { join, dirname, basename, extname,
-    isFile: path => existsSync(path) && statSync(path).isFile(),
-    isDirectory: path => existsSync(path) && statSync(path).isDirectory(),
-    read: path => readFileSync(path, 'utf8'), list: readdirSync, readBytes: path => new Uint8Array(readFileSync(path)),
-    relative: path => relative(base, resolve(path)).split('\\').join('/'), root: base };
-}
+import { nodeSourceFiles } from '../runtime/node-source-files.js';
+export { nodeSourceFiles } from '../runtime/node-source-files.js';
 
 /**
  * Load a named `.nl` function (with its companion folder) as a callable.
@@ -96,11 +89,11 @@ export function applicationContextRecords(start: string, root?: string): { dir: 
 }
 
 /** A trace sink writing one JSONL file per natlang invocation into `dir`. */
-export function fileTraceSink(dir: string): import('./runtime.js').TraceSink {
+export function fileTraceSink(dir: string): import('../runtime/runtime.js').TraceSink {
   const fileOf = (callId: string) => join(dir, `${callId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 160)}.jsonl`);
   // Events already appended per running call: each call's file grows as it runs and is rewritten whole when it ends.
   const written = new Map<string, number>();
-  const sink = (trace: import('./runtime.js').InvocationTrace) => {
+  const sink = (trace: import('../runtime/runtime.js').InvocationTrace) => {
     mkdirSync(dir, { recursive: true });
     written.delete(trace.callId);
     writeFileSync(fileOf(trace.callId), trace.events.map(event => JSON.stringify(event)).join('\n') + '\n');

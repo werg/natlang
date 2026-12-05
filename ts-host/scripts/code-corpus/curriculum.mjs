@@ -110,7 +110,7 @@ let interrupted = false;
 const requestCheckpoint = signal => { if (interrupted) return; interrupted = true; process.stderr.write(`\n${signal}: checkpointing after the current replay case\n`); };
 
 async function runtimeFingerprint() {
-  const paths = ['dist/environment.js','dist/application-packages.js','dist/native/agent.js','dist/native/runtime.js',
+  const paths = ['dist/platform/node-environment.js','dist/application-packages.js','dist/native/agent.js','dist/native/runtime.js',
     'dist/native/types.js','dist/native/values.js','dist/native/prompt.js','dist/teacher/native-materializer.js'];
   const files = {};
   for (const path of paths) files[path] = hashText(await readFile(new URL(`../../${path}`, import.meta.url)));

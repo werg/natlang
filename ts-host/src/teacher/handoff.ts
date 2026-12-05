@@ -8,7 +8,7 @@
  * accept. Every pair is checked by replay under the current runtime (failsInPlace): the failed response, put back in
  * its place, sees what it saw and still fails.
  */
-import type { ModelTurn } from '../contracts.js';
+import type { ModelTurn } from '../protocol/model.js';
 import { executeProgram, programRow, type ProgramRecord, type TeacherRow } from './collector.js';
 import { trainingQualityReason, runtimeFailureReason, quarantineReason, retiredFamily } from './curriculum-policy.js';
 import { openingText } from '../runtime/conversation.js';

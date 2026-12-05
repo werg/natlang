@@ -6,7 +6,7 @@
  * before the `StepVerifierHead` score `V(h_t)`, and emits a `BranchWinRecord` whenever branch@N rescues a turn
  * that branch 0 (pass@1) would have failed — closing the self-play flywheel into OPSD, T2, and `ScopedExperienceKB`.
  */
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 
 export interface BranchCandidateEvaluation {
   index: number;

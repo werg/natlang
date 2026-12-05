@@ -1346,7 +1346,7 @@ function openCapture(store: CallStoreLike, task: Frame['task'], frame: Frame, ca
 
 /** The agent's delta observer for one call: each delta of turn `turn` as a `model_delta` live event of the call. */
 function liveDeltas(live: LiveSink, call: Omit<Extract<LiveEvent, { type: 'model_delta' }>, 'type' | 'turn' | 'delta'>):
-  (turn: number, delta: import('../contracts.js').ModelTurnDelta) => void {
+  (turn: number, delta: import('../protocol/model.js').ModelTurnDelta) => void {
   return (turn, delta) => live({ type: 'model_delta', ...call, turn, delta });
 }
 

@@ -1,6 +1,6 @@
 import {recordingEffectObserver} from './native/effects.js';
 import {registerTrace,releaseTrace,producerScopeForTrace} from './native/graph.js';
-import { TypeScriptEnvironment } from './environment.js';
+import { TypeScriptEnvironment } from './platform/node-environment.js';
 import { NativeRuntime as PlatformRuntime, runIdentity, type NativeOutcome, type NativeRuntimeOptions } from './native/runtime.js';
 import { CallCapture, definitionKey, interfaceHash, type CallStoreLike } from './calls/recorder.js';
 import type { DefinitionIdentity } from './native/call-records.js';
@@ -9,7 +9,7 @@ import type { LambdaNode, Value } from './native/values.js';
 import { toHost } from './runtime/kernel.js';
 import { kernelHooks } from './runtime/hooks.js';
 import { NatlangRuntime, NatlangTask, type NatlangRuntimeOptions } from './runtime/runtime.js';
-import { nodePlatform } from './runtime/node.js';
+import { nodePlatform } from './platform/node.js';
 import { runInFrame } from './runtime/context.js';
 
 export type NodeNativeRuntimeOptions = Partial<NativeRuntimeOptions> & Pick<NatlangRuntimeOptions,

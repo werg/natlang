@@ -4,7 +4,7 @@ import { fingerprint } from '../adaptation/identity.js';
 import { UsageGateway } from '../evaluation/usage.js';
 import type { BudgetLimits } from '../evaluation/types.js';
 import { decisionModelConfig, type DecisionModel, type ModelDriver } from '../runtime/runtime.js';
-import type { InvocationTrace } from '../runtime/node.js';
+import type { InvocationTrace } from '../platform/node.js';
 import { validateEpisode, evaluationTicket, type SkillEpisode, type EpisodeCase } from '../skills/episode.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { buildSkillAblations, summarizeSkillAblation } from '../skills/ablation.js';

@@ -1,5 +1,5 @@
 /** Exact host-observed native marker failure contract; model text cannot assert it. */
-import type { NativeProtocolFailure } from '../contracts.js';
+import type { NativeProtocolFailure } from '../protocol/model.js';
 import { canonical } from './canonical-data.js';
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): value is RecordValue => !!value && typeof value === 'object' && !Array.isArray(value);

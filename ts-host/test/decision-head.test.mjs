@@ -17,7 +17,7 @@ import {
   decisionPrompt,
   framedDecision,
   labelDecisionPrompt,
-} from '../dist/decision-frame.js';
+} from '../dist/native/decision-frame.js';
 
 const ROUTE_FN = [
   '---',

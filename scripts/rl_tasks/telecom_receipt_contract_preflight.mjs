@@ -98,7 +98,7 @@ async function collectFiles(dir, prefix = '') {
 }
 await collectFiles(packageRoot);
 const tsHostDist = resolve(process.env.NATLANG_TS_HOST_DIST ?? new URL('../../ts-host/dist', import.meta.url).pathname);
-const { nodePlatform } = await import(pathToFileURL(resolve(tsHostDist, 'runtime/node.js')).href);
+const { nodePlatform } = await import(pathToFileURL(resolve(tsHostDist, 'platform/node.js')).href);
 const { loadVirtualCallables } = await import(pathToFileURL(resolve(tsHostDist, 'runtime/virtual-project.js')).href);
 const { createNatlangRuntime } = await import(pathToFileURL(resolve(tsHostDist, 'runtime/runtime.js')).href);
 const mounted = loadVirtualCallables(packageFiles, '', '/project', nodePlatform());

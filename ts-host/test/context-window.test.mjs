@@ -40,3 +40,35 @@ test('without a reported window the budget is 16384', async () => {
     assert.equal(await defaultContextBudget(async () => ({})), 16384);
   } finally { await server.close(); }
 });
+
+test('small reported windows keep real prompt capacity instead of borrowing the unknown-window default', async () => {
+  for (const [window, budget] of [[1024, 512], [2048, 1024], [4096, 2048], [8192, 6144], [65536, 57344]]) {
+    const server = await serve({ '/v1/models': { data: [{ id: 'small', max_model_len: window }] } });
+    try {
+      assert.equal(await defaultContextBudget(openAICompatibleModelTurn({ endpoint: server.endpoint, model: 'small' })), budget);
+    } finally { await server.close(); }
+  }
+  for (const window of [undefined, 0, -1, Infinity, NaN, 2048.5, '2048'])
+    assert.equal(await defaultContextBudget({ contextWindow: async () => window }), 16384);
+});
+
+test('Pi catalog and explicit model overrides report their actual window without dispatching model work', async () => {
+  const { createPiModelBackend } = await import('../dist/model/pi-provider.js');
+  let dispatches = 0;
+  const models = {
+    getProvider: () => ({}),
+    getModel: () => ({ id: 'small', provider: 'fixture', api: 'openai-completions', contextWindow: 2048 }),
+    stream: () => { dispatches++; throw Error('metadata lookup must not infer'); },
+  };
+  const make = modelOptions => createPiModelBackend('fixture', 'small', {}, undefined, undefined, undefined,
+    modelOptions, 'native', undefined, models);
+  const catalog = make(undefined), override = make({ contextWindow: 8192 }), invalid = make({ contextWindow: 0 });
+  try {
+    assert.equal(await catalog.contextWindow(), 2048);
+    assert.equal(await defaultContextBudget(catalog), 1024);
+    assert.equal(await override.contextWindow(), 8192);
+    assert.equal(await defaultContextBudget(override), 6144);
+    assert.equal(await invalid.contextWindow(), undefined);
+    assert.equal(dispatches, 0);
+  } finally { catalog.close(); override.close(); invalid.close(); }
+});

@@ -210,7 +210,7 @@ export type DecisionScorer = ((request: DecisionRequest, signal?: AbortSignal) =
 /** Aggregate-only progress from a streaming provider turn. Contains no generated content. */
 export type ModelStreamProgress = { status: 'progress' | 'completed' | 'failed';
   /** Content-free actual failure identifiers; never provider payloads or credential data. */
-  error?:import('./native/operational-error.js').OperationalErrorMetadata;
+  error?:import('./operational-error.js').OperationalErrorMetadata;
   deltaEvents: number; deltaBytes: number; textDeltaEvents: number; textDeltaBytes: number;
   thinkingDeltaEvents: number; thinkingDeltaBytes: number; toolCallDeltaEvents: number;
   toolCallDeltaBytes: number; startedAt: string; observedAt: string; elapsedMs: number };

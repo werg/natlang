@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createNatlangRuntime, iterateOn } from '../dist/runtime/node.js';
+import { createNatlangRuntime, iterateOn } from '../dist/platform/node.js';
 import { IterationDivergedError, IterationLimitError, IterationStepError } from '../dist/runtime/iterate.js';
 import { Folder, APPLY_TO_FOLDER } from '../dist/native/scoped-fs.js';
 

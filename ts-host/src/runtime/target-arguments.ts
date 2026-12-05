@@ -16,7 +16,7 @@ import { coerce, Reject } from '../native/values.js';
 import { formatType, parseAliases, parseType, typeAliasName, TypeEnv, TypeSyntaxError, type Type } from '../native/types.js';
 import { expandType, type ExpandedType } from '../native/expand-type.js';
 import { readTypesFile } from './loader.js';
-import { nodeSourceFiles } from './node-files.js';
+import { nodeSourceFiles } from './node-source-files.js';
 
 export type TargetArgument = { name: string; type: string; description?: string; required?: boolean; default?: unknown;
   path?: 'file' | 'folder' };

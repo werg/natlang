@@ -3,12 +3,12 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fusionFacts, type FusionFacts } from './facts.js';
 import { observedFromStore } from './observed.js';
-import { machineStoreRoot, openMachineStore } from '../machine-store.js';
+import { machineStoreRoot, openMachineStore } from '../platform/machine-store.js';
 import { crispPlan, fusedEdges, type FusionPlan } from './plan.js';
 import { planFusionWith } from './planner.js';
 import { fusionReport, type FusionReport } from './report.js';
 import { readFusionCertificate, type FusionSettings } from './settings.js';
-import { nodeSourceFiles } from '../runtime/node-files.js';
+import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import type { NatlangRuntime } from '../runtime/runtime.js';
 import type { FusionOptions } from '../runtime/fusion.js';
 

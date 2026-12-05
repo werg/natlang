@@ -144,6 +144,12 @@ Both options also exist per task (`runtime.run(fn, { services, serviceDeclaratio
 
 ## Model transport
 
+When `contextTokens` is omitted, the runtime uses a driver's `contextWindow()` (the HTTP server's metadata or the
+Pi model catalog, including explicit model overrides). It reserves reply space without exceeding half of a small
+window; a reported 2,048-token window therefore yields a 1,024-token prompt budget, not the 16,384-token fallback.
+Use an explicit `contextTokens` setting when the service reports no reliable capacity. A context error still means
+the actual prompt and reply must fit: shorten the input, decompose the work, or configure the service's real limit.
+
 A driver receives `{ messages, tools, temperature, seed, max_tokens }` and returns ordered tool calls plus optional text and usage:
 
 ```ts

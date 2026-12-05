@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discoverLlamaRuntime, inspectLlamaServer, installManagedLlamaRuntime,
   isCompatibleLlamaVersion } from '../dist/model/index.js';
-import { LLAMA_RUNTIME_RELEASE } from '../dist/llama-runtime-release.js';
+import { LLAMA_RUNTIME_RELEASE } from '../dist/llama/runtime-release.js';
 
 // the pinned release's own build boundary (it moves with every `update_llama_runtime.mjs --fork`)
 const MINIMUM_BUILD = LLAMA_RUNTIME_RELEASE.compatible.minimumBuild;
@@ -84,8 +84,8 @@ test('CLI setup never downloads without consent in a noninteractive process', ()
 test('the in-page engine is the managed runtime fork commit compiled to WebAssembly', async () => {
   // scripts/update_llama_runtime.mjs --fork natlang-bNNNN vendors both from one release; a pin bump without the browser
   // build fails here, so the page never runs older server code than the CLI (docs/ENGINE_PARITY.md).
-  const { LLAMA_RUNTIME_RELEASE } = await import('../dist/llama-runtime-release.js');
-  const { LLAMA_FORK_SOURCE } = await import('../dist/llama-fork-source.js');
+  const { LLAMA_RUNTIME_RELEASE } = await import('../dist/llama/runtime-release.js');
+  const { LLAMA_FORK_SOURCE } = await import('../dist/llama/fork-source.js');
   const provenance = JSON.parse(readFileSync(new URL('../vendor/wllama/provenance.json', import.meta.url), 'utf8'));
   assert.equal(provenance.schema, 'natlang.wllama-vendor/2');
   assert.ok(LLAMA_FORK_SOURCE.commit.startsWith(LLAMA_RUNTIME_RELEASE.commit), 'source build and release pin one commit');

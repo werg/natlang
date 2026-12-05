@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CallStore } from '../calls/store.js';
 import { expandedRecord } from '../calls/expanded.js';
-import { machineStoreRoot, openMachineStore } from '../machine-store.js';
+import { machineStoreRoot, openMachineStore } from '../platform/machine-store.js';
 import { exportSpecializationCorpus } from '../calls/corpus.js';
 import { renderEvidence, renderHistory, study } from '../calls/specializer.js';
 import { enclosingProgram } from '../calls/feedback.js';

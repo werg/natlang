@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNatlangRuntime, decide, loadVirtualNatlang } from '../dist/index.js';
 import { DECISION_JOINT_OPTIONS, armForm, decisionDomain, domainMatch, domainValues, scoredJointly, stepCandidates } from '../dist/native/decision.js';
-import { decisionFieldsPrompt, framedDecision } from '../dist/decision-frame.js';
+import { decisionFieldsPrompt, framedDecision } from '../dist/native/decision-frame.js';
 import { batchScoreItem, promptLogprobRequest, scoresFromBatchResult } from '../dist/model/decision-scoring.js';
 import { explicitBatchScoreMany } from '../dist/model/scoring.js';
 import { parseType, TypeEnv } from '../dist/native/types.js';

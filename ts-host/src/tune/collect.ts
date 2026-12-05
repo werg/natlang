@@ -16,15 +16,15 @@ import { sealManifest, type WeightManifest } from '../adaptation/weights/manifes
 import { compileScopeTree, type ScopeOptions } from '../adaptation/weights/scopes.js';
 import { WeightBinding } from '../adaptation/weights/binding.js';
 import type { NativeModelIdentity } from '../native/neuralese-store.js';
-import type { DecisionRequest, DecisionScorer, ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { scoreRoot } from './reward.js';
 import { rootServices } from './services.js';
 import type { ModelDriver } from '../runtime/runtime.js';
 import type { Services } from '../runtime/runtime.js';
-import { createNatlangRuntime } from '../runtime/node.js';
+import { createNatlangRuntime } from '../platform/node.js';
 import { journaledServices, type World } from './world.js';
 import { currentFrame } from '../runtime/context.js';
-import { loadNatlang } from '../runtime/node-files.js';
+import { loadNatlang } from '../platform/node-files.js';
 import { canonicalJson } from '../package/archive.js';
 
 export type Partition = 'train' | 'development' | 'confirmation';

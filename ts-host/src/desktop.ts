@@ -1,6 +1,6 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import type { HostEvent } from './environment.js';
+import type { HostEvent } from './platform/node-environment.js';
 
 export type JobState = { id: string; status: 'running' | 'finished' | 'failed';
   exitCode: number | null; signal: string | null; stdout: string; stderr: string;

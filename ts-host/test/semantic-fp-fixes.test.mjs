@@ -267,7 +267,7 @@ test('an inline nl rebound with .in(context) keeps that context through .with(ca
 });
 
 test('the prompt is true: top-level helpers carry forward, including one that calls another helper of the same eval', async () => {
-  const { compileScopeSnippet } = await import('../dist/scope-compiler.js');
+  const { compileScopeSnippet } = await import('../dist/compiler/scope.js');
   const compiled = compileScopeSnippet('function f(x: number) { return x + 1; }\nconst g = (x: number) => f(x) * 2;\ng(1)');
   assert.equal(compiled.ok, true, JSON.stringify(compiled.diagnostics));
   assert.deepEqual(compiled.persistentHelpers?.map(helper => helper.name), ['f', 'g']);
@@ -275,7 +275,7 @@ test('the prompt is true: top-level helpers carry forward, including one that ca
 });
 
 test('a helper that depends on a value that cannot persist stays in its eval, and so does a helper calling it', async () => {
-  const { compileScopeSnippet } = await import('../dist/scope-compiler.js');
+  const { compileScopeSnippet } = await import('../dist/compiler/scope.js');
   const compiled = compileScopeSnippet('const reply = fetch("https://example.test/");\nconst step = () => reply;\n' +
     'function revise() { return step(); }\nconst plain = (n: number) => n + 1;\nrevise()', { allowNetwork: true });
   assert.equal(compiled.ok, true, JSON.stringify(compiled.diagnostics));

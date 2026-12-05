@@ -10,7 +10,7 @@ import { decodeTurnValue, encodeMessages, isNeuraleseRef, neuraleseRef, neurales
   sourceWithLiteralCalls, textToParts, writeLiterals } from '../dist/native/neuralese.js';
 import { analyzeEvalSnippet } from '../dist/compiler/eval-check.js';
 import { createVirtualProgram } from '../dist/compiler/host.js';
-import { compileScopeSnippet, SCOPE_RUNTIME_PRELUDE } from '../dist/scope-compiler.js';
+import { compileScopeSnippet, SCOPE_RUNTIME_PRELUDE } from '../dist/compiler/scope.js';
 import ts from 'typescript';
 import { compileModule } from '../dist/runtime/modules.js';
 import { arrayToStringNeuralese, concatNeuralese, joinNeuralese, mapNeuraleseReadout, readNeuraleseIfReference } from '../dist/runtime/lowered.js';
@@ -29,7 +29,7 @@ function scopeFunction(...parameters) {
   return new Function(...parameters, `${ownershipPrelude}\n${body}`);
 }
 import { NativeToolAgent } from '../dist/native/agent.js';
-import { createNatlangRuntime, iterateOn } from '../dist/runtime/node.js';
+import { createNatlangRuntime, iterateOn } from '../dist/platform/node.js';
 import { defineNatlang } from '../dist/runtime/callable.js';
 import { IterationLimitError } from '../dist/runtime/iterate.js';
 import { session as open } from './support/natlang.mjs';

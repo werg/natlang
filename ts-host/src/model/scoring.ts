@@ -3,7 +3,7 @@
  * routes decision readouts arriving together into one `scoreMany`, and the optional explicit-batch endpoint that
  * scores a prefix with K continuations in one request.
  */
-import type { DecisionRequest, DecisionScorer, DecisionScores } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
 import type { Scheduler } from './scheduler.js';
 import { fetchModel } from './chat-completion.js';
 import { batchScoreItem, scoresFromBatchResult } from './decision-scoring.js';

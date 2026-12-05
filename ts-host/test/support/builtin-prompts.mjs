@@ -6,7 +6,7 @@
  * keep their original prompt identities. The registry at the end tracks current
  * scope metadata and variants for soft substitution and program-header rendering.
  */
-import { createNatlangRuntime, defaultProgressJudge, iterateOn } from '../../dist/runtime/node.js';
+import { createNatlangRuntime, defaultProgressJudge, iterateOn } from '../../dist/platform/node.js';
 import { defineNatlang } from '../../dist/runtime/callable.js';
 import { promptPieces } from '../../dist/native/system-prompts.js';
 import { judge } from '../../dist/calls/judge.js';

@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {
   ownedTracingPlatform,createNatlangRuntime,currentFrame
-} from '../dist/runtime/node.js';
+} from '../dist/platform/node.js';
 import {moduleInstance} from '../dist/runtime/modules.js';
 import {parseModule,PATH_ONLY} from '../dist/runtime/loader.js';
-import {TypeScriptEnvironment} from '../dist/environment.js';
+import {TypeScriptEnvironment} from '../dist/platform/node-environment.js';
 
 test('opt-in owned evaluator platform replaces the per-call Node evaluator without implicit fallback',async()=>{
   const created=[];

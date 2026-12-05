@@ -1,12 +1,12 @@
 /** Fresh realm per target case. The evaluator capability is never installed here. */
 import { parentPort, workerData } from 'node:worker_threads';
 import { enterEpisodeCallStore } from '../runtime/episode-call-store.js';
-import * as runtime from '../runtime/node.js';
+import * as runtime from '../platform/node.js';
 import * as targetRuntime from './target-runtime.js';
 import ts from 'typescript';
 import { Folder,APPLY_TO_FOLDER } from '../native/scoped-fs.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
-import { compileVirtualProject } from '../runtime/node.js';
+import { compileVirtualProject } from '../platform/node.js';
 import { remoteDriver, type DriverCall } from '../runtime/driver.js';
 // A worker started inside a collector episode records to that episode's store (runtime/episode-call-store.ts).
 enterEpisodeCallStore(workerData.episodeCallStore);

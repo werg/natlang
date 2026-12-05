@@ -1,6 +1,6 @@
 import type { Candidate, ExecutorIdentity, InferencePolicy, ProgramDescriptor } from '../adaptation/types.js';
 import type { NatlangRuntime, InvocationTrace, ModelDriver, NatlangRuntimeOptions } from '../runtime/runtime.js';
-import type { ModelTurnRequest, ModelTurn } from '../contracts.js';
+import type { ModelTurnRequest, ModelTurn } from '../protocol/model.js';
 export type Split = 'train' | 'validation' | 'test';
 export type EvaluationCase<I = unknown, E = unknown> = { id: string; group: string; split: Split; input: I; expected?: E; slices?: readonly string[] };
 export type MetricResult = { quality: number; gates?: Record<string, boolean>; metrics?: Record<string, number>; feedback?: string;

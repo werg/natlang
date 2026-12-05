@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadNatlang, checkProject, loadNamedFunction, virtualSourceFiles } from '../dist/index.js';
-import { nodeSourceFiles } from '../dist/runtime/node-files.js';
+import { nodeSourceFiles } from '../dist/platform/node-files.js';
 
 const fn = (uses, body = 'x') => `---\nargs:\n  n: number\nreturns: number\n${uses ? `uses: [${uses}]\n` : ''}---\n${body}\n`;
 function layout(files) {

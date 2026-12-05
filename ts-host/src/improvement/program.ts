@@ -14,7 +14,7 @@ import { OperationJournal } from './operations.js';
 import { fingerprint } from '../adaptation/identity.js';
 import { Folder, FolderSnapshot } from '../native/scoped-fs.js';
 import { decisionModelConfig, type DecisionModel } from '../runtime/runtime.js';
-import { __natlang, createNatlangRuntime, type InvocationTrace, type ModelDriver } from '../runtime/node.js';
+import { __natlang, createNatlangRuntime, type InvocationTrace, type ModelDriver } from '../platform/node.js';
 import { loadVirtualCallables } from '../runtime/virtual-project.js';
 import { AUTHORED_IMPROVER } from './authored-source.js';
 import { SourceEvaluator, sourceFiles,SOURCE_EVALUATION_VERSION } from './host.js';

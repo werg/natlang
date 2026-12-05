@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readLearnedSettings } from '../dist/tune/learned.js';
-import { createNatlangRuntime } from '../dist/runtime/node.js';
+import { createNatlangRuntime } from '../dist/platform/node.js';
 import { decodeNativeState, MemoryNeuraleseStore } from '../dist/native/neuralese-store.js';
 import { nativeStateFixture } from './fixtures/native-state.mjs';
 import { nativeBridge } from '../../applications/learned-optimizer/native-bridge.mjs';

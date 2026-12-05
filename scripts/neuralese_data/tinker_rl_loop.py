@@ -64,6 +64,7 @@ from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
 from score_decision_teacher import (  # noqa: E402
     TINKER_FREE_MODEL,
     _encode_tinker_text,
+    _render_tinker_prompt_ids,
     load_tinker_api_key,
     load_tinker_renderer_and_tokenizer,
 )
@@ -699,64 +700,69 @@ class TinkerSamplingProxy:
             raise
 
     def _handle_natlang_score(self, episode_key: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        """Handle ``POST /v1/natlang/score`` (and ``/ep/<key>/v1/natlang/score``) cleanly.
+        """Score ordered continuations in the assistant answer channel.
 
-        By default (``score_decisions=False``), declines scoring with ``decision-unsupported`` without recording a
-        turn or setting ``truncated=True`` so ``ts-host`` falls back to real generation with full GSPO sampling
-        logprobs and recorded decision metadata. When ``score_decisions=True`` and the sampling client implements
-        ``compute_logprobs``, scores each item's continuations in exact option order and records the scored decision
-        turn cleanly (``truncated=False``, ``is_decision_score=True``).
+        Unsupported capability or malformed input is declined before dispatch.
+        Operational errors retain their completed work and never masquerade as
+        a capability decline. Prompt usage sums each physical forward pass.
         """
         items = list(body.get('items') or ())
-        if not self.score_decisions:
-            with self._lock:
-                self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + max(1, len(items))
-            return {
-                'results': [
-                    {'error': 'decision-unsupported: TinkerSamplingProxy answers decision readouts by generation'}
-                    for _ in items
-                ],
-            }
-
         client, _model_label = self.get_sampling_client()
         compute_fn = getattr(client, 'compute_logprobs', None)
-        if not callable(compute_fn):
+        if not self.score_decisions or not callable(compute_fn):
             with self._lock:
                 self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + max(1, len(items))
-            return {
-                'results': [
-                    {'error': 'decision-unsupported: sampling client has no compute_logprobs'}
-                    for _ in items
-                ],
-            }
+            return {'results': [
+                {'error': 'decision-unsupported: Tinker continuation scoring is not available',
+                 'prompt_tokens': 0, 'completion_tokens': 0, 'model_requests': 0}
+                for _ in items
+            ]}
 
         import tinker
         results: list[dict[str, Any]] = []
         for item in items:
-            if not isinstance(item, Mapping):
-                results.append({'error': 'decision-unsupported: invalid score item'})
-                continue
-            messages = list(item.get('messages') or ())
-            options = [str(opt) for opt in (item.get('continuations') or item.get('options') or ())]
-            if len(options) < 2:
-                results.append({'error': 'decision-unsupported: score item requires at least 2 continuations'})
-                continue
-            reasoning = item.get('reasoning') if isinstance(item.get('reasoning'), str) else None
-            open_reply = bool(item.get('open_reply'))
             try:
-                _mi_prompt, prompt_ids, _parser = render_oai_request_to_inkling(messages, None, self.renderer)
-                log_probs: list[float] = []
-                tok_counts: list[int] = []
-                for opt in options:
-                    prefix_text = f'<think>{reasoning}</think>{opt}' if reasoning is not None else opt
-                    opt_ids = [int(t) for t in _encode_tinker_text(self.tokenizer, prefix_text)]
-                    if not opt_ids:
-                        raise ValueError(f'Option tokenized to empty sequence: {opt!r}')
+                if not isinstance(item, Mapping):
+                    raise ValueError('invalid score item')
+                messages = list(item.get('messages') or ())
+                options = list(item.get('continuations') or item.get('options') or ())
+                if len(options) < 2 or not all(isinstance(opt, str) for opt in options):
+                    raise ValueError('score item requires at least 2 string continuations')
+                reasoning = item.get('reasoning')
+                if reasoning is not None and not isinstance(reasoning, str):
+                    raise ValueError('reasoning must be a fixed string')
+                open_reply = bool(item.get('open_reply'))
+                prompt_ids = _render_tinker_prompt_ids(
+                    [_normalize_message_for_renderer(message) for message in messages],
+                    self.tokenizer, renderer=self.renderer, reasoning=reasoning,
+                )
+                if len(prompt_ids) > self.max_prompt_tokens:
+                    raise ValueError(f'Prompt length {len(prompt_ids)} exceeds max_prompt_tokens {self.max_prompt_tokens}')
+                option_ids = [[int(token) for token in _encode_tinker_text(self.tokenizer, opt)] for opt in options]
+                if any(not ids for ids in option_ids):
+                    raise ValueError('an option tokenized to an empty sequence')
+                if any(len(prompt_ids) + len(ids) > DEFAULT_MAX_SEQ_LEN for ids in option_ids):
+                    raise ValueError('option plus prompt exceeds model context capacity')
+            except Exception as exc:
+                results.append({'error': f'decision-unsupported: invalid score input: {type(exc).__name__}: {exc}',
+                                'prompt_tokens': 0, 'completion_tokens': 0, 'model_requests': 0})
+                continue
+
+            log_probs: list[float] = []
+            tok_counts: list[int] = []
+            physical_prompt_tokens = 0
+            completed_requests = 0
+            attempted_requests = 0
+            try:
+                for opt_ids in option_ids:
                     full_ids = list(prompt_ids) + opt_ids
+                    attempted_requests += 1
                     fut = compute_fn(tinker.ModelInput.from_ints(full_ids), prompt_logprobs_last_n=len(opt_ids))
                     fut_getter = getattr(fut, 'future', None)
                     wait_target = fut_getter() if callable(fut_getter) else fut
                     lps = wait_target.result() if hasattr(wait_target, 'result') else wait_target
+                    physical_prompt_tokens += len(full_ids)
+                    completed_requests += 1
                     opt_lps = [float(x) for x in lps[-len(opt_ids):] if x is not None]
                     if len(opt_lps) != len(opt_ids) or any(not math.isfinite(x) for x in opt_lps):
                         raise ValueError('non-finite or incomplete logprobs from compute_logprobs')
@@ -765,8 +771,8 @@ class TinkerSamplingProxy:
                 max_lp = max(log_probs)
                 exps = [math.exp(lp - max_lp) for lp in log_probs]
                 z = sum(exps) or 1.0
-                probs = [e / z for e in exps]
-                chosen_idx = max(range(len(log_probs)), key=lambda i: log_probs[i])
+                probs = [value / z for value in exps]
+                chosen_idx = max(range(len(log_probs)), key=lambda index: log_probs[index])
                 chosen_opt = options[chosen_idx]
                 assistant_msg: dict[str, Any] = {'role': 'assistant', 'content': chosen_opt}
                 if reasoning is not None:
@@ -776,37 +782,23 @@ class TinkerSamplingProxy:
                 dec_meta = extract_decision_turn_metadata(
                     messages, None, assistant_msg, log_probs=log_probs, probabilities=probs, scored=True,
                 ) or {
-                    'kind': 'replies',
-                    'options': list(options),
-                    'option_order': list(range(len(options))),
-                    'chosen_option': chosen_opt,
-                    'chosen_index': int(chosen_idx),
-                    'log_probs': list(log_probs),
-                    'probabilities': list(probs),
-                    'scored': True,
+                    'kind': 'replies', 'options': list(options), 'option_order': list(range(len(options))),
+                    'chosen_option': chosen_opt, 'chosen_index': int(chosen_idx),
+                    'log_probs': list(log_probs), 'probabilities': list(probs), 'scored': True,
                 }
                 turn_rec = {
-                    'turn_index': turn_index,
-                    'actor_role': 'inkling',
-                    'invocation_role': inv_role,
-                    'is_decision_score': True,
-                    'prompt_ids': prompt_ids,
-                    'completion_ids': [],
-                    'sampling_logprobs': [],
-                    'prompt_tokens': len(prompt_ids),
-                    'completion_tokens': 0,
-                    'messages': messages,
-                    'tools': None,
-                    'assistant_message': assistant_msg,
-                    'truncated': False,
-                    'decision': dec_meta,
+                    'turn_index': turn_index, 'actor_role': 'inkling', 'invocation_role': inv_role,
+                    'is_decision_score': True, 'prompt_ids': prompt_ids, 'completion_ids': [],
+                    'sampling_logprobs': [], 'prompt_tokens': physical_prompt_tokens,
+                    'context_tokens': len(prompt_ids), 'model_requests': completed_requests,
+                    'completion_tokens': 0, 'messages': messages, 'tools': None,
+                    'assistant_message': assistant_msg, 'truncated': False, 'decision': dec_meta,
                 }
                 with self._lock:
                     self._captures.setdefault(episode_key, []).append(turn_rec)
                 res_entry: dict[str, Any] = {
-                    'log_probs': log_probs,
-                    'tokens': tok_counts,
-                    'prompt_tokens': len(prompt_ids),
+                    'log_probs': log_probs, 'tokens': tok_counts, 'prompt_tokens': physical_prompt_tokens,
+                    'context_tokens': len(prompt_ids), 'completion_tokens': 0, 'model_requests': completed_requests,
                 }
                 if open_reply:
                     res_entry['open_reply'] = True
@@ -814,7 +806,12 @@ class TinkerSamplingProxy:
                     res_entry['reasoning'] = True
                 results.append(res_entry)
             except Exception as exc:
-                results.append({'error': f'decision-unsupported: {type(exc).__name__}: {exc}'})
+                results.append({
+                    'error': f'decision-score-failed: {type(exc).__name__}: {exc}',
+                    'prompt_tokens': physical_prompt_tokens, 'context_tokens': len(prompt_ids),
+                    'completion_tokens': 0, 'model_requests': completed_requests,
+                    'attempted_requests': attempted_requests, 'usage_complete': False,
+                })
         return {'results': results}
 
     def _handle_chat_completion(self, episode_key: str, body: dict[str, Any]) -> dict[str, Any]:

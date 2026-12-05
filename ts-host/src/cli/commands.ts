@@ -1,5 +1,5 @@
 /** The implementations of the natlang commands main.ts dispatches to (help and argument parsing are in main.ts and args.ts). */
-import type { LocalModelRelease } from '../model-catalog.js';
+import type { LocalModelRelease } from '../llama/model-catalog.js';
 import { enclosingProgram } from '../calls/feedback.js';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -26,7 +26,7 @@ import { discoverLocalApplications, isApplicationManifest } from '../package/dis
 import { parseRefinementSettings, type RefinementSettings } from '../native/refinement-settings.js';
 import type { TargetContext, TargetExecutable, TargetMain } from '../package/target.js';
 import { argumentSignature, argumentUsage, readTargetArguments } from '../runtime/target-arguments.js';
-import { LLAMA_FORK_SOURCE } from '../llama-fork-source.js';
+import { LLAMA_FORK_SOURCE } from '../llama/fork-source.js';
 import { createResolvedModelSession, loadModelConfiguration, describeLlamaRuntime, discoverLlamaRuntime,
   installManagedLlamaRuntime, buildForkLlamaRuntime, LLAMA_RUNTIME_RELEASE, localModelPrerequisites, localSlotPlan, ensureStockModel,
   type LlamaRuntimeDiscovery, type LlamaServerInspection, type LoadedModelConfiguration,
@@ -40,9 +40,9 @@ import type { NatlangDiagnostic } from '../compiler/inline.js';
 import { closestName } from '../compiler/suggest.js';
 import { buildProject } from '../compiler/node-project.js';
 import { type LiveSink, type ModelDriver, type NatlangRuntime } from '../runtime/runtime.js';
-import { createNatlangRuntime, loadVirtualNatlang } from '../runtime/node.js';
-import type { ModelTurnRequest } from '../contracts.js';
-import { fileTraceSink, applicationContextRecords, loadCallables, loadNatlang } from '../runtime/node-files.js';
+import { createNatlangRuntime, loadVirtualNatlang } from '../platform/node.js';
+import type { ModelTurnRequest } from '../protocol/model.js';
+import { fileTraceSink, applicationContextRecords, loadCallables, loadNatlang } from '../platform/node-files.js';
 import { callableMeta } from '../runtime/callable.js';
 import { analyzeFusion, prepareFusion } from '../fusion/prepare.js';
 import { formatFusionReport } from '../fusion/report.js';
@@ -52,7 +52,7 @@ import { currentRelease } from '../adaptation/weights/release.js';
 import { invokeDefinition } from '../runtime/kernel.js';
 import { natlangRuntime, runtimeModel, selectModel, type ConfiguredNatlangRuntime } from '../configured-runtime.js';
 import { resolveFrame } from '../runtime/runtime.js';
-import '../runtime/node.js';
+import '../platform/node.js';
 import { acceptOptions, CliError, EXIT, NATLANG_CLI_VERSION, noTrailingArguments, numericOption, option, output, usageError,
   type Parsed } from './args.js';
 

@@ -1,7 +1,7 @@
 /**
  * The GEPA selection math, once. Two callers share it: the component-search engine (src/optimization) and the
  * program-improver application (applications/program-improver), which reaches it as the platform module `natlang:gepa`
- * (registered in runtime/node.ts, declared in compiler/project.ts). Callable folders may import only their siblings and
+ * (registered in platform/node.ts, declared in compiler/project.ts). Callable folders may import only their siblings and
  * packages (runtime/modules.ts), so the application cannot import this file; a platform module is the sound way to give
  * it the same functions rather than a copy.
  *

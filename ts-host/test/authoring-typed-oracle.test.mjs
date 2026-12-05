@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkAuthoring } from '../dist/teacher/authoring.js';
-import { createNatlangRuntime } from '../dist/runtime/node.js';
+import { createNatlangRuntime } from '../dist/platform/node.js';
 import { loadVirtualNatlang } from '../dist/runtime/virtual-project.js';
 
 const files = {'app.ts':'export async function judge(note:string):Promise<boolean> { const policy="A source-owned check"; return await nl.with<boolean>({policy})`Judge note against policy.`(note); }'};

@@ -1,7 +1,7 @@
 /** Explicit application adapter: generic collection has no knowledge of program improvement. */
 import {executeProgram,type ProgramRecord,type ExecuteOptions,type ProgramRun} from '../teacher/collector.js';
 import {Folder} from '../native/scoped-fs.js';
-import {createNatlangRuntime} from '../runtime/node.js';
+import {createNatlangRuntime} from '../platform/node.js';
 import {loadVirtualNatlang} from '../runtime/virtual-project.js';
 import {SourceEvaluator,sourceFiles} from './host.js';
 import {UsageGateway} from '../evaluation/usage.js';

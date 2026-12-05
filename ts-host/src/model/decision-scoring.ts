@@ -10,7 +10,7 @@
  *   - `open_reply` (a field-by-field step of a record decision) scores each reply as the start of the message: continued
  *     rather than closed on the chat-completions route, the item's `open_reply` on the batch endpoint, echoed back.
  */
-import type { DecisionRequest, DecisionScorer, DecisionScores } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
 
 type Json = Record<string, unknown>;
 

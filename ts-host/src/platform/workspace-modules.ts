@@ -2,8 +2,8 @@ import { createRequire, isBuiltin } from 'node:module';
 import ts from 'typescript';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import type { HostEvent } from './native/evaluator.js';
-import { packageNameFromSpecifier } from './package-specifier.js';
+import type { HostEvent } from '../native/evaluator.js';
+import { packageNameFromSpecifier } from '../package/specifier.js';
 
 export function findPackageWorkspace(start: string): string | undefined {
   let directory = resolve(start);

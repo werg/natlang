@@ -2,7 +2,7 @@ import {TOOLS_PROMPT} from '../native/prompt.js';
 /** Host effects and exact GEPA primitives for the authored component-search reducer.
  * Selection math derives from Ax; see vendor/ax-gepa/UPSTREAM.json. No host search loop. */
 import { Folder } from '../native/scoped-fs.js';
-import { createNatlangRuntime } from '../runtime/node.js';
+import { createNatlangRuntime } from '../platform/node.js';
 import { decisionModelConfig } from '../runtime/runtime.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
 import { EvidenceView } from '../improvement/evidence.js';

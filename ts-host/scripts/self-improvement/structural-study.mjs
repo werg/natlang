@@ -91,7 +91,7 @@ if(command==='probe'||command==='flat-probe'){
  try{
   if(command==='draft'){
    if(!protocol.observedTraining?.length)throw Error('Draft diagnostic requires pinned actual training observations.');
-   const helpers=compileVirtualProject({files:{'main.ts':AUTHORED_IMPROVER['improveStep/context.ts'].replace("'../types'","'./types'"),'types.ts':AUTHORED_IMPROVER['types.ts'],'transformations.ts':AUTHORED_IMPROVER['improveStep/transformations.ts']}},await runtimeImport('runtime/node.js'),{constrained:true,target:'node'});
+   const helpers=compileVirtualProject({files:{'main.ts':AUTHORED_IMPROVER['improveStep/context.ts'].replace("'../types'","'./types'"),'types.ts':AUTHORED_IMPROVER['types.ts'],'transformations.ts':AUTHORED_IMPROVER['improveStep/transformations.ts']}},await runtimeImport('platform/node.js'),{constrained:true,target:'node'});
    if(!helpers.ok)throw Error(JSON.stringify(helpers.diagnostics));
    const bookkeeping=helpers.require('main.ts');
    const authored=loadVirtualCallables(AUTHORED_IMPROVER).improveStep;

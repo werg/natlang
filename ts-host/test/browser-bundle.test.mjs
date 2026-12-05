@@ -24,7 +24,7 @@ test('the browser entry point bundles under the Node built-in policy and exports
   const entry = Object.values(result.metafile.outputs).find(output => output.entryPoint === 'src/browser/index.ts');
   for (const name of NEURALESE_NAMES) assert.ok(entry.exports.includes(name), `the browser entry point exports ${name}`);
   assert.ok(!entry.exports.includes('createLearning'), 'natlang:learning stays out of the browser API');
-  assert.ok(!Object.keys(result.metafile.inputs).some(path => /neuralese\/(learning|deltas|node-files)\.ts$/.test(path)),
+  assert.ok(!Object.keys(result.metafile.inputs).some(path => /(?:neuralese\/(learning|deltas)|neuralese-files)\.ts$/.test(path)),
     'Node-only Neuralese modules stay out of the browser graph');
 });
 

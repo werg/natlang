@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 const [runtime, ...dirs] = process.argv.slice(2);
 const { loadNamedFunction } = await import(runtime + '/dist/runtime/loader.js');
-const { nodeSourceFiles } = await import(runtime + '/dist/runtime/node-files.js');
+const { nodeSourceFiles } = await import(runtime + '/dist/platform/node-files.js');
 const { scoreRoot } = await import(runtime + '/dist/tune/reward.js');
 for (const dir of dirs) {
   const rows = JSON.parse(fs.readFileSync(path.join(dir, 'examples.json'), 'utf8'));

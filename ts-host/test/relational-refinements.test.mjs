@@ -153,7 +153,7 @@ function quotesRecord(root) {
   return loadRecord(join(root, 'quotes.nl'));
 }
 import { loadNamedFunction } from '../dist/runtime/loader.js';
-import { nodeSourceFiles } from '../dist/runtime/node-files.js';
+import { nodeSourceFiles } from '../dist/platform/node-files.js';
 function loadRecord(path) { return loadNamedFunction(path, nodeSourceFiles(join(path, '..'))); }
 
 test('ensures frontmatter is checked when the function loads', () => {

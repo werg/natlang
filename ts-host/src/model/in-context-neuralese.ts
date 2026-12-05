@@ -11,7 +11,7 @@
  * operator calls and captures, typed `Neuralese<T>` writes and reads) and records what collection records. It holds no
  * vectors and claims no token ids; the learner computes captured states from their documents.
  */
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { digest } from '../native/hash.js';
 import { MemoryNeuraleseStore, type NativeStateArtifact, type NeuraleseBlockMeta } from '../native/neuralese-store.js';
 import { isNativeStateId, nativeStateSentinel, runtimeTextToParts, type NeuraleseRuntimeOptions } from '../native/neuralese.js';

@@ -16,7 +16,7 @@ import * as gepa from '../dist/gepa/index.js';
 import { frontierParents, memberOf, meanBetter } from '../dist/optimization/strategies/gepa.js';
 import { AUTHORED_IMPROVER } from '../dist/improvement/authored-source.js';
 import { builtinModule } from '../dist/runtime/modules.js';
-import { nodePlatform } from '../dist/runtime/node.js';
+import { nodePlatform } from '../dist/platform/node.js';
 
 const populations = [
   { cases: ['a', 'b', 'c'], quality: { base: [0.2, 0.5, 0.1], x: [0.9, 0.1, 0.1], y: [0.9, 0.5, 0.0], z: [0.1, 0.1, 0.1] } },

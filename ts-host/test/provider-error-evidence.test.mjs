@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createPiModelBackend} from '../dist/model/pi-provider.js';
 import {collectBatch,nativeJobRunner} from '../dist/teacher/collector.js';
-import {providerFailureEvidence} from '../dist/native/operational-error.js';
+import {providerFailureEvidence} from '../dist/protocol/operational-error.js';
 
 test('standalone Pi progress preserves actual thrown causes and original error identity without payloads',async()=>{
  const failure=new TypeError('fetch failed',{cause:Object.assign(new Error('secret request'),{code:'EAI_AGAIN',syscall:'getaddrinfo'})});

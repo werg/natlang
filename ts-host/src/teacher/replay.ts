@@ -6,7 +6,7 @@ export { callMatcher, observed, scriptedDriver, REPLAY_END } from '../runtime/tr
  * (openings change wording with the runtime, and concurrent calls ask in no fixed order). A replay that goes wrong
  * anyway is caught by comparing what it shows.
  */
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { openingLength, openingText, text, type Message } from '../runtime/conversation.js';
 
 export type { Turn } from '../runtime/trajectory-replay.js';

@@ -10,8 +10,8 @@ import { cpus } from 'node:os';
 import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { LLAMA_RUNTIME_RELEASE } from '../llama-runtime-release.js';
-import { LLAMA_FORK_SOURCE } from '../llama-fork-source.js';
+import { LLAMA_RUNTIME_RELEASE } from './runtime-release.js';
+import { LLAMA_FORK_SOURCE } from './fork-source.js';
 import type { LlamaHost } from './host.js';
 
 export type LlamaRuntimeArtifact = { key: string; platform: NodeJS.Platform; arch: string;
@@ -25,8 +25,8 @@ export type LlamaServerInspection = { path: string; source: 'explicit' | 'manage
 export type LlamaRuntimeDiscovery = { selected: LlamaServerInspection | null;
   candidates: LlamaServerInspection[]; artifact: LlamaRuntimeArtifact | null; runtimeRoot: string };
 
-export { LLAMA_RUNTIME_RELEASE } from '../llama-runtime-release.js';
-export { LLAMA_FORK_SOURCE } from '../llama-fork-source.js';
+export { LLAMA_RUNTIME_RELEASE } from './runtime-release.js';
+export { LLAMA_FORK_SOURCE } from './fork-source.js';
 
 function semver(value: string): [number, number, number] | null {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(value);

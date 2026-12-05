@@ -2,7 +2,7 @@ import { episodeCallStoreRoot } from '../runtime/episode-call-store.js';
 import { Worker } from 'node:worker_threads';
 import type { AdaptationArtifact, ExecutorIdentity, ProgramDescriptor } from '../adaptation/types.js';
 import { decisionModelConfig, type ModelDriver, type ModelConfig, type NatlangRuntimeOptions } from '../runtime/runtime.js';
-import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import type { DriverCall } from '../runtime/driver.js';
 import type { EvaluationCase, EvaluationResult, FixtureEntryBinding } from './types.js';
 import { UsageGateway, type ModelRole } from './usage.js';

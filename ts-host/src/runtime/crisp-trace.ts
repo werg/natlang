@@ -2,7 +2,7 @@
 import {NativeTraceRecorder} from '../native/trace.js';
 import {executionOccurrence,occurrenceArgumentHash} from '../native/execution-occurrence.js';
 import {FILE_CONTEXT,invocationNodeId,producerScopeForTrace,registerTrace,releaseTrace,traceFor} from '../native/graph.js';
-import type {NativeExecutionOccurrence} from '../contracts.js';
+import type {NativeExecutionOccurrence} from '../protocol/model.js';
 import type {CallCapture} from '../calls/recorder.js';
 import type {Frame} from './context.js';
 /** Read only snapshots already taken by the recorder; never execute argument getters again. */

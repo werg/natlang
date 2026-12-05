@@ -1,5 +1,5 @@
 import { configureNodeModelConnections } from './node-connection-runtime.js';
-import {operationalErrorMetadata} from '../native/operational-error.js';
+import {operationalErrorMetadata} from '../protocol/operational-error.js';
 /** Optional provider backend. Natlang retains the conversation, tools, retries, and execution loop. */
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -8,7 +8,7 @@ import { builtinModels } from '@earendil-works/pi-ai/providers/all';
 import { cleanupSessionResources, defaultProviderAuthContext } from '@earendil-works/pi-ai';
 import type { Api, Context, Credential, CredentialStore, ModelsApiStreamOptions, ModelsSimpleStreamOptions } from '@earendil-works/pi-ai';
 import { defaultNatlangConfigDirectory } from '../package/store.js';
-import type { ModelStreamProgress, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../contracts.js';
+import type { ModelStreamProgress, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../protocol/model.js';
 import { piAssistantContent, piAssistantToTurn, piDeltaTranslator, piToolChoiceOptions, toPiContext,
   type PiAssistantMessage, type PiContentBlock } from './pi-translation.js';
 
@@ -234,6 +234,10 @@ export function createPiModelBackend(provider: string, modelId: string, environm
     return model;
   };
   return {
+    async contextWindow(): Promise<number | undefined> {
+      const window = (await selectModel()).contextWindow;
+      return typeof window === 'number' && Number.isSafeInteger(window) && window > 0 ? window : undefined;
+    },
     async prepare() {
       if (!injectedModels) await configureNodeModelConnections();
       if (!await models.getAuth(provider, { ...(apiKeyEnv && environment[apiKeyEnv] ? { apiKey: environment[apiKeyEnv] } : {}),

@@ -7,7 +7,7 @@
  *
  *   node scripts/build-playground-site.mjs --out SITE    writes SITE/play/ (the page) and SITE/dist/browser/ (the runtime)
  *
- * Needs `npm run build` (the browser bundle and dist/model-catalog.js).
+ * Needs `npm run build` (the browser bundle and dist/llama/model-catalog.js).
  */
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -35,7 +35,7 @@ cpSync(resolve(root, 'playground'), play, { recursive: true, filter: path => !pa
 // Hugging Face. natlang's own GGUF (ts-host/src/model-default.ts, the local page's default) is published as a GitHub
 // release asset, which browsers cannot fetch from another origin (no Access-Control-Allow-Origin on the release download
 // or its redirect target), so the public page keeps the stock model until that GGUF has a CORS-capable host.
-const { STOCK_MODELS } = await import(pathToFileURL(resolve(root, 'dist/model-catalog.js')).href);
+const { STOCK_MODELS } = await import(pathToFileURL(resolve(root, 'dist/llama/model-catalog.js')).href);
 const model = STOCK_MODELS.find(item => item.quant === 'Q4_K_M');
 mkdirSync(resolve(play, 'models/templates'), { recursive: true });
 cpSync(resolve(root, '../models/templates', model.template), resolve(play, 'models/templates', model.template));

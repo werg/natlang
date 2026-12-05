@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { MEMORY_CHECK, instrumentMemoryChecks, memoryGuard } from '../native/eval-memory.js';
-import { evalMemoryLimitMb, nodeHeap } from '../environment.js';
+import { evalMemoryLimitMb, nodeHeap } from '../platform/node-environment.js';
 
 export type FunctionEffectSpec = { schema: 'natlang.function-effect-oracle/1';
   /** The function's name in the program's codebase (a module with a default export). */

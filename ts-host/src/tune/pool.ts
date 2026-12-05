@@ -20,7 +20,7 @@ import type { WeightManifest } from '../adaptation/weights/manifest.js';
 import { WeightBinding } from '../adaptation/weights/binding.js';
 import { tuneDirectory } from '../adaptation/weights/release.js';
 import { GENERATION_GUIDANCE, GENERATION_GUIDANCE_AT_NL_DEPTH_LIMIT, TOOLS_PROMPT } from '../native/prompt.js';
-import { loadNatlang } from '../runtime/node-files.js';
+import { loadNatlang } from '../platform/node-files.js';
 import type { CollectedTurn, SplitExample } from './collect.js';
 import { sharedSourceHash, trainingScaffoldKey } from './keys.js';
 import { canonicalJson } from '../package/archive.js';

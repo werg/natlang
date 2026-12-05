@@ -1,4 +1,4 @@
-import type { DecisionRequest, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import type { ModelDriver } from '../runtime/runtime.js';
 import type { ManagedModelSession } from './local-server.js';
 

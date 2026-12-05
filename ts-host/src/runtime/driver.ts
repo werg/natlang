@@ -1,4 +1,4 @@
-import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import type { ModelDriver } from './runtime.js';
 
 /**

@@ -1,7 +1,7 @@
-import {providerFailureEvidence} from '../native/operational-error.js';
+import {providerFailureEvidence} from '../protocol/operational-error.js';
 import { buildJitCallContextQuery, resolveJitContextFlags } from '../runtime/jit.js';
 import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
-import { createEpisodeCallStore, episodeCallStoreShared } from '../machine-store.js';
+import { createEpisodeCallStore, episodeCallStoreShared } from '../platform/machine-store.js';
 import { episodeCallStoreRoot, runInEpisodeCallStore } from '../runtime/episode-call-store.js';
 import { checkRequiredActions } from './required-actions.js';
 import { checkRequiredServiceReceipt } from './service-receipt.js';
@@ -28,11 +28,11 @@ import { MemoryNeuraleseStore } from '../native/neuralese-store.js';
 import { openAICompatibleModelTurn } from '../model/openai-compatible.js';
 import { createManagedModelSession } from '../model/local-server.js';
 import { resolveModelChoice } from '../model/config.js';
-import { TypeScriptEnvironment } from '../environment.js';
+import { TypeScriptEnvironment } from '../platform/node-environment.js';
 import { NativeToolAgent } from '../native/agent.js';
 import type { GuidanceRun } from '../native/training-guidance.js';
 import { programGuidanceIdentity, type ProgramGuidance } from '../guidance/program.js';
-import { trainingGuidance } from '../runtime/node-guidance-writer.js';
+import { trainingGuidance } from '../node-guidance-writer.js';
 import type { PromptRendering } from '../native/system-prompts.js';
 import { SYSTEM_PROMPT } from '../native/prompt.js';
 import { NodeNativeRuntime } from '../node-runtime.js';
@@ -57,7 +57,7 @@ import { checkAuthoring, type AuthoringSpec } from './authoring.js';
 import { checkCodebase, type CodebaseCheckSpec } from './codebase-check.js';
 import { WorldBridge, type WorldSpec } from './world-bridge.js';
 import { ANSWER_COMPARISON_VERSION, type FilesOracle } from '../evaluation/oracles.js';
-import type { DecisionRequest, DecisionScorer, DecisionScores, ModelStreamProgress, ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores, ModelStreamProgress, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { activeRecorder } from '../native/model-recording.js';
 import { sampleOption, derivedSeed } from '../runtime/seeded-decision.js';
 import { closeProviderSession, ProviderActionCycleTimeoutError, ProviderRequestTimeoutError,
@@ -71,7 +71,7 @@ import { RefinementChecker, type RefinementFailure, type RefinementJudge } from 
 import { createTeacherTextNeuralese, TEACHER_TEXT_NEURALESE_PROMPT } from '../model/teacher-text-neuralese.js';
 import { createInContextNeuralese } from '../model/in-context-neuralese.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
-import { nodePlatform } from '../runtime/node.js';
+import { nodePlatform } from '../platform/node.js';
 import { currentFrame, type Frame } from '../runtime/context.js';
 
 export const TEACHER_BATCH_VERSION = 'natlang.teacher_batch.native/1';

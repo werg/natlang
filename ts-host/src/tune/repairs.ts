@@ -22,7 +22,7 @@ import { dirname } from 'node:path';
 import type { ProgramDescriptor } from '../adaptation/types.js';
 import type { WeightBinding } from '../adaptation/weights/binding.js';
 import type { WeightManifest } from '../adaptation/weights/manifest.js';
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import type { ModelDriver, Services } from '../runtime/runtime.js';
 import { openingText, type Message } from '../runtime/conversation.js';
 import { observed, scriptedDriver } from '../runtime/trajectory-replay.js';

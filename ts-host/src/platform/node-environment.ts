@@ -1,14 +1,14 @@
 import { getHeapStatistics, setFlagsFromString } from 'node:v8';
 import { createContext, runInContext, runInNewContext, runInThisContext, type Context } from 'node:vm';
 import { WorkspaceModules, findPackageWorkspace, packageDeclaration } from './workspace-modules.js';
-import { packageNameFromSpecifier } from './package-specifier.js';
-import { markRaces } from './runtime/context.js';
-import type { EnvironmentMode, HostEvent } from './native/evaluator.js';
-import { RealmEnvironment, globalBindingNames, type EvalImports, type Realm } from './native/realm.js';
-import { PRELUDE_BINDINGS } from './native/eval-compile.js';
-import { evalMemoryLimitMb, evalSyncLimitSeconds, type HeapProbe } from './native/eval-memory.js';
-export { EvalFailure } from './native/evaluator.js';
-export type { EnvironmentMode, EvalEnvironment, EvalRequest, EvalResult, HostEvent } from './native/evaluator.js';
+import { packageNameFromSpecifier } from '../package/specifier.js';
+import { markRaces } from '../runtime/context.js';
+import type { EnvironmentMode, HostEvent } from '../native/evaluator.js';
+import { RealmEnvironment, globalBindingNames, type EvalImports, type Realm } from '../native/realm.js';
+import { PRELUDE_BINDINGS } from '../native/eval-compile.js';
+import { evalMemoryLimitMb, evalSyncLimitSeconds, type HeapProbe } from '../native/eval-memory.js';
+export { EvalFailure } from '../native/evaluator.js';
+export type { EnvironmentMode, EvalEnvironment, EvalRequest, EvalResult, HostEvent } from '../native/evaluator.js';
 
 const ARGUMENTS_KEY = '__natlang_arguments';
 

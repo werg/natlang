@@ -10,14 +10,14 @@
  * checkpoint its active release was tuned on and serves that release, starts and stops natlang-owned model servers,
  * wires a profile's `escalate` chain into live invocation handoffs, and reports each on `log` in one line.
  */
-import type { LocalModelRelease } from './model-catalog.js';
+import type { LocalModelRelease } from './llama/model-catalog.js';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { ProgramDescriptor } from './adaptation/types.js';
 import { currentRelease } from './adaptation/weights/release.js';
 import { bindAdaptation } from './adaptation/compatibility.js';
 import type { AdaptationArtifact } from './adaptation/types.js';
-import type { DecisionRequest, ModelTurnOptions, ModelTurnRequest } from './contracts.js';
+import type { DecisionRequest, ModelTurnOptions, ModelTurnRequest } from './protocol/model.js';
 import { buildProject } from './compiler/node-project.js';
 import { executorIdentityForChoice, loadModelConfiguration, resolveModelChoice, type LoadedModelConfiguration,
   type ModelProfile, type ModelSelectionOverrides, type ResolvedModelChoice } from './model/config.js';
@@ -27,11 +27,11 @@ import { defaultNativePython, ensureNativeServer, findNativeCheckpoint, newerNat
   type NativeModelSettings } from './model/native-managed.js';
 import { defaultNatlangConfigDirectory } from './package/store.js';
 import type { InvocationTrace, ModelConfig, ModelDriver, NatlangRuntime, NatlangRuntimeOptions, TraceSink } from './runtime/runtime.js';
-import { createNatlangRuntime } from './runtime/node.js';
+import { createNatlangRuntime } from './platform/node.js';
 import { decisionModelConfig } from './runtime/runtime.js';
 import { llamaServesRelease, tunedServing, type TunedServing } from './tuned-serving.js';
 import type { CallStore } from './calls/store.js';
-import { machineStoreRoot, openMachineStore } from './machine-store.js';
+import { machineStoreRoot, openMachineStore } from './platform/machine-store.js';
 import { recordEscalation } from './calls/feedback.js';
 import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';

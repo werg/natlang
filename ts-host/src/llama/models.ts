@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from '../model-catalog.js';
+import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from './model-catalog.js';
 import { discoverLlamaRuntime } from './runtime.js';
 import { planServerSlots, type LocalServerSettings, type SlotPlan } from './slots.js';
 import type { LlamaHost } from './host.js';

@@ -1,10 +1,10 @@
 /** Node: the standard-library `.nz` file by path (the shared combinators take and return bytes, for browsers too). */
 import { readFileSync, writeFileSync } from 'node:fs';
-import type { NeuraleseStore } from '../native/neuralese-store.js';
-import * as shared from './combinators.js';
-import type { StandardLibrary } from './combinators.js';
-import type { Platform } from '../runtime/platform.js';
-import { nodePlatform } from '../runtime/node.js';
+import type { NeuraleseStore } from './native/neuralese-store.js';
+import * as shared from './neuralese/combinators.js';
+import type { StandardLibrary } from './neuralese/combinators.js';
+import type { Platform } from './runtime/platform.js';
+import { nodePlatform } from './platform/node.js';
 
 /** Read a standard-library `.nz` file from `source` (a path or its bytes), registering its blocks in `store`. */
 export async function loadStandardLibrary(source: string | Uint8Array, store?: NeuraleseStore): Promise<StandardLibrary> {

@@ -177,6 +177,7 @@ scores. Call the orchestration function normally; its result can combine several
 The decision endpoint in this example uses `POST /v1/systemone`, supported by CPU-capable decision checkpoints such
 as [LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) on a compatible upstream llama.cpp server. Set
 `contextTokens` to the service's actual configured capacity. This code does not install or start either service.
+The [practical setup guide](docs/GETTING_STARTED.md#2-choose-the-model-roles) includes a CPU server launch, connection checks, profiles and troubleshooting.
 A compatible scoring model can also use NatLang's native scoring API or prompt log-probabilities; see
 [decision-model configuration](NATIVE_PACKAGES.md#a-separate-decision-model). Probabilities and escalation thresholds
 need evaluation and calibration on independent examples for the intended workflow.
@@ -256,6 +257,7 @@ Passing saved cases establishes those results; it does not establish accuracy on
 
 | Guide or example | What it covers |
 |---|---|
+| [Getting started with your own models](docs/GETTING_STARTED.md) | Installation, CPU scorer, JS/TS embedding, profiles, services and troubleshooting |
 | [Running programs](docs/RUNNING_PROGRAMS.md) | Model roles, profiles, execution, traces and the dashboard |
 | [Packages and model configuration](NATIVE_PACKAGES.md) | Embedding APIs, providers, independent decision models and distribution |
 | [Language specification](spec/SPEC.md) | Functions, captures, callable folders, iteration, services and model tools |

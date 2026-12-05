@@ -6,7 +6,7 @@ import { modelConnectionAttemptTimeout } from './node-connection-policy.js';
  * aliases, assembling streamed deltas into one response, decoding tool calls, truncation, the malformed-call retry,
  * and token accounting.
  */
-import type { DecisionScorer, ModelContentPart, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { DecisionScorer, ModelContentPart, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import { nativeProtocolFailure } from '../native/native-protocol.js';
 import { runtimePartsToText, type RuntimeContentPart } from '../native/neuralese.js';
 import { SECOND_THINK_CLOSE, secondThinkClose, TOOL_MARKUP } from '../native/tool-markup.js';

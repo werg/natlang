@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {withSelectedCaptureAccessors} from '../dist/runtime/selected-captures.js';
 import {makeCallable} from '../dist/runtime/callable.js';
-import {createNatlangRuntime} from '../dist/runtime/node.js';
+import {createNatlangRuntime} from '../dist/platform/node.js';
 import {declareSelectedSurface} from '../dist/native/selected-surface.js';
 
 const plan={captures:[{name:'count',mutable:true,source:'local',type:{text:'number',natlang:'number'}}]};

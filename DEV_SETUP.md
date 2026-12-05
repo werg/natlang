@@ -232,7 +232,7 @@ The llama.cpp runtime follows the same static publication rule. Maintainers run
 `npm run runtime:update -- --version X.Y.Z` for a reviewed stable release. The
 publisher follows that release's official build pointer, requires GitHub SHA-256
 digests for every supported platform archive, and regenerates
-`ts-host/src/llama-runtime-release.ts`. Installed CLIs never consult a mutable
+`ts-host/src/llama/runtime-release.ts`. Installed CLIs never consult a mutable
 latest release.
 
 ## Installed applications and packages

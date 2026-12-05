@@ -1,7 +1,7 @@
 /** Deterministic authoring fixtures; these are runtime-verified cases, not teacher transcripts. */
 import {mkdir, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {createNatlangRuntime, iterateOn} from '../../dist/runtime/node.js';
+import {createNatlangRuntime, iterateOn} from '../../dist/platform/node.js';
 const output = process.argv[2];
 if (!output) throw Error('usage: build-measure-curriculum.mjs OUTPUT_DIR');
 const definitions = [

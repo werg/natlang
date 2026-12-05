@@ -8,7 +8,7 @@ import { invokeServiceMethod, resultCheckingService } from './effects.js';
  * (`refinement-unsatisfied`, `refinement-undecided`). The call sites (the agent's return path, the kernel's argument
  * and result checks, services) live elsewhere and only ask `RefinementChecker.check`.
  */
-import type { DecisionScorer } from '../contracts.js';
+import type { DecisionScorer } from '../protocol/model.js';
 import { graphNode, invocationNodeId } from './graph.js';
 import { activeRecorder } from './model-recording.js';
 import type { NativeTraceRecorder } from './trace.js';

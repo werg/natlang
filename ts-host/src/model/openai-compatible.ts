@@ -1,7 +1,7 @@
 /** Chat completions over HTTP: the shared adapter (chat-completion.ts) with the HTTP transport. */
 import { chatCompletionModelTurn, fetchModel, httpChatTransport, limitedTransport, openAIEndpointRoot, promptLogprobDecider, requestLimit, withoutClientControls, type ChatExchange, type HttpChatOptions,
   type RequestLimit } from './chat-completion.js';
-import type { ModelTurnRequest } from '../contracts.js';
+import type { ModelTurnRequest } from '../protocol/model.js';
 import type { Scheduler } from './scheduler.js';
 import { coalescingScorer, concurrentScoreMany, explicitBatchScoreMany } from './scoring.js';
 import { nativeStateSentinelIds, runtimeTextToParts } from '../native/neuralese.js';

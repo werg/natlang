@@ -196,8 +196,9 @@ export async function buildTarget(name, outdir) {
 
 /** Modules (paths relative to src) that must stay out of the core's bundle: Node-only by nature, not by import. */
 const CORE_EXCLUDED = [/^cli\//, /^dashboard\//, /^teacher\//, /^tune\//, /^llama\//, /^browser\//, /^calls\/(store|feedback)\.ts$/,
-  /^native\/folder-(python|shell)\.ts$/, /^model\/(local-server|llama-runtime|native-managed|shared-server)\.ts$/, /^runtime\/node\.ts$/,
-  /^environment\.ts$/, /^machine-store\.ts$/, /^node-runtime\.ts$/, /^index\.ts$/];
+  /^native\/folder-(python|shell)\.ts$/, /^model\/(local-server|llama-runtime|native-managed|shared-server)\.ts$/,
+  /^platform\/(node|node-files|node-environment|workspace-modules|machine-store)\.ts$/, /^node-guidance-writer\.ts$/,
+  /^neuralese-files\.ts$/, /^runtime\/node-source-files\.ts$/, /^node-runtime\.ts$/, /^index\.ts$/];
 
 /** What the core's bundle reaches that a workerd isolate cannot run: Node-only modules, Node built-ins beyond CORE_NODE_IMPORTS. */
 export async function coreGraphProblems() {

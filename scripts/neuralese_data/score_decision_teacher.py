@@ -540,11 +540,32 @@ def _render_tinker_prompt_ids(
     tokenizer: Any,
     *,
     renderer: Any | None = None,
+    reasoning: str | None = None,
 ) -> list[int]:
-    """Tokenize rendered chat messages for Tinker ``ModelInput.from_ints`` (ending inside assistant text channel)."""
+    """Render an assistant answer prefix; optional fixed reasoning is context, never a scored option."""
     if renderer is not None:
         from tml_renderers import chat as tr_chat, tinker as tr_tinker
 
+        if reasoning is not None:
+            # Let the renderer encode native reasoning/text channel boundaries. A
+            # sentinel is rendered offline then removed before any model request.
+            # Literal <think> tags inside text are not Inkling reasoning tokens.
+            sentinel = "NATLANG_ANSWER_BOUNDARY_6a2f9c81"
+            ml = tr_chat.MessageList.from_openai_chat_dicts(list(messages) + [{
+                'role': 'assistant', 'reasoning_content': reasoning, 'content': sentinel,
+            }])
+            examples = renderer.render_for_sft(ml)
+            if not examples:
+                raise ValueError('renderer produced no fixed-reasoning answer prefix')
+            mi, _weights = tr_tinker.training_example_to_tinker_model_input_and_weights(examples[-1])
+            ids = [int(t) for chunk in mi.chunks for t in chunk.tokens]
+            marker = _encode_tinker_text(tokenizer, sentinel)
+            for start in range(len(ids) - len(marker), -1, -1):
+                if ids[start:start + len(marker)] == marker:
+                    if not start or ids[start - 1] != int(tokenizer.encode_special('content_text')):
+                        raise ValueError('fixed-reasoning prefix does not end at the native answer channel')
+                    return ids[:start]
+            raise ValueError('renderer did not preserve the answer boundary sentinel')
         ml = tr_chat.MessageList.from_openai_chat_dicts(list(messages))
         spans, _parser = renderer.render_for_completion(ml)
         mi = tr_tinker.token_spans_to_tinker_model_input(spans)
@@ -557,9 +578,11 @@ def _render_tinker_prompt_ids(
                 txt_tok = int(tokenizer.encode_special('content_text'))
                 if len(prompt_ids) < 2 or prompt_ids[-2:] != [msg_tok, txt_tok]:
                     prompt_ids.extend([msg_tok, txt_tok])
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ValueError('cannot open the native assistant answer channel') from exc
         return prompt_ids
+    if reasoning is not None:
+        raise ValueError('fixed reasoning requires a native chat renderer')
     if hasattr(tokenizer, 'apply_chat_template'):
         try:
             rendered = tokenizer.apply_chat_template(

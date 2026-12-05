@@ -5,12 +5,12 @@ import {createNatlangSelectedEnvironment}
 import {encodeWitness,decodeWitness,analyzeSemanticProgram}
   from 'tracing-js-self/training';
 import {createNatlangRuntime,selectedSemanticPlatform}
-  from '../dist/runtime/node.js';
+  from '../dist/platform/node.js';
 import {moduleInstanceAsync}
   from '../dist/runtime/modules.js';
 import {parseModule,PATH_ONLY} from '../dist/runtime/loader.js';
 import {itemValue} from '../dist/runtime/callable.js';
-import {TypeScriptEnvironment} from '../dist/environment.js';
+import {TypeScriptEnvironment} from '../dist/platform/node-environment.js';
 import {session as nativeSession} from './support/natlang.mjs';
 import {parseType} from '../dist/native/types.js';
 import {selectedNativeSurface,selectedNativeIdentity} from '../dist/native/selected-surface.js';

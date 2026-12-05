@@ -2,7 +2,7 @@
  * Node-only atomic JSONL-backed durable JIT verified-support & delayed-outcome store.
  *
  * Kept out of portable `runtime/jit.ts` so `@natlang/core` (workerd) and `@natlang/browser` never pull `node:fs`.
- * Wired into `nodePlatform()` (`runtime/node.ts`) and configurable via `NATLANG_JIT_SUPPORT_STORE` or
+ * Wired into `nodePlatform()` (`platform/node.ts`) and configurable via `NATLANG_JIT_SUPPORT_STORE` or
  * `options.compiler.jit.supportStore` (opt-out: `NATLANG_JIT_SUPPORT_PERSIST=0`).
  */
 import {

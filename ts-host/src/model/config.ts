@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultNatlangConfigDirectory } from '../package/store.js';
-import { DEFAULT_LOCAL_MODEL, stockModel, type LocalModelRelease } from '../model-catalog.js';
+import { DEFAULT_LOCAL_MODEL, stockModel, type LocalModelRelease } from '../llama/model-catalog.js';
 import { fingerprint } from '../adaptation/identity.js';
-import { DECISION_REPLY_SETTINGS } from '../decision-frame.js';
+import { DECISION_REPLY_SETTINGS } from '../native/decision-frame.js';
 import type { ProgramModel } from '../package/manifest.js';
 import type { ModelConfig, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import type { LocalServerSettings } from '../llama/slots.js';
@@ -28,7 +28,7 @@ export type ModelProfile = {
    * value, `result-object` for an instruction model that was not, `auto` to read each readout without reasoning in the
    * form the model puts more probability on. A managed stock model's default is `result-object`, anything else's `auto`
    * (`NATLANG_DECISION_REPLY` overrides it). */
-  decisionReply?: import('../decision-frame.js').DecisionReplySetting;
+  decisionReply?: import('../native/decision-frame.js').DecisionReplySetting;
   /** Optional separately configured profile for finite decisions. */
   decisionModel?: string;
   /** Native discriminative decision endpoint on an externally managed server. */

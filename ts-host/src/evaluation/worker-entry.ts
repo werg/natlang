@@ -9,7 +9,7 @@ import { cloneData } from '../adaptation/identity.js';
 import { fixtureEntryFacade } from './fixture-entry.js';
 import { FixtureObservationStore } from './fixtures.js';
 import type { EvaluationSuite, EvaluationResult } from './types.js';
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { remoteDriver, type DriverCall } from '../runtime/driver.js';
 import { currentFrame } from '../runtime/context.js';
 import type { WorkerInput } from './worker.js';

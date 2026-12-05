@@ -1,6 +1,6 @@
 /** Explicit provider transport for teacher-only Neuralese values represented by exact text, never vectors. */
 import { digest, hexDigest } from '../native/hash.js';
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { MemoryNeuraleseStore, type NeuraleseBlockMeta } from '../native/neuralese-store.js';
 import type { NeuraleseRuntimeOptions } from '../native/neuralese.js';
 import { isNeuraleseRef, isTeacherTextNeuraleseId } from '../native/neuralese.js';

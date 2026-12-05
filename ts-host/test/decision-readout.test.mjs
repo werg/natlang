@@ -242,7 +242,7 @@ test('the readout offers no tools: its system turn is the decision prompt, not t
 });
 
 test('framedDecision asks for and scores {"result": VALUE} on a readout request and leaves every other request, and the bare-value frame, alone', async () => {
-  const { decisionPrompt, decisionReply, framedDecision } = await import('../dist/decision-frame.js');
+  const { decisionPrompt, decisionReply, framedDecision } = await import('../dist/native/decision-frame.js');
   const { decisionPrompt: nativePrompt } = await import('../dist/native/decision.js');
   const options = ['"knight"', '"knave"'];
   assert.equal(nativePrompt(options), decisionPrompt(options), 'the runtime asks for the bare value');
@@ -264,7 +264,7 @@ test('framedDecision asks for and scores {"result": VALUE} on a readout request 
 });
 
 test('auto reply form: a readout without reasoning is read in the form the model puts more probability on (B14 instant collapse)', async () => {
-  const { autoFramedScores, decisionPrompt } = await import('../dist/decision-frame.js');
+  const { autoFramedScores, decisionPrompt } = await import('../dist/native/decision-frame.js');
   const options = ['"billing"', '"spam"'];
   const request = { messages: [{ role: 'system', content: 's' }, { role: 'user', content: decisionPrompt(options) }], options };
   // A model that answers in an object after its empty think block (the B14 checkpoint): a bare value costs ~8 nats
@@ -300,7 +300,7 @@ test('auto reply form: a readout without reasoning is read in the form the model
     scores = await autoFramedScores(item, reply, probe.score);
     assert.equal(probe.seen.length, 1); assert.deepEqual(probe.seen[0].options, form); assert.equal(scores.reply_frame, undefined);
   }
-  const { decisionReplySetting } = await import('../dist/decision-frame.js');
+  const { decisionReplySetting } = await import('../dist/native/decision-frame.js');
   process.env.NATLANG_DECISION_REPLY = 'value';
   try { assert.equal(decisionReplySetting('auto'), 'value', 'NATLANG_DECISION_REPLY opts out'); }
   finally { delete process.env.NATLANG_DECISION_REPLY; }

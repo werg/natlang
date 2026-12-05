@@ -1,4 +1,4 @@
-import type { ModelTurn, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { trajectoryTurn } from './trajectory.js';
 import { openingLength, openingText, text, type Message } from './conversation.js';
 export type Place = { call: number; nth: number };

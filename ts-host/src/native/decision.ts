@@ -18,7 +18,7 @@
  * A decision requires an actual scoring model; unavailable scoring is an error.
  * A call opts in through frontmatter, or every finite-typed call does when the model config sets `decisionReadout: 'finite-returns'`.
  */
-import type { DecisionRequest, DecisionScorer, DecisionScores } from '../contracts.js';
+import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
 import type { Type, TypeEnv } from './types.js';
 import type { ModelBudget } from './model-budget.js';
 
@@ -207,7 +207,7 @@ export const DECISION_SYSTEM_PROMPT = 'You are running one call of a natural-lan
   "instructions yourself for this call's argument values, judging the visible inputs. Your reply is the function's " +
   'return value: one JSON value of the declared type, with nothing else.';
 
-export { decisionPrompt } from '../decision-frame.js';
+export { decisionPrompt } from './decision-frame.js';
 
 /** The driver's decision scorer (contracts.ts `DecisionRequest`), if it carries the optional capability. */
 /** Reasoning samples a `readout: decision` call draws by default: enough to estimate the reasoned answer

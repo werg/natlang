@@ -9,7 +9,7 @@ if (!input || typeof input !== 'object' || !input.files || !input.root || !input
   throw new Error('expected package files, root function, and collector controller declaration');
 const repoDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../ts-host/dist');
 const tsHostDist = input.runtime_dist ? resolve(input.runtime_dist) : repoDist;
-const { nodePlatform } = await import(pathToFileURL(resolve(tsHostDist, 'runtime/node.js')).href);
+const { nodePlatform } = await import(pathToFileURL(resolve(tsHostDist, 'platform/node.js')).href);
 const { loadVirtualNatlang } = await import(pathToFileURL(resolve(tsHostDist, 'runtime/virtual-project.js')).href);
 const mounted = loadVirtualNatlang(input.files, input.root, '/project', nodePlatform());
 const controller = input.controller;

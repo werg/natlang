@@ -7,7 +7,7 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { CallStore, CallSummary } from '../calls/store.js';
-import { machineStoreRoot, openMachineStore } from '../machine-store.js';
+import { machineStoreRoot, openMachineStore } from '../platform/machine-store.js';
 import { decisionDomain } from '../native/decision.js';
 import { parseAliases, parseTypeCached, TypeEnv } from '../native/types.js';
 import { nextOptimization, type FunctionProfile, type OptimizationRecommendation } from '../optimization/policies.js';

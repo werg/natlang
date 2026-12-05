@@ -6,7 +6,7 @@ import { parseNatlang, PATH_ONLY } from '../dist/runtime/loader.js';
 import { natlangDefinition } from '../dist/runtime/callable.js';
 import { prepareDefinitionNode } from '../dist/runtime/kernel.js';
 import { NatlangRuntime, NatlangTask } from '../dist/runtime/runtime.js';
-import { nodePlatform } from '../dist/runtime/node.js';
+import { nodePlatform } from '../dist/platform/node.js';
 import { interpreter, lambda, nl } from './support/natlang.mjs';
 
 const identity = checkpoint => ({ architecture: 'fixture-native', checkpoint_sha256: checkpoint.repeat(64),

@@ -2,7 +2,7 @@ import { activeNativeAdapters } from '../native/model-recording.js';
 import { perRequestLora } from './lora-scales.js';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from '../model-catalog.js';
+import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from '../llama/model-catalog.js';
 import { openAICompatibleModelTurn, serverContextWindow, type OpenAICompatibleOptions } from './openai-compatible.js';
 import { neuraleseServerModelTurn } from './neuralese-server.js';
 import { ensureNativeServer, stopNativeServer } from './native-managed.js';
@@ -10,17 +10,17 @@ import { schedulerForSettings } from './scheduler.js';
 import type { Scheduler } from './scheduler.js';
 import type { SlotPlan } from '../llama/slots.js';
 import type { WarmPrefix } from '../package/warm.js';
-import { autoFramedScores, decisionReplySetting } from '../decision-frame.js';
+import { autoFramedScores, decisionReplySetting } from '../native/decision-frame.js';
 import { scoreAll } from './decision-scoring.js';
 import { systemOneDecisionScorer } from './system-one.js';
-import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../contracts.js';
+import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../protocol/model.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from '../llama/runtime.js';
 import * as models from '../llama/models.js';
 import { createLlamaServer, supportsNativeStates as supportsStates } from '../llama/server.js';
 import { nodeLlamaHost } from '../llama/node.js';
 import { resolveModelChoice, storedApiKey, type ModelProfile, type ResolvedModelChoice } from './config.js';
 
-export { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel, type LocalModelRelease } from '../model-catalog.js';
+export { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel, type LocalModelRelease } from '../llama/model-catalog.js';
 export { runtimeLabel, warmTag } from '../llama/models.js';
 
 /**
@@ -230,7 +230,8 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       catch (error) { if (String((error as Error)?.message).startsWith('decision-unsupported')) unscored = (error as Error).message; throw error; }
     },
     contextWindow() {
-      if (choice.kind === 'pi-provider' || systemOne) return Promise.resolve(undefined);
+      if (choice.kind === 'pi-provider') return window ??= piBackend().then(backend => backend.contextWindow());
+      if (systemOne) return Promise.resolve(undefined);
       return window ??= start().then(options => driver(options).contextWindow(), () => undefined);
     },
     status() {

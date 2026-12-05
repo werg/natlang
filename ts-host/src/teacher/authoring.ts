@@ -8,9 +8,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import ts from 'typescript';
 import { withCallOf } from '../compiler/inline.js';
-import { createNatlangRuntime } from '../runtime/node.js';
+import { createNatlangRuntime } from '../platform/node.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
-import type { ModelTurn, ModelTurnOptions, ModelTurnRequest } from '../contracts.js';
+import type { ModelTurn, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
 import { openingText, type Message } from '../runtime/conversation.js';
 import { scriptedSuccess } from '../native/decision.js';
 

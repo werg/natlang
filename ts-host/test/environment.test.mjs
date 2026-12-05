@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createNatlangRuntime, loadNatlang, DesktopBindings } from '../dist/index.js';
-import { TypeScriptEnvironment } from '../dist/environment.js';
+import { TypeScriptEnvironment } from '../dist/platform/node-environment.js';
 import { scriptedModel } from './support/natlang.mjs';
 
 async function workspace(t, extra = {}) {
@@ -173,7 +173,7 @@ test('an eval whose data explodes fails alone with the memory teaching error; it
 
 test('memory checks keep eval semantics and line numbers; the bound is a setting', async () => {
   const { instrumentMemoryChecks } = await import('../dist/native/eval-memory.js');
-  const { evalMemoryLimitMb } = await import('../dist/environment.js');
+  const { evalMemoryLimitMb } = await import('../dist/platform/node-environment.js');
   const code = [
     'class Walker extends Array { constructor(n: number) { super(); for (let i = 0; i < n; i++) this.push(i); }',
     '  get total() { return this.reduce((a, b) => a + b, 0); } }',

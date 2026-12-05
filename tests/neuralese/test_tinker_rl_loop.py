@@ -1307,3 +1307,144 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
 
 
 
+
+
+@pytest.mark.parametrize('open_reply', [False, True])
+@pytest.mark.parametrize('reasoning', [None, '', 'This fixed reasoning belongs to context.'])
+def test_tinker_score_route_uses_native_answer_prefix_and_option_order(open_reply, reasoning):
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    tokenizer = renderer.tokenizer
+    messages = [{'role': 'user', 'content': 'Choose the suitable animal.'}]
+    options = ['"zebra"', '"cat"', '"other two"']
+    scores = [-0.7, -0.2, -1.2]
+    calls = []
+
+    class Sampler:
+        def sample(self, *args, **kwargs):
+            raise AssertionError('finite scoring must not generate an answer')
+
+        def compute_logprobs(self, model_input, prompt_logprobs_last_n):
+            ids = [int(token) for chunk in model_input.chunks for token in chunk.tokens]
+            index = len(calls)
+            calls.append((ids, prompt_logprobs_last_n))
+            return _FakeFuture([scores[index] / prompt_logprobs_last_n] * prompt_logprobs_last_n)
+
+    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, tokenizer, score_decisions=True)
+    port = proxy.start()
+    try:
+        item = {'messages': messages, 'continuations': options, 'open_reply': open_reply}
+        if reasoning is not None:
+            item['reasoning'] = reasoning
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/frame/v1/natlang/score',
+            data=json.dumps({'items': [item]}).encode(),
+            headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result = json.load(response)['results'][0]
+        assert result.get('error') is None, result
+        assert result['log_probs'] == pytest.approx(scores)
+        assert bool(result.get('open_reply')) is open_reply
+        assert bool(result.get('reasoning')) is (reasoning is not None)
+        assert len(calls) == len(options)
+        assert result['prompt_tokens'] == sum(len(ids) for ids, _ in calls)
+        assert result['model_requests'] == len(options)
+        assert result['context_tokens'] < result['prompt_tokens']
+        for index, option in enumerate(options):
+            # Independently compare the HTTP scorer input with a full native SFT
+            # rendering of that assistant response, excluding its closing marker.
+            assistant = {'role': 'assistant', 'content': option}
+            if reasoning is not None:
+                assistant['reasoning_content'] = reasoning
+            full = tr_chat.MessageList.from_openai_chat_dicts(messages + [assistant])
+            example = renderer.render_for_sft(full)[-1]
+            native, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(example)
+            native_ids = [int(token) for chunk in native.chunks for token in chunk.tokens]
+            option_ids = trl._encode_tinker_text(tokenizer, option)
+            answer_marker = int(tokenizer.encode_special('content_text'))
+            start = max(i for i, token in enumerate(native_ids) if token == answer_marker) + 1
+            expected = native_ids[:start + len(option_ids)]
+            assert calls[index][0] == expected
+            assert expected[-len(option_ids):] == option_ids
+            assert calls[index][1] == len(option_ids)
+            assert result['tokens'][index] == len(option_ids)
+        capture = proxy.pop_captures('frame')[0]
+        assert capture['decision']['options'] == options
+        assert capture['decision']['chosen_index'] == 1
+        assert capture['completion_ids'] == []
+        assert capture['prompt_ids'][-1] == int(tokenizer.encode_special('content_text'))
+    finally:
+        proxy.stop()
+
+
+def test_tinker_score_route_rejects_prompt_over_capacity_before_dispatch():
+    from tml_renderers.renderers import Inkling2
+    renderer = Inkling2()
+
+    class Sampler:
+        def compute_logprobs(self, *args, **kwargs):
+            raise AssertionError('oversized scoring prompt must not reach the model')
+
+    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer,
+                                   score_decisions=True, max_prompt_tokens=1)
+    result = proxy._handle_natlang_score('limit', {'items': [{
+        'messages': [{'role': 'user', 'content': 'Choose yes or no.'}],
+        'continuations': ['yes', 'no'],
+    }]})['results'][0]
+    assert 'exceeds max_prompt_tokens' in result['error']
+
+
+@pytest.mark.parametrize('failure', [RuntimeError('benchmark-case-request-budget-exhausted'),
+                                     TimeoutError('request timed out after dispatch')])
+def test_tinker_score_partial_failure_keeps_work_and_is_not_capability_decline(failure):
+    from tml_renderers.renderers import Inkling2
+    renderer = Inkling2()
+    completed = []
+
+    class Sampler:
+        def compute_logprobs(self, model_input, prompt_logprobs_last_n):
+            if completed:
+                raise failure
+            ids = [int(token) for chunk in model_input.chunks for token in chunk.tokens]
+            completed.append(ids)
+            return _FakeFuture([-0.25] * prompt_logprobs_last_n)
+
+    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer, score_decisions=True)
+    port = proxy.start()
+    try:
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/partial/v1/natlang/score',
+            data=json.dumps({'items': [{'messages': [{'role': 'user', 'content': 'Pick yes or no.'}],
+                                       'continuations': ['"yes"', '"no"'], 'open_reply': True}]}).encode(),
+            headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result = json.load(response)['results'][0]
+        assert result['error'].startswith('decision-score-failed:')
+        assert not result['error'].startswith('decision-unsupported')
+        assert result['model_requests'] == 1
+        assert result['attempted_requests'] == 2
+        assert result['prompt_tokens'] == len(completed[0])
+        assert result['usage_complete'] is False
+        assert 'log_probs' not in result
+        assert proxy.pop_captures('partial') == []
+    finally:
+        proxy.stop()
+
+
+def test_tinker_score_invalid_later_option_is_declined_before_any_model_work():
+    from tml_renderers.renderers import Inkling2
+    renderer = Inkling2()
+
+    class Sampler:
+        def compute_logprobs(self, *args, **kwargs):
+            raise AssertionError('all options must be validated before dispatch')
+
+    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer, score_decisions=True)
+    result = proxy._handle_natlang_score('invalid', {'items': [{
+        'messages': [{'role': 'user', 'content': 'Choose.'}], 'continuations': ['yes', ''],
+    }]})['results'][0]
+    assert result['error'].startswith('decision-unsupported')
+    assert result['prompt_tokens'] == 0
+    assert result['model_requests'] == 0

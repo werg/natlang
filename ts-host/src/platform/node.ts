@@ -1,16 +1,16 @@
 /** Node platform: AsyncLocalStorage context propagation, the vm evaluator, the machine's call store and module package loading. */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Worker } from 'node:worker_threads';
-import { TypeScriptEnvironment } from '../environment.js';
+import { TypeScriptEnvironment } from './node-environment.js';
 import { EvalFailure, type EvalEnvironment, type EnvironmentMode } from '../native/evaluator.js';
-import type { NatlangRuntimeOptions } from './runtime.js';
-import { platformDefaults } from '../platform-defaults.js';
-import { WorkspaceModules, findPackageWorkspace } from '../workspace-modules.js';
+import type { NatlangRuntimeOptions } from '../runtime/runtime.js';
+import { platformDefaults } from './defaults.js';
+import { WorkspaceModules, findPackageWorkspace } from './workspace-modules.js';
 import type { ReturnErrorText } from '../native/return-errors.js';
-import type { ContextStore, Frame } from './context.js';
-import type { Platform } from './platform.js';
-import { machineStoreRoot, openMachineStore } from '../machine-store.js';
-import { episodeCallStoreRoot } from './episode-call-store.js';
+import type { ContextStore, Frame } from '../runtime/context.js';
+import type { Platform } from '../runtime/platform.js';
+import { machineStoreRoot, openMachineStore } from './machine-store.js';
+import { episodeCallStoreRoot } from '../runtime/episode-call-store.js';
 import { learningModule } from '../neuralese/learning.js';
 import { neuraleseModule } from '../neuralese/combinators.js';
 import { runFolderPython as runPython, type PythonHost } from '../native/folder-python.js';
@@ -20,7 +20,7 @@ import type { Folder } from '../native/scoped-fs.js';
 import { gepaModule } from '../gepa/index.js';
 import { selectedServiceSurface } from '../native/effects.js';
 import { selectedNativeIdentity, selectedNativeSurface, selectedNativeCleanup } from '../native/selected-surface.js';
-import { resolveNodeJitSupportStore } from './jit-support-store-node.js';
+import { resolveNodeJitSupportStore } from '../runtime/jit-support-store-node.js';
 
 const storage = new AsyncLocalStorage<Frame | undefined>();
 const nodeContextStore: ContextStore = { current: () => storage.getStore(), run: (frame, fn) => storage.run(frame, fn) };
@@ -399,10 +399,10 @@ export function observedNativeTracingPlatform(
   return { ...base, environment: options => instantiate('fresh', options), moduleRealm: () => instantiate('retained') };
 }
 
-export * from './index.js';
+export * from '../runtime/index.js';
 export * from '../calls/index.js';
 export { CallStore } from '../calls/store.js';
-export { machineStoreRoot, openMachineStore } from '../machine-store.js';
+export { machineStoreRoot, openMachineStore } from './machine-store.js';
 export type { CallSummary, CallFilter, HotDefinition, AuditJob, FindingInput, FindingRow, SavingsRow } from '../calls/store.js';
 export * from '../calls/replay.js';
 export * from '../calls/judge.js';
@@ -415,4 +415,4 @@ export * from '../calls/corpus.js';
 export { tracesService, TRACES_DECLARATIONS } from '../calls/service.js';
 export type { TraceCall } from '../calls/service.js';
 export { loadNatlang, loadCallables, applicationContextRecords, nodeSourceFiles, fileTraceSink } from './node-files.js';
-export { FileDurableJitSupportStore, openFileDurableJitSupportStore, resolveNodeJitSupportStore } from './jit-support-store-node.js';
+export { FileDurableJitSupportStore, openFileDurableJitSupportStore, resolveNodeJitSupportStore } from '../runtime/jit-support-store-node.js';

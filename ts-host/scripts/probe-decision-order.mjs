@@ -12,7 +12,7 @@
  * natlang llama.cpp fork's (default: the shared server a running natlang session published). Reads only; starts nothing.
  */
 import { readFileSync } from 'node:fs';
-import { decisionPrompt, framedDecision } from '../dist/decision-frame.js';
+import { decisionPrompt, framedDecision } from '../dist/native/decision-frame.js';
 
 const args = process.argv.slice(2);
 const option = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };

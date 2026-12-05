@@ -24,7 +24,7 @@ import {
 } from '../dist/index.js';
 import { CALLS_VERSION } from '../dist/native/call-records.js';
 import { hexDigest } from '../dist/native/hash.js';
-import { compileScopeSnippet } from '../dist/scope-compiler.js';
+import { compileScopeSnippet } from '../dist/compiler/scope.js';
 import { literalText } from '../dist/native/pseudo-call.js';
 import { NL_DEPTH_LIMIT_SEARCH_BUILT_INS_LINE, schemaOf } from '../dist/native/agent.js';
 import { analyzeEvalSnippet } from '../dist/compiler/eval-check.js';

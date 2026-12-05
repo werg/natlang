@@ -18,6 +18,8 @@ const host = resolve(here, '../../');
 export async function archiveDecisionExecutionComponents({ outDir, adapterPath, additional = [] }) {
   const nativeDir = resolve(host, 'dist/native');
   const nativeNames = (await readdir(nativeDir)).filter(name => name.endsWith('.js')).sort();
+  const protocolDir = resolve(host, 'dist/protocol');
+  const protocolNames = (await readdir(protocolDir)).filter(name => name.endsWith('.js')).sort();
   const declared = [
     { path: adapterPath, role: 'adapter-entrypoint' },
     { path: resolve(here, 'execution-components.mjs'), role: 'shared-component-archiver' },
@@ -32,9 +34,10 @@ export async function archiveDecisionExecutionComponents({ outDir, adapterPath, 
     { path: resolve(host, 'dist/teacher/native-materializer.js'), role: 'native-materializer' },
     { path: resolve(host, 'dist/native/prompt.js'), role: 'native-prompt' },
     { path: resolve(host, 'dist/native/agent.js'), role: 'native-agent' },
-    { path: resolve(host, 'dist/scope-compiler.js'), role: 'scope-compiler' },
-    { path: resolve(host, 'dist/environment.js'), role: 'runtime-environment' },
+    { path: resolve(host, 'dist/compiler/scope.js'), role: 'scope-compiler' },
+    { path: resolve(host, 'dist/platform/node-environment.js'), role: 'runtime-environment' },
     ...nativeNames.map(name => ({ path: resolve(nativeDir, name), role: 'native-tool-or-runtime-module' })),
+    ...protocolNames.map(name => ({ path: resolve(protocolDir, name), role: 'shared-model-protocol-module' })),
     ...additional,
   ];
   const byPath = new Map();
@@ -65,7 +68,7 @@ export async function archiveDecisionExecutionComponents({ outDir, adapterPath, 
       size_bytes: bytes.length, sha256: sha(bytes), payload: `payload/${filename}`, payload_sha256: sha(await readFile(payloadPath)) });
   }
   const manifest = { schema: 'natlang.static-decision-execution-components/1',
-    archive_policy: 'explicit-resolved-paths-only; exact file bytes copied; no directory recursion except the runtime-native modules enumerated by collector tool-surface policy',
+    archive_policy: 'explicit-resolved-paths-only; exact file bytes copied; no directory recursion except the runtime-native and shared-model-protocol modules enumerated by collector tool-surface policy',
     coverage_note: 'Declared execution inputs are pinned; this is not a full transitive dependency closure and does not include the Node runtime, operating system, or package-manager environment.',
     components: manifestComponents };
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
