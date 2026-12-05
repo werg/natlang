@@ -636,9 +636,10 @@ def test_privileged_kb_row_builder_redaction_contrastive_and_held_exclusion(tmp_
     }
 
     # (a) Prompt-redaction moves secret_tool_doc out of messages and EXCLUSIVELY into kb_experience_text
-    red = prep.build_prompt_redaction_row(row_a)
+    red = prep.build_prompt_redaction_row({**row_a, 'experience_query': secret_tool_doc})
     assert red is not None
     assert red['source_kind'] == 'privileged_redaction'
+    assert 'validate_schema_v3' not in red['experience_query']
     assert 'validate_schema_v3' in red['kb_experience_text']
     assert 'retry_backoff_ms' in red['kb_experience_text']
     assert all('validate_schema_v3' not in str(m.get('content') or '') for m in red['messages'])

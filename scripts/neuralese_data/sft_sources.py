@@ -117,7 +117,7 @@ def exact_tokens(turn):
 
 def semantic_turn(turn, keep_exact):
     out = {k: turn.get(k) for k in ('messages', 'tools', 'target', 'invocation_id')}
-    for key in ('function', 'definition_id', 'parent_invocation', 'invocation_role', 'decision_reasoning', 'captures'):
+    for key in ('function', 'definition_id', 'parent_invocation', 'invocation_role', 'decision_reasoning', 'captures', 'experience_query'):
         if key in turn:
             out[key] = turn[key]
     out['completion_tokens'] = (turn.get('usage') or {}).get('completion_tokens')

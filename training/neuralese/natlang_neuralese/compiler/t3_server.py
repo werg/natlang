@@ -443,6 +443,7 @@ class CompiledSiteService:
         device: str = 'cuda',
         dtype: str | None = 'bfloat16',
         writer=None,
+        load_experience_writer: bool = True,
         scoped_kb=None,
         seed_kb=None,
         native_query_projector=None,
@@ -501,7 +502,7 @@ class CompiledSiteService:
         head.eval()
         # Reconstruct experience writer automatically from T2 checkpoint when not passed explicitly
         # (fixes live support_traces conditioning on serve_native_checkpoint.py & standalone T3 servers).
-        if writer is None and saved.get('writer') is not None:
+        if load_experience_writer and writer is None and saved.get('writer') is not None:
             w_backend = str(saved.get('writer_backend') or 'embed')
             if w_backend == 'embed':
                 from .live_kb_writer import LiveExperienceWriter, _engine_embedding_weight
@@ -1166,6 +1167,7 @@ def load_t3_kb_and_projector(
             key_dim=int(ckpt['key_dim']),
             hidden_dim=int(ckpt['hidden_dim']),
             tap_source=str(ckpt.get('tap_source', 'state')),
+            input_text=str(ckpt.get('input_text', 'header')),
             tap_names=tuple(ckpt.get('tap_names') or ()),
         ).to(device)
         nqp.load_state_dict(ckpt['state_dict'], strict=True)

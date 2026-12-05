@@ -176,6 +176,7 @@ export async function executeEvaluationFixture(record: ProgramRecord, driver: Mo
         quality: result.quality, outcome: result.outcome, fixture_entry: result.fixtureEntry, gates: result.gates, metrics: result.metrics, feedback: result.feedback,
         observation: result.observation, observations: result.observations, entry: spec.entry, root_role: spec.root_role },
       invocation_ledger: traces.map(trace => ({ invocation_id: trace.callId, parent_invocation_id: trace.parentCallId,
+        experience_query: trace.events.find(event => event.kind === 'call_retrieval_query')?.query_text,
         definition_id: trace.definitionId, name: trace.name, definition_source: sourceOf(trace) ?? null,
         completion_status: trace.outcome, completion_source: 'runtime_invocation_trace' })),
       execution_graph: events.filter(event => typeof event.node === 'string' && Array.isArray(event.inputs)),

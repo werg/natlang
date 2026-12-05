@@ -263,13 +263,17 @@ def site_rows(episode, turns, source, invocations=None, *, kinds=DEFAULT_KINDS, 
         decision = turn.get('decision_reasoning')
         if isinstance(decision, dict):
             decision = {k: v for k, v in decision.items() if not k.endswith('_ids')}
+        request_identity = [site_id, header_sha, input_sha]
+        if turn.get('experience_query'):
+            request_identity.append(turn['experience_query'])
         out.append({
-            'schema': SITE_SCHEMA, 'row_id': sha([site_id, header_sha, input_sha])[:32], 'site_id': site_id,
+            'schema': SITE_SCHEMA, 'row_id': sha(request_identity)[:32], 'site_id': site_id,
             'kind': kind, 'definition_id': definition, 'signature': signature,
             'check': {'returns': return_type(signature or ''), 'declarations': declarations(opening)},
             'labels': labels, 'role': 'root' if not parent else 'child',
             'parent_definition': functions.get(parent) if parent else None,
             'argument_binding_sha256': inv.get('argument_binding_sha256'),
+            **({'experience_query': turn['experience_query']} if turn.get('experience_query') else {}),
             'header_sha': header_sha, 'input_sha': input_sha, 'header_messages': n_header,
             'messages': messages, 'tools': turn.get('tools') or [], 'native_state': native_state(messages),
             **({'prompt_ids': exact['prompt_ids']} if exact and exact.get('prompt_ids') else {}),
@@ -778,6 +782,7 @@ def aggregate(args, sites, teachers, done, funnel, spend, stop_reason):
             'task_id': row['task_id'], 'family': row.get('family'), 'source_groups': row.get('source_groups'),
             'source': row.get('source'), 'messages': row['messages'], 'tools': row['tools'],
             'target': target, 'teacher_reasoning': turn.get('reasoning'), 'teacher_reasoning_weight': 0.0,
+            **({'experience_query': row['experience_query']} if row.get('experience_query') else {}),
             'teacher': teacher_gen.teacher_identity(teacher), 'basis': best['basis'], 'value': best['value'],
             'agreement': agreement, 'samples': len(samples), 'expected_samples': expected,
             'votes': dict(votes), 'type_check': type_check, 'verified': verified,

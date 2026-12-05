@@ -51,6 +51,8 @@ from pathlib import Path
 
 import torch
 
+from .call_query import experience_query_text
+
 RECEIPT_SCHEMA = 'natlang.compiler.t2-receipt/2'
 # /3 (2026-11-26): non-student target context masked, token-weighted rows, similarity-filled Live-KB positives with
 # distractor gradients. A learner state saved under another objective is not resumed (a head fit to /2 learned one
@@ -225,6 +227,7 @@ def _scan_group_rollouts(
                 'messages': turn['messages'], 'tools': turn.get('tools') or [],
                 'target': turn['target'], 'prompt_tokens': tokens,
                 **({'native_state_refs': state_refs, 'store_dir': resolved_store} if state_refs else {}),
+                'experience_query': experience_query_text(turn, header=header),
                 'experience_text': _experience_summary(header, turn['target']),
             })
             counts['kept_calls'] += 1
@@ -325,6 +328,7 @@ def prepare(args):
                 'task_id': task, 'family': r.get('family') or 'default', 'source_groups': r.get('source_groups') or [],
                 'policy': None, 'teacher': r.get('teacher'), 'messages': r['messages'], 'tools': r.get('tools') or [],
                 'target': r['target'], 'prompt_tokens': None,   # no sampled prompt ids: the graph length bounds it
+                'experience_query': experience_query_text(r, header=header),
                 'experience_text': _experience_summary(header, r['target']),
             })
             funnel['call_level_kept'] += 1
@@ -723,7 +727,7 @@ def mean_site_cosine(encoded_slots: dict) -> float | None:
 def _seed_kb_query_text(row: dict) -> str:
     """Query text for ``SeedKnowledgeBase`` with Natlang wrapper boilerplate stripped."""
     from .hkb_bridge import strip_seed_kb_query_boilerplate
-    raw = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    raw = experience_query_text(row)
     return strip_seed_kb_query_boilerplate(raw)
 
 
@@ -1314,8 +1318,8 @@ def _em_entry_drift_and_repro(
 
             # Precompute detached query blocks for each support/query peer so E-step computes differentiable w_kb(q, k_opt)
             with torch.no_grad():
-                sup_q_texts = [sr.get('experience_query') or sr.get('header') or sr.get('binding') or '' for sr in sup_rows]
-                qry_q_texts = [qr.get('experience_query') or qr.get('header') or qr.get('binding') or '' for qr in qry_rows]
+                sup_q_texts = [experience_query_text(sr) for sr in sup_rows]
+                qry_q_texts = [experience_query_text(qr) for qr in qry_rows]
                 sup_qs = [F.normalize(qb.detach().float().to(device), dim=-1) for qb in writer.encode_query_blocks(engine, sup_q_texts)]
                 qry_qs = [F.normalize(qb.detach().float().to(device), dim=-1) for qb in writer.encode_query_blocks(engine, qry_q_texts)]
 

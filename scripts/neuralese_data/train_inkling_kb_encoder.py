@@ -133,16 +133,12 @@ def format_kb_encoding_messages(
 
 def extract_consumer_query_text(row: Mapping[str, Any]) -> str:
     """Extract the consumer call's query text for live KB ``query_Q`` / writer target-key alignment."""
+    from natlang_neuralese.compiler.call_query import experience_query_text
     from natlang_neuralese.compiler.hkb_bridge import strip_seed_kb_query_boilerplate
 
-    for field in ('experience_query', 'query_text', 'consumer_query'):
-        val = str(row.get(field) or '').strip()
-        if val:
-            return val
-    header = str(row.get('header') or '').strip()
-    if header:
-        cleaned = strip_seed_kb_query_boilerplate(header).strip()
-        return cleaned or header
+    query = experience_query_text(row)
+    if query:
+        return query
     msgs = row.get('messages')
     if isinstance(msgs, Sequence):
         for m in msgs:

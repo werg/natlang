@@ -970,32 +970,29 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       jitHeaderHash = sha256Hex(instructions);
       jitModelIdentity = compilerOpts.jit.modelIdentity ?? compilerOpts.jit.policySha;
     }
+    const jitConfig = compilerOpts?.jit;
+    const { includeCallContext, includeSupportTraces } = resolveJitContextFlags(jitConfig ?? {});
+    const partialArgsJson = definition.partialBindings?.length ? JSON.stringify(definition.partialBindings) : undefined;
+    jitQueryText = includeCallContext ? buildJitCallContextQuery({
+      siteId: definition.id, name: definition.name, resolvedHeaderText: instructions,
+      args: jitLiveArgs, partialArgsJson, callChain: frame.chain, handoff,
+      recentError: jitContextStorePeek(task.runtime)?.getRecentError(definition.id),
+      maxChars: jitConfig?.maxQueryChars,
+    }) : partialArgsJson && !instructions.includes(partialArgsJson)
+      ? `${instructions}\n\nBound arguments: ${partialArgsJson}` : instructions;
+    // Keep the exact pre-call query on the invocation, including calls collected without a compiler.
+    runtime.trace.emit('call_retrieval_query', { call_id: callId, query_text: jitQueryText });
     let effectiveWeights = weights;
     if (!effectiveWeights && compilerOpts?.jit) {
       // Tier-1 JIT (plans/NATLANG_COMPILER.md §6): the compiled site serves as a tuned stack, its adapter and its
       // instruction state together, exactly as a static release binds them (both are read from the invocation frame:
       // `activeNativeAdapters`, `activeSoftStates` -> same-base-adapter-state).
       const jit = compilerOpts.jit;
-      const partialArgsJson = definition.partialBindings?.length ? JSON.stringify(definition.partialBindings) : undefined;
-      const { includeCallContext, includeSupportTraces } = resolveJitContextFlags(jit);
+      const queryText = includeCallContext ? jitQueryText : undefined;
       const siteContextStore = (includeCallContext || includeSupportTraces)
         ? jitContextStoreFor(task.runtime, jit.maxSupportTraces)
         : undefined;
       const durableStore = resolveDurableSupportStore(task.runtime);
-      const queryText = includeCallContext
-        ? buildJitCallContextQuery({
-          siteId: definition.id,
-          name: definition.name,
-          resolvedHeaderText: instructions,
-          args: jitLiveArgs,
-          partialArgsJson,
-          callChain: frame.chain,
-          handoff,
-          recentError: siteContextStore?.getRecentError(definition.id),
-          maxChars: jit.maxQueryChars,
-        })
-        : undefined;
-      jitQueryText = queryText ?? '';
       let durableSupportCount = 0;
       let supportTraces: readonly string[] | undefined;
       if (includeSupportTraces) {
@@ -1234,6 +1231,10 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (liveCall) task.live!({ type: 'call_end', ...liveCall, outcome, detail });
     task.record({ callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,
       name: definition.name, outcome, detail, adaptation: adaptationProvenance, events: runtime.trace.events as Record<string, unknown>[] });
+    if (!compilerOpts?.jit && resolveJitContextFlags({}).includeCallContext) {
+      if (outcome === 'done') jitContextStorePeek(task.runtime)?.clearError(definition.id);
+      else jitContextStoreFor(task.runtime).recordFailure(definition.id, detail || outcome);
+    }
     if (outcome !== 'done' && compilerOpts?.jit) {
       try {
         const jit = compilerOpts.jit;

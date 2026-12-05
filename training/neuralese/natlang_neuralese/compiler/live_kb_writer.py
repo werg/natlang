@@ -19,6 +19,8 @@ records were written by the same writer.
 from __future__ import annotations
 
 import torch
+
+from .call_query import experience_query_text
 from pathlib import Path
 
 from torch import nn
@@ -27,30 +29,22 @@ import torch.nn.functional as F
 from .compiled_site import sinusoidal_positional_encoding
 
 
-class LiveExperienceWriter(nn.Module):
-    """Encodes experience texts into ``(z_kb [B, Dv], k_kb [B, Dk])`` and call contexts into ``q [B, Dk]`` (FP32)."""
+class NativeLessonKeys(nn.Module):
+    """Two lightweight search heads on pooled, frozen policy token embeddings."""
 
     def __init__(
         self,
         embed_dim: int,
         *,
-        value_dim: int = 256,
         key_dim: int = 128,
         num_heads: int = 4,
         hidden_dim: int = 256,
-        variational: bool = True,
-        init_log_sigma: float = -1.4,
-        max_log_sigma: float = -0.5,
         use_positional_encoding: bool = True,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
-        self.value_dim = int(value_dim)
         self.key_dim = int(key_dim)
         self.hidden_dim = int(hidden_dim)
-        self.variational = bool(variational)
-        self.init_log_sigma = float(init_log_sigma)
-        self.max_log_sigma = float(max_log_sigma)
         self.use_positional_encoding = bool(use_positional_encoding)
 
         self.in_norm = nn.LayerNorm(self.embed_dim)
@@ -67,19 +61,6 @@ class LiveExperienceWriter(nn.Module):
         self.key_head = nn.Linear(self.hidden_dim, self.key_dim)
         self.query_head = nn.Linear(self.hidden_dim, self.key_dim)
 
-        self.value_norm = nn.LayerNorm(self.hidden_dim)
-        self.value_head = nn.Sequential(
-            nn.Linear(self.hidden_dim, self.hidden_dim),
-            nn.SiLU(),
-            nn.Linear(self.hidden_dim, self.value_dim),
-        )
-        nn.init.normal_(self.value_head[-1].weight, std=0.02)
-        nn.init.zeros_(self.value_head[-1].bias)
-        self.log_sigma_head: nn.Module | None = None
-        if self.variational:
-            self.log_sigma_head = nn.Linear(self.hidden_dim, self.value_dim)
-            nn.init.zeros_(self.log_sigma_head.weight)
-            nn.init.constant_(self.log_sigma_head.bias, self.init_log_sigma)
         self.float()
 
     def _encode_trunk(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -97,6 +78,74 @@ class LiveExperienceWriter(nn.Module):
         h = (q + pooled).squeeze(1)
         h = h + self.ffn(self.ffn_norm(h))
         return h
+
+    def encode_query_embeds(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Return normalized lookup query ``q [B, Dk]``."""
+        h = self._encode_trunk(token_embeds, mask=mask)
+        return F.normalize(self.query_head(h), dim=-1)
+
+    def embed_texts(self, engine, texts: list[str], *, max_tokens: int = 128):
+        """Tokenize and look up frozen engine token embeddings (no grad through base embeddings)."""
+        device = self.pool_query.device
+        emb_weight = _engine_embedding_weight(engine)
+        tok_lists = [_tokenize_text(engine, t, max_tokens=max_tokens) for t in texts]
+        max_len = max(1, max(len(ids) for ids in tok_lists))
+        ids = torch.zeros((len(texts), max_len), dtype=torch.long, device=emb_weight.device)
+        mask = torch.zeros((len(texts), max_len), dtype=torch.bool, device=device)
+        vocab = emb_weight.shape[0]
+        for row_idx, seq in enumerate(tok_lists):
+            clamped = [min(max(0, int(t)), vocab - 1) for t in seq]
+            ids[row_idx, :len(clamped)] = torch.tensor(clamped, dtype=torch.long, device=emb_weight.device)
+            mask[row_idx, :len(clamped)] = True
+        with torch.no_grad():
+            embeds = F.embedding(ids, emb_weight).detach().to(device=device, dtype=torch.float32)
+        return embeds, mask
+
+    def encode_query_texts(self, engine, texts: list[str], *, max_tokens: int = 512) -> torch.Tensor:
+        embeds, mask = self.embed_texts(engine, texts, max_tokens=max_tokens)
+        return self.encode_query_embeds(embeds, mask=mask)
+
+    def encode_record_texts(self, engine, texts: list[str], *, max_tokens: int = 512) -> torch.Tensor:
+        embeds, mask = self.embed_texts(engine, texts, max_tokens=max_tokens)
+        return F.normalize(self.key_head(self._encode_trunk(embeds, mask=mask)), dim=-1)
+
+
+class LiveExperienceWriter(NativeLessonKeys):
+    """Encodes experience texts into ``(z_kb [B, Dv], k_kb [B, Dk])`` and call contexts into ``q [B, Dk]`` (FP32)."""
+
+    def __init__(
+        self,
+        embed_dim: int,
+        *,
+        value_dim: int = 256,
+        key_dim: int = 128,
+        num_heads: int = 4,
+        hidden_dim: int = 256,
+        variational: bool = True,
+        init_log_sigma: float = -1.4,
+        max_log_sigma: float = -0.5,
+        use_positional_encoding: bool = True,
+    ):
+        super().__init__(embed_dim, key_dim=key_dim, num_heads=num_heads, hidden_dim=hidden_dim,
+                         use_positional_encoding=use_positional_encoding)
+        self.value_dim = int(value_dim)
+        self.variational = bool(variational)
+        self.init_log_sigma = float(init_log_sigma)
+        self.max_log_sigma = float(max_log_sigma)
+        self.value_norm = nn.LayerNorm(self.hidden_dim)
+        self.value_head = nn.Sequential(
+            nn.Linear(self.hidden_dim, self.hidden_dim),
+            nn.SiLU(),
+            nn.Linear(self.hidden_dim, self.value_dim),
+        )
+        nn.init.normal_(self.value_head[-1].weight, std=0.02)
+        nn.init.zeros_(self.value_head[-1].bias)
+        self.log_sigma_head: nn.Module | None = None
+        if self.variational:
+            self.log_sigma_head = nn.Linear(self.hidden_dim, self.value_dim)
+            nn.init.zeros_(self.log_sigma_head.weight)
+            nn.init.constant_(self.log_sigma_head.bias, self.init_log_sigma)
+        self.float()
 
     def encode_experience_embeds(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None):
         """Return ``(z_kb [B, Dv], k_kb [B, Dk] L2-normalized)``."""
@@ -129,35 +178,12 @@ class LiveExperienceWriter(nn.Module):
         mu, log_sigma, k = self.encode_experience_distribution(engine, texts, max_tokens=max_tokens)
         return [(k[i:i + 1], mu[i:i + 1], log_sigma[i:i + 1]) for i in range(len(texts))]
 
-    def encode_query_embeds(self, token_embeds: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        """Return normalized lookup query ``q [B, Dk]``."""
-        h = self._encode_trunk(token_embeds, mask=mask)
-        return F.normalize(self.query_head(h), dim=-1)
-
-    def embed_texts(self, engine, texts: list[str], *, max_tokens: int = 128):
-        """Tokenize and look up frozen engine token embeddings (no grad through base embeddings)."""
-        device = self.pool_query.device
-        emb_weight = _engine_embedding_weight(engine)
-        tok_lists = [_tokenize_text(engine, t, max_tokens=max_tokens) for t in texts]
-        max_len = max(1, max(len(ids) for ids in tok_lists))
-        ids = torch.zeros((len(texts), max_len), dtype=torch.long, device=emb_weight.device)
-        mask = torch.zeros((len(texts), max_len), dtype=torch.bool, device=device)
-        vocab = emb_weight.shape[0]
-        for row_idx, seq in enumerate(tok_lists):
-            clamped = [min(max(0, int(t)), vocab - 1) for t in seq]
-            ids[row_idx, :len(clamped)] = torch.tensor(clamped, dtype=torch.long, device=emb_weight.device)
-            mask[row_idx, :len(clamped)] = True
-        with torch.no_grad():
-            embeds = F.embedding(ids, emb_weight).detach().to(device=device, dtype=torch.float32)
-        return embeds, mask
-
     def encode_experience_texts(self, engine, texts: list[str], *, max_tokens: int = 128):
         embeds, mask = self.embed_texts(engine, texts, max_tokens=max_tokens)
         return self.encode_experience_embeds(embeds, mask=mask)
 
     def encode_query_texts(self, engine, texts: list[str], *, max_tokens: int = 128) -> torch.Tensor:
-        embeds, mask = self.embed_texts(engine, texts, max_tokens=max_tokens)
-        return self.encode_query_embeds(embeds, mask=mask)
+        return super().encode_query_texts(engine, texts, max_tokens=max_tokens)
 
     def encode_experience_blocks(self, engine, texts: list[str], *, max_tokens: int = 128, max_slots: int = 8):
         """Multi-block interface parity with ``PplxWarmstartWriter`` (returns list of ``(keys [M, Dk], vals [M, Dv])``)."""
@@ -574,7 +600,7 @@ def build_live_kb_slots(
     device = writer.pool_query.device
     eff_sim_temp = float(temperature) if kb_sim_temp is None else float(kb_sim_temp)
     eff_min_fallback_sim = float(sim_threshold) if min_fallback_sim is None else float(min_fallback_sim)
-    query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    query_text = experience_query_text(row)
     q_blocks = writer.encode_query_blocks(engine, [query_text])[0]  # [M_q, Dk]
     usable = [p for p in peer_pool if p.get('experience_text') and not _shares_closure(p, row)]
     related = [p for p in usable if related_peer(p, row)]
@@ -658,7 +684,7 @@ def build_live_kb_slots_variational(
     eff_sim_temp = float(temperature) if kb_sim_temp is None else float(kb_sim_temp)
     eff_min_fallback_sim = float(sim_threshold) if min_fallback_sim is None else float(min_fallback_sim)
     eff_max_ls = float(getattr(writer, 'max_log_sigma', -0.5)) if max_log_sigma is None else float(max_log_sigma)
-    query_text = row.get('experience_query') or row.get('header') or row.get('binding') or ''
+    query_text = experience_query_text(row)
     q_blocks = writer.encode_query_blocks(engine, [query_text])[0]  # [M_q, Dk]
     usable = [p for p in peer_pool if p.get('experience_text') and not _shares_closure(p, row)]
     related = [p for p in usable if related_peer(p, row)]

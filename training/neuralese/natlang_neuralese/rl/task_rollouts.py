@@ -420,6 +420,7 @@ def rollout_turns(result: dict[str, Any] | None) -> list[dict[str, Any]]:
         turns.append({"messages": copy.deepcopy(step["context"]),
                       "tools": copy.deepcopy(step.get("tools_offered") or None), "target": target,
                       "invocation_id": step.get("invocation_id"),
+                      **({'experience_query': invocation['experience_query']} if invocation.get('experience_query') else {}),
                       'function': invocation.get('name') or 'unknown',
                       'definition_id': invocation.get('definition_id'),
                       'parent_invocation': invocation.get('parent_invocation_id'), 'invocation_role': role,
@@ -764,8 +765,13 @@ def _budget_terminated_prefix(entry: dict[str, Any], task: dict[str, Any], finis
                         event.get("kind") == "invocation" and edge.get("port") == "caller"):
                     return None
         graph = child_events + root_calls
-    trajectory = {"trajectory": frames}
-    turns = rollout_turns(trajectory)
+    invocation_queries = [
+        {'invocation_id': row['invocation_id'], 'experience_query': row['event']['query_text']}
+        for row in trace_rows if isinstance(row.get('event'), dict)
+        and row['event'].get('kind') == 'call_retrieval_query'
+        and isinstance(row['event'].get('query_text'), str)
+    ]
+    turns = rollout_turns({'trajectory': frames, 'outcome': {'invocation_ledger': invocation_queries}})
     if not turns:
         return None
     try:

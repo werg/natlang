@@ -1,4 +1,5 @@
 import {providerFailureEvidence} from '../model/operational-error.js';
+import { buildJitCallContextQuery, resolveJitContextFlags } from '../runtime/jit.js';
 import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import { createEpisodeCallStore, episodeCallStoreShared } from '../machine-store.js';
 import { episodeCallStoreRoot, runInEpisodeCallStore } from '../runtime/episode-call-store.js';
@@ -1729,7 +1730,9 @@ function itemResultInvocationLedger(runtime: NodeNativeRuntime, bindingSpec?: It
         { inputArguments: inputNames, maxBytes: 1_048_576 })?.filter(capture => capture.capture_kind === 'invocation_input'); }
       catch { /* Missing durable capture is an unverified hold, not invented provenance. */ }
     }
-    return [{ invocation_id: manifest.run_id, parent_invocation_id: manifest.parent_call_id ?? null,
+    const query = events.find(event => event.kind === 'call_retrieval_query');
+    return [{ ...(typeof query?.query_text === 'string' ? { experience_query: query.query_text } : {}),
+      invocation_id: manifest.run_id, parent_invocation_id: manifest.parent_call_id ?? null,
       ...(inline ? { inline_instruction_site: inline } : {}),
       ...(invocation?.captures && typeof invocation.captures === 'object' ? { captures: structuredClone(invocation.captures) } : {}),
       completion_status: finalState?.outcome ?? child?.outcome ?? null,
@@ -1909,6 +1912,13 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
   // The root's own postconditions (`ensures:`): the kernel binds them to the calls it runs, and this root is prepared
   // here, so it binds them itself (before, a root's `ensures:` was never checked in collection, held eval or replay).
   const rootDefinition = programDefinition(record);
+  const rootQuery = resolveJitContextFlags(options.compiler?.jit ?? {}).includeCallContext
+    ? buildJitCallContextQuery({ siteId: rootDefinition.id, name: rootDefinition.name,
+      resolvedHeaderText: root.body.replace(/^\n+|\n+$/g, ''),
+      args: rootDefinition.params.map(param => ({ name: param.name, value: record.semantics.inputs?.[param.name] })),
+      maxChars: options.compiler?.jit?.maxQueryChars })
+    : root.body.replace(/^\n+|\n+$/g, '');
+  runtime.trace.emit('call_retrieval_query', { call_id: options.runId, query_text: rootQuery });
   if (rootDefinition.ensures?.length && runtime.frame)
     root.ensures = ensuresGate(rootDefinition, rootDefinition.params.map(param => record.semantics.inputs?.[param.name]),
       runtime.frame, runtime.frame, undefined, options.runId, runtime.trace);

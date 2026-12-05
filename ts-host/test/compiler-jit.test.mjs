@@ -779,6 +779,13 @@ test('live JIT sends bounded call-context queryText, distinct cache keys, same-s
   const boundAfterVerified = traces.flatMap(t => t.events ?? []).filter(e => e.kind === 'jit_compile_bound');
   assert.equal(boundAfterVerified[2].support_traces_count, 1);
 
+  assert.deepEqual(traces.flatMap(t => t.events).filter(e => e.kind === 'call_retrieval_query').map(e => e.query_text),
+    posted.map(request => request.query_text));
+  const trainingTraces = [];
+  const plainRuntime = host.createNatlangRuntime({ model: driver, neuralese, trace: t => trainingTraces.push(t) });
+  await plainRuntime.run(() => classify('invoice #404'));
+  assert.equal(trainingTraces.flatMap(t => t.events).find(e => e.kind === 'call_retrieval_query').query_text, posted[0].query_text);
+
   // 2b. Explicit opt-in via supportTracePolicy: 'typed_return' AND env NATLANG_COMPILE_SITE_UNVERIFIED_SUPPORT=1
   assert.deepEqual(
     parseCompileSiteEnv({

@@ -187,6 +187,8 @@ def build_prompt_redaction_row(
     Moves a single required context block strictly out of ``messages`` and EXCLUSIVELY into ``kb_experience_text``
     (and ``source_text`` / ``experience_text``). Returns ``None`` if no clean, leak-free required block exists.
     """
+    from natlang_neuralese.compiler.call_query import experience_query_text
+
     messages = row.get('messages')
     header = str(row.get('header') or '').strip()
     if not isinstance(messages, list) or not header:
@@ -220,6 +222,10 @@ def build_prompt_redaction_row(
     kb_text = f'Context for {binding}:\n{redacted_block}'
     out = dict(row)
     out['messages'] = new_messages
+    # The archived query may preview the withheld argument. Derive a fresh one from visible inputs only.
+    for field in ('experience_query', 'query_text', 'consumer_query', 'query_prefix'):
+        out.pop(field, None)
+    out['experience_query'] = experience_query_text(out)
     out['source_kind'] = 'privileged_redaction'
     out['kb_mode'] = 'privileged_direct'
     out['kb_experience_text'] = kb_text

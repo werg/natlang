@@ -178,12 +178,11 @@ def _extract_header_from_messages(messages: Sequence[Mapping[str, Any]]) -> str:
 
 def _extract_query_prefix(fork: 'ForkPoint') -> str:
     """Extract a clean consumer query prefix for KB retrieval & contrastive key training."""
-    from natlang_neuralese.compiler.hkb_bridge import strip_seed_kb_query_boilerplate
+    from natlang_neuralese.compiler.call_query import experience_query_text
 
-    if fork.header:
-        cleaned = strip_seed_kb_query_boilerplate(fork.header).strip()
-        if cleaned:
-            return cleaned[:1600]
+    query = experience_query_text({**fork.failed_turn, 'messages': fork.fork_messages}, header=fork.header)
+    if query:
+        return query
     parts: list[str] = []
     for m in fork.fork_messages[-4:]:
         if not isinstance(m, Mapping):

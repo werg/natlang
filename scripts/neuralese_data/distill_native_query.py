@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Distill ``NativeQueryProjector`` onto Mode-P ``.nzs`` header taps from 000000002's 45k-step ``query_Q.pt``.
+"""Distill ``NativeQueryProjector`` on native policy taps of live call-context queries from 000000002's 45k-step ``query_Q.pt``.
 
 Runs once (~15-30 min on 1 GPU) over prepared T2 site rows so online T3 Mode-P HKB retrieval runs 100% from
-LFM3-1.7B's own header state taps with ZERO extra 0.6B PPLX query model in VRAM.
+LFM3-1.7B's own query-state taps with ZERO extra 0.6B PPLX query model in VRAM.
 """
 from __future__ import annotations
 
@@ -17,9 +17,10 @@ import torch
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / 'training' / 'neuralese'), str(REPO)]
 
-from natlang_neuralese.compiler.compiled_site import default_taps, init_block_values, init_header_state, state_layout  # noqa: E402
+from natlang_neuralese.compiler.call_query import experience_query_text
+from natlang_neuralese.compiler.compiled_site import default_taps, init_block_values, state_layout  # noqa: E402
 from natlang_neuralese.compiler.live_kb_writer import PplxWarmstartWriter  # noqa: E402
-from natlang_neuralese.compiler.native_query import NativeQueryProjector, distill_native_query_projector  # noqa: E402
+from natlang_neuralese.compiler.native_query import NativeQueryProjector, call_query_block, distill_native_query_projector  # noqa: E402
 from natlang_neuralese.compiler.run_t2 import _jsonl  # noqa: E402
 from natlang_neuralese.serve import load_native_engine  # noqa: E402
 from natlang_neuralese.serve.store import TensorStore  # noqa: E402
@@ -34,7 +35,7 @@ def main(argv=None) -> int:
     parser.add_argument('--pplx-revision', required=True, help='pinned HF revision for pplx-embed-v2-late-0.6b')
     parser.add_argument('--out', type=Path, required=True, help='output .pt path for distilled NativeQueryProjector')
     parser.add_argument('--store-dir', type=Path, default=None, help='optional TensorStore cache for header states')
-    parser.add_argument('--max-sites', type=int, default=512)
+    parser.add_argument('--max-queries', '--max-sites', dest='max_queries', type=int, default=512)
     parser.add_argument('--steps', type=int, default=400)
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--lr', type=float, default=1e-3)
@@ -47,12 +48,11 @@ def main(argv=None) -> int:
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     rows = [r for r in _jsonl(args.rows) if r.get('split') == 'train']
-    by_site = {}
-    for r in rows:
-        by_site.setdefault(r['site'], r)
-    unique_rows = list(by_site.values())[: int(args.max_sites)]
-    if len(unique_rows) < 2:
-        raise SystemExit(f'{args.rows}: need >= 2 unique train sites, got {len(unique_rows)}')
+    query_texts = list(dict.fromkeys(experience_query_text(row) for row in rows))
+    rng.shuffle(query_texts)
+    query_texts = query_texts[:args.max_queries]
+    if len(query_texts) < 2:
+        raise SystemExit(f'{args.rows}: need >= 2 unique train queries, got {len(query_texts)}')
 
     engine = load_native_engine(
         str(args.checkpoint), base=str(args.base), device=args.device,
@@ -74,9 +74,8 @@ def main(argv=None) -> int:
     cached_taps: list[list[torch.Tensor]] = []
     cached_q: list[torch.Tensor] = []
     with torch.no_grad():
-        for row in unique_rows:
-            sid = init_header_state(engine, row['messages'], row['tools'], row['header'])
-            block = engine.store.get_native_state(sid).block
+        for q_text in query_texts:
+            block = call_query_block(engine, q_text)
             if tap_names is None:
                 layout = tuple(state_layout(block))
                 shapes = dict(layout)
@@ -84,7 +83,6 @@ def main(argv=None) -> int:
                 tap_dims = tuple(int(torch.tensor(shapes[n]).prod().item()) for n in tap_names)
             vals = init_block_values(block)
             pooled = [vals[n].float().flatten(1).mean(dim=0).cpu() for n in tap_names]
-            q_text = row.get('experience_query') or row.get('header') or ''
             q_vec = writer.encode_query_texts(engine, [q_text])[0].detach().float().cpu()
             cached_taps.append(pooled)
             cached_q.append(q_vec)
@@ -97,7 +95,7 @@ def main(argv=None) -> int:
         tap_dims=tap_dims,
         key_dim=int(cached_q[0].numel()),
         hidden_dim=int(args.hidden_dim),
-        tap_source='state',
+        tap_source='state', input_text='call-query',
         tap_names=tap_names,
     ).to(args.device)
     optimizer = torch.optim.AdamW(projector.parameters(), lr=float(args.lr), weight_decay=1e-4)
@@ -121,14 +119,14 @@ def main(argv=None) -> int:
         'schema': 'natlang.native-query-projector/1',
         'tap_dims': list(tap_dims),
         'tap_names': list(tap_names),
-        'tap_source': 'state',
+        'tap_source': 'state', 'input_text': 'call-query',
         'key_dim': int(cached_q[0].numel()),
         'hidden_dim': int(args.hidden_dim),
         'state_dict': {k: v.detach().cpu() for k, v in projector.state_dict().items()},
-        'metrics': {'first': first_metrics, 'last': last_metrics, 'sites': n, 'steps': int(args.steps)},
+        'metrics': {'first': first_metrics, 'last': last_metrics, 'queries': n, 'steps': int(args.steps)},
     }, args.out)
     print(json.dumps({
-        'out': str(args.out), 'sites': n, 'steps': int(args.steps),
+        'out': str(args.out), 'queries': n, 'steps': int(args.steps),
         'first_cosine': round(first_metrics['mean_cosine'], 5),
         'last_cosine': round(last_metrics['mean_cosine'], 5),
     }))

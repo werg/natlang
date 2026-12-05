@@ -228,7 +228,10 @@ class PerCallNeuralHKBCompiler:
                         f'native_query_projector tap_names {expected_names} != head.taps {self.head.taps}'
                     )
                 nqp_dev = next(self.native_query_projector.parameters()).device
-                init_vals = init_block_values(init_block)
+                from .native_query import call_query_block
+                query_block = (call_query_block(self.engine, query_text_eff)
+                               if self.native_query_projector.input_text == 'call-query' else init_block)
+                init_vals = init_block_values(query_block)
                 taps = [init_vals[name].to(device=nqp_dev, dtype=torch.float32).flatten(1)[None] for name in self.head.taps]
                 q_vec = self.native_query_projector(taps)[0].detach().cpu()
                 if stochastic:

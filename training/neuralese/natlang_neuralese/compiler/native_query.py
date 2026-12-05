@@ -11,6 +11,25 @@ from torch import nn
 import torch.nn.functional as F
 
 
+@torch.no_grad()
+def call_query_block(engine, text):
+    """Ephemeral policy features of the actual lookup query; never archive live argument text in TensorStore."""
+    from ..model.shared_state import native_step
+    from ..model.state_block import NativeStateBlock
+
+    ids = engine.tokenizer(text, add_special_tokens=False, split_special_tokens=True)['input_ids']
+    if not ids:
+        raise ValueError('empty native retrieval query')
+
+    def encode():
+        tokens = torch.tensor([ids[:engine.context]], device=engine.device)
+        result = native_step(engine.shared_model, tokens)
+        return NativeStateBlock(text='', **engine.native_identity,
+                                **{k: result[k] for k in ('token_ids', 'positions', 'embeddings', 'layers')})
+
+    return engine._native_run(encode, adapters=[])
+
+
 class NativeQueryProjector(nn.Module):
     """3-tap FP32 SwiGLU projector mapping pooled LFM3 taps -> normalized 128-d HKB query vector."""
 
@@ -22,12 +41,16 @@ class NativeQueryProjector(nn.Module):
         hidden_dim: int = 512,
         tap_source: str = 'state',
         tap_names: tuple[str, ...] = (),
+        input_text: str = 'header',
     ):
         super().__init__()
         if not tap_dims or any(int(d) <= 0 for d in tap_dims):
             raise ValueError(f'tap_dims must be non-empty positive ints, got {tap_dims!r}')
         if tap_source not in ('state', 'hidden'):
             raise ValueError(f"tap_source must be 'state' or 'hidden', got {tap_source!r}")
+        if input_text not in ('header', 'call-query'):
+            raise ValueError(f'unknown native query projector input {input_text!r}')
+        self.input_text = input_text
         self.tap_dims = tuple(int(d) for d in tap_dims)
         self.tap_source = str(tap_source)
         self.tap_names = tuple(str(n) for n in tap_names)
