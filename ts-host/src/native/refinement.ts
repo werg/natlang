@@ -8,7 +8,7 @@ import { invokeServiceMethod, resultCheckingService } from './effects.js';
  * (`refinement-unsatisfied`, `refinement-undecided`). The call sites (the agent's return path, the kernel's argument
  * and result checks, services) live elsewhere and only ask `RefinementChecker.check`.
  */
-import type { DecisionScorer } from '../protocol/model.js';
+import { DECISION_INPUT_RENDERING, type DecisionScorer } from '../protocol/model.js';
 import { graphNode, invocationNodeId } from './graph.js';
 import { activeRecorder } from './model-recording.js';
 import type { NativeTraceRecorder } from './trace.js';
@@ -281,7 +281,8 @@ export class RefinementChecker {
 
   private async probability(value: unknown, predicate: string, judge: RefinementJudge, context: CheckContext, given?: Record<string, unknown>):
     Promise<{ probability: number; source: 'cache' | 'judge' }> {
-    const key = verdictKey(value, predicate, judge.id, given);
+    const identity = judge.kind === 'call' ? 'rendered-call/v1:' + hexDigest(JSON.stringify([judge.id, DECISION_INPUT_RENDERING])) : judge.id;
+    const key = verdictKey(value, predicate, identity, given);
     const hit = await this.cache.get(key);
     if (hit) return { probability: hit.probability, source: 'cache' };
     // One judge invocation per (call, value, predicate, judge): identical obligations are cached, never re-scored.

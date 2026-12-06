@@ -230,6 +230,8 @@ export type TextToPartsOptions = {
   images?: ImageRegistry;
   inlineImages?: boolean;
   fallbackReason?: string;
+  /** Sealed readouts cannot recover omitted payloads with tools; refuse every image-summary fallback. */
+  requirePayloads?: boolean;
 };
 
 /** Conversation text to content parts: text runs, Neuralese blocks, and inline image_url parts. */
@@ -237,6 +239,7 @@ export function textToParts(text: string, options: TextToPartsOptions = {}): Con
   const inline = options.inlineImages ?? inlineImagesEnabled();
   if (!hasImageSentinel(text)) return runtimeTextToParts(text);
   if (!inline) {
+    if (options.requirePayloads) throw new Error('decision-input-unrepresentable: the selected decision model cannot receive this image payload; use a model with inline image support or a tool-capable function.');
     const replaced = replaceImageSentinelsWithText(text, { images: options.images, fallbackReason: options.fallbackReason });
     return runtimeTextToParts(replaced);
   }
@@ -257,6 +260,7 @@ export function textToParts(text: string, options: TextToPartsOptions = {}): Con
   for (const match of text.matchAll(/\uE004(nzi1_[a-z2-7]{52})\uE005/g)) {
     const id = match[1]!;
     const img = lookupImage(id, options.images);
+    if (!img && options.requirePayloads) throw new Error('decision-input-unrepresentable: a registered image payload is unavailable; pass the image value again before deciding.');
     const part: ContentPart = img
       ? { type: 'image_url', image_url: { url: img.toDataUrl() } }
       : { type: 'text', text: `[Image ${id}: binary image data unavailable]` };
@@ -514,6 +518,7 @@ export function encodeMessages(messages: readonly unknown[], options: EncodeMess
         const fn = (call as { function?: { arguments?: unknown } }).function;
         if (typeof fn?.arguments !== 'string' || !hasAnySentinel(fn.arguments)) return call;
         if (!hasNeuraleseSentinel(fn.arguments) && options.toolCallPartArrays === false) {
+          if (options.requirePayloads) throw new Error('decision-input-unrepresentable: this decision transport cannot carry an image in a captured tool-call argument; pass it as an input argument or use a compatible model.');
           return { ...(call as object), function: { ...fn, arguments: replaceImageSentinelsWithText(fn.arguments,
             { images: options.images, fallbackReason: options.fallbackReason, jsonEscape: true }) } };
         }

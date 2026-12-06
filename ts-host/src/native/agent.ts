@@ -12,7 +12,7 @@ import { MISSING, Reject, coerce, isLive, liveId, liveLabel, problems } from './
 import type { Value } from './values.js';
 import { COMPACTION_NOTE_CHARS, runSeedKey, type NativeResult, type NativeSession } from './runtime.js';
 import { undeclaredServiceType } from './introspection.js';
-import type { DecisionRequest, DecisionScorer, ModelTurn, ModelTurnDelta, ModelTurnOptions, ModelTurnRequest } from '../protocol/model.js';
+import { DECISION_INPUT_RENDERING, type DecisionRequest, type DecisionScorer, type ModelTurn, type ModelTurnDelta, type ModelTurnOptions, type ModelTurnRequest } from '../protocol/model.js';
 import { deriveSeed } from './trace.js';
 import { AUTOMATIC_NOTE, COMPACTION_NOTICE, directoryReducerPrompt, scopedFileToolNames, FUNCTION_TOOLS_PROMPT, HANDOVER_NOTE_CLOSE, HANDOVER_NOTE_OPEN,
   functionResultNote, LAST_TURN_NOTICE, NL_DEPTH_LIMIT_NOTICE, SYSTEM_PROMPT, type FileToolSurface } from './prompt.js';
@@ -202,8 +202,8 @@ const tool = (name: string, description: string, properties: Record<string, unkn
 /**
  * The call's arguments as its caller gave them, as the opening eval's result shows them (read_inputs() returns
  * the same values in eval). A long value is cut off, and its name holds all of it; an argument the caller left out is undefined.
- * For a call that cannot read its scope (`sealed`, a decision readout) each value is shown whole within its share of
- * the context budget, and a cut's note names no variable.
+ * A call that cannot read its scope (`sealed`, a decision readout) receives complete values or an explicit error.
+ * An actual native state of a complete argument may be accompanied by the existing shortened text supplement.
  */
 export function inputsListing(session: NativeSession, views: Readonly<Record<string, string>> = {}, sealed?: SealedValues): string {
   const lam = session.lam;
@@ -213,7 +213,7 @@ export function inputsListing(session: NativeSession, views: Readonly<Record<str
   return lam.type.params.fields.map(field => {
     const value = Object.hasOwn(lam.args, field.name) ? lam.args[field.name]! : undefined;
     // A large value written as a view (the builtin view's Neuralese instance) shows the view; the variable holds the value itself.
-    const text = () => renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name),
+    const text = () => renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name, !!views[field.name]),
       liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
     // A sealed call sees the view's state and then the text as far as its budget allows (no variable to read the rest from).
     const shown = views[field.name] ? neuraleseSentinel(views[field.name]!) + (sealed ? viewNote() + '\n' + text() : viewNote(field.name)) : text();
@@ -228,18 +228,22 @@ export function inputsListing(session: NativeSession, views: Readonly<Record<str
 }
 
 /**
- * The character budgets of the values a call that cannot read its eval scope is shown (a decision readout offers no
- * tools), keyed `arg:NAME`, `capture:NAME` and `let:NAME`. Such a call decides on its opening alone, so its values are
- * shown whole as far as the context budget allows: the values share `sealedValuesChars` by water-filling (a value that
- * fits an even share is whole, and what it leaves goes to the longer ones), and none gets less than the scope listing's
- * SCOPE_VALUE_CHARS. Undefined for a call that reads its scope.
+ * Optional native compaction planning budgets, keyed `arg:NAME`, `capture:NAME` and `let:NAME`. The values share
+ * `sealedValuesChars` by water-filling; this is a display/compaction heuristic, never a token-capacity measurement.
+ * A sealed opening uses a budget only as the supplement to a real native state of that argument. Without such a
+ * state, every value is rendered completely. Undefined for a call that can read its scope.
  */
 export type SealedValues = ReadonlyMap<string, number>;
 
-export function sealedBudgets(items: readonly [string, unknown][], total: number, render: (value: unknown, budget: number) => string): Map<string, number> {
+export function sealedBudgets(items: readonly [string, unknown][], total: number,
+  render: (value: unknown, budget: number, onIncomplete: () => void) => string): Map<string, number> {
   const out = new Map<string, number>();
   if (!Number.isFinite(total)) { for (const [key] of items) out.set(key, Infinity); return out; }
-  const needs = items.map(([, value]) => { const text = render(value, total); return /<<(?:cut off:|inspection limit)/.test(text) ? Infinity : displayLengthWithSentinels(text); });
+  const needs = items.map(([, value]) => {
+    let incomplete = false;
+    const text = render(value, total, () => { incomplete = true; });
+    return incomplete ? Infinity : displayLengthWithSentinels(text);
+  });
   let left = total, open = items.map((_, index) => index);
   while (open.length) {
     const share = Math.floor(left / open.length);
@@ -252,11 +256,11 @@ export function sealedBudgets(items: readonly [string, unknown][], total: number
   return out;
 }
 
-/** How one value of the opening is rendered: the scope listing's budget and the variable that holds it, or for a sealed
- * call its share of the context and no holder (the call cannot reach the variable). */
-function valueDisplay(session: NativeSession, sealed: SealedValues | undefined, kind: 'arg' | 'capture' | 'let', name: string):
-    { holder?: string; budget: number; whole?: boolean } {
-  return sealed ? { budget: sealed.get(`${kind}:${name}`) ?? scopeValueChars(session), whole: true } :
+/** A paged tool scope, a complete sealed value, or a supplementary preview beside an actual native state. */
+function valueDisplay(session: NativeSession, sealed: SealedValues | undefined, kind: 'arg' | 'capture' | 'let', name: string,
+  represented = false): { holder?: string; budget: number; whole?: boolean; complete?: string } {
+  return sealed ? represented ? { budget: sealed.get(`${kind}:${name}`) ?? scopeValueChars(session), whole: true } :
+    { budget: Infinity, whole: true, complete: `${kind === 'arg' ? 'argument' : kind === 'let' ? 'local' : kind} ${name}` } :
     { holder: name, budget: scopeValueChars(session) };
 }
 
@@ -427,14 +431,54 @@ function largeCallableScope(codebase: Readonly<Record<string, unknown>>): boolea
 export function renderValue(value: Value | unknown, options: { holder?: string; budget?: number; root?: Folder; liveIdentity?: (value: object) => number;
   /** Where untrusted text came from; a string it knows is shown as a quoted data block. */ untrusted?: UntrustedRegistry;
   /** Per-session image registry backing compact inline image sentinels (`\uE004nzi1_...\uE005`). */ images?: ImageRegistry;
-  /** Only the budget cuts (a call that cannot read its scope): a record shows every field the budget holds, not the
-   * listing's first 24. */ whole?: boolean } = {}): string {
-  if (value === undefined) return 'undefined';
-  const requested=options.budget??SHOWN_CHARS;
-  const budget=Number.isFinite(requested)?Math.max(0,requested):Infinity;
-  // Render once at the requested budget. Building the complete literal first made even a
-  // 2,000-character scope preview allocate the entire value (including combinatorial arrays).
-  return scopeExpression(value, options.root, options.holder, budget, { nodes: 0, depth: 0, untrusted: options.untrusted, images: options.images, whole: options.whole }) ?? previewValue(value as Value, options.holder, options.liveIdentity, options.images);
+  /** Whole-value data access, including native supplements: use intrinsic contents; only the budget cuts fields. */ whole?: boolean;
+  /** Require a complete literal; the label names the input in a representation error. */ complete?: string;
+  /** Structural callbacks for optional native compaction planning, never scans of the resulting text. */
+  onIncomplete?: () => void; onNonJson?: () => void } = {}): string {
+  if (value === undefined) { options.onNonJson?.(); return 'undefined'; }
+  const requested = options.complete ? Infinity : options.budget ?? SHOWN_CHARS;
+  const budget = Number.isFinite(requested) ? Math.max(0, requested) : Infinity;
+  const state: ValueRenderState = { nodes: 0, depth: 0, untrusted: options.untrusted, images: options.images,
+    whole: options.whole, complete: options.complete, onIncomplete: options.onIncomplete, onNonJson: options.onNonJson };
+  // Tool-loop previews stay bounded; sealed readouts require the complete literal or an explicit error.
+  const expression = scopeExpression(value, options.root, options.holder, budget, state);
+  if (expression !== undefined) return expression;
+  if (options.complete) throw decisionInputError(options.complete, 'has no complete literal or registered payload representation');
+  options.onIncomplete?.();
+  return previewValue(value as Value, options.holder, options.liveIdentity, options.images);
+}
+
+type ValueRenderState = { nodes: number; depth: number; untrusted?: UntrustedRegistry; images?: ImageRegistry; whole?: boolean;
+  complete?: string; ancestors?: Set<object>; onIncomplete?: () => void; onNonJson?: () => void };
+function decisionInputError(label: string, reason: string): Error {
+  return new Error(`decision-input-unrepresentable: ${label} ${reason}; pass a complete representable value or use a tool-capable function.`);
+}
+function incompleteValue(what: string, state: ValueRenderState, holder?: string): string {
+  state.onIncomplete?.();
+  if (state.complete) throw decisionInputError(state.complete, what);
+  return cutNote(what, { holder });
+}
+
+/** A sequence literal cannot silently omit sparse slots or extra/accessor properties. */
+function requireLiteralSequence(value: object, count: number, label: string): void {
+  let entries = 0;
+  for (const key of Reflect.ownKeys(value)) {
+    if (key === 'length' && Array.isArray(value)) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+    if (typeof key !== 'string' || !/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= count ||
+        !descriptor.enumerable || !('value' in descriptor))
+      throw decisionInputError(label, 'contains sequence properties that its literal would omit');
+    entries++;
+  }
+  if (entries !== count) throw decisionInputError(label, 'contains sparse array holes that its literal would change');
+}
+
+/** JSON source for an optional native compactor only when JSON preserves the complete argument. */
+export function completeJsonValue(value: unknown, label: string): string | undefined {
+  let lossless = true;
+  renderValue(value, { complete: label, whole: true, onNonJson: () => { lossless = false; } });
+  if (!lossless) return undefined;
+  try { return JSON.stringify(value); } catch { return undefined; }
 }
 
 /** Native coefficient artifacts act on model weights and stay out of the text-space scope. */
@@ -448,7 +492,10 @@ function adapterCells(lam: { captures?: Record<string, { get(): unknown }> }): {
   }
   return out;
 }
-const capturedValue = (cell: { get(): unknown }) => { try { return cell.get(); } catch { return undefined; } };
+const capturedValue = (cell: { get(): unknown; name?: string }, complete = false) => {
+  try { return cell.get(); }
+  catch { if (complete) throw decisionInputError(`capture ${cell.name ?? '(unnamed)'}`, 'cannot be read'); return undefined; }
+};
 
 /** A short preview of a value that has no literal form; `holder` names where all of it is (see cutoff.ts). */
 function previewValue(value: Value, holder?: string, identity?: (value: object) => number, images?: ImageRegistry): string {
@@ -505,11 +552,19 @@ const isPlainRecord = (value: object) => Object.prototype.toString.call(value) =
  * Undefined when no expression produces the value (an opaque host object).
  */
 function scopeExpression(value: unknown, root: Folder | undefined, holder?: string, budget = SHOWN_CHARS,
-  state: { nodes: number; depth: number; untrusted?: UntrustedRegistry; images?: ImageRegistry; whole?: boolean } = { nodes: 0, depth: 0 }): string | undefined {
+  state: ValueRenderState = { nodes: 0, depth: 0 }): string | undefined {
   if (++state.nodes > 8192 || state.depth >= 64)
-    return cutNote('inspection limit reached', { holder });
+    return incompleteValue(state.complete ? 'exceeds the inspection limit (8192 nodes or depth 64)' : 'inspection limit reached', state, holder);
+  const tracked = !!state.complete && value !== null && typeof value === 'object';
+  if (tracked) {
+    const ancestors = state.ancestors ??= new Set<object>();
+    if (ancestors.has(value)) throw decisionInputError(state.complete!, 'contains a cycle');
+    ancestors.add(value);
+  }
+  // Complete inputs and their optional native supplements describe intrinsic data, not overridden views.
+  const intrinsic = !!state.complete || !!state.whole;
   // A small value is shown whole, whatever share of the budget is left for it.
-  if (budget < SMALL_VALUE_CHARS && literalFits(value, SMALL_VALUE_CHARS)) budget = SMALL_VALUE_CHARS;
+  if (budget < SMALL_VALUE_CHARS && literalFits(value, SMALL_VALUE_CHARS, intrinsic)) budget = SMALL_VALUE_CHARS;
   state.depth++;
   try {
   const sequence = <T,>(items: Iterable<T>, count: number, open: string, close: string, noun: string,
@@ -523,51 +578,85 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
       shown.push(text); used += displayLengthWithSentinels(text) + 2;
     }
     if (shown.length === count) return `${open}${shown.join(', ')}${close}`;
-    return `${open}${shown.join(', ')}${shown.length ? ', ' : ''}${cutNote(`cut off: ${count - shown.length} of ${count} ${noun} not shown`, { holder })}${close}`;
+    const reason = state.complete && state.nodes >= 8192 ? 'exceeds the inspection limit (8192 nodes)' :
+      `cut off: ${count - shown.length} of ${count} ${noun} not shown`;
+    return `${open}${shown.join(', ')}${shown.length ? ', ' : ''}${incompleteValue(reason, state, holder)}${close}`;
   };
   if (value === null || typeof value === 'boolean') return String(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : String(value);
+  if (value === undefined) { state.onNonJson?.(); return state.complete ? 'undefined' : undefined; }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Object.is(value, -0)) state.onNonJson?.();
+    return state.complete && Object.is(value, -0) ? '-0' : Number.isFinite(value) ? JSON.stringify(value) : String(value);
+  }
   if (typeof value === 'string') {
     // Text from outside the program is data: a labelled block, never a bare literal (native/untrusted.ts).
     const source = state.untrusted?.sourceOf(value);
     if (source !== undefined) {
       if (value.length <= Math.max(16, budget)) return untrustedBlock(value, source);
-      return `${untrustedBlock(value.slice(0, Math.max(0, budget)), source)}${cutNote(`cut off: ${value.length - Math.max(0, budget)} of ${value.length} characters not shown`, { holder })}`;
+      return `${untrustedBlock(value.slice(0, Math.max(0, budget)), source)}${incompleteValue(`cut off: ${value.length - Math.max(0, budget)} of ${value.length} characters not shown`, state, holder)}`;
     }
     // Long record keys can exhaust the preview budget before their values.
     // Preserve tiny labels such as "0"/"1" rather than showing an empty string
     // with a truncation note; the literal is shorter than that note anyway.
     if (value.length <= Math.max(16, budget)) return JSON.stringify(value);
-    return `${JSON.stringify(value.slice(0, Math.max(0, budget)))} ${cutNote(`cut off: ${value.length - Math.max(0, budget)} of ${value.length} characters not shown`, { holder })}`;
+    return `${JSON.stringify(value.slice(0, Math.max(0, budget)))} ${incompleteValue(`cut off: ${value.length - Math.max(0, budget)} of ${value.length} characters not shown`, state, holder)}`;
   }
-  if (typeof value !== 'object' || value === undefined) return undefined;
+  if (typeof value !== 'object') { state.onNonJson?.(); return undefined; }
   if (value instanceof FileHandle || value instanceof FolderHandle) {
+    state.onNonJson?.();
+    if (state.complete) throw decisionInputError(state.complete, 'contains a file or folder handle that requires tools');
     if (!root || value.folder !== root) return undefined;
     return value instanceof FileHandle ? `folder.file(${JSON.stringify(value.path)})` : value.path ? `folder.dir(${JSON.stringify(value.path)})` : 'folder';
   }
   const tag = Object.prototype.toString.call(value);
-  if (tag === '[object Date]') return `new Date(${JSON.stringify((value as Date).toISOString())})`;
-  if (tag === '[object Uint8Array]') return sequence(value as Uint8Array, (value as Uint8Array).length,
-    'new Uint8Array([', '])', 'bytes', item => String(item));
-  if (tag === '[object Set]') return sequence(value as Set<unknown>, (value as Set<unknown>).size, 'new Set([', '])', 'members',
-    (item, left) => scopeExpression(item, root, holder, left, state));
-  if (tag === '[object Map]') return sequence(value as Map<unknown, unknown>, (value as Map<unknown, unknown>).size,
-    'new Map([', '])', 'entries', ([key, item], left) => {
-    const keyText = scopeExpression(key, root, holder, left, state);
-    const itemText = keyText === undefined ? undefined : scopeExpression(item, root, holder, left - displayLengthWithSentinels(keyText), state);
-    return itemText === undefined ? undefined : `[${keyText}, ${itemText}]`;
-  });
+  if (!Array.isArray(value) && !isPlainRecord(value) || 'toJSON' in value) state.onNonJson?.();
+  if (state.complete && ['[object Date]', '[object Map]', '[object Set]'].includes(tag) && Reflect.ownKeys(value).length)
+    throw decisionInputError(state.complete, 'contains extra properties on a built-in value that its literal would omit');
+  if (tag === '[object Date]') {
+    if (state.complete && !Number.isFinite(Date.prototype.getTime.call(value))) throw decisionInputError(state.complete, 'contains an invalid Date');
+    return `new Date(${JSON.stringify(intrinsic ? Date.prototype.toISOString.call(value) : (value as Date).toISOString())})`;
+  }
+  if (tag === '[object Uint8Array]') {
+    const count: number = intrinsic ? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get!.call(value) :
+      (value as Uint8Array).length;
+    if (state.complete) requireLiteralSequence(value, count, state.complete);
+    return sequence(intrinsic ? Uint8Array.prototype.values.call(value as Uint8Array) : value as Uint8Array, count,
+      'new Uint8Array([', '])', 'bytes', item => {
+      if (state.complete && ++state.nodes > 8192) return incompleteValue('exceeds the inspection limit (8192 nodes)', state, holder);
+      return String(item);
+    });
+  }
+  if (tag === '[object Set]') {
+    const count: number = intrinsic ? Object.getOwnPropertyDescriptor(Set.prototype, 'size')!.get!.call(value) : (value as Set<unknown>).size;
+    return sequence(intrinsic ? Set.prototype.values.call(value as Set<unknown>) : value as Set<unknown>, count, 'new Set([', '])', 'members',
+      (item, left) => scopeExpression(item, root, holder, left, state));
+  }
+  if (tag === '[object Map]') {
+    const count: number = intrinsic ? Object.getOwnPropertyDescriptor(Map.prototype, 'size')!.get!.call(value) : (value as Map<unknown, unknown>).size;
+    return sequence(intrinsic ? Map.prototype.entries.call(value as Map<unknown, unknown>) : value as Map<unknown, unknown>, count,
+      'new Map([', '])', 'entries', ([key, item], left) => {
+      const keyText = scopeExpression(key, root, holder, left, state);
+      const itemText = keyText === undefined ? undefined : scopeExpression(item, root, holder, left - displayLengthWithSentinels(keyText), state);
+      return itemText === undefined ? undefined : `[${keyText}, ${itemText}]`;
+    });
+  }
   if (Array.isArray(value)) {
+    if (state.complete) requireLiteralSequence(value, value.length, state.complete);
     // An item's own cut-offs name the item (`rows[2].text`), which is where all of that part is.
     let index = 0;
-    return sequence(value, value.length, '[', ']', 'items', (item, left) =>
+    return sequence(intrinsic ? Array.prototype.values.call(value) : value, value.length, '[', ']', 'items', (item, left) =>
       scopeExpression(item, root, holder ? `${holder}[${index++}]` : undefined, left, state));
   }
   // A soft value is shown as its literal: the model reads the block itself (the transport sends it as a part).
-  if (isNeuraleseRef(value)) return neuraleseRefSentinel(value);
+  if (isNeuraleseRef(value)) { state.onNonJson?.(); return neuraleseRefSentinel(value); }
   // A binary Image value is shown inline via its compact sentinel: encodeMessages expands it into an image_url part.
-  if (isImageValue(value)) return imageSentinel(value, state.images);
+  if (isImageValue(value)) { state.onNonJson?.(); return imageSentinel(value, state.images); }
   if (!isPlainRecord(value)) return undefined;
+  if (state.complete) for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+    if (typeof key !== 'string' || !descriptor.enumerable || !('value' in descriptor))
+      throw decisionInputError(state.complete, 'contains hidden or accessor properties that have no complete record literal');
+  }
   const entries: [string, unknown][] = [];
   let fieldCount = 0;
   for (const key in value) if (Object.hasOwn(value, key)) {
@@ -577,7 +666,7 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   // Give ordinary argument records an overview, rather than allowing a large first field
   // to hide every later field. Tiny nested records show their keys and a precise holder.
   if (Number.isFinite(budget) && budget < 128 && entries.length > 2)
-    return `{ ${cutNote('fields: '+entries.map(([key])=>key).join(', ')+(fieldCount>entries.length?', …':'')+'; values not shown', {holder})} }`;
+    return `{ ${incompleteValue('fields: '+entries.map(([key])=>key).join(', ')+(fieldCount>entries.length?', …':'')+'; values not shown', state, holder)} }`;
   const visible = entries;
   const overhead = visible.reduce((sum,[key])=>sum+key.length+4,0);
   const available = budget - overhead;
@@ -609,9 +698,9 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
     if(text===undefined)return undefined;
     shown.push(field.label+': '+text);
   }
-  if(visible.length<fieldCount)shown.push(cutNote('cut off: '+(fieldCount-visible.length)+' of '+fieldCount+' fields not shown',{holder}));
+  if(visible.length<fieldCount)shown.push(incompleteValue('cut off: '+(fieldCount-visible.length)+' of '+fieldCount+' fields not shown',state,holder));
   return '{ '+shown.join(', ')+' }';
-  } finally { state.depth--; }
+  } finally { state.depth--; if (tracked) state.ancestors!.delete(value as object); }
 }
 
 /** What a reply without a tool call is told when a complete result is staged: it is sent with return_result. */
@@ -888,9 +977,19 @@ export class NativeToolAgent {
   private async views(session: NativeSession, sealed?: SealedValues): Promise<Record<string, string>> {
     const view = this.options.neuralese?.view;
     const lam = session.lam;
-    // Whether the opening would cut an argument: at the scope listing's budget, or a sealed call's share of the context.
-    const cut = (name: string, value: unknown) => renderValue(value, { root: lam.projectTransaction?.folder, ...valueDisplay(session, sealed, 'arg', name),
-      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted }).includes('<<cut off:');
+    // This budget only plans optional native compaction. A value without a resulting state is rendered completely.
+    const cut = (name: string, value: unknown) => {
+      let incomplete = false;
+      renderValue(value, { root: lam.projectTransaction?.folder,
+        ...(sealed ? { budget: sealed.get(`arg:${name}`) ?? scopeValueChars(session), whole: true } : valueDisplay(session, sealed, 'arg', name)),
+        liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted,
+        onIncomplete: () => { incomplete = true; } });
+      return incomplete;
+    };
+    const source = (name: string, value: unknown): string | undefined => {
+      if (sealed) return completeJsonValue(value, `argument ${name}`);
+      try { return JSON.stringify(value); } catch { return undefined; }
+    };
     if (this.options.neuralese?.capture && supportsNeuralese(this.driver) && lam.type.kind === 'lambda') {
       // The learned compact-params operator, when selected, writes the listing's state of each argument it would cut.
       const root = lam.projectTransaction?.folder;
@@ -899,8 +998,7 @@ export class NativeToolAgent {
         if (!Object.hasOwn(lam.args, field.name)) continue;
         const value = lam.args[field.name]!;
         if (value instanceof FileHandle || !cut(field.name, value)) continue;
-        let text: string | undefined;
-        try { text = JSON.stringify(value); } catch { text = undefined; }
+        const text = source(field.name, value);
         if (text === undefined) continue;
         const ref = await this.compactRef(session, { operator: 'compact-params', value: text,
           instructions: argumentInstructions(field.name, formatTypeScript(field.type), this.purpose(session)) });
@@ -915,8 +1013,7 @@ export class NativeToolAgent {
       if (!Object.hasOwn(lam.args, field.name)) continue;
       const value = lam.args[field.name]!;
       if (!cut(field.name, value)) continue;
-      let text: string | undefined;
-      try { text = JSON.stringify(value); } catch { text = undefined; }
+      const text = source(field.name, value);
       if (text === undefined || value instanceof FileHandle) continue;
       const instructions = listingViewInstructions(field.name, formatTypeScript(field.type), typeof lam.body === 'string' ? lam.body.replace(/\n+$/, '') : '');
       const budget = this.options.modelBudget;
@@ -1686,7 +1783,9 @@ export class NativeToolAgent {
       const shown = /^[a-z]+$/.test(type) && !['string', 'number', 'boolean', 'null'].includes(type) ? 'unknown' : modelTypeSource(type);
       const display = valueDisplay(session, sealed, kind, name);
       const expression = scopeExpression(value, root, display.holder, display.budget,
-        { nodes: 0, depth: 0, untrusted: session.runtime.untrusted, images: session.runtime.images, whole: display.whole });
+        { nodes: 0, depth: 0, untrusted: session.runtime.untrusted, images: session.runtime.images, whole: display.whole, complete: display.complete });
+      if (expression === undefined && display.complete)
+        throw decisionInputError(display.complete, 'has no complete literal or registered payload representation');
       names.push(name);
       return expression === undefined ?
         `declare ${keyword === 'let' ? 'let' : 'const'} ${name}: ${shown};  // live value ${previewValue(value, name, session.runtime.displayLiveId)}${note}` :
@@ -1705,21 +1804,21 @@ export class NativeToolAgent {
       section('// This call\'s arguments, as its caller gave them:', ['const inputs = read_inputs();', ...lam.type.params.fields.map(field =>
         `const ${field.name}: ${formatTypeScript(field.type)}${field.optional ? ' | undefined' : ''} = inputs.${field.name};`)]);
     }
-    section('// Variables of the calling code, captured by this call:', Object.values(lam.captures ?? {}).filter(cell => !cell.skill && !isAdapterValue(capturedValue(cell))).flatMap(cell => {
+    section('// Variables of the calling code, captured by this call:', Object.values(lam.captures ?? {}).filter(cell => !cell.skill && !isAdapterValue(capturedValue(cell, !!sealed))).flatMap(cell => {
       let value: Value;
-      try { value = cell.get() as Value; } catch { return []; }
+      try { value = cell.get() as Value; } catch { if (sealed) throw decisionInputError(`capture ${cell.name}`, 'cannot be read'); return []; }
       return [declared(cell.mutable ? 'let' : 'const', cell.name, cell.type.startsWith('Live<') ? 'object' : cell.type, value,
         cell.mutable ? ' // assignments are written back to the caller' : '')];
     }));
-    section('// Provided by bound skills:', Object.values(lam.captures ?? {}).filter(cell => cell.skill && !isAdapterValue(capturedValue(cell))).flatMap(cell => {
+    section('// Provided by bound skills:', Object.values(lam.captures ?? {}).filter(cell => cell.skill && !isAdapterValue(capturedValue(cell, !!sealed))).flatMap(cell => {
       let value: Value;
-      try { value = cell.get() as Value; } catch { return []; }
+      try { value = cell.get() as Value; } catch { if (sealed) throw decisionInputError(`capture ${cell.name}`, 'cannot be read'); return []; }
       return [declared('const', cell.name, cell.type, value, `  // from skill ${cell.skill}`)];
     }));
     section('// Your variables from earlier in this call:', Object.entries(lam.let).map(([name, value]) =>
       declared(session.localMutable(name) ? 'let' : 'const', name, formatType(lam.letTypes[name]!), value, '', 'let')));
     if (lam.return !== MISSING)
-      section('// Your staged result:', [`// ${renderValue(lam.return, { root, liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images })}`]);
+      section('// Your staged result:', [`// ${renderValue(lam.return, { root, ...(sealed ? { complete: 'staged result', whole: true } : {}), liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images })}`]);
     if (!lines.length) return;
     // The arguments appear in the eval's result, not as literals in its code: they come from the caller.
     return { code: lines.join('\n'), text: (params.length ? inputsListing(session, views, sealed) + '\n' : '') +
@@ -1781,7 +1880,7 @@ export class NativeToolAgent {
     if (lam.projectTransaction) return false;
     if (lam.codebase && Object.keys(lam.codebase).length > 0) return false;
     return pureDecisionValues([...Object.values(lam.args ?? {}),
-      ...Object.values(lam.captures ?? {}).map(capturedValue), ...Object.values(lam.let ?? {})]);
+      ...Object.values(lam.captures ?? {}).map(cell => capturedValue(cell)), ...Object.values(lam.let ?? {})]);
   }
 
   /** Whether `decisionReadout` answers this call (no tools: it cannot read its eval scope). Mirrors its conditions. */
@@ -1796,22 +1895,25 @@ export class NativeToolAgent {
   }
 
   /**
-   * The value budgets of a call that cannot read its scope (`SealedValues`), or undefined when it can (a tool loop with
-   * eval) or `NATLANG_READOUT_WHOLE_VALUES=0`. Every value its opening shows shares `sealedValuesChars(contextTokens)`.
+   * Validate complete sealed values before optional compaction, then plan the native text supplements. A sealed
+   * call never accepts an incomplete plain-text representation; the old opt-out cannot restore partial evidence.
    */
   private sealedValues(session: NativeSession, contextTokens: number | null): SealedValues | undefined {
-    if (!sealedValuesEnabled() || !this.answeredByReadout(session)) return undefined;
+    if (!this.answeredByReadout(session)) return undefined;
+    if (!sealedValuesEnabled()) throw new Error('decision-input-unrepresentable: NATLANG_READOUT_WHOLE_VALUES=0 no longer applies to finite readouts; remove it, pass explicitly reduced input, or use a tool-capable function.');
     const lam = session.lam;
     if (lam.type.kind !== 'lambda') return undefined;
     const items: [string, unknown][] = [];
     for (const field of lam.type.params.fields) if (Object.hasOwn(lam.args, field.name)) items.push([`arg:${field.name}`, lam.args[field.name]]);
     for (const cell of Object.values(lam.captures ?? {})) {
-      const value = capturedValue(cell);
+      const value = capturedValue(cell, true);
       if (!isAdapterValue(value)) items.push([`capture:${cell.name}`, value]);
     }
     for (const [name, value] of Object.entries(lam.let)) items.push([`let:${name}`, value]);
     const root = lam.projectTransaction?.folder;
-    return sealedBudgets(items, sealedValuesChars(contextTokens), (value, budget) => renderValue(value, { root, budget, whole: true,
+    for (const [label, value] of items) renderValue(value, { root, complete: label, whole: true, images: session.runtime.images });
+    if (lam.return !== MISSING) renderValue(lam.return, { root, complete: 'staged result', whole: true, images: session.runtime.images });
+    return sealedBudgets(items, sealedValuesChars(contextTokens), (value, budget, onIncomplete) => renderValue(value, { root, budget, whole: true, onIncomplete,
       liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images }));
   }
 
@@ -1832,7 +1934,7 @@ export class NativeToolAgent {
     const scoringWork: DecisionUsage[] = [];
     const decide = this.readoutScorer((_request, result) => {
       if (result.status === 'fulfilled') scoringWork.push(result.value);
-      session.runtime.trace.emit('decision_request', { call_id: callId, ...decisionRequestTrace(result) });
+      session.runtime.trace.emit('decision_request', { call_id: callId, input_rendering: DECISION_INPUT_RENDERING, ...decisionRequestTrace(result) });
     });
     const usageTrace = () => decisionUsageTrace(aggregateDecisionUsage(scoringWork));
     if (!domain) {
@@ -1848,6 +1950,7 @@ export class NativeToolAgent {
     const question = replies ? decisionPrompt(replies) : decisionFieldsPrompt(domain.arms.map(armForm));
     const messages = [{ role: 'system', content: system }, ...opening.slice(1), { role: 'user', content: question }];
     const encodeOpts = {
+      requirePayloads: true,
       images: session.runtime.images,
       inlineImages: supportsImages(this.driver) && inlineImagesEnabled(),
       fallbackReason: supportsImages(this.driver) ? undefined : 'this model backend does not accept inline images; access .bytes/.width/.height in eval',

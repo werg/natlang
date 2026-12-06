@@ -3745,3 +3745,11 @@ retain the same receipts. Logical call limits keep their existing meaning; physi
 backend admission and are not claimed from post-hoc usage. No prompt, decision distribution, engine release or
 benchmark pin changes. Invalid supplied counts fail with recovery guidance to fix the receipt or omit unknown data.
 See `plans/SCORE_EVIDENCE_20261205.md` for inventory, scope and verification.
+
+## 2026-12-06 — Complete input evidence for finite decisions
+
+A finite readout now receives complete arguments, captures and locals, or fails explicitly at a structural rendering/payload boundary. The former half-context character allowance remains only a planning budget for an explicitly selected native compact-params representation; it no longer cuts plain decision evidence. No replacement character threshold or token-capacity guess is introduced. Instant, reasoned, compiled and field decisions share this opening on every engine.
+
+The existing literal renderer and Untrusted fences remain. Complete collection and Date values use intrinsic data access, including native supplement planning; prototype views and JSON hooks cannot replace their actual evidence. Cycles, inspection limits, opaque/unreadable values and unavailable required images fail with `decision-input-unrepresentable`; the legacy `NATLANG_READOUT_WHOLE_VALUES=0` flag gives migration guidance. Native compaction may retain its state-plus-text supplement only for a real state written from a lossless complete source. Failed or lossy compaction uses complete literal input. Provider overflow evidence remains unchanged, with no shortened retry.
+
+The dependency-free rendering revision participates in existing evaluation, optimization, source-evaluation and cached call-judge identities, so prior partial-input evidence is not silently reused. Direct scored-refinement canonicalization and historical traces are unchanged. Implementation inventory and focused verification: [Complete inputs for finite decisions](SEALED_DECISION_INPUTS_20261205.md). Existing frozen benchmarks, model pins and training processes remain untouched.

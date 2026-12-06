@@ -1,10 +1,10 @@
 # ContractNLI text workflow: v2 results
 
-**The corrected support protocol completed all 18 cells, with 11 valid results and no exact document successes. It does not demonstrate a NatLang advantage or model readiness.** The infrastructure corrections worked on real requests. The remaining failures expose output limits, growing agent context, code-protocol incompatibility, and semantic errors.
+**The corrected support protocol completed all 18 cells, and the stock LFM3 development batch completed all 48. Neither stage produced an exact document success or demonstrated a NatLang advantage.** Support had 11 valid results; LFM development had 22. The infrastructure corrections worked on real requests. The remaining failures expose output limits, growing agent context, code-protocol incompatibility, NatLang input rendering limits, and semantic errors. Base and trained Inkling development are reported only after their fixed batches complete.
 
-This is the same single support document, `nda-91`, used in the [first diagnostic](CONTRACTNLI_SUPPORT_DIAGNOSTIC.md). It belongs to the custom six-hypothesis ContractNLI text workflow plus a deterministic intake policy, not the official 17-hypothesis/evidence benchmark. The fixed eight-source-group development stage and locked confirmation stage are separate experiments. See [the full protocol and benchmark survey](HARNESS_BENCHMARKS.md).
+The support case is the same `nda-91` used in the [first diagnostic](CONTRACTNLI_SUPPORT_DIAGNOSTIC.md). Development uses eight distinct source groups, in the predeclared order. These belong to the custom six-hypothesis ContractNLI text workflow plus a deterministic intake policy, not the official 17-hypothesis/evidence benchmark. The separately authored instruction comparison and its locked confirmation are distinct experiments. See [the full protocol and benchmark survey](HARNESS_BENCHMARKS.md).
 
-## Frozen support setup
+## Frozen six-arm setup
 
 Code revision: `d6906d2fffab5e2ed6bf94fc1989f91c6481c405`. Support run manifest: `7eff2acac9945450a0b57d1b9847d36bebb59e12077b9d46b6e00d2f267cedee`.
 
@@ -45,7 +45,40 @@ The quality cells consumed **247 native requests, 61,184 generated tokens, and 1
 
 Four of the six gold labels on this support document are `not_mentioned`. An always-`not_mentioned` diagnostic would score 4/6 clauses and, through the public policy, the correct disposition, while still failing exact-document grading. Clause accuracy alone is therefore insufficient. Development reporting needs label balance and confusion matrices alongside validity, exact success, and cost.
 
-## What the real requests established
+## Completed stock LFM3 development batch
+
+All 48 cells finished under the frozen setup, with no retries or dropped cases. The source order was NDA 3, 7, 9, 12, 13, 15, 16, and 17; within each document, the arms ran in the table order below. Each row therefore contains eight documents and 48 correlated clause judgments.
+
+| Arm | Valid documents | Exact documents | Correct clauses | Correct dispositions | Native calls | Generated tokens | Total cell seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 0/8 | 0/8 | 0/48 | 0/8 | 8 | 32,768 | 647.6 |
+| smolagents | 0/8 | 0/8 | 0/48 | 0/8 | 23 | 47,418 | 1,012.2 |
+| RLM | 0/8 | 0/8 | 0/48 | 0/8 | 168 | 22,390 | 444.0 |
+| Flat scored | 8/8 | 0/8 | 26/48 | 2/8 | 144 | 144 | 20.0 |
+| NatLang instant | 7/8 | 0/8 | 23/48 | 2/8 | 126 | 126 | 18.8 |
+| NatLang reasoned | 7/8 | 0/8 | 21/48 | 2/8 | 169 | 24,180 | 477.2 |
+
+The batch consumed **638 native requests, 127,026 generated tokens and 2,928,695 reserved tokens**. All work was settled at completion. The 26 failed cells remain in every denominator. NatLang instant's lower total time than flat scoring includes a document that failed before scoring; it is not evidence that it completes the same work faster.
+
+Every direct response reached its 4,096-token output ceiling without a parseable deliverable. All eight inline CodeAgent cells exceeded the next-input capacity after generated history grew. Official RLM made 21 calls per document, including its final-answer fallback, but none returned the required JSON. Those are protocol and resource outcomes under this setup, rather than six incorrect semantic decisions per failed response.
+
+**NatLang also exposed its own input-rendering defect.** On NDA7, the flat control accepted the complete document, while the NatLang finite context contained a truncation marker. The benchmark guard refused to send that clipped evidence to scoring. Instant failed before any native work; reasoned made one 2,147-token generation before its scoring guard failed. The reasoned request itself used 6,199 prompt tokens, so this was a rendering/display-budget limitation rather than proof that the original document exceeded the model's declared context capacity. These failures are preserved. A subsequent runtime correction needs a new series and cannot be substituted into these cells.
+
+The label balance makes the semantic limit clear: 26 gold labels are `entailed`, five `contradicted`, and 17 `not_mentioned`. None of the three finite LFM arms predicted `contradicted` on any completed judgment. The flat control's 26/48 clause score equals an always-`entailed` diagnostic on this slice; that constant also yields five correct dispositions and zero exact documents through the public policy. Typed completion alone has not established useful decision quality.
+
+For clarity, the following confusion counts retain failed judgments. Each cell lists predictions in the order **entailed / contradicted / not_mentioned / failed**.
+
+| Gold label | Flat scored | NatLang instant | NatLang reasoned |
+| --- | --- | --- | --- |
+| entailed (26) | 19 / 0 / 7 / 0 | 12 / 0 / 9 / 5 | 13 / 0 / 8 / 5 |
+| contradicted (5) | 2 / 0 / 3 / 0 | 0 / 0 / 5 / 0 | 0 / 0 / 5 / 0 |
+| not_mentioned (17) | 10 / 0 / 7 / 0 | 5 / 0 / 11 / 1 | 8 / 0 / 8 / 1 |
+
+The eight documents are the independent source groups; the 48 clause judgments are not 48 independent trials. These results establish a diagnostic failure pattern, not equivalence between harnesses or a general capability estimate.
+
+LFM development manifest ID: `3fef785f68e9e778baf6173d420747269872d44108704ce1619f7d139c0e2c7e`; manifest file SHA256: `84cd4af3e6d14c34733a83c21b8bc4478f3a19ab5668689dd97f5593e783c924`. Its final summary SHA256 is `fdc8d65c2a5064bf1ef608a8407d0774e281b36e6253bbdda15220057985e06b`. Unit `natlang-bench-dev-live-v2-lfm3` exited successfully, cleared its admission lease, and left zero unsettled native requests before the separate author-execution service took over. Part of the batch overlapped the independent base-Inkling coordinator; timestamps and the explicit concurrency receipt preserve that load context.
+
+## What the support requests established
 
 **The LFM accounting correction worked.** Official RLM reached its final assistant-role fallback call. All 21 native requests had matching reserved/canonical and observed upstream prompt counts. The earlier final-role tokenization mismatch did not recur. Both LFM and Inkling reasoned arms made exactly six generation draws plus eighteen score forwards; no generated choice or fabricated probability replaced genuine scoring.
 
@@ -76,3 +109,45 @@ Useful follow-ups are context-management ablations, an actual native tool-callin
 Evidence is under the task artifact root in `support-run-v2/manifest.json`, `summary.json`, `summary.csv`, and per-cell `runs/*/receipt.json`, predictions, and logs. The exact model/backend/source/case identities and native work are retained there. Unit `natlang-bench-support-live-v2` finished with `Result=success` and `ExecMainStatus=0` after all 18 selected cells reached a terminal result.
 
 No README performance chart or lift claim follows from this support case.
+
+## Reproduction boundary and input identity
+
+The committed scripts are public implementation evidence; the task directory contains the local run evidence. The latter is not automatically a published artifact bundle. A reader without the private backend identities, trained Inkling sampler access, held-registry manifests and captured run receipts cannot reproduce those private services merely from the table above. No trained Inkling weights or account routes are distributed by this report.
+
+For a new local reconstruction, use an isolated checkout of `d6906d2fffab5e2ed6bf94fc1989f91c6481c405` and the official [ContractNLI source data](https://github.com/stanfordnlp/contract-nli), retaining its CC-BY-4.0 attribution. The source builder's choices were seed `20261203`, 25 pure-training groups, 50 pure-development groups, all pure-test groups, policy `v1`, `kb` policy delivery and `structured` program mode. The text projection reuses the data and oracle, not that builder's Neuralese program.
+
+The following are reconstruction commands, to run through the admitted CPU workflow in the [benchmark guide](HARNESS_BENCHMARKS.md). Set the task-specific variables to prepared local paths. The original measurements consumed the existing December 3 source build; this report does not claim that a fresh public reconstruction has already been executed.
+
+```bash
+"$BENCHMARK_PYTHON" scripts/rl_tasks/sources/contract_nli.py build-split \
+  --out "$BENCHMARK_ARTIFACTS/source" --data-dir "$CONTRACTNLI_DATA" \
+  --support-size 25 --dev-size 50 --confirm-size 0 --seed 20261203 \
+  --policy v1 --policy-delivery kb --bottleneck-mode structured
+
+"$BENCHMARK_PYTHON" scripts/benchmark_contractnli.py project \
+  --benchmark-dir "$BENCHMARK_ARTIFACTS/source" --data-dir "$CONTRACTNLI_DATA" \
+  --output-dir "$BENCHMARK_ARTIFACTS/text/support" --split support --limit 1 --policy-version v1
+
+"$BENCHMARK_PYTHON" scripts/benchmark_contractnli.py project \
+  --benchmark-dir "$BENCHMARK_ARTIFACTS/source" --data-dir "$CONTRACTNLI_DATA" \
+  --output-dir "$BENCHMARK_ARTIFACTS/text/dev" --split dev --limit 8 --policy-version v1
+```
+
+The source builder's held-registry check is part of the local recipe and may require artifacts unavailable outside this deployment. A future public reproduction package must address that explicitly. It must not silently skip that check while claiming the original exclusion audit. Rebuilding the source also materializes its confirmation data; it is not an operation to run against the still-locked active confirmation series.
+
+The actual source and projection bytes are identified below. Rebuilt receipt JSON can differ because it includes local paths and source-file identities; compare the source data, selected order, solver/gold content hashes and configuration instead of asserting an identical receipt without checking it.
+
+| Input or artifact | SHA256 |
+| --- | --- |
+| Upstream train.json | `dbceb356cd6203b35b27be94a5fa85e499a81c34c42c89ad53060b39f0257ba5` |
+| Upstream dev.json | `310af7d661d2ab50ee3700169cef524c75f39fb296bbf5a515c229eb0f42e68e` |
+| Upstream test.json | `460267b56052a2dc5aead98eb35eadef9e6734d5723d37b4a9790e410f812387` |
+| Original source split manifest | `5ba8f85f6f50e4b02d104307c71ea0c199bd3cd1bc85931a81cd34e4d9313b37` |
+| Support solver cases | `24c043a44411e267e9c402f8682a4f202a5b7b752683d1e822fcb04cbd731658` |
+| Support gold | `268ce456afbdb87ad8f148ad8a5e0fce6eb90a95b7751453faada9e1cb564cf3` |
+| Development solver cases | `1d24f42747487af4a5f36e0dbb184dacd8ef14f18d4b267c95d6583a89612cd8` |
+| Development gold | `84f8fcdb044ff54168b64169718ee8d53e1d7855189330ea374e9a12912bba99` |
+
+The projections were materialized before the shared JSON-writer refactor. Their receipt pins projector `e122a0f87795b7c2f6e85baf99a4bea71da2664cc13a0c6acdcce18999775cab`; the d690 projector is `e48b40675c4b12b7d03ce20fe0dae29b1f7fc4a2e57e67e0b83287008c8035a8`. The golden-file check retained identical solver/gold bytes through that refactor. The source adapter remains `3dc71d678100325b24f5ca60fcc5735209e8121afcde0a3346fd365dc45907ce`.
+
+The development config fixes `case_indices: [0,1,2,3,4,5,6,7]`, one repetition and the table's arm order. Each model has its own identity and run manifest. The official dependency pins are smolagents 1.26.0, rlms 0.1.3 at commit `e11f1a8f8ee4490686e16dd6463233abe08a07eb`, and the resolved OpenAI client 3.65.0. The Python worker image is native arm64 Python 3.12.16, image ID `sha256:f5ebb705d755eab74aae1a83976d33fba8d116e3019f21d3b96c8bf6f5331c8c`, repository digest `python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`. Node was 24.0.1. Full dependency installation receipts and actual model/server/tokenizer identities are local run artifacts; a publication package would need to include sanitized copies to support an outside replication.

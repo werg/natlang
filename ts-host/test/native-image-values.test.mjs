@@ -378,3 +378,55 @@ test('NativeToolAgent sends image_url parts to vision-capable drivers and degrad
   assert.equal(hasImageSentinel(textToolMsg.content), false);
   assert.match(textToolMsg.content, /\[Image image\/png 400x300 \(32 B\): binary image value; this model backend does not accept inline images/);
 });
+
+
+test('sealed encoding preserves available image payloads and refuses every summary fallback', () => {
+  const img = imageFromBytes(makePng(17, 19, 9)), registry = new ImageRegistry();
+  const marker = imageSentinel(img, registry);
+  const complete = encodeMessages([{ role: 'user', content: marker }], { images: registry, inlineImages: true, requirePayloads: true });
+  assert.equal(complete.images, 1);
+  assert.equal(complete.messages[0].content[0].image_url.url, img.toDataUrl());
+  assert.throws(() => encodeMessages([{ role: 'user', content: marker }],
+    { images: registry, inlineImages: false, requirePayloads: true }), /decision-input-unrepresentable.*cannot receive this image payload/);
+  const absent = '\uE004nzi1_' + 'b'.repeat(52) + '\uE005';
+  assert.throws(() => textToParts(absent, { images: registry, inlineImages: true, requirePayloads: true }),
+    /decision-input-unrepresentable.*payload is unavailable/);
+  const history = [{ role: 'assistant', tool_calls: [{ function: { name: 'eval', arguments: JSON.stringify({ code: marker }) } }] }];
+  assert.throws(() => encodeMessages(history, { images: registry, inlineImages: true, toolCallPartArrays: false, requirePayloads: true }),
+    /decision-input-unrepresentable.*captured tool-call argument/);
+  const native = encodeMessages(history, { images: registry, inlineImages: true, toolCallPartArrays: true, requirePayloads: true });
+  assert.equal(native.images, 1);
+});
+
+test('a finite image argument reaches a capable scorer and refuses an incapable scorer before dispatch', async () => {
+  const img = imageFromBytes(makePng(18, 20, 10));
+  for (const images of [true, false]) {
+    const seen = [];
+    const { session } = open({ type: '(photo: Image) => boolean', instructions: 'Judge the photo.', args: { photo: img } });
+    session.lam.readout = 'instant';
+    const driver = Object.assign(async () => { throw Error('finite image decision must not generate'); },
+      { images, decide: async request => { seen.push(request); return { log_probs: [-0.1, -3] }; } });
+    const run = () => new NativeToolAgent(driver).run(session);
+    if (!images) {
+      await assert.rejects(run, /decision-input-unrepresentable/);
+      assert.equal(seen.length, 0);
+    } else {
+      await run();
+      assert.equal(seen.length, 1);
+      const parts = seen[0].messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
+      assert.ok(parts.some(part => part.type === 'image_url' && part.image_url.url === img.toDataUrl()));
+    }
+  }
+});
+
+test('a finite image capture cannot silently degrade in a string-only tool-argument layout', async () => {
+  const img = imageFromBytes(makePng(19, 21, 11));
+  const { session } = open({ type: '() => boolean', instructions: 'Judge the captured photo.' });
+  session.lam.readout = 'instant';
+  session.lam.captures = { photo: { name: 'photo', type: 'Image', mutable: false, get: () => img } };
+  let scores = 0;
+  const driver = Object.assign(async () => { throw Error('must not generate'); }, { images: true,
+    decide: async () => { scores++; return { log_probs: [-0.1, -3] }; } });
+  await assert.rejects(() => new NativeToolAgent(driver).run(session), /decision-input-unrepresentable.*captured tool-call argument/);
+  assert.equal(scores, 0);
+});

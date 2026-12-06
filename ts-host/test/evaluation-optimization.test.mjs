@@ -425,6 +425,20 @@ test('GEPA and reflection search evaluate real runtime, retain baseline, persist
       await assert.rejects(() => resumeOptimization(suite, result.directory, { ...options, decisionModel }), /decision-model-identity-required/);
     }
     assert.equal(model.openings.length, before, 'anonymous resumed scorers cannot reuse or replace saved evaluations');
+    const { fingerprint } = await import('../dist/adaptation/identity.js');
+    const { SYSTEM_PROMPT } = await import('../dist/native/prompt.js');
+    const checkpointPath = join(result.directory, 'checkpoint.json'), checkpointText = readFileSync(checkpointPath, 'utf8');
+    const manifest = JSON.parse(readFileSync(join(result.directory, 'manifest.json'), 'utf8'));
+    const oldSettings = { ...manifest.settings, opening: fingerprint({ prompt: SYSTEM_PROMPT, tools: 'native-default', contextTokens: 16384 }) };
+    const { saveCheckpoint } = await import('../dist/optimization/checkpoint.js');
+    const { RunStore } = await import('../dist/optimization/run-store.js');
+    const { checkpointDigest: _digest, ...oldState } = JSON.parse(checkpointText);
+    const store = new RunStore(result.directory);
+    try { saveCheckpoint(store, { ...oldState, optionsHash: fingerprint(oldSettings) }); }
+    finally { store.close(); }
+    try { await assert.rejects(() => resumeOptimization(suite, result.directory, options), /fingerprint mismatch/); }
+    finally { writeFileSync(checkpointPath, checkpointText); }
+    assert.equal(model.openings.length, before, 'a checkpoint from the partial-input rendering law cannot reuse evidence');
   }
 });
 

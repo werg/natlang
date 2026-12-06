@@ -25,7 +25,7 @@ export const SCOPE_VALUE_CHARS = 4096;
 export const SMALL_VALUE_CHARS = 300;
 
 /** Whether plain data (strings, numbers, booleans, null, arrays, plain records) has a literal of at most `limit` characters; bounded work. */
-export function literalFits(value: unknown, limit: number): boolean {
+export function literalFits(value: unknown, limit: number, intrinsic = false): boolean {
   let left = limit;
   const visit = (item: unknown, depth: number): boolean => {
     if (item === null || typeof item === 'boolean' || typeof item === 'number') { left -= String(item).length; return left >= 0; }
@@ -38,7 +38,7 @@ export function literalFits(value: unknown, limit: number): boolean {
     if (isImageValue(item) && !rawSentinelBudgetEnabled()) { left -= IMAGE_SENTINEL_DISPLAY_CHARS; return left >= 0; }
     if (Array.isArray(item)) {
       left -= 2;
-      for (const element of item) { left -= 2; if (left < 0 || !visit(element, depth + 1)) return false; }
+      for (const element of intrinsic ? Array.prototype.values.call(item) : item) { left -= 2; if (left < 0 || !visit(element, depth + 1)) return false; }
       return left >= 0;
     }
     const proto = Object.getPrototypeOf(item);
@@ -72,21 +72,19 @@ export function shownCharsFor(contextTokens: number | null | undefined): number 
 }
 
 /**
- * The share of the context budget that the values of a call which cannot read its eval scope (a decision readout: no
- * tools) may fill together. Such a call decides on what its opening shows, so a value is shown whole as far as the
- * context allows; a note there never points at a scope the call cannot reach (agent.ts `sealedValues`). Half leaves a
- * quarter for the reasoning a readout samples (its reply allowance) and a quarter for the instructions and notes.
+ * The display share used to plan optional native compact-params state and its text supplement. It does not measure
+ * model token capacity. A finite readout without a real state for an argument receives the complete value instead
+ * (agent.ts `sealedValues`); it never decides from this shortened text alone.
  */
 export const SEALED_VALUES_CONTEXT_SHARE = 1 / 2;
 
-/** The characters the values of a call that cannot read its scope may fill together; Infinity with no context budget. */
+/** The native compaction text-supplement budget; Infinity with no context budget. */
 export function sealedValuesChars(contextTokens: number | null | undefined): number {
   if (contextTokens === null || contextTokens === undefined || !Number.isFinite(contextTokens)) return Infinity;
   return Math.max(SCOPE_VALUE_CHARS, Math.floor(contextTokens * SEALED_VALUES_CONTEXT_SHARE * PAGE_CHARS_PER_TOKEN));
 }
 
-/** Whether calls that cannot read their scope are shown whole values (default); `NATLANG_READOUT_WHOLE_VALUES=0` restores
- * the scope listing's cut and its note naming the variable. */
+/** Detect the obsolete partial-input opt-out so finite readouts can reject it with a migration message. */
 export function sealedValuesEnabled(): boolean {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_READOUT_WHOLE_VALUES !== '0';
 }

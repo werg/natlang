@@ -18,6 +18,7 @@ import { summarize } from '../evaluation/metrics.js';
 import { runAuthoredSearch } from './authored-engine.js';
 import { checkPolicySettings } from './policies.js';
 import {SYSTEM_PROMPT} from '../native/prompt.js';
+import { DECISION_INPUT_RENDERING } from '../protocol/model.js';
 import { AUTHORED_IMPROVER } from '../improvement/authored-source.js';
 import { RunStore } from './run-store.js';
 import { ENGINE_VERSION, readCheckpoint, saveCheckpoint } from './checkpoint.js';
@@ -51,7 +52,7 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
   validateBudget(limits);
   const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
-  const settings = { strategy, seed, limits, authored: fingerprint(AUTHORED_IMPROVER), opening:fingerprint({prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}), minibatchSize: options.minibatchSize ?? 4, maxPopulation: options.maxPopulation ?? 16,
+  const settings = { strategy, seed, limits, authored: fingerprint(AUTHORED_IMPROVER), opening:fingerprint({decisionInputs:DECISION_INPUT_RENDERING,prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}), minibatchSize: options.minibatchSize ?? 4, maxPopulation: options.maxPopulation ?? 16,
     maxHistory: options.maxHistory ?? 1000,
     maxRepairs: options.maxRepairs ?? 1, policies: checkPolicySettings(options.policies), dependencies: options.dependencies ?? {}, finalTest: options.finalTest ?? true,
     reflectionIdentity: options.reflectionIdentity ?? null, judgeIdentity: options.judgeIdentity ?? null, decisionModel: decisionSettings ?? null,
@@ -88,7 +89,7 @@ async function search(prepared: PreparedSuite, options: OptimizationOptions, res
     gateway.onUpdate = ledger => store.write('ledger.json', ledger);
     const batch = async (candidate: Candidate, ids: readonly string[]): Promise<EvaluationBatch> => {
       options.signal?.throwIfAborted();
-      const key = fingerprint({ candidate, ids, seed, suite: prepared.suiteHash, program: prepared.program.buildHash,
+      const key = fingerprint({ decisionInputs: DECISION_INPUT_RENDERING, candidate, ids, seed, suite: prepared.suiteHash, program: prepared.program.buildHash,
         executor: prepared.suite.executorIdentity, decisionModel: settings.decisionModel, policy: prepared.suite.policy ?? null, trace: 'complete' });
       const cacheFile = 'cache-' + key + '.json';
       if (store.has(cacheFile)) {

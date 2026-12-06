@@ -453,6 +453,16 @@ that record readout. A model config with `decisionReadout: 'finite-returns'` app
 call. Decision readouts require actual scores. A missing scorer, or one that declines scoring, raises
 `decision-model-required`; configure the selected profile's `decisionModel` or supply a scoring driver. There is no
 generated-choice or tool-loop fallback, and `decide` never invents a probability for a generated answer.
+A finite call receives complete arguments, captures and locals through the normal literal and Untrusted wrappers.
+It cannot fetch omitted evidence with tools, so display-page or character-to-token estimates never truncate its
+plain inputs. Cycles, structural inspection limits, opaque values and unavailable required payloads fail with
+`decision-input-unrepresentable` before decision generation or scoring. An explicitly configured native compactor
+may instead carry a real state written from the complete argument, accompanied by the existing text supplement;
+failed or lossy compaction falls back to complete literal input. Actual provider context errors retain their original
+evidence and do not trigger a retry on shortened inputs. The obsolete `NATLANG_READOUT_WHOLE_VALUES=0` flag fails
+with migration guidance for finite calls; use explicitly reduced data or a tool-capable function when needed.
+Reusable evaluation and custom call-judge evidence includes the input-rendering revision. Historical traces retain
+their actual prompts and are not rewritten.
 Returned scoring evidence must cover every option with a finite log score. Missing, partial, ambiguous or nonfinite
 prompt log-probabilities fail with decision-score-failed; only the causal first token may have no log-probability.
 A failed scoring request keeps its provider error and unknown usage when complete usage is unavailable. It is not

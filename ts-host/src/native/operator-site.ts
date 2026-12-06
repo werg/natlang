@@ -5,7 +5,7 @@
  * the block the consumer sees with the state in place (split around the state), the crisp text the consumer sees
  * without it, and whether the runtime would compact the value at all.
  */
-import { listingLine, renderValue } from './agent.js';
+import { completeJsonValue, listingLine, renderValue } from './agent.js';
 import { SCOPE_VALUE_CHARS, sealedValuesChars } from './cutoff.js';
 import { compactionPageChars, extractSiteMessages, framedState, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, argumentInstructions, operatorPurpose, valueInstructions, viewSiteMessages,
   type ValueOperator } from './operator-frames.js';
@@ -67,9 +67,12 @@ export function operatorSite(request: OperatorSiteRequest) {
   if (request.operator !== 'compact-params') throw new TypeError(`no runtime site for operator ${String(request.operator)}`);
   const { name, type } = request.argument ?? { name: 'value', type: 'string' };
   const scope = request.sealed ? sealedValuesChars(request.context_tokens) : Math.max(SCOPE_VALUE_CHARS, budget);
-  const shown = renderValue(request.value, request.sealed ? { budget: scope, whole: true } : { holder: name, budget: scope });
-  const value = JSON.stringify(request.value);
+  const source = request.sealed ? completeJsonValue(request.value, `argument ${name}`) : JSON.stringify(request.value);
+  let incomplete = false;
+  const shown = renderValue(request.value, { ...(request.sealed ? source === undefined ? { complete: `argument ${name}`, whole: true } :
+    { budget: scope, whole: true } : { holder: name, budget: scope }), onIncomplete: () => { incomplete = true; } });
+  const value = source ?? shown;
   return { operator: request.operator, messages: viewSiteMessages(value, argumentInstructions(name, type, purpose)), tools: [],
-    compacted: shown.includes('<<cut off:') && value.length >= OPERATOR_MIN_CHARS, text: listingLine(name, type, shown),
+    compacted: source !== undefined && incomplete && value.length >= OPERATOR_MIN_CHARS, text: listingLine(name, type, shown),
     state: split(listingLine(name, type, sentinel + (request.sealed ? viewNote() + '\n' + shown : viewNote(name)))) };
 }

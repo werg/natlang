@@ -1,6 +1,6 @@
 // A call answered by a decision readout offers no tools, so it cannot read its eval scope: its opening shows each value
-// whole within the context budget, and a cut's note never names a variable it cannot reach (DECISIONS 2026-11-25
-// "Judges never decide on a cut argument"). NATLANG_READOUT_WHOLE_VALUES=0 restores the scope listing's cut.
+// completely, or a real native state carries the whole value with a text supplement. The obsolete partial-input
+// opt-out fails explicitly; a display budget is not a token-capacity measurement.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNatlangRuntime, decide, loadVirtualNatlang } from '../dist/index.js';
@@ -19,7 +19,7 @@ async function opening(value, { readout = 'instant', contextTokens = 16384, args
   }, { decide: async request => { requests.push(request); return { log_probs: [Math.log(0.7), Math.log(0.3)], tokens: [1, 1] }; } });
   const runtime = createNatlangRuntime({ calls: false, model: { driver, contextTokens }, seed: { mode: 'backend' } });
   const fn = loadVirtualNatlang({ 'judge.nl': args === 'text' ? judge(readout) : args }, 'judge.nl');
-  await runtime.run(() => decide(fn, value));
+  await runtime.run(() => readout ? decide(fn, value) : fn(value));
   return JSON.stringify(requests[0].messages);
 }
 
@@ -30,12 +30,11 @@ test('a readout shows a long argument whole within the context budget, with no n
   assert.ok(!shown.includes('cut off'));
 });
 
-test('past the context budget the readout cuts, and its note does not point at a scope it cannot read', async () => {
+test('a display allowance never truncates sealed evidence; the backend owns actual token capacity', async () => {
   const value = 'x'.repeat(200000);
   const shown = await opening(value);
-  assert.match(shown, /<<cut off: \d+ of 200000 characters not shown>>/);
-  assert.ok(!/holds the complete value|holds all of it/.test(shown));
-  assert.ok(shown.length > sealedValuesChars(16384) * 0.9, 'the budget, not the scope listing page, bounds it');
+  assert.ok(shown.includes(value));
+  assert.doesNotMatch(shown, /<<cut off:/);
 });
 
 test('a tool-loop call keeps the scope listing: cut at its page and the variable named', async () => {
@@ -44,11 +43,11 @@ test('a tool-loop call keeps the scope listing: cut at its page and the variable
   assert.match(shown, /only this display is shortened, text holds the complete value/);
 });
 
-test('NATLANG_READOUT_WHOLE_VALUES=0 restores the scope listing in a readout', async () => {
+test('NATLANG_READOUT_WHOLE_VALUES=0 gives an actionable migration error for a finite readout', async () => {
   process.env.NATLANG_READOUT_WHOLE_VALUES = '0';
   try {
-    const shown = await opening('please and thank you. '.repeat(1000));
-    assert.match(shown, /only this display is shortened, text holds the complete value/);
+    await assert.rejects(() => opening('please and thank you. '.repeat(1000)),
+      /decision-input-unrepresentable: NATLANG_READOUT_WHOLE_VALUES=0 no longer applies/);
   } finally { delete process.env.NATLANG_READOUT_WHOLE_VALUES; }
 });
 
@@ -60,7 +59,10 @@ test('a record argument of a readout shows every field the budget holds, not the
 });
 
 test('sealedBudgets: values that fit an even share are whole, the rest share what is left (never below the listing\'s)', () => {
-  const render = (value, budget) => value.length <= budget ? value : value.slice(0, budget) + '<<cut off: …>>';
+  const render = (value, budget, onIncomplete) => {
+    if (value.length <= budget) return value;
+    onIncomplete(); return value.slice(0, budget) + '<<cut off: …>>';
+  };
   const budgets = sealedBudgets([['arg:a', 'a'.repeat(100)], ['arg:b', 'b'.repeat(50000)], ['arg:c', 'c'.repeat(50000)]], 20000, render);
   assert.equal(budgets.get('arg:a'), 20000);
   assert.equal(budgets.get('arg:b'), Math.max(SCOPE_VALUE_CHARS, Math.floor((20000 - 100) / 2)));

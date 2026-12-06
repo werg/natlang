@@ -42,7 +42,7 @@ from natlang_neuralese.common.jsonio import canonical_json_bytes
 
 canonical = partial(canonical_json_bytes, allow_nan=False)
 
-HARNESS_NAMES = {"direct", "smolagents", "rlm", "dspy-rlm", "flat-scored", "natlang-finite"}
+HARNESS_NAMES = {"direct", "smolagents", "smolagents-context", "rlm", "dspy-rlm", "flat-scored", "natlang-finite"}
 SOURCE_FILES = (
     "scripts/benchmark_compare.py", "scripts/benchmark_contractnli.py",
     "scripts/benchmark_harnesses.py", "scripts/benchmark_natlang.mjs",

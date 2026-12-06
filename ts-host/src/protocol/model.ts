@@ -1,3 +1,6 @@
+/** Finite-call input rendering law, included in reusable evaluation and custom-judge evidence identities. */
+export const DECISION_INPUT_RENDERING = 'complete-values/v1' as const;
+
 /** Model-turn contract shared by model transports and the interpreter's tool agent. */
 /** temperature is omitted unless the application configures one; the model's server keeps its own sampling. */
 /** Invocation identity is collector metadata; transports do not send it as model input. */

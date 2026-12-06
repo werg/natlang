@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from copy import deepcopy
 from functools import partial
 import hashlib
 import importlib.metadata
@@ -252,11 +253,7 @@ def make_tools(case: dict[str, Any], args: argparse.Namespace, records: list[dic
     return tools
 
 
-def task_text(case: dict[str, Any], args: argparse.Namespace) -> str:
-    public = dict(case)
-    if args.access == "tools":
-        public.pop("sections")
-        public["section_ids"] = [section["section_id"] for section in case["sections"]]
+def task_description(args: argparse.Namespace) -> str:
     description = (
         "Complete the supplied NDA review. The apply_intake_policy tool implements "
         "the exact public policy and is available for the final disposition. "
@@ -268,12 +265,23 @@ def task_text(case: dict[str, Any], args: argparse.Namespace) -> str:
         )
     if args.access == "tools":
         description += "Use list_sections and read_section to read the complete contract. "
-    return description + "\n\n" + json.dumps(public, ensure_ascii=False)
+    return description
+
+
+def task_text(case: dict[str, Any], args: argparse.Namespace) -> str:
+    public = dict(case)
+    if args.access == "tools":
+        public.pop("sections")
+        public["section_ids"] = [section["section_id"] for section in case["sections"]]
+    return task_description(args) + "\n\n" + json.dumps(public, ensure_ascii=False)
 
 
 def run_smolagents(case: dict[str, Any], args: argparse.Namespace, tools: dict) -> dict[str, Any]:
     from smolagents import CodeAgent, OpenAIServerModel, tool
 
+    context_variable = args.harness == "smolagents-context"
+    if context_variable and args.access != "inline":
+        raise ValueError("smolagents-context requires the declared inline input protocol")
     receipt = package_receipt("smolagents", SMOLAGENTS_VERSION)
     model = OpenAIServerModel(
         model_id=args.model_id, api_base=args.base_url, api_key="benchmark-local",
@@ -286,7 +294,15 @@ def run_smolagents(case: dict[str, Any], args: argparse.Namespace, tools: dict) 
         executor_type="local", stream_outputs=False,
     )
     try:
-        result = agent.run(task_text(case, args), return_full_result=True)
+        if context_variable:
+            # Official additional_args renders the value once and seeds Python state.
+            # Keep the original solver object private from generated-code mutation.
+            result = agent.run(
+                task_description(args) + "The review input is available as the Python variable case.",
+                additional_args={"case": deepcopy(case)}, return_full_result=True,
+            )
+        else:
+            result = agent.run(task_text(case, args), return_full_result=True)
     except (Exception, CaseDeadline) as exc:
         raise HarnessInvocationError(
             exc, implementation=receipt, trace_reader=agent.memory.get_full_steps,
@@ -472,7 +488,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--harness", choices=("smolagents", "rlm", "dspy-rlm", "direct", "flat-scored"), required=True)
+    parser.add_argument("--harness", choices=("smolagents", "smolagents-context", "rlm", "dspy-rlm", "direct", "flat-scored"), required=True)
     parser.add_argument("--base-url", type=loopback_url, required=True)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--score-url", type=loopback_url)
@@ -518,7 +534,8 @@ def main() -> int:
             if args.python_runtime is not None:
                 record["dependency_runtime"] = verify_python_runtime(args.python_runtime)
             tool_functions = make_tools(case, args, tool_records)
-            result = {"smolagents": run_smolagents, "rlm": run_rlm, "dspy-rlm": run_dspy_rlm,
+            result = {"smolagents": run_smolagents, "smolagents-context": run_smolagents,
+                      "rlm": run_rlm, "dspy-rlm": run_dspy_rlm,
                       "direct": run_direct, "flat-scored": run_flat_scored}[args.harness](
                 case, args, tool_functions,
             )
@@ -526,7 +543,8 @@ def main() -> int:
             # smolagents makes an official final-answer call after its action-step
             # limit. Grade that deliverable if it fits the shared proxy/wall budget;
             # retain max_steps_error as a diagnostic rather than discarding it.
-            accepted_states = {"success", "max_steps_error"} if args.harness == "smolagents" else {"success"}
+            accepted_states = ({"success", "max_steps_error"}
+                               if args.harness in ("smolagents", "smolagents-context") else {"success"})
             if result["harness_state"] not in accepted_states:
                 raise RuntimeError(f"harness terminated with {result['harness_state']}")
             record["prediction"] = parse_prediction(result["raw_prediction"])

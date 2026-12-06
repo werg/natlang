@@ -1,5 +1,6 @@
 import { episodeCallStoreRoot } from '../runtime/episode-call-store.js';
 import {SYSTEM_PROMPT} from '../native/prompt.js';
+import { DECISION_INPUT_RENDERING } from '../protocol/model.js';
 import { OperationJournal } from './operations.js';
 import { NATLANG_COMPILE_VERSION } from '../compiler/intrinsics.js';
 import { validateSourceEdit, exportedSignature } from './source-policy.js';
@@ -70,7 +71,7 @@ export class SourceEvaluator implements ProgramEvaluator {
     this.cases = structuredClone(cases);
     this.decisionModel = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
     this.decisionSettings = this.decisionModel && (({ driver: _driver, ...settings }) => settings)(this.decisionModel);
-    this.suiteVersion = fingerprint({ api:SOURCE_EVALUATION_VERSION,cases, contract, executor: options.executorId, decisionModel: this.decisionSettings ?? null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, compiler: NATLANG_COMPILE_VERSION, opening:{prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}, policy: { network: false, codeEdits: 'deny', maxEpisodes: 30, maxActions: 100, timeoutMs: options.timeoutMs ?? 120000, excludeModelWaitFromTimeout: options.excludeModelWaitFromTimeout ?? false } });
+    this.suiteVersion = fingerprint({ api:SOURCE_EVALUATION_VERSION,cases, contract, executor: options.executorId, decisionModel: this.decisionSettings ?? null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, compiler: NATLANG_COMPILE_VERSION, opening:{decisionInputs:DECISION_INPUT_RENDERING,prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384}, policy: { network: false, codeEdits: 'deny', maxEpisodes: 30, maxActions: 100, timeoutMs: options.timeoutMs ?? 120000, excludeModelWaitFromTimeout: options.excludeModelWaitFromTimeout ?? false } });
   }
   async check(folder: FolderSnapshot): Promise<CheckReport> {
     const found = this.checks.get(folder.digest); if (found) return found;

@@ -134,6 +134,21 @@ the field is never read as having scored open replies.
 | SGLang actor | yes | the same items (the front renders, SGLang scores the ids) |
 | prompt_logprobs servers (vLLM) | `continue_final_message: true` | not verifiable from the response; vLLM honours it |
 
+## Complete finite-call inputs
+
+The shared TypeScript opening renderer supplies complete finite-call arguments, captures and locals on Node and in
+the browser, for instant, reasoned, compiled and field readouts. This applies before the managed llama, in-page,
+Python native, SGLang, prompt-logprob and System One transports. A display allowance is not a token-capacity check:
+plain input is never shortened to fit a character heuristic. Structural inspection limits, cycles, opaque values and
+missing required payloads fail explicitly; provider context errors remain unchanged and never cause a shorter retry.
+
+Explicit native compact-params preserves its existing state-plus-text-supplement grammar only after a real state is
+written from a lossless whole-value source. A failed writer or a value JSON would change uses the complete literal
+instead. The operator-site training mirror uses the same source eligibility and structural cutoff signals. Untrusted
+wrappers, supported image/native payloads and tool-loop paging stay intact; a sealed readout refuses image-summary
+fallbacks it cannot inspect. No server, learner, binary pin or frozen runtime is changed. The input-rendering revision
+participates in existing durable evaluation and call-judge identities; historical captured prompts remain historical.
+
 ## Native state: one format, handed over as files
 
 Every engine and store holds a native state as natlang's block-store file (`serve/store.py`: safetensors with the
