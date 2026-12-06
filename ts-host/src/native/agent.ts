@@ -19,7 +19,7 @@ import { AUTOMATIC_NOTE, COMPACTION_NOTICE, directoryReducerPrompt, scopedFileTo
   functionResultNote, LAST_TURN_NOTICE, NL_DEPTH_LIMIT_NOTICE, SYSTEM_PROMPT, type FileToolSurface } from './prompt.js';
 import { canGenerateNl, runInFrame } from '../runtime/context.js';
 import { adoptImportedNativeArtifacts } from './nz-file.js';
-import { FileHandle, FolderHandle, fileListingText, type Folder } from './scoped-fs.js';
+import { FileHandle, Folder, FolderHandle, fileListingText } from './scoped-fs.js';
 import { SHOWN_CHARS, SCOPE_VALUE_CHARS, SMALL_VALUE_CHARS, literalFits, note as cutNote, sealedValuesChars, sealedValuesEnabled } from './cutoff.js';
 import type { TrainingGuidance } from './training-guidance.js';
 import { hoistReturnContract } from './contract-hoist.js';
@@ -201,36 +201,40 @@ const tool = (name: string, description: string, properties: Record<string, unkn
     required, additionalProperties: false } },
 });
 
+/** Render a compacted Neuralese view sentinel, preserving source_occurrence and propagating any untrusted provenance. */
+function renderViewSentinel(session: NativeSession, view: string | NeuraleseRef, value: unknown): string {
+  const id = typeof view === 'string' ? view : view.$neuralese.id;
+  const sentinel = typeof view === 'string' ? neuraleseSentinel(view) : neuraleseRefSentinel(view);
+  const source = session.runtime.untrusted.sourceOfNeuralese(id) ?? session.runtime.untrusted.findUntrustedSource(value);
+  if (source !== undefined) session.runtime.untrusted.markNeuralese(id, source);
+  return source !== undefined ? untrustedBlock(sentinel, source) : sentinel;
+}
+
 /**
  * The call's arguments as its caller gave them, as the opening eval's result shows them (read_inputs() returns
  * the same values in eval). A long value is cut off, and its name holds all of it; an argument the caller left out is undefined.
  * A call that cannot read its scope (`sealed`, a decision readout) receives complete values or an explicit error.
  * An actual native state of a complete argument may be accompanied by the existing shortened text supplement.
  */
-export function inputsListing(session: NativeSession, views: Readonly<Record<string, string>> = {}, sealed?: SealedValues): string {
+export function inputsListing(session: NativeSession, views: Readonly<Record<string, string | NeuraleseRef>> = {}, sealed?: SealedValues): string {
   const lam = session.lam;
   if (lam.type.kind !== 'lambda') return '{}';
   session.markUntrusted();
   const root = lam.projectTransaction?.folder;
   return lam.type.params.fields.map(field => {
     const value = Object.hasOwn(lam.args, field.name) ? lam.args[field.name]! : undefined;
+    const viewEntry = isNeuraleseRef(value) ? undefined : (views[field.name] ?? views[`arg:${field.name}`]);
     // A large value written as a view (the builtin view's Neuralese instance) shows the view; the variable holds the value itself.
     const text = () => {
-      if (sealed && !views[field.name]) {
+      if (sealed && !viewEntry) {
         const pre = sealedRendered.get(sealed)?.get(`arg:${field.name}`);
         if (pre !== undefined) return pre;
       }
-      return renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name, !!views[field.name]),
+      return renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name, !!viewEntry),
         liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
     };
     // A sealed call sees the view's state and then the text as far as its budget allows (no variable to read the rest from).
-    const viewShown = views[field.name] ? (() => {
-      const id = views[field.name]!;
-      const sentinel = neuraleseSentinel(id);
-      const source = session.runtime.untrusted.sourceOfNeuralese(id) ?? session.runtime.untrusted.findUntrustedSource(value);
-      if (source !== undefined) session.runtime.untrusted.markNeuralese(id, source);
-      return source !== undefined ? untrustedBlock(sentinel, source) : sentinel;
-    })() : undefined;
+    const viewShown = viewEntry ? renderViewSentinel(session, viewEntry, value) : undefined;
     const shown = viewShown ? viewShown + (sealed ? viewNote() + '\n' + text() : viewNote(field.name)) : text();
     const opening = value instanceof FileHandle && value.folder === root ? (() => {
       const stat = root!.listFiles().find(entry => entry.path === value.path);
@@ -1043,54 +1047,81 @@ export class NativeToolAgent {
     return operatorPurpose(typeof session.lam.body === 'string' ? session.lam.body : '');
   }
 
-  private async views(session: NativeSession, sealed?: SealedValues): Promise<Record<string, string>> {
+  private async views(session: NativeSession, sealed?: SealedValues): Promise<Record<string, NeuraleseRef>> {
     const view = this.options.neuralese?.view;
     const hasCapture = !!(this.options.neuralese?.capture && supportsNeuralese(this.driver));
     if (!hasCapture && !view) return {};
     const lam = session.lam;
+    if (lam.type.kind !== 'lambda') return {};
+    session.markUntrusted();
+    const labelOf = (kind: 'arg' | 'capture' | 'let', name: string) =>
+      `${kind === 'arg' ? 'argument' : kind === 'let' ? 'local' : kind} ${name}`;
+    const skipForCompaction = (value: unknown): boolean =>
+      value instanceof FileHandle || value instanceof FolderHandle || value instanceof Folder ||
+      isNeuraleseRef(value) || isAdapterValue(value) || isImageValue(value) || isLive(value);
+    const candidates: { kind: 'arg' | 'capture' | 'let'; name: string; viewKey: string; type: string; value: unknown }[] = [];
+    for (const field of lam.type.params.fields) {
+      if (!Object.hasOwn(lam.args, field.name)) continue;
+      candidates.push({ kind: 'arg', name: field.name, viewKey: field.name, type: formatTypeScript(field.type), value: lam.args[field.name]! });
+    }
+    for (const cell of Object.values(lam.captures ?? {})) {
+      if (cell.skill) continue;
+      let value: unknown;
+      try { value = cell.get(); } catch { continue; }
+      if (isAdapterValue(value)) continue;
+      const rawType = cell.type.startsWith('Live<') ? 'object' : cell.type;
+      const shownType = /^[a-z]+$/.test(rawType) && !['string', 'number', 'boolean', 'null'].includes(rawType) ? 'unknown' : modelTypeSource(rawType);
+      candidates.push({ kind: 'capture', name: cell.name, viewKey: `capture:${cell.name}`, type: shownType, value });
+    }
+    for (const [name, value] of Object.entries(lam.let)) {
+      const type = lam.letTypes[name] ? formatTypeScript(lam.letTypes[name]!) : 'unknown';
+      candidates.push({ kind: 'let', name, viewKey: `let:${name}`, type, value });
+    }
     // This budget only plans optional native compaction. A value without a resulting state is rendered completely.
-    const cut = (name: string, value: unknown) => {
+    const cut = (kind: 'arg' | 'capture' | 'let', name: string, value: unknown) => {
+      const key = `${kind}:${name}`;
       if (sealed) {
-        const pre = sealedRendered.get(sealed)?.get(`arg:${name}`);
-        if (pre !== undefined) return displayLengthWithSentinels(pre) > (sealed.get(`arg:${name}`) ?? scopeValueChars(session));
+        const pre = sealedRendered.get(sealed)?.get(key);
+        if (pre !== undefined) return displayLengthWithSentinels(pre) > (sealed.get(key) ?? scopeValueChars(session));
       }
       let incomplete = false;
       renderValue(value, { root: lam.projectTransaction?.folder,
-        ...(sealed ? { budget: sealed.get(`arg:${name}`) ?? scopeValueChars(session), whole: true } : valueDisplay(session, sealed, 'arg', name)),
+        ...(sealed ? { budget: sealed.get(key) ?? scopeValueChars(session), whole: true } : valueDisplay(session, sealed, kind, name)),
         liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted,
         onIncomplete: () => { incomplete = true; } });
       return incomplete;
     };
-    const source = (name: string, value: unknown): string | undefined => {
-      if (sealed) return completeJsonValue(value, `argument ${name}`);
+    const source = (kind: 'arg' | 'capture' | 'let', name: string, value: unknown): string | undefined => {
+      if (sealed) return completeJsonValue(value, labelOf(kind, name));
       try { return JSON.stringify(value); } catch { return undefined; }
     };
-    if (this.options.neuralese?.capture && supportsNeuralese(this.driver) && lam.type.kind === 'lambda') {
-      // The learned compact-params operator, when selected, writes the listing's state of each argument it would cut.
-      const root = lam.projectTransaction?.folder;
-      const out: Record<string, string> = {};
-      for (const field of lam.type.params.fields) {
-        if (!Object.hasOwn(lam.args, field.name)) continue;
-        const value = lam.args[field.name]!;
-        if (value instanceof FileHandle || !cut(field.name, value)) continue;
-        const text = source(field.name, value);
+    const propagateUntrusted = (id: string, value: unknown) => {
+      const untrustedSource = session.runtime.untrusted.findUntrustedSource(value);
+      if (untrustedSource !== undefined) session.runtime.untrusted.markNeuralese(id, untrustedSource);
+    };
+    if (hasCapture) {
+      // The learned compact-params operator, when selected, writes the opening's state of each cut-off argument, capture, or local.
+      const out: Record<string, NeuraleseRef> = {};
+      for (const item of candidates) {
+        if (skipForCompaction(item.value) || !cut(item.kind, item.name, item.value)) continue;
+        const text = source(item.kind, item.name, item.value);
         if (text === undefined) continue;
         const ref = await this.compactRef(session, { operator: 'compact-params', value: text,
-          instructions: argumentInstructions(field.name, formatTypeScript(field.type), this.purpose(session)) });
-        if (ref) out[field.name] = ref.$neuralese.id;
+          instructions: argumentInstructions(item.name, item.type, this.purpose(session)) });
+        if (ref) {
+          propagateUntrusted(ref.$neuralese.id, item.value);
+          out[item.viewKey] = ref;
+        }
       }
       if (Object.keys(out).length) return out;
     }
-    if (!view || !supportsNeuralese(this.driver) || lam.type.kind !== 'lambda') return {};
-    const root = lam.projectTransaction?.folder;
-    const out: Record<string, string> = {};
-    for (const field of lam.type.params.fields) {
-      if (!Object.hasOwn(lam.args, field.name)) continue;
-      const value = lam.args[field.name]!;
-      if (!cut(field.name, value)) continue;
-      const text = source(field.name, value);
-      if (text === undefined || value instanceof FileHandle) continue;
-      const instructions = listingViewInstructions(field.name, formatTypeScript(field.type), typeof lam.body === 'string' ? lam.body.replace(/\n+$/, '') : '');
+    if (!view || !supportsNeuralese(this.driver)) return {};
+    const out: Record<string, NeuraleseRef> = {};
+    for (const item of candidates) {
+      if (skipForCompaction(item.value) || !cut(item.kind, item.name, item.value)) continue;
+      const text = source(item.kind, item.name, item.value);
+      if (text === undefined) continue;
+      const instructions = listingViewInstructions(item.name, item.type, typeof lam.body === 'string' ? lam.body.replace(/\n+$/, '') : '');
       const budget = this.options.modelBudget;
       const bounded = budget && (budget.maxRequests !== undefined || budget.maxTokens !== undefined);
       let reservation: Awaited<ReturnType<ModelBudget['reserveBatch']>>;
@@ -1101,21 +1132,22 @@ export class NativeToolAgent {
         if (bounded && !reservation) throw new NeuraleseUnsupportedError('graph model request or token budget exhausted before view');
         const written = await view({ value: text, instructions }, reservation ? { maxRequests: reservation.maxRequests,
           maxTokens: reservation.maxTokens, onUsage: reported => { usage = reported;
-            session.runtime.trace.emit('view_budget', { call_id: session.runtime.currentCallId ?? null, argument: field.name,
+            session.runtime.trace.emit('view_budget', { call_id: session.runtime.currentCallId ?? null, argument: item.name,
               requests: reported.requests, completion_tokens: reported.tokens }); } } : undefined);
         if (written) {
-          out[field.name] = written.$neuralese.id;
-          session.runtime.trace.emit('view', { call_id: session.runtime.currentCallId ?? null, argument: field.name,
+          propagateUntrusted(written.$neuralese.id, item.value);
+          out[item.viewKey] = written;
+          session.runtime.trace.emit('view', { call_id: session.runtime.currentCallId ?? null, argument: item.name,
             representation: 'neuralese', block: written.$neuralese.id, chars: text.length });
         }
       } catch (error) {
         const sourceTurns = (error as { native_source_turns?: unknown } | null)?.native_source_turns;
-        session.runtime.trace.emit('view', { call_id: session.runtime.currentCallId ?? null, argument: field.name,
+        session.runtime.trace.emit('view', { call_id: session.runtime.currentCallId ?? null, argument: item.name,
           representation: 'neuralese', error: String((error as Error)?.message ?? error).slice(0, 300),
           ...(Array.isArray(sourceTurns) ? { source_turns: sourceTurns } : {}) });
       } finally {
         if (reservation && !usage) session.runtime.trace.emit('view_budget', { call_id: session.runtime.currentCallId ?? null,
-          argument: field.name, requests: null, completion_tokens: null, conservative_reservation: {
+          argument: item.name, requests: null, completion_tokens: null, conservative_reservation: {
             requests: reservation.maxRequests, completion_tokens: reservation.maxTokens } });
         reservation?.finish(usage);
       }
@@ -1846,7 +1878,7 @@ export class NativeToolAgent {
    * The opening eval: declarations of everything already in scope, as if the model had written them.
    * Values appear as literals (cut off when large); live objects, services and the folder as comments.
    */
-  private scopeReading(session: NativeSession, views: Readonly<Record<string, string>> = {}, sealed?: SealedValues): { code: string; text: string } | undefined {
+  private scopeReading(session: NativeSession, views: Readonly<Record<string, string | NeuraleseRef>> = {}, sealed?: SealedValues): { code: string; text: string } | undefined {
     const lam = session.lam;
     if (lam.type.kind !== 'lambda') return;
     session.markUntrusted();
@@ -1856,13 +1888,22 @@ export class NativeToolAgent {
     const declared = (keyword: string, name: string, type: string, value: Value, note = '', kind: 'capture' | 'let' = 'capture'): string => {
       // Host types print as their tag; only a class-like tag (FileHandle, Map) is a usable TypeScript type.
       const shown = /^[a-z]+$/.test(type) && !['string', 'number', 'boolean', 'null'].includes(type) ? 'unknown' : modelTypeSource(type);
-      const display = valueDisplay(session, sealed, kind, name);
+      const viewEntry = isNeuraleseRef(value) ? undefined : views[`${kind}:${name}`];
+      names.push(name);
+      if (viewEntry) {
+        const viewShown = renderViewSentinel(session, viewEntry, value);
+        if (!sealed) return `${keyword} ${name}: ${shown} = ${viewShown};${viewNote(name)}${note}`;
+        const display = valueDisplay(session, sealed, kind, name, true);
+        const supplement = renderValue(value, { root, ...display,
+          liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
+        return `${keyword} ${name}: ${shown} = ${viewShown};${viewNote()}${note}\n${supplement}`;
+      }
+      const display = valueDisplay(session, sealed, kind, name, false);
       const cached = sealed ? sealedRendered.get(sealed)?.get(`${kind}:${name}`) : undefined;
       const expression = cached !== undefined ? cached : scopeExpression(value, root, display.holder, display.budget,
         { nodes: 0, depth: 0, untrusted: session.runtime.untrusted, images: session.runtime.images, whole: display.whole, complete: display.complete });
       if (expression === undefined && display.complete)
         throw decisionInputError(display.complete, 'has no complete literal or registered payload representation');
-      names.push(name);
       return expression === undefined ?
         `declare ${keyword === 'let' ? 'let' : 'const'} ${name}: ${shown};  // live value ${previewValue(value, name, session.runtime.displayLiveId, session.runtime.images, session.runtime.untrusted)}${note}` :
         `${keyword} ${name}: ${shown} = ${expression};${note}`;

@@ -3,6 +3,23 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-06 — `compact-params` learned compaction covers cut-off captured and local `let` variables
+
+- **What changed.** `NativeToolAgent.views()` and `scopeReading()` (`ts-host/src/native/agent.ts`) previously ran the
+  learned `compact-params` operator only on cut-off function arguments (`lam.args`). Large captured variables
+  (`lam.captures`, excluding skills, adapters, file/folder handles, images, live host objects, and existing
+  `Neuralese<T>` refs) and large local `let` variables (`lam.let`) now go through the same `compact-params` operator
+  path when they would be cut off in the opening scope.
+- **What the model sees.** In the opening `scope_0` eval declarations, a compacted capture or local renders its
+  `Neuralese` sentinel (preserving `source_occurrence` so multiple compacted bindings producing identical summaries
+  stay unambiguously bound to their own `block_write` nodes, and wrapped in `untrusted data from ...` when the source
+  variable carries untrusted provenance, with provenance propagated onto the compacted block in `UntrustedRegistry`)
+  plus `viewNote(name)` (or `viewNote()` plus the budgeted text supplement for sealed readouts). The variable itself
+  stays full in `eval`. Existing `Neuralese<T>` refs, skills, and small values are not re-compacted. Opt-out:
+  `NATLANG_NEURALESE_COMPACTION=crisp`.
+- **Verification.** Covered in `ts-host/test/native-operator-compaction.test.mjs`, `ts-host/test/untrusted-neuralese.test.mjs`,
+  and `ts-host/test/sealed-readout-completeness.test.mjs`.
+
 ### 2026-12-06 — `readout: json` structured readout and `Untrusted<string>` data-fence contract
 
 Pure non-finite functions can now declare `readout: json` to execute on the compact tool-free readout surface

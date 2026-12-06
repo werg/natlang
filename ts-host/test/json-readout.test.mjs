@@ -46,7 +46,7 @@ test('readout: json uses a compact no-tool opening and omits tools on the wire',
   assert.equal(requests[0].messages[0].content, DECISION_SYSTEM_PROMPT);
   assert.ok(requests[0].messages.every(message => !message.tool_calls && message.role !== 'tool'), 'compact opening has no simulated eval tool call');
   assert.match(String(requests[0].messages[2].content), /Arguments as supplied by the caller:/);
-  assert.match(String(requests[0].messages.at(-1).content), /Reply with ONLY one valid JSON value/);
+  assert.match(String(requests[0].messages.at(-1).content), /Reply with one raw JSON value/);
   const event = traces.flatMap(t => t.events).find(e => e.kind === 'json_readout' && e.phase === 'completed');
   assert.ok(event, 'json_readout completion event is traced');
   assert.equal(event.attempts, 1);

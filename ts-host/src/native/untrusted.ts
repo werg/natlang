@@ -83,27 +83,28 @@ export class UntrustedRegistry {
     seen.add(value);
     try {
       if (Array.isArray(value)) {
-        for (const item of value) {
+        for (const item of Array.prototype.values.call(value)) {
           const found = this.findUntrustedSource(item, depth + 1, seen);
           if (found !== undefined) return found;
         }
         return undefined;
       }
-      if (value instanceof Map) {
-        for (const [k, v] of value.entries()) {
+      const tag = Object.prototype.toString.call(value);
+      if (tag === '[object Map]') {
+        for (const [k, v] of Map.prototype.entries.call(value)) {
           const found = this.findUntrustedSource(k, depth + 1, seen) ?? this.findUntrustedSource(v, depth + 1, seen);
           if (found !== undefined) return found;
         }
         return undefined;
       }
-      if (value instanceof Set) {
-        for (const item of value.values()) {
+      if (tag === '[object Set]') {
+        for (const item of Set.prototype.values.call(value)) {
           const found = this.findUntrustedSource(item, depth + 1, seen);
           if (found !== undefined) return found;
         }
         return undefined;
       }
-      if (Object.prototype.toString.call(value) !== '[object Object]') return undefined;
+      if (tag !== '[object Object]') return undefined;
       for (const item of Object.values(value)) {
         const found = this.findUntrustedSource(item, depth + 1, seen);
         if (found !== undefined) return found;
