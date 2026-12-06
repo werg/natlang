@@ -12,6 +12,7 @@
  */
 import { type NeuraleseBlockMeta, type NeuralesePort, type NeuraleseStore } from './neuralese-store.js';
 import type { DialectBinding, Type, TypeEnv } from './types.js';
+import { requireDataProperties, requirePlainRecordPrototype } from './value-shape.js';
 import { IMAGE_SENTINEL_DISPLAY_CHARS, hasImageSentinel, inlineImagesEnabled, isImageUrlPart,
   lookupImage, replaceImageSentinelsWithText, type ImageRegistry, type ImageUrlContentPart } from './image.js';
 
@@ -156,6 +157,17 @@ export function isNeuraleseRef(value: unknown): value is NeuraleseRef {
     ((body as {stop_gradient?:unknown}).stop_gradient===undefined||(body as {stop_gradient?:unknown}).stop_gradient===true)&&
     ((body as {source_occurrence?:unknown}).source_occurrence===undefined||typeof (body as {source_occurrence?:unknown}).source_occurrence==='string'&&!!(body as {source_occurrence?:string}).source_occurrence)&&
     Object.keys(body).every(key => key === 'type' || key === 'id' || key === 'stop_gradient' || key === 'source_occurrence' || key === 'teacher_text');
+}
+
+/** A sealed reference cannot hide extra evidence beside the state or coefficient payload it names. */
+export function requireCompleteNativeRef(value: NeuraleseRef | NativeAdapterRef, label: string): void {
+  const field = '$nativeAdapter' in value ? '$nativeAdapter' : '$neuralese';
+  requirePlainRecordPrototype(value, label);
+  requireDataProperties(value, label, [field]);
+  const body = Object.getOwnPropertyDescriptor(value, field)!.value as object;
+  requirePlainRecordPrototype(body, label);
+  requireDataProperties(body, label, field === '$nativeAdapter' ? ['id'] :
+    ['type', 'id', 'stop_gradient', 'source_occurrence', 'teacher_text']);
 }
 
 /** The conversation-text marker for a block. */

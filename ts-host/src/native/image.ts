@@ -8,6 +8,7 @@
  * `byteLength`) in JS/TS `eval` across both Node (`node:vm`) and Browser realms.
  */
 import { digest } from './hash.js';
+import { decisionInputError, requireDataProperties, requirePlainRecordPrototype } from './value-shape.js';
 
 export const IMAGE_SENTINEL_OPEN = '\uE004';
 export const IMAGE_SENTINEL_CLOSE = '\uE005';
@@ -338,6 +339,21 @@ export function isImageValue(value: unknown): value is NatlangImage | PortableIm
     }
   }
   return false;
+}
+
+/** Preserve the constructor's known metadata while refusing evidence a portable image payload would omit. */
+export function requireCompleteImageValue(value: NatlangImage | PortableImageShape, label: string): void {
+  const branded = value instanceof NatlangImage || Object.getOwnPropertyDescriptor(value, IMAGE_BRAND)?.value === true;
+  if (branded) requireDataProperties(value, label,
+    ['id', 'mimeType', 'bytes', 'width', 'height', 'byteLength', '$image', IMAGE_BRAND], ['$image', IMAGE_BRAND]);
+  else {
+    requirePlainRecordPrototype(value, label);
+    requireDataProperties(value, label, ['$image']);
+  }
+  const body: unknown = Object.getOwnPropertyDescriptor(value, '$image')?.value;
+  if (!body || typeof body !== 'object') throw decisionInputError(label, 'has no complete image payload metadata');
+  requirePlainRecordPrototype(body, label);
+  requireDataProperties(body, label, ['id', 'mimeType', 'bytes', 'width', 'height', 'byteLength']);
 }
 
 /** Normalize any `NatlangImage` (including cross-realm VM instances or `{ $image: ... }`) into a host `NatlangImage`. */

@@ -429,7 +429,7 @@ test('GEPA and reflection search evaluate real runtime, retain baseline, persist
     const { SYSTEM_PROMPT } = await import('../dist/native/prompt.js');
     const checkpointPath = join(result.directory, 'checkpoint.json'), checkpointText = readFileSync(checkpointPath, 'utf8');
     const manifest = JSON.parse(readFileSync(join(result.directory, 'manifest.json'), 'utf8'));
-    const oldSettings = { ...manifest.settings, opening: fingerprint({ prompt: SYSTEM_PROMPT, tools: 'native-default', contextTokens: 16384 }) };
+    const oldSettings = { ...manifest.settings, opening: fingerprint({ decisionInputs: 'complete-values/v1', prompt: SYSTEM_PROMPT, tools: 'native-default', contextTokens: 16384 }) };
     const { saveCheckpoint } = await import('../dist/optimization/checkpoint.js');
     const { RunStore } = await import('../dist/optimization/run-store.js');
     const { checkpointDigest: _digest, ...oldState } = JSON.parse(checkpointText);
@@ -438,7 +438,7 @@ test('GEPA and reflection search evaluate real runtime, retain baseline, persist
     finally { store.close(); }
     try { await assert.rejects(() => resumeOptimization(suite, result.directory, options), /fingerprint mismatch/); }
     finally { writeFileSync(checkpointPath, checkpointText); }
-    assert.equal(model.openings.length, before, 'a checkpoint from the partial-input rendering law cannot reuse evidence');
+    assert.equal(model.openings.length, before, 'a checkpoint from the previous sealed-input rendering law cannot reuse evidence');
   }
 });
 

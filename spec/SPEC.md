@@ -461,8 +461,12 @@ may instead carry a real state written from the complete argument, accompanied b
 failed or lossy compaction falls back to complete literal input. Actual provider context errors retain their original
 evidence and do not trigger a retry on shortened inputs. The obsolete `NATLANG_READOUT_WHOLE_VALUES=0` flag fails
 with migration guidance for finite calls; use explicitly reduced data or a tool-capable function when needed.
-Reusable evaluation and custom call-judge evidence includes the input-rendering revision. Historical traces retain
-their actual prompts and are not rewritten.
+Plain record inputs require a genuine Object.prototype from their realm or a null prototype; custom parents with
+inherited evidence are refused. Recognized native/image payloads and excluded adapter captures must contain only
+their represented data fields; extra hidden, symbolic or accessor properties are refused. Canonical constructor
+metadata and supported cross-realm payloads remain valid.
+Reusable evaluation and custom call-judge evidence includes the input-rendering revision (`complete-values/v2`).
+Historical traces retain their actual prompts and are not rewritten.
 Returned scoring evidence must cover every option with a finite log score. Missing, partial, ambiguous or nonfinite
 prompt log-probabilities fail with decision-score-failed; only the causal first token may have no log-probability.
 A failed scoring request keeps its provider error and unknown usage when complete usage is unavailable. It is not

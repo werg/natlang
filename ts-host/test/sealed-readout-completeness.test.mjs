@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { neuraleseRef } from '../dist/native/neuralese.js';
+import { hexDigest } from '../dist/native/hash.js';
 import { NativeToolAgent, completeJsonValue, renderValue } from '../dist/native/agent.js';
 import { parseType, TypeEnv } from '../dist/native/types.js';
 import { Folder } from '../dist/native/scoped-fs.js';
@@ -182,6 +185,8 @@ test('cached custom judges cannot reuse an old rendering verdict; direct scorer 
   let calls = 0;
   const judge = callJudge(async () => { calls++; return true; }, 'custom-judge');
   await cache.set(verdictKey(LONG, predicate, judge.id), { probability: 0, judge: judge.id });
+  const previous = 'rendered-call/v1:' + hexDigest(JSON.stringify([judge.id, 'complete-values/v1']));
+  await cache.set(verdictKey(LONG, predicate, previous), { probability: 0, judge: judge.id });
   const checker = new RefinementChecker({ cache, settings: { mode: 'nl' }, judge });
   assert.deepEqual(await checker.checkValue(LONG, type, env, { phase: 'return' }), []);
   assert.deepEqual(await checker.checkValue(LONG, type, env, { phase: 'return' }), []);
@@ -253,7 +258,7 @@ test('inherited JSON hooks cannot replace a complete argument during native comp
     toJSON() { hooks++; return {}; },
   })), { evidence: LONG });
   assert.equal(completeJsonValue(value, 'value'), undefined);
-  assert.equal(completeJsonValue(record, 'value'), undefined);
+  assert.throws(() => completeJsonValue(record, 'value'), /decision-input-unrepresentable.*custom record prototype/);
   const p = probe(value, { neuralese: { store: new MemoryNeuraleseStore(), dialect: 'native-state/fixture', compaction: 'nl',
     capture: async () => { captures++; throw Error('custom JSON projection reached capture'); } } });
   await p.run();
@@ -261,4 +266,61 @@ test('inherited JSON hooks cannot replace a complete argument during native comp
   assert.equal(hooks, 0);
   assert.equal(p.seen.length, 1);
   assert.ok(shown(p.seen[0]).includes(JSON.stringify(LONG)));
+});
+
+
+test('sealed records reject inherited evidence while genuine cross-realm and null-prototype records remain complete', async () => {
+  for (const enumerable of [true, false]) {
+    const parent = Object.create(null);
+    Object.defineProperty(parent, 'evidence', { value: LONG, enumerable });
+    const value = Object.assign(Object.create(parent), { visible: 'short' });
+    assert.equal(renderValue(value), '{ visible: "short" }', 'ordinary previews keep their own-field view');
+    assert.throws(() => completeJsonValue(value, 'value'), /decision-input-unrepresentable.*custom record prototype/);
+    const p = probe(value);
+    await assert.rejects(p.run, /decision-input-unrepresentable.*custom record prototype/);
+    assert.equal(p.seen.length, 0);
+  }
+  const crossRealm = runInNewContext('({ evidence: text, nested: { ok: true } })', { text: LONG });
+  const withoutPrototype = Object.assign(Object.create(null), { evidence: LONG });
+  for (const value of [crossRealm, withoutPrototype]) {
+    assert.equal(completeJsonValue(value, 'value'), JSON.stringify(value));
+    const p = probe(value); await p.run();
+    assert.ok(shown(p.seen[0]).includes(JSON.stringify(LONG)));
+  }
+});
+
+test('native and image payload wrappers cannot bypass sealed hidden, symbol or accessor checks', async () => {
+  const factories = [
+    () => ({ $neuralese: { type: 'string', id: 'nzs1_' + 'a'.repeat(52) } }),
+    () => ({ $image: { mimeType: 'image/png', bytes: new Uint8Array([137, 80, 78, 71]) } }),
+  ];
+  let getters = 0;
+  for (const make of factories) for (const level of ['outer', 'payload']) for (const kind of ['hidden', 'symbol', 'accessor']) {
+    const value = make(), payload = value.$neuralese ?? value.$image;
+    const target = level === 'outer' ? value : payload;
+    const key = kind === 'symbol' ? Symbol('evidence') : 'evidence';
+    Object.defineProperty(target, key, kind === 'accessor'
+      ? { get() { getters++; throw Error('omitted accessor must not execute'); }, enumerable: false }
+      : { value: LONG, enumerable: kind === 'symbol' });
+    assert.throws(() => completeJsonValue(value, 'value'), /decision-input-unrepresentable.*properties/);
+    const p = probe(value);
+    await assert.rejects(p.run, /decision-input-unrepresentable.*properties/);
+    assert.equal(p.seen.length, 0);
+    assert.doesNotThrow(() => renderValue(value), 'ordinary payload previews retain their existing representation');
+  }
+  assert.equal(getters, 0);
+  const canonical = neuraleseRef('string', 'nzs1_' + 'a'.repeat(52));
+  const crossRealm = runInNewContext('({ $neuralese: { type: "string", id } })', { id: canonical.$neuralese.id });
+  assert.equal(renderValue(crossRealm, { complete: 'value' }), renderValue(canonical, { complete: 'value' }));
+});
+
+test('a native-adapter capture cannot hide unrepresented evidence while being removed from the textual scope', async () => {
+  for (const level of ['outer', 'payload']) {
+    const adapter = { $nativeAdapter: { id: 'nnt1_' + 'a'.repeat(52) } };
+    Object.defineProperty(level === 'outer' ? adapter : adapter.$nativeAdapter, 'evidence', { value: LONG });
+    const p = probe('short');
+    p.lam.captures = { coefficient: { name: 'coefficient', type: 'NativeAdapter', mutable: false, get: () => adapter } };
+    await assert.rejects(p.run, /decision-input-unrepresentable.*properties/);
+    assert.equal(p.seen.length, 0);
+  }
 });

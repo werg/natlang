@@ -48,8 +48,9 @@ import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
 import { decodeTurnValue, displayLengthWithSentinels, encodeMessages, isContentParts, isNativeAdapterRef, isNeuraleseRef, neuraleseSentinel, neuraleseRefSentinel, nativeStateSentinel, NeuraleseUnsupportedError, supportsGuidance, supportsNeuralese,
-  nativeStateSentinelIds, runtimeTextToParts, type NeuraleseRuntimeOptions } from './neuralese.js';
-import { imageSentinel, inlineImagesEnabled, isImageValue, supportsImages, type ImageRegistry } from './image.js';
+  nativeStateSentinelIds, requireCompleteNativeRef, runtimeTextToParts, type NeuraleseRuntimeOptions } from './neuralese.js';
+import { imageSentinel, inlineImagesEnabled, isImageValue, requireCompleteImageValue, supportsImages, type ImageRegistry } from './image.js';
+import { decisionInputError, requireDataProperties, requirePlainRecordPrototype } from './value-shape.js';
 import type { NativeStateArtifact, NeuralesePort, NeuraleseStore } from './neuralese-store.js';
 import { blockInput, graphNode, hasProducerOccurrence, invocationNodeId, producerOccurrences, producerScopeForTrace } from './graph.js';
 import { failureFeedback, type RefinementChecker, type RefinementFailure, type RefinementJudge } from './refinement.js';
@@ -450,9 +451,6 @@ export function renderValue(value: Value | unknown, options: { holder?: string; 
 
 type ValueRenderState = { nodes: number; depth: number; untrusted?: UntrustedRegistry; images?: ImageRegistry; whole?: boolean;
   complete?: string; ancestors?: Set<object>; onIncomplete?: () => void; onNonJson?: () => void };
-function decisionInputError(label: string, reason: string): Error {
-  return new Error(`decision-input-unrepresentable: ${label} ${reason}; pass a complete representable value or use a tool-capable function.`);
-}
 function incompleteValue(what: string, state: ValueRenderState, holder?: string): string {
   state.onIncomplete?.();
   if (state.complete) throw decisionInputError(state.complete, what);
@@ -462,11 +460,9 @@ function incompleteValue(what: string, state: ValueRenderState, holder?: string)
 /** A sequence literal cannot silently omit sparse slots or extra/accessor properties. */
 function requireLiteralSequence(value: object, count: number, label: string): void {
   let entries = 0;
-  for (const key of Reflect.ownKeys(value)) {
+  for (const key of requireDataProperties(value, label, undefined, Array.isArray(value) ? ['length'] : [])) {
     if (key === 'length' && Array.isArray(value)) continue;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-    if (typeof key !== 'string' || !/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= count ||
-        !descriptor.enumerable || !('value' in descriptor))
+    if (typeof key !== 'string' || !/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= count)
       throw decisionInputError(label, 'contains sequence properties that its literal would omit');
     entries++;
   }
@@ -648,14 +644,19 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
       scopeExpression(item, root, holder ? `${holder}[${index++}]` : undefined, left, state));
   }
   // A soft value is shown as its literal: the model reads the block itself (the transport sends it as a part).
-  if (isNeuraleseRef(value)) { state.onNonJson?.(); return neuraleseRefSentinel(value); }
+  if (isNeuraleseRef(value)) {
+    if (state.complete) requireCompleteNativeRef(value, state.complete);
+    state.onNonJson?.(); return neuraleseRefSentinel(value);
+  }
   // A binary Image value is shown inline via its compact sentinel: encodeMessages expands it into an image_url part.
-  if (isImageValue(value)) { state.onNonJson?.(); return imageSentinel(value, state.images); }
+  if (isImageValue(value)) {
+    if (state.complete) requireCompleteImageValue(value, state.complete);
+    state.onNonJson?.(); return imageSentinel(value, state.images);
+  }
   if (!isPlainRecord(value)) return undefined;
-  if (state.complete) for (const key of Reflect.ownKeys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-    if (typeof key !== 'string' || !descriptor.enumerable || !('value' in descriptor))
-      throw decisionInputError(state.complete, 'contains hidden or accessor properties that have no complete record literal');
+  if (state.complete) {
+    requirePlainRecordPrototype(value, state.complete);
+    requireDataProperties(value, state.complete);
   }
   const entries: [string, unknown][] = [];
   let fieldCount = 0;
@@ -1907,7 +1908,8 @@ export class NativeToolAgent {
     for (const field of lam.type.params.fields) if (Object.hasOwn(lam.args, field.name)) items.push([`arg:${field.name}`, lam.args[field.name]]);
     for (const cell of Object.values(lam.captures ?? {})) {
       const value = capturedValue(cell, true);
-      if (!isAdapterValue(value)) items.push([`capture:${cell.name}`, value]);
+      if (isAdapterValue(value)) requireCompleteNativeRef(value, `capture ${cell.name}`);
+      else items.push([`capture:${cell.name}`, value]);
     }
     for (const [name, value] of Object.entries(lam.let)) items.push([`let:${name}`, value]);
     const root = lam.projectTransaction?.folder;

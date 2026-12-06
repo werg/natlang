@@ -274,6 +274,7 @@ Passing saved cases establishes those results; it does not establish accuracy on
 | [Language specification](spec/SPEC.md) | Functions, captures, callable folders, iteration, services and model tools |
 | [TypeScript runtime](ts-host/README.md) | Compiler integration, contexts and host APIs |
 | [Evaluation and adaptation](docs/ADAPTATION.md) | Evaluation suites, GEPA/reflection, confirmation and deployment |
+| [Harness benchmarks](docs/HARNESS_BENCHMARKS.md) and [measured results](docs/CONTRACTNLI_V2_RESULTS.md) | External suites, real harness comparisons, authoring costs, failures and current limits |
 | [Authoring skills](skills/README.md) | Guidance for coding agents; install with `natlang skills install` |
 | [Triage](examples/triage/) | Scored labels, escalation, exact counts and a refined summary |
 | [Review](examples/review/) | Semantic and exact helper functions in one callable folder |

@@ -92,6 +92,11 @@ curl --fail http://127.0.0.1:8082/v1/systemone \
 The decision response should contain the complete option distribution. This connectivity check is not a calibration
 test. Choose escalation thresholds using independent examples from your own workflow.
 
+Start with a small return union such as `"billing" | "technical"`, a boolean, or another short list of complete
+answers. Compose several such judgments into a record using ordinary JavaScript. The System One adapter supports
+complete text alternatives; a large record domain that needs conditional, field-by-field scoring requires a
+compatible scorer or an explicit decomposition into smaller functions. It does not silently drop alternatives.
+
 [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) is another smaller CPU-capable model to investigate.
 Its published PyTorch/custom-code deployment differs from the GGUF recipe above; verify its serving interface before
 using it as a drop-in service. The d1-2B recipe is the documented System One setup here.
@@ -258,9 +263,10 @@ change. See [evaluation and adaptation](ADAPTATION.md) for frozen artifacts, con
 | `decision-model-required` | Configure a real scorer, or use a backend with supported scoring; verify the score route and model alias. |
 | `systemone-decision-unsupported` | Use complete text choices on this adapter; select a compatible backend for unsupported state, media or partial-record scoring. |
 | `decision-model-identity-required` | Declare a stable ID/revision or full configuration identity before evaluation or resuming saved work. |
+| `decision-input-unrepresentable` | Pass complete ordinary data or a supported payload. Remove cycles, opaque handles or hidden/accessor fields, or use a tool-capable function to inspect them. Finite readouts cannot recover omitted evidence. Remove the obsolete `NATLANG_READOUT_WHOLE_VALUES=0` setting. |
 | An `nl` expression reports it is uncompiled | Build with `natlang build` / `buildProject`, or use `defineNatlang` in plain JavaScript. |
 | A function reports there is no active task | Call it inside `runtime.run`; use the documented binding API for callbacks. |
-| The context is too long | Use the actual serving capacity, reduce/decompose the input, and inspect what was sent. Known small windows are respected; unknown capacity needs an explicit setting. |
+| The context is too long | Use the actual serving capacity, explicitly reduce/decompose the input, and inspect what was sent. Finite decisions send complete values; provider overflow is an error, with no shortened retry. Tool-capable functions can inspect paged values. Unknown capacity needs an explicit setting. |
 | Results change after an endpoint update | Freeze the model/tokenizer/backend revision and rerun evaluation; the same URL is not the same model identity. |
 | A test fails despite well-formed output | Inspect its trace and external outcome. Passing a type check does not establish a correct semantic judgment. |
 

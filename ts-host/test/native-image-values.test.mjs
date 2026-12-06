@@ -430,3 +430,22 @@ test('a finite image capture cannot silently degrade in a string-only tool-argum
   await assert.rejects(() => new NativeToolAgent(driver).run(session), /decision-input-unrepresentable.*captured tool-call argument/);
   assert.equal(scores, 0);
 });
+
+
+test('sealed images preserve constructor metadata and complete portable values from another realm', async () => {
+  const image = imageFromBytes(makePng(23, 29, 13));
+  const portable = runInNewContext('({ $image: { mimeType: "image/png", bytes: new Uint8Array(src) } })', { src: Array.from(image.bytes) });
+  const branded = runInNewContext('const image = Object.create(null); for (const key of Reflect.ownKeys(source)) Object.defineProperty(image, key, Object.getOwnPropertyDescriptor(source, key)); image;', { source: image });
+  for (const value of [image, portable, branded]) {
+    const { session } = open({ type: '(photo: unknown) => boolean', instructions: 'Judge the complete photo.', args: { photo: 'placeholder' } });
+    session.lam.args.photo = value;
+    session.lam.readout = 'instant';
+    const seen = [];
+    const driver = Object.assign(async () => { throw Error('must not generate'); }, { images: true,
+      decide: async request => { seen.push(request); return { log_probs: [-0.1, -3] }; } });
+    await new NativeToolAgent(driver).run(session);
+    assert.equal(seen.length, 1);
+    const parts = seen[0].messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
+    assert.ok(parts.some(part => part.type === 'image_url' && part.image_url.url === image.toDataUrl()));
+  }
+});
