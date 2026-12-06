@@ -15896,3 +15896,7 @@ The v13 held result contains one unrun sample. On the 1,023 identifiers complete
   - Promoted `grpo-v14` Step 15 to `/home/werg/data/lfm3-rl-dgx-20261029/ops/current-policy.json`.
   - Archived `result.json` + `compare.json` to `/mnt/external/dgx-held-20261206-grpo-v14-step15/` and cleaned NVMe eval scratch (`/` back to `83 GB` free).
   - Launched 500-step Vision Bridge v3 visual-gated LoRA alignment (`vision-bridge-v3-grpo-v14.service`, warm-started from v2 onto promoted `grpo-v14` Step 15, bit-exact text invariance `max_text_logit_diff == 0.0`).
+
+- **Vision Bridge v3 (`vision-bridge-v3-grpo-v14`, 500 steps warm-started from v2 onto promoted `grpo-v14` Step 15, ~20 min) → Complete Success:**
+  - Saved standalone `110 MB` adapter `/mnt/external/vision-bridge-align-v3-grpo-v14/vision-bridge.best.pt` bound to `target_policy_sha256: 9ffe63b6288d6da4b233480f3b4c05adff15d3f7a99ecdd77a6d6d69ee09d752`.
+  - Held-out visual cross-entropy improved **`0.488 -> 0.436`** (`ppl 1.629 -> 1.547`); synthetic invoice real-vs-blank CE delta rose **`2.665 -> 2.713`** (`66.7%` exact); **bit-exact text invariance preserved (`max_text_logit_diff == 0.0`, `visual_lora_active_after == False`)**.
