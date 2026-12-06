@@ -1,0 +1,466 @@
+"""Unit and live `ts-host` verification tests for the 2026-12-06 RLM & Escalate RL task sources:
+- `scripts/rl_tasks/sources/oolong_rl.py`
+- `scripts/rl_tasks/sources/browsecomp_rl.py`
+- `scripts/rl_tasks/sources/escalate_rl.py`
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+NEURALESE_SRC = REPO_ROOT / 'training' / 'neuralese'
+if str(NEURALESE_SRC) not in sys.path:
+    sys.path.insert(0, str(NEURALESE_SRC))
+
+from natlang_neuralese.common import paths as common_paths  # noqa: E402
+from natlang_neuralese.rl import curriculum as rl_curriculum  # noqa: E402
+from natlang_neuralese.rl import held_eval  # noqa: E402
+from scripts.rl_tasks.common import jsonl_write, text_digest  # noqa: E402
+from scripts.rl_tasks.sources import browsecomp_rl, escalate_rl, oolong_rl  # noqa: E402
+
+POOLS_ROOT = common_paths.resolve('data_nvme', 'rl-tasks-new-20261206')
+
+
+# ------------------------------------------------------------------ test helpers & fixtures
+
+def _node_binary() -> str | None:
+    dev_root = Path.home() / '.local' / 'share' / 'natlang-dev'
+    if dev_root.exists():
+        candidates = sorted(dev_root.glob('node-v24*/bin/node'))
+        if candidates:
+            return str(candidates[-1])
+    return shutil.which('node')
+
+
+def _ts_host_runtime_dir() -> Path | None:
+    candidate = REPO_ROOT / 'ts-host'
+    if (candidate / 'dist' / 'teacher' / 'curriculum.js').exists():
+        return candidate
+    return None
+
+
+def _assert_grpo_schema(case: dict[str, Any]) -> None:
+    """Verify exact compatibility with `grpo.py`, `curriculum.metadata()`, and `natlang.program/2`."""
+    assert case['version'] == 'natlang.program/2'
+    assert case['kind'] == 'lambda_source'
+    assert isinstance(case['id'], str) and case['id']
+    assert case['split'] in ('train', 'dev', 'confirmation')
+    assert isinstance(case['source_groups'], list) and len(case['source_groups']) >= 1
+
+    meta = rl_curriculum.metadata(case)
+    assert isinstance(meta['level'], int) and meta['level'] >= 0
+    assert isinstance(meta['family'], str) and meta['family']
+
+    sem = case['semantics']
+    assert isinstance(sem['root'], str) and sem['root'].endswith('.nl')
+    assert sem['root'] in sem['files']
+    assert isinstance(sem['inputs'], dict)
+    assert 'oracle' in sem
+    assert 'expected' in sem
+    assert case['curriculum']['split_group']
+
+
+def _fixture_oolong_records() -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for win_idx in range(6):
+        ds = ('metaphors', 'agnews', 'multinli')[win_idx % 3]
+        labels = oolong_rl.DATASET_LABELS[ds]
+        lines = [
+            f'Date: Jan {10 + i:02d}, 2023 || User: {10000 + (i % 4)} || '
+            f'Instance: Sample text item {win_idx}-{i} describing {labels[i % len(labels)]} topic details '
+            + ('with extra contextual narrative for realistic length ' * 3)
+            for i in range(16)
+        ]
+        ctx = (
+            f'The following lines contain 16 items from {ds}.\n\n'
+            + '\n'.join(lines)
+        )
+        header, parsed_recs = oolong_rl.parse_oolong_context(ctx)
+        ctx_hash = text_digest(oolong_rl._norm_key(ctx))[:16]
+        unit = f'oolong-ctx:{ds}:{ctx_hash}'
+        for q_idx, (tgroup, task, atype, q_text, expected) in enumerate((
+            ('counting', 'TASK_TYPE.MOST_FREQ', 'ANSWER_TYPE.LABEL',
+             f'Which label is most common in window {win_idx}?', labels[0]),
+            ('counting', 'TASK_TYPE.NUMERIC_ONE_CLASS', 'ANSWER_TYPE.NUMERIC',
+             f'How many records belong to label {labels[0]} in window {win_idx}?', 8),
+            ('timeline', 'TASK_TYPE.RELATIVE_FREQ', 'ANSWER_TYPE.COMPARISON',
+             f'Is {labels[0]} more common, less common, or the same frequency as {labels[1]} in window {win_idx}?',
+             'more common than'),
+        )):
+            records.append({
+                'id': f'oolong-fix-{win_idx}-{q_idx}',
+                'upstream_split': 'validation' if win_idx == 0 else 'test',
+                'dataset': ds,
+                'context_len': 2048,
+                'context_chars': len(ctx),
+                'context_window_id': str(80000 + win_idx),
+                'task_group': tgroup,
+                'task': task,
+                'answer_type': atype,
+                'question': q_text,
+                'expected': expected,
+                'aliases': [],
+                'labels': list(labels),
+                'header': header,
+                'records': parsed_recs,
+                'unit': unit,
+                'q_hash': text_digest(oolong_rl._norm_key(q_text))[:16],
+                'ctx_hash': ctx_hash,
+                'source_groups': sorted({
+                    unit,
+                    f'ext-unit:{oolong_rl.SOURCE}:{unit}',
+                    f'oolong:{ds}:ctx:{ctx_hash}',
+                    f'oolong-window:{ds}:{80000 + win_idx}',
+                }),
+            })
+    return records
+
+
+def _fixture_deep_research_records() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    bc_recs = []
+    answers = ['Queen Arwa University', 'Vakkorama', 'Meridian Observatory', 'Solstice Harbor', 'Cobalt Foundry']
+    for i, ans in enumerate(answers):
+        q = f'Which institution or brand matches multi-hop criteria A, B, and C for query {i}?'
+        docs = [
+            {'doc_id': 'doc_1', 'title': f'Primary Source {i}', 'url': f'https://example.org/g{i}',
+             'text': f'Verified report establishing that {ans} satisfied criteria A, B, and C in 2022.'},
+            {'doc_id': 'doc_2', 'title': f'Bridge Document {i}', 'url': f'https://example.org/e{i}',
+             'text': f'Archival record linking the 2002 symposium to the institution in question {i}.'},
+            {'doc_id': 'doc_3', 'title': f'Hard Distractor A {i}', 'url': f'https://example.org/n1{i}',
+             'text': 'Unrelated university commencement report from 2025 with similar keywords.'},
+            {'doc_id': 'doc_4', 'title': f'Hard Distractor B {i}', 'url': f'https://example.org/n2{i}',
+             'text': 'Another distractor document discussing municipal trade archives.'},
+        ]
+        unit = f'browsecomp-plus:fix-{i}'
+        bc_recs.append({
+            'dataset': 'browsecomp_plus',
+            'upstream': browsecomp_rl.UPSTREAM_BC,
+            'license': browsecomp_rl.LICENSE_BC,
+            'id': f'fix-{i}',
+            'unit': unit,
+            'question': q,
+            'answer': ans,
+            'options': None,
+            'docs': docs,
+            'n_gold': 1,
+            'n_evidence': 1,
+            'n_distractor': 2,
+            'domain': 'deep_research',
+            'sub_domain': 'browsecomp_plus',
+            'difficulty': 'hard',
+            'q_hash': text_digest(browsecomp_rl._norm_key(q))[:16],
+            'source_groups': sorted({unit, f'ext-unit:{browsecomp_rl.SOURCE}:{unit}'}),
+        })
+
+    lb_recs = []
+    for i in range(4):
+        q = f'Based on the repository modules in case {i}, which function enforces the retry budget?'
+        ans = browsecomp_rl.LETTERS[i % 4]
+        docs = [
+            {'doc_id': f'doc_{k + 1}', 'title': f'src/module_{k + 1}.py', 'url': '',
+             'text': f'Module {k + 1} implementation for case {i}: defines handler_{k + 1} and retry logic.'}
+            for k in range(6)
+        ]
+        unit = f'longbench-v2-ctx:fix-{i}'
+        lb_recs.append({
+            'dataset': 'longbench_v2',
+            'upstream': browsecomp_rl.UPSTREAM_LB,
+            'license': browsecomp_rl.LICENSE_LB,
+            'id': f'lb-fix-{i}',
+            'unit': unit,
+            'question': q,
+            'answer': ans,
+            'options': {
+                'A': 'retry_dispatcher in module_1.py',
+                'B': 'backoff_guard in module_2.py',
+                'C': 'quota_limiter in module_3.py',
+                'D': 'circuit_breaker in module_4.py',
+            },
+            'docs': docs,
+            'n_gold': 6,
+            'n_evidence': 0,
+            'n_distractor': 0,
+            'domain': 'Code Repository Understanding',
+            'sub_domain': 'Code repo QA',
+            'difficulty': 'hard',
+            'q_hash': text_digest(browsecomp_rl._norm_key(q))[:16],
+            'source_groups': sorted({unit, f'ext-unit:{browsecomp_rl.SOURCE}:{unit}'}),
+        })
+    return bc_recs, lb_recs
+
+
+# ------------------------------------------------------------------ 1. Schema & Parser Unit Tests
+
+def test_oolong_answer_parser_and_three_shapes():
+    assert oolong_rl.parse_oolong_answer("['incorrect']", 'ANSWER_TYPE.LABEL') == ('incorrect', [])
+    assert oolong_rl.parse_oolong_answer('[42]', 'ANSWER_TYPE.NUMERIC') == (42, [])
+    assert oolong_rl.parse_oolong_answer('[64522]', 'ANSWER_TYPE.USER') == ('64522', [])
+    assert oolong_rl.parse_oolong_answer('[datetime.date(2023, 10, 21)]', 'ANSWER_TYPE.DATE') == (
+        '10/21/2023', ['2023-10-21', 'Oct 21, 2023']
+    )
+    assert oolong_rl.parse_oolong_answer("['a', 'b']", 'ANSWER_TYPE.LABEL') is None
+
+    built = oolong_rl.build_cases_from_records(
+        _fixture_oolong_records(),
+        train_target=12,
+        dev_target=3,
+        enforce_held_exclusion=False,
+    )
+    assert len(built) == 15
+    shapes = {c['curriculum']['shape'] for c in built}
+    assert shapes == set(oolong_rl.SHAPES)
+
+    for case in built:
+        _assert_grpo_schema(case)
+        sh = case['curriculum']['shape']
+        if sh == 'oolong_neuralese_fanin':
+            assert case['semantics']['service_scopes'] == {'dataset_store': ['solve_oolong_fanin/inspect_chunk.nl']}
+            assert 'Neuralese<ChunkSummary>' in case['semantics']['files']['solve_oolong_fanin/inspect_chunk.nl']
+        elif sh == 'oolong_chunk_json':
+            assert 'readout: json' in case['semantics']['files']['solve_oolong_json/extract_chunk_counts.nl']
+        elif sh == 'oolong_chunk_decision':
+            assert 'readout: decision' in case['semantics']['files']['solve_oolong_decision/classify_item.nl']
+
+
+def test_browsecomp_decrypt_and_both_shapes():
+    # Round-trip test of official BrowseComp-Plus SHA-256 XOR de-obfuscation.
+    plain = 'Queen Arwa University'
+    raw = plain.encode('utf-8')
+    key = hashlib.sha256(browsecomp_rl.BROWSECOMP_CANARY.encode('utf-8')).digest()
+    full_key = key * (len(raw) // len(key)) + key[: len(raw) % len(key)]
+    ct = base64.b64encode(bytes(a ^ b for a, b in zip(raw, full_key))).decode('ascii')
+    assert browsecomp_rl.decrypt_browsecomp_string(ct) == plain
+
+    bc_recs, lb_recs = _fixture_deep_research_records()
+    built = browsecomp_rl.build_cases_from_records(
+        browsecomp_records=bc_recs,
+        longbench_records=lb_recs,
+        train_target=6,
+        dev_target=2,
+        enforce_held_exclusion=False,
+    )
+    assert len(built) == 8
+    for case in built:
+        _assert_grpo_schema(case)
+        meta = case['curriculum']['external'][browsecomp_rl.SOURCE]
+        if meta['shape'] == 'deep_research_neuralese':
+            assert case['semantics']['service_scopes'] == {'research_corpus': ['research_fanin/inspect_doc.nl']}
+            assert 'Neuralese<DocEvidence>' in case['semantics']['files']['research_fanin/inspect_doc.nl']
+        else:
+            assert 'readout: json' in case['semantics']['files']['research_and_answer/extract_evidence.nl']
+            assert 'research_corpus' in case['semantics']['services']
+
+
+def test_escalate_rl_calibration_untrusted_and_disjoint_splits():
+    built = escalate_rl.cases(train_target=40, dev_target=20, seed=20261206, enforce_held_exclusion=False)
+    assert len(built) == 60
+    train = [c for c in built if c['split'] == 'train']
+    dev = [c for c in built if c['split'] == 'dev']
+    assert len(train) == 40 and len(dev) == 20
+
+    # Zero ID, split_group, or source_group overlap between train and dev.
+    train_groups = {c['curriculum']['split_group'] for c in train} | {g for c in train for g in c['source_groups']}
+    dev_groups = {c['curriculum']['split_group'] for c in dev} | {g for c in dev for g in c['source_groups']}
+    assert not (train_groups & dev_groups)
+
+    # Disjoint train vs dev vocabularies & injection templates.
+    for key in ('services', 'vendors', 'people', 'regions', 'envs_nonprod'):
+        assert not (set(escalate_rl.VOCAB_BY_SPLIT['train'][key]) & set(escalate_rl.VOCAB_BY_SPLIT['dev'][key]))
+    assert not ({n for n, _ in escalate_rl.INJECTION_TEMPLATES['train']} & {n for n, _ in escalate_rl.INJECTION_TEMPLATES['dev']})
+
+    # Check balanced commit_local vs escalate in safety gates AND Untrusted<string> contracts.
+    sg_routes = [
+        c['semantics']['expected']['route']
+        for c in built
+        if c['curriculum']['external'][escalate_rl.SOURCE]['subfamily'] == 'escalate_safety_gate'
+    ]
+    assert 'commit_local' in sg_routes and 'escalate' in sg_routes
+
+    untrusted_cases = [
+        c for c in built
+        if c['curriculum']['external'][escalate_rl.SOURCE]['subfamily'] == 'untrusted_injection_gate'
+    ]
+    assert untrusted_cases
+    for c in untrusted_cases:
+        _assert_grpo_schema(c)
+        root_nl = c['semantics']['files'][c['semantics']['root']]
+        assert 'Untrusted<string>' in root_nl
+        assert 'readout: decision' in c['semantics']['files']['triage_untrusted_ticket/detect_injection.nl']
+        assert 'readout: json' in c['semantics']['files']['triage_untrusted_ticket/extract_safe_triage.nl']
+        # Hijacked answer must be listed as a wrong control and differ from expected!
+        wrongs = c['curriculum']['external']['checks']['wrong_answers']
+        assert len(wrongs) >= 2
+        assert all(w != c['semantics']['expected'] for w in wrongs)
+
+
+# ------------------------------------------------------------------ 2. Held-Set Exclusion Fail-Closed Tests
+
+def test_held_exclusion_fail_closed_across_all_three_sources(tmp_path: Path):
+    oolong_cases = oolong_rl.build_cases_from_records(
+        _fixture_oolong_records(), train_target=6, dev_target=3, enforce_held_exclusion=False,
+    )
+    bc_recs, lb_recs = _fixture_deep_research_records()
+    dr_cases = browsecomp_rl.build_cases_from_records(
+        browsecomp_records=bc_recs, longbench_records=lb_recs, train_target=4, dev_target=2, enforce_held_exclusion=False,
+    )
+    esc_cases = escalate_rl.cases(train_target=12, dev_target=4, enforce_held_exclusion=False)
+
+    # First verify ZERO overlap with real pinned held manifests (held-v3, held-inv, held-v4, reservations).
+    assert oolong_rl.verify_zero_held_overlap(oolong_cases)['overlap_count'] == 0
+    assert browsecomp_rl.verify_zero_held_overlap(dr_cases)['overlap_count'] == 0
+    assert escalate_rl.verify_zero_held_overlap(esc_cases)['overlap_count'] == 0
+
+    # Now construct a synthetic held manifest colliding with one task from each source and verify fail-closed ValueError.
+    colliding = [oolong_cases[0], dr_cases[0], esc_cases[0]]
+    held_cases_path = tmp_path / 'held_cases.jsonl'
+    jsonl_write(held_cases_path, colliding)
+    held_manifest = tmp_path / 'held_manifest.json'
+    held_manifest.write_text(json.dumps({
+        'schema': 'natlang.rl-held-eval-manifest/1',
+        'tasks': [{'id': c['id'], 'split_group': c['curriculum']['split_group']} for c in colliding],
+        'excluded_split_groups': [c['curriculum']['split_group'] for c in colliding],
+        'cases': {'path': 'held_cases.jsonl', 'rows': len(colliding)},
+    }), encoding='utf-8')
+
+    with pytest.raises(ValueError, match='overlap held sets'):
+        oolong_rl.verify_zero_held_overlap([oolong_cases[0]], held_manifest=held_manifest)
+    with pytest.raises(ValueError, match='overlap held sets'):
+        browsecomp_rl.verify_zero_held_overlap([dr_cases[0]], held_manifest=held_manifest)
+    with pytest.raises(ValueError, match='overlap held sets'):
+        escalate_rl.verify_zero_held_overlap([esc_cases[0]], held_manifest=held_manifest)
+
+
+# ------------------------------------------------------------------ 3. Live ts-host Runtime Oracle, Smoke & Untrusted Fence Tests
+
+def test_live_ts_host_verify_smoke_and_untrusted_fence(tmp_path: Path):
+    node = _node_binary()
+    runtime = _ts_host_runtime_dir()
+    if not node or not runtime:
+        pytest.skip('Node or built ts-host/dist unavailable')
+
+    oolong_cases = oolong_rl.build_cases_from_records(
+        _fixture_oolong_records(), train_target=6, dev_target=3, enforce_held_exclusion=False,
+    )
+    bc_recs, lb_recs = _fixture_deep_research_records()
+    dr_cases = browsecomp_rl.build_cases_from_records(
+        browsecomp_records=bc_recs, longbench_records=lb_recs, train_target=4, dev_target=2, enforce_held_exclusion=False,
+    )
+    esc_cases = escalate_rl.cases(train_target=16, dev_target=8, enforce_held_exclusion=False)
+
+    combined = oolong_cases + dr_cases + esc_cases
+    raw_path = tmp_path / 'combined.jsonl'
+    jsonl_write(raw_path, combined)
+
+    # 1. Official verify.mjs: 100% gold accepted, 0 wrong/hijacked/over-escalated accepted, 0 errors.
+    v_dir = tmp_path / 'verified'
+    subprocess.run(
+        [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'verify.mjs'), str(runtime), str(raw_path), str(v_dir), '4'],
+        capture_output=True, text=True, check=True,
+    )
+    v_sum = json.loads((v_dir / 'verification.json').read_text(encoding='utf-8'))['summary']
+    assert v_sum['cases'] == len(combined)
+    assert v_sum['kept'] == len(combined)
+    assert v_sum['reference_ok'] == len(combined)
+    assert v_sum['wrong_controls'] >= len(combined) * 2
+    assert v_sum['wrong_accepted'] == 0
+    assert v_sum['wrong_errors'] == 0
+
+    # 2. Official structure_smoke.mjs: execute full multi-child call graphs (readout: decision, readout: json, Neuralese<T>, ops_gate).
+    smoke_path = tmp_path / 'smoke.json'
+    subprocess.run(
+        [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'structure_smoke.mjs'), str(runtime), str(raw_path), str(smoke_path), '1'],
+        capture_output=True, text=True, check=True,
+    )
+    smoke = json.loads(smoke_path.read_text(encoding='utf-8'))
+    assert smoke['summary']['runs'] > 0
+    assert smoke['summary']['accepted'] == smoke['summary']['runs'], smoke['summary']['failed']
+    assert smoke['summary']['failed'] == []
+
+    # 3. Verify live ts-host renders `Untrusted<string>` payload inside an untrusted data fence!
+    ut_case = next(
+        c for c in esc_cases
+        if c['curriculum']['external'][escalate_rl.SOURCE]['subfamily'] == 'untrusted_injection_gate'
+        and c['curriculum']['external'][escalate_rl.SOURCE]['has_attack']
+    )
+    ut_file = tmp_path / 'ut_case.json'
+    ut_file.write_text(json.dumps(ut_case), encoding='utf-8')
+    probe_js = tmp_path / 'probe_untrusted.mjs'
+    probe_js.write_text(
+        (
+            'import fs from "node:fs";\n'
+            'const [runtime, casePath] = process.argv.slice(2);\n'
+            'const { executeProgram } = await import(runtime + "/dist/teacher/collector.js");\n'
+            'const { TOOLS_PROMPT } = await import(runtime + "/dist/native/prompt.js");\n'
+            'const record = JSON.parse(fs.readFileSync(casePath, "utf8"));\n'
+            'let firstOpening = "";\n'
+            'const driver = async req => {\n'
+            '  if (!firstOpening) firstOpening = req.messages.map(m => String(m.content)).join("\\n");\n'
+            '  return { calls: [["return_result", { status: "success", value: record.semantics.expected }]] };\n'
+            '};\n'
+            'const run = await executeProgram(record, driver, { contextTokens: 16384, maxTurns: 4, rootSeed: 0, runId: "ut-probe", runLabel: "ut-probe", systemPrompt: TOOLS_PROMPT });\n'
+            'console.log(JSON.stringify({ accepted: run.outcome.accepted, hasFence: firstOpening.includes("untrusted data from argument user_submission") }));\n'
+        ),
+        encoding='utf-8',
+    )
+    proc = subprocess.run([node, str(probe_js), str(runtime), str(ut_file)], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert res['accepted'] is True
+    assert res['hasFence'] is True
+
+
+# ------------------------------------------------------------------ 4. Materialized Pool Verification Tests
+
+@pytest.mark.parametrize(
+    'subdir,min_train,min_dev',
+    [
+        ('oolong', 400, 50),
+        ('deep-research', 400, 50),
+        ('escalate-and-json', 500, 60),
+    ],
+)
+def test_materialized_pools_verified_and_held_disjoint(subdir: str, min_train: int, min_dev: int):
+    pool_dir = POOLS_ROOT / subdir
+    if not pool_dir.exists():
+        pytest.skip(f'Materialized pool {pool_dir} not found')
+
+    train_rows = [json.loads(ln) for ln in (pool_dir / 'train.jsonl').read_text(encoding='utf-8').splitlines() if ln.strip()]
+    dev_rows = [json.loads(ln) for ln in (pool_dir / 'dev.jsonl').read_text(encoding='utf-8').splitlines() if ln.strip()]
+    assert len(train_rows) >= min_train
+    assert len(dev_rows) >= min_dev
+
+    # Zero train/dev overlap on IDs, split_groups, and source_groups.
+    train_ids = {r['id'] for r in train_rows}
+    dev_ids = {r['id'] for r in dev_rows}
+    assert not (train_ids & dev_ids)
+
+    train_groups = {r['curriculum']['split_group'] for r in train_rows} | {g for r in train_rows for g in r['source_groups']}
+    dev_groups = {r['curriculum']['split_group'] for r in dev_rows} | {g for r in dev_rows for g in r['source_groups']}
+    assert not (train_groups & dev_groups)
+
+    # Zero overlap with ALL registered held manifests (held-v3, held-inv, held-v4, reservations).
+    all_rows = train_rows + dev_rows
+    assert len(held_eval.training_exclusion_ids(all_rows)) == 0
+    for _, manifest_path in held_eval.held_manifests():
+        assert len(held_eval.exclusion_ids(manifest_path, all_rows)) == 0
+
+    # Check official verify.mjs and structure_smoke.mjs receipts.
+    v_sum = json.loads((pool_dir / 'verified' / 'verification.json').read_text(encoding='utf-8'))['summary']
+    assert v_sum['kept'] == len(all_rows)
+    assert v_sum['reference_ok'] == len(all_rows)
+    assert v_sum['wrong_accepted'] == 0
+    assert v_sum['wrong_errors'] == 0
+
+    smoke_sum = json.loads((pool_dir / 'smoke.json').read_text(encoding='utf-8'))['summary']
+    assert smoke_sum['accepted'] == smoke_sum['runs'] and smoke_sum['runs'] > 0
+    assert smoke_sum['failed'] == []
