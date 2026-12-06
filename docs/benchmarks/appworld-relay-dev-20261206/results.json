@@ -1,0 +1,103 @@
+{
+  "kind": "live isolated transport controls, not model quality",
+  "source_base": "a5b2754bcc5331a266313c7fed232a49577cc794",
+  "source_dirty": true,
+  "package": "0.1.3.post1",
+  "data_version": "0.1.0",
+  "data_sha256": "fd9f9608c2ec71ed0ac25c3633a738b9129a318a129e31230425b9188e508250",
+  "dependency_inventory_sha256": "4ad8a58b010685a608ed7e99c13c6c116f785544dfdd5cab5327a15082658a60",
+  "data_inventory_sha256": "8c2c5a71082223f8edec2a83ca125181850a0329a25088a0946638545ed38ea4",
+  "image_id": "sha256:f5ebb705d755eab74aae1a83976d33fba8d116e3019f21d3b96c8bf6f5331c8c",
+  "architecture": "arm64",
+  "actor": {
+    "memory_mib": 256,
+    "cpus": 0.5,
+    "pids": 32,
+    "mounts": [
+      "single actor script (read-only)"
+    ],
+    "network": "none"
+  },
+  "world_and_grade": {
+    "memory_mib": 3072,
+    "cpus": 2,
+    "pids": 128,
+    "network": "none",
+    "tmpfs_mib": 64
+  },
+  "relay": {
+    "max_requests": 10,
+    "max_line_bytes": 65536,
+    "max_response_bytes": 1048576,
+    "timeout_s": 150,
+    "ledger_budget_gib": 4
+  },
+  "model_calls": 0,
+  "author_calls": 0,
+  "cells": [
+    {
+      "batch": "a",
+      "experiment": "relay-isolation-a",
+      "receipt": {
+        "task_id": "50e1ac9_1",
+        "status": "error",
+        "forwarded_attempts": 0,
+        "actor_frames": 0,
+        "request_bytes": 0,
+        "response_bytes": 389,
+        "error_type": "ProtocolError",
+        "error": "actor disconnected without finish",
+        "bridge_exit": -9,
+        "actor_exit": 1,
+        "wall_time_s": 6.454552404116839
+      },
+      "receipt_sha256": "0def6bd7747e9ef543c3e2a44bc891e202e92ecfde046cacccdba18e8b2d121d",
+      "claim_sha256": "fe59b25b9dfbba49073d0104ac240b9f396c2c9876194cd8a3678970f17cb5fb",
+      "config_sha256": "3a7ca3d568eadc8e26374788ecdd9c02ebcfbca421b0e3a617245f8edc26a6b1",
+      "actor_sha256": "10ac304f254f7ee6436f941806c010a3938e05ccb937b6142b95d87a92bfba73",
+      "relay_sha256": "ebba84e145e81a0fc7e8ddfdd4d094dacfc630150f0998471808d31ff036e8cb",
+      "bridge_sha256": "624752d6abc950a683253e0ca6ab3333e281e7ec6d7ce88c008ff9c9d4b3abd4",
+      "grade": null,
+      "grade_sha256": null,
+      "diagnostic": "fixture root-home PermissionError; separate actor-only probe"
+    },
+    {
+      "batch": "b",
+      "experiment": "relay-isolation-b",
+      "receipt": {
+        "task_id": "50e1ac9_1",
+        "status": "saved",
+        "forwarded_attempts": 10,
+        "actor_frames": 11,
+        "request_bytes": 695,
+        "response_bytes": 2802,
+        "bridge_result": {
+          "status": "saved",
+          "attempts": 10,
+          "dispatches": 3,
+          "rejected": 7,
+          "api_errors": 0
+        },
+        "bridge_exit": 0,
+        "actor_exit": 0,
+        "wall_time_s": 11.085016526281834
+      },
+      "receipt_sha256": "21f71df7deca1f1ebe81dde5aec05ab18662108baa5aa8485351e8f390abac08",
+      "claim_sha256": "f642426cb69f6da75d397cf08ca808c5b25621368b9e896c2ec4f7eb6537ccab",
+      "config_sha256": "e742bddb9cf2c8f8dbd4526d7ee718bee4ae3bf443af60098c15d8b52b843edc",
+      "actor_sha256": "edbc64e0cf5242ff8dd82533561898ffcffe73b6072b4d4e11ac88c81fc603ca",
+      "relay_sha256": "ebba84e145e81a0fc7e8ddfdd4d094dacfc630150f0998471808d31ff036e8cb",
+      "bridge_sha256": "624752d6abc950a683253e0ca6ab3333e281e7ec6d7ce88c008ff9c9d4b3abd4",
+      "grade": {
+        "task_id": "50e1ac9_1",
+        "experiment": "relay-isolation-b",
+        "success": false,
+        "passed": 1,
+        "failed": 1,
+        "tests": 2
+      },
+      "grade_sha256": "4da9c2a43724944eb66f0e8c08da6fbcda939941cd908a2ebc43094271f2e3db",
+      "diagnostic": "corrected fixture and disabled persistent Docker logging"
+    }
+  ]
+}

@@ -74,6 +74,24 @@ is an isolated actor and bounded channel relay with gold absent from solver moun
 before admitting any generated code. Then compare actual harnesses with matched tools and resources,
 and freeze author artifacts before fresh confirmation.
 
+### December 6 AppWorld isolated transport qualification
+
+The [live relay control](../docs/benchmarks/appworld-relay-dev-20261206/README.md)
+connects separate non-root, network-none actor and trusted-world containers over
+bounded parent-owned pipes. The first fixture failed before any API request due
+to a root-home PermissionError; the independent actor-only diagnosis and new
+corrected control are retained separately. The corrected control rejected seven
+forbidden requests, dispatched three legitimate calls, saved state and exited
+cleanly. The independent official grade was 1/2 checks, task failed as intended.
+No author/model calls occurred. The relay has absolute time/frame/request limits,
+exclusive attempt records, terminal count/exit reconciliation and separate grading.
+Forty-three focused tests, the dependency/data inventory checks and the quick gate passed.
+The portable fixture was independently replayed without another world execution.
+This qualifies the tested world-channel boundary,
+not the future model channel or a general sandbox-security guarantee. Next connect
+actual NatLang and official smolagents/DSPy executors and the guarded model relay;
+freeze matched tools/budgets and fresh development cases before model work.
+
 The next decisive work is:
 
 1. **Qualify a dedicated CPU decision model.** Exercise the existing d1/System One integration on a pinned CPU
@@ -86,7 +104,7 @@ The next decisive work is:
    declared development inputs with solver-only context variables, equivalent policy/scorer access and graph budgets.
    Keep the original inline controls as historical evidence. Select context management and any new recursive
    workflow on development, then freeze before new confirmation.
-3. **Run an independent automation suite.** AppWorld now has a qualified official state grader; connect and test the isolated solver relay, then run matched development arms;
+3. **Run an independent automation suite.** AppWorld now has a qualified official state grader and tested isolated world relay; connect actual solvers and the guarded model channel, then run matched development arms;
    SkillsBench is a complementary reusable-instruction comparison. Use the official implementations and task
    boundaries, record actual environment setup and failures, and compare the same models/tools/authoring allowance.
    The current six-readout ContractNLI projection alone cannot establish general task-automation or recursive-runtime
