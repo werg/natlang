@@ -84,8 +84,9 @@ export type CallableDefinition = {
   codebase: Record<string, unknown>;
   subtype: 'function' | 'directory-reducer';
   /** `decision`: the call scores its finite result values instead of running the tool loop (native/decision.ts).
+   * `json`: direct structured JSON reply without tools, validated against the declared return type.
    * `template`: the call's first reply is forced to `return_result`, its value written or decoded (template readout). */
-  readout?: 'decision' | 'instant' | 'template';
+  readout?: 'decision' | 'instant' | 'json' | 'template';
   /** The runtime's model this definition runs on (`models`); the default model when absent or not configured. */
   model?: string;
   /** Tools this definition's own calls are not offered (`withhold:` frontmatter; loader WITHHOLDABLE_TOOLS). */

@@ -4,16 +4,16 @@
 
 NatLang makes every prompt a natural-language lambda: a function with typed arguments, a typed return value, and plain-language instructions as its body. TypeScript holds the exact computation, data structures, and control flow; models carry out the semantic steps. You compose semantic functions with ordinary code, pass them around, bind arguments, and reuse the resulting program across any number of inputs.
 
-Bring any ordinary local or hosted chat model — OpenAI, Anthropic, Google, or a local OpenAI-compatible server — or let `natlang setup` prepare a small managed local model for you. Everything works out of the box with a single model.
+Bring any ordinary local or hosted chat model — export `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` with zero configuration, point at any local OpenAI-compatible server, or let `natlang setup` prepare a small managed local model for you. Everything works out of the box with a single model.
 
 Read [**natlang, explained**](https://werg.github.io/natlang/) for an illustrated, interactive introduction in eight chapters (source in [`website/`](website/)).
 
 ## Every prompt is a function
 
-With NatLang's TypeScript compiler, inline semantic functions look like this:
+With NatLang's drop-in TypeScript loader or bundler plugins, inline semantic functions run directly without a separate build step:
 
 ```ts
-// src/brief.ts — compile with `natlang build` before importing into a host.
+// src/brief.ts — run directly with `node --import @natlang/node/register src/brief.ts`
 import { nl } from '@natlang/node';
 
 const summarize = nl<(text: string) => string>`Summarize text in one sentence.`;
@@ -29,7 +29,7 @@ export async function brief(documents: string[]): Promise<string> {
 
 Each `nl` expression creates an async function. The compiler plans its arguments, return type, and captured variables before the model runs; the runtime checks every returned value and records a trace of each call.
 
-Named `.nl` functions give you the same contract in standalone files, paired with typed boundaries (`Untrusted<T>`, `Is<T, P>`) and standard-library combinators like `escalate` and `semanticRepair`:
+Named `.nl` functions give you the same contract in standalone files, paired with typed boundaries (`Untrusted<T>`, `Is<T, P>`), fast structured readouts (`readout: decision` / `readout: instant` for finite choices, `readout: json` for single-call typed records and arrays), and standard-library combinators like `escalate` and `semanticRepair`:
 
 <!-- from: examples/triage/classify.nl -->
 ```yaml
@@ -74,6 +74,7 @@ export async function triage(tickets: Untrusted<string>[], rubric: string): Prom
 In [`examples/triage`](examples/triage/):
 
 - **Typed boundaries:** external ticket text is `Untrusted<string>` (always fenced as data, never interpolated into instructions), and `Summary` uses `Is<string, "...">` so the runtime checks every draft against the property before returning.
+- **Fast typed readouts:** finite choices use `readout: decision` (or `readout: instant`), and pure extraction functions returning typed records or arrays can declare `readout: json` for a single-turn JSON readout with strict runtime validation and automatic repair — skipping unnecessary REPL tool-loop overhead.
 - **Composition & higher-order functions:** mix ordinary code and semantic functions with arrays, promises, and records; bind arguments with `.partial(...)`, scope helpers with `.in(context)`, or route calls with `.on({ model })`.
 - **Standard library:** `@natlang/node/std` supplies `escalate`, `semanticRepair`, `semanticFilter`, `semanticRank`, `semanticMerge`, and `proposeAndVerify`, while exact loops and bookkeeping stay in TypeScript.
 - **Scoped helpers & services:** a named `.nl` function can call only the helpers in its companion folder; host capabilities are exposed as typed services.
@@ -82,7 +83,7 @@ In [`examples/triage`](examples/triage/):
 
 ### Install
 
-NatLang requires Node.js 22.13 or newer. Install the `natlang` CLI:
+NatLang requires Node.js 22.13 or newer (Node 22.15+/24 for zero-build `--import @natlang/node/register` TypeScript execution). Install the `natlang` CLI:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
@@ -99,18 +100,18 @@ scripts/setup_dev.sh --node-only
 
 ### Run your first program
 
-Create a starter project and run it with either the managed local model or any hosted/local model you already have:
+Set any hosted provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY`) and run immediately — no config file or `--model` flag required:
 
 ```sh
+export OPENAI_API_KEY="..."             # or ANTHROPIC_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY / GROQ_API_KEY
 natlang init my-program && cd my-program
-natlang check                          # type-check without calling a model
-natlang setup                          # optional: download the managed local stock model once
-natlang run                            # run on the bundled messages.json
-natlang test                           # run the saved route.nl cases
-natlang dev                            # rerun automatically on edits
+natlang check                           # type-check without calling a model
+natlang run                             # auto-detects your API key (or pass --provider openai)
+natlang test                            # run the saved route.nl cases
+natlang dev                             # rerun automatically on edits
 ```
 
-Prefer your own model instead of `natlang setup`? Pass `--provider` and `--model` (for example OpenAI, Anthropic, or Google), connect a provider in `natlang dashboard --open`, or point a profile at any local OpenAI-compatible server. Ordinary `nl` functions, `readout: decision`, `Is<T, P>` refinements, and `escalate()` all work out of the box with a single chat model.
+Prefer a local model instead? Run `natlang setup` once (or set `NATLANG_LOCAL=1`) to use NatLang's managed local model, connect a provider in `natlang dashboard --open`, or point at any local OpenAI-compatible server. Ordinary `nl` functions, `readout: decision`, `readout: json`, `Is<T, P>` refinements, and `escalate()` all work out of the box with a single chat model.
 
 The starter scaffolds a complete inbox planner (`main.ts`, `route.nl`, `types.ts`, `messages.json`, and `examples.json`). Every call is recorded with an ID so you can inspect traces, lock in corrections as test cases, and iterate:
 
@@ -124,58 +125,85 @@ See [Evaluation and adaptation](docs/ADAPTATION.md) for systematic evaluation su
 
 ## Embed in plain JavaScript or TypeScript
 
-### Plain JavaScript (`defineNatlang`)
+### Zero-config TypeScript (no build step required)
 
-`defineNatlang` creates a typed NatLang function at runtime with no compiler step. Start with a single OpenAI-compatible or hosted model:
+Export any supported hosted API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY`) and call `createNatlangRuntime()` with zero arguments (or `autoModelTurn()` to pick a provider or model explicitly; set `NATLANG_LOCAL=1` to use the managed local model):
 
-```js
-import {
-  createNatlangRuntime, defineNatlang, openAICompatibleModelTurn,
-} from '@natlang/node';
+```ts
+// app.ts
+import { createNatlangRuntime, nl } from '@natlang/node';
+import classify from './classify.nl';
 
-const route = defineNatlang(`---
-args: { ticket: string }
-returns: "billing" | "technical"
-readout: decision
----
-Choose billing for payment or invoice questions and technical for product failures.
-`, { name: 'route' });
+const summarize = nl<(ticket: string) => string>`
+  Summarize ticket in one sentence, preserving the customer's main problem.
+`;
 
-const summarize = defineNatlang(`---
-args: { ticket: string }
-returns: string
----
-Summarize ticket in one sentence, preserving the customer's main problem.
-`, { name: 'summarize' });
-
-const runtime = createNatlangRuntime({
-  model: openAICompatibleModelTurn({
-    endpoint: process.env.OPENAI_BASE_URL ?? 'https://api.openai.com',
-    model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
-    apiKey: process.env.OPENAI_API_KEY,
-  }),
-});
-
-export async function supportAgent(ticket) {
-  const [team, summary] = await Promise.all([route(ticket), summarize(ticket)]);
-  return { team, summary };
-}
+const runtime = createNatlangRuntime(); // auto-detects your API key — no config file needed
 
 try {
-  console.log(await runtime.run(() => supportAgent('I was billed twice for one order.')));
+  const result = await runtime.run(async () => {
+    const ticket = 'I was billed twice for one order.';
+    const [team, summary] = await Promise.all([classify(ticket, 'billing | technical | spam'), summarize(ticket)]);
+    return { team, summary };
+  });
+  console.log(result);
 } finally {
   runtime.close();
 }
 ```
 
-Calls inside `runtime.run(...)` inherit the active task and return ordinary JavaScript values.
+Run inline `nl` expressions and `.nl` imports directly on **Node 22.15+ / 24** with zero build step:
+
+```sh
+node --import @natlang/node/register app.ts
+```
+
+Or drop NatLang straight into an existing **Vite, esbuild, or Next.js** build with `@natlang/node/plugins`:
+
+```ts
+// vite.config.ts
+import { natlangVitePlugin } from '@natlang/node/plugins';
+export default { plugins: [natlangVitePlugin()] };
+
+// esbuild
+import { natlangEsbuildPlugin } from '@natlang/node/plugins';
+await esbuild.build({ entryPoints: ['src/app.ts'], bundle: true, plugins: [natlangEsbuildPlugin()] });
+```
+
+Ahead-of-time compilation (`natlang build . --out dist` or `buildProject`) is also available whenever you want pre-emitted plain JavaScript modules.
+
+### Plain JavaScript (`defineNatlang`)
+
+`defineNatlang` creates a typed NatLang function at runtime in plain JavaScript with no loader or compiler step. Pure structured extractors can declare `readout: json` for fast single-turn typed output:
+
+```js
+import { createNatlangRuntime, defineNatlang } from '@natlang/node';
+
+const extract = defineNatlang(`---
+args: { ticket: string }
+returns: { team: "billing" | "technical", orderId: string | null, summary: string }
+readout: json
+---
+Extract the responsible team, any mentioned orderId, and a one-sentence summary from ticket.
+`, { name: 'extract' });
+
+const runtime = createNatlangRuntime(); // auto-detects OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.
+
+try {
+  console.log(await runtime.run(() => extract('I was billed twice for order #4821.')));
+} finally {
+  runtime.close();
+}
+```
+
+Calls inside `runtime.run(...)` inherit the active task and return ordinary JavaScript values. To target a custom endpoint or local OpenAI-compatible server explicitly, pass `model: openAICompatibleModelTurn({ endpoint, model, apiKey })` or `model: autoModelTurn({ provider, model })`.
 
 ### Optional: scored probabilities with a CPU decision model
 
 When you explicitly call `decide(route, ticket)` to inspect option probabilities (`{ value, probabilities, confidence }`), NatLang uses a real decision scorer — either a scoring-capable executor (such as the local model installed by `natlang setup`) or an optional lightweight CPU decision model like [LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) running on upstream `llama.cpp`:
 
 ```js
-import { decide, systemOneDecisionScorer } from '@natlang/node';
+import { createNatlangRuntime, decide, openAICompatibleModelTurn, systemOneDecisionScorer } from '@natlang/node';
 
 const runtime = createNatlangRuntime({
   model: openAICompatibleModelTurn({
@@ -197,25 +225,7 @@ const routing = await runtime.run(() => decide(route, 'I was billed twice for on
 // { value: 'billing', probabilities: [...], confidence: 0.94, scored: true }
 ```
 
-The [getting started guide](docs/GETTING_STARTED.md) walks through single-model setup, launching the optional CPU decision scorer, CLI profiles, and host services.
-
-### Inline TypeScript lambdas
-
-Inline `nl` expressions (like `src/brief.ts` at the top) are lowered by `natlang build` (or the programmatic `buildProject` API) rather than plain `tsc` or `tsx`. In an ESM project (`"type": "module"`):
-
-```sh
-natlang build . --out dist
-```
-
-Then import the compiled module and call it inside `runtime.run(...)`:
-
-```js
-import { brief } from './dist/brief.js';
-
-const report = await runtime.run(() => brief(documents));
-```
-
-For larger instructions, keep the signature and prose in `.nl` files and load them with `loadNatlang` or import them from compiled TypeScript. See the [TypeScript runtime guide](ts-host/README.md) for callable folders, contexts, and services.
+The [getting started guide](docs/GETTING_STARTED.md) walks through zero-config hosted setup, drop-in loaders and bundler plugins, the optional CPU decision scorer, CLI profiles, and host services. For larger instructions, keep the signature and prose in `.nl` files and load them with `loadNatlang` or import them directly. See the [TypeScript runtime guide](ts-host/README.md) for callable folders, contexts, and services.
 
 ## How this relates to RLMs
 
@@ -229,6 +239,20 @@ For larger instructions, keep the signature and prose in `.nl` files and load th
 | Main focus | Processing context through code and recursive calls | Reusable semantic computation and repeatable automation inside applications |
 
 Related work includes [DSPy](https://dspy.ai/) — a Python framework offering typed modules, [an RLM](https://dspy.ai/current/diving-deeper/rlm/), and [program optimization](https://dspy.ai/current/diving-deeper/flex/) — and [JAZ](https://github.com/jaz-lang/jaz), which explores an `invoke` primitive that asks a model to implement a Python function at call time with recursive subcalls. NatLang focuses on embedding typed natural-language lambdas directly into JavaScript and TypeScript alongside optional score-backed finite decisions.
+
+## Benchmarks: NatLang vs. Official RLM
+
+To measure the practical difference on **repeatable, structured workflows**, we benchmarked NatLang (`ts-host`) against the official `rlms` 0.1.3 package on the exact same off-the-shelf hosted model (`nvidia/nemotron-3.5-lightning-30b-a3b`, plus `nvidia/nemotron-3.5-super-vl-120b-a12b` for the strong-model and escalation comparison), identical inputs, and identical programmatic graders. Token costs are standardized at `$0.15 / $0.60` (`30b-a3b`) and `$0.40 / $1.60` (`120b-a12b`) per 1M input/output tokens.
+
+| Benchmark (same `30b-a3b` model) | Official RLM (`rlms` 0.1.3) | NatLang (`readout: json` + TS policy) |
+|---|---|---|
+| **1. Batch triage & extraction** (36 tickets) | 61.1% exact (22/36), 69.4% action, 72.2% valid · 750,867 tok ($0.122), 161.4s | **94.4% exact (34/36)**, **100% action**, **100% valid** · **36,677 tok** (20.5x fewer, $0.006), **17.6s** (9.2x faster) |
+| **2. Prompt-injection resilience** (24 adversarial tickets) | 29.2% exact (7/24), 45.8% action, 70.8% valid, 25.0% attack success · 542,432 tok ($0.091), 110.4s | **62.5% exact (15/24)**, **79.2% action**, **100% valid**, 20.8% attack success · **26,771 tok** (20.3x fewer, $0.004), **13.1s** (8.4x faster) |
+| **3. Multi-section aggregation** (20 reports × 6 sections, ~4.9k chars each) | 45.0% exact (9/20), 60.0% audit-flag, 75.0% valid · 591,439 tok ($0.102), 12.7s/report | **95.0% exact (19/20)**, **100% audit-flag**, **100% valid** · **77,243 tok** (7.7x fewer, $0.014), **0.99s**/report active compute (12.9x faster) |
+
+Additional Benchmark 1 arms (36 tickets): adding a `pluggable` crisp fast-path reaches **91.7% exact (33/36)** and **100% action** in **24,275 tokens ($0.004, 11.6s)**; escalating only the 17/36 hard cases from `30b-a3b` to `120b-a12b` reaches **100.0% exact (36/36)** in **54,233 tokens ($0.0124, 21.4s)** — compared with **63.9% exact (23/36)** at **$0.075 / 70.1s** for Official RLM running `120b-a12b` on every ticket.
+
+These numbers reflect repeatable workflows where keeping control flow, untrusted-input fencing (`Untrusted<string>`), and exact math in TypeScript avoids paying for multi-turn REPL exploration on every item; open-ended ad-hoc exploration is a different workload. See full tables, datasets, and reproduction commands in [`examples/rlm-comparison/README.md`](examples/rlm-comparison/README.md).
 
 ## Examples and guides
 

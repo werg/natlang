@@ -42,9 +42,10 @@ export type LambdaNode = { nodeKind: 'lambda'; type: Type; types: Record<string,
     inventory?: { name: string; revision: string }[] };
   /** Constructors for class-typed host contracts. */
   hostClasses?: ReadonlyMap<string, Function>;
-  /** `decision`: answer by scoring the finite result values in one pass (native/decision.ts). `template`: the first
-   * turn's reply is forced to `return_result` with the value written as a block (a Neuralese result) or decoded. */
-  readout?: 'decision' | 'instant' | 'template';
+  /** `decision`: answer by scoring the finite result values in one pass (native/decision.ts). `json`: direct structured
+   * JSON reply without tools, validated against the declared return type. `template`: the first turn's reply is forced
+   * to `return_result` with the value written as a block (a Neuralese result) or decoded. */
+  readout?: 'decision' | 'instant' | 'json' | 'template';
   /** True when invoked through `decide(...)`, forbidding unscored generative fallback. */
   requireScoredDecision?: boolean;
   /** Tools this call is not offered: its definition's `withhold:` frontmatter (runtime/loader.ts WITHHOLDABLE_TOOLS). */

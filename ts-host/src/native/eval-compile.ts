@@ -84,9 +84,49 @@ const lowerImportCalls: ts.TransformerFactory<ts.SourceFile> = context => root =
   return ts.visitNode(root, visit) as ts.SourceFile;
 };
 
+/**
+ * If a snippet's final statement is a bare `{ ... }` that JS/TS parses as a BlockStatement (or fails to parse as one)
+ * even though parenthesizing it yields a valid ObjectLiteralExpression (for example `const a = 1;\n{ a, b }` or
+ * `const a = 1;\n{ a: 1, b: 2 }`), parenthesize that trailing object literal so it evaluates as an object value.
+ * Real statement blocks such as `{ const x = 1; }`, `{ x = 1 }`, or `{ foo(); }` are left untouched.
+ */
+export function parenthesizeTrailingObjectLiteral(source: string): string {
+  const prefix = 'async function __natlang_probe() {\n';
+  const wrapped = `${prefix}${source}\n}`;
+  const file = ts.createSourceFile('probe.ts', wrapped, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
+  const fn = file.statements.find(ts.isFunctionDeclaration);
+  if (!fn?.body) return source;
+  const statements = fn.body.statements;
+  let index = statements.length - 1;
+  while (index >= 0 && ts.isEmptyStatement(statements[index]!)) index--;
+  const last = index >= 0 ? statements[index] : undefined;
+  if (!last || !ts.isBlock(last)) return source;
+  const rawStart = last.getStart(file) - prefix.length;
+  const rawEnd = last.getEnd() - prefix.length;
+  if (rawStart < 0 || rawEnd > source.length || rawEnd <= rawStart) return source;
+  const blockText = source.slice(rawStart, rawEnd);
+  if (!blockText.startsWith('{') || !blockText.endsWith('}')) return source;
+  const objFile = ts.createSourceFile('obj.ts', `(${blockText})`, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
+  const objDiags = (objFile as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
+  if (objDiags.length || objFile.statements.length !== 1) return source;
+  const only = objFile.statements[0]!;
+  if (!ts.isExpressionStatement(only) || !ts.isParenthesizedExpression(only.expression) ||
+      !ts.isObjectLiteralExpression(only.expression.expression)) return source;
+  const hasCoverInitializer = (node: ts.Node): boolean => {
+    if (ts.isFunctionLike(node) || (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken)) return false;
+    if (ts.isShorthandPropertyAssignment(node) && node.objectAssignmentInitializer !== undefined) return true;
+    return ts.forEachChild(node, hasCoverInitializer) ?? false;
+  };
+  if (hasCoverInitializer(only.expression.expression)) return source;
+  const before = source.slice(0, rawStart).trimEnd();
+  const sep = before.length > 0 && !before.endsWith(';') ? ';' : '';
+  return `${source.slice(0, rawStart)}${sep}(${blockText})${source.slice(rawEnd)}`;
+}
+
 /** The JavaScript for `code`. A body is a function declaration; call `evalRealmBody` for what a realm runs. */
 export function compileEval(code: string, options: EvalCompileOptions): string {
-  let source = options.body ? `${options.asyncBody ? 'async ' : ''}function ${BODY_FUNCTION}() {\n${code}\n}` : code;
+  let source = options.body ? `${options.asyncBody ? 'async ' : ''}function ${BODY_FUNCTION}() {\n${code}\n}` :
+    parenthesizeTrailingObjectLiteral(code);
   // Reparse lowered imports before TS binding; otherwise TS rewrites uses to removed import aliases.
   if (options.imports) source = lowerStaticImports(source, options.imports);
   if (options.memoryChecks) source = instrumentMemoryChecks(source);

@@ -16,12 +16,16 @@ test('HTTP endpoints accept server roots and API bases without duplicating v1', 
   await new Promise(resolve => instance.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${instance.address().port}`;
   try {
-    for (const suffix of ['', '/', '/v1', '/v1/', '/zen/v1/']) {
+    for (const suffix of ['', '/', '/v1', '/v1/', '/v1/chat/completions', '/v1/chat/completions/', '/zen/v1/', '/zen/v1/chat/completions']) {
       const turn = await chatCompletionModelTurn(httpChatTransport({ endpoint: origin + suffix, model: 'm', stream: false }))(request());
       assert.equal(turn.text, 'ready');
     }
-    assert.deepEqual(paths, ['/v1/chat/completions', '/v1/chat/completions', '/v1/chat/completions', '/v1/chat/completions', '/zen/v1/chat/completions']);
+    assert.deepEqual(paths, [
+      '/v1/chat/completions', '/v1/chat/completions', '/v1/chat/completions', '/v1/chat/completions',
+      '/v1/chat/completions', '/v1/chat/completions', '/zen/v1/chat/completions', '/zen/v1/chat/completions',
+    ]);
     assert.equal(openAIEndpointRoot(origin + '/zen/v1///'), origin + '/zen');
+    assert.equal(openAIEndpointRoot(origin + '/zen/v1/chat/completions///'), origin + '/zen');
   } finally { await new Promise(resolve => instance.close(resolve)); }
 });
 

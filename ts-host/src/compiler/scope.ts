@@ -4,6 +4,7 @@ import type { InlineLambdaPlan, InlineRebindSite, NatlangDiagnostic } from './in
 import type { GenericInstantiation, NeuraleseLiteral, NeuraleseReadout } from './neuralese.js';
 import { authoredCallables, finiteCounterComparison, loopLabel, checkConstrainedSource, guardArguments, makesCalls } from './policy.js';
 import { TOOL_MARKUP } from '../native/tool-markup.js';
+import { parenthesizeTrailingObjectLiteral } from '../native/eval-compile.js';
 import { STD_SPECIFIERS } from './intrinsics.js';
 
 /** Stable front-end contract for model-authored scope eval snippets. */
@@ -700,6 +701,8 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
     }
   }
   const snippetSource = source;
+  const parenthesized = parenthesizeTrailingObjectLiteral(snippetSource);
+  if (parenthesized !== snippetSource) return compileScopeSnippetUnhinted(parenthesized, options);
   const persistentHelpers = options.persistentHelpers ?? [];
   const helperPrefix = persistentHelpers.map(helper => helper.source).join('\n') + (persistentHelpers.length ? '\n' : '');
   const analysisSource = helperPrefix + snippetSource;

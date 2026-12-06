@@ -646,9 +646,9 @@ export type HttpChatOptions = { endpoint: string; model: string; apiKey?: string
   /** Stream responses (default). Streaming sends headers at once, so no idle timeout on the way can fire. */
   stream?: boolean };
 
-/** Accept a server root or the conventional OpenAI `/v1` API base. */
+/** Accept a server root, the conventional OpenAI `/v1` API base, or a full `/chat/completions` URL. */
 export function openAIEndpointRoot(endpoint: string): string {
-  return endpoint.replace(/\/+$/, '').replace(/\/v1$/, '');
+  return endpoint.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/v1$/, '');
 }
 
 /** Chat completions over HTTP, in Node and in browsers. */

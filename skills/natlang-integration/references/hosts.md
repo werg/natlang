@@ -267,7 +267,11 @@ to the SDK; check that the named endpoint actually supports its scoring protocol
 `{ decide: scorer, id, contextTokens }`. It never needs a chat-generation function. A model's own scoring capability
 remains usable when no separate role is selected. When no scorer is available on an ordinary `readout: decision` or
 `readout: instant` call, the call falls back to generating one offered JSON value (`scored: false`;
-`decisionGeneration: 'tool-loop'` restores the tool-loop fallback). Refinements fall back to `refinement:holds` when
+`decisionGeneration: 'tool-loop'` restores the tool-loop fallback). Pure non-finite structured extractions may declare
+`readout: json` to use the same compact tool-free opening under `DECISION_SYSTEM_PROMPT`, coercing the JSON reply
+against `returns`, running `Is<T, P>` / `ensures:` checks, and allowing one targeted repair turn (`json-readout-invalid`
+if still invalid). OpenAI-compatible endpoints (`openAIEndpointRoot`) accept a bare root, `/v1`, or a full
+`/v1/chat/completions` URL without duplicating the route. Refinements fall back to `refinement:holds` when
 no scorer is available. Graph budgets meter decision requests instead of disabling scoring.
 
 Refinement verdict keys bind the canonical value, relational context, untrusted provenance, normalized predicate,

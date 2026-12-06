@@ -376,3 +376,38 @@ test('eval code that is Python or prose gets one sentence of recovery before the
   assert.equal(first('class A { #p = 1; get() { return this.#p } }\nnew A().get()')[0], true);
   assert.doesNotMatch(first('const x = ;\nx')[1].message, /TypeScript in this call/);
 });
+
+test('multi-statement eval ending in a bare object literal evaluates as an object without breaking valid blocks', async () => {
+  const { compileEval, evalRealmBody, parenthesizeTrailingObjectLiteral } = await import('../dist/native/eval-compile.js');
+  // Shorthand object literal, key-value object literal, trailing semicolon, and ASI boundary (no prior semicolon).
+  for (const [snippet, expected] of [
+    ['const a = 1;\nconst b = 2;\n{ a, b }', { a: 1, b: 2 }],
+    ['const a = 1\nconst b = 2\n{ a, b }', { a: 1, b: 2 }],
+    ['const a = 1;\n{ a, b: a + 1 };', { a: 1, b: 2 }],
+    ['const a = 1;\n{ "x": a, "y": a * 2 }', { x: 1, y: 2 }],
+    ['const base = { a: 1 };\n{ ...base, b: 2 }', { a: 1, b: 2 }],
+    ['const f = (x: number) => x\nconst a = 3\n{ a }', { a: 3 }],
+  ]) {
+    const compiled = compileScopeSnippet(snippet);
+    assert.equal(compiled.ok, true, `${snippet}: ${JSON.stringify(compiled.diagnostics)}`);
+    assert.equal(compiled.producesResult, true, snippet);
+    const out = await load(compiled)({}, {}, {});
+    assert.deepEqual(out.result, expected, snippet);
+  }
+  // Valid statement blocks stay blocks and are not parenthesized into broken expressions.
+  for (const blockSnippet of [
+    'const a = 1;\n{ const x = a + 1; }',
+    'let x = 0;\n{ x = 5 }',
+    'const a = 1;\nif (a > 0) { const y = a; }',
+  ]) {
+    assert.equal(parenthesizeTrailingObjectLiteral(blockSnippet), blockSnippet, blockSnippet);
+    const compiled = compileScopeSnippet(blockSnippet);
+    assert.equal(compiled.ok, true, `${blockSnippet}: ${JSON.stringify(compiled.diagnostics)}`);
+    assert.equal(compiled.producesResult, false, blockSnippet);
+  }
+  // Direct non-body compileEval also evaluates trailing bare object literals cleanly while preserving blocks.
+  const objCompiled = compileEval('const a = 1; const b = 2;\n{ a, b }', { body: false });
+  assert.deepEqual(Function(evalRealmBody(objCompiled, false))(), { a: 1, b: 2 });
+  const blockCompiled = compileEval('let x = 0;\n{ const y = 2; x = y; }', { body: false });
+  assert.equal(Function(evalRealmBody(blockCompiled, false))(), 2);
+});

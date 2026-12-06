@@ -17,6 +17,7 @@ import { buildProject, createNatlangRuntime } from '../dist/index.js';
 import { STABLE_TOOLS } from '../dist/native/agent.js';
 import { SYSTEM_PROMPT } from '../dist/native/prompt.js';
 import { DECISION_SYSTEM_PROMPT } from '../dist/native/decision.js';
+import { JUDGE_SYSTEM_PROMPT } from '../dist/native/refinement.js';
 import { servingTools } from '../dist/teacher/serving-request.js';
 import { parseType, TypeEnv } from '../dist/native/types.js';
 import { scriptedModel } from './support/natlang.mjs';
@@ -63,12 +64,12 @@ test('a real run: every tool-loop request sends one system message, its tools op
   const runtimeModule = { url: new URL('../dist/index.js', import.meta.url).href, path: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
     types: fileURLToPath(new URL('../dist/index.d.ts', import.meta.url)), specifiers: ['@natlang/node'] };
   const outDir = mkdtempSync(join(tmpdir(), 'natlang-prefix-'));
-  // examples/triage scores classify and is_urgent as decision readouts (B4); without `readout:` they run the tool loop
-  // with three different declared results (Label, boolean, string), which is what this test compares.
+  // examples/triage scores classify and is_urgent as decision readouts (B4); keep classify scored for escalate()
+  // (exercising DECISION_SYSTEM_PROMPT) and strip readout from is_urgent so it and summarize run the tool loop with
+  // different declared results (boolean, string).
   const project = mkdtempSync(join(tmpdir(), 'natlang-prefix-triage-'));
   cpSync(fileURLToPath(new URL('../../examples/triage', import.meta.url)), project, { recursive: true });
-  for (const file of readdirSync(project).filter(name => name.endsWith('.nl')))
-    writeFileSync(join(project, file), readFileSync(join(project, file), 'utf8').replace(/^readout: decision\n/m, ''));
+  writeFileSync(join(project, 'is_urgent.nl'), readFileSync(join(project, 'is_urgent.nl'), 'utf8').replace(/^readout: decision\n/m, ''));
   const built = buildProject({ project, outDir, runtimeModule, writeDeclarations: false });
   assert.equal(built.ok, true, JSON.stringify(built.diagnostics));
   const { triage } = await import(pathToFileURL(join(outDir, 'triage.js')).href);
@@ -80,16 +81,21 @@ test('a real run: every tool-loop request sends one system message, its tools op
     return 'return true';   // property checks (holds) and any other judgment
   });
   const requests = [];
-  const driver = async request => {
+  const driver = Object.assign(async request => {
     requests.push(structuredClone({ messages: request.messages, tools: request.tools ?? [] }));
     if (!request.tools?.length) {   // a decision readout: answer with one of its offered values
       const offered = /these JSON values and nothing else: (.*)\.$/.exec(String(request.messages.at(-1)?.content ?? ''))?.[1];
       return { text: JSON.stringify(offered ? JSON.parse(`[${offered}]`)[0] : true), calls: [] };
     }
     return scripted.driver(request);
-  };
+  }, {
+    decide: async request => {
+      requests.push(structuredClone({ messages: request.messages, tools: [] }));
+      return { log_probs: request.options.map((_, i) => i === 0 ? -0.05 : -4) };
+    },
+  });
   const tickets = JSON.parse(readFileSync(join(project, 'tickets.json'), 'utf8'));
-  await createNatlangRuntime({ model: driver }).run(() => triage(tickets, 'billing, technical, spam'));
+  await createNatlangRuntime({ model: { driver, decisionSamples: 0 } }).run(() => triage(tickets, 'billing, technical, spam'));
   const loops = requests.filter(request => request.tools.length);
   assert.ok(loops.length >= 4, 'tool-loop calls ran');
   for (const request of loops) {
@@ -101,8 +107,10 @@ test('a real run: every tool-loop request sends one system message, its tools op
   // Different declared results (Label, boolean, string) part only at return_result.
   assert.ok(new Set(loops.map(request => line(request.tools.at(-1)))).size > 1);
   assert.equal(new Set(loops.map(request => request.tools.slice(0, -1).map(line).join('\n'))).size, 1);
-  for (const request of requests.filter(request => !request.tools.length))
-    if (request.messages[0]?.role === 'system') assert.equal(request.messages[0].content, DECISION_SYSTEM_PROMPT);
+  const readouts = requests.filter(request => !request.tools.length && request.messages[0]?.role === 'system');
+  const decisionReadouts = readouts.filter(request => request.messages[0].content !== JUDGE_SYSTEM_PROMPT);
+  assert.ok(decisionReadouts.length >= 1, 'decision readouts ran');
+  for (const request of decisionReadouts) assert.equal(request.messages[0].content, DECISION_SYSTEM_PROMPT);
 });
 
 test('NATLANG_PROMPT_REVISION=2026-11-22 restores the previous texts and tool order byte for byte', () => {

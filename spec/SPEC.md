@@ -486,6 +486,13 @@ values directly; language-model scorers derive it from their option log-probabil
 are an empirical accuracy guarantee on a new workload.
 The loader rejects `readout: decision` and `readout: instant` on a type that is not finite.
 
+**Structured JSON readout.** A pure non-finite function (for example, structured extraction returning a record or array)
+may declare `readout: json`. Its call offers no tools, sends the compact readout opening under `DECISION_SYSTEM_PROMPT`,
+and asks for one JSON value matching the declared return type. The runtime parses a bare JSON reply (or a fenced or
+prose-wrapped JSON object/array), coerces it against the declared return type, and runs any `Is<T, P>` / `ensures:`
+refinement checks on the parsed value. On invalid JSON, type mismatch, or refinement failure, the runtime performs one
+targeted repair turn naming the failure before failing with `json-readout-invalid`.
+
 ## Eval
 
 The scope holds the parameters, captures, callable items, services, and

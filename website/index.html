@@ -492,7 +492,7 @@ Pick the label from rubric that fits ticket.</pre>
   </header>
   <div class="cols">
     <div class="read">
-      <p>When a function returns a finite type (a literal union, <code>boolean</code>, or a finite record), it can declare <code>readout: decision</code>. Calling <code>decide()</code> uses a configured scoring model to score every allowed value and return the highest-scoring answer alongside its probability distribution (ordinary hosted models work fine for regular calls via generative fallback). A score-only model answers directly, while a generative scorer can reason first or skip reasoning with <code>readout: instant</code>:</p>
+      <p>When a function returns a finite type (a literal union, <code>boolean</code>, or a finite record), it can declare <code>readout: decision</code>. Calling <code>decide()</code> uses a configured scoring model to score every allowed value and return the highest-scoring answer alongside its probability distribution (ordinary hosted models work fine for regular calls via generative fallback). A score-only model answers directly, while a generative scorer can reason first or skip reasoning with <code>readout: instant</code>; pure extractors returning typed records or arrays can likewise declare <code>readout: json</code> for a single-turn typed readout without tool-loop overhead:</p>
       <pre class="code" data-hl>const d = await decide(classify, ticket, rubric);
 // { value, probabilities: [{ value, probability }],
 //   confidence, scored, fields? }</pre>
@@ -634,12 +634,11 @@ const choose = pluggable(
     <div style="flex: 1 1 340px">
       <h2>Try it</h2>
       <p style="margin: 0 0 12px"><a class="btn primary" href="play/">Open the playground</a> runs the examples in your browser, with nothing to install: edit a program, load a small model into the page (about 1.1 GB, kept by the browser) and inspect each run's trace.</p>
-      <p style="margin: 0">To run natlang on your machine, install the <code>natlang</code> command (it needs Node.js 22.13 or newer) and create a program in an empty directory. <code>natlang setup</code> prepares the local model and scorer once, or you can connect an API provider or local endpoint from the dashboard (with an optional separate CPU decision scorer for <code>decide()</code> — see <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model">model setup</a>). To run the applications in the repository, install from a clone with <code>scripts/setup_dev.sh --node-only</code>.</p>
+      <p style="margin: 0">To run natlang on your machine, install the <code>natlang</code> command (Node.js 22.13+, or 22.15+/24 for zero-build TypeScript). Export any hosted API key (<code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>GEMINI_API_KEY</code>, or <code>GROQ_API_KEY</code>) to run with zero config — or run <code>natlang setup</code> once for the managed local model and scorer (with an optional separate CPU decision scorer for <code>decide()</code> — see <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model">model setup</a>). Embed directly in TypeScript without a build step via <code>node --import @natlang/node/register app.ts</code> or the Vite and esbuild plugins in <code>@natlang/node/plugins</code>, and see matched-model benchmarks in <a href="https://github.com/werg/natlang/blob/main/examples/rlm-comparison/README.md">examples/rlm-comparison</a>.</p>
     </div>
     <div class="copywrap"><button class="btn copy" id="copy-cmds" type="button">Copy</button><pre class="code" data-hl="sh" id="cmds">curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
-natlang init my-program
-cd my-program
-natlang setup
+export OPENAI_API_KEY="…" # or run: natlang setup
+natlang init my-program && cd my-program
 natlang run</pre></div>
   </div>
   <div class="links">

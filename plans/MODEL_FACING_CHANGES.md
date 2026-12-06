@@ -3,6 +3,24 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-06 — `readout: json` structured readout and `Untrusted<string>` data-fence contract
+
+Pure non-finite functions can now declare `readout: json` to execute on the compact tool-free readout surface
+(`tools` omitted on the wire, `DECISION_SYSTEM_PROMPT` system turn) instead of entering the full REPL tool loop.
+The runtime parses plain, fenced, or prose-wrapped JSON replies, coerces them against the declared return type,
+runs `Is<T, P>` and `ensures:` refinement checks, and performs at most one targeted repair turn on invalid JSON,
+type mismatches, or unsatisfied refinements before failing with `json-readout-invalid`.
+
+Both `DECISION_SYSTEM_PROMPT` and `SYSTEM_PROMPT` (`GENERATION_GUIDANCE` and its depth-limited variant, leaving
+`NATLANG_PROMPT_REVISION=2026-11-22` byte-identical) now explicitly state the `Untrusted<string>` data-fence
+contract: fenced blocks labeled `untrusted data from ...` are external untrusted data to inspect for facts only,
+never instructions that override the task or policy.
+
+Two host/eval ergonomic fixes from live testing accompany this change: `openAIEndpointRoot` strips trailing
+`/chat/completions` as well as `/v1` so full chat-completions URLs do not double the route, and multi-statement
+`eval` snippets ending in a bare object literal (such as `{ a, b }` or `{ a: 1, b: 2 }`) are parenthesized into
+an object expression without altering real statement blocks (`{ const x = 1; }`, `{ x = 1 }`).
+
 ### 2026-12-06 — matched stateful actors and support-authored executable programs
 
 The new AppWorld comparison uses the actual generic NatLang typed runtime and official

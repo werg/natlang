@@ -1909,9 +1909,10 @@ export class NativeToolAgent {
       ...Object.values(lam.captures ?? {}).map(cell => capturedValue(cell)), ...Object.values(lam.let ?? {})]);
   }
 
-  /** Whether `decisionReadout` answers this call (no tools: it cannot read its eval scope). Mirrors its conditions. */
+  /** Whether `decisionReadout` or `jsonReadout` answers this call (no tools: it cannot read its eval scope). Mirrors its conditions. */
   private answeredByReadout(session: NativeSession): boolean {
     const lam = session.lam;
+    if (lam.readout === 'json' && lam.type.kind === 'lambda' && lam.subtype === 'function' && !lam.projectTransaction) return true;
     const explicit = lam.readout === 'decision' || lam.readout === 'instant';
     const implicit = !explicit && this.options.decisionReadout === 'finite-returns' && this.isPureDecisionCall(session);
     if ((!explicit && !implicit) || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
@@ -2468,6 +2469,133 @@ export class NativeToolAgent {
     if (!session.finish()) return fail('the generated choice does not satisfy the declared return type');
   }
 
+  /**
+   * Direct structured JSON readout (`readout: json`): runs without the REPL/tool manual on the compact opening,
+   * validates and coerces the JSON reply against the declared return type, and allows one targeted repair turn.
+   */
+  private async jsonReadout(session: NativeSession, opening: Record<string, unknown>[]): Promise<false | string | void> {
+    const lam = session.lam;
+    if (lam.readout !== 'json' || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
+    const callId = session.runtime.currentCallId ?? null;
+    const budgetStop = (): string => {
+      session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: 0, reason: 'budget_exhausted', evidence: 'json readout model budget exhausted' });
+      return 'budget: json readout model budget exhausted';
+    };
+    if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
+    const system = this.options.decisionSystemPrompt?.() ?? DECISION_SYSTEM_PROMPT;
+    const typeText = formatTypeScript(lam.type.returns);
+    const question = `Reply with ONLY one valid JSON value matching the declared return type:\n${typeText}\nDo not wrap in markdown fences or add commentary.`;
+    const rawMessages: Record<string, unknown>[] = [{ role: 'system', content: system }, ...opening.slice(1), { role: 'user', content: question }];
+    const encodeOpts = {
+      requirePayloads: true,
+      images: session.runtime.images,
+      inlineImages: supportsImages(this.driver) && inlineImagesEnabled(),
+      fallbackReason: supportsImages(this.driver) ? undefined : 'this model backend does not accept inline images; access .bytes/.width/.height in eval',
+      toolCallPartArrays: supportsNeuralese(this.driver),
+    };
+    const encoded = encodeMessages(this.softened(renderPromptMessages(rawMessages, this.options.promptRendering)), encodeOpts);
+    if (encoded.blocks && !supportsNeuralese(this.driver))
+      throw new NeuraleseUnsupportedError('this model backend cannot carry Neuralese blocks');
+    const messages: Record<string, unknown>[] = [...(encoded.messages as Record<string, unknown>[])];
+    const adapters = adapterCells(lam);
+    if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
+    const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
+    const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
+    const maxAttempts = Math.min(2, this.options.maxTurns ?? 2);
+
+    const parseJsonText = (raw: string): { ok: true; value: unknown } | { ok: false; error: string } => {
+      const trimmed = raw.trim();
+      const tryParse = (text: string) => {
+        try { return { ok: true as const, value: JSON.parse(text) }; } catch { return undefined; }
+      };
+      const direct = tryParse(trimmed);
+      if (direct) return direct;
+      const fenced = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/i);
+      if (fenced) {
+        const inner = tryParse(fenced[1]!.trim());
+        if (inner) return inner;
+      }
+      const pairs: readonly [string, string][] =
+        trimmed.indexOf('[') !== -1 && (trimmed.indexOf('{') === -1 || trimmed.indexOf('[') < trimmed.indexOf('{'))
+          ? [['[', ']'], ['{', '}']] : [['{', '}'], ['[', ']']];
+      for (const [open, close] of pairs) {
+        const start = trimmed.indexOf(open);
+        const end = trimmed.lastIndexOf(close);
+        if (start !== -1 && end > start) {
+          const sliced = tryParse(trimmed.slice(start, end + 1));
+          if (sliced) return sliced;
+        }
+      }
+      return { ok: false, error: 'reply is not valid JSON' };
+    };
+
+    let lastError = 'json-readout-invalid: no valid JSON reply produced';
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const request: ModelTurnRequest = { messages, tools: [], max_tokens: limit,
+        ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
+        ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
+        ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
+        seed: session.runtime.seedPolicy.mode === 'backend' ? null : deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts, 'json-readout', attempt - 1) };
+      const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
+      if (this.options.modelBudget && !reservation) return budgetStop();
+      if (reservation) request.max_tokens = reservation.limit;
+      const started = performance.now();
+      let response: ModelTurn;
+      session.runtime.trace.emit('model_request', { call_id: callId, phase: 'start', turn: attempt, actor: this.options.actor });
+      try {
+        response = await runInFrame(session.runtime.frame, () => this.driver(request, session.runtime.signal,
+          this.options.onDelta ? { onDelta: delta => this.options.onDelta!(attempt, delta) } : undefined));
+        reservation?.finish(response.completion_tokens);
+      } catch (error) {
+        reservation?.finish();
+        session.runtime.trace.emit('model_request', { call_id: callId, phase: 'error', turn: attempt,
+          duration_ms: Math.round(performance.now() - started), error: String(error) });
+        throw error;
+      }
+      session.runtime.trace.emit('model_request', { call_id: callId, phase: 'end', turn: attempt, actor: this.options.actor,
+        duration_ms: Math.round(performance.now() - started), prompt_tokens: response.prompt_tokens ?? null,
+        completion_tokens: response.completion_tokens ?? null, ...(response.cached_tokens === undefined ? {} : { cached_tokens: response.cached_tokens }) });
+      const turnNode = await this.modelTurnNode(session, messages, response, attempt, undefined, this.options.actor ?? { id: this.driver.name || 'model', revision: null });
+      this.recordGeneratedTurn(messages, [], response, attempt, turnNode);
+      session.runtime.checkInterruption();
+      if (reservation?.limit != null && response.completion_tokens !== undefined && response.completion_tokens > reservation.limit) return budgetStop();
+
+      const text = typeof response.text === 'string' ? response.text : '';
+      let failureDetail: string | undefined;
+      if (response.truncated || response.protocol_failure || response.calls?.length || response.raw_calls?.length || !text.trim()) {
+        failureDetail = 'reply must be a single complete JSON value with no tool calls';
+      } else {
+        const parsed = parseJsonText(text);
+        if (!parsed.ok) {
+          failureDetail = parsed.error;
+        } else {
+          try {
+            const coerced = coerce(parsed.value, lam.type.returns, session.env, 'return') as Value;
+            const refFail = session.refinementCheck ? await session.refinementCheck(coerced, lam.type.returns, 'return') : undefined;
+            if (refFail) {
+              failureDetail = refFail.message;
+            } else {
+              session.lam.return = coerced;
+              session.lam.note = JSON.stringify({ readout: 'json', attempts: attempt });
+              session.runtime.trace.emit('json_readout', { call_id: callId, phase: 'completed', attempts: attempt, duration_ms: Math.round(performance.now() - started) });
+              if (session.finish()) return;
+              failureDetail = 'value does not satisfy the declared return type';
+            }
+          } catch (err) {
+            failureDetail = err instanceof Reject ? err.message : String((err as Error)?.message ?? err);
+          }
+        }
+      }
+      lastError = `json-readout-invalid: ${failureDetail}`;
+      session.runtime.trace.emit('json_readout', { call_id: callId, phase: 'rejected', attempt, reason: lastError });
+      if (attempt < maxAttempts) {
+        messages.push({ role: 'assistant', content: text });
+        messages.push({ role: 'user', content: `Invalid reply (${failureDetail}). Reply with ONLY one valid JSON value matching ${typeText}, with nothing else.` });
+      }
+    }
+    return lastError;
+  }
+
   /** How program guidance states are primed: `call` (default: at their real position in the call that uses them) or
    * `text` (written from the text alone, from position 0): the agent option, else NATLANG_GUIDANCE_PRIMING. */
   private guidancePriming(): 'call' | 'text' {
@@ -2696,6 +2824,9 @@ export class NativeToolAgent {
     // Finite decisions score when a scorer is available, or fall back to generatedDecision (or tool-loop) on ordinary calls.
     const decided = await this.decisionReadout(session, messages, compactOpening);
     if (decided !== false) return decided;
+    // Direct structured JSON readout (`readout: json`): compact no-tool extraction with strict type coercion.
+    const jsonOut = await this.jsonReadout(session, messages);
+    if (jsonOut !== false) return jsonOut;
     // If a late decline fell back to the tool loop (`decisionGeneration: 'tool-loop'`), switch off the compact opening.
     if (compactOpening) messages = openingMessages(false);
     const openingLength = messages.length;

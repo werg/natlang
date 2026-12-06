@@ -1,36 +1,56 @@
 # `@natlang/node`
 
-The Node.js runtime and compiler for NatLang: `nl`, `defineNatlang`, `iterateOn`, `createNatlangRuntime`, named `.nl` loading, `buildProject` / `checkProject`, callable folders, host services, traces, managed local model sessions, Pi provider sessions, and `.nlpkg` package APIs. Install `@natlang/cli` for the `natlang` command.
+The Node.js runtime and compiler for NatLang: `nl`, `defineNatlang`, `iterateOn`, `createNatlangRuntime`, `autoModelTurn`, drop-in TypeScript loader (`@natlang/node/register`), Vite/esbuild plugins (`@natlang/node/plugins`), named `.nl` loading, `buildProject` / `checkProject`, callable folders, host services, traces, managed local model sessions, Pi provider sessions, and `.nlpkg` package APIs. Install `@natlang/cli` for the `natlang` command.
 
-## Quick start
+## Quick start (zero config)
 
-Ordinary `nl` functions, `readout: decision`, `Is<T, P>` refinements, and `escalate()` work out of the box with a single hosted or local model:
+Export any hosted provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY`) and call `createNatlangRuntime()` with zero arguments — no config file required. Ordinary `nl` functions, `readout: decision` / `readout: instant`, `readout: json`, `Is<T, P>` refinements, and `escalate()` all work out of the box with a single model:
 
 ```ts
-import {
-  createManagedModelSession, createNatlangRuntime, defineNatlang,
-} from '@natlang/node';
+import { createNatlangRuntime, defineNatlang } from '@natlang/node';
 
-const summarize = defineNatlang(`---
+const extract = defineNatlang(`---
 args: { text: string }
-returns: string
+returns: { topic: string, urgent: boolean }
+readout: json
 ---
-Summarize text in one sentence.
-`, { name: 'summarize' });
+Identify the topic and whether text is urgent.
+`, { name: 'extract' });
 
-const session = createManagedModelSession({ provider: 'anthropic', model: 'MODEL_ID' });
-const runtime = createNatlangRuntime({ model: (req, signal) => session.turn(req, signal) });
+const runtime = createNatlangRuntime(); // auto-detects your hosted API key (set NATLANG_LOCAL=1 for the managed local model)
 
 try {
-  await session.prepare();
-  console.log(await runtime.run(() => summarize('NatLang embeds typed prompts as JS/TS functions.')));
+  console.log(await runtime.run(() => extract('Checkout is returning 500 errors in production.')));
 } finally {
   runtime.close();
-  await session.close();
 }
 ```
 
-`createManagedModelSession(profile)` accepts the same model profile fields as the CLI: neither `endpoint` nor `provider` for NatLang's managed local model, `endpoint` for any OpenAI-compatible server, or `provider` and `model` for Pi providers (OpenAI, Anthropic, Google, etc.). Sessions stay lazy until `prepare()` or the first model turn.
+Use `autoModelTurn({ provider, model })` to select a specific provider or model explicitly, or `createManagedModelSession(profile)` for explicit session lifecycle control (`endpoint` for any OpenAI-compatible server, `provider` + `model` for Pi providers, or neither for NatLang's managed local model — sessions stay lazy until `prepare()` or the first model turn).
+
+## Zero-build TypeScript loaders & bundler plugins
+
+Run inline `nl` expressions and `.nl` imports directly without a separate `natlang build` step:
+
+- **Node 22.15+ / 24 (`@natlang/node/register`):**
+
+  ```sh
+  node --import @natlang/node/register app.ts
+  ```
+
+- **Vite, esbuild, or Next.js (`@natlang/node/plugins`):**
+
+  ```ts
+  // vite.config.ts
+  import { natlangVitePlugin } from '@natlang/node/plugins';
+  export default { plugins: [natlangVitePlugin()] };
+
+  // esbuild
+  import { natlangEsbuildPlugin } from '@natlang/node/plugins';
+  await esbuild.build({ entryPoints: ['src/app.ts'], bundle: true, plugins: [natlangEsbuildPlugin()] });
+  ```
+
+Pure extraction functions returning typed records or arrays can declare `readout: json` (alongside `readout: decision` / `readout: instant` for finite choices) for a fast single-turn JSON readout with strict runtime validation and automatic repair.
 
 ## Optional: separate decision scorer
 

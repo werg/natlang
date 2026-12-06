@@ -61,8 +61,9 @@ export type NatlangRecord = { programId?: string; kind: 'natlang'; id: string; n
    */
   generic?: GenericResult;
   /** `readout: decision` in the frontmatter: answer by scoring the finite result values after the model's own reasoning;
-   * `readout: instant`: score them without reasoning, in one pass (native/decision.ts). */
-  readout?: 'decision' | 'instant' | 'template';
+   * `readout: instant`: score them without reasoning, in one pass (native/decision.ts);
+   * `readout: json`: direct structured JSON reply without tools, validated against the declared return type. */
+  readout?: 'decision' | 'instant' | 'json' | 'template';
   /** `model: NAME` in the frontmatter: the call runs on the runtime's model of that name (`models`), else the default. */
   model?: string;
   /**
@@ -391,8 +392,8 @@ export function parseNatlang(path: string, text: string, inherited: Record<strin
   checkSignature(path, args, returns, types, text, files);
   if (generic) checkSignature(path, {}, generic.neuralese, types);
   if (meta.readout !== undefined) {
-    if (meta.readout !== 'decision' && meta.readout !== 'instant' && meta.readout !== 'template')
-      throw new NatlangSourceError(path, 'readout must be decision (reason, then score the values), instant (score them without reasoning) or template',
+    if (meta.readout !== 'decision' && meta.readout !== 'instant' && meta.readout !== 'json' && meta.readout !== 'template')
+      throw new NatlangSourceError(path, 'readout must be decision (reason, then score the values), instant (score them without reasoning), json (direct structured JSON reply) or template',
         frontmatterLine(text, 'readout'));
   }
   // A model name is a word (small) or, where the runtime names models by provider, a "provider:id" ref.
@@ -484,7 +485,7 @@ function parseUsesFrontmatter(path: string, value: unknown, text: string): { use
   return { kind: 'natlang', id: `nl:${source}`, name, source, revision: revisionOf(text), text,
     description: String(meta.description ?? ''), args, returns,
     instructions: match[2]!.replace(/^\n+|\n+$/g, '') + '\n', types, subtype, codebase: {}, ...(generic ? { generic } : {}),
-    ...(meta.readout === 'decision' || meta.readout === 'instant' || meta.readout === 'template' ? { readout: meta.readout as 'decision' | 'instant' | 'template' } : {}),
+    ...(meta.readout === 'decision' || meta.readout === 'instant' || meta.readout === 'json' || meta.readout === 'template' ? { readout: meta.readout as 'decision' | 'instant' | 'json' | 'template' } : {}),
     ...(typeof meta.model === 'string' ? { model: meta.model } : {}),
     ...(parsedUses.uses ? { uses: parsedUses.uses } : {}),
     ...(parsedUses.usesMap ? { usesMap: parsedUses.usesMap } : {}),
