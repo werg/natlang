@@ -2,7 +2,7 @@ import { ADAPTATION_SCHEMA, type Candidate, type AdaptationArtifact } from '../a
 import { validateCandidate } from '../adaptation/compatibility.js';
 import { artifactDigest } from '../adaptation/schema.js';
 import { fingerprint } from '../adaptation/identity.js';
-import { DECISION_INPUT_RENDERING } from '../protocol/model.js';
+import { DECISION_INPUT_RENDERING, REFINEMENT_INPUT_RENDERING } from '../protocol/model.js';
 import { summarize } from './metrics.js';
 import { decisionModelConfig } from '../runtime/runtime.js';
 import { runWorker } from './worker.js';
@@ -46,7 +46,7 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
   const gateway = options.gateway ?? new UsageGateway(prepared.suite.budget); const results: EvaluationResult[] = [];
   for (const testCase of cases.sort((a, b) => a.id.localeCompare(b.id))) {
     const seed = parseInt(fingerprint({ seed: options.seed ?? 0, case: testCase.id, replicate: options.replicate ?? 0 }).slice(0, 8), 16) >>> 0;
-    const id = fingerprint({ decisionInputs: DECISION_INPUT_RENDERING, suite: prepared.suiteHash, case: testCase.id, candidate: candidate ?? null, seed, replicate: options.replicate ?? 0, policy: prepared.suite.policy ?? null,
+    const id = fingerprint({ decisionInputs: DECISION_INPUT_RENDERING, refinementInputs: REFINEMENT_INPUT_RENDERING, suite: prepared.suiteHash, case: testCase.id, candidate: candidate ?? null, seed, replicate: options.replicate ?? 0, policy: prepared.suite.policy ?? null,
       ...(options.executorIdentity ? { executorIdentity: options.executorIdentity } : {}),
       ...(decisionSettings ? { decisionModel: decisionSettings } : {}) });
     let attempt = 0;

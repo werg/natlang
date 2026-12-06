@@ -575,6 +575,8 @@ export class NatlangTask {
   }
   /** Refinement events with no call to carry them (`refine`/`assume` in host code outside any natlang call). */
   readonly refinementEvents: { kind: string; data: Record<string, unknown> }[] = [];
+  private readonly anonymousRefinementModels = new WeakMap<DecisionScorer, number>();
+  private nextAnonymousRefinementModel = 0;
   /** The refinement checker of this task's runtime: shared settings and verdict cache. */
   refinementChecker(): RefinementChecker { return this.runtime.refinementChecker(); }
   /**
@@ -590,8 +592,15 @@ export class NatlangTask {
       const id = config?.id ?? (typeof driver.model === 'string' ? driver.model : undefined) ?? (driver.name || 'model');
       const scorer = decisionScorer(driver);
       if (!scorer) return { id, kind: 'scorer', async probability() { throw decisionModelRequired('Refinement probabilities require a configured decision scorer.'); } };
-      const scored = decisionJudge(budgetDecisionScorer(scorer, this.modelBudget), { id });
-      return { id: scored.id, kind: 'scorer', async probability(...args) {
+      const declared = config?.id ?? config?.identity?.id ?? (typeof driver.model === 'string' ? driver.model : undefined);
+      const anonymous = !declared || declared.startsWith('undeclared:');
+      if (anonymous && !this.anonymousRefinementModels.has(scorer))
+        this.anonymousRefinementModels.set(scorer, ++this.nextAnonymousRefinementModel);
+      const identity = fingerprint({ id, revision: config?.revision ?? null, identity: config?.identity ?? null,
+        anonymousTask: anonymous ? this.id : null,
+        anonymousModel: anonymous ? this.anonymousRefinementModels.get(scorer)! : null }, 'natlang.refinement-model/v1');
+      const scored = decisionJudge(budgetDecisionScorer(scorer, this.modelBudget), { id, identity });
+      return { id: scored.id, kind: 'scorer', cacheIdentity: scored.cacheIdentity, async probability(...args) {
         if (!decisionScorer(driver)) throw decisionModelRequired('The configured refinement model does not support decision scoring.');
         try { return await scored.probability(...args); }
         catch (error) {

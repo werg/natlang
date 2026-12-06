@@ -45,7 +45,7 @@ test('labelPairs scores with the runtime judge prompt and reports P(true)', asyn
   const prompts = [];
   const decide = async request => {
     prompts.push(request);
-    const value = /<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1];
+    const value = JSON.parse(/<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1]);
     return { log_probs: value.length <= 5 ? [Math.log(0.9), Math.log(0.1)] : [Math.log(0.2), Math.log(0.8)] };
   };
   const pairs = [{ id: 'p1', value: 'short', predicate: 'brief' }, { id: 'p2', value: 'much too long', predicate: 'brief' }];

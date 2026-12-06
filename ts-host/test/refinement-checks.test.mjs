@@ -26,7 +26,7 @@ function stubModel({ answers, truth, probabilityOf }) {
     decide: async request => {
       assert.deepEqual(request.options, ['true', 'false']);
       const prompt = String(request.messages.at(-1).content);
-      const value = /<<<value\n([^]*?)\nvalue>>>/.exec(prompt)[1];
+      const value = JSON.parse(/<<<value\n([^]*?)\nvalue>>>/.exec(prompt)[1]);
       judged.push(value);
       const p = probabilityOf ? probabilityOf(value) : truth(value) ? 0.97 : 0.04;
       return { log_probs: [Math.log(p), Math.log(1 - p)] };
@@ -202,7 +202,7 @@ test('service results declared refined are checked like an nl return', async () 
     if (modelTurnsSoFar(messages) > 0) return { calls: [['return_result', { status: 'success', value: String(messages.at(-1).content).slice(0, 400) }]] };
     return { calls: [['eval', { code: 'let bad = "no error"; try { await mail.draft(); } catch (error) { bad = error.message; } return bad + " | " + await mail.fine();', finish: true }]] };
   }, { decide: async request => {
-    const value = /<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1];
+    const value = JSON.parse(/<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1]);
     judged.push(value);
     const p = value === 'bad' ? 0.02 : 0.98;
     return { log_probs: [Math.log(p), Math.log(1 - p)] };
@@ -217,7 +217,7 @@ test('service results declared refined are checked like an nl return', async () 
   assert.deepEqual(judged.sort(), ['bad', 'good']);
 });
 
-test('with a call store, verdicts persist across runtimes', async () => {
+test('with a declared model identity and a call store, verdicts persist across runtimes', async () => {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -227,7 +227,7 @@ test('with a call store, verdicts persist across runtimes', async () => {
   try {
     for (const expectedJudged of [1, 0]) {
       const model = stubModel({ answers: ['Thank you.'], truth: () => true });
-      const t = run(model, { 'reply.nl': REPLY }, {}, fn => fn('a'), { runtime: { calls: store } });
+      const t = run(model, { 'reply.nl': REPLY }, {}, fn => fn('a'), { model: { id: 'persistent-test-model', revision: 'one' }, runtime: { calls: store } });
       assert.equal(await t.result(), 'Thank you.');
       assert.equal(model.judged.length, expectedJudged);
     }

@@ -156,7 +156,10 @@ export type RefineOptions = { context?: Record<string, unknown> };
 
 /**
  * Check `value` against `predicate` with the judge and return it as an `Is<T, P>`; throws `refinement-unsatisfied` (or
- * `refinement-undecided` inside the uncertainty band). Must run inside a natlang task. `refine<Is<T, "p">>(value)` is
+ * `refinement-undecided` inside the uncertainty band). Model-judged value/context must be complete plain data;
+ * unsupported input throws `refinement-input-unrepresentable` before cache/scorer access. Keep inputs unchanged while
+ * awaiting the check (`refinement-input-changed`); success returns the original value without making it immutable.
+ * Must run inside a natlang task. `refine<Is<T, "p">>(value)` is
  * lowered by the compiler to `refine(value, "p")` (and stacked `Is<Is<T, "a">, "b">` to separate obligations).
  * @natlangIntrinsic refine
  */

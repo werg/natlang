@@ -179,7 +179,7 @@ test('non-JSON literals stay complete and are never compacted from a lossy JSON 
   assert.ok(site.text.includes(JSON.stringify(LONG)));
 });
 
-test('cached custom judges cannot reuse an old rendering verdict; direct scorer verdicts keep their namespace', async () => {
+test('cached custom judges cannot reuse an old rendering verdict; current scored identities are reusable', async () => {
   const cache = new MemoryVerdictCache(), env = new TypeEnv(), predicate = 'matches the complete evidence';
   const type = parseType('Is<string, "' + predicate + '">');
   let calls = 0;
@@ -192,7 +192,7 @@ test('cached custom judges cannot reuse an old rendering verdict; direct scorer 
   assert.deepEqual(await checker.checkValue(LONG, type, env, { phase: 'return' }), []);
   assert.equal(calls, 1);
   const direct = decisionJudge(async () => { throw Error('unchanged direct-scoring cache must be reused'); }, { id: 'direct' });
-  await cache.set(verdictKey(LONG, predicate, direct.id), { probability: 1, judge: direct.id });
+  await cache.set(verdictKey(LONG, predicate, direct.cacheIdentity), { probability: 1, judge: direct.id });
   assert.deepEqual(await new RefinementChecker({ cache, settings: { mode: 'nl' }, judge: direct })
     .checkValue(LONG, type, env, { phase: 'return' }), []);
 });

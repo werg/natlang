@@ -34,14 +34,40 @@ are equal after whitespace normalization (for nested types, every predicate of t
 
 **The check.** The judge is one `readout: decision` scoring pass on the call's model (or `refinements.judge`):
 the value is shown as data, the predicate as the question, and P(true) is read from the scores of `true` and
-`false`. A verdict is cached by `(sha256 of the canonical value, normalized predicate, judge id)`, so the same value
-is not judged twice. The value passes at P(true) at or above `threshold` (default 0.5). Inside an optional
+`false`. A versioned structured verdict key binds the complete value, named context, visible Untrusted fences,
+normalized predicate, judge system and declared model identity/revision/configuration. Equal evidence may be reused;
+changed inputs, provenance, judge instructions or model revision require a fresh verdict. The value passes at P(true) at or above `threshold` (default 0.5). Inside an optional
 uncertainty `band` the `policy` applies: `accept`, `reject` (fail with `refinement-undecided`), or `escalate`
 to the model named by `escalate`. A generic executor uses its configured `decisionModel` for scored judgments.
 If the selected judge cannot score, the call fails with `decision-model-required`; configure a scoring model or a
 crisp checker. Generated booleans never replace decision probabilities. A result eval returns or finishes, and a refined local, are
 judged before they are kept, so a failure is repaired like any rejected eval. `refine<Is<T, "p">>(value)` and
 `assume<R>(value)` read the predicate from the type.
+
+**Complete judge inputs.** A model-judged refinement accepts plain data by value: null, booleans, strings, finite
+numbers (including an explicit `-0`), dense ordinary arrays, and plain records with ordinary or null prototypes.
+Genuine plain records from another JavaScript realm are supported. Records normalize to their sorted data fields;
+this preserves the data, not arbitrary object, alias or prototype identity. Strings and context names are quoted,
+so the string `"null"` differs from null and a name containing newlines cannot create another context boundary.
+There is no display-length truncation. Structural depth and node limits fail explicitly.
+
+Undefined, nonfinite numbers, functions, symbols, sparse or extended arrays, accessor/hidden/symbolic fields,
+custom prototypes, cycles, and image/native payload handles cannot be judged as complete plain data. They raise
+`refinement-input-unrepresentable` before verdict-cache access or model work. Pass all needed evidence as a plain-data
+view, or use an exact crisp predicate for native values. Crisp-only checks retain their native-value behavior;
+`nl` and `shadow` checks follow this input policy. The ordinary `canonicalValue` utility and unrelated equality
+policies are unchanged. Absent optional typed slots keep the existing obligation-collection rules; this policy
+applies to values that are actually submitted for judgment, including explicit `refine(undefined, ...)`.
+
+Before an asynchronous cache or judge operation, the runtime snapshots the value, context and visible provenance.
+Custom judges receive deeply frozen snapshots. Both direct `decisionJudge` and `callJudge` entry points use the
+same boundary; caller-supplied context previews cannot replace the actual context data. Keep the original value,
+context and provenance unchanged until the check finishes. A changed binding detected after an await raises
+`refinement-input-changed`; retry with stable data. Typed boundaries also re-read the original root's refined
+positions before returning, rejecting replaced leaves/ancestors or a changed inventory of refined slots without
+serializing unrelated native fields. `refine` returns the original value when its data is unchanged,
+and does not make the returned object immutable. New verdicts and evaluation/optimization/source reuse identities
+include `plain-data-refinement/v1`; historical records remain readable but cannot bypass this policy.
 
 **Errors.** `refinement-unsatisfied`: the predicate was judged false. `refinement-undecided`: the probability fell
 inside the band under the `reject` policy, or no judge was available. `refinement-predicate-invalid`: `P` is empty
@@ -73,7 +99,10 @@ It is structurally `T`; what it adds is how a model sees it and where it may go.
   fenced data block with an info line naming the source, never as a bare literal and never inside instruction text:
   a line "```untrusted data from index.search", the text verbatim, and a closing fence. The fence is three backticks,
   or one more than the longest run of backticks in the text, so no text can close it. A long text is cut at the
-  usual budget with the usual cut-off note. Ordinary values render as before.
+  usual budget with the usual cut-off note in a tool-capable preview. Sealed finite inputs remain complete under
+  the [finite-readout rules](../SPEC.md). Direct refinement judgments keep the complete JSON-quoted
+  string inside the source-labelled fence, for both target and named-context values; that exact visible text is
+  part of the verdict binding. Ordinary tool previews otherwise render as before.
 - **Provenance.** The label is the origin: `service.method` for a declared service result, the label given to
   `untrusted(value, source)`, else `argument <name> of <function>` or `variable <name>`. The first source that marked a
   text is kept. Like refinement evidence it is kept by content (a string has no hidden tag): a registry per task, with a

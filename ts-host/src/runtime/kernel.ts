@@ -17,7 +17,7 @@ import { DEFAULT_DIALECT, formatType, TypeEnv, containsRefinement, parseAliases,
 import { NeuraleseDialectError, NeuraleseUnsupportedError, dialectBinding, readerDialect } from '../native/neuralese.js';
 import { CRISP, representationType, type GenericResult, type Representation } from '../native/representation.js';
 import { containsUntrusted, scopedUntrusted } from '../native/untrusted.js';
-import { RefinementError, canonicalValue, checkServiceResults, failureError, refinementCodeOf, type RefinementCode, type RefinementFailure } from '../native/refinement.js';
+import { RefinementError, checkServiceResults, failureError, refinementCodeOf, type RefinementCode, type RefinementFailure } from '../native/refinement.js';
 import { MISSING, dump, buildPending, coerce, isLive, type CaptureCell, type LambdaNode, type Value } from '../native/values.js';
 import { MAX_AD_HOC_NL_DEPTH, NatlangRecursionError, descend, noSmallerArgument, runInFrame, type ActiveCall, type DecisionReadout, type Descent, type Frame } from './context.js';
 import { recordingServices, resolveBoundFrame, type LiveEvent, type LiveSink } from './runtime.js';
@@ -418,22 +418,18 @@ export function definitionNode(definition: CallableDefinition, inputs: unknown[]
 }
 
 /**
- * The `ensures:` check of one call of `definition` on `inputs` (runtime/contracts.ts), one verdict per distinct result:
+ * The `ensures:` check of one call of `definition` on `inputs` (runtime/contracts.ts). Every candidate is checked:
  * crisp checks run in `frame` (the call's own), judged predicates on the judges of `judgeFrame` (its caller's). The
  * kernel binds it to every call it runs; a host that prepares a root node itself (the collector) binds it to the root.
  */
 export function ensuresGate(definition: CallableDefinition, inputs: unknown[], frame: Frame, judgeFrame: Frame,
   model: Parameters<Frame["task"]["refinementJudges"]>[0], callId: string, trace: { emit(kind: string, data: Record<string, unknown>): unknown }): NonNullable<LambdaNode['ensures']> {
-  const task = frame.task, verdicts = new Map<string, Promise<RefinementFailure[]>>();
+  const task = frame.task;
   const input = { frame, owner: definition, inputs, checker: task.refinementChecker(), judges: task.refinementJudges(model, judgeFrame),
     callId, signal: frame.signal ?? task.signal, trace: trace as never, untrusted: scopedUntrusted(task),
     emit: (kind: string, data: Record<string, unknown>) => { trace.emit(kind, data); } };
-  return value => {
-    const result = toHost(value), key = canonicalValue(result);
-    let verdict = verdicts.get(key);
-    if (!verdict) verdicts.set(key, verdict = checkEnsures(input, result));
-    return verdict;
-  };
+  // The refinement checker owns complete-evidence verdict caching. A lossy whole-result memo could bypass it.
+  return value => checkEnsures(input, toHost(value));
 }
 
 /**

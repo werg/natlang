@@ -363,6 +363,11 @@ ensures:
   argument, a companion item or a standard global, and an `against` entry that is not an argument.
 
 `refine(value, predicate, { context: { draft } })` judges a relational predicate the same way from code.
+Model-judged refinements require complete plain data by value for both the target and named context. Unsupported
+values fail with `refinement-input-unrepresentable` before cache/scorer access; changed evidence detected during the
+asynchronous check fails with `refinement-input-changed`. Strings and names are quoted, Untrusted values stay fenced,
+and verdict/evaluation reuse includes `plain-data-refinement/v1`. See the exact domain and crisp-mode compatibility
+in [Refinements and trust](ext/refinements.md).
 
 ## Services and effects
 
