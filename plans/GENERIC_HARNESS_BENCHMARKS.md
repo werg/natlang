@@ -92,23 +92,33 @@ not the future model channel or a general sandbox-security guarantee. Next conne
 actual NatLang and official smolagents/DSPy executors and the guarded model relay;
 freeze matched tools/budgets and fresh development cases before model work.
 
-The next decisive work is:
+The next decisive work follows the owner's December 6 request to improve the harness beyond decision scoring.
+The [execution and reusable-workflow review](HARNESS_BEYOND_DECISIONS_20261206.md) records the source evidence,
+correctness fixes, proposed mechanisms and evaluation criteria.
 
-1. **Qualify a dedicated CPU decision model.** Exercise the existing d1/System One integration on a pinned CPU
-   service; measure actual loading, peak memory, cold/warm latency, correctness and score calibration on a separately
-   frozen task set. Give NatLang and the flat control the same scorer. Include class balance, incorrect high-score
-   decisions, literal option encoding and all costs. Model-card CPU support is not a measured runtime or calibration
-   result, and the consumed confirmation labels must not become a new held calibration set.
-2. **Measure the improved official interfaces.** The actual smolagents context-variable arm and actual DSPy RLM
-   adapter have passed isolated framework fixtures but have no quality result in this series. Compare them on
-   declared development inputs with solver-only context variables, equivalent policy/scorer access and graph budgets.
-   Keep the original inline controls as historical evidence. Select context management and any new recursive
-   workflow on development, then freeze before new confirmation.
-3. **Run an independent automation suite.** AppWorld now has a qualified official state grader and tested isolated world relay; connect actual solvers and the guarded model channel, then run matched development arms;
-   SkillsBench is a complementary reusable-instruction comparison. Use the official implementations and task
-   boundaries, record actual environment setup and failures, and compare the same models/tools/authoring allowance.
-   The current six-readout ContractNLI projection alone cannot establish general task-automation or recursive-runtime
-   benefit.
+1. **Finish and retain the deterministic correctness repairs.** Enforce failed verifier results at application
+   success/commit boundaries and preserve access to large unnamed eval results. The review's validation record
+   distinguishes reproduced defects and landed fixes from unmeasured quality hypotheses.
+2. **Run an independent stateful automation comparison.** AppWorld has a qualified official state grader and tested
+   isolated world relay. Connect actual NatLang and official smolagents/DSPy executors and the guarded model channel,
+   then run matched development arms. Use equivalent public APIs, proper context-variable access and graph-wide
+   resource admission; preserve all failures and keep hidden state/grading outside the solver.
+3. **Qualify executor interfaces and context handling.** Compare a minimal capability-specific prompt with the current
+   broad protocol, and supported model-native typed actions with code execution. Test complete result retrieval,
+   terminal submission, recovery and context compaction before making small-model automation claims. Retain the
+   actual configured decision model for finite semantics.
+4. **Exercise authored reusable programs.** Use existing compileRule, structural improvement and specialization to
+   author, verify and freeze executable workflows. Compare with author-once external programs and per-instance
+   agents on fresh task groups. Count authoring and steady-state work separately; test schema/unit drift and connect
+   promotion to task outcomes rather than execution completion alone.
+5. **Add reliable effect recovery to one application workflow.** Extend the existing operation journal and effect
+   records with durable identities and reconciliation, beginning with deterministic crash-boundary tests. Keep
+   broader progress-state and child-contract work tied to measured failures.
+
+The CPU decision-model route now has [real loading/scoring evidence](../docs/benchmarks/systemone-cpu-dev-20261206/README.md)
+and a [separate compact-framing diagnostic](../docs/benchmarks/systemone-compact-dev-20261206/README.md).
+Those closed development pilots are not a general calibration or held-quality result. Keep any further decision
+qualification separate from the broader execution work above; do not restart the old closed contract-review series.
 
 ## Current checkpoints
 
