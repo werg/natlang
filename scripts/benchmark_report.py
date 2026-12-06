@@ -374,7 +374,7 @@ def plot_matrix(artifact: Path, output: Path) -> dict:
                               [max(0.0, hi - rate) for rate, (lo, hi) in zip(rates, bounds)]],
                         fmt="none", ecolor="#333333", capsize=3, linewidth=1)
             for position, (count, rate) in enumerate(zip(counts, rates)):
-                ax.text(max(0.025, rate - 0.045) if rate > 0 else 0.025, position, f"{count}/8",
+                ax.text(max(0.025, rate - 0.045) if rate > 0 else 0.025, position - 0.18, f"{count}/8",
                         va="center", ha="right" if rate > 0 else "left",
                         color="white" if rate > 0 else "#222222", fontweight="bold")
             ax.set_yticks(range(6), list(ARM_NAMES.values()))

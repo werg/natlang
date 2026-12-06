@@ -269,6 +269,16 @@ optimization, separate development and confirmation data, usage accounting and r
 should be measured on new instances of the workflow, with authoring cost and execution cost recorded separately.
 Passing saved cases establishes those results; it does not establish accuracy on unseen inputs.
 
+## Current evaluation
+
+We completed [comparisons of stock LFM3, base Inkling and a retained trained Inkling sampler](docs/CONTRACTNLI_V2_RESULTS.md)
+with direct generation, official smolagents and RLM, flat scoring, and NatLang workflows. The
+[registered author-to-LFM confirmation](docs/CONTRACTNLI_CONFIRMATION_RESULTS.md) found **2/104 exact successes for both
+NatLang and its matched flat control**, with no demonstrated exact-success lift. A separate complete-input follow-up
+restored valid outputs from 7/8 to 8/8 documents while exact success remained 0/8. The [full report and diagnostic
+chart](docs/CONTRACTNLI_V2_RESULTS.md#development-overview) retain failures, costs and protocol limits; these results
+are evidence for improving the implementation, not a general automation-readiness claim.
+
 ## Read next
 
 | Guide or example | What it covers |

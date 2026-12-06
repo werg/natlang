@@ -1,0 +1,10 @@
+{
+  "schema": "natlang.benchmark-plot/1",
+  "artifact_sha256": "73eca2a9eb5502552d203e5d320756f41ec63a3edd9359dbe217e3f61cbc07a2",
+  "plotter_sha256": "51db74de39937351af50bc58cdc94174122d522a20c56b45058f675e44919226",
+  "matplotlib_version": "3.10.8",
+  "files": {
+    "main-v2-diagnostic.png": "de482295290722ad566c6999f9f70ea4c59baac34580ccf74bc9f4fa4c694300",
+    "main-v2-diagnostic.svg": "a5759c1d5fa9945865517488761fe241cb2f1bcb2245f63597b0b51bbff0746d"
+  }
+}

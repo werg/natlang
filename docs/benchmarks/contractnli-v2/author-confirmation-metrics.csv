@@ -1,0 +1,5 @@
+model,arm,documents,valid_documents,exact_documents,correct_clauses,total_clauses,correct_dispositions,task_failures,native_requests,physical_prompt_tokens,physical_output_tokens,reserved_tokens,summed_cell_seconds
+lfm3-author-confirm,base-author-flat,104,104,0,232,624,28,0,1872,4535958,1872,4537830,389.7217067931779
+lfm3-author-confirm,base-author-natlang,104,101,1,288,624,45,3,1818,4627620,1818,4629438,413.99049892136827
+lfm3-author-confirm,trained-author-flat,104,104,2,261,624,32,0,1872,4313190,1872,4315062,375.92614809796214
+lfm3-author-confirm,trained-author-natlang0,104,101,2,286,624,44,3,1818,4411278,1818,4413096,403.3888971917331

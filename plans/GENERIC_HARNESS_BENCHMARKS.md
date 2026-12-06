@@ -5,17 +5,59 @@ mandatory real decision models, portable instructions, actual harness comparison
 improvement with tested pushes to main. This plan is the continuation record; historical training recipes do not
 override that product scope.
 
+## Completed measurements and next decisive work
+
+Status at the end of the December 5–6 session: the fixed three-model/six-arm development matrix completed all 144
+cells; the support-authored four-arm confirmation completed all 416 cells on all 104 source groups. The registered
+primary result was 2/104 exact successes for trained-author NatLang and 2/104 for its matched flat control:
+difference 0 percentage points, paired interval −2.88 to +2.88 points, exact McNemar p = 1.0. No exact-task lift or
+general model-readiness claim follows. Failures remain in the denominator. The main matrix's sole exact success was
+trained Inkling with official smolagents, 1/8; no NatLang main-matrix arm had an exact success.
+
+The input-rendering defect was fixed on a separate code revision. Its fixed eight-case development smoke completed
+8/8 valid outputs instead of 7/8, with 0/8 exact, 26/48 clauses and 2/8 dispositions. That is a reliability correction,
+not confirmation or a new paired superiority result. See the [complete development report](../docs/CONTRACTNLI_V2_RESULTS.md),
+[registered confirmation result](../docs/CONTRACTNLI_CONFIRMATION_RESULTS.md) and
+[public evidence bundle](../docs/benchmarks/contractnli-v2/README.md).
+
+The 104 confirmation groups have now been consumed and their aggregate/per-case outcomes published. They are no
+longer fresh held evidence for tuning a prompt, scoring model or runtime. Preserve every old run and its failures.
+Do not resample the old series, extend its servers, replace failed cells or present a later corrected runtime as
+the original measurement. All further model work is stopped at this session boundary; future execution needs a
+fresh declared protocol, source/model pin, data boundary and admitted resource envelope.
+
+The next decisive work is:
+
+1. **Qualify a dedicated CPU decision model.** Exercise the existing d1/System One integration on a pinned CPU
+   service; measure actual loading, peak memory, cold/warm latency, correctness and score calibration on a separately
+   frozen task set. Give NatLang and the flat control the same scorer. Include class balance, incorrect high-score
+   decisions, literal option encoding and all costs. Model-card CPU support is not a measured runtime or calibration
+   result, and the consumed confirmation labels must not become a new held calibration set.
+2. **Measure the improved official interfaces.** The actual smolagents context-variable arm and actual DSPy RLM
+   adapter have passed isolated framework fixtures but have no quality result in this series. Compare them on
+   declared development inputs with solver-only context variables, equivalent policy/scorer access and graph budgets.
+   Keep the original inline controls as historical evidence. Select context management and any new recursive
+   workflow on development, then freeze before new confirmation.
+3. **Run an independent automation suite.** AppWorld is the next strong target for exact state-based task grading;
+   SkillsBench is a complementary reusable-instruction comparison. Use the official implementations and task
+   boundaries, record actual environment setup and failures, and compare the same models/tools/authoring allowance.
+   The current six-readout ContractNLI projection alone cannot establish general task-automation or recursive-runtime
+   benefit.
+
 ## Current checkpoints
 
 - `98b0567209b1370ad322bc0c72cf0b97b743bdb2`: explicit decision roles, fail-closed real scoring, System One adapter,
   evaluation integration and initial portability/documentation cleanup.
 - `75d31e49ed3c242834073bc262d12289671872f5`: typed-RLM README with verified plain-JS/compiled-TS examples,
   explicit durable decision identities, shared record/error schemas and accurate source import parsing.
-- Next checkpoint: physically separate host composition from lower layers; honor small reported model contexts and
-  Pi catalog capacity; add the practical setup guide and reproducible, isolated comparison runners. The architecture
-  checks passed with 37 cyclic edges (down from 69), 79 focused Node cases, browser types and the quick gate. Real
-  scoring framing/accounting and backend admission passed 21 focused Python cases; coordinator fixture checks cover
-  actor integrity, quota isolation, failure denominators and exact resume. These checks are not task-quality results.
+- Subsequent checkpoints completed the host/lower-layer separation, model-context handling, practical setup guide,
+  isolated official-harness runners, real score accounting and per-case admission. The frozen quality execution is
+  `d6906d2fffab5e2ed6bf94fc1989f91c6481c405`; its historical fixtures remain API/operational evidence.
+- `7f6e59b035b7efd5ac9ed491ae84b3993c9a399d` contains the complete-input runtime correction used by the separate smoke.
+- `e9781efef76b8b5637e06d05ebcab48cb0e32de2` publishes the reviewed exporter, pure aggregation refactor, closed-batch
+  report and exact generic author texts. Its relevant coordinator/author/framework fixtures passed 33 cases, followed
+  by the required quick gate. Final artifacts and terminal reports carry their own hashes; fixture success is not
+  model task success.
 - No history reset has been performed. Existing objects are needed for pinned experiments and checkpoint provenance.
 
 The README examples were executed through the built package and CLI against HTTP fixtures. That is setup/API evidence,
@@ -89,10 +131,11 @@ baseline code. Mount only solver input, the worker and pinned dependencies, and 
 mount gold, credentials, the host home or the repository. No new cloud machines or unrelated training runs are part of
 this task.
 
-The initial benchmark envelope per case is 32 native sampling/scoring calls, 500,000 reserved input/scoring tokens and
-4,096 generated tokens, with a recorded wall deadline. The initial Tinker service envelope is 1,200 native calls and
-20 million reserved tokens per model for the declared pilot. Failed requests consume the allowance. These are experiment
-bounds, not language termination rules. A justified new experiment records its limits before launch.
+The historical first support diagnostic used 32 native calls, 500,000 reserved tokens and 4,096 generated tokens per
+case; its services had a 1,200-call/20-million-reservation envelope. The closed v2 protocol increased generation to
+4,096 per call and 16,384 per case, and its main services to 1,800 calls/30 million reservations. Confirmation had its
+own declared bridge. These are historical experiment bounds, not future defaults or language termination rules.
+A new experiment records its own limits before launch and counts failed/dispatched work.
 
 Use the explicitly selected free-tier Inkling base/profile and existing checkpoint state; never switch automatically
 to a paid ID. Recheck service pricing/availability when continuing at a later date. A further paid allocation or a new
@@ -115,9 +158,10 @@ unrelated training. Hosted availability does not establish a portable release or
 
 ## Evidence still needed
 
-- Actual automation outcomes for the generic runtime and comparison harnesses.
-- A tested portable local loading path, pinned base/tokenizer metadata and parity for the exported Inkling adapter.
-- Author-once/freeze/fresh-execution evidence, including total and amortized resource use.
-- Independent automation evaluation beyond the custom ContractNLI projection.
-- CPU decision-service latency, memory, accuracy and calibration measurements; model-card CPU support alone does not
-  provide those measurements.
+- Useful exact task outcomes beyond the current low-accuracy ContractNLI results; completed comparisons and
+  author-once/freeze/confirmation costs are now available, with no demonstrated primary lift.
+- A tested portable local loading path and parity for the exported Inkling adapter; hosted sampler availability
+  and the current mixed small-slice results are not a portable release or general readiness guarantee.
+- Actual quality measurements of the improved official CodeAgent/DSPy interfaces and a recursive authored workflow.
+- Independent exact-state automation evaluation, beginning with AppWorld rather than reusing the consumed 104 groups.
+- Dedicated CPU decision-service latency, memory, accuracy and calibration measurements on a newly frozen data boundary.

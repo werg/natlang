@@ -1,8 +1,18 @@
 # ContractNLI text workflow: v2 results
 
-**The corrected support protocol completed all 18 cells; stock LFM3 and base Inkling each completed their 48-cell development batch. None produced an exact document success or demonstrated a NatLang advantage.** Support had 11 valid results; LFM development had 22 and base Inkling development had 23. The infrastructure corrections worked on real requests. The remaining failures expose output limits, growing agent context, code-protocol incompatibility, NatLang input rendering limits, and semantic errors. Trained Inkling development is reported only after its fixed batch completes.
+**All 144 selected development cells completed. Seventy-six returned valid deliverables, but only one was an exact document success: trained Inkling running official smolagents. Neither NatLang arm produced an exact success. This matrix does not demonstrate a NatLang advantage.** The 68 failed cells remain in every denominator. The preceding 18-cell support diagnostic had 11 valid results and no exact success. The infrastructure corrections worked on real requests; the remaining failures exposed output limits, growing agent context, code-protocol incompatibility, input rendering limits, and semantic errors.
+
+The separately registered 104-group author-to-LFM confirmation also found no positive primary contrast: trained-author NatLang and the matched flat control each succeeded on 2/104 documents. Its full paired analysis and cost boundary are in the [confirmation report](CONTRACTNLI_CONFIRMATION_RESULTS.md). A later eight-case smoke restored complete input handling and valid outputs, without establishing task superiority.
 
 The support case is the same `nda-91` used in the [first diagnostic](CONTRACTNLI_SUPPORT_DIAGNOSTIC.md). Development uses eight distinct source groups, in the predeclared order. These belong to the custom six-hypothesis ContractNLI text workflow plus a deterministic intake policy, not the official 17-hypothesis/evidence benchmark. The separately authored instruction comparison and its locked confirmation are distinct experiments. See [the full protocol and benchmark survey](HARNESS_BENCHMARKS.md).
+
+## Development overview
+
+![Exact document success and valid output for the full three-model, six-arm development matrix](benchmarks/contractnli-v2/main-v2-diagnostic.png)
+
+Each bar uses the same eight source groups. Valid output and exact task success are deliberately separate. The nominal Wilson intervals describe this small fixed development slice; they are not a population-wide capability claim. The [sanitized 144-cell artifact](benchmarks/contractnli-v2/main-v2-results.json) preserves per-case outcomes, all failure cells, physical work, class confusion, paired diagnostics, and source/configuration identities. The [bundle guide](benchmarks/contractnli-v2/README.md) explains how to regenerate this figure without access to the private model services.
+
+The three development batches consumed **1,806 native requests, 470,699 generated tokens and 8,590,048 reserved tokens**. Those totals exclude support, authoring, health, confirmation and the later smoke. They are operational work totals across different model backends, not a monetary or hardware-normalized comparison.
 
 ## Frozen six-arm setup
 
@@ -97,6 +107,25 @@ The paired, source-group bootstrap interval for flat minus NatLang instant claus
 
 Base development manifest ID: `d3b4550fa1894ea60be47c4542123ca47542b706a03b048b549b7a2447ba015a`; manifest SHA256: `099d8cd10b6dbabb59861899c295d2df4a98d52fe8b77c577bf400b2733c8f6d`; final summary SHA256: `b3b71c641fba8750ce758578df8407a49218132760eb31c30e7c64355f345ef9`. Its coordinator exited successfully and cleared its lease before the trained development batch began. The base proxy was then shut down normally to flush its captures.
 
+## Completed trained Inkling development batch
+
+The retained step-300 sampler completed all 48 selected cells, with 31 valid outputs. Its strongest result here came from the conventional CodeAgent: six valid documents, including the sole exact success on NDA3. This is a useful diagnostic difference from base Inkling's zero valid CodeAgent results under the same frozen interface, but eight documents and one exact success are insufficient for a broad model-readiness claim.
+
+| Arm | Valid documents | Exact documents | Correct clauses | Correct dispositions | Native calls | Generated tokens | Total cell seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 3/8 | 0/8 | 12/48 | 1/8 | 8 | 27,166 | 186.8 |
+| smolagents | 6/8 | 1/8 | 26/48 | 4/8 | 58 | 29,870 | 335.0 |
+| RLM | 0/8 | 0/8 | 0/48 | 0/8 | 105 | 51,434 | 505.8 |
+| Flat scored | 8/8 | 0/8 | 27/48 | 3/8 | 144 | 0 | 408.5 |
+| NatLang instant | 7/8 | 0/8 | 24/48 | 4/8 | 126 | 0 | 341.1 |
+| NatLang reasoned | 7/8 | 0/8 | 24/48 | 4/8 | 169 | 404 | 486.7 |
+
+The trained batch consumed **610 native requests, 108,874 generated tokens and 2,834,405 reserved tokens**, with 17 task failures and no unsettled requests at completion. Five direct failures were invalid output; two CodeAgent failures exceeded input capacity. RLM had five invalid-output failures and three input-capacity failures. Both NatLang arms retained the NDA7 rendering failure.
+
+Trained NatLang's instant and reasoned modes returned identical probability distributions on all 42 completed judgments. The extra reasoning requests therefore did not improve this slice. The finite arms still did not produce an exact document; the small CodeAgent result must not be rebranded as evidence for NatLang's harness.
+
+Trained development manifest ID: `cdc9253d49cf1be01594ee866bb05839f6258affeed6b5f5c210dfed517d1caa`; manifest SHA256: `0eb5741047c84ea017188d0a28f4c0148e56dcc499fa84c1ef37c0491a7147ba`; final summary SHA256: `51e4724e692769398e37cabf54a8c2866fc51ef3cb299ca64108e8e91c741156`. Its coordinator exited successfully with an empty lease; all 701 cumulative backend records, including earlier health/support/author work, were settled before shutdown.
+
 ## What the support requests established
 
 **The LFM accounting correction worked.** Official RLM reached its final assistant-role fallback call. All 21 native requests had matching reserved/canonical and observed upstream prompt counts. The earlier final-role tokenization mismatch did not recur. Both LFM and Inkling reasoned arms made exactly six generation draws plus eighteen score forwards; no generated choice or fabricated probability replaced genuine scoring.
@@ -109,9 +138,9 @@ Base development manifest ID: `d3b4550fa1894ea60be47c4542123ca47542b706a03b048b5
 
 **The trained sampler could use the optional decision service in a conventional harness.** Trained smolagents independently used six genuine three-option classifications and the public `apply_intake_policy` helper. It completed with three generation calls and eighteen score forwards. This is a useful scorer-enabled baseline, rather than a baseline denied NatLang's model resource. Its single semantic error remained the technical-information-only hypothesis.
 
-**Requesting a reasoning draw does not guarantee explanatory text.** The trained NatLang reasoned trace records six empty reasoning strings, with only 8–9 generated tokens per draw and 53 total. Those generation calls were counted. The arm is accurately described as requesting one draw; the receipt does not support a claim that it produced six substantive explanations. Its final judgments matched the trained instant arm on this support case.
+**Requesting a reasoning draw does not guarantee explanatory text.** The trained NatLang reasoned support trace records six empty reasoning strings and 53 generated tokens. After normal proxy shutdown, the raw captures confirmed six final-text labels of 9, 9, 9, 9, 8 and 9 tokens, with no thinking-channel content and no parser loss. The reasoning extractor intentionally excludes final answers. Those calls were counted, but they did not provide six substantive explanations; the final judgments matched the trained instant arm. This diagnosis used saved captures and no new inference.
 
-## Semantic errors among valid outputs
+## Semantic errors on the support case
 
 The flat LFM control falsely entailed the explicit-identification and technical-information-only hypotheses. Both LFM NatLang arms, both Inkling flat controls, and trained smolagents instead missed the contradiction of the technical-information-only hypothesis. These errors illustrate the difference between selecting a valid typed value and making the correct decision.
 
@@ -131,6 +160,11 @@ The saved finite traces allow a bounded confidence diagnostic without new model 
 | Base Inkling flat | 48 | 28 | 0.813 | 0.783 | 17 | 13 |
 | Base Inkling NatLang instant | 42 | 25 | 0.872 | 0.863 | 27 | 17 |
 | Base Inkling NatLang reasoned | 42 | 23 | 0.993 | 0.998 | 41 | 22 |
+| Trained Inkling flat | 48 | 27 | 0.738 | 0.681 | 12 | 10 |
+| Trained Inkling NatLang instant | 42 | 24 | 0.822 | 0.743 | 21 | 17 |
+| Trained Inkling NatLang reasoned | 42 | 24 | 0.822 | 0.743 | 21 | 17 |
+
+The [sanitized saved-score diagnostic](benchmarks/contractnli-v2/finite-score-diagnostic.json) contains the 396 complete judgments' allowed labels, likelihood vectors, normalized scores, token counts, correctness and receipt hashes, without document or generated text.
 
 These probabilities are **normalized option scores, not demonstrated probabilities that a judgment is true**. In particular, LFM instant's wrong choices average 0.951, and base Inkling reasoned's wrong choices average 0.998. The 0.9 cutoff is a descriptive check chosen after the run, not a held-data deployment threshold. Eight documents do not support a reliable calibration curve or independent-clause uncertainty estimate.
 
@@ -153,11 +187,24 @@ The two failed NatLang cells are the pre-scoring NDA7 input-rendering failure. A
 
 Author cost is separate from the table's executor work. Each author made one native generation call with 3,521 prompt tokens and reserved 7,617 tokens. Base generated 1,519 tokens in 9.63 seconds; trained generated 93 in 3.97 seconds. Both calls were reused across the two executor workflows. A deployment estimate adds its one author call to the chosen workflow's execution, then amortizes over the actual document count. Summing those author-inclusive workflow estimates would double-count the two physical author calls.
 
-The pilot is complete and its receipts are immutable. Development manifest ID: `1ef7e71494dbdd0b30c8c07a1b8f54fe3d723725cd0a641d6a972a53c0984c7a`; final summary SHA256: `7f48ace2c4d6afec71dbc4ac53bce6e6991fca9116bbd4d2906b1a20ce6da8af`. The [registered 104-group confirmation](../plans/GENERIC_HARNESS_CONFIRMATION_20261205.md) has its own primary contrast, timing admission, full failure denominator and publication criterion. Its outcomes are not inspected or reported while that run is active.
+The pilot is complete and its receipts are immutable. Development manifest ID: `1ef7e71494dbdd0b30c8c07a1b8f54fe3d723725cd0a641d6a972a53c0984c7a`; final summary SHA256: `7f48ace2c4d6afec71dbc4ac53bce6e6991fca9116bbd4d2906b1a20ce6da8af`. The [registered 104-group confirmation](../plans/GENERIC_HARNESS_CONFIRMATION_20261205.md) subsequently completed all 416 cells. Its outcomes remained unopened during execution; the [terminal analysis](CONTRACTNLI_CONFIRMATION_RESULTS.md) reports no positive primary contrast, with all six rendering failures retained.
+
+## Separate complete-input smoke
+
+After the frozen LFM confirmation finished, a separately declared eight-case smoke exercised the corrected runtime at `7f6e59b035b7efd5ac9ed491ae84b3993c9a399d` on the same stock LFM3 weights. It used the original common clause instruction and NatLang instant mode, without repeating confirmation or changing any old result.
+
+| NatLang instant series | Valid documents | Exact documents | Correct clauses | Correct dispositions |
+| --- | ---: | ---: | ---: | ---: |
+| Preserved v2 development | 7/8 | 0/8 | 23/48 | 2/8 |
+| Separate complete-input smoke | 8/8 | 0/8 | 26/48 | 2/8 |
+
+The smoke's custody check verified all 48 complete document/hypothesis inputs and all 48 normalized three-option distributions. It used 144 genuine scoring forwards, zero quality sampling, 479,232 reserved tokens, 144 server trigger tokens and 21.34 summed cell seconds. No task failure remained. This demonstrates that the input-handling defect was repaired; it does not demonstrate a harness lift. Its clause total happens to equal the old flat control's 26/48, but the code revisions differ and that is not a new paired superiority or equivalence test.
+
+Smoke manifest SHA256: `c12386b6e6dcaea66fae710bc5615cb121142ef541fbc8eeb9eadd9565bc65e2`; summary SHA256: `a65ee18b22d61f2d48695839752e29c8da399e6e65b9d1ac50fc3955c122a61b`; custody handoff SHA256: `e333c2bb6412ec2abffbef44175a93c3b283e314c2e3b17817c23d66ff9e83a7`.
 
 ## Next comparisons and evidence
 
-Keep this support series immutable. Execute the already declared eight development source groups without dropping difficult cases or editing prompts from their outputs. Separate model configs allow LFM work to finish within its frozen server window. The separately authored base/trained instructions were frozen using support data before development; their execution and locked-confirmation protocol are separate from these six-arm results.
+The support, development and registered confirmation series are complete and immutable. No case was retried, dropped or replaced after inspecting its outcome. The separately authored base/trained instructions were frozen using support data before development; their execution remains distinct from the main six-arm matrix.
 
 Useful follow-ups are context-management ablations, an actual native tool-calling agent, and the actual DSPy RLM baseline. Compare the same task inputs, scorer access, and whole-call-graph budgets. Changes to context allowance, prompt format, or extraction behavior require new manifests; do not repair failed cells in place.
 
@@ -167,7 +214,7 @@ No README performance chart or lift claim follows from this support case.
 
 ## Reproduction boundary and input identity
 
-The committed scripts are public implementation evidence; the task directory contains the local run evidence. The latter is not automatically a published artifact bundle. A reader without the private backend identities, trained Inkling sampler access, held-registry manifests and captured run receipts cannot reproduce those private services merely from the table above. No trained Inkling weights or account routes are distributed by this report.
+The [public result bundle](benchmarks/contractnli-v2/README.md) contains sanitized outcomes, aggregate and paired metrics, physical work, source/configuration hashes, the frozen generic author instructions, and plotting files. It supports recalculating the published statistics and regenerating the diagnostic figure. The complete task directory remains local evidence. A reader without the private backend identities, trained Inkling sampler access, held-registry manifests and captured receipts cannot reproduce those private services merely from these files. No trained Inkling weights, account routes, raw documents or generated transcripts are distributed by this report.
 
 For a new local reconstruction, use an isolated checkout of `d6906d2fffab5e2ed6bf94fc1989f91c6481c405` and the official [ContractNLI source data](https://github.com/stanfordnlp/contract-nli), retaining its CC-BY-4.0 attribution. The source builder's choices were seed `20261203`, 25 pure-training groups, 50 pure-development groups, all pure-test groups, policy `v1`, `kb` policy delivery and `structured` program mode. The text projection reuses the data and oracle, not that builder's Neuralese program.
 
@@ -188,7 +235,7 @@ The following are reconstruction commands, to run through the admitted CPU workf
   --output-dir "$BENCHMARK_ARTIFACTS/text/dev" --split dev --limit 8 --policy-version v1
 ```
 
-The source builder's held-registry check is part of the local recipe and may require artifacts unavailable outside this deployment. A future public reproduction package must address that explicitly. It must not silently skip that check while claiming the original exclusion audit. Rebuilding the source also materializes its confirmation data; it is not an operation to run against the still-locked active confirmation series.
+The source builder's held-registry check is part of the local recipe and may require artifacts unavailable outside this deployment. A future public reproduction package must address that explicitly. It must not silently skip that check while claiming the original exclusion audit. Rebuilding the source also materializes its confirmation data. For any future experiment, do not use that command to open a locked confirmation split before its declared release.
 
 The actual source and projection bytes are identified below. Rebuilt receipt JSON can differ because it includes local paths and source-file identities; compare the source data, selected order, solver/gold content hashes and configuration instead of asserting an identical receipt without checking it.
 
@@ -205,4 +252,4 @@ The actual source and projection bytes are identified below. Rebuilt receipt JSO
 
 The projections were materialized before the shared JSON-writer refactor. Their receipt pins projector `e122a0f87795b7c2f6e85baf99a4bea71da2664cc13a0c6acdcce18999775cab`; the d690 projector is `e48b40675c4b12b7d03ce20fe0dae29b1f7fc4a2e57e67e0b83287008c8035a8`. The golden-file check retained identical solver/gold bytes through that refactor. The source adapter remains `3dc71d678100325b24f5ca60fcc5735209e8121afcde0a3346fd365dc45907ce`.
 
-The development config fixes `case_indices: [0,1,2,3,4,5,6,7]`, one repetition and the table's arm order. Each model has its own identity and run manifest. The official dependency pins are smolagents 1.26.0, rlms 0.1.3 at commit `e11f1a8f8ee4490686e16dd6463233abe08a07eb`, and the resolved OpenAI client 3.65.0. The Python worker image is native arm64 Python 3.12.16, image ID `sha256:f5ebb705d755eab74aae1a83976d33fba8d116e3019f21d3b96c8bf6f5331c8c`, repository digest `python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`. Node was 24.0.1. Full dependency installation receipts and actual model/server/tokenizer identities are local run artifacts; a publication package would need to include sanitized copies to support an outside replication.
+The development config fixes `case_indices: [0,1,2,3,4,5,6,7]`, one repetition and the table's arm order. Each model has its own identity and run manifest. The official dependency pins are smolagents 1.26.0, rlms 0.1.3 at commit `e11f1a8f8ee4490686e16dd6463233abe08a07eb`, and the resolved OpenAI client 3.65.0. The Python worker image is native arm64 Python 3.12.16, image ID `sha256:f5ebb705d755eab74aae1a83976d33fba8d116e3019f21d3b96c8bf6f5331c8c`, repository digest `python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`. Node was 24.0.1. The public bundle includes the frozen harness and plotting dependency lists, selected model/server/tokenizer identities, and hashes of the complete installation receipts. Full installation reports and service identities remain local evidence. This separates public statistical/plot reproduction from reconstructing a model execution environment.
