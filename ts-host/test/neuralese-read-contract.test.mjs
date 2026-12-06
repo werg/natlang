@@ -8,6 +8,7 @@ import { MemoryNeuraleseStore } from '../dist/native/neuralese-store.js';
 import { session as open } from './support/natlang.mjs';
 
 test('Neuralese read guidance separates the callable read operation from body metadata', () => {
+  assert.match(NEURALESE_TYPE_DOCUMENTATION, /already carried in your prompt context/);
   assert.match(NEURALESE_TYPE_DOCUMENTATION, /read<T>\(value: Neuralese<T>\)/);
   assert.match(NEURALESE_TYPE_DOCUMENTATION, /read\(text: string\): Promise<string>/);
   assert.match(BUILT_IN_DOCS.read, /await read\(value\)/);

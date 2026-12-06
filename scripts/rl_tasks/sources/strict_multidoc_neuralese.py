@@ -955,9 +955,10 @@ def build_fanin_program_files(
             'Inspect one isolated document chunk and encode every narrative detail, event, character action, '
             'or clue that supports or rules out any of options for question into your private '
             '`Neuralese<ChunkEvidence>` state.\n\n'
-            '1. Read the raw chunk text using `const text = await doc_chunk.read(chunk_id);`.\n'
-            '2. Return ONLY the strict handle `{ chunk_id, inspected: true }` (never leak answer text or prose '
-            'summaries into the JSON fields).'
+            'Take two turns:\n'
+            '1. First eval: read and print the raw chunk text with `console.log(await doc_chunk.read(chunk_id));`.\n'
+            '2. Second turn: after reading the printed text in your context, call `return_result` with ONLY the '
+            'strict handle `{ chunk_id, inspected: true }` (never leak answer text or prose summaries into the JSON fields).'
         )
         synth_file = _nl_file_with_header(
             args={'question': 'string', 'options': 'Record<string, string>', 'evidence': 'Neuralese<ChunkEvidence>[]'},
@@ -966,7 +967,7 @@ def build_fanin_program_files(
             readout='decision',
             body=(
                 'Choose the single option letter ("A", "B", "C", or "D") that best answers question, '
-                'synthesizing ONLY from the private `Neuralese<ChunkEvidence>` handles in evidence.'
+                'synthesizing directly from the private `Neuralese<ChunkEvidence>` states already carried in your prompt context.'
             ),
         )
         synth_name = f'{root_name}/synthesize_choice.nl'
@@ -990,17 +991,18 @@ def build_fanin_program_files(
         inspect_body = (
             'Inspect one isolated document chunk and encode every fact, entity, count, date, number, '
             'or relational bridge bearing on question into your private `Neuralese<ChunkEvidence>` state.\n\n'
-            '1. Read the raw chunk text using `const text = await doc_chunk.read(chunk_id);`.\n'
-            '2. Return ONLY the strict handle `{ chunk_id, inspected: true }` (never leak extracted prose '
-            'or candidate answers into the JSON fields).'
+            'Take two turns:\n'
+            '1. First eval: read and print the raw chunk text with `console.log(await doc_chunk.read(chunk_id));`.\n'
+            '2. Second turn: after reading the printed text in your context, call `return_result` with ONLY the '
+            'strict handle `{ chunk_id, inspected: true }` (never leak extracted prose or candidate answers into the JSON fields).'
         )
         synth_file = _nl_file_with_header(
             args={'question': 'string', 'evidence': 'Neuralese<ChunkEvidence>[]'},
             returns=returns_type,
             types={'ChunkEvidence': CHUNK_EVIDENCE_T},
             body=(
-                f'Synthesize the {answer_hint} to question using ONLY the private `Neuralese<ChunkEvidence>` '
-                'handles in evidence. You do not have access to raw chunks.'
+                f'Synthesize the {answer_hint} to question directly from the private `Neuralese<ChunkEvidence>` '
+                'states already carried in your prompt context, and reply immediately with `return_result`.'
             ),
         )
         synth_name = f'{root_name}/synthesize_answer.nl'
@@ -1062,9 +1064,11 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
         body=(
             'Stage 1 of the multi-hop chain: resolve hop_question using ONLY your isolated `hop_1` bucket '
             'and encode the resolved bridge entity and supporting fact into your private `Neuralese<Hop1State>`.\n\n'
-            '1. Read your isolated paragraph bucket with `const paragraphs = await hop_1.read_bucket();`.\n'
-            '2. Identify the single supporting paragraph and resolve the hop-1 answer internally.\n'
-            '3. Return ONLY the strict handle `{ stage: 1, done: true }` (ZERO bridge entity text in JSON).'
+            'Take two turns:\n'
+            '1. First eval: read and print all paragraphs cleanly in one call:\n'
+            '   `console.log((await hop_1.read_bucket()).map(p => `[${p.id}] ${p.title}\\n${p.text}`).join("\\n\\n"));`\n'
+            '2. Second turn: identify the supporting paragraph and resolve the hop-1 answer internally, then '
+            'call `return_result` with ONLY the strict handle `{ stage: 1, done: true }` (ZERO bridge entity text in JSON).'
         ),
     )
 
@@ -1077,14 +1081,15 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
             returns=f'Neuralese<{curr_t}>',
             types={prev_t: _hop_state_type(h - 1), curr_t: _hop_state_type(h)},
             body=(
-                f'Stage {h} of the multi-hop chain: combine the hidden bridge state carried in prev_state '
-                f'(`Neuralese<{prev_t}>`) with ONLY your isolated `hop_{h}` bucket to resolve hop_question '
-                f'(substituting #1/#2/#3 from prior stages), and encode the resolved stage-{h} result into '
+                f'Stage {h} of the multi-hop chain: combine the hidden bridge state already carried in your prompt '
+                f'context from prev_state (`Neuralese<{prev_t}>`) with ONLY your isolated `hop_{h}` bucket to resolve '
+                f'hop_question (substituting #1/#2/#3 from prior stages), and encode the resolved stage-{h} result into '
                 f'your private `Neuralese<{curr_t}>`.\n\n'
-                f'1. Read your isolated paragraph bucket with `const paragraphs = await hop_{h}.read_bucket();` '
-                '(you do NOT have access to earlier or later hops).\n'
-                f'2. Return ONLY the strict handle `{{ stage: {h}, done: true }}` '
-                '(ZERO bridge entity or answer text leaked in JSON).'
+                'Take two turns:\n'
+                f'1. First eval: read and print all paragraphs cleanly in one call:\n'
+                f'   `console.log((await hop_{h}.read_bucket()).map(p => `[${{p.id}}] ${{p.title}}\\n${{p.text}}`).join("\\n\\n"));`\n'
+                f'2. Second turn: resolve stage {h} internally and call `return_result` with ONLY the strict handle '
+                f'`{{ stage: {h}, done: true }}` (ZERO bridge entity or answer text leaked in JSON).'
             ),
         )
 
@@ -1094,9 +1099,9 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
         returns='string',
         types={final_t: _hop_state_type(n_hops)},
         body=(
-            f'You are a BLIND final consumer with no paragraph access. Read the exact final answer to question '
-            f'from the transmitted `Neuralese<{final_t}>` handle in final_state and return ONLY the concise '
-            'answer phrase (entity, date, number, or yes/no).'
+            f'You are a BLIND final consumer with no paragraph access. The resolved answer from `final_state` '
+            f'(`Neuralese<{final_t}>`) is already carried in your prompt context; reply directly in one turn using '
+            '`return_result` with ONLY the concise answer phrase (entity, date, number, or yes/no).'
         ),
     )
     return files

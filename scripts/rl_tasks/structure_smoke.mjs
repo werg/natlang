@@ -79,16 +79,38 @@ for (const [key, list] of chosen) for (const row of list) {
       if (turn === 0) childCalls[name] = (childCalls[name] ?? 0) + 1;
       return { calls: [value.$turns[turn] ?? ['return_result', { status: 'failed', reason: 'smoke turns ended' }]] };
     }
-    childCalls[name] = (childCalls[name] ?? 0) + 1;
+    if (request.reasoning === undefined) childCalls[name] = (childCalls[name] ?? 0) + 1;
     // A decision readout without a scoring driver generates its choice as JSON text on a tool-free request
     // (native/agent.ts generatedDecision, since 61c6c3614); a return_result call there is rejected as invalid.
     if (Array.isArray(request.tools) && request.tools.length === 0) return { text: JSON.stringify(value), calls: [] };
     return { calls: [['return_result', { status: 'success', value }]] };
   };
+  const wrapped = transport.wrap(driver);
+  const plainOpening = msgs => (msgs ?? []).map(m => typeof m?.content === 'string'
+    ? m.content : Array.isArray(m?.content) ? m.content.map(p => typeof p?.text === 'string' ? p.text : '').join('') : '').join('\n');
+  wrapped.decide = async request => {
+    const context = request.messages ?? [];
+    const name = callName(context);
+    let value = smoke.children[name] ?? (name.startsWith('nl@') ? smoke.children.nl : undefined);
+    if (value && typeof value === 'object' && Array.isArray(value.$match)) {
+      const opening = plainOpening(context);
+      const hit = value.$match.find(entry => [entry.match].flat().every(text => opening.includes(text)));
+      value = hit ? hit.value : undefined;
+    }
+    if (request.reasoning === undefined) childCalls[name] = (childCalls[name] ?? 0) + 1;
+    const target = JSON.stringify(value);
+    const options = Array.isArray(request.options) ? request.options : [];
+    return {
+      log_probs: options.map(choice => {
+        const rendered = typeof choice === 'string' ? choice : JSON.stringify(choice);
+        return rendered === target || rendered === String(value) ? 0 : -20;
+      }),
+    };
+  };
   const arity_errors = scriptArityProblems(row, smoke);
   let outcome, error;
   try {
-    const run = await executeProgram(row, transport.wrap(driver), { systemPrompt: TOOLS_PROMPT, contextTokens: 16384,
+    const run = await executeProgram(row, wrapped, { systemPrompt: TOOLS_PROMPT, contextTokens: 16384,
       maxTurns: 60, rootSeed: 0, runId: 'structure-smoke:' + row.id, runLabel: 'structure-smoke',
       neuralese: transport.runtime });
     outcome = run.outcome;

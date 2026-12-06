@@ -68,7 +68,8 @@ type Neuralese<T, D extends string = DefaultDialect> = [T] extends [(...args: in
 
 export const NEURALESE_TYPE_DOCUMENTATION =
   `Built-in compile-time type declaration (not a runtime value):\n${NEURALESE_TYPE_DECLARATION}\n` +
-  'Neuralese<T> is an opaque typed reference. The brand does not expose payload fields. When the Neuralese standard library is configured, ' +
+  'Neuralese<T> is an opaque typed reference whose stored native state is already carried in your prompt context when passed as a parameter to a natural-language function; read it directly from context and reply with return_result. ' +
+  'The brand does not expose payload fields in eval. When the Neuralese standard library is configured, ' +
   'read(value) in eval (read<T>(value: Neuralese<T>): Promise<T>) returns the ordinary typed value; read(text: string): Promise<string> returns already-crisp text unchanged. Use String(value) for Neuralese<string> ' +
   'when ordinary text is needed. These operations run the configured typed readout; neuralese.textReadSource is read-only provenance metadata, not a method, ' +
   'and neuralese.bodies.read is only the configured reader body ID. ' +

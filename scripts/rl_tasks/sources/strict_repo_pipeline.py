@@ -550,23 +550,23 @@ def build_2stage_chain_program_files(
 
     if strict:
         stage1_body = (
-            'Inspect ONLY Module A via `await mod_a_repo.read()`.\n'
-            'Locate the `target_ordinal`-th (1-based, in source order) top-level `def`, `async def`, or `class` '
-            'definition in Module A. Encode its exact symbol name, whether it is a `"function"` or `"class"`, '
-            'and its key exposed methods/attributes into the returned private `Neuralese<DefinitionState>`.\n'
-            'Return ONLY the strict opaque handle `{ module_id: "mod-a", inspected: true }` — do NOT leak '
-            'symbol names, line numbers, or code in visible fields.'
+            'Take two turns:\n'
+            '1. First eval: read and print Module A via `console.log(await mod_a_repo.read());`.\n'
+            '2. Second turn: locate the `target_ordinal`-th (1-based, in source order) top-level `def`, `async def`, or `class` '
+            'definition in Module A, encode its exact symbol name, whether it is a `"function"` or `"class"`, '
+            'and its key exposed methods/attributes into your private `Neuralese<DefinitionState>`, and call `return_result` '
+            'with ONLY the strict opaque handle `{ module_id: "mod-a", inspected: true }` (no symbol names, line numbers, or code in visible fields).'
         )
         stage2_body = (
-            'Using the private `Neuralese<DefinitionState>` passed from Stage 1 (you CANNOT read Module A), '
-            'inspect every downstream module in `downstream_module_ids` via `await downstream_repo.read(mod_id)`.\n'
-            'A downstream module matches the Stage-1 target symbol `S` iff its Python code calls `S` '
+            'Using the private `Neuralese<DefinitionState>` already carried in your prompt context from Stage 1, '
+            'take two turns:\n'
+            '1. First eval: read and print every downstream module in one call:\n'
+            '   `for (const id of downstream_module_ids) { console.log("=== " + id + " ===\\n" + await downstream_repo.read(id)); }`\n'
+            '2. Second turn: a downstream module matches the Stage-1 target symbol `S` iff its Python code calls `S` '
             '(`S(...)` or `obj.S(...)`), subclasses `S` (`class ... (..., S, ...)`), or imports `S` from this '
-            'package (`from ... import S`).\n'
-            'Encode the Stage-1 `target_kind` (`"function"` or `"class"`) and the exact set of matching '
-            'downstream `mod_id`s into the returned private `Neuralese<ImpactState>`.\n'
-            'Return ONLY `{ checked_modules: [...downstream_module_ids].sort() }` — do NOT leak which modules matched '
-            'in visible fields.'
+            'package (`from ... import S`). Encode the Stage-1 `target_kind` (`"function"` or `"class"`) and the exact set of matching '
+            'downstream `mod_id`s into your private `Neuralese<ImpactState>`, and call `return_result` with ONLY '
+            '`{ checked_modules: [...downstream_module_ids].sort() }` (no matched module names in visible fields).'
         )
     else:
         stage1_body = (
@@ -683,12 +683,13 @@ def build_triage_fanin_program_files(
 
     if strict:
         inspect_body = (
-            'Inspect one isolated Python module via `await codebase.read_module({ module_id })` for `target_symbol`.\n'
-            'Encode into the returned private `Neuralese<ModuleTriageNote>` whether this module:\n'
+            'Take two turns:\n'
+            '1. First eval: read and print this isolated Python module via `console.log(await codebase.read_module({ module_id }));`.\n'
+            '2. Second turn: encode into your private `Neuralese<ModuleTriageNote>` whether this module:\n'
             '- defines `target_symbol` at top level (and if so, its `__all__`/public API visibility, whether its '
             'body mutates attributes or `global` state, and whether its body raises or handles exceptions),\n'
             '- or references `target_symbol` via call, class inheritance, or package import.\n'
-            'Return ONLY the strict opaque handle `{ module_id }`.'
+            'Call `return_result` with ONLY the strict opaque handle `{ module_id }`.'
         )
     else:
         inspect_body = (
