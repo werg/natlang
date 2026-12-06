@@ -200,14 +200,23 @@ def paths(root: Path, experiment: str, task_id: str) -> tuple[Path, Path, Path]:
     return base / "claims" / f"{task_id}.json", base / "claims" / f"{task_id}.result.json", base / "tasks" / task_id
 
 
+def validate_task_split(task_id: str, split: str, command: str, load_task_ids) -> None:
+    if split not in {"train", "dev", "test_normal", "test_challenge"}:
+        raise ValueError("unsupported official AppWorld split")
+    if command == "reference" and split != "dev":
+        raise ValueError("trusted reference controls remain development-only")
+    if task_id not in load_task_ids(split):
+        raise ValueError("task does not belong to the explicitly declared split")
+
+
 def begin_attempt(root: Path, experiment: str, task_id: str, kind: str,
-                  limits: dict) -> Path:
+                  limits: dict, *, split: str = "dev") -> Path:
     claim, result, task_dir = paths(root, experiment, task_id)
     if task_dir.exists() or result.exists():
         raise FileExistsError("attempt already has output; never overwrite or silently retry")
     claim.parent.mkdir(parents=True, exist_ok=True)
     exclusive_json(claim, {"task_id": task_id, "experiment": experiment, "kind": kind,
-                           "limits": limits, "package": PACKAGE_VERSION})
+                           "limits": limits, "package": PACKAGE_VERSION, "split": split})
     return result
 
 
@@ -216,6 +225,8 @@ def main() -> int:
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--experiment", required=True)
+    parser.add_argument("--split", choices=("train", "dev", "test_normal", "test_challenge"), default="dev",
+                        help="explicit official split; trusted reference controls remain dev-only")
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
     serve.add_argument("--max-requests", type=int, required=True)
@@ -229,8 +240,7 @@ def main() -> int:
     if version("appworld") != PACKAGE_VERSION:
         raise ValueError(f"expected AppWorld {PACKAGE_VERSION}")
     from appworld import AppWorld, load_task_ids
-    if args.task_id not in load_task_ids("dev"):
-        raise ValueError("this pilot permits only official development tasks")
+    validate_task_split(args.task_id, args.split, args.command, load_task_ids)
     claim, receipt, task_dir = paths(root, args.experiment, args.task_id)
 
     if args.command == "grade":
@@ -240,6 +250,8 @@ def main() -> int:
         saved = json.loads(receipt.read_text())
         declared = json.loads(claim.read_text())
         identity = {"task_id": args.task_id, "experiment": args.experiment}
+        if saved.get("split", "dev") != args.split or declared.get("split", "dev") != args.split:
+            raise ValueError("attempt split identity mismatch")
         if (any(record.get(key) != value for record in (saved, declared)
                 for key, value in identity.items())
                 or saved.get("kind") != declared.get("kind")
@@ -267,7 +279,7 @@ def main() -> int:
         if args.max_requests <= 0 or args.max_line_bytes <= 0:
             raise ValueError("request and frame limits must be positive")
         limits = {"max_requests": args.max_requests, "max_line_bytes": args.max_line_bytes}
-    receipt = begin_attempt(root, args.experiment, args.task_id, args.command, limits)
+    receipt = begin_attempt(root, args.experiment, args.task_id, args.command, limits, split=args.split)
     result = {"status": "error"}
     try:
         if args.command == "reference":
@@ -300,7 +312,7 @@ def main() -> int:
         raise
     finally:
         exclusive_json(receipt, {"task_id": args.task_id, "experiment": args.experiment,
-                                 "kind": args.command, **result})
+                                 "kind": args.command, "split": args.split, **result})
     emit(sys.stdout, result)
     return 0 if result["status"] == "saved" else 1
 

@@ -127,3 +127,19 @@ def test_only_structured_app_error_is_exposed():
     assert result["status_code"] == 422 and result["detail"] == {"message": "bad ID"}
     assert "detail" not in bridge.api_error(Exception("Response status code is 500:\nprivate"))
     assert "detail" not in bridge.api_error(Exception("Response status code is 422:\nprivate"))
+
+
+@pytest.mark.parametrize("split", ["train", "dev", "test_normal", "test_challenge"])
+def test_explicit_official_split_is_enforced(split):
+    bridge.validate_task_split("fixture_1", split, "serve", lambda value: ["fixture_1"] if value == split else [])
+    with pytest.raises(ValueError, match="declared split"):
+        bridge.validate_task_split("other_1", split, "grade", lambda _: ["fixture_1"])
+    if split != "dev":
+        with pytest.raises(ValueError, match="development-only"):
+            bridge.validate_task_split("fixture_1", split, "reference", lambda _: ["fixture_1"])
+
+
+def test_attempt_records_declared_split(tmp_path):
+    bridge.begin_attempt(tmp_path, "confirmation", "task_1", "serve", {}, split="test_normal")
+    claim, _, _ = bridge.paths(tmp_path, "confirmation", "task_1")
+    assert json.loads(claim.read_text())["split"] == "test_normal"

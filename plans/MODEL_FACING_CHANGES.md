@@ -3,6 +3,27 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-06 — matched stateful actors and support-authored executable programs
+
+The new AppWorld comparison uses the actual generic NatLang typed runtime and official
+smolagents CodeAgent with identical public task/API discovery instructions, isolated world
+access and shared native physical model budgets. Generic NatLang still requires a real
+configured decision scorer. These are benchmark actor prompts and service contracts, not
+changes to product defaults or model-serving protocols.
+
+A separate support-only author uses the same retained Inkling model for both executable
+artifact formats, with one initial attempt and at most one contract/compile repair. Frozen
+programs bind source, support, model, validation and complete author-work identities. They
+may use exact reusable helpers and typed semantic calls or actual CodeAgent delegation;
+final-task feedback never enters authoring. Invalid exhausted authors remain unavailable
+arms with their failure costs. Actual task/program material stays private, while protocol,
+aggregate correctness and author-amortized native work can be published.
+
+Serving parity is unchanged: both actors use the existing guarded chat and real-score
+routes, renderer and accounting adapters. Compilation/transport fixtures are distinct from
+inference-quality evidence. Protocol and source-family selection:
+[STATEFUL_REUSABLE_COMPARISON_20261206.md](STATEFUL_REUSABLE_COMPARISON_20261206.md).
+
 ### 2026-12-06 — retain otherwise unnamed large eval results in working scope
 
 A deterministic runtime fixture reproduced inaccessible bare service results beyond the transcript's

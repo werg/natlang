@@ -217,3 +217,22 @@ Wait for the asynchronous unit and inspect its completed status and logs. The ru
 Follow [research operations](RESEARCH_OPERATIONS.md) and [local configuration](LOCAL_CONFIGURATION.md). Reads and documentation edits do not authorize overlapping model servers, installs, or experiment units on shared hardware. Admit each experiment through the memory ledger with the default reserve and the correct priority; preserve existing training. Pass the checkout, environment, paths, and credential-loading mechanism explicitly to the admitted unit.
 
 Use existing authenticated endpoints or already-available artifacts first. This document does not authorize an unbounded paid sweep, model download, or GPU takeover. Keep each pilot's case count, request/output limits, deadline, and backend cost cap concrete before launch.
+
+
+## Stateful automation and authored reusable programs
+
+The matched AppWorld runner now connects the actual NatLang runtime and official
+context-seeded smolagents to the same isolated public API boundary and detached official
+state grader. The declared pilot uses fixed retained Inkling and stock LFM3 models,
+three development families, then six separate confirmation families. Compilation and
+transport fixtures qualify this integration; live quality results are reported separately.
+
+The follow-on comparison freezes support-authored executable programs and measures
+correctness together with all physical author and execution work. Larger deployment sizes
+use `author_cost / uses + mean_execution_cost`, with failures retained. These projections
+measure reusable program transfer across families; they are not a full official AppWorld
+score or proof of family-specific procedure reuse.
+
+See the [frozen protocol and practical runner entry points](../plans/STATEFUL_REUSABLE_COMPARISON_20261206.md).
+All paths and model endpoints come from explicit local configuration. Actors have no
+world/gold/host credential access; generic NatLang still requires a real decision model.
