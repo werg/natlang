@@ -155,6 +155,26 @@ Import the emitted `dist/brief.js` from your application and call it inside `run
 or Node TypeScript stripping cannot lower the `nl` intrinsic. The programmatic equivalent is
 `buildProject({ project: '.', outDir: 'dist' })`.
 
+For an inline finite lambda such as `nl<(ticket: string) => 'billing' | 'technical'>`, a union return type alone
+does not opt into a scored readout. To use it with `decide`, enable finite-return inference in the executor's
+model configuration and keep the real `decisionModel` configuration:
+
+```js
+const runtime = createNatlangRuntime({
+  model: {
+    driver: openAICompatibleModelTurn({ endpoint: executorUrl, model: executorModel }),
+    decisionReadout: 'finite-returns',
+  },
+  decisionModel: cpuDecisionModel,
+});
+```
+
+Here `executorUrl`, `executorModel` and `cpuDecisionModel` are the configured values from your host. This mode
+applies to eligible finite functions without helpers or live values; an open `string` result still uses generation.
+The default mode is `declared`. `decide` observes the target function's actual scores and errors when there is no
+scored readout; it does not turn an ordinary finite-returning function into a decision. A `.nl` function can instead
+opt in explicitly with `readout: decision`, as the README's plain-JavaScript routing example does.
+
 For larger instructions, put the signature and prose in a `.nl` file. Load it directly with `loadNatlang`, or import
 it from compiled TypeScript. A companion callable folder exposes only the helper functions available to that lambda.
 See the [runtime guide](../ts-host/README.md) and [host integration reference](../skills/natlang-integration/references/hosts.md).

@@ -510,34 +510,13 @@ def run_cell(manifest: dict, position: int, case: dict, repetition: int,
     return record
 
 
-def summarize(manifest: dict, gold: list[dict], output: Path) -> dict:
-    rows = []
-    for position, case, repetition, model, arm, slug in cells(manifest):
-        receipt_path = output / "runs" / slug / "receipt.json"
-        if not receipt_path.exists():
-            continue
-        receipt = read_json(receipt_path)
-        if receipt["manifest_id"] != manifest["manifest_id"]:
-            raise ValueError("mixed run manifest")
-        prediction = receipt["prediction"]
-        grade = grade_rows([gold[position]], [prediction])["records"][0]
-        usage = backend_usage(model, receipt["case_key"])
-        foreign = receipt.get("foreign_native_requests", [])
-        usage["foreign_requests"] = foreign
-        usage["native_requests"] += len(foreign)
-        usage["reserved_prompt_tokens"] += sum(row["prompt_tokens"] for row in foreign)
-        usage["reserved_tokens"] += sum(row["prompt_tokens"] + row["output_token_limit"] for row in foreign)
-        usage["known_generated_tokens"] += sum(row.get("completion_tokens", 0) for row in foreign)
-        usage["unsettled_requests"] += sum(row["status"] == "dispatched" for row in foreign)
-        rows.append({"model": model["id"], "arm": arm["id"], "repetition": repetition,
-                     "id": case["id"], "status": prediction.get("status", "error"),
-                     "wall_time_s": receipt.get("wall_time_s"), "grade": grade,
-                     "backend_usage": usage, "receipt": str(receipt_path.relative_to(output))})
+def aggregate_rows(manifest: dict, rows: list[dict], case_count: int) -> tuple[list[dict], list[dict]]:
+    """Compute the existing task aggregates and paired bootstrap without I/O."""
     metrics = []
     for model in manifest["models"]:
         for arm in manifest["configuration"]["arms"]:
             selected = [row for row in rows if row["model"] == model["id"] and row["arm"] == arm["id"]]
-            expected = len(gold) * manifest["configuration"]["repetitions"]
+            expected = case_count * manifest["configuration"]["repetitions"]
             metrics.append({
                 "model": model["id"], "arm": arm["id"], "expected": expected, "completed": len(selected),
                 "exact": sum(row["grade"]["exact"] for row in selected),
@@ -577,6 +556,33 @@ def summarize(manifest: dict, gold: list[dict], output: Path) -> dict:
                     item[metric + "_difference"] = statistics.mean(values)
                     item[metric + "_bootstrap_95"] = [boot[49], boot[1949]]
                 pairwise.append(item)
+    return metrics, pairwise
+
+
+def summarize(manifest: dict, gold: list[dict], output: Path) -> dict:
+    rows = []
+    for position, case, repetition, model, arm, slug in cells(manifest):
+        receipt_path = output / "runs" / slug / "receipt.json"
+        if not receipt_path.exists():
+            continue
+        receipt = read_json(receipt_path)
+        if receipt["manifest_id"] != manifest["manifest_id"]:
+            raise ValueError("mixed run manifest")
+        prediction = receipt["prediction"]
+        grade = grade_rows([gold[position]], [prediction])["records"][0]
+        usage = backend_usage(model, receipt["case_key"])
+        foreign = receipt.get("foreign_native_requests", [])
+        usage["foreign_requests"] = foreign
+        usage["native_requests"] += len(foreign)
+        usage["reserved_prompt_tokens"] += sum(row["prompt_tokens"] for row in foreign)
+        usage["reserved_tokens"] += sum(row["prompt_tokens"] + row["output_token_limit"] for row in foreign)
+        usage["known_generated_tokens"] += sum(row.get("completion_tokens", 0) for row in foreign)
+        usage["unsettled_requests"] += sum(row["status"] == "dispatched" for row in foreign)
+        rows.append({"model": model["id"], "arm": arm["id"], "repetition": repetition,
+                     "id": case["id"], "status": prediction.get("status", "error"),
+                     "wall_time_s": receipt.get("wall_time_s"), "grade": grade,
+                     "backend_usage": usage, "receipt": str(receipt_path.relative_to(output))})
+    metrics, pairwise = aggregate_rows(manifest, rows, len(gold))
     expected_cells = len(gold) * len(manifest["models"]) * len(manifest["configuration"]["arms"]) * manifest["configuration"]["repetitions"]
     result = {"schema": "natlang.harness-comparison-results/1", "manifest_id": manifest["manifest_id"],
               "complete": len(rows) == expected_cells, "expected_cells": expected_cells,

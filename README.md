@@ -227,6 +227,11 @@ import { brief } from './dist/brief.js';
 const report = await runtime.run(() => brief(documents));
 ```
 
+For an inline finite lambda used with `decide`, enable `decisionReadout: 'finite-returns'` in the executor's model
+configuration and retain the configured decision scorer. A union return type alone does not declare a scored
+readout. The [setup guide](docs/GETTING_STARTED.md#inline-typescript-lambdas) shows the configuration; named `.nl`
+functions can opt in with `readout: decision`.
+
 For larger functions, keep the instructions in `.nl` files and load them with `loadNatlang`, or import them from
 compiled TypeScript. The [runtime guide](ts-host/README.md) covers callable contexts, services and embedding APIs.
 

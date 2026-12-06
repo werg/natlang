@@ -1,6 +1,6 @@
 # ContractNLI text workflow: v2 results
 
-**The corrected support protocol completed all 18 cells, and the stock LFM3 development batch completed all 48. Neither stage produced an exact document success or demonstrated a NatLang advantage.** Support had 11 valid results; LFM development had 22. The infrastructure corrections worked on real requests. The remaining failures expose output limits, growing agent context, code-protocol incompatibility, NatLang input rendering limits, and semantic errors. Base and trained Inkling development are reported only after their fixed batches complete.
+**The corrected support protocol completed all 18 cells; stock LFM3 and base Inkling each completed their 48-cell development batch. None produced an exact document success or demonstrated a NatLang advantage.** Support had 11 valid results; LFM development had 22 and base Inkling development had 23. The infrastructure corrections worked on real requests. The remaining failures expose output limits, growing agent context, code-protocol incompatibility, NatLang input rendering limits, and semantic errors. Trained Inkling development is reported only after its fixed batch completes.
 
 The support case is the same `nda-91` used in the [first diagnostic](CONTRACTNLI_SUPPORT_DIAGNOSTIC.md). Development uses eight distinct source groups, in the predeclared order. These belong to the custom six-hypothesis ContractNLI text workflow plus a deterministic intake policy, not the official 17-hypothesis/evidence benchmark. The separately authored instruction comparison and its locked confirmation are distinct experiments. See [the full protocol and benchmark survey](HARNESS_BENCHMARKS.md).
 
@@ -78,6 +78,25 @@ The eight documents are the independent source groups; the 48 clause judgments a
 
 LFM development manifest ID: `3fef785f68e9e778baf6173d420747269872d44108704ce1619f7d139c0e2c7e`; manifest file SHA256: `84cd4af3e6d14c34733a83c21b8bc4478f3a19ab5668689dd97f5593e783c924`. Its final summary SHA256 is `fdc8d65c2a5064bf1ef608a8407d0774e281b36e6253bbdda15220057985e06b`. Unit `natlang-bench-dev-live-v2-lfm3` exited successfully, cleared its admission lease, and left zero unsettled native requests before the separate author-execution service took over. Part of the batch overlapped the independent base-Inkling coordinator; timestamps and the explicit concurrency receipt preserve that load context.
 
+## Completed base Inkling development batch
+
+Base Inkling completed the same 48 cells with no retries or exclusions. Its one valid direct response was NDA12, with five of six clauses correct; the other seven direct responses exhausted their output allowance. Every inline CodeAgent and official RLM cell failed after input context growth. These failures remain in the task denominator.
+
+| Arm | Valid documents | Exact documents | Correct clauses | Correct dispositions | Native calls | Generated tokens | Total cell seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 1/8 | 0/8 | 5/48 | 1/8 | 8 | 32,142 | 239.4 |
+| smolagents | 0/8 | 0/8 | 0/48 | 0/8 | 42 | 59,301 | 364.6 |
+| RLM | 0/8 | 0/8 | 0/48 | 0/8 | 69 | 80,939 | 530.6 |
+| Flat scored | 8/8 | 0/8 | 28/48 | 2/8 | 144 | 0 | 387.3 |
+| NatLang instant | 7/8 | 0/8 | 25/48 | 5/8 | 126 | 0 | 334.8 |
+| NatLang reasoned | 7/8 | 0/8 | 23/48 | 2/8 | 169 | 62,417 | 715.1 |
+
+The batch consumed **558 native requests, 234,799 generated tokens and 2,826,948 reserved tokens**, with 25 failed cells and no unsettled requests at completion. The NatLang arms retained the same NDA7 rendering failure. The reasoned arm consumed substantially more generation while producing fewer correct clauses than the instant and flat arms on this slice.
+
+The paired, source-group bootstrap interval for flat minus NatLang instant clause accuracy is −8.3 to +27.1 percentage points around an observed +6.25 points. For flat minus reasoned it is −14.6 to +33.3 points around +10.4. These exploratory eight-document intervals do not establish a stable ordering. Every exact-document outcome is zero; an empirical paired bootstrap of those identical zeros has zero width and must not be interpreted as evidence of equivalence.
+
+Base development manifest ID: `d3b4550fa1894ea60be47c4542123ca47542b706a03b048b549b7a2447ba015a`; manifest SHA256: `099d8cd10b6dbabb59861899c295d2df4a98d52fe8b77c577bf400b2733c8f6d`; final summary SHA256: `b3b71c641fba8750ce758578df8407a49218132760eb31c30e7c64355f345ef9`. Its coordinator exited successfully and cleared its lease before the trained development batch began. The base proxy was then shut down normally to flush its captures.
+
 ## What the support requests established
 
 **The LFM accounting correction worked.** Official RLM reached its final assistant-role fallback call. All 21 native requests had matching reserved/canonical and observed upstream prompt counts. The earlier final-role tokenization mismatch did not recur. Both LFM and Inkling reasoned arms made exactly six generation draws plus eighteen score forwards; no generated choice or fabricated probability replaced genuine scoring.
@@ -99,6 +118,42 @@ The flat LFM control falsely entailed the explicit-identification and technical-
 The base direct arm wrongly entailed third-party sharing. Both Inkling instant arms and the trained reasoned arm wrongly contradicted it, producing an incorrect rejection. Base reasoned corrected that sharing judgment but wrongly contradicted the retention-after-return/destruction hypothesis, preserving 5/6 clause accuracy rather than improving it. Thus identical clause counts can conceal materially different policy outcomes.
 
 No valid arm got every clause correct. The reasoned arm did not uniformly improve the instant arm, and the flat control remained competitive. This support diagnostic justifies further measurement, not a harness superiority or trained-model readiness claim.
+
+## Scores, correctness and label length
+
+The saved finite traces allow a bounded confidence diagnostic without new model calls. The calculation checks that the recorded probabilities equal the softmax of the real continuation log likelihoods and that the delivered label is their maximum. It uses judgments in complete successful cells; the six judgments missing from each NatLang arm's failed NDA7 cell remain failures in the task tables above.
+
+| Executor and arm | Completed judgments | Correct | Mean selected probability | Mean probability on wrong choices | Choices with probability ≥0.9 | Correct among those |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LFM flat | 48 | 26 | 0.759 | 0.732 | 13 | 7 |
+| LFM NatLang instant | 42 | 23 | 0.930 | 0.951 | 35 | 19 |
+| LFM NatLang reasoned | 42 | 21 | 0.894 | 0.848 | 28 | 17 |
+| Base Inkling flat | 48 | 28 | 0.813 | 0.783 | 17 | 13 |
+| Base Inkling NatLang instant | 42 | 25 | 0.872 | 0.863 | 27 | 17 |
+| Base Inkling NatLang reasoned | 42 | 23 | 0.993 | 0.998 | 41 | 22 |
+
+These probabilities are **normalized option scores, not demonstrated probabilities that a judgment is true**. In particular, LFM instant's wrong choices average 0.951, and base Inkling reasoned's wrong choices average 0.998. The 0.9 cutoff is a descriptive check chosen after the run, not a held-data deployment threshold. Eight documents do not support a reliable calibration curve or independent-clause uncertainty estimate.
+
+The literal alternatives also have unequal token lengths. In the actual quoted-JSON framing, LFM scores `entailed`, `contradicted`, and `not_mentioned` using four, five and six continuation tokens; Inkling uses four, five and five. Raw sequence likelihood can depend on that encoding, but these observations do not identify a causal length penalty. Inkling's two longer alternatives have equal token counts, and changing the context changes their selection substantially. No alternative labels, length normalization, rescoring or recalibration were run. A separately frozen comparison with a dedicated decision model and controlled alternative encodings is needed to test that explanation.
+
+## Support-authored instruction pilot
+
+A separate experiment tests the author-once boundary. Base and trained Inkling each wrote one reusable clause instruction from the same support-only material before any development execution. The instructions were frozen without retries or edits. Both the flat control and NatLang instant workflow then received the same respective instruction and used the fixed stock LFM3 scorer on the same eight development documents.
+
+The exact generic instruction text is published as [base author](benchmarks/contractnli-v2/author-instructions/inkling-base.txt) and [trained author](benchmarks/contractnli-v2/author-instructions/inkling-trained.txt). Their SHA256 values are `31ffffbb3b8d2a1acaf3797ea2332ee03d38f24d8fd571c113d2ae412fd7a4ad` and `35fb4d506e6d11e97d9cd549a5c4a74df9cb60c22051e4fe183adba502664d92`. They contain generic guidance, with no private routes or source documents.
+
+| Author → executor workflow | Valid documents | Exact documents | Correct clauses | Correct dispositions | Executor native calls | Executor seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base → flat | 8/8 | 0/8 | 22/48 | 3/8 | 144 | 18.5 |
+| Base → NatLang instant | 7/8 | 0/8 | 20/48 | 2/8 | 126 | 18.9 |
+| Trained → flat | 8/8 | 0/8 | 26/48 | 3/8 | 144 | 17.2 |
+| Trained → NatLang instant | 7/8 | 0/8 | 22/48 | 2/8 | 126 | 17.8 |
+
+The two failed NatLang cells are the pre-scoring NDA7 input-rendering failure. All four arms have zero exact successes. Trained-author NatLang minus trained-author flat clause accuracy is −8.3 percentage points, with an exploratory paired interval of −29.2 to +6.25. This pilot does not establish a harness advantage or trained-author readiness.
+
+Author cost is separate from the table's executor work. Each author made one native generation call with 3,521 prompt tokens and reserved 7,617 tokens. Base generated 1,519 tokens in 9.63 seconds; trained generated 93 in 3.97 seconds. Both calls were reused across the two executor workflows. A deployment estimate adds its one author call to the chosen workflow's execution, then amortizes over the actual document count. Summing those author-inclusive workflow estimates would double-count the two physical author calls.
+
+The pilot is complete and its receipts are immutable. Development manifest ID: `1ef7e71494dbdd0b30c8c07a1b8f54fe3d723725cd0a641d6a972a53c0984c7a`; final summary SHA256: `7f48ace2c4d6afec71dbc4ac53bce6e6991fca9116bbd4d2906b1a20ce6da8af`. The [registered 104-group confirmation](../plans/GENERIC_HARNESS_CONFIRMATION_20261205.md) has its own primary contrast, timing admission, full failure denominator and publication criterion. Its outcomes are not inspected or reported while that run is active.
 
 ## Next comparisons and evidence
 
