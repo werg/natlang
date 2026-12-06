@@ -76,5 +76,5 @@ export async function main(context: TargetContext): Promise<number> {
 
   const report = await context.runtime.run(() => runSemanticEtl(rows, schema, options));
   context.io.output.write(`${JSON.stringify(report, null, 2)}\n`);
-  return 0;
+  return report.conservation.ok ? 0 : 1;
 }

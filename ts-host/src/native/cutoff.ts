@@ -25,7 +25,7 @@ export const SCOPE_VALUE_CHARS = 4096;
 export const SMALL_VALUE_CHARS = 300;
 
 /** Whether plain data (strings, numbers, booleans, null, arrays, plain records) has a literal of at most `limit` characters; bounded work. */
-export function literalFits(value: unknown, limit: number, intrinsic = false): boolean {
+export function literalFits(value: unknown, limit: number, intrinsic = false, maxDepth = 8): boolean {
   let left = limit;
   const visit = (item: unknown, depth: number): boolean => {
     if (item === null || typeof item === 'boolean' || typeof item === 'number') { left -= String(item).length; return left >= 0; }
@@ -33,7 +33,7 @@ export function literalFits(value: unknown, limit: number, intrinsic = false): b
       if (item.length > left) return false;
       left -= JSON.stringify(item).length; return left >= 0;
     }
-    if (typeof item !== 'object' || depth > 8) return false;
+    if (typeof item !== 'object' || depth > maxDepth) return false;
     if (isNeuraleseRef(item) && !rawSentinelBudgetEnabled()) { left -= NEURALESE_SENTINEL_DISPLAY_CHARS; return left >= 0; }
     if (isImageValue(item) && !rawSentinelBudgetEnabled()) { left -= IMAGE_SENTINEL_DISPLAY_CHARS; return left >= 0; }
     if (Array.isArray(item)) {

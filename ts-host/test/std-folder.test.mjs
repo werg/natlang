@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { compileVirtualProject, createNatlangRuntime, Folder, loadVirtualCallables, nodePlatform } from '../dist/index.js';
 import { branchAndSelect, proposeAndVerify } from '../dist/std/index.js';
+import { beats } from '../dist/std/judgments.js';
 import { buildExample, localModel } from './support/std.mjs';
 
 const write = (path, text) => async folder => { await folder.file(path).writeText(text); return text; };
@@ -80,6 +81,42 @@ test('branchAndSelect: each branch on its own copy, failing ones dropped, the go
   const none = Folder.fromFiles({}, 'write');
   const failed = await createNatlangRuntime({}).run(() => branchAndSelect(none, [write('x', '1')], { verify: () => ['no'] }));
   assert.equal(failed.chosen, null); assert.equal(none.isFile('x'), false);
+});
+
+test('branchAndSelect retains the configured finite judge and distinct equal-content proposals', async () => {
+  const folder = Folder.fromFiles({}, 'write');
+  const requests = [];
+  const reviewer = async () => { throw new Error('pairwise comparison must use scoring'); };
+  reviewer.decide = async request => {
+    requests.push(request);
+    return { log_probs: request.options.map(() => Math.log(0.5)) };
+  };
+  const runtime = createNatlangRuntime({
+    calls: false,
+    model: async () => { throw new Error('the default model must not replace the configured judge'); },
+    models: { reviewer: { driver: reviewer, decisionSamples: 0 } },
+  });
+  try {
+    const result = await runtime.run(() => branchAndSelect(folder, [
+      write('candidate.txt', 'rejected'),
+      write('candidate.txt', 'same accepted content'),
+      write('candidate.txt', 'same accepted content'),
+    ], {
+      verify: proposal => proposal.value === 'rejected' ? ['rejected by exact verifier'] : [],
+      goal: 'choose a passing draft',
+      beats: beats.on({ model: 'reviewer' }),
+    }));
+    assert.equal(requests.length, 2, 'the configured scorer compares both orders');
+    assert.deepEqual(result.candidates.map(candidate => candidate.problems.length), [1, 0, 0]);
+    assert.equal(result.chosen, 1, 'a tie preserves the first passing branch, after the rejected one');
+    assert.equal(result.proposal, result.candidates[1].proposal, 'selection retains proposal identity');
+    assert.notEqual(result.candidates[1].proposal, result.candidates[2].proposal);
+    assert.equal(await folder.readText('candidate.txt'), 'same accepted content');
+    const invalid = Folder.fromFiles({}, 'write');
+    await assert.rejects(runtime.run(() => branchAndSelect(invalid, [write('x', 'a'), write('x', 'b')],
+      { goal: 'choose a draft', beats: async () => true })), /decision-model-required/);
+    assert.equal(invalid.isFile('x'), false, 'an unsupported judge never commits a proposal');
+  } finally { runtime.close(); }
 });
 
 test('an in-memory program imports @natlang/browser/std and @natlang/node/std: the same library instance', async () => {

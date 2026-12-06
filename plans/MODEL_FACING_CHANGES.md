@@ -3,6 +3,41 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-06 — retain otherwise unnamed large eval results in working scope
+
+A deterministic runtime fixture reproduced inaccessible bare service results beyond the transcript's
+100,000-character or 4,096-node diagnostic allowance: the host received the whole value, but no
+local, transcript value or page retained it, while the preview claimed that the transcript held
+the complete value. A modest bare result and an explicitly named large result remained usable.
+
+A successful non-returning final expression now keeps an otherwise unnamed large plain result as
+a collision-safe typed local in the ordinary eval transaction when it exceeds diagnostic storage
+and a bounded complete-preview check. Small shared-reference values with complete previews retain
+their previous successful route even when they are ineligible for a diagnostic snapshot. The
+preflight admits only bounded acyclic literals to the preview planner; unsupported cyclic/deep
+working values fail before preview and type inference. A result already held by a direct
+binding uses that binding in its preview. The model sees the actual working name and can inspect
+it without repeating the service operation. This does not enlarge transcript snapshot or
+serialization limits, freeze user objects for history, or change small-result snapshots.
+Unsupported typed retention produces an explicit error and preserves the existing effect receipts.
+
+This is shared `native/runtime.ts` host behavior: Node, browser/Workerd and every model driver use
+the same eval state and preview mechanism. Model-serving engines receive the resulting ordinary
+messages; no backend request, native-state or sampling protocol changes. Coverage is in
+`ts-host/test/transcript-result-retention.test.mjs`; integration recovery guidance is in
+`skills/natlang-integration/references/hosts.md`. No inference-quality gain is claimed.
+
+### 2026-12-06 — preserve actual decision callables through workflow composition
+
+The folder branch selector previously wrapped its named finite reviewer in an ordinary JavaScript
+projection callback. The strict decision path correctly rejected that wrapper, so successful
+candidate verification still could not reach ranking. The selector now projects candidate views
+first, passes the configured reviewer itself to semantic ranking, and maps the chosen index back
+to the original passing proposal. Duplicate views retain their distinct proposal identity and
+rejected candidates retain their recorded status. The semantic ETL example likewise passes its
+actual matching callable directly. These are callable-routing repairs, with no new prompt or
+protocol and no relaxation of the requirement for a real configured decision model.
+
 ### 2026-12-05 — keep custom GGUF serving configuration and warm states bound to the selected model
 
 Custom files selected by environment variables previously acquired stock request defaults and compatibility metadata

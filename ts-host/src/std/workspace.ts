@@ -150,11 +150,14 @@ export async function branchAndSelect<R = unknown>(folder: Workspace, branches: 
     } else if (options.goal && passing.length > 1) {
       // Concurrent debiased pairwise Copeland ranking via semanticRank (order-independent; opt out with `debiased: false`).
       const beats = options.beats ?? shippedBeats;
-      const ranked = await span.run(() => semanticRank(passing, options.goal!, {
+      // Project data before ranking so the scorer receives the actual Natlang callable.
+      // Ranking indices preserve distinct proposals even when their views have equal content.
+      const views = passing.map(changesOf);
+      const ranked = await span.run(() => semanticRank(views, options.goal!, {
         debiased: options.debiased ?? true,
-        beats: (goal, first, second) => beats(goal, changesOf(first), changesOf(second)),
+        beats,
       }));
-      chosen = ranked.ranked[0]!;
+      chosen = passing[ranked.scores[0]!.index]!;
     }
     span.stage('select', { chosen: chosen.index });
     await span.run(() => workspace.accept(chosen.proposal));

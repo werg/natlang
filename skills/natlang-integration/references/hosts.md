@@ -78,6 +78,25 @@ Named functions can also be loaded directly: `loadNatlang('review.nl')` (Node), 
 
 Inline `nl<T>` result annotations written in eval are checked against the eval scope's declared type names. A type alias shown only in an earlier natural-language instruction is not in that scope; `nl-undeclared-type` identifies it before the child silently becomes `unknown`. Declare the alias in scope or write the required structure in the annotation. A program alias named like a platform class (`Request`, `Response`, `URL`, `Date`, `Map`, ...) shadows the class in that program's scope, as in TypeScript; a host that wants the live built-in passes it under a type that is not redeclared. Before 2026-10-12 such an alias silently resolved to the platform class and every call mismatched (`type-mismatch, expected Request`); on an older runtime, rename the alias.
 
+## Tool-loop eval results
+
+A successful tool-loop eval keeps declared locals for the next eval. If a bare final expression
+returns plain data too large for the bounded transcript snapshot, the runtime also keeps that
+result as a fresh typed local, such as `result1`. The output names the actual local and uses it
+in cutoff markers. Read the indicated variable or its fields in a later eval; do not repeat the
+service call to recover the result. Existing direct bindings are reused, and generated names
+avoid visible inputs, captures, locals, functions and services.
+
+These locals are ordinary working values with the invocation's scope and lifetime, not immutable
+historical transcript snapshots. The binding itself is constant; its data can be transformed as
+ordinary local data. Small `transcript.entry(n).value` snapshots and output paging remain bounded.
+Prefer naming important results yourself, for example `const rows = await source.read(); rows`.
+
+An `eval-result-retention-unsupported` error means the unnamed value could not be kept using
+the runtime's typed-local rules. Bind a supported value explicitly in the original eval, and
+inspect completed effects before deciding whether a retry is appropriate; the error does not
+undo a service operation.
+
 ## Host eval cells
 
 A host whose agents run source cells (TSX, top-level `await`, `import`, a top-level `return`) can make `nl` ambient in every cell, with no import. Natlang plans and lowers the cell before the host's own transform (sucrase, esbuild) runs:

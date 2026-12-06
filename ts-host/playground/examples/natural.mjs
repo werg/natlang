@@ -209,6 +209,7 @@ export async function main(input: { notes: string; tests_passed: boolean }): Pro
     fix,
     attempts: 2,
   });
+  if (!repaired.ok) throw new Error('release-summary-unverified: ' + repaired.problems.join(' '));
   return { ship: input.tests_passed, summary: repaired.value };
 }
 `,

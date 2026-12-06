@@ -35,5 +35,6 @@ async function summarize(tickets: Untrusted<string>[]): Promise<Summary> {
     fix: shorten,
     attempts: 3,
   });
+  if (!repaired.ok) throw new Error(`triage-summary-unverified: ${repaired.problems.join(' ')}`);
   return repaired.value;
 }

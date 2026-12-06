@@ -8,6 +8,14 @@ anomalous rows, verifying exact conservation invariants, and linking entities wi
 natlang check applications/semantic-etl
 ```
 
+## Verification outcomes
+
+Mapper or anomalous-row repair that exhausts its attempts throws `semantic-etl-mapping-unverified` or
+`semantic-etl-row-unverified`, with the remaining problems. Correct the input/schema or repair the mapping before
+retrying; failed drafts are not used as verified transforms or clean rows. A completed batch returns a diagnostic
+`conservation` report: accept its rows only when `conservation.ok` is true. The CLI prints that report and exits 1
+when conservation fails, and 0 when it passes.
+
 ## Architecture
 
 - **Synthesize once, execute crisply (`buildMapper.nl` + `semanticRepair`)**: inspects sample `RawRow`s (fenced as

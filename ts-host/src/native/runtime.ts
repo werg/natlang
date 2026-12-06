@@ -23,6 +23,7 @@ import { fileDiffPreview } from './file-diff-preview.js';
 import type { PythonHost } from './folder-python.js';
 import { compileScopeSnippet, evalDeclaredNames, SCOPE_RUNTIME_PRELUDE, type PersistentScopeHelper } from '../compiler/scope.js';
 import { livePreview, renderValue } from './agent.js';
+import { literalFits } from './cutoff.js';
 import { UntrustedRegistry, containsUntrusted, hostUntrusted, scopedUntrusted } from './untrusted.js';
 import type { InlineLambdaPlan, NatlangDiagnostic } from '../compiler/inline.js';
 import { NEURALESE_TYPE_DOCUMENTATION } from '../compiler/intrinsics.js';
@@ -1479,12 +1480,12 @@ export type TranscriptEntry = { turn: number; tool: string; code?: string; argum
 
 /** Largest returned value, as JSON characters, a transcript entry keeps as data. */
 const TRANSCRIPT_VALUE_CHARS = 100_000;
-/** A bounded estimate used only to decide whether a value is small enough for diagnostic transcript storage. */
-function portableSizeAtMost(value: unknown, limit: number): boolean {
+/** A bounded diagnostic size/shape check; working-value retention may inspect all nodes without serializing them. */
+function portableSizeAtMost(value: unknown, limit: number, maxNodes = 4096): boolean {
   let remaining = limit, nodes = 0;
   const seen = new Set<object>();
   const visit = (item: unknown, depth: number): boolean => {
-    if (++nodes > 4096 || depth > 32) return false;
+    if (++nodes > maxNodes || depth > 32) return false;
     if (typeof item === 'string') { remaining -= item.length + 2; return remaining >= 0; }
     if (item === null || typeof item !== 'object') { remaining -= 16; return remaining >= 0; }
     if (seen.has(item)) return false;
@@ -1929,10 +1930,10 @@ export class NativeSession {
     if (shown !== text) this.cuts.push({ shown, full: text });
     return shown;
   }
-  /** A value of the current call's result, cut by structure; all of it goes to the call's transcript entry. */
-  private showValue(value: unknown): string {
+  /** A bounded result preview. A retained working binding is distinct from a modest transcript snapshot. */
+  private showValue(value: unknown, retainedHolder?: string): string {
     const root = this.lam.projectTransaction?.folder;
-    const holder = `transcript.entry(${this.transcript.length}).output`;
+    const holder = retainedHolder ?? `transcript.entry(${this.transcript.length}).output`;
     const shown = renderValue(value, { root, holder, budget: this.pages.budget, liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted, images: this.runtime.images });
     // Preserve the existing page route for modest portable values, proven small by a bounded
     // estimator. Large/cyclic values remain intact in eval state but are not fully serialized.
@@ -3161,6 +3162,62 @@ export class NativeSession {
         const coerced = coerce(value, type, this.env, `let/${name}`, { preserveRecordExtras: true, functions: 'keep' });
         staged.push([name, type, identity ? withSourceIdentity(value, coerced) : coerced]);
       }
+      // A bare final expression need not name its result. When that value is too large for the
+      // diagnostic transcript snapshot, keep it as ordinary working state instead of advertising
+      // a transcript path that holds only a preview. This uses the same typed-local transaction
+      // as an authored const; it neither enlarges history snapshots nor freezes a caller's data.
+      const needsWorkingResult = (): boolean => {
+        if (!compiled.finalExpression || raw.returned || complete ||
+            portableSizeAtMost(output.result, TRANSCRIPT_VALUE_CHARS)) return false;
+        // A small shared-reference value can be ineligible for a diagnostic snapshot while its
+        // preview is complete. Only probe a bounded acyclic literal here: cyclic/large data must
+        // reach the retention validator below before the preview planner or recursive inference.
+        if (literalFits(output.result, Math.min(this.pages.budget, TRANSCRIPT_VALUE_CHARS), false, 32)) {
+          let incomplete = false;
+          renderValue(output.result, { root: this.lam.projectTransaction?.folder, budget: this.pages.budget,
+            liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted, images: this.runtime.images,
+            onIncomplete: () => { incomplete = true; } });
+          if (!incomplete) return false;
+        }
+        return !containsLive(output.result);
+      };
+      let resultHolder: string | undefined;
+      if (compiled.finalExpression && needsWorkingResult()) {
+        const expression = code.slice(compiled.finalExpression.start, compiled.finalExpression.end).trim();
+        const bindings = [...Object.entries(output.bindings), ...Object.entries(this.lam.args),
+          ...Object.entries(captureRead)];
+        const named = bindings.find(([, value]) => Object.is(value, output.result))?.[0];
+        resultHolder = named ?? (/^[A-Za-z_$][\w$]*$/.test(expression) &&
+          bindings.some(([name]) => name === expression) ? expression : undefined);
+        if (!resultHolder) {
+          const occupied = new Set([...bindings.map(([name]) => name), ...Object.keys(this.lam.let), ...callableNames, ...serviceNames,
+            ...opaqueNames, ...stdNames, ...savedHelperNames, ...compiled.bindings.map(binding => binding.name),
+            ...(compiled.persistentHelpers ?? []).map(helper => helper.name)]);
+          let ordinal = 1;
+          while (occupied.has(`result${ordinal}`)) ordinal++;
+          const name = `result${ordinal}`;
+          try {
+            // Type inference/coercion uses the existing local machinery. Reject cyclic, shared-graph or
+            // deeply nested data before those recursive paths; diagnostic storage keeps its smaller bounds.
+            if (!portableSizeAtMost(output.result, Infinity, Infinity))
+              throw new Error('The result has cyclic/repeated object references or exceeds the supported nesting depth.');
+            const type = this.scopeInitializerType(expression, inferred) ??
+              await this.sourceCallableType(output.result, localTypes) ?? parseType(this.inferScopeType(output.result));
+            this.bindLocalTypeNames(type, localTypes);
+            const coerced = coerce(output.result, type, this.env, `let/${name}`,
+              { preserveRecordExtras: true, functions: 'keep' });
+            staged.push([name, type, identity ? withSourceIdentity(output.result, coerced) : coerced]);
+            inferred[name] = type;
+            mutability.set(name, false);
+            resultHolder = name;
+          } catch (error) {
+            throw new Reject([{ path: 'value', code: 'eval-result-retention-unsupported',
+              text: 'This unnamed result could not be retained as a typed eval local. Bind supported data to a named ' +
+                'local in the original eval; inspect completed service effects before retrying. ' +
+                String(error instanceof Error ? error.message : error).slice(0, 400) }]);
+          }
+        }
+      }
       // A top-level return proposes the call's result; it is taken only if it has the declared type.
       let functionResult: Value | undefined, notResult = '';
       if ((raw.returned || complete) && this.lam.type.kind === 'lambda') try {
@@ -3224,7 +3281,7 @@ export class NativeSession {
       // An eval that completes without a value shows `undefined`, as a JavaScript REPL does; `null` is shown only for a
       // value that is null. A trailing `null` after console output read as part of that output (an edit-stream run appended it).
       const rendered = isLive(output.result) || isHandle(output.result) ? livePreview(output.result as object, this.runtime.displayLiveId) :
-        raw.valueless === true && !isHandle(output.result) ? 'undefined' : this.showValue(output.result ?? null);
+        raw.valueless === true && !isHandle(output.result) ? 'undefined' : this.showValue(output.result ?? null, resultHolder);
       const status = functionResult !== undefined ?
         stagedMessage(functionResult, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images) : notResult;
       const shownLogs = evaluated.logs?.length ? this.show(evaluated.logs.join('\n')) : '';

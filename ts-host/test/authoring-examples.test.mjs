@@ -67,8 +67,12 @@ test('examples/refunds: eligibility, a calibrated verdict under each shop\'s pol
   const { settle } = await load('desk.js');
   const local = refundsModel();
   const asked = [];
-  const teacher = async request => { asked.push(text(request)); return { text: '"partial"', calls: [] }; };
-  const runtime = createNatlangRuntime({ model: local.driver, models: { teacher } });
+  const teacher = async () => { throw new Error('refund escalation must use the configured decision scorer'); };
+  teacher.decide = async request => {
+    asked.push(text(request));
+    return scores(request.options.map(option => JSON.parse(option) === 'partial' ? 0.98 : 0.01));
+  };
+  const runtime = createNatlangRuntime({ model: local.driver, models: { teacher: { driver: teacher, decisionSamples: 0 } } });
   const outcomes = await runtime.run(() => settle(requests, { policies }));
   assert.deepEqual(outcomes.map(outcome => [outcome.id, outcome.verdict, outcome.escalated]),
     [['r1', 'refund', false], ['r2', 'partial', true], ['r3', 'decline', false]]);
@@ -133,8 +137,12 @@ test('examples/triage: scored labels, the unsure ones on the stronger model, a r
     return options.map(option => JSON.parse(option) === label ? top : (1 - top) / 2);
   });
   const asked = [];
-  const teacher = async request => { asked.push(text(request)); return { text: '"technical"', calls: [] }; };
-  const report = await createNatlangRuntime({ model: local.driver, models: { teacher } }).run(() => triage(tickets, 'billing, technical, spam'));
+  const teacher = async () => { throw new Error('triage escalation must use the configured decision scorer'); };
+  teacher.decide = async request => {
+    asked.push(text(request));
+    return scores(request.options.map(option => JSON.parse(option) === 'technical' ? 0.98 : 0.01));
+  };
+  const report = await createNatlangRuntime({ model: local.driver, models: { teacher: { driver: teacher, decisionSamples: 0 } } }).run(() => triage(tickets, 'billing, technical, spam'));
   assert.deepEqual(report.by_label, { technical: 2, billing: 1, spam: 1 });
   assert.equal(report.urgent, 1);
   assert.match(report.summary, /500 error/);

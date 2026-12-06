@@ -554,6 +554,9 @@ export async function runSemanticEtl(
       fix: (prev, problems) => buildMapper(samples, schema, problems, prev),
       attempts: options.repairAttempts ?? 2,
     });
+    if (!repaired.ok) {
+      throw new Error(`semantic-etl-mapping-unverified: mapper still fails after ${repaired.attempts} repairs: ${repaired.problems.join(' ')}`);
+    }
     mappingSpec = repaired.value;
     mappingAttempts = repaired.attempts;
   }
@@ -604,6 +607,9 @@ export async function runSemanticEtl(
             ),
           attempts: options.repairAttempts ?? 2,
         });
+        if (!repaired.ok) {
+          throw new Error(`semantic-etl-row-unverified: row ${entry.row.id} still fails after ${repaired.attempts} repairs: ${repaired.problems.join(' ')}`);
+        }
         return { index: entry.index, row: repaired.value };
       },
       { concurrency },
@@ -622,7 +628,7 @@ export async function runSemanticEtl(
 
   if (options.entityLink) {
     const matchResult = await semanticMatch(options.entityLink.left, options.entityLink.right, {
-      match: (left, right) => sameEntity(left, right),
+      match: sameEntity,
       block: options.block ?? defaultEntityBlock,
       floor: options.entityMatchFloor ?? 0.65,
       concurrency,

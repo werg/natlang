@@ -264,6 +264,7 @@ or a step limit with a deliberate answer when it is reached:
     fix: shorten,
     attempts: 3,
   });
+  if (!repaired.ok) throw new Error(`triage-summary-unverified: ${repaired.problems.join(' ')}`);
 ```
 
 Use `iterateOn` (or `semanticRepair` / `fixedPoint`) when each step depends on the previous state. Independent items are
@@ -394,7 +395,10 @@ export function notesProblems(notes: Notes, changes: Change[]): string[] {
 
 The result is `{ ok, value, problems, attempts, history }`. A fix that returns a value seen before ends the repair, and
 after `attempts` fixes `ok` is false and `value` is the value with the fewest problems, so the program decides what to
-do with it.
+do with it. Check `ok` before treating that value as accepted output. A diagnostic API may return the failed draft
+with its problems; its caller must stop dependent work or explicitly handle that failure before reporting success.
+An `*-unverified` error means the exact check still failed: inspect the reported problems and repair the source or
+inputs before retrying. Do not remove the check to make the operation succeed.
 
 `fixedPoint(step, initial)` applies a step to its own output until a revision no longer changes what the value says.
 The shipped `settled` judgment (`readout: decision`) makes that call after each step, so the loop needs no step bound;
@@ -460,7 +464,10 @@ decides whether a change is good is code or a service the reducer cannot edit.
 `proposeAndVerify(folder, reducer, { verify, attempts, args })` is a transaction with a verifier and a repair loop:
 the reducer writes a proposal on a private copy, `verify` (an exact check the reducer cannot edit) lists its
 problems, and a failed proposal is proposed again from its own draft with the problems as the reducer's last
-argument. Only a proposal with no problems is accepted.
+argument. Only a proposal with no problems is accepted. Check `accepted` before continuing to a dependent publication step.
+For a sequence of staged changes, save the folder only after every required stage passes; preserve the diagnostic
+report and return a failed status otherwise. Likewise, resolve `semanticMerge(...).unresolved` and require
+`branchAndSelect(...).chosen !== null` before treating those operations as successful.
 
 <!-- from: examples/release/publish.ts -->
 ```ts
@@ -482,7 +489,10 @@ export async function publish(folder: Folder, version: string, notes: Notes, bre
 
 `branchAndSelect(folder, branches, { verify, goal })` runs several reducers, each on its own copy, drops the ones
 `verify` rejects, and accepts one of the rest: the one your `select(candidates)` returns, or with a `goal` the winner
-of pairwise `beats` decisions over each branch's result and changed files, or else the first.
+of pairwise `beats` decisions over each branch's result and changed files, or else the first. Pass the actual finite
+NatLang callable to scored callbacks such as `beats`, `semanticMatch`'s `match`, and `semanticPartition`'s classifier;
+use `.on`, `.in`, or `.partial` to bind it. A JavaScript forwarding wrapper does not retain its decision identity.
+Project input data before calling a scored combinator when the judgment needs a different view.
 
 <!-- from: examples/release/publish.ts -->
 ```ts

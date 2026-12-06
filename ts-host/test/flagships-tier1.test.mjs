@@ -262,15 +262,16 @@ test('A1 pr-shepherd: crisp lockfile skip, Untrusted fencing, ensures quote reje
   );
 
   const teacherCalls = [];
-  const teacher = async req => {
-    teacherCalls.push(requestText(req));
-    return { text: '"block"', calls: [] };
+  const teacher = async () => { throw new Error('merge escalation must use the configured decision scorer'); };
+  teacher.decide = async request => {
+    teacherCalls.push(requestText(request));
+    return scores(request.options.map(option => JSON.parse(option) === 'block' ? 0.98 : 0.01));
   };
 
   const docWorkspace = Folder.fromFiles({ 'docs/SECURITY.md': '# Security Notes\n' }, 'write');
   const calls = openTempCalls('natlang-pr-shepherd-calls-');
 
-  const report = await createNatlangRuntime({ model: local.driver, models: { teacher }, calls }).run(() =>
+  const report = await createNatlangRuntime({ model: local.driver, models: { teacher: { driver: teacher, decisionSamples: 0 } }, calls }).run(() =>
     shepherdPullRequest(hunks, rules, {
       docWorkspace,
       docTargetPath: 'docs/SECURITY.md',
@@ -317,7 +318,7 @@ test('A1 pr-shepherd: crisp lockfile skip, Untrusted fencing, ensures quote reje
 
   // 7. Verify proposeAndVerify installs NOTHING when the verifier never passes.
   const lockedWorkspace = Folder.fromFiles({ 'docs/SECURITY.md': '# Original\n' }, 'write');
-  const rejectedReport = await createNatlangRuntime({ model: local.driver, models: { teacher }, calls: openTempCalls('natlang-pr-shepherd-reject-') }).run(() =>
+  const rejectedReport = await createNatlangRuntime({ model: local.driver, models: { teacher: { driver: teacher, decisionSamples: 0 } }, calls: openTempCalls('natlang-pr-shepherd-reject-') }).run(() =>
     shepherdPullRequest(hunks.slice(3, 5), rules, {
       docWorkspace: lockedWorkspace,
       docTargetPath: 'docs/SECURITY.md',
