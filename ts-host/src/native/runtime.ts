@@ -348,8 +348,8 @@ settled test give maxSteps.
   const { value } = await fixedPoint(tighten, draft);`,
   semanticMerge: `semanticMerge(base, ours, theirs, { check? }): merge two edits of base key by key; conflicting edits are judged
 by intent and combined when compatible. Returns { value, merged, unresolved }.`,
-  escalate: `escalate(fn, { to, floor?, risk?, policy? }): fn's decision, sent to the stronger model to when its confidence is below
-floor (or a risky label's probability passes risk[label]). Returns a function; its result is a decision record.
+  escalate: `escalate(fn, { to, floor?, risk?, policy? }): fn's decision, sent to the stronger model named by \`to\` when its confidence is below
+floor (or a risky label's probability passes risk[label], e.g. { approve: 0.25 }). Returns a function; its result is a decision record.
   const verdict = await escalate(classify, { to: 'teacher', floor: 0.8 })(item);
   // verdict.value, verdict.confidence, verdict.escalated`,
   withContext: `withContext(fn, entries): fn bound to its own context with these data entries added (fn.in(...)); not awaited.

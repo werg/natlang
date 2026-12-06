@@ -2536,7 +2536,7 @@ export class NativeToolAgent {
     if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
     const system = this.options.decisionSystemPrompt?.() ?? DECISION_SYSTEM_PROMPT;
     const typeText = formatTypeScript(lam.type.returns);
-    const question = `Reply with ONLY one valid JSON value matching the declared return type:\n${typeText}\nDo not wrap in markdown fences or add commentary.`;
+    const question = `Reply with one raw JSON value matching the declared return type:\n${typeText}`;
     const rawMessages: Record<string, unknown>[] = [{ role: 'system', content: system }, ...opening.slice(1), { role: 'user', content: question }];
     const encodeOpts = {
       requirePayloads: true,
