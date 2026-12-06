@@ -26,6 +26,23 @@ Do not resample the old series, extend its servers, replace failed cells or pres
 the original measurement. All further model work is stopped at this session boundary; future execution needs a
 fresh declared protocol, source/model pin, data boundary and admitted resource envelope.
 
+### December 6 CPU development checkpoint
+
+The [CPU System One qualification](../docs/benchmarks/systemone-cpu-dev-20261206/README.md) completed 48/48
+cells on 12 newly authored, balanced synthetic short decisions. Both matched flat and typed workflows
+classified 12/12 correctly (4/4 each class); two flat order/encoding variants also did. All 48 quality
+requests were real, zero-output-token forwards, totaling 12,472 reported prompt tokens. One separate health
+call succeeded. The pinned Q4_K_M service loaded in 2.07 seconds after download/checksum, used 2.20 GiB
+peak RSS (2.47 GiB observed whole-unit peak), and stopped normally. The typed envelope used 6,481 versus
+2,017 prompt tokens and median 3.385 versus 0.923 seconds for matched flat scoring. No exact-task lift,
+independent accuracy or calibration claim follows from these easy cases. No prior data or services were
+reused. The source and raw synthetic receipts are published; 20 focused scorer/runtime tests passed.
+
+The next CPU-specific work is to test a complete but smaller finite-only prompt envelope on newly frozen
+harder development cases, including incorrect high-score decisions, while retaining the current generic
+envelope as a matched control. Preserve the full inputs, real scorer contract and old results. Qualify
+external data separately before setting any calibration threshold.
+
 The next decisive work is:
 
 1. **Qualify a dedicated CPU decision model.** Exercise the existing d1/System One integration on a pinned CPU

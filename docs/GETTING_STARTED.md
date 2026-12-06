@@ -49,7 +49,9 @@ the service's actual model.
 [LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) is a practical starting candidate with published CPU
 support. Its card requires upstream llama.cpp **b11960 / v0.8.0 or newer**. Q4_K_M weights are about 1.1 GB and Q8_0
 about 1.85 GB; runtime memory also includes model state, working buffers and context. NatLang has not established
-your machine's latency, memory requirement or task accuracy.
+your machine's latency, memory requirement or task accuracy. A [measured CPU qualification](benchmarks/systemone-cpu-dev-20261206/README.md)
+used Q4_K_M and four CPU threads: both typed and flat scoring worked on 12 short synthetic decisions;
+the typed path used more prompt tokens and time. This is not a workload-wide accuracy or calibration result.
 
 Install a compatible [upstream llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) or follow its
 [build instructions](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md), then start a text-only CPU

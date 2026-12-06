@@ -1,0 +1,31 @@
+{
+  "schema": "natlang.systemone-development/1",
+  "source": "09a38735360def85d1ddf3069176dc4610db8431",
+  "dirty": "",
+  "cases_sha256": "0102748b723070c0ed58ddf82771737c727fafa545308f0b136620a5b71ab7cd",
+  "runner_sha256": "0f0217648b1d9835ac8011756a250e8ecbb074ebbb7a328f57723e5995524a2c",
+  "orchestrator_sha256": "6c93d63fd656ffd1b80b3104a4e5a8afd102c4daade002e05be16d69720171bf",
+  "engine": "llama.cpp b11960 8642541b255bfb5dc39cd351a178be09013a55d6",
+  "engine_asset_sha256": "0065ecfbffe8a790bb0d28059a3320cdc8f723b7f3f248cdc8bfc04790927715",
+  "model": "LiquidAI/d1-2B-GGUF",
+  "model_revision": "4a181094d1b6addfaa3a0956f78e7ab2aa406a0c",
+  "weights_sha256": "adca5789ad30ae6027e8e936749bb9f19673097492ab26fa1c5b69643ca50b4b",
+  "context": 8192,
+  "batch": 8192,
+  "ubatch": 8192,
+  "threads": 4,
+  "parallel": 1,
+  "gpu_layers": 0,
+  "memory_gib": 6,
+  "deadline_s": 600,
+  "quality_requests": 48,
+  "health_requests": 1,
+  "cases": 12,
+  "arms": [
+    "flat",
+    "natlang",
+    "flat-reversed",
+    "flat-unquoted"
+  ],
+  "boundary": "new synthetic balanced development diagnostics authored before dispatch; no historical NDA or confirmation inputs; not independent quality benchmark"
+}

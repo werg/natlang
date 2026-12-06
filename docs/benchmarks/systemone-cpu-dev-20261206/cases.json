@@ -1,0 +1,14 @@
+[
+{"id":"a01","text":"The library opens on Saturdays from 10 AM until noon.","hypothesis":"The library opens on Saturday.","gold":"entailed"},
+{"id":"a02","text":"A refund is available only within 14 days of purchase.","hypothesis":"A refund is available 30 days after purchase.","gold":"contradicted"},
+{"id":"a03","text":"The package contains a red notebook and two pens.","hypothesis":"The notebook has recycled paper.","gold":"not_mentioned"},
+{"id":"a04","text":"Invoices above 500 dollars require the approval of two managers.","hypothesis":"A 700 dollar invoice requires two manager approvals.","gold":"entailed"},
+{"id":"a05","text":"No deliveries are accepted on Mondays, including holidays.","hypothesis":"Deliveries are accepted on Monday holidays.","gold":"contradicted"},
+{"id":"a06","text":"Customers may cancel subscriptions online.","hypothesis":"Subscriptions can be paid by bank transfer.","gold":"not_mentioned"},
+{"id":"a07","text":"The workshop fee covers lunch but not travel.","hypothesis":"Lunch is included in the workshop fee.","gold":"entailed"},
+{"id":"a08","text":"The storage room must remain locked whenever nobody is inside.","hypothesis":"An empty storage room may be left unlocked.","gold":"contradicted"},
+{"id":"a09","text":"The ferry leaves the northern pier at 8 AM.","hypothesis":"The ferry has wheelchair-accessible seats.","gold":"not_mentioned"},
+{"id":"a10","text":"Members receive free replacement cards if their original card is damaged.","hypothesis":"A member with a damaged card can get a replacement without charge.","gold":"entailed"},
+{"id":"a11","text":"The policy explicitly prohibits sharing customer records with contractors.","hypothesis":"The policy permits sharing customer records with contractors.","gold":"contradicted"},
+{"id":"a12","text":"The meeting minutes are sent to all attendees by email.","hypothesis":"The meeting lasted more than one hour.","gold":"not_mentioned"}
+]

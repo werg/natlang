@@ -1,0 +1,159 @@
+{
+  "schema": "natlang.systemone-development-summary/1",
+  "manifest_sha256": "238519eefbd32a165e5fe715beec0fbfbde0761a6209af1bf3d6640852cb1432",
+  "cells_sha256": "5fda0a470e12ac370a671a89d70adf816c504aae0c14e91b2e1334a4b7f838c2",
+  "cases": 12,
+  "selected_cells": 48,
+  "quality_requests": 48,
+  "quality_prompt_tokens": 12472,
+  "quality_generated_tokens": 0,
+  "health_requests": 1,
+  "health_prompt_tokens": 38,
+  "health_score_seconds": 0.3076308290474117,
+  "ready_seconds": 2.065693591721356,
+  "server_peak_rss_kib": 2310112,
+  "unit_peak_observed_bytes": 2653532160,
+  "metrics": {
+    "flat": {
+      "valid": 12,
+      "correct": 12,
+      "confusion": {
+        "entailed": {
+          "entailed": 4,
+          "contradicted": 0,
+          "not_mentioned": 0
+        },
+        "contradicted": {
+          "entailed": 0,
+          "contradicted": 4,
+          "not_mentioned": 0
+        },
+        "not_mentioned": {
+          "entailed": 0,
+          "contradicted": 0,
+          "not_mentioned": 4
+        }
+      },
+      "requests": 12,
+      "prompt_tokens": 2017,
+      "generated_tokens": 0,
+      "median_score_ms": 922.6914670000028,
+      "min_score_ms": 858.7612420000005,
+      "max_score_ms": 971.5477339999998,
+      "mean_top_probability": 0.9770390816250928,
+      "min_top_probability": 0.8533097962406516,
+      "mean_nll": 0.024035040903001292,
+      "mean_multiclass_brier": 0.003724866620116258
+    },
+    "natlang": {
+      "valid": 12,
+      "correct": 12,
+      "confusion": {
+        "entailed": {
+          "entailed": 4,
+          "contradicted": 0,
+          "not_mentioned": 0
+        },
+        "contradicted": {
+          "entailed": 0,
+          "contradicted": 4,
+          "not_mentioned": 0
+        },
+        "not_mentioned": {
+          "entailed": 0,
+          "contradicted": 0,
+          "not_mentioned": 4
+        }
+      },
+      "requests": 12,
+      "prompt_tokens": 6481,
+      "generated_tokens": 0,
+      "median_score_ms": 3384.5808064999965,
+      "min_score_ms": 3236.566960999997,
+      "max_score_ms": 3548.5339060000006,
+      "mean_top_probability": 0.9250180579895559,
+      "min_top_probability": 0.7258632863463197,
+      "mean_nll": 0.08159889975851871,
+      "mean_multiclass_brier": 0.021348612700832527
+    },
+    "flat-reversed": {
+      "valid": 12,
+      "correct": 12,
+      "confusion": {
+        "entailed": {
+          "entailed": 4,
+          "contradicted": 0,
+          "not_mentioned": 0
+        },
+        "contradicted": {
+          "entailed": 0,
+          "contradicted": 4,
+          "not_mentioned": 0
+        },
+        "not_mentioned": {
+          "entailed": 0,
+          "contradicted": 0,
+          "not_mentioned": 4
+        }
+      },
+      "requests": 12,
+      "prompt_tokens": 2017,
+      "generated_tokens": 0,
+      "median_score_ms": 897.7924684999994,
+      "min_score_ms": 798.4744510000019,
+      "max_score_ms": 1064.822565999999,
+      "mean_top_probability": 0.9793775994980989,
+      "min_top_probability": 0.8725541260463666,
+      "mean_nll": 0.021428723610638405,
+      "mean_multiclass_brier": 0.0027756311811898485
+    },
+    "flat-unquoted": {
+      "valid": 12,
+      "correct": 12,
+      "confusion": {
+        "entailed": {
+          "entailed": 4,
+          "contradicted": 0,
+          "not_mentioned": 0
+        },
+        "contradicted": {
+          "entailed": 0,
+          "contradicted": 4,
+          "not_mentioned": 0
+        },
+        "not_mentioned": {
+          "entailed": 0,
+          "contradicted": 0,
+          "not_mentioned": 4
+        }
+      },
+      "requests": 12,
+      "prompt_tokens": 1957,
+      "generated_tokens": 0,
+      "median_score_ms": 890.9597909999975,
+      "min_score_ms": 811.8312320000041,
+      "max_score_ms": 1248.3299389999993,
+      "mean_top_probability": 0.9728254383680164,
+      "min_top_probability": 0.8701202452053675,
+      "mean_nll": 0.028125697439529918,
+      "mean_multiclass_brier": 0.003291731715803929
+    }
+  },
+  "paired_diagnostics": {
+    "natlang": {
+      "mean_gold_probability_delta": -0.05202102363553688,
+      "max_abs_gold_probability_delta": 0.15431428749575016,
+      "changed_predictions": 0
+    },
+    "flat-reversed": {
+      "mean_gold_probability_delta": 0.0023385178730060963,
+      "max_abs_gold_probability_delta": 0.019244329805715,
+      "changed_predictions": 0
+    },
+    "flat-unquoted": {
+      "mean_gold_probability_delta": -0.0042136432570763676,
+      "max_abs_gold_probability_delta": 0.01681044896471584,
+      "changed_predictions": 0
+    }
+  }
+}
