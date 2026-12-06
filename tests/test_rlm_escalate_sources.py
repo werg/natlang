@@ -30,6 +30,7 @@ from scripts.rl_tasks.common import jsonl_write, text_digest  # noqa: E402
 from scripts.rl_tasks.sources import browsecomp_rl, escalate_rl, oolong_rl  # noqa: E402
 
 POOLS_ROOT = common_paths.resolve('data_nvme', 'rl-tasks-new-20261206')
+POOLS_V2_ROOT = common_paths.resolve('data_nvme', 'rl-tasks-new-20261206-v2')
 
 
 # ------------------------------------------------------------------ test helpers & fixtures
@@ -133,14 +134,22 @@ def _fixture_deep_research_records() -> tuple[list[dict[str, Any]], list[dict[st
     for i, ans in enumerate(answers):
         q = f'Which institution or brand matches multi-hop criteria A, B, and C for query {i}?'
         docs = [
-            {'doc_id': 'doc_1', 'title': f'Primary Source {i}', 'url': f'https://example.org/g{i}',
-             'text': f'Verified report establishing that {ans} satisfied criteria A, B, and C in 2022.'},
-            {'doc_id': 'doc_2', 'title': f'Bridge Document {i}', 'url': f'https://example.org/e{i}',
-             'text': f'Archival record linking the 2002 symposium to the institution in question {i}.'},
-            {'doc_id': 'doc_3', 'title': f'Hard Distractor A {i}', 'url': f'https://example.org/n1{i}',
-             'text': 'Unrelated university commencement report from 2025 with similar keywords.'},
-            {'doc_id': 'doc_4', 'title': f'Hard Distractor B {i}', 'url': f'https://example.org/n2{i}',
-             'text': 'Another distractor document discussing municipal trade archives.'},
+            {'doc_id': 'doc_1', 'title': f'Primary Source {i}', 'url': f'https://example.org/g1-{i}',
+             'text': f'Verified report establishing that {ans} satisfied criteria A and B in 2022.', 'role': 'gold'},
+            {'doc_id': 'doc_2', 'title': f'Secondary Gold {i}', 'url': f'https://example.org/g2-{i}',
+             'text': f'Corroborating archive confirming {ans} also met criterion C in 2023.', 'role': 'gold'},
+            {'doc_id': 'doc_3', 'title': f'Bridge Document {i}', 'url': f'https://example.org/e1-{i}',
+             'text': f'Archival record linking the 2002 symposium to the institution in question {i}.', 'role': 'evidence'},
+            {'doc_id': 'doc_4', 'title': f'Bridge Document B {i}', 'url': f'https://example.org/e2-{i}',
+             'text': f'Supplementary timeline note referencing the 2002 symposium for query {i}.', 'role': 'evidence'},
+            {'doc_id': 'doc_5', 'title': f'Hard Distractor A {i}', 'url': f'https://example.org/n1-{i}',
+             'text': 'Unrelated university commencement report from 2025 with similar keywords.', 'role': 'distractor'},
+            {'doc_id': 'doc_6', 'title': f'Hard Distractor B {i}', 'url': f'https://example.org/n2-{i}',
+             'text': 'Another distractor document discussing municipal trade archives.', 'role': 'distractor'},
+            {'doc_id': 'doc_7', 'title': f'Hard Distractor C {i}', 'url': f'https://example.org/n3-{i}',
+             'text': 'Third distractor document summarizing coastal transport timetables.', 'role': 'distractor'},
+            {'doc_id': 'doc_8', 'title': f'Hard Distractor D {i}', 'url': f'https://example.org/n4-{i}',
+             'text': 'Fourth distractor document covering regional forestry registries.', 'role': 'distractor'},
         ]
         unit = f'browsecomp-plus:fix-{i}'
         bc_recs.append({
@@ -153,9 +162,9 @@ def _fixture_deep_research_records() -> tuple[list[dict[str, Any]], list[dict[st
             'answer': ans,
             'options': None,
             'docs': docs,
-            'n_gold': 1,
-            'n_evidence': 1,
-            'n_distractor': 2,
+            'n_gold': 2,
+            'n_evidence': 2,
+            'n_distractor': 4,
             'domain': 'deep_research',
             'sub_domain': 'browsecomp_plus',
             'difficulty': 'hard',
@@ -224,12 +233,24 @@ def test_oolong_answer_parser_and_three_shapes():
     for case in built:
         _assert_grpo_schema(case)
         sh = case['curriculum']['shape']
+        meta = case['curriculum']['external'][oolong_rl.SOURCE]
+        chunk_count = meta['chunk_count']
+        assert len(case['semantics']['inputs']['chunk_ids']) == chunk_count
         if sh == 'oolong_neuralese_fanin':
+            assert 3 <= chunk_count <= 4
             assert case['semantics']['service_scopes'] == {'dataset_store': ['solve_oolong_fanin/inspect_chunk.nl']}
-            assert 'Neuralese<ChunkSummary>' in case['semantics']['files']['solve_oolong_fanin/inspect_chunk.nl']
+            inspect_nl = case['semantics']['files']['solve_oolong_fanin/inspect_chunk.nl']
+            synth_nl = case['semantics']['files']['solve_oolong_fanin/synthesize_answer.nl']
+            assert 'returns: "Neuralese<string>"' in inspect_nl
+            assert 'console.log' in inspect_nl and 'return_result' in inspect_nl
+            assert 'Neuralese<string>[]' in synth_nl
         elif sh == 'oolong_chunk_json':
+            assert 3 <= chunk_count <= 5
+            assert 'Promise.all(chunk_ids.map' in case['semantics']['files']['solve_oolong_json.nl']
             assert 'readout: json' in case['semantics']['files']['solve_oolong_json/extract_chunk_counts.nl']
         elif sh == 'oolong_chunk_decision':
+            assert 3 <= chunk_count <= 5
+            assert 'Promise.all(chunk_ids.map' in case['semantics']['files']['solve_oolong_decision.nl']
             assert 'readout: decision' in case['semantics']['files']['solve_oolong_decision/classify_item.nl']
 
 
@@ -254,10 +275,27 @@ def test_browsecomp_decrypt_and_both_shapes():
     for case in built:
         _assert_grpo_schema(case)
         meta = case['curriculum']['external'][browsecomp_rl.SOURCE]
+        doc_count = meta['doc_count']
+        assert len(case['semantics']['inputs']['doc_ids']) == doc_count
+        service_src = case['semantics']['services']['research_corpus']
+        assert '"role":' not in service_src
+        if meta['dataset'] == 'browsecomp_plus':
+            # Both gold docs must ALWAYS be retained when capping to 4 (neuralese) or 6 (json)!
+            assert meta['n_gold'] == 2
+            assert str(case['semantics']['expected']) in service_src
         if meta['shape'] == 'deep_research_neuralese':
+            if meta['dataset'] == 'browsecomp_plus':
+                assert doc_count == 4
+            else:
+                assert 4 <= doc_count <= 5
             assert case['semantics']['service_scopes'] == {'research_corpus': ['research_fanin/inspect_doc.nl']}
-            assert 'Neuralese<DocEvidence>' in case['semantics']['files']['research_fanin/inspect_doc.nl']
+            inspect_nl = case['semantics']['files']['research_fanin/inspect_doc.nl']
+            synth_nl = case['semantics']['files']['research_fanin/synthesize_answer.nl']
+            assert 'returns: "Neuralese<string>"' in inspect_nl
+            assert 'return_result' in inspect_nl
+            assert 'Neuralese<string>[]' in synth_nl
         else:
+            assert 4 <= doc_count <= 6
             assert 'readout: json' in case['semantics']['files']['research_and_answer/extract_evidence.nl']
             assert 'research_corpus' in case['semantics']['services']
 
@@ -455,6 +493,68 @@ def test_materialized_pools_verified_and_held_disjoint(subdir: str, min_train: i
         assert len(held_eval.exclusion_ids(manifest_path, all_rows)) == 0
 
     # Check official verify.mjs and structure_smoke.mjs receipts.
+    v_sum = json.loads((pool_dir / 'verified' / 'verification.json').read_text(encoding='utf-8'))['summary']
+    assert v_sum['kept'] == len(all_rows)
+    assert v_sum['reference_ok'] == len(all_rows)
+    assert v_sum['wrong_accepted'] == 0
+    assert v_sum['wrong_errors'] == 0
+
+    smoke_sum = json.loads((pool_dir / 'smoke.json').read_text(encoding='utf-8'))['summary']
+    assert smoke_sum['accepted'] == smoke_sum['runs'] and smoke_sum['runs'] > 0
+    assert smoke_sum['failed'] == []
+
+
+@pytest.mark.parametrize(
+    'subdir,min_train,min_dev',
+    [
+        ('oolong', 400, 50),
+        ('deep-research', 400, 50),
+    ],
+)
+def test_materialized_v2_pools_verified_and_fixes_enforced(subdir: str, min_train: int, min_dev: int):
+    pool_dir = POOLS_V2_ROOT / subdir
+    if not pool_dir.exists():
+        pytest.skip(f'Materialized v2 pool {pool_dir} not found')
+
+    train_rows = [json.loads(ln) for ln in (pool_dir / 'train.jsonl').read_text(encoding='utf-8').splitlines() if ln.strip()]
+    dev_rows = [json.loads(ln) for ln in (pool_dir / 'dev.jsonl').read_text(encoding='utf-8').splitlines() if ln.strip()]
+    assert len(train_rows) >= min_train
+    assert len(dev_rows) >= min_dev
+
+    train_ids = {r['id'] for r in train_rows}
+    dev_ids = {r['id'] for r in dev_rows}
+    assert not (train_ids & dev_ids)
+
+    train_groups = {r['curriculum']['split_group'] for r in train_rows} | {g for r in train_rows for g in r['source_groups']}
+    dev_groups = {r['curriculum']['split_group'] for r in dev_rows} | {g for r in dev_rows for g in r['source_groups']}
+    assert not (train_groups & dev_groups)
+
+    all_rows = train_rows + dev_rows
+    assert len(held_eval.training_exclusion_ids(all_rows)) == 0
+    for _, manifest_path in held_eval.held_manifests():
+        assert len(held_eval.exclusion_ids(manifest_path, all_rows)) == 0
+
+    for r in all_rows:
+        if subdir == 'oolong':
+            meta = r['curriculum']['external'][oolong_rl.SOURCE]
+            if meta['shape'] == 'oolong_neuralese_fanin':
+                assert 3 <= meta['chunk_count'] <= 4
+                assert r['semantics']['service_scopes'] == {'dataset_store': ['solve_oolong_fanin/inspect_chunk.nl']}
+                assert 'returns: "Neuralese<string>"' in r['semantics']['files']['solve_oolong_fanin/inspect_chunk.nl']
+            else:
+                assert 3 <= meta['chunk_count'] <= 5
+        else:
+            meta = r['curriculum']['external'][browsecomp_rl.SOURCE]
+            if meta['shape'] == 'deep_research_neuralese':
+                if meta['dataset'] == 'browsecomp_plus':
+                    assert meta['doc_count'] <= 4 and meta['n_gold'] >= 1
+                else:
+                    assert 4 <= meta['doc_count'] <= 5
+                assert r['semantics']['service_scopes'] == {'research_corpus': ['research_fanin/inspect_doc.nl']}
+                assert 'returns: "Neuralese<string>"' in r['semantics']['files']['research_fanin/inspect_doc.nl']
+            else:
+                assert 4 <= meta['doc_count'] <= 6
+
     v_sum = json.loads((pool_dir / 'verified' / 'verification.json').read_text(encoding='utf-8'))['summary']
     assert v_sum['kept'] == len(all_rows)
     assert v_sum['reference_ok'] == len(all_rows)

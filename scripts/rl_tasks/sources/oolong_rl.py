@@ -24,10 +24,11 @@ Three complementary NatLang RLM program shapes:
 3. `oolong_neuralese_fanin`:
    - Enforces runtime parent blindness via `semantics.service_scopes`: ONLY `inspect_chunk.nl`
      may read `dataset_store`.
-   - Each child reads one chunk and emits a strict compressed handle `Neuralese<ChunkSummary>`
-     (`{ chunk_id: string; record_count: number }` — zero label counts leaked in visible JSON).
-   - Blind parent fans in `Neuralese<ChunkSummary>[]` into `synthesize_answer.nl` (`readout: decision`
-     for finite labels/comparisons, typed synthesis for numeric/user/date answers).
+   - Partitions records into 3-4 chunks; each child reads and prints its assigned chunk in Turn 1
+     and returns an opaque `Neuralese<string>` semantic digest of per-chunk label/user/date counts
+     and key evidence in Turn 2 (2 turns per chunk -> ~11 model calls total).
+   - Blind parent fans in `Neuralese<string>[]` directly into `synthesize_answer.nl`
+     (`readout: decision` for finite labels/comparisons, typed synthesis for numeric/user/date answers).
 """
 from __future__ import annotations
 
@@ -167,9 +168,10 @@ COMPARISON_FORMS: dict[str, tuple[str, ...]] = {
 
 MIN_CONTEXT_CHARS = 2000
 MAX_CONTEXT_CHARS = 26000
-MIN_CHUNKS = 4
-MAX_CHUNKS = 6
-CHUNK_SUMMARY_T = '{ chunk_id: string; record_count: number }'
+MIN_CHUNKS = 3
+MAX_CHUNKS = 5
+FANIN_MIN_CHUNKS = 3
+FANIN_MAX_CHUNKS = 4
 CHUNK_COUNTS_T = '{ chunk_id: string; counts: Record<string, number> }'
 
 DATASET_STORE_SERVICE_TEMPLATE = r'''const WINDOW_ID: string = __WINDOW_ID__;
@@ -339,14 +341,14 @@ def partition_records_into_chunks(
     min_chunks: int = MIN_CHUNKS,
     max_chunks: int = MAX_CHUNKS,
 ) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Partition structured records evenly into 4-6 contiguous chunks."""
+    """Partition structured records evenly into `min_chunks..max_chunks` contiguous chunks."""
     n = len(records)
     if n < min_chunks:
         raise ValueError(f'too few records ({n}) to form {min_chunks} chunks')
     if n >= 60:
         k = max_chunks
     elif n >= 25:
-        k = 5
+        k = min(max_chunks, max(min_chunks, 4))
     else:
         k = min_chunks
     k = max(min_chunks, min(max_chunks, min(k, n)))
@@ -679,7 +681,18 @@ def make_oolong_case(
     if shape not in SHAPES:
         raise ValueError(f'unknown shape {shape!r}; expected one of {SHAPES}')
 
-    chunks = partition_records_into_chunks(record['records'])
+    if shape == 'oolong_neuralese_fanin':
+        chunks = partition_records_into_chunks(
+            record['records'],
+            min_chunks=FANIN_MIN_CHUNKS,
+            max_chunks=FANIN_MAX_CHUNKS,
+        )
+    else:
+        chunks = partition_records_into_chunks(
+            record['records'],
+            min_chunks=MIN_CHUNKS,
+            max_chunks=MAX_CHUNKS,
+        )
     chunk_ids = [cid for cid, _ in chunks]
     service_src = _build_dataset_store_service(record['context_window_id'], record['header'], chunks)
     returns_t, oracle, wrong, aliases = _answer_contract(record)
@@ -701,7 +714,7 @@ def make_oolong_case(
         'labels': 'string[]',
     }
     extra_semantics: dict[str, Any] = {
-        'episode_model_calls': max(32, 3 * (len(chunks) + 4)),
+        'episode_model_calls': 40,
     }
 
     if shape == 'oolong_chunk_decision':
@@ -712,13 +725,16 @@ def make_oolong_case(
             body=(
                 'You are answering an exact long-context aggregation question over structured records stored in '
                 'the `dataset_store` service (`header()`, `list_chunks()`, `read_chunk(chunk_id)`).\n\n'
-                '1. Use `eval` to read the dataset header and iterate over every chunk in `chunk_ids` via '
-                '`await dataset_store.read_chunk(cid)`.\n'
-                '2. Filter records in TypeScript when `question` restricts by user ID, date, or month; for '
+                'Complete the full pipeline in ONE `eval` call:\n'
+                '1. Load all chunks in parallel with '
+                '`const allRecs = (await Promise.all(chunk_ids.map(cid => dataset_store.read_chunk(cid)))).flat();` '
+                '(and call `await dataset_store.header()` if you need the taxonomy note).\n'
+                '2. Filter `allRecs` in TypeScript when `question` restricts by user ID, date, or month; for '
                 'purely structural counts (dates/users), compute directly in TypeScript.\n'
-                '3. When semantic labels are required, call `await classify_item(rec.text)` on the '
-                'relevant records and aggregate the exact counts, argmax/argmin, or pairwise comparison in code.\n'
-                '4. Do NOT guess or estimate from a sample; return the exact value matching the declared return type.'
+                '3. When semantic labels are required, classify the relevant records in parallel via '
+                '`await Promise.all(targetRecs.map(r => classify_item(r.text)))` and aggregate the exact counts, '
+                'argmax/argmin, or pairwise comparison in TypeScript.\n'
+                '4. Return the exact value matching the declared return type.'
             ),
         )
         child_classify = _nl_file_with_header(
@@ -729,8 +745,8 @@ def make_oolong_case(
         )
         extra_files = {f'{root_name}/classify_item.nl': child_classify}
         smoke_root_code = (
-            'const firstChunk = await dataset_store.read_chunk(chunk_ids[0]);\n'
-            'if (firstChunk.length > 0) { await classify_item(firstChunk[0].text); }\n'
+            'const allRecs = (await Promise.all(chunk_ids.map(cid => dataset_store.read_chunk(cid)))).flat();\n'
+            'if (allRecs.length > 0) { await classify_item(allRecs[0].text); }\n'
             f'return {json.dumps(expected)};'
         )
         smoke_spec = {
@@ -759,12 +775,13 @@ def make_oolong_case(
             body=(
                 'You are answering an exact long-context aggregation question over structured records stored in '
                 'the `dataset_store` service (`header()`, `list_chunks()`, `read_chunk(chunk_id)`).\n\n'
-                '1. Use `eval` to inspect chunks from `dataset_store.read_chunk(cid)` and apply any exact '
-                'user or date filter requested by `question`.\n'
-                '2. For semantic classification across chunks, pass each chunk\'s filtered records to '
-                '`await extract_chunk_counts(cid, JSON.stringify(records), labels)` (a `readout: json` helper '
-                'returning `{ chunk_id, counts }`).\n'
-                '3. Sum per-chunk counts in TypeScript and compute the exact final count, label, or comparison.'
+                'Complete the full pipeline in ONE `eval` call:\n'
+                '1. Load and tally all chunks in parallel with '
+                '`Promise.all(chunk_ids.map(async cid => { const recs = await dataset_store.read_chunk(cid); '
+                '/* apply any user/date filter */ return await extract_chunk_counts(cid, JSON.stringify(filtered), labels); }))`.\n'
+                '2. For purely structural questions (user/date counts without semantic labels), load all chunks '
+                'in parallel via `Promise.all(chunk_ids.map(cid => dataset_store.read_chunk(cid)))` and compute directly in TypeScript.\n'
+                '3. Sum per-chunk counts in TypeScript and return the exact final count, label, or comparison.'
             ),
         )
         child_json = _nl_file_with_header(
@@ -808,7 +825,7 @@ def make_oolong_case(
         level = 2 if record['context_chars'] <= 12000 else 3
 
     else:
-        # shape == 'oolong_neuralese_fanin' (strict blind-parent Neuralese compressed state)
+        # shape == 'oolong_neuralese_fanin' (strict blind-parent Neuralese<string> semantic digest fan-in)
         root_name = 'solve_oolong_fanin'
         extra_semantics['service_scopes'] = {
             'dataset_store': [f'{root_name}/inspect_chunk.nl'],
@@ -819,24 +836,30 @@ def make_oolong_case(
             body=(
                 'You are the blind orchestrator for an exact long-context aggregation question. '
                 'You CANNOT read `dataset_store` directly.\n\n'
+                'Complete orchestration in ONE `eval` call:\n'
                 '1. Fan out `inspect_chunk(question, chunk_id, labels)` across every `chunk_id` in `chunk_ids` '
-                'in parallel via `Promise.all`.\n'
-                '2. Each child returns an opaque `Neuralese<ChunkSummary>` handle carrying compressed chunk '
-                'evidence (visible JSON contains only `{ chunk_id, record_count }`).\n'
-                '3. Pass `question`, `labels`, and the full array of `Neuralese<ChunkSummary>` handles into '
-                '`synthesize_answer(question, labels, chunk_summaries)` and return its exact answer.'
+                'in parallel via `const summaries = await Promise.all(chunk_ids.map(cid => inspect_chunk(question, cid, labels)));`.\n'
+                '2. Each child returns an opaque `Neuralese<string>` semantic digest carrying its chunk\'s '
+                'label, user, and date counts plus key evidence.\n'
+                '3. Pass `question`, `labels`, and `summaries` directly into '
+                '`return await synthesize_answer(question, labels, summaries);` and return its exact answer.'
             ),
         )
         child_inspect = _nl_file_with_header(
             args={'question': 'string', 'chunk_id': 'string', 'labels': 'string[]'},
-            returns='Neuralese<ChunkSummary>',
-            types={'ChunkSummary': CHUNK_SUMMARY_T},
+            returns='Neuralese<string>',
             body=(
                 f'{classify_hint}\n\n'
-                '1. Read ONLY your assigned chunk with `const recs = await dataset_store.read_chunk(chunk_id);`.\n'
-                '2. Carefully classify and tally the records relevant to `question` internally in your private '
-                'reasoning / Neuralese state.\n'
-                '3. Return ONLY `{ chunk_id, record_count: recs.length }`.'
+                'Finish in TWO turns:\n'
+                '1. Turn 1: Run one `eval` call to read your assigned chunk and print every record to stdout '
+                'so all records appear in your context:\n'
+                '   `const recs = await dataset_store.read_chunk(chunk_id); '
+                'console.log(recs.map(r => `[${r.idx}] ${r.date} | ${r.user} | ${r.text}`).join("\\n"));`\n'
+                '2. Turn 2: Read every printed record, classify each relevant record into `labels`, and call '
+                '`return_result` (`status: "success"`) with a concise structured summary string reporting:\n'
+                '   - `chunk_id` and total records inspected,\n'
+                '   - exact count for EVERY label in `labels` in this chunk (plus any user/date-filtered sub-counts asked by `question`),\n'
+                '   - exact per-user or per-date counts and key matching records needed to answer `question`.'
             ),
         )
         synth_readout = 'decision' if is_finite_answer else None
@@ -844,14 +867,14 @@ def make_oolong_case(
             args={
                 'question': 'string',
                 'labels': 'string[]',
-                'chunk_summaries': 'Neuralese<ChunkSummary>[]',
+                'chunk_summaries': 'Neuralese<string>[]',
             },
             returns=returns_t,
-            types={'ChunkSummary': CHUNK_SUMMARY_T},
             readout=synth_readout,
             body=(
-                'Synthesize the exact answer to `question` across all compressed `chunk_summaries` handles '
-                'from the isolated chunk inspectors. Return ONLY the exact value matching the declared return type.'
+                'Synthesize the exact answer to `question` across all `Neuralese<string>` chunk digests in '
+                '`chunk_summaries` from the isolated chunk inspectors. Combine their per-chunk label, user, '
+                'and date counts precisely and return ONLY the exact value matching the declared return type.'
             ),
         )
         extra_files = {
@@ -864,27 +887,31 @@ def make_oolong_case(
         )
         inspect_smoke_code = (
             'const recs = await dataset_store.read_chunk(chunk_id);\n'
-            'return { chunk_id, record_count: recs.length };'
+            'console.log(recs.map(r => `[${r.idx}] ${r.date} | ${r.user} | ${r.text}`).join("\\n"));'
         )
+        inspect_smoke_turns = [
+            ['eval', {'code': inspect_smoke_code}],
+            ['return_result', {'status': 'success', 'value': f'{chunk_ids[0]}: inspected records; label counts verified for {labels[0]}.'}],
+        ]
         smoke_spec = {
             'name': 'oolong_neuralese_fanin',
             'program': 'oolong-neuralese-fanin',
             'depth': 2,
             'producers': ['inspect_chunk'],
             'relay': True,
-            'typed_neuralese': True,
+            'typed_neuralese': False,
             'iterate': False,
             'functions': 3,
             'smoke': {
                 'root': [['eval', {'code': smoke_root_code, 'finish': True}]],
                 'children': {
-                    'inspect_chunk': {'$turns': [['eval', {'code': inspect_smoke_code, 'finish': True}]]},
+                    'inspect_chunk': {'$turns': inspect_smoke_turns},
                     'synthesize_answer': expected,
                 },
             },
         }
         framing = 'rlm-neuralese-fanin'
-        neuralese_room = 'inspect_chunk -> Neuralese<ChunkSummary>[] -> blind synthesize_answer'
+        neuralese_room = 'inspect_chunk -> Neuralese<string>[] -> blind synthesize_answer'
         level = 3
 
     case = make_case(

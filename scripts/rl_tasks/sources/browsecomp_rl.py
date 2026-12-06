@@ -20,17 +20,21 @@
 Two NatLang RLM program shapes per dataset:
 
 - `deep_research_json`:
-  * Exposes `research_corpus` (`list_docs()`, `search(query, limit?)`, `read_doc(doc_id, offset?, length?)`).
+  * Packages 4-6 crisp documents (all gold docs + evidence/distractors for BrowseComp-Plus;
+    4-6 full-coverage sections for LongBench-v2) behind `research_corpus`
+    (`list_docs()`, `search(query, limit?)`, `read_doc(doc_id, offset?, length?)`).
   * Provides `extract_evidence.nl` (`readout: json` returning `{ doc_id, relevant, facts, candidate }`)
     and (for LongBench-v2) `choose_option.nl` (`readout: decision` returning `"A" | "B" | "C" | "D"`).
   * Teaches Peek -> Search/Filter -> Focused sub-calls -> Final exact verified answer.
 
 - `deep_research_neuralese`:
   * Runtime-enforced blind parent (`semantics.service_scopes` restricts `research_corpus` to
-    `inspect_doc.nl` only; root sees only `doc_index` titles/URLs/IDs).
-  * `inspect_doc.nl` reads its assigned document and emits an opaque `Neuralese<DocEvidence>` handle
-    (`{ doc_id: string; inspected: boolean }`).
-  * Blind parent fans in `Neuralese<DocEvidence>[]` into `synthesize_answer.nl` (`readout: decision`
+    `inspect_doc.nl` only; root sees only `doc_ids`).
+  * Caps packaged corpus to 4 docs (all gold docs + evidence/hard negatives) for BrowseComp-Plus
+    and 4-5 full-coverage sections for LongBench-v2.
+  * `inspect_doc.nl` finishes in 2 turns: reads & prints its assigned document in Turn 1 and
+    returns an opaque `Neuralese<string>` concise evidence digest in Turn 2 (~11 model calls total).
+  * Blind parent fans in `Neuralese<string>[]` into `synthesize_answer.nl` (`readout: decision`
     for LongBench-v2 choices; exact string synthesis for BrowseComp-Plus).
 """
 from __future__ import annotations
@@ -82,15 +86,18 @@ DATASETS: tuple[str, ...] = ('browsecomp_plus', 'longbench_v2')
 
 LETTERS = 'ABCD'
 CHOICE_T = '"A" | "B" | "C" | "D"'
-DOC_EVIDENCE_T = '{ doc_id: string; inspected: boolean }'
 EXTRACT_EVIDENCE_T = '{ doc_id: string; relevant: boolean; facts: string[]; candidate: string }'
 QA_SPAN_ORACLE: dict[str, Any] = {'level': 'span', 'normalization': 'qa', 'threshold': 0.8}
 
 MAX_QA_ANSWER_WORDS = 7
 MAX_DOC_CHARS_BC = 4500
+BC_NEURALESE_MAX_DOCS = 4
+BC_JSON_MAX_DOCS = 6
 MAX_LB_CONTEXT_CHARS = 280000
-LB_CHUNK_MIN = 6
-LB_CHUNK_MAX = 12
+LB_NEURALESE_MIN_CHUNKS = 4
+LB_NEURALESE_MAX_CHUNKS = 5
+LB_JSON_MIN_CHUNKS = 4
+LB_JSON_MAX_CHUNKS = 6
 STOPWORDS: frozenset[str] = frozenset({'a', 'an', 'the', 'of', 'in', 'on', 'at', 'to', 'for', 'by', 'with'})
 
 RESEARCH_CORPUS_SERVICE_TEMPLATE = r'''const CASE_ID: string = __CASE_ID__;
@@ -134,7 +141,7 @@ export function search(query: string, limit = 5): { doc_id: string; title: strin
 }
 
 /** Read the text of one document by doc_id, optionally slicing by character offset and length. */
-export function read_doc(doc_id: string, offset = 0, length = 6000): { doc_id: string; title: string; url: string; text: string; total_chars: number } {
+export function read_doc(doc_id: string, offset = 0, length = 12000): { doc_id: string; title: string; url: string; text: string; total_chars: number } {
   const doc = BY_ID[doc_id];
   if (!doc) {
     throw new Error(`Unknown doc_id ${doc_id} in ${CASE_ID}`);
@@ -401,6 +408,7 @@ def load_browsecomp_plus(
                 'title': title,
                 'url': d['url'],
                 'text': trimmed,
+                'role': d['role'],
             })
 
         q_hash = text_digest(_norm_key(query))[:16]
@@ -448,12 +456,18 @@ def load_browsecomp_plus(
     return records
 
 
-def _chunk_longbench_context(context: str, title_prefix: str) -> list[dict[str, str]]:
-    """Split a long LongBench-v2 document/codebase into 6-12 clean searchable corpus sections."""
+def _chunk_longbench_context(
+    context: str,
+    title_prefix: str,
+    *,
+    min_chunks: int = LB_JSON_MIN_CHUNKS,
+    max_chunks: int = LB_JSON_MAX_CHUNKS,
+) -> list[dict[str, str]]:
+    """Split a long LongBench-v2 document/codebase into `min_chunks..max_chunks` full-coverage sections."""
     text = str(context or '').strip()
     if len(text) < 400:
         return [{'doc_id': 'doc_1', 'title': f'{title_prefix} Section 1', 'url': '', 'text': text}]
-    target_k = max(LB_CHUNK_MIN, min(LB_CHUNK_MAX, max(LB_CHUNK_MIN, len(text) // 10000)))
+    target_k = max(min_chunks, min(max_chunks, max(min_chunks, len(text) // 25000)))
     # Prefer natural multi-newline / file / document boundaries.
     paras = [p.strip() for p in re.split(r'\n{2,}', text) if p.strip()]
     if len(paras) < target_k:
@@ -703,11 +717,66 @@ def verify_zero_held_overlap(
 # ------------------------------------------------------------------ program builders
 
 def _build_corpus_service(case_id: str, docs: Sequence[Mapping[str, str]]) -> str:
+    clean_docs = [
+        {
+            'doc_id': str(d['doc_id']),
+            'title': str(d.get('title') or ''),
+            'url': str(d.get('url') or ''),
+            'text': str(d.get('text') or ''),
+        }
+        for d in docs
+    ]
     return (
         RESEARCH_CORPUS_SERVICE_TEMPLATE
         .replace('__CASE_ID__', json.dumps(case_id))
-        .replace('__DOCS__', json.dumps(list(docs), ensure_ascii=False))
+        .replace('__DOCS__', json.dumps(clean_docs, ensure_ascii=False))
     )
+
+
+def _select_browsecomp_docs(
+    docs: Sequence[Mapping[str, str]],
+    *,
+    max_docs: int,
+    case_seed: str,
+) -> tuple[list[dict[str, str]], int, int, int]:
+    """Select up to `max_docs` BrowseComp-Plus docs, ALWAYS keeping 100% of gold docs plus evidence & hard negatives."""
+    raw = [dict(d) for d in docs]
+    has_roles = any('role' in d for d in raw)
+    if len(raw) <= max_docs:
+        selected = raw
+    elif not has_roles:
+        selected = raw[:max_docs]
+    else:
+        gold = [d for d in raw if d.get('role') == 'gold']
+        evidence = [d for d in raw if d.get('role') == 'evidence']
+        distractors = [d for d in raw if d.get('role') not in ('gold', 'evidence')]
+        selected = list(gold[:max_docs])
+        rem = max_docs - len(selected)
+        if rem > 0:
+            neg_reserve = min(len(distractors), max(1, (rem + 1) // 2)) if distractors else 0
+            ev_take = min(len(evidence), rem - neg_reserve)
+            selected.extend(evidence[:ev_take])
+            rem_after_ev = max_docs - len(selected)
+            neg_take = min(len(distractors), rem_after_ev)
+            selected.extend(distractors[:neg_take])
+            if len(selected) < max_docs:
+                selected.extend(evidence[ev_take:ev_take + (max_docs - len(selected))])
+        rng = random.Random(f'bc-select|{case_seed}')
+        rng.shuffle(selected)
+
+    n_gold = sum(1 for d in selected if d.get('role') == 'gold') if has_roles else len(selected)
+    n_evidence = sum(1 for d in selected if d.get('role') == 'evidence') if has_roles else 0
+    n_distractor = sum(1 for d in selected if d.get('role') not in ('gold', 'evidence')) if has_roles else 0
+    packaged = [
+        {
+            'doc_id': f'doc_{i + 1}',
+            'title': str(d.get('title') or f'Document {i + 1}'),
+            'url': str(d.get('url') or ''),
+            'text': str(d.get('text') or ''),
+        }
+        for i, d in enumerate(selected)
+    ]
+    return packaged, n_gold, n_evidence, n_distractor
 
 
 def make_deep_research_case(
@@ -723,10 +792,41 @@ def make_deep_research_case(
         raise ValueError(f'unknown shape {shape!r}')
 
     ds = record['dataset']
-    docs = list(record['docs'])
-    doc_ids = [d['doc_id'] for d in docs]
     is_mc = ds == 'longbench_v2'
     expected = record['answer']
+
+    if is_mc:
+        min_c = LB_NEURALESE_MIN_CHUNKS if shape == 'deep_research_neuralese' else LB_JSON_MIN_CHUNKS
+        max_c = LB_NEURALESE_MAX_CHUNKS if shape == 'deep_research_neuralese' else LB_JSON_MAX_CHUNKS
+        raw_docs = list(record['docs'])
+        if min_c <= len(raw_docs) <= max_c:
+            docs = [
+                {
+                    'doc_id': f'doc_{i + 1}',
+                    'title': str(d.get('title') or f'Section {i + 1}'),
+                    'url': str(d.get('url') or ''),
+                    'text': str(d.get('text') or ''),
+                }
+                for i, d in enumerate(raw_docs)
+            ]
+        else:
+            full_text = '\n\n'.join(str(d.get('text') or '') for d in raw_docs if str(d.get('text') or '').strip())
+            docs = _chunk_longbench_context(
+                full_text,
+                str(record.get('sub_domain') or record.get('domain') or 'Document'),
+                min_chunks=min_c,
+                max_chunks=max_c,
+            )
+        n_gold, n_evidence, n_distractor = len(docs), 0, 0
+    else:
+        max_docs = BC_NEURALESE_MAX_DOCS if shape == 'deep_research_neuralese' else BC_JSON_MAX_DOCS
+        docs, n_gold, n_evidence, n_distractor = _select_browsecomp_docs(
+            record['docs'],
+            max_docs=max_docs,
+            case_seed=f'{shape}|{record["id"]}',
+        )
+
+    doc_ids = [d['doc_id'] for d in docs]
     service_src = _build_corpus_service(f'{ds}:{record["id"]}', docs)
 
     if is_mc:
@@ -759,7 +859,7 @@ def make_deep_research_case(
         }
 
     extra_semantics: dict[str, Any] = {
-        'episode_model_calls': max(36, 3 * (len(docs) + 4)),
+        'episode_model_calls': 40,
     }
 
     if shape == 'deep_research_json':
@@ -771,7 +871,7 @@ def make_deep_research_case(
                 '1. Peek at `await research_corpus.list_docs()` and use `await research_corpus.search(query)` '
                 'with key terms from `question` and `options` to locate the relevant sections.\n'
                 '2. Read candidate sections with `read_doc(doc_id)` and call `extract_evidence(question, doc_id, text)` '
-                '(`readout: json`) on promising documents to extract verified facts.\n'
+                '(`readout: json`) in parallel via `Promise.all` on promising documents to extract verified facts.\n'
                 '3. Synthesize the gathered evidence with `await choose_option(question, options, JSON.stringify(evidence))` '
                 'and return the single exact option letter (`"A"`, `"B"`, `"C"`, or `"D"`).'
             )
@@ -783,7 +883,7 @@ def make_deep_research_case(
                 '1. Peek at `await research_corpus.list_docs()` and run targeted `await research_corpus.search(query)` '
                 'queries to filter out irrelevant distractor documents.\n'
                 '2. Read candidate documents with `read_doc(doc_id)` and call `extract_evidence(question, doc_id, text)` '
-                '(`readout: json`) to pull structured facts and candidate entities from each promising document.\n'
+                '(`readout: json`) in parallel via `Promise.all` to pull structured facts and candidate entities.\n'
                 '3. Cross-check every criterion in `question` across your extracted evidence and return ONLY the exact '
                 'verified answer string (no extra commentary).'
             )
@@ -853,56 +953,83 @@ def make_deep_research_case(
         level = 3
 
     else:
-        # shape == 'deep_research_neuralese' (blind parent + compressed Neuralese<DocEvidence> fan-in)
+        # shape == 'deep_research_neuralese' (blind parent + 2-turn Neuralese<string> evidence digest fan-in)
         root_name = 'research_fanin'
         extra_semantics['service_scopes'] = {
             'research_corpus': [f'{root_name}/inspect_doc.nl'],
         }
-        # Cap Neuralese fan-in docs to at most 8 docs (always including gold docs) so episode calls stay crisp!
-        if len(docs) > 8:
-            docs = docs[:8]
-            doc_ids = [d['doc_id'] for d in docs]
-            inputs['doc_ids'] = doc_ids
-            service_src = _build_corpus_service(f'{ds}:{record["id"]}', docs)
 
         if is_mc:
             root_body = (
                 'You are the blind research orchestrator. You CANNOT read `research_corpus` directly.\n\n'
-                '1. Fan out `inspect_doc(question, doc_id)` across all `doc_ids` in parallel via `Promise.all`.\n'
-                '2. Each child reads its isolated document and returns an opaque `Neuralese<DocEvidence>` handle '
-                '(`{ doc_id, inspected }`).\n'
-                '3. Pass `question`, `options`, and the `Neuralese<DocEvidence>[]` handles into '
-                '`await synthesize_answer(question, options, evidences)` and return the exact letter.'
+                'Complete orchestration in ONE `eval` call:\n'
+                '1. Fan out `inspect_doc(question, options, doc_id)` across all `doc_ids` in parallel via '
+                '`const evidences = await Promise.all(doc_ids.map(did => inspect_doc(question, options, did)));`.\n'
+                '2. Each child reads its isolated section and returns an opaque `Neuralese<string>` evidence digest.\n'
+                '3. Pass `question`, `options`, and `evidences` directly into '
+                '`return await synthesize_answer(question, options, evidences);` and return the exact option letter.'
+            )
+            inspect_nl = _nl_file_with_header(
+                args={'question': 'string', 'options': 'Record<string, string>', 'doc_id': 'string'},
+                returns='Neuralese<string>',
+                body=(
+                    'Finish in TWO turns:\n'
+                    '1. Turn 1: Run one `eval` call to read your assigned section (`const doc = await research_corpus.read_doc(doc_id, 0, 12000);`) '
+                    'and print its title and text to stdout (if `doc.total_chars > 12000`, also scan '
+                    '`(await research_corpus.read_doc(doc_id, 0, doc.total_chars)).text` in JS for keywords from `question` '
+                    'and `options` and print the matching excerpts with surrounding context).\n'
+                    '2. Turn 2: Read the printed evidence and call `return_result` (`status: "success"`) with a concise '
+                    'structured evidence digest (`Neuralese<string>`) reporting `doc_id`, whether this section is relevant, '
+                    'all exact supporting facts/quotes, and which option letters in `options` are supported or ruled out.'
+                ),
             )
             synth_nl = _nl_file_with_header(
                 args={
                     'question': 'string',
                     'options': 'Record<string, string>',
-                    'evidences': 'Neuralese<DocEvidence>[]',
+                    'evidences': 'Neuralese<string>[]',
                 },
                 returns=CHOICE_T,
-                types={'DocEvidence': DOC_EVIDENCE_T},
                 readout='decision',
-                body='Combine the compressed document evidence handles in `evidences` to choose the exact correct option ("A", "B", "C", or "D") for `question`.',
+                body=(
+                    'Combine the `Neuralese<string>` evidence digests in `evidences` to choose the single exact '
+                    'option letter ("A", "B", "C", or "D") that answers `question`.'
+                ),
             )
             smoke_root_code = (
-                'const evidences = await Promise.all(doc_ids.map(did => inspect_doc(question, did)));\n'
+                'const evidences = await Promise.all(doc_ids.map(did => inspect_doc(question, options, did)));\n'
                 'return await synthesize_answer(question, options, evidences);'
             )
         else:
             root_body = (
                 'You are the blind multi-hop research orchestrator. You CANNOT read `research_corpus` directly.\n\n'
-                '1. Fan out `inspect_doc(question, doc_id)` across all `doc_ids` in parallel via `Promise.all`.\n'
-                '2. Each child reads its isolated document (filtering out distractors internally) and returns ONLY '
-                'the opaque `Neuralese<DocEvidence>` handle `{ doc_id, inspected }`.\n'
-                '3. Pass `question` and all `Neuralese<DocEvidence>[]` handles into `synthesize_answer(question, evidences)` '
-                'and return the exact verified answer string.'
+                'Complete orchestration in ONE `eval` call:\n'
+                '1. Fan out `inspect_doc(question, doc_id)` across all `doc_ids` in parallel via '
+                '`const evidences = await Promise.all(doc_ids.map(did => inspect_doc(question, did)));`.\n'
+                '2. Each child reads its isolated document and returns an opaque `Neuralese<string>` evidence digest.\n'
+                '3. Pass `question` and `evidences` directly into '
+                '`return await synthesize_answer(question, evidences);` and return the exact verified answer string.'
+            )
+            inspect_nl = _nl_file_with_header(
+                args={'question': 'string', 'doc_id': 'string'},
+                returns='Neuralese<string>',
+                body=(
+                    'Finish in TWO turns:\n'
+                    '1. Turn 1: Run one `eval` call to read your assigned document and print its full text so it is '
+                    'visible in your context:\n'
+                    '   `const doc = await research_corpus.read_doc(doc_id, 0, 12000); console.log(doc.title + "\\n" + doc.text);`\n'
+                    '2. Turn 2: Read the printed document and call `return_result` (`status: "success"`) with a concise '
+                    'structured evidence digest (`Neuralese<string>`) reporting `doc_id`, whether it is relevant to `question`, '
+                    'every exact entity/date/fact matching criteria in `question`, and any candidate answer supported by this document.'
+                ),
             )
             synth_nl = _nl_file_with_header(
-                args={'question': 'string', 'evidences': 'Neuralese<DocEvidence>[]'},
+                args={'question': 'string', 'evidences': 'Neuralese<string>[]'},
                 returns='string',
-                types={'DocEvidence': DOC_EVIDENCE_T},
-                body='Synthesize the exact multi-hop answer to `question` across all `Neuralese<DocEvidence>` handles. Return ONLY the exact answer string.',
+                body=(
+                    'Synthesize the exact multi-hop answer to `question` across all `Neuralese<string>` evidence digests '
+                    'in `evidences`. Cross-check every criterion and return ONLY the exact verified answer string.'
+                ),
             )
             smoke_root_code = (
                 'const evidences = await Promise.all(doc_ids.map(did => inspect_doc(question, did)));\n'
@@ -910,44 +1037,37 @@ def make_deep_research_case(
             )
 
         root_text = _nl_file_with_header(args=root_args, returns=returns_t, body=root_body)
-        inspect_nl = _nl_file_with_header(
-            args={'question': 'string', 'doc_id': 'string'},
-            returns='Neuralese<DocEvidence>',
-            types={'DocEvidence': DOC_EVIDENCE_T},
-            body=(
-                '1. Read your assigned document with `await research_corpus.read_doc(doc_id)`.\n'
-                '2. Determine whether it supports any criterion of `question` and retain the exact grounded facts '
-                'inside your private Neuralese state.\n'
-                '3. Return ONLY `{ doc_id, inspected: true }`.'
-            ),
-        )
         extra_files = {
             f'{root_name}/inspect_doc.nl': inspect_nl,
             f'{root_name}/synthesize_answer.nl': synth_nl,
         }
         inspect_smoke_code = (
-            'await research_corpus.read_doc(doc_id, 0, 1200);\n'
-            'return { doc_id, inspected: true };'
+            'const doc = await research_corpus.read_doc(doc_id, 0, 12000);\n'
+            'console.log(doc.title + "\\n" + doc.text.slice(0, 400));'
         )
+        inspect_smoke_turns = [
+            ['eval', {'code': inspect_smoke_code}],
+            ['return_result', {'status': 'success', 'value': f'{doc_ids[0]}: inspected document; grounded evidence recorded.'}],
+        ]
         smoke_spec = {
             'name': f'deep_research_neuralese_{ds}',
             'program': 'deep-research-neuralese',
             'depth': 2,
             'producers': ['inspect_doc'],
             'relay': True,
-            'typed_neuralese': True,
+            'typed_neuralese': False,
             'iterate': False,
             'functions': 3,
             'smoke': {
                 'root': [['eval', {'code': smoke_root_code, 'finish': True}]],
                 'children': {
-                    'inspect_doc': {'$turns': [['eval', {'code': inspect_smoke_code, 'finish': True}]]},
+                    'inspect_doc': {'$turns': inspect_smoke_turns},
                     'synthesize_answer': expected,
                 },
             },
         }
         framing = 'deep-research-neuralese'
-        neuralese_room = 'inspect_doc -> Neuralese<DocEvidence>[] -> blind synthesize_answer'
+        neuralese_room = 'inspect_doc -> Neuralese<string>[] -> blind synthesize_answer'
         level = 3
 
     case = make_case(
@@ -995,9 +1115,9 @@ def make_deep_research_case(
         'sub_domain': record['sub_domain'],
         'doc_count': len(docs),
         'total_corpus_chars': sum(len(d['text']) for d in docs),
-        'n_gold': record['n_gold'],
-        'n_evidence': record['n_evidence'],
-        'n_distractor': record['n_distractor'],
+        'n_gold': n_gold,
+        'n_evidence': n_evidence,
+        'n_distractor': n_distractor,
         'q_hash': record['q_hash'],
         'parent_blind': shape == 'deep_research_neuralese',
     }
