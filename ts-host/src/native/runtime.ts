@@ -1480,27 +1480,55 @@ export type TranscriptEntry = { turn: number; tool: string; code?: string; argum
 
 /** Largest returned value, as JSON characters, a transcript entry keeps as data. */
 const TRANSCRIPT_VALUE_CHARS = 100_000;
-/** A bounded diagnostic size/shape check; working-value retention may inspect all nodes without serializing them. */
+/** A bounded diagnostic size/shape check using active-ancestor cycle tracking so non-cyclic DAGs remain portable. */
 function portableSizeAtMost(value: unknown, limit: number, maxNodes = 4096): boolean {
   let remaining = limit, nodes = 0;
-  const seen = new Set<object>();
+  const ancestors = new Set<object>();
   const visit = (item: unknown, depth: number): boolean => {
     if (++nodes > maxNodes || depth > 32) return false;
     if (typeof item === 'string') { remaining -= item.length + 2; return remaining >= 0; }
     if (item === null || typeof item !== 'object') { remaining -= 16; return remaining >= 0; }
-    if (seen.has(item)) return false;
-    seen.add(item);
-    if (Array.isArray(item)) {
-      remaining -= 2;
-      if (remaining < 0) return false;
-      for (const child of item) if (!visit(child, depth + 1)) return false;
+    if (ancestors.has(item)) return false;
+    ancestors.add(item);
+    try {
+      if (Array.isArray(item)) {
+        remaining -= 2;
+        if (remaining < 0) return false;
+        for (const child of item) if (!visit(child, depth + 1)) return false;
+        return true;
+      }
+      for (const key in item) if (Object.hasOwn(item, key)) {
+        remaining -= key.length + 4;
+        if (remaining < 0 || !visit((item as Record<string, unknown>)[key], depth + 1)) return false;
+      }
       return true;
-    }
-    for (const key in item) if (Object.hasOwn(item, key)) {
-      remaining -= key.length + 4;
-      if (remaining < 0 || !visit((item as Record<string, unknown>)[key], depth + 1)) return false;
-    }
-    return true;
+    } finally { ancestors.delete(item); }
+  };
+  return visit(value, 0);
+}
+
+/** Linear-time active-ancestor cycle and nesting check: allows repeated non-cyclic DAG references, rejects cycles and excessive depth. */
+function isAcyclicWithinDepth(value: unknown, maxDepth = 32): boolean {
+  const ancestors = new Set<object>();
+  const verifiedAtDepth = new Map<object, number>();
+  const visit = (item: unknown, depth: number): boolean => {
+    if (depth > maxDepth) return false;
+    if (item === null || typeof item !== 'object') return true;
+    if (ancestors.has(item)) return false;
+    const prev = verifiedAtDepth.get(item);
+    if (prev !== undefined && prev >= depth) return true;
+    ancestors.add(item);
+    try {
+      if (Array.isArray(item)) {
+        for (const child of item) if (!visit(child, depth + 1)) return false;
+      } else {
+        for (const key in item) if (Object.hasOwn(item, key)) {
+          if (!visit((item as Record<string, unknown>)[key], depth + 1)) return false;
+        }
+      }
+      verifiedAtDepth.set(item, depth);
+      return true;
+    } finally { ancestors.delete(item); }
   };
   return visit(value, 0);
 }
@@ -1931,9 +1959,9 @@ export class NativeSession {
     return shown;
   }
   /** A bounded result preview. A retained working binding is distinct from a modest transcript snapshot. */
-  private showValue(value: unknown, retainedHolder?: string): string {
+  private showValue(value: unknown, retainedHolder?: string | null): string {
     const root = this.lam.projectTransaction?.folder;
-    const holder = retainedHolder ?? `transcript.entry(${this.transcript.length}).output`;
+    const holder = retainedHolder === null ? undefined : retainedHolder ?? `transcript.entry(${this.transcript.length}).output`;
     const shown = renderValue(value, { root, holder, budget: this.pages.budget, liveIdentity: this.runtime.displayLiveId, untrusted: this.runtime.untrusted, images: this.runtime.images });
     // Preserve the existing page route for modest portable values, proven small by a bounded
     // estimator. Large/cyclic values remain intact in eval state but are not fully serialized.
@@ -3181,7 +3209,7 @@ export class NativeSession {
         }
         return !containsLive(output.result);
       };
-      let resultHolder: string | undefined;
+      let resultHolder: string | null | undefined;
       if (compiled.finalExpression && needsWorkingResult()) {
         const expression = code.slice(compiled.finalExpression.start, compiled.finalExpression.end).trim();
         const bindings = [...Object.entries(output.bindings), ...Object.entries(this.lam.args),
@@ -3197,10 +3225,9 @@ export class NativeSession {
           while (occupied.has(`result${ordinal}`)) ordinal++;
           const name = `result${ordinal}`;
           try {
-            // Type inference/coercion uses the existing local machinery. Reject cyclic, shared-graph or
-            // deeply nested data before those recursive paths; diagnostic storage keeps its smaller bounds.
-            if (!portableSizeAtMost(output.result, Infinity, Infinity))
-              throw new Error('The result has cyclic/repeated object references or exceeds the supported nesting depth.');
+            // Reject cyclic or deeply nested data before recursive inference/coercion, while allowing non-cyclic DAGs.
+            if (!isAcyclicWithinDepth(output.result, 32))
+              throw new Error('The result is cyclic or exceeds the supported nesting depth.');
             const type = this.scopeInitializerType(expression, inferred) ??
               await this.sourceCallableType(output.result, localTypes) ?? parseType(this.inferScopeType(output.result));
             this.bindLocalTypeNames(type, localTypes);
@@ -3210,11 +3237,9 @@ export class NativeSession {
             inferred[name] = type;
             mutability.set(name, false);
             resultHolder = name;
-          } catch (error) {
-            throw new Reject([{ path: 'value', code: 'eval-result-retention-unsupported',
-              text: 'This unnamed result could not be retained as a typed eval local. Bind supported data to a named ' +
-                'local in the original eval; inspect completed service effects before retrying. ' +
-                String(error instanceof Error ? error.message : error).slice(0, 400) }]);
+          } catch {
+            // Fall back gracefully without failing an eval whose side effects already executed.
+            resultHolder = null;
           }
         }
       }

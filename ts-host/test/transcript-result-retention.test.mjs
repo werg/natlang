@@ -99,18 +99,15 @@ test('automatic retained values are working locals and modest transcript values 
   assert.deepEqual(changed.value, ['updated', 1, 2]);
 });
 
-test('unsupported typed retention gives a diagnostic without repeating a completed service operation', async () => {
+test('unsupported typed retention falls back gracefully without failing an eval whose side effects executed', async () => {
   let reads = 0;
   const { session, lam } = open({ type: '() => unknown', instructions: 'Inspect the fetched result.' }, {
     services: { source: { read() { reads++; return { text: 'x'.repeat(120000), invalid: NaN }; } } },
     declarations: { source: 'declare namespace source { export function read(): unknown; }' },
   });
-  const first = await session.applyAsync('eval', { code: 'source.read()' });
-  assert.equal(first.kind, 'rejected', first.text.slice(0, 1000));
-  assert.ok(first.codes.includes('eval-result-retention-unsupported'));
-  assert.match(first.text, /inspect completed service effects before retrying/);
-  assert.match(first.text, /Already performed before the failure/);
-  assert.deepEqual(Object.keys(lam.let), []);
+  const first = await session.applyAsync('eval', { code: 'const kept = 1; source.read()' });
+  assert.equal(first.kind, 'ok', first.text.slice(0, 1000));
+  assert.deepEqual(Object.keys(lam.let), ['kept'], 'named bindings are preserved even when unnamed retention falls back');
   assert.equal(reads, 1);
 });
 
@@ -161,16 +158,15 @@ test('explicit staged returns and finishing evals do not acquire an automatic wo
   }
 });
 
-test('cyclic unnamed output is rejected before recursive local inference and live results keep their existing route', async () => {
+test('cyclic unnamed output falls back gracefully without stack overflow and live results keep their existing route', async () => {
   const cyclic = { text: 'x'.repeat(120000) }; cyclic.self = cyclic;
   const cycle = open({ type: '() => unknown', instructions: 'Inspect the result.' }, {
     services: { source: { read: () => cyclic } },
     declarations: { source: 'declare namespace source { export function read(): unknown; }' },
   });
-  const rejected = await cycle.session.applyAsync('eval', { code: 'source.read()' });
-  assert.equal(rejected.kind, 'rejected', rejected.text.slice(0, 1000));
-  assert.ok(rejected.codes.includes('eval-result-retention-unsupported'));
-  assert.doesNotMatch(rejected.text, /Maximum call stack/);
+  const res = await cycle.session.applyAsync('eval', { code: 'source.read()' });
+  assert.equal(res.kind, 'ok', res.text.slice(0, 1000));
+  assert.doesNotMatch(res.text, /Maximum call stack/);
   assert.deepEqual(Object.keys(cycle.lam.let), []);
 
   const live = open({ type: '() => unknown', instructions: 'Inspect the result.' }, {
@@ -183,12 +179,20 @@ test('cyclic unnamed output is rejected before recursive local inference and liv
   assert.deepEqual(Object.keys(live.lam.let), []);
 });
 
-test('small shared-reference results keep their successful complete-preview route', async () => {
+test('non-cyclic DAGs with repeated object references succeed for both small and large results', async () => {
   const { session, lam } = open({ type: '() => unknown', instructions: 'Inspect both references.' });
   const result = await session.applyAsync('eval', { code: 'const row = { id: 1 }; [row, row]' });
   assert.equal(result.kind, 'ok', result.text.slice(0, 1000));
   assert.deepEqual(result.value, [{ id: 1 }, { id: 1 }]);
   assert.equal(result.value[0], result.value[1]);
-  assert.deepEqual(Object.keys(lam.let), ['row'], 'a complete preview needs no additional working binding');
-  assert.equal(Object.hasOwn(session.transcript[0], 'value'), false, 'snapshot eligibility remains unchanged');
+  assert.deepEqual(Object.keys(lam.let), ['row'], 'a small DAG needs no additional working binding');
+  assert.deepEqual(session.transcript[0].value, [{ id: 1 }, { id: 1 }]);
+
+  const large = await session.applyAsync('eval', { code: 'const big = { text: "x".repeat(70000) }; [big, big]' });
+  assert.equal(large.kind, 'ok', large.text.slice(0, 1000));
+  const retained = Object.keys(lam.let).find(name => name !== 'row' && name !== 'big');
+  assert.ok(retained, 'large non-cyclic DAG is retained cleanly without false cycle rejection');
+  const readBack = await session.applyAsync('eval', { code: `${retained}.length` });
+  assert.equal(readBack.kind, 'ok');
+  assert.equal(readBack.value, 2);
 });

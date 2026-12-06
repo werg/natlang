@@ -40,7 +40,7 @@ test('the prompt-logprob decider scores where the options differ, through the en
     /^Error: decision-score-failed/);
 });
 
-test('prompt scoring sends no client-side collection controls and preserves the dispatched provider failure', async () => {
+test('prompt scoring sends no client-side collection controls and maps ordinary 4xx refusals to decision-unsupported', async () => {
   const bodies = [];
   const refusing = status => async body => {
     bodies.push(body);
@@ -49,7 +49,7 @@ test('prompt scoring sends no client-side collection controls and preserves the 
   const request = { x_natlang_omit_seed: true, x_natlang_host_call_fields: { a: 1 }, x_natlang_history_reasoning: 'none',
     x_natlang_include_thoughts: true, top_p: 0.95 };
   await assert.rejects(promptLogprobDecider(refusing(400), { request })({ messages: [], options: ['1', '2'] }),
-    error => error.status === 400 && /^model HTTP 400: Unsupported parameter/.test(error.message));
+    /^Error: decision-unsupported:.*Unsupported parameter/);
   assert.equal(bodies[0].top_p, 0.95);
   assert.deepEqual(Object.keys(bodies[0]).filter(key => key.startsWith('x_natlang')), []);
   for (const status of [429, 503])
@@ -116,16 +116,19 @@ test('a call store counts a scored readout as one model request with the prompt 
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a missing scorer fails; finite-returns applies actual scoring to every pure finite call', async () => {
+test('without a scorer ordinary calls fall back to generated JSON; decide() requires scoring; finite-returns scores pure finite calls', async () => {
   let generated = 0;
-  const plain = async () => { generated++; throw new Error('decision generation must not run'); };
+  const plain = async () => { generated++; return { text: '"knight"', calls: [] }; };
   const fn = loadVirtualNatlang({ 'verdict.nl': VERDICT }, 'verdict.nl');
-  await assert.rejects(createNatlangRuntime({ model: plain, calls: false }).run(() => fn('x')), /decision-model-required/);
+  assert.equal(await createNatlangRuntime({ model: plain, calls: false }).run(() => fn('x')), 'knight');
+  assert.equal(generated, 1);
+  await assert.rejects(createNatlangRuntime({ model: plain, calls: false }).run(() => decide(fn, 'x')), /decision-model-required/);
+  assert.equal(generated, 1, 'decide() rejects before generating');
   const open = loadVirtualNatlang({ 'yes.nl': '---\nargs: { q: string }\nreturns: boolean\n---\nAnswer q.\n' }, 'yes.nl');
   const driver = Object.assign(plain, { decide: async () => ({ log_probs: [-0.1, -3] }) });
   assert.equal(await createNatlangRuntime({ model: { driver, decisionReadout: 'finite-returns', decisionSamples: 0 }, seed: { mode: 'backend' } })
     .run(() => open('q')), true);
-  assert.equal(generated, 0);
+  assert.equal(generated, 1);
   assert.throws(() => loadVirtualNatlang({ 'bad.nl': '---\nargs: {}\nreturns: string\nreadout: instant\n---\nx\n' }, 'bad.nl'),
     /readout: instant needs a finite returns type/);
 });
@@ -196,18 +199,21 @@ test('decide rejects a non-callable with direct callable guidance', async () => 
   });
 });
 
-test('an unsupported scorer fails clearly and never generates a decision or confidence', async () => {
+test('an unsupported scorer declines once and falls back to generated JSON on ordinary calls, while decide() fails closed', async () => {
   const fn = loadVirtualNatlang({ 'verdict.nl': VERDICT }, 'verdict.nl');
   let scored = 0, turns = 0;
   const driver = Object.assign(async () => { turns++; return { text: '"knight"', calls: [] }; },
     { decide: async () => { scored++; throw new Error('decision-unsupported: the gateway model has no logprobs'); } });
   const runtime = createNatlangRuntime({ model: { driver }, calls: false, seed: { mode: 'backend' } });
-  await assert.rejects(runtime.run(() => fn('x')), /decision-model-required.*gateway model has no logprobs/s);
-  assert.equal(scored, 1); assert.equal(turns, 0);
+  assert.equal(await runtime.run(() => fn('x')), 'knight');
+  assert.equal(scored, 1); assert.equal(turns, 1);
   const reasoned = loadVirtualNatlang({ 'verdict.nl': VERDICT.replace('readout: instant', 'readout: decision') }, 'verdict.nl');
-  await assert.rejects(runtime.run(() => reasoned('y')), /decision-model-required/);
-  assert.equal(scored, 1); assert.equal(turns, 0);
-  const failing = Object.assign(driver, { decide: async () => { throw new Error('gateway offline'); } });
+  assert.equal(await runtime.run(() => reasoned('y')), 'knight');
+  assert.equal(scored, 1, 'a declined scorer is not asked again');
+  assert.equal(turns, 2);
+  await assert.rejects(runtime.run(() => decide(fn, 'z')), /decision-model-required/);
+  assert.equal(turns, 2, 'decide() rejects without generating');
+  const failing = Object.assign(async () => ({ text: '"knight"', calls: [] }), { decide: async () => { throw new Error('gateway offline'); } });
   await assert.rejects(createNatlangRuntime({ model: { driver: failing }, calls: false }).run(() => fn('x')), /gateway offline/);
 });
 
@@ -314,15 +320,18 @@ test('auto reply form: a readout without reasoning is read in the form the model
 });
 
 
-test('a missing scorer rejects the readout before the generation driver runs', async () => {
+test('without a scorer an ordinary call generates on the tool-free readout surface and traces scored: false', async () => {
   const fn = loadVirtualNatlang({ 'verdict.nl': VERDICT }, 'verdict.nl');
-  let generated = 0;
+  const seen = [];
   const traces = [];
-  const runtime = createNatlangRuntime({ model: async () => { generated++; return { text: '"knight"', calls: [] }; },
+  const runtime = createNatlangRuntime({ model: async request => { seen.push(request); return { text: '"knight"', calls: [] }; },
     calls: false, trace: trace => traces.push(trace) });
-  await assert.rejects(runtime.run(() => fn('x')), /decision-model-required/);
-  assert.equal(generated, 0);
-  assert.ok(!traces.flatMap(trace => trace.events).some(event => event.kind === 'decision_readout' && event.phase === 'generated'));
+  assert.equal(await runtime.run(() => fn('x')), 'knight');
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].tools, []);
+  const event = traces.flatMap(trace => trace.events).find(item => item.kind === 'decision_readout' && item.phase === 'generated');
+  assert.ok(event);
+  assert.equal(event.scored, false);
 });
 
 test('real decision scoring consumes request budget and no generated-token allowance', async () => {
@@ -339,7 +348,13 @@ test('real decision scoring consumes request budget and no generated-token allow
   assert.equal(scored, 1); assert.equal(generated, 0);
 });
 
-test('legacy generation fallback settings require explicit migration to a scoring model', () => {
-  assert.throws(() => createNatlangRuntime({ model: { driver: async () => ({}), decisionGeneration: 'tool-loop' }, calls: false }),
-    /decisionGeneration is no longer supported.*decisionModel/);
+test('decisionGeneration: tool-loop restores the tool-loop fallback when no scorer is available', async () => {
+  const fn = loadVirtualNatlang({ 'verdict.nl': VERDICT }, 'verdict.nl');
+  const seen = [];
+  const runtime = createNatlangRuntime({ model: { driver: async request => {
+    seen.push(request);
+    return { calls: [['return_result', { status: 'success', value: 'knave' }]] };
+  }, decisionGeneration: 'tool-loop' }, calls: false });
+  assert.equal(await runtime.run(() => fn('x')), 'knave');
+  assert.ok(seen[0].tools.length > 0, 'tool-loop fallback offers tools');
 });

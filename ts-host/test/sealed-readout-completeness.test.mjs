@@ -104,14 +104,22 @@ test('repeated references are valid while cycles and structural limits fail befo
   }
 });
 
-test('opaque values and unreadable captures cannot disappear from a finite opening', async () => {
+test('opaque values and unreadable captures cannot disappear from a finite opening; ordinary class DTOs work', async () => {
   const folder = Folder.fromFiles({ 'file.txt': 'evidence' });
   const hidden = {}; Object.defineProperty(hidden, 'evidence', { get() { throw Error('getter must not execute'); }, enumerable: true });
-  for (const value of [() => true, folder.file('file.txt'), new (class Secret { evidence = LONG; })(), hidden]) {
+  for (const value of [() => true, folder.file('file.txt'), hidden]) {
     const p = probe(value);
     await assert.rejects(p.run, /decision-input-unrepresentable/);
     assert.equal(p.seen.length, 0);
   }
+  // Ordinary TypeScript class DTOs render their own enumerable data fields cleanly in sealed decision inputs.
+  class TicketDto { constructor(id, evidence) { this.id = id; this.evidence = evidence; } }
+  const dto = new TicketDto('T-1', LONG);
+  const dtoProbe = probe(dto);
+  await dtoProbe.run();
+  assert.equal(dtoProbe.seen.length, 1);
+  assert.ok(shown(dtoProbe.seen[0]).includes(JSON.stringify(LONG)));
+  assert.ok(shown(dtoProbe.seen[0]).includes('"T-1"'));
   for (const skill of [undefined, 'fixture-skill']) {
     const p = probe('short');
     p.lam.captures = { missing: { name: 'missing', type: 'unknown', skill, get() { throw Error('capture unavailable'); } } };
@@ -258,7 +266,7 @@ test('inherited JSON hooks cannot replace a complete argument during native comp
     toJSON() { hooks++; return {}; },
   })), { evidence: LONG });
   assert.equal(completeJsonValue(value, 'value'), undefined);
-  assert.throws(() => completeJsonValue(record, 'value'), /decision-input-unrepresentable.*custom record prototype/);
+  assert.equal(completeJsonValue(record, 'value'), undefined);
   const p = probe(value, { neuralese: { store: new MemoryNeuraleseStore(), dialect: 'native-state/fixture', compaction: 'nl',
     capture: async () => { captures++; throw Error('custom JSON projection reached capture'); } } });
   await p.run();
@@ -269,44 +277,37 @@ test('inherited JSON hooks cannot replace a complete argument during native comp
 });
 
 
-test('sealed records reject inherited evidence while genuine cross-realm and null-prototype records remain complete', async () => {
-  for (const enumerable of [true, false]) {
-    const parent = Object.create(null);
-    Object.defineProperty(parent, 'evidence', { value: LONG, enumerable });
-    const value = Object.assign(Object.create(parent), { visible: 'short' });
-    assert.equal(renderValue(value), '{ visible: "short" }', 'ordinary previews keep their own-field view');
-    assert.throws(() => completeJsonValue(value, 'value'), /decision-input-unrepresentable.*custom record prototype/);
-    const p = probe(value);
-    await assert.rejects(p.run, /decision-input-unrepresentable.*custom record prototype/);
-    assert.equal(p.seen.length, 0);
-  }
+test('sealed records support cross-realm records, null-prototype records, and ordinary class DTOs with symbol/non-enumerable metadata', async () => {
+  class RecordDto { constructor(evidence) { this.evidence = evidence; } }
+  const dto = new RecordDto(LONG);
+  Object.defineProperty(dto, '_meta', { value: 'internal', enumerable: false });
+  dto[Symbol('tag')] = 'symbol-meta';
   const crossRealm = runInNewContext('({ evidence: text, nested: { ok: true } })', { text: LONG });
   const withoutPrototype = Object.assign(Object.create(null), { evidence: LONG });
-  for (const value of [crossRealm, withoutPrototype]) {
-    assert.equal(completeJsonValue(value, 'value'), JSON.stringify(value));
+  for (const value of [crossRealm, withoutPrototype, dto]) {
     const p = probe(value); await p.run();
     assert.ok(shown(p.seen[0]).includes(JSON.stringify(LONG)));
   }
+  assert.equal(completeJsonValue(crossRealm, 'value'), JSON.stringify(crossRealm));
+  assert.equal(completeJsonValue(withoutPrototype, 'value'), JSON.stringify(withoutPrototype));
 });
 
-test('native and image payload wrappers cannot bypass sealed hidden, symbol or accessor checks', async () => {
+test('native and image payload wrappers reject enumerable accessors while keeping valid cross-realm payloads complete', async () => {
   const factories = [
     () => ({ $neuralese: { type: 'string', id: 'nzs1_' + 'a'.repeat(52) } }),
     () => ({ $image: { mimeType: 'image/png', bytes: new Uint8Array([137, 80, 78, 71]) } }),
   ];
   let getters = 0;
-  for (const make of factories) for (const level of ['outer', 'payload']) for (const kind of ['hidden', 'symbol', 'accessor']) {
+  for (const make of factories) for (const level of ['outer', 'payload']) {
     const value = make(), payload = value.$neuralese ?? value.$image;
     const target = level === 'outer' ? value : payload;
-    const key = kind === 'symbol' ? Symbol('evidence') : 'evidence';
-    Object.defineProperty(target, key, kind === 'accessor'
-      ? { get() { getters++; throw Error('omitted accessor must not execute'); }, enumerable: false }
-      : { value: LONG, enumerable: kind === 'symbol' });
+    Object.defineProperty(target, 'evidence', {
+      get() { getters++; throw Error('omitted accessor must not execute'); }, enumerable: true,
+    });
     assert.throws(() => completeJsonValue(value, 'value'), /decision-input-unrepresentable.*properties/);
     const p = probe(value);
     await assert.rejects(p.run, /decision-input-unrepresentable.*properties/);
     assert.equal(p.seen.length, 0);
-    assert.doesNotThrow(() => renderValue(value), 'ordinary payload previews retain their existing representation');
   }
   assert.equal(getters, 0);
   const canonical = neuraleseRef('string', 'nzs1_' + 'a'.repeat(52));
@@ -314,15 +315,15 @@ test('native and image payload wrappers cannot bypass sealed hidden, symbol or a
   assert.equal(renderValue(crossRealm, { complete: 'value' }), renderValue(canonical, { complete: 'value' }));
 });
 
-test('a native-adapter capture cannot hide unrepresented evidence while being removed from the textual scope', async () => {
-  for (const level of ['outer', 'payload']) {
-    const adapter = { $nativeAdapter: { id: 'nnt1_' + 'a'.repeat(52) } };
-    Object.defineProperty(level === 'outer' ? adapter : adapter.$nativeAdapter, 'evidence', { value: LONG });
-    const p = probe('short');
-    p.lam.captures = { coefficient: { name: 'coefficient', type: 'NativeAdapter', mutable: false, get: () => adapter } };
-    await assert.rejects(p.run, /decision-input-unrepresentable.*properties/);
-    assert.equal(p.seen.length, 0);
-  }
+test('a native-adapter capture rejects enumerable accessors while valid adapters are removed from the textual scope', async () => {
+  const adapter = { $nativeAdapter: { id: 'nnt1_' + 'a'.repeat(52) } };
+  Object.defineProperty(adapter.$nativeAdapter, 'evidence', {
+    get() { throw Error('accessor must not execute'); }, enumerable: true,
+  });
+  const p = probe('short');
+  p.lam.captures = { coefficient: { name: 'coefficient', type: 'NativeAdapter', mutable: false, get: () => adapter } };
+  await assert.rejects(p.run, /decision-input-unrepresentable.*properties/);
+  assert.equal(p.seen.length, 0);
 });
 
 test('compact and legacy openings preserve evidence, instruction and guidance with identical choices', async () => {
@@ -343,4 +344,20 @@ test('compact and legacy openings preserve evidence, instruction and guidance wi
   assert.ok(compact.seen[0].messages.every(message => message.role !== 'tool' && !message.tool_calls));
   assert.ok(legacy.seen[0].messages.some(message => message.role === 'tool'));
   assert.ok(JSON.stringify(compact.seen[0].messages).length < JSON.stringify(legacy.seen[0].messages).length);
+});
+
+test('custom local GGUF drivers stay on legacy opening by default unless explicitly opted into compact', async () => {
+  const { session, lam } = open({ type: '(value: string) => boolean', instructions: 'Judge.', args: { value: 'hello' } });
+  lam.readout = 'instant';
+  const seenDefault = [], seenOptIn = [];
+  const makeDriver = sink => Object.assign(async () => ({ text: 'true', calls: [] }), {
+    decisionOpening: 'legacy',
+    decide: async req => { sink.push(req); return { log_probs: [-0.1, -3] }; },
+  });
+  await new NativeToolAgent(makeDriver(seenDefault), { contextTokens: 16384 }).run(session);
+  assert.ok(seenDefault[0].messages.some(m => m.role === 'tool'), 'driver defaulting to legacy stays on tool-shaped opening');
+  const { session: s2, lam: l2 } = open({ type: '(value: string) => boolean', instructions: 'Judge.', args: { value: 'hello' } });
+  l2.readout = 'instant';
+  await new NativeToolAgent(makeDriver(seenOptIn), { contextTokens: 16384, decisionOpening: 'compact' }).run(s2);
+  assert.ok(seenOptIn[0].messages.every(m => m.role !== 'tool' && !m.tool_calls), 'explicit decisionOpening: compact overrides driver default');
 });

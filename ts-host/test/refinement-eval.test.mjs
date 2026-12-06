@@ -16,7 +16,7 @@ function scenario(steps, returns = REPLY) {
     return { calls: [step.tool ? [step.tool, step.args] : ['eval', step]] };
   }, { decide: async request => {
     requests.push(request);
-    const value = JSON.parse(/<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1]);
+    const value = /<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1];
     judged.push(value);
     const p = /fault/.test(value) ? 0.02 : 0.98;
     return { log_probs: [Math.log(p), Math.log(1 - p)] };

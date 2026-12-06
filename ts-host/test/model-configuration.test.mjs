@@ -80,7 +80,7 @@ test('pre-resolved sessions reject late overrides before startup instead of reus
   finally { await session.close(); }
 });
 
-test('custom capacity is explicit, validated identically in profile and environment, and checked before installation', async () => {
+test('custom capacity is validated identically in profile and environment and falls back cleanly when omitted', async () => {
   for (const value of [0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     assert.throws(() => resolveModelChoice({ local: { contextTokens: value } }), /local.contextTokens must be an integer >= 1/);
     assert.throws(() => configuredContextTokens(undefined, { NATLANG_MODEL_CONTEXT_TOKENS: String(value) }), /NATLANG_MODEL_CONTEXT_TOKENS must be an integer >= 1/);
@@ -95,8 +95,10 @@ test('custom capacity is explicit, validated identically in profile and environm
   let installs = 0;
   const session = createManagedModelSession({}, environment, quiet, { ensureRuntime: async () => { installs++; return null; } });
   try {
-    await assert.rejects(session.prepare(), /model-context-required:.*local.contextTokens or NATLANG_MODEL_CONTEXT_TOKENS/);
-    assert.equal(installs, 0); assert.equal(session.status().running, false);
+    // Omitting NATLANG_MODEL_CONTEXT_TOKENS falls back cleanly to the catalog default instead of hard-failing.
+    await assert.rejects(session.prepare(), /no llama-server found/);
+    assert.equal(installs, 1);
+    assert.equal(session.decisionOpening, 'legacy', 'custom local GGUF defaults to legacy decision opening');
   } finally { await session.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

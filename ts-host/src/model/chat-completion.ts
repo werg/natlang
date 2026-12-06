@@ -563,9 +563,21 @@ export function promptLogprobDecider(transport: ChatTransport, options: { reques
     if (!replies.length) throw new Error('a decision needs at least one option');
     const itemExtra = options.extraFor?.(item);
     const responses = await Promise.all(replies.map(async reply => {
-      // These requests have been dispatched. Preserve HTTP/transport failures so usage remains unknown; a remote
-      // refusal is not a local no-work capability decline.
-      const raw = await transport(promptLogprobRequest(messages, reply, { ...extra, ...itemExtra }, item.open_reply === true, item.reasoning), signal);
+      let raw;
+      try {
+        raw = await transport(promptLogprobRequest(messages, reply, { ...extra, ...itemExtra }, item.open_reply === true, item.reasoning), signal);
+      } catch (error) {
+        // A hosted server without prompt scoring refuses the request itself (unknown `prompt_logprobs` or
+        // `continue_final_message`: 400/404/422) rather than answering with scores: treat ordinary 4xx refusals
+        // (excluding explicit post-dispatch `decision-score-failed` operational errors, 408 and 429) as a capability
+        // decline so ordinary calls can fall back to generation. Rate limits, overload and transport faults stay errors.
+        const status = (error as { status?: unknown }).status;
+        const message = error instanceof Error ? error.message : String(error);
+        if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429 &&
+            !message.includes('decision-score-failed'))
+          throw new Error(`decision-unsupported: the server refused prompt scoring (${message.slice(0, 300)})`);
+        throw error;
+      }
       return (isStream(raw) ? await assembleChatCompletion(raw) : raw) as PromptLogprobResponse;
     }));
     return scoresFromPromptLogprobs(responses);

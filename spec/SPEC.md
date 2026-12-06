@@ -363,11 +363,7 @@ ensures:
   argument, a companion item or a standard global, and an `against` entry that is not an argument.
 
 `refine(value, predicate, { context: { draft } })` judges a relational predicate the same way from code.
-Model-judged refinements require complete plain data by value for both the target and named context. Unsupported
-values fail with `refinement-input-unrepresentable` before cache/scorer access; changed evidence detected during the
-asynchronous check fails with `refinement-input-changed`. Strings and names are quoted, Untrusted values stay fenced,
-and verdict/evaluation reuse includes `plain-data-refinement/v1`. See the exact domain and crisp-mode compatibility
-in [Refinements and trust](ext/refinements.md).
+See [Refinements and trust](ext/refinements.md).
 
 ## Services and effects
 
@@ -453,11 +449,11 @@ JSON, fields in declaration order) one reply, and `fields` holds each field's ma
 field: the prompt shows the type's forms with each field's values written `<A | B>`, and each step scores the replies
 that continue the fields chosen so far through the next field, as the start of the reply; `fields` holds each step's
 distribution given the earlier choices, `probabilities` the chosen record alone, and `confidence` its probability (the
-product of the steps). A backend that cannot score open replies fails explicitly; configure a scorer that supports
-that record readout. A model config with `decisionReadout: 'finite-returns'` applies the readout to every finite-typed
-call. Decision readouts require actual scores. A missing scorer, or one that declines scoring, raises
-`decision-model-required`; configure the selected profile's `decisionModel` or supply a scoring driver. There is no
-generated-choice or tool-loop fallback, and `decide` never invents a probability for a generated answer.
+product of the steps). A model config with `decisionReadout: 'finite-returns'` applies the readout to every finite-typed
+call. When no scorer is available (or scoring declines on an ordinary call), a `readout: decision` or `readout: instant`
+call falls back to generating one offered JSON value on the same short readout prompt without tools (`scored: false`;
+`decisionGeneration: 'tool-loop'` restores the tool-loop fallback). Explicit `decide(...)` always requires real scores
+and raises `decision-model-required` when no scorer is available; configure `decisionModel` or a scoring driver.
 A finite call receives complete arguments, captures and locals through the normal literal and Untrusted wrappers.
 It cannot fetch omitted evidence with tools, so display-page or character-to-token estimates never truncate its
 plain inputs. Cycles, structural inspection limits, opaque values and unavailable required payloads fail with
@@ -466,14 +462,12 @@ may instead carry a real state written from the complete argument, accompanied b
 failed or lossy compaction falls back to complete literal input. Actual provider context errors retain their original
 evidence and do not trigger a retry on shortened inputs. The obsolete `NATLANG_READOUT_WHOLE_VALUES=0` flag fails
 with migration guidance for finite calls; use explicitly reduced data or a tool-capable function when needed.
-Plain record inputs require a genuine Object.prototype from their realm or a null prototype; custom parents with
-inherited evidence are refused. Recognized native/image payloads and excluded adapter captures must contain only
-their represented data fields; extra hidden, symbolic or accessor properties are refused. Canonical constructor
-metadata and supported cross-realm payloads remain valid.
-Generic argument-only finite calls use a compact opening containing the signature, referenced types, instructions,
-guidance and complete argument listing, without simulated tool calls. Native, calibrated and richer scopes retain
-the existing opening. Set the model's `decisionOpening: 'legacy'` to preserve the tool-shaped opening for a
-trained model or a controlled comparison. Both modes use identical complete-value validation and real scoring.
+Plain records and ordinary TypeScript class DTOs are represented by their own enumerable data fields; own accessor
+properties and extra fields on recognized native/image payloads are refused.
+Generic, stock, and System One argument-only finite calls use a compact opening containing the signature, referenced types,
+instructions, guidance and complete argument listing, without simulated tool calls. Custom local GGUFs, native/calibrated
+checkpoints, and richer scopes retain the legacy tool-shaped opening by default unless `decisionOpening: 'compact'` is
+explicitly configured (`decisionOpening: 'legacy'` preserves the tool-shaped opening on any model).
 Reusable evaluation and custom call-judge evidence includes the input-rendering revision (`complete-values/v3`).
 Historical traces retain their actual prompts and are not rewritten.
 Returned scoring evidence must cover every option with a finite log score. Missing, partial, ambiguous or nonfinite
@@ -489,8 +483,7 @@ post-dispatch physical accounting and do not guarantee a physical scoring hard c
 A separate decision model owns its inference settings, calibration and context limit. A score-only model runs
 instant readouts without reasoning generation. Dedicated decision models provide a distribution over the offered
 values directly; language-model scorers derive it from their option log-probabilities. Neither kind's probabilities
-are an empirical accuracy guarantee on a new workload. The retired `decisionGeneration` setting is rejected with
-migration guidance.
+are an empirical accuracy guarantee on a new workload.
 The loader rejects `readout: decision` and `readout: instant` on a type that is not finite.
 
 ## Eval

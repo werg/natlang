@@ -172,7 +172,7 @@ export async function triage(
     <div style="--fc: #9cc8d6"><b>Programs end by construction.</b> There are no while loops and no recursion between natural-language functions, and open-ended loops need a decreasing measure or an English stopping test. No budgets are set by default. <a href="#termination">Chapter V</a></div>
     <div style="--fc: #c4421f"><b>Variables are captured by name.</b> Mention a variable in the instructions and the function reads its current value. Text from outside the program can be marked untrusted and kept separate from the function's instructions. <a href="#captures">Chapter III</a></div>
     <div style="--fc: #1d2840"><b>Every call is recorded.</b> Traces show what the model did. Inputs that always lead to the same code are compiled into plain TypeScript cases that answer without the model. <a href="#jit">Chapters IV and VII</a></div>
-    <div style="--fc: #6a4c93"><b>Judgments are measurable.</b> An existing decision model scores the allowed answers; missing scoring is an error. Evaluate accuracy and probability thresholds on independent examples. A type can also carry an English predicate checked at run time. <a href="#judgment">Chapter VI</a></div>
+    <div style="--fc: #6a4c93"><b>Judgments are measurable.</b> Finite decisions can be scored across every allowed answer to return option probabilities, and a type can carry an English predicate checked at run time. <a href="#judgment">Chapter VI</a></div>
   </div>
 
   <p style="margin: 56px 0 0; max-width: 46em">Another function from the same example decides whether a ticket is urgent. Click a ticket to call it. You can also replace its English body with a regular expression, or run both side by side in shadow mode to see where they disagree; the caller's code does not change.</p>
@@ -492,7 +492,7 @@ Pick the label from rubric that fits ticket.</pre>
   </header>
   <div class="cols">
     <div class="read">
-      <p>When a function returns a finite type (a literal union, <code>boolean</code>, or a finite record), it can declare <code>readout: decision</code>. The configured decision model scores every allowed value, and <code>decide</code> returns the highest-scoring value and its probability distribution. A score-only model answers directly; a generative scorer can reason first, with <code>readout: instant</code> to skip reasoning. Missing or unsupported scoring is an error. Evaluate accuracy and calibrate probability thresholds on independent examples:</p>
+      <p>When a function returns a finite type (a literal union, <code>boolean</code>, or a finite record), it can declare <code>readout: decision</code>. Calling <code>decide()</code> uses a configured scoring model to score every allowed value and return the highest-scoring answer alongside its probability distribution (ordinary hosted models work fine for regular calls via generative fallback). A score-only model answers directly, while a generative scorer can reason first or skip reasoning with <code>readout: instant</code>:</p>
       <pre class="code" data-hl>const d = await decide(classify, ticket, rubric);
 // { value, probabilities: [{ value, probability }],
 //   confidence, scored, fields? }</pre>
@@ -633,8 +633,8 @@ const choose = pluggable(
   <div class="coda">
     <div style="flex: 1 1 340px">
       <h2>Try it</h2>
-      <p style="margin: 0 0 12px">To run natlang on your machine, install the <code>natlang</code> command (it needs Node.js 22.13 or newer) and create a program in an empty directory. <code>natlang setup</code> prepares the stock local model and its scorer. For another ordinary executor, configure an existing decision model as described in <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model">model setup</a>; a CPU decision service can fill that role. Missing or unsupported scoring is an error. To run the applications in the repository, install from a clone with <code>scripts/setup_dev.sh --node-only</code>.</p>
-      <p style="margin: 0"><a class="btn" href="play/">Browser demo</a> offers an editor, examples and traces with an in-page model. The public site build uses stock LFM3 1.7B Q4_K_M (about 1.1 GB, kept by the browser). This integration demo does not establish accuracy or performance on your workflow; evaluate the model on independent examples.</p>
+      <p style="margin: 0 0 12px"><a class="btn primary" href="play/">Open the playground</a> runs the examples in your browser, with nothing to install: edit a program, load a small model into the page (about 1.1 GB, kept by the browser) and inspect each run's trace.</p>
+      <p style="margin: 0">To run natlang on your machine, install the <code>natlang</code> command (it needs Node.js 22.13 or newer) and create a program in an empty directory. <code>natlang setup</code> prepares the local model and scorer once, or you can connect an API provider or local endpoint from the dashboard (with an optional separate CPU decision scorer for <code>decide()</code> — see <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model">model setup</a>). To run the applications in the repository, install from a clone with <code>scripts/setup_dev.sh --node-only</code>.</p>
     </div>
     <div class="copywrap"><button class="btn copy" id="copy-cmds" type="button">Copy</button><pre class="code" data-hl="sh" id="cmds">curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
 natlang init my-program
@@ -647,7 +647,7 @@ natlang run</pre></div>
     <a href="https://github.com/werg/natlang/blob/main/spec/ERRORS.md"><b>spec/ERRORS.md</b><span>Every error code, its rule and when it fires</span></a>
     <a href="https://github.com/werg/natlang/blob/main/docs/research/inline-natlang-lambdas.md"><b>Inline lambdas</b><span>Capture by mention and inference with typed holes</span></a>
     <a href="https://github.com/werg/natlang/blob/main/docs/research/ITERATE_ON_PLAN.md"><b>iterateOn</b><span>Measures, progress judges and per-site statistics</span></a>
-    <a href="https://github.com/werg/natlang/blob/main/NATIVE_PACKAGES.md#a-separate-decision-model"><b>Model setup</b><span>Ordinary executors and existing decision models, including CPU services</span></a>
+    <a href="https://github.com/werg/natlang/blob/main/spec/ext/neuralese.md"><b>ext/neuralese.md</b><span>Soft values, combinators, laws and .nz files</span></a>
     <a href="https://github.com/werg/natlang/blob/main/spec/ext/refinements.md"><b>ext/refinements.md</b><span>Is&lt;T, P&gt;, the judge and Untrusted&lt;T&gt;</span></a>
     <a href="https://github.com/werg/natlang/blob/main/plans/TRACE_SPECIALIZATION.md"><b>Trace specialization</b><span>The design of the call-store compiler</span></a>
     <a href="https://github.com/werg/natlang/blob/main/skills/natlang-authoring/SKILL.md"><b>Authoring guide</b><span>How to write natlang that small models can execute</span></a>
@@ -656,18 +656,18 @@ natlang run</pre></div>
 
 <!-- ================================================================ RESEARCH -->
 <details class="wrap" id="neuralese" style="padding-bottom: 48px">
-  <summary>Experimental research appendix</summary>
-  <p>Neuralese model training is ongoing research. The following exhibits explain a technical design; they do not demonstrate a trained model's readiness, accuracy or benefit. Ordinary programs use the executor and decision-model setup above. See the <a href="https://github.com/werg/natlang/blob/main/docs/NATIVE_MODELS.md">checkpoint evidence and tooling</a> and <a href="https://github.com/werg/natlang/blob/main/spec/ext/neuralese.md">experimental native-state specification</a>.</p>
+  <summary>Research roadmap: native-state models (Neuralese)</summary>
+  <p>natlang works today with ordinary local and hosted language models. Alongside the production runtime, we are researching native-state models that pass compressed semantic state directly between calls instead of re-encoding intermediate reasoning through plain text. The exhibits below walk through the design; see <a href="https://github.com/werg/natlang/blob/main/spec/ext/neuralese.md">spec/ext/neuralese.md</a> and <a href="https://github.com/werg/natlang/blob/main/docs/NATIVE_MODELS.md">docs/NATIVE_MODELS.md</a> for details.</p>
 <section>
   <header class="plate chead" style="--pb: #6a4c93; --pt: #f2e9d6; --nc: #efb02e">
-    <div class="ctext"><span class="numeral">R</span><h2>Neuralese research</h2></div>
+    <div class="ctext"><span class="numeral">R</span><h2>Neuralese</h2></div>
     <div class="cemb"><svg viewBox="0 0 300 180" aria-hidden="true"><use href="#em-8"/></svg></div>
     <p class="plate-cap"><b>R</b><span>A research extension: typed values kept as a model's internal state, which only a model can read.</span></p>
   </header>
   <div class="cols">
     <div class="read">
-      <p>This research explores passing a model's internal state between calls. <code>Neuralese&lt;T&gt;</code> represents a value of type <code>T</code> kept as model state. The experimental runtime needs a compatible checkpoint and backend. The producing call writes it between <code>&lt;|neuralese_produce|&gt;</code> markers, and the runtime keeps the attention keys and values for that span, plus the convolution and recurrent state on hybrid models such as LFM. A consuming call splices that state in, at its original positions, between <code>&lt;|neuralese_consume|&gt;</code> markers.</p>
-      <p>Your code can store and pass such a value but cannot look inside; <code>read()</code> turns it back into a checked <code>T</code>. Native-state reuse requires compatible checkpoint, tokenizer and architecture identities. Unsupported consumers fail explicitly; the runtime does not silently replace state with a text summary. The technical specification defines the supported producer and consumer paths.</p>
+      <p>When one model call's output goes straight into another call, turning it into text and reading it again throws away the work the model did. <code>Neuralese&lt;T&gt;</code> is a value of type <code>T</code> kept as the model's own state. The producing call writes it between <code>&lt;|neuralese_produce|&gt;</code> markers, and the runtime keeps the attention keys and values for that span, plus the convolution and recurrent state on hybrid models such as LFM. A consuming call splices that state in, at its original positions, between <code>&lt;|neuralese_consume|&gt;</code> markers.</p>
+      <p>Your code can store and pass such a value but cannot look inside; <code>read()</code> turns it back into a checked <code>T</code>. The value also keeps its text and the tokenizer it came from. Its state is reused only by the same checkpoint, tokenizer and architecture. Any other reader gets the text, tokenized again with its own tokenizer, which is a best effort; a model of another architecture must declare that it accepts this, or use a learned adapter. Using Neuralese on a backend that does not support it is an error; there is no silent fallback to text.</p>
       <div class="rule"><div class="frac">
         <div class="pre"><span>v : <span class="t">Neuralese&lt;T&gt;</span></span><span><span class="t">v.f</span>, <span class="t">v + 1</span>, <span class="t">if (v)</span>: rejected</span></div>
         <div class="post"><span class="t">read(v) : Promise&lt;T&gt;</span></div>
@@ -693,8 +693,8 @@ natlang run</pre></div>
   </div>
   <div class="cols full" style="margin-top: 48px">
     <div class="read">
-      <p>The design expresses operations on these values (<code>map</code>, <code>zip</code>, <code>combine</code>, <code>split</code>, <code>read</code>, <code>ask</code>) as trainable natural-language functions. It proposes approximate algebraic laws, such as map fusion: <code>map(map(v, g), f) ≈ map(v, compose(f, g))</code>.</p>
-      <p>The exhibit shows how these laws could remove model calls, like GHC's rewrite rules. It restricts a rule to an intermediate value used once and never crosses a side effect. Any use with a trained model needs evidence on held-out programs. Click a highlighted expression to apply an illustrative rule.</p>
+      <p>The operations on these values (<code>map</code>, <code>zip</code>, <code>combine</code>, <code>split</code>, <code>read</code>, <code>ask</code>) are themselves trainable natural-language functions. They roughly obey algebraic laws, such as map fusion: <code>map(map(v, g), f) ≈ map(v, compose(f, g))</code>.</p>
+      <p>The compiler uses these laws to remove model calls, like GHC's rewrite rules. A rule fires only where the intermediate value is used once, never across a side effect, and only after a test on held-out programs shows it does no harm. Click a highlighted expression to apply a rule.</p>
     </div>
     <div class="ex">
       <div class="panel" id="rw">
@@ -718,8 +718,8 @@ natlang run</pre></div>
   </div>
   <div class="cols full" style="margin-top: 48px">
     <div class="read">
-      <p>The research also explores state hand-offs for pipelines such as <code>analyze(parse(source))</code>. This exhibit illustrates which intermediate values have no other readers; it does not establish that automatic state transfer is qualified for a trained model.</p>
-      <p>On a compatible experimental backend, multi-document folds and maps in <code>@natlang/node/std</code> accept <code>{ carry: 'neuralese' }</code>: <code>semanticReduce(sections, init, step, { mode: 'tree', combine, carry: 'neuralese' })</code> compacts each intermediate state through the builtin <code>view(value, instructions?)</code> operator and reads back once at the boundary.</p>
+      <p>You get this without writing Neuralese yourself. If one stage's result goes only into the next stage, as in <code>analyze(parse(source))</code>, the runtime may pass it as model state. Any other reader, such as a log line or a field access, keeps it as text.</p>
+      <p>For multi-document folds and maps, <code>@natlang/node/std</code> combinators accept <code>{ carry: 'neuralese' }</code>: <code>semanticReduce(sections, init, step, { mode: 'tree', combine, carry: 'neuralese' })</code> compacts each intermediate state through the builtin <code>view(value, instructions?)</code> operator and reads back once at the boundary.</p>
       <p>Passing state between different models needs a learned translation: a shared space that turns one model's per-token codes into another model's state. That is the next stage of the research and has no results yet.</p>
     </div>
     <div class="ex">

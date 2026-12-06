@@ -202,13 +202,13 @@ test('an unknown decision profile fails instead of silently selecting the defaul
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('System One profile configuration rejects generative framing, reasoning and foreign calibration', () => {
+test('System One profile configuration rejects unsupported reply framing, reasoning and foreign calibration', () => {
   const base = { endpoint: 'http://127.0.0.1:1', model: 'cpu-decider', decisionProtocol: 'systemone' };
   assert.equal(resolveModelChoice(base).decisionReply, 'value');
   assert.throws(() => resolveModelChoice({ ...base, decisionReply: 'auto' }), /complete values/);
   assert.throws(() => resolveModelChoice({ ...base, runtime: { decisionSamples: 4 } }), /decisionSamples must be 0/);
   assert.throws(() => resolveModelChoice({ ...base, runtime: { compiledDecision: { temperature: 1 } } }), /cannot use.*calibration/);
-  assert.throws(() => resolveModelChoice({ ...base, runtime: { decisionGeneration: 'json' } }), /decisionGeneration is no longer supported/);
+  assert.throws(() => resolveModelChoice({ ...base, runtime: { decisionGeneration: 'invalid' } }), /runtime.decisionGeneration must be json or tool-loop/);
   assert.throws(() => resolveModelChoice({ decisionProtocol: 'systemone' }), /requires an external endpoint/);
 });
 

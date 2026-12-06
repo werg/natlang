@@ -300,6 +300,42 @@ DECISIONS.md entries are authoritative.
   `--activation-gb` does not bound it (read `cuda_peak_by_phase_gb`); add the actor (`--sglang-kv-gb` + front) and
   0.3-0.7 GB per slot. run2's last sizing: 16 slots, actor KV 6 GB, 32 running, 86 GB budget.
 
+## Measured machine and serving recipes (local deployment)
+
+Machine roots (`repo`, `models`, `data_nvme`, `data_hdd`, `archive`, `llama_cpp`, `hindsight_kb`) and
+`[memory] unified_memory = true` live in each host's local `~/.config/natlang/machine.toml`. The measured operating
+recipes below apply to our training/evaluation fleet:
+
+- **GB10 unified memory (DGX, 128 GB unified RAM):** A unit's `MemoryMax` also bounds its CUDA allocations.
+  `CUDA_ERROR_OUT_OF_MEMORY` from `cuDevicePrimaryCtxRetain` with tens of GB free means fragmentation (no free order
+  >= 8 blocks in `/proc/buddyinfo`). Keep the `natlang-gb10-compactor` user service (`scripts/systemd/`) running.
+  `common/cuda_context.py` `ensure_context()` and `start_sglang` retry after a compaction nudge. A device-to-host copy
+  into fresh pageable memory runs at 0.05–0.1 GB/s, so prefault or pin host buffers before copying checkpoints.
+- **Activation budgets & NVMe working directories:** `--activation-gib 56` (DGX) / `80` (Colab G4) for standard runs
+  (tighten `--activation-gb 12 --prefix-retained-gb 1.5 --max-sequence-tokens 49152` on long multi-doc/repo chains if
+  unified memory peaks climb). Always put active GRPO and held-v3 `--work` directories on NVMe, never on the bulk USB
+  HDD (which stalls `ts-host` libuv threads ~3.4x slower in `rq_qos_wait`/`jbd2_log_wait_commit`).
+- **SGLang actor:** Run one engine per GPU and give it all slots (two engines time-slice the GB10). Serve with
+  `serve_native_checkpoint.py --engine sglang`: 128 running, `--sglang-kv-gb 12`, pool size derived from memory free at
+  launch. Ledger budget = `--sglang-kv-gb` + 24 GB. **Do not pass `--sglang-mem-fraction`.** Decode is
+  memory-bandwidth bound: a standalone actor wants >= 64 collector slots (~250 MB host each; 8 episodes share one Node
+  process, `NATLANG_COLLECTOR_SHARED=0` opts out). Details in `plans/neuralese/ACTOR_THROUGHPUT_20261112.md`.
+- **Colab sessions (`colab` / `colab_g4`):** Hardware varies by session (A100, G4, L4). `colab-g4a-keeper`
+  (`scripts/colab/session_keeper.py`) replaces lost sessions and retries better tiers every 20 min; **round SFT goes
+  only to sessions faster than the DGX, never an L4**. `scripts/colab/bootstrap.py` stages at `/content/natlang-work`;
+  `scripts/colab/admission.py` claims VRAM/host RAM from `colab-ready.json`. Each session admits **one** SSH connection
+  (OpenSSH ProxyCommand `colab --auth=adc ssh --proxy-mode`, no Tailscale): every command, rsync and port forward
+  multiplexes over the `colab-g4a-tunnel` ControlMaster. A VM port `P` maps to coordinator `127.0.0.1:P+10161`
+  (`pop_rl_actor.remote_endpoint`, `ssh -O forward`, e.g. `8570 -> 18731` front, `9570 -> 19731` SGLang); transfers run
+  ~2.4 MB/s up / 4.8 MB/s down, zstd-compressed.
+- **Secondary small-GPU worker (e.g. Pop, RTX 4060 8 GB, 14 GB host RAM):** Drives `--held-remote pop` legacy held
+  evals (20 running / 2 samples), fills and forward-only probes when idle via `pop_rl_actor.py` (`serve`, `rebind`
+  with remote factor merge and 4-route attestation, `stop`). Ensure `~/.config/natlang/machine.toml` is provisioned on
+  every remote worker host.
+- **Never crawl the whole filesystem or bulk HDD (`find /`, `bfs /`, `du` on the 3.4 TB HDD):** One crawl runs for
+  hours and saturates the disk used by live collections (2026-11-24: three such scans stalled `aei1`). Search known
+  paths, the registry, or `git grep`.
+
 ## Research data and storage operations
 
 - **Data.** The training-data registry (`natlang_neuralese.common.data_registry`, CLI `scripts/data_registry.py`) knows

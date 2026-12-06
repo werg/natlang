@@ -261,19 +261,15 @@ that anchor to execute. Keep source-root assets explicit with `FixtureContext.pr
 evidence details are in `docs/NATIVE_RUNTIME_NOTES.md` and `plans/VIBESTUDIO_FIXTURE_IR_DECOMPOSITION.md`.
 
 
-When a decision lacks real scores, `decision-model-required` names the missing capability. Configure the selected
-profile's `decisionModel`, set `NATLANG_DECISION_MODEL`, or pass a scorer to the SDK; check that the named endpoint
-actually supports its scoring protocol. A score-only SDK role is `{ decide: scorer, id, contextTokens }`. It never
-needs a chat-generation function. A model's own scoring capability remains usable when no separate role is selected.
-The legacy `decisionGeneration` option is rejected; remove it and configure a scorer. Graph budgets meter decision
-requests instead of disabling scoring. Scorer failures and malformed distributions never become generated choices.
+When `decide(...)` or an explicit `decisionModel` configuration lacks real scores, `decision-model-required` names the
+missing capability. Configure the selected profile's `decisionModel`, set `NATLANG_DECISION_MODEL`, or pass a scorer
+to the SDK; check that the named endpoint actually supports its scoring protocol. A score-only SDK role is
+`{ decide: scorer, id, contextTokens }`. It never needs a chat-generation function. A model's own scoring capability
+remains usable when no separate role is selected. When no scorer is available on an ordinary `readout: decision` or
+`readout: instant` call, the call falls back to generating one offered JSON value (`scored: false`;
+`decisionGeneration: 'tool-loop'` restores the tool-loop fallback). Refinements fall back to `refinement:holds` when
+no scorer is available. Graph budgets meter decision requests instead of disabling scoring.
 
-## Complete data for refinement judges
-
-`refine(value, predicate, { context })` and scored refined arguments/results use a complete plain-data snapshot for the target and all named context. Supported values are null, booleans, strings, finite numbers (including `-0`), dense ordinary arrays, and genuine plain records, including cross-realm and null-prototype records. Record fields normalize by value; JavaScript prototype or alias identity is not judge evidence. Strings and context names are quoted, keys are sorted, and Untrusted target/context strings keep their full JSON-quoted text inside a source-labelled data fence. Large text is not shortened to a display allowance.
-
-`refinement-input-unrepresentable` means the judge cannot receive all of the supplied evidence: examples are undefined, nonfinite numbers, functions, native/image handles, Map/Set/Date/typed arrays, sparse or extended arrays, custom prototypes, hidden/symbolic/accessor fields, cycles, or structural inspection limits. Pass an explicit plain-data view containing everything needed by the predicate, or provide an exact crisp predicate for native values. Crisp-only predicates retain their existing ability to inspect such values; `nl` and `shadow` modes require the supported judge domain. No scorer or verdict-cache access occurs before this validation.
-
-Keep the original value, named context and provenance unchanged while awaiting the check. Custom judges receive deeply frozen data snapshots. A changed evidence binding detected after an await raises `refinement-input-changed`; retry with stable inputs. A successful `refine` still returns the original object and does not freeze it. Direct `decisionJudge` and explicit `callJudge` adapters use the same input guard; context previews never replace actual context values, and `callJudge` is not an automatic scoring fallback.
-
-Persistent verdict keys include the actual rendered evidence, predicate, custom judge system and declared model identity/revision/configuration. Declare a different revision or configuration when backend weights/settings change. Anonymous runtime scorers reuse evidence only for the same scorer within one task. The `plain-data-refinement/v1` identity also invalidates older evaluation, optimization and source-improvement reuse; old call records are preserved. This change does not redefine the general `canonicalValue` utility or unrelated equality helpers.
+Refinement verdict keys bind the canonical value, relational context, untrusted provenance, normalized predicate,
+judge system prompt, and declared model identity/revision/configuration. Anonymous runtime scorers reuse verdicts only
+for the same scorer within one task.

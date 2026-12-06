@@ -127,18 +127,20 @@ test('a sampled record reports the probability of that record rather than the ar
   }
 });
 
-test('unsupported field-prefix scoring fails; supported complete joint decisions still score', async () => {
+test('unsupported field-prefix scoring falls back to generated JSON on ordinary calls, fails decide(), and joint decisions still score', async () => {
   let turns = 0;
   const driver = Object.assign(async request => { turns++; assert.deepEqual(request.tools, []);
     return { text: '{"route":"sales","label":"other","urgency":"low"}', calls: [] }; }, {
     decide: async request => { if (request.open_reply) throw new Error('decision-open-unsupported: old server'); return { log_probs: [-1, -2, -3, -4] }; } });
   const runtime = createNatlangRuntime({ model: { driver }, seed: { mode: 'backend' } });
   const big = loadVirtualNatlang({ 'ticket.nl': BIG }, 'ticket.nl');
-  await assert.rejects(runtime.run(() => big('x')), /decision-model-required.*decision-open-unsupported/s);
-  assert.equal(turns, 0);
+  assert.deepEqual(await runtime.run(() => big('x')), { route: 'sales', label: 'other', urgency: 'low' });
+  assert.equal(turns, 1);
+  await assert.rejects(runtime.run(() => decide(big, 'x')), /decision-model-required.*decision-open-unsupported/s);
+  assert.equal(turns, 1);
   const small = loadVirtualNatlang({ 'route.nl': ROUTE }, 'route.nl');
   assert.deepEqual(await runtime.run(() => small('x')), { label: 'spam', urgent: true });
-  assert.equal(turns, 0, 'the joint readout still scored without generation');
+  assert.equal(turns, 1, 'the joint readout still scored without generation');
 });
 
 test('every engine route carries open_reply and an engine that ignores it is refused, not trusted', async () => {

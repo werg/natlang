@@ -45,6 +45,8 @@ export type LambdaNode = { nodeKind: 'lambda'; type: Type; types: Record<string,
   /** `decision`: answer by scoring the finite result values in one pass (native/decision.ts). `template`: the first
    * turn's reply is forced to `return_result` with the value written as a block (a Neuralese result) or decoded. */
   readout?: 'decision' | 'instant' | 'template';
+  /** True when invoked through `decide(...)`, forbidding unscored generative fallback. */
+  requireScoredDecision?: boolean;
   /** Tools this call is not offered: its definition's `withhold:` frontmatter (runtime/loader.ts WITHHOLDABLE_TOOLS). */
   withheldTools?: string[];
   /** Sources of the codebase this call can read but not edit: its definition's `protect:` frontmatter, resolved

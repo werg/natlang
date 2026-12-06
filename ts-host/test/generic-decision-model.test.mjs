@@ -60,8 +60,9 @@ test('a named decision actor retains its scorer instead of routing back into the
   assert.equal(primary, 1); assert.equal(teacher, 1);
   assert.ok(Math.abs(result.confidence - 0.95) < 1e-12);
   const unsupported = createNatlangRuntime({ calls: false, model: async () => ({}), decisionModel: sidecar,
-    models: { teacher: async () => { throw new Error('must not generate a teacher decision'); } } });
-  await assert.rejects(unsupported.run(() => verdict().on({ model: 'teacher' })('x')), /decision-model-required/);
+    models: { teacher: async () => ({ text: '"review"', calls: [] }) } });
+  assert.equal(await unsupported.run(() => verdict().on({ model: 'teacher' })('x')), 'review');
+  await assert.rejects(unsupported.run(() => decide(verdict().on({ model: 'teacher' }), 'x')), /decision-model-required/);
 });
 
 test('scorer-only configuration rejects missing scoring and honors zero-token graph budgets', async () => {
@@ -116,16 +117,16 @@ test('confidence helpers require actual scores and respect the independent model
   assert.equal(generated, 0);
 });
 
-test('refinement checks use the independent real scorer under graph budgets', async () => {
+test('refinement checks use the independent real scorer under graph budgets and fall back to holds without a scorer', async () => {
   let scored = 0, generated = 0;
   const runtime = createNatlangRuntime({ model: async () => { generated++; throw new Error('no generated refinement verdict'); },
     decisionModel: { id: 'cpu-refinement', decide: async request => { scored++; assert.deepEqual(request.options, ['true', 'false']); return scores([0.99, 0.01]); } },
     calls: false, limits: { maxModelRequests: 1, maxModelTokens: 0 } });
   assert.equal(await runtime.run(() => refine('hello', 'a greeting')), 'hello');
   assert.equal(scored, 1); assert.equal(generated, 0);
-  const missing = createNatlangRuntime({ model: async () => { generated++; return {}; }, calls: false });
-  await assert.rejects(missing.run(() => refine('hello', 'a greeting')), /decision-model-required/);
-  assert.equal(generated, 0);
+  const fallback = createNatlangRuntime({ model: async () => { generated++; return { calls: [['return_result', { status: 'success', value: true }]] }; }, calls: false });
+  assert.equal(await fallback.run(() => refine('hello', 'a greeting')), 'hello');
+  assert.equal(generated, 1);
 });
 
 test('a sampled refinement label does not overwrite the actual probability with certainty', async () => {

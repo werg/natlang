@@ -6,6 +6,7 @@
  * - `compileRule`: turn a written rule into a typed semantic function, validated and repaired against examples.
  */
 import { Context } from '../runtime/contexts.js';
+import { decisionDeclined, decisionScorer } from '../native/decision.js';
 import { decideInFrame, type Decision } from '../runtime/runtime.js';
 import { callableMeta, isNatlangCallable } from '../runtime/callable.js';
 import type { NatlangFunction } from '../runtime/surface.js';
@@ -269,7 +270,26 @@ export function escalate<A extends unknown[], R>(fn: NatlangFunction<A, R>, opti
       }
       span.emit('decision_escalate', { to, reason, confidence: decision.confidence, initial_value: decision.value });
       const fallbackStarted = Date.now();
-      const fallbackDecision = await decideInFrame(span.frame, fallback, args);
+      const targetConfig = span.frame.task.model(to);
+      const isUnscoredFallback = (error: unknown): boolean => {
+        const check = (item: unknown): boolean => {
+          if (!item) return false;
+          if ((item as { code?: unknown }).code === 'decision-model-required') return true;
+          const message = item instanceof Error ? item.message : String(item);
+          return message.startsWith('decision-model-required') || decisionDeclined(item) ||
+            message.startsWith('decision-open-unsupported');
+        };
+        return check(error) || check((error as { cause?: unknown })?.cause);
+      };
+      const runFallback = async (): Promise<Decision<R>> => {
+        if (decisionScorer(targetConfig?.driver)) {
+          try { return await decideInFrame(span.frame, fallback, args); }
+          catch (error) { if (!isUnscoredFallback(error)) throw error; }
+        }
+        const value = await span.run(() => fallback(...args));
+        return { value, probabilities: [{ value, probability: 1 }], confidence: 1, scored: false };
+      };
+      const fallbackDecision = await runFallback();
       const value = fallbackDecision.value;
       const fallbackMs = Date.now() - fallbackStarted;
       // Whether the fallback agreed with the local answer: the history the nl policy reads (a disagreement is a

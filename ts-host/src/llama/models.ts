@@ -39,15 +39,10 @@ export function localModelPrerequisites(host: LlamaHost, release: LocalModelRele
     downloadable: !explicitModel && Boolean(release.downloadUrl), downloadBytes: explicitModel ? null : release.bytes };
 }
 
-/** A custom file has no catalog capacity; the caller must declare its per-slot context before startup. */
+/** Per-slot context tokens for a managed server: explicit setting if given, else the catalog default. */
 export function localModelContextTokens(host: LlamaHost, local: LocalServerSettings | undefined,
   release: LocalModelRelease = DEFAULT_LOCAL_MODEL): number {
-  const configured = configuredContextTokens(local, host.environment);
-  if (configured !== undefined) return configured;
-  if (host.environment.NATLANG_MODEL_PATH)
-    throw new Error('model-context-required: a custom GGUF needs local.contextTokens or NATLANG_MODEL_CONTEXT_TOKENS; ' +
-      'set the positive whole-number per-slot capacity supported by that model.');
-  return release.contextTokens;
+  return configuredContextTokens(local, host.environment) ?? release.contextTokens;
 }
 
 /** The slot count a managed local server would start with, and why (`natlang doctor`). */

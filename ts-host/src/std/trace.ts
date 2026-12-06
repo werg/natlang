@@ -18,7 +18,6 @@ export class StdSpan {
   readonly parentFrame: Frame;
   readonly callId: string;
   readonly frame: Frame;
-  private readonly events: Record<string, unknown>[] = [];
   private mark: number;
   private readonly started = Date.now();
   private capture?:CallCapture;
@@ -65,7 +64,6 @@ export class StdSpan {
 
   /** Emit a custom event directly onto this span's trace (for example `decision_escalate`). */
   emit(kind: string, data: Record<string, unknown> = {}): void {
-    this.events.push({ kind, call_id: this.callId, combinator: this.name, ...data });
     this.nativeTrace.trace.emit(kind,{call_id:this.callId,combinator:this.name,...data});
   }
 
@@ -82,7 +80,8 @@ export class StdSpan {
     if(!this.open)return;
     this.open=false;
     const task = this.parentFrame.task;
-    const events=[{ kind: 'std', call_id: this.callId, combinator: this.name, wall_ms: Date.now() - this.started }, ...this.events];
+    const events=[{ kind: 'std', call_id: this.callId, combinator: this.name, wall_ms: Date.now() - this.started },
+      ...this.nativeTrace.trace.events.filter(event => event.kind !== 'invocation')];
     try {
       this.nativeTrace.finish(outcome);
       this.capture?.finish({outcome,detail,output:value,hasOutput:outcome==='done',events:this.nativeTrace.trace.events,graphChildren:task.graphChildren(this.callId)});

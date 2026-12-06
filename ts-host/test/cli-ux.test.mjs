@@ -98,9 +98,11 @@ test('usage errors exit 2, an unreachable model exits 3 with one line, and check
 test('call prints text results as text, reads piped text for a text parameter, and names its call on stderr', async () => {
   const root = mkdtempSync(join(tmpdir(), 'natlang-cli-call-')), program = join(root, 'p');
   const server = createServer((request, response) => {
-    request.resume(); request.on('end', () => {
+    let body = ''; request.on('data', chunk => { body += chunk; }); request.on('end', () => {
       response.setHeader('content-type', 'application/json');
       if (request.url.endsWith('/models')) return response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+      if (request.url.endsWith('/score')) { response.statusCode = 404; return response.end(JSON.stringify({ error: 'not found' })); }
+      if (body.includes('"prompt_logprobs"')) { response.statusCode = 400; return response.end(JSON.stringify({ error: 'prompt_logprobs unsupported' })); }
       response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify('billing'), tool_calls: [] }, finish_reason: 'stop' }], usage: { completion_tokens: 1 } }));
     });
   });
@@ -176,10 +178,11 @@ test('doctor and setup inspect the effective custom files, server and explicit c
     assert.equal(JSON.parse(overridden.out).slotPlan.contextPerSlot, 768);
     writeFileSync(join(root, 'config.json'), JSON.stringify({ profiles: { default: { local: { modelPath, server } } } }));
     const undeclared = await run(['doctor', '--json'], root, environment);
-    assert.equal(undeclared.code, 1, undeclared.err);
-    assert.equal(JSON.parse(undeclared.out).configurationValid, false);
-    assert.match(JSON.parse(undeclared.out).connection.detail, /model-context-required/);
-    const refused = await run(['setup', '--yes', '--json'], root, environment);
-    assert.notEqual(refused.code, 0); assert.match(refused.out + refused.err, /model-context-required/);
+    assert.equal(undeclared.code, 0, undeclared.err);
+    assert.equal(JSON.parse(undeclared.out).configurationValid, true);
+    assert.ok(JSON.parse(undeclared.out).slotPlan.contextPerSlot > 0);
+    const setupFallback = await run(['setup', '--yes', '--json'], root, environment);
+    assert.equal(setupFallback.code, 0, setupFallback.err);
+    assert.equal(JSON.parse(setupFallback.out).modelPath, modelPath);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

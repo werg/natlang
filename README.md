@@ -2,24 +2,18 @@
 
 **A typed recursive language model framework for semantic computing in JavaScript and TypeScript.**
 
-NatLang makes every prompt a natural-language lambda: a function with arguments, a return type and instructions as
-its body. Inspired by functional programming, it lets you compose semantic operations with ordinary code, pass
-functions around, bind arguments and reuse the resulting program across many inputs.
+NatLang makes every prompt a natural-language lambda: a function with typed arguments, a typed return value, and plain-language instructions as its body. TypeScript holds the exact computation, data structures, and control flow; models carry out the semantic steps. You compose semantic functions with ordinary code, pass them around, bind arguments, and reuse the resulting program across any number of inputs.
 
-A small decision model can choose among a finite set of answers. NatLang extends that programming model to functions
-that can execute JavaScript, inspect data and call other natural-language functions before returning a typed result.
-A callable function can therefore be a single judgment, a reusable transformation or a small agent with its own
-helpers. TypeScript holds the exact computation and the workflow; models carry out its semantic steps.
+Bring any ordinary local or hosted chat model — OpenAI, Anthropic, Google, or a local OpenAI-compatible server — or let `natlang setup` prepare a small managed local model for you. Everything works out of the box with a single model.
 
-Bring ordinary local or hosted models. Finite decisions require an existing real decision model, either the
-executor's supported scorer or a separately configured scorer. Missing or unsupported scoring is an error.
+Read [**natlang, explained**](https://werg.github.io/natlang/) for an illustrated, interactive introduction in eight chapters (source in [`website/`](website/)).
 
 ## Every prompt is a function
 
-With NatLang's TypeScript compiler, semantic operations look like this:
+With NatLang's TypeScript compiler, inline semantic functions look like this:
 
 ```ts
-// src/brief.ts — compile with natlang build before importing it into a host.
+// src/brief.ts — compile with `natlang build` before importing into a host.
 import { nl } from '@natlang/node';
 
 const summarize = nl<(text: string) => string>`Summarize text in one sentence.`;
@@ -33,100 +27,110 @@ export async function brief(documents: string[]): Promise<string> {
 }
 ```
 
-Each `nl` expression creates an asynchronous function. Its type states the interface; its body describes the
-semantic work. The compiler plans arguments, return types and captured variables before execution. The runtime
-checks returned values and records each invocation, including code execution and child calls.
+Each `nl` expression creates an async function. The compiler plans its arguments, return type, and captured variables before the model runs; the runtime checks every returned value and records a trace of each call.
 
-The functional programming inspiration is practical:
+Named `.nl` functions give you the same contract in standalone files, paired with typed boundaries (`Untrusted<T>`, `Is<T, P>`) and standard-library combinators like `escalate` and `semanticRepair`:
 
-- **Composition:** combine ordinary functions and semantic functions with the same calls, arrays and records.
-- **Higher-order functions:** pass semantic functions to other functions; `.partial(...)` binds initial arguments,
-  `.in(context)` binds a callable context, and `.on({ model })` selects another configured model.
-- **Typed boundaries:** use unions and records for decisions, `Untrusted<T>` for outside data, and `Is<T, P>` for
-  properties checked by the runtime. Type checks establish shape; model judgments still need evaluation.
-- **Reusable operations:** the standard library provides semantic mapping, filtering, ranking, merging, repair and
-  escalation. Exact loops and data handling stay in JavaScript or TypeScript.
+<!-- from: examples/triage/classify.nl -->
+```yaml
+---
+description: Label one ticket using the rubric.
+args:
+  ticket: Untrusted<string>
+  rubric: string
+returns: Label
+readout: decision
+---
+Pick the label from rubric that fits ticket.
+```
 
-A named `.nl` function uses the same model: a typed signature followed by prose. Its companion folder declares
-which semantic and exact helpers it can call. An executing lambda can generate code and invoke those helpers;
-the host exposes outside capabilities as typed services. These calls compose into a program you can inspect,
-test and run again.
+<!-- from: examples/triage/types.ts -->
+```ts
+export type Label = "billing" | "technical" | "spam";
+/** What the report says about the urgent tickets. */
+export type Summary = Is<string, "one paragraph that names the most severe problem first">;
+```
 
-## How this relates to RLMs
+<!-- from: examples/triage/triage.ts -->
+```ts
+import { nl } from '@natlang/node';
+import { escalate, semanticRepair } from '@natlang/node/std';
+import classify from './classify.nl';
+import isUrgent from './is_urgent.nl';
 
-[Recursive Language Models, by Zhang, Kraska and Khattab](https://arxiv.org/abs/2512.24601), treat input context as
-data in an execution environment. A model writes code to inspect and decompose that data and invoke further model
-calls. The authors' [reference implementation](https://github.com/alexzhang13/rlm) supplies a Python REPL and
-programmatic LM and RLM subcalls.
+export async function triage(tickets: Untrusted<string>[], rubric: string): Promise<Report> {
+  // Only tickets the local model is unsure of go to the stronger model.
+  const classifyTicket = escalate(classify, { to: 'teacher', floor: 0.8 });
+  const labels = (await Promise.all(tickets.map(ticket => classifyTicket(ticket, rubric)))).map(r => r.value);
+  const real = tickets.filter((_, i) => labels[i] !== 'spam');
+  const flags = await Promise.all(real.map(ticket => isUrgent(ticket)));
+  const urgent = real.filter((_, i) => flags[i]);
+  const by_label: Record<string, number> = {};
+  for (const label of labels) by_label[label] = (by_label[label] ?? 0) + 1;
+  return { urgent: urgent.length, by_label, summary: urgent.length ? await summarize(urgent) : 'Nothing urgent today.' };
+}
+```
 
-NatLang applies that control pattern to a typed programming interface:
+In [`examples/triage`](examples/triage/):
 
-| Aspect | Reference RLM design | NatLang |
-|---|---|---|
-| Unit of work | A completion over an instruction and context | A natural-language function with typed arguments and a typed result |
-| Execution | Python REPL with programmatic model subcalls | JavaScript evaluation with typed callable helpers and host services |
-| Composition | The model constructs a decomposition while solving a request | Authored JS/TS composition and model-directed helper calls share one function interface |
-| Main focus | Processing context through code and recursive calls | Reusable semantic computation and repeatable automation inside applications |
+- **Typed boundaries:** external ticket text is `Untrusted<string>` (always fenced as data, never interpolated into instructions), and `Summary` uses `Is<string, "...">` so the runtime checks every draft against the property before returning.
+- **Composition & higher-order functions:** mix ordinary code and semantic functions with arrays, promises, and records; bind arguments with `.partial(...)`, scope helpers with `.in(context)`, or route calls with `.on({ model })`.
+- **Standard library:** `@natlang/node/std` supplies `escalate`, `semanticRepair`, `semanticFilter`, `semanticRank`, `semanticMerge`, and `proposeAndVerify`, while exact loops and bookkeeping stay in TypeScript.
+- **Scoped helpers & services:** a named `.nl` function can call only the helpers in its companion folder; host capabilities are exposed as typed services.
 
-“Typed RLM” describes this design relationship. NatLang has its own compiler, runtime and rules for call structure
-and termination. The RLM paper's long-context and quality results are evidence for that evaluated system; NatLang's
-models and workflows require their own measurements.
+## Get started in 60 seconds
 
-[DSPy](https://dspy.ai/) is also a relevant comparison: its Python framework offers typed modules,
-[an RLM](https://dspy.ai/current/diving-deeper/rlm/) and
-[optimization of program structure](https://dspy.ai/current/diving-deeper/flex/). NatLang emphasizes
-natural-language lambdas embedded directly in JS/TS and a strict contract for score-backed finite decisions.
-The [benchmark guide](docs/HARNESS_BENCHMARKS.md) separates these architectural and decision-model comparisons.
+### Install
 
-[JAZ](https://github.com/jaz-lang/jaz) explores a closely related language primitive: `invoke` asks a model to
-provide a function's implementation at call time, with inputs and interaction history available as Python
-variables and recursive calls available from code. These projects make useful comparisons for semantic
-programming; the [benchmark guide](docs/HARNESS_BENCHMARKS.md) records their different evaluation settings.
-
-## Install
-
-The examples below target current `main`. Build the checkout once with Node.js 22.13 or newer:
+NatLang requires Node.js 22.13 or newer. Install the `natlang` CLI:
 
 ```sh
-git clone https://github.com/werg/natlang.git
-cd natlang
+curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
+```
+
+The script installs `@natlang/node` and `@natlang/cli` from the latest release into your global npm prefix (or `~/.local` if that is not writable) and prints a `PATH` export if needed. `natlang doctor` verifies the installation.
+
+To run the repository's full examples and applications or work from `main`, install from a clone instead:
+
+```sh
+git clone https://github.com/werg/natlang.git && cd natlang
 scripts/setup_dev.sh --node-only
 ```
 
-This builds the Node package and installs the checkout's `natlang` command. It prepares no model weights.
-Follow the installer's `PATH` instruction if the command is not already available.
+### Run your first program
 
-You can run the JavaScript example below directly from this checkout, where npm's workspace resolves `@natlang/node`.
-To embed the built package in an existing application, run this from that application's directory, replacing the
-path with your checkout:
+Create a starter project and run it with either the managed local model or any hosted/local model you already have:
 
 ```sh
-npm install /absolute/path/to/natlang/npm-packages/node
+natlang init my-program && cd my-program
+natlang check                          # type-check without calling a model
+natlang setup                          # optional: download the managed local stock model once
+natlang run                            # run on the bundled messages.json
+natlang test                           # run the saved route.nl cases
+natlang dev                            # rerun automatically on edits
 ```
 
-This source-install path includes the current decision-model APIs. See [package distribution](NATIVE_PACKAGES.md)
-for packaged releases and [development setup](DEV_SETUP.md) for contributing to the runtime. On a machine shared
-with training or serving, follow its [memory-ledger setup](DEV_SETUP.md#shared-training-hosts) for builds and checks.
+Prefer your own model instead of `natlang setup`? Pass `--provider` and `--model` (for example OpenAI, Anthropic, or Google), connect a provider in `natlang dashboard --open`, or point a profile at any local OpenAI-compatible server. Ordinary `nl` functions, `readout: decision`, `Is<T, P>` refinements, and `escalate()` all work out of the box with a single chat model.
 
-## Embed a callable agent in plain JavaScript
-
-`defineNatlang` constructs a function from `.nl` source at runtime. It works in ordinary JavaScript without a
-NatLang compiler step. The example uses an executor for the summary and a separate decision service for routing.
-Both endpoints must already be running, and the model names must match their configured aliases:
+The starter scaffolds a complete inbox planner (`main.ts`, `route.nl`, `types.ts`, `messages.json`, and `examples.json`). Every call is recorded with an ID so you can inspect traces, lock in corrections as test cases, and iterate:
 
 ```sh
-export EXECUTOR_URL="http://127.0.0.1:8081"
-export EXECUTOR_MODEL="your-executor"
-export DECISION_URL="http://127.0.0.1:8082"
-export DECISION_MODEL="cpu-decisions"
+natlang traces show CALL_ID
+natlang traces fix CALL_ID --expected '"reply"'
+natlang test
 ```
 
-Save this as `agent.mjs` in the checkout or your application:
+See [Evaluation and adaptation](docs/ADAPTATION.md) for systematic evaluation suites, prompt optimization, and rollback.
+
+## Embed in plain JavaScript or TypeScript
+
+### Plain JavaScript (`defineNatlang`)
+
+`defineNatlang` creates a typed NatLang function at runtime with no compiler step. Start with a single OpenAI-compatible or hosted model:
 
 ```js
 import {
-  createNatlangRuntime, defineNatlang, decide,
-  openAICompatibleModelTurn, systemOneDecisionScorer,
+  createNatlangRuntime, defineNatlang, openAICompatibleModelTurn,
 } from '@natlang/node';
 
 const route = defineNatlang(`---
@@ -146,28 +150,15 @@ Summarize ticket in one sentence, preserving the customer's main problem.
 
 const runtime = createNatlangRuntime({
   model: openAICompatibleModelTurn({
-    endpoint: process.env.EXECUTOR_URL,
-    model: process.env.EXECUTOR_MODEL,
-    apiKey: process.env.EXECUTOR_API_KEY,
+    endpoint: process.env.OPENAI_BASE_URL ?? 'https://api.openai.com',
+    model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
+    apiKey: process.env.OPENAI_API_KEY,
   }),
-  decisionModel: {
-    id: 'cpu-decisions-v1',
-    contextTokens: 8192,
-    decide: systemOneDecisionScorer({
-      endpoint: process.env.DECISION_URL,
-      model: process.env.DECISION_MODEL,
-      apiKey: process.env.DECISION_API_KEY,
-    }),
-  },
 });
 
 export async function supportAgent(ticket) {
-  const routing = await decide(route, ticket);
-  return {
-    team: routing.value,
-    probabilities: routing.probabilities,
-    summary: await summarize(ticket),
-  };
+  const [team, summary] = await Promise.all([route(ticket), summarize(ticket)]);
+  return { team, summary };
 }
 
 try {
@@ -177,49 +168,46 @@ try {
 }
 ```
 
-```sh
-node agent.mjs
-```
+Calls inside `runtime.run(...)` inherit the active task and return ordinary JavaScript values.
 
-Your application calls `supportAgent` inside `runtime.run(...)`; nested NatLang calls inherit that task. The result
-is an ordinary JavaScript object. `decide` receives the actual finite NatLang function and returns its real option
-scores. Call the orchestration function normally; its result can combine several independently scored decisions.
+### Optional: scored probabilities with a CPU decision model
 
-The decision endpoint in this example uses `POST /v1/systemone`, supported by CPU-capable decision checkpoints such
-as [LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) on a compatible upstream llama.cpp server. Set
-`contextTokens` to the service's actual configured capacity. This code does not install or start either service.
-The [practical setup guide](docs/GETTING_STARTED.md#2-choose-the-model-roles) includes a CPU server launch, connection checks, profiles and troubleshooting.
-A compatible scoring model can also use NatLang's native scoring API or prompt log-probabilities; see
-[decision-model configuration](NATIVE_PACKAGES.md#a-separate-decision-model). Probabilities and escalation thresholds
-need evaluation and calibration on independent examples for the intended workflow.
+When you explicitly call `decide(route, ticket)` to inspect option probabilities (`{ value, probabilities, confidence }`), NatLang uses a real decision scorer — either a scoring-capable executor (such as the local model installed by `natlang setup`) or an optional lightweight CPU decision model like [LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) running on upstream `llama.cpp`:
 
-## Use inline lambdas in TypeScript
+```js
+import { decide, systemOneDecisionScorer } from '@natlang/node';
 
-The `src/brief.ts` example above is compiler syntax. Compile it with `natlang build` or the programmatic
-`buildProject` API; plain `tsc`, `tsx` or Node's TypeScript stripping does not lower `nl` expressions.
-
-In an ESM application (`"type": "module"` in `package.json`), a minimal `tsconfig.json` for that example is:
-
-```json
-{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
-    "strict": true,
-    "skipLibCheck": true,
-    "rootDir": "src",
-    "outDir": "dist"
+const runtime = createNatlangRuntime({
+  model: openAICompatibleModelTurn({
+    endpoint: process.env.EXECUTOR_URL,
+    model: process.env.EXECUTOR_MODEL,
+    apiKey: process.env.EXECUTOR_API_KEY,
+  }),
+  decisionModel: {
+    id: 'cpu-decisions-v1',
+    contextTokens: 8192,
+    decide: systemOneDecisionScorer({
+      endpoint: 'http://127.0.0.1:8082',
+      model: 'cpu-decisions',
+    }),
   },
-  "include": ["src/**/*.ts"]
-}
+});
+
+const routing = await runtime.run(() => decide(route, 'I was billed twice for one order.'));
+// { value: 'billing', probabilities: [...], confidence: 0.94, scored: true }
 ```
+
+The [getting started guide](docs/GETTING_STARTED.md) walks through single-model setup, launching the optional CPU decision scorer, CLI profiles, and host services.
+
+### Inline TypeScript lambdas
+
+Inline `nl` expressions (like `src/brief.ts` at the top) are lowered by `natlang build` (or the programmatic `buildProject` API) rather than plain `tsc` or `tsx`. In an ESM project (`"type": "module"`):
 
 ```sh
 natlang build . --out dist
 ```
 
-Then use the compiled function from the same configured JavaScript host:
+Then import the compiled module and call it inside `runtime.run(...)`:
 
 ```js
 import { brief } from './dist/brief.js';
@@ -227,77 +215,65 @@ import { brief } from './dist/brief.js';
 const report = await runtime.run(() => brief(documents));
 ```
 
-For an inline finite lambda used with `decide`, enable `decisionReadout: 'finite-returns'` in the executor's model
-configuration and retain the configured decision scorer. A union return type alone does not declare a scored
-readout. The [setup guide](docs/GETTING_STARTED.md#inline-typescript-lambdas) shows the configuration; named `.nl`
-functions can opt in with `readout: decision`.
+For larger instructions, keep the signature and prose in `.nl` files and load them with `loadNatlang` or import them from compiled TypeScript. See the [TypeScript runtime guide](ts-host/README.md) for callable folders, contexts, and services.
 
-For larger functions, keep the instructions in `.nl` files and load them with `loadNatlang`, or import them from
-compiled TypeScript. The [runtime guide](ts-host/README.md) covers callable contexts, services and embedding APIs.
+## How this relates to RLMs
 
-## Run and improve a repeatable workflow
+[Recursive Language Models](https://arxiv.org/abs/2512.24601) (Zhang, Kraska, and Khattab) treat input context as data inside an execution environment where a model writes code to inspect data and invoke further model calls (see their [reference implementation](https://github.com/alexzhang13/rlm)). NatLang applies that control pattern to a typed programming interface:
 
-The CLI supplies a program scaffold, source checking, saved examples and run inspection. Configure the executor and
-decision model before running; the [complete profile example](NATIVE_PACKAGES.md#a-separate-decision-model) pairs
-an ordinary endpoint with a CPU scorer. `natlang setup` is another option: it prepares the managed stock local
-model and its supported scorer.
+| Aspect | Reference RLM design | NatLang |
+|---|---|---|
+| Unit of work | A completion over an instruction and context | A natural-language function with typed arguments and a typed result |
+| Execution | Python REPL with programmatic model subcalls | JavaScript evaluation with typed callable helpers and host services |
+| Composition | The model constructs a decomposition while solving a request | Authored JS/TS composition and model-directed helper calls share one function interface |
+| Main focus | Processing context through code and recursive calls | Reusable semantic computation and repeatable automation inside applications |
 
-```sh
-natlang init my-program
-cd my-program
-natlang check
-natlang run
-natlang test
-natlang dev
-```
+Related work includes [DSPy](https://dspy.ai/) — a Python framework offering typed modules, [an RLM](https://dspy.ai/current/diving-deeper/rlm/), and [program optimization](https://dspy.ai/current/diving-deeper/flex/) — and [JAZ](https://github.com/jaz-lang/jaz), which explores an `invoke` primitive that asks a model to implement a Python function at call time with recursive subcalls. NatLang focuses on embedding typed natural-language lambdas directly into JavaScript and TypeScript alongside optional score-backed finite decisions.
 
-The starter routes inbox messages with a typed decision and drafts replies where needed. It separates the workflow
-in `main.ts`, instructions in `route.nl`, input in `messages.json`, and expected decisions in `examples.json`.
-`natlang check` checks source without inference; `run` and `test` use the configured models.
+## Examples and guides
 
-Every model call is recorded. For a wrong routing result in the starter, inspect the call, save an expected
-answer and rerun the program's cases:
+### Examples and applications
 
-```sh
-natlang traces show CALL_ID
-natlang traces fix CALL_ID --expected '"reply"'
-natlang test
-```
+Each program below shows the paradigm in working code (run them from a clone with `natlang run <path>`):
 
-For systematic improvement, [evaluation and adaptation](docs/ADAPTATION.md) provide suites, prompt/program
-optimization, separate development and confirmation data, usage accounting and rollback. Repeated automation
-should be measured on new instances of the workflow, with authoring cost and execution cost recorded separately.
-Passing saved cases establishes those results; it does not establish accuracy on unseen inputs.
-
-## Current evaluation
-
-We completed [comparisons of stock LFM3, base Inkling and a retained trained Inkling sampler](docs/CONTRACTNLI_V2_RESULTS.md)
-with direct generation, official smolagents and RLM, flat scoring, and NatLang workflows. The
-[registered author-to-LFM confirmation](docs/CONTRACTNLI_CONFIRMATION_RESULTS.md) found **2/104 exact successes for both
-NatLang and its matched flat control**, with no demonstrated exact-success lift. A separate complete-input follow-up
-restored valid outputs from 7/8 to 8/8 documents while exact success remained 0/8. The [full report and diagnostic
-chart](docs/CONTRACTNLI_V2_RESULTS.md#development-overview) retain failures, costs and protocol limits; these results
-are evidence for improving the implementation, not a general automation-readiness claim.
-
-## Read next
-
-| Guide or example | What it covers |
+| Program | What it shows |
 |---|---|
-| [Getting started with your own models](docs/GETTING_STARTED.md) | Installation, CPU scorer, JS/TS embedding, profiles, services and troubleshooting |
-| [Running programs](docs/RUNNING_PROGRAMS.md) | Model roles, profiles, execution, traces and the dashboard |
-| [Packages and model configuration](NATIVE_PACKAGES.md) | Embedding APIs, providers, independent decision models and distribution |
-| [Language specification](spec/SPEC.md) | Functions, captures, callable folders, iteration, services and model tools |
-| [TypeScript runtime](ts-host/README.md) | Compiler integration, contexts and host APIs |
-| [Evaluation and adaptation](docs/ADAPTATION.md) | Evaluation suites, GEPA/reflection, confirmation and deployment |
-| [Harness benchmarks](docs/HARNESS_BENCHMARKS.md) and [measured results](docs/CONTRACTNLI_V2_RESULTS.md) | External suites, real harness comparisons, authoring costs, failures and current limits |
+| [`examples/hello`](examples/hello/) | The `natlang init` inbox planner: `readout: decision` with `decide`, `Untrusted<string>`, `Is<string, "...">`, inline `nl<Reply>` |
+| [`examples/triage`](examples/triage/) | Scored labels with `escalate` on unsure tickets, exact counts, and a refined summary shortened with `semanticRepair` |
+| [`examples/pr-review`](examples/pr-review/) | Automated PR review on untrusted diffs: `ensures:` verbatim quote checks, per-rule `withContext`, `semanticMap`, debiased `semanticRank`, asymmetric `escalate` |
+| [`examples/review`](examples/review/) | A named function whose callable folder runs parallel assessments and exact counts in TS while the `.nl` root synthesizes the conclusion |
+| [`examples/refunds`](examples/refunds/) | One verdict function bound per shop with `.in(context)` and `escalate`, a `pluggable` rule, a reply revised until a natural-language check holds, and a folder transaction |
+| [`examples/release`](examples/release/) | `@natlang/node/std` convergence & workspaces: `semanticRepair`, `fixedPoint`, `semanticMerge`, `proposeAndVerify`, and `branchAndSelect` |
+| [`examples/screening`](examples/screening/) | Higher-order semantic functions: `meets.partial(req)` and a `.nl` function that returns a typed judgment function |
+| [`examples/outline`](examples/outline/) | Bottom-up structural recursion (`recursive: structural`) with relational `ensures:` contracts |
+| [`applications/pr-shepherd`](applications/pr-shepherd/) | Pull-request review: crisp routine-hunk skipping, scored finite-record decisions, quote verification, debiased ranking, asymmetric escalation, verified doc-fix transactions |
+| [`applications/semantic-etl`](applications/semantic-etl/) | Drifting vendor feed ETL: synthesizes a verified crisp transform once per drift, bulk TS rows with leaf `.nl` anomaly fallback, `semanticMatch` entity linking |
+| [`applications/sem-sheet`](applications/sem-sheet/) | Reactive spreadsheet mixing crisp formulas with concurrent semantic columns, scored decision columns, tree summaries, `pluggable` promotion, and `semanticMerge` |
+| [`applications/inbox-pilot`](applications/inbox-pilot/) | Email and notification triage: zero-token `pluggable` header fast-path, `Untrusted<string>` boundaries, standing prose rules |
+| [`applications/ci-doctor`](applications/ci-doctor/) | CI failure triage: crisp flake fast-path, confidence-gated `semanticPartition`, `semanticMatch` root-cause clustering, and verified candidate fixes |
+| [`applications/sem-merge`](applications/sem-merge/) | Intent-preserving three-way file merging: deterministic TS merge for clean hunks, key-by-key `semanticMerge` for structured conflicts |
+| [`applications/runbook-engine`](applications/runbook-engine/) | Markdown operational runbooks: exact DAG execution with asymmetric `escalate` safety gates and health-check convergence |
+| [`applications/nldb`](applications/nldb/) | Natural-language database & semantic grep over a documented folder format: schema changes, transactional edits, and queries |
+| [`applications/migration`](applications/migration/) | Repository codemods in natural language: survey, classify, patch, verify, and bounded repair against repository checks |
+| [`applications/diligence`](applications/diligence/) | Technical & vendor diligence: recursive `digestSection.nl` with verbatim citation postconditions, rubric verdicts, and debiased ranking |
+| [`applications/notebook`](applications/notebook/) | A dependency graph run one ready cell per step under a measure, with checked citations |
+| [`applications/helpdesk`](applications/helpdesk/) | Per-ticket event loops whose policies are natural-language functions behind settings |
+
+The authoring skill's [composition reference](skills/natlang-authoring/references/composition.md) walks through these patterns in detail.
+
+### Guides
+
+| Guide | What it covers |
+|---|---|
+| [Getting started with your own models](docs/GETTING_STARTED.md) | Single-model setup, optional CPU decision scorer, JS/TS embedding, profiles, services, and troubleshooting |
+| [Running programs](docs/RUNNING_PROGRAMS.md) | Model roles, profiles, execution, traces, and the dashboard |
+| [Packages and model configuration](NATIVE_PACKAGES.md) | `@natlang/node`, `@natlang/browser`, `@natlang/cli`, providers, and separate decision models |
+| [Language specification](spec/SPEC.md) | Functions, captures, callable folders, iteration, services, and model tools |
+| [TypeScript runtime](ts-host/README.md) | Compiler integration, contexts, and host APIs |
+| [Evaluation and adaptation](docs/ADAPTATION.md) | Evaluation suites, prompt optimization, confirmation, and rollback |
 | [Authoring skills](skills/README.md) | Guidance for coding agents; install with `natlang skills install` |
-| [Triage](examples/triage/) | Scored labels, escalation, exact counts and a refined summary |
-| [Review](examples/review/) | Semantic and exact helper functions in one callable folder |
-| [Semantic ETL](applications/semantic-etl/) | Reuse a verified transform across many rows; semantic work at schema changes |
-| [Runbook engine](applications/runbook-engine/) | Repeated operational workflows with exact dependency execution |
+| [Development setup](DEV_SETUP.md) | Contributing to the runtime, browser build, and test suite |
 
-## Experimental research
+## Research roadmap: native-state models (Neuralese)
 
-Repository-trained checkpoints and native-state research remain experimental. A checkpoint, export or serving
-endpoint is not evidence that a model is ready for an automation workflow. [Checkpoint tooling and evidence](docs/NATIVE_MODELS.md),
-[research operations](docs/RESEARCH_OPERATIONS.md) and [research plans](plans/README.md) document that work.
+NatLang works today with ordinary local and hosted language models. Alongside the production runtime, we are actively researching native-state models (*Neuralese*) that pass compressed internal model state directly between chained calls rather than re-encoding intermediate reasoning through plain text. Explore the [Neuralese extension specification](spec/ext/neuralese.md), [checkpoint tooling](docs/NATIVE_MODELS.md), and [research plans](plans/README.md) if you want to follow or contribute to that work.

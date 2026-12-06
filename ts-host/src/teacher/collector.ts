@@ -2139,7 +2139,7 @@ export async function defaultToolSurfaceHash(root = fileURLToPath(new URL('../..
   const dir = compiled ? 'dist' : 'src', ext = compiled ? '.js' : '.ts';
   const native = (await readdir(join(root, `${dir}/native`))).filter(name => name.endsWith(ext))
     .map(name => `${dir}/native/${name}`);
-  const files = [...native, `${dir}/scope-compiler${ext}`, `${dir}/environment${ext}`].sort();
+  const files = [...native, `${dir}/compiler/scope${ext}`, `${dir}/platform/node-environment${ext}`].sort();
   const chunks = await Promise.all(files.map(path => readFile(join(root, path))));
   return sha256(Buffer.concat(chunks.flatMap((chunk, index) => index ? [Buffer.from([0]), chunk] : [chunk])));
 }

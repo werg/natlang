@@ -59,6 +59,8 @@ export type ManagedModelSession = { prepare(): Promise<ManagedModelStatus>;
   decide(request: DecisionRequest, signal?: AbortSignal): Promise<DecisionScores>;
   /** False when the backend can never score replies (a Pi provider): its runtime driver then carries no `decide`. */
   readonly scoresReplies?: boolean;
+  /** Default decision-opening preference for this backend (`legacy` for custom/trained local GGUFs). */
+  readonly decisionOpening?: 'compact' | 'legacy';
   /** The model's context window as its server reports it (undefined when it does not say). */
   contextWindow(): Promise<number | undefined>;
   /** Managed llama.cpp only: start the server and warm the prompt opening this request would send (llama/warm.ts),
@@ -243,6 +245,8 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     images: choice.kind === 'external' && !systemOne,
     // A Pi provider has no scorer. A decision needs a separately configured scoring model.
     scoresReplies: choice.kind !== 'pi-provider',
+    // Locally-trained custom GGUFs served via llama-server stay on their trained tool-shaped opening unless opted in.
+    ...(choice.kind === 'managed-local' && !choice.release ? { decisionOpening: 'legacy' as const } : {}),
     async neuraleseRuntime() {
       if (!external?.neuraleseServer) return undefined;
       await start(); return nativeDriver().neuraleseRuntime();

@@ -75,14 +75,13 @@ test('authored module keeps its semantic anchor without inventing a model invoca
  assert.equal(run.outcome.invocation_ledger.length,0);
 });
 
-test('teacher capture refuses a finite decision instead of inventing a generated training turn',async()=>{
+test('finite decision functions collect real generated turns rather than provider decision scores',async()=>{
  const task=record();task.semantics.files['increment.nl']=task.semantics.files['increment.nl'].replace('returns: number','returns: 4 | 5\nreadout: decision');
  let generated=0,scored=0;
  const driver=Object.assign(async()=>{generated++;return {text:'4',calls:[],completion_tokens:2};},
  {model:'finite-teacher',decide:async()=>{scored++;throw Error('a teacher demonstration must not substitute decision scores');}});
  const run=await executeProgram(task,driver,options);
- assert.equal(run.outcome.accepted,false);assert.equal(generated,0);assert.equal(scored,0);
- assert.match(JSON.stringify(run.outcome),/decision-model-required/);
+ assert.equal(run.outcome.accepted,true,JSON.stringify(run.outcome));assert.equal(generated,1);assert.equal(scored,0);
 });
 
 test('explicit collection settings override the authored settings and preserve teacher identity',async()=>{
@@ -106,7 +105,7 @@ test('repeated canonical execution renders stable real requests and source ident
 });
 
 
-test('native collector records explicit refusal without generated decision requests or training turns',async()=>{
+test('native collector preserves generated decision requests and plain JSON replies',async()=>{
  const requests=[];
  const server=createServer((request,response)=>{let body='';request.setEncoding('utf8');request.on('data',chunk=>body+=chunk);request.on('end',()=>{requests.push(JSON.parse(body));
  response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify({choices:[{message:{role:'assistant',content:'4',tool_calls:[]}}],usage:{prompt_tokens:10,completion_tokens:2}}));});});
@@ -120,10 +119,12 @@ test('native collector records explicit refusal without generated decision reque
  const status=await collectBatch([{index:0,record:task}],config,nativeJobRunner(config));assert.equal(status.completed,1);
  const row=JSON.parse((await readFile(config.output,'utf8')).trim());
  assert.equal(row.version,'natlang.teacher_trajectory.native/1');
- assert.deepEqual(row.task.program_ir,task);assert.equal(row.outcome.accepted,false);
- assert.match(JSON.stringify(row.outcome),/decision-model-required/);
- assert.equal(row.trajectory.length,0);assert.equal(requests.length,0);
- assert.equal(row.outcome.evaluation.quality,0);
+ assert.deepEqual(row.task.program_ir,task);assert.equal(row.outcome.accepted,true,JSON.stringify(row.outcome));
+ assert.equal(row.trajectory.length,1);
+ assert.equal(row.trajectory[0].invocation_id,row.outcome.invocation_ledger[0].invocation_id);
+ assert.match(JSON.stringify(row.outcome.execution_graph),/canonical-teacher/);
+ assert.equal(row.outcome.evaluation.quality,1);
+ assert.deepEqual(row.trajectory[0].tools_offered,[]);assert.equal(row.trajectory[0].model_response.text,'4');
  if(process.env.NATLANG_TEST_FIXTURE_ROW_OUTPUT){const {writeFile}=await import('node:fs/promises');await writeFile(process.env.NATLANG_TEST_FIXTURE_ROW_OUTPUT,JSON.stringify({row,requests,decision_system_prompt:(await import('../dist/native/decision.js')).DECISION_SYSTEM_PROMPT}));}
  }finally{await new Promise(resolve=>server.close(resolve));await rm(directory,{recursive:true,force:true});}
 });

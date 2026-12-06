@@ -18,6 +18,4 @@ Step IDs identify operations within that wrapper: do not reuse an ID for a diffe
 unrelated runbook. Failed calls can run again; inspect the external state when their outcome is uncertain.
 
 This cache does not survive process restart. Durable recovery needs persisted operation identities,
-external idempotency support or a reconciliation read, and completed-step receipts. The
-[harness improvement plan](../../plans/HARNESS_BEYOND_DECISIONS_20261206.md#durable-effects)
-describes extending the existing operation journal for that use case.
+external idempotency support or a reconciliation read, and completed-step receipts.

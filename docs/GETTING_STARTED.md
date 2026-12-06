@@ -1,12 +1,18 @@
 # Get started with your own models
 
-NatLang embeds semantic functions in JavaScript and TypeScript. This guide takes you from a checkout to a configured
-application, then covers the practical controls for repeatable work. The [README](../README.md) explains the typed-RLM
-design and contains complete executable examples.
+NatLang embeds typed semantic functions in JavaScript and TypeScript. This guide walks from installation to a working single-model setup, then shows how to add an optional CPU decision scorer for `decide()` probabilities, embed NatLang in JS or TS, configure CLI profiles, and expose host services. See the [README](../README.md) for the language overview and examples.
 
-## 1. Install the current runtime
+## 1. Install NatLang
 
-Use Node.js **22.13 or newer** and npm:
+NatLang requires **Node.js 22.13 or newer** and npm.
+
+Install the published CLI and runtime:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/werg/natlang/main/scripts/install.sh | sh
+```
+
+Or build from a source checkout (recommended if you want to run the repository's applications or use the latest `main`):
 
 ```sh
 git clone https://github.com/werg/natlang.git
@@ -14,48 +20,53 @@ cd natlang
 scripts/setup_dev.sh --node-only
 ```
 
-Follow the installer's PATH instruction. This builds the current Node package and installs the checkout's
-`natlang` command. The new independent decision-model APIs are in current source; do not assume an older published
-package contains them.
-
-For an existing ESM application, install the built local package from that application's directory:
+Follow the installer's `PATH` instruction if `natlang` is not already on your `PATH`. To embed a source checkout into an existing ESM application (`"type": "module"` in `package.json`), install the local package from your application's directory:
 
 ```sh
 npm install /absolute/path/to/natlang/npm-packages/node
 ```
 
-Use `"type": "module"` in the application's package.json. Ordinary JavaScript can import `defineNatlang` and
-`createNatlangRuntime` immediately. Inline TypeScript `nl` expressions require `natlang build`, as described below.
-The [development guide](../DEV_SETUP.md) covers contributing and builds on machines shared with training.
+See [Development setup](../DEV_SETUP.md) for contributing to the runtime and running the test suite.
 
-## 2. Choose the model roles
+## 2. Choose your model setup
 
-| Role | Required capability | How you configure it |
+Everything in NatLang — ordinary `nl` functions, `readout: decision`, `Is<T, P>` refinements, and `escalate()` — works out of the box with a single ordinary chat model.
+
+| Role | What it does | How to configure it |
 | --- | --- | --- |
-| Executor | Text generation and the tool/code protocol needed by your functions | A local or hosted endpoint, a supported provider, or your own model driver |
-| Decision model | Actual scores for every allowed finite answer | The executor's supported scorer, a separate scoring profile, or an SDK `DecisionScorer` |
-| Optional stronger model | The operations you delegate or escalate to it | A named model or escalation profile with its own declared capabilities |
+| **Executor** (required) | Runs `nl` functions, tool/code steps, refinements, and generative fallback for finite decisions | A hosted provider (OpenAI, Anthropic, Google), any OpenAI-compatible local server, or `natlang setup` |
+| **Decision model** (optional) | Supplies real option probabilities when you explicitly call `decide(fn, ...)` | A scoring-capable executor (such as `natlang setup`'s managed local model) or a separate CPU scorer |
+| **Escalation model** (optional) | Handles low-confidence or high-risk calls via `escalate()` | A named escalation profile (`teacher`) |
 
-An executor that only generates JSON does not supply decision probabilities. A missing or unsupported scorer raises
-`decision-model-required`. The two roles may use the same existing model if its serving backend really supports
-scoring. Otherwise configure a separate decision service.
+### Option A: Single-model setup (fastest)
 
-A model name is the alias recognized by the service; a profile name selects local configuration. For example,
-`NATLANG_DECISION_MODEL=cpu-decisions` selects the **profile** named `cpu-decisions`, whose `model` field identifies
-the service's actual model.
+Pick whichever fits your workflow:
 
-### A CPU decision service
+1. **Hosted provider (OpenAI, Anthropic, Google, etc.):** set your API key or sign in, and pass `--provider` and `--model` (or configure a profile in `natlang dashboard --open`):
 
-[LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) is a practical starting candidate with published CPU
-support. Its card requires upstream llama.cpp **b11960 / v0.8.0 or newer**. Q4_K_M weights are about 1.1 GB and Q8_0
-about 1.85 GB; runtime memory also includes model state, working buffers and context. NatLang has not established
-your machine's latency, memory requirement or task accuracy. A [measured CPU qualification](benchmarks/systemone-cpu-dev-20261206/README.md)
-used Q4_K_M and four CPU threads: both typed and flat scoring worked on 12 short synthetic decisions;
-the typed path used more prompt tokens and time. This is not a workload-wide accuracy or calibration result.
+   ```sh
+   export OPENAI_API_KEY="..."
+   natlang init my-program && cd my-program
+   natlang run --provider openai --model gpt-4o-mini
+   ```
 
-Install a compatible [upstream llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) or follow its
-[build instructions](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md), then start a text-only CPU
-service. The command below uses the documented [server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md):
+   You can also point at any local OpenAI-compatible server by checking its exact model alias via `GET /v1/models` and setting `EXECUTOR_URL`, `EXECUTOR_MODEL`, and (if needed) `EXECUTOR_API_KEY`.
+
+2. **Managed local model:** run `natlang setup` once to prepare NatLang's pinned local `llama.cpp` runtime and stock model. Because the managed local model includes built-in decision scoring, both regular calls and `decide()` work with zero extra setup:
+
+   ```sh
+   natlang init my-program && cd my-program
+   natlang setup
+   natlang run
+   ```
+
+### Option B (optional): Add a separate CPU decision scorer for `decide()`
+
+Ordinary hosted chat APIs work for regular calls (using generative fallback for `readout: decision`), but when you explicitly call `decide(fn, ...)` to get probability distributions across allowed answers, NatLang requires a real decision scorer (otherwise `decide()` raises `decision-model-required`).
+
+You can pair any hosted or local executor with a lightweight CPU decision model such as [LiquidAI/d1-2B-GGUF](https://huggingface.co/LiquidAI/d1-2B-GGUF) running on upstream `llama.cpp` (**b11960 / v0.8.0 or newer**). Q4_K_M weights are about 1.1 GB and Q8_0 about 1.85 GB.
+
+Install a compatible [upstream llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) (or follow its [build instructions](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md)) and start a text-only CPU service using its documented [server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md):
 
 ```sh
 llama-server --version
@@ -66,12 +77,9 @@ llama-server -hf LiquidAI/d1-2B-GGUF:Q4_K_M \
   --ctx-size 8192 --batch-size 8192 --ubatch-size 8192 --no-mmproj
 ```
 
-The first invocation can download weights. The batch sizes must accommodate the complete decision input. The public
-model card is authoritative for supported engine versions and modalities; NatLang's System One adapter currently
-handles complete text choices. A pre-existing NatLang-managed binary is not automatically compatible with this
-upstream protocol.
+The first invocation downloads the weights. Keep `--batch-size` and `--ubatch-size` large enough for the complete decision input.
 
-Check the alias and the actual decision route:
+Verify the model alias and the `/v1/systemone` decision route:
 
 ```sh
 curl --fail http://127.0.0.1:8082/v1/models
@@ -91,75 +99,52 @@ curl --fail http://127.0.0.1:8082/v1/systemone \
   }'
 ```
 
-The decision response should contain the complete option distribution. This connectivity check is not a calibration
-test. Choose escalation thresholds using independent examples from your own workflow.
+The response should include the full option distribution. Start with small return unions such as `"billing" | "technical"`, booleans, or short lists of complete answers, and compose multiple judgments into records using ordinary JavaScript.
 
-Start with a small return union such as `"billing" | "technical"`, a boolean, or another short list of complete
-answers. Compose several such judgments into a record using ordinary JavaScript. The System One adapter supports
-complete text alternatives; a large record domain that needs conditional, field-by-field scoring requires a
-compatible scorer or an explicit decomposition into smaller functions. It does not silently drop alternatives.
+> Note: [d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) is another small CPU-capable candidate, though its PyTorch serving setup differs from the GGUF recipe above.
 
-[d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M) is another smaller CPU-capable model to investigate.
-Its published PyTorch/custom-code deployment differs from the GGUF recipe above; verify its serving interface before
-using it as a drop-in service. The d1-2B recipe is the documented System One setup here.
+A model name is the alias recognized by the server; a profile name selects local configuration. For example, `NATLANG_DECISION_MODEL=cpu-decisions` selects the **profile** named `cpu-decisions`, whose `model` field matches the server's alias.
 
-### Your executor
+## 3. Embed in JavaScript or TypeScript
 
-Start your chosen executor with its own supported server, or use an existing hosted service. For an OpenAI-compatible
-server, obtain its base URL and exact model alias from `GET /v1/models`. It must implement the tool calls needed by
-NatLang's executing functions. An OpenAI-compatible URL alone does not establish scoring support.
+### Plain JavaScript (`defineNatlang`)
 
-The README's JavaScript example uses:
+`defineNatlang(source)` parses a signature and instructions at runtime — no NatLang compiler step required. Copy the [plain JavaScript example](../README.md#plain-javascript-definenatlang) from the README and run it directly with `node`.
 
-```sh
-export EXECUTOR_URL="http://127.0.0.1:8081"
-export EXECUTOR_MODEL="your-executor"
-export DECISION_URL="http://127.0.0.1:8082"
-export DECISION_MODEL="cpu-decisions"
+Open a task with `runtime.run(() => ...)`; nested NatLang calls inside it inherit the active runtime and compose with ordinary functions, arrays, promises, and records.
+
+When you attach a decision scorer and call `decide(route, ticket)`, pass the finite NatLang function itself (not an outer JS wrapper). Its result has `{ value, probabilities: [{ value, probability }], confidence, scored: true }`.
+
+Close the runtime in a `finally` block (or on application shutdown in a long-lived server, reusing the runtime across separate `runtime.run` calls).
+
+### Inline TypeScript lambdas (`natlang build`)
+
+Inline `nl<(text: string) => string>` expressions are compiled by `natlang build` (or programmatically via `buildProject({ project: '.', outDir: 'dist' })`); plain `tsc`, `tsx`, or Node's TypeScript stripping does not lower `nl` expressions.
+
+In an ESM project (`"type": "module"`), a minimal `tsconfig.json` is:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"]
+}
 ```
 
-Set `EXECUTOR_API_KEY` and `DECISION_API_KEY` in the process environment if those services require authentication.
-The example passes them to the SDK; keep keys out of source, prompts and result files.
-
-## 3. Embed it in JavaScript or TypeScript
-
-### Plain JavaScript
-
-Copy the complete [agent.mjs example](../README.md#embed-a-callable-agent-in-plain-javascript). It defines a typed
-routing lambda and a summary lambda, configures both roles, and exposes a normal asynchronous `supportAgent(ticket)`
-function. Execute it with:
-
-```sh
-node agent.mjs
-```
-
-`defineNatlang(source)` parses a signature and instructions at runtime. There is no separate NatLang compilation
-step for that API. The application opens a task with `runtime.run(() => ...)`; calls inside it inherit the runtime
-and can be composed with ordinary functions, arrays, promises and records.
-
-`decide(route, ticket)` takes the actual finite NatLang callable. Its result has
-`value`, `probabilities: [{ value, probability }]`, `confidence` for the chosen value, and `scored: true`.
-Call a JavaScript orchestration wrapper normally rather than passing that wrapper to `decide`.
-
-Close the direct runtime in a `finally` block. In a long-lived application, reuse a runtime for separate
-`runtime.run` tasks, then close it when the application shuts down. External model services have their own lifecycle.
-
-### Inline TypeScript lambdas
-
-Use `nl<(text: string) => string>` for a typed lambda with prose as its body. The README supplies a complete
-`src/brief.ts`, NodeNext tsconfig and calling host.
+Compile and import the emitted JavaScript module inside `runtime.run(...)`:
 
 ```sh
 natlang build . --out dist
 ```
 
-Import the emitted `dist/brief.js` from your application and call it inside `runtime.run`. Plain `tsc`, `tsx`
-or Node TypeScript stripping cannot lower the `nl` intrinsic. The programmatic equivalent is
-`buildProject({ project: '.', outDir: 'dist' })`.
-
-For an inline finite lambda such as `nl<(ticket: string) => 'billing' | 'technical'>`, a union return type alone
-does not opt into a scored readout. To use it with `decide`, enable finite-return inference in the executor's
-model configuration and keep the real `decisionModel` configuration:
+For an inline finite lambda such as `nl<(ticket: string) => 'billing' | 'technical'>`, a union return type alone uses the default `declared` mode. To opt eligible inline finite lambdas into scored readouts for `decide()`, enable `decisionReadout: 'finite-returns'` on the executor and attach your `decisionModel`:
 
 ```js
 const runtime = createNatlangRuntime({
@@ -171,28 +156,18 @@ const runtime = createNatlangRuntime({
 });
 ```
 
-Here `executorUrl`, `executorModel` and `cpuDecisionModel` are the configured values from your host. This mode
-applies to eligible finite functions without helpers or live values; an open `string` result still uses generation.
-The default mode is `declared`. `decide` observes the target function's actual scores and errors when there is no
-scored readout; it does not turn an ordinary finite-returning function into a decision. A `.nl` function can instead
-opt in explicitly with `readout: decision`, as the README's plain-JavaScript routing example does.
+Named `.nl` functions opt in explicitly with `readout: decision` in their front matter. For larger instructions, place the signature and prose in a `.nl` file and load it with `loadNatlang` or import it from compiled TypeScript. See the [runtime guide](../ts-host/README.md) and [host integration reference](../skills/natlang-integration/references/hosts.md).
 
-For larger instructions, put the signature and prose in a `.nl` file. Load it directly with `loadNatlang`, or import
-it from compiled TypeScript. A companion callable folder exposes only the helper functions available to that lambda.
-See the [runtime guide](../ts-host/README.md) and [host integration reference](../skills/natlang-integration/references/hosts.md).
+## 4. Configure CLI profiles
 
-## 4. Configure the CLI
-
-Create a project with `natlang init my-program` and work inside it. Profiles are read from `config.json` in the
-NatLang configuration directory. For an explicit project-local configuration directory:
+Profiles live in `config.json` inside NatLang's configuration directory (`~/.config/natlang` on Linux, or `NATLANG_CONFIG_HOME`). For a project-local config directory (keep it out of Git):
 
 ```sh
 export NATLANG_CONFIG_HOME="$PWD/.natlang-config"
 mkdir -p "$NATLANG_CONFIG_HOME"
 ```
 
-Create or merge the following into `$NATLANG_CONFIG_HOME/config.json`. Replace the executor alias with the service's
-actual name:
+Create `$NATLANG_CONFIG_HOME/config.json`. To use a single model, omit `decisionModel` and the `cpu-decisions` profile; include them when you want an external CPU scorer for `decide()`:
 
 ```json
 {
@@ -215,8 +190,7 @@ actual name:
 }
 ```
 
-Keep project-local machine configuration out of Git. The System One profile is score-only and uses instant readouts.
-For other scoring backends, choose a supported native scoring API or prompt log-probabilities.
+Keep API keys in environment variables (such as `EXECUTOR_API_KEY` or `OPENAI_API_KEY`) rather than source or config files. Then run the standard CLI loop:
 
 ```sh
 natlang doctor
@@ -226,25 +200,17 @@ natlang test
 natlang dev
 ```
 
-`check` validates source without inference. `run` and `test` call the configured models; the starter's saved
-routing cases are in `examples.json`. `dev` reruns after edits. Use `--profile NAME` or `NATLANG_PROFILE` to
-choose a profile, and `NATLANG_DECISION_MODEL` to override the selected scoring profile. The
-[full configuration reference](../NATIVE_PACKAGES.md#authority-and-the-model-runtime) explains provider authentication,
-request fields, concurrency, managed models and precedence.
+Use `--profile NAME` or `NATLANG_PROFILE` to switch profiles, and `NATLANG_DECISION_MODEL` to override the scoring profile. See the [full configuration reference](../NATIVE_PACKAGES.md#authority-and-the-model-runtime) for provider authentication, concurrency, and precedence.
 
-To embed those same profiles, use `await natlangRuntime({ programRoot })`, call through the returned `runtime`,
-and `await` its `close()` when finished. This is the profile-aware counterpart to configuring
-`createNatlangRuntime` with drivers yourself.
+To reuse the same CLI profiles in embedded Node code, call `await natlangRuntime({ programRoot })` and `await runtime.close()` when finished.
 
-## 5. Expose useful application capabilities
+## 5. Expose host services
 
-Expose databases, APIs and other outside operations as host services. The host supplies the actual implementation
-and its type declaration; a natural-language function can call it from generated code:
+Expose databases, APIs, and other application capabilities as typed host services so natural-language functions can call them directly from generated code:
 
 ```js
 const runtime = createNatlangRuntime({
   model,
-  decisionModel,
   services: { records },
   serviceDeclarations: {
     records: 'export function lookup(id: string): Promise<{ text: string }>;',
@@ -252,16 +218,11 @@ const runtime = createNatlangRuntime({
 });
 ```
 
-Here `model`, `decisionModel` and `records` are your configured objects. Use service scopes to limit which functions
-may invoke a capability. Keep exact validation and committing external changes in host code. Types check the returned
-shape; workflow tests establish whether judgments and effects are correct.
+Use service scopes to restrict which functions can call a given capability, and keep exact validation and external writes in host code. When running calls in parallel, bound concurrency to match your server's capacity (`concurrency` in your profile or `NATLANG_CONCURRENCY`).
 
-Ordinary JS/TS composition is useful for repeated work: collect inputs once, call a focused semantic function for each
-relevant item, and reuse exact transformations and the verified program. Bound parallel calls to match the server's
-capacity; configured endpoint profiles support `concurrency` / `NATLANG_CONCURRENCY`. Include scorer requests when
-sizing capacity.
+## 6. Inspect, test, and improve
 
-## 6. Inspect, test and improve
+Every call is recorded with an ID so you can inspect traces, save expected outputs as regression tests, and open the visual dashboard:
 
 ```sh
 natlang traces show CALL_ID
@@ -270,27 +231,17 @@ natlang test
 natlang dashboard --root . --open
 ```
 
-The correction above uses the starter router's `reply` label. Use a value allowed by your own function's return type.
-A saved correction joins your test cases; it does not change model weights automatically.
-
-Keep support examples, development cases and final confirmation inputs separate. Record the executor/scorer identity,
-prompt/program version, token and request use, failures, latency and external effects. Evaluation and optimization
-require a stable decision-model ID or full identity: change it when weights, tokenizer or relevant serving settings
-change. See [evaluation and adaptation](ADAPTATION.md) for frozen artifacts, confirmation, activation and rollback.
+For systematic evaluation and prompt optimization with held-out confirmation sets and rollback, see [Evaluation and adaptation](ADAPTATION.md). When evaluating with a decision model, give it a stable `id` and update it whenever weights, tokenizer, or serving settings change.
 
 ## Troubleshooting
 
 | Symptom | Action |
 | --- | --- |
-| `decision-model-required` | Configure a real scorer, or use a backend with supported scoring; verify the score route and model alias. |
-| `systemone-decision-unsupported` | Use complete text choices on this adapter; select a compatible backend for unsupported state, media or partial-record scoring. |
-| `decision-model-identity-required` | Declare a stable ID/revision or full configuration identity before evaluation or resuming saved work. |
-| `decision-input-unrepresentable` | Pass complete ordinary data or a supported payload. Remove cycles, opaque handles or hidden/accessor fields, or use a tool-capable function to inspect them. Finite readouts cannot recover omitted evidence. Remove the obsolete `NATLANG_READOUT_WHOLE_VALUES=0` setting. |
-| An `nl` expression reports it is uncompiled | Build with `natlang build` / `buildProject`, or use `defineNatlang` in plain JavaScript. |
-| A function reports there is no active task | Call it inside `runtime.run`; use the documented binding API for callbacks. |
-| The context is too long | Use the actual serving capacity, explicitly reduce/decompose the input, and inspect what was sent. Finite decisions send complete values; provider overflow is an error, with no shortened retry. Tool-capable functions can inspect paged values. Unknown capacity needs an explicit setting. |
-| Results change after an endpoint update | Freeze the model/tokenizer/backend revision and rerun evaluation; the same URL is not the same model identity. |
-| A test fails despite well-formed output | Inspect its trace and external outcome. Passing a type check does not establish a correct semantic judgment. |
-
-For a repeat-workflow study, [harness benchmarks](HARNESS_BENCHMARKS.md) describes the external suites, fair controls,
-authoring costs and evidence needed before claiming an improvement.
+| `decision-model-required` | `decide()` needs a real decision scorer. Use `natlang setup`'s managed local model, a scoring-capable executor, or configure a separate decision scorer (see Option B above). |
+| `systemone-decision-unsupported` | The System One adapter scores complete text choices. Decompose large multi-field records into smaller finite decisions or use a backend that supports conditional field scoring. |
+| `decision-model-identity-required` | Set a stable `id` on your `decisionModel` configuration before running evaluation suites or resuming saved adaptation runs. |
+| `decision-input-unrepresentable` | Pass plain JSON-serializable data without circular references, opaque handles, or non-enumerable accessors (or use a tool-capable function to inspect complex objects). |
+| An `nl` expression reports it is uncompiled | Compile TypeScript files with `natlang build` / `buildProject`, or use `defineNatlang` in plain JavaScript. |
+| A function reports there is no active task | Invoke NatLang functions inside `runtime.run(...)` (or bind callbacks with the task binding API). |
+| Context length exceeded | Set `contextTokens` to your server's real limit, reduce or chunk inputs explicitly, or inspect large data via a tool-capable function. |
+| Results change after a model or server update | Pin your model/tokenizer/backend revision and rerun `natlang test` or your evaluation suite. |

@@ -7,7 +7,7 @@ import { checkProject } from '../compiler/node-project.js';
 import { hexDigest } from '../native/hash.js';
 import { canonicalValue } from '../native/refinement.js';
 import {SYSTEM_PROMPT} from '../native/prompt.js';
-import { DECISION_INPUT_RENDERING, REFINEMENT_INPUT_RENDERING } from '../protocol/model.js';
+import { DECISION_INPUT_RENDERING } from '../protocol/model.js';
 import { isProtectedSource, loadNamedFunction, protectedSources, readNatlangFrontmatter, type SourceFiles } from '../runtime/loader.js';
 import { adoptSource, type AdoptionRecord, type SourceManifest } from './adoption.js';
 import { trustedCallOutput } from './run-evidence.js';
@@ -67,7 +67,7 @@ export async function improveProgram(options: ImproveProgramOptions) {
   const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const journal = options.directory ? new OperationJournal(options.directory) : undefined;
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
-  const identity = fingerprint({ runtime:6,compiler:NATLANG_COMPILE_VERSION,evaluation:SOURCE_EVALUATION_VERSION,authored, opening:{decisionInputs:DECISION_INPUT_RENDERING,refinementInputs:REFINEMENT_INPUT_RENDERING,prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384,limits:{maxTurns:16,maxTokens:24000,turnTokens:2048,maxFailureRepairs:4,maxRequests:options.budget.maxModelCalls}}, seed: options.seed ?? 0, source: options.folder.snapshot().digest, contract: options.contract, cases: options.cases, policy: options.policy, transformation:options.transformation??null, executor: options.executorId, decisionModel: decisionSettings ?? null, executorTimeoutMs:options.executorTimeoutMs??120000, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout??false, metadataOnlySkillFiles:options.metadataOnlySkillFiles??null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, budget: options.budget });
+  const identity = fingerprint({ runtime:6,compiler:NATLANG_COMPILE_VERSION,evaluation:SOURCE_EVALUATION_VERSION,authored, opening:{decisionInputs:DECISION_INPUT_RENDERING,prompt:SYSTEM_PROMPT,tools:"native-default",contextTokens:16384,limits:{maxTurns:16,maxTokens:24000,turnTokens:2048,maxFailureRepairs:4,maxRequests:options.budget.maxModelCalls}}, seed: options.seed ?? 0, source: options.folder.snapshot().digest, contract: options.contract, cases: options.cases, policy: options.policy, transformation:options.transformation??null, executor: options.executorId, decisionModel: decisionSettings ?? null, executorTimeoutMs:options.executorTimeoutMs??120000, excludeModelWaitFromTimeout:options.excludeModelWaitFromTimeout??false, metadataOnlySkillFiles:options.metadataOnlySkillFiles??null, execution:options.executeCase?.identity ?? null, scoring:options.scoring?.identity??null, evaluationLevel:options.evaluationLevel??1, budget: options.budget });
   const savedIdentity = journal?.read<string>('run-identity')?.value;
   if (savedIdentity && savedIdentity !== identity) throw new Error('resume requires the same frozen source, cases, policy, executor and allocation');
   journal?.record('run-identity', identity);

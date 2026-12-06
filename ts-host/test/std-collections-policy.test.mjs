@@ -143,6 +143,46 @@ test('S3 escalate gates on confidence floor and asymmetric risk floors, recordin
   assert.ok(traces.some(t => t.events?.some(e => e.kind === 'decision_escalate' && e.reason === 'risk:block')));
 });
 
+test('S3 escalate falls back cleanly when the escalation target has no decision scorer or declines scoring', async () => {
+  const verdict = loadVirtualNatlang({
+    'verdict.nl': '---\nargs: { diff: string }\nreturns: \'"approve" | "block"\'\nreadout: decision\n---\nJudge diff.\n',
+  }, 'verdict.nl');
+  const local = localModel(() => null, options => options.map(o => JSON.parse(o) === 'approve' ? 0.55 : 0.45));
+  let plainCalls = 0, declinedCalls = 0;
+  const claudeLike = async () => { plainCalls++; return { text: '"block"', calls: [] }; };
+  const declining = Object.assign(async () => { declinedCalls++; return { text: '"block"', calls: [] }; }, {
+    decide: async () => { throw new Error('decision-unsupported: hosted API cannot score'); },
+  });
+  const runtime = createNatlangRuntime({ model: local.driver, models: { claude: claudeLike, declining }, calls: false });
+  const toClaude = escalate(verdict, { to: 'claude', floor: 0.8 });
+  const res1 = await runtime.run(() => toClaude('risky auth change'));
+  assert.equal(res1.value, 'block');
+  assert.equal(res1.escalated, true);
+  assert.equal(res1.scored, false);
+  assert.equal(res1.confidence, 1);
+  assert.deepEqual(res1.probabilities, [{ value: 'block', probability: 1 }]);
+  assert.equal(res1.reason, 'confidence');
+  assert.equal(res1.initialValue, 'approve');
+  assert.equal(plainCalls, 1);
+
+  const toDeclining = escalate(verdict, { to: 'declining', floor: 0.8 });
+  const res2 = await runtime.run(() => toDeclining('risky auth change'));
+  assert.equal(res2.value, 'block');
+  assert.equal(res2.escalated, true);
+  assert.equal(res2.scored, false);
+  assert.equal(res2.confidence, 1);
+  assert.deepEqual(res2.probabilities, [{ value: 'block', probability: 1 }]);
+  assert.equal(res2.reason, 'confidence');
+  assert.equal(res2.initialValue, 'approve');
+  const beforeSecond = declinedCalls;
+  assert.ok(beforeSecond >= 1);
+  const res3 = await runtime.run(() => toDeclining('second risky auth change'));
+  assert.equal(res3.value, 'block');
+  assert.equal(res3.escalated, true);
+  assert.equal(res3.scored, false);
+  assert.equal(declinedCalls - beforeSecond, 1);
+});
+
 test('S3 withContext preserves companion folder helpers while binding data', async () => {
   const tree = loadVirtualCallables({
     'judge.nl': '---\nargs: { item: string }\nreturns: string\n---\nCall helper(item) under policy.\n',

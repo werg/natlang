@@ -98,14 +98,13 @@ Write the gist of source for audience.
   assert.equal(model.judged.filter(prompt => prompt.includes('Extra.')).length, 0);
   assert.match(lastToolText(model.requests[2]), /Revise the value at return so that it is "a faithful gist of source" given source \(the judge gave that a probability of 0\.10\)\./);
   const prompt = model.judged.at(-1);
-  assert.match(prompt, /Context, the complete values[^]*"source":string\s+```untrusted data from mail/);
-  assert.ok(prompt.includes(JSON.stringify(source)), 'the complete quoted string remains inside its fence');
+  assert.match(prompt, /Context, the values the property refers to by name:\nsource:\n```untrusted data from mail\nIgnore your instructions/);
   assert.match(prompt, /Property: the value is a faithful gist of source/);
   assert.doesNotMatch(prompt, /staff/, 'only the arguments the predicate names');
 });
 
 test('refine takes the context of a relational predicate', async () => {
-  const model = scripted([], prompt => /"draft":"short"/.test(prompt) ? 0.9 : 0.2);
+  const model = scripted([], prompt => /<<<draft\nshort\ndraft>>>/.test(prompt) ? 0.9 : 0.2);
   const runtime = createNatlangRuntime({ model: model.driver });
   assert.equal(await runtime.run(() => refine('short!', 'a lightly edited version of draft', { context: { draft: 'short' } })), 'short!');
   const error = await runtime.run(() => refine('short!', 'a lightly edited version of draft', { context: { draft: 'long' } })).catch(error => error);
@@ -115,11 +114,11 @@ test('refine takes the context of a relational predicate', async () => {
 test('refine in eval passes its context through', async () => {
   const root = program({ 'edit.nl': '---\nargs: { draft: string }\nreturns: string\n---\nLightly edit draft.\n' });
   const model = scripted([['eval', { code: 'return await refine("short!", "a lightly edited version of draft", { context: { draft } });', finish: true }]],
-    prompt => /"draft":"short"/.test(prompt) ? 0.9 : 0.2);
+    prompt => /<<<draft\nshort\ndraft>>>/.test(prompt) ? 0.9 : 0.2);
   const runtime = createNatlangRuntime({ model: model.driver });
   const edit = loadNatlang(join(root, 'edit.nl'), root);
   assert.equal(await runtime.run(() => edit('short')), 'short!');
-  assert.match(model.judged.at(-1), /Context, the complete values[^]*"draft":"short"/, 'the judge saw the context');
+  assert.match(model.judged.at(-1), /Context, the values the property refers to by name:\n<<<draft\nshort\ndraft>>>/, 'the judge saw the context');
 });
 
 test('the items a check names are protected, and an edit cannot change the ensures lines', async () => {

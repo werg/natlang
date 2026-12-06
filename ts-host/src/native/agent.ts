@@ -3,6 +3,7 @@ import { aggregateDecisionUsage, decisionUsageTrace, withDecisionUsage, type Dec
 import { decisionRequestTrace, type DecisionScoreObserver } from './decision.js';
 import { nativeProtocolFailure, nativeProtocolFeedback } from './native-protocol.js';
 import { aliasDeclaration } from './type-aliases.js';
+import { SECOND_THINK_CLOSE } from './tool-markup.js';
 import { renderAuthoredTextGuidance } from '../guidance/program.js';
 import { fingerprint } from '../adaptation/identity.js';
 import { guidanceForCall, type AuthoredTextGuidance, type NativeProgramGuidance, type ProgramGuidance } from '../guidance/program.js';
@@ -55,7 +56,7 @@ import type { NativeStateArtifact, NeuralesePort, NeuraleseStore } from './neura
 import { blockInput, graphNode, hasProducerOccurrence, invocationNodeId, producerOccurrences, producerScopeForTrace } from './graph.js';
 import { failureFeedback, type RefinementChecker, type RefinementFailure, type RefinementJudge } from './refinement.js';
 import { containsRefinement } from './types.js';
-import { DECISION_SYSTEM_PROMPT, armForm, decisionDomain, decisionPrompt, decisionReasoningTemperature, decisionSamples, decisionScorer, declineScorer, budgetDecisionScorer, decisionModelRequired, domainMatch, domainValues,
+import { DECISION_SYSTEM_PROMPT, armForm, decisionDeclined, decisionDomain, decisionPrompt, decisionReasoningTemperature, decisionSamples, decisionScorer, declineScorer, budgetDecisionScorer, decisionModelRequired, domainMatch, domainValues,
   pathValue, scoreMany, scoredJointly, softmax, stepCandidates, type DecisionDomain, type DecisionPath } from './decision.js';
 import { DECISION_LABEL_CODES, decisionFieldsPrompt, decisionOptionBucket, labelDecisionPrompt } from './decision-frame.js';
 import type { NeuraleseBlockMeta } from './neuralese-store.js';
@@ -214,8 +215,14 @@ export function inputsListing(session: NativeSession, views: Readonly<Record<str
   return lam.type.params.fields.map(field => {
     const value = Object.hasOwn(lam.args, field.name) ? lam.args[field.name]! : undefined;
     // A large value written as a view (the builtin view's Neuralese instance) shows the view; the variable holds the value itself.
-    const text = () => renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name, !!views[field.name]),
-      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
+    const text = () => {
+      if (sealed && !views[field.name]) {
+        const pre = sealedRendered.get(sealed)?.get(`arg:${field.name}`);
+        if (pre !== undefined) return pre;
+      }
+      return renderValue(value, { root, ...valueDisplay(session, sealed, 'arg', field.name, !!views[field.name]),
+        liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
+    };
     // A sealed call sees the view's state and then the text as far as its budget allows (no variable to read the rest from).
     const shown = views[field.name] ? neuraleseSentinel(views[field.name]!) + (sealed ? viewNote() + '\n' + text() : viewNote(field.name)) : text();
     const opening = value instanceof FileHandle && value.folder === root ? (() => {
@@ -235,6 +242,8 @@ export function inputsListing(session: NativeSession, views: Readonly<Record<str
  * state, every value is rendered completely. Undefined for a call that can read its scope.
  */
 export type SealedValues = ReadonlyMap<string, number>;
+/** Pre-rendered complete literals from `sealedValues`, reused by `views`, `inputsListing` and `scopeReading` to avoid re-serializing. */
+const sealedRendered = new WeakMap<SealedValues, ReadonlyMap<string, string>>();
 
 export function sealedBudgets(items: readonly [string, unknown][], total: number,
   render: (value: unknown, budget: number, onIncomplete: () => void) => string): Map<string, number> {
@@ -551,10 +560,10 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   state: ValueRenderState = { nodes: 0, depth: 0 }): string | undefined {
   if (++state.nodes > 8192 || state.depth >= 64)
     return incompleteValue(state.complete ? 'exceeds the inspection limit (8192 nodes or depth 64)' : 'inspection limit reached', state, holder);
-  const tracked = !!state.complete && value !== null && typeof value === 'object';
+  const tracked = value !== null && typeof value === 'object';
   if (tracked) {
     const ancestors = state.ancestors ??= new Set<object>();
-    if (ancestors.has(value)) throw decisionInputError(state.complete!, 'contains a cycle');
+    if (ancestors.has(value)) return incompleteValue('contains a cycle', state, holder);
     ancestors.add(value);
   }
   // Complete inputs and their optional native supplements describe intrinsic data, not overridden views.
@@ -606,7 +615,7 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   }
   const tag = Object.prototype.toString.call(value);
   if (!Array.isArray(value) && !isPlainRecord(value) || 'toJSON' in value) state.onNonJson?.();
-  if (state.complete && ['[object Date]', '[object Map]', '[object Set]'].includes(tag) && Reflect.ownKeys(value).length)
+  if (state.complete && ['[object Date]', '[object Map]', '[object Set]'].includes(tag) && Object.keys(value).length)
     throw decisionInputError(state.complete, 'contains extra properties on a built-in value that its literal would omit');
   if (tag === '[object Date]') {
     if (state.complete && !Number.isFinite(Date.prototype.getTime.call(value))) throw decisionInputError(state.complete, 'contains an invalid Date');
@@ -653,7 +662,8 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
     if (state.complete) requireCompleteImageValue(value, state.complete);
     state.onNonJson?.(); return imageSentinel(value, state.images);
   }
-  if (!isPlainRecord(value)) return undefined;
+  const isRecordLike = isPlainRecord(value) || (!!state.complete && tag === '[object Object]');
+  if (!isRecordLike) return undefined;
   if (state.complete) {
     requirePlainRecordPrototype(value, state.complete);
     requireDataProperties(value, state.complete);
@@ -680,7 +690,8 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   // goes to the longer fields, so a record that fits is shown whole and a long field cannot hide the short ones.
   const budgets = fields.map(()=>budget);
   if (Number.isFinite(budget)) {
-    const probe = { nodes: state.nodes, depth: state.depth, untrusted: state.untrusted, images: state.images, whole: state.whole };
+    const probe = { nodes: state.nodes, depth: state.depth, untrusted: state.untrusted, images: state.images, whole: state.whole,
+      ...(state.ancestors ? { ancestors: new Set(state.ancestors) } : {}) };
     const needs = fields.map(field=>{
       const text=scopeExpression(field.item,root,field.holder,Math.max(0,available),probe);
       return text===undefined?0:displayLengthWithSentinels(text);
@@ -750,6 +761,10 @@ export class NativeToolAgent {
       callAddendum?: string;
       /** Which finite-typed calls answer by decision readout (native/decision.ts); default `declared`. */
       decisionReadout?: 'declared' | 'finite-returns';
+      /** How an ordinary finite call answers when scoring is unavailable: `'json'` (default) or `'tool-loop'`. */
+      decisionGeneration?: 'json' | 'tool-loop';
+      /** True when the caller explicitly requested scored probabilities (`decide()`), forbidding generative fallback. */
+      requireScoredDecision?: boolean;
       decisionOpening?: 'compact' | 'legacy';
       /** Reasoning samples per `readout: decision` call (native/decision.ts `decisionSamples`; default
        * DECISION_SAMPLES, `NATLANG_DECISION_SAMPLES`); 0 reads every decision out without reasoning, as `readout: instant`. */
@@ -978,9 +993,15 @@ export class NativeToolAgent {
 
   private async views(session: NativeSession, sealed?: SealedValues): Promise<Record<string, string>> {
     const view = this.options.neuralese?.view;
+    const hasCapture = !!(this.options.neuralese?.capture && supportsNeuralese(this.driver));
+    if (!hasCapture && !view) return {};
     const lam = session.lam;
     // This budget only plans optional native compaction. A value without a resulting state is rendered completely.
     const cut = (name: string, value: unknown) => {
+      if (sealed) {
+        const pre = sealedRendered.get(sealed)?.get(`arg:${name}`);
+        if (pre !== undefined) return displayLengthWithSentinels(pre) > (sealed.get(`arg:${name}`) ?? scopeValueChars(session));
+      }
       let incomplete = false;
       renderValue(value, { root: lam.projectTransaction?.folder,
         ...(sealed ? { budget: sealed.get(`arg:${name}`) ?? scopeValueChars(session), whole: true } : valueDisplay(session, sealed, 'arg', name)),
@@ -1784,7 +1805,8 @@ export class NativeToolAgent {
       // Host types print as their tag; only a class-like tag (FileHandle, Map) is a usable TypeScript type.
       const shown = /^[a-z]+$/.test(type) && !['string', 'number', 'boolean', 'null'].includes(type) ? 'unknown' : modelTypeSource(type);
       const display = valueDisplay(session, sealed, kind, name);
-      const expression = scopeExpression(value, root, display.holder, display.budget,
+      const cached = sealed ? sealedRendered.get(sealed)?.get(`${kind}:${name}`) : undefined;
+      const expression = cached !== undefined ? cached : scopeExpression(value, root, display.holder, display.budget,
         { nodes: 0, depth: 0, untrusted: session.runtime.untrusted, images: session.runtime.images, whole: display.whole, complete: display.complete });
       if (expression === undefined && display.complete)
         throw decisionInputError(display.complete, 'has no complete literal or registered payload representation');
@@ -1819,8 +1841,10 @@ export class NativeToolAgent {
     }));
     section('// Your variables from earlier in this call:', Object.entries(lam.let).map(([name, value]) =>
       declared(session.localMutable(name) ? 'let' : 'const', name, formatType(lam.letTypes[name]!), value, '', 'let')));
-    if (lam.return !== MISSING)
-      section('// Your staged result:', [`// ${renderValue(lam.return, { root, ...(sealed ? { complete: 'staged result', whole: true } : {}), liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images })}`]);
+    if (lam.return !== MISSING) {
+      const stagedText = sealed ? sealedRendered.get(sealed)?.get('staged') : undefined;
+      section('// Your staged result:', [`// ${stagedText ?? renderValue(lam.return, { root, ...(sealed ? { complete: 'staged result', whole: true } : {}), liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images })}`]);
+    }
     if (!lines.length) return;
     // The arguments appear in the eval's result, not as literals in its code: they come from the caller.
     return { code: lines.join('\n'), text: (params.length ? inputsListing(session, views, sealed) + '\n' : '') +
@@ -1893,7 +1917,9 @@ export class NativeToolAgent {
     if ((!explicit && !implicit) || lam.type.kind !== 'lambda' || lam.subtype !== 'function' || lam.projectTransaction) return false;
     let domain: DecisionDomain | null;
     try { domain = decisionDomain(lam.type.returns, session.env); } catch { return false; }
-    return !!domain && domain.size >= 1;
+    if (!domain || domain.size < 1) return false;
+    if (!(this.options.requireScoredDecision || lam.requireScoredDecision) && this.options.decisionGeneration === 'tool-loop' && !this.readoutScorer()) return false;
+    return true;
   }
 
   /**
@@ -1905,19 +1931,35 @@ export class NativeToolAgent {
     if (!sealedValuesEnabled()) throw new Error('decision-input-unrepresentable: NATLANG_READOUT_WHOLE_VALUES=0 no longer applies to finite readouts; remove it, pass explicitly reduced input, or use a tool-capable function.');
     const lam = session.lam;
     if (lam.type.kind !== 'lambda') return undefined;
-    const items: [string, unknown][] = [];
-    for (const field of lam.type.params.fields) if (Object.hasOwn(lam.args, field.name)) items.push([`arg:${field.name}`, lam.args[field.name]]);
+    session.markUntrusted();
+    const items: [string, unknown, string][] = [];
+    for (const field of lam.type.params.fields) if (Object.hasOwn(lam.args, field.name)) items.push([`arg:${field.name}`, lam.args[field.name], `argument ${field.name}`]);
     for (const cell of Object.values(lam.captures ?? {})) {
       const value = capturedValue(cell, true);
       if (isAdapterValue(value)) requireCompleteNativeRef(value, `capture ${cell.name}`);
-      else items.push([`capture:${cell.name}`, value]);
+      else items.push([`capture:${cell.name}`, value, `capture ${cell.name}`]);
     }
-    for (const [name, value] of Object.entries(lam.let)) items.push([`let:${name}`, value]);
+    for (const [name, value] of Object.entries(lam.let)) items.push([`let:${name}`, value, `local ${name}`]);
     const root = lam.projectTransaction?.folder;
-    for (const [label, value] of items) renderValue(value, { root, complete: label, whole: true, images: session.runtime.images });
-    if (lam.return !== MISSING) renderValue(lam.return, { root, complete: 'staged result', whole: true, images: session.runtime.images });
-    return sealedBudgets(items, sealedValuesChars(contextTokens), (value, budget, onIncomplete) => renderValue(value, { root, budget, whole: true, onIncomplete,
-      liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images }));
+    const rendered = new Map<string, string>();
+    for (const [key, value, label] of items)
+      rendered.set(key, renderValue(value, { root, budget: Infinity, whole: true, complete: label,
+        liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images }));
+    if (lam.return !== MISSING)
+      rendered.set('staged', renderValue(lam.return, { root, budget: Infinity, whole: true, complete: 'staged result',
+        liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images }));
+    // Compute compaction budgets directly from the already-rendered literals instead of re-serializing every value.
+    const hasCompaction = !!(this.options.neuralese?.view || (this.options.neuralese?.capture && supportsNeuralese(this.driver)));
+    const budgets: Map<string, number> = hasCompaction
+      ? sealedBudgets(items.map(([key]) => [key, rendered.get(key)!] as [string, unknown]), sealedValuesChars(contextTokens),
+          (text, budget, onIncomplete) => {
+            const literal = text as string;
+            if (displayLengthWithSentinels(literal) > budget) onIncomplete();
+            return literal;
+          })
+      : new Map(items.map(([key]) => [key, Infinity]));
+    sealedRendered.set(budgets, rendered);
+    return budgets;
   }
 
   /**
@@ -1944,7 +1986,11 @@ export class NativeToolAgent {
       if (explicit) throw new Error('decision-domain-required: a decision readout needs a finite result type.');
       return false;
     }
-    if (!decide) throw decisionModelRequired();
+    const requireScored = !!(this.options.requireScoredDecision || lam.requireScoredDecision);
+    if (!decide) {
+      if (requireScored) throw decisionModelRequired();
+      if (this.options.decisionGeneration === 'tool-loop') return false;
+    }
     const joint = scoredJointly(domain) ? [...domainValues(domain)] : undefined;
     const replies = joint?.map(item => item.text);
     // The readout offers no tools, so its system turn is the short decision prompt; the tool manual of the opening's
@@ -1966,6 +2012,7 @@ export class NativeToolAgent {
       ? await training.requestFor(session, callId, encoded.messages) : undefined;
     if (encoded.blocks && !supportsNeuralese(this.driver))
       throw new NeuraleseUnsupportedError('this model backend cannot carry Neuralese blocks');
+    if (!decide) return this.generatedDecision(session, encoded.messages, domain, capturedGuidance, guidancePolicy);
     const started = performance.now();
     const adapters = adapterCells(lam);
     if (adapters.length && !supportsNeuralese(this.driver))
@@ -1977,6 +2024,25 @@ export class NativeToolAgent {
     // A reasoned readout (`readout: decision`, the default) first samples the model's own reasoning on the readout's
     // messages, `samples` times, and scores the options after each; `readout: instant` scores them right away.
     const reasoningTemperature = decisionReasoningTemperature(this.options.temperature);
+    const unavailable = (error: unknown): false | Promise<false | string | void> => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.startsWith('decision-reasoning-unsupported')) {
+        // A scorer that cannot condition on reasoning (an older llama.cpp fork release) reads this function's decisions
+        // out without it from now on (traced), rather than scoring the options as if no reasoning had been sampled.
+        reasoningRefused.add(this.driver);
+        session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message, fallback: 'instant' });
+        return this.decisionReadout(session, opening, compactOpening);
+      }
+      if (!decisionDeclined(error) && !message.startsWith('decision-open-unsupported')) throw error;
+      if (message.startsWith('decision-unsupported') && this.driver.decide) declineScorer(this.driver.decide);
+      if (requireScored) {
+        session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message });
+        throw decisionModelRequired(`The configured model cannot score this decision: ${message}`);
+      }
+      const fallback = this.options.decisionGeneration === 'tool-loop' ? 'tool-loop' : 'generated';
+      session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message, fallback });
+      return fallback === 'tool-loop' ? false : this.generatedDecision(session, encoded.messages, domain, capturedGuidance, guidancePolicy);
+    };
     // Compiled decision fast path (plans/NATLANG_COMPILER.md §6.1 & plans/neuralese/MODERN_DECISION_HEAD_20261129.md):
     // one calibrated scoring pass (optionally in 1-token label mode with Decision LoRA + order-symmetric averaging)
     // settles a confident choice clearing conformal margin and risk floors; otherwise escalates to System-2 reasoning
@@ -2005,6 +2071,7 @@ export class NativeToolAgent {
       const isValidScore = (s: Awaited<ReturnType<typeof decide>> | undefined) =>
         !!s && s.log_probs.length === replies.length && s.log_probs.every(v => Number.isFinite(v));
 
+      try {
       if (fastMode === 'label') {
         const labelPool = compiledDecision.labels ?? DECISION_LABEL_CODES;
         if (replies.length <= labelPool.length) {
@@ -2059,6 +2126,7 @@ export class NativeToolAgent {
           fastTokens = scoredFast.tokens;
         }
       }
+      } catch (error) { return unavailable(error); }
 
       if (probs && rawLogProbs) {
         let bestIdx = 0;
@@ -2199,20 +2267,6 @@ export class NativeToolAgent {
     };
     const reasoningTrace = () => reasonings.length ? { reasoning: reasonings.map(item => ({ text: item.text,
       truncated: item.truncated, completion_tokens: item.completionTokens })) } : {};
-    const unavailable = (error: unknown): false | Promise<false | string | void> => {
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.startsWith('decision-reasoning-unsupported')) {
-        // A scorer that cannot condition on reasoning (an older llama.cpp fork release) reads this function's decisions
-        // out without it from now on (traced), rather than scoring the options as if no reasoning had been sampled.
-        reasoningRefused.add(this.driver);
-        session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message, fallback: 'instant' });
-        return this.decisionReadout(session, opening, compactOpening);
-      }
-      if (!message.startsWith('decision-unsupported') && !message.startsWith('decision-open-unsupported')) throw error;
-      if (message.startsWith('decision-unsupported') && this.driver.decide) declineScorer(this.driver.decide);
-      session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message });
-      throw decisionModelRequired(`The configured model cannot score this decision: ${message}`);
-    };
     if (joint) {
       let result;
       try { result = await score(replies!, false); } catch (error) { return unavailable(error); }
@@ -2346,6 +2400,74 @@ export class NativeToolAgent {
     return failed !== undefined ? failed as string : sampled as DecisionReasoning[];
   }
 
+  /** Generate on the very same short JSON decision surface used by the scored student. No probabilities are inferred. */
+  private async generatedDecision(session: NativeSession, messages: unknown[], domain: DecisionDomain,
+    privilegedContext?: ModelTurnRequest['privileged_context'], guidancePolicy?: ModelTurnRequest['guidance_policy']): Promise<string | void> {
+    const callId = session.runtime.currentCallId ?? null;
+    const fail = (detail: string): string => {
+      const message = `decision-generation-invalid: ${detail} Reply with one of the offered JSON values and nothing else.`;
+      session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'rejected', reason: message });
+      return message;
+    };
+    const budgetStop = (): string => {
+      session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: 0, reason: 'budget_exhausted', evidence: 'decision generation model budget exhausted' });
+      return 'budget: decision generation model budget exhausted';
+    };
+    if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
+    const adapters = adapterCells(session.lam);
+    if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
+    const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
+    const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
+    const request: ModelTurnRequest = { messages, tools: [], max_tokens: limit,
+      ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
+      ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
+      ...(privilegedContext ? { privileged_context: privilegedContext } : {}), ...(guidancePolicy ? { guidance_policy: guidancePolicy } : {}),
+      ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
+      seed: session.runtime.seedPolicy.mode === 'backend' ? null : deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts, 'model-turn', 0) };
+    const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
+    if (this.options.modelBudget && !reservation) return budgetStop();
+    if (reservation) request.max_tokens = reservation.limit;
+    const started = performance.now();
+    let response: ModelTurn;
+    session.runtime.trace.emit('model_request', { call_id: callId, phase: 'start', turn: 1, actor: this.options.actor });
+    try {
+      // model-call-kind: decision-generation -- training/model-call-kinds.json
+      response = await runInFrame(session.runtime.frame, () => this.driver(request, session.runtime.signal,
+        this.options.onDelta ? { onDelta: delta => this.options.onDelta!(1, delta) } : undefined));
+      reservation?.finish(response.completion_tokens);
+    } catch (error) {
+      reservation?.finish();
+      session.runtime.trace.emit('model_request', { call_id: callId, phase: 'error', turn: 1,
+        duration_ms: Math.round(performance.now() - started), error: String(error) });
+      throw error;
+    }
+    session.runtime.trace.emit('model_request', { call_id: callId, phase: 'end', turn: 1, actor: this.options.actor,
+      duration_ms: Math.round(performance.now() - started), prompt_tokens: response.prompt_tokens ?? null,
+      completion_tokens: response.completion_tokens ?? null, ...(response.cached_tokens === undefined ? {} : { cached_tokens: response.cached_tokens }) });
+    const turnNode = await this.modelTurnNode(session, messages, response, 1, undefined, this.options.actor ?? { id: this.driver.name || 'model', revision: null });
+    this.recordGeneratedTurn(messages, [], response, 1, turnNode);
+    await this.nativeWriteOrigins(response, session, 1, turnNode);
+    const recorded = response.raw_response?.x_natlang_native_recorded_turn;
+    if (turnNode && typeof recorded === 'string') activeRecorder()?.linkNativeTurn?.(recorded, turnNode);
+    session.runtime.checkInterruption();
+    if (reservation?.limit != null && response.completion_tokens !== undefined && response.completion_tokens > reservation.limit) return budgetStop();
+    if (response.malformed_call) return fail(response.malformed_call === SECOND_THINK_CLOSE ?
+      'the generated choice closed its reasoning a second time.' : 'the generated choice held tool-call markup.');
+    if (response.truncated || response.protocol_failure || response.calls?.length || response.raw_calls?.length || typeof response.text !== 'string')
+      return fail('the generated choice must be complete JSON text');
+    let value: unknown;
+    try { value = JSON.parse(response.text); } catch { return fail('the generated choice is not valid JSON'); }
+    const match = domainMatch(domain, value);
+    if (!match) return fail('the generated choice is outside the offered values');
+    const offered = scoredJointly(domain) ? [...domainValues(domain)].map(item => item.text) : undefined;
+    session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'generated',
+      ...(offered ? { options: offered, chosen: offered.indexOf(match.text) } : { options: [match.text], chosen: 0, mode: 'fields' }),
+      duration_ms: Math.round(performance.now() - started), scored: false });
+    session.lam.return = match.value as Value;
+    session.lam.note = JSON.stringify({ readout: 'decision', source: 'generated', scored: false });
+    if (!session.finish()) return fail('the generated choice does not satisfy the declared return type');
+  }
+
   /** How program guidance states are primed: `call` (default: at their real position in the call that uses them) or
    * `text` (written from the text alone, from position 0): the agent option, else NATLANG_GUIDANCE_PRIMING. */
   private guidancePriming(): 'call' | 'text' {
@@ -2467,8 +2589,8 @@ export class NativeToolAgent {
   }
 
   async run(session: NativeSession): Promise<string | void> {
-    if ('decisionGeneration' in this.options)
-      throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
+    if (this.options.decisionGeneration !== undefined && !['json', 'tool-loop'].includes(this.options.decisionGeneration))
+      throw new TypeError('decisionGeneration must be json or tool-loop');
     if (this.options.programGuidance && this.options.authoredTextGuidance)
       throw new TypeError('native and authored text guidance cannot both apply to one model call');
     if (this.options.authoredTextGuidance &&
@@ -2507,9 +2629,10 @@ export class NativeToolAgent {
     const sealed = this.sealedValues(session, budget);
     const views = await this.views(session, sealed);
     // Only the self-contained argument-only surface has a compact representation today.
-    // Keep the learned/native distribution and richer scopes byte-for-byte unchanged.
+    // Keep custom/trained local GGUFs, learned/native distributions and richer scopes on their legacy opening unless explicitly opted in.
     const lam = session.lam;
-    const compactOpening = !!sealed && this.options.decisionOpening !== 'legacy' &&
+    const openingMode = this.options.decisionOpening ?? (this.driver as { decisionOpening?: 'compact' | 'legacy' }).decisionOpening;
+    const compactOpening = !!sealed && openingMode !== 'legacy' &&
       !supportsNeuralese(this.driver) && !this.options.neuralese && !this.options.compiledDecision &&
       !this.options.trainingGuidance && !this.options.programGuidance &&
       !activeSystemPrompts(undefined)?.size &&
@@ -2519,8 +2642,8 @@ export class NativeToolAgent {
       !Object.keys(lam.codebase).length && !Object.keys(lam.captures ?? {}).length &&
       !Object.keys(lam.let).length && lam.return === MISSING && !lam.skills &&
       !Object.keys(session.availableServices()).length && !Object.keys(views).length;
-    const openingMessages = (): Record<string, unknown>[] => {
-      if (compactOpening) {
+    const openingMessages = (useCompact = compactOpening): Record<string, unknown>[] => {
+      if (useCompact) {
         const { signature, scopeTypes, program } = this.callHeading(session);
         const heading = [`You are inside this call: ${signature}`, ...scopeTypes, '', 'Instructions:', program,
           ...(lam.handoff ? ['', lam.handoff] : []), ...(effectiveGuidance ? ['', effectiveGuidance] : [])].join('\n');
@@ -2563,16 +2686,18 @@ export class NativeToolAgent {
       if (path === 'return' && !failures.length && session.lam.ensures) failures.push(...await session.lam.ensures(value));
       return failures.length ? { code: failures[0]!.code, message: failures.map(failure => failure.message).join(' ') } : undefined;
     };
-    const messages = openingMessages();
+    let messages = openingMessages();
     await this.primeGuidance(session, messages);
     // Training guidance: the policy's own calls (and calls below them) carry its identity and get none themselves.
     const trainingGuidance = this.options.trainingGuidance;
     const guidancePolicy = trainingGuidance?.policyOf(session.lam, session.runtime.currentCallId ?? null);
     const guidanceConsumer = !!trainingGuidance && !guidancePolicy && !trainingGuidance.insidePolicy(session);
     let guidanceRequest: Record<string, unknown> | undefined, guidanceReady = false;
-    // Every declared decision uses actual scores, including bounded graphs and actors with a handoff chain.
+    // Finite decisions score when a scorer is available, or fall back to generatedDecision (or tool-loop) on ordinary calls.
     const decided = await this.decisionReadout(session, messages, compactOpening);
     if (decided !== false) return decided;
+    // If a late decline fell back to the tool loop (`decisionGeneration: 'tool-loop'`), switch off the compact opening.
+    if (compactOpening) messages = openingMessages(false);
     const openingLength = messages.length;
     // Prompt tokens per character of request, calibrated from the server's reported prompt size.
     let tokensPerChar = 1 / 3.5;

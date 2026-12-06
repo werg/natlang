@@ -134,8 +134,8 @@ export function resolveModelChoice(profile: ModelProfile, environment: NodeJS.Pr
     throw new TypeError('profile.runtime must be an object');
   if (profile.runtime?.decisionOpening !== undefined && !['compact', 'legacy'].includes(profile.runtime.decisionOpening))
     throw new Error('runtime.decisionOpening must be compact or legacy');
-  if (profile.runtime && 'decisionGeneration' in profile.runtime)
-    throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
+  if (profile.runtime?.decisionGeneration !== undefined && !['json', 'tool-loop'].includes(profile.runtime.decisionGeneration))
+    throw new Error('runtime.decisionGeneration must be json or tool-loop');
   if (profile.decisionModel !== undefined && (typeof profile.decisionModel !== 'string' || !profile.decisionModel.trim()))
     throw new Error('decisionModel must name an existing model profile');
   if (profile.decisionProtocol !== undefined && profile.decisionProtocol !== 'systemone')

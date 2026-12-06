@@ -15,8 +15,9 @@
  * the reasoning drawn; the scores are the model's own log-probabilities, not tempered). `readout: instant` scores the
  * options right after the request, without reasoning: one logical readout, for latency-critical calls; its
  * probabilities describe the model answering without reasoning.
- * A decision requires an actual scoring model; unavailable scoring is an error.
  * A call opts in through frontmatter, or every finite-typed call does when the model config sets `decisionReadout: 'finite-returns'`.
+ * When no scorer is available, ordinary finite calls generate one JSON value on the same readout prompt (`scored: false`);
+ * explicit `decide()` requires an actual scoring model (`decision-model-required`).
  */
 import type { DecisionRequest, DecisionScorer, DecisionScores } from '../protocol/model.js';
 import { decisionUsageTrace, withDecisionUsage } from '../protocol/decision-usage.js';
@@ -279,12 +280,10 @@ export function decisionModelRequired(detail = 'Configure a decisionModel with a
 
 /** Reserve one logical scoring call. Returned physical work is telemetry, not pre-dispatch graph admission. */
 export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudget, observer?: DecisionScoreObserver): DecisionScorer {
-  const required = (error: unknown): unknown => {
+  const noteDecline = (error: unknown): unknown => {
     const message = error instanceof Error ? error.message : String(error);
-    if (!message.startsWith('decision-unsupported') && !message.startsWith('decision-open-unsupported') &&
-        !message.startsWith('systemone-decision-unsupported')) return error;
     if (message.startsWith('decision-unsupported')) declineScorer(scorer);
-    return decisionModelRequired(`The configured model cannot score this decision: ${message}`);
+    return error;
   };
   const reserve = async (signal?: AbortSignal) => {
     if (budget && !await budget.reserveForcedText(signal)) throw new Error('budget: graph model request budget exhausted before decision scoring');
@@ -292,7 +291,7 @@ export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudge
   const wrapped: DecisionScorer = async (request, signal) => {
     await reserve(signal);
     try { return await observeDecisionScore(() => scorer(request, signal), result => observer?.(request, result)); }
-    catch (error) { throw required(error); }
+    catch (error) { throw noteDecline(error); }
   };
   wrapped.scoreMany = async (items, signal) => {
     const admitted = await Promise.allSettled(items.map(() => reserve(signal)));
@@ -309,15 +308,16 @@ export function budgetDecisionScorer(scorer: DecisionScorer, budget?: ModelBudge
     let next = 0;
     return admitted.map(item => {
       const result = item.status === 'rejected' ? item : results[next++]!;
-      return result.status === 'rejected' ? { status: 'rejected' as const, reason: required(result.reason) } : result;
+      return result.status === 'rejected' ? { status: 'rejected' as const, reason: noteDecline(result.reason) } : result;
     });
   };
   return wrapped;
 }
 
 /**
- * A scripted (non-model) driver's successful answer to a text or tool request. Decision fixtures must supply
- * an explicit scorer separately; this helper does not create probabilities.
+ * A scripted (non-model) driver's successful answer to one call. A decision readout run without a scoring driver
+ * generates its choice on a tool-free request and reads it as JSON text (agent.ts `generatedDecision`), so a scripted
+ * answer there is the value's JSON text; every other call returns through `return_result`.
  */
 export function scriptedSuccess(request: { tools?: readonly unknown[] }, value: unknown):
     { text: string; calls: [] } | { calls: [string, Record<string, unknown>][] } {

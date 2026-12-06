@@ -20,14 +20,16 @@ test('a reference that calls decide fails without a real scoring model', async (
   assert.match(JSON.stringify(run.outcome), /decision-model-required/);
 });
 
-test('a decision-readout root cannot turn its scripted answer into a scored probability', async () => {
+test('a decision-readout root generates its scripted JSON value when called directly without a scorer', async () => {
   const root = '---\nargs:\n  note: string\nreturns: \'"keep" | "toss"\'\nreadout: decision\n---\nDecide whether note is worth keeping.\n';
   const stage = { version: 'natlang.program/2', id: 'stage-root', kind: 'lambda_source', source: 'fixture', split: 'train',
     source_ids: ['stage-root'], source_groups: ['stage-root'], license: 'test', family: 'fixture',
     semantics: { root: 'judge/keep.nl', files: { 'judge.nl': '---\nargs: {}\nreturns: string\n---\nReturn "x".\n', 'judge/keep.nl': root },
       inputs: { note: 'a receipt for the tax return' }, expected: 'keep', oracle: 'exact' },
     curriculum: { reference: { root: [['return_result', { status: 'success', value: 'keep' }]] } } };
-  await assert.rejects(replayReference(stage, TOOLS_PROMPT), /decision-model-required/);
+  const { run } = await replayReference(stage, TOOLS_PROMPT);
+  assert.equal(run.outcome.accepted, true);
+  assert.equal(run.outcome.value, 'keep');
 });
 
 test('onTurn never observes a generated replacement for an unscored readout', async () => {

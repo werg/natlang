@@ -246,21 +246,20 @@ test('the CLI evaluation driver of a model session scores decision readouts in t
   assert.deepEqual(scored, [['"ordinary"', '"urgent"']]);
 });
 
-test('a driver that declines to score fails the decision without generating or charging a replacement', async () => {
+test('a driver that declines to score generates a JSON decision, charged for the actual request only', async () => {
   const fixture = fixtureSuite();
   writeFileSync(join(fixture.root, 'classify.nl'), '---\nreadout: instant\nargs: { value: string }\nreturns: \'"ordinary" | "urgent"\'\n---\nAnswer urgent when value asks for help, otherwise ordinary.\n');
   const suite = await loadEvaluationSuite(fixture.path);
+  const model = scriptedModel(() => 'return "ordinary"');
   let turns = 0;
-  const driver = Object.assign(() => { turns++; throw new Error('decision fallback generation is forbidden'); },
+  const driver = Object.assign((...args) => { turns++; return args[0].tools.length ? model.driver(...args) : {text:'"ordinary"',calls:[],prompt_tokens:10,completion_tokens:3}; },
     { decide: async () => { throw new Error('decision-unsupported: this backend cannot score replies'); } });
   const gateway = new UsageGateway(limits({ maxModelCalls: 20 }));
   const batch = await evaluate(suite, { split: 'validation', driver, gateway });
-  assert.equal(batch.quality, 0);
-  assert.equal(batch.results[0].outcome.kind, 'threw');
-  assert.match(batch.results[0].outcome.error.message, /decision-(?:unsupported|model-required)/);
-  assert.equal(turns, 0);
-  assert.equal(batch.results[0].usage.modelCalls, 0);
-  assert.equal(gateway.ledger.usage.modelCalls, 0);
+  assert.equal(batch.results[0].status, 'scored');
+  assert.ok(turns > 0, 'the call generated its actual choice');
+  assert.equal(batch.results[0].usage.modelCalls, turns, 'only the turns were requests');
+  assert.equal(gateway.ledger.usage.modelCalls, turns);
 });
 
 test('a classifier refusing an unsupported decision before transport incurs no model usage', async () => {

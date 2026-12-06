@@ -26,7 +26,7 @@ function stubModel({ answers, truth, probabilityOf }) {
     decide: async request => {
       assert.deepEqual(request.options, ['true', 'false']);
       const prompt = String(request.messages.at(-1).content);
-      const value = JSON.parse(/<<<value\n([^]*?)\nvalue>>>/.exec(prompt)[1]);
+      const value = /<<<value\n([^]*?)\nvalue>>>/.exec(prompt)[1];
       judged.push(value);
       const p = probabilityOf ? probabilityOf(value) : truth(value) ? 0.97 : 0.04;
       return { log_probs: [Math.log(p), Math.log(1 - p)] };
@@ -169,31 +169,44 @@ test('crisp checkers decide when they return a boolean and defer when they retur
   } finally { delete crispTable[SHORT]; }
 });
 
-test('a refinement without a scoring driver fails instead of generating a boolean verdict', async () => {
+test('without a scoring driver the judge runs as an ordinary boolean call and is traced as judge: call', async () => {
   const asked = [];
   const driver = async ({ messages }) => {
     const text = messages.map(message => String(message.content)).join('\n');
-    if (/Decide whether value satisfies predicate/.test(text)) asked.push(text);
-    return { calls: [['return_result', { status: 'success', value: 'Hello.' }]] };
+    if (/Decide whether value satisfies predicate/.test(text)) {
+      asked.push(text);
+      return { calls: [['return_result', { status: 'success', value: !/rude/.test(text) }]] };
+    }
+    const rude = !messages.some(message => message.role === 'tool' && /^rejected/.test(String(message.content)));
+    return { calls: [['return_result', { status: 'success', value: rude ? 'rude reply' : 'Hello.' }]] };
   };
   const t = run({ driver }, { 'reply.nl': REPLY }, { repairs: 2 }, fn => fn('x'));
-  await assert.rejects(t.result(), /decision-model-required/);
-  assert.equal(asked.length, 0, 'there is no generated holds fallback');
-  assert.ok(!events(t.traces, 'refinement_check').some(check => check.judge === 'call'));
+  assert.equal(await t.result(), 'Hello.');
+  const checks = events(t.traces, 'refinement_check');
+  assert.ok(checks.length >= 2 && checks.every(check => check.judge === 'call'), JSON.stringify(checks.map(check => check.judge)));
+  assert.deepEqual(checks.slice(0, 2).map(check => check.outcome), ['fail', 'pass']);
+  assert.equal(asked.length, 2);
 });
 
-test('an unsupported refinement scorer fails clearly and never generates a replacement verdict', async () => {
-  let declines = 0, generatedJudges = 0;
+test('a scorer that declines (decision-unsupported, e.g. a Pi provider) hands the judge to the ordinary boolean call', async () => {
+  const asked = [];
+  let declines = 0;
   const driver = Object.assign(async ({ messages }) => {
     const text = messages.map(message => String(message.content)).join('\n');
-    if (/Decide whether value satisfies predicate/.test(text)) generatedJudges++;
-    return { calls: [['return_result', { status: 'success', value: 'Hello.' }]] };
-  }, { decide: async () => { declines++; throw new Error('decision-unsupported: this backend cannot score replies'); } });
+    if (/Decide whether value satisfies predicate/.test(text)) {
+      asked.push(text);
+      return { calls: [['return_result', { status: 'success', value: !/rude/.test(text) }]] };
+    }
+    const rude = !messages.some(message => message.role === 'tool' && /^rejected/.test(String(message.content)));
+    return { calls: [['return_result', { status: 'success', value: rude ? 'rude reply' : 'Hello.' }]] };
+  }, { decide: async () => { declines++; throw new Error('decision-unsupported: Pi provider backends cannot score replies'); } });
   const t = run({ driver }, { 'reply.nl': REPLY }, { repairs: 2 }, fn => fn('x'));
-  await assert.rejects(t.result(), /decision-model-required/);
-  assert.equal(generatedJudges, 0);
-  assert.equal(declines, 1, 'a declining scorer is asked once');
-  assert.ok(!events(t.traces, 'refinement_check').some(check => check.judge === 'call'));
+  assert.equal(await t.result(), 'Hello.');
+  const checks = events(t.traces, 'refinement_check');
+  assert.ok(checks.length >= 2 && checks.every(check => check.judge === 'call'), JSON.stringify(checks.map(check => check.judge)));
+  assert.deepEqual(checks.slice(0, 2).map(check => check.outcome), ['fail', 'pass']);
+  assert.ok(asked.length >= 2 && asked.length <= 3, String(asked.length));
+  assert.equal(declines, 1, 'a declining scorer is asked once per runtime');
 });
 
 test('service results declared refined are checked like an nl return', async () => {
@@ -202,7 +215,7 @@ test('service results declared refined are checked like an nl return', async () 
     if (modelTurnsSoFar(messages) > 0) return { calls: [['return_result', { status: 'success', value: String(messages.at(-1).content).slice(0, 400) }]] };
     return { calls: [['eval', { code: 'let bad = "no error"; try { await mail.draft(); } catch (error) { bad = error.message; } return bad + " | " + await mail.fine();', finish: true }]] };
   }, { decide: async request => {
-    const value = JSON.parse(/<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1]);
+    const value = /<<<value\n([^]*?)\nvalue>>>/.exec(String(request.messages.at(-1).content))[1];
     judged.push(value);
     const p = value === 'bad' ? 0.02 : 0.98;
     return { log_probs: [Math.log(p), Math.log(1 - p)] };

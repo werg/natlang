@@ -5,7 +5,7 @@ import { buildProject } from '../compiler/node-project.js';
 import { evaluationProjectFiles } from './project-files.js';
 import { formatDiagnostics } from '../compiler/project.js';
 import { fingerprint, immutable, cloneData } from '../adaptation/identity.js';
-import { DECISION_INPUT_RENDERING, REFINEMENT_INPUT_RENDERING } from '../protocol/model.js';
+import { DECISION_INPUT_RENDERING } from '../protocol/model.js';
 import { parseStrictJSON } from '../adaptation/schema.js';
 import type { EvaluationSuite, EvaluationCase, PreparedSuite } from './types.js';
 import { TOOLS_PROMPT, FUNCTION_TOOLS_PROMPT, NL_DEPTH_LIMIT_NOTICE, directoryReducerPrompt } from '../native/prompt.js';
@@ -59,7 +59,7 @@ export async function prepareEvaluationSuite(suite: EvaluationSuite, moduleURL: 
     throw new Error('selection contains unknown, duplicate, or nonpersistent components; only named .nl, compiler-authored inline sites, and program guidance are persistent; generated/delegate and unregistered callables are excluded');
   const entry = resolve(outDir, suite.program.entry.replace(/\.m?ts$/, '.js'));
   const suiteHash = fingerprint({ id: suite.id, module: readFileSync(modulePath, 'utf8'), program: program.buildHash,
-    protocol: program.protocol, prompt: { decisionInputs: DECISION_INPUT_RENDERING, refinementInputs: REFINEMENT_INPUT_RENDERING, interpreter: TOOLS_PROMPT, functions: FUNCTION_TOOLS_PROMPT, depth: NL_DEPTH_LIMIT_NOTICE,
+    protocol: program.protocol, prompt: { decisionInputs: DECISION_INPUT_RENDERING, interpreter: TOOLS_PROMPT, functions: FUNCTION_TOOLS_PROMPT, depth: NL_DEPTH_LIMIT_NOTICE,
       folder: directoryReducerPrompt(), guidance: suite.program.guidance ?? '' },
     cases, selected, identity: suite.executorIdentity, policy: suite.policy ?? { codeEdits: 'deny', settings: {} },
     fixture: suite.fixture.create.toString(), score: suite.score.toString(), feedback: suite.feedback?.toString() ?? null,

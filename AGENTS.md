@@ -20,10 +20,28 @@ logical-root resolver (`natlang_neuralese.common.paths`) for deployment data. Ma
 aliases, service endpoints and credentials belong in local configuration, not agent instructions or source defaults.
 See `docs/LOCAL_CONFIGURATION.md` and `DEV_SETUP.md`.
 
-Explain work to the owner in plain English. Use internal identifiers, commit hashes, flags and symbols only when
-needed for a specific action or requested; keep detailed identities in logs and review records. Diagnose unexpected
-failures in the current work, and fix a shared mechanism throughout its consumers. Before editing, inventory those
-consumers and check the relevant engineering findings and `docs/ENGINE_PARITY.md`.
+## How we work (owner directives)
+
+- **Talk to the owner in plain English (owner 2026-12-03).** Explain what each piece actually is and what is happening
+  in ordinary words. Do not strew replies with internal identifiers, run codenames, task/job IDs, commit hashes, CLI
+  flags, sentinel names, or internal function/class names (say "the current RL run on the main GPU", "the main held-out
+  test set", etc.). Include exact identifiers or paths only when the owner asks for them or needs them to act (such as
+  clickable file links in a code review). Keep detailed IDs in logs and `DECISIONS.md`.
+- **Agents decide and keep the work moving.** Technical course changes, restarts, plan updates and cleanups are agents'
+  decisions. Decide, record why where appropriate, and keep going; raise with the owner only what is truly theirs.
+  Waiting for an OK on a technical course change is a defect.
+- **Engineering, not science; move fast (owner 2026-11-17, 2026-12-05).** Bundle improvements likely to move the needle
+  rather than waiting for unconfounded single-variable measurements. **Don't measure what first principles already
+  settle (owner 2026-11-18):** when a change is clearly helpful on first principles, build it and ship it as the default
+  with an opt-out and targeted tests rather than spending compute measuring whether it pays.
+- **A finding is not done until it is acted on; fix what an investigation turns up, cause or not (owner 2026-11-17).**
+  Anything wrong on first principles (lost precision, nondeterminism, stale values, reference mismatches, untested
+  paths) is fixed immediately as the default with targeted tests, while the main investigation continues alongside.
+- **Fix the mechanism everywhere it lives.** Before editing a shared mechanism (format, protocol, allocator pattern,
+  loss term, serving feature), inventory every consumer (`git grep`, `docs/ENGINE_PARITY.md`) and scope the fix across
+  all of them, citing code for any component deliberately excluded.
+- **Orphaned work.** Work whose author shows no activity in 24 h is orphaned: review it and integrate or deliberately
+  discard it.
 
 ## Evidence and provenance
 
@@ -68,9 +86,9 @@ consumers and check the relevant engineering findings and `docs/ENGINE_PARITY.md
   Node build with TypeScript stripping; `DEV_SETUP.md` documents discovery. Host process guards need an interpreter
   that supplies `os.pidfd_open`. Standalone tests use a disposable `NATLANG_HASH_CACHE` and
   `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1` (`check-main.sh` sets them).
-- **Processes.** For authorized operations work, agents may stop, restart, relaunch or remove a process, unit,
-  ledger job or container without asking again; record why and preserve its recovery state. Stop by systemd unit
-  name or explicit PID, never by a pattern. Repository cleanup or a build is not permission to stop unrelated work.
+- **Processes.** Any agent may stop, kill, restart, relaunch or remove any process, unit, ledger job or container
+  without asking; record why and preserve its recovery state. Stop by systemd unit name or explicit PID, never by a
+  pattern. Repository cleanup or a build is not permission to stop unrelated work.
 - **Bound filesystem searches.** Never crawl the whole filesystem or an entire data/archive volume. Such scans
   can saturate storage used by live collections. Search known paths, the registry, `rg --files` or tracked files.
 - Do not add or remove hardlinks to source, manifest or index files while live readers stream them: ctime changes

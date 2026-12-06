@@ -162,7 +162,12 @@ export async function runtimeModel(choice: ResolvedModelChoice, driver: ModelDri
   const neuralese = await driver.neuraleseRuntime?.();
   // Guided generation is on wherever the backend applies it, unless the profile's runtime settings say otherwise.
   const guidance = settings.guidance ?? (supportsGuidance(driver) || undefined);
+  // Custom local GGUFs and native checkpoints stay on their trained tool-shaped decision opening unless explicitly opted in.
+  const customOrNative = (choice.kind === 'managed-local' && !choice.release) ||
+    (choice.kind === 'external' && (choice.neuraleseServer || choice.managedNative));
+  const decisionOpening = settings.decisionOpening ?? (customOrNative ? 'legacy' as const : undefined);
   return { ...(neuralese ? { neuralese } : {}), model: { ...settings, ...(guidance !== undefined ? { guidance } : {}),
+    ...(decisionOpening !== undefined ? { decisionOpening } : {}),
     promptRendering: choice.promptRendering ?? 'full', ...(choice.decisionProtocol === 'systemone' ? { decisionSamples: 0 } : {}), driver }, ...(seed ? { seed } : {}) };
 }
 

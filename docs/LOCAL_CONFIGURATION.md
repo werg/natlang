@@ -33,7 +33,11 @@ that model supports; the server uses those same defaults for scoring. Named deci
 their own file, template, context and framing. See [custom local GGUFs](../NATIVE_PACKAGES.md#a-custom-local-gguf)
 for SDK resolution and recovery from missing context or conflicting late overrides.
 
-## Research data and optional dependencies
+## Repository contributors and research hosts
+
+The sections below apply only to contributors running training, evaluation, or memory-guarded jobs on shared research machines. Application users embedding or running NatLang with ordinary models do not need these settings.
+
+### Research data and optional dependencies
 
 Research scripts use `natlang_neuralese.common.paths`. Each logical root resolves in this order:
 
@@ -87,7 +91,7 @@ A local `NATLANG_MACHINE` value supplies registry ownership where required. Keep
 an active run; consult the existing worker lifecycle for supported remote execution profiles and transport settings.
 A historical profile label is not an SSH hostname to invent or contact.
 
-## Memory policy
+### Memory policy
 
 On a host shared with training or serving, every build, test and probe must use the existing memory ledger and its
 actual hardware admission. Set a local policy on a shared unified-memory machine:
@@ -108,7 +112,7 @@ interpreter or profile overrides explicitly. If a custom `NATLANG_MACHINE_TOML` 
 ledger/guard processes as part of the deployment configuration. Read the unit's completed status and journal before
 reporting success. See [Shared training hosts](../DEV_SETUP.md#shared-training-hosts) for a submission example.
 
-## Current instructions and historical evidence
+### Current instructions and historical evidence
 
 `AGENTS.md`, setup documentation and active recipes describe what to do now. Files under `plans/`, training audit
 logs, corpus manifests and checkpoint receipts also contain dated decisions and experiment evidence. Their literal
