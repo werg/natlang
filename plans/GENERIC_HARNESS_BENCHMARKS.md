@@ -61,6 +61,19 @@ rendering and cache identities, and fresh external development data. Prioritize 
 comparisons and independent state-based automation grading next. Keep both CPU diagnostics and all consumed
 ContractNLI series immutable.
 
+### December 6 AppWorld integration controls
+
+The [independent state-grading qualification](../docs/benchmarks/appworld-dev-20261206/README.md)
+installed the pinned official AppWorld release and data on CPU. On three distinct official development
+generator groups, premature completion passed 0/3 tasks while the trusted official solutions passed 3/3.
+All six states were saved and graded in separate processes. A separate route-guard regression control
+rejected three of six API attempts and correctly failed the task. This is environment/grader evidence,
+not a model comparison. No model or author ran. The development-only bridge has explicit attempt custody,
+request bounds, public-route validation, and no solver-provided Python execution. Its next requirement
+is an isolated actor and bounded channel relay with gold absent from solver mounts; test that boundary
+before admitting any generated code. Then compare actual harnesses with matched tools and resources,
+and freeze author artifacts before fresh confirmation.
+
 The next decisive work is:
 
 1. **Qualify a dedicated CPU decision model.** Exercise the existing d1/System One integration on a pinned CPU
@@ -73,7 +86,7 @@ The next decisive work is:
    declared development inputs with solver-only context variables, equivalent policy/scorer access and graph budgets.
    Keep the original inline controls as historical evidence. Select context management and any new recursive
    workflow on development, then freeze before new confirmation.
-3. **Run an independent automation suite.** AppWorld is the next strong target for exact state-based task grading;
+3. **Run an independent automation suite.** AppWorld now has a qualified official state grader; connect and test the isolated solver relay, then run matched development arms;
    SkillsBench is a complementary reusable-instruction comparison. Use the official implementations and task
    boundaries, record actual environment setup and failures, and compare the same models/tools/authoring allowance.
    The current six-readout ContractNLI projection alone cannot establish general task-automation or recursive-runtime

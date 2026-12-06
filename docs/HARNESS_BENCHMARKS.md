@@ -127,7 +127,7 @@ The existing 25/50/104 split is appropriate for this distinction, but it does no
 
 ### Stage 3: independent automation and transfer
 
-Use AppWorld's official development split to integrate both harnesses with the same environment and grader. Respect its agent-development restrictions for any official test score. Add SkillsBench's provided-skill comparison to test reuse, and a separately named authoring extension if the task family supports held instances.
+Use AppWorld's official development split to integrate both harnesses with the same environment and grader. The [December 6 official state-grading controls](benchmarks/appworld-dev-20261206/README.md) qualified the pinned 0.1.3.post1 release and 0.1.0 data on three development groups; these are trusted controls, not model results. An isolated actor relay is the next prerequisite. Respect its agent-development restrictions for any official test score. Add SkillsBench's provided-skill comparison to test reuse, and a separately named authoring extension if the task family supports held instances.
 
 WorkflowArena, τ²-bench, ToolSandbox, BFCL, and Terminal-Bench answer different questions. Select them to address observed gaps rather than spending on a full suite before the first comparison has diagnostic value.
 
