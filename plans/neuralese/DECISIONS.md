@@ -15879,3 +15879,20 @@ The v13 held result contains one unrun sample. On the 1,023 identifiers complete
   - **`--rl-think-weight FLOAT` (default `0.20`, opt-out `1.0`)** in `grpo.py` and `tinker_natlang.py` / `tinker_rl_loop.py` (automatically inherited by `expert_iteration.py` / `program_tune.py`): down-weights student RL `<think>` tokens by `0.20×` while keeping `post_think` actions/answers at `1.0×`, renormalizing per-episode PG denominator so total step magnitude stays invariant (lifting `post_think` share ~4–5×), leaving reverse-KL unweighted at `1.0×` and exempting `replay`/`sd_teacher`/`teacher`/`reasoning_rl`.
   - **`--priority-pool PATH` (repeatable) + `--priority-pool-share FLOAT` (default `0.25` when passed, `0.0` opt-out)** in `grpo.py` (plus `remote_collect.py` closure & `expert_iteration.py` compatibility): strict held-excluded, family-balanced round-robin, pass-band-aware priority sampling with cursor persistence and `priority_groups` step telemetry.
 - **Hot-resumed `grpo-v14` from `state-step-00008` on new NVMe pin `pin-5edf48dc1`** (`--rl-think-weight 0.20`, all 4 newly verified 2026-12-04 pools as `--priority-pool` at `--priority-pool-share 0.25`, zero steps lost, exact optimizer + RNG state restored). Steps 9–15 will run with both improvements active before the paired DGX `held-v3` evaluation against `grpo-v12-2` Step 15 (`57.81%`).
+
+
+## 2026-12-06 10:21 CET — `grpo-v14` Step 15 Wins Strict Paired DGX `held-v3` Decisively (`62.11%` vs `57.81%`, `+4.30 pts`, `p = 0.0045`) → Promoted to `current-policy.json`
+
+- **Run summary (`grpo-v14`, 15 steps, `exit 0` at 06:56 CET):**
+  - Trained from promoted `grpo-v12-2` Step 15 (`1b2d6106...`, `57.81%`) with Steps 1–8 on NVMe `--work` (`~3.4x` faster than USB HDD), hot-resumed at Step 8 (`pin-5edf48dc1`) with `--rl-think-weight 0.20` (lifting `post_think` RL gradient share `1.7% -> 6.6%–8.6%`) and `--priority-pool-share 0.25` across all 4 newly verified 2026-12-04 pools (`34` priority groups trained in Steps 9–15, `>1.6M` live producer tokens through end-to-end Neuralese gradients), zero stability spikes, and reasoning tokens per call cut ~40% (`1,328 -> 790`).
+  - Final checkpoint: `/mnt/external/grpo-v14/state1/checkpoints/step-00015/checkpoint.pt` (`3,457,840,989` bytes, sha256 `9ffe63b6288d6da4b233480f3b4c05adff15d3f7a99ecdd77a6d6d69ee09d752`).
+- **Strict paired DGX `held-v3` evaluation (`pin-395395ec8`, `256` tasks × `4` samples = `1,024` episodes, `0` infra losses, archived in `/mnt/external/dgx-held-20261206-grpo-v14-step15/`):**
+  - **Pass rate:** **`62.11%` (`636/1,024`)** vs. baseline `grpo-v12-2` Step 15 **`57.81%` (`592/1,024`)** — **`+4.30 pts`**, 95% task-bootstrap CI **`[+1.37, +7.13]`**, within-task permutation **`p = 0.0045`**.
+  - **Paired wins/losses:** **`137` gained vs. `93` lost** (McNemar exact `p = 0.0045`), **`68` tasks improved vs. `37` regressed** (sign test `p = 0.0032`).
+  - **Drop-timeout sensitivity:** `62.37%` vs. `58.46%` (`+3.91 pts`, CI `[+0.94, +6.77]`, `p = 0.0095`).
+  - **Graded reward & Native-state use:** `mean_graded_reward` **`0.6806`** vs. `0.6481` (`+3.25 pts`); `neuralese_use_rate` **`13.27%`** vs. `11.69%`; eval elapsed time `11,963 s` vs. `13,009 s` (`17.5 min` faster).
+  - **Watch item for next RL cycle:** `ran_out_rate` ticked up `7.52% -> 9.96%` (`+2.44 pts`, McNemar `p = 0.0248`); keep anti-loop/budget-exhaustion tuning on the radar even as overall pass rate jumped +4.3 pts.
+- **Actions taken:**
+  - Promoted `grpo-v14` Step 15 to `/home/werg/data/lfm3-rl-dgx-20261029/ops/current-policy.json`.
+  - Archived `result.json` + `compare.json` to `/mnt/external/dgx-held-20261206-grpo-v14-step15/` and cleaned NVMe eval scratch (`/` back to `83 GB` free).
+  - Launched 500-step Vision Bridge v3 visual-gated LoRA alignment (`vision-bridge-v3-grpo-v14.service`, warm-started from v2 onto promoted `grpo-v14` Step 15, bit-exact text invariance `max_text_logit_diff == 0.0`).
