@@ -17,6 +17,7 @@ import { normalizePredicate as normalize, type BandPolicy, type PredicateSetting
 export { parseRefinementSettings } from './refinement-settings.js';
 export type { BandPolicy, PredicateSettings, RefinementMode, RefinementSettings } from './refinement-settings.js';
 import { decisionRequestTrace, observeDecisionScore, softmax } from './decision.js';
+import { isNeuraleseRef, neuraleseRefSentinel, type NeuraleseRef } from './neuralese.js';
 import { hostUntrusted, untrustedBlock } from './untrusted.js';
 import { Reject, coerce, isPlainRecord as plain, type Value } from './values.js';
 import { TypeEnv, containsRefinement, refinementChain, refinements as builtinCrisp, type Type } from './types.js';
@@ -70,7 +71,10 @@ export function canonicalValue(value: unknown): string {
   return JSON.stringify(walk(value));
 }
 
-export type UntrustedProvenance = { sourceOf(text: string): string | undefined };
+export type UntrustedProvenance = {
+  sourceOf(text: string): string | undefined;
+  sourceOfNeuralese?(refOrId: string | NeuraleseRef): string | undefined;
+};
 
 const renderForJudge = (value: unknown): string => typeof value === 'string' ? value : canonicalValue(value);
 
@@ -88,6 +92,11 @@ function renderFenced(value: unknown, untrusted?: UntrustedProvenance): string {
       if (source !== undefined) { fenced = true; return untrustedBlock(item, source); }
       return JSON.stringify(item);
     }
+    if (isNeuraleseRef(item)) {
+      const source = untrusted.sourceOfNeuralese?.(item);
+      if (source !== undefined) { fenced = true; return untrustedBlock(neuraleseRefSentinel(item), source); }
+      return canonicalValue(item);
+    }
     if (!item || typeof item !== 'object' || depth > 32 || seen.has(item)) return canonicalValue(item);
     if (item instanceof Date || item instanceof Map || item instanceof Set) return canonicalValue(item);
     seen.add(item);
@@ -100,7 +109,7 @@ function renderFenced(value: unknown, untrusted?: UntrustedProvenance): string {
   return fenced ? text : renderForJudge(value);
 }
 
-/** Untrusted provenance fingerprint of a value (undefined when no string carries untrusted provenance). */
+/** Untrusted provenance fingerprint of a value (undefined when no string or Neuralese ref carries untrusted provenance). */
 function provenanceDigest(value: unknown, untrusted?: UntrustedProvenance): string | undefined {
   if (!untrusted) return undefined;
   let found = false;
@@ -109,6 +118,11 @@ function provenanceDigest(value: unknown, untrusted?: UntrustedProvenance): stri
     if (typeof item === 'string') {
       const source = untrusted.sourceOf(item);
       if (source !== undefined) { found = true; return ['untrusted', source, item]; }
+      return null;
+    }
+    if (isNeuraleseRef(item)) {
+      const source = untrusted.sourceOfNeuralese?.(item);
+      if (source !== undefined) { found = true; return ['untrusted-neuralese', source, item.$neuralese.id]; }
       return null;
     }
     if (!item || typeof item !== 'object' || depth > 32 || seen.has(item)) return null;

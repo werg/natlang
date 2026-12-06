@@ -1928,6 +1928,22 @@ export class NativeSession {
   }
   private writesChecked?: WritesField[];
 
+  /** First untrusted source across this call's arguments and captured variables, if any. */
+  private untrustedInputSource(): string | undefined {
+    const registry = this.runtime.untrusted;
+    for (const value of Object.values(this.lam.args)) {
+      const source = registry.findUntrustedSource(value);
+      if (source !== undefined) return source;
+    }
+    for (const cell of Object.values(this.lam.captures ?? {})) {
+      try {
+        const source = registry.findUntrustedSource(cell.get());
+        if (source !== undefined) return source;
+      } catch { /* unreadable capture */ }
+    }
+    return undefined;
+  }
+
   /** Complete the invocation if an eval has returned a value of the declared type. */
   finish(): boolean {
     if (this.lam.return === MISSING || this.lam.type.kind !== 'lambda') return false;
@@ -1947,6 +1963,15 @@ export class NativeSession {
       this.runtime.trace.emit('folder', { call_id: this.runtime.currentCallId ?? null,
         phase: this.lam.reducerMode === 'apply' ? 'installed' : 'discarded', mode: this.lam.reducerMode,
         changes: selected.changes.map(change => ({ path: change.path, kind: change.kind })) });
+    }
+    // Propagate untrusted provenance to returned Neuralese<T> states from untrusted inputs, then any Untrusted<...> return slots.
+    this.markUntrusted();
+    const inputSource = this.untrustedInputSource();
+    if (inputSource !== undefined) {
+      this.runtime.untrusted.markNeuraleseIn(this.lam.return, inputSource);
+    }
+    if (containsUntrusted(this.lam.type.returns, this.env)) {
+      this.runtime.untrusted.markTyped(this.lam.return, this.lam.type.returns, this.env, this.lam.functionName || 'return');
     }
     this.completed = true;
     return true;

@@ -60,7 +60,7 @@ test('an untrusted argument is shown as a labelled data block, an ordinary one a
   const plain = scenario({ fn: READ('string'), steps: [{ code: 'return "done";', finish: true }], args: ['Some plain message here.'] });
   await plain.run();
   const text = plain.seen.join('\n');
-  assert.ok(text.includes(JSON.stringify('Some plain message here.')) && !text.includes('untrusted data from'), text);
+  assert.ok(text.includes(JSON.stringify('Some plain message here.')) && !text.includes('```untrusted data from'), text);
 });
 
 test('a text containing a fence cannot close the block', async () => {

@@ -13,7 +13,7 @@ import { MISSING, Reject, coerce, isLive, liveId, liveLabel, problems } from './
 import type { Value } from './values.js';
 import { COMPACTION_NOTE_CHARS, runSeedKey, type NativeResult, type NativeSession } from './runtime.js';
 import { undeclaredServiceType } from './introspection.js';
-import { DECISION_INPUT_RENDERING, type DecisionRequest, type DecisionScorer, type ModelTurn, type ModelTurnDelta, type ModelTurnOptions, type ModelTurnRequest } from '../protocol/model.js';
+import { DECISION_INPUT_RENDERING, type DecisionRequest, type DecisionScorer, type ModelTurn, type ModelTurnDelta, type ModelTurnOptions, type ModelTurnRequest, type ResponseFormatJsonSchema } from '../protocol/model.js';
 import { deriveSeed } from './trace.js';
 import { AUTOMATIC_NOTE, COMPACTION_NOTICE, directoryReducerPrompt, scopedFileToolNames, FUNCTION_TOOLS_PROMPT, HANDOVER_NOTE_CLOSE, HANDOVER_NOTE_OPEN,
   functionResultNote, LAST_TURN_NOTICE, NL_DEPTH_LIMIT_NOTICE, SYSTEM_PROMPT, type FileToolSurface } from './prompt.js';
@@ -224,7 +224,14 @@ export function inputsListing(session: NativeSession, views: Readonly<Record<str
         liveIdentity: session.runtime.displayLiveId, untrusted: session.runtime.untrusted, images: session.runtime.images });
     };
     // A sealed call sees the view's state and then the text as far as its budget allows (no variable to read the rest from).
-    const shown = views[field.name] ? neuraleseSentinel(views[field.name]!) + (sealed ? viewNote() + '\n' + text() : viewNote(field.name)) : text();
+    const viewShown = views[field.name] ? (() => {
+      const id = views[field.name]!;
+      const sentinel = neuraleseSentinel(id);
+      const source = session.runtime.untrusted.sourceOfNeuralese(id) ?? session.runtime.untrusted.findUntrustedSource(value);
+      if (source !== undefined) session.runtime.untrusted.markNeuralese(id, source);
+      return source !== undefined ? untrustedBlock(sentinel, source) : sentinel;
+    })() : undefined;
+    const shown = viewShown ? viewShown + (sealed ? viewNote() + '\n' + text() : viewNote(field.name)) : text();
     const opening = value instanceof FileHandle && value.folder === root ? (() => {
       const stat = root!.listFiles().find(entry => entry.path === value.path);
       if (!stat || stat.bytes > 4000) return '  // Read this file with read_file or file.readText() before answering.';
@@ -389,6 +396,42 @@ export function schemaOf(type: Type, env: TypeEnv, depth = 0): Record<string, un
   return {};
 }
 
+/** Whether `type` has a clean JSON Schema representation suitable for `response_format` constrained decoding. */
+export function isJsonSchemaType(type: Type, env: TypeEnv, depth = 0): boolean {
+  if (depth > 5) return false;
+  let resolved: Type;
+  try { resolved = env.resolve(type); } catch { return false; }
+  switch (resolved.kind) {
+    case 'refined':
+    case 'untrusted':
+      return isJsonSchemaType(resolved.base, env, depth);
+    case 'prim':
+      return resolved.name === 'string' || resolved.name === 'number' || resolved.name === 'boolean' || resolved.name === 'null' || resolved.name === 'Blob';
+    case 'lit':
+      return true;
+    case 'union':
+      return resolved.members.length > 0 && resolved.members.every(member => isJsonSchemaType(member, env, depth + 1));
+    case 'list':
+    case 'dict':
+      return isJsonSchemaType(resolved.element, env, depth + 1);
+    case 'tuple':
+      return resolved.elements.every(element => isJsonSchemaType(element, env, depth + 1));
+    case 'record':
+      return resolved.fields.every(field => isJsonSchemaType(field.type, env, depth + 1));
+    default:
+      return false;
+  }
+}
+
+/** Build an OpenAI/llama.cpp/SGLang `response_format` JSON Schema payload from a Natlang type, reusing `schemaOf`. */
+export function jsonSchemaResponseFormat(type: Type, env: TypeEnv, name = 'natlang_result'): ResponseFormatJsonSchema | undefined {
+  if (!isJsonSchemaType(type, env)) return undefined;
+  const schema = schemaOf(type, env);
+  if (!Object.keys(schema).length) return undefined;
+  const safeName = name.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64) || 'natlang_result';
+  return { type: 'json_schema', json_schema: { name: safeName, strict: true, schema } };
+}
+
 function pythonJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(pythonJson).join(', ')}]`;
   if (value && typeof value === 'object') return `{${Object.entries(value)
@@ -455,7 +498,7 @@ export function renderValue(value: Value | unknown, options: { holder?: string; 
   if (expression !== undefined) return expression;
   if (options.complete) throw decisionInputError(options.complete, 'has no complete literal or registered payload representation');
   options.onIncomplete?.();
-  return previewValue(value as Value, options.holder, options.liveIdentity, options.images);
+  return previewValue(value as Value, options.holder, options.liveIdentity, options.images, options.untrusted);
 }
 
 type ValueRenderState = { nodes: number; depth: number; untrusted?: UntrustedRegistry; images?: ImageRegistry; whole?: boolean;
@@ -503,8 +546,12 @@ const capturedValue = (cell: { get(): unknown; name?: string }, complete = false
 };
 
 /** A short preview of a value that has no literal form; `holder` names where all of it is (see cutoff.ts). */
-function previewValue(value: Value, holder?: string, identity?: (value: object) => number, images?: ImageRegistry): string {
-  if (isNeuraleseRef(value)) return neuraleseRefSentinel(value);
+function previewValue(value: Value, holder?: string, identity?: (value: object) => number, images?: ImageRegistry, untrusted?: UntrustedRegistry): string {
+  if (isNeuraleseRef(value)) {
+    const sentinel = neuraleseRefSentinel(value);
+    const source = untrusted?.sourceOfNeuralese(value);
+    return source !== undefined ? untrustedBlock(sentinel, source) : sentinel;
+  }
   if (isImageValue(value)) return imageSentinel(value, images);
   if (isLive(value)) return livePreview(value as object, identity);
   if (typeof value === 'string') {
@@ -514,12 +561,12 @@ function previewValue(value: Value, holder?: string, identity?: (value: object) 
     return lines.length > 1 ? '\n' + lines.map(line => `      | ${line}`).join('\n') : JSON.stringify(text);
   }
   if (Array.isArray(value)) {
-    const head = value.slice(0, 3).map(item => previewValue(item, undefined, identity, images)).join(', ');
+    const head = value.slice(0, 3).map(item => previewValue(item, undefined, identity, images, untrusted)).join(', ');
     return `[${head}${value.length > 3 ? `, ${cutNote(`cut off: ${value.length - 3} of ${value.length} items not shown`, { holder })}` : ''}]`;
   }
   if (value && typeof value === 'object') {
     const entries = Object.entries(value);
-    const head = entries.slice(0, 6).map(([key, item]) => `${key}: ${previewValue(item, undefined, identity, images)}`).join(', ');
+    const head = entries.slice(0, 6).map(([key, item]) => `${key}: ${previewValue(item, undefined, identity, images, untrusted)}`).join(', ');
     return `{ ${head}${entries.length > 6 ? `, ${cutNote(`cut off: ${entries.length - 6} of ${entries.length} fields not shown`, { holder })}` : ''} }`;
   }
   if (value === null) return 'null';
@@ -655,7 +702,10 @@ function scopeExpression(value: unknown, root: Folder | undefined, holder?: stri
   // A soft value is shown as its literal: the model reads the block itself (the transport sends it as a part).
   if (isNeuraleseRef(value)) {
     if (state.complete) requireCompleteNativeRef(value, state.complete);
-    state.onNonJson?.(); return neuraleseRefSentinel(value);
+    state.onNonJson?.();
+    const sentinel = neuraleseRefSentinel(value);
+    const source = state.untrusted?.sourceOfNeuralese(value);
+    return source !== undefined ? untrustedBlock(sentinel, source) : sentinel;
   }
   // A binary Image value is shown inline via its compact sentinel: encodeMessages expands it into an image_url part.
   if (isImageValue(value)) {
@@ -776,6 +826,8 @@ export class NativeToolAgent {
        * (`{ repeat?, syntax?, retries?, tools? }`); off by default.
        */
       guidance?: boolean | { repeat?: number; syntax?: boolean; retries?: number; tools?: string[] };
+      /** Constrain `readout: json` replies with JSON-Schema `response_format` (default true). Set `false` to opt out. */
+      structuredGrammar?: boolean;
       /**
        * In-run training guidance (native/training-guidance.ts): each consumer call's first model turn selects the facts it
        * may see and has `writeGuidance` write them as Neuralese, in-process; its turns then carry the guidance request,
@@ -1812,7 +1864,7 @@ export class NativeToolAgent {
         throw decisionInputError(display.complete, 'has no complete literal or registered payload representation');
       names.push(name);
       return expression === undefined ?
-        `declare ${keyword === 'let' ? 'let' : 'const'} ${name}: ${shown};  // live value ${previewValue(value, name, session.runtime.displayLiveId)}${note}` :
+        `declare ${keyword === 'let' ? 'let' : 'const'} ${name}: ${shown};  // live value ${previewValue(value, name, session.runtime.displayLiveId, session.runtime.images, session.runtime.untrusted)}${note}` :
         `${keyword} ${name}: ${shown} = ${expression};${note}`;
     };
     section('// Functions you can call:', this.callableDeclarations(session));
@@ -2502,6 +2554,8 @@ export class NativeToolAgent {
     const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
     const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
     const maxAttempts = Math.min(2, this.options.maxTurns ?? 2);
+    const responseFormat = this.options.structuredGrammar === false ? undefined :
+      jsonSchemaResponseFormat(lam.type.returns, session.env, lam.functionName || 'natlang_result');
 
     const parseJsonText = (raw: string): { ok: true; value: unknown } | { ok: false; error: string } => {
       const trimmed = raw.trim();
@@ -2531,7 +2585,9 @@ export class NativeToolAgent {
 
     let lastError = 'json-readout-invalid: no valid JSON reply produced';
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const request: ModelTurnRequest = { messages, tools: [], max_tokens: limit,
+      const sentMessages = [...messages];
+      const request: ModelTurnRequest = { messages: sentMessages, tools: [], max_tokens: limit,
+        ...(responseFormat ? { response_format: responseFormat } : {}),
         ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
         ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
         ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
@@ -2543,6 +2599,7 @@ export class NativeToolAgent {
       let response: ModelTurn;
       session.runtime.trace.emit('model_request', { call_id: callId, phase: 'start', turn: attempt, actor: this.options.actor });
       try {
+        // model-call-kind: json-readout -- training/model-call-kinds.json
         response = await runInFrame(session.runtime.frame, () => this.driver(request, session.runtime.signal,
           this.options.onDelta ? { onDelta: delta => this.options.onDelta!(attempt, delta) } : undefined));
         reservation?.finish(response.completion_tokens);
@@ -2555,15 +2612,18 @@ export class NativeToolAgent {
       session.runtime.trace.emit('model_request', { call_id: callId, phase: 'end', turn: attempt, actor: this.options.actor,
         duration_ms: Math.round(performance.now() - started), prompt_tokens: response.prompt_tokens ?? null,
         completion_tokens: response.completion_tokens ?? null, ...(response.cached_tokens === undefined ? {} : { cached_tokens: response.cached_tokens }) });
-      const turnNode = await this.modelTurnNode(session, messages, response, attempt, undefined, this.options.actor ?? { id: this.driver.name || 'model', revision: null });
-      this.recordGeneratedTurn(messages, [], response, attempt, turnNode);
+      const turnNode = await this.modelTurnNode(session, sentMessages, response, attempt, undefined, this.options.actor ?? { id: this.driver.name || 'model', revision: null });
+      this.recordGeneratedTurn(sentMessages, [], response, attempt, turnNode);
+      await this.nativeWriteOrigins(response, session, attempt, turnNode);
+      const recorded = response.raw_response?.x_natlang_native_recorded_turn;
+      if (turnNode && typeof recorded === 'string') activeRecorder()?.linkNativeTurn?.(recorded, turnNode);
       session.runtime.checkInterruption();
       if (reservation?.limit != null && response.completion_tokens !== undefined && response.completion_tokens > reservation.limit) return budgetStop();
 
       const text = typeof response.text === 'string' ? response.text : '';
       let failureDetail: string | undefined;
-      if (response.truncated || response.protocol_failure || response.calls?.length || response.raw_calls?.length || !text.trim()) {
-        failureDetail = 'reply must be a single complete JSON value with no tool calls';
+      if (response.truncated || response.protocol_failure || response.malformed_call || response.calls?.length || response.raw_calls?.length || !text.trim()) {
+        failureDetail = response.malformed_call ?? 'reply must be a single complete JSON value with no tool calls';
       } else {
         const parsed = parseJsonText(text);
         if (!parsed.ok) {

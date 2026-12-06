@@ -1,5 +1,5 @@
 import { modelConnectionAttemptTimeout } from './node-connection-policy.js';
-import { modelTools } from './tool-schema.js';
+import { modelTools, publicSchema } from './tool-schema.js';
 export { modelTools, publicSchema } from './tool-schema.js';
 /**
  * The one chat-completions adapter between the runtime's model turns and an OpenAI-style chat endpoint, shared by
@@ -275,11 +275,25 @@ function decodeArguments(value: unknown): Json {
   return parsed as Json;
 }
 
+/** Transports/endpoints observed rejecting `response_format` with HTTP 400/422; subsequent turns skip it directly. */
+const declinedResponseFormatTransports = new WeakSet<ChatTransport>();
+
+/** Whether `error` is an HTTP 400 or 422 refusal indicating the endpoint declines `response_format` / `json_schema`. */
+function isResponseFormatDeclineError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const status = (error as { status?: unknown }).status;
+  const message = error instanceof Error ? error.message : String(error);
+  const isClientRefusal = status === 400 || status === 422 || /\bHTTP\s+(?:400|422)\b/i.test(message);
+  if (!isClientRefusal) return false;
+  return /response_format|json_schema|unsupported/i.test(message);
+}
+
 /** A model-turn driver over a chat transport. */
 export function chatCompletionModelTurn(transport: ChatTransport, options: ChatCompletionOptions = {}) {
   const forward = options.toolAliases ?? {};
   const reverse = Object.fromEntries(Object.entries(forward).map(([source, target]) => [target, source]));
   const rejectSecondClose = secondThinkCloseSetting(options) === 'error';
+  let responseFormatDeclined = false;
   return async (request: ModelTurnRequest, signal?: AbortSignal, turnOptions: ModelTurnOptions = {}): Promise<ModelTurn> => {
     // Deltas carry the runtime's tool names; a re-sent request first voids the deltas of the attempt before it.
     const observer = turnOptions.onDelta;
@@ -333,6 +347,7 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
     let attemptMessages: unknown[] = continued ? [...messages, { role: 'assistant', content: continued.text,
       ...(continued.reasoning ? { reasoning: continued.reasoning, reasoning_content: continued.reasoning } : {}) }] : messages;
     let retries = 0;
+    let droppedResponseFormat = false;
     let promptTokens = 0, completionTokens = 0, cachedTokens = 0, prefillMs = 0, generationMs = 0;
     let hasPrompt = false, hasCompletion = false, hasCached = false, hasTimings = false;
     const started = Date.now();
@@ -352,6 +367,12 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
       const wireRequest: Json = { ...options.request, messages: attemptMessages, ...(tools.length ? { tools, tool_choice: request.tool_choice ?? 'auto' } : {}),
         ...(continued && !retries ? { stream: false } : {}) };
       if (!tools.length) { delete wireRequest.tools; delete wireRequest.tool_choice; }
+      const includeResponseFormat = !!request.response_format && !droppedResponseFormat && !responseFormatDeclined && !declinedResponseFormatTransports.has(transport);
+      if (includeResponseFormat) {
+        wireRequest.response_format = publicSchema(request.response_format) as Json;
+      } else if (droppedResponseFormat || responseFormatDeclined || declinedResponseFormatTransports.has(transport)) {
+        delete wireRequest.response_format;
+      }
       if (request.temperature !== undefined) wireRequest.temperature = request.temperature;
       // Weight adapters bound by the calling function's context; only Neuralese transports send them.
       if (request.adapters?.length) {
@@ -409,9 +430,20 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
           Math.min(configuredMax, request.max_tokens) : request.max_tokens;
       await options.onRequestStart?.(request, retries);
       if (onDelta && emitted) { onDelta({ type: 'reset' }); emitted = false; }
-      const reply = await transport(wireRequest, signal, { ...(request.invocation_id ? { invocation_id: request.invocation_id } : {}),
-        ...(request.decision_reasoning ? { decision_reasoning: { ...request.decision_reasoning } } : {}), retry: retries, onScheduled: info => { scheduling = { ...info, queue_wait_ms: (scheduling?.queue_wait_ms ?? 0) + info.queue_wait_ms }; },
-        ...(onDelta ? { onDelta } : {}) });
+      let reply: AsyncIterable<Json> | Json;
+      try {
+        reply = await transport(wireRequest, signal, { ...(request.invocation_id ? { invocation_id: request.invocation_id } : {}),
+          ...(request.decision_reasoning ? { decision_reasoning: { ...request.decision_reasoning } } : {}), retry: retries, onScheduled: info => { scheduling = { ...info, queue_wait_ms: (scheduling?.queue_wait_ms ?? 0) + info.queue_wait_ms }; },
+          ...(onDelta ? { onDelta } : {}) });
+      } catch (error) {
+        if (includeResponseFormat && isResponseFormatDeclineError(error)) {
+          responseFormatDeclined = true;
+          declinedResponseFormatTransports.add(transport);
+          droppedResponseFormat = true;
+          continue;
+        }
+        throw error;
+      }
       const body = isStream(reply) ? await assembleChatCompletion(reply, onDelta) : reply;
       if (options.onExchange) await options.onExchange(structuredClone({ request: recordedRequest!, wireRequest, wireResponse: body }));
       const choice = (body.choices as Json[] | undefined)?.[0];

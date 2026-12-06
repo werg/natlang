@@ -34,6 +34,8 @@ COMPILER = 'xgrammar'
 ENV = 'NATLANG_TOOL_GRAMMAR'
 FORMATS = ('xml', 'json')
 TRIGGER = '<tool_call>'
+THINK_TAGS = ('<think>', '</think>')
+_WHITESPACE_PATTERN = r'[ \t\r\n]*'
 
 
 def enabled() -> bool:
@@ -168,15 +170,120 @@ def eos_ids(config, generation_config=None):
     return found
 
 
+def _law_from_tag(tag, info, info_sha256=None):
+    text = _canonical(tag)
+    return {'schema': SCHEMA, 'compiler': compiler_version(), 'kind': 'structural_tag', 'grammar': text,
+            'sha256': hashlib.sha256(text.encode()).hexdigest(),
+            'tokenizer_info_sha256': info_sha256 or tokenizer_info_sha256(info)}
+
+
+def parse_response_format(response_format):
+    """Validate an OpenAI-style `response_format` payload; returns None for omitted/null, or a normalized dict.
+
+    Supports `{"type": "json_schema", "json_schema": {"name": ..., "schema": {...}, "strict"?: bool}}`,
+    `{"type": "json_object"}`, and `{"type": "text"}`. Raises ValueError on malformed or unsupported payloads."""
+    if response_format is None:
+        return None
+    if not isinstance(response_format, dict):
+        raise ValueError('response_format must be an object')
+    rf_type = response_format.get('type')
+    if rf_type == 'text':
+        return {'type': 'text'}
+    if rf_type == 'json_object':
+        return {'type': 'json_object'}
+    if rf_type == 'json_schema':
+        spec = response_format.get('json_schema')
+        if not isinstance(spec, dict):
+            raise ValueError('response_format json_schema requires a json_schema object')
+        schema = spec.get('schema')
+        if not isinstance(schema, dict):
+            raise ValueError('response_format json_schema requires an object json_schema.schema')
+        if 'name' in spec and spec['name'] is not None and (not isinstance(spec['name'], str) or not spec['name']):
+            raise ValueError('response_format json_schema.name must be a non-empty string')
+        if 'strict' in spec and spec['strict'] is not None and type(spec['strict']) is not bool:
+            raise ValueError('response_format json_schema.strict must be a boolean')
+        if 'description' in spec and spec['description'] is not None and not isinstance(spec['description'], str):
+            raise ValueError('response_format json_schema.description must be a string')
+        return {'type': 'json_schema', 'json_schema': dict(spec)}
+    raise ValueError(f'unsupported response_format type: {rf_type!r}')
+
+
+def response_format_schema(response_format):
+    """Extract the JSON Schema dict from a validated `response_format`, or None when unconstrained (`None`/`text`)."""
+    parsed = parse_response_format(response_format)
+    if parsed is None or parsed['type'] == 'text':
+        return None
+    if parsed['type'] == 'json_object':
+        return {'type': 'object'}
+    return parsed['json_schema']['schema']
+
+
+def json_schema_structural_tag(schema, *, think_tags=THINK_TAGS):
+    """The xgrammar structural tag for a `response_format` JSON Schema reply:
+    - `think_tags=(open_tag, close_tag)` with non-empty `open_tag` (default `('<think>', '</think>')`): optional
+      `<think>...</think>` reasoning prefix + optional whitespace followed by strict JSON matching `schema`, OR direct
+      JSON matching `schema`.
+    - `think_tags=('', close_tag)`: continues a reasoning block already opened by the generation prompt (e.g. LFM3 with
+      `enable_thinking=True`), closing with `</think>` + optional whitespace + strict JSON matching `schema`.
+    - `think_tags=None`: strict JSON matching `schema` only."""
+    if not isinstance(schema, dict):
+        raise ValueError('json_schema must be a JSON Schema object')
+    json_part = {'type': 'json_schema', 'json_schema': schema, 'style': 'json'}
+    if think_tags is None:
+        return {'type': 'structural_tag', 'format': json_part}
+    if not isinstance(think_tags, (tuple, list)) or len(think_tags) != 2:
+        raise ValueError('think_tags must be None or a (open_tag, close_tag) pair')
+    open_tag, close_tag = think_tags
+    if not isinstance(open_tag, str) or not isinstance(close_tag, str) or not close_tag:
+        raise ValueError('think_tags requires strings with a non-empty close_tag')
+    ws_part = {'type': 'regex', 'pattern': _WHITESPACE_PATTERN}
+    if not open_tag:
+        # Prompt already ended with the opening think tag (e.g. LFM3 default thinking template).
+        return {
+            'type': 'structural_tag',
+            'format': {
+                'type': 'sequence',
+                'elements': [
+                    {'type': 'any_text', 'excludes': [close_tag]},
+                    {'type': 'const_string', 'value': close_tag},
+                    ws_part,
+                    json_part,
+                ],
+            },
+        }
+    return {
+        'type': 'structural_tag',
+        'format': {
+            'type': 'sequence',
+            'elements': [
+                {
+                    'type': 'optional',
+                    'content': {
+                        'type': 'tag',
+                        'begin': open_tag,
+                        'content': {'type': 'any_text', 'excludes': [close_tag]},
+                        'end': close_tag,
+                    },
+                },
+                ws_part,
+                json_part,
+            ],
+        },
+    }
+
+
 def tool_call_law(tools, call_format, info, info_sha256=None):
     """The capture's `sampling_law.tool_grammar` of a reply that calls `tools`, or None when nothing is constrained."""
     tag = structural_tag(tools, call_format)
     if tag is None:
         return None
-    text = _canonical(tag)
-    return {'schema': SCHEMA, 'compiler': compiler_version(), 'kind': 'structural_tag', 'grammar': text,
-            'sha256': hashlib.sha256(text.encode()).hexdigest(),
-            'tokenizer_info_sha256': info_sha256 or tokenizer_info_sha256(info)}
+    return _law_from_tag(tag, info, info_sha256)
+
+
+def json_schema_law(schema, info, info_sha256=None, *, think_tags=THINK_TAGS):
+    """The capture's `sampling_law.tool_grammar` of a `response_format` (`json_schema`) reply."""
+    tag = json_schema_structural_tag(schema, think_tags=think_tags)
+    return _law_from_tag(tag, info, info_sha256)
 
 
 def validate_law(law):
@@ -208,6 +315,15 @@ def _compiler(info):
 def compiled(law, info):
     """The compiled grammar of a declared law over `info` (the compiler caches by grammar text)."""
     return _compiler(info).compile_structural_tag(law['grammar'])
+
+
+def compile_law(law, info, info_sha256=None):
+    """Validate and compile a declared grammar law (`tool_call_law` or `json_schema_law`) over `info`."""
+    validate_law(law)
+    if info_sha256 is not None and law.get('tokenizer_info_sha256') != info_sha256:
+        raise ValueError(f'tool grammar recorded over tokenizer {str(law.get("tokenizer_info_sha256"))[:12]}, '
+                         f'the replay has {str(info_sha256)[:12]}')
+    return compiled(law, info)
 
 
 class Matcher:
@@ -282,12 +398,15 @@ def _interned(mask):
         return found
 
 
-def replay_masks(law, tokens, info, *, prefix=()):
+def replay_masks(law, tokens, info, info_sha256=None, *, prefix=()):
     """The masks a reply's sampled `tokens` were drawn under: (table: the distinct masks, int32 [ceil(V / 32)] each,
     shared read-only arrays; index int32 [len(tokens)] into it). The grammar first takes `prefix` (reply tokens fed before the first sample).
     Raises ValueError when a token is outside its mask (the capture does not follow its declared law)."""
     import torch
     validate_law(law)
+    if info_sha256 is not None and law.get('tokenizer_info_sha256') != info_sha256:
+        raise ValueError(f'tool grammar recorded over tokenizer {str(law.get("tokenizer_info_sha256"))[:12]}, '
+                         f'the replay has {str(info_sha256)[:12]}')
     matcher = Matcher(law, info)
     if not matcher.sync(prefix):
         raise ValueError('the reply prefix is outside its declared tool grammar')

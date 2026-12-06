@@ -11,12 +11,14 @@
  * A trusted string equal to an untrusted one is shown as data too, which errs toward caution.
  */
 import type { Type, TypeEnv } from './types.js';
+import { isNeuraleseRef, sentinelIds, type NeuraleseRef } from './neuralese.js';
 
 const MAX_ENTRIES = 20_000;
 const MAX_CHARS = 8_000_000;
 
 export class UntrustedRegistry {
   private readonly sources = new Map<string, string>();
+  private readonly neuraleseSources = new Map<string, string>();
   private chars = 0;
   /** A registry also asks `parent`: host code marks text with `untrusted(value, source)` before any task exists. */
   constructor(private readonly parent?: UntrustedRegistry) {}
@@ -24,16 +26,93 @@ export class UntrustedRegistry {
   /** The source that produced `text`, or undefined when it is not untrusted. */
   sourceOf(text: string): string | undefined { return text ? this.sources.get(text) ?? this.parent?.sourceOf(text) : undefined; }
 
-  /** Record every string inside `value` as coming from `source`. The first source of a text is kept. */
+  /** The source that produced a Neuralese block (`NeuraleseRef` or block ID), or undefined when it is not untrusted. */
+  sourceOfNeuralese(refOrId: string | NeuraleseRef): string | undefined {
+    const id = typeof refOrId === 'string' ? refOrId : isNeuraleseRef(refOrId) ? refOrId.$neuralese.id : '';
+    return id ? this.neuraleseSources.get(id) ?? this.parent?.sourceOfNeuralese(id) : undefined;
+  }
+
+  /** Record a Neuralese block ID or reference as coming from `source`. The first source of a block is kept. */
+  markNeuralese(refOrId: string | NeuraleseRef, source: string): void {
+    const id = typeof refOrId === 'string' ? refOrId : isNeuraleseRef(refOrId) ? refOrId.$neuralese.id : '';
+    if (!id || this.sourceOfNeuralese(id) !== undefined) return;
+    this.neuraleseSources.set(id, source);
+    for (const key of this.neuraleseSources.keys()) {
+      if (this.neuraleseSources.size <= MAX_ENTRIES) break;
+      this.neuraleseSources.delete(key);
+    }
+  }
+
+  /** Record every string and Neuralese reference inside `value` as coming from `source`. The first source is kept. */
   markAll(value: unknown, source: string, depth = 0): void {
     if (typeof value === 'string') { this.add(value, source); return; }
     if (depth > 48 || !value || typeof value !== 'object') return;
+    if (isNeuraleseRef(value)) { this.markNeuralese(value.$neuralese.id, source); return; }
     if (Array.isArray(value)) { for (const item of value) this.markAll(item, source, depth + 1); return; }
     if (Object.prototype.toString.call(value) !== '[object Object]') return;
     for (const item of Object.values(value)) this.markAll(item, source, depth + 1);
   }
 
-  /** Record the strings of `value` that sit at `Untrusted<...>` positions of `type`. */
+  /** Record only Neuralese references inside `value` as coming from `source` (producer-to-consumer taint propagation). */
+  markNeuraleseIn(value: unknown, source: string, depth = 0, seen = new Set<object>()): void {
+    if (depth > 48 || !value || typeof value !== 'object') return;
+    if (isNeuraleseRef(value)) { this.markNeuralese(value.$neuralese.id, source); return; }
+    if (seen.has(value)) return;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) { for (const item of value) this.markNeuraleseIn(item, source, depth + 1, seen); return; }
+      if (Object.prototype.toString.call(value) !== '[object Object]') return;
+      for (const item of Object.values(value)) this.markNeuraleseIn(item, source, depth + 1, seen);
+    } finally { seen.delete(value); }
+  }
+
+  /** First untrusted source found anywhere in `value` (untrusted string, untrusted Neuralese ref, or sentinel), or undefined. */
+  findUntrustedSource(value: unknown, depth = 0, seen = new Set<object>()): string | undefined {
+    if (typeof value === 'string') {
+      const direct = this.sourceOf(value);
+      if (direct !== undefined) return direct;
+      for (const id of sentinelIds(value)) {
+        const blockSource = this.sourceOfNeuralese(id);
+        if (blockSource !== undefined) return blockSource;
+      }
+      return undefined;
+    }
+    if (depth > 48 || !value || typeof value !== 'object') return undefined;
+    if (isNeuraleseRef(value)) return this.sourceOfNeuralese(value.$neuralese.id);
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          const found = this.findUntrustedSource(item, depth + 1, seen);
+          if (found !== undefined) return found;
+        }
+        return undefined;
+      }
+      if (value instanceof Map) {
+        for (const [k, v] of value.entries()) {
+          const found = this.findUntrustedSource(k, depth + 1, seen) ?? this.findUntrustedSource(v, depth + 1, seen);
+          if (found !== undefined) return found;
+        }
+        return undefined;
+      }
+      if (value instanceof Set) {
+        for (const item of value.values()) {
+          const found = this.findUntrustedSource(item, depth + 1, seen);
+          if (found !== undefined) return found;
+        }
+        return undefined;
+      }
+      if (Object.prototype.toString.call(value) !== '[object Object]') return undefined;
+      for (const item of Object.values(value)) {
+        const found = this.findUntrustedSource(item, depth + 1, seen);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    } finally { seen.delete(value); }
+  }
+
+  /** Record the strings and Neuralese references of `value` that sit at `Untrusted<...>` positions of `type`. */
   markTyped(value: unknown, type: Type, env: TypeEnv, source: string): void {
     const walk = (item: unknown, current: Type, depth: number): void => {
       if (depth > 32 || item === undefined || item === null) return;
@@ -41,6 +120,9 @@ export class UntrustedRegistry {
       try { resolved = env.resolve(current); } catch { return; }
       switch (resolved.kind) {
         case 'untrusted': this.markAll(item, source); return;
+        case 'neuralese':
+          if (containsUntrusted(resolved.element, env) && isNeuraleseRef(item)) this.markNeuralese(item.$neuralese.id, source);
+          return;
         case 'refined': walk(item, resolved.base, depth + 1); return;
         case 'union': for (const member of resolved.members) walk(item, member, depth + 1); return;
         case 'list': if (Array.isArray(item)) for (const child of item) walk(child, resolved.element, depth + 1); return;
@@ -89,7 +171,7 @@ export function containsUntrusted(type: Type, env: TypeEnv, seen = new Set<strin
   }
   switch (type.kind) {
     case 'record': return type.fields.some(field => containsUntrusted(field.type, env, seen));
-    case 'list': case 'dict': return containsUntrusted(type.element, env, seen);
+    case 'list': case 'dict': case 'neuralese': return containsUntrusted(type.element, env, seen);
     case 'tuple': return type.elements.some(element => containsUntrusted(element, env, seen));
     case 'refined': return containsUntrusted(type.base, env, seen);
     case 'union': return type.members.some(member => containsUntrusted(member, env, seen));

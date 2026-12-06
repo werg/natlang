@@ -71,7 +71,9 @@ export type ModelConfig = { driver: ModelDriver;
   /** Guided generation (the `guidance` request field) on natlang's reference server and the llama.cpp fork (managed and in
    * the page). A configured runtime (`natlang run`, natlangRuntime()) turns it on for those backends unless the profile's
    * `runtime.guidance` says otherwise; set directly, it is off unless given. Other backends ignore the field. */
-  guidance?: boolean | { repeat?: number; syntax?: boolean; retries?: number; tools?: string[] } };
+  guidance?: boolean | { repeat?: number; syntax?: boolean; retries?: number; tools?: string[] };
+  /** Constrain `readout: json` replies with JSON-Schema `response_format` (default true). Set `false` to opt out. */
+  structuredGrammar?: boolean };
 
 /** A separate decision model may only score; it need not implement chat or tools. */
 export type DecisionModel = ModelDriver | ModelConfig | {

@@ -815,3 +815,80 @@ test('page warm states include the effective engine template arguments', async (
   assert.equal((await run({ preserve_thinking: true })).restored, true);
   assert.equal(store.files.size, 2);
 });
+
+test('browser local model forwards response_format to wllama createChatCompletion and caches decline', async () => {
+  const api = await browserApi();
+  const { BrowserLocalModel } = api;
+  const schemaFormat = {
+    type: 'json_schema',
+    json_schema: {
+      name: 'extract',
+      strict: true,
+      schema: { type: 'object', properties: { topic: { type: 'string' } }, required: ['topic'], additionalProperties: false },
+    },
+  };
+  // Case 1: wllama engine accepts response_format directly (matches vendored wllama oai-compat.d.ts / wllama.wasm).
+  {
+    const seen = [];
+    const fake = {
+      isSupportWebGPU: () => false,
+      isModelLoaded: () => true,
+      async loadModelFromHF() {}, async loadModelFromUrl() {}, async loadModel() {}, async exit() {},
+      async createChatCompletion(request) {
+        seen.push(structuredClone(request));
+        return { choices: [{ finish_reason: 'stop', message: { content: '{"topic":"billing"}' } }], usage: { completion_tokens: 4 } };
+      },
+    };
+    const model = new BrowserLocalModel({ engine: fake });
+    try {
+      const turn = await model.turn({
+        messages: [{ role: 'user', content: 'Extract topic.' }],
+        tools: [],
+        response_format: schemaFormat,
+        seed: null,
+        max_tokens: 64,
+      });
+      assert.equal(turn.text, '{"topic":"billing"}');
+      assert.equal(seen.length, 1);
+      assert.deepEqual(seen[0].response_format, schemaFormat);
+    } finally { await model.close(); }
+  }
+  // Case 2: custom/legacy engine rejects response_format -> retries once without it and caches the decline.
+  {
+    const seen = [];
+    const fake = {
+      isSupportWebGPU: () => false,
+      isModelLoaded: () => true,
+      async loadModelFromHF() {}, async loadModelFromUrl() {}, async loadModel() {}, async exit() {},
+      async createChatCompletion(request) {
+        seen.push(structuredClone(request));
+        if (request.response_format) throw new Error('response_format type json_schema is unsupported');
+        return { choices: [{ finish_reason: 'stop', message: { content: '{"topic":"ok"}' } }], usage: { completion_tokens: 3 } };
+      },
+    };
+    const model = new BrowserLocalModel({ engine: fake });
+    try {
+      const turn1 = await model.turn({
+        messages: [{ role: 'user', content: 'First.' }],
+        tools: [],
+        response_format: schemaFormat,
+        seed: null,
+        max_tokens: 64,
+      });
+      assert.equal(turn1.text, '{"topic":"ok"}');
+      assert.equal(seen.length, 2);
+      assert.ok(seen[0].response_format);
+      assert.equal('response_format' in seen[1], false);
+      const turn2 = await model.turn({
+        messages: [{ role: 'user', content: 'Second.' }],
+        tools: [],
+        response_format: schemaFormat,
+        seed: null,
+        max_tokens: 64,
+      });
+      assert.equal(turn2.text, '{"topic":"ok"}');
+      assert.equal(seen.length, 3, 'subsequent turn skips response_format without paying another failure');
+      assert.equal('response_format' in seen[2], false);
+    } finally { await model.close(); }
+  }
+});

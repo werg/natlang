@@ -1,12 +1,24 @@
 /** Finite-call input rendering law, included in reusable evaluation and custom-judge evidence identities. */
 export const DECISION_INPUT_RENDERING = 'complete-values/v3' as const;
 
+/** Structured JSON Schema output constraint (`response_format`), forwarded to engines that support constrained JSON decoding. */
+export type ResponseFormatJsonSchema = {
+  type: 'json_schema';
+  json_schema: {
+    name: string;
+    strict?: boolean;
+    schema: Record<string, unknown>;
+  };
+};
+
 /** Model-turn contract shared by model transports and the interpreter's tool agent. */
 /** temperature is omitted unless the application configures one; the model's server keeps its own sampling. */
 /** Invocation identity is collector metadata; transports do not send it as model input. */
 export type ModelTurnRequest = { invocation_id?: string; messages: unknown[]; tools: unknown[]; temperature?: number;
   /** Exact allowed tools for parsing native XML replies, never included in the model-facing prompt. */
   response_tools?: unknown[];
+  /** Structured JSON Schema output constraint (`readout: json`), forwarded on `/v1/chat/completions`. */
+  response_format?: ResponseFormatJsonSchema;
   seed: number | null; max_tokens: number | null;
   /**
    * The reply must report the exact prompt and sampled token ids (an RL capture, `x_natlang_rl_capture`): a learned

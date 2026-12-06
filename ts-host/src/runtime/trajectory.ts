@@ -39,6 +39,7 @@ export function trajectoryTurn(request: ModelTurnRequest, response: ModelTurn): 
       ...(response.protocol_failure ? {protocol_failure:structuredClone(response.protocol_failure)} : {}),
       ...(response.transport_provenance ? { transport_provenance: structuredClone(response.transport_provenance) } : {}) },
     tools_offered: structuredClone(request.tools),
+    ...(request.response_format ? { response_format: structuredClone(request.response_format) } : {}),
     ...(request.response_tools ? { response_tools: structuredClone(request.response_tools),
       model_request: structuredClone(request), model_request_canonical: canonical(Object.fromEntries(Object.entries(request).filter(([key]) => key !== 'invocation_id'))) } : {}), assistant: { content: response.text ?? '',
       ...(planned ? { execution_plan: response.execution_plan } : {}),

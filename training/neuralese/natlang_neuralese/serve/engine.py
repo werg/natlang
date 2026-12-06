@@ -133,9 +133,12 @@ class GenerationRequest:
     # Both default to False so normal serving behavior is 100% unchanged.
     allow_foreign_raw_splice: bool = False
     require_raw_state_splice: bool = False
-    # Decode tool calls under their schemas (common.tool_grammar); False (`x_natlang_tool_grammar: false`, or
-    # NATLANG_TOOL_GRAMMAR=0 on the server) leaves the reply unconstrained.
+    # Decode tool calls (and `response_format` JSON schemas) under their schemas (common.tool_grammar);
+    # False (`x_natlang_tool_grammar: false`, or NATLANG_TOOL_GRAMMAR=0 on the server) leaves the reply unconstrained.
     tool_grammar: bool = True
+    # Optional OpenAI `response_format` (`{"type": "json_schema", "json_schema": {"name": ..., "schema": ...}}`,
+    # `{"type": "json_object"}`, or `{"type": "text"}`): constrains tool-free replies via `tool_grammar.json_schema_law`.
+    response_format: dict | None = None
     # The request's chat-template switches (`chat_template_kwargs`, checked by Engine.template_kwargs): every rendering
     # of this request's prompt (its plan, a write template's prefix, a forced reply) applies them. A learned operator's
     # call sends {enable_thinking: false}: its prompt ends in an empty think block, as the operator rows train it.
@@ -1272,40 +1275,69 @@ class Engine:
                     cached = self._tool_grammar_cache = (info, tool_grammar.tokenizer_info_sha256(info))
         return cached
 
-    def _tool_grammar_law(self, request):
-        """The tool-call law of a reply (common.tool_grammar.tool_call_law over the tools its prompt renders), or None:
-        no tools, a call format without a grammar, a teacher-forced reply, a Neuralese write template, or the opt-out
-        NATLANG_TOOL_GRAMMAR=0."""
+    def _tool_grammar_law(self, request, *, reasoning_open: bool = False):
+        """The decoding grammar law of a reply (`common.tool_grammar`), or None:
+        - When `request.tools` is present: `tool_call_law` over the tools its prompt renders.
+        - When `request.tools` is empty and `request.response_format` specifies a JSON schema (`json_schema` or
+          `json_object`): `json_schema_law` over that schema (continuing open reasoning when `reasoning_open` is True,
+          else allowing optional `<think>...</think>` + optional whitespace before strict JSON).
+        Returns None when opted out (`NATLANG_TOOL_GRAMMAR=0` or `x_natlang_tool_grammar: false`), for teacher-forced
+        replies, for Neuralese write templates, or when neither tools nor a JSON schema apply."""
         from ..common import tool_grammar
         template = request.template or {}
-        if (not tool_grammar.enabled() or not request.tool_grammar or not request.tools or request.forced_message is not None
-                or (template and template.get('value') != 'decode')
-                or getattr(self, 'tool_call_format', None) not in tool_grammar.FORMATS):
+        if (not tool_grammar.enabled() or not request.tool_grammar or request.forced_message is not None
+                or (template and template.get('value') != 'decode')):
             return None
-        from ..data.prompt_rendering import apply_prompt_rendering
-        try:
-            _, tools = apply_prompt_rendering(request.messages, request.tools, self.prompt_rendering,
-                                              keep_supplied_tools=True)
-        except ValueError:
-            return None
-        info, sha = self._tool_grammar_info()
-        return tool_grammar.tool_call_law(tools, self.tool_call_format, info, sha)
+        if request.tools:
+            if getattr(self, 'tool_call_format', None) not in tool_grammar.FORMATS:
+                return None
+            from ..data.prompt_rendering import apply_prompt_rendering
+            try:
+                _, tools = apply_prompt_rendering(request.messages, request.tools, self.prompt_rendering,
+                                                  keep_supplied_tools=True)
+            except ValueError:
+                return None
+            info, sha = self._tool_grammar_info()
+            return tool_grammar.tool_call_law(tools, self.tool_call_format, info, sha)
+        if request.response_format is not None:
+            try:
+                schema = tool_grammar.response_format_schema(request.response_format)
+            except ValueError as error:
+                code = 'unsupported-request-field' if 'unsupported' in str(error) else 'bad-request'
+                raise RequestError(code, str(error)) from error
+            if schema is None:
+                return None
+            info, sha = self._tool_grammar_info()
+            think_tags = ('', '</think>') if reasoning_open else tool_grammar.THINK_TAGS
+            return tool_grammar.json_schema_law(schema, info, sha, think_tags=think_tags)
+        return None
 
     def _tool_grammar_begin(self, seq, template_prefix=None):
-        """Bind the reply's tool grammar before its first token is fed (`_native_record_input` feeds the matcher). A
+        """Bind the reply's decoding grammar before its first token is fed (`_native_record_input` feeds the matcher). A
         templated opening the grammar refuses (an argument order the schema does not declare) leaves the reply
         unconstrained, as the capture then declares."""
-        law = self._tool_grammar_law(seq.request)
+        from .native_guidance import reasoning_opened
+        reasoning_open = (not template_prefix and getattr(self, 'tokenizer', None) is not None
+                          and reasoning_opened(self, seq))
+        law = self._tool_grammar_law(seq.request, reasoning_open=reasoning_open)
         if law is None:
             return
         from ..common import tool_grammar
         info = self._tool_grammar_info()[0]
         prefix = list(template_prefix or ())
-        if prefix and not tool_grammar.Matcher(law, info).sync(prefix):
-            self.tool_grammar_refused_openings = getattr(self, 'tool_grammar_refused_openings', 0) + 1
-            return
+        try:
+            matcher = tool_grammar.Matcher(law, info)
+        except (ValueError, RuntimeError) as error:
+            if seq.request.response_format is not None and not seq.request.tools:
+                raise RequestError('bad-response-format', f'invalid response_format json_schema: {error}') from error
+            raise
+        if prefix:
+            if not matcher.sync(prefix):
+                self.tool_grammar_refused_openings = getattr(self, 'tool_grammar_refused_openings', 0) + 1
+                return
+            matcher.sync(())
         seq.tool_grammar_law, seq.tool_grammar_prefix = law, prefix
-        seq.tool_grammar = tool_grammar.Matcher(law, info)
+        seq.tool_grammar = matcher
 
     def _tool_grammar_mask(self, seq, logits):
         """``logits`` with the tokens the reply's grammar forbids at -inf (unchanged without a grammar)."""

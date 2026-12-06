@@ -1420,8 +1420,16 @@ class SglangEngine(Engine):
         seq.native_served_policy = self._served_policy()
         ids = self._sglang_prompt(seq)
         template_prefix, template_suffix = self._native_template_plan(seq)
+        if request.response_format is not None:
+            from ..common.tool_grammar import parse_response_format
+            try:
+                parse_response_format(request.response_format)
+            except ValueError as error:
+                code = 'unsupported-request-field' if 'unsupported' in str(error) else 'bad-request'
+                raise RequestError(code, str(error)) from error
         if getattr(self, 'sglang_tool_grammar', False):
-            # the front follows the reply under the same grammar: every SGLang token is checked against it
+            # the front follows the reply under the same grammar (tool calls or response_format json_schema):
+            # every SGLang token is checked against it and sampling_law.tool_grammar records the exact law
             self._tool_grammar_begin(seq, template_prefix)
         open_position = (self._sglang_template_prefix(seq, ids, template_prefix, template_suffix)
                          if template_prefix is not None else None)

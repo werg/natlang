@@ -216,6 +216,8 @@ export class BrowserLocalModel {
   private cachedNeuraleseInfo: Record<string, unknown> | undefined;
   /** The reply form of this load's decision readouts (`BrowserModelLoadOptions.decisionReply`). */
   private decisionReply: DecisionReplySetting = 'auto';
+  /** Cached decline when an older/custom wllama engine rejects `response_format` / `json_schema`. */
+  private responseFormatDeclined = false;
   lastLoadMs: number | null = null;
   lastTurn: { durationMs: number; promptTokens: number | null; cachedTokens: number | null;
     completionTokens: number | null; toolSchemaBytes: number; retries: number; tokensPerSecond: number | null } | null = null;
@@ -285,6 +287,7 @@ export class BrowserLocalModel {
     this.nativeStateStore = options.nativeStateStore;
     this.cachedNeuraleseInfo = undefined;
     this.decisionReply = options.decisionReply ?? 'auto';
+    this.responseFormatDeclined = false;
     await action(params);
     if (typeof this.engine.getNeuraleseInfo === 'function' && this.engine.capabilities?.neuraleseInfo !== false) {
       this.cachedNeuraleseInfo = await this.engine.getNeuraleseInfo().catch(() => undefined);
@@ -601,9 +604,25 @@ export class BrowserLocalModel {
       const toolSchemaBytes = new TextEncoder().encode(JSON.stringify(modelTools(request.tools))).length;
       let stats: ChatTurnStats | undefined;
       await this.restoreStates(request.messages);
-      const turn = await chatCompletionModelTurn(wllamaChatTransport(this.engine, tuned, this.nativeStates,
-        this.warm ? request => this.warm!.before(request) : undefined),
-        { onTurn: value => { stats = value; } })(request, signal);
+      const effectiveRequest = this.responseFormatDeclined && request.response_format
+        ? (() => { const { response_format: _rf, ...rest } = request; return rest; })()
+        : request;
+      const baseTransport = wllamaChatTransport(this.engine, tuned, this.nativeStates,
+        this.warm ? req => this.warm!.before(req) : undefined);
+      const guardedTransport: ChatTransport = async (body, turnSignal, meta) => {
+        try { return await baseTransport(body, turnSignal, meta); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (body.response_format && /response_format|json_schema|unsupported/i.test(message)) {
+            this.responseFormatDeclined = true;
+            const { response_format: _rf, ...withoutFormat } = body;
+            return await baseTransport(withoutFormat, turnSignal, meta);
+          }
+          throw error;
+        }
+      };
+      const turn = await chatCompletionModelTurn(guardedTransport,
+        { onTurn: value => { stats = value; } })(effectiveRequest, signal);
       if (stats) {
         this.lastTurn = { ...stats, toolSchemaBytes, tokensPerSecond: stats.completionTokens !== null && stats.durationMs > 0 ?
           Math.round(stats.completionTokens * 1000 / stats.durationMs * 10) / 10 : null };

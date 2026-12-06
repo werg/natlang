@@ -907,7 +907,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     maxSeconds: model.maxSeconds, contextTokens: definition.budget?.contextTokens ?? model.contextTokens,
     maxFailureRepairs: model.maxFailureRepairs, decisionReadout: model.decisionReadout, decisionGeneration: model.decisionGeneration,
     decisionSamples: model.decisionSamples, decisionOpening: model.decisionOpening, requireScoredDecision: !!frame.readout,
-    guidance: model.guidance, promptRendering: model.promptRendering,
+    guidance: model.guidance, structuredGrammar: model.structuredGrammar, promptRendering: model.promptRendering,
     ...(() => {
       const fromOpts = compilerOpts?.compiledDecisions?.get(definition.id) ?? compilerOpts?.compiledDecisions?.get(definition.name);
       let fromManifest: import('../adaptation/weights/manifest.js').DecisionCalibration | undefined;

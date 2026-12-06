@@ -51,6 +51,14 @@
    "rl": {"status": "covered", "evidence": ["training/neuralese/natlang_neuralese/rl/native_replay.py", "ts-host/test/decision-readout.test.mjs"]},
    "parity": {"status": "covered", "evidence": ["ts-host/test/decision-readout.test.mjs", "tests/neuralese/test_generated_decision_sft.py"]}
   },
+  "json-readout": {
+   "summary": "A direct structured JSON reply (readout: json) with tools disabled and optional response_format json_schema constrained decoding; coerced and refinement-checked against the declared return type.",
+   "model_output": "generated",
+   "endpoints": ["/v1/chat/completions"],
+   "sft": {"status": "covered", "evidence": ["training/neuralese/natlang_neuralese/train/own_output_supervision.py", "tests/neuralese/test_json_readout_grammar.py"]},
+   "rl": {"status": "covered", "evidence": ["training/neuralese/natlang_neuralese/common/tool_grammar.py", "scripts/neuralese_data/lower_rollout_turns.py", "scripts/neuralese_data/exp0_sft.py", "tests/neuralese/test_json_readout_grammar.py"]},
+   "parity": {"status": "covered", "evidence": ["tests/neuralese/test_json_readout_grammar.py", "docs/ENGINE_PARITY.md"]}
+  },
   "refinement-judge-scored": {
    "summary": "A refinement predicate (Is<T, P>, refine) judged by one scoring pass over true/false with JUDGE_SYSTEM_PROMPT (native/refinement.ts decisionJudge), when a scoring driver or separately configured decision model is available.",
    "model_output": "scored-options",
@@ -97,7 +105,7 @@
   }
  },
  "endpoints": {
-  "/v1/chat/completions": {"kinds": ["tool-loop-turn", "runtime-authored-call", "operator-call", "decision-generation", "decision-reasoning", "native-forced-write"]},
+  "/v1/chat/completions": {"kinds": ["tool-loop-turn", "runtime-authored-call", "operator-call", "decision-generation", "decision-reasoning", "json-readout", "native-forced-write"]},
   "/v1/neuralese/decide": {"kinds": ["decision-readout", "refinement-judge-scored"]},
   "/v1/neuralese/decide_many": {"kinds": ["decision-readout", "refinement-judge-scored"]},
   "/v1/natlang/score": {"kinds": ["decision-readout", "refinement-judge-scored"]},

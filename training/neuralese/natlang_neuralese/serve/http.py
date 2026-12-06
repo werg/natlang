@@ -648,6 +648,12 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             tool_grammar = body.get('x_natlang_tool_grammar', True)
             if type(tool_grammar) is not bool:
                 raise RequestError('bad-request', 'x_natlang_tool_grammar must be a boolean')
+            from ..common.tool_grammar import parse_response_format
+            try:
+                response_format = parse_response_format(body.get('response_format'))
+            except ValueError as error:
+                code = 'unsupported-request-field' if 'unsupported' in str(error) else 'bad-request'
+                raise RequestError(code, str(error)) from error
             allow_foreign_raw_splice = body.get('x_natlang_allow_foreign_raw_splice', False)
             if type(allow_foreign_raw_splice) is not bool:
                 raise RequestError('bad-request', 'x_natlang_allow_foreign_raw_splice must be a boolean')
@@ -658,6 +664,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             image_parts = self._check_image_parts(messages)
             request = GenerationRequest(
                 messages=messages, tools=body.get("tools"), tool_grammar=tool_grammar,
+                response_format=response_format,
                 chat_template_kwargs=engine.template_kwargs(body.get('chat_template_kwargs')),
                 images=image_parts or None,
                 max_tokens=completion_limit(body),

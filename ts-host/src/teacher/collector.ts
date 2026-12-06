@@ -899,7 +899,8 @@ export function withExecutionPlans(send: (request: ModelTurnRequest) => Promise<
     for (let attempt = 0; attempt < attempts; attempt++) {
       let planned: ModelTurn;
       try {
-        planned = await send({ ...request, messages: retryMessages, tools: [EXECUTION_PLAN_TOOL],
+        const { response_format: _rf, ...planBase } = request;
+        planned = await send({ ...planBase, messages: retryMessages, tools: [EXECUTION_PLAN_TOOL],
           tool_choice: 'required', max_tokens: maxTokens });
       } catch (error) {
         // An outage or rate limit fails the job, which resumes from its journal: skipping the plan would leave a
