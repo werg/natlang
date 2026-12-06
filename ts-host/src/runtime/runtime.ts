@@ -57,6 +57,8 @@ export type ModelConfig = { driver: ModelDriver;
   /** `finite-returns`: every pure call with a finite result type requires a real decision readout;
    * `declared` (default): only functions whose frontmatter declares a decision readout. */
   decisionReadout?: 'declared' | 'finite-returns';
+  /** Compact argument-only finite decisions by default; legacy preserves the learned tool-shaped opening. */
+  decisionOpening?: 'compact' | 'legacy';
   /** Reasoning samples per `readout: decision` call before its values are scored (default 4, NATLANG_DECISION_SAMPLES;
    * 1 at temperature 0); 0 reads every decision out without reasoning, as `readout: instant` does. */
   decisionSamples?: number;
@@ -70,7 +72,7 @@ export type ModelConfig = { driver: ModelDriver;
 
 /** A separate decision model may only score; it need not implement chat or tools. */
 export type DecisionModel = ModelDriver | ModelConfig | {
-  decide: DecisionScorer; id?: string; revision?: string; identity?: ExecutorIdentity; contextTokens?: number | null;
+  decide: DecisionScorer; id?: string; revision?: string; identity?: ExecutorIdentity; contextTokens?: number | null; decisionOpening?: ModelConfig['decisionOpening'];
 };
 
 /**
@@ -89,9 +91,12 @@ export function decisionModelConfig(value: DecisionModel, options: { requireIden
     config = { driver, decisionSamples: 0,
       ...(value.id !== undefined ? { id: value.id } : {}), ...(value.revision !== undefined ? { revision: value.revision } : {}),
       ...(value.identity !== undefined ? { identity: value.identity } : {}),
-      ...(value.contextTokens !== undefined ? { contextTokens: value.contextTokens } : {}) };
+      ...(value.contextTokens !== undefined ? { contextTokens: value.contextTokens } : {}),
+      ...(value.decisionOpening !== undefined ? { decisionOpening: value.decisionOpening } : {}) };
   }
   if ('decisionGeneration' in config) throw new Error('decisionGeneration is no longer supported: configure a decisionModel with real scoring instead.');
+  if (config.decisionOpening !== undefined && !['compact', 'legacy'].includes(config.decisionOpening))
+    throw new TypeError('decisionOpening must be compact or legacy');
   if (!decisionScorer(config.driver)) throw decisionModelRequired('The configured decisionModel does not support decision scoring.');
   if (config.identity !== undefined) {
     try { fingerprint(config.identity, 'natlang.decision-model-identity/v1'); }

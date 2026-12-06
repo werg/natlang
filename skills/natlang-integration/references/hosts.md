@@ -192,6 +192,12 @@ An explicit `NATLANG_MODEL_PATH` also prevents tuned-program auto-binding from r
 
 ### Decision capability of any driver
 
+Generic argument-only finite decisions use a compact tool-free opening by default. For a trained model that
+expects the prior tool-shaped opening, or for a matched comparison, set `decisionOpening: 'legacy'` in the
+model configuration (or `runtime.decisionOpening` in a model profile). An independent decision model has its
+own setting. Native, calibrated and richer scopes keep their established opening automatically. This changes
+only framing, not the complete-input or scoring contract.
+
 A driver may carry `decide: DecisionScorer` (`Object.assign(driver, { decide })`, contracts.ts `DecisionRequest`): score a finite list of replies (`options`, each the JSON text of an allowed value) after `messages` and return `{ log_probs, tokens? }`, optionally with `scoreMany(items)` to batch. The runtime uses it for `readout: decision` functions, `decisionReadout: 'finite-returns'`, refinement judges and `decide(fn, ...)`; a driver without it, or whose scorer throws an error starting `decision-unsupported`, fails the decision with `decision-model-required`. Supply an actual scorer or configure a separate `decisionModel`; ordinary JSON generation cannot satisfy this contract. Other scorer failures also fail the call. Returned scores must be finite and complete. A missing or malformed prompt-logprob response is
 a decision-score-failed error, not a capability decline: correct the scoring endpoint or choose another decision
 model before retrying. HTTP failures retain their provider status; only a genuine absent native scoring endpoint

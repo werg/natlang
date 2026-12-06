@@ -470,7 +470,11 @@ Plain record inputs require a genuine Object.prototype from their realm or a nul
 inherited evidence are refused. Recognized native/image payloads and excluded adapter captures must contain only
 their represented data fields; extra hidden, symbolic or accessor properties are refused. Canonical constructor
 metadata and supported cross-realm payloads remain valid.
-Reusable evaluation and custom call-judge evidence includes the input-rendering revision (`complete-values/v2`).
+Generic argument-only finite calls use a compact opening containing the signature, referenced types, instructions,
+guidance and complete argument listing, without simulated tool calls. Native, calibrated and richer scopes retain
+the existing opening. Set the model's `decisionOpening: 'legacy'` to preserve the tool-shaped opening for a
+trained model or a controlled comparison. Both modes use identical complete-value validation and real scoring.
+Reusable evaluation and custom call-judge evidence includes the input-rendering revision (`complete-values/v3`).
 Historical traces retain their actual prompts and are not rewritten.
 Returned scoring evidence must cover every option with a finite log score. Missing, partial, ambiguous or nonfinite
 prompt log-probabilities fail with decision-score-failed; only the causal first token may have no log-probability.

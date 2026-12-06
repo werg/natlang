@@ -324,3 +324,23 @@ test('a native-adapter capture cannot hide unrepresented evidence while being re
     assert.equal(p.seen.length, 0);
   }
 });
+
+test('compact and legacy openings preserve evidence, instruction and guidance with identical choices', async () => {
+  const value = { evidence: LONG, signedZero: -0, missing: undefined };
+  const compact = probe(value, { agent: { callAddendum: 'Use the current policy.' } });
+  const legacy = probe(value, { agent: { decisionOpening: 'legacy', callAddendum: 'Use the current policy.' } });
+  await compact.run(); await legacy.run();
+  for (const p of [compact, legacy]) {
+    const text = shown(p.seen[0]);
+    assert.ok(text.includes(JSON.stringify(LONG)));
+    assert.match(text, /signedZero: -0/);
+    assert.match(text, /missing: undefined/);
+    assert.match(text, /Judge the complete value/);
+    assert.match(text, /Use the current policy/);
+  }
+  assert.deepEqual(compact.seen[0].options, legacy.seen[0].options);
+  assert.equal(compact.lam.return, legacy.lam.return);
+  assert.ok(compact.seen[0].messages.every(message => message.role !== 'tool' && !message.tool_calls));
+  assert.ok(legacy.seen[0].messages.some(message => message.role === 'tool'));
+  assert.ok(JSON.stringify(compact.seen[0].messages).length < JSON.stringify(legacy.seen[0].messages).length);
+});

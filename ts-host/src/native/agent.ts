@@ -750,6 +750,7 @@ export class NativeToolAgent {
       callAddendum?: string;
       /** Which finite-typed calls answer by decision readout (native/decision.ts); default `declared`. */
       decisionReadout?: 'declared' | 'finite-returns';
+      decisionOpening?: 'compact' | 'legacy';
       /** Reasoning samples per `readout: decision` call (native/decision.ts `decisionSamples`; default
        * DECISION_SAMPLES, `NATLANG_DECISION_SAMPLES`); 0 reads every decision out without reasoning, as `readout: instant`. */
       decisionSamples?: number;
@@ -1925,7 +1926,7 @@ export class NativeToolAgent {
    * by field, each step's candidates as the start of the reply after the fields chosen before (`stepCandidates`).
    * Returns false when the readout does not apply, so the tool loop runs; a string is a failure, as from run.
    */
-  private async decisionReadout(session: NativeSession, opening: Record<string, unknown>[]): Promise<false | string | void> {
+  private async decisionReadout(session: NativeSession, opening: Record<string, unknown>[], compactOpening = false): Promise<false | string | void> {
     const lam = session.lam;
     const explicit = lam.readout === 'decision' || lam.readout === 'instant';
     const implicit = !explicit && this.options.decisionReadout === 'finite-returns' && this.isPureDecisionCall(session);
@@ -1936,7 +1937,7 @@ export class NativeToolAgent {
     const scoringWork: DecisionUsage[] = [];
     const decide = this.readoutScorer((_request, result) => {
       if (result.status === 'fulfilled') scoringWork.push(result.value);
-      session.runtime.trace.emit('decision_request', { call_id: callId, input_rendering: DECISION_INPUT_RENDERING, ...decisionRequestTrace(result) });
+      session.runtime.trace.emit('decision_request', { call_id: callId, input_rendering: DECISION_INPUT_RENDERING, decision_opening: compactOpening ? 'compact' : 'legacy', ...decisionRequestTrace(result) });
     });
     const usageTrace = () => decisionUsageTrace(aggregateDecisionUsage(scoringWork));
     if (!domain) {
@@ -1972,7 +1973,7 @@ export class NativeToolAgent {
     // Every call of this function shares its messages before the first tool result (the argument values), or all but
     // the final question when it has none: a server that caches by prefix continues the next call from there.
     const firstValues = encoded.messages.findIndex(message => (message as { role?: unknown }).role === 'tool');
-    const cacheMessages = firstValues >= 0 ? firstValues : encoded.messages.length - 1;
+    const cacheMessages = compactOpening ? Math.min(2, encoded.messages.length - 1) : firstValues >= 0 ? firstValues : encoded.messages.length - 1;
     // A reasoned readout (`readout: decision`, the default) first samples the model's own reasoning on the readout's
     // messages, `samples` times, and scores the options after each; `readout: instant` scores them right away.
     const reasoningTemperature = decisionReasoningTemperature(this.options.temperature);
@@ -2205,7 +2206,7 @@ export class NativeToolAgent {
         // out without it from now on (traced), rather than scoring the options as if no reasoning had been sampled.
         reasoningRefused.add(this.driver);
         session.runtime.trace.emit('decision_readout', { call_id: callId, phase: 'unavailable', reason: message, fallback: 'instant' });
-        return this.decisionReadout(session, opening);
+        return this.decisionReadout(session, opening, compactOpening);
       }
       if (!message.startsWith('decision-unsupported') && !message.startsWith('decision-open-unsupported')) throw error;
       if (message.startsWith('decision-unsupported') && this.driver.decide) declineScorer(this.driver.decide);
@@ -2505,7 +2506,29 @@ export class NativeToolAgent {
     // A call answered by a decision readout offers no tools, so it cannot read its scope: its values are shown whole.
     const sealed = this.sealedValues(session, budget);
     const views = await this.views(session, sealed);
+    // Only the self-contained argument-only surface has a compact representation today.
+    // Keep the learned/native distribution and richer scopes byte-for-byte unchanged.
+    const lam = session.lam;
+    const compactOpening = !!sealed && this.options.decisionOpening !== 'legacy' &&
+      !supportsNeuralese(this.driver) && !this.options.neuralese && !this.options.compiledDecision &&
+      !this.options.trainingGuidance && !this.options.programGuidance &&
+      !activeSystemPrompts(undefined)?.size &&
+      this.options.promptRendering !== 'program-header' &&
+      !activeNativeAdapters().length && !activeNativeStates().length &&
+      !session.runtime.frame?.weights?.effective.length && !session.runtime.frame?.weights?.soft &&
+      !Object.keys(lam.codebase).length && !Object.keys(lam.captures ?? {}).length &&
+      !Object.keys(lam.let).length && lam.return === MISSING && !lam.skills &&
+      !Object.keys(session.availableServices()).length && !Object.keys(views).length;
     const openingMessages = (): Record<string, unknown>[] => {
+      if (compactOpening) {
+        const { signature, scopeTypes, program } = this.callHeading(session);
+        const heading = [`You are inside this call: ${signature}`, ...scopeTypes, '', 'Instructions:', program,
+          ...(lam.handoff ? ['', lam.handoff] : []), ...(effectiveGuidance ? ['', effectiveGuidance] : [])].join('\n');
+        // Use exactly the shared complete-value renderer (including Untrusted and payload handling).
+        const args = inputsListing(session, views, sealed);
+        return [{ role: 'system', content: systemPrompt() }, { role: 'user', content: heading },
+          ...(args ? [{ role: 'user', content: 'Arguments as supplied by the caller:\n' + args }] : [])];
+      }
       const reading = this.scopeReading(session, views, sealed);
       const scopeOpening = withCallNotes(this.scopeOpening(session), notes);
       if (session.lam.skills?.listing) for (const skill of session.lam.skills.inventory ?? [])
@@ -2548,7 +2571,7 @@ export class NativeToolAgent {
     const guidanceConsumer = !!trainingGuidance && !guidancePolicy && !trainingGuidance.insidePolicy(session);
     let guidanceRequest: Record<string, unknown> | undefined, guidanceReady = false;
     // Every declared decision uses actual scores, including bounded graphs and actors with a handoff chain.
-    const decided = await this.decisionReadout(session, messages);
+    const decided = await this.decisionReadout(session, messages, compactOpening);
     if (decided !== false) return decided;
     const openingLength = messages.length;
     // Prompt tokens per character of request, calibrated from the server's reported prompt size.

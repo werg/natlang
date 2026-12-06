@@ -904,7 +904,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     maxTurns: definition.budget?.maxTurns ?? model.maxTurns, maxTokens: definition.budget?.maxTokens ?? model.maxTokens,
     turnTokens: definition.budget?.turnTokens ?? model.turnTokens, temperature: model.temperature,
     maxSeconds: model.maxSeconds, contextTokens: definition.budget?.contextTokens ?? model.contextTokens,
-    maxFailureRepairs: model.maxFailureRepairs, decisionReadout: model.decisionReadout, decisionSamples: model.decisionSamples,
+    maxFailureRepairs: model.maxFailureRepairs, decisionReadout: model.decisionReadout, decisionSamples: model.decisionSamples, decisionOpening: model.decisionOpening,
     guidance: model.guidance, promptRendering: model.promptRendering,
     ...(() => {
       const fromOpts = compilerOpts?.compiledDecisions?.get(definition.id) ?? compilerOpts?.compiledDecisions?.get(definition.name);
