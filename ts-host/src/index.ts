@@ -35,7 +35,8 @@ export type { JobState } from './desktop.js';
 export { WorkspaceModules, findPackageWorkspace } from './platform/workspace-modules.js';
 export { TypeEnv, TypeSyntaxError, parseType, formatType, fitsType } from './native/types.js';
 export { ONCE_EFFECTS } from './native/effects.js';
-export { natlangVitePlugin } from './vite-plugin.js';
+export { natlangVitePlugin, natlangEsbuildPlugin } from './compiler/plugins.js';
+export type { NatlangVitePluginOptions, NatlangEsbuildPluginOptions, NatlangEsbuildPlugin, EsbuildPluginBuildLike } from './compiler/plugins.js';
 export type { Type as NatlangType } from './native/types.js';
 export type { ModelTurn, ModelTurnRequest, ModelTurnDelta, ModelTurnOptions, ModelContentPart, DecisionRequest, DecisionScores, DecisionScorer, DecisionWork } from './protocol/model.js';
 export { neuraleseServerModelTurn, HttpNeuraleseStore, restoreNativeArtifacts, withRestoredNativeArtifacts, OWNER_HEADER } from './model/neuralese-server.js';
@@ -48,13 +49,15 @@ export { NatlangImage, imageFromBytes, isImageValue, asImageValue, ImageRegistry
   inlineImagesEnabled, rawImageDisplayEnabled, sniffImageHeader, supportsImages, isImageUrlPart,
   IMAGE_SENTINEL_OPEN, IMAGE_SENTINEL_CLOSE, IMAGE_SENTINEL_DISPLAY_CHARS,
   type ImageValue, type PortableImageShape, type ImageUrlContentPart, type SniffedImageHeader } from './native/image.js';
-export { fetchModel, openAICompatibleModelTurn, chatCompletionModelTurn, httpChatTransport, assembleChatCompletion,
+export { fetchModel, openAICompatibleModelTurn, autoModelTurn, DEFAULT_PROVIDER_MODELS, defaultProviderModel, detectHostedApiKey,
+  chatCompletionModelTurn, httpChatTransport, assembleChatCompletion,
   modelTools, requestLimit, limitedTransport, createManagedModelSession, createResolvedModelSession, loadModelConfiguration,
   resolveModelChoice, localModelPrerequisites,
   DEFAULT_LOCAL_MODEL, LLAMA_RUNTIME_RELEASE, defaultNatlangRuntimeDirectory,
   discoverLlamaRuntime, inspectLlamaServer, installManagedLlamaRuntime,
   isCompatibleLlamaVersion, describeLlamaRuntime } from './model/index.js';
-export type { OpenAICompatibleOptions, OpenAICompatibleExchange, ChatTransport, ChatCompletionOptions, ChatTurnStats,
+export type { OpenAICompatibleOptions, OpenAICompatibleExchange, AutoModelTurnOptions, AutoModelDriver, DetectedHostedProvider,
+  ChatTransport, ChatCompletionOptions, ChatTurnStats,
   HttpChatOptions, RequestLimit, ManagedModelSession,
   ManagedModelStatus, ManagedModelRuntimeOptions, ModelProfile, ResolvedModelChoice,
   LoadedModelConfiguration, ModelSelectionOverrides, LlamaRuntimeArtifact, LlamaRuntimeRelease,

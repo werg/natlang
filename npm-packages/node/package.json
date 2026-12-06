@@ -73,6 +73,14 @@
     "./skills/node": {
       "types": "./dist/skills/node.d.ts",
       "default": "./dist/skills/node.js"
+    },
+    "./register": {
+      "types": "./dist/compiler/register.d.ts",
+      "default": "./dist/compiler/register.js"
+    },
+    "./plugins": {
+      "types": "./dist/compiler/plugins.d.ts",
+      "default": "./dist/compiler/plugins.js"
     }
   },
   "files": [

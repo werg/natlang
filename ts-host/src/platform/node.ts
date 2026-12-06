@@ -3,8 +3,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { Worker } from 'node:worker_threads';
 import { TypeScriptEnvironment } from './node-environment.js';
 import { EvalFailure, type EvalEnvironment, type EnvironmentMode } from '../native/evaluator.js';
-import type { NatlangRuntimeOptions } from '../runtime/runtime.js';
+import type { NatlangRuntime, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import { platformDefaults } from './defaults.js';
+import { autoModelTurn } from '../model/auto.js';
+import { detectHostedApiKey } from '../model/provider-recommendations.js';
 import { WorkspaceModules, findPackageWorkspace } from './workspace-modules.js';
 import type { ReturnErrorText } from '../native/return-errors.js';
 import type { ContextStore, Frame } from '../runtime/context.js';
@@ -74,7 +76,21 @@ export function runFolderBash(folder: Folder, command: string, options: FolderBa
   return runBash(folder, command, { ...options, python: { watchdog: nodePythonWatchdog, ...options.python } });
 }
 
-export const { __natlang, createNatlangRuntime, compileVirtualProject, projectEntry, loadVirtualNatlang, loadVirtualCallables } = platformDefaults(nodePlatform);
+const nodeDefaults = platformDefaults(nodePlatform);
+export const { __natlang, compileVirtualProject, projectEntry, loadVirtualNatlang, loadVirtualCallables } = nodeDefaults;
+
+/**
+ * Create a Node natlang runtime. When neither `model` nor `models` is passed and a hosted API key
+ * (or `OPENAI_BASE_URL`) is present in `process.env` without `NATLANG_LOCAL`, `autoModelTurn()` is
+ * bound automatically. Pass `{ model: undefined }` to opt out explicitly.
+ */
+export function createNatlangRuntime(options: NatlangRuntimeOptions = {}): NatlangRuntime {
+  const forceLocal = Boolean(process.env.NATLANG_LOCAL && !['0', 'false', 'off'].includes(process.env.NATLANG_LOCAL.trim().toLowerCase()));
+  if (!Object.hasOwn(options, 'model') && options.models === undefined && !forceLocal && detectHostedApiKey(process.env)) {
+    return nodeDefaults.createNatlangRuntime({ ...options, model: autoModelTurn() });
+  }
+  return nodeDefaults.createNatlangRuntime(options);
+}
 
 /**
  * Explicit opt-in for an *owned* guest interpreter: a platform (`base`, the Node platform by default) whose per-call

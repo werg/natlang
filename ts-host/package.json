@@ -113,6 +113,14 @@
       "types": "./dist/fusion/index.d.ts",
       "default": "./dist/fusion/index.js"
     },
+    "./register": {
+      "types": "./dist/compiler/register.d.ts",
+      "default": "./dist/compiler/register.js"
+    },
+    "./plugins": {
+      "types": "./dist/compiler/plugins.d.ts",
+      "default": "./dist/compiler/plugins.js"
+    },
     "./improvement": "./dist/improvement/index.js"
   },
   "files": [

@@ -1,4 +1,8 @@
 export { fetchModel, openAICompatibleModelTurn } from './openai-compatible.js';
+export { autoModelTurn } from './auto.js';
+export type { AutoModelTurnOptions, AutoModelDriver } from './auto.js';
+export { DEFAULT_PROVIDER_MODELS, defaultProviderModel, detectHostedApiKey, recommendedProviderModel } from './provider-recommendations.js';
+export type { DetectedHostedProvider, ProviderRecommendation } from './provider-recommendations.js';
 export { chatCompletionModelTurn, httpChatTransport, assembleChatCompletion, modelTools, requestLimit, limitedTransport } from './chat-completion.js';
 export type { ChatTransport, ChatCompletionOptions, ChatTurnStats, HttpChatOptions, RequestLimit } from './chat-completion.js';
 export type { OpenAICompatibleOptions, OpenAICompatibleExchange } from './openai-compatible.js';

@@ -8,6 +8,7 @@ import type { ProgramModel } from '../package/manifest.js';
 import type { ModelConfig, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import { configuredContextTokens, type LocalServerSettings } from '../llama/slots.js';
 import { nativeEndpoint, validateNativeSettings, type NativeModelSettings } from './native-managed.js';
+import { defaultProviderModel, detectHostedApiKey } from './provider-recommendations.js';
 
 export type BatchingSettings = {
   /** server-continuous (default), explicit-batch or serial. */
@@ -171,7 +172,9 @@ export function resolveModelChoice(profile: ModelProfile, environment: NodeJS.Pr
     if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.hash || target.search)
       throw new Error('chatCompletionsUrl must be an absolute HTTP(S) URL without credentials or query parameters');
   }
-  if (profile.provider && !profile.model) throw new Error('Pi provider profile needs a model ID');
+  const resolvedProviderModel = profile.provider ? (profile.model ?? defaultProviderModel(profile.provider)) : undefined;
+  if (profile.provider && !resolvedProviderModel)
+    throw new Error(`Pi provider profile ${JSON.stringify(profile.provider)} needs a model ID (pass --model <id> or set model in config.json)`);
   if (profile.provider && profile.request && Object.keys(profile.request).length)
     throw new Error('Pi provider profiles do not support raw request fields; use an endpoint profile for guided wire controls');
   for (const key of ['apiKey', 'signal', 'fetch', 'onPayload', 'onResponse', 'transformHeaders'])
@@ -226,7 +229,7 @@ export function resolveModelChoice(profile: ModelProfile, environment: NodeJS.Pr
     ...(profile.decisionProtocol ? { decisionProtocol: profile.decisionProtocol } : {}),
     ...(profile.concurrency === undefined ? {} : { concurrency: profile.concurrency }),
     ...(batching === undefined ? {} : { batching }) };
-  if (profile.provider) return { ...common, kind: 'pi-provider', provider: profile.provider, model: profile.model!,
+  if (profile.provider) return { ...common, kind: 'pi-provider', provider: profile.provider, model: resolvedProviderModel!,
     apiKeyEnv: profile.apiKeyEnv, piOptions: profile.piOptions, piPayload: profile.piPayload,
     piMode: profile.piMode ?? 'native', modelOptions: profile.modelOptions };
   if (profile.native) return { ...common, kind: 'external', endpoint: nativeEndpoint(profile.native), model: profile.model ?? 'native',
@@ -270,10 +273,21 @@ export function loadModelConfiguration(name?: string, overrides: ModelSelectionO
   const declared = program && !name && !overrides.provider && !overrides.model && !environment.NATLANG_PROFILE && !environment.NATLANG_PROVIDER
     && !environment.NATLANG_SERVER && !environment.NATLANG_MODEL ? programModelProfile(program, config.profiles) : undefined;
   const selected = declared?.name ?? name ?? environment.NATLANG_PROFILE ?? config.defaultProfile ?? 'default';
+  const hasConfiguredProfile = Boolean(declared || (config.profiles && Object.hasOwn(config.profiles, selected)));
   const configured = declared?.profile ?? config.profiles?.[selected] ?? {};
   const provider = overrides.provider ?? environment.NATLANG_PROVIDER;
   const endpoint = environment.NATLANG_SERVER;
-  const profile: ModelProfile = effectiveModelProfile({ ...configured,
+  const forceLocal = Boolean(environment.NATLANG_LOCAL && !['0', 'false', 'off'].includes(environment.NATLANG_LOCAL.trim().toLowerCase()));
+  const hasExplicitSelector = Boolean(
+    hasConfiguredProfile || Object.keys(configured).length > 0 || name || program ||
+    provider || endpoint || overrides.model || environment.NATLANG_PROFILE || environment.NATLANG_MODEL ||
+    environment.NATLANG_MODEL_PATH || environment.NATLANG_TEMPLATE || environment.NATLANG_MODEL_CONTEXT_TOKENS || forceLocal,
+  );
+  const autoDetected = hasExplicitSelector ? undefined : detectHostedApiKey(environment);
+  const autoProfile: ModelProfile = !autoDetected ? {} : autoDetected.baseUrl
+    ? { endpoint: autoDetected.baseUrl, model: autoDetected.model, ...(autoDetected.apiKeyEnv ? { apiKeyEnv: autoDetected.apiKeyEnv } : {}) }
+    : { provider: autoDetected.provider, model: autoDetected.model, ...(autoDetected.apiKeyEnv ? { apiKeyEnv: autoDetected.apiKeyEnv } : {}) };
+  const profile: ModelProfile = effectiveModelProfile({ ...configured, ...autoProfile,
     ...(provider ? { provider, endpoint: undefined, chatCompletionsUrl: undefined, local: undefined, request: undefined, native: undefined } : {}),
     ...(endpoint && !provider ? { endpoint, provider: undefined, piOptions: undefined, native: undefined,
       chatCompletionsUrl: undefined, piPayload: undefined, piMode: undefined, modelOptions: undefined, local: undefined } : {}),
