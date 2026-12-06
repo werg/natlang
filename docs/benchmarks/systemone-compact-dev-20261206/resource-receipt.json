@@ -1,0 +1,16 @@
+{
+  "server_log_sha256": "aa9df087126210871fbcd32689ac0bf49231924c8098832ad9e62e590d6e55cd",
+  "launch_receipt_sha256": "f4639d91b546b684645cd25fbad5369d3458559dc6205695479018fae5737c0b",
+  "engine_binary_sha256": "0c69ceb05964228cf9c98faa2e77cd7cbe08208b4e9e076d114400a653712abe",
+  "server_peak_rss_kib": 2314016,
+  "observed_unit_peak_bytes": 2802237440,
+  "unit_cpu_seconds": 435.919,
+  "unit_exit_status": 0,
+  "server_exit_status": 0,
+  "server_forward_count": 46,
+  "truncated_forwards": 0,
+  "quality_forwards": 45,
+  "health_forwards": 1,
+  "node_version": "22.22.0",
+  "build": "npm --prefix ts-host run build:node"
+}

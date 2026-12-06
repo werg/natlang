@@ -43,6 +43,24 @@ harder development cases, including incorrect high-score decisions, while retain
 envelope as a matched control. Preserve the full inputs, real scorer contract and old results. Qualify
 external data separately before setting any calibration threshold.
 
+### December 6 compact finite-only development diagnostic
+
+The [new CPU framing comparison](../docs/benchmarks/systemone-compact-dev-20261206/README.md) completed
+45/45 cells (15 newly authored balanced synthetic cases, three arms, rotating order). The real typed-current
+and flat arms each classified 14/15; the narrowly scoped compact prototype classified 13/15. All had 15
+actual requests, no generated tokens and complete input captures. Compact reduced typed prompt tokens from
+8,508 to 5,043 (40.7%) and median score latency from 3.418 to 1.963 s (42.6%), but introduced a missing-evidence
+error. The −6.67-point paired difference versus current (descriptive interval −20 to 0 points, exact p=1)
+does not establish general inferiority or superiority. There were no wrong choices above the 0.9 diagnostic
+threshold and no contradiction-class errors; calibration remains unqualified. Fresh build, source, hashes,
+service bounds and raw synthetic receipts are published. The separate CPU service stopped normally.
+
+The prototype is benchmark plumbing, not a general runtime change. Do not rewrite arbitrary scorer messages
+or adopt this as a default; use a genuine complete finite-only renderer with explicit trust, guidance,
+rendering and cache identities, and fresh external development data. Prioritize actual official harness
+comparisons and independent state-based automation grading next. Keep both CPU diagnostics and all consumed
+ContractNLI series immutable.
+
 The next decisive work is:
 
 1. **Qualify a dedicated CPU decision model.** Exercise the existing d1/System One integration on a pinned CPU

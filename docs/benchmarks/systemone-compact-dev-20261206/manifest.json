@@ -1,0 +1,32 @@
+{
+  "compiled_tree_sha256": "f26acc1846891cf340cef234e2b145639386d9434d22d2e649f54cde7d2f6bff",
+  "package_lock_sha256": "2bfeddb030e3fac2dbc935180d6fef89723e47394e5fb1fbb701246bb17dbb6e",
+  "schema": "natlang.systemone-development/1",
+  "source": "915380924265377f24ea556b9bc79f43d0df0c50",
+  "dirty": "",
+  "cases_sha256": "6d329bedbf6fc40002c793df76549d9a77e409d99cdaeb3877ddf5e66244b829",
+  "runner_sha256": "ceec2d0b1154004050cb98d8b5fa0d6e7ed4cb43a44585dc9e818c8a1276e1e9",
+  "orchestrator_sha256": "2495c8e8594f4a01ed409f4475553be5e12b13cf41502e5aa542f25c40c1d405",
+  "engine": "llama.cpp b11960 8642541b255bfb5dc39cd351a178be09013a55d6",
+  "engine_asset_sha256": "0065ecfbffe8a790bb0d28059a3320cdc8f723b7f3f248cdc8bfc04790927715",
+  "model": "LiquidAI/d1-2B-GGUF",
+  "model_revision": "4a181094d1b6addfaa3a0956f78e7ab2aa406a0c",
+  "weights_sha256": "adca5789ad30ae6027e8e936749bb9f19673097492ab26fa1c5b69643ca50b4b",
+  "context": 8192,
+  "batch": 8192,
+  "ubatch": 8192,
+  "threads": 4,
+  "parallel": 1,
+  "gpu_layers": 0,
+  "memory_gib": 6,
+  "deadline_s": 600,
+  "quality_requests": 45,
+  "health_requests": 1,
+  "cases": 15,
+  "arms": [
+    "flat",
+    "typed-current",
+    "typed-compact-prototype"
+  ],
+  "boundary": "new synthetic balanced development diagnostics authored before dispatch; no historical NDA or confirmation inputs; rotating arm order; prototype only"
+}
