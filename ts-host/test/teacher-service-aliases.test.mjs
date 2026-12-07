@@ -71,7 +71,7 @@ test('an account-scoped callable cannot see or invoke the device namespace', asy
       } else {
         const attempted = await session.applyAsync('eval', { code: 'device.deviceWrite()' });
         assert.notEqual(attempted.kind, 'ok');
-        assert.match(attempted.text, /device is not defined|Cannot find name 'device'/);
+        assert.match(attempted.text, /callable-scope: device is a host service unavailable|device is not defined|Cannot find name 'device'/);
         session.lam.return = true;
       }
     } });
