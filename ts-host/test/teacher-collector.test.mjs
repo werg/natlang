@@ -1073,3 +1073,160 @@ test('generated eval error text cannot impersonate a provider stream terminal er
     await assert.rejects(readFile(join(options.jobs,'000000.error.json')),/ENOENT/);
   }finally{await new Promise(resolve=>server.close(resolve));}
 });
+
+
+test('parallel fan-out budget exhaustion drains siblings, records exact budget failure_reason, and keeps complete turn graph', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teacher-fanout-budget-'));
+  let childCalls = 0;
+  const server = createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8'); request.on('data', chunk => { body += chunk; });
+    request.on('end', () => {
+      const payload = JSON.parse(body);
+      const isChild = String(payload.messages[1]?.content ?? '').includes('nl@');
+      const delayMs = isChild ? (++childCalls <= 2 ? 0 : 60) : 0;
+      const call = isChild
+        ? ['eval', { code: 'const x = 1; x;' }]
+        : ['eval', { code: 'const res = await Promise.all([1, 2, 3, 4].map(item => nl<number>`Inspect item.`(item))); return res.length;' }];
+      setTimeout(() => {
+        if (response.destroyed) return;
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: '', tool_calls: [{
+            id: `fanout-${Date.now()}-${Math.random()}`, type: 'function',
+            function: { name: call[0], arguments: JSON.stringify(call[1]) },
+          }] } }],
+          usage: { prompt_tokens: 10, completion_tokens: 4 },
+        }));
+      }, delayMs);
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const item = { index: 0, record: record('fanout-budget') };
+    item.record.semantics.expected = 4;
+    const options = { ...config(dir), workers: 1, endpoint: `http://127.0.0.1:${server.address().port}`,
+      systemPrompt: defaultSystemPrompt, modelConcurrency: 2, maxModelRequests: 3, maxTurns: 6, transportRetries: 0,
+      toolSurfaceSha256: await defaultToolSurfaceHash() };
+    const result = await collectBatch([item], options, nativeJobRunner(options));
+    assert.deepEqual(result.missing, [0]);
+    const error = JSON.parse(await readFile(join(options.jobs, '000000.error.json'), 'utf8'));
+    assert.equal(error.code, 'NATLANG_MODEL_REQUEST_BUDGET');
+    const partial = JSON.parse(await readFile(join(options.jobs, `${jobKey(item)}.partial.json`), 'utf8'));
+    const manifest = partial.evidence_snapshots.at(-1);
+    assert.equal(manifest.status, 'execution_interrupted');
+    const rows = (await readFile(join(options.jobs, manifest.path), 'utf8')).trim().split('\n').map(JSON.parse);
+    const payloads = rows.map(row => row.payload);
+    const snapshot = payloads.find(row => row.kind === 'execution_snapshot');
+    assert.ok(snapshot);
+    assert.equal(snapshot.pending_children, false, 'all parallel siblings must drain before partial snapshot');
+    assert.equal(snapshot.failure_reason, 'whole-case model request budget exceeded (3)',
+      'nested child budget exhaustion must record the authoritative budget reason, not a wrapped stop message');
+    const actionFrames = payloads.filter(row => row.kind === 'teacher_action_frame');
+    const modelTurns = payloads.filter(row => row.kind === 'trace_event' && row.event?.kind === 'model_turn')
+      .map(row => row.event.node);
+    const counts = new Map();
+    const expectedTurnNodes = actionFrames.map(row => {
+      const n = (counts.get(row.invocation_id) ?? 0) + 1;
+      counts.set(row.invocation_id, n);
+      return `${row.invocation_id}#turn${n}`;
+    });
+    assert.ok(actionFrames.length >= 2, 'at least root and one child turn are captured before budget exhaustion');
+    assert.deepEqual(new Set(modelTurns), new Set(expectedTurnNodes),
+      'captured action frames and execution graph model_turn nodes must match 1-to-1');
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+
+test('parallel reasoned decide() keeps dense completion-ordered model_turn nodes when interrupted mid-scoring', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teacher-reasoned-decide-budget-'));
+  let decideCalls = 0;
+  const server = createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8'); request.on('data', chunk => { body += chunk; });
+    request.on('end', () => {
+      const url = request.url || '';
+      if (url.endsWith('/v1/neuralese/info')) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ dialects: ['native-state/test'], native_state: { enabled: false } }));
+        return;
+      }
+      if (url.endsWith('/v1/neuralese/decide')) {
+        const n = ++decideCalls;
+        const payload = JSON.parse(body);
+        const optionsCount = payload.options?.length ?? 2;
+        const delayMs = n === 1 ? 40 : 5;
+        setTimeout(() => {
+          if (response.destroyed) return;
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({
+            log_probs: Array.from({ length: optionsCount }, (_, i) => (i === 0 ? -0.1 : -1.5)),
+            reasoning: true,
+            native_decision_capture: { prompt: [{ kind: 'tokens', token_ids: [1, 2] }], writes: [] },
+          }));
+        }, delayMs);
+        return;
+      }
+      const payload = JSON.parse(body);
+      const isDecisionReasoning = !payload.tools?.length;
+      if (isDecisionReasoning) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: '"yes"', reasoning_content: 'thinking' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 4 },
+        }));
+        return;
+      }
+      const isRoot = !String(payload.messages[1]?.content ?? '').includes('nl@');
+      const call = isRoot
+        ? ['eval', { code: 'const a = await pick("first"); const b = await pick("second"); return `${a},${b}`;' }]
+        : ['return_result', { status: 'success', value: 'yes' }];
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '', tool_calls: [{
+          id: `dec-${Date.now()}-${Math.random()}`, type: 'function',
+          function: { name: call[0], arguments: JSON.stringify(call[1]) },
+        }] } }],
+        usage: { prompt_tokens: 10, completion_tokens: 4 },
+      }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const rec = record('reasoned-decide-budget');
+    rec.semantics.root = 'root.nl';
+    rec.semantics.expected = 'yes,yes';
+    rec.semantics.files = {
+      'root.nl': '---\nargs: {}\nreturns: string\n---\nCall pick("first") then pick("second") and return both.\n',
+      'root/pick.nl': '---\nargs: {item: string}\nreturns: "yes" | "no"\nreadout: decision\n---\nDecide yes or no for item.\n',
+    };
+    const item = { index: 0, record: rec };
+    // Root turn 1 (1) + pick("first") reasoned decide (1 budgeted call) = 2; pick("second") exceeds budget (2).
+    const options = { ...config(dir), workers: 1, endpoint: `http://127.0.0.1:${server.address().port}`,
+      neuraleseServer: true, temperature: 0.7, systemPrompt: defaultSystemPrompt, maxModelRequests: 2,
+      maxTurns: 6, transportRetries: 0, toolSurfaceSha256: await defaultToolSurfaceHash() };
+    const result = await collectBatch([item], options, nativeJobRunner(options));
+    assert.deepEqual(result.missing, [0]);
+    const partial = JSON.parse(await readFile(join(options.jobs, `${jobKey(item)}.partial.json`), 'utf8'));
+    const manifest = partial.evidence_snapshots.at(-1);
+    assert.equal(manifest.status, 'execution_interrupted');
+    const rows = (await readFile(join(options.jobs, manifest.path), 'utf8')).trim().split('\n').map(JSON.parse);
+    const payloads = rows.map(row => row.payload);
+    const snapshot = payloads.find(row => row.kind === 'execution_snapshot');
+    assert.equal(snapshot.pending_children, false);
+    assert.equal(snapshot.failure_reason, 'whole-case model request budget exceeded (2)');
+    const actionFrames = payloads.filter(row => row.kind === 'teacher_action_frame' && row.response_frame?.phase === 'action');
+    const decisionFrames = payloads.filter(row => row.kind === 'decision_action_frame');
+    assert.ok(decisionFrames.length >= 1, 'completed decision_action_frames must be recorded');
+    const modelTurns = payloads.filter(row => row.kind === 'trace_event' && row.event?.kind === 'model_turn')
+      .map(row => row.event.node);
+    const counts = new Map();
+    const expectedTurnNodes = [...actionFrames, ...decisionFrames].map(row => {
+      const n = (counts.get(row.invocation_id) ?? 0) + 1;
+      counts.set(row.invocation_id, n);
+      return `${row.invocation_id}#turn${n}`;
+    });
+    assert.deepEqual(new Set(modelTurns), new Set(expectedTurnNodes),
+      'decision_action_frames and action frames must match execution graph model_turn nodes densely 1-to-1');
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});

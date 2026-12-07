@@ -328,6 +328,174 @@ def test_budget_prefix_keeps_sampled_decision_turns_as_scored_failure(tmp_path):
     whole_episode_turns(row)
 
 
+def test_budget_prefix_recovers_reasoned_decide_frames_and_unpaired_trailing_reasoning(tmp_path):
+    """A reasoned decide() emits `decision_reasoning` teacher_action_frames plus `decision_action_frame`s carrying
+    `request.reasoning_sample` and `request.reasoning`; budget exhaustion during or after a reasoned decision keeps
+    every scored turn and pairs the action reasoning capture cleanly."""
+    task, entries, finish = _budget_prefix_fixture(tmp_path)
+    jobs = Path(entries[0]["jobs"])
+    partial_path = next(jobs.glob("*.partial.json"))
+    partial = json.loads(partial_path.read_text())
+    evidence_path = jobs / partial["evidence_snapshots"][0]["path"]
+    records = [json.loads(line) for line in evidence_path.read_text().splitlines() if line.strip()]
+    attempt = partial["evidence_snapshots"][0]["attempt_id"]
+    root_invocation = f"root/execution-{partial['execution_attempt_id']}"
+    payloads = [rec["payload"] for rec in records]
+    snap = next(p for p in payloads if p.get("kind") == "execution_snapshot")
+    snap["invocation_count"] += 2  # reasoned dec + trailing dec2 interrupted during reasoning
+
+    # Add two child invocations: `dec` (2 reasoned samples scored) and `dec2` (interrupted after 1 reasoning sample)
+    dec_events = [
+        {"kind": "invocation", "node": "call:dec", "call_id": "dec", "inputs": [{"node": f"call:{root_invocation}", "port": "caller"}]},
+        {"kind": "model_turn", "node": "dec#turn1", "call_id": "dec", "inputs": [{"node": "call:dec", "port": "invocation"}]},
+        {"kind": "model_turn", "node": "dec#turn2", "call_id": "dec", "inputs": [{"node": "call:dec", "port": "invocation"}]},
+    ]
+    dec2_events = [
+        {"kind": "invocation", "node": "call:dec2", "call_id": "dec2", "inputs": [{"node": f"call:{root_invocation}", "port": "caller"}]},
+    ]
+    for ev in dec_events:
+        payloads.append({"kind": "trace_event", "trace_role": "child", "invocation_id": "dec", "event": ev})
+    for ev in dec2_events:
+        payloads.append({"kind": "trace_event", "trace_role": "child", "invocation_id": "dec2", "event": ev})
+    payloads.append({"kind": "invocation_snapshot", "call_id": "dec", "event_count": len(dec_events)})
+    payloads.append({"kind": "invocation_snapshot", "call_id": "dec2", "event_count": len(dec2_events)})
+
+    def reasoning_capture(tok_id):
+        return {"prompt": [{"kind": "tokens", "token_ids": [1, 2]}],
+                "samples": [{"token_id": tok_id, "logp": -0.2, "input_role": "ordinary", "terminal": False},
+                            {"token_id": 99, "logp": -0.1, "input_role": "ordinary", "terminal": True}],
+                "generated_inputs": [{"token_id": tok_id, "sample_index": 0}, {"token_id": 99, "sample_index": 1}]}
+
+    # Append 2 reasoning frames for dec, 2 decision_action_frames for dec, and 1 trailing reasoning frame for dec2
+    for idx, (inv, tok) in enumerate([("dec", 50), ("dec", 51), ("dec2", 52)]):
+        req_sha = f"{200 + idx:064x}"
+        saved_idx = len(partial["turns"])
+        dr = {"index": idx if inv == "dec" else 0, "samples": 2}
+        # Omit `calls` in saved response as text-only turns can, verifying response.get("calls", []) parity.
+        partial["turns"].append({"request_sha256": req_sha, "invocation_id": inv,
+                                 "response": {"text": '"b"', "raw_response": {"transport": "native-collector"}}})
+        payloads.append({
+            "kind": "teacher_action_frame", "source": "live_provider", "request_sha256": req_sha,
+            "invocation_id": inv, "saved_turn_index": saved_idx,
+            "response_frame": {
+                "phase": "decision_reasoning", "decision_reasoning": dr, "invocation_id": inv,
+                "context": [{"role": "user", "content": "choose"}], "tools_offered": [],
+                "assistant": {"content": '"b"', "reasoning": f"reason-{idx}", "calls": []},
+                "model_response": {"calls": [], "raw_calls": [], "text": '"b"', "rl_sampling": reasoning_capture(tok)},
+            },
+        })
+
+    partial["decisions"] = []
+    for idx in range(2):
+        d_sha = f"{300 + idx:064x}"
+        is_action = idx == 1
+        d_req = {"invocation_id": "dec", "messages": [{"role": "user", "content": "choose"}],
+                 "options": ["a", "b"], "reasoning": f"reason-{idx}",
+                 "reasoning_sample": {"index": idx, "samples": 2, "action": is_action}}
+        d_cap = {"prompt": [{"kind": "tokens", "token_ids": [1, 2, 50 + idx, 99]}], "writes": [],
+                 **({"decision_sample": {"chosen": 1}} if is_action else {})}
+        d_scores = {"log_probs": [-1.0, -0.1], "native_decision_capture": d_cap,
+                    **({"chosen": 1} if is_action else {})}
+        partial["decisions"].append({"request_sha256": d_sha, "scores": d_scores})
+        payloads.append({"kind": "decision_action_frame", "request_sha256": d_sha, "invocation_id": "dec",
+                         "request": d_req, "scores": d_scores})
+
+    ev_bytes = ("\n".join(json.dumps({"version": "natlang.teacher_partial_evidence_record/1", "attempt_id": attempt,
+                                      "sequence": i, "payload": pl}, separators=(",", ":"))
+                          for i, pl in enumerate(payloads)) + "\n").encode()
+    evidence_path.write_bytes(ev_bytes)
+    partial["evidence_snapshots"][0].update(records=len(payloads), bytes=len(ev_bytes),
+                                            sha256=hashlib.sha256(ev_bytes).hexdigest())
+    partial_path.write_text(json.dumps(partial) + "\n")
+
+    (tmp_path / "packet.jsonl").write_text(json.dumps(task) + "\n")
+    (tmp_path / "queue.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+    (tmp_path / "journal.jsonl").write_text(json.dumps(finish) + "\n")
+    emitted = tmp_path / "native-rollouts.jsonl"
+    score(tmp_path, emit=emitted)
+    row = json.loads(emitted.read_text().splitlines()[0])
+    assert row["unscored"] is None and row["reward"]["quality"] == 0.0
+    assert [turn["invocation_id"] for turn in row["turns"]] == ["inv", "dec", "dec"]
+    assert row["turns"][1]["decision_reasoning"]["action"] is False
+    assert row["turns"][1]["decision_reasoning"]["reasoning_sample_ids"] == [50, 99]
+    assert row["turns"][1]["target"]["reasoning_content"] == "reason-0"
+    assert row["turns"][2]["decision_reasoning"]["action"] is True
+    assert row["turns"][2]["decision_reasoning"]["reasoning_sample_ids"] == [51, 99]
+    assert row["turns"][2]["decision_reasoning"]["reasoning_sampling"]["samples"][0]["token_id"] == 51
+    assert row["turns"][2]["target"]["reasoning_content"] == "reason-1"
+    from natlang_neuralese.rl.episode_graph import whole_episode_turns
+    lowered = whole_episode_turns(row, think_close=99)
+    assert [item["graph_turn"] for item in lowered] == ["inv#turn1", "dec#turn1", "dec#turn2:reasoning", "dec#turn2"]
+
+
+def test_budget_prefix_recovers_learned_compaction_operator_turn_and_block_write(tmp_path):
+    """An operator call (`<call>#operator-1`) with its `model_turn` and `operator-capture` `block_write` validates
+    under `validate_rollout_graph`, and intra-call compaction is not miscounted as a between-call Neuralese exchange."""
+    task, entries, finish = _budget_prefix_fixture(tmp_path)
+    jobs = Path(entries[0]["jobs"])
+    partial_path = next(jobs.glob("*.partial.json"))
+    partial = json.loads(partial_path.read_text())
+    evidence_path = jobs / partial["evidence_snapshots"][0]["path"]
+    records = [json.loads(line) for line in evidence_path.read_text().splitlines() if line.strip()]
+    attempt = partial["evidence_snapshots"][0]["attempt_id"]
+    payloads = [rec["payload"] for rec in records]
+    op_inv = "inv#operator-1"
+    policy = {"architecture": "lfm3", "checkpoint_sha256": "c" * 64}
+    block_id = "nzs1_" + "a" * 52
+    op_events = [
+        {"kind": "model_turn", "node": f"{op_inv}#turn1", "call_id": op_inv,
+         "inputs": [{"node": "call:inv", "port": "invocation"}]},
+        {"kind": "block_write", "node": "inv#opwrite1", "call_id": "inv", "turn": f"{op_inv}#turn1",
+         "block": block_id, "producer": "operator-capture", "source_kind": "operator-capture",
+         "operator_invocation_id": op_inv, "format": "native-state", "native_identity": policy,
+         "text_body_sha256": "d" * 64,
+         "source_capture": {"policy": policy, "segments": [{"kind": "tokens", "token_ids": [1, 2], "producing": [False, True]}],
+                            "payload_start": 1, "payload_stop": 2},
+         "inputs": [{"node": f"{op_inv}#turn1", "port": "result-source"}]},
+    ]
+    for ev in op_events:
+        payloads.append({"kind": "trace_event", "trace_role": "child", "invocation_id": "inv", "event": ev})
+    inv_snap = next(p for p in payloads if p.get("kind") == "invocation_snapshot" and p.get("call_id") == "inv")
+    inv_snap["event_count"] += len(op_events)
+
+    op_sha = f"{400:064x}"
+    saved_idx = len(partial["turns"])
+    partial["turns"].append({"request_sha256": op_sha, "invocation_id": op_inv,
+                             "response": {"text": "compact summary", "raw_response": {"transport": "native-collector"}}})
+    payloads.append({
+        "kind": "teacher_action_frame", "source": "live_provider", "request_sha256": op_sha,
+        "invocation_id": op_inv, "saved_turn_index": saved_idx,
+        "response_frame": {
+            "phase": "action", "invocation_id": op_inv,
+            "context": [{"role": "user", "content": "summarize"}], "tools_offered": [],
+            "assistant": {"content": "compact summary", "calls": []},
+            "model_response": {"calls": [], "raw_calls": [], "text": "compact summary",
+                               "rl_sampling": {"prompt": [{"kind": "tokens", "token_ids": [1, 2]}], "writes": []}},
+        },
+    })
+    ev_bytes = ("\n".join(json.dumps({"version": "natlang.teacher_partial_evidence_record/1", "attempt_id": attempt,
+                                      "sequence": i, "payload": pl}, separators=(",", ":"))
+                          for i, pl in enumerate(payloads)) + "\n").encode()
+    evidence_path.write_bytes(ev_bytes)
+    partial["evidence_snapshots"][0].update(records=len(payloads), bytes=len(ev_bytes),
+                                            sha256=hashlib.sha256(ev_bytes).hexdigest())
+    partial_path.write_text(json.dumps(partial) + "\n")
+
+    (tmp_path / "packet.jsonl").write_text(json.dumps(task) + "\n")
+    (tmp_path / "queue.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+    (tmp_path / "journal.jsonl").write_text(json.dumps(finish) + "\n")
+    emitted = tmp_path / "native-rollouts.jsonl"
+    report = score(tmp_path, emit=emitted)
+    row = json.loads(emitted.read_text().splitlines()[0])
+    assert row["unscored"] is None and row["reward"]["quality"] == 0.0
+    assert [turn["invocation_id"] for turn in row["turns"]] == ["inv", op_inv]
+    assert report["neuralese"]["exchanges"] == 0
+    from natlang_neuralese.rl.episode_graph import whole_episode_turns
+    lowered = whole_episode_turns(row)
+    assert lowered[1]["graph_turn"] == f"{op_inv}#turn1"
+    assert lowered[1]["text_result_writes"][0]["block"] == block_id
+
+
 def test_resumed_budget_prefix_recovers_replayed_actions_and_decisions(tmp_path):
     """A resumed attempt's evidence holds only journal-replayed turns (canonical `teacher_action_frame`, source
     `journal_replay`, bound to the saved turn index) plus a replayed decision's `decision_action_frame`; the

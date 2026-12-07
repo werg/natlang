@@ -947,14 +947,14 @@ export class NativeToolAgent {
    * extra model call. Undefined keeps the text note alone (crisp, no capture, or a failed capture, which is traced).
    */
   private async noteRef(session: NativeSession, request: ModelTurnRequest | undefined, response: ModelTurn,
-      note: string): Promise<NeuraleseRef | undefined> {
+      note: string, turnNode?: string): Promise<NeuraleseRef | undefined> {
     const capture = this.options.neuralese?.capture;
     if (!capture || !request || !supportsNeuralese(this.driver)) return undefined;
     const run = pluggable<[string], NeuraleseRef | undefined>({
       crisp: () => undefined,
       nl: async text => {
         try {
-          return await this.capturedRef(session, 'compact-history', request.invocation_id ?? '', capture, request, response, text);
+          return await this.capturedRef(session, 'compact-history', request.invocation_id ?? '', capture, request, response, text, turnNode);
         } catch (error) {
           session.runtime.trace.emit('operator', { call_id: session.runtime.currentCallId ?? null, operator: 'compact-history',
             representation: 'text', chars: text.length, error: String((error as Error)?.message ?? error).slice(0, 300) });
@@ -971,21 +971,23 @@ export class NativeToolAgent {
    * `block_write` node carrying the capture's `source_capture`. */
   private async capturedRef(session: NativeSession, operator: CompactSite['operator'] | 'compact-history', invocationId: string,
       capture: NonNullable<NeuraleseRuntimeOptions['capture']>, request: ModelTurnRequest, response: ModelTurn,
-      select?: string): Promise<NeuraleseRef> {
+      select?: string, turnNode?: string): Promise<NeuraleseRef> {
     const callId = session.runtime.currentCallId ?? session.runtime.options.runId;
     // A prompt that imported state (the operator's soft prompt state) is captured with those imports in place.
     const meta = await capture({ ...callContext(request, response),
       text: response.text ?? '', ...(response.reasoning ? { reasoning: response.reasoning } : {}),
       ...(select !== undefined ? { select } : {}) }, { type: 'Neuralese<string>' });
     const node = graphNode(session.runtime.trace, 'block_write', { call_id: callId, block: meta.id, length: meta.length,
-      turn: '', stops: [], truncated: false, producer: 'operator-capture', source_kind: 'operator-capture',
+      turn: turnNode ?? '', stops: [], truncated: false, producer: 'operator-capture', source_kind: 'operator-capture',
       source: operator, marker_context: 'operator', operator_invocation_id: invocationId,
       result_type: 'Neuralese<string>',
+      text_body_sha256: hexDigest(select ?? response.text ?? ''),
       ...(meta.native_state ? { format: 'native-state', native_identity: {
         architecture: meta.native_state.architecture, checkpoint_sha256: meta.native_state.checkpoint_sha256,
         tokenizer_fingerprint: meta.native_state.tokenizer_fingerprint,
         embedding_weight_sha256: meta.native_state.embedding_weight_sha256 },
-        source_capture: meta.producer?.native_source_capture } : {}) }, []);
+        source_capture: meta.producer?.native_source_capture } : {}) },
+      turnNode ? [{ node: turnNode, port: 'result-source' }] : []);
     return neuraleseRef('Neuralese<string>', meta.id, false, node);
   }
 
@@ -1036,10 +1038,15 @@ export class NativeToolAgent {
       response = await runInFrame(session.runtime.frame, () => this.driver(request, session.runtime.signal));
     } catch (error) { reservation?.finish(); throw error; }
     reservation?.finish(response.completion_tokens);
+    // An operator call is a sampled model turn of the episode under its own invocation identity (`<call>#operator-<n>`):
+    // record its `model_turn` node (and any soft prompt-state reads) before capture so the execution graph covers every
+    // captured turn even if capture fails or the episode stops on budget.
+    const turnNode = await this.modelTurnNode(session, request.messages, response, 1, undefined, this.options.actor, [],
+      request.temperature, { ordinal: 1, invocationId: request.invocation_id! });
     if (reservation?.limit != null && response.completion_tokens !== undefined && response.completion_tokens > reservation.limit)
       throw new Error('operator model response exceeded its graph token reservation');
 
-    return this.capturedRef(session, site.operator, request.invocation_id!, capture, request, response);
+    return this.capturedRef(session, site.operator, request.invocation_id!, capture, request, response, undefined, turnNode);
   }
 
   /** The call's instructions as an operator's purpose text (bounded). */
@@ -1425,9 +1432,10 @@ export class NativeToolAgent {
    */
   private async modelTurnNode(session: NativeSession, messages: readonly unknown[], response: ModelTurn, turn: number, readout?: 'decision',
     actor = this.options.actor, extraInputs: { node: string; port: string }[] = [], temperature = this.options.temperature,
-    request?: { ordinal: number; continuation?: number }): Promise<string | undefined> {
+    request?: { ordinal: number; continuation?: number; invocationId?: string }): Promise<string | undefined> {
     const trace = session.runtime.trace;
-    const callId = session.runtime.options.runId;
+    const sessionCallId = session.runtime.options.runId;
+    const callId = request?.invocationId ?? sessionCallId;
     // Graph identities count requests, including continuations; the visible turn still counts actions.
     const turnId = `${callId}#turn${request?.ordinal ?? turn}`;
     const resolveReadSource = (block: string, declared?: string): string => {
@@ -1636,7 +1644,7 @@ export class NativeToolAgent {
         request?.continuation ? `model-turn-continuation-${request.continuation}` : 'model-turn', turn - 1),
       completion_tokens: response.completion_tokens ?? null, text_chars: (response.text ?? '').length,
       calls: (response.calls ?? []).map(call => Array.isArray(call) ? call[0] : (call as { name?: string }).name ?? null) },
-      [{ node: invocationNodeId(callId), port: 'invocation' }, ...reads.map(({node,port})=>({node,port})), ...extraInputs], turnId);
+      [{ node: invocationNodeId(sessionCallId), port: 'invocation' }, ...reads.map(({node,port})=>({node,port})), ...extraInputs], turnId);
   }
 
   private toolsScope(session: NativeSession): any[] {
@@ -2298,7 +2306,6 @@ export class NativeToolAgent {
     // Graph turns are the readout's scored turns (the rollout's action turns); its reasoning turns are not actions.
     let turns = 0;
     const scoreOne = async (options: string[], open: boolean, reasoning?: DecisionReasoning) => {
-      const turn = ++turns;
       // model-call-kind: decision-readout -- training/model-call-kinds.json
       const reuseFast = !reasoning && !open && fastPrefill && options === replies;
       const scores = reuseFast ? fastPrefill! : await runInFrame(session.runtime.frame, () => decide({ messages: encoded.messages, options, cache_messages: cacheMessages,
@@ -2311,6 +2318,9 @@ export class NativeToolAgent {
       if (reuseFast) fastPrefill = undefined;
       if (scores.log_probs.length !== options.length || scores.log_probs.some(value => !Number.isFinite(value)))
         throw new Error('decision readout returned no finite score for every option');
+      // Assign the graph turn ordinal on completion so parallel reasoned scorings produce dense, completion-ordered
+      // `#turn1..#turnK` nodes matching the trajectory/evidence frames even if a sibling aborts on budget exhaustion.
+      const turn = ++turns;
       // A decision readout is a model turn of its call's execution graph, like a generated turn (one per scored step).
       const turnNode = await this.modelTurnNode(session, encoded.messages,
         scores.native_decision_capture ? { raw_response: { x_natlang_rl_capture: scores.native_decision_capture } } : {}, turn, 'decision');
@@ -2350,7 +2360,12 @@ export class NativeToolAgent {
         const { scores, probabilities } = await scoreOne(options, open);
         return { scores, probabilities, chosen: scores.chosen ?? chooseOption(probabilities, [scores.log_probs], options) };
       }
-      const each = await Promise.all(reasonings.map(reasoning => scoreOne(options, open, reasoning)));
+      // Wait for all parallel scorings to settle before throwing so any sibling that already wrote a
+      // decision_action_frame finishes emitting its model_turn graph node before partial-execution snapshotting.
+      const settled = await Promise.allSettled(reasonings.map(reasoning => scoreOne(options, open, reasoning)));
+      const rejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+      if (rejected) throw rejected.reason;
+      const each = settled.map(item => (item as PromiseFulfilledResult<Awaited<ReturnType<typeof scoreOne>>>).value);
       const probabilities = options.map((_, index) => each.reduce((sum, item) => sum + item.probabilities[index]!, 0) / each.length);
       const scores = withDecisionUsage({ ...each[action]!.scores,
         log_probs: probabilities.map(probability => Math.log(probability)) }, each.map(item => item.scores));
@@ -2488,7 +2503,11 @@ export class NativeToolAgent {
       return { index, text: replyReasoning(response), truncated: response.truncated === true,
         completionTokens: response.completion_tokens ?? null, ...(ids ? { ids } : {}) };
     };
-    const sampled = await Promise.all(Array.from({ length: samples }, (_, index) => one(index)));
+    // Wait for all parallel reasoning generations to settle before throwing so no sibling appends evidence after unwinding.
+    const settled = await Promise.allSettled(Array.from({ length: samples }, (_, index) => one(index)));
+    const rejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+    if (rejected) throw rejected.reason;
+    const sampled = settled.map(item => (item as PromiseFulfilledResult<string | DecisionReasoning>).value);
     session.runtime.checkInterruption();
     const failed = sampled.find(item => typeof item === 'string');
     return failed !== undefined ? failed as string : sampled as DecisionReasoning[];
@@ -3591,7 +3610,7 @@ export class NativeToolAgent {
       if (note !== undefined) {
         // With learned compaction selected, the note also carries the state of the note itself, captured in place in the
         // reply that wrote it: its rows attend to the whole conversation the note replaces.
-        const history = await this.noteRef(session, sentRequest, response, note);
+        const history = await this.noteRef(session, sentRequest, response, note, turnNode);
         if (history) note += '\n\n' + framedState('compact-history', history);
         // The note speaks for everything before it: the conversation becomes the opening, the note, and the compaction
         // call with its result.

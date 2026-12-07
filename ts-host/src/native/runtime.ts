@@ -2966,7 +2966,7 @@ export class NativeSession {
       guardPrefix: `eval:${this.runtime.options.runId}`, ...this.runtime.environment.scopeCapabilities });
     // Model-written literals in this eval are graph nodes: the block, its contextual type, the reference written.
     if (compiled.ok) {
-      const turn = [...this.runtime.trace.events].reverse().find(event => event.kind === 'model_turn')?.node as string | undefined;
+      const turn = [...this.runtime.trace.events].reverse().find(event => event.kind === 'model_turn' && event.call_id === this.runtime.options.runId)?.node as string | undefined;
       for (const literal of compiled.literals ?? []) graphNode(this.runtime.trace, 'literal', { call_id: this.runtime.options.runId,
         block: literal.id, type: literal.type, expression: `__neuralese(${nativeLiteralArguments(literal.id,literal.stopGradient,literal.sourceOccurrence)})` },
         [blockInput(literal.id, 'block', literal.sourceOccurrence, producerScopeForTrace(this.runtime.trace)), ...(turn ? [{ node: turn, port: 'turn' }] : [])]);

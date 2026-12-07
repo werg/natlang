@@ -79,7 +79,8 @@ def neuralese_exchanges(rollout: dict[str, Any], *, captured: bool = True) -> in
         if (writer is None or writer.get("kind") != "block_write" or writer.get("block") != event.get("block")
                 or writer.get("turn") == event.get("turn")):
             continue
-        if invocation(writer.get("turn")) != invocation(event.get("turn")):
+        writer_inv = writer.get("call_id") if writer.get("source_kind") == "operator-capture" else invocation(writer.get("turn"))
+        if writer_inv != invocation(event.get("turn")):
             count += 1
     return count
 
@@ -507,14 +508,18 @@ def _decision_frame(row: dict[str, Any], unmatched: list[Any]) -> dict[str, Any]
     del unmatched[match]
     text = request["options"][chosen]
     imports = capture.get("native_state_imports")
+    reasoning = (request.get("reasoning") if isinstance(request.get("reasoning"), str)
+                 else capture.get("reasoning") if isinstance(capture.get("reasoning"), str) else None)
+    decision_reasoning = (row.get("decision_reasoning") if isinstance(row.get("decision_reasoning"), dict)
+                          else request.get("reasoning_sample") if isinstance(request.get("reasoning_sample"), dict)
+                          else None)
     return {"phase": "action", "invocation_id": row["invocation_id"], "context": copy.deepcopy(request["messages"]),
             "request_sha256": request_sha, "tools_offered": [],
             "model_response": {"calls": [], "text": text, "raw_calls": [], "rl_sampling": copy.deepcopy(capture),
                                **({"native_state_imports": copy.deepcopy(imports)} if isinstance(imports, list) else {})},
-            "assistant": {"content": text, "reasoning": capture.get("reasoning") if isinstance(capture.get("reasoning"), str)
-                          else None, "calls": []},
-            **({"decision_reasoning": copy.deepcopy(row["decision_reasoning"])}
-               if isinstance(row.get("decision_reasoning"), dict) else {})}
+            "assistant": {"content": text, "reasoning": reasoning, "calls": []},
+            **({"decision_reasoning": copy.deepcopy(decision_reasoning)}
+               if decision_reasoning is not None else {})}
 
 
 def _graph_of_turn_prefix(graph: list[dict[str, Any]], kept_names: list[str]) -> list[dict[str, Any]]:
@@ -683,7 +688,9 @@ def _budget_terminated_prefix(entry: dict[str, Any], task: dict[str, Any], finis
     frames = [frame for row, frame in ordered_frames if row is None or row.get("source") in policy_sources]
     verified_action_frames = all_action_frames
     verified_frames = [frame for row, frame in ordered_frames]
-    if (not frames or any(not isinstance(frame, dict) or frame.get("phase") != "action" or
+    if (not frames or any(not isinstance(frame, dict) or frame.get("phase") not in {"action", "decision_reasoning"} or
+                          (frame.get("phase") == "decision_reasoning" and
+                           not isinstance(frame.get("decision_reasoning"), dict)) or
                           not isinstance(frame.get("invocation_id"), str) or
                           not isinstance(frame.get("context"), list) or
                           not isinstance(frame.get("model_response"), dict) or
@@ -705,7 +712,7 @@ def _budget_terminated_prefix(entry: dict[str, Any], task: dict[str, Any], finis
         model_response = frame.get("model_response")
         if (not isinstance(response, dict) or saved.get("request_sha256") != evidence_row.get("request_sha256") or
                 saved.get("invocation_id") != evidence_row.get("invocation_id") or
-                response.get("calls") != model_response.get("calls") or
+                response.get("calls", []) != model_response.get("calls", []) or
                 # The native collector's durable turn envelope stores transport metadata under raw_response;
                 # the exact raw call payload is retained in the separately hashed action frame above.
                 ("raw_calls" in response and response.get("raw_calls") != model_response.get("raw_calls")) or

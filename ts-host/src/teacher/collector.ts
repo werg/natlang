@@ -1518,11 +1518,12 @@ export function nativeJobRunner(config: CollectorConfig): JobRunner {
           if (request.reasoning_sample) outsideBudget.add(pseudo);
           if (slots) await slots.acquire(1);
           try {
+            const decideSignal = signal ? AbortSignal.any([signal, providerParentSignal()]) : providerParentSignal();
             const reply = await admittedSend(pseudo, async () => {
               await recordHttpTransportStart(pseudo, activeSendEntries.get(pseudo)?.request_retry_index ?? 0);
               return {raw_response: { decision: await decisionTransport(
-                {...request, native_recording: true}, signal ?? providerParentSignal()) }};
-            }, true, signal ?? providerParentSignal());
+                {...request, native_recording: true}, decideSignal) }};
+            }, true, decideSignal);
             scores = reply.raw_response?.decision as DecisionScores;
             const capture = scores.native_decision_capture;
             if (!capture) throw new Error('decision collection needs its exact native capture');
@@ -1556,6 +1557,7 @@ export function nativeJobRunner(config: CollectorConfig): JobRunner {
     try { run = await hermeticEpisode({}, () => (config.execution?.run ?? executeProgram)(item.record, inContext ? inContext.wrap(driver) : driver,
       { ...config, systemPrompt: effectiveSystemPrompt(config), runId: executionRunId, signal: providerParentSignal(),
         onPartialExecution: async snapshot => appendEvidence(partialExecutionRecords({ ...snapshot,
+          ...((fatalCollectionError ?? fatalProviderDeadline) ? { failure_reason: (fatalCollectionError ?? fatalProviderDeadline)!.message } : {}),
           logical_run_id: runId, execution_attempt_id: partial.execution_attempt_id }), 'execution_interrupted'),
         ...(valueRuntime ? { neuralese: valueRuntime } : {}),
         ...(judge ? { judge } : {}) })); }
@@ -1967,8 +1969,15 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
           throw error;
         }
       }
+      if (options.signal?.aborted)
+        throw options.signal.reason instanceof Error ? options.signal.reason : new Error('collection cancelled');
     }
     catch (error) {
+      // Cancel and drain sibling/descendant calls (e.g. a Promise.all fan-out that rejected on the first child's
+      // budget exhaustion) before snapshotting partial execution, so every child that completed turns finishes
+      // recording its trace and pending_children is false.
+      runtime.frame?.task.cancel(error);
+      await runtime.frame?.task.drain();
       if (options.onPartialExecution) {
         try { await options.onPartialExecution({ schema: 'natlang.partial_execution_snapshot/1', run_id: options.runId,
           failure_reason: error instanceof Error ? error.message : String(error),

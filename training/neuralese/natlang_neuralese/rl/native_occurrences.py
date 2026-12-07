@@ -21,6 +21,13 @@ def _in_context_text(event):
     return event.get('kind')=='block_read' and event.get('format')=='in-context-text'
 
 
+def _operator_capture(event):
+    """An operator-capture block_write (native/agent.ts capturedRef): deterministic post-generation in-context capture
+    carrying `source_capture`, never emitted inside the model turn's own `capture.writes`."""
+    return (event.get('kind')=='block_write' and event.get('source_kind')=='operator-capture'
+            and event.get('producer')=='operator-capture')
+
+
 def _source(event):
     inputs=event.get('inputs')
     if not isinstance(inputs,list):raise ValueError('native occurrence read lacks exact input edges')
@@ -39,7 +46,8 @@ def capture_occurrences(name,capture,nodes):
     """
     writes=[event for event in nodes.values() if event.get('kind')=='block_write' and event.get('turn')==name
             and not _teacher_text(event)]
-    forced=[event for event in writes if event.get('source_kind') in TYPED_RESULT_KINDS and event.get('producer') is None]
+    forced=[event for event in writes if (event.get('source_kind') in TYPED_RESULT_KINDS and event.get('producer') is None)
+            or _operator_capture(event)]
     writes=[event for event in writes if event not in forced]
     reads=[event for event in nodes.values() if event.get('kind')=='block_read' and event.get('turn')==name
            and not _teacher_text(event) and not _in_context_text(event)]
@@ -86,7 +94,8 @@ def graph_binding(name,capture,nodes):
     binding={'graph_turn':name,'written_nodes':{item['id']:item['node'] for item in writes if write_counts[item['id']]==1},
         'read_bindings':{item['source_state_id']:item['source'] for item in reads if read_counts[item['source_state_id']]==1 and item['source']!='external'}}
     forced=[event for event in nodes.values() if event.get('kind')=='block_write' and event.get('turn')==name
-            and event.get('source_kind') in TYPED_RESULT_KINDS and event.get('producer') is None]
+            and ((event.get('source_kind') in TYPED_RESULT_KINDS and event.get('producer') is None)
+                 or (_operator_capture(event) and event.get('format')=='native-state'))]
     if forced:
         for event in forced:
             if (event.get('format')!='native-state' or not isinstance(event.get('source_capture'),dict)

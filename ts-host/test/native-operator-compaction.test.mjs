@@ -208,7 +208,9 @@ test('learned compaction cuts and compacts values over its threshold whatever th
 test('an operator call imports its own soft prompt state where view\'s body stood, and its capture keeps the import', async () => {
   const { systemPromptBank, SYSTEM_PROMPT_TYPE } = await import('../dist/native/system-prompts.js');
   const { neuraleseRef } = await import('../dist/native/neuralese.js');
-  const SOFT = 'nzs1_' + 'b'.repeat(52), VIEW = 'nzs1_' + 'c'.repeat(52);
+  const store = new MemoryNeuraleseStore();
+  const port = createNativeStateFixturePort(store);
+  const SOFT = (await port.write('view@compact-params')).id, VIEW = 'nzs1_' + 'c'.repeat(52);
   const captures = [], operatorCalls = [];
   const capture = async call => {
     captures.push({ prompt: call.prompt, promptSegments: call.promptSegments, reply: call.reply });
@@ -226,7 +228,7 @@ test('an operator call imports its own soft prompt state where view\'s body stoo
   }, { neuralese: true });
   const bank = systemPromptBank({ 'view@compact-params': neuraleseRef(SYSTEM_PROMPT_TYPE, SOFT),
     'view@compact-value': neuraleseRef(SYSTEM_PROMPT_TYPE, VIEW) });
-  const runtime = createNatlangRuntime({ calls: false, model: driver, neuralese: { store: new MemoryNeuraleseStore(),
+  const runtime = createNatlangRuntime({ calls: false, model: driver, neuralese: { store,
     dialect: 'native-state/test', capture, compaction: 'nl', systemPrompts: bank } });
   const fn = loadVirtualNatlang({ 'run.nl': '---\nargs: {value: string}\nreturns: number\n---\nCount the lines of value.\n' }, 'run.nl');
   await runtime.run(() => fn('line of data\n'.repeat(20000))).catch(() => undefined);
@@ -551,4 +553,15 @@ test('sealed readout with large capture and let compacts via compact-params with
   const text = parts.filter(p => p.type === 'text').map(p => p.text).join('');
   assert.match(text, /view of the whole value; its text follows as far as it fits/);
   assert.match(text, /<<cut off:/);
+  const events = session.runtime.trace.events;
+  const opTurns = events.filter(e => e.kind === 'model_turn' && String(e.call_id ?? '').includes('#operator-'));
+  assert.equal(opTurns.length, 2, 'each operator call emits its own model_turn graph node');
+  assert.deepEqual(opTurns.map(e => e.node), operatorCalls.map(c => `${c.invocation_id}#turn1`));
+  const opWrites = events.filter(e => e.kind === 'block_write' && e.source_kind === 'operator-capture');
+  assert.equal(opWrites.length, 2);
+  for (let i = 0; i < 2; i++) {
+    assert.equal(opWrites[i].turn, `${operatorCalls[i].invocation_id}#turn1`);
+    assert.deepEqual(opWrites[i].inputs, [{ node: `${operatorCalls[i].invocation_id}#turn1`, port: 'result-source' }]);
+    assert.match(String(opWrites[i].text_body_sha256), /^[0-9a-f]{64}$/);
+  }
 });
