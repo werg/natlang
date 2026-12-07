@@ -864,6 +864,9 @@ export class NativeToolAgent {
       compactionChars?: number;
       /** Program guidance states: `call` (default) primes them at their real position, `text` writes them from text alone. */
       guidancePriming?: 'call' | 'text';
+      /** Share in `[0, 1]` of ordinary calls whose plain-text function instructions are primed into soft native states
+       * via `native.init-body` (default 0, or env `NATLANG_SOFT_INSTRUCTION_SHARE`). */
+      softInstructionShare?: number;
       /** Calibrated single-pass `readout: decision` settlement policy (`plans/NATLANG_COMPILER.md` §6.1 & `MODERN_DECISION_HEAD_20261129.md`). */
       compiledDecision?: import('../adaptation/weights/manifest.js').DecisionCalibration;
       /** Prefix-shared `branch@N` search with crisp-first + StepVerifierHead ranking (`plans/NATLANG_COMPILER.md` §6.2).
@@ -2777,6 +2780,92 @@ export class NativeToolAgent {
     } finally { job.settle(id); }
   }
 
+  /** Configured share in `[0, 1]` of calls whose function instructions are primed into soft native states. */
+  private softInstructionShare(): number {
+    const raw = this.options.softInstructionShare ??
+      (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_SOFT_INSTRUCTION_SHARE;
+    if (raw === undefined || raw === null || raw === '') return 0;
+    const value = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(value) && value > 0 ? Math.min(1, value) : 0;
+  }
+
+  /** Deterministically decide whether this call's instructions should be softened under `share`. */
+  private shouldPrimeSoftInstruction(session: NativeSession, instructions: string, share: number): boolean {
+    if (share <= 0) return false;
+    if (share >= 1) return true;
+    const key = `soft-instruction:${session.runtime.options.runId}:${session.lam.functionName ?? ''}:${hexDigest(instructions)}`;
+    return (parseInt(hexDigest(key).slice(0, 8), 16) / 0x100000000) < share;
+  }
+
+  /** Prime this call's plain-text function instructions in its opening message via `native.init-body` on a configurable
+   * share of calls (`softInstructionShare` / `NATLANG_SOFT_INSTRUCTION_SHARE`), recording a `block_write` node carrying
+   * `source_capture` so RL learners backpropagate through the soft instruction state. */
+  private async primeSoftInstruction(session: NativeSession, messages: Record<string, unknown>[], activePolicy: unknown): Promise<void> {
+    const share = this.softInstructionShare();
+    if (share <= 0 || activePolicy) return;
+    const neuralese = this.options.neuralese;
+    if (!neuralese?.prime || !neuralese?.port || !supportsNeuralese(this.driver)) return;
+    if (session.runtime.frame?.weights?.soft?.instructions) return;
+    if (session.lam.type.kind !== 'lambda') return;
+    const instructions = (session.lam.originalBody ?? session.lam.body).replace(/^\n+|\n+$/g, '');
+    if (!instructions.trim() || instructions.includes('<|neuralese|>') || nativeStateSentinelIds(instructions).length > 0) return;
+    if (!this.shouldPrimeSoftInstruction(session, instructions, share)) return;
+    const needle = `Instructions:\n${instructions}`;
+    let occurrences = 0;
+    let targetIndex = -1;
+    for (let i = 0; i < messages.length; i++) {
+      const content = messages[i]?.content;
+      if (typeof content !== 'string') continue;
+      let at = content.indexOf(needle);
+      while (at >= 0) {
+        occurrences += 1;
+        if (messages[i]?.role === 'user') targetIndex = i;
+        at = content.indexOf(needle, at + needle.length);
+      }
+    }
+    if (occurrences !== 1 || targetIndex < 0) return;
+    const callId = session.runtime.currentCallId ?? session.runtime.options.runId;
+    try {
+      const placeholder = await neuralese.port.write(instructions);
+      const withPlaceholder = structuredClone(messages);
+      const targetContent = withPlaceholder[targetIndex]!.content as string;
+      withPlaceholder[targetIndex]!.content = targetContent.split(needle).join(`Instructions:\n${nativeStateSentinel(placeholder.id)}`);
+      const meta = await neuralese.prime(
+        { messages: this.softened(withPlaceholder), tools: this.toolsScope(session) },
+        placeholder.id, instructions, 'Neuralese<Instructions>',
+      );
+      const stored = await neuralese.store.getNativeState?.(meta.id);
+      if (!stored || stored.metadata.text !== instructions)
+        throw new Error('the primed soft instruction state differs from its text');
+      const writeNode = graphNode(session.runtime.trace, 'block_write', {
+        call_id: callId, block: meta.id, length: meta.length,
+        turn: '', stops: [], truncated: false,
+        producer: 'soft-instruction', source_kind: 'soft-instruction', source: 'soft-instruction',
+        result_type: 'Neuralese<Instructions>', text_body_sha256: hexDigest(instructions),
+        ...(meta.native_state ? {
+          format: 'native-state',
+          native_identity: {
+            architecture: meta.native_state.architecture,
+            checkpoint_sha256: meta.native_state.checkpoint_sha256,
+            tokenizer_fingerprint: meta.native_state.tokenizer_fingerprint,
+            embedding_weight_sha256: meta.native_state.embedding_weight_sha256,
+          },
+          source_capture: meta.producer?.native_source_capture,
+        } : {}),
+      }, []);
+      const liveContent = messages[targetIndex]!.content as string;
+      messages[targetIndex]!.content = liveContent.split(needle).join(`Instructions:\n${nativeStateSentinel(meta.id, false, writeNode)}`);
+      session.runtime.trace.emit('soft_instruction', {
+        call_id: callId, status: 'primed', block: meta.id, tokens: meta.length, share,
+      });
+    } catch (error) {
+      session.runtime.trace.emit('soft_instruction', {
+        call_id: callId, status: 'fallback', share,
+        error: String((error as Error)?.message ?? error).slice(0, 300),
+      });
+    }
+  }
+
   /** Encode stored policy against this runtime's exact native reader before any model call. */
   private async runtimeProgramGuidance(guidance: NativeProgramGuidance | undefined, session: NativeSession): Promise<string> {
     if (!guidance) return '';
@@ -2977,6 +3066,7 @@ export class NativeToolAgent {
     };
     let messages = openingMessages();
     await this.primeGuidance(session, messages);
+    await this.primeSoftInstruction(session, messages, activePolicy);
     let guidanceRequest: Record<string, unknown> | undefined, guidanceReady = false;
     // Finite decisions score when a scorer is available, or fall back to generatedDecision (or tool-loop) on ordinary calls.
     const decided = await this.decisionReadout(session, messages, compactOpening);
