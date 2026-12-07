@@ -859,7 +859,7 @@ def make_deep_research_case(
         }
 
     extra_semantics: dict[str, Any] = {
-        'episode_model_calls': 40,
+        'episode_model_calls': max(48, 2 * (5 + len(doc_ids) * 5)),
     }
 
     if shape == 'deep_research_json':

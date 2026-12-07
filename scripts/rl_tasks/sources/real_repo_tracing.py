@@ -1312,7 +1312,7 @@ def build_strict_neuralese_fanin_case(
     }
 
     eff_split = split or _repo_split(repo_spec['unit'])
-    episode_budget = max(32, 2 * (2 + len(module_ids) * 3))
+    episode_budget = max(48, 2 * (4 + len(module_ids) * 5))
     item_id = f'{repo_spec["name"]}:fanin:{fam}:{question["subkind"]}:{question["target"]}'
 
     case = make_case(

@@ -713,8 +713,14 @@ def make_oolong_case(
         'chunk_ids': 'string[]',
         'labels': 'string[]',
     }
+    if shape == 'oolong_chunk_decision':
+        # Prompt fans out classify_item(r.text) over target records; scale ceiling to record count
+        # so unfiltered queries (>38 records) are not mathematically impossible under a flat 40 cap.
+        episode_budget = max(48, 2 * (len(record['records']) + 4))
+    else:
+        episode_budget = max(48, 2 * (4 + len(chunk_ids) * 5))
     extra_semantics: dict[str, Any] = {
-        'episode_model_calls': 40,
+        'episode_model_calls': episode_budget,
     }
 
     if shape == 'oolong_chunk_decision':

@@ -955,7 +955,7 @@ def build_2stage_chain_case(
 
     eff_split = split or rrt._repo_split(repo_spec['unit'])
     item_id = f'{repo_spec["name"]}:chain:{def_path}:{sym}'
-    episode_budget = max(32, 2 * (4 + len(downstream_ids) * 3))
+    episode_budget = max(48, 2 * (6 + len(downstream_ids) * 5))
 
     case = make_case(
         source=SOURCE,
@@ -1177,6 +1177,9 @@ def build_impact_triage_case(
             aliases=aliases,
             revision=repo_spec['revision'],
             difficulty=f'files-{len(selected_paths)}',
+            extra_semantics={
+                'episode_model_calls': max(48, 2 * (4 + len(selected_paths) * 4)),
+            },
             split=eff_split,
             framing='plain',
         )
@@ -1314,7 +1317,7 @@ def build_impact_triage_case(
         },
     }
 
-    episode_budget = max(36, 2 * (5 + len(module_ids) * 3))
+    episode_budget = max(48, 2 * (7 + len(module_ids) * 5))
     item_id = f'{repo_spec["name"]}:triage-fanin:{def_path}:{sym}'
     case = make_case(
         source=SOURCE,
