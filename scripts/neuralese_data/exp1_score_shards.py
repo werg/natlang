@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO)]
+sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO), str(Path(__file__).resolve().parent)]
+from exp1_collect import is_terminal_finish  # noqa: E402
 from natlang_neuralese.common.jsonio import read_jsonl  # noqa: E402
 from natlang_neuralese.rl import task_rollouts  # noqa: E402
 
@@ -30,7 +31,7 @@ def main():
     for entry in read_jsonl(run / 'queue.jsonl'):
         rows = [row for path in sorted(work.glob(f"{entry['key']}.a*.journal.jsonl")) for row in read_jsonl(path)]
         done = [row for row in rows if row.get('event') == 'finish']
-        if done and done[-1].get('status') != 'incomplete':
+        if done and is_terminal_finish(done[-1]):
             finished.add(entry['key'])
             journal += [row for row in rows if row.get('event') in ('start', 'finish')]
     entries = [e for e in read_jsonl(run / 'queue.jsonl') if e['key'] in finished]

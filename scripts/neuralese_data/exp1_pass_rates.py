@@ -23,7 +23,7 @@ from natlang_neuralese.common.jsonio import read_jsonl  # noqa: E402
 from natlang_neuralese.rl import task_rollouts  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from exp1_collect import journals  # noqa: E402
+from exp1_collect import is_terminal_finish, journals as attempt_journals  # noqa: E402
 
 BATCH = 60
 
@@ -40,9 +40,9 @@ def refresh(runs, out):
         for entry in read_jsonl(run / 'queue.jsonl'):
             if f"{run.name}/{entry['key']}" in cache:
                 continue
-            rows = [row for path in journals(work, entry['key']) for row in read_jsonl(path)]
+            rows = [row for path in attempt_journals(work, entry['key']) for row in read_jsonl(path)]
             done = [row for row in rows if row.get('event') == 'finish']
-            if done and done[-1].get('status') != 'incomplete' and Path(entry['output']).is_file():
+            if done and is_terminal_finish(done[-1]) and (Path(entry['output']).is_file() or bool(done[-1].get('resource_limit_reason'))):
                 entries.append(entry)
                 activity = [row.get('completion_tokens') for row in rows if row.get('event') == 'activity'
                             and row.get('completion_tokens') is not None]

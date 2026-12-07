@@ -47,6 +47,11 @@ def journals(work, key):
     return sorted(work.glob(f'{key}.a*.journal.jsonl'), key=lambda path: int(path.name[len(key) + 2:].split('.', 1)[0]))
 
 
+def is_terminal_finish(row):
+    """True when a finish event is the episode's outcome (complete or a resource limit, not an infrastructure failure)."""
+    return bool(row) and (row.get('status') != 'incomplete' or bool(row.get('resource_limit_reason')))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, required=True)
@@ -94,10 +99,11 @@ def main():
     work.mkdir(exist_ok=True)
 
     def finished(key):
-        # An infrastructure failure (status 'incomplete': an actor OOM, a dropped connection) is retried from the
-        # episode's durable partial; every other finish (complete, a resource limit) is the episode's outcome.
+        # An infrastructure failure (status 'incomplete' with no resource_limit_reason: actor OOM, dropped connection)
+        # is retried from the episode's durable partial; every other finish (complete or a resource limit such as
+        # model_request_budget) is the episode's terminal outcome and must never be retried past its budget.
         done = [row for path in journals(work, key) for row in read_jsonl(path) if row.get('event') == 'finish']
-        return bool(done) and done[-1].get('status') != 'incomplete'
+        return bool(done) and is_terminal_finish(done[-1])
 
     todo = [e for e in entries if not finished(e['key'])] if not args.finalize_only else []
     lock, cursor = threading.Lock(), [0]
