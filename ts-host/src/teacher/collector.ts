@@ -1163,9 +1163,10 @@ export function nativeJobRunner(config: CollectorConfig): JobRunner {
             throwIfCollectionFatal();
             if (actionSignal?.aborted) throw interrupted(actionSignal);
             // Every admitted resend gets its own immutable ordinal/evidence row; it consumes budget only with
-            // NATLANG_BUDGET_EACH_RESEND=1.
-            const counted = (!resendIsSameRequest || retryIndex === 0) && (!decisionIsOneRequest ||
-              !(outsideBudget.has(request) || (request.decision_reasoning?.index ?? 0) > 0));
+            // NATLANG_BUDGET_EACH_RESEND=1. In-run training guidance policy calls (and their view operator turns)
+            // are exempt from the consumer's whole-case request budget.
+            const counted = (!resendIsSameRequest || retryIndex === 0) && !request.guidance_policy &&
+              (!decisionIsOneRequest || !(outsideBudget.has(request) || (request.decision_reasoning?.index ?? 0) > 0));
             if (maxModelRequests && counted && budgeted >= maxModelRequests) {
               throw requestBudgetExceeded();
             }

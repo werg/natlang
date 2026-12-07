@@ -4,6 +4,7 @@ args:
   consumer: GuidanceConsumer
   facts: GuidanceFact[]
 returns: string
+budget: { maxTurns: 3 }
 ---
 1. consumer is a call about to run, and facts are verified facts about its task. consumer reads your guidance as context before it starts; it computes its result itself.
 2. Say where consumer's result comes from: which of its inputs, files, functions or child calls hold the evidence, and what decides the result.

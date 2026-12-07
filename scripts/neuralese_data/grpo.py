@@ -1405,7 +1405,8 @@ class Collector:
         result = jolt.teacher_entries(
             entries, scored, cases=directory / 'packet.jsonl', config=self.work / 'sampling-config.json', out=directory,
             attempts=a.teacher_attempts, seed_base=a.seed_base + 100 * group, custody=self.custody,
-            selection=a.teacher_selection, writer='native', fact_kinds=jolt.teacher_fact_kinds(a.teacher_fact_kinds),
+            selection=a.teacher_selection, writer=getattr(a, 'teacher_writer', 'native'),
+            fact_kinds=jolt.teacher_fact_kinds(a.teacher_fact_kinds),
             plan_command=jolt.plan_command(a.actor) if a.teacher_plan == 'nl' else None, trajectories=self.trajectories,
             answers=getattr(a, 'guidance_answers', 'withhold'))
         teachers = result['entries']
@@ -1639,13 +1640,14 @@ def apply_concise_pass_bonus(episodes, bonus):
     spread (or ``model_calls`` is omitted), uses the axis with spread so both concise reasoning, fewer model rounds,
     and prompt-token savings from Neuralese/compaction earn positive tie-breaker credit. Applied ONLY when a group has
     >= 2 passing episodes AND >= 1 failing episode (never on all-pass groups or memetic anchor groups), so it can
-    never induce ``</think>`` collapse or reward-hack unused writes.
-    """
+    never induce ``</think>`` collapse or reward-hack unused writes. Scoped to non-teacher episodes so adding JOLT+
+    teachers never alters student rewards."""
     b = float(bonus or 0.0)
-    if b <= 0.0 or len(episodes) < 3 or any(e.get('anchor') is not None for e in episodes):
+    pool = [e for e in episodes if e.get('role') != 'teacher']
+    if b <= 0.0 or len(pool) < 3 or any(e.get('anchor') is not None for e in pool):
         return
-    passing = [e for e in episodes if float(e.get('quality', 0.0)) >= 1.0]
-    failing = [e for e in episodes if float(e.get('quality', 0.0)) < 1.0]
+    passing = [e for e in pool if float(e.get('quality', 0.0)) >= 1.0]
+    failing = [e for e in pool if float(e.get('quality', 0.0)) < 1.0]
     if len(passing) < 2 or not failing:
         return
     tokens = [int(e.get('total_tokens', e.get('sampled_tokens', 0))) for e in passing]
@@ -1676,16 +1678,17 @@ def apply_budget_exhaustion_penalty(episodes, penalty, stats=None):
 
     Applies ONLY when a group has >= 1 failing episode with ``outcome in ('budget_exhaustion', 'repetition')`` AND
     >= 1 episode that did NOT exhaust/loop, and skips memetic anchor groups so it never creates artificial spread on
-    all-exhausted groups or distorts memetic anchor comparisons.
-    """
+    all-exhausted groups or distorts memetic anchor comparisons. Scoped to non-teacher episodes so adding JOLT+
+    teachers never triggers penalties on an all-exhausted student group or alters student rewards."""
     p = float(penalty or 0.0)
-    if p <= 0.0 or len(episodes) < 2 or any(e.get('anchor') is not None for e in episodes):
+    pool = [e for e in episodes if e.get('role') != 'teacher']
+    if p <= 0.0 or len(pool) < 2 or any(e.get('anchor') is not None for e in pool):
         return 0
     exhausted = [
-        e for e in episodes
+        e for e in pool
         if float(e.get('quality', 0.0)) < 1.0 and e.get('outcome') in BUDGET_EXHAUSTION_OUTCOMES
     ]
-    if not exhausted or len(exhausted) == len(episodes):
+    if not exhausted or len(exhausted) == len(pool):
         return 0
     for ep in exhausted:
         ep['reward'] = float(ep['reward']) - p
@@ -1838,6 +1841,11 @@ def episode_advantages(episodes, stats=None):
     students = [e for e in episodes if e.get('role') != 'teacher']
     teachers = [e for e in episodes if e.get('role') == 'teacher']
     student, teacher = guided_advantages([e['reward'] for e in students], [e['reward'] for e in teachers])
+    if teacher is not None:
+        teacher = [val if (val > 0. and (float(e.get('quality', 0.0)) >= 1.0 or float(e.get('reward', 0.0)) > 0.0)) else 0.
+                   for val, e in zip(teacher, teachers)]
+        if not any(teacher):
+            teacher = None
     if stats is not None:
         stats['teacher_groups'] += 1
         stats['teacher_episodes'] += len(teachers)
@@ -6935,6 +6943,9 @@ def build_parser():
                         'train opts out')
     t.add_argument('--teacher-selection', choices=('crisp', 'nl'), default='crisp',
                    help='selectGuidanceFacts implementation (crisp: no extra model call)')
+    t.add_argument('--teacher-writer', choices=('native', 'off'), default='native',
+                   help='in-run guidance writer for teacher attempts: native (writeGuidance/writeHint as native state) '
+                        'or off (selected verified facts directly as text guidance, no writer calls)')
     t.add_argument('--teacher-plan', choices=('crisp', 'nl'), default='crisp',
                    help='attempts per group: crisp (--teacher-attempts each) or the NL planTeacherAttempts')
     t.add_argument('--hindsight-trajectories', help='hindsight index (rl/hindsight.py index): a teacher attempt of a task '

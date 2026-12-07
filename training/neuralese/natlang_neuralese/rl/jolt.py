@@ -678,9 +678,11 @@ def guided_advantages(students, teachers, eps=1e-6):
     """(student advantages or None, teacher advantages or None) of one group with teacher attempts.
 
     Students keep the plain GRPO advantage over the students alone (None without spread), so adding teachers never
-    changes a student update. A teacher attempt's advantage is its reward against the students' mean, on the scale of the
-    whole group's spread, and never negative: a guided success where the students failed is a demonstration, a guided
-    failure is no evidence about the unguided policy. None when no teacher advantage is non-zero."""
+    changes a student update. A teacher attempt's advantage is its reward against the students' mean (floored at 0.0
+    so a failed teacher with reward <= 0 never earns positive advantage merely for avoiding a negative student penalty
+    such as budget exhaustion), on the scale of the whole group's spread, and never negative: a guided success where
+    the students failed is a demonstration, a guided failure is no evidence about the unguided policy. None when no
+    teacher advantage is non-zero."""
     def spread(values):
         mean = sum(values) / len(values)
         return mean, math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
@@ -691,10 +693,10 @@ def guided_advantages(students, teachers, eps=1e-6):
             student = [(r - mean) / (std + eps) for r in students]
     teacher = None
     if teachers and students:
-        mean = sum(students) / len(students)
+        baseline = max(0., sum(students) / len(students))
         _, std = spread(list(students) + list(teachers))
         if std >= eps:
-            teacher = [max(0., (r - mean) / (std + eps)) for r in teachers]
+            teacher = [max(0., (r - baseline) / (std + eps)) if r > 0. else 0. for r in teachers]
             if not any(teacher):
                 teacher = None
     return student, teacher
@@ -743,9 +745,13 @@ def student_episode(rollout, stats=None):
 
 QUOTE_WORDS = 5
 _WORD = re.compile(r"[A-Za-z0-9_']+")
+# TypeScript type annotations in scope listings (`question: string = "..."` -> `question = "..."`) so literal
+# prompt/code tokens reformatted without type annotations are recognized as already visible.
+_TYPE_ANNOTATION = re.compile(r'(\b[A-Za-z_]\w*)[ \t]*:[ \t]*[A-Za-z_][\w<>\[\]| \t,{}?:]*?(?=[ \t]*=)')
 # Words a consumer's own reply uses to point at guidance it was given (grpo-v4-run1: "The user says: \"Guidance for this
-# call (training only)...", "The guidance mentions ..."); counted only when the call's visible prompt does not use them.
+# call (training only)...", "The guidance mentions ..."); counted only when the visible prompt does not use them.
 GUIDANCE_NAMES = re.compile(r'\b(guidance|training only|the hint|hint says|as hinted|the note says)\b', re.I)
+_WRITER_POLICIES = ('writeGuidance', 'writeHint')
 
 
 def _words(text):
@@ -757,29 +763,122 @@ def _grams(text, n=QUOTE_WORDS):
     return {tuple(words[i:i + n]) for i in range(len(words) - n + 1)}
 
 
+def _writer_turn_text(turn):
+    """Accepted guidance text returned by one writeGuidance/writeHint turn, or None."""
+    target = turn.get('target') or {}
+    calls = target.get('tool_calls') or []
+    for call in calls:
+        function = call.get('function') or {}
+        if function.get('name') != 'return_result':
+            continue
+        try:
+            args = json.loads(function.get('arguments') or '{}')
+        except (ValueError, AttributeError):
+            continue
+        if not isinstance(args, dict) or args.get('status', 'success') != 'success':
+            continue
+        value = args.get('value')
+        if value is not None:
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    if not calls and (target.get('content') or '').strip():
+        return target['content']
+    return None
+
+
+def _has_hint_rejection(turn):
+    """Whether a writer turn's prompt carries a hint-rejected tool error from an earlier rejected draft."""
+    for message in turn.get('messages') or ():
+        if message.get('role') != 'tool':
+            continue
+        content = message.get('content')
+        if isinstance(content, list):
+            content = ' '.join(part.get('text', '') if isinstance(part, dict) else str(part) for part in content)
+        if isinstance(content, str) and 'hint-rejected' in content:
+            return True
+    return False
+
+
+def _accepted_writer_turns(rollout, consumers, writer_turns):
+    """Subset of ``writer_turns`` whose guidance was actually accepted and delivered to a consumer."""
+    if not writer_turns:
+        return []
+    receipts = [(t.get('sampling') or {}).get('privileged') for t in consumers
+                if isinstance((t.get('sampling') or {}).get('privileged'), dict)]
+    imported_nodes = {(r.get('state') or {}).get('source_occurrence') for r in receipts
+                      if r.get('mode') == 'import' and isinstance(r.get('state'), dict)
+                      and (r.get('state') or {}).get('source_occurrence')}
+    imported_blocks = {(r.get('state') or {}).get('id') for r in receipts
+                       if r.get('mode') == 'import' and isinstance(r.get('state'), dict)
+                       and (r.get('state') or {}).get('id')}
+    accepted_graph_turns = set()
+    if imported_nodes or imported_blocks:
+        for event in rollout.get('execution_graph') or ():
+            if (isinstance(event, dict) and event.get('kind') == 'block_write' and event.get('turn')
+                    and (event.get('node') in imported_nodes or event.get('block') in imported_blocks)):
+                accepted_graph_turns.add(event['turn'])
+    if accepted_graph_turns:
+        by_graph_turn = [t for t in writer_turns if t.get('graph_turn') in accepted_graph_turns]
+        if by_graph_turn:
+            return by_graph_turn
+        accepted_calls = {name.rsplit('#turn', 1)[0] for name in accepted_graph_turns if '#turn' in name}
+        if accepted_calls:
+            # Keep only the final turn of each accepted writer invocation (earlier turns were rejected drafts).
+            final_by_call = {}
+            for idx, turn in enumerate(writer_turns):
+                cid = turn.get('invocation_id')
+                if cid in accepted_calls:
+                    final_by_call[cid] = idx
+            if final_by_call:
+                return [writer_turns[idx] for idx in sorted(final_by_call.values())]
+    if receipts and not any(r.get('mode') == 'import' for r in receipts):
+        # Every consumer fell back to text (or write-only/text-twin); no writer text was imported.
+        return []
+    # No execution_graph provenance: keep only the final turn of each writer invocation, and drop
+    # unlabelled writer turns superseded by a following turn carrying hint-rejected feedback.
+    last_by_call = {}
+    for idx, turn in enumerate(writer_turns):
+        cid = turn.get('invocation_id')
+        if cid is not None:
+            last_by_call[cid] = idx
+    kept = []
+    for idx, turn in enumerate(writer_turns):
+        cid = turn.get('invocation_id')
+        if cid is not None:
+            if last_by_call[cid] == idx:
+                kept.append(turn)
+        else:
+            if idx + 1 < len(writer_turns) and writer_turns[idx + 1].get('invocation_id') is None and _has_hint_rejection(writer_turns[idx + 1]):
+                continue
+            kept.append(turn)
+    return kept
+
+
 def guidance_texts(rollout, decode=None):
-    """The guidance a teacher attempt was given: each writer call's returned text (``guidance_policy`` turns:
-    writeGuidance/writeHint ``return_result`` values or a plain reply) and, with ``decode`` (token ids -> text), the
-    privileged prompt segments as sampled (a text-fallback turn carries the selected facts there)."""
-    texts = []
-    for turn in rollout.get('turns') or ():
+    """The guidance a teacher attempt was actually given: each accepted writer call's delivered text (excluding
+    rejected drafts, ``selectGuidanceFacts`` turns, and ``#operator-`` turns) and, with ``decode`` (token ids -> text),
+    the privileged prompt segments of text-fallback consumer turns."""
+    turns = rollout.get('turns') or ()
+    consumers, writer_turns = [], []
+    for turn in turns:
         sampling = turn.get('sampling') or {}
-        target = turn.get('target') or {}
-        if sampling.get('guidance_policy'):
-            calls = target.get('tool_calls') or []
-            for call in calls:
-                function = call.get('function') or {}
-                if function.get('name') != 'return_result':
-                    continue
-                try:
-                    value = json.loads(function.get('arguments') or '{}').get('value')
-                except (ValueError, AttributeError):
-                    value = None
-                if value is not None:
-                    texts.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
-            if not calls and (target.get('content') or '').strip():
-                texts.append(target['content'])
-        elif decode is not None:
+        policy = sampling.get('guidance_policy')
+        if policy:
+            fn = policy.get('function') if isinstance(policy, dict) else None
+            if fn in (None, *_WRITER_POLICIES) and '#operator-' not in str(turn.get('invocation_id') or ''):
+                writer_turns.append(turn)
+        else:
+            consumers.append(turn)
+    texts = []
+    for turn in _accepted_writer_turns(rollout, consumers, writer_turns):
+        text = _writer_turn_text(turn)
+        if text is not None:
+            texts.append(text)
+    if decode is not None:
+        for turn in consumers:
+            sampling = turn.get('sampling') or {}
+            receipt = sampling.get('privileged')
+            if isinstance(receipt, dict) and receipt.get('mode') not in (None, 'text'):
+                continue
             ids = [i for segment in sampling.get('prompt') or () if segment.get('privileged')
                    for i in segment.get('token_ids') or ()]
             if ids:
@@ -799,16 +898,25 @@ def _visible(turn):
     return '\n'.join(parts)
 
 
+def _visible_grams(text):
+    grams = _grams(text)
+    stripped = _TYPE_ANNOTATION.sub(r'\1', text)
+    if stripped != text:
+        grams |= _grams(stripped)
+    return grams
+
+
 def guidance_leak(rollout, *, answers=(), decode=None):
     """Why a guided attempt must not train in student form, or [] when it may. With the guidance removed, a reply that
     refers to it reads as text the call never saw, and an answer the guide handed over reads as a result with no
     derivation (grpo-v4-run1: 4 of 11 guided successes quoted their guidance, 2 named it, 6 had the answer in it).
 
-    - ``quoted``: a consumer call's reasoning or text holds a ``QUOTE_WORDS``-word sequence of the guidance that its
-      visible prompt does not hold (tool-call code following a procedure is the point of a hint and is not counted);
-    - ``named``: its reasoning or text names guidance (``GUIDANCE_NAMES``) where its visible prompt does not;
-    - ``answer``: the guidance carries one of ``answers`` (``privileged_context.answer_leaves``) that the call's
-      visible prompt does not show.
+    - ``quoted``: a consumer call's reasoning or text holds a ``QUOTE_WORDS``-word sequence of the delivered guidance
+      that the episode's visible non-guidance prompts/tools/code do not hold (tool-call code following a procedure is
+      the point of a hint and is not counted);
+    - ``named``: its reasoning or text names guidance (``GUIDANCE_NAMES``) where the episode's visible prompts do not;
+    - ``answer``: the delivered guidance carries one of ``answers`` (``privileged_context.answer_leaves``) that the
+      opening visible prompt does not show.
     ``decode`` reads text-fallback guidance from the privileged prompt tokens."""
     from .privileged_context import carries
     guidance = guidance_texts(rollout, decode)
@@ -817,16 +925,19 @@ def guidance_leak(rollout, *, answers=(), decode=None):
     guide_grams = set().union(*(_grams(text) for text in guidance))
     reasons = []
     consumers = [turn for turn in rollout.get('turns') or () if not (turn.get('sampling') or {}).get('guidance_policy')]
+    visible_texts = [_visible(turn) for turn in consumers]
+    episode_visible = '\n'.join(visible_texts)
+    episode_visible_grams = set().union(*(_visible_grams(text) for text in visible_texts)) if visible_texts else set()
+    episode_has_name = bool(GUIDANCE_NAMES.search(episode_visible))
     for turn in consumers:
         target = turn.get('target') or {}
         own = '\n'.join(text for text in (target.get('reasoning_content'), target.get('content')) if text)
-        visible = _visible(turn)
-        if 'quoted' not in reasons and (_grams(own) & guide_grams) - _grams(visible):
+        if 'quoted' not in reasons and (_grams(own) & guide_grams) - episode_visible_grams:
             reasons.append('quoted')
-        if 'named' not in reasons and GUIDANCE_NAMES.search(own) and not GUIDANCE_NAMES.search(visible):
+        if 'named' not in reasons and GUIDANCE_NAMES.search(own) and not episode_has_name:
             reasons.append('named')
     if answers:
-        shown = '\n'.join(_visible(turn) for turn in consumers[:1])
+        shown = '\n'.join(visible_texts[:1])
         hidden = [leaf for leaf in answers if not carries(shown, [leaf])]
         if any(carries(text, hidden) for text in guidance):
             reasons.append('answer')
