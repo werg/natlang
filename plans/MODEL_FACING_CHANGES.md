@@ -3,6 +3,37 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-07 — compaction purpose arguments, context-scaled page threshold, `read_page` ID listing, and JSON-logged local deduplication
+
+Forensic audit of Pop's scope-compression A/B uncovered three concrete runtime defects in what the model and its
+compaction operators see; all three are fixed directly on first principles:
+
+- **Concise call arguments in `operatorPurpose`** (`ts-host/src/native/operator-frames.ts`, `ts-host/src/native/agent.ts`).
+  `NativeToolAgent.purpose()` previously passed only `session.lam.body`, leaving `compact-value` and `compact-params`
+  blind to the actual `question`, `options`, `query`, or `target_symbol` whenever the function body was a reusable
+  template (40.9% of operator calls; 100% of `LongBench-v2` and `OOLONG`). `operatorPurpose(body, args)` now appends
+  concise, bounded, plain JSON-serializable trusted arguments (capped at 1,000 characters total; skipping huge values,
+  the argument currently being compacted by `compact-params`, untrusted arguments, `NeuraleseRef`, `FileHandle`,
+  `FolderHandle`, `Folder`, `Live`, `Adapter`, `Image`, and non-plain objects) after the trimmed body.
+- **No premature 8,000-char clamp on `pageChars()`** (`ts-host/src/native/agent.ts`, `ts-host/src/native/operator-frames.ts`).
+  Learned compaction previously clamped `compactionPageChars(contextTokens, OPERATOR_COMPACT_CHARS)` to 8,000 chars even
+  at 131k context (`shownCharsFor(131072) = 57,344`), cutting 80.3% of tool outputs that fit cleanly in context (6.4×
+  more cutoffs, +21% completion tokens, and pass rate drop in the A/B). Default learned compaction now uses
+  `shownCharsFor(contextTokens)` directly so `compact-value` triggers when the call's context page actually cuts an
+  output; explicit `compactionChars` or `NATLANG_NEURALESE_COMPACTION_CHARS` still overrides the page cap when requested.
+  `operator-site.ts` retains `OPERATOR_COMPACT_CHARS` as its default for offline SFT operator-row construction.
+- **`read_page` unknown-ID teaching error & JSON-logged `Stored local` deduplication** (`ts-host/src/native/pages.ts`,
+  `ts-host/src/native/runtime.ts`). When cut-off outputs exist and the model passes a non-existent page ID (such as a
+  filename instead of `"amber"`), `PageStore.read()` now lists the active cut-off output IDs and their page counts in
+  one clear sentence (empty-store wording stays unchanged). In `NativeSession`, `Stored local` deduplication now also
+  recognizes plain JSON objects and arrays already printed in `shownLogs` via `console.log(JSON.stringify(x))`,
+  `console.log(JSON.stringify(x, null, 2))`, or `console.log(x)` and shows `(printed above)` instead of the noisy
+  `{ <<fields: ...; values not shown>> }` stub.
+- **Verification & docs.** Covered in `ts-host/test/native-operator-compaction.test.mjs`,
+  `ts-host/test/interpreter.test.mjs`, `ts-host/test/semantic-fp-review-fixes.test.mjs`, and
+  `tests/neuralese/test_learned_operators.py`; integration reference updated in
+  `skills/natlang-integration/references/native-state.md`.
+
 ### 2026-12-06 — `compact-params` learned compaction covers cut-off captured and local `let` variables
 
 - **What changed.** `NativeToolAgent.views()` and `scopeReading()` (`ts-host/src/native/agent.ts`) previously ran the

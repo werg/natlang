@@ -1566,6 +1566,17 @@ test('read_page on a name in scope says to use it in eval', () => {
   assert.match(session.apply('read_page', { id: 'amber', page: 1 }).text, /No tool output was cut off in this call; use eval to inspect the value in scope/);
 });
 
+test('read_page on an unknown ID lists available cut-off output IDs and page counts', async () => {
+  const { session } = open({ type: '() => number', instructions: 'Read outputs.' });
+  await session.applyAsync('eval', { code: `console.log(${JSON.stringify('a'.repeat(4500))});` });
+  await session.applyAsync('eval', { code: `console.log(${JSON.stringify('b'.repeat(2500))});` });
+  const bad = session.apply('read_page', { id: 'connection.py', page: 2 });
+  assert.equal(bad.kind, 'error');
+  assert.match(bad.text, /No cut-off output is named "connection\.py"\./);
+  assert.match(bad.text, /Available cut-off outputs: "amber" \(3 pages\), "birch" \(2 pages\)\./);
+  assert.match(bad.text, /Pass one of those IDs to read_page\(id, page\)\./);
+});
+
 test('code written into a reply is answered with a note that it did not run', async () => {
   const requests = [];
   const replies = [{ text: 'The answer:\n```ts\nreturn 6 * 7;\n```' }, { calls: [['return_result', { status: 'success', value: 42 }]] }];
@@ -1726,7 +1737,7 @@ test('cyclic and deeply nested diagnostic values render finitely with an explici
   const cyclic = []; cyclic.push(cyclic);
   const cyclicText = renderValue(cyclic, { holder: 'cycle' });
   assert.ok(cyclicText.length < 2000);
-  assert.match(cyclicText, /inspection limit reached/);
+  assert.match(cyclicText, /contains a cycle/);
   const deep = []; let cursor = deep;
   for (let i = 0; i < 10000; i++) { const child = []; cursor.push(child); cursor = child; }
   const deepText = renderValue(deep, { holder: 'deep' });

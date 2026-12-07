@@ -38,11 +38,23 @@ export class PageStore {
   }
 
   has(id: string): boolean { return this.pages.has(id); }
+
+  /** One-sentence summary of stored cut-off output IDs and their page counts (bounded for long calls). */
+  availableSummary(maxItems = 16): string {
+    if (this.pages.size === 0) return 'No cut-off outputs are stored in this call.';
+    const entries = [...this.pages.entries()];
+    const shown = entries.length > maxItems ? entries.slice(-maxItems) : entries;
+    const list = shown.map(([key, pages]) => `${JSON.stringify(key)} (${pages.length} ${pages.length === 1 ? 'page' : 'pages'})`).join(', ');
+    const prefix = entries.length > maxItems ? `Most recent ${shown.length} of ${entries.length} cut-off outputs` : 'Available cut-off outputs';
+    return `${prefix}: ${list}.`;
+  }
+
   read(id: string, page: number): string {
     const pages = this.pages.get(id);
     if (!pages && this.pages.size === 0)
       throw new Error('No tool output was cut off in this call; use eval to inspect the value in scope.');
-    if (!pages) throw new Error(`no cut-off output is named ${JSON.stringify(id)}; use an ID from a cut-off message`);
+    if (!pages)
+      throw new Error(`No cut-off output is named ${JSON.stringify(id)}. ${this.availableSummary()} Pass one of those IDs to read_page(id, page).`);
     if (!Number.isInteger(page) || page < 1 || page > pages.length)
       throw new Error(`${id} has pages 1 to ${pages.length}`);
     return pages[page - 1]! + '\n' + (page < pages.length ?

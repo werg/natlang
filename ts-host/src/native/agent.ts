@@ -44,7 +44,7 @@ async function pinNativeProgramGuidance(store: NeuraleseStore, id: string): Prom
 import { listingViewInstructions, viewNote } from './prompt.js';
 import { pluggable, pluggableMode, type PluggableSetting } from '../runtime/pluggable.js';
 import { modelFacing, promptRevision } from '../runtime/model-facing.js';
-import { argumentInstructions, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
+import { argumentInstructions, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
 import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
@@ -858,8 +858,9 @@ export class NativeToolAgent {
        */
       compaction?: PluggableSetting;
       /**
-       * With `compaction` resolving to `nl` (or `shadow`), values longer than this many characters are cut and compacted
-       * whatever the context budget (default OPERATOR_COMPACT_CHARS, 8,000; env NATLANG_NEURALESE_COMPACTION_CHARS).
+       * Optional character cap for learned compaction (`compaction` resolving to `nl` or `shadow`; env
+       * `NATLANG_NEURALESE_COMPACTION_CHARS`). When unset, learned compaction uses `shownCharsFor(contextTokens)` so
+       * values that fit in the call's context page are not prematurely cut.
        */
       compactionChars?: number;
       /** Program guidance states: `call` (default) primes them at their real position, `text` writes them from text alone. */
@@ -925,15 +926,18 @@ export class NativeToolAgent {
     return ref;
   }
 
-  /** The characters a message shows of one output: the budget's page, capped at the compaction threshold when learned
-   * compaction can run (operator-frames.ts `compactionPageChars`). */
+  /** The characters a message shows of one output: the budget's page (`shownCharsFor`), optionally capped by an
+   * explicit `compactionChars` option or `NATLANG_NEURALESE_COMPACTION_CHARS` env override when learned compaction can
+   * run (operator-frames.ts `compactionPageChars`). */
   private pageChars(budget: number | null | undefined): number {
     const learned = this.options.neuralese?.capture && supportsNeuralese(this.driver) &&
       pluggableMode(this.compactionSetting(), 'crisp') !== 'crisp';
     const rawEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_COMPACTION_CHARS;
     const parsedEnv = rawEnv !== undefined && rawEnv.trim() !== '' ? Number(rawEnv) : NaN;
-    const threshold = this.options.compactionChars ?? (Number.isFinite(parsedEnv) && parsedEnv > 0 ? parsedEnv : OPERATOR_COMPACT_CHARS);
-    return compactionPageChars(budget, learned ? threshold : undefined);
+    const explicit = this.options.compactionChars !== undefined && Number.isFinite(this.options.compactionChars) && this.options.compactionChars > 0
+      ? this.options.compactionChars
+      : Number.isFinite(parsedEnv) && parsedEnv > 0 ? parsedEnv : undefined;
+    return compactionPageChars(budget, learned ? explicit : undefined);
   }
 
   /** The `compaction` setting: the agent option, the runtime option, NATLANG_NEURALESE_COMPACTION, else `nl` under the
@@ -1057,9 +1061,19 @@ export class NativeToolAgent {
     return this.capturedRef(session, site.operator, request.invocation_id!, capture, request, response, undefined, turnNode);
   }
 
-  /** The call's instructions as an operator's purpose text (bounded). */
-  private purpose(session: NativeSession): string {
-    return operatorPurpose(typeof session.lam.body === 'string' ? session.lam.body : '');
+  /** The call's instructions and concise trusted call arguments as an operator's purpose text (bounded). */
+  private purpose(session: NativeSession, excludeArg?: string): string {
+    const body = typeof session.lam.body === 'string' ? session.lam.body : '';
+    const rawArgs = session.lam.args;
+    if (!rawArgs) return operatorPurpose(body);
+    const untrusted = session.runtime.untrusted;
+    const safeArgs: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(rawArgs)) {
+      if (name === excludeArg || value === undefined) continue;
+      if (untrusted?.findUntrustedSource(value) !== undefined) continue;
+      safeArgs[name] = value;
+    }
+    return operatorPurpose(body, safeArgs, excludeArg ? { exclude: excludeArg } : undefined);
   }
 
   private async views(session: NativeSession, sealed?: SealedValues): Promise<Record<string, NeuraleseRef>> {
@@ -1122,7 +1136,7 @@ export class NativeToolAgent {
         const text = source(item.kind, item.name, item.value);
         if (text === undefined) continue;
         const ref = await this.compactRef(session, { operator: 'compact-params', value: text,
-          instructions: argumentInstructions(item.name, item.type, this.purpose(session)) });
+          instructions: argumentInstructions(item.name, item.type, this.purpose(session, item.kind === 'arg' ? item.name : undefined)) });
         if (ref) {
           propagateUntrusted(ref.$neuralese.id, item.value);
           out[item.viewKey] = ref;

@@ -9,7 +9,10 @@
  */
 import { VIEW_PROMPT } from '../builtin/index.js';
 import { shownCharsFor } from './cutoff.js';
-import { neuraleseRefSentinel, type NeuraleseRef } from './neuralese.js';
+import { hasImageSentinel, isImageValue } from './image.js';
+import { hasNeuraleseSentinel, isNativeAdapterRef, isNativeTensorRef, isNeuraleseRef, neuraleseRefSentinel, type NeuraleseRef } from './neuralese.js';
+import { FileHandle, Folder, FolderHandle } from './scoped-fs.js';
+import { isLive } from './values.js';
 
 export type ValueOperator = 'compact-value' | 'compact-params' | 'extract';
 export type CompactSite = { operator: ValueOperator; instructions: string; value: string; note?: string };
@@ -90,18 +93,19 @@ export const OPERATOR_SPAN_CAPS: Record<CompactSite['operator'] | 'compact-histo
   'compact-value': 512, 'compact-params': 384, 'compact-history': 1024, 'extract': 256 };
 
 /**
- * With learned compaction selected, a tool output or argument longer than this many characters (~2k tokens) is cut and
- * compacted, whatever the call's context budget: learned compaction keeps large values out of the context, so it does
- * not wait until a value would overflow the budget's page (OPERATORS_RESTORE_20261117.md §10). The agent option
- * `compactionChars` and env NATLANG_NEURALESE_COMPACTION_CHARS set it.
+ * Explicit compact-row character threshold (~2k tokens) used when constructing offline operator training rows
+ * (`operator-site.ts`) or when explicitly passed via `compactionChars` / `NATLANG_NEURALESE_COMPACTION_CHARS`.
+ * Live runtime calls use `shownCharsFor(contextTokens)` by default so values that fit in the call's context page are
+ * not prematurely chopped.
  */
 export const OPERATOR_COMPACT_CHARS = 8000;
 
-/** The characters a message shows of one output: the budget's page (`shownCharsFor`), and with learned compaction
- * selected at most `compactionChars`. */
+/** The characters a message shows of one output: the budget's page (`shownCharsFor`), optionally lowered to an
+ * explicit positive `compactionChars` cap when configured. */
 export function compactionPageChars(contextTokens: number | null | undefined, compactionChars?: number): number {
   const page = shownCharsFor(contextTokens);
-  return compactionChars === undefined ? page : Math.min(page, compactionChars);
+  if (compactionChars === undefined || !Number.isFinite(compactionChars) || compactionChars <= 0) return page;
+  return Math.min(page, compactionChars);
 }
 
 /** Values shorter than this keep the text cut only: a structural cut of a small value does not spend an operator call
@@ -145,9 +149,80 @@ export function argumentInstructions(name: string, type: string, purpose: string
   return `The call that receives this argument as ${name} (${type}) answers: ${purpose}`;
 }
 
-/** A call's instructions as an operator's purpose text (bounded). */
-export function operatorPurpose(body: string): string {
-  const text = body.replace(/\n+$/, '');
-  return text.length > 2000 ? text.slice(0, 2000) : text;
+const PURPOSE_BODY_MAX_CHARS = 2000;
+const PURPOSE_ARGS_MAX_CHARS = 1000;
+
+/** Bounded plain-data check for concise call arguments included in an operator's purpose text. */
+function isConcisePurposeValue(value: unknown, limit: number, maxDepth = 6): boolean {
+  let left = limit;
+  const seen = new Set<object>();
+  const visit = (item: unknown, depth: number): boolean => {
+    if (item === null || typeof item === 'boolean') { left -= String(item).length; return left >= 0; }
+    if (typeof item === 'number') { if (!Number.isFinite(item)) return false; left -= String(item).length; return left >= 0; }
+    if (typeof item === 'string') {
+      if (item.length > left || hasNeuraleseSentinel(item) || hasImageSentinel(item)) return false;
+      left -= JSON.stringify(item).length;
+      return left >= 0;
+    }
+    if (typeof item !== 'object' || depth > maxDepth) return false;
+    if (item instanceof FileHandle || item instanceof FolderHandle || item instanceof Folder ||
+        isNeuraleseRef(item) || isNativeAdapterRef(item) || isNativeTensorRef(item) ||
+        isImageValue(item) || isLive(item)) return false;
+    if (seen.has(item)) return false;
+    seen.add(item);
+    try {
+      if (Array.isArray(item)) {
+        left -= 2;
+        for (let i = 0; i < item.length; i++) {
+          if (i > 0) left -= 1;
+          if (left < 0 || !visit(item[i], depth + 1)) return false;
+        }
+        return left >= 0;
+      }
+      const proto = Object.getPrototypeOf(item);
+      if (Object.prototype.toString.call(item) !== '[object Object]' || (proto !== null && Object.getPrototypeOf(proto) !== null))
+        return false;
+      if (Object.hasOwn(item, 'toJSON') && typeof (item as Record<string, unknown>).toJSON === 'function') return false;
+      left -= 2;
+      let first = true;
+      for (const key of Object.keys(item)) {
+        const entry = (item as Record<string, unknown>)[key];
+        if (entry === undefined) continue;
+        if (!first) left -= 1;
+        first = false;
+        left -= JSON.stringify(key).length + 1;
+        if (left < 0 || !visit(entry, depth + 1)) return false;
+      }
+      return left >= 0;
+    } finally { seen.delete(item); }
+  };
+  return visit(value, 0);
+}
+
+/** A call's instructions and concise call arguments as an operator's purpose text (bounded). */
+export function operatorPurpose(body: string, args?: Readonly<Record<string, unknown>>, options?: { exclude?: string }): string {
+  const raw = body.replace(/\n+$/, '');
+  const text = raw.length > PURPOSE_BODY_MAX_CHARS ? raw.slice(0, PURPOSE_BODY_MAX_CHARS) : raw;
+  if (!args) return text;
+  const header = 'Arguments:\n';
+  let remaining = PURPOSE_ARGS_MAX_CHARS - header.length;
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(args)) {
+    if (value === undefined || name === options?.exclude) continue;
+    const prefix = `${name}: `;
+    const lineOverhead = prefix.length + (lines.length > 0 ? 1 : 0);
+    if (lineOverhead >= remaining) continue;
+    const valueLimit = remaining - lineOverhead;
+    if (!isConcisePurposeValue(value, valueLimit)) continue;
+    let serialized: string | undefined;
+    try { serialized = JSON.stringify(value); } catch { continue; }
+    if (serialized === undefined || serialized.length > valueLimit) continue;
+    lines.push(prefix + serialized);
+    remaining -= lineOverhead + serialized.length;
+    if (remaining <= 4) break;
+  }
+  if (!lines.length) return text;
+  const argBlock = header + lines.join('\n');
+  return text ? `${text}\n${argBlock}` : argBlock;
 }
 

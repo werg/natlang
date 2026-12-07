@@ -62,6 +62,36 @@ test('1.1: no <<cut off>> footer on Stored local when console.log already printe
   assert.match(toolOutputs[1], /Stored local hidden = .*<<cut off/);
 });
 
+test('1.1b: Stored local deduplicates JSON-logged objects and arrays without hiding unlogged or truncated values', async () => {
+  const bigObj = { title: 'Spec ' + 'x'.repeat(120), author: 'Alice ' + 'y'.repeat(120), body: 'z'.repeat(180) };
+  const bigArr = Array.from({ length: 12 }, (_, i) => ({ id: i, label: 'item-' + 'w'.repeat(30) + i }));
+  const hugeObj = { title: 'Huge', author: 'Bob', body: 'q'.repeat(12000) };
+  const toolOutputs = [];
+  let turn = 0;
+  const model = async req => {
+    if (turn > 0) toolOutputs.push(String(req.messages.at(-1)?.content ?? ''));
+    turn++;
+    if (turn === 1) return { calls: [['eval', { code: `const doc1 = ${JSON.stringify(bigObj)}; console.log(JSON.stringify(doc1));` }]] };
+    if (turn === 2) return { calls: [['eval', { code: `const doc2 = ${JSON.stringify(bigObj)}; console.log(JSON.stringify(doc2, null, 2));` }]] };
+    if (turn === 3) return { calls: [['eval', { code: `const items = ${JSON.stringify(bigArr)}; console.log(items);` }]] };
+    if (turn === 4) return { calls: [['eval', { code: `const unlogged = ${JSON.stringify(bigObj)};` }]] };
+    if (turn === 5) return { calls: [['eval', { code: `const cut = ${JSON.stringify(hugeObj)}; console.log(JSON.stringify(cut));` }]] };
+    if (turn === 6) return { calls: [['eval', { code: `const m = new Map([["a", "${'k'.repeat(400)}"]]); console.log("{}");` }]] };
+    return { calls: [['return_result', { status: 'success', value: 'done' }]] };
+  };
+  const fn = loadVirtualNatlang({ 'f.nl': '---\nargs: {}\nreturns: string\n---\nWork.\n' }, 'f.nl');
+  assert.equal(await createNatlangRuntime({ model, seed: { mode: 'backend' }, calls: false }).run(() => fn()), 'done');
+  assert.match(toolOutputs[0], /Stored local doc1 = \(printed above\)\./);
+  assert.doesNotMatch(toolOutputs[0], /<<fields:/);
+  assert.match(toolOutputs[1], /Stored local doc2 = \(printed above\)\./);
+  assert.doesNotMatch(toolOutputs[1], /<<fields:/);
+  assert.match(toolOutputs[2], /Stored local items = \(printed above\)\./);
+  assert.doesNotMatch(toolOutputs[2], /<<cut off/);
+  assert.match(toolOutputs[3], /Stored local unlogged = \{ <<fields: title, author, body; values not shown/);
+  assert.match(toolOutputs[4], /Stored local cut = \{ <<fields: title, author, body; values not shown/);
+  assert.doesNotMatch(toolOutputs[5], /Stored local m = \(printed above\)/);
+});
+
 test('1.2: rejected service write is NOT reported as Already performed before the failure', async () => {
   const toolOutputs = [];
   let turn = 0;

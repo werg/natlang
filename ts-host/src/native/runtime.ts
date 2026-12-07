@@ -224,8 +224,8 @@ type Ref = { path: string; type?: Type; env: TypeEnv; deny?: string;
   get(): Value; set(value: Value): void; del(): void };
 
 /** A one-line summary of a value for status lines; `holder` names where all of it is (see renderValue). */
-const oneLine = (value: unknown, holder?: string, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry, images?: ImageRegistry) =>
-  renderValue(value, { holder, budget: 80, liveIdentity, untrusted, images });
+const oneLine = (value: unknown, holder?: string, liveIdentity?: (value: object) => number, untrusted?: UntrustedRegistry, images?: ImageRegistry, onIncomplete?: () => void) =>
+  renderValue(value, { holder, budget: 80, liveIdentity, untrusted, images, onIncomplete });
 function diagnosticValue(value: Value, holder?: string, liveIdentity?: (value: object) => number): unknown {
   if (portableSizeAtMost(value, TRANSCRIPT_VALUE_CHARS) && !containsLive(value)) return dump(value);
   return { $diagnostic_preview: oneLine(value, holder, liveIdentity), complete: false, holder };
@@ -1505,6 +1505,78 @@ function portableSizeAtMost(value: unknown, limit: number, maxNodes = 4096): boo
     } finally { ancestors.delete(item); }
   };
   return visit(value, 0);
+}
+
+/** Bounded check that `value` is lossless plain JSON data whose compact JSON length can fit within `maxChars`. */
+function isPlainJsonWithin(value: unknown, maxChars: number, maxNodes = 4096, maxDepth = 32): boolean {
+  let remaining = maxChars, nodes = 0;
+  const ancestors = new Set<object>();
+  const visit = (item: unknown, depth: number): boolean => {
+    if (++nodes > maxNodes || depth > maxDepth) return false;
+    if (item === null || typeof item === 'boolean') { remaining -= String(item).length; return remaining >= 0; }
+    if (typeof item === 'number') { if (!Number.isFinite(item)) return false; remaining -= String(item).length; return remaining >= 0; }
+    if (typeof item === 'string') { remaining -= item.length + 2; return remaining >= 0; }
+    if (typeof item !== 'object') return false;
+    if (isNeuraleseRef(item) || isImageValue(item) || isLive(item) || isHandle(item)) return false;
+    if (ancestors.has(item)) return false;
+    ancestors.add(item);
+    try {
+      if (Array.isArray(item)) {
+        remaining -= 2;
+        if (remaining < 0) return false;
+        for (let i = 0; i < item.length; i++) {
+          if (i > 0) remaining -= 1;
+          if (remaining < 0 || !visit(item[i], depth + 1)) return false;
+        }
+        return true;
+      }
+      const proto = Object.getPrototypeOf(item);
+      if (Object.prototype.toString.call(item) !== '[object Object]' || (proto !== null && Object.getPrototypeOf(proto) !== null))
+        return false;
+      if (Object.hasOwn(item, 'toJSON') && typeof (item as Record<string, unknown>).toJSON === 'function') return false;
+      remaining -= 2;
+      if (remaining < 0) return false;
+      const keys = Object.keys(item);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        const entry = (item as Record<string, unknown>)[key];
+        if (entry === undefined) return false;
+        if (i > 0) remaining -= 1;
+        remaining -= key.length + 3;
+        if (remaining < 0 || !visit(entry, depth + 1)) return false;
+      }
+      return true;
+    } finally { ancestors.delete(item); }
+  };
+  return visit(value, 0);
+}
+
+/** Deduplicate a shortened `Stored local` preview when the full value was already printed in `shownLogs`. */
+function printedInLogs(value: unknown, shownLogs: string): string | undefined {
+  if (!shownLogs) return undefined;
+  if (typeof value === 'string') {
+    if (shownLogs.includes(value)) return `(full string printed above, ${value.length} chars)`;
+    if (value.length <= shownLogs.length) {
+      const quoted = JSON.stringify(value);
+      if (quoted.length <= shownLogs.length && shownLogs.includes(quoted))
+        return `(full string printed above, ${value.length} chars)`;
+    }
+    return undefined;
+  }
+  if (value === null || typeof value !== 'object' || isNeuraleseRef(value) || isImageValue(value) ||
+      isLive(value) || isHandle(value) || containsLive(value)) return undefined;
+  if (!isPlainJsonWithin(value, Math.min(shownLogs.length, TRANSCRIPT_VALUE_CHARS))) return undefined;
+  try {
+    const compact = JSON.stringify(value);
+    if (compact !== undefined && compact.length <= shownLogs.length && shownLogs.includes(compact))
+      return '(printed above)';
+    if (compact !== undefined && compact.length <= shownLogs.length && shownLogs.includes('\n')) {
+      const pretty = JSON.stringify(value, null, 2);
+      if (pretty !== undefined && pretty.length <= shownLogs.length && shownLogs.includes(pretty))
+        return '(printed above)';
+    }
+  } catch { /* non-JSON or throwing getter */ }
+  return undefined;
 }
 
 /** Linear-time active-ancestor cycle and nesting check: allows repeated non-cyclic DAG references, rejects cycles and excessive depth. */
@@ -3337,10 +3409,9 @@ export class NativeSession {
       const shownLogs = evaluated.logs?.length ? this.show(evaluated.logs.join('\n')) : '';
       const logStatus = shownLogs ? `console:\n${shownLogs}\n` : '';
       const stored = changed.map(([name, , value]) => {
-        const preview = oneLine(value, name, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images);
-        const shown = typeof value === 'string' && preview.includes('<<cut off') && shownLogs && shownLogs.includes(value)
-          ? `(full string printed above, ${value.length} chars)`
-          : preview;
+        let incomplete = false;
+        const preview = oneLine(value, name, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images, () => { incomplete = true; });
+        const shown = (incomplete && shownLogs ? printedInLogs(value, shownLogs) : undefined) ?? preview;
         return `local ${name} = ${shown}` +
           // A Neuralese value is shown as its state; the words beside it say what it is and how to use it.
           (isNeuraleseRef(value) ? ` (${value.$neuralese.type}: pass it on as is, or write await read(${name}) for an ordinary copy)` : '');

@@ -23,9 +23,12 @@ export type OperatorSiteRequest = {
   tool?: string;
   /** compact-params: the argument's name and type text. */
   argument?: { name: string; type: string };
+  /** Optional call arguments included as concise parameters in `operatorPurpose`. */
+  args?: Readonly<Record<string, unknown>>;
   /** The call's context budget in prompt tokens (sizes the shown page; null or absent: the floor). */
   context_tokens?: number | null;
-  /** The learned-compaction threshold (default OPERATOR_COMPACT_CHARS, as under the variant `learned-compaction`). */
+  /** Explicit learned-compaction threshold for offline operator rows (default OPERATOR_COMPACT_CHARS; live runtime
+   * calls use `shownCharsFor(context_tokens)` unless `compactionChars` / `NATLANG_NEURALESE_COMPACTION_CHARS` is set). */
   compaction_chars?: number;
   /** compact-value: the result's index in the call's transcript (names where all of it is). */
   entry?: number;
@@ -40,7 +43,7 @@ const STATE_ID = 'nzs1_' + 'a'.repeat(52);
 /** One operator site as the runtime renders it. */
 export function operatorSite(request: OperatorSiteRequest) {
   const budget = compactionPageChars(request.context_tokens, request.compaction_chars ?? OPERATOR_COMPACT_CHARS);
-  const purpose = operatorPurpose(request.purpose);
+  const purpose = operatorPurpose(request.purpose, request.args);
   const ref = { $neuralese: { id: STATE_ID } } as unknown as NeuraleseRef;
   const sentinel = neuraleseRefSentinel(ref);
   const split = (block: string) => {
