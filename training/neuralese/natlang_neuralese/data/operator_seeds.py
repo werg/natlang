@@ -57,13 +57,38 @@ def answer_lines(text: str, answers, budget: int) -> str | None:
     return _clip('\n'.join(dict.fromkeys(hits)), budget) if hits else None
 
 
+_BOILERPLATE_URL = re.compile(
+    r'(?:apache\.org/licenses|opensource\.org|creativecommons\.org|gnu\.org/licenses|spdx\.org|w3\.org|googleapis\.com/auth)',
+    re.IGNORECASE,
+)
+_IMPORT_LINE = re.compile(r'^\s*(?:from\s+[\w.]+\s+import\b|import\s+[\w.]+|#include\b|using\s+[\w.]+;)')
+_INSTRUCTION_BOILERPLATE = re.compile(
+    r'(?:if the (?:article|passage|document|context) does not provide|unable to respond|cannot be answered from the)',
+    re.IGNORECASE,
+)
+
+
+def _is_boilerplate_sentence(piece: str, *, allow_imports: bool = False) -> bool:
+    s = piece.strip()
+    if not s:
+        return True
+    if _INSTRUCTION_BOILERPLATE.search(s):
+        return True
+    if not allow_imports and _IMPORT_LINE.match(s):
+        return True
+    return False
+
+
 def overlap_sentences(text: str, reference: str, budget: int, *, limit: int = 12) -> str | None:
     """The sentences with the largest lexical overlap with ``reference`` (question or target), in source order."""
     wanted = _words(reference)
     if not wanted:
         return None
+    allow_imports = 'import' in wanted or 'imports' in wanted
     scored = []
     for index, piece in enumerate(dict.fromkeys(sentences(text))):
+        if _is_boilerplate_sentence(piece, allow_imports=allow_imports):
+            continue
         overlap = len(_words(piece) & wanted)
         if overlap:
             scored.append((-overlap, index, piece))
@@ -75,7 +100,10 @@ def overlap_sentences(text: str, reference: str, budget: int, *, limit: int = 12
 
 def identifiers(text: str, budget: int, *, limit: int = 64) -> str | None:
     """The exact identifiers, paths, locations, numbers and names present, in first-seen order."""
-    seen = list(dict.fromkeys(match.group(0).strip('`') for match in _IDENT.finditer(text)))[:limit]
+    seen = [
+        tok for tok in dict.fromkeys(match.group(0).strip('`') for match in _IDENT.finditer(text))
+        if not _BOILERPLATE_URL.search(tok)
+    ][:limit]
     return _clip(', '.join(seen), budget) if seen else None
 
 
@@ -93,11 +121,24 @@ def outline(text: str, budget: int) -> str:
         kinds = {type(item).__name__ for item in value[:200]}
         keys = list(dict.fromkeys(key for item in value[:200] if isinstance(item, dict) for key in item))[:30]
         parts.append(f'JSON array of {len(value)} items ({", ".join(sorted(kinds))})' + (f' with keys: {", ".join(keys)}' if keys else ''))
-    heads = [line.strip() for line in lines if re.match(r'\s*(#{1,6}\s|def |class |function |export |interface |\[\w)', line)]
+    heads = [
+        line.strip() for line in lines
+        if re.match(r'\s*(#{1,6}\s|def |class |function |export |interface |\[\w)', line)
+        and not _BOILERPLATE_URL.search(line)
+        and not re.match(r'^\s*#\s*(?:copyright\b|licensed under\b|spdx-license|coding[:=]|!/)', line, re.IGNORECASE)
+    ]
     if heads:
         parts.append('Sections and definitions: ' + '; '.join(heads[:30]))
     half = max(80, (budget - sum(len(part) for part in parts)) // 2)
-    parts.append('Starts: ' + text[:half].strip())
+    body_start = 0
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith(('#', '//', '/*', '*')) or _BOILERPLATE_URL.search(stripped):
+            body_start += len(ln) + 1
+            continue
+        break
+    head_src = text[body_start:].strip() if body_start < len(text) else text.strip()
+    parts.append('Starts: ' + head_src[:half].strip())
     if len(text) > 2 * half:
         parts.append('Ends: ' + text[-half:].strip())
     return _clip('\n'.join(parts), budget)
@@ -116,7 +157,7 @@ def mechanical_seed(operator: str, source: dict, *, question: str = '', answers=
     if seed:
         return {'text': seed, 'provenance': 'mechanical:answer-lines'}
     reference = ' '.join(part for part in (question, target) if part)
-    seed = overlap_sentences(text, reference, budget) if operator in ('extract', 'compact-params') else None
+    seed = overlap_sentences(text, reference, budget) if operator in ('extract', 'compact-params', 'compact-value') else None
     if seed:
         return {'text': seed, 'provenance': 'mechanical:overlap-sentences'}
     if operator == 'compact-value':

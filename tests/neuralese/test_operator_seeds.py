@@ -40,3 +40,20 @@ def test_supplied_seeds_are_validated_and_preferred():
     assert seed_for('extract', record, {'text': DOC})['provenance'] == 'mechanical:answer-lines'
     with pytest.raises(ValueError):
         supplied_seed({'meta': {'operator_seed': {'text': 'x', 'provenance': 'summary-model'}}})
+
+
+def test_compact_value_prefers_question_overlap_and_skips_license_urls_and_imports():
+    code = (
+        '# Licensed under http://www.apache.org/licenses/LICENSE-2.0\n'
+        'from google.cloud import firestore\n'
+        'import grpc\n'
+        'def create_channel(target):\n'
+        '    return grpc.secure_channel(target, creds)\n'
+    )
+    q = mechanical_seed('compact-value', {'text': code}, question='where is create_channel defined')
+    assert q['provenance'] == 'mechanical:overlap-sentences'
+    assert 'def create_channel(target):' in q['text']
+    assert 'from google.cloud' not in q['text']
+    no_q = mechanical_seed('compact-value', {'text': code})
+    assert 'apache.org/licenses' not in no_q['text']
+

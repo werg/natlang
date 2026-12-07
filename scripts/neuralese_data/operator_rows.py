@@ -426,17 +426,74 @@ def build(args):
                                  license='derived: operator cases of the compaction sources (each keeps its license)')
 
 
+_OCR_HYPHEN_RE = re.compile(r'[A-Za-z]{2,}-\s+[a-z]{2,}')
+_BOILERPLATE_TARGET_RE = re.compile(
+    r'(?:if the (?:article|passage|document|context) does not provide|unable to respond|<response clipped>|'
+    r'apache\.org/licenses|googleapis\.com/auth)',
+    re.IGNORECASE,
+)
+_IMPORT_ONLY_RE = re.compile(r'^\s*(?:from\s+[\w.]+\s+import\b|import\s+[\w.]+)')
+
+
+def low_quality_operator_target(text: str) -> str | None:
+    """Return a short rejection reason when an operator seed target is OCR-garbled, instruction boilerplate,
+    head/tail clipped-response filler, or a raw import-header dump; otherwise None."""
+    body = text.removeprefix('</think>').replace('<|im_end|>', '').strip()
+    if not body:
+        return 'empty'
+    if len(_OCR_HYPHEN_RE.findall(body)) >= 2 or '\ufffd' in body:
+        return 'ocr-hyphenation'
+    if _BOILERPLATE_TARGET_RE.search(body):
+        return 'boilerplate'
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if lines:
+        if any(ln.startswith('first:') for ln in lines) and any(ln.startswith('last:') for ln in lines):
+            return 'first-last-filler'
+        import_lines = sum(1 for ln in lines if _IMPORT_ONLY_RE.match(ln))
+        if len(lines) >= 2 and import_lines / len(lines) >= 0.70:
+            return 'import-header-dump'
+        url_lines = sum(1 for ln in lines if ln.startswith(('http://', 'https://')))
+        if len(lines) >= 2 and url_lines / len(lines) >= 0.50:
+            return 'url-header-dump'
+    return None
+
+
 def merge(args):
     """One exp0_sft `--chains` pickle of every train file (operator and consumer chains) and one `--val-chains` pickle
     of up to --val-per-source test consumer chains per source, with a manifest of their sha256 and counts."""
     rows = Path(args.rows)
     manifest = json.loads((rows / 'manifest.json').read_text())
+    exclude = {s.strip() for s in (getattr(args, 'exclude_sources', '') or '').split(',') if s.strip()}
+    drop_low_quality = bool(getattr(args, 'drop_low_quality', False))
+    tokenizer = None
+    if drop_low_quality:
+        tokenizer, _, _ = load_tokenizer(getattr(args, 'base', LFM3_BASE))
     train, val, counts = [], [], {}
     for name, entry in sorted(manifest['sources'].items()):
+        if name in exclude:
+            continue
         files = entry.get('files') or {}
         got = {}
         if 'train' in files:
             chains = pickle.load(open(files['train']['path'], 'rb'))['chains']
+            if drop_low_quality and tokenizer is not None:
+                bad_tasks = set()
+                drop_reasons = collections.Counter()
+                for c in chains:
+                    seg_meta = c['segs'][0][2] if c.get('segs') else {}
+                    if seg_meta.get('kind') == 'consumer':
+                        continue
+                    sample = seg_meta.get('sample')
+                    if sample is None:
+                        continue
+                    reason = low_quality_operator_target(tokenizer.decode(sample, skip_special_tokens=False))
+                    if reason:
+                        bad_tasks.add(c['task'])
+                        drop_reasons[reason] += 1
+                if bad_tasks:
+                    chains = [c for c in chains if c['task'] not in bad_tasks]
+                    got['dropped_low_quality_tasks'] = len(bad_tasks)
+                    got['drop_reasons'] = dict(drop_reasons)
             if args.max_cases_per_source:   # whole cases (a case's operator chains and its consumer share 'task')
                 keep = set(list(dict.fromkeys(c['task'] for c in chains))[:args.max_cases_per_source])
                 chains = [c for c in chains if c['task'] in keep]
@@ -450,7 +507,8 @@ def merge(args):
         counts[name] = got
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    summary = {'schema': SCHEMA + '#merge', 'rows': str(rows), 'sources': counts}
+    summary = {'schema': SCHEMA + '#merge', 'rows': str(rows), 'sources': counts,
+               'exclude_sources': sorted(exclude), 'drop_low_quality': drop_low_quality}
     for label, chains in (('chains', train), ('val', val)):
         path = out / f'{label}.pkl'
         with open(path, 'wb') as handle:
@@ -491,6 +549,10 @@ def main():
     m.add_argument('--out', required=True)
     m.add_argument('--max-cases-per-source', type=int, default=0)
     m.add_argument('--val-per-source', type=int, default=32)
+    m.add_argument('--exclude-sources', default='', help='comma-separated operator/source names to exclude')
+    m.add_argument('--drop-low-quality', action='store_true',
+                   help='drop cases whose operator target is OCR-garbled, instruction boilerplate, license-URL/head-tail filler, or an import-only dump')
+    m.add_argument('--base', default=LFM3_BASE)
     args = parser.parse_args()
     if args.command == 'build':
         build(args)

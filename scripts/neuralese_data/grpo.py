@@ -170,8 +170,9 @@ def default_operator_replay():
     override = os.environ.get('NATLANG_OPERATOR_REPLAY_PKL', '').strip()
     if override:
         return override if Path(override).is_file() else None
-    for sub in ('merged-full-20261124', 'merged'):
-        candidate = resolve_str('data_nvme', 'lfm3-rl-dgx-20261029', 'ops', 'operators-v1', sub, 'chains.pkl')
+    for rel in (('operators-v2-clean', 'chains.pkl'), ('operators-v1', 'merged-full-20261124', 'chains.pkl'),
+                ('operators-v1', 'merged', 'chains.pkl')):
+        candidate = resolve_str('data_nvme', 'lfm3-rl-dgx-20261029', 'ops', *rel)
         if Path(candidate).is_file():
             return candidate
     return None

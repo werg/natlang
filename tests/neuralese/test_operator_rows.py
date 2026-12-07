@@ -237,3 +237,14 @@ def test_operator_ablation_chain_nll_forwards_adapters_and_trainable_rows(monkey
     assert val == pytest.approx(1.0)
     assert seen['hidden'] == {'adapters': sentinel_adapters, 'trainable_rows': sentinel_rows}
     assert seen['nll'] == {'trainable_rows': sentinel_rows}
+
+
+def test_low_quality_operator_target_filters_ocr_boilerplate_and_import_dumps():
+    from operator_rows import low_quality_operator_target
+    assert low_quality_operator_target('</think>Though such sys- tems are ulti- mately limited.<|im_end|>') == 'ocr-hyphenation'
+    assert low_quality_operator_target('</think>If the article does not provide the information, write "Unable to respond".') == 'boilerplate'
+    assert low_quality_operator_target('</think>434 lines\nfirst: cat -n foo.py\nlast: end') == 'first-last-filler'
+    assert low_quality_operator_target('</think>from a import b\nfrom c import d\nimport os\n') == 'import-header-dump'
+    assert low_quality_operator_target('</think>/tmp/a.py\nhttp://www.apache.org/licenses/LICENSE-2.0\n') == 'boilerplate'
+    assert low_quality_operator_target('</think>def create_channel(target):\n    return grpc.secure_channel(target)<|im_end|>') is None
+
