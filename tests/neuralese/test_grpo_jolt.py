@@ -29,6 +29,68 @@ def test_guided_advantages_give_teachers_signal_where_students_had_none():
     assert jolt.guided_advantages([1., 1.], [1.]) == (None, None)   # a teacher success where students succeeded
 
 
+def test_failed_teacher_never_gets_positive_advantage_against_budget_exhausted_students(tmp_path):
+    # Direct guided_advantages: a quality==0.0 (reward==0.0) teacher against -0.15-penalized students gets no signal.
+    assert jolt.guided_advantages([-0.15, -0.15, -0.15, -0.15], [0.0]) == (None, None)
+    student, teacher = jolt.guided_advantages([-0.15, -0.15, -0.15, 0.0], [0.0])
+    assert student == pytest.approx(grpo.group_advantages([-0.15, -0.15, -0.15, 0.0]))
+    assert teacher is None
+    student, teacher = jolt.guided_advantages([-0.15, -0.15, -0.15, 0.0], [0.0, 1.0])
+    assert teacher is not None and teacher[0] == 0.0 and teacher[1] > 0.0
+
+    # End-to-end load_group + episode_advantages: 3 budget-exhausted students (-0.15) + 1 semantic_mismatch student (0.0)
+    # + 1 failed semantic_mismatch teacher (quality=0.0, reward=0.0). Failed teacher MUST get None (0 positive gradient).
+    def row(role, quality, outcome):
+        return {'task_id': 't', 'jolt_role': role, 'reward': {'quality': quality}, 'outcome': outcome,
+                'turns': [{'invocation_id': 'root', 'sampling': _capture([{'kind': 'tokens', 'token_ids': [1, 2, 3]}])}]}
+    mixed = [row('student', 0.0, 'budget_exhaustion')] * 3 + [
+        row('student', 0.0, 'semantic_mismatch'),
+        row('teacher', 0.0, 'semantic_mismatch'),
+    ]
+    d1 = tmp_path / 'mixed'
+    d1.mkdir()
+    (d1 / 'rollouts.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in mixed))
+    args = SimpleNamespace(top_p=1.0, reward='bounded-graded', concise_pass_bonus=0.05, budget_exhaustion_penalty=0.15,
+                           guidance_leaks='drop', base=None)
+    c1 = SimpleNamespace(groups={0: {'dir': d1, 'task_id': 't', 'versions': [0] * 5}}, generated=0, episodes=0,
+                         args=args, states=None)
+    stats1 = collections.Counter()
+    _, eps1, _ = grpo.load_group(c1, 0, stats1)
+    assert [e['reward'] for e in eps1[:4]] == pytest.approx([-0.15, -0.15, -0.15, 0.0])
+    assert eps1[4]['reward'] == 0.0
+    advs1 = grpo.episode_advantages(eps1, stats1)
+    assert advs1 is not None
+    assert advs1[4] is None and stats1['teacher_episodes_trained'] == 0
+
+    # All-exhausted students + failed teacher: adding a teacher must NOT trigger budget penalty on students,
+    # and neither students nor the failed teacher get positive advantage.
+    all_exh = [row('student', 0.0, 'budget_exhaustion')] * 4 + [row('teacher', 0.0, 'semantic_mismatch')]
+    d2 = tmp_path / 'all_exh'
+    d2.mkdir()
+    (d2 / 'rollouts.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in all_exh))
+    c2 = SimpleNamespace(groups={0: {'dir': d2, 'task_id': 't', 'versions': [0] * 5}}, generated=0, episodes=0,
+                         args=args, states=None)
+    stats2 = collections.Counter()
+    _, eps2, _ = grpo.load_group(c2, 0, stats2)
+    assert [e['reward'] for e in eps2] == [0.0] * 5
+    assert grpo.episode_advantages(eps2, stats2) is None
+    assert stats2['teacher_episodes_trained'] == 0
+
+
+def test_teacher_writer_cli_flag_defaults_to_native_and_supports_off(tmp_path):
+    default_args = grpo.build_parser().parse_args(['train', '--work', str(tmp_path), '--checkpoint', 'x'])
+    assert default_args.teacher_writer == 'native'
+    off_args = grpo.build_parser().parse_args(['train', '--work', str(tmp_path), '--checkpoint', 'x', '--teacher-writer', 'off'])
+    assert off_args.teacher_writer == 'off'
+    c, directory = _group(tmp_path, successes=0)
+    c.args.teacher_writer = 'off'
+    assert c._teachers(3) == 2
+    teachers = [json.loads(line) for line in (directory / 'queue.jsonl').read_text().splitlines()
+                if json.loads(line).get('jolt_role') == 'teacher']
+    controls = json.loads(Path(teachers[0]['chat_request_config']).read_text())
+    assert controls['x_natlang_guidance']['writer'] == 'off'
+
+
 def test_teacher_fact_kinds_exclude_answers_by_default():
     kinds = jolt.teacher_fact_kinds()
     assert not set(kinds) & set(jolt.ANSWER_FACT_KINDS) and 'reference_solution' in kinds

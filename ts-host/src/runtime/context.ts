@@ -75,6 +75,8 @@ export type Frame = Readonly<{
   /** The exact instruction and disclosed skill texts of that invocation, filled when its node is prepared; tuning
    * records them so training can put each binding's soft state at their positions (plan §3.3). */
   invocationTexts?: { instructions?: string; skills?: Readonly<Record<string, string>> };
+  /** Active in-run training guidance policy governing this call and its descendants (exempt from consumer model budget). */
+  guidancePolicy?: { function: 'selectGuidanceFacts' | 'writeGuidance' | 'writeHint'; sha256: string };
 }>;
 
 /** One active call of an authored TypeScript function, linked to the calls active above it. */

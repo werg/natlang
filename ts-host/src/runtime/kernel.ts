@@ -19,7 +19,7 @@ import { CRISP, representationType, type GenericResult, type Representation } fr
 import { containsUntrusted, scopedUntrusted } from '../native/untrusted.js';
 import { RefinementError, checkServiceResults, failureError, refinementCodeOf, type RefinementCode, type RefinementFailure } from '../native/refinement.js';
 import { MISSING, dump, buildPending, coerce, isLive, type CaptureCell, type LambdaNode, type Value } from '../native/values.js';
-import { MAX_AD_HOC_NL_DEPTH, NatlangRecursionError, descend, noSmallerArgument, runInFrame, type ActiveCall, type DecisionReadout, type Descent, type Frame } from './context.js';
+import { MAX_AD_HOC_NL_DEPTH, NatlangRecursionError, currentFrame, descend, noSmallerArgument, runInFrame, type ActiveCall, type DecisionReadout, type Descent, type Frame } from './context.js';
 import { recordingServices, resolveBoundFrame, type LiveEvent, type LiveSink } from './runtime.js';
 import { kernelHooks } from './hooks.js';
 import { protectedSources } from './loader.js';
@@ -404,6 +404,7 @@ export function definitionNode(definition: CallableDefinition, inputs: unknown[]
   if (definition.readout) node.readout = definition.readout;
   if (definition.withhold?.length) node.withheldTools = [...definition.withhold];
   if (definition.writes) node.writes = definition.writes;
+  if (definition.budget) node.budget = { ...definition.budget };
   if ((definition.protect?.length || definition.ensures?.length) && definition.source)
     node.protectedSources = [...protectedSources(definition.source, definition.protect),
       ...protectedSources(definition.source, checkItems(definition.ensures, definition.params.map(parameter => parameter.name), definition.codebase))];
@@ -779,7 +780,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     ...(invocationSkillFiles ? { skillFiles: invocationSkillFiles } : {}),
     ...(weights ? { weights } : {}), invocationTexts: {},
     ...(frame.scopedHandleReplacements ? { scopedHandleReplacements: frame.scopedHandleReplacements } : {}),
-    ...(options.manifest?.inline ? { inline: true } : {}) };
+    ...(options.manifest?.inline ? { inline: true } : {}),
+    ...(frame.guidancePolicy ? { guidancePolicy: frame.guidancePolicy } : {}) };
   const executor = task.model(definition.model);
   // An explicitly named actor (including escalation) keeps its own scoring identity.
   const configuredDecision = definition.model ? undefined : task.runtime.options.decisionModel;
@@ -885,10 +887,12 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   const remainingFallbacks = fallbacks.slice(currentFallback + 1).filter(fallback => fallback.driver !== model?.driver && fallback.id !== primaryActorId);
   const nativeOptions = callNative;
   const nativePort = nativeOptions?.port;
-  const boundedModels = task.modelBudget.maxRequests !== undefined || task.modelBudget.maxTokens !== undefined;
+  const boundedModels = !frame.guidancePolicy && (task.modelBudget.maxRequests !== undefined || task.modelBudget.maxTokens !== undefined);
   const budgetedNeuralese = nativePort && boundedModels && !nativeOptions.teacherText ? { ...nativeOptions,
     port: { dialect: nativePort.dialect, ...(nativePort.forcedText ? { forcedText: true as const } : {}),
       write: async (...args: Parameters<typeof nativePort.write>) => {
+        // In-run training guidance policy materializations are exempt from the consumer's task modelBudget.
+        if (currentFrame()?.guidancePolicy) return nativePort.write(...args);
         if (!nativePort.forcedText) throw new Error('graph model budget cannot bound this Neuralese writer: it does not declare forced text');
         if (!await task.modelBudget.reserveForcedText(frame.signal ?? task.signal)) throw new Error('graph model request budget exhausted before Neuralese text writer');
         runtime?.trace.emit('model_auxiliary_request', { call_id: callId, kind: 'forced-text-writer', completion_tokens: 0 });
@@ -897,7 +901,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   const agent = model ? new NativeToolAgent(model.driver, {
     actor: { id: primaryActorId!,
       revision: model.revision ?? null },
-    fallbacks: separateDecision ? [] : remainingFallbacks, modelBudget: task.modelBudget,
+    fallbacks: separateDecision ? [] : remainingFallbacks,
+    ...(frame.guidancePolicy ? {} : { modelBudget: task.modelBudget }),
     systemPrompt: () => task.systemPrompt(), callAddendum: addendum,
     neuralese: budgetedNeuralese,
     programGuidance: selectedNativeGuidance,

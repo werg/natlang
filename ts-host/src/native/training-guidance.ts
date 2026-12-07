@@ -21,7 +21,7 @@ import type { NativeSession } from './runtime.js';
 export const GUIDANCE_RUN_SCHEMA = 'natlang.guidance-run/1';
 export const GUIDANCE_REQUEST_SCHEMA = 'natlang.guidance-request/2';
 /** The guidance turn's first line: a writer's state follows it; the facts as text follow `GUIDANCE_TEXT_HEADER`. */
-export const GUIDANCE_HEADER = 'Guidance for this call (training only):';
+export const GUIDANCE_HEADER = 'Approach for this call:';
 export const GUIDANCE_TEXT_HEADER = 'Verified reference for this call (training only):';
 
 type GuidanceMessage = { role: 'system'; content: string | ({ type: 'text'; text: string } |
@@ -161,8 +161,8 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
  * `x_natlang_guidance_policy` and get no guidance), and `requestFor` for a consumer call's guidance request.
  */
 export class TrainingGuidance {
-  /** Calls running the guidance policy: they and every call below them get no guidance. */
-  private readonly policyCalls = new Set<string>();
+  /** Calls running the guidance policy: they and every call below them get no guidance and carry this policy identity. */
+  private readonly policyCalls = new Map<string, GuidancePolicyFunction>();
   /** The last model turn node of each writeGuidance call: the source of the state its text is written as. */
   private readonly writerTurns = new Map<string, { node: string; ancestors: readonly string[] }>();
   private readonly requests = new Map<string, Promise<Record<string, unknown> | undefined>>();
@@ -174,8 +174,9 @@ export class TrainingGuidance {
     for (const [name, part] of [['selectGuidanceFacts', this.writerPackage.selection], ['writeGuidance', this.writerPackage.writer],
       ['writeHint', this.writerPackage.hint]] as const) {
       if (lam.functionName === part.definition.name && body === part.definition.body) {
-        if (callId) this.policyCalls.add(callId);
-        return { function: name, sha256: part.sha256 };
+        const policy: GuidancePolicyFunction = { function: name, sha256: part.sha256 };
+        if (callId) this.policyCalls.set(callId, policy);
+        return policy;
       }
     }
     return undefined;
@@ -197,9 +198,28 @@ export class TrainingGuidance {
   /** The agent records each writeGuidance model turn as it is taken (its graph node). */
   noteWriterTurn(callId: string, node: string, ancestors: readonly string[]): void { this.writerTurns.set(callId, { node, ancestors }); }
 
+  /** The active guidance policy governing `session` (the call itself or an enclosing policy call), or undefined. */
+  activePolicy(session: NativeSession): GuidancePolicyFunction | undefined {
+    const direct = this.policyOf(session.lam, session.runtime.currentCallId ?? null);
+    if (direct) return direct;
+    if (session.runtime.frame?.guidancePolicy) return session.runtime.frame.guidancePolicy;
+    const callId = session.runtime.currentCallId;
+    if (callId) {
+      const own = this.policyCalls.get(callId);
+      if (own) return own;
+    }
+    const chain = session.runtime.frame?.chain ?? [];
+    for (let index = chain.length - 1; index >= 0; index--) {
+      const found = this.policyCalls.get(chain[index]!);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   /** Whether a call runs inside the guidance policy (its own calls and theirs). */
   insidePolicy(session: NativeSession): boolean {
-    return (session.runtime.frame?.chain ?? []).some(id => this.policyCalls.has(id)) ||
+    return !!session.runtime.frame?.guidancePolicy ||
+      (session.runtime.frame?.chain ?? []).some(id => this.policyCalls.has(id)) ||
       (!!session.runtime.currentCallId && this.policyCalls.has(session.runtime.currentCallId));
   }
 
@@ -230,8 +250,10 @@ export class TrainingGuidance {
     const { pluggable } = await import('../runtime/pluggable.js');
     const known = new Set(visible.map(fact => fact.id));
     // model-call-kind: runtime-authored-call (selectGuidanceFacts, guidance policy) -- training/model-call-kinds.json
+    const selectionPolicy: GuidancePolicyFunction = { function: 'selectGuidanceFacts', sha256: pkg.selection.sha256 };
+    const selectionFrame = frame ? { ...frame, guidancePolicy: selectionPolicy } : undefined;
     const nl = async (who: GuidanceConsumer, facts: GuidanceFact[], tokens: number): Promise<string[]> => {
-      const chosen = await invokeDefinition(frame!, pkg.selection.definition, [who, facts, tokens]);
+      const chosen = await invokeDefinition(selectionFrame!, pkg.selection.definition, [who, facts, tokens]);
       if (!Array.isArray(chosen) || chosen.some(id => typeof id !== 'string' || !known.has(id)) || new Set(chosen).size !== chosen.length)
         throw new Error('selectGuidanceFacts must return distinct ids of the visible facts');
       return chosen as string[];
@@ -239,7 +261,7 @@ export class TrainingGuidance {
     let implementation: 'nl' | 'crisp' = (this.run.selection ?? 'nl') === 'crisp' ? 'crisp' : 'nl';
     let ids: string[];
     try {
-      ids = await runInFrame(frame, () => pluggable({ crisp: pkg.crispSelection, nl }, this.run.selection ?? 'nl',
+      ids = await runInFrame(selectionFrame, () => pluggable({ crisp: pkg.crispSelection, nl }, this.run.selection ?? 'nl',
         { name: 'selectGuidanceFacts' })(consumer, visible, budget));
     } catch (error) {
       implementation = 'crisp';
@@ -261,9 +283,10 @@ export class TrainingGuidance {
       // Hindsight: the root call of a teacher attempt with a verified run gets writeHint's hint over that run.
       const trajectory = role === 'root' ? this.run.trajectory : undefined;
       writer = trajectory ? { function: 'writeHint', sha256: pkg.hint.sha256 } : writer;
-      const written = await runInFrame(frame, () => trajectory
-        ? invokeDefinition(frame!, pkg.hint.definition, [{ ...consumer, text: ownText }, trajectory, pkg.trajectoryOverview(trajectory), facts])
-        : invokeDefinition(frame!, pkg.writer.definition, [{ ...consumer, text: ownText }, facts]));
+      const writerFrame = frame ? { ...frame, guidancePolicy: writer } : undefined;
+      const written = await runInFrame(writerFrame, () => trajectory
+        ? invokeDefinition(writerFrame!, pkg.hint.definition, [{ ...consumer, text: ownText }, trajectory, pkg.trajectoryOverview(trajectory), facts])
+        : invokeDefinition(writerFrame!, pkg.writer.definition, [{ ...consumer, text: ownText }, facts]));
       // The hint's check also holds a result proposed past the agent's gate (the agent applies it to return_result and
       // to eval results; this is the last word).
       const rejected = typeof written === 'string' ? (trajectory ? pkg.checkHint(written, trajectory) : undefined) ??
@@ -277,9 +300,9 @@ export class TrainingGuidance {
         const own = [...this.writerTurns].filter(([id, entry]) => !known.has(id) && entry.ancestors.includes(callId));
         if (own.length !== 1) throw new Error(`${writer.function} returned text without exactly one recorded writer call`);
         const turn = own[0]![1].node;
-        const ref = await session.runtime.writeNeuraleseText(written, parseType('Neuralese<string>'), {
+        const ref = await runInFrame(writerFrame, () => session.runtime.writeNeuraleseText(written, parseType('Neuralese<string>'), {
           sourceKind: 'typed-text-result', source: 'return_result', markerContext: 'return-result',
-          inputs: [{ node: turn, port: 'result-source' }], producerCallId: own[0]![0] });
+          inputs: [{ node: turn, port: 'result-source' }], producerCallId: own[0]![0] }));
         if (isNeuraleseRef(ref)) state = { id: ref.$neuralese.id,
           ...(ref.$neuralese.source_occurrence ? { source_occurrence: ref.$neuralese.source_occurrence } : {}) };
         else failure = 'the configured writer returned no native state';

@@ -83,3 +83,114 @@ def test_text_fallback_guidance_is_read_from_the_privileged_tokens():
     decode = {(7, 8, 9): GUIDE}.get
     assert guidance_texts(row, decode=lambda ids: decode(tuple(ids))) == [GUIDE]
     assert guidance_leak(row, decode=lambda ids: decode(tuple(ids))) == ['quoted']
+
+
+def test_guidance_texts_ignores_rejected_drafts_selection_and_operator_turns():
+    rejected_draft = 'Draft that leaks the withheld result seven and must never be harvested.'
+    accepted_text = 'Check the ledger entries and compute the sum from its rows.'
+    select_turn = {
+        'invocation_id': 'run-1/sel',
+        'messages': [],
+        'target': {'tool_calls': [{'function': {'name': 'return_result', 'arguments': json.dumps(
+            {'status': 'success', 'value': ['reference_solution:0']})}}]},
+        'sampling': {'guidance_policy': {'function': 'selectGuidanceFacts', 'sha256': 's'}},
+    }
+    op_turn = {
+        'invocation_id': 'run-1/w1#operator-1',
+        'messages': [],
+        'target': {'content': 'Compacted summary of consumer argument with five repeated words here.'},
+        'sampling': {'guidance_policy': {'function': 'writeGuidance', 'sha256': 'w'}},
+    }
+    draft_turn = {
+        'invocation_id': 'run-1/w1',
+        'graph_turn': 'run-1/w1#turn1',
+        'messages': [{'role': 'user', 'content': 'write guidance'}],
+        'target': {'tool_calls': [{'function': {'name': 'return_result', 'arguments': json.dumps(
+            {'status': 'success', 'value': rejected_draft})}}]},
+        'sampling': {'guidance_policy': {'function': 'writeGuidance', 'sha256': 'w'}},
+    }
+    accepted_turn = {
+        'invocation_id': 'run-1/w1',
+        'graph_turn': 'run-1/w1#turn2',
+        'messages': [{'role': 'tool', 'content': 'return: hint-rejected: The guidance gives 1 value.'}],
+        'target': {'tool_calls': [{'function': {'name': 'return_result', 'arguments': json.dumps(
+            {'status': 'success', 'value': accepted_text})}}]},
+        'sampling': {'guidance_policy': {'function': 'writeGuidance', 'sha256': 'w'}},
+    }
+    failed_writer = {
+        'invocation_id': 'run-1/w2',
+        'graph_turn': 'run-1/w2#turn1',
+        'messages': [],
+        'target': {'tool_calls': [{'function': {'name': 'return_result', 'arguments': json.dumps(
+            {'status': 'failed', 'reason': 'cannot write', 'value': 'never delivered'})}}]},
+        'sampling': {'guidance_policy': {'function': 'writeGuidance', 'sha256': 'w'}},
+    }
+    consumer = {
+        'invocation_id': 'run-1',
+        'messages': [{'role': 'user', 'content': 'Sum the ledger.'}],
+        'target': {'reasoning_content': 'Draft that leaks the withheld result seven and must never be harvested.'},
+        'sampling': {
+            'privileged': {'mode': 'import', 'state': {'id': 'nzs1_ok', 'source_occurrence': 'run-1#node2'}},
+            'prompt': [{'kind': 'tokens', 'token_ids': [1, 2]}, {'kind': 'tokens', 'token_ids': [7, 8], 'privileged': True}],
+        },
+    }
+    row_with_graph = {
+        'turns': [select_turn, op_turn, draft_turn, accepted_turn, failed_writer, consumer],
+        'execution_graph': [
+            {'kind': 'block_write', 'node': 'run-1#node2', 'block': 'nzs1_ok', 'turn': 'run-1/w1#turn2'},
+        ],
+    }
+    assert guidance_texts(row_with_graph) == [accepted_text]
+    assert guidance_leak(row_with_graph) == []
+
+    # Without execution_graph, multi-turn same invocation_id still keeps only the final accepted turn.
+    row_no_graph = {'turns': [select_turn, op_turn, draft_turn, accepted_turn, failed_writer, consumer]}
+    assert guidance_texts(row_no_graph) == [accepted_text]
+    assert guidance_leak(row_no_graph) == []
+
+    # When every consumer fell back to text mode, NO writer drafts are harvested (only decoded text fallback).
+    text_consumer = {
+        **consumer,
+        'sampling': {
+            'privileged': {'mode': 'text', 'fallback': 'writeGuidance failed'},
+            'prompt': [{'kind': 'tokens', 'token_ids': [1, 2]}, {'kind': 'tokens', 'token_ids': [9, 10], 'privileged': True}],
+        },
+    }
+    row_fallback = {'turns': [draft_turn, text_consumer]}
+    assert guidance_texts(row_fallback) == []
+    assert guidance_texts(row_fallback, decode=lambda ids: 'fallback reference text' if ids == [9, 10] else '') == [
+        'fallback reference text'
+    ]
+
+
+def test_guidance_leak_subtracts_episode_wide_visible_text_and_type_annotations():
+    guide = ('Read question="What is the question in the above data?" and clamp with '
+             'Math.min(eur, household_cap - so_far) before returning.')
+    root_turn = {
+        'invocation_id': 'run-1',
+        'messages': [
+            {'role': 'user', 'content': 'Compute the capped household total.'},
+            {'role': 'tool', 'content': 'const question: string = "What is the question in the above data?";'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [
+                {'function': {'name': 'eval', 'arguments': '{"code":"const capped = Math.min(eur, household_cap - so_far);"}'}}
+            ]},
+        ],
+        'target': {'reasoning_content': 'The prompt asks question="What is the question in the above data?"'},
+        'sampling': {'prompt': [{'kind': 'tokens', 'token_ids': [1, 2]}]},
+    }
+    child_turn = {
+        'invocation_id': 'run-1/child',
+        'messages': [{'role': 'user', 'content': 'Evaluate the cap for one row.'}],
+        'target': {'reasoning_content': 'Compute Math.min(eur, household_cap - so_far) for this row.'},
+        'sampling': {'prompt': [{'kind': 'tokens', 'token_ids': [3, 4]}]},
+    }
+    row = {'turns': [writer_turn(guide), root_turn, child_turn]}
+    assert guidance_leak(row) == []
+
+    # A genuine unseen 5-gram quote from guidance is still caught.
+    leaky_guide = 'Always sort the rows chronologically by settlement timestamp before grouping.'
+    leaky_child = {
+        **child_turn,
+        'target': {'reasoning_content': 'We should sort the rows chronologically by settlement timestamp first.'},
+    }
+    assert guidance_leak({'turns': [writer_turn(leaky_guide), root_turn, leaky_child]}) == ['quoted']

@@ -537,7 +537,7 @@ class PrivilegedRendering:
     tokenizer_fingerprint: str
     encode: Callable = field(compare=False, repr=False)
     role: str = 'system'
-    header: str = 'Guidance for this call (training only):'
+    header: str = 'Approach for this call:'
     text_header: str = 'Verified reference for this call (training only):'
     placement: str = 'after_leading_system_turn'
     budget_tokens: int = 512

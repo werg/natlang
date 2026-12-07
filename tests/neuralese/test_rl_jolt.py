@@ -335,7 +335,7 @@ def test_engine_renders_each_guidance_mode_at_the_declared_place(tmp_path, schem
             value['message'] = {'role': 'system', 'content': '\n\n'.join(
                 ['Verified reference for this call (training only):', *[f['text'] for f in value['facts']]])} \
                 if mode in ('text', 'text-twin') else {'role': 'system', 'content': [
-                    {'type': 'text', 'text': 'Guidance for this call (training only):\n'}, {'type': 'native_state', 'id': state}]}
+                    {'type': 'text', 'text': 'Approach for this call:\n'}, {'type': 'native_state', 'id': state}]}
         return value
     def generate(**options):
         return engine.generate(GenerationRequest(messages=messages, temperature=.9, seed=5, max_tokens=4,

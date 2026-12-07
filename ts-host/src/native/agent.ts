@@ -1009,8 +1009,12 @@ export class NativeToolAgent {
     const siteMessages = site.operator === 'extract'
       ? extractSiteMessages(site.value, site.instructions)
       : viewSiteMessages(site.value, site.instructions);
+    const activePolicy = this.options.trainingGuidance?.activePolicy(session);
     const request: ModelTurnRequest = { invocation_id: `${callId}#operator-${index}`,
       messages: this.softened(siteMessages, site.operator), tools: [],
+      // Operator calls inside a training guidance policy (e.g. writeGuidance) belong to that policy so they are
+      // stripped from student episodes and never trigger guidance_leak or debit the consumer's modelBudget.
+      ...(activePolicy ? { guidance_policy: activePolicy } : {}),
       // The run's sampling law, as the call's own turns: without it a server sampled the operator greedily (a missing
       // temperature is 0 on the native engines), so collection never explored what an operator writes. A greedy host
       // (the product runtime's default) samples the operator at temperature 1, the law it is trained under: its reply
@@ -1029,8 +1033,9 @@ export class NativeToolAgent {
       exact_ids: true };
     // Only this sampled operator call consumes a graph generation reservation. Capturing its existing reply is
     // deterministic materialization, not another sampled decision or a fabricated native turn.
-    const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
-    if (this.options.modelBudget && !reservation) throw new Error('operator model request or token budget exhausted');
+    const modelBudget = activePolicy ? undefined : this.options.modelBudget;
+    const reservation = await modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
+    if (modelBudget && !reservation) throw new Error('operator model request or token budget exhausted');
     if (reservation) request.max_tokens = reservation.limit;
     let response: ModelTurn;
     try {
@@ -1129,7 +1134,7 @@ export class NativeToolAgent {
       const text = source(item.kind, item.name, item.value);
       if (text === undefined) continue;
       const instructions = listingViewInstructions(item.name, item.type, typeof lam.body === 'string' ? lam.body.replace(/\n+$/, '') : '');
-      const budget = this.options.modelBudget;
+      const budget = this.options.trainingGuidance?.activePolicy(session) ? undefined : this.options.modelBudget;
       const bounded = budget && (budget.maxRequests !== undefined || budget.maxTokens !== undefined);
       let reservation: Awaited<ReturnType<ModelBudget['reserveBatch']>>;
       let usage: { requests: number; tokens: number } | undefined;
@@ -1717,6 +1722,10 @@ export class NativeToolAgent {
       tools.splice(2, 0, ...fileTools.filter(item => offered.includes(item.function.name))
         .sort((a, b) => offered.indexOf(a.function.name) - offered.indexOf(b.function.name)));
     }
+    // writeGuidance reads only its consumer/facts arguments and returns the guidance string: offering eval/read_code
+    // caused small models to try executing the consumer's task functions instead of returning guidance.
+    if (this.options.trainingGuidance?.policyOf(session.lam, null)?.function === 'writeGuidance')
+      return orderedTools(tools.filter(item => item.function.name === 'return_result'));
     // The definition's `withhold:` frontmatter takes those tools out of its calls' schema (the session refuses them too).
     const withheld = session.lam.withheldTools;
     return orderedTools(withheld?.length ? tools.filter(item => !withheld.includes(item.function.name)) : tools);
@@ -2109,7 +2118,7 @@ export class NativeToolAgent {
     };
     const encoded = encodeMessages(this.softened(renderPromptMessages(messages, this.options.promptRendering)), encodeOpts);
     const training = this.options.trainingGuidance;
-    const guidancePolicy = training?.policyOf(session.lam, callId);
+    const guidancePolicy = training?.activePolicy(session);
     const capturedGuidance = training && callId && !guidancePolicy && !training.insidePolicy(session)
       ? await training.requestFor(session, callId, encoded.messages) : undefined;
     if (encoded.blocks && !supportsNeuralese(this.driver))
@@ -2459,12 +2468,18 @@ export class NativeToolAgent {
       session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: 0, reason: 'budget_exhausted', evidence: 'decision reasoning model budget exhausted' });
       return 'budget: decision reasoning model budget exhausted';
     };
-    if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
+    const callBudget = session.lam.budget;
+    const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns;
+    const maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
+    const turnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
+    const contextTokens = callBudget?.contextTokens ?? this.options.contextTokens;
+    if (maxTurns === 0 || maxTokens === 0) return budgetStop();
     const adapters = adapterCells(session.lam);
     if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
-    const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
-    const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
+    const perTurn = turnTokens ?? (contextTokens == null ? null : Math.floor(contextTokens / 4));
+    const limit = maxTokens === undefined ? perTurn : perTurn === null ? maxTokens : Math.min(perTurn, maxTokens);
     const actor = this.options.actor ?? { id: this.driver.name || 'model', revision: null };
+    const modelBudget = guidancePolicy ? undefined : this.options.modelBudget;
     const one = async (index: number): Promise<string | DecisionReasoning> => {
       const turn = index + 1;
       const request: ModelTurnRequest = { messages, tools: [], max_tokens: limit, decision_reasoning: { index, samples },
@@ -2474,8 +2489,8 @@ export class NativeToolAgent {
         ...(temperature === undefined ? {} : { temperature }),
         seed: session.runtime.seedPolicy.mode === 'backend' ? null :
           deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts, 'decision-reasoning', index) };
-      const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
-      if (this.options.modelBudget && !reservation) return budgetStop();
+      const reservation = await modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
+      if (modelBudget && !reservation) return budgetStop();
       if (reservation) request.max_tokens = reservation.limit;
       const started = performance.now();
       let response: ModelTurn;
@@ -2526,19 +2541,25 @@ export class NativeToolAgent {
       session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: 0, reason: 'budget_exhausted', evidence: 'decision generation model budget exhausted' });
       return 'budget: decision generation model budget exhausted';
     };
-    if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
+    const callBudget = session.lam.budget;
+    const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns;
+    const maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
+    const turnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
+    const contextTokens = callBudget?.contextTokens ?? this.options.contextTokens;
+    if (maxTurns === 0 || maxTokens === 0) return budgetStop();
     const adapters = adapterCells(session.lam);
     if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
-    const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
-    const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
+    const perTurn = turnTokens ?? (contextTokens == null ? null : Math.floor(contextTokens / 4));
+    const limit = maxTokens === undefined ? perTurn : perTurn === null ? maxTokens : Math.min(perTurn, maxTokens);
     const request: ModelTurnRequest = { messages, tools: [], max_tokens: limit,
       ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
       ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
       ...(privilegedContext ? { privileged_context: privilegedContext } : {}), ...(guidancePolicy ? { guidance_policy: guidancePolicy } : {}),
       ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
       seed: session.runtime.seedPolicy.mode === 'backend' ? null : deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts, 'model-turn', 0) };
-    const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
-    if (this.options.modelBudget && !reservation) return budgetStop();
+    const modelBudget = guidancePolicy ? undefined : this.options.modelBudget;
+    const reservation = await modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
+    if (modelBudget && !reservation) return budgetStop();
     if (reservation) request.max_tokens = reservation.limit;
     const started = performance.now();
     let response: ModelTurn;
@@ -2593,7 +2614,14 @@ export class NativeToolAgent {
       session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: 0, reason: 'budget_exhausted', evidence: 'json readout model budget exhausted' });
       return 'budget: json readout model budget exhausted';
     };
-    if (this.options.maxTurns === 0 || this.options.maxTokens === 0) return budgetStop();
+    const callBudget = lam.budget;
+    const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns;
+    const maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
+    const turnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
+    const contextTokens = callBudget?.contextTokens ?? this.options.contextTokens;
+    if (maxTurns === 0 || maxTokens === 0) return budgetStop();
+    const guidancePolicy = this.options.trainingGuidance?.activePolicy(session);
+    const modelBudget = guidancePolicy ? undefined : this.options.modelBudget;
     const system = this.options.decisionSystemPrompt?.() ?? DECISION_SYSTEM_PROMPT;
     const typeText = formatTypeScript(lam.type.returns);
     const question = `Reply with one raw JSON value matching the declared return type:\n${typeText}`;
@@ -2611,9 +2639,9 @@ export class NativeToolAgent {
     const messages: Record<string, unknown>[] = [...(encoded.messages as Record<string, unknown>[])];
     const adapters = adapterCells(lam);
     if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
-    const perTurn = this.options.turnTokens ?? (this.options.contextTokens == null ? null : Math.floor(this.options.contextTokens / 4));
-    const limit = this.options.maxTokens === undefined ? perTurn : perTurn === null ? this.options.maxTokens : Math.min(perTurn, this.options.maxTokens);
-    const maxAttempts = Math.min(2, this.options.maxTurns ?? 2);
+    const perTurn = turnTokens ?? (contextTokens == null ? null : Math.floor(contextTokens / 4));
+    const limit = maxTokens === undefined ? perTurn : perTurn === null ? maxTokens : Math.min(perTurn, maxTokens);
+    const maxAttempts = Math.min(2, maxTurns ?? 2);
     const responseFormat = this.options.structuredGrammar === false ? undefined :
       jsonSchemaResponseFormat(lam.type.returns, session.env, lam.functionName || 'natlang_result');
 
@@ -2650,10 +2678,11 @@ export class NativeToolAgent {
         ...(responseFormat ? { response_format: responseFormat } : {}),
         ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
         ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
+        ...(guidancePolicy ? { guidance_policy: guidancePolicy } : {}),
         ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
         seed: session.runtime.seedPolicy.mode === 'backend' ? null : deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts, 'json-readout', attempt - 1) };
-      const reservation = await this.options.modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
-      if (this.options.modelBudget && !reservation) return budgetStop();
+      const reservation = await modelBudget?.reserve(request.max_tokens ?? null, session.runtime.signal);
+      if (modelBudget && !reservation) return budgetStop();
       if (reservation) request.max_tokens = reservation.limit;
       const started = performance.now();
       let response: ModelTurn;
@@ -2847,8 +2876,20 @@ export class NativeToolAgent {
     // Blocks of `.nz` files loaded without a store (compiled imports, companion folders) join this runtime's store.
     if (this.options.neuralese?.store) await adoptImportedNativeArtifacts(this.options.neuralese.store);
     // The context budget sizes compaction and, from the start (the opening's reads included), the tool-output page.
-    let budget = this.options.contextTokens === undefined ? await defaultContextBudget(this.driver) : this.options.contextTokens;
+    const callBudget = session.lam.budget;
+    const configuredContext = callBudget?.contextTokens ?? this.options.contextTokens;
+    let budget = configuredContext === undefined ? await defaultContextBudget(this.driver) : configuredContext;
     session.pages.budget = this.pageChars(budget);
+    // Training guidance: identify the policy call BEFORE `views(session)` runs so operator calls inside writeGuidance /
+    // writeHint / selectGuidanceFacts carry `guidance_policy` and are exempt from consumer modelBudget.
+    const trainingGuidance = this.options.trainingGuidance;
+    const guidancePolicy = trainingGuidance?.policyOf(session.lam, session.runtime.currentCallId ?? null);
+    const activePolicy = guidancePolicy ?? trainingGuidance?.activePolicy(session);
+    const guidanceConsumer = !!trainingGuidance && !activePolicy && !trainingGuidance.insidePolicy(session);
+    if (guidancePolicy?.function === 'writeGuidance') {
+      const restricted = ['eval', 'read_code', 'read_page', 'compact_history'];
+      session.lam.withheldTools = [...new Set([...(session.lam.withheldTools ?? []), ...restricted])];
+    }
     // The program's guidance, in the call's opening message (which the decision readout reuses too).
     const guidance = [renderAuthoredTextGuidance(this.options.authoredTextGuidance) +
       await this.runtimeProgramGuidance(guidanceForCall(this.options.programGuidance, session.lam.functionName), session),
@@ -2936,10 +2977,6 @@ export class NativeToolAgent {
     };
     let messages = openingMessages();
     await this.primeGuidance(session, messages);
-    // Training guidance: the policy's own calls (and calls below them) carry its identity and get none themselves.
-    const trainingGuidance = this.options.trainingGuidance;
-    const guidancePolicy = trainingGuidance?.policyOf(session.lam, session.runtime.currentCallId ?? null);
-    const guidanceConsumer = !!trainingGuidance && !guidancePolicy && !trainingGuidance.insidePolicy(session);
     let guidanceRequest: Record<string, unknown> | undefined, guidanceReady = false;
     // Finite decisions score when a scorer is available, or fall back to generatedDecision (or tool-loop) on ordinary calls.
     const decided = await this.decisionReadout(session, messages, compactOpening);
@@ -2977,7 +3014,7 @@ export class NativeToolAgent {
     let statedWindow: number | null = null;
     // The current turn's request has streamed deltas to `onDelta` and has not yet returned.
     let streamed = false;
-    const maxTurns = this.options.maxTurns, maxTokens = this.options.maxTokens;
+    const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns, maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
     const deadline = this.options.maxSeconds === undefined ? null : Date.now() + this.options.maxSeconds * 1000;
     let requests = 0;
     let lastModelTurn: string | undefined;
@@ -2988,7 +3025,8 @@ export class NativeToolAgent {
     let currentRendering = this.options.promptRendering;
     let currentTemperature = this.options.temperature;
     let currentGuidance = this.options.guidance;
-    let currentTurnTokens = this.options.turnTokens;
+    let currentTurnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
+    const turnModelBudget = activePolicy ? undefined : this.options.modelBudget;
     let handoffNode: string | undefined;
     const switchModel = (report: { reason: string; evidence: string; attempted_work: string; remaining_subproblem: string }): string | undefined => {
       const next = this.options.fallbacks?.[fallbackIndex];
@@ -3096,7 +3134,7 @@ export class NativeToolAgent {
       // Compaction can only remove what lies between the opening (with the pinned note) and the latest exchange; when
       // nothing does, asking for it would only ask again on every turn.
       const compactable = !continued && messages.length - protectedLength > 2;
-      const nearLimit = budget !== null && compactable && compactedTurn !== turns && estimate(allTools) >
+      const nearLimit = budget !== null && compactable && compactedTurn !== turns && only('compact_history').length > 0 && estimate(allTools) >
         Math.min(budget - reply, Math.max(budget * 0.75, compactedAt + budget * 0.25));
       const availableTools = lastTurn ? only('return_result') : nearLimit ? only('compact_history') : allTools;
       // Every turn offers every tool: the tool block is early in the prompt, so changing it would rewrite everything
@@ -3222,7 +3260,7 @@ export class NativeToolAgent {
           ...(template ?? forcedCall ? { template: template ?? forcedCall } : {}),
           ...(currentGuidance && supportsGuidance(currentDriver) ? { guidance: currentGuidance } : {}),
           ...(!fallbackIndex && guidanceRequest ? { privileged_context: guidanceRequest } : {}),
-          ...(!fallbackIndex && guidancePolicy ? { guidance_policy: guidancePolicy } : {}),
+          ...(!fallbackIndex && activePolicy ? { guidance_policy: activePolicy } : {}),
           messages: encoded.messages, tools: currentRendering === 'program-header' ? [] : offered,
           ...(currentRendering === 'program-header' ? { response_tools: offered } : {}),
           // A turn that offers one tool it must use (the compaction turn, the last turn) requires a tool call.
@@ -3241,8 +3279,8 @@ export class NativeToolAgent {
         sentRequest = turnRequest;
         // Drivers read the invocation's tuned stack from the current frame when called; browsers keep no frame
         // across the awaits above, so the call starts inside its own frame on every platform.
-        reservation = await this.options.modelBudget?.reserve(turnRequest.max_tokens ?? null, session.runtime.signal);
-        if (this.options.modelBudget && !reservation) return budgetStop('graph model request or token budget exhausted');
+        reservation = await turnModelBudget?.reserve(turnRequest.max_tokens ?? null, session.runtime.signal);
+        if (turnModelBudget && !reservation) return budgetStop('graph model request or token budget exhausted');
         if (reservation) turnRequest.max_tokens = reservation.limit;
         calledDriver = true;
         // Prefix-shared branch@N + StepVerifier ranking (`plans/NATLANG_COMPILER.md` §6.2) when configured on primary actor.

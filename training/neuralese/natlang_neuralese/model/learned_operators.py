@@ -90,7 +90,7 @@ GUIDANCE_PROMPT = (
     "6. Keep it brief: only what helps consumer find its result. Everything you need is in consumer and facts; "
     "return the guidance text")
 # rl/privileged_context.PrivilegedRendering.header: the consumer's guidance turn opens with it.
-GUIDANCE_HEADER = 'Guidance for this call (training only):'
+GUIDANCE_HEADER = 'Approach for this call:'
 
 OPERATORS = {operator.name: operator for operator in (
     Operator('compact-value', 3, VIEW_PROMPT, 'view', 512,

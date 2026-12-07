@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { createNatlangRuntime } from '../dist/index.js';
+import { namedCallable } from '../dist/runtime/callable.js';
 import { NativeToolAgent, modelTurnsSoFar } from '../dist/native/agent.js';
+import { ModelBudget } from '../dist/native/model-budget.js';
 import { TrainingGuidance, requestText, consumerText } from '../dist/native/training-guidance.js';
 import { loadGuidanceWriter } from '../dist/node-guidance-writer.js';
 import { chatCompletionModelTurn } from '../dist/model/chat-completion.js';
@@ -258,7 +261,7 @@ test('each consumer\'s first turn runs selection then the writer; every consumer
   const rootRequest = { schema: 'natlang.guidance-request/2', invocation: { name: 'run-1', role: 'root' }, mode: 'import',
     custody, facts: [FACTS[0], FACTS[1], FACTS[3]], selection: { implementation: 'nl', sha256: SELECT_SHA },
     writer: { function: 'writeGuidance', sha256: WRITE_SHA }, state,
-    message: { role: 'system', content: [{ type: 'text', text: 'Guidance for this call (training only):\n' }, { type: 'native_state', ...state }] } };
+    message: { role: 'system', content: [{ type: 'text', text: 'Approach for this call:\n' }, { type: 'native_state', ...state }] } };
   for (const request of root) assert.deepEqual(request.privileged_context, rootRequest);
   assert.deepEqual(child[0].privileged_context.invocation, { name: child[0].invocation_id, role: 'child' });
   assert.deepEqual(child[0].privileged_context.facts, [FACTS[2]]);
@@ -353,4 +356,123 @@ test('writer: off is the text baseline: no writer call, teacher text, the studen
   const sameCall = (context) => ({ ...context, invocation: { ...context.invocation, name: context.invocation.role === 'root' ? context.invocation.name : 'child' } });
   for (const [index, request] of studentTurns.entries())
     assert.deepEqual(sameCall(request.privileged_context), sameCall({ ...teacherTurns[index].privileged_context, mode: 'text-twin' }));
+});
+
+test('writeGuidance is return-only, capped at 3 turns, and exempt from consumer ModelBudget', async () => {
+  assert.deepEqual(pkg.writer.definition.budget, { maxTurns: 3 });
+  const store = new MemoryNeuraleseStore();
+  const fixturePort = createNativeStateFixturePort(store);
+  const port = { dialect: fixturePort.dialect, forcedText: true, write: (text, opts) => fixturePort.write(text, opts) };
+  const neuralese = { store, dialect: 'native-state/fixture', port };
+  const requests = [];
+  const driver = Object.assign(async request => {
+    requests.push(structuredClone(request));
+    const policy = request.guidance_policy?.function;
+    if (policy === 'selectGuidanceFacts') {
+      const shown = requestText(request.messages);
+      const visible = FACTS.map(fact => fact.id).filter(id => shown.includes(JSON.stringify(id)));
+      return { calls: [['return_result', { status: 'success', value: visible }]] };
+    }
+    if (policy === 'writeGuidance') {
+      // Simulate a confused writer trying to call eval on every turn: must be rejected and capped at 3 turns.
+      return { calls: [['eval', { code: 'inspect_hop_1()' }]] };
+    }
+    const opening = String(request.messages[1]?.content ?? '');
+    if (opening.includes('Answer q.')) return { calls: [['return_result', { status: 'success', value: '7' }]] };
+    if (modelTurnsSoFar(request.messages) === 0)
+      return { calls: [['eval', { code: 'const answer = await helper("child-question");' }]] };
+    return { calls: [['return_result', { status: 'success', value: '7' }]] };
+  }, { neuralese: true });
+  const run = { schema: 'natlang.guidance-run/1', role: 'teacher', custody, facts: FACTS };
+  const guidance = new TrainingGuidance(run, pkg);
+  // Tight consumer budget: exactly 3 requests for the 3 consumer turns (2 root + 1 child).
+  // Policy calls (selectGuidanceFacts + 3 capped writeGuidance turns each) must NOT debit it!
+  const modelBudget = new ModelBudget(3);
+  const agent = new NativeToolAgent(driver, { maxTurns: 40, modelBudget, neuralese, trainingGuidance: guidance });
+  const runtime = interpreter({ runId: 'run-1', calls: false, neuralese, agent: session => agent.run(session) });
+  const result = await runtime.run(lambda({ type: '() => string', instructions: 'Ask the helper.',
+    codebase: { helper: nl('helper', { args: { q: 'string' }, returns: 'string', instructions: 'Answer q.' }) } }));
+  assert.equal(result.outcome.kind, 'done', result.outcome.detail);
+  assert.equal(modelBudget.usage().requests, 3, 'only the 3 consumer turns debit ModelBudget');
+  const writeTurns = policyTurns(requests, 'writeGuidance');
+  assert.equal(writeTurns.length, 6, 'each of the 2 writeGuidance calls is capped at 3 turns');
+  for (const turn of writeTurns) {
+    assert.deepEqual(turn.tools.map(t => t.function.name), ['return_result'], 'writeGuidance offers only return_result');
+  }
+  assert.ok(requestText(writeTurns[1].messages).includes('withheld'), 'stray eval call gets a teaching error');
+  const root = consumerTurns(requests).find(request => request.invocation_id === 'run-1');
+  assert.equal(root.privileged_context.mode, 'text', 'capped writer falls back cleanly to text guidance');
+});
+
+test('operator view turns inside writeGuidance carry guidance_policy and do not debit ModelBudget', async () => {
+  const store = new MemoryNeuraleseStore();
+  const fixturePort = createNativeStateFixturePort(store);
+  const capture = async () => store.putNativeState(nativeStateFixture());
+  const port = { dialect: fixturePort.dialect, forcedText: true, write: (text, opts) => fixturePort.write(text, opts) };
+  const neuralese = { store, dialect: 'native-state/fixture', port, capture, compaction: 'nl' };
+  const requests = [];
+  const driver = Object.assign(async request => {
+    requests.push(structuredClone(request));
+    if (String(request.invocation_id ?? '').includes('#operator-')) {
+      return { text: 'Compacted summary of large consumer prompt.', completion_tokens: 8,
+        raw_response: { x_natlang_rl_capture: { prompt: [{ kind: 'tokens', token_ids: [1, 2] }],
+          samples: [{ token_id: 3, logp: -0.1, input_role: 'ordinary' }] } } };
+    }
+    const policy = request.guidance_policy?.function;
+    if (policy === 'writeGuidance') {
+      return { calls: [['return_result', { status: 'success', value: '1. Read the inputs and return "ok".' }]] };
+    }
+    return { calls: [['return_result', { status: 'success', value: 'ok' }]] };
+  }, { neuralese: true });
+  const run = { schema: 'natlang.guidance-run/1', role: 'teacher', custody, facts: FACTS, selection: 'crisp' };
+  const guidance = new TrainingGuidance(run, pkg);
+  // Consumer takes 1 turn; budget of 1 must NOT be exhausted by writeGuidance or its #operator- view turn.
+  const modelBudget = new ModelBudget(1);
+  const agent = new NativeToolAgent(driver, { maxTurns: 6, modelBudget, neuralese, trainingGuidance: guidance, compactionChars: 800 });
+  const runtime = interpreter({ runId: 'run-1', calls: false, neuralese, agent: session => agent.run(session) });
+  // Large instructions make writeGuidance's `consumer` argument exceed SCOPE_VALUE_CHARS (4096), triggering compact-params.
+  const longInstructions = 'Inspect every clause carefully and return "ok". ' + 'Clause details for this task. '.repeat(200);
+  const result = await runtime.run(lambda({ type: '() => string', instructions: longInstructions }));
+  assert.equal(result.outcome.kind, 'done', result.outcome.detail);
+  const operatorTurns = requests.filter(r => String(r.invocation_id ?? '').includes('#operator-'));
+  assert.ok(operatorTurns.length >= 1, 'large consumer argument triggers a view operator turn inside writeGuidance');
+  for (const op of operatorTurns) {
+    assert.deepEqual(op.guidance_policy, { function: 'writeGuidance', sha256: WRITE_SHA },
+      'operator turn inside writeGuidance is flagged with writeGuidance guidance_policy');
+  }
+  assert.equal(modelBudget.usage().requests, 1, 'neither writeGuidance nor its operator turn debits ModelBudget');
+  assert.equal(consumerTurns(requests).length, 1, 'no operator turn leaks into consumerTurns');
+});
+
+test('kernel task.modelBudget and writeNeuraleseText exempt training guidance policy calls', async () => {
+  const store = new MemoryNeuraleseStore();
+  const fixturePort = createNativeStateFixturePort(store);
+  const port = { dialect: fixturePort.dialect, forcedText: true, write: (text, opts) => fixturePort.write(text, opts) };
+  const neuralese = { store, dialect: 'native-state/fixture', port };
+  const requests = [];
+  const driver = Object.assign(async request => {
+    requests.push(structuredClone(request));
+    if (request.guidance_policy?.function === 'writeGuidance') {
+      return { calls: [['return_result', { status: 'success', value: '1. Return "ok".' }]] };
+    }
+    return { calls: [['return_result', { status: 'success', value: 'ok' }]] };
+  }, { neuralese: true });
+  const run = { schema: 'natlang.guidance-run/1', role: 'teacher', custody, facts: FACTS, selection: 'crisp' };
+  const guidance = new TrainingGuidance(run, pkg);
+  const taskBudget = new ModelBudget(1);
+  const agent = new NativeToolAgent(driver, { maxTurns: 6, modelBudget: taskBudget, neuralese, trainingGuidance: guidance });
+  const rt = createNatlangRuntime({
+    model: { driver },
+    agent: session => agent.run(session),
+    neuralese,
+    limits: { maxModelRequests: 1 },
+    calls: false,
+  });
+  const solve = namedCallable('solve', nl('solve', { returns: 'string', instructions: 'Return "ok".' }));
+  const value = await rt.run(() => solve());
+  assert.equal(value, 'ok');
+  assert.equal(policyTurns(requests, 'writeGuidance').length, 1);
+  assert.equal(consumerTurns(requests).length, 1);
+  assert.equal(consumerTurns(requests)[0].privileged_context.mode, 'import',
+    'writeNeuraleseText materialized guidance without exhausting task.modelBudget(1)');
 });
