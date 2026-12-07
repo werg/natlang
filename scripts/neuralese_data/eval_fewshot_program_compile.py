@@ -1,0 +1,1322 @@
+#!/usr/bin/env python3
+"""End-to-end few-shot live per-program compiler benchmark (natlang.fewshot-program-compile-eval/1).
+
+Executes the live 3-step per-program optimization loop against an attested SGLang/native actor without
+reinventing compiler, adapter, or rollout mechanisms:
+
+  Step 1 (Baseline):   Run live execution on each target program's disjoint held test cases + a cross-program
+                       regression set, recording exact pass rate, call count, prompt tokens, completion tokens,
+                       and sealed per-(task, sample) seeds.
+  Step 2 (Few-shot):   From ONLY K=3..10 native train episodes of each program (disjoint on task ID, split_group,
+                       and source_groups), build the program's local KB support overlay + soft prompt state +
+                       inference-time LoRA adapter using the existing mechanisms:
+                         - program_tune.episode_turns() + natlang_neuralese.tune.build (softStates=True + LoRA),
+                         - live/offline Mode-P T3 CompiledSiteService (POST /v1/natlang/compile-site/support/record
+                           & POST /v1/natlang/compile-site or refine_compiled_site),
+                         - live actor store upload (PUT /v1/neuralese/native-tensor-artifacts/<id>,
+                           PUT /v1/neuralese/native-states/<id>).
+  Step 3 (Compiled):   Attach each program's compiled artifacts to the live actor and re-run the EXACT same held
+                       test cases (matched seeds) + cross-program regression set, emitting a paired JSON receipt
+                       comparing before vs. after pass rate, call count, prompt tokens, completion tokens, and
+                       cross-program invariance.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO), str(HERE)]
+
+from natlang_neuralese.common.hashing import sha256_file_hex  # noqa: E402
+from natlang_neuralese.common.jsonio import read_jsonl, write_json_durable  # noqa: E402
+from natlang_neuralese.common.sampling import rl_sampling_controls  # noqa: E402
+
+RECEIPT_SCHEMA = 'natlang.fewshot-program-compile-eval/1'
+DEFAULT_MIN_TRAIN_EPISODES = 3
+DEFAULT_MAX_TRAIN_EPISODES = 10
+DEFAULT_SEED_BASE = 20261207
+DEFAULT_SAMPLES = 2
+DEFAULT_WORKERS = 8
+DEFAULT_CASE_SECONDS = 900
+DEFAULT_MAX_MODEL_REQUESTS = 40
+DEFAULT_MAX_TURNS = 24
+DEFAULT_CONTEXT_TOKENS = 16384
+DEFAULT_TOP_P = 0.95
+
+
+# --------------------------------------------------------------------------- Provenance & HTTP helpers
+
+
+def _git_provenance(repo: Path = REPO) -> dict[str, Any]:
+    def _run(args: list[str]) -> str | None:
+        try:
+            res = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=10, check=False)
+            return res.stdout.strip() if res.returncode == 0 else None
+        except OSError:
+            return None
+
+    rev = _run(['git', 'rev-parse', 'HEAD'])
+    status = _run(['git', 'status', '--porcelain'])
+    return {'git_rev': rev, 'dirty': bool(status)}
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = 'GET',
+    payload: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req_headers = {'accept': 'application/json', **(headers or {})}
+    if data is not None:
+        req_headers['content-type'] = 'application/json'
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode('utf-8')
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _http_put_bytes(
+    url: str,
+    data: bytes,
+    *,
+    timeout: float = 120.0,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    req_headers = {'content-type': 'application/octet-stream', **(headers or {})}
+    req = urllib.request.Request(url, data=data, headers=req_headers, method='PUT')
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode('utf-8')
+        return json.loads(raw) if raw.strip() else {}
+
+
+def attest_actor(endpoint: str, *, compile_site_url: str | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    """Attest the live SGLang/native actor via GET /v1/neuralese/info and probe T3 compile-site health."""
+    base = endpoint.rstrip('/')
+    info = _http_json(f'{base}/v1/neuralese/info', timeout=timeout)
+    native_state = info.get('native_state') or {}
+    capabilities = list(info.get('capabilities') or ())
+    t3_url = (compile_site_url or '').rstrip('/') or base
+    t3_health = None
+    if compile_site_url or 'compiler.compile-site' in capabilities:
+        try:
+            t3_health = _http_json(f'{t3_url}/v1/natlang/compile-site/health', timeout=timeout)
+        except (urllib.error.URLError, OSError, ValueError):
+            if compile_site_url:
+                raise
+    return {
+        'endpoint': base,
+        'policy_id': info.get('policy_id') or native_state.get('checkpoint_sha256'),
+        'checkpoint_sha256': native_state.get('checkpoint_sha256'),
+        'architecture': native_state.get('architecture'),
+        'tokenizer_fingerprint': native_state.get('tokenizer_fingerprint'),
+        'embedding_weight_sha256': native_state.get('embedding_weight_sha256'),
+        'capabilities': capabilities,
+        'native_state_enabled': bool(native_state.get('enabled')),
+        'compile_site_url': t3_url if t3_health and t3_health.get('ok') else None,
+        'compile_site_health': t3_health,
+    }
+
+
+def upload_release_to_actor(
+    endpoint: str,
+    release_dir: Path,
+    *,
+    put_bytes: Callable[[str, bytes], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Upload a tune.build / compile_release directory's .nnt artifacts (in dependency order) and .nzs soft states
+    into a live actor's store via PUT /v1/neuralese/native-tensor-artifacts/<id> and /v1/neuralese/native-states/<id>."""
+    import program_tune
+
+    release_dir = Path(release_dir)
+    result_path = release_dir / 'result.json'
+    if not result_path.is_file():
+        raise FileNotFoundError(f'missing release result.json in {release_dir}')
+    result = json.loads(result_path.read_text(encoding='utf-8'))
+    base = endpoint.rstrip('/')
+    uploader = put_bytes or (lambda url, raw: _http_put_bytes(url, raw))
+
+    uploaded_artifacts: list[str] = []
+    artifacts_dir = release_dir / 'artifacts'
+    artifact_ids = [item['artifact'] for item in result.get('artifacts') or () if item.get('artifact')]
+    if artifact_ids and artifacts_dir.is_dir():
+        closure = program_tune.artifact_closure(artifacts_dir, artifact_ids)
+        # Upload bases/dependencies before dependent adapters.
+        from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact, native_tensor_dependencies
+
+        ordered: list[str] = []
+        visited: set[str] = set()
+
+        def _visit(aid: str) -> None:
+            if aid in visited or aid not in closure:
+                return
+            visited.add(aid)
+            decoded = decode_native_tensor_artifact(closure[aid].read_bytes())
+            for dep in native_tensor_dependencies(decoded):
+                _visit(dep)
+            ordered.append(aid)
+
+        for aid in artifact_ids:
+            _visit(aid)
+        for aid in ordered:
+            uploader(f'{base}/v1/neuralese/native-tensor-artifacts/{aid}', closure[aid].read_bytes())
+            uploaded_artifacts.append(aid)
+
+    uploaded_states: list[str] = []
+    soft_state_files = result.get('softStateFiles') or {}
+    for item in result.get('softStates') or ():
+        sid = item.get('state')
+        if not sid:
+            continue
+        rel_file = soft_state_files.get(sid) or f'states/{sid}.nzs'
+        state_path = release_dir / rel_file
+        if not state_path.is_file():
+            raise FileNotFoundError(f'missing soft state wire file {state_path}')
+        uploader(f'{base}/v1/neuralese/native-states/{sid}', state_path.read_bytes())
+        uploaded_states.append(sid)
+
+    return {
+        'release_dir': str(release_dir),
+        'result_sha256': sha256_file_hex(result_path),
+        'artifact_ids': artifact_ids,
+        'uploaded_artifacts': uploaded_artifacts,
+        'soft_states': list(result.get('softStates') or ()),
+        'uploaded_states': uploaded_states,
+    }
+
+
+# --------------------------------------------------------------------------- Disjointness & spec loading
+
+
+def _split_group(row: dict[str, Any]) -> str:
+    return str((row.get('curriculum') or {}).get('split_group') or row['id'])
+
+
+def _source_groups(row: dict[str, Any]) -> set[str]:
+    groups = row.get('source_groups') or ()
+    return {str(g) for g in groups if g}
+
+
+def _row_ids_sha256(rows: list[dict[str, Any]]) -> str:
+    return hashlib.sha256('\n'.join(sorted(str(r['id']) for r in rows)).encode('utf-8')).hexdigest()
+
+
+def verify_disjoint_sets(
+    program_id: str,
+    train_cases: list[dict[str, Any]],
+    held_cases: list[dict[str, Any]],
+    cross_cases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Fail closed if train, held, or cross-program cases share any task ID, split_group, or source_group."""
+    train_ids = {str(r['id']) for r in train_cases}
+    held_ids = {str(r['id']) for r in held_cases}
+    cross_ids = {str(r['id']) for r in cross_cases}
+
+    train_sgs = {_split_group(r) for r in train_cases}
+    held_sgs = {_split_group(r) for r in held_cases}
+    cross_sgs = {_split_group(r) for r in cross_cases}
+
+    train_src = set().union(*(_source_groups(r) for r in train_cases)) if train_cases else set()
+    held_src = set().union(*(_source_groups(r) for r in held_cases)) if held_cases else set()
+    cross_src = set().union(*(_source_groups(r) for r in cross_cases)) if cross_cases else set()
+
+    if train_ids & held_ids:
+        raise ValueError(f'{program_id}: train/held task ID overlap: {sorted(train_ids & held_ids)[:5]}')
+    if train_sgs & held_sgs:
+        raise ValueError(f'{program_id}: train/held split_group overlap: {sorted(train_sgs & held_sgs)[:5]}')
+    if train_src & held_src:
+        raise ValueError(f'{program_id}: train/held source_group overlap: {sorted(train_src & held_src)[:5]}')
+    if (train_ids | held_ids) & cross_ids:
+        raise ValueError(f'{program_id}: cross-program task ID overlap: {sorted((train_ids | held_ids) & cross_ids)[:5]}')
+    if (train_sgs | held_sgs) & cross_sgs:
+        raise ValueError(f'{program_id}: cross-program split_group overlap')
+    if (train_src | held_src) & cross_src:
+        raise ValueError(f'{program_id}: cross-program source_group overlap')
+
+    target_families = {str(r.get('family') or '') for r in [*train_cases, *held_cases]} - {''}
+    cross_families = {str(r.get('family') or '') for r in cross_cases} - {''}
+    if target_families & cross_families:
+        raise ValueError(f'{program_id}: cross-program regression set shares family {sorted(target_families & cross_families)}')
+
+    return {
+        'program_id': program_id,
+        'train_cases': len(train_cases),
+        'held_cases': len(held_cases),
+        'train_ids_sha256': _row_ids_sha256(train_cases),
+        'held_ids_sha256': _row_ids_sha256(held_cases),
+        'disjoint_verified': True,
+    }
+
+
+@dataclass
+class ProgramSpec:
+    program_id: str
+    family: str
+    train_cases: list[dict[str, Any]]
+    held_cases: list[dict[str, Any]]
+    train_episodes_path: Path | None = None
+    train_rollouts_dir: Path | None = None
+    site_id: str | None = None
+
+
+def load_benchmark_spec(
+    spec_path: Path,
+    *,
+    min_train_episodes: int = DEFAULT_MIN_TRAIN_EPISODES,
+    max_train_episodes: int = DEFAULT_MAX_TRAIN_EPISODES,
+) -> tuple[list[ProgramSpec], list[dict[str, Any]], dict[str, Any]]:
+    """Load a benchmark spec JSON describing recurring programs (train + held) and cross-program regression cases."""
+    spec_path = Path(spec_path).resolve()
+    raw = json.loads(spec_path.read_text(encoding='utf-8'))
+    base_dir = spec_path.parent
+
+    def _resolve(val: str | None) -> Path | None:
+        if not val:
+            return None
+        p = Path(val)
+        return p if p.is_absolute() else (base_dir / p).resolve()
+
+    def _load_cases(entry: Any) -> list[dict[str, Any]]:
+        if isinstance(entry, list):
+            return list(entry)
+        if isinstance(entry, str):
+            return list(read_jsonl(_resolve(entry)))
+        raise ValueError(f'expected list or JSONL path for cases, got {type(entry).__name__}')
+
+    cross_cases = _load_cases(raw.get('cross_program_cases') or [])
+    if not cross_cases:
+        raise ValueError(f'{spec_path}: cross_program_cases must be non-empty')
+
+    programs: list[ProgramSpec] = []
+    for item in raw.get('programs') or ():
+        pid = str(item['program_id'])
+        family = str(item.get('family') or pid)
+        train_cases = _load_cases(item.get('train_cases') or [])
+        held_cases = _load_cases(item.get('held_cases') or [])
+        if not held_cases:
+            raise ValueError(f'{pid}: held_cases must be non-empty')
+        train_ep_path = _resolve(item.get('train_episodes'))
+        train_roll_dir = _resolve(item.get('train_rollouts'))
+        if not train_cases and train_ep_path is None and train_roll_dir is None:
+            raise ValueError(f'{pid}: provide train_cases, train_episodes, or train_rollouts')
+        if train_cases and not (min_train_episodes <= len(train_cases) <= max_train_episodes):
+            if train_ep_path is None and train_roll_dir is None:
+                raise ValueError(
+                    f'{pid}: len(train_cases)={len(train_cases)} outside few-shot range '
+                    f'[{min_train_episodes}, {max_train_episodes}]'
+                )
+        programs.append(
+            ProgramSpec(
+                program_id=pid,
+                family=family,
+                train_cases=train_cases,
+                held_cases=held_cases,
+                train_episodes_path=train_ep_path,
+                train_rollouts_dir=train_roll_dir,
+                site_id=item.get('site_id'),
+            )
+        )
+    if not programs:
+        raise ValueError(f'{spec_path}: programs must be non-empty')
+    return programs, cross_cases, raw
+
+
+# --------------------------------------------------------------------------- Token & episode metrics extraction
+
+
+def _turn_token_counts(turn: dict[str, Any]) -> tuple[int, int]:
+    """Extract (prompt_tokens, completion_tokens) from one recorded episode turn or trajectory step."""
+    usage = turn.get('usage') if isinstance(turn.get('usage'), dict) else {}
+    resp = turn.get('response') if isinstance(turn.get('response'), dict) else {}
+    resp_usage = resp.get('usage') if isinstance(resp.get('usage'), dict) else {}
+    sampling = turn.get('sampling') if isinstance(turn.get('sampling'), dict) else {}
+
+    prompt_tok = (
+        usage.get('prompt_tokens')
+        if usage.get('prompt_tokens') is not None
+        else resp_usage.get('prompt_tokens')
+        if resp_usage.get('prompt_tokens') is not None
+        else resp.get('prompt_tokens')
+    )
+    if prompt_tok is None and isinstance(sampling.get('prompt'), list):
+        total = 0
+        for seg in sampling['prompt']:
+            if isinstance(seg, dict):
+                if seg.get('kind') == 'tokens' and isinstance(seg.get('token_ids'), list):
+                    total += len(seg['token_ids'])
+                elif seg.get('kind') == 'native_state' and isinstance(seg.get('token_count'), int):
+                    total += int(seg['token_count'])
+        if total > 0:
+            prompt_tok = total
+
+    comp_tok = (
+        usage.get('completion_tokens')
+        if usage.get('completion_tokens') is not None
+        else resp_usage.get('completion_tokens')
+        if resp_usage.get('completion_tokens') is not None
+        else resp.get('completion_tokens')
+    )
+    if comp_tok is None and isinstance(sampling.get('samples'), list):
+        comp_tok = len(sampling['samples'])
+
+    return int(prompt_tok or 0), int(comp_tok or 0)
+
+
+def extract_episode_metrics(
+    directory: Path,
+    *,
+    rewards: list[dict[str, Any]],
+    queue_entries: list[dict[str, Any]],
+    finishes: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract per-episode metrics (pass, calls, prompt_tokens, completion_tokens, seed) from a scored rollout dir."""
+    by_pos = {(int(e['group']), int(e['sample'])): e for e in queue_entries}
+    episodes: list[dict[str, Any]] = []
+    for row in rewards:
+        pos = (int(row['group']), int(row['sample']))
+        entry = by_pos[pos]
+        key = entry['key']
+        finish = finishes.get(key) or {}
+        efficiency = row.get('execution_efficiency') or {}
+
+        # Read recorded turns from results.jsonl for exact prompt/completion token counts & call counts.
+        prompt_tokens = 0
+        completion_tokens_turns = 0
+        turn_calls = 0
+        results_path = Path(entry['output']) / 'results.jsonl' if entry.get('output') else None
+        if results_path is not None and results_path.is_file():
+            for rec in read_jsonl(results_path):
+                turns = rec.get('turns') or rec.get('trajectory') or ()
+                for t in turns:
+                    p_tok, c_tok = _turn_token_counts(t)
+                    prompt_tokens += p_tok
+                    completion_tokens_turns += c_tok
+                    turn_calls += 1
+
+        if prompt_tokens == 0 and finish.get('prompt_tokens') is not None:
+            prompt_tokens = int(finish['prompt_tokens'])
+        comp_tokens = (
+            int(finish['completion_tokens'])
+            if finish.get('completion_tokens') is not None
+            else completion_tokens_turns
+        )
+        model_calls = (
+            int(efficiency['model_calls'])
+            if efficiency.get('model_calls') is not None
+            else int(finish['model_calls'])
+            if finish.get('model_calls') is not None
+            else turn_calls
+        )
+        timed_out = bool(
+            finish.get('status') == 'timeout' or finish.get('resource_limit_reason') == 'case_wall_budget'
+        )
+        infra_lost = row.get('outcome') == 'infrastructure_error'
+        ran = key in finishes or row.get('reward') is not None
+        reward = row.get('reward')
+        episodes.append({
+            'task_id': str(row['task_id']),
+            'family': str(row.get('family') or ''),
+            'sample': int(row['sample']),
+            'key': key,
+            'root_seed': entry.get('root_seed'),
+            'outcome': row.get('outcome'),
+            'reward': None if reward is None else float(reward),
+            'passed': bool(reward == 1.0),
+            'ran': bool(ran),
+            'scored': reward is not None,
+            'infra_lost': bool(infra_lost),
+            'timed_out': timed_out,
+            'call_count': model_calls,
+            'prompt_tokens': prompt_tokens,
+            'completion_tokens': comp_tokens,
+            'elapsed_seconds': finish.get('elapsed_seconds'),
+        })
+    return episodes
+
+
+def aggregate_episode_metrics(episodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate pass rate, call count, prompt tokens, and completion tokens over an episode list."""
+    counted = [ep for ep in episodes if ep.get('ran') and not ep.get('infra_lost')]
+    scored = [ep for ep in counted if ep.get('scored')]
+    n_counted = len(counted)
+    successes = sum(1 for ep in counted if ep.get('passed'))
+    total_calls = sum(int(ep.get('call_count') or 0) for ep in counted)
+    total_prompt = sum(int(ep.get('prompt_tokens') or 0) for ep in counted)
+    total_completion = sum(int(ep.get('completion_tokens') or 0) for ep in counted)
+    return {
+        'episodes': len(episodes),
+        'counted': n_counted,
+        'scored': len(scored),
+        'infra_lost': sum(1 for ep in episodes if ep.get('infra_lost')),
+        'timeouts': sum(1 for ep in episodes if ep.get('timed_out')),
+        'successes': successes,
+        'pass_rate': round(successes / n_counted, 4) if n_counted else None,
+        'total_call_count': total_calls,
+        'mean_call_count': round(total_calls / n_counted, 3) if n_counted else None,
+        'total_prompt_tokens': total_prompt,
+        'mean_prompt_tokens': round(total_prompt / n_counted, 1) if n_counted else None,
+        'total_completion_tokens': total_completion,
+        'mean_completion_tokens': round(total_completion / n_counted, 1) if n_counted else None,
+    }
+
+
+def paired_compare(
+    before_episodes: list[dict[str, Any]],
+    after_episodes: list[dict[str, Any]],
+    *,
+    resamples: int = 2000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Paired before-vs-after comparison over matched (task_id, sample) episodes (and matched seeds check)."""
+    before_agg = aggregate_episode_metrics(before_episodes)
+    after_agg = aggregate_episode_metrics(after_episodes)
+
+    b_map = {(ep['task_id'], int(ep['sample'])): ep for ep in before_episodes}
+    a_map = {(ep['task_id'], int(ep['sample'])): ep for ep in after_episodes}
+    common_keys = sorted(set(b_map) & set(a_map))
+    matched_seeds = True
+    wins = losses = ties = 0
+    task_deltas: dict[str, list[float]] = {}
+
+    for key in common_keys:
+        b_ep, a_ep = b_map[key], a_map[key]
+        if b_ep.get('root_seed') != a_ep.get('root_seed'):
+            matched_seeds = False
+        if b_ep.get('infra_lost') or a_ep.get('infra_lost'):
+            continue
+        bp = 1.0 if b_ep.get('passed') else 0.0
+        ap = 1.0 if a_ep.get('passed') else 0.0
+        if ap > bp:
+            wins += 1
+        elif ap < bp:
+            losses += 1
+        else:
+            ties += 1
+        task_deltas.setdefault(key[0], []).append(ap - bp)
+
+    per_task_means = [sum(vals) / len(vals) for _, vals in sorted(task_deltas.items()) if vals]
+    ci_95 = None
+    if per_task_means and resamples > 0:
+        rng = random.Random(seed)
+        n_t = len(per_task_means)
+        boots = sorted(
+            sum(per_task_means[rng.randrange(n_t)] for _ in range(n_t)) / n_t
+            for _ in range(resamples)
+        )
+        ci_95 = [round(boots[int(0.025 * resamples)], 4), round(boots[min(resamples - 1, int(0.975 * resamples))], 4)]
+
+    def _delta(after_v: float | None, before_v: float | None, digits: int = 4) -> float | None:
+        if after_v is None or before_v is None:
+            return None
+        return round(after_v - before_v, digits)
+
+    def _pct(after_v: float | None, before_v: float | None) -> float | None:
+        if after_v is None or before_v is None or before_v == 0:
+            return None
+        return round(100.0 * (after_v - before_v) / before_v, 2)
+
+    return {
+        'before': before_agg,
+        'after': after_agg,
+        'paired_episodes': len(common_keys),
+        'matched_seeds': matched_seeds,
+        'paired_wins': wins,
+        'paired_losses': losses,
+        'paired_ties': ties,
+        'delta_pass_rate': _delta(after_agg['pass_rate'], before_agg['pass_rate'], 4),
+        'pass_rate_ci_95': ci_95,
+        'delta_mean_call_count': _delta(after_agg['mean_call_count'], before_agg['mean_call_count'], 3),
+        'delta_call_count_pct': _pct(after_agg['mean_call_count'], before_agg['mean_call_count']),
+        'delta_mean_prompt_tokens': _delta(after_agg['mean_prompt_tokens'], before_agg['mean_prompt_tokens'], 1),
+        'delta_prompt_tokens_pct': _pct(after_agg['mean_prompt_tokens'], before_agg['mean_prompt_tokens']),
+        'delta_mean_completion_tokens': _delta(
+            after_agg['mean_completion_tokens'], before_agg['mean_completion_tokens'], 1
+        ),
+        'delta_completion_tokens_pct': _pct(after_agg['mean_completion_tokens'], before_agg['mean_completion_tokens']),
+    }
+
+
+# --------------------------------------------------------------------------- Live episode execution (reusing task_rollouts + run_bonsai_queue)
+
+
+def run_live_cases(
+    cases: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    endpoint: str,
+    policy_sha: str,
+    runtime: Path,
+    samples: int = DEFAULT_SAMPLES,
+    workers: int = DEFAULT_WORKERS,
+    seed_base: int = DEFAULT_SEED_BASE,
+    match_seeds_from: Path | None = None,
+    case_seconds: int = DEFAULT_CASE_SECONDS,
+    max_model_requests: int = DEFAULT_MAX_MODEL_REQUESTS,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
+    top_p: float = DEFAULT_TOP_P,
+    adapters: list[dict[str, Any]] | None = None,
+    compile_site_url: str | None = None,
+    prompt_states_dir: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run live execution of ``cases`` against ``endpoint`` using ``task_rollouts`` + ``run_bonsai_queue.py``."""
+    from natlang_neuralese.rl import held_eval, task_rollouts
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cases_path = out_dir / 'cases.jsonl'
+    cases_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in cases), encoding='utf-8')
+
+    task_rollouts.prepare(
+        SimpleNamespace(
+            cases=cases_path,
+            out=out_dir,
+            rows=len(cases),
+            offset=0,
+            group=samples,
+            temperature=1.0,
+            case_seconds=case_seconds,
+            max_model_requests=max_model_requests,
+            max_turns=max_turns,
+            seed_base=seed_base,
+            root_mode='student',
+            match_seeds_from=Path(match_seeds_from) if match_seeds_from is not None else None,
+            policy_checkpoint_sha256=policy_sha,
+        )
+    )
+    entries = list(read_jsonl(out_dir / 'queue.jsonl'))
+    for entry in entries:
+        entry.update(prompt_rendering='full', context_tokens=context_tokens, rl_endpoint=endpoint.rstrip('/'))
+    sealed_path = out_dir / 'sealed-queue.jsonl'
+    sealed_path.write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries), encoding='utf-8')
+
+    sampling_cfg = dict(rl_sampling_controls(top_p))
+    if adapters:
+        sampling_cfg['x_natlang_adapters'] = list(adapters)
+    sampling_path = out_dir / 'sampling-config.json'
+    sampling_path.write_text(json.dumps(sampling_cfg, indent=1) + '\n', encoding='utf-8')
+
+    env = {**os.environ, 'NATLANG_MODEL_FACING': held_eval.series()['model_facing'], **(extra_env or {})}
+    if compile_site_url:
+        env['NATLANG_COMPILE_SITE_URL'] = compile_site_url.rstrip('/')
+    else:
+        env['NATLANG_COMPILE_SITE'] = '0'
+        env.pop('NATLANG_COMPILE_SITE_URL', None)
+    if prompt_states_dir is not None:
+        env['NATLANG_NEURALESE_PROMPT_STATES'] = str(prompt_states_dir)
+    else:
+        env.pop('NATLANG_NEURALESE_PROMPT_STATES', None)
+
+    started = time.time()
+    work_dir = out_dir / 'workers'
+    work_dir.mkdir(exist_ok=True)
+    stop = threading.Event()
+    todo = list(entries)
+    lock = threading.Lock()
+    idx = [0]
+
+    def _worker() -> None:
+        while not stop.is_set():
+            with lock:
+                if idx[0] >= len(todo):
+                    return
+                entry = todo[idx[0]]
+                idx[0] += 1
+            key = entry['key']
+            qfile = work_dir / f'{key}.queue.jsonl'
+            jfile = work_dir / f'{key}.journal.jsonl'
+            jfile.unlink(missing_ok=True)
+            qfile.write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
+            cmd = [
+                sys.executable,
+                str(REPO / 'scripts/run_bonsai_queue.py'),
+                str(qfile),
+                str(jfile),
+                '--runtime',
+                str(runtime),
+                '--server',
+                endpoint.rstrip('/'),
+                '--chat-completions-url',
+                endpoint.rstrip('/') + '/v1/chat/completions',
+                '--model-id',
+                'natlang-rl',
+                '--model-concurrency',
+                '1',
+                '--chat-request-config',
+                str(sampling_path),
+                '--neuralese-server',
+            ]
+            with (work_dir / f'{key}.log').open('a', encoding='utf-8') as log_f:
+                subprocess.run(cmd, cwd=REPO, env=env, stdout=log_f, stderr=subprocess.STDOUT, check=False)
+
+    threads = [threading.Thread(target=_worker, daemon=True) for _ in range(max(1, min(workers, len(todo))))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    journal = out_dir / 'journal.jsonl'
+    with journal.open('w', encoding='utf-8') as merged:
+        for p in sorted(work_dir.glob('*.journal.jsonl')):
+            merged.write(p.read_text(encoding='utf-8'))
+
+    task_rollouts.score(out_dir)
+    rewards = list(read_jsonl(out_dir / 'rewards.jsonl'))
+    finishes = {row['key']: row for row in read_jsonl(journal) if row.get('event') == 'finish'}
+    episodes = extract_episode_metrics(out_dir, rewards=rewards, queue_entries=entries, finishes=finishes)
+    return {
+        'dir': str(out_dir),
+        'sealed_queue': str(sealed_path),
+        'elapsed_seconds': round(time.time() - started, 2),
+        'episodes': episodes,
+        'summary': aggregate_episode_metrics(episodes),
+    }
+
+
+# --------------------------------------------------------------------------- Few-shot compile (KB overlay + soft prompt + LoRA)
+
+
+def _extract_site_header_from_turns(turns: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract the rendered site header, opening messages, and tools from verified native train turns."""
+    from natlang_neuralese.compiler.compiled_site import site_header
+
+    for turn in turns:
+        messages = turn.get('messages') or turn.get('context') or []
+        if not isinstance(messages, list):
+            continue
+        header = site_header(messages)
+        if header:
+            tools = turn.get('tools') if isinstance(turn.get('tools'), list) else []
+            return header, messages, tools
+    return None, [], []
+
+
+def _summarize_verified_episode(task_id: str, turns: list[dict[str, Any]], *, max_chars: int = 800) -> str:
+    """Build a compact verified support trace summary from one native train episode for KB conditioning."""
+    parts = [f'Verified trace for {task_id} ({len(turns)} turns):']
+    for idx, turn in enumerate(turns[:6]):
+        resp = (
+            turn.get('target') if isinstance(turn.get('target'), dict)
+            else turn.get('response') if isinstance(turn.get('response'), dict)
+            else {}
+        )
+        calls = resp.get('tool_calls') or turn.get('tool_calls') or ()
+        if calls:
+            names = [
+                str((c.get('function') or {}).get('name') or c.get('name') or 'tool')
+                for c in calls if isinstance(c, dict)
+            ]
+            parts.append(f'turn {idx + 1}: called {", ".join(names)}')
+        else:
+            content = str(resp.get('content') or turn.get('content') or '').strip()
+            if content:
+                parts.append(f'turn {idx + 1}: {content[:160]}')
+    summary = ' | '.join(parts)
+    return summary[:max_chars]
+
+
+def load_train_episodes_for_program(
+    spec: ProgramSpec,
+    *,
+    work_dir: Path,
+    live_runner: Callable[..., dict[str, Any]],
+    min_episodes: int,
+    max_episodes: int,
+) -> list[dict[str, Any]]:
+    """Load K=3..10 verified native train episodes for ``spec`` (from file/dir or live on-policy collection)."""
+    import program_tune
+
+    episodes: list[dict[str, Any]] = []
+    if spec.train_episodes_path is not None:
+        raw_eps = list(read_jsonl(spec.train_episodes_path))
+        for idx, ep in enumerate(raw_eps):
+            if ep.get('verified', True) is False or ep.get('reward') == 0.0:
+                continue
+            tid = str(ep.get('task_id') or ep.get('id') or f'{spec.program_id}-ep{idx}')
+            key = str(ep.get('key') or f'{tid}#ep{idx}')
+            turns = list(ep.get('turns') or ep.get('trajectory') or ())
+            if turns:
+                episodes.append({'task_id': tid, 'key': key, 'turns': turns})
+    elif spec.train_rollouts_dir is not None:
+        for key, tid, _, turns in program_tune.sampled_episodes(spec.train_rollouts_dir):
+            episodes.append({'task_id': tid, 'key': key, 'turns': list(turns)})
+    else:
+        collect_dir = work_dir / 'train_collect'
+        live_runner(spec.train_cases, collect_dir, samples=1, match_seeds_from=None)
+        for key, tid, _, turns in program_tune.sampled_episodes(collect_dir):
+            episodes.append({'task_id': tid, 'key': key, 'turns': list(turns)})
+
+    if len(episodes) > max_episodes:
+        episodes = episodes[:max_episodes]
+    if len(episodes) < min_episodes:
+        raise ValueError(
+            f'{spec.program_id}: only {len(episodes)} verified train episodes (< min {min_train_label(min_episodes)})'
+        )
+    return episodes
+
+
+def min_train_label(n: int) -> int:
+    return int(n)
+
+
+def compile_program_fewshot(
+    spec: ProgramSpec,
+    train_episodes: list[dict[str, Any]],
+    *,
+    work_dir: Path,
+    actor_info: dict[str, Any],
+    compile_mode: str = 'auto',
+    checkpoint: Path | None = None,
+    base_model: Path | None = None,
+    rank: int = 8,
+    lr: float = 5e-5,
+    steps: int = 16,
+    batch_rows: int = 4,
+    adapter_scale: float = 1.0,
+    device: str = 'cuda',
+    dtype: str = 'bfloat16',
+    http_json: Callable[..., dict[str, Any]] = _http_json,
+    upload_release: Callable[[str, Path], dict[str, Any]] = upload_release_to_actor,
+    run_tune_build: Callable[[Path, Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Few-shot compile one program's local KB overlay + soft prompt + inference-time LoRA adapter from K train traces.
+
+    Reuses:
+      - ``program_tune.episode_turns`` + ``program_tune.manifest`` + ``natlang_neuralese.tune.build`` (softStates=True),
+      - live T3 ``CompiledSiteService`` endpoints (``/v1/natlang/compile-site/support/record`` + ``/v1/natlang/compile-site``),
+      - live actor store upload (``upload_release_to_actor``).
+    """
+    import program_tune
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    held_ids = sorted({str(r['id']) for r in spec.held_cases})
+    held_source_groups = sorted(set().union(*(_source_groups(r) for r in spec.held_cases)) if spec.held_cases else set())
+
+    # 1. Extract verified tune rows (reusing program_tune.episode_turns) + compact support traces for KB overlay.
+    tune_rows: list[dict[str, Any]] = []
+    support_records: list[dict[str, Any]] = []
+    all_raw_turns: list[dict[str, Any]] = []
+    for ep in train_episodes:
+        made, _ = program_tune.episode_turns(ep['task_id'], ep['key'], ep['turns'])
+        tune_rows.extend(made)
+        all_raw_turns.extend(ep['turns'])
+        summary = _summarize_verified_episode(ep['task_id'], ep['turns'])
+        support_records.append({
+            'program_id': spec.program_id,
+            'family': spec.family,
+            'site_id': spec.site_id or spec.family,
+            'task_id': ep['task_id'],
+            'episode_key': ep['key'],
+            'lesson_text': summary,
+            'turns': len(ep['turns']),
+        })
+
+    rows_path = work_dir / 'rows.jsonl'
+    rows_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in tune_rows), encoding='utf-8')
+    kb_overlay_path = work_dir / 'kb_overlay.jsonl'
+    kb_overlay_path.write_text(
+        ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in support_records),
+        encoding='utf-8',
+    )
+
+    header, header_messages, header_tools = _extract_site_header_from_turns(tune_rows or all_raw_turns)
+    site_id = spec.site_id or spec.family
+    t3_url = actor_info.get('compile_site_url')
+
+    resolved_mode = compile_mode
+    if resolved_mode == 'auto':
+        if t3_url and checkpoint is not None:
+            resolved_mode = 'both'
+        elif t3_url:
+            resolved_mode = 't3'
+        elif checkpoint is not None:
+            resolved_mode = 'tune'
+        else:
+            raise ValueError(
+                f'{spec.program_id}: compile_mode=auto requires either a live T3 compile-site endpoint '
+                'or --checkpoint for tune.build'
+            )
+
+    kb_receipts: list[dict[str, Any]] = []
+    t3_compiled: dict[str, Any] | None = None
+    tune_compiled: dict[str, Any] | None = None
+    attached_adapters: list[dict[str, Any]] = []
+    attached_soft_states: list[dict[str, Any]] = []
+    use_compile_site_url: str | None = None
+
+    # 2. Local KB overlay + Mode-P T3 live compilation (soft:instructions + xs adapter + support traces).
+    if resolved_mode in ('t3', 'both'):
+        if not t3_url:
+            raise ValueError(f'{spec.program_id}: compile_mode={resolved_mode} requires a live T3 compile-site URL')
+        support_traces = [rec['lesson_text'] for rec in support_records]
+        if (actor_info.get('compile_site_health') or {}).get('supportsRecordSupport', True):
+            for rec in support_records:
+                try:
+                    resp = http_json(
+                        f'{t3_url}/v1/natlang/compile-site/support/record',
+                        method='POST',
+                        payload={
+                            'siteId': site_id,
+                            'taskId': rec['task_id'],
+                            'lessonText': rec['lesson_text'],
+                            'verifiedResult': rec['lesson_text'],
+                            'scopes': [f'program:{spec.program_id}', f'family:{spec.family}'],
+                        },
+                    )
+                    kb_receipts.append({'task_id': rec['task_id'], 'recorded': True, 'response': resp})
+                except (urllib.error.URLError, OSError, ValueError) as err:
+                    kb_receipts.append({'task_id': rec['task_id'], 'recorded': False, 'error': str(err)[:200]})
+        if header:
+            t3_compiled = http_json(
+                f'{t3_url}/v1/natlang/compile-site',
+                method='POST',
+                payload={
+                    'siteId': site_id,
+                    'resolvedHeaderText': header,
+                    'messages': header_messages,
+                    'tools': header_tools,
+                    'supportTraces': support_traces,
+                    'excludeTasks': held_ids,
+                    'excludeSourceGroups': held_source_groups,
+                    'scopes': [f'program:{spec.program_id}', f'family:{spec.family}', 'natlang:global'],
+                },
+            )
+            if t3_compiled.get('adapterId'):
+                attached_adapters.append({'id': t3_compiled['adapterId'], 'scale': float(adapter_scale)})
+            if t3_compiled.get('nativeStateId'):
+                attached_soft_states.append({
+                    'kind': 'instructions',
+                    'source': 't3-compile-site',
+                    'state': t3_compiled['nativeStateId'],
+                })
+        use_compile_site_url = t3_url
+
+    # 3. Few-shot tune.build (soft instruction prompt state + inference-time LoRA adapter).
+    if resolved_mode in ('tune', 'both'):
+        if checkpoint is None:
+            raise ValueError(f'{spec.program_id}: compile_mode={resolved_mode} requires --checkpoint')
+        if not tune_rows:
+            raise ValueError(f'{spec.program_id}: no verified tune rows extracted from {len(train_episodes)} train episodes')
+        fit_dir = work_dir / 'tune'
+        fit_dir.mkdir(parents=True, exist_ok=True)
+        policy_sha = actor_info.get('checkpoint_sha256') or sha256_file_hex(checkpoint)
+        # Bound epochs to avoid memorizing few-shot support traces (mirrors program_tune.plan).
+        bounded_steps = max(1, min(int(steps), max(1, math.ceil(3.0 * len(tune_rows) / max(1, int(batch_rows))))))
+        plan_body = {
+            'manifest': program_tune.manifest(spec.family, {'checkpoint_sha256': policy_sha}),
+            'engine': {
+                'checkpoint': str(Path(checkpoint).resolve()),
+                **({'base': str(Path(base_model).resolve())} if base_model is not None else {}),
+                'device': device,
+                'dtype': dtype,
+            },
+            'student': {'checkpoint': str(Path(checkpoint).resolve())},
+            'rows': str(rows_path.resolve()),
+            'softStates': True,
+            'recipe': {
+                'parameterization': 'free-lora',
+                'ranks': {'tree': int(rank), 'folder': 0, 'lambda': 0},
+                'level_lr_scale': {'tree': 1.0, 'folder': 1.0, 'lambda': 1.0},
+                'depth_penalty': {'tree': 1e-3, 'folder': 1e-3, 'lambda': 1e-3},
+                'optimizer': {'name': 'adam', 'learning_rate': float(lr)},
+                'batch_rows': int(batch_rows),
+                'prompt_weight': 0.0,
+                'seed': 0,
+                'steps': bounded_steps,
+            },
+            'exports': [],
+            'label': f'fewshot:{spec.program_id}',
+        }
+        plan_path = fit_dir / 'plan.json'
+        plan_path.write_text(json.dumps(plan_body, indent=1) + '\n', encoding='utf-8')
+        build_out = fit_dir / 'build'
+        if run_tune_build is not None:
+            build_result = run_tune_build(plan_path, build_out)
+        else:
+            cmd = [
+                sys.executable,
+                '-m',
+                'natlang_neuralese.tune.build',
+                '--plan',
+                str(plan_path),
+                '--out',
+                str(build_out),
+            ]
+            res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f'tune.build failed for {spec.program_id} (rc={res.returncode}): {res.stderr[-600:]}'
+                )
+            build_result = json.loads((build_out / 'result.json').read_text(encoding='utf-8'))
+
+        upload_info = upload_release(actor_info['endpoint'], build_out)
+        for aid in upload_info['artifact_ids']:
+            if not any(a['id'] == aid for a in attached_adapters):
+                attached_adapters.append({'id': aid, 'scale': float(adapter_scale)})
+        for st in upload_info['soft_states']:
+            attached_soft_states.append({'source': 'tune.build', **st})
+        tune_compiled = {
+            'plan': str(plan_path),
+            'build_dir': str(build_out),
+            'steps': bounded_steps,
+            'upload': upload_info,
+            'result_schema': build_result.get('schema'),
+        }
+
+    return {
+        'program_id': spec.program_id,
+        'family': spec.family,
+        'site_id': site_id,
+        'compile_mode': resolved_mode,
+        'train_episodes': len(train_episodes),
+        'train_task_ids': [ep['task_id'] for ep in train_episodes],
+        'tune_rows': len(tune_rows),
+        'kb_overlay': {
+            'path': str(kb_overlay_path),
+            'sha256': sha256_file_hex(kb_overlay_path),
+            'records': len(support_records),
+            'live_receipts': kb_receipts,
+        },
+        't3_compile': t3_compiled,
+        'tune_compile': tune_compiled,
+        'attached_adapters': attached_adapters,
+        'attached_soft_states': attached_soft_states,
+        'compile_site_url': use_compile_site_url,
+    }
+
+
+# --------------------------------------------------------------------------- End-to-end 3-step benchmark loop
+
+
+def run_benchmark(
+    *,
+    programs: list[ProgramSpec],
+    cross_cases: list[dict[str, Any]],
+    endpoint: str,
+    out_dir: Path,
+    runtime: Path = REPO / 'ts-host',
+    compile_mode: str = 'auto',
+    compile_site_url: str | None = None,
+    checkpoint: Path | None = None,
+    base_model: Path | None = None,
+    samples: int = DEFAULT_SAMPLES,
+    workers: int = DEFAULT_WORKERS,
+    seed_base: int = DEFAULT_SEED_BASE,
+    min_train_episodes: int = DEFAULT_MIN_TRAIN_EPISODES,
+    max_train_episodes: int = DEFAULT_MAX_TRAIN_EPISODES,
+    rank: int = 8,
+    lr: float = 5e-5,
+    steps: int = 16,
+    batch_rows: int = 4,
+    adapter_scale: float = 1.0,
+    device: str = 'cuda',
+    dtype: str = 'bfloat16',
+    case_seconds: int = DEFAULT_CASE_SECONDS,
+    max_model_requests: int = DEFAULT_MAX_MODEL_REQUESTS,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
+    top_p: float = DEFAULT_TOP_P,
+    # Injectable hooks for deterministic mocked-actor testing
+    actor_attester: Callable[..., dict[str, Any]] = attest_actor,
+    case_runner: Callable[..., dict[str, Any]] | None = None,
+    http_json: Callable[..., dict[str, Any]] = _http_json,
+    upload_release: Callable[[str, Path], dict[str, Any]] = upload_release_to_actor,
+    run_tune_build: Callable[[Path, Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute the full 3-step few-shot live per-program compiler benchmark and write ``receipt.json``."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+
+    # Verify strict train/held/cross-program disjointness before running a single episode.
+    disjoint_checks = [
+        verify_disjoint_sets(spec.program_id, spec.train_cases, spec.held_cases, cross_cases)
+        for spec in programs
+    ]
+    actor_info = actor_attester(endpoint, compile_site_url=compile_site_url)
+    policy_sha = str(actor_info.get('checkpoint_sha256') or actor_info.get('policy_id') or '0' * 64)
+
+    def _run_cases(
+        cases: list[dict[str, Any]],
+        run_dir: Path,
+        *,
+        run_samples: int = samples,
+        match_seeds_from: Path | None = None,
+        adapters: list[dict[str, Any]] | None = None,
+        run_compile_site_url: str | None = None,
+        prompt_states_dir: Path | None = None,
+        arm: str = 'baseline',
+        program_id: str = 'cross',
+    ) -> dict[str, Any]:
+        if case_runner is not None:
+            return case_runner(
+                cases,
+                run_dir,
+                endpoint=endpoint,
+                policy_sha=policy_sha,
+                samples=run_samples,
+                seed_base=seed_base,
+                match_seeds_from=match_seeds_from,
+                adapters=adapters,
+                compile_site_url=run_compile_site_url,
+                prompt_states_dir=prompt_states_dir,
+                arm=arm,
+                program_id=program_id,
+            )
+        return run_live_cases(
+            cases,
+            run_dir,
+            endpoint=endpoint,
+            policy_sha=policy_sha,
+            runtime=runtime,
+            samples=run_samples,
+            workers=workers,
+            seed_base=seed_base,
+            match_seeds_from=match_seeds_from,
+            case_seconds=case_seconds,
+            max_model_requests=max_model_requests,
+            max_turns=max_turns,
+            context_tokens=context_tokens,
+            top_p=top_p,
+            adapters=adapters,
+            compile_site_url=run_compile_site_url,
+            prompt_states_dir=prompt_states_dir,
+        )
+
+    # Step 1: Baseline live eval on each target program's held cases + cross-program regression set.
+    baseline_programs: dict[str, dict[str, Any]] = {}
+    for spec in programs:
+        baseline_programs[spec.program_id] = _run_cases(
+            spec.held_cases,
+            out_dir / 'baseline' / spec.program_id,
+            arm='baseline',
+            program_id=spec.program_id,
+        )
+    baseline_cross = _run_cases(
+        cross_cases,
+        out_dir / 'baseline' / 'cross_program',
+        arm='baseline',
+        program_id='cross_program',
+    )
+
+    # Step 2: Few-shot compile per program from ONLY K=3..10 native train episodes.
+    compiled_artifacts: dict[str, dict[str, Any]] = {}
+    for spec in programs:
+        prog_compile_dir = out_dir / 'compile' / spec.program_id
+        train_eps = load_train_episodes_for_program(
+            spec,
+            work_dir=prog_compile_dir,
+            live_runner=lambda cs, d, samples=1, match_seeds_from=None, pid=spec.program_id: _run_cases(
+                cs, d, run_samples=samples, match_seeds_from=match_seeds_from, arm='train_collect', program_id=pid
+            ),
+            min_episodes=min_train_episodes,
+            max_episodes=max_train_episodes,
+        )
+        compiled_artifacts[spec.program_id] = compile_program_fewshot(
+            spec,
+            train_eps,
+            work_dir=prog_compile_dir,
+            actor_info=actor_info,
+            compile_mode=compile_mode,
+            checkpoint=checkpoint,
+            base_model=base_model,
+            rank=rank,
+            lr=lr,
+            steps=steps,
+            batch_rows=batch_rows,
+            adapter_scale=adapter_scale,
+            device=device,
+            dtype=dtype,
+            http_json=http_json,
+            upload_release=upload_release,
+            run_tune_build=run_tune_build,
+        )
+
+    # Step 3: Compiled live eval (matched seeds!) on held test cases + cross-program regression set.
+    after_programs: dict[str, dict[str, Any]] = {}
+    program_reports: dict[str, dict[str, Any]] = {}
+    all_before_target_eps: list[dict[str, Any]] = []
+    all_after_target_eps: list[dict[str, Any]] = []
+    any_compile_site_url = None
+
+    for spec in programs:
+        art = compiled_artifacts[spec.program_id]
+        if art.get('compile_site_url'):
+            any_compile_site_url = art['compile_site_url']
+        base_run = baseline_programs[spec.program_id]
+        match_from = Path(base_run['dir']) if base_run.get('dir') else None
+        after_run = _run_cases(
+            spec.held_cases,
+            out_dir / 'compiled' / spec.program_id,
+            match_seeds_from=match_from,
+            adapters=art['attached_adapters'] or None,
+            run_compile_site_url=art.get('compile_site_url'),
+            arm='compiled',
+            program_id=spec.program_id,
+        )
+        after_programs[spec.program_id] = after_run
+        cmp_res = paired_compare(base_run['episodes'], after_run['episodes'])
+        program_reports[spec.program_id] = {
+            'program_id': spec.program_id,
+            'family': spec.family,
+            'compile': art,
+            'comparison': cmp_res,
+            'baseline_episodes': base_run['episodes'],
+            'compiled_episodes': after_run['episodes'],
+        }
+        all_before_target_eps.extend(base_run['episodes'])
+        all_after_target_eps.extend(after_run['episodes'])
+
+    # Cross-program regression check: matched seeds, NO target-program adapters attached (T3 URL kept if live so
+    # zero cross-program KB/site leakage is directly verified!).
+    cross_match = Path(baseline_cross['dir']) if baseline_cross.get('dir') else None
+    after_cross = _run_cases(
+        cross_cases,
+        out_dir / 'compiled' / 'cross_program',
+        match_seeds_from=cross_match,
+        adapters=None,
+        run_compile_site_url=any_compile_site_url,
+        arm='compiled_cross',
+        program_id='cross_program',
+    )
+    cross_cmp = paired_compare(baseline_cross['episodes'], after_cross['episodes'])
+    cross_delta = cross_cmp.get('delta_pass_rate')
+    cross_invariant = (
+        bool(cross_cmp['matched_seeds'])
+        and (cross_delta is not None and abs(cross_delta) <= 1e-6)
+        and cross_cmp['paired_losses'] == 0
+    )
+
+    overall_target = paired_compare(all_before_target_eps, all_after_target_eps)
+    receipt = {
+        'schema': RECEIPT_SCHEMA,
+        'created_at': time.time(),
+        'elapsed_seconds': round(time.time() - started, 2),
+        'code': _git_provenance(),
+        'actor': actor_info,
+        'config': {
+            'compile_mode': compile_mode,
+            'samples_per_task': samples,
+            'seed_base': seed_base,
+            'min_train_episodes': min_train_episodes,
+            'max_train_episodes': max_train_episodes,
+            'rank': rank,
+            'lr': lr,
+            'steps': steps,
+            'adapter_scale': adapter_scale,
+            'top_p': top_p,
+        },
+        'disjointness': disjoint_checks,
+        'overall_target': overall_target,
+        'cross_program': {
+            'cases': len(cross_cases),
+            'cases_ids_sha256': _row_ids_sha256(cross_cases),
+            'invariant': cross_invariant,
+            'comparison': cross_cmp,
+            'baseline_episodes': baseline_cross['episodes'],
+            'after_episodes': after_cross['episodes'],
+        },
+        'programs': program_reports,
+    }
+    write_json_durable(out_dir / 'receipt.json', receipt)
+    return receipt
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--spec', type=Path, required=True, help='Benchmark spec JSON (programs + cross_program_cases)')
+    p.add_argument('--endpoint', required=True, help='Live attested SGLang/native actor base URL')
+    p.add_argument('--out', type=Path, required=True, help='Output directory for runs, compiled artifacts, and receipt.json')
+    p.add_argument('--runtime', type=Path, default=REPO / 'ts-host', help='ts-host runtime directory')
+    p.add_argument('--compile-mode', choices=('auto', 't3', 'tune', 'both'), default='auto',
+                   help='Compilation path: auto, live T3 compiled-site (t3), tune.build softStates+LoRA (tune), or both')
+    p.add_argument('--compile-site-url', default=None, help='Optional explicit Mode-P T3 compile-site URL')
+    p.add_argument('--checkpoint', type=Path, default=None, help='Frozen native checkpoint .pt (required for tune/both)')
+    p.add_argument('--base', type=Path, default=None, help='Optional HF base model directory')
+    p.add_argument('--samples', type=int, default=DEFAULT_SAMPLES, help='Samples per held test case (matched seeds)')
+    p.add_argument('--workers', type=int, default=DEFAULT_WORKERS, help='Concurrent live episode slots')
+    p.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE)
+    p.add_argument('--min-train-episodes', type=int, default=DEFAULT_MIN_TRAIN_EPISODES)
+    p.add_argument('--max-train-episodes', type=int, default=DEFAULT_MAX_TRAIN_EPISODES)
+    p.add_argument('--rank', type=int, default=8, help='LoRA rank for few-shot tune.build')
+    p.add_argument('--lr', type=float, default=5e-5, help='Safe LFM3 few-shot LoRA learning rate')
+    p.add_argument('--steps', type=int, default=16, help='Max optimization steps for few-shot tune.build')
+    p.add_argument('--batch-rows', type=int, default=4)
+    p.add_argument('--adapter-scale', type=float, default=1.0)
+    p.add_argument('--device', default='cuda')
+    p.add_argument('--dtype', default='bfloat16')
+    p.add_argument('--case-seconds', type=int, default=DEFAULT_CASE_SECONDS)
+    p.add_argument('--max-model-requests', type=int, default=DEFAULT_MAX_MODEL_REQUESTS)
+    p.add_argument('--max-turns', type=int, default=DEFAULT_MAX_TURNS)
+    p.add_argument('--context-tokens', type=int, default=DEFAULT_CONTEXT_TOKENS)
+    p.add_argument('--top-p', type=float, default=DEFAULT_TOP_P)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    programs, cross_cases, _ = load_benchmark_spec(
+        args.spec,
+        min_train_episodes=args.min_train_episodes,
+        max_train_episodes=args.max_train_episodes,
+    )
+    receipt = run_benchmark(
+        programs=programs,
+        cross_cases=cross_cases,
+        endpoint=args.endpoint,
+        out_dir=args.out,
+        runtime=args.runtime,
+        compile_mode=args.compile_mode,
+        compile_site_url=args.compile_site_url,
+        checkpoint=args.checkpoint,
+        base_model=args.base,
+        samples=args.samples,
+        workers=args.workers,
+        seed_base=args.seed_base,
+        min_train_episodes=args.min_train_episodes,
+        max_train_episodes=args.max_train_episodes,
+        rank=args.rank,
+        lr=args.lr,
+        steps=args.steps,
+        batch_rows=args.batch_rows,
+        adapter_scale=args.adapter_scale,
+        device=args.device,
+        dtype=args.dtype,
+        case_seconds=args.case_seconds,
+        max_model_requests=args.max_model_requests,
+        max_turns=args.max_turns,
+        context_tokens=args.context_tokens,
+        top_p=args.top_p,
+    )
+    print(json.dumps({
+        'receipt': str(Path(args.out) / 'receipt.json'),
+        'overall_target': receipt['overall_target'],
+        'cross_program_invariant': receipt['cross_program']['invariant'],
+    }, indent=1))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

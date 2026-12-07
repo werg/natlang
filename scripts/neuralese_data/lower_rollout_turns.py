@@ -130,6 +130,8 @@ def write_sources(row, stats=None, in_context=None):
                 ids, start, stop = context + ids[:stop], len(context) + 1, len(context) + stop
         sources[event['block']] = {'ids': np.array(ids[:stop], dtype=np.int32), 'start': start, 'stop': stop,
                                    **({'imports': imports} if imports else {})}
+        if event.get('source_kind') == 'soft-instruction' and stats is not None:
+            stats['soft_instruction_writes'] += 1
         if imports and stats is not None:
             stats['source_stored_imports'] += len(imports)
     return sources

@@ -517,7 +517,7 @@ class Collector:
     """Work-stealing slots over an endless stream of task groups; finished groups are scored and queued for the learner."""
 
     def __init__(self, args, tasks, work, policy_sha, runtime, first_group=0, cursor=0,
-                 priority_tasks=None, priority_cursor=0):
+                 priority_tasks=None, priority_cursor=0, priority_family_state=None):
         self.args, self.tasks, self.work, self.policy_sha, self.runtime = args, tasks, work, policy_sha, runtime
         self.actor_endpoints = parse_actor_specs(getattr(args, 'actor', None),
                                                  getattr(args, 'extra_actor', ()),
@@ -539,6 +539,20 @@ class Collector:
         self.priority_ids = {row['id'] for row in self.priority_tasks}
         self.priority_pool_share = resolve_priority_pool_share(args, has_priority=bool(self.priority_tasks))
         self.priority_cursor = int(priority_cursor)
+        self.priority_by_family = {}
+        for row in self.priority_tasks:
+            fam = row.get('family') or ''
+            self.priority_by_family.setdefault(fam, []).append(row)
+        self.priority_families = list(self.priority_by_family)
+        self.priority_family_cursors = {fam: 0 for fam in self.priority_families}
+        self.priority_tracker = PriorityFamilyTracker(**resolve_priority_adaptive_config(args))
+        if isinstance(priority_family_state, dict):
+            self.priority_tracker.load_dict(priority_family_state.get('stats'))
+            saved_cursors = priority_family_state.get('cursors')
+            if isinstance(saved_cursors, dict):
+                for fam, pos in saved_cursors.items():
+                    if fam in self.priority_family_cursors:
+                        self.priority_family_cursors[fam] = int(pos)
         self.walk = ExploreWalk(tasks, getattr(args, 'explore_wrapper_share', 1.), getattr(args, 'explore_held_weight', 1.),
                                 getattr(args, 'explore_shape_cap', 0.))
         if work is not None:
@@ -550,7 +564,7 @@ class Collector:
         self.prior, self.prior_built, self.prior_stale = None, 0., True
         self.dynamic = collections.Counter()        # groups split / stopped / released, samples saved (train.jsonl)
         for directory in sorted((work / 'groups').glob('g*')):   # a resumed run keeps its own measurements
-            self._record_outcome(directory)
+            self._record_outcome(directory, silent=True)
         self.rng = random.Random(args.seed + first_group)
         self.stop = threading.Event()
         self.paused = threading.Event()             # set during a held measurement on the training actor
@@ -564,6 +578,11 @@ class Collector:
         self.env = pinned_env()
         from natlang_neuralese.rl.held_eval import series
         self.env['NATLANG_MODEL_FACING'] = series()['model_facing']
+        self.soft_instruction_share = check_soft_instruction_share(
+            getattr(args, 'soft_instruction_share', SOFT_INSTRUCTION_SHARE_DEFAULT)
+        )
+        if self.soft_instruction_share > 0.0:
+            self.env['NATLANG_SOFT_INSTRUCTION_SHARE'] = str(self.soft_instruction_share)
         from lower_rollout_turns import NativeStates
         self.states = NativeStates(args.actor_store or work / 'actor')   # imported Neuralese state of consumer calls
         self.custody, self.trajectories = None, None
@@ -813,7 +832,7 @@ class Collector:
         row['semantics']['world'] = {**world, 'task': str(path), 'spec_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
         return row
 
-    def _record_outcome(self, directory):
+    def _record_outcome(self, directory, *, silent=False):
         """The task's latest scored group (``--group`` samples of the policy then served) replaces any earlier measurement
         of it: the selection follows the current policy's own outcomes, so a task it solves 0/8 or 8/8 leaves the band and
         an explored task it solves sometimes enters it."""
@@ -827,8 +846,19 @@ class Collector:
         students = [row for row in rows if row.get('jolt_role', 'student') == 'student']
         successes, counted = pass_rate_counts(students)
         if counted:
-            self.own[students[0]['task_id']] = (successes, counted)
+            task_id = students[0]['task_id']
+            self.own[task_id] = (successes, counted)
             self.rates_changed = self.prior_stale = True
+            tracker = getattr(self, 'priority_tracker', None)
+            by_family = getattr(self, 'priority_by_family', None)
+            if tracker is not None and by_family:
+                family = students[0].get('family') or (self.by_id.get(task_id) or {}).get('family')
+                if family in by_family:
+                    distinct_rewards = {r.get('reward') for r in students if r.get('reward') is not None}
+                    has_spread = (0 < successes < counted) or len(distinct_rewards) > 1
+                    event = tracker.record(family, successes, counted, has_spread, group_key=Path(directory).name)
+                    if event is not None and not silent:
+                        print(json.dumps(event), flush=True)
 
     def _learnable(self):
         """Pool rows whose pass rate lies in ``--pass-band`` with at least ``--pass-min-scored`` scored samples, shuffled:
@@ -878,9 +908,56 @@ class Collector:
         low, high = getattr(a, 'pass_band', (0.1, 0.9))
         return low <= successes / scored <= high
 
+    def priority_family_state(self):
+        """Serializable adaptive priority-family tracker state and cursors for ``rl_rollout_ledger``."""
+        tracker = getattr(self, 'priority_tracker', None)
+        if tracker is None or not getattr(self, 'priority_by_family', None):
+            return None
+        return {
+            'stats': tracker.to_dict(),
+            'cursors': dict(getattr(self, 'priority_family_cursors', {})),
+        }
+
     def _pick_priority(self):
-        """Next eligible task from ``self.priority_tasks`` (family-balanced round-robin), skipping measured
+        """Next eligible task from ``self.priority_tasks`` (family-balanced round-robin with adaptive per-family
+        spread throttling once any priority family saturates or stalls at 0% / 0 spread), skipping measured
         out-of-band tasks while any unmeasured or in-band priority task exists, cycling cleanly when exhausted."""
+        tracker = getattr(self, 'priority_tracker', None)
+        by_family = getattr(self, 'priority_by_family', None)
+        families = getattr(self, 'priority_families', None)
+        if tracker is not None and by_family and families and tracker.any_throttled(families):
+            eligible_families = [
+                fam for fam in families
+                if any(self._priority_eligible(row['id']) for row in by_family[fam])
+            ]
+            use_eligible = bool(eligible_families)
+            candidates = eligible_families if use_eligible else list(families)
+            weights = [tracker.weight(fam) for fam in candidates]
+            if sum(weights) <= 0.0:
+                weights = [1.0] * len(candidates)
+            family = self.rng.choices(candidates, weights=weights, k=1)[0]
+            fam_rows = by_family[family]
+            m = len(fam_rows)
+            cursors = self.__dict__.setdefault('priority_family_cursors', {})
+            start = cursors.get(family, 0)
+            chosen = None
+            if use_eligible:
+                for offset in range(m):
+                    candidate = fam_rows[(start + offset) % m]
+                    if self._priority_eligible(candidate['id']):
+                        chosen = candidate
+                        cursors[family] = start + offset + 1
+                        break
+            if chosen is None:
+                chosen = fam_rows[start % m]
+                cursors[family] = start + 1
+            self.priority_cursor += 1
+            self.dynamic['priority_groups_picked'] += 1
+            if tracker.weight(family) < 1.0:
+                self.dynamic['priority_throttled_probes'] += 1
+            else:
+                self.dynamic['priority_active_picks'] += 1
+            return chosen
         n = len(self.priority_tasks)
         start = self.priority_cursor
         for _ in range(n):
@@ -4687,6 +4764,11 @@ def save_step_chains(directory, step, chains, scales, keep):
 RL_THINK_WEIGHT_DEFAULT = 0.20
 RL_THINK_WEIGHT_EXEMPT_ROLES = frozenset({'replay', 'sd_teacher', 'teacher', RRL_ROLE})
 PRIORITY_POOL_SHARE_DEFAULT = 0.25
+PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT = 4
+PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.92
+PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT = 0.1
+PRIORITY_ADAPTIVE_WINDOW_DEFAULT = 20
+SOFT_INSTRUCTION_SHARE_DEFAULT = 0.0
 
 
 def check_rl_think_weight(value):
@@ -4695,6 +4777,15 @@ def check_rl_think_weight(value):
     if not math.isfinite(w) or not (0.0 <= w <= 1.0):
         raise ValueError(f'--rl-think-weight must be a finite float in [0.0, 1.0], got {value!r}')
     return w
+
+
+def check_soft_instruction_share(value):
+    """Validate ``--soft-instruction-share`` in ``[0.0, 1.0]`` (default ``0.0``; ``> 0`` primes that share of live calls'
+    function instructions into soft native states via ``native.init-body``)."""
+    s = float(value)
+    if not math.isfinite(s) or not (0.0 <= s <= 1.0):
+        raise ValueError(f'--soft-instruction-share must be a finite float in [0.0, 1.0], got {value!r}')
+    return s
 
 
 def resolve_priority_pool_share(args, *, has_priority=None):
@@ -4709,6 +4800,162 @@ def resolve_priority_pool_share(args, *, has_priority=None):
     if not math.isfinite(share) or not (0.0 <= share <= 1.0):
         raise ValueError(f'--priority-pool-share must be a finite float in [0.0, 1.0], got {raw!r}')
     return share
+
+
+def resolve_priority_adaptive_config(args):
+    """Resolve and validate adaptive priority-family spread-gating settings."""
+    enabled = bool(getattr(args, 'priority_adaptive_spread', True))
+    min_groups_raw = getattr(args, 'priority_adaptive_min_groups', PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT)
+    high_pass_raw = getattr(args, 'priority_adaptive_high_pass', PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT)
+    floor_weight_raw = getattr(args, 'priority_adaptive_floor_weight', PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT)
+    window_raw = getattr(args, 'priority_adaptive_window', PRIORITY_ADAPTIVE_WINDOW_DEFAULT)
+    min_groups = int(PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT if min_groups_raw is None else min_groups_raw)
+    high_pass = float(PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT if high_pass_raw is None else high_pass_raw)
+    floor_weight = float(PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT if floor_weight_raw is None else floor_weight_raw)
+    window = int(PRIORITY_ADAPTIVE_WINDOW_DEFAULT if window_raw is None else window_raw)
+    if min_groups < 1:
+        raise ValueError(f'--priority-adaptive-min-groups must be >= 1, got {min_groups_raw!r}')
+    if not math.isfinite(high_pass) or not (0.0 < high_pass <= 1.0):
+        raise ValueError(f'--priority-adaptive-high-pass must be a finite float in (0.0, 1.0], got {high_pass_raw!r}')
+    if not math.isfinite(floor_weight) or not (0.0 <= floor_weight <= 1.0):
+        raise ValueError(f'--priority-adaptive-floor-weight must be a finite float in [0.0, 1.0], got {floor_weight_raw!r}')
+    if window < min_groups:
+        raise ValueError(f'--priority-adaptive-window ({window}) must be >= --priority-adaptive-min-groups ({min_groups})')
+    return {
+        'enabled': enabled,
+        'min_groups': min_groups,
+        'high_pass': high_pass,
+        'floor_weight': floor_weight,
+        'window': window,
+    }
+
+
+class PriorityFamilyTracker:
+    """Rolling per-family pass-rate and spread tracker for adaptive priority-pool throttling.
+
+    Once a priority family has at least ``min_groups`` completed groups in its rolling ``window`` with either:
+      - rolling pass rate >= ``high_pass`` (saturated / mastered, e.g. 95%+ all-pass), OR
+      - rolling pass rate == 0.0 AND zero groups with reward spread (stuck at 0% pass / 0 spread),
+    its priority sampling weight drops to ``floor_weight`` (default 0.1x) while keeping it eligible in the main pool
+    and probed occasionally so priority slots concentrate on families in the active learning band.
+    """
+
+    def __init__(self, *, enabled=True, min_groups=PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT,
+                 high_pass=PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT, floor_weight=PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT,
+                 window=PRIORITY_ADAPTIVE_WINDOW_DEFAULT):
+        self.enabled = bool(enabled)
+        self.min_groups = int(min_groups)
+        self.high_pass = float(high_pass)
+        self.floor_weight = float(floor_weight)
+        self.window = int(window)
+        self.history = {}          # family -> deque[(group_key_or_none, successes, counted, has_spread)]
+        self._seen_groups = set()  # {(family, group_key)} for idempotent resume replay
+        self._last_status = {}     # family -> last logged status
+
+    def record(self, family, successes, counted, has_spread, *, group_key=None):
+        """Record one completed student group for ``family``. Returns a transition log dict on status change."""
+        if not family or int(counted) <= 0:
+            return None
+        gkey = None if group_key is None else str(group_key)
+        if gkey is not None:
+            marker = (family, gkey)
+            if marker in self._seen_groups:
+                return None
+            self._seen_groups.add(marker)
+        dq = self.history.get(family)
+        if dq is None:
+            dq = collections.deque(maxlen=self.window)
+            self.history[family] = dq
+        dq.append((gkey, int(successes), int(counted), bool(has_spread)))
+        info = self.family_info(family)
+        prev = self._last_status.get(family)
+        if info['status'] != prev:
+            self._last_status[family] = info['status']
+            if self.enabled and (prev is not None or info['status'] in ('saturated', 'stuck_zero')):
+                return {'event': 'priority_family_adaptive_weight', 'family': family, **info}
+        return None
+
+    def family_info(self, family):
+        """Current rolling statistics, status ('warmup'|'active'|'saturated'|'stuck_zero') and sampling weight."""
+        dq = self.history.get(family)
+        if not dq:
+            return {'groups': 0, 'successes': 0, 'counted': 0, 'pass_rate': None,
+                    'spread_groups': 0, 'weight': 1.0, 'status': 'active' if not self.enabled else 'warmup'}
+        n_groups = len(dq)
+        total_s = sum(item[1] for item in dq)
+        total_c = sum(item[2] for item in dq)
+        spread_groups = sum(1 for item in dq if item[3])
+        pass_rate = (total_s / total_c) if total_c > 0 else 0.0
+        if not self.enabled:
+            status, weight = 'active', 1.0
+        elif n_groups < self.min_groups:
+            status, weight = 'warmup', 1.0
+        elif pass_rate >= self.high_pass:
+            status, weight = 'saturated', self.floor_weight
+        elif pass_rate == 0.0 and spread_groups == 0:
+            status, weight = 'stuck_zero', self.floor_weight
+        else:
+            status, weight = 'active', 1.0
+        return {
+            'groups': n_groups,
+            'successes': total_s,
+            'counted': total_c,
+            'pass_rate': round(pass_rate, 4),
+            'spread_groups': spread_groups,
+            'weight': round(float(weight), 4),
+            'status': status,
+        }
+
+    def weight(self, family):
+        return float(self.family_info(family)['weight'])
+
+    def any_throttled(self, families):
+        return self.enabled and any(self.weight(f) < 1.0 for f in families)
+
+    def summary(self, families=None):
+        fams = list(families) if families is not None else sorted(self.history)
+        throttled = {}
+        active = 0
+        warmup = 0
+        for fam in fams:
+            info = self.family_info(fam)
+            if info['status'] in ('saturated', 'stuck_zero'):
+                throttled[fam] = info
+            elif info['status'] == 'warmup':
+                warmup += 1
+            else:
+                active += 1
+        return {
+            'enabled': self.enabled,
+            'active_families': active,
+            'warmup_families': warmup,
+            'throttled_families': throttled,
+        }
+
+    def to_dict(self):
+        return {
+            'version': 1,
+            'history': {
+                fam: [[gkey, s, c, bool(sp)] for gkey, s, c, sp in dq]
+                for fam, dq in sorted(self.history.items())
+            },
+        }
+
+    def load_dict(self, data):
+        if not isinstance(data, dict):
+            return
+        raw_hist = data.get('history')
+        if not isinstance(raw_hist, dict):
+            return
+        for fam, items in raw_hist.items():
+            if not isinstance(fam, str) or not isinstance(items, list):
+                continue
+            for entry in items[-self.window:]:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                    continue
+                gkey, s, c, sp = entry
+                self.record(fam, int(s), int(c), bool(sp), group_key=gkey)
+            self._last_status[fam] = self.family_info(fam)['status']
 
 
 def think_mask(sample, close_id):
@@ -5025,7 +5272,8 @@ def load_tasks(args, work=None):
                       'priority_eligible': len(priority_eligible),
                       'priority_eligible_ids_sha256': hashlib.sha256(
                           '\n'.join(sorted(r['id'] for r in priority_eligible)).encode()).hexdigest(),
-                      'priority_families': len({r.get('family') for r in priority_eligible})}
+                      'priority_families': len({r.get('family') for r in priority_eligible}),
+                      'priority_adaptive': resolve_priority_adaptive_config(args)}
                      if priority_paths else {}),
                   'held_manifest': args.held_manifest, 'held_manifest_sha256': sha256_file_hex_cached(Path(args.held_manifest)),
                   'held_sets': [{'path': p, 'sha256': sha256_file_hex_cached(Path(p))}
@@ -5339,6 +5587,7 @@ def train(args):
                                         token_override_lr_scale=args.token_override_lr_scale)
 
     step, cursor, first_group, priority_cursor = 0, 0, 0, 0
+    priority_family_state = None
     consumed_groups = set()
     if args.resume and (resume_dir / 'learner_manifest.json').exists():
         resumed = load_learner_state(resume_dir, learner, optimizer=optimizer, restore_rng=True,
@@ -5348,6 +5597,7 @@ def train(args):
         ledger = manifest.get('rl_rollout_ledger') or {}
         cursor = int(ledger.get('cursor', 0))
         priority_cursor = int(ledger.get('priority_cursor', 0))
+        priority_family_state = ledger.get('priority_family_state')
         first_group = int(ledger.get('next_group', 0))
         consumed_groups = set(int(g) for g in (ledger.get('consumed_groups') or ()))
         if reference_active:
@@ -5400,7 +5650,8 @@ def train(args):
         collector = ReplayCollector(args, work, first_group=first_group)
     else:
         collector = Collector(args, tasks, work, source_sha, runtime, first_group=first_group, cursor=cursor,
-                              priority_tasks=priority_tasks, priority_cursor=priority_cursor)
+                              priority_tasks=priority_tasks, priority_cursor=priority_cursor,
+                              priority_family_state=priority_family_state)
         collector.variants = load_variants(args, tasks, work)
     priority_track_ids = set(getattr(collector, 'priority_ids', ()))
     for orig_id, var_row in getattr(collector, 'variants', {}).items():
@@ -6197,8 +6448,12 @@ def train(args):
                   'rl_think_weight': float(args.rl_think_weight),
                   'episodes_trained': episodes_trained,
                   **({'priority_groups': priority_groups, 'priority_groups_with_spread': priority_spread,
-                      'priority_pool_share': getattr(collector, 'priority_pool_share', 0.0)}
+                      'priority_pool_share': getattr(collector, 'priority_pool_share', 0.0),
+                      **({'priority_adaptive': collector.priority_tracker.summary(collector.priority_families)}
+                         if getattr(collector, 'priority_tracker', None) is not None else {})}
                      if priority_track_ids else {}),
+                  **({'soft_instruction_share': getattr(collector, 'soft_instruction_share', 0.0)}
+                     if getattr(collector, 'soft_instruction_share', 0.0) > 0.0 else {}),
                   'rollouts_archive_free_gib': round(shutil.disk_usage(rollouts_archive).free / 2**30, 1)
                   if rollouts_archive is not None and rollouts_archive.exists() else None,
                   'actor_version': versions_live['actor'], 'imported_state_mb': round(imported_state_mb, 1),
@@ -6709,6 +6964,9 @@ def train(args):
                 batch_cursor={'step': step, 'cursor': collector.cursor, 'next_group': collector.next_group},
                 rl_rollout_ledger={'cursor': collector.cursor,
                                    'priority_cursor': getattr(collector, 'priority_cursor', 0),
+                                   **({'priority_family_state': collector.priority_family_state()}
+                                      if callable(getattr(collector, 'priority_family_state', None))
+                                      and collector.priority_family_state() is not None else {}),
                                    'next_group': collector.next_group,
                                    'consumed_groups': sorted(consumed_groups),
                                    'actor_version': versions_live['actor']},
@@ -6838,6 +7096,19 @@ def build_parser():
     t.add_argument('--priority-pool-share', type=float, default=None,
                    help='share of non-memetic groups drawn from --priority-pool (default 0.25 when any --priority-pool '
                         'is supplied, 0.0 opts out; validated in [0.0, 1.0])')
+    t.add_argument('--priority-adaptive-spread', action=argparse.BooleanOptionalAction, default=True,
+                   help='adaptively down-weight priority families whose rolling completed groups are saturated '
+                        '(>= --priority-adaptive-high-pass) or stuck at 0%% pass / 0 spread so priority slots '
+                        'concentrate on families in the active learning band (--no-priority-adaptive-spread opts out)')
+    t.add_argument('--priority-adaptive-min-groups', type=int, default=PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT,
+                   help='minimum completed groups for a priority family before adaptive throttling engages (default 4)')
+    t.add_argument('--priority-adaptive-high-pass', type=float, default=PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT,
+                   help='rolling pass-rate threshold at or above which a priority family is throttled as saturated '
+                        '(default 0.92)')
+    t.add_argument('--priority-adaptive-floor-weight', type=float, default=PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT,
+                   help='priority sampling weight for throttled (saturated or stuck-zero) families (default 0.1)')
+    t.add_argument('--priority-adaptive-window', type=int, default=PRIORITY_ADAPTIVE_WINDOW_DEFAULT,
+                   help='rolling window of most recent completed groups tracked per priority family (default 20)')
     t.add_argument('--held-manifest', help='held-out manifest (default: the registry role held-eval, held-v3)')
     t.add_argument('--exclude-manifest', action='append', default=[], help='more held manifests to exclude')
     t.add_argument('--task-ids', help='JSON list: train only on these pool ids (smoke)')
@@ -6927,6 +7198,9 @@ def build_parser():
                    'scripts/rl_tasks/neuralese_variants.py; off by default: a controlled addition)')
     t.add_argument('--neuralese-variant-share', type=float, default=0.5,
                    help='share of the groups of a task with a variant that run the variant')
+    t.add_argument('--soft-instruction-share', type=float, default=SOFT_INSTRUCTION_SHARE_DEFAULT,
+                   help='share of live RL calls whose plain-text function instructions are primed into soft native '
+                        'states via native.init-body (NATLANG_SOFT_INSTRUCTION_SHARE; default 0.0, validated in [0.0, 1.0])')
     t.add_argument('--teacher-attempts', type=int, default=2,
                    help='JOLT+: privileged teacher attempts of the same task for a group whose students succeeded at most '
                         '--teacher-max-successes times, trained in student form (async-train §8: default 2; 0 opts out)')
@@ -7340,6 +7614,8 @@ def main():
         args.top_p = check_top_p(args.top_p)
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
         args.priority_pool_share = resolve_priority_pool_share(args)
+        resolve_priority_adaptive_config(args)
+        args.soft_instruction_share = check_soft_instruction_share(args.soft_instruction_share)
         from natlang_neuralese.common.cuda_context import ensure_context
         ensure_context()   # GB10: a context can fail to create under host-memory fragmentation; retried
         args.pool = args.pool or default_pools()
