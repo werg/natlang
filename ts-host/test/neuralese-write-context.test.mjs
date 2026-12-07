@@ -198,3 +198,202 @@ test('nativeStateRuntimeOptions prefers direct write-text and capture when adver
     'http://llama-upgraded/v1/neuralese/native-states/capture',
   ]);
 });
+
+test('nativeTextOperation validates logical payload_start/payload_stop across write-text, capture and init-body with imported native_state', async () => {
+  const { nativeTextOperation } = await import('../dist/model/native-state-client.js');
+  const { encodeNativeStateWire } = await import('../dist/native/neuralese-store.js');
+  const { hexDigest } = await import('../dist/native/hash.js');
+  const { nativeStateFixture } = await import('./fixtures/native-state.mjs');
+
+  const f32 = values => new Uint8Array(new Float32Array(values).buffer);
+  const i64 = values => new Uint8Array(new BigInt64Array(values.map(BigInt)).buffer);
+
+  // Imported upstream state: 3 tokens ([20, 21, 22])
+  const upstreamRaw = nativeStateFixture('lfm3');
+  upstreamRaw.metadata.text = 'upstream state';
+  upstreamRaw.tensors.token_ids = { dtype: 'I64', shape: [3], data: i64([20, 21, 22]) };
+  upstreamRaw.tensors.positions = { dtype: 'I64', shape: [3], data: i64([1, 2, 3]) };
+  upstreamRaw.tensors.embeddings = { dtype: 'F32', shape: [3, 2], data: f32([1, 2, 3, 4, 5, 6]) };
+  upstreamRaw.tensors['layers.0.raw_k'] = { dtype: 'F32', shape: [3, 1, 2], data: f32([.1, .2, .3, .4, .5, .6]) };
+  upstreamRaw.tensors['layers.0.v'] = { dtype: 'F32', shape: [3, 1, 2], data: f32([1, 2, 3, 4, 5, 6]) };
+  upstreamRaw.tensors['layers.1.gated_inputs'] = { dtype: 'F32', shape: [3, 2], data: f32([7, 8, 9, 10, 11, 12]) };
+  const upstream = encodeNativeStateWire(upstreamRaw);
+
+  // Produced state: 2 tokens ([4, 5]), text 'the balance is 42'
+  const producedRaw = nativeStateFixture('lfm3');
+  const produced = encodeNativeStateWire(producedRaw);
+
+  const policy = {
+    checkpoint_sha256: producedRaw.metadata.checkpoint_sha256,
+    tokenizer_fingerprint: producedRaw.metadata.tokenizer_fingerprint,
+    embedding_weight_sha256: producedRaw.metadata.embedding_weight_sha256,
+    architecture: producedRaw.metadata.architecture,
+  };
+  const markers = [100, 101, 102, 103]; // produce_open, produce_close, consume_open, consume_close
+  const info = {
+    dialects: ['native-state/lfm3'],
+    capabilities: ['native.text-write', 'native.capture', 'native.init-body'],
+    native_state: {
+      enabled: true,
+      ...policy,
+      consumption_modes: ['exact-native-state'],
+      role_marker_ids: markers,
+    },
+  };
+
+  // Segments:
+  //   [10, consume_open]         -> 2 own tokens (logical 0..2)
+  //   native_state(upstream, 3)  -> 3 imported rows (logical 2..5)
+  //   [consume_close, 11, open]  -> 3 own tokens (logical 5..8), produce_open at logical 7
+  //   [4, 5] (producing)         -> 2 own tokens (logical 8..10)
+  //   [close]                    -> 1 own token (logical 10)
+  // Own-token start would be 5, logical start is 5 + 3 = 8!
+  const segments = [
+    { kind: 'tokens', token_ids: [10, markers[2]], producing: [false, false] },
+    { kind: 'native_state', id: upstream.id, token_count: 3, native_identity: policy },
+    { kind: 'tokens', token_ids: [markers[3], 11, markers[0]], producing: [false, false, false] },
+    { kind: 'tokens', token_ids: [4, 5], producing: [true, true] },
+    { kind: 'tokens', token_ids: [markers[1]], producing: [false] },
+  ];
+  const makeResponse = (overrides = {}) => ({
+    id: produced.id,
+    native_state: producedRaw.metadata,
+    source_text: producedRaw.metadata.text,
+    source_text_sha256: hexDigest(producedRaw.metadata.text),
+    source_capture: {
+      policy,
+      segments,
+      payload_start: 8,
+      payload_stop: 10,
+      ...overrides,
+    },
+  });
+
+  const store = new MemoryNeuraleseStore();
+  await store.putNativeStateWire(upstream.wire, upstream.id);
+  const restoredPuts = [];
+  let remoteHasUpstream = false;
+  let nextResponse = makeResponse();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (init?.method === 'PUT' && u.includes('/v1/neuralese/native-states/')) {
+      const id = u.split('/').at(-1);
+      restoredPuts.push(id);
+      if (id === upstream.id) remoteHasUpstream = true;
+      return new Response(null, { status: 204 });
+    }
+    if (u.endsWith(`/v1/neuralese/native-states/${upstream.id}/meta`))
+      return remoteHasUpstream ? new Response(JSON.stringify(upstreamRaw.metadata), { status: 200 }) : new Response('missing', { status: 404 });
+    if (u.endsWith(`/v1/neuralese/native-states/${produced.id}`))
+      return new Response(produced.wire, { status: 200 });
+    if (u.endsWith(`/v1/neuralese/native-states/${upstream.id}`))
+      return remoteHasUpstream ? new Response(upstream.wire, { status: 200 }) : new Response('missing', { status: 404 });
+    if (u.includes('/v1/neuralese/native-states/'))
+      return new Response(JSON.stringify(nextResponse), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response('unexpected', { status: 404 });
+  };
+
+  try {
+    // 1. write-text in context with prompt_segments containing a native_state passes validateSource AND restores upstream
+    const promptSegments = [
+      { kind: 'tokens', token_ids: [10, markers[2]] },
+      { kind: 'native_state', id: upstream.id },
+      { kind: 'tokens', token_ids: [markers[3], 11] },
+    ];
+    const written = await nativeTextOperation({ endpoint: 'http://native', store, info }, 'write-text', {
+      text: producedRaw.metadata.text, prompt_segments: promptSegments, reply_token_ids: [],
+    });
+    assert.equal(written.meta.id, produced.id);
+    assert.equal(written.meta.producer.native_source_capture.payload_start, 8);
+    assert.equal(written.meta.producer.native_source_capture.payload_stop, 10);
+    assert.ok(restoredPuts.includes(upstream.id), 'restoreNativeInputs must restore kind:native_state entries in prompt_segments');
+
+    // 2. capture with imported native_state passes
+    const captured = await nativeTextOperation({ endpoint: 'http://native', store, info }, 'capture', {
+      prompt_segments: promptSegments, reply_token_ids: [4, 5],
+    });
+    assert.equal(captured.meta.id, produced.id);
+
+    // 3. init-body with imported native_state and trailing tokens after produce_close passes
+    nextResponse = makeResponse({
+      segments: [...segments, { kind: 'tokens', token_ids: [12, 13], producing: [false, false] }],
+    });
+    const inited = await nativeTextOperation({ endpoint: 'http://native', store, info }, 'init-body', {
+      text: producedRaw.metadata.text, messages: [], tools: [], placeholder: upstream.id,
+    });
+    assert.equal(inited.meta.id, produced.id);
+
+    // 4. Reject own-token coordinates (5..7 instead of logical 8..10)
+    nextResponse = makeResponse({ payload_start: 5, payload_stop: 7 });
+    await assert.rejects(
+      nativeTextOperation({ endpoint: 'http://native', store, info }, 'write-text', { text: producedRaw.metadata.text }),
+      /neuralese-native-source-integrity/,
+    );
+
+    // 5. Reject mismatched token_count on native_state segment
+    nextResponse = makeResponse({
+      segments: segments.map(s => s.kind === 'native_state' ? { ...s, token_count: 99 } : s),
+    });
+    await assert.rejects(
+      nativeTextOperation({ endpoint: 'http://native', store, info }, 'write-text', { text: producedRaw.metadata.text }),
+      /token_count differs/,
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('grammarCapture with imported promptSegments emits logical payload_start/payload_stop matching nativeTextOperation', async () => {
+  const { grammarCapture } = await import('../dist/model/native-operator.js');
+  const { encodeNativeStateWire } = await import('../dist/native/neuralese-store.js');
+  const { nativeStateFixture } = await import('./fixtures/native-state.mjs');
+
+  const upstreamRaw = nativeStateFixture('lfm3');
+  upstreamRaw.metadata.text = 'upstream';
+  const upstream = encodeNativeStateWire(upstreamRaw); // 2 tokens
+
+  const producedRaw = nativeStateFixture('lfm3');
+  const produced = encodeNativeStateWire(producedRaw); // 2 tokens [4, 5]
+
+  const store = new MemoryNeuraleseStore();
+  await store.putNativeStateWire(upstream.wire, upstream.id);
+  const markers = [100, 101, 102, 103];
+  const info = { native_state: { enabled: true, production: true, architecture: 'lfm3', role_marker_ids: markers } };
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    if (u.endsWith('/tokenize'))
+      return new Response(JSON.stringify({ tokens: body.content === '<think>' ? [6] : body.content === '</think>' ? [7] :
+        body.content === '<|im_end|>' ? [2] : [4, 5] }));
+    if (u.endsWith('/v1/chat/completions'))
+      return new Response(JSON.stringify({ native_state: { blocks: [{ id: produced.id }] } }), { status: 200 });
+    if (u.endsWith(`/v1/neuralese/native-states/${produced.id}`))
+      return new Response(produced.wire, { status: 200 });
+    if (u.endsWith(`/v1/neuralese/native-states/${upstream.id}`))
+      return new Response(upstream.wire, { status: 200 });
+    return new Response('unexpected', { status: 404 });
+  };
+  try {
+    const capture = grammarCapture({ endpoint: 'http://fork', store, info });
+    const meta = await capture({
+      messages: [{ role: 'user', content: 'x' }],
+      tools: [],
+      promptSegments: [
+        { kind: 'tokens', token_ids: [10, markers[2]] },       // 2 own
+        { kind: 'native_state', id: upstream.id },             // 2 imported rows
+        { kind: 'tokens', token_ids: [markers[3], 11] },       // 2 own
+      ],
+      reply: [7, 4, 5, 2],
+    });
+    const sc = meta.producer.native_source_capture;
+    // prefix = [10, 102, 103, 11, 7, 100] (len 6) + 2 imported rows = logical payload_start 8, payload_stop 10
+    assert.equal(sc.payload_start, 8);
+    assert.equal(sc.payload_stop, 10);
+    assert.equal(sc.segments.find(s => s.kind === 'native_state').token_count, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

@@ -227,11 +227,15 @@ def _nl_file_with_header(
     *,
     types: dict[str, str] | None = None,
     readout: str | None = None,
+    budget: dict[str, int] | None = None,
 ) -> str:
     base = nl_file(args, returns, body)
     extra_lines: list[str] = []
     if readout:
         extra_lines.append(f'readout: {readout}')
+    if budget:
+        entries = ', '.join(f'{k}: {int(v)}' for k, v in budget.items())
+        extra_lines.append(f'budget: {{ {entries} }}')
     if types:
         extra_lines.append('types:')
         for name, type_expr in types.items():
@@ -854,9 +858,10 @@ def make_oolong_case(
         child_inspect = _nl_file_with_header(
             args={'question': 'string', 'chunk_id': 'string', 'labels': 'string[]'},
             returns='Neuralese<string>',
+            budget={'maxTurns': 4},
             body=(
                 f'{classify_hint}\n\n'
-                'Finish in TWO turns:\n'
+                'Your sole assignment is the single chunk identified by `chunk_id`. Finish in TWO turns:\n'
                 '1. Turn 1: Run one `eval` call to read your assigned chunk and print every record to stdout '
                 'so all records appear in your context:\n'
                 '   `const recs = await dataset_store.read_chunk(chunk_id); '

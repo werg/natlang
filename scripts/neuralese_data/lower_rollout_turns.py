@@ -150,6 +150,16 @@ def prompt_imports(segments, states, stats, sources=None):
     ``stop_gradient`` import under the key ``<id>#frozen``, detached). Otherwise the stored state is read from the actor
     store (``states``) as fixed context (``lfm3_fast_train.import_tensors``)."""
     ids, imports, used = [], [], {}
+
+    def include_nested(doc, seen):
+        for _, dep in doc.get('imports') or ():
+            if dep in seen or dep not in (sources or {}):
+                continue
+            seen.add(dep)
+            dep_source = sources[dep]
+            used.setdefault(dep, dep_source)
+            include_nested(dep_source, seen)
+
     for segment in segments:
         if segment['kind'] == 'tokens':
             ids.extend(segment['token_ids'])
@@ -161,6 +171,7 @@ def prompt_imports(segments, states, stats, sources=None):
         if source is not None:
             key = segment['id'] + ('#frozen' if segment.get('stop_gradient') else '')
             used[key] = {**source, 'frozen': True} if segment.get('stop_gradient') else source
+            include_nested(source, {segment['id']})
             imports.append((len(ids), key))
             ids.extend(int(i) for i in source['ids'][source['start']:source['stop']])
             stats['passthrough_imports'] += 1

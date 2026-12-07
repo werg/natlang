@@ -242,6 +242,7 @@ def test_oolong_answer_parser_and_three_shapes():
             inspect_nl = case['semantics']['files']['solve_oolong_fanin/inspect_chunk.nl']
             synth_nl = case['semantics']['files']['solve_oolong_fanin/synthesize_answer.nl']
             assert 'returns: "Neuralese<string>"' in inspect_nl
+            assert 'budget: { maxTurns: 4 }' in inspect_nl
             assert 'console.log' in inspect_nl and 'return_result' in inspect_nl
             assert 'Neuralese<string>[]' in synth_nl
         elif sh == 'oolong_chunk_json':
@@ -292,6 +293,7 @@ def test_browsecomp_decrypt_and_both_shapes():
             inspect_nl = case['semantics']['files']['research_fanin/inspect_doc.nl']
             synth_nl = case['semantics']['files']['research_fanin/synthesize_answer.nl']
             assert 'returns: "Neuralese<string>"' in inspect_nl
+            assert 'budget: { maxTurns: 4 }' in inspect_nl
             assert 'return_result' in inspect_nl
             assert 'Neuralese<string>[]' in synth_nl
         else:

@@ -256,8 +256,8 @@ export function requestNativeStateIds(messages: readonly unknown[]): string[] {
     if (typeof value === 'string') { nativeStateSentinelIds(value).forEach(id => ids.add(id)); return; }
     if (Array.isArray(value)) value.forEach(item => visit(item));
     else if (value && typeof value === 'object') {
-      const part = value as { type?: unknown; id?: unknown };
-      if (part.type === 'native_state' && isNativeStateId(part.id)) { ids.add(part.id); return; }
+      const part = value as { type?: unknown; kind?: unknown; id?: unknown };
+      if ((part.type === 'native_state' || part.kind === 'native_state') && isNativeStateId(part.id)) { ids.add(part.id); return; }
       for (const [name, item] of Object.entries(value)) visit(item, name);
     }
   };

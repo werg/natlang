@@ -203,11 +203,15 @@ def _nl_file_with_header(
     *,
     types: dict[str, str] | None = None,
     readout: str | None = None,
+    budget: dict[str, int] | None = None,
 ) -> str:
     base = nl_file(args, returns, body)
     extra_lines: list[str] = []
     if readout:
         extra_lines.append(f'readout: {readout}')
+    if budget:
+        entries = ', '.join(f'{k}: {int(v)}' for k, v in budget.items())
+        extra_lines.append(f'budget: {{ {entries} }}')
     if types:
         extra_lines.append('types:')
         for name, type_expr in types.items():
@@ -972,8 +976,9 @@ def make_deep_research_case(
             inspect_nl = _nl_file_with_header(
                 args={'question': 'string', 'options': 'Record<string, string>', 'doc_id': 'string'},
                 returns='Neuralese<string>',
+                budget={'maxTurns': 4},
                 body=(
-                    'Finish in TWO turns:\n'
+                    'Your sole assignment is the single section identified by `doc_id`. Finish in TWO turns:\n'
                     '1. Turn 1: Run one `eval` call to read your assigned section (`const doc = await research_corpus.read_doc(doc_id, 0, 12000);`) '
                     'and print its title and text to stdout (if `doc.total_chars > 12000`, also scan '
                     '`(await research_corpus.read_doc(doc_id, 0, doc.total_chars)).text` in JS for keywords from `question` '
@@ -1013,8 +1018,9 @@ def make_deep_research_case(
             inspect_nl = _nl_file_with_header(
                 args={'question': 'string', 'doc_id': 'string'},
                 returns='Neuralese<string>',
+                budget={'maxTurns': 4},
                 body=(
-                    'Finish in TWO turns:\n'
+                    'Your sole assignment is the single document identified by `doc_id`. Finish in TWO turns:\n'
                     '1. Turn 1: Run one `eval` call to read your assigned document and print its full text so it is '
                     'visible in your context:\n'
                     '   `const doc = await research_corpus.read_doc(doc_id, 0, 12000); console.log(doc.title + "\\n" + doc.text);`\n'

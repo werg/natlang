@@ -931,6 +931,117 @@ def test_a_source_whose_producer_imported_a_stored_state_keeps_it_as_fixed_conte
     assert write_sources({'execution_graph': [bad]}, stats) == {} and stats['source_not_tokens'] == 1
 
 
+def test_multi_stage_chain_lowering_and_passthrough_gradients():
+    """Multi-stage chain (Producer A -> nzs1_a -> Producer B -> nzs1_b -> Consumer C):
+    lower_rollout_turns collects transitive producer documents, exp0_sft.source_tokens counts both stages,
+    passthrough_plan places both producer documents in-graph with fixed == [], and lfm3_fast_train.hidden
+    matches sequential 3-stage execution with gradients flowing from Consumer C all the way back to Producer A."""
+    import collections
+    from types import SimpleNamespace
+    from lower_rollout_turns import episode_turns
+    import exp0_sft
+
+    torch.manual_seed(29)
+    stock, fast = _pair()
+    # Disjoint token ranges so we can verify exact gradient flow to Producer A's unique tokens (40..49)
+    # Producer A: [40, 41, 63(open), 42, 43, 44, 62(close)] -> payload [3, 6) = [42, 43, 44]
+    doc_a_tokens = [40, 41, 63, 42, 43, 44]
+    # Producer B: [20, 61(consume_open), <nzs1_a:3>, 60(consume_close), 21, 63(open), 22, 23, 62(close)]
+    # logical payload_start = 2 + 3 + 3 = 8, payload_stop = 10 -> payload [22, 23]
+    # Consumer C: [5, 61, <nzs1_b:2>, 60, 6, 7]
+    write_a = {'kind': 'block_write', 'block': 'nzs1_a', 'node': 'a#1', 'source_capture': {
+        'segments': [
+            {'kind': 'tokens', 'token_ids': [40, 41, 63], 'producing': [False, False, False]},
+            {'kind': 'tokens', 'token_ids': [42, 43, 44], 'producing': [True, True, True]},
+            {'kind': 'tokens', 'token_ids': [62], 'producing': [False]},
+        ], 'payload_start': 3, 'payload_stop': 6}}
+    write_b = {'kind': 'block_write', 'block': 'nzs1_b', 'node': 'b#1', 'source_capture': {
+        'segments': [
+            {'kind': 'tokens', 'token_ids': [20, 61], 'producing': [False, False]},
+            {'kind': 'native_state', 'id': 'nzs1_a', 'token_count': 3},
+            {'kind': 'tokens', 'token_ids': [60, 21, 63], 'producing': [False, False, False]},
+            {'kind': 'tokens', 'token_ids': [22, 23], 'producing': [True, True]},
+            {'kind': 'tokens', 'token_ids': [62], 'producing': [False]},
+        ], 'payload_start': 8, 'payload_stop': 10}}
+    sample = [{'token_id': 8, 'logp': -0.5, 'input_role': 'ordinary'}]
+    turn_c = {'invocation_id': 'c', 'sampling': {
+        'prompt': [
+            {'kind': 'tokens', 'token_ids': [5, 61], 'producing': [False, False]},
+            {'kind': 'native_state', 'id': 'nzs1_b', 'source_occurrence': 'b#1'},
+            {'kind': 'tokens', 'token_ids': [60, 6, 7], 'producing': [False, False, False]},
+        ],
+        'samples': sample, 'generated_inputs': [{'sample_index': 0, 'token_id': 8}],
+        'policy': {'checkpoint_sha256': 's'}, 'sampling_law': {'temperature': 1.0}}}
+
+    stats = collections.Counter()
+    rows = episode_turns({'turns': [turn_c], 'execution_graph': [write_a, write_b]}, stats)
+    assert len(rows) == 1
+    row = rows[0]
+    assert set(row['sources']) == {'nzs1_b', 'nzs1_a'}
+    assert exp0_sft.source_tokens(row) == len(row['sources']['nzs1_b']['ids']) + len(row['sources']['nzs1_a']['ids'])
+
+    consumer = torch.as_tensor(row['prompt'], dtype=torch.long)
+    plan = lfm3_fast_train.passthrough_plan([(0, row['imports'], row['sources'])], len(consumer))
+    assert plan['fixed'] == []
+    assert len(plan['documents']) == 2
+    ids = torch.cat([consumer] + [torch.as_tensor(d, dtype=torch.long) for d in plan['documents']])
+    lengths = [len(consumer)] + [len(d) for d in plan['documents']]
+    passed = lfm3_fast_train.hidden(fast, ids, lengths, lfm3_fast_train.passthrough_tensors(plan, 'cpu'))[:len(consumer)]
+
+    # Reference: exact sequential 3-stage execution using stock/fast layer states
+    states_a = _layer_states(stock, torch.tensor(doc_a_tokens, dtype=torch.long))
+    block_a = SimpleNamespace(token_ids=torch.tensor([42, 43, 44], dtype=torch.long),
+                              layers=tuple({k: (v[3:6] if k != 'kind' else v) for k, v in s.items()} for s in states_a))
+    # Stage B forward with block_a spliced at [2..5)
+    doc_b = torch.as_tensor(row['sources']['nzs1_b']['ids'], dtype=torch.long)
+    doc_b_imp = lfm3_fast_train.import_tensors(fast, [(2, block_a)], 'cpu')
+    # Capture Stage B's layer states by running through fast's layers with block_a spliced
+    with torch.no_grad():
+        x = fast.model.embed_tokens(doc_b)
+        b_len = len(doc_b)
+        cu = torch.tensor([0, b_len], dtype=torch.int32)
+        doc_idx = torch.zeros(b_len, dtype=torch.long)
+        pos = torch.arange(b_len, dtype=torch.long)
+        tables = lfm3_fast_train._rope_tables(fast, pos, x.dtype)
+        b_layers = []
+        for idx, layer in enumerate(fast.model.layers):
+            kind, static = lfm3_fast_train._layer_call(layer, False)
+            eps = layer.operator_norm.variance_epsilon
+            h_in = lfm3_fast_train._rms(x, layer.operator_norm.weight, eps)
+            if kind == 'attention':
+                cos, sin = tables[fast.config.layer_types[idx]]
+                attn = layer.self_attn
+                k = lfm3_fast_train._rms(torch.nn.functional.linear(h_in, attn.k_proj.weight).view(b_len, -1, attn.head_dim), attn.k_norm.weight, eps)
+                v = torch.nn.functional.linear(h_in, attn.v_proj.weight).view(b_len, -1, attn.head_dim)
+                imp_k, imp_v = doc_b_imp['layers'][idx]
+                k = k.index_put((doc_b_imp['rows'],), imp_k)
+                v = v.index_put((doc_b_imp['rows'],), imp_v)
+                b_layers.append({'kind': 'attention', 'raw_k': k[8:10].clone(), 'v': v[8:10].clone()})
+                x = lfm3_fast_train.attention_layer(
+                    x, cos, sin, cu, b_len, doc_idx, pos, *static,
+                    import_rows=doc_b_imp['rows'], import_k=imp_k, import_v=imp_v)
+            else:
+                b_p, c_p, xx_p = torch.nn.functional.linear(h_in, layer.conv.in_proj.weight).chunk(3, dim=-1)
+                bx = b_p * xx_p
+                (imp_bx,) = doc_b_imp['layers'][idx]
+                bx = bx.index_put((doc_b_imp['rows'],), imp_bx)
+                b_layers.append({'kind': 'finite_convolution', 'gated_inputs': bx[8:10].clone()})
+                x = lfm3_fast_train.conv_layer(
+                    x, pos, *static, import_rows=doc_b_imp['rows'], import_bx=imp_bx)
+    block_b = SimpleNamespace(token_ids=torch.tensor([22, 23], dtype=torch.long), layers=tuple(b_layers))
+    sequential = lfm3_fast_train.hidden(fast, consumer, imports=lfm3_fast_train.import_tensors(fast, [(2, block_b)], 'cpu'))
+    torch.testing.assert_close(passed, sequential, rtol=1e-4, atol=1e-5)
+
+    # Verify gradients from Consumer C (after import) reach Producer A's unique tokens [40, 41, 42, 43, 44]!
+    weights = torch.randn_like(passed)
+    weights[:4] = 0
+    embed = fast.model.embed_tokens.weight
+    embed.grad = None
+    (passed * weights).sum().backward()
+    assert embed.grad[40:45].abs().sum().item() > 0
+    assert embed.grad[20:24].abs().sum().item() > 0
+
+
 def test_prefix_parts_bound_prefix_tokens_and_keep_every_leaf_once():
     leaf = lambda i: {'start': 4, 'index': i}
     nodes = [{'start': 0, 'end': 4, 'first': 0, 'children': [

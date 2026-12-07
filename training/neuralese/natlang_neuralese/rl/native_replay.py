@@ -173,6 +173,7 @@ def compile_replay(turns, *, identity, roles, fetch_block, invocation_actors=Non
             if declared_actor(capture.get('policy'), identity, actors):
                 actor_identity = capture['policy']  # a declared stale/quantized actor (rl.actors)
         forced_capture=capture.get('schema')=='natlang.native-teacher-forced-capture/1'
+        text_writes=[]
         for write in turn.get('text_result_writes',[]):
             source=write['source_capture']; writer=write['node']; block_id=write['block']
             block=fetch_block(block_id)
@@ -185,29 +186,75 @@ def compile_replay(turns, *, identity, roles, fetch_block, invocation_actors=Non
             if getattr(block,'adapter_binding',None)!=writer_binding:
                 raise ValueError('text writer actor binding differs from its archived state')
             segments=source.get('segments')
-            if not isinstance(segments,list) or any(s.get('kind')!='tokens' for s in segments):
-                # a producing call that itself imported a spliced state needs that import replayed as well
-                raise ValueError('text writer requires an exact token source (its producing context imports no state)')
-            tokens=[]; flags=[]
+            if not isinstance(segments,list):
+                raise ValueError('text writer requires exact source segments')
+            own_tokens=[]; own_flags=[]; logical_tokens=[]; logical_flags=[]; writer_reads=[]
             for segment in segments:
-                ids=_tokens(segment.get('token_ids')); producing=segment.get('producing')
-                if not isinstance(producing,list) or len(producing)!=len(ids) or any(type(x) is not bool for x in producing):
-                    raise ValueError('text writer source needs exact token roles')
-                tokens.extend(ids); flags.extend(producing)
+                kind=segment.get('kind') if isinstance(segment,dict) else None
+                if kind=='tokens':
+                    ids=_tokens(segment.get('token_ids')); producing=segment.get('producing')
+                    if not isinstance(producing,list) or len(producing)!=len(ids) or any(type(x) is not bool for x in producing):
+                        raise ValueError('text writer source needs exact token roles')
+                    own_tokens.extend(ids); own_flags.extend(producing)
+                    logical_tokens.extend(ids); logical_flags.extend(producing)
+                elif kind=='native_state':
+                    ident=segment.get('id')
+                    if not isinstance(ident,str) or not ident:
+                        raise ValueError('text writer source contains an invalid native import')
+                    observed=fetch_block(ident)
+                    count=len(observed.token_ids)
+                    if 'token_count' in segment and (type(segment['token_count']) is not int or segment['token_count']!=count):
+                        raise ValueError('text writer source import token_count differs from archived state')
+                    if segment.get('state_derivation')!=observed.derivation:
+                        raise ValueError('text writer source import changed its actual state derivation receipt')
+                    receipt=segment.get('adapter_state_consumption')
+                    if 'semantic_adaptation' in segment or 'source_state_id' in segment:
+                        raise ValueError('text writer source import uses the removed cross-model semantic adaptation')
+                    if receipt is not None:
+                        from ..model.native_adapters import validate_adapter_state_receipt
+                        validate_adapter_state_receipt(observed,receipt,target_identity=writer_identity,target_binding=writer_binding)
+                        if segment.get('native_identity')!=receipt['source_native_identity']:
+                            raise ValueError('text writer source import identity differs from its consumption receipt')
+                        if receipt['target_position_start']!=len(logical_tokens):
+                            raise ValueError('text writer source consumption receipt changed actual position')
+                    elif segment.get('native_identity')!=writer_identity:
+                        raise ValueError('foreign text writer source import needs an explicit adaptation/reencoding capture')
+                    if 'stop_gradient' in segment and segment['stop_gradient'] is not True:
+                        raise ValueError('text writer source import stop_gradient must be explicitly true or absent')
+                    if not own_tokens or own_tokens[-1]!=roles.consume_open:
+                        raise ValueError('text writer source import must follow a consume_open token')
+                    writer_reads.append((len(own_tokens),ident,receipt,bool(segment.get('stop_gradient',False)),
+                                         segment.get('source_occurrence')))
+                    logical_tokens.extend([None]*count); logical_flags.extend([None]*count)
+                else:
+                    raise ValueError('text writer source contains an unknown segment kind')
+            if any(at>=len(own_tokens) or own_tokens[at]!=roles.consume_close for at,*_ in writer_reads):
+                raise ValueError('text writer source import must be followed by a consume_close token')
             lo,hi=source.get('payload_start'),source.get('payload_stop')
-            # The document is the producing call's context (empty for a legacy context-free write), produce_open,
-            # the payload and produce_close (engine.native_write_text, DECISIONS 2026-11-25).
+            # The document is the producing call's context (empty for a legacy context-free write, or interleaved
+            # with imported native_state segments), produce_open, the payload and produce_close (engine.native_write_text,
+            # DECISIONS 2026-11-25). payload_start / payload_stop are in logical sequence coordinates (counting imported
+            # native_state rows), translated below to own-token coordinates for Invocation.producing / ImportSpan.
             markers=set(roles.ids)
-            if (type(lo) is not int or type(hi) is not int or lo<1 or hi!=len(tokens)-1 or hi<=lo
-                    or tokens[lo-1]!=roles.produce_open or tokens[-1]!=roles.produce_close
-                    or flags != [False]*lo+[True]*(hi-lo)+[False]
-                    or markers.intersection(tokens[:lo-1])
-                    or block.token_ids.tolist()!=tokens[lo:hi]):
+            if (type(lo) is not int or type(hi) is not int or lo<1 or hi!=len(logical_tokens)-1 or hi<=lo
+                    or logical_tokens[lo-1]!=roles.produce_open or logical_tokens[hi]!=roles.produce_close
+                    or logical_flags[lo-1] is not False or logical_flags[hi] is not False
+                    or any(flag is not True for flag in logical_flags[lo:hi])
+                    or any(flag not in (False,None) for flag in logical_flags[:lo-1])
+                    or logical_tokens[lo:hi]!=block.token_ids.tolist()):
+                raise ValueError('text writer source changed its exact producer span')
+            own_lo=sum(1 for token in logical_tokens[:lo] if token is not None)
+            own_hi=own_lo+(hi-lo)
+            bounds={position for at,*_ in writer_reads for position in (at-1,at)}
+            if (any(at>=own_lo-1 for at,*_ in writer_reads)
+                    or any(token in markers for index,token in enumerate(own_tokens[:own_lo-1]) if index not in bounds)):
                 raise ValueError('text writer source changed its exact producer span')
             import hashlib
             if hashlib.sha256(block.text.encode('utf-8')).hexdigest()!=write.get('text_body_sha256'):
                 raise ValueError('text writer state text differs from actual returned text hash')
-            writers.setdefault(block_id, []).append((writer,lo,hi,writer))
+            text_writes.append({'node':writer,'own':tuple(own_tokens),'span':(own_lo,own_hi),
+                                'reads':writer_reads,'identity':writer_identity,'binding':writer_binding})
+            writers.setdefault(block_id, []).append((writer,own_lo,own_hi,writer))
         greedy = capture.get('schema') in ('natlang.native-structural-capture/1','natlang.native-structural-capture/2')
         decision = capture.get('schema') == 'natlang.native-decision-capture/1'
         schemas = {'natlang.native-rl-sampling/1', 'natlang.native-rl-sampling/2', 'natlang.native-rl-sampling/3','natlang.native-rl-sampling/4',
@@ -408,7 +455,7 @@ def compile_replay(turns, *, identity, roles, fetch_block, invocation_actors=Non
                 occurrence=item['node']
             writers.setdefault(block_id, []).append((name, *span, occurrence))
         prepared[name] = {'decision_sample':decision_sample,'protocol_failure':failure,'turn': turn, 'own': tuple(own), 'mask': mask, 'reads': reads, 'read_stops': read_stops, 'read_sources': read_sources,
-                          'events': events,'input_actions':input_actions, 'spans': spans, 'actor_identity':actor_identity,'adapter_binding':binding}
+                          'events': events,'input_actions':input_actions, 'spans': spans, 'actor_identity':actor_identity,'adapter_binding':binding, 'text_writes': text_writes}
     if not prepared:
         raise ValueError('native RL graph has no captured turns')
     externals, nodes, ordered, external_receipts, external_invocations = {}, [], [], {}, {}
@@ -479,6 +526,45 @@ def compile_replay(turns, *, identity, roles, fetch_block, invocation_actors=Non
                     start, stop = 0, len(block.token_ids)
                 imports.append(ImportSpan(at, source, start, stop,
                     **({'stop_gradient':True} if item['read_stops'][read_index] else {})))
+            # Resolve reads of this turn's text_result_writes as well (so multi-stage producers importing earlier
+            # states wait for their upstream writer nodes and emit real ImportSpan edges).
+            captured_occurrences={choice[3] for choices_list in writers.values() for choice in choices_list}
+            writer_resolved=[]
+            for tw in item['text_writes']:
+                tw_resolved=[]
+                turn_occ=item['turn'].get('read_occurrences')
+                for read_index,(at,block_id,receipt,stop_grad,source_occ) in enumerate(tw['reads']):
+                    choices=writers.get(block_id,[])
+                    origin=source_occ
+                    if origin is None and isinstance(turn_occ,list):
+                        if read_index < len(turn_occ) and turn_occ[read_index].get('id')==block_id:
+                            origin=turn_occ[read_index].get('source')
+                        else:
+                            matching=[u.get('source') for u in turn_occ if u.get('id')==block_id]
+                            if len(set(matching))==1:
+                                origin=matching[0]
+                    if origin is None:
+                        occ_bind=(item['turn'].get('read_bindings') or {}).get(block_id)
+                        ext_bind=(item['turn'].get('external_read_bindings') or {}).get(block_id)
+                        origin=occ_bind if occ_bind is not None else ext_bind
+                    if origin is not None:
+                        if origin in captured_occurrences:
+                            choices=[choice for choice in choices if choice[3]==origin]
+                            if len(choices)!=1:
+                                raise ValueError('native RL read has no unique captured writer occurrence')
+                        else:
+                            if any(choice[3]==origin for choice in choices):
+                                raise ValueError('native external origin must remain outside actual captured writer occurrences')
+                            choices=[]
+                    elif len(choices)>1:
+                        raise ValueError('native RL repeated state ID needs an exact writer occurrence binding')
+                    if choices:
+                        src,s_start,s_stop,_=choices[0]
+                        dependencies.add(src)
+                        tw_resolved.append(('dep',at,src,s_start,s_stop,stop_grad))
+                    else:
+                        tw_resolved.append(('ext',at,block_id,receipt,stop_grad))
+                writer_resolved.append((tw,tw_resolved))
             if any(dependency not in emitted for dependency in dependencies):
                 continue
             # All exact roles, including STOP and delimiter inputs, come from
@@ -510,10 +596,33 @@ def compile_replay(turns, *, identity, roles, fetch_block, invocation_actors=Non
                     ordered.append({**item, 'events': [], 'input_actions': []})
                     turn_nodes[name].append(option)
             emitted.add(name)
-            for write in item['turn'].get('text_result_writes',[]):
-                source=write['source_capture']; writer=write['node']
-                tokens=tuple(token for segment in source['segments'] for token in segment['token_ids'])
-                nodes.append(Invocation(writer,tokens,producing=((source['payload_start'],source['payload_stop']),)))
+            for tw,tw_resolved in writer_resolved:
+                writer=tw['node']; writer_identity=tw['identity']; writer_binding=tw['binding']
+                tw_imports=[]
+                for entry in tw_resolved:
+                    if entry[0]=='dep':
+                        _,at,src,s_start,s_stop,stop_grad=entry
+                        tw_imports.append(ImportSpan(at,src,s_start,s_stop,
+                            **({'stop_gradient':True} if stop_grad else {})))
+                    else:
+                        _,at,block_id,receipt,stop_grad=entry
+                        src='external-'+block_id
+                        if src not in externals:
+                            externals[src]=fetch_block(block_id)
+                        ext_block=externals[src]
+                        external_invocations.setdefault(src,[]).append({'invocation':writer,'at':at,'receipt':receipt})
+                        if receipt is not None:
+                            external_receipts.setdefault(src,[]).append(receipt)
+                        else:
+                            if invocation_actors is None and writer_identity!=identity:
+                                raise ValueError('a declared stale actor\'s external native state needs re-encoding '
+                                                 'under the learner checkpoint')
+                            ext_block.require_native(**writer_identity)
+                            if getattr(ext_block,'adapter_binding',None)!=writer_binding:
+                                raise ValueError('native RL external state adapter binding differs from its actor')
+                        tw_imports.append(ImportSpan(at,src,0,len(ext_block.token_ids),
+                            **({'stop_gradient':True} if stop_grad else {})))
+                nodes.append(Invocation(writer,tw['own'],imports=tuple(tw_imports),producing=(tw['span'],)))
                 ordered.append({'events':[],'input_actions':[]})
                 turn_nodes[name].append(writer)
                 emitted.add(writer)

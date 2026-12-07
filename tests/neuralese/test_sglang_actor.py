@@ -1329,6 +1329,11 @@ def test_init_body_runs_on_sglang_and_matches_the_native_engine(tmp_path):
     assert actual['source_text_sha256'] == expected['source_text_sha256']
     drop = lambda capture: {k: v for k, v in capture.items() if k != 'policy'}
     assert drop(actual['source_capture']) == drop(expected['source_capture'])
+    # init-body uses logical payload_start / payload_stop (matching _capture_result / grammarCapture) and records token_count
+    assert actual['source_capture']['payload_start'] == request['start']
+    assert actual['source_capture']['payload_stop'] == request['end']
+    native_segs = [s for s in actual['source_capture']['segments'] if s['kind'] == 'native_state']
+    assert len(native_segs) == 1 and native_segs[0]['token_count'] == len(block.token_ids)
     assert actual['native_state']['type'] == expected['native_state']['type'] == 'Neuralese<string>'
     mine, theirs = stored['front'][-1], stored['native'][-1]
     assert torch.equal(mine.token_ids, theirs.token_ids) and torch.equal(mine.positions, theirs.positions)

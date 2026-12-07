@@ -16,7 +16,7 @@ export type NativeSourceCapture = { policy: { checkpoint_sha256: string; tokeniz
   embedding_weight_sha256: string; architecture: string };
   adapter_binding?: NativeAdapterBinding | null;
   segments: ({ kind: 'tokens'; token_ids: number[]; producing: boolean[] } |
-    { kind: 'native_state'; id: string; native_identity: Record<string, string>; adapter_state_consumption?: NativeAdapterStateConsumption;state_derivation?:NativeStateDerivation;stop_gradient?:true;source_occurrence?:string })[];
+    { kind: 'native_state'; id: string; token_count?: number; native_identity: Record<string, string>; adapter_state_consumption?: NativeAdapterStateConsumption;state_derivation?:NativeStateDerivation;stop_gradient?:true;source_occurrence?:string })[];
   payload_start: number; payload_stop: number; imports?: { id: string; mode: string; stop_gradient?:true;source_occurrence?:string; observed_native_state_id?: string;
     adapter_state_consumption?: NativeAdapterStateConsumption;state_derivation?:NativeStateDerivation;
   }[] };
@@ -74,7 +74,7 @@ export async function restoreNativeInputs(options: NativeClientOptions, value: u
   await restoreNativeStates(remote, options.store, requestNativeStateIds([value]));
 }
 
-function validateSource(result: NativeTextResult, artifact: NativeStateArtifact, text: string, info: NeuraleseServerInfo): void {
+function validateSourceEnvelope(result: NativeTextResult, artifact: NativeStateArtifact, text: string): void {
   if (result.source_text_sha256 !== hexDigest(text) || artifact.metadata.text !== text)
     return failure('neuralese-native-source-integrity', 'native writer must preserve the exact supplied source text');
   const source = result.source_capture;
@@ -83,7 +83,6 @@ function validateSource(result: NativeTextResult, artifact: NativeStateArtifact,
   for (const name of ['checkpoint_sha256', 'tokenizer_fingerprint', 'embedding_weight_sha256', 'architecture'] as const)
     if (source.policy[name] !== artifact.metadata[name])
       return failure('neuralese-native-source-integrity', `source ${name} differs from the captured artifact`);
-  const own: number[] = [], roles: boolean[] = [];
   for (const segment of source.segments) {
     if (segment.kind === 'tokens') {
       if (!Array.isArray(segment.token_ids) || !Array.isArray(segment.producing) ||
@@ -91,20 +90,49 @@ function validateSource(result: NativeTextResult, artifact: NativeStateArtifact,
           segment.token_ids.some(token => !Number.isSafeInteger(token) || token < 0) ||
           segment.producing.some(role => typeof role !== 'boolean'))
         return failure('neuralese-native-source-integrity', 'source token IDs and producing flags disagree');
-      for (const token of segment.token_ids) own.push(token);
-      for (const role of segment.producing) roles.push(role);
-    } else if (segment.kind !== 'native_state' || !/^nzs1_[a-z2-7]{52}$/.test(segment.id))
+    } else if (segment.kind !== 'native_state' || !/^nzs1_[a-z2-7]{52}$/.test(segment.id) ||
+        (segment.token_count !== undefined && (!Number.isSafeInteger(segment.token_count) || segment.token_count < 0)))
       return failure('neuralese-native-source-integrity', 'source capture contains an invalid native import');
+  }
+}
+
+function validateSource(
+  result: NativeTextResult,
+  artifact: NativeStateArtifact,
+  info: NeuraleseServerInfo,
+  importedCounts: ReadonlyMap<string, number>,
+): void {
+  const source = result.source_capture;
+  // payload_start / payload_stop are in logical sequence coordinates (counting both own tokens and imported
+  // native_state rows, matching engine._capture_result, grammarCapture, init-body and lower_rollout_turns).
+  const logicalTokens: (number | null)[] = [], logicalRoles: (boolean | null)[] = [];
+  for (const segment of source.segments) {
+    if (segment.kind === 'tokens') {
+      for (let i = 0; i < segment.token_ids.length; i++) {
+        logicalTokens.push(segment.token_ids[i]!);
+        logicalRoles.push(segment.producing[i]!);
+      }
+    } else {
+      const count = importedCounts.get(segment.id);
+      if (count === undefined || (segment.token_count !== undefined && segment.token_count !== count))
+        return failure('neuralese-native-source-integrity', `source import ${segment.id} token_count differs from its archived state`);
+      for (let i = 0; i < count; i++) {
+        logicalTokens.push(null);
+        logicalRoles.push(null);
+      }
+    }
   }
   const start = source.payload_start, stop = source.payload_stop;
   const markers = (info.native_state as { role_marker_ids?: number[] }).role_marker_ids;
-  if (!Array.isArray(markers) || markers.length !== 4 || own[start-1] !== markers[0] ||
-      own[stop] !== markers[1] || roles[start-1] !== false || roles[stop] !== false)
+  if (!Array.isArray(markers) || markers.length !== 4 ||
+      !Number.isSafeInteger(start) || !Number.isSafeInteger(stop) ||
+      start < 1 || stop < start || stop >= logicalTokens.length ||
+      logicalTokens[start - 1] !== markers[0] || logicalTokens[stop] !== markers[1] ||
+      logicalRoles[start - 1] !== false || logicalRoles[stop] !== false)
     return failure('neuralese-native-source-integrity', 'native producer must include actual ordinary-role beginning and end markers around its payload');
   const ids = artifact.tensors.token_ids!, view = new DataView(ids.data.buffer, ids.data.byteOffset, ids.data.byteLength);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(stop) || start < 0 || stop < start || stop > own.length ||
-      stop-start !== ids.shape[0] || roles.slice(start, stop).some(role => !role) ||
-      own.slice(start, stop).some((token, index) => BigInt(token) !== view.getBigInt64(index*8, true)))
+  if (stop - start !== ids.shape[0] || logicalRoles.slice(start, stop).some(role => role !== true) ||
+      logicalTokens.slice(start, stop).some((token, index) => token === null || BigInt(token) !== view.getBigInt64(index * 8, true)))
     return failure('neuralese-native-source-integrity', 'captured payload tokens do not match the actual producer source span');
 }
 
@@ -137,15 +165,18 @@ export async function nativeTextOperation(options: NativeClientOptions, operatio
   const artifact = await archiveNativeState(options, result.id);
   const text = operation === 'capture' ? result.source_text : body.text;
   if (typeof text !== 'string') return failure('neuralese-native-source-integrity', 'native writer must return its exact source text');
-  validateSource(result, artifact, text, info);
+  validateSourceEnvelope(result, artifact, text);
   if (operation !== 'init-body' && nativeCanonicalJson(result.source_capture.adapter_binding ?? null) !==
       nativeCanonicalJson(artifact.metadata.adapter_binding ?? null))
     return failure('neuralese-native-source-integrity', 'text writer actor binding differs from its archived state');
   let logicalPosition = 0;
+  const importedCounts = new Map<string, number>();
   const explicitSegments: { id: string; receipt: NativeAdapterStateConsumption }[] = [];
   for (const segment of result.source_capture.segments) {
     if (segment.kind === 'tokens') { logicalPosition += segment.token_ids.length; continue; }
     const imported = await archiveNativeState(options, segment.id);
+    const importedTokens = imported.tensors.token_ids!.shape[0]!;
+    importedCounts.set(segment.id, importedTokens);
     for (const key of ['checkpoint_sha256', 'tokenizer_fingerprint', 'embedding_weight_sha256', 'architecture'] as const)
       if (segment.native_identity?.[key] !== imported.metadata[key])
         return failure('neuralese-native-source-integrity', `source import ${segment.id} has an invalid ${key} binding`);
@@ -160,8 +191,9 @@ export async function nativeTextOperation(options: NativeClientOptions, operatio
     } else for (const key of ['checkpoint_sha256', 'tokenizer_fingerprint', 'embedding_weight_sha256', 'architecture'] as const)
       if (segment.native_identity[key] !== result.source_capture.policy[key])
         return failure('neuralese-native-source-integrity', 'source import differs from the source policy without an explicit actor receipt');
-    logicalPosition += imported.tensors.token_ids!.shape[0]!;
+    logicalPosition += importedTokens;
   }
+  validateSource(result, artifact, info, importedCounts);
   for (const imported of result.source_capture.imports ?? []) {
     const original = await archiveNativeState(options, imported.id);
     if (imported.mode === 'same-base-adapter-state') {

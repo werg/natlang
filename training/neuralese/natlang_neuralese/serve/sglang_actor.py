@@ -813,10 +813,15 @@ class SglangEngine(Engine):
             if isinstance(segment, int):
                 # an import after the body is recorded where it stands but not computed (the capture ends at the body)
                 spliced = len(seq.sglang_imports)
+                before_prompt = len(seq.native_rl_prompt)
                 self._sglang_import(seq, ids if start is None else [], rendered.blocks[segment],
                                     stop_gradient=bool(rendered.block_stop_gradients and rendered.block_stop_gradients[segment]),
                                     source_occurrence=rendered.block_source_occurrences[segment]
                                     if rendered.block_source_occurrences else None)
+                for part in seq.native_rl_prompt[before_prompt:]:
+                    if part.get('kind') == 'native_state' and 'token_count' not in part:
+                        imported_block = self._sglang_store().native_state_file(part['id'])
+                        part['token_count'] = len(imported_block.token_ids)
                 if start is not None:
                     del seq.sglang_imports[spliced:]
             elif index == body_segment:
@@ -824,10 +829,10 @@ class SglangEngine(Engine):
                 tokens(left)
                 ids.append(int(self.role_tokens.produce_open))
                 tokens([int(self.role_tokens.produce_open)])
-                start, payload_start = len(ids), seq.native_own_position
+                start = payload_start = len(ids)
                 ids.extend(body)
                 tokens(body, producing=True)
-                payload_stop = seq.native_own_position
+                payload_stop = len(ids)
                 tokens([int(self.role_tokens.produce_close)])
                 tokens(right)
             else:

@@ -145,9 +145,7 @@ def empty_think_first_end(tokenizer, target_message, target_ids):
                            tokenizer.convert_tokens_to_ids("<|im_end|>"),
                            tokenizer.convert_tokens_to_ids("<|endoftext|>"))
                if isinstance(t, int) and t >= 0}
-    content_end = len(ids)
-    while content_end > end and ids[content_end - 1] in eos_ids:
-        content_end -= 1
+    content_end = next((i for i in range(end, len(ids)) if ids[i] in eos_ids), len(ids))
     if end + 1 >= content_end:
         return end
     return min(end + 1, len(ids))

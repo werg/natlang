@@ -440,10 +440,10 @@ def mask_empty_think(chains, tokenizer):
             if first:
                 # Mirror serve/targets.py empty_think_first_end: never mask the ONLY non-EOS content token of a
                 # 1-token reasoning-free answer (which would leave only <|im_end|> supervised at weight 1.0).
+                # Stop at the first EOS token at or after `lead` so trailing template separators after <|im_end|>
+                # (masked by mask_after_end) are never counted as content tokens.
                 sample = row['sample']
-                content_end = length
-                while content_end > lead and int(sample[content_end - 1]) in eos_ids:
-                    content_end -= 1
+                content_end = next((i for i in range(lead, length) if int(sample[i]) in eos_ids), length)
                 if lead + 1 < content_end:
                     lead = min(lead + 1, length)
             weight = np.array(row['weight'], np.float32) if 'weight' in row else np.ones(length, np.float32)
@@ -551,9 +551,20 @@ def row_tensors(row, device, starts=None):
 
 
 def source_tokens(chain):
-    """Tokens of the pass-through producer documents a chain's imports add to its forward."""
+    """Tokens of the pass-through producer documents a chain's imports (and transitive nested imports) add to its forward."""
     sources = _chain_sources(chain)
-    return sum(len(sources[key]['ids']) for key in {key for _, key in chain.get('imports') or ()} if key in sources)
+    seen, stack, total = set(), [key for _, key in chain.get('imports') or ()], 0
+    while stack:
+        key = stack.pop()
+        if key in seen or key not in sources:
+            continue
+        seen.add(key)
+        spec = sources[key]
+        total += len(spec['ids'])
+        for _, dep in spec.get('imports') or ():
+            if dep not in seen:
+                stack.append(dep)
+    return total
 
 
 def row_inputs(row, device, passthrough=True, fixed=None, starts=None):

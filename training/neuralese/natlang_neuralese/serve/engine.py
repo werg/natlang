@@ -2114,15 +2114,15 @@ class Engine:
         captured = None
         source_segments = []
         source_imports = []
-        source_own_position = 0
+        source_logical_position = 0
         payload_start = None
         payload_stop = None
         def token_segment(ids, producing=False):
-            nonlocal source_own_position
+            nonlocal source_logical_position
             if ids:
                 source_segments.append({"kind": "tokens", "token_ids": list(ids),
                                         "producing": [bool(producing)] * len(ids)})
-                source_own_position += len(ids)
+                source_logical_position += len(ids)
         with torch.inference_mode():
             for index, segment in enumerate(rendered.segments):
                 if isinstance(segment, int):
@@ -2131,9 +2131,15 @@ class Engine:
                     self._native_consume(temp, block_id,stop_gradient=bool(rendered.block_stop_gradients and rendered.block_stop_gradients[segment]),
                         source_occurrence=rendered.block_source_occurrences[segment] if rendered.block_source_occurrences else None)
                     cache = temp.cache
-                    source_segments.extend(temp.native_rl_prompt)
+                    for part in temp.native_rl_prompt:
+                        if part.get("kind") == "native_state":
+                            count = len(self.store.get_native_state(part["id"]).block.token_ids)
+                            source_segments.append({**part, "token_count": count})
+                            source_logical_position += count
+                        else:
+                            source_segments.append(part)
+                            source_logical_position += len(part["token_ids"])
                     source_imports.extend(temp.native_imports)
-                    source_own_position += temp.native_own_position
                 elif index == body_segment:
                     if left:
                         cache = native_step(self.shared_model, torch.tensor([left], dtype=torch.long, device=self.device), cache)["cache"]
@@ -2142,12 +2148,12 @@ class Engine:
                     cache = native_step(self.shared_model, torch.tensor([open_marker], dtype=torch.long, device=self.device),
                                         cache)["cache"]
                     token_segment(open_marker)
-                    payload_start = source_own_position
+                    payload_start = source_logical_position
                     captured = native_step(self.shared_model, torch.tensor([body], dtype=torch.long, device=self.device),
                                            cache, producing=True)
                     cache = captured["cache"]
                     token_segment(body, producing=True)
-                    payload_stop = source_own_position
+                    payload_stop = source_logical_position
                     close_marker = [self.role_tokens.produce_close]
                     cache = native_step(self.shared_model, torch.tensor([close_marker], dtype=torch.long, device=self.device),
                                         cache)["cache"]

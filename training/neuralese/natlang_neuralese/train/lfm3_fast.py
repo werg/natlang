@@ -558,26 +558,41 @@ def import_tensors(model, spans, device=None):
 
 
 def passthrough_plan(parts, total, frozen_all=False):
-    """Producer documents and gather indices for the imports of one packed sequence of ``total`` tokens."""
+    """Producer documents and gather indices for the imports of one packed sequence of ``total`` tokens.
+
+    Multi-stage chains (a producer document whose own context imported an earlier state recorded in ``sources``) are
+    placed recursively as pass-through documents so every layer splices all stages in parallel and gradients flow
+    end-to-end; imported states absent from ``sources`` stay in ``fixed`` (read as stored context)."""
     documents, placed, rows, source, frozen, fixed = [], {}, [], [], [], []
     end = total
+
+    def place(target_offset, key, sources_map, visiting):
+        nonlocal end
+        spec = (sources_map or {}).get(key)
+        if spec is None:
+            fixed.append((target_offset, key))
+            return
+        if key in visiting:
+            raise ValueError(f'cycle in pass-through producer documents involving {key}')
+        count = int(spec['stop']) - int(spec['start'])
+        if key not in placed:
+            if not 0 < int(spec['start']) <= int(spec['stop']) <= len(spec['ids']):
+                raise ValueError(f'source of {key}: span [{spec["start"]}, {spec["stop"]}) outside its document')
+            doc_offset = end
+            placed[key] = doc_offset + int(spec['start'])
+            documents.append(spec['ids'])
+            end += len(spec['ids'])
+            visiting.add(key)
+            for at, state in spec.get('imports') or ():
+                place(doc_offset + int(at), state, sources_map, visiting)
+            visiting.remove(key)
+        rows.extend(range(target_offset, target_offset + count))
+        source.extend(range(placed[key], placed[key] + count))
+        frozen.extend([bool(frozen_all or spec.get('frozen'))] * count)
+
     for offset, imports, sources in parts:
         for start, key in imports:
-            spec = (sources or {}).get(key)
-            if spec is None:
-                fixed.append((offset + start, key))
-                continue
-            count = int(spec['stop']) - int(spec['start'])
-            if key not in placed:
-                if not 0 < int(spec['start']) <= int(spec['stop']) <= len(spec['ids']):
-                    raise ValueError(f'source of {key}: span [{spec["start"]}, {spec["stop"]}) outside its document')
-                placed[key] = end + int(spec['start'])
-                documents.append(spec['ids'])
-                fixed.extend((end + int(at), state) for at, state in spec.get('imports') or ())
-                end += len(spec['ids'])
-            rows.extend(range(offset + start, offset + start + count))
-            source.extend(range(placed[key], placed[key] + count))
-            frozen.extend([bool(frozen_all or spec.get('frozen'))] * count)
+            place(offset + start, key, sources, set())
     return {'documents': documents, 'rows': rows, 'source': source, 'frozen': frozen, 'fixed': fixed}
 
 
