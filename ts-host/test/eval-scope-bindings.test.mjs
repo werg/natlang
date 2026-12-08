@@ -154,3 +154,57 @@ test('host realm exposes only its declared globals; lookup never runs a getter',
     assert.equal(await rt.run(() => project.require('entry.ts').default()), 'host');
   } finally { rt.close(); }
 });
+
+test('unbound native tool names in eval emit one-sentence recovery tailored to whether folder is in scope', () => {
+  const withFolder = { ...scope, inputs: [{ name: 'folder', type: 'Folder' }], offeredTools: ['read_file', 'list_files', 'bash'] };
+  for (const toolName of ['read_file', 'list_files', 'bash']) {
+    const diags = checkEvalFields(`${toolName}("a.txt");`, withFolder);
+    assert.ok(diags.some(d => d.code === 'unbound-name' &&
+      d.message === `${toolName} is a tool, not an eval function; call the ${toolName} tool directly or use await folder.file("...").readText() in eval.`),
+      JSON.stringify(diags));
+  }
+  const withoutFolder = { ...scope, offeredTools: ['read_page', 'compact_history'] };
+  const noFolderDiags = checkEvalFields('read_page("amber", 1);', withoutFolder);
+  assert.ok(noFolderDiags.some(d => d.code === 'unbound-name' &&
+    d.message === 'read_page is a tool, not an eval function; call the read_page tool directly.'),
+    JSON.stringify(noFolderDiags));
+});
+
+test('neuralese-opaque-access and neuralese-condition hints show await read(value)', () => {
+  const opaqueScope = { ...scope, inputs: [{ name: 'note', type: 'Neuralese<string>' }] };
+  const opaque = analyzeEvalSnippet('note.length', opaqueScope);
+  assert.ok(opaque.diagnostics.some(d => d.code === 'neuralese-opaque-access' && /await read\(value\)/.test(d.message)),
+    JSON.stringify(opaque.diagnostics));
+  const cond = analyzeEvalSnippet('if (note) { console.log(1); }', opaqueScope);
+  assert.ok(cond.diagnostics.some(d => d.code === 'neuralese-condition' && /await read\(value\)/.test(d.message)),
+    JSON.stringify(cond.diagnostics));
+});
+
+test('eval output clarifies stored-local preview cutoff when full console output was printed and deduplicates line arrays', async () => {
+  const { session: open } = await import('./support/natlang.mjs');
+  const { session } = open({ type: '() => string', instructions: 'Inspect.' });
+  const text = Array.from({ length: 12 }, (_, i) => `line-${i}: ${'x'.repeat(30)}`).join('\n');
+  // Transformed console print (line numbers added): console is complete, so Stored local clarifies only the preview is shortened.
+  const numbered = await session.applyAsync('eval', {
+    code: `const content = ${JSON.stringify(text)}; console.log(content.split("\\n").map((l, i) => (i + 1) + ": " + l).join("\\n"));`,
+  });
+  assert.equal(numbered.kind, 'ok', numbered.text);
+  assert.doesNotMatch(numbered.text, /\nundefined\b/);
+  assert.match(numbered.text, /only this stored-local preview is shortened, content holds the complete value/);
+  // Line array printed via join("\n") is deduplicated completely without <<cut off>>.
+  const joined = await session.applyAsync('eval', {
+    code: `const lines = content.split("\\n"); console.log(lines.join("\\n"));`,
+  });
+  assert.equal(joined.kind, 'ok', joined.text);
+  assert.match(joined.text, /Stored local lines = \(printed above, 12 lines\)\./);
+  assert.doesNotMatch(joined.text, /<<cut off/);
+  // Cross-turn transient helper shadowing a prior local removes stale local state.
+  const first = await session.applyAsync('eval', { code: 'const x = 1; x' });
+  assert.equal(first.value, 1);
+  const shadowed = await session.applyAsync('eval', { code: 'function x() { return 42; } x()' });
+  assert.equal(shadowed.kind, 'ok', shadowed.text);
+  assert.equal(shadowed.value, 42);
+  const next = await session.applyAsync('eval', { code: 'x()' });
+  assert.equal(next.kind, 'ok', next.text);
+  assert.equal(next.value, 42);
+});

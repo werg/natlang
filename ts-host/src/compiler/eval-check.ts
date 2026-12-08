@@ -38,6 +38,8 @@ export type EvalScopeDeclarations = {
   /** The standard library's combinators the eval has as built-ins, typed by their `@natlang/node/std` declarations. */
   std?: readonly string[];
   globals?: readonly string[];
+  /** Names of native tools currently offered to this call, for targeted unbound-name recovery. */
+  offeredTools?: readonly string[];
   /** Reject unknown runtime value names before executing any effects (default true). */
   checkUnknownBindings?: boolean;
   /** Reject unresolved Promise field reads before any effects (default true). */
@@ -276,8 +278,18 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
       if (node && ts.isIdentifier(node) && isRuntimeName(node)) {
         if (scope.unavailableServices?.includes(node.text))
           at(node, 'callable-scope', `${node.text} is a host service unavailable in this call's authored scope. Use the call's admitted inputs and callables instead.`);
-        else if (scope.checkUnknownBindings !== false)
-          at(node, 'unbound-name', `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
+        else if (scope.checkUnknownBindings !== false) {
+          if (scope.offeredTools?.includes(node.text)) {
+            const hasFolder = scope.inputs.some(input => input.name === 'folder') ||
+              (scope.services ?? []).includes('folder') ||
+              scope.locals.some(local => local.name === 'folder');
+            at(node, 'unbound-name', hasFolder
+              ? `${node.text} is a tool, not an eval function; call the ${node.text} tool directly or use await folder.file("...").readText() in eval.`
+              : `${node.text} is a tool, not an eval function; call the ${node.text} tool directly.`);
+          } else {
+            at(node, 'unbound-name', `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
+          }
+        }
       }
     }
     if ((diagnostic.code === 2367 || diagnostic.code === 2678) && diagnostic.start !== undefined) {

@@ -289,3 +289,120 @@ def test_concurrent_first_requests_build_the_tokenizer_info_once(monkeypatch):
     for thread in threads:
         thread.join()
     assert results == [('info', 'sha')] * 16 and built == ['/exports/a']
+
+
+def test_return_result_conditional_grammar_forbids_value_on_blocked_and_failed():
+    """Conditional return_result grammar in both xml (qwen_xml) and json styles:
+    - status in ('blocked', 'failed') requires non-empty reason and forbids value.
+    - status == 'success' requires value when no staging tool is offered (or required includes value),
+      and permits omitted value when eval/python is offered and value is optional."""
+    from xgrammar.testing import _is_grammar_accept_string
+
+    flat_return_only = [{
+        'type': 'function',
+        'function': {
+            'name': 'return_result',
+            'parameters': {
+                'type': 'object',
+                'required': ['status'],
+                'additionalProperties': False,
+                'properties': {
+                    'status': {'type': 'string', 'enum': ['success', 'blocked', 'failed']},
+                    'value': {'type': 'string'},
+                    'reason': {'type': 'string'},
+                },
+            },
+        },
+    }]
+    flat_with_eval = [
+        {'type': 'function', 'function': {'name': 'eval', 'parameters': {
+            'type': 'object', 'required': ['code'], 'properties': {'code': {'type': 'string'}}}}},
+        *flat_return_only,
+    ]
+    anyof_with_eval = [
+        flat_with_eval[0],
+        {
+            'type': 'function',
+            'function': {
+                'name': 'return_result',
+                'parameters': {
+                    'type': 'object',
+                    'required': ['status'],
+                    'additionalProperties': False,
+                    'properties': {
+                        'status': {'type': 'string', 'enum': ['success', 'blocked', 'failed']},
+                        'value': {'type': 'string'},
+                        'reason': {'type': 'string'},
+                    },
+                    'anyOf': [
+                        {
+                            'type': 'object',
+                            'properties': {
+                                'status': {'type': 'string', 'const': 'success'},
+                                'value': {'type': 'string'},
+                                'reason': {'type': 'string'},
+                            },
+                            'required': ['status'],
+                            'additionalProperties': False,
+                        },
+                        {
+                            'type': 'object',
+                            'properties': {
+                                'status': {'type': 'string', 'enum': ['blocked', 'failed']},
+                                'reason': {'type': 'string', 'minLength': 1},
+                            },
+                            'required': ['status', 'reason'],
+                            'additionalProperties': False,
+                        },
+                    ],
+                },
+            },
+        },
+    ]
+
+    def xml_call(**kwargs):
+        body = ''.join(f'<parameter={k}>\n{v}\n</parameter>\n' for k, v in kwargs.items())
+        return f'<tool_call>\n<function=return_result>\n{body}</function>\n</tool_call>'
+
+    def json_call(**kwargs):
+        return f'<tool_call>\n{{"name": "return_result", "arguments": {json.dumps(kwargs)}}}\n</tool_call>'
+
+    for tools, allow_omitted_value in ((flat_return_only, False), (flat_with_eval, True), (anyof_with_eval, True)):
+        for fmt, build in (('xml', xml_call), ('json', json_call)):
+            tag = tool_grammar.structural_tag(tools, fmt)
+            grammar = xgrammar.Grammar.from_structural_tag(json.dumps(tag))
+            assert _is_grammar_accept_string(grammar, build(status='success', value='ok')), (fmt, allow_omitted_value)
+            assert _is_grammar_accept_string(grammar, build(status='blocked', reason='Missing required file.')), fmt
+            assert _is_grammar_accept_string(grammar, build(status='failed', reason='Line 1\nLine 2 "quoted".')), fmt
+            assert _is_grammar_accept_string(grammar, build(status='success')) is allow_omitted_value, (fmt, allow_omitted_value)
+            # Forbidden shapes: blocked/failed with value, without reason, or with empty reason.
+            assert not _is_grammar_accept_string(grammar, build(status='blocked', value='ok')), fmt
+            assert not _is_grammar_accept_string(grammar, build(status='failed', value='ok')), fmt
+            assert not _is_grammar_accept_string(grammar, build(status='blocked', value='ok', reason='Missing.')), fmt
+            assert not _is_grammar_accept_string(grammar, build(status='blocked')), fmt
+            assert not _is_grammar_accept_string(grammar, build(status='failed')), fmt
+            assert not _is_grammar_accept_string(grammar, build(status='blocked', reason='')), fmt
+            if fmt == 'xml':
+                assert not _is_grammar_accept_string(grammar, build(status='blocked', reason='   ')), fmt
+
+    # replay_masks accepts valid blocked/failed/success calls and rejects blocked+value in BOTH xml and json.
+    info, vocab = char_info()
+    for fmt, build in (('xml', xml_call), ('json', json_call)):
+        law = tool_grammar.tool_call_law(anyof_with_eval, fmt, info)
+        for ok_kwargs in (
+            {'status': 'success', 'value': 'ok'},
+            {'status': 'success'},
+            {'status': 'blocked', 'reason': 'Missing file foo.py.'},
+            {'status': 'failed', 'reason': 'Line 1\nLine 2 "quoted".'},
+        ):
+            ok_reply = encode(build(**ok_kwargs) + '<|im_end|>', vocab)
+            table, index = tool_grammar.replay_masks(law, ok_reply, info)
+            assert len(index) == len(ok_reply) and len(table) > 0, (fmt, ok_kwargs)
+        for bad_kwargs in (
+            {'status': 'blocked', 'value': 'nope'},
+            {'status': 'failed', 'value': 'nope'},
+            {'status': 'blocked', 'value': 'nope', 'reason': 'Missing.'},
+        ):
+            bad_reply = encode(build(**bad_kwargs) + '<|im_end|>', vocab)
+            with pytest.raises(ValueError, match='outside its tool grammar'):
+                tool_grammar.replay_masks(law, bad_reply, info)

@@ -104,9 +104,12 @@ test('a real run: every tool-loop request sends one system message, its tools op
     assert.deepEqual(request.tools.slice(0, STABLE_TOOLS.length).map(line), loops[0].tools.slice(0, STABLE_TOOLS.length).map(line));
     assert.equal(name(request.tools.at(-1)), 'return_result');
   }
-  // Different declared results (Label, boolean, string) part only at return_result.
+  // Different declared results (Label, boolean, string) part only at return_result within each call shape.
   assert.ok(new Set(loops.map(request => line(request.tools.at(-1)))).size > 1);
-  assert.equal(new Set(loops.map(request => request.tools.slice(0, -1).map(line).join('\n'))).size, 1);
+  for (const hasReadCode of [false, true]) {
+    const group = loops.filter(request => request.tools.some(t => name(t) === 'read_code') === hasReadCode);
+    if (group.length) assert.equal(new Set(group.map(request => request.tools.slice(0, -1).map(line).join('\n'))).size, 1);
+  }
   const readouts = requests.filter(request => !request.tools.length && request.messages[0]?.role === 'system');
   const decisionReadouts = readouts.filter(request => request.messages[0].content !== JUDGE_SYSTEM_PROMPT);
   assert.ok(decisionReadouts.length >= 1, 'decision readouts ran');
@@ -148,7 +151,7 @@ test('NATLANG_PROMPT_REVISION=2026-11-22 restores the previous texts and tool or
   assert.deepEqual(run({ NATLANG_MODEL_FACING: 'compact-callable-scope,effect-receipt,prompt-revision-2026-11-22' }).out, previous);
   const current = run({});
   assert.notEqual(current.out.SYSTEM_PROMPT, previous.SYSTEM_PROMPT);
-  assert.deepEqual(current.tools, ['eval', 'read_page', 'read_code', 'compact_history', 'edit_code', 'diff_code', 'list_files', 'search_files',
+  assert.deepEqual(current.tools, ['eval', 'read_page', 'compact_history', 'read_code', 'edit_code', 'diff_code', 'list_files', 'search_files',
     'read_file', 'write_file', 'edit_file', 'diff_files', 'python', 'delegate', 'return_result']);
   assert.throws(() => run({ NATLANG_PROMPT_REVISION: '2026-01-01' }));
 });

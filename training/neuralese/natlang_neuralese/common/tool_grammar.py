@@ -85,6 +85,238 @@ def _functions(tools):
     return out
 
 
+_NONEMPTY_XML_REASON_PATTERN = r'[ \t\r\n]*[^ \t\r\n][\s\S]*'
+# xgrammar's json_schema compiler compiles `minLength: 1` as `[^"\\\r\n]{1,}`, rejecting valid JSON escapes (`\"`, `\n`).
+# In JSON call format, match non-empty JSON strings (including standard escapes) explicitly via a structural_tag regex.
+_NONEMPTY_JSON_STRING_PATTERN = r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))+"'
+
+
+def _enforce_xml_nonempty_reason(branch: dict) -> dict:
+    props = branch.get('properties')
+    if not isinstance(props, dict) or not isinstance(props.get('reason'), dict):
+        return branch
+    reason = props['reason']
+    if isinstance(reason.get('minLength'), int) and reason['minLength'] >= 1 and 'pattern' not in reason:
+        updated_props = dict(props)
+        updated_props['reason'] = {**reason, 'pattern': _NONEMPTY_XML_REASON_PATTERN}
+        return {**branch, 'properties': updated_props}
+    return branch
+
+
+def _xml_factored_return_result_content(success_branch: dict, stop_branch: dict) -> dict | None:
+    """Factor the shared `<parameter=status>\\n` prefix out of `return_result` in `qwen_xml` mode.
+
+    xgrammar's `GrammarMatcher` token bitmask drops later `anyOf`/`or` branches when two `qwen_xml`
+    object schemas share the `<parameter=status>\\n` prefix (allowing only `"success"` and rejecting
+    `"blocked"`/`"failed"` at the status token). Factoring `<parameter=status>\\n` before `or`
+    branches cleanly on `"success"` vs `"blocked"|"failed"` and constrains the remaining parameters
+    under each branch's own schema."""
+    succ_props = success_branch.get('properties')
+    stop_props = stop_branch.get('properties')
+    if not isinstance(succ_props, dict) or not isinstance(stop_props, dict):
+        return None
+    stop_status = stop_props.get('status')
+    if not isinstance(stop_status, dict):
+        return None
+    if isinstance(stop_status.get('enum'), list) and all(isinstance(v, str) for v in stop_status['enum']):
+        stop_statuses = stop_status['enum']
+    elif isinstance(stop_status.get('const'), str):
+        stop_statuses = [stop_status['const']]
+    else:
+        return None
+    if not stop_statuses or 'reason' not in stop_props or not isinstance(stop_props['reason'], dict):
+        return None
+    succ_rest_props = {k: v for k, v in succ_props.items() if k != 'status'}
+    succ_rest_req = [k for k in (success_branch.get('required') or []) if k != 'status']
+    succ_rest_schema = {
+        'type': 'object',
+        'properties': succ_rest_props,
+        'required': succ_rest_req,
+        'additionalProperties': False,
+    }
+    stop_reason = dict(stop_props['reason'])
+    if isinstance(stop_reason.get('minLength'), int) and stop_reason['minLength'] >= 1 and 'pattern' not in stop_reason:
+        stop_reason['pattern'] = _NONEMPTY_XML_REASON_PATTERN
+    stop_rest_schema = {
+        'type': 'object',
+        'properties': {'reason': stop_reason},
+        'required': ['reason'],
+        'additionalProperties': False,
+    }
+    stop_status_pattern = '|'.join(stop_statuses)
+    return {
+        'type': 'sequence',
+        'elements': [
+            {'type': 'const_string', 'value': '<parameter=status>\n'},
+            {
+                'type': 'or',
+                'elements': [
+                    {
+                        'type': 'sequence',
+                        'elements': [
+                            {'type': 'const_string', 'value': 'success\n</parameter>\n'},
+                            {'type': 'json_schema', 'json_schema': succ_rest_schema, 'style': 'qwen_xml'},
+                        ],
+                    },
+                    {
+                        'type': 'sequence',
+                        'elements': [
+                            {'type': 'regex', 'pattern': stop_status_pattern},
+                            {'type': 'const_string', 'value': '\n</parameter>\n'},
+                            {'type': 'json_schema', 'json_schema': stop_rest_schema, 'style': 'qwen_xml'},
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def _json_factored_return_result_content(success_branch: dict, stop_branch: dict) -> dict | None:
+    """Factor `{"status": ` before `or` in JSON call format so `xgrammar.GrammarMatcher` branches cleanly on
+    `"success"` vs `"blocked"|"failed"` AND supports full JSON string escapes in non-empty `reason`."""
+    succ_props = success_branch.get('properties')
+    stop_props = stop_branch.get('properties')
+    if not isinstance(succ_props, dict) or not isinstance(stop_props, dict):
+        return None
+    stop_status = stop_props.get('status')
+    if not isinstance(stop_status, dict):
+        return None
+    if isinstance(stop_status.get('enum'), list) and all(isinstance(v, str) for v in stop_status['enum']):
+        stop_statuses = stop_status['enum']
+    elif isinstance(stop_status.get('const'), str):
+        stop_statuses = [stop_status['const']]
+    else:
+        return None
+    if not stop_statuses or 'value' not in succ_props:
+        return None
+    ws = _WHITESPACE_PATTERN
+    succ_req = set(success_branch.get('required') or [])
+    value_req = 'value' in succ_req
+    value_el = {'type': 'json_schema', 'json_schema': succ_props['value'], 'style': 'json'}
+    has_succ_reason = isinstance(succ_props.get('reason'), dict)
+    reason_opt_el = {
+        'type': 'optional',
+        'content': {
+            'type': 'sequence',
+            'elements': [
+                {'type': 'regex', 'pattern': rf'{ws},{ws}"reason"{ws}:{ws}'},
+                {'type': 'json_schema', 'json_schema': succ_props['reason'], 'style': 'json'},
+            ],
+        },
+    } if has_succ_reason else None
+    value_pair = {
+        'type': 'sequence',
+        'elements': [
+            {'type': 'regex', 'pattern': rf'{ws},{ws}"value"{ws}:{ws}'},
+            value_el,
+        ],
+    }
+    succ_tail = [value_pair if value_req else {'type': 'optional', 'content': value_pair}]
+    if reason_opt_el is not None:
+        succ_tail.append(reason_opt_el)
+    succ_tail.append({'type': 'regex', 'pattern': rf'{ws}\}}'})
+    stop_alt = '|'.join(json.dumps(s, ensure_ascii=False) for s in stop_statuses)
+    return {
+        'type': 'sequence',
+        'elements': [
+            {'type': 'regex', 'pattern': rf'\{{{ws}"status"{ws}:{ws}'},
+            {
+                'type': 'or',
+                'elements': [
+                    {
+                        'type': 'sequence',
+                        'elements': [
+                            {'type': 'const_string', 'value': '"success"'},
+                            *succ_tail,
+                        ],
+                    },
+                    {
+                        'type': 'regex',
+                        'pattern': rf'(?:{stop_alt}){ws},{ws}"reason"{ws}:{ws}{_NONEMPTY_JSON_STRING_PATTERN}{ws}\}}',
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def _return_result_content(parameters: dict, call_format: str, *, can_stage: bool) -> dict:
+    """Build the structural_tag `content` for `return_result`, enforcing conditional status semantics:
+    - `status` in (`"blocked"`, `"failed"`): require non-empty `reason` and forbid `value`.
+    - `status == "success"`: require `value` unless staging (`eval`/`python`) is offered and `value` is optional."""
+    style = 'qwen_xml' if call_format == 'xml' else 'json'
+    normalized = _return_result_parameters(parameters, call_format, can_stage=can_stage)
+    branches = normalized.get('anyOf') if isinstance(normalized.get('anyOf'), list) else (
+        normalized.get('oneOf') if isinstance(normalized.get('oneOf'), list) else None)
+    if branches and len(branches) == 2 and all(isinstance(b, dict) for b in branches):
+        first, second = branches
+        factored = (_xml_factored_return_result_content(first, second)
+                    if call_format == 'xml'
+                    else _json_factored_return_result_content(first, second))
+        if factored is not None:
+            return factored
+    return {'type': 'json_schema', 'json_schema': normalized, 'style': style}
+
+
+def _return_result_parameters(parameters: dict, call_format: str, *, can_stage: bool) -> dict:
+    """Normalize `return_result` parameters into a conditional `anyOf` schema across serving engines."""
+    if isinstance(parameters.get('anyOf'), list):
+        if call_format != 'xml':
+            return parameters
+        branches = [
+            _enforce_xml_nonempty_reason(branch) if isinstance(branch, dict) else branch
+            for branch in parameters['anyOf']
+        ]
+        return {**parameters, 'anyOf': branches}
+    if isinstance(parameters.get('oneOf'), list):
+        if call_format != 'xml':
+            return parameters
+        branches = [
+            _enforce_xml_nonempty_reason(branch) if isinstance(branch, dict) else branch
+            for branch in parameters['oneOf']
+        ]
+        return {**parameters, 'oneOf': branches}
+    props = parameters.get('properties')
+    if not isinstance(props, dict):
+        return parameters
+    status_schema = props.get('status')
+    if not isinstance(status_schema, dict) or 'value' not in props:
+        return parameters
+    enum = status_schema.get('enum')
+    if not isinstance(enum, list):
+        return parameters
+    non_success = [s for s in enum if s in ('blocked', 'failed')]
+    if not non_success or 'success' not in enum:
+        return parameters
+    raw_required = parameters.get('required')
+    required_set = set(raw_required) if isinstance(raw_required, list) else set()
+    value_required = ('value' in required_set) or not can_stage
+    reason_base = dict(props['reason']) if isinstance(props.get('reason'), dict) else {'type': 'string'}
+    reason_nonempty = {**reason_base, 'type': 'string', 'minLength': max(1, int(reason_base.get('minLength', 1)))}
+    if call_format == 'xml' and 'pattern' not in reason_nonempty:
+        reason_nonempty['pattern'] = _NONEMPTY_XML_REASON_PATTERN
+    success_props = {'status': {'type': 'string', 'const': 'success'}, 'value': props['value']}
+    if isinstance(props.get('reason'), dict):
+        success_props['reason'] = props['reason']
+    success_branch = {
+        'type': 'object',
+        'properties': success_props,
+        'required': ['status', 'value'] if value_required else ['status'],
+        'additionalProperties': False,
+    }
+    stop_branch = {
+        'type': 'object',
+        'properties': {
+            'status': {'type': 'string', 'enum': non_success},
+            'reason': reason_nonempty,
+        },
+        'required': ['status', 'reason'],
+        'additionalProperties': False,
+    }
+    return {**parameters, 'anyOf': [success_branch, stop_branch]}
+
+
 def structural_tag(tools, call_format):
     """The xgrammar structural tag of a reply that may call `tools` in `call_format`, or None (no tools, or a format
     without a grammar). Free text is unconstrained; a `<tool_call>` must name a declared tool and give its arguments
@@ -94,19 +326,24 @@ def structural_tag(tools, call_format):
     functions = _functions(tools)
     if not functions:
         return None
+    can_stage = any(name in ('eval', 'python') for name, _ in functions)
     tags = []
     for name, parameters in functions:
+        content = (_return_result_content(parameters, call_format, can_stage=can_stage)
+                   if name == 'return_result'
+                   else {'type': 'json_schema', 'json_schema': parameters,
+                         'style': 'qwen_xml' if call_format == 'xml' else 'json'})
         if call_format == 'xml':
             # `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>`
             # (serve.chat.TOOL_CALL_FORMATS; xgrammar's `qwen_xml` style: a string value verbatim, any other JSON)
             tags.append({'type': 'tag', 'begin': f'{TRIGGER}\n<function={name}>\n',
-                         'content': {'type': 'json_schema', 'json_schema': parameters, 'style': 'qwen_xml'},
+                         'content': content,
                          'end': '</function>\n</tool_call>'})
         else:
             # `<tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call>`
             tags.append({'type': 'tag', 'begin': f'{TRIGGER}\n{{"name": {json.dumps(name, ensure_ascii=False)}, '
                                                  '"arguments": ',
-                         'content': {'type': 'json_schema', 'json_schema': parameters, 'style': 'json'},
+                         'content': content,
                          'end': '}\n</tool_call>'})
     return {'type': 'structural_tag', 'format': {'type': 'triggered_tags', 'triggers': [TRIGGER], 'tags': tags,
                                                   'at_least_one': False, 'stop_after_first': False}}

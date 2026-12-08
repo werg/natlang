@@ -776,6 +776,20 @@ export function codebaseTypeAlias(codebase: Record<string, unknown>, name: strin
   return undefined;
 }
 
+/** All program type aliases visible from this call (`types.ts` + callable folder items, nearest definition first). */
+export function codebaseTypeAliases(codebase: Record<string, unknown>, ownTypes?: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = { ...(ownTypes ?? {}) };
+  let level = Object.values(codebase as Record<string, ItemRecord>);
+  for (let depth = 0; level.length && depth < 64; depth++) {
+    for (const item of level) if (item.kind !== 'namespace') {
+      for (const [alias, source] of Object.entries(item.types ?? {}))
+        if (!Object.hasOwn(out, alias)) out[alias] = source;
+    }
+    level = level.flatMap(item => Object.values(item.codebase ?? {}));
+  }
+  return out;
+}
+
 /** Find a codebase item by dotted path; module exports resolve to their module's source. */
 /** The edit_code refusal for an item that judges the call (`protect:`; WS4 §8 F7): one sentence that names the fix. */
 export const protectedEditError = (source: string): string =>
@@ -1556,12 +1570,20 @@ function printedInLogs(value: unknown, shownLogs: string): string | undefined {
   if (!shownLogs) return undefined;
   if (typeof value === 'string') {
     if (shownLogs.includes(value)) return `(full string printed above, ${value.length} chars)`;
+    const trimmed = value.trim();
+    if (trimmed.length > 0 && value.length - trimmed.length <= 4 && shownLogs.includes(trimmed))
+      return `(full string printed above, ${value.length} chars)`;
     if (value.length <= shownLogs.length) {
       const quoted = JSON.stringify(value);
       if (quoted.length <= shownLogs.length && shownLogs.includes(quoted))
         return `(full string printed above, ${value.length} chars)`;
     }
     return undefined;
+  }
+  if (Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string')) {
+    const joined = (value as string[]).join('\n');
+    if (joined.length <= shownLogs.length && shownLogs.includes(joined))
+      return `(printed above, ${value.length} lines)`;
   }
   if (value === null || typeof value !== 'object' || isNeuraleseRef(value) || isImageValue(value) ||
       isLive(value) || isHandle(value) || containsLive(value)) return undefined;
@@ -1862,6 +1884,11 @@ export class NativeSession {
   }
 
   /** Whether the model declared this persistent local with let (true) or const. */
+  /** Names of tools currently offered to this call. */
+  offeredToolNames(): string[] {
+    return [...this.offeredToolDocs.keys()];
+  }
+
   localMutable(name: string): boolean { return this.scopeLocalMutability.get(name) ?? true; }
 
   /** Type aliases from prior evals, made visible to the next eval's inline signature analysis. */
@@ -1922,13 +1949,19 @@ export class NativeSession {
     // or it goes on probing the environment.
     // The checker's unbound-name rejection (before anything runs) reaches as a runtime ReferenceError does.
     const allText = message + diagnostics.map(item => String(item.message ?? '')).join('\n');
-    const reaching = /is not defined|unavailable in eval|is not a function|Cannot find name|is not bound in this call's eval scope/.test(allText);
-    const unbound = /\b(\w+) is not bound in this call's eval scope/.exec(allText)?.[1];
+    const reaching = /is not defined|unavailable in eval|is not a function|Cannot find name|is not bound in this call's eval scope|is a tool, not an eval function/.test(allText);
+    const unbound = /\b(\w+) is not bound in this call's eval scope/.exec(allText)?.[1] ??
+      /\b(\w+) is a tool, not an eval function/.exec(allText)?.[1];
     // A tool named in eval code: the tools are called as tools, next to eval, not from inside it.
     const tool = /\b(\w+) is not defined/.exec(message)?.[1] ??
       (unbound && (NATIVE_TOOLS.includes(unbound) || unbound === this.lam.functionName) ? unbound : undefined);
-    const toolNote = tool && NATIVE_TOOLS.includes(tool) && tool !== 'return_result' ?
-      `\n${tool} is one of your tools: call it as a tool, not from eval code.` : '';
+    const alreadyExplainedTool = !!tool && allText.includes(`${tool} is a tool, not an eval function`);
+    const hasFolder = !!this.lam.projectTransaction || Object.hasOwn(this.availableServices(), 'folder') ||
+      Object.hasOwn(this.lam.args, 'folder') || Object.hasOwn(this.lam.let, 'folder');
+    const toolNote = tool && !alreadyExplainedTool && NATIVE_TOOLS.includes(tool) && tool !== 'return_result' ?
+      (hasFolder
+        ? `\n${tool} is a tool, not an eval function; call the ${tool} tool directly or use await folder.file("...").readText() in eval.`
+        : `\n${tool} is a tool, not an eval function; call the ${tool} tool directly.`) : '';
     // The call's own name is not a function in its scope: the model is executing it (it tries to call itself).
     const bindingNote = tool && tool === this.lam.functionName ?
       `\n${tool} is the call you are executing, not a function in its scope: ${SELF_CALL_ADVICE}` :
@@ -1953,6 +1986,13 @@ export class NativeSession {
   codeEditsDenied(): boolean {
     return this.runtime.frame?.task.runtime.options.codeEdits === 'deny' ||
       this.runtime.frame?.task.programView?.binding?.artifact.policy.codeEdits === 'deny';
+  }
+
+  /** The call has readable program code, program type aliases, or bound skills (read_code). */
+  codeReadable(): boolean {
+    return Object.keys(this.lam.codebase).length > 0 ||
+      Object.keys(this.lam.typesSrc ?? {}).length > 0 ||
+      Object.keys(this.lam.skills?.documents ?? {}).length > 0;
   }
 
   /** The call can change code: its program has functions of its own and code edits are not denied (edit_code, diff_code). */
@@ -2420,9 +2460,14 @@ export class NativeSession {
       if (status === 'blocked' || status === 'failed') {
         const reason = String(args.reason ?? '').trim();
         // Repair the invalid stop shape without encouraging a success claim.
+        if (Object.hasOwn(args, 'value') && args.value !== undefined) {
+          throw new Reject([{ path: 'reason', code: 'bad-action',
+            text: status === 'blocked'
+              ? 'When status is "blocked", omit value and pass reason: "one sentence explaining what is missing".'
+              : 'When status is "failed", omit value and pass reason: "one sentence explaining why the task cannot be completed".' }]);
+        }
         if (reason.length < 8) throw new Reject([{ path: 'reason', code: 'bad-action',
-          expected: (status === 'blocked' ? 'a sentence saying what is missing' : 'a sentence explaining why the instructions cannot be carried out') +
-            (Object.hasOwn(args, 'value') ? `; keep status "${status}", omit value, and explain this in reason. Use status "success" only if the task is actually complete and you have its result` : '') }]);
+          expected: status === 'blocked' ? 'a sentence saying what is missing' : 'a sentence explaining why the instructions cannot be carried out' }]);
         return { kind: 'blocked', text: `${status === 'blocked' ? 'blocked' : 'error'}: ${reason}` };
       }
       if (status !== 'success') throw new Reject([{ path: 'status', code: 'bad-action', expected: '"success", "blocked", or "failed"' }]);
@@ -2644,6 +2689,15 @@ export class NativeSession {
           `These members are available to this call under its current service scope. Inspect the value in eval when needed.`;
         return { kind: 'ok', text: declaration, value: declaration };
       }
+      // read_code("types") / read_code("types.ts") shows all program type aliases when present.
+      if (name === 'read_code' && /^(?:\.\/)?types(?:\.ts)?$/.test(requested)) {
+        const aliases = codebaseTypeAliases(this.lam.codebase, this.lam.typesSrc);
+        const entries = Object.entries(aliases);
+        if (entries.length) {
+          const text = entries.map(([alias, def]) => aliasDeclaration(alias, def)).join('\n');
+          return { kind: 'ok', text, value: text };
+        }
+      }
       // A type alias of this call (`Schedule`) is shown as its definition.
       if (name === 'read_code' && Object.hasOwn(this.lam.typesSrc ?? {}, requested)) {
         const alias = aliasDeclaration(requested, this.lam.typesSrc[requested]!);
@@ -2672,12 +2726,28 @@ export class NativeSession {
       // A source file name (`resolve.js`, `ticket_kind.nl`) names the function it defines: show that function.
       const stem = /^(?:\.\/)?(.+?)(?:\.(?:nl|ts|js|mjs|mts))?$/.exec(requested)?.[1];
       if (stem && stem !== requested && findCodebaseItem(this.lam.codebase, stem)) return this.functionTool(name, { ...args, name: stem });
+      // File paths passed to read_code when repo or folder is in scope get a direct eval recovery.
+      const inScope = (this.lam.type.kind === 'lambda' ? this.lam.type.params.fields.map(field => field.name) : [])
+        .concat(Object.keys(this.lam.captures ?? {}), Object.keys(this.lam.let));
+      const looksLikeFilePath = requested.includes('/') ||
+        /\.(?:py|ts|tsx|js|jsx|mjs|cjs|mts|md|json|jsonl|yaml|yml|toml|txt|csv|sql|sh|html|css|xml)$/i.test(requested);
+      if (name === 'read_code' && looksLikeFilePath) {
+        const hasRepo = Object.hasOwn(availableServices, 'repo') || inScope.includes('repo');
+        const hasFolder = !!this.lam.projectTransaction || Object.hasOwn(availableServices, 'folder') || inScope.includes('folder');
+        if (hasRepo || hasFolder) {
+          const how = hasRepo && hasFolder
+            ? `repo.read(${JSON.stringify(requested)}) (or await folder.file(${JSON.stringify(requested)}).readText())`
+            : hasRepo
+              ? `repo.read(${JSON.stringify(requested)})`
+              : `await folder.file(${JSON.stringify(requested)}).readText()`;
+          throw new Reject([{ path: requested, code: 'no-such-function',
+            text: `Use ${how} in eval to read data or repository files.` }]);
+        }
+      }
       // Say what the name is when it is not the program's: a model asks for the source of its tools and built-ins,
       // of the very call it is executing, and of the values in its scope.
       const own = listCodebase(this.lam.codebase);
       const readable = own.length ? `a function of this program: ${own.join(', ')}` : 'a function of this program, and this program has none of its own';
-      const inScope = (this.lam.type.kind === 'lambda' ? this.lam.type.params.fields.map(field => field.name) : [])
-        .concat(Object.keys(this.lam.captures ?? {}), Object.keys(this.lam.let));
       const what = NATIVE_TOOLS.includes(requested) ? this.offeredToolDocs.has(requested) ?
         `${requested} is one of your currently offered tools, not a function of this program; call it directly` :
         `${requested} is a native tool name but is not offered in this call` :
@@ -3207,7 +3277,7 @@ export class NativeSession {
       ...(decideBinding ? ['const decide = (fn: any, ...args: any[]) => __live.decide(fn, args);'] : []),
       ...stdNames.map(name => `const ${name} = __live.std.${name};`),
       ...finishers.map(name => `const ${name} = (value?: unknown, status: string = 'success', reason?: string) => ` +
-        `{ __live.request(${JSON.stringify(name)}, { value, status, reason }); };`),
+        `{ __live.request(${JSON.stringify(name)}, { ...(value !== undefined ? { value } : {}), status, reason }); };`),
     ].join('\n');
     const source = `${SCOPE_RUNTIME_PRELUDE}${prologue}\n${compiled.program}\n` +
       `return await ${compiled.entrypoint}(Object.assign({}, self.inputs, __live.inputs), ` +
@@ -3379,8 +3449,15 @@ export class NativeSession {
         (containsLive(value) ? before.get(name) !== value : sameValueWithin(before.get(name), value) !== true));
       Object.assign(this.localTypes, typesHere);
       // A successful transaction replaces helpers by their source. An ordinary or transient declaration
-      // with the same name shadows the old source-backed definition for later evals.
-      for (const binding of compiled.bindings) this.persistentScopeHelpers.delete(binding.name);
+      // with the same name shadows the old source-backed definition or prior local for later evals.
+      for (const binding of compiled.bindings) {
+        this.persistentScopeHelpers.delete(binding.name);
+        if (!Object.hasOwn(output.bindings, binding.name)) {
+          delete this.lam.let[binding.name];
+          delete this.lam.letTypes[binding.name];
+          this.scopeLocalMutability.delete(binding.name);
+        }
+      }
       for (const helper of compiled.persistentHelpers ?? []) {
         const exactSource = helper.source;
         if (code.slice(helper.declarationSpan.start, helper.declarationSpan.end) !== exactSource)
@@ -3400,18 +3477,24 @@ export class NativeSession {
         this.failureDebug = undefined;
       }
       this.evalDetail = { value: output.result ?? null, console: (evaluated.logs ?? []).join('\n') };
-      // An eval that completes without a value shows `undefined`, as a JavaScript REPL does; `null` is shown only for a
-      // value that is null. A trailing `null` after console output read as part of that output (an edit-stream run appended it).
+      // An eval that completes without a value shows `undefined` when nothing was logged, as a JavaScript REPL does;
+      // when console.log already produced output, omit the noisy trailing `undefined` line.
+      const shownLogs = evaluated.logs?.length ? this.show(evaluated.logs.join('\n')) : '';
+      const consoleCutOff = shownLogs.includes('<<cut off:');
+      const isUndefinedResult = !(isLive(output.result) || isHandle(output.result)) && raw.valueless === true;
       const rendered = isLive(output.result) || isHandle(output.result) ? livePreview(output.result as object, this.runtime.displayLiveId) :
-        raw.valueless === true && !isHandle(output.result) ? 'undefined' : this.showValue(output.result ?? null, resultHolder);
+        isUndefinedResult ? (shownLogs ? '' : 'undefined') : this.showValue(output.result ?? null, resultHolder);
       const status = functionResult !== undefined ?
         stagedMessage(functionResult, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images) : notResult;
-      const shownLogs = evaluated.logs?.length ? this.show(evaluated.logs.join('\n')) : '';
-      const logStatus = shownLogs ? `console:\n${shownLogs}\n` : '';
+      const logStatus = shownLogs ? (rendered ? `console:\n${shownLogs}\n` : `console:\n${shownLogs}`) : '';
       const stored = changed.map(([name, , value]) => {
         let incomplete = false;
         const preview = oneLine(value, name, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images, () => { incomplete = true; });
-        const shown = (incomplete && shownLogs ? printedInLogs(value, shownLogs) : undefined) ?? preview;
+        const clarifiedPreview = incomplete && shownLogs && !consoleCutOff
+          ? preview.replace(`only this display is shortened, ${name} holds the complete value`,
+            `only this stored-local preview is shortened, ${name} holds the complete value`)
+          : preview;
+        const shown = (incomplete && shownLogs ? printedInLogs(value, shownLogs) : undefined) ?? clarifiedPreview;
         return `local ${name} = ${shown}` +
           // A Neuralese value is shown as its state; the words beside it say what it is and how to use it.
           (isNeuraleseRef(value) ? ` (${value.$neuralese.type}: pass it on as is, or write await read(${name}) for an ordinary copy)` : '');

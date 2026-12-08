@@ -85,6 +85,7 @@ export function evalDeclarations(session: NativeSession, bindings: readonly stri
     serviceDeclarations: session.availableServiceDeclarations(),
     returns: lam.type.kind === 'lambda' ? formatType(lam.type.returns) : undefined,
     globals: session.runtime.environment.globalBindings,
+    offeredTools: session.offeredToolNames(),
     checkUnknownBindings: session.runtime.options.checkEvalBindings,
     checkAwaitedFields: session.runtime.options.checkAwaitedFields,
     std: session.evalStdBindings.filter(name => !bindings.includes(name)),

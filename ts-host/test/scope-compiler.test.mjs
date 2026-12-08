@@ -411,3 +411,54 @@ test('multi-statement eval ending in a bare object literal evaluates as an objec
   const blockCompiled = compileEval('let x = 0;\n{ const y = 2; x = y; }', { body: false });
   assert.equal(Function(evalRealmBody(blockCompiled, false))(), 2);
 });
+
+test('cross-turn eval REPL allows redeclaring prior const/let/class locals including with return, while keeping single-turn and param/service guards', async () => {
+  // Redeclaring a prior const local with const or let works, including with an explicit top-level return.
+  const redeclareConst = compileScopeSnippet('const x = 2;\nreturn x;', { localBindings: [{ name: 'x', mutable: false }] });
+  assert.equal(redeclareConst.ok, true, JSON.stringify(redeclareConst.diagnostics));
+  assert.deepEqual(await load(redeclareConst)({}, { x: 1 }, {}), { result: 2, returned: true, bindings: { x: 2 } });
+
+  const redeclareLet = compileScopeSnippet('let x = 10;\nx += 5;\nreturn x;', { localBindings: [{ name: 'x', mutable: false }] });
+  assert.equal(redeclareLet.ok, true, JSON.stringify(redeclareLet.diagnostics));
+  assert.deepEqual(await load(redeclareLet)({}, { x: 1 }, {}), { result: 15, returned: true, bindings: { x: 15 } });
+
+  // Early return before a shadowed local declaration must not touch the uninitialized shadowed name.
+  const earlyReturn = compileScopeSnippet('if (done) return 0;\nconst x = 2;\nreturn x;', {
+    inputBindings: ['done'], localBindings: [{ name: 'x', mutable: false }],
+  });
+  assert.equal(earlyReturn.ok, true, JSON.stringify(earlyReturn.diagnostics));
+  assert.deepEqual(await load(earlyReturn)({ done: true }, { x: 1 }, {}), { result: 0, returned: true, bindings: {} });
+
+  // Redeclaring a prior local with a class declaration does not emit a duplicate identifier.
+  const redeclareClass = compileScopeSnippet('class Box { value = 7; }\nnew Box().value', {
+    localBindings: [{ name: 'Box', mutable: false }],
+  });
+  assert.equal(redeclareClass.ok, true, JSON.stringify(redeclareClass.diagnostics));
+  assert.equal((await load(redeclareClass)({}, { Box: 1 }, {})).result, 7);
+
+  // Single-turn duplicate declaration remains rejected.
+  const sameTurnDup = compileScopeSnippet('const x = 1;\nconst x = 2;\nx');
+  assert.equal(sameTurnDup.ok, false);
+  assert.ok(sameTurnDup.diagnostics.some(d => d.code === 'invalid-binding' && /declared more than once/.test(d.message)));
+
+  // Shadowing live inputs, scope functions, and host services remains rejected.
+  for (const [code, opts] of [
+    ['const param = 2;', { inputBindings: ['param'] }],
+    ['const fn = 2;', { helperBindings: ['fn'] }],
+    ['const repo = 2;', { serviceBindings: ['repo'] }],
+  ]) {
+    const res = compileScopeSnippet(code, opts);
+    assert.equal(res.ok, false, code);
+    assert.ok(res.diagnostics.some(d => d.code === 'invalid-binding'), JSON.stringify(res.diagnostics));
+  }
+
+  // Bare reassignment to a prior const local suggests redeclaration with const/let.
+  const bareReassign = compileScopeSnippet('x = 2;', { localBindings: [{ name: 'x', mutable: false }] });
+  assert.equal(bareReassign.ok, false);
+  assert.match(bareReassign.diagnostics[0].message, /was declared with `const` and cannot be reassigned; redeclare it in this eval with `const x = \.\.\.` or `let x = \.\.\.`/);
+
+  // forbidden-loop while hint explicitly shows stepped counted for.
+  const whileLoop = compileScopeSnippet('let i = 0; while (i < 10) i++;');
+  assert.equal(whileLoop.ok, false);
+  assert.match(whileLoop.diagnostics[0].message, /for \(let start = 0; start < total; start \+= 500\)/);
+});

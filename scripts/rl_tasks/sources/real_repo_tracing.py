@@ -168,9 +168,21 @@ export function read(path: string): string {
   return FILES[path];
 }
 
+function compileSearchRegex(pattern: string, flags: unknown = ''): RegExp {
+  const f = typeof flags === 'string' ? flags : (flags && typeof (flags as { flags?: unknown }).flags === 'string' ? (flags as { flags: string }).flags : '');
+  try {
+    return new RegExp(pattern, f.replace(/g/g, ''));
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`Invalid regular expression ${JSON.stringify(pattern)}: ${error.message}. Escape literal regex metacharacters ((, [, ?, +, *) with \\\\.`);
+    }
+    throw error;
+  }
+}
+
 /** Regular-expression search across all files (returns { path, line, text } with 1-based lines). */
-export function search(pattern: string, flags = ''): { path: string; line: number; text: string }[] {
-  const re = new RegExp(pattern, flags.replace(/g/g, ''));
+export function search(pattern: string, flags: string | { flags?: string } = ''): { path: string; line: number; text: string }[] {
+  const re = compileSearchRegex(pattern, flags);
   const out: { path: string; line: number; text: string }[] = [];
   for (const p of Object.keys(FILES).sort()) {
     const lines = FILES[p].split('\n');

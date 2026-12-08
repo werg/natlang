@@ -165,11 +165,11 @@ export const DIFF_CODE_DESCRIPTION = 'Show the changes made to functions of the 
  * declared result. Before 2026-11-23 (NATLANG_PROMPT_REVISION=2026-11-22) the file and code-editing tools sat between
  * eval and compact_history, so calls of different shapes parted right after read_page or read_code.
  */
-export const STABLE_TOOLS = ['eval', 'read_page', 'read_code', 'compact_history'] as const;
+export const STABLE_TOOLS = ['eval', 'read_page', 'compact_history'] as const;
 const TOOL_RANK = (name: string): number => {
   const stable = (STABLE_TOOLS as readonly string[]).indexOf(name);
-  return stable >= 0 ? stable : name === 'escalate' ? 10 : name === 'edit_code' || name === 'diff_code' ? 11 :
-    name === 'return_result' ? 13 : 12;
+  return stable >= 0 ? stable : name === 'escalate' ? 10 : name === 'read_code' ? 11 :
+    name === 'edit_code' || name === 'diff_code' ? 11.5 : name === 'return_result' ? 13 : 12;
 };
 export function orderedTools<T extends { function: { name: string } }>(tools: T[]): T[] {
   if (promptRevision() === '2026-11-22') return tools;
@@ -196,9 +196,10 @@ export type NativeModelDriver = ((request: ModelTurnRequest, signal?: AbortSigna
   readonly supportsImages?: boolean;
   neuraleseRuntime?: () => Promise<NeuraleseRuntimeOptions | undefined> };
 
-const tool = (name: string, description: string, properties: Record<string, unknown>, required: string[]) => ({
+const tool = (name: string, description: string, properties: Record<string, unknown>, required: string[],
+  extraParameters?: Record<string, unknown>) => ({
   type: 'function', function: { name, description, parameters: { type: 'object', properties,
-    required, additionalProperties: false } },
+    required, additionalProperties: false, ...extraParameters } },
 });
 
 /** Render a compacted Neuralese view sentinel, preserving source_occurrence and propagating any untrusted provenance. */
@@ -1670,6 +1671,36 @@ export class NativeToolAgent {
   }
 
   private toolsScope(session: NativeSession): any[] {
+    const returnValueSchema = {
+      ...(session.lam.type.kind === 'lambda' ? schemaOf(session.lam.type.returns, session.env) : {}),
+      description: 'For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged.',
+    };
+    const returnReasonSchema = {
+      type: 'string',
+      description: 'For "blocked": what information is missing. For "failed": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.',
+    };
+    const isWriteGuidance = this.options.trainingGuidance?.policyOf(session.lam, null)?.function === 'writeGuidance';
+    const withheld = session.lam.withheldTools;
+    const canStage = !isWriteGuidance && (!withheld?.includes('eval') ||
+      (!!session.lam.projectTransaction && !withheld?.includes('python')));
+    const returnResultTool = tool('return_result', RETURN_RESULT_DESCRIPTION,
+      { status: { type: 'string', enum: ['success', 'blocked', 'failed'] },
+        // The declared result type, as before: it also types how LFM3's XML calls write and read the value (a string
+        // result is raw text, other types JSON). This last tool line is the only part of the tool list that differs
+        // between calls, right before the call's own opening, so openings still share everything above it.
+        value: returnValueSchema,
+        reason: returnReasonSchema },
+      ['status'],
+      { anyOf: [
+        { type: 'object',
+          properties: { status: { type: 'string', const: 'success' }, value: returnValueSchema, reason: returnReasonSchema },
+          required: canStage ? ['status'] : ['status', 'value'],
+          additionalProperties: false },
+        { type: 'object',
+          properties: { status: { type: 'string', enum: ['blocked', 'failed'] }, reason: { ...returnReasonSchema, minLength: 1 } },
+          required: ['status', 'reason'],
+          additionalProperties: false },
+      ] });
     const tools = [
       tool('eval', 'Run TypeScript in this call\'s persistent scope. Declarations persist. A final expression inspects data. A typed top-level return stages the result; finish:true completes the whole call immediately with the fresh typed value of this action\'s final expression or explicit return. Include every required predicate in that value; a later final action cannot revise it.',
         { code: { type: 'string' }, finish: { type: 'boolean', description: 'Finish this function using the fresh typed final expression or explicit return computed in this eval. Omit finish or set false for inspection or staging; true needs a fresh typed final result and cannot reuse an older staged value.' }, timeout_ms: { type: 'integer', minimum: 1,
@@ -1683,27 +1714,28 @@ export class NativeToolAgent {
         'stay in transcript.',
         { note: { type: 'string', maxLength: COMPACTION_NOTE_CHARS,
           description: 'What you are doing, what you have found and ruled out, and what is left.' } }, ['note']),
-      tool('return_result', RETURN_RESULT_DESCRIPTION,
-        { status: { type: 'string', enum: ['success', 'blocked', 'failed'] },
-          // The declared result type, as before: it also types how LFM3's XML calls write and read the value (a string
-          // result is raw text, other types JSON). This last tool line is the only part of the tool list that differs
-          // between calls, right before the call's own opening, so openings still share everything above it.
-          value: { ...(session.lam.type.kind === 'lambda' ? schemaOf(session.lam.type.returns, session.env) : {}),
-            description: 'For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged.' },
-          reason: { type: 'string', description: 'For "blocked": what information is missing. For "failed": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.' } }, ['status']),
+      returnResultTool,
     ];
     if (this.options.fallbacks?.length) tools.splice(1, 0, tool('escalate',
       'Hand this executing call to the next configured model when you cannot reliably finish. State the evidence and work already done; the next model continues in this same scope and must not repeat completed effects.',
       { reason: { type: 'string' }, evidence: { type: 'string' }, attempted_work: { type: 'string' },
         remaining_subproblem: { type: 'string' } }, ['reason', 'evidence', 'attempted_work', 'remaining_subproblem']));
-    // read_code is part of the call protocol. edit_code and diff_code are offered only to a call that can change code
-    // (functions of its own, edits not denied): elsewhere they were 200 tokens of schema for tools that could only be
-    // refused (2026-11-13). Where they and the other per-call tools go is orderedTools' concern.
-    tools.splice(2, 0, tool('read_code', READ_CODE_DESCRIPTION, { name: { type: 'string' } }, ['name']),
+    // read_code is offered when the call has program code, program types, or bound skills (or under the legacy
+    // 2026-11-22 prompt revision). edit_code and diff_code are offered only to a call that can change code
+    // (functions of its own, edits not denied): elsewhere they were schema for tools that could only be refused.
+    const codeReadable = typeof session.codeReadable === 'function' ? session.codeReadable() :
+      Object.keys(session.lam.codebase ?? {}).length > 0 ||
+      Object.keys(session.lam.typesSrc ?? {}).length > 0 ||
+      Object.keys(session.lam.skills?.documents ?? {}).length > 0;
+    const codeTools = [
+      ...(codeReadable || promptRevision() === '2026-11-22'
+        ? [tool('read_code', READ_CODE_DESCRIPTION, { name: { type: 'string' } }, ['name'])] : []),
       ...(session.codeEditable() ? [tool('edit_code', EDIT_CODE_DESCRIPTION,
         { name: { type: 'string' }, find: { type: 'string' }, replace_with: { type: 'string' }, fuzzy: { type: 'boolean' } },
         ['name', 'find', 'replace_with']),
-      tool('diff_code', DIFF_CODE_DESCRIPTION, {}, [])] : []));
+      tool('diff_code', DIFF_CODE_DESCRIPTION, {}, [])] : []),
+    ];
+    if (codeTools.length) tools.splice(2, 0, ...codeTools);
     if (session.lam.projectTransaction) {
       const writableFolder = session.lam.projectTransaction.folder.access !== 'read';
       const fileTools = [
@@ -1741,10 +1773,9 @@ export class NativeToolAgent {
     }
     // writeGuidance reads only its consumer/facts arguments and returns the guidance string: offering eval/read_code
     // caused small models to try executing the consumer's task functions instead of returning guidance.
-    if (this.options.trainingGuidance?.policyOf(session.lam, null)?.function === 'writeGuidance')
+    if (isWriteGuidance)
       return orderedTools(tools.filter(item => item.function.name === 'return_result'));
     // The definition's `withhold:` frontmatter takes those tools out of its calls' schema (the session refuses them too).
-    const withheld = session.lam.withheldTools;
     return orderedTools(withheld?.length ? tools.filter(item => !withheld.includes(item.function.name)) : tools);
   }
 
