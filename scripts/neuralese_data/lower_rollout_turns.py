@@ -198,7 +198,13 @@ def episode_turns(row, stats, states=None, in_context=None):
     for index, turn in enumerate(row['turns']):
         sampling = turn.get('sampling') or {}
         if 'samples' not in sampling:
-            stats['decision_calls' if sampling.get('decision_sample') else 'skip_no_sample_stream'] += 1
+            reasoned = turn.get('decision_reasoning')
+            if sampling.get('decision_sample'):
+                stats['decision_calls'] += 1
+            elif isinstance(reasoned, dict) and reasoned.get('action') is False:
+                stats['decision_reasoning_non_action_calls'] += 1
+            else:
+                stats['skip_no_sample_stream'] += 1
             continue
         lowered = sampled_call(turn['invocation_id'], index, sampling, stats, states, sources)
         if lowered is not None:

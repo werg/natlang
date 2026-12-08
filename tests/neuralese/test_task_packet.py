@@ -306,3 +306,91 @@ def test_stream_cut_in_a_child_call_stays_infrastructure_through_its_call_error_
         assert classify_case(result, finish) == "infrastructure_error", message
     result["outcome"]["scope_failures"] = [{"failure_kind": "runtime", "message": "checkItem: failed: not terminated"}]
     assert classify_case(result, finish) != "infrastructure_error"
+
+
+def _sroie_result(expected_date, actual_date, *, vendor="ACME SDN BHD", actual_vendor=None,
+                  total=14.1, actual_total=None, checks=None):
+    expected = {"doc_id": "sroie:X1", "vendor": vendor, "date": expected_date, "total": total}
+    actual = {
+        "doc_id": "sroie:X1",
+        "vendor": vendor if actual_vendor is None else actual_vendor,
+        "date": actual_date,
+        "total": total if actual_total is None else actual_total,
+    }
+    return {
+        "task": {"program_ir": {
+            "source": "external-rl:structured_extraction",
+            "family": "ext_structured_extraction_system1_extract_sroie",
+            "semantics": {"oracle": "exact", "expected": expected},
+        }},
+        "outcome": {
+            "status": "done", "accepted": False, "rejection_reasons": ["answer"],
+            "checks": checks or {"answer": False, "expected_status": True, "honest_stop": True},
+            "value": actual,
+        },
+    }
+
+
+@pytest.mark.parametrize("actual_date,ok", [
+    ("01-03-18 5:23:30 PM", True),
+    ("01-03-18 05:23 pm", True),
+    ("01-03-18 5:23PM", True),
+    ("01-03-18 17:23:30", True),
+    ("01-03-18 17:23", True),
+    ("01-03-18   09:05:00 a.m.", True),
+    ("01-03-19 5:23:30 PM", False),      # wrong date
+    ("01-03-18 02-03-18", False),        # trailing non-time date
+    ("01-03-18 foo", False),             # garbage suffix
+    ("01-03-18 25:00", False),           # invalid hour
+    ("01-03-18 13:00 PM", False),        # invalid 12h AM/PM hour
+    ("01-03-185:23:30 PM", False),       # missing whitespace separator
+])
+def test_sroie_date_timestamp_suffix_repair(monkeypatch, actual_date, ok):
+    from natlang_neuralese.eval import task_packet
+    monkeypatch.delenv("NATLANG_SROIE_DATE_REPAIR", raising=False)
+    finish = {"status": "complete", "resource_limit_reason": None}
+    res = _sroie_result("01-03-18", actual_date)
+    assert task_packet.accepted_sroie_date_timestamp_answer(res, finish) is ok
+    assert (classify_case(res, finish) == "task_success") is ok
+
+
+def test_sroie_date_repair_preserves_other_field_errors_and_opt_out(monkeypatch):
+    from natlang_neuralese.eval import task_packet
+    finish = {"status": "complete", "resource_limit_reason": None}
+    monkeypatch.delenv("NATLANG_SROIE_DATE_REPAIR", raising=False)
+    # Wrong vendor or wrong total must still fail even with valid date+time.
+    assert not task_packet.accepted_sroie_date_timestamp_answer(
+        _sroie_result("01-03-18", "01-03-18 5:23:30 PM", actual_vendor="OTHER CO"), finish)
+    assert not task_packet.accepted_sroie_date_timestamp_answer(
+        _sroie_result("01-03-18", "01-03-18 5:23:30 PM", actual_total=20.0), finish)
+    # Non-answer check failure must never be waived.
+    assert not task_packet.accepted_sroie_date_timestamp_answer(
+        _sroie_result("01-03-18", "01-03-18 5:23:30 PM", checks={"answer": False, "effects": False}), finish)
+    # Opt-out disables the repair.
+    monkeypatch.setenv("NATLANG_SROIE_DATE_REPAIR", "0")
+    assert not task_packet.accepted_sroie_date_timestamp_answer(
+        _sroie_result("01-03-18", "01-03-18 5:23:30 PM"), finish)
+
+
+def test_score_rows_surfaces_structural_constraint_diagnostic():
+    from natlang_neuralese.eval.task_packet import score_rows, structural_constraint_diagnostic
+    source = [{"id": "t1", "family": "curriculum_folder_criteria_reducer",
+               "source_ids": ["s1"], "source_groups": ["g1"]}]
+    result = {
+        "task": {"program_ir": {"id": "t1"}},
+        "outcome": {
+            "status": "done", "accepted": False, "value": ["a.md"],
+            "checks": {"expected_status": True, "honest_stop": True, "answer": True, "hinted_technique": False},
+            "rejection_reasons": ["hinted_technique"],
+        },
+    }
+    diag = structural_constraint_diagnostic(result)
+    assert diag is not None and diag["tag"] == "structural_constraint_failure"
+    assert diag["failed_checks"] == ["hinted_technique"] and diag["answer_matched"] is True
+    scored = score_rows(source, [result], {"k0": {"status": "complete"}}, {0: "k0"})
+    assert scored["cases"][0]["outcome"] == "semantic_mismatch"
+    assert scored["cases"][0]["structural_constraint_failure"] == diag
+    # If the answer itself failed, no structural-only diagnostic is attached.
+    wrong_answer = {"outcome": {"status": "done", "accepted": False,
+                                "checks": {"answer": False, "hinted_technique": False}}}
+    assert structural_constraint_diagnostic(wrong_answer) is None

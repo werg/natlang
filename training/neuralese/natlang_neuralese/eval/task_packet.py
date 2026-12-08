@@ -166,6 +166,126 @@ def accepted_babi_article_answer(result, finish=None):
     return bool(expected) and babi_alias(str(program.get('family', '')), expected, actual)
 
 
+# Receipt OCR lines in ICDAR2019-SROIE frequently print date and time on one line (e.g.
+# "01-03-18 5:23:30 PM") while gold entities store only the date ("01-03-18"). Accept an
+# extracted date that begins with the exact gold date followed by whitespace and a valid
+# time-of-day string, without weakening real date extraction errors. Opt out with
+# NATLANG_SROIE_DATE_REPAIR=0.
+_SROIE_TIME_SUFFIX = re.compile(
+    r'^(?:(?:0?[1-9]|1[0-2]):[0-5]\d(?::[0-5]\d)?\s*[AaPp]\.?[Mm]\.?|'
+    r'(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)$'
+)
+_SROIE_FAMILIES = frozenset({'ext_structured_extraction_system1_extract_sroie', 'system1_extract_sroie'})
+
+
+def sroie_date_repair_on() -> bool:
+    return os.environ.get('NATLANG_SROIE_DATE_REPAIR', '1') != '0'
+
+
+def sroie_date_matches(expected: Any, actual: Any) -> bool:
+    """Whether ``actual`` equals ``expected`` or is ``expected`` followed by whitespace and a time-of-day string."""
+    if not isinstance(expected, str) or not isinstance(actual, str):
+        return False
+    exp, act = expected.strip(), actual.strip()
+    if not exp or not act:
+        return False
+    if act == exp:
+        return True
+    if not act.startswith(exp):
+        return False
+    rest = act[len(exp):]
+    if not rest or not rest[0].isspace():
+        return False
+    return bool(_SROIE_TIME_SUFFIX.fullmatch(rest.strip()))
+
+
+def accepted_sroie_date_timestamp_answer(result: dict[str, Any] | None, finish: dict[str, Any] | None = None) -> bool:
+    """Accept SROIE extraction outputs whose only mismatch is a trailing receipt timestamp on an exact gold date."""
+    if not sroie_date_repair_on() or not isinstance(result, dict):
+        return False
+    task = result.get('task')
+    if not isinstance(task, dict) or not isinstance(task.get('program_ir'), dict):
+        return False
+    program = task['program_ir']
+    semantics, outcome = program.get('semantics'), result.get('outcome')
+    if not isinstance(semantics, dict) or not isinstance(outcome, dict):
+        return False
+    checks = outcome.get('checks')
+    if not isinstance(checks, dict):
+        return False
+    if (program.get('family') not in _SROIE_FAMILIES
+            or outcome.get('status') != 'done'
+            or outcome.get('accepted') is not False
+            or set(outcome.get('rejection_reasons') or []) != {'answer'}
+            or checks.get('answer') is not False or not checks
+            or any(value is not True for key, value in checks.items() if key != 'answer')
+            or (finish and (finish.get('status') != 'complete' or finish.get('resource_limit_reason')))
+            or outcome.get('resource_limit_reason') or outcome.get('resource_limit')):
+        return False
+    expected, actual = semantics.get('expected'), outcome.get('value')
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False
+    if set(expected) != {'doc_id', 'vendor', 'date', 'total'} or set(actual) != set(expected):
+        return False
+    if actual.get('doc_id') != expected.get('doc_id') or actual.get('vendor') != expected.get('vendor'):
+        return False
+    exp_total, act_total = expected.get('total'), actual.get('total')
+    if (isinstance(exp_total, bool) or isinstance(act_total, bool)
+            or not isinstance(exp_total, (int, float)) or not isinstance(act_total, (int, float))
+            or float(act_total) != float(exp_total)):
+        return False
+    return sroie_date_matches(expected.get('date'), actual.get('date'))
+
+
+STRUCTURAL_CHECKS = frozenset({
+    'hinted_technique',
+    'required_actions',
+    'required_service_calls',
+    'required_root_iteration',
+    'required_greenhouse_control',
+    'application_controller',
+    'item_result_binding',
+    'report_completeness',
+    'function_effects',
+})
+SEMANTIC_OUTPUT_CHECKS = frozenset({
+    'answer',
+    'files',
+    'effects',
+    'world',
+    'file_return_consistency',
+})
+
+
+def structural_constraint_diagnostic(result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a structured diagnostic when a completed episode's answer/effects passed but structural checks failed.
+
+    Preserves the ``semantic_mismatch`` outcome contract while surfacing why an episode whose
+    returned value matched gold was rejected (e.g. ``hinted_technique`` requiring inline ``nl``).
+    """
+    if not isinstance(result, dict):
+        return None
+    outcome = result.get('outcome')
+    if not isinstance(outcome, dict) or outcome.get('status') != 'done' or outcome.get('accepted') is not False:
+        return None
+    checks = outcome.get('checks')
+    if not isinstance(checks, dict) or not checks:
+        return None
+    failed = [name for name, passed in checks.items() if passed is False]
+    if not failed or not set(failed) <= STRUCTURAL_CHECKS:
+        return None
+    if not any(checks.get(name) is True for name in SEMANTIC_OUTPUT_CHECKS):
+        return None
+    return {
+        'tag': 'structural_constraint_failure',
+        'failed_checks': failed,
+        'answer_matched': checks.get('answer') is True,
+        **({'hinted_technique': outcome['hinted_technique']}
+           if isinstance(outcome.get('hinted_technique'), dict) else {}),
+        'summary': f"answer matched gold; rejected by structural check(s): {', '.join(failed)}",
+    }
+
+
 _MODEL_TERMINAL = re.compile(r"^(?:blocked|error): ")
 # A child call that an error from outside the model ended rejects as NatlangCallError `<call>: <outcome>: <message>`
 # (ts-host 9f13cce63), so the undici stream cut `terminated` reaches the caller's eval with that prefix, once per call.
@@ -273,6 +393,8 @@ def classify_case(result: dict[str, Any] | None, finish: dict[str, Any] | None) 
         return "task_success"
     if accepted_babi_article_answer(result, finish):
         return "task_success"
+    if accepted_sroie_date_timestamp_answer(result, finish):
+        return "task_success"
 
     if finish and (finish.get("resource_limit_reason") == "case_wall_budget"
                    or finish.get("status") in {"timeout", "no_observation_limit"}):
@@ -374,6 +496,7 @@ def score_rows(source_rows: list[dict[str, Any]], result_rows: list[dict[str, An
             result_hash = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":"),
                                               ensure_ascii=False).encode()).hexdigest()
         task_outcome = result.get("outcome", {}) if result else {}
+        structural_diag = structural_constraint_diagnostic(result) if outcome_class == "semantic_mismatch" else None
         case_rows.append({
             "id": identity,
             "source_ids": row.get("source_ids", []),
@@ -384,6 +507,7 @@ def score_rows(source_rows: list[dict[str, Any]], result_rows: list[dict[str, An
             "accepted": task_outcome.get("accepted") if isinstance(task_outcome, dict) else None,
             "rejection_reasons": task_outcome.get("rejection_reasons", []) if isinstance(task_outcome, dict) else [],
             "checks": task_outcome.get("checks") if isinstance(task_outcome, dict) else None,
+            **({"structural_constraint_failure": structural_diag} if structural_diag is not None else {}),
             "result_sha256": result_hash,
         })
 

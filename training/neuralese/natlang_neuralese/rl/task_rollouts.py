@@ -23,12 +23,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..eval.task_packet import classify_case, classification_binding, read_jsonl
+from ..eval.task_packet import classify_case, classification_binding, read_jsonl, structural_constraint_diagnostic
 from .rollout_math import (DEFAULT_EXECUTION_EFFICIENCY_WEIGHT, group_advantages,
                            execution_efficiency_cost, execution_efficiency_counters, grounded_failure_report_credit, reporting_spread)
 from ..common.code_provenance import code_provenance
 from ..common.jsonio import json_line
-from .episode_files import present
+from .episode_files import present, read_bytes
 from ..common.task_roots import student_root_row, authored_root_row
 
 UNSCORED_OUTCOMES = {"infrastructure_error", "unresolved"}
@@ -57,7 +57,8 @@ def neuralese_exchanges(rollout: dict[str, Any], *, captured: bool = True) -> in
     such as the held-out evaluation) counts the same edges over the runtime's execution graph after its model-turn
     coverage check: a measurement, never a reward (the capture-bound check refused every such episode, so held
     evaluations reported zero use while their relay/typed episodes passed state)."""
-    from .episode_graph import rollout_turn_names, validate_model_turn_coverage, validate_rollout_graph
+    from .episode_graph import (RUNTIME_PRIMED_WRITE_KINDS, is_runtime_primed_write, rollout_turn_names,
+                                validate_model_turn_coverage, validate_rollout_graph)
     try:
         if captured:
             _, nodes = validate_rollout_graph(rollout)
@@ -77,6 +78,7 @@ def neuralese_exchanges(rollout: dict[str, Any], *, captured: bool = True) -> in
                    if isinstance(edge, dict) and edge.get("block") == event.get("block")]
         writer = nodes.get(sources[0]) if len(sources) == 1 else None
         if (writer is None or writer.get("kind") != "block_write" or writer.get("block") != event.get("block")
+                or writer.get("source_kind") in RUNTIME_PRIMED_WRITE_KINDS or is_runtime_primed_write(writer)
                 or writer.get("turn") == event.get("turn")):
             continue
         writer_inv = writer.get("call_id") if writer.get("source_kind") == "operator-capture" else invocation(writer.get("turn"))
@@ -524,11 +526,15 @@ def _decision_frame(row: dict[str, Any], unmatched: list[Any]) -> dict[str, Any]
 
 def _graph_of_turn_prefix(graph: list[dict[str, Any]], kept_names: list[str]) -> list[dict[str, Any]]:
     """The execution graph of an episode cut to its first turns: drop the model turns after the cut, the block
-    reads/writes they own, and (transitively) every event that takes one of those as an input."""
+    reads/writes they own, and (transitively) every event that takes one of those as an input. Runtime-primed
+    writes (``is_runtime_primed_write``) are not owned by a model turn and stay unless an input was dropped."""
+    from .episode_graph import is_runtime_primed_write
     kept = set(kept_names)
     dropped = {event["node"] for event in graph
                if (event.get("kind") == "model_turn" and event["node"] not in kept) or
-               (event.get("kind") in {"block_write", "block_read"} and event.get("turn") not in kept)}
+               (event.get("kind") in {"block_write", "block_read"}
+                and event.get("turn") not in kept
+                and not is_runtime_primed_write(event))}
     changed = True
     while changed:
         changed = False
@@ -579,10 +585,13 @@ def _budget_terminated_prefix(entry: dict[str, Any], task: dict[str, Any], finis
     if not isinstance(digest, str) or len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
         return None
     partial_path = jobs / f"{int(job_index):06d}-{digest[:16]}.partial.json"
+    partial_present = present(partial_path)
     try:
         error_bytes = error_path.read_bytes()
         error = json.loads(error_bytes)
-        partial = json.loads(partial_path.read_text(encoding="utf-8"))
+        if partial_present is None or partial_present.is_symlink() or not partial_present.is_file():
+            return None
+        partial = json.loads(read_bytes(partial_present).decode("utf-8"))
     except (OSError, ValueError, TypeError):
         return None
     source_sha = accounting.get("source_sha256")
@@ -616,10 +625,11 @@ def _budget_terminated_prefix(entry: dict[str, Any], task: dict[str, Any], finis
             not isinstance(manifest.get("path"), str) or Path(manifest["path"]).name != manifest["path"]):
         return None
     evidence_path = jobs / manifest["path"]
+    evidence_present = present(evidence_path)
     try:
-        if evidence_path.is_symlink() or not evidence_path.is_file():
+        if evidence_present is None or evidence_present.is_symlink() or not evidence_present.is_file():
             return None
-        evidence_bytes = evidence_path.read_bytes()
+        evidence_bytes = read_bytes(evidence_present)
     except OSError:
         return None
     if (len(evidence_bytes) != manifest.get("bytes") or
@@ -996,6 +1006,7 @@ def score(run_dir: Path, emit: Path | None = None, round_: int = 0,
                                  entry.get("packet_sha256") != packet_sha256):
             raise ValueError(f"queue entry {entry.get('key')} is not bound to its exact task packet row")
         detail = ((result or {}).get("outcome") or {}).get("detail") if result else None
+        structural_diag = structural_constraint_diagnostic(result) if outcome == "semantic_mismatch" else None
         turns = budget_prefix["turns"] if budget_prefix else rollout_turns(result)
         execution_graph = budget_prefix["execution_graph"] if budget_prefix else \
             copy.deepcopy(((result or {}).get("outcome") or {}).get("execution_graph") or [])
@@ -1008,12 +1019,14 @@ def score(run_dir: Path, emit: Path | None = None, round_: int = 0,
         # Privileged JOLT+ teacher attempts import harness-placed guidance; only the student policy's own
         # between-call state passing is rewarded, and only when its capture binds the graph.
         episode_bonus = bonus if captured and student and reward == 1.0 and exchanges > 0 and bonus > 0 else 0.
+        training_reward = reward
+        unscored_reason = outcome if reward is None else None
         if emit is not None:
-            training_reward = reward
             if result is None and reward is not None and budget_prefix is None:
-                # Preserve the task-level failure score in this report, but never
-                # offer an empty or unverified partial as a native policy sample.
+                # Never offer an empty or unverified partial as a native policy sample, and
+                # reflect the same unscored state in rewards.jsonl as in rollouts.jsonl.
                 training_reward = None
+                unscored_reason = "budget_prefix_capture_unavailable"
             source_custody = _packet_source_custody(
                 task, packet_sha256=packet_sha256, row_index=int(entry["index"]),
                 row_bytes=packet_lines[int(entry["index"])])
@@ -1033,19 +1046,22 @@ def score(run_dir: Path, emit: Path | None = None, round_: int = 0,
                             "model_facing": os.environ.get("NATLANG_MODEL_FACING") or None,
                             "turns": turns, "execution_graph": execution_graph,
                             "outcome": outcome,
+                            **({"structural_constraint_failure": structural_diag} if structural_diag is not None else {}),
                             **({"memetic_success": memetic_success(memetic)} if memetic is not None else {}),
                             "reward": None if training_reward is None else {"quality": training_reward,
                                 "graded": graded,
                                 **({"neuralese_bonus": episode_bonus} if episode_bonus else {}),
                                 **({"memetic": memetic_reward_record(memetic)} if memetic is not None else {}),
                                 "execution_efficiency": efficiency},
-                            "unscored": ("budget_prefix_capture_unavailable" if result is None and reward is not None and
-                                         budget_prefix is None else outcome if reward is None else None),
+                            "unscored": unscored_reason,
                             **({"budget_termination_evidence": budget_prefix["evidence"]} if budget_prefix else {})})
         rollouts.append({"task_id": task["id"], "family": task.get("family"), "group": entry["group"],
                          "sample": entry["sample"], "seed": entry["seed"], "outcome": outcome,
-                         "reward": reward, "graded_reward": graded,
+                         "reward": training_reward,
+                         "graded_reward": None if training_reward is None else graded,
+                         **({"unscored": unscored_reason} if unscored_reason is not None else {}),
                          "detail": detail if isinstance(detail, str) else None,
+                         **({"structural_constraint_failure": structural_diag} if structural_diag is not None else {}),
                          "finish_status": (finishes.get(entry["key"]) or {}).get("status"),
                          "neuralese_exchanges": exchanges,
                          "execution_efficiency": efficiency,

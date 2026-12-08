@@ -754,7 +754,7 @@ def build_extract_case(record: Mapping[str, Any], *, split: str | None = None) -
                 'Return a strict JSON object `{ doc_id, vendor, date, total }` where:\n'
                 '- `doc_id` equals the input `doc_id`,\n'
                 '- `vendor` is the exact company/merchant name printed on the receipt,\n'
-                '- `date` is the exact receipt date string as printed,\n'
+                '- `date` is the exact receipt date string as printed (date only, without time),\n'
                 '- `total` is the final numeric total amount paid (number, rounded to 2 decimal places).'
             ),
         )

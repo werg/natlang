@@ -2148,6 +2148,7 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
       ...(hostCertificateRequired ? { host_completion_certificate: hostCertificateReadOk ? hostCertificate ?? null : { read_error: true } } : {}),
       ...(filesCheck ? { files_check: filesCheck } : {}),
       ...(functionEffects ? { function_effects: functionEffects } : {}),
+      ...(hintedTechniqueResult ? { hinted_technique: hintedTechniqueResult } : {}),
       ...(reportCompleteness.required ? { report_completeness: reportCompleteness } : {}),
       ...(qualityPending.length || filesCheck ? { quality_pending: qualityPending } : {}),
       oracle, accepted: accepted && bindingAccepted, checks: outcomeChecks, rejection_reasons: outcomeRejections,

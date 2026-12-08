@@ -296,6 +296,7 @@ def extract_idiomatic_signals(
                 str(n.get('block')): str(n.get('turn') or n.get('call_id') or '')
                 for n in eg
                 if isinstance(n, Mapping) and n.get('kind') == 'block_write' and n.get('block')
+                and n.get('source_kind') not in {'soft-instruction', 'typed-text-argument'}
             }
             for n in eg:
                 if isinstance(n, Mapping) and n.get('kind') == 'block_read':

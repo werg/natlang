@@ -1001,3 +1001,196 @@ def test_lowering_imports_native_state_of_consumer_calls():
     rows = episode_turns({'turns': [turn]}, stats, _FakeStates({'nzs1_ab': [40, 41, 42]}))
     assert rows[0]['prompt'].tolist() == [1, 2, 90, 40, 41, 42, 91] and rows[0]['imports'] == [(3, 'nzs1_ab')]
     assert stats['native_state_calls'] == 1
+
+
+def test_lowering_separates_non_action_decision_reasoning_from_skip_no_sample_stream():
+    import sys, collections
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts/neuralese_data'))
+    from lower_rollout_turns import episode_turns
+    non_action = {
+        'invocation_id': 'dec',
+        'sampling': {'policy': {'checkpoint_sha256': 'p'}, 'prompt': [{'kind': 'tokens', 'token_ids': [1, 2]}],
+                     'continuations': [[5], [6]]},
+        'decision_reasoning': {'index': 0, 'samples': 4, 'action': False, 'reasoning_sample_ids': [10, 11]},
+    }
+    action = {
+        'invocation_id': 'dec',
+        'sampling': {'policy': {'checkpoint_sha256': 'p'}, 'prompt': [{'kind': 'tokens', 'token_ids': [1, 2]}],
+                     'continuations': [[5], [6]],
+                     'decision_sample': {'schema': 'natlang.decision-sample/1', 'log_probs': [-1.0, -2.0], 'chosen': 0, 'temperature': 1}},
+        'decision_reasoning': {'index': 1, 'samples': 4, 'action': True, 'reasoning_sample_ids': [12, 13]},
+    }
+    unexpected = {'invocation_id': 'bad', 'sampling': {'policy': {'checkpoint_sha256': 'p'}, 'prompt': []}}
+    stats = collections.Counter()
+    assert episode_turns({'turns': [non_action, action, unexpected]}, stats) == []
+    assert stats['decision_reasoning_non_action_calls'] == 1
+    assert stats['decision_calls'] == 1
+    assert stats['skip_no_sample_stream'] == 1
+
+
+def test_neuralese_exchanges_excludes_runtime_primed_writes_and_counts_real_edges():
+    from natlang_neuralese.rl.task_rollouts import neuralese_exchanges
+    src_cap = {'segments': [{'kind': 'tokens', 'token_ids': [1, 2, 3]}], 'payload_start': 1, 'payload_stop': 2}
+    # 1. Episode with ONLY a soft-instruction write/read -> 0 between-call exchanges (never falsely counted).
+    soft_only = {
+        'turns': [{'invocation_id': 'call-a', 'sampling': {
+            'prompt': [{'kind': 'native_state', 'id': 'soft_blk', 'source_occurrence': 'call-a#4'}], 'writes': []}}],
+        'execution_graph': [
+            {'node': 'call-a#turn1', 'kind': 'model_turn', 'call_id': 'call-a', 'inputs': []},
+            {'node': 'call-a#4', 'kind': 'block_write', 'call_id': 'call-a', 'turn': '', 'block': 'soft_blk',
+             'source_kind': 'soft-instruction', 'source_capture': src_cap, 'inputs': []},
+            {'node': 'call-a#5', 'kind': 'block_read', 'turn': 'call-a#turn1', 'block': 'soft_blk',
+             'inputs': [{'node': 'call-a#4', 'block': 'soft_blk'}]},
+        ],
+    }
+    assert neuralese_exchanges(soft_only, captured=True) == 0
+    assert neuralese_exchanges(soft_only, captured=False) == 0
+
+    # 2. Episode with BOTH a soft-instruction write AND a real between-call exchange -> counts exactly 1!
+    mixed = {
+        'turns': [
+            {'invocation_id': 'producer', 'sampling': {
+                'prompt': [{'kind': 'native_state', 'id': 'soft_blk', 'source_occurrence': 'producer#4'}],
+                'writes': [{'state_id': 'real_blk'}]}},
+            {'invocation_id': 'consumer', 'sampling': {
+                'prompt': [{'kind': 'native_state', 'id': 'real_blk', 'source_occurrence': 'producer#write'}],
+                'writes': []}},
+        ],
+        'execution_graph': [
+            {'node': 'producer#turn1', 'kind': 'model_turn', 'call_id': 'producer', 'inputs': []},
+            {'node': 'consumer#turn1', 'kind': 'model_turn', 'call_id': 'consumer', 'inputs': []},
+            {'node': 'producer#4', 'kind': 'block_write', 'call_id': 'producer', 'turn': '', 'block': 'soft_blk',
+             'source_kind': 'soft-instruction', 'source_capture': src_cap, 'inputs': []},
+            {'node': 'producer#5', 'kind': 'block_read', 'turn': 'producer#turn1', 'block': 'soft_blk',
+             'inputs': [{'node': 'producer#4', 'block': 'soft_blk'}]},
+            {'node': 'producer#write', 'kind': 'block_write', 'turn': 'producer#turn1', 'block': 'real_blk', 'inputs': []},
+            {'node': 'consumer#read', 'kind': 'block_read', 'turn': 'consumer#turn1', 'block': 'real_blk',
+             'inputs': [{'node': 'producer#write', 'block': 'real_blk'}]},
+        ],
+    }
+    assert neuralese_exchanges(mixed, captured=True) == 1
+    assert neuralese_exchanges(mixed, captured=False) == 1
+
+
+def test_graph_of_turn_prefix_preserves_runtime_primed_writes():
+    from natlang_neuralese.rl.task_rollouts import _graph_of_turn_prefix
+    src_cap = {'segments': [{'kind': 'tokens', 'token_ids': [1, 2, 3]}], 'payload_start': 1, 'payload_stop': 2}
+    graph = [
+        {'node': 'inv1#turn1', 'kind': 'model_turn', 'call_id': 'inv1', 'inputs': []},
+        {'node': 'inv2#turn1', 'kind': 'model_turn', 'call_id': 'inv2', 'inputs': []},
+        {'node': 'inv1#4', 'kind': 'block_write', 'call_id': 'inv1', 'turn': '', 'block': 'soft_blk',
+         'source_kind': 'soft-instruction', 'source_capture': src_cap, 'inputs': []},
+        {'node': 'inv1#5', 'kind': 'block_read', 'turn': 'inv1#turn1', 'block': 'soft_blk',
+         'inputs': [{'node': 'inv1#4', 'block': 'soft_blk'}]},
+        {'node': 'inv2#6', 'kind': 'block_read', 'turn': 'inv2#turn1', 'block': 'soft_blk',
+         'inputs': [{'node': 'inv1#4', 'block': 'soft_blk'}]},
+    ]
+    kept = _graph_of_turn_prefix(graph, ['inv1#turn1'])
+    kept_nodes = {event['node'] for event in kept}
+    assert kept_nodes == {'inv1#turn1', 'inv1#4', 'inv1#5'}
+
+
+def test_budget_prefix_recovers_soft_instruction_and_zstd_compacted_partials(tmp_path):
+    from natlang_neuralese.rl.episode_files import compress_file
+    from natlang_neuralese.rl.episode_graph import whole_episode_turns
+    task, entries, finish = _budget_prefix_fixture(tmp_path, native_pair=True)
+    jobs = Path(entries[0]["jobs"])
+    partial_path = next(jobs.glob("*.partial.json"))
+    evidence_path = next(jobs.glob("*.evidence-*.jsonl"))
+    # Inject a runtime-primed soft-instruction write and read on producer#turn1 inside the evidence file.
+    records = [json.loads(line) for line in evidence_path.read_text().splitlines() if line]
+    src_cap = {'segments': [{'kind': 'tokens', 'token_ids': [1, 2, 3]}], 'payload_start': 1, 'payload_stop': 2}
+    soft_write = {'node': 'producer#soft', 'kind': 'block_write', 'call_id': 'producer', 'turn': '',
+                  'block': 'soft_blk', 'producer': 'soft-instruction', 'source_kind': 'soft-instruction',
+                  'format': 'native-state', 'source_capture': src_cap, 'inputs': []}
+    soft_read = {'node': 'producer#soft-read', 'kind': 'block_read', 'turn': 'producer#turn1',
+                 'block': 'soft_blk', 'inputs': [{'node': 'producer#soft', 'block': 'soft_blk'}]}
+    for rec in records:
+        p = rec["payload"]
+        if p.get("kind") == "invocation_snapshot" and p.get("call_id") == "producer":
+            p["event_count"] += 2
+        if p.get("kind") == "teacher_action_frame" and p.get("invocation_id") == "producer":
+            p["response_frame"]["model_response"]["rl_sampling"]["prompt"].append(
+                {"kind": "native_state", "id": "soft_blk", "source_occurrence": "producer#soft"})
+    attempt_id = records[0]["attempt_id"]
+    records.append({"version": "natlang.teacher_partial_evidence_record/1", "attempt_id": attempt_id,
+                    "sequence": len(records), "payload": {"kind": "trace_event", "trace_role": "child",
+                                                          "invocation_id": "producer", "event": soft_write}})
+    records.append({"version": "natlang.teacher_partial_evidence_record/1", "attempt_id": attempt_id,
+                    "sequence": len(records), "payload": {"kind": "trace_event", "trace_role": "child",
+                                                          "invocation_id": "producer", "event": soft_read}})
+    evidence_bytes = ("\n".join(json.dumps(r, separators=(",", ":")) for r in records) + "\n").encode()
+    evidence_path.write_bytes(evidence_bytes)
+    partial = json.loads(partial_path.read_text())
+    partial["evidence_snapshots"][0].update(
+        records=len(records), bytes=len(evidence_bytes), sha256=hashlib.sha256(evidence_bytes).hexdigest())
+    partial_path.write_text(json.dumps(partial) + "\n")
+    # Compact BOTH .partial.json and .evidence-*.jsonl to .zst to test compacted partial loading too!
+    compress_file(partial_path)
+    compress_file(evidence_path)
+    assert not partial_path.exists() and (jobs / (partial_path.name + ".zst")).is_file()
+    assert not evidence_path.exists() and (jobs / (evidence_path.name + ".zst")).is_file()
+
+    (tmp_path / "packet.jsonl").write_text(json.dumps(task) + "\n")
+    (tmp_path / "queue.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+    (tmp_path / "journal.jsonl").write_text(json.dumps(finish) + "\n")
+    emitted = tmp_path / "rollouts.jsonl"
+    score(tmp_path, emit=emitted)
+    row = json.loads(emitted.read_text().splitlines()[0])
+    assert row["unscored"] is None and row["reward"]["quality"] == 0.0
+    assert [t["invocation_id"] for t in row["turns"]] == ["producer", "consumer"]
+    bound = whole_episode_turns(row)
+    assert bound[0]["external_read_bindings"] == {"soft_blk": "producer#soft"}
+    assert bound[1]["read_bindings"] == {"state": "writer"}
+
+
+def test_rewards_jsonl_stays_consistent_when_budget_prefix_is_unscored(tmp_path):
+    task, entries, finish = _budget_prefix_fixture(tmp_path, missing_frame=True)
+    (tmp_path / "packet.jsonl").write_text(json.dumps(task) + "\n")
+    (tmp_path / "queue.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+    (tmp_path / "journal.jsonl").write_text(json.dumps(finish) + "\n")
+    emitted = tmp_path / "rollouts.jsonl"
+    score(tmp_path, emit=emitted)
+    rollout_row = json.loads(emitted.read_text().splitlines()[0])
+    reward_row = json.loads((tmp_path / "rewards.jsonl").read_text().splitlines()[0])
+    assert rollout_row["reward"] is None and rollout_row["unscored"] == "budget_prefix_capture_unavailable"
+    assert reward_row["reward"] is None and reward_row["graded_reward"] is None
+    assert reward_row["unscored"] == "budget_prefix_capture_unavailable"
+
+
+def test_score_surfaces_structural_constraint_failure_without_changing_outcome(tmp_path):
+    task = {**student_root_row(_row()), "id": "criteria-task:hinted", "family": "curriculum_folder_criteria_reducer"}
+    packet_path = tmp_path / "packet.jsonl"
+    packet_path.write_text(json.dumps(task) + "\n")
+    packet_sha = hashlib.sha256(packet_path.read_bytes()).hexdigest()
+    (tmp_path / "preparation.json").write_text(json.dumps({
+        "schema": "natlang.task-rollout-preparation/1", "root_mode": "student", "packet_sha256": packet_sha,
+    }) + "\n")
+    entries = build_queue(packet_path, 1, 2, tmp_path, temperature=0.8, case_seconds=60,
+                          max_model_requests=8, max_turns=4, seed_base=1)
+    (tmp_path / "queue.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
+    output = tmp_path / entries[0]["output"]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps({
+        "outcome": {
+            "status": "done", "accepted": False, "detail": '["a.md", "b.md"]', "value": ["a.md", "b.md"],
+            "checks": {"expected_status": True, "honest_stop": True, "effects": True, "files": True,
+                       "world": True, "answer": True, "hinted_technique": False},
+            "hinted_technique": {"inline_nl": False},
+            "rejection_reasons": ["hinted_technique"],
+        }
+    }) + "\n")
+    (tmp_path / "journal.jsonl").write_text(json.dumps({"event": "finish", "key": entries[0]["key"], "status": "complete"}) + "\n")
+    emitted = tmp_path / "rollouts.jsonl"
+    score(tmp_path, emit=emitted)
+    rollout_row = json.loads(emitted.read_text().splitlines()[0])
+    reward_row = json.loads((tmp_path / "rewards.jsonl").read_text().splitlines()[0])
+    assert rollout_row["outcome"] == "semantic_mismatch" and rollout_row["reward"]["quality"] == 0.0
+    assert reward_row["outcome"] == "semantic_mismatch" and reward_row["reward"] == 0.0
+    for row in (rollout_row, reward_row):
+        diag = row["structural_constraint_failure"]
+        assert diag["tag"] == "structural_constraint_failure"
+        assert diag["failed_checks"] == ["hinted_technique"]
+        assert diag["answer_matched"] is True
+        assert diag["hinted_technique"] == {"inline_nl": False}

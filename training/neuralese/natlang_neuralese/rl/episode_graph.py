@@ -1,14 +1,34 @@
 """Exact whole-episode occurrence coverage, independent of Neuralese use."""
 from __future__ import annotations
 
+# Runtime-primed native block writes not owned by any model turn (primed before a call executes,
+# with ``turn == ''`` and an explicit ``source_capture`` dict for in-graph passthrough learning).
+RUNTIME_PRIMED_WRITE_KINDS = frozenset({'soft-instruction', 'typed-text-argument'})
+
+
+def is_runtime_primed_write(event) -> bool:
+    """Whether ``event`` is a runtime-primed ``block_write`` not owned by a model turn.
+
+    Runtime-primed writes (``soft-instruction`` via ``native.init-body``, ``typed-text-argument``
+    at a call boundary) carry ``turn == ''`` and a ``source_capture`` dict so pass-through
+    learners can recompute their native state in-graph without belonging to a captured model turn.
+    """
+    return (isinstance(event, dict)
+            and event.get('kind') == 'block_write'
+            and event.get('turn') == ''
+            and event.get('source_kind') in RUNTIME_PRIMED_WRITE_KINDS
+            and isinstance(event.get('source_capture'), dict))
+
 
 def validate_model_turn_coverage(captured_turn_names, execution_graph):
     """Return indexed events; reject dropping any in-episode model occurrence.
 
     An empty graph imposes no communication requirement. A supplied graph must
     describe exactly the captured model turns, including ordinary turns and
-    forced producers. Older writer references outside these events remain
-    explicit episode inputs rather than being confused with missing producers.
+    forced producers. Runtime-primed writes (``is_runtime_primed_write``) are
+    valid turnless writes and read sources. Older writer references outside
+    these events remain explicit episode inputs rather than being confused
+    with missing producers.
     """
     names = list(captured_turn_names)
     if (any(not isinstance(name, str) or not name for name in names)
@@ -30,6 +50,8 @@ def validate_model_turn_coverage(captured_turn_names, execution_graph):
     for event in nodes.values():
         if event.get('kind') not in {'block_write', 'block_read'}:
             continue
+        if event['kind'] == 'block_write' and is_runtime_primed_write(event):
+            continue
         if event.get('turn') not in expected:
             raise ValueError('whole-episode graph block occurrence lacks its captured producer/consumer turn')
         if event['kind'] == 'block_read':
@@ -41,7 +63,8 @@ def validate_model_turn_coverage(captured_turn_names, execution_graph):
                 raise ValueError('whole-episode graph read needs one exact writer occurrence or external input')
             source = nodes.get(sources[0])
             if source is not None and (source.get('kind') != 'block_write'
-                    or source.get('block') != event.get('block') or source.get('turn') not in expected):
+                    or source.get('block') != event.get('block')
+                    or (source.get('turn') not in expected and not is_runtime_primed_write(source))):
                 raise ValueError('whole-episode graph read changed or omitted its in-episode producer')
     return nodes
 
@@ -128,23 +151,29 @@ def whole_episode_turns(rollout, think_close=None):
     def copy_tree(value):
         return pickle.loads(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))
     names, nodes = validate_rollout_graph(rollout)
+    # Runtime-primed writes (soft-instruction, typed-text-argument) are not owned by any model turn
+    # and are fetched as external states during native_replay.compile_replay (while pass-through
+    # learners read their source_capture directly from execution_graph).
+    captured_writers = {event['node'] for event in nodes.values()
+                        if event.get('kind') == 'block_write' and not is_runtime_primed_write(event)}
     result = []
     for name, turn in zip(names, rollout['turns']):
         from .native_occurrences import graph_binding
-        binding=graph_binding(name,turn.get('sampling') or {},nodes)
-        captured_writers={event['node'] for event in nodes.values() if event.get('kind')=='block_write'}
-        outside={block:node for block,node in binding['read_bindings'].items() if node not in captured_writers}
-        binding['read_bindings']={block:node for block,node in binding['read_bindings'].items() if block not in outside}
+        binding = graph_binding(name, turn.get('sampling') or {}, nodes)
+        outside = {block: node for block, node in binding['read_bindings'].items() if node not in captured_writers}
+        binding['read_bindings'] = {block: node for block, node in binding['read_bindings'].items() if block not in outside}
         reasoning = action_reasoning_capture(turn, think_close)
         if reasoning is not None:
             own = graph_binding(name, reasoning, nodes)
             if own.get('written_nodes') or own.get('text_result_writes') or own.get('written_occurrences'):
                 raise ValueError('a reasoned decision\'s reasoning cannot write native state')
+            own_outside = {block: node for block, node in own['read_bindings'].items() if node not in captured_writers}
+            own['read_bindings'] = {block: node for block, node in own['read_bindings'].items() if block not in own_outside}
             own['graph_turn'] = name + REASONING_SUFFIX
             result.append({'messages': turn['messages'], 'tools': None,
                            'reply': {'role': 'assistant', 'content': '',
                                      'reasoning_content': (turn.get('target') or {}).get('reasoning_content') or ''},
-                           **own, 'external_read_bindings': {}, 'sampling': copy_tree(reasoning)})
+                           **own, 'external_read_bindings': own_outside, 'sampling': copy_tree(reasoning)})
         result.append({'messages': turn['messages'], 'tools': turn.get('tools'), 'reply': turn['target'],
             **({'response_tools':copy_tree(turn['response_tools']), 'native_xml_turn':copy_tree(turn['native_xml_turn'])} if turn.get('native_xml_turn') else {}),
             **binding,'external_read_bindings':outside,'sampling':copy_tree(turn.get('sampling') or {})})

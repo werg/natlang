@@ -312,6 +312,8 @@ def test_triage_and_batch_oracles_and_strict_neuralese_structure(tmp_path: Path)
     )
     by_mode = {m: [c for c in built if c['curriculum']['external']['structured_extraction']['mode'] == m] for m in se.MODES}
     assert len(by_mode['system1_extract']) == 9
+    sroie_extract = next(c for c in by_mode['system1_extract'] if c['curriculum']['external']['structured_extraction']['dataset'] == 'sroie')
+    assert 'date only, without time' in sroie_extract['semantics']['files']['extract_document.nl']
     assert len(by_mode['system1_triage']) == 9
     assert len(by_mode['strict_neuralese_batch']) == 2  # 1 SROIE batch + 1 CORD batch
 

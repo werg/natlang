@@ -107,3 +107,81 @@ def test_explicit_external_same_content_is_not_aliased_to_unrelated_local_writer
     assert len(replay.plan.invocations)==2
     consumer=next(node for node in replay.plan.invocations if node.name.startswith('consumer'))
     assert consumer.imports[0].source in replay.external_blocks
+
+
+def test_runtime_primed_writes_validate_while_ordinary_blank_turn_writes_still_reject():
+    from natlang_neuralese.rl.episode_graph import is_runtime_primed_write
+    source_capture = {'segments': [{'kind': 'tokens', 'token_ids': [1, 2, 3]}], 'payload_start': 1, 'payload_stop': 2}
+    for source_kind in ('soft-instruction', 'typed-text-argument'):
+        write = {'node': f'{source_kind}#4', 'kind': 'block_write', 'turn': '', 'block': 'primed-state',
+                 'source_kind': source_kind, 'source_capture': source_capture, 'inputs': []}
+        assert is_runtime_primed_write(write) is True
+        events = [
+            {'node': 'consumer#turn1', 'kind': 'model_turn', 'call_id': 'consumer'},
+            write,
+            {'node': 'consumer#5', 'kind': 'block_read', 'turn': 'consumer#turn1', 'block': 'primed-state',
+             'inputs': [{'node': write['node'], 'block': 'primed-state'}]},
+        ]
+        nodes = validate_model_turn_coverage(['consumer#turn1'], events)
+        assert write['node'] in nodes
+
+    # Missing source_capture, non-empty unknown turn, or ordinary block_write with turn == '' must still fail closed.
+    bad_writes = [
+        {'node': 'w1', 'kind': 'block_write', 'turn': '', 'block': 's', 'source_kind': 'soft-instruction'},
+        {'node': 'w2', 'kind': 'block_write', 'turn': '', 'block': 's', 'source_kind': 'typed-text-result',
+         'source_capture': source_capture},
+        {'node': 'w3', 'kind': 'block_write', 'turn': '', 'block': 's'},
+        {'node': 'w4', 'kind': 'block_write', 'turn': 'ghost#turn1', 'block': 's', 'source_kind': 'soft-instruction',
+         'source_capture': source_capture},
+    ]
+    for bad in bad_writes:
+        assert is_runtime_primed_write(bad) is False
+        events = [{'node': 'consumer#turn1', 'kind': 'model_turn'}, bad]
+        with pytest.raises(ValueError, match='captured producer/consumer turn'):
+            validate_model_turn_coverage(['consumer#turn1'], events)
+
+    # A block_read with turn == '' is never valid even if it references a runtime-primed write.
+    primed = {'node': 'soft#4', 'kind': 'block_write', 'turn': '', 'block': 's',
+              'source_kind': 'soft-instruction', 'source_capture': source_capture, 'inputs': []}
+    bad_read = {'node': 'r1', 'kind': 'block_read', 'turn': '', 'block': 's',
+                'inputs': [{'node': 'soft#4', 'block': 's'}]}
+    with pytest.raises(ValueError, match='captured producer/consumer turn'):
+        validate_model_turn_coverage(['consumer#turn1'],
+                                     [{'node': 'consumer#turn1', 'kind': 'model_turn'}, primed, bad_read])
+
+
+def test_whole_episode_turns_and_native_replay_handle_runtime_primed_soft_instruction():
+    from test_native_rl_replay import actor_rollout
+    from natlang_neuralese.rl.episode_graph import whole_episode_turns
+    from natlang_neuralese.rl.native_replay import compile_replay
+    _, roles, identity, _, block, actual = actor_rollout('lfm')
+    # Take the consumer turn (the one importing native_state) and bind its read to a runtime-primed soft-instruction block_write.
+    consumer_turn = copy.deepcopy(next(
+        t for t in actual if any(p.get('kind') == 'native_state' for p in (t.get('sampling') or {}).get('prompt', []))
+    ))
+    state_id = next(p['id'] for p in consumer_turn['sampling']['prompt'] if p.get('kind') == 'native_state')
+    primed_node = 'consumer#4'
+    for part in consumer_turn['sampling']['prompt']:
+        if part.get('kind') == 'native_state':
+            part['source_occurrence'] = primed_node
+    episode = {
+        'turns': [{'invocation_id': 'consumer', 'messages': [], 'target': {}, 'sampling': consumer_turn['sampling']}],
+        'execution_graph': [
+            {'node': 'consumer#turn1', 'kind': 'model_turn', 'call_id': 'consumer', 'inputs': []},
+            {'node': primed_node, 'kind': 'block_write', 'call_id': 'consumer', 'turn': '', 'block': state_id,
+             'producer': 'soft-instruction', 'source_kind': 'soft-instruction', 'source': 'soft-instruction',
+             'format': 'native-state',
+             'source_capture': {'segments': [{'kind': 'tokens', 'token_ids': [1, 2, 3]}],
+                                'payload_start': 1, 'payload_stop': 2},
+             'inputs': []},
+            {'node': 'consumer#5', 'kind': 'block_read', 'turn': 'consumer#turn1', 'block': state_id,
+             'inputs': [{'node': primed_node, 'block': state_id}]},
+        ],
+    }
+    turns = whole_episode_turns(episode)
+    assert len(turns) == 1
+    assert turns[0]['read_bindings'] == {}
+    assert turns[0]['external_read_bindings'] == {state_id: primed_node}
+    replay = compile_replay(turns, identity=identity, roles=roles, fetch_block=lambda _: block)
+    assert len(replay.plan.invocations) == 1
+    assert replay.plan.invocations[0].imports[0].source in replay.external_blocks
