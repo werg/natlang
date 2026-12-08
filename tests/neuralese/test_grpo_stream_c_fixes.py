@@ -478,3 +478,15 @@ def test_leaked_teacher_attempts_counted_in_teacher_telemetry_and_vacuous_facts_
         answers='withhold',
     )
     assert len(res_real['entries']) == 2
+
+
+def test_remote_pop_repo_ignores_local_dgx_pin(monkeypatch):
+    import pop_rl_actor
+    monkeypatch.delenv('NATLANG_POP_REPO', raising=False)
+    monkeypatch.setenv('NATLANG_REPO', '/tmp/local-pinned-checkout-abc123')
+    monkeypatch.setattr(pop_rl_actor, 'path_profile', lambda: {'repo': '/srv/canonical/natlang'})
+    assert pop_rl_actor._remote_pop_repo() == '/srv/canonical/natlang'
+
+    monkeypatch.setenv('NATLANG_POP_REPO', '/srv/pop-override/natlang')
+    assert pop_rl_actor._remote_pop_repo() == '/srv/pop-override/natlang'
+

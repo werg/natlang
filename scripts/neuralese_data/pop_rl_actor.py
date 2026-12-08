@@ -53,7 +53,17 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO)]
 
 from natlang_neuralese.common.jsonio import write_json_durable as write_json  # noqa: E402
-from natlang_neuralese.common.paths import resolve_str  # noqa: E402
+from natlang_neuralese.common.paths import DEFAULTS as PATH_DEFAULTS, _profile as path_profile, resolve_str  # noqa: E402
+
+
+def _remote_pop_repo() -> str:
+    """Pop's checkout path: NATLANG_POP_REPO, else machine profile's canonical repo (never a local DGX pin)."""
+    override = os.environ.get('NATLANG_POP_REPO')
+    if override:
+        return str(Path(override).expanduser())
+    configured = path_profile().get('repo') or PATH_DEFAULTS['repo']
+    return str(Path(configured).expanduser())
+
 
 W = Path(os.environ.get('NATLANG_LFM3_WORKSPACE', resolve_str('data_nvme', 'lfm3-rl-dgx-20261029')))
 # The state, view and receipt root (the former Pop evaluation root: its config.json names the Pop host).
@@ -63,7 +73,7 @@ LEDGER = str(REPO / 'scripts/memory_ledger.py')
 # Pop's SSH host: NATLANG_POP_HOST, else "pop_host" in <root>/config.json. Pop mirrors the DGX data/repo layout.
 POP = os.environ.get('NATLANG_POP_HOST') or (json.loads((ROOT / 'config.json').read_text()).get('pop_host')
                                              if (ROOT / 'config.json').is_file() else None)
-POP_REPO = resolve_str('repo')
+POP_REPO = _remote_pop_repo()
 POP_RECOVERY = resolve_str('data_nvme', 'natlang-independent-recovery-20261031')
 POP_TRANSPORT_ROOT = POP_RECOVERY + '/matched75-transport-0f8a-1101'   # the peer cache whose delta base Pop holds
 POP_EVAL_ROOT = POP_RECOVERY + '/pop-behavior-eval'
