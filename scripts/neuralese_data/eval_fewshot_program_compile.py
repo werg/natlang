@@ -160,7 +160,12 @@ def upload_release_to_actor(
     artifacts_dir = release_dir / 'artifacts'
     artifact_ids = [item['artifact'] for item in result.get('artifacts') or () if item.get('artifact')]
     if artifact_ids and artifacts_dir.is_dir():
-        closure = program_tune.artifact_closure(artifacts_dir, artifact_ids)
+        raw_closure = program_tune.artifact_closure(artifacts_dir, artifact_ids)
+        closure = (
+            dict(raw_closure)
+            if isinstance(raw_closure, dict)
+            else {Path(p).stem: Path(p) for p in raw_closure}
+        )
         # Upload bases/dependencies before dependent adapters.
         from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact, native_tensor_dependencies
 
@@ -171,9 +176,11 @@ def upload_release_to_actor(
             if aid in visited or aid not in closure:
                 return
             visited.add(aid)
-            decoded = decode_native_tensor_artifact(closure[aid].read_bytes())
+            decoded_res = decode_native_tensor_artifact(closure[aid].read_bytes())
+            decoded = decoded_res[0] if isinstance(decoded_res, tuple) else decoded_res
             for dep in native_tensor_dependencies(decoded):
-                _visit(dep)
+                if isinstance(dep, str) and dep.startswith('nnt1_'):
+                    _visit(dep)
             ordered.append(aid)
 
         for aid in artifact_ids:
@@ -181,6 +188,9 @@ def upload_release_to_actor(
         for aid in ordered:
             uploader(f'{base}/v1/neuralese/native-tensor-artifacts/{aid}', closure[aid].read_bytes())
             uploaded_artifacts.append(aid)
+        missing_uploads = [aid for aid in artifact_ids if aid not in uploaded_artifacts]
+        if missing_uploads:
+            raise RuntimeError(f'failed to upload required compiled artifacts to actor: {missing_uploads}')
 
     uploaded_states: list[str] = []
     soft_state_files = result.get('softStateFiles') or {}
@@ -980,6 +990,8 @@ def compile_program_fewshot(
         build_out = fit_dir / 'build'
         if run_tune_build is not None:
             build_result = run_tune_build(plan_path, build_out)
+        elif (build_out / 'result.json').is_file():
+            build_result = json.loads((build_out / 'result.json').read_text(encoding='utf-8'))
         else:
             cmd = [
                 sys.executable,
