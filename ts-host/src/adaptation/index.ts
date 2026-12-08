@@ -10,4 +10,3 @@ export { WEIGHTS_SCHEMA, sealManifest, parseManifest, validateManifest, manifest
 export { compileScopeTree, bindingSemanticHash, ROOT_NODE, type ScopeOptions } from './weights/scopes.js';
 export { WeightBinding, WeightBindingError, stackIdentity, type ResolvedWeightStack, type StackEntry, type WeightStatus,
   type WeightBindingOptions } from './weights/binding.js';
-export { loadProgramWeights, programWeightsPath, type LoadProgramWeightsOptions } from './weights/program-weights.js';

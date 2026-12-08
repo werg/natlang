@@ -44,7 +44,7 @@ async function pinNativeProgramGuidance(store: NeuraleseStore, id: string): Prom
 import { listingViewInstructions, viewNote } from './prompt.js';
 import { pluggable, pluggableMode, type PluggableSetting } from '../runtime/pluggable.js';
 import { modelFacing, promptRevision } from '../runtime/model-facing.js';
-import { argumentInstructions, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
+import { argumentInstructions, boundOperatorValue, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
 import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
@@ -905,7 +905,7 @@ export class NativeToolAgent {
    * The learned operator's state of one site (`compaction: nl`, native/operator-frames.ts), or undefined to keep the crisp
    * text cut. A failed operator keeps the cut and is traced; it never fails the call.
    */
-  private async compactRef(session: NativeSession, site: CompactSite): Promise<NeuraleseRef | undefined> {
+  private async compactRef(session: NativeSession, site: CompactSite, contextTokens?: number | null): Promise<NeuraleseRef | undefined> {
     if (!this.options.neuralese?.capture || !supportsNeuralese(this.driver)) return undefined;
     const setting = this.compactionSetting();
     const chars = site.value.length;
@@ -914,7 +914,7 @@ export class NativeToolAgent {
       crisp: () => undefined,
       nl: async request => {
         try {
-          return await this.operatorWrite(session, request);
+          return await this.operatorWrite(session, request, contextTokens);
         } catch (error) {
           session.runtime.trace.emit('operator', { call_id: session.runtime.currentCallId ?? null, operator: request.operator,
             representation: 'text', chars, error: String((error as Error)?.message ?? error).slice(0, 300) });
@@ -1008,15 +1008,18 @@ export class NativeToolAgent {
    * The write is a `block_write` node with its `source_capture`, so the learners compute the state in-graph from the
    * site and the reply (the pass-through) and train the operator call as a call of the episode.
    */
-  private async operatorWrite(session: NativeSession, site: CompactSite): Promise<NeuraleseRef> {
+  private async operatorWrite(session: NativeSession, site: CompactSite, contextTokens?: number | null): Promise<NeuraleseRef> {
     const capture = this.options.neuralese!.capture!;
     const callId = session.runtime.currentCallId ?? session.runtime.options.runId;
     const index = (this.operatorCalls.get(callId) ?? 0) + 1;
     this.operatorCalls.set(callId, index);
+    // Bound oversized compaction payloads to the active context budget so compaction itself never blows past `contextTokens`.
+    const activeContext = contextTokens !== undefined ? contextTokens : (session.lam.budget?.contextTokens ?? this.options.contextTokens);
+    const boundedValue = boundOperatorValue(site.value, site.operator, activeContext, site.instructions);
     // The operator's prompt: its own soft state (`view@<operator>`) or view's where the bank has one, else the text.
     const siteMessages = site.operator === 'extract'
-      ? extractSiteMessages(site.value, site.instructions)
-      : viewSiteMessages(site.value, site.instructions);
+      ? extractSiteMessages(boundedValue, site.instructions)
+      : viewSiteMessages(boundedValue, site.instructions);
     const activePolicy = this.options.trainingGuidance?.activePolicy(session);
     const request: ModelTurnRequest = { invocation_id: `${callId}#operator-${index}`,
       messages: this.softened(siteMessages, site.operator), tools: [],
@@ -1077,7 +1080,7 @@ export class NativeToolAgent {
     return operatorPurpose(body, safeArgs, excludeArg ? { exclude: excludeArg } : undefined);
   }
 
-  private async views(session: NativeSession, sealed?: SealedValues): Promise<Record<string, NeuraleseRef>> {
+  private async views(session: NativeSession, sealed?: SealedValues, contextTokens?: number | null): Promise<Record<string, NeuraleseRef>> {
     const view = this.options.neuralese?.view;
     const hasCapture = !!(this.options.neuralese?.capture && supportsNeuralese(this.driver));
     if (!hasCapture && !view) return {};
@@ -1137,7 +1140,7 @@ export class NativeToolAgent {
         const text = source(item.kind, item.name, item.value);
         if (text === undefined) continue;
         const ref = await this.compactRef(session, { operator: 'compact-params', value: text,
-          instructions: argumentInstructions(item.name, item.type, this.purpose(session, item.kind === 'arg' ? item.name : undefined)) });
+          instructions: argumentInstructions(item.name, item.type, this.purpose(session, item.kind === 'arg' ? item.name : undefined)) }, contextTokens);
         if (ref) {
           propagateUntrusted(ref.$neuralese.id, item.value);
           out[item.viewKey] = ref;
@@ -3050,7 +3053,7 @@ export class NativeToolAgent {
       allowAdHoc: canGenerateNl(session.runtime.frame), rendering: this.options.promptRendering });
     // A call answered by a decision readout offers no tools, so it cannot read its scope: its values are shown whole.
     const sealed = this.sealedValues(session, budget);
-    const views = await this.views(session, sealed);
+    const views = await this.views(session, sealed, budget);
     // Only the self-contained argument-only surface has a compact representation today.
     // Keep custom/trained local GGUFs, learned/native distributions and richer scopes on their legacy opening unless explicitly opted in.
     const lam = session.lam;
@@ -3774,7 +3777,7 @@ export class NativeToolAgent {
         // A cut-off output also shows the learned compact-value state of all of it, when that operator is selected.
         for (const full of result.cutOff ?? []) {
           const ref = await this.compactRef(session, { operator: 'compact-value', value: full,
-            instructions: valueInstructions(name, this.purpose(session)) });
+            instructions: valueInstructions(name, this.purpose(session)) }, budget);
           if (ref) content += '\n\n' + framedState('compact-value', ref).trimEnd();
         }
         messages.push({ role: 'tool', tool_call_id: id, content: content + (index === results.length - 1 ? notice : '') });

@@ -708,3 +708,60 @@ test('sealed readout with large capture and let compacts via compact-params with
     assert.match(String(opWrites[i].text_body_sha256), /^[0-9a-f]{64}$/);
   }
 });
+
+test('oversized #operator compaction payloads (372 KB) are bounded to the active contextTokens budget', async () => {
+  const { NativeToolAgent } = await import('../dist/native/agent.js');
+  const { boundOperatorValue, operatorInputChars } = await import('../dist/native/operator-frames.js');
+  const { operatorSite } = await import('../dist/native/operator-site.js');
+  const huge = 'HEAD-MARKER\n' + 'x'.repeat(372_000) + '\nTAIL-MARKER';
+  // Helper math: bounded for finite contextTokens, untouched for null/small inputs.
+  const limit57k = operatorInputChars(57344, 'compact-params', 600);
+  const limit65k = operatorInputChars(65536, 'compact-value', 600);
+  assert.ok(limit57k > 100_000 && limit57k < 150_000, `unexpected 57k bound: ${limit57k}`);
+  assert.ok(limit65k > limit57k && limit65k < 170_000, `unexpected 65k bound: ${limit65k}`);
+  assert.equal(operatorInputChars(null, 'compact-value'), Infinity);
+  assert.equal(boundOperatorValue('short payload', 'compact-value', 57344, 'instr'), 'short payload');
+  const boundedHelper = boundOperatorValue(huge, 'compact-value', 57344, 'Read this output');
+  assert.ok(boundedHelper.length < 150_000, '372 KB payload cut to fit within 57k context budget');
+  assert.ok(boundedHelper.includes('HEAD-MARKER') && boundedHelper.includes('TAIL-MARKER') && boundedHelper.includes('<<cut off:'));
+
+  // Live compact-params AND compact-value calls under contextTokens = 57344 both stay strictly bounded.
+  const store = new MemoryNeuraleseStore();
+  const { port, capture } = makeFixtureCapture(store);
+  const { session, lam } = openSession({ type: '(payload: string) => number', instructions: 'Summarize payload and tool output.', args: { payload: huge } },
+    { neuralese: { store, dialect: port.dialect, capture, compaction: 'nl' } });
+  const operatorRequests = [];
+  let mainTurn = 0;
+  const driver = Object.assign(async request => {
+    if (request.invocation_id?.includes('#operator-')) {
+      operatorRequests.push(structuredClone(request));
+      return { text: 'bounded summary', completion_tokens: 3, raw_response: {
+        x_natlang_rl_capture: { prompt: [{ kind: 'tokens', token_ids: [1, 2] }],
+          generated_inputs: [{ token_id: 7, input_role: 'ordinary' }] } } };
+    }
+    mainTurn++;
+    if (mainTurn === 1)
+      return { calls: [['eval', { code: `console.log('OUT-HEAD\\n' + 'y'.repeat(372000) + '\\nOUT-TAIL'); 1` }]], completion_tokens: 5 };
+    return { calls: [['return_result', { status: 'success', value: 42 }]], completion_tokens: 2 };
+  }, { neuralese: true });
+  const agent = new NativeToolAgent(driver, { contextTokens: 57344,
+    neuralese: { store, dialect: port.dialect, capture, compaction: 'nl' } });
+  assert.equal(await agent.run(session), undefined);
+  assert.equal(lam.return, 42);
+  assert.equal(operatorRequests.length, 2, 'both compact-params and compact-value operator calls ran');
+  for (const req of operatorRequests) {
+    const userContent = String(req.messages[1].content);
+    assert.ok(userContent.length < 150_000, `operator user prompt stayed bounded (${userContent.length} chars)`);
+    assert.match(userContent, /<<cut off:/);
+  }
+  assert.ok(String(operatorRequests[0].messages[1].content).includes('HEAD-MARKER'));
+  assert.ok(String(operatorRequests[0].messages[1].content).includes('TAIL-MARKER'));
+  assert.ok(String(operatorRequests[1].messages[1].content).includes('OUT-HEAD'));
+  assert.ok(String(operatorRequests[1].messages[1].content).includes('OUT-TAIL'));
+
+  // Offline operatorSite matches the same bound when context_tokens is supplied.
+  const site = operatorSite({ operator: 'compact-value', value: huge, purpose: 'check', tool: 'eval', context_tokens: 57344 });
+  assert.ok(site.compacted);
+  assert.ok(site.messages[1].content.length < 150_000);
+  assert.match(site.messages[1].content, /<<cut off:/);
+});

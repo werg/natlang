@@ -134,6 +134,7 @@ export async function executeEvaluationFixture(record: ProgramRecord, driver: Mo
     const wrapper = join(scratch, 'suite.mjs');
     const settings = { ...(options.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
       ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+      ...(options.decisionSamples === undefined ? {} : { decisionSamples: options.decisionSamples }),
       ...(options.contextTokens === undefined ? {} : { contextTokens: options.contextTokens }),
       ...(options.promptRendering === undefined ? {} : { promptRendering: options.promptRendering }) };
     put(scratch, 'suite.mjs', `import authored from ${JSON.stringify(suiteModule)};\n` +

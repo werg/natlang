@@ -7,7 +7,7 @@
  */
 import { completeJsonValue, listingLine, renderValue } from './agent.js';
 import { SCOPE_VALUE_CHARS, sealedValuesChars } from './cutoff.js';
-import { compactionPageChars, extractSiteMessages, framedState, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, argumentInstructions, operatorPurpose, valueInstructions, viewSiteMessages,
+import { boundOperatorValue, compactionPageChars, extractSiteMessages, framedState, OPERATOR_COMPACT_CHARS, OPERATOR_MIN_CHARS, argumentInstructions, operatorPurpose, valueInstructions, viewSiteMessages,
   type ValueOperator } from './operator-frames.js';
 import { PageStore } from './pages.js';
 import { viewNote } from './prompt.js';
@@ -55,7 +55,8 @@ export function operatorSite(request: OperatorSiteRequest) {
     const shown = new PageStore().show(request.value, `transcript.entry(${request.entry ?? 0}).output`, budget);
     const value = request.value;
     const tool = request.tool ?? 'tool';
-    return { operator: request.operator, messages: viewSiteMessages(value, valueInstructions(tool, purpose)), tools: [],
+    const instructions = valueInstructions(tool, purpose);
+    return { operator: request.operator, messages: viewSiteMessages(boundOperatorValue(value, request.operator, request.context_tokens, instructions), instructions), tools: [],
       compacted: shown !== value && value.length >= OPERATOR_MIN_CHARS, text: shown,
       state: split(shown + '\n\n' + framedState('compact-value', ref).trimEnd()) };
   }
@@ -63,7 +64,7 @@ export function operatorSite(request: OperatorSiteRequest) {
     if (typeof request.value !== 'string') throw new TypeError('extract reads a text document');
     const value = request.value;
     const shown = new PageStore().show(value, `transcript.entry(${request.entry ?? 0}).output`, budget);
-    return { operator: request.operator, messages: extractSiteMessages(value, purpose), tools: [],
+    return { operator: request.operator, messages: extractSiteMessages(boundOperatorValue(value, request.operator, request.context_tokens, purpose), purpose), tools: [],
       compacted: value.length >= OPERATOR_MIN_CHARS, text: shown,
       state: split(framedState('extract', ref).trimEnd()) };
   }
@@ -75,7 +76,8 @@ export function operatorSite(request: OperatorSiteRequest) {
   const shown = renderValue(request.value, { ...(request.sealed ? source === undefined ? { complete: `argument ${name}`, whole: true } :
     { budget: scope, whole: true } : { holder: name, budget: scope }), onIncomplete: () => { incomplete = true; } });
   const value = source ?? shown;
-  return { operator: request.operator, messages: viewSiteMessages(value, argumentInstructions(name, type, purpose)), tools: [],
+  const instructions = argumentInstructions(name, type, purpose);
+  return { operator: request.operator, messages: viewSiteMessages(boundOperatorValue(value, request.operator, request.context_tokens, instructions), instructions), tools: [],
     compacted: source !== undefined && incomplete && value.length >= OPERATOR_MIN_CHARS, text: listingLine(name, type, shown),
     state: split(listingLine(name, type, sentinel + (request.sealed ? viewNote() + '\n' + shown : viewNote(name)))) };
 }

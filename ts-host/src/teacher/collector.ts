@@ -120,6 +120,8 @@ export type ProvenanceOptions = { modelId: string; rootSeed: number; systemPromp
   /** Sampling temperature; greedy unless set. Reasoning models are tuned for sampling (Ling: 1.0) and, decoded
    * greedily, can skip their thinking. */
   temperature?: number;
+  /** Reasoning samples per `readout: decision` call (NativeToolAgent `decisionSamples`; default DECISION_SAMPLES). */
+  decisionSamples?: number;
   endpoint?: string; chatCompletionsUrl?: string; apiKeyEnv?: string;
   provider?: string; piOptions?: Record<string, unknown>;
   providerRequestControls?: ProviderRequestControls;
@@ -354,6 +356,7 @@ export function expectedProvenance(record: ProgramRecord, options: ProvenanceOpt
     ...(options.execution ? {execution_adapter:options.execution.identity} : {}),
     ...(options.maxTurns === undefined ? {} : { max_turns: options.maxTurns }),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+    ...(options.decisionSamples === undefined ? {} : { decision_samples: options.decisionSamples }),
     ...(options.cacheStableTools ? { cache_stable_tools: true } : {}),
     ...(options.executionPlans ? { execution_plans: { version: EXECUTION_PLAN_VERSION,
       max_tokens: options.executionPlanTokens ?? 512 } } : {}),
@@ -1692,7 +1695,7 @@ export function programRow(record: ProgramRecord, modelId: string, runId: string
 
 export type ExecuteOptions = { systemPrompt: string; contextTokens: number;
   promptRendering?: PromptRendering;
-  maxTurns?: number; temperature?: number; rootSeed: number; signal?: AbortSignal; fileTools?: FileToolSurface;
+  maxTurns?: number; temperature?: number; decisionSamples?: number; rootSeed: number; signal?: AbortSignal; fileTools?: FileToolSurface;
   /** The root call's ID, unique per run; `runLabel` is the logical name runs of one kind share (NativeRuntimeOptions). */
   runId: string; runLabel?: string;
   /** Disable (`false`) or provide the call store; by default each episode records to a fresh store of its own (hermeticEpisode). */
@@ -1847,6 +1850,7 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
   const judged = process.env.NATLANG_COLLECTOR_REFINEMENT_JUDGE !== '0';
   const makeAgent = (refinement?: { checker: RefinementChecker; judge?: RefinementJudge; escalation?: RefinementJudge }) =>
     new NativeToolAgent(driver, { systemPrompt: options.systemPrompt, temperature: options.temperature ?? 0,
+    ...(options.decisionSamples === undefined ? {} : { decisionSamples: options.decisionSamples }),
     ...(options.promptRendering ? { promptRendering: options.promptRendering } : {}),
     ...(options.fileTools ? { fileTools: options.fileTools } : {}),
     ...(options.neuralese ? { neuralese: options.neuralese } : {}),

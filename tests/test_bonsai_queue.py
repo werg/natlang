@@ -950,7 +950,9 @@ def test_shared_collector_skips_a_stalled_server_without_sending_it_the_request(
     monkeypatch.setenv('INVOCATION_ID', 'test-shared-collector-stall')
     command = ['node', '--x', str(cli), '--capabilities', 'json']
     key = hashlib.sha256('\0'.join([str(Path(cli).resolve()), 'test-shared-collector-stall',
-                                     os.environ.get('NATLANG_MODEL_FACING', '')]).encode()).hexdigest()[:16]
+                                     os.environ.get('NATLANG_MODEL_FACING', ''),
+                                     os.environ.get('NATLANG_NEURALESE_PROMPT_STATES', ''),
+                                     os.environ.get('NATLANG_PROGRAM_WEIGHTS', '')]).encode()).hexdigest()[:16]
     root = Path(short) / f'natlang-collector-{os.getuid()}' / key
     root.mkdir(parents=True)
     stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

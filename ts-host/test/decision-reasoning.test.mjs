@@ -141,3 +141,34 @@ test('a reasoning cut off by its token limit before it closed is still the reaso
   await createNatlangRuntime({ model: { driver, decisionSamples: 1 }, seed: { mode: 'backend' } }).run(() => decide(fn, 'x'));
   assert.deepEqual(scored, ['The calendar is blocked, so']);
 });
+
+test('collector executeProgram and expectedProvenance forward decisionSamples cleanly and default to DECISION_SAMPLES', async () => {
+  const { executeProgram, expectedProvenance } = await import('../dist/teacher/collector.js');
+  const record = {
+    version: 'natlang.program/2', id: 'decision-samples-test', kind: 'lambda_source',
+    semantics: {
+      root: 'invite.nl',
+      files: { 'invite.nl': source('decision') },
+      inputs: { invite: 'Thu 10:00' },
+      expected: 'decline',
+      oracle: 'exact',
+    },
+  };
+  const baseProv = expectedProvenance(record, { modelId: 'm', rootSeed: 1, systemPrompt: 's', contextTokens: 16384, toolSurfaceSha256: 'h' });
+  assert.equal('decision_samples' in baseProv, false, 'omitted when unset to keep default provenance identical');
+  const explicitProv = expectedProvenance(record, { modelId: 'm', rootSeed: 1, systemPrompt: 's', contextTokens: 16384, toolSurfaceSha256: 'h', decisionSamples: 1 });
+  assert.equal(explicitProv.decision_samples, 1);
+
+  const probe1 = reasoningDriver(() => [0.2, 0.8]);
+  const run1 = await executeProgram(record, probe1.driver, { systemPrompt: 's', contextTokens: 16384, temperature: 1, decisionSamples: 1, rootSeed: 7, runId: 'ds-1', calls: false });
+  assert.equal(run1.outcome.accepted, true);
+  assert.equal(probe1.turns.length, 1, 'decisionSamples: 1 draws exactly 1 reasoning turn');
+  assert.equal(probe1.scored.length, 1, 'decisionSamples: 1 scores exactly 1 action turn');
+  assert.deepEqual(probe1.scored[0].reasoning_sample, { index: 0, samples: 1, action: true });
+
+  const probeDefault = reasoningDriver(() => [0.2, 0.8]);
+  const runDefault = await executeProgram(record, probeDefault.driver, { systemPrompt: 's', contextTokens: 16384, temperature: 1, rootSeed: 7, runId: 'ds-default', calls: false });
+  assert.equal(runDefault.outcome.accepted, true);
+  assert.equal(probeDefault.turns.length, DECISION_SAMPLES, 'omitting decisionSamples keeps default DECISION_SAMPLES (4)');
+  assert.equal(probeDefault.scored.length, DECISION_SAMPLES);
+});

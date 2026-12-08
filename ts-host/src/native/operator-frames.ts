@@ -8,9 +8,9 @@
  * native agent (a pluggable part: `crisp` keeps the cut, `nl` uses the learned operator).
  */
 import { VIEW_PROMPT } from '../builtin/index.js';
-import { shownCharsFor } from './cutoff.js';
+import { SHOWN_CHARS, cutText, shownCharsFor } from './cutoff.js';
 import { hasImageSentinel, isImageValue } from './image.js';
-import { hasNeuraleseSentinel, isNativeAdapterRef, isNativeTensorRef, isNeuraleseRef, neuraleseRefSentinel, type NeuraleseRef } from './neuralese.js';
+import { displayLengthWithSentinels, hasNeuraleseSentinel, isNativeAdapterRef, isNativeTensorRef, isNeuraleseRef, neuraleseRefSentinel, type NeuraleseRef } from './neuralese.js';
 import { FileHandle, Folder, FolderHandle } from './scoped-fs.js';
 import { isLive } from './values.js';
 
@@ -91,6 +91,28 @@ export function framedState(operator: CompactSite['operator'] | 'compact-history
 /** The operators' reply caps in tokens (learned_operators.py `seed_cap`). */
 export const OPERATOR_SPAN_CAPS: Record<CompactSite['operator'] | 'compact-history', number> = {
   'compact-value': 512, 'compact-params': 384, 'compact-history': 1024, 'extract': 256 };
+
+/** Conservative characters-per-token density for bounding operator prompts so dense JSON/code values stay within `contextTokens`. */
+export const OPERATOR_INPUT_CHARS_PER_TOKEN = 2.5;
+/** Token reserve for chat template framing, role markers, and empty think tags around an operator prompt. */
+export const OPERATOR_FRAMING_TOKENS = 512;
+
+/** Maximum value characters an operator call may include under the active `contextTokens` budget (Infinity with no budget). */
+export function operatorInputChars(contextTokens: number | null | undefined, operator: ValueOperator, overheadChars = 0): number {
+  if (contextTokens === null || contextTokens === undefined || !Number.isFinite(contextTokens)) return Infinity;
+  const promptTokens = Math.max(256, contextTokens - OPERATOR_SPAN_CAPS[operator] - OPERATOR_FRAMING_TOKENS);
+  return Math.max(SHOWN_CHARS, Math.floor(promptTokens * OPERATOR_INPUT_CHARS_PER_TOKEN) - Math.max(0, overheadChars));
+}
+
+/** Bound an operator input value to the active `contextTokens` budget (head + cut-off note + tail via `cutText`),
+ * leaving values that already fit untouched so compaction itself never blows past the call's context window. */
+export function boundOperatorValue(value: string, operator: ValueOperator, contextTokens: number | null | undefined, instructions?: string): string {
+  const promptChars = (operator === 'extract' ? EXTRACT_PROMPT.length : VIEW_PROMPT.length) +
+    (instructions ? instructions.length + 32 : 16);
+  const limit = operatorInputChars(contextTokens, operator, promptChars);
+  if (!Number.isFinite(limit) || displayLengthWithSentinels(value) <= limit) return value;
+  return cutText(value, {}, limit);
+}
 
 /**
  * Explicit compact-row character threshold (~2k tokens) used when constructing offline operator training rows

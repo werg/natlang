@@ -987,6 +987,10 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
             context_tokens = entry['context_tokens']
             if type(context_tokens) is not int or context_tokens < 1:
                 raise ValueError(f'entry context_tokens must be a positive integer: {entry.get("key")}')
+        if 'decision_samples' in entry:
+            decision_samples = entry['decision_samples']
+            if type(decision_samples) is not int or decision_samples < 0:
+                raise ValueError(f'entry decision_samples must be a nonnegative integer: {entry.get("key")}')
     attempted = set()
     failure_streak, next_allowed_at = 0, 0
     if journal.exists():
@@ -1085,6 +1089,8 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
         if 'temperature' in entry:
             # Sampled rollouts (S7 GRPO groups); absent means the collector's greedy default.
             command += ['--temperature', str(entry['temperature'])]
+        if 'decision_samples' in entry:
+            command += ['--decision-samples', str(entry['decision_samples'])]
         command += ['--provider', provider, '--context-tokens', str(entry.get('context_tokens', 16384)), '--reasoning-effort', reasoning_effort] if provider else [
             '--server', server or 'http://127.0.0.1:8081']
         if external:
@@ -1102,6 +1108,8 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
                     raise ValueError(f'entry chat_request_config must be a JSON object: {entry.get("key")}')
                 command += ['--chat-request-config', str(Path(entry_config).resolve())]
         elif not provider:
+            if 'context_tokens' in entry:
+                command += ['--context-tokens', str(entry['context_tokens'])]
             command += ['--kv-tokens', '40000']
         if remote:
             command += ['--retry-delay-ms', '15000']

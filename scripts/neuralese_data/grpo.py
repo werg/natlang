@@ -89,6 +89,7 @@ import math
 import os
 import queue
 import random
+import re
 import shutil
 import signal
 import statistics
@@ -518,6 +519,120 @@ def unpack_scored_group(archive_path, store_dir=None):
 
 
 # ---- rollouts --------------------------------------------------------------------------------------------------------
+_DECISION_CONFIDENCE_RE = re.compile(
+    r'\.(?:confidence|probabilities)\b'
+    r'|\[[\'"](?:confidence|probabilities)[\'"]\]'
+    r'|\{[^}]*\b(?:confidence|probabilities)\b[^}]*\}\s*=\s*await\s+decide\b'
+    r'|\b(?:escalate|semanticFilter|semanticPartition|semanticMatch|semanticRank|semanticMerge)\s*\('
+)
+_DECISION_CONFIDENCE_PROSE_RE = re.compile(r'\b(?:confidence|probabilities)\b', re.IGNORECASE)
+
+
+def resolve_rollout_context_tokens(args) -> int:
+    """Context budget in prompt tokens for RL rollout collection (`--rollout-context-tokens`).
+
+    - ``0`` (default): auto-align to ``--max-sequence-tokens`` (capped by ``--context-tokens``) so runtime paging
+      (`shownCharsFor`), `COMPACTION_NOTICE`, and learned compaction input bounds keep episodes inside the learner's
+      sequence cap instead of leaving them at 131k and dropping late synthesis turns.
+    - positive integer (>= 1024): explicit rollout context budget override.
+    - ``'actor'`` or negative integer: opt-out back to full ``--context-tokens`` (actor window).
+    Standalone ``held_eval`` and product serving are unaffected and keep their full model context.
+    """
+    actor_ctx = int(getattr(args, 'context_tokens', 131072))
+    raw = getattr(args, 'rollout_context_tokens', '0')
+    if raw is None:
+        raw = '0'
+    if isinstance(raw, bool):
+        raise ValueError(f'--rollout-context-tokens must be 0, a positive integer >= 1024, negative, or "actor"; got {raw!r}')
+    if isinstance(raw, str):
+        token = raw.strip().lower()
+        if token == 'actor':
+            return actor_ctx
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise ValueError(
+                f'--rollout-context-tokens must be 0, a positive integer >= 1024, negative, or "actor"; got {raw!r}'
+            ) from exc
+    elif isinstance(raw, int):
+        value = raw
+    else:
+        raise ValueError(f'--rollout-context-tokens must be 0, a positive integer >= 1024, negative, or "actor"; got {raw!r}')
+    if value < 0:
+        return actor_ctx
+    if value == 0:
+        max_seq = getattr(args, 'max_sequence_tokens', None)
+        if isinstance(max_seq, int) and not isinstance(max_seq, bool) and max_seq > 0:
+            return min(max_seq, actor_ctx)
+        return actor_ctx
+    if value < 1024:
+        raise ValueError(f'--rollout-context-tokens positive override must be >= 1024; got {value}')
+    return value
+
+
+def task_uses_decision_confidence(row) -> bool:
+    """Whether a task's program source inspects decision confidence/probabilities or calls confidence-reading stdlib
+    combinators (e.g. ``auth:confidence-floored-routing``, ``auth:multilingual-service-routing``, ``escalate()``).
+
+    Those tasks need multi-sample reasoned decision probabilities (``DECISION_SAMPLES = 4``) because a single
+    post-reasoning conditional is nearly 0/1; ordinary RL decision calls that only use the chosen value do not.
+    """
+    if not isinstance(row, dict):
+        return False
+    files = (row.get('semantics') or {}).get('files')
+    if not isinstance(files, dict):
+        return False
+    blob = '\n'.join(text for text in files.values() if isinstance(text, str))
+    if not blob:
+        return False
+    if _DECISION_CONFIDENCE_RE.search(blob):
+        return True
+    return 'decide(' in blob and bool(_DECISION_CONFIDENCE_PROSE_RE.search(blob))
+
+
+def resolve_rl_decision_samples(args, row=None) -> int | None:
+    """Reasoning sample count for ``readout: decision`` calls during RL rollout collection
+    (``--rl-decision-reasoning-samples``). Returns ``None`` to leave the runtime default (``DECISION_SAMPLES = 4``).
+
+    - ``'1'`` / ``1`` / ``'auto'`` (default): use ``1`` reasoning sample on ordinary RL tasks (where the other
+      ``k - 1 = 3`` non-action samples never affect the sampled ``chosen`` option and are discarded by
+      ``lower_rollout_turns.py``), while preserving runtime default ``4`` on confidence-reading tasks
+      (``task_uses_decision_confidence(row)``).
+    - ``'default'`` or negative integer (e.g. ``-1``): opt-out to runtime default ``4`` on every task.
+    - non-negative integer ``0`` or ``>= 2``: explicit override passed as ``decision_samples``.
+    """
+    raw = getattr(args, 'rl_decision_reasoning_samples', '1')
+    if raw is None:
+        raw = '1'
+    if isinstance(raw, bool):
+        raise ValueError(
+            f'--rl-decision-reasoning-samples must be "auto", "default", -1, or a non-negative integer; got {raw!r}'
+        )
+    if isinstance(raw, str):
+        token = raw.strip().lower()
+        if token == 'default':
+            return None
+        if token == 'auto':
+            return None if task_uses_decision_confidence(row) else 1
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise ValueError(
+                f'--rl-decision-reasoning-samples must be "auto", "default", -1, or a non-negative integer; got {raw!r}'
+            ) from exc
+    elif isinstance(raw, int):
+        value = raw
+    else:
+        raise ValueError(
+            f'--rl-decision-reasoning-samples must be "auto", "default", -1, or a non-negative integer; got {raw!r}'
+        )
+    if value < 0:
+        return None
+    if value == 1:
+        return None if task_uses_decision_confidence(row) else 1
+    return value
+
+
 def memetic_rows_held_free(rows, args):
     """The memetic rows none of whose support or query worlds (their episode specs) is a held task or shares a held
     split group (``held_eval.training_exclusion_ids``: every held set training excludes): the set was built
@@ -545,6 +660,8 @@ class Collector:
     def __init__(self, args, tasks, work, policy_sha, runtime, first_group=0, cursor=0,
                  priority_tasks=None, priority_cursor=0, priority_family_state=None):
         self.args, self.tasks, self.work, self.policy_sha, self.runtime = args, tasks, work, policy_sha, runtime
+        self.rollout_context_tokens = resolve_rollout_context_tokens(args)
+        resolve_rl_decision_samples(args, None)   # validate CLI option up front
         self.actor_endpoints = parse_actor_specs(getattr(args, 'actor', None),
                                                  getattr(args, 'extra_actor', ()),
                                                  getattr(args, 'slots', 1))
@@ -664,8 +781,12 @@ class Collector:
             seed_base=a.seed_base + 100 * group, root_mode='student', match_seeds_from=None,
             policy_checkpoint_sha256=self.policy_sha))
         entries = list(read_jsonl(directory / 'queue.jsonl'))
+        rollout_ctx = resolve_rollout_context_tokens(a)
+        decision_samples = resolve_rl_decision_samples(a, row)
         for entry in entries:
-            entry.update(prompt_rendering='full', context_tokens=a.context_tokens, rl_endpoint=a.actor)
+            entry.update(prompt_rendering='full', context_tokens=rollout_ctx, rl_endpoint=a.actor)
+            if decision_samples is not None:
+                entry['decision_samples'] = decision_samples
         (directory / 'queue.jsonl').write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries))
         wave = None if memetic else self._wave(row['id'], len(entries))
         # a staged memetic group (memetic_workspace.bind_layout) first runs its preparation stage on one slot; its
@@ -7747,6 +7868,11 @@ def build_parser():
                    help='longest learner sequence; calls beyond it are dropped and counted (calls_too_long_dropped): at 131k a '
                         'fully checkpointed sequence saves ~16 GB of layer inputs beside the actor')
     t.add_argument('--context-tokens', type=int, default=131072, help="call budget; follows the actor's served window when smaller")
+    t.add_argument('--rollout-context-tokens', type=str, default='0',
+                   help="RL rollout runtime context budget: '0' (default) auto-aligns to --max-sequence-tokens (capped "
+                        "by --context-tokens) so shownCharsFor, COMPACTION_NOTICE, and operator compaction bounds keep "
+                        "rollouts inside the learner cap; positive integer (>= 1024) overrides explicitly; 'actor' or "
+                        "negative opts out to full --context-tokens. Standalone held_eval/serving stay at full context")
     t.add_argument('--seed', type=int, default=20261112)
     t.add_argument('--seed-base', type=int, default=30_000_000)
     t.add_argument('--lr', type=float, default=1e-4,
@@ -7838,6 +7964,12 @@ def build_parser():
                    help="don't train a reasoned decision's action reasoning (lower_rollout_turns.decision_reasoning_turns: "
                         'the sampled reasoning the episode\'s choice was made after, through its </think>, as an ordinary '
                         'sampled call at the episode\'s advantage; default since 2026-11-23); the choice still trains')
+    t.add_argument('--rl-decision-reasoning-samples', type=str, default='1',
+                   help="reasoning samples per readout: decision call during RL rollouts: '1' / 'auto' (default) draws "
+                        "1 sample on ordinary tasks (eliminating discarded non-action samples) while automatically "
+                        "preserving the runtime default (4) on confidence/probability-reading tasks (e.g. "
+                        "auth:confidence-floored-routing, escalate()); 'default' or -1 opts out to runtime default 4 "
+                        "everywhere; non-negative integer 0 or >= 2 sets an explicit override. held_eval stays at 4")
     t.add_argument('--decision-unit-cap', type=float, default=8.,
                    help='with --decision-weight call, a decision counts at most this many token units (decision_unit); 0: uncapped')
     t.add_argument('--call-fraction', type=float, default=1.,

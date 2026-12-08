@@ -269,3 +269,36 @@ test('an opening larger than the budget does not make every turn a compaction re
   assert.ok(compactTurns <= 1,
     'compaction is asked for at most once while it cannot remove anything');
 });
+
+test('shownCharsFor and COMPACTION_NOTICE scale down proportionally for 57k and 65k context budgets vs 131k', async () => {
+  const { shownCharsFor } = await import('../dist/native/cutoff.js');
+  assert.equal(shownCharsFor(131072), 57344);
+  assert.equal(shownCharsFor(65536), 28672);
+  assert.equal(shownCharsFor(57344), 25088);
+  assert.equal(shownCharsFor(49152), 21504);
+  assert.equal(shownCharsFor(65536), shownCharsFor(131072) / 2);
+
+  // At 57,344 tokens, COMPACTION_NOTICE triggers past 75% (~43k tokens), whereas at 131,072 tokens the exact same
+  // tool outputs never trigger compaction.
+  const runAt = async contextTokens => {
+    const { session } = open({ type: '() => number', instructions: 'Inspect three big tool outputs.' });
+    const requests = [];
+    let turn = 0;
+    const driver = request => {
+      requests.push(structuredClone(request));
+      turn++;
+      if (compacting(request))
+        return { calls: [['compact_history', { note: `Compacted at turn ${turn}.` }]], prompt_tokens: promptOf(request) };
+      if (turn <= 8)
+        return { calls: [['eval', { code: `console.log('a'.repeat(24000)); ${turn}` }]], prompt_tokens: promptOf(request) };
+      return { calls: [['return_result', { status: 'success', value: turn }]], prompt_tokens: promptOf(request) };
+    };
+    await new NativeToolAgent(driver, { contextTokens, maxTurns: 20 }).run(session);
+    return requests;
+  };
+  const tight = await runAt(57344);
+  const wide = await runAt(131072);
+  assert.ok(tight.some(compacting), '57k context triggers COMPACTION_NOTICE before reaching 57k tokens');
+  assert.ok(tight.every(req => promptOf(req) < 57344), 'every prompt under 57k budget stays below 57,344 tokens');
+  assert.equal(wide.some(compacting), false, '131k context leaves the same ~50k conversation uncompacted');
+});

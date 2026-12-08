@@ -55,6 +55,7 @@ async function main(argv: string[] = process.argv.slice(2), stop?: AbortSignal):
       'Options: --server URL | --provider PI_ID --start N --limit N|--all --workers N --context-tokens N\n' +
       '         --chat-completions-url URL --api-key-env NAME  explicit external HTTP transport\n' +
       '         --thinking-tokens N --reasoning-effort LEVEL --approach-guide --temperature T (default 0: greedy)\n' +
+      '         --decision-samples N  reasoning samples per readout: decision call (default DECISION_SAMPLES; 0 = instant)\n' +
       '         --execution-plans [--execution-plan-tokens N]  plan before each action and retain it as reasoning\n' +
       '         --action-max-tokens N  independent per-action output cap (planner cap remains separate)\n' +
       '         --request-retries N (default 1) repeats the same request; --transport-retries N (default 0) retries the whole case\n' +
@@ -127,6 +128,8 @@ async function main(argv: string[] = process.argv.slice(2), stop?: AbortSignal):
     throw new Error('--execution-plan-tokens requires --execution-plans');
   if (flags.has('--action-max-tokens') && integer(flags, '--action-max-tokens', 0) < 1)
     throw new Error('--action-max-tokens must be a positive integer');
+  if (flags.has('--decision-samples') && integer(flags, '--decision-samples', -1) < 0)
+    throw new Error('--decision-samples must be a non-negative integer');
   const promptRendering = flags.get('--prompt-rendering');
   if (promptRendering && promptRendering !== 'full' && promptRendering !== 'program-header')
     throw new Error('--prompt-rendering must be full or program-header');
@@ -142,6 +145,7 @@ async function main(argv: string[] = process.argv.slice(2), stop?: AbortSignal):
     ...(promptRendering ? { promptRendering: promptRendering as PromptRendering } : {}),
     ...(flags.has('--max-turns') ? { maxTurns: integer(flags, '--max-turns', 0) } : {}),
     ...(flags.has('--temperature') ? { temperature: Number(flags.get('--temperature')) } : {}),
+    ...(flags.has('--decision-samples') ? { decisionSamples: integer(flags, '--decision-samples', 0) } : {}),
     ...(flags.has('--model-concurrency') ? { modelConcurrency: integer(flags, '--model-concurrency', 2) } : {}),
     ...(flags.has('--max-model-requests') ? { maxModelRequests: integer(flags, '--max-model-requests', 128) } : {}),
     ...(flags.has('--provider-request-timeout-ms') ?

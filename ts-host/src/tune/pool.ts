@@ -106,7 +106,7 @@ function resultFiles(path: string): string[] {
 export function collectorTeacherId(provenance: Record<string, unknown>, reviewedActor?: Record<string, unknown>): string {
   const keys = ['model', 'provider', 'pi_options', 'transport', 'tool_schema', 'tool_surface_sha256', 'runtime', 'runtime_contract_version',
     'collector_version', 'execution_policy_version', 'system_prompt_sha256', 'prompt_rendering', 'execution_plans', 'temperature',
-    'context_tokens', 'action_max_tokens', 'chat_request_controls', 'provider_request_controls', 'neuralese_server', 'collection_role'];
+    'context_tokens', 'action_max_tokens', 'decision_samples', 'chat_request_controls', 'provider_request_controls', 'neuralese_server', 'collection_role'];
   const identity = { ...Object.fromEntries(keys.filter(key => key in provenance).map(key => [key, provenance[key]])),
     ...(reviewedActor ? { reviewed_dispatch_actor: reviewedActor } : {}) };
   return `collector:${String(provenance.provider ?? provenance.transport ?? 'unknown')}:${String(provenance.model)}:${sha(json(identity)).slice(0, 16)}`;

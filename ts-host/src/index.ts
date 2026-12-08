@@ -67,6 +67,7 @@ export { compileVirtualProjectProduct, instantiateVirtualProjectProduct, virtual
 export type { VirtualProject, VirtualProjectProduct, VirtualProjectProductOptions, CompiledProject } from './runtime/virtual-project.js';
 
 export * from './adaptation/index.js';
+export { loadProgramWeights, programWeightsPath, type LoadProgramWeightsOptions } from './adaptation/weights/program-weights.js';
 // A runtime configured like `natlang run`: profile, tuned release on its own checkpoint, managed servers, escalation.
 export { natlangRuntime, selectModel, bindTunedModel, configuredDecisionModel, type NatlangRuntimeConfiguration,
   type ConfiguredNatlangRuntime } from './configured-runtime.js';
