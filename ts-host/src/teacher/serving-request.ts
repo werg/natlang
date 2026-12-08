@@ -116,7 +116,7 @@ export function declaredResult(opening: string): { returns: Type; env: TypeEnv }
 
 /** The tool list this runtime offers a call of `surface` with declared result `result` (NativeToolAgent.tools). */
 export function servingTools(surface: CallSurface, result?: { returns: Type; env: TypeEnv }): Record<string, unknown>[] {
-  const session = { rememberOfferedTools() {}, codeEditable: () => surface.ownCode, runtime: { frame: { adHocDepth: surface.depthLimited ? 1e9 : 0 } },
+  const session = { rememberOfferedTools() {}, codeReadable: () => surface.ownCode, codeEditable: () => surface.ownCode, runtime: { frame: { adHocDepth: surface.depthLimited ? 1e9 : 0 } },
     env: result?.env ?? new TypeEnv(),
     lam: { type: result ? { kind: 'lambda', params: { kind: 'object', fields: [] }, returns: result.returns } : { kind: 'opaque' },
       codebase: surface.ownCode ? { f: {} } : {},
@@ -160,9 +160,13 @@ export function servingRequest(recorded: { messages: Message[]; tools?: unknown[
     const value = (recordedValue?.properties as Message | undefined)?.value as Message | undefined;
     if (!value || typeof value !== 'object') return unchanged('return type not derivable', { detail: String((error as Error).message).slice(0, 200) });
     offered = servingTools(surface);
-    const last = offered.at(-1)!.function as { parameters: { properties: Record<string, Message> } };
+    const last = offered.at(-1)!.function as { parameters: { properties: Record<string, Message>;
+      anyOf?: { properties?: Record<string, Message> }[] } };
     const { description: _description, ...typed } = value;
-    last.parameters.properties.value = { ...typed, description: last.parameters.properties.value!.description };
+    const updatedValue = { ...typed, description: last.parameters.properties.value!.description };
+    last.parameters.properties.value = updatedValue;
+    if (last.parameters.anyOf?.[0]?.properties && 'value' in last.parameters.anyOf[0].properties)
+      last.parameters.anyOf[0].properties.value = updatedValue;
     returnSchema = 'recorded';
   }
   const names = new Set(offered.map(tool => ((tool.function ?? tool) as Message).name));

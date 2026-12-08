@@ -849,6 +849,9 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
         ...(statement.type && portableAnnotation(statement.type, file) ?
           { annotation: portableAnnotation(statement.type, file) } : {}),
           start: span(statement.name).start, end: span(statement.name).end });
+    } else if (ts.isClassDeclaration(statement) && statement.name) {
+      bindings.push({ name: statement.name.text, kind: 'const', mutable: false, transient: true,
+        start: span(statement.name).start, end: span(statement.name).end });
     }
     const helper = helperFunction(statement);
     if (helper) helperCandidates.push({ statement, helper });
@@ -920,8 +923,11 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
       message: `Saved helper ${JSON.stringify(helper.name)} cannot persist because it refers to unavailable ${unknown.join(', ')}; declare those names in the call scope first.` });
   }
 
+  const priorConstLocals = new Set(
+    localOptions.filter(binding => !binding.mutable && !shadowedLocals.has(binding.name)).map(binding => binding.name),
+  );
   const constLocals = new Set([
-    ...localOptions.filter(binding => !binding.mutable && !shadowedLocals.has(binding.name)).map(binding => binding.name),
+    ...priorConstLocals,
     ...bindings.filter(binding => binding.kind === 'const').map(binding => binding.name),
   ]);
   const immutable = new Set([...inputNames, ...helperNames, ...opaqueNames, ...serviceNames,
@@ -970,6 +976,8 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
       if (ts.isIdentifier(root) && (deeplyReadonly.has(root.text) || (root === target && immutable.has(root.text))))
         add('invalid-binding', inputNames.includes(root.text) ?
           `${root.text} is a parameter and cannot be changed; declare a new variable for a changed value.` :
+          priorConstLocals.has(root.text) ?
+            `${JSON.stringify(root.text)} was declared with \`const\` and cannot be reassigned; redeclare it in this eval with \`const ${root.text} = ...\` or \`let ${root.text} = ...\`, or use a new variable name.` :
           constLocals.has(root.text) ?
             `${JSON.stringify(root.text)} was declared with \`const\` and cannot be reassigned; use \`let\` or a new variable name.` :
             `Binding ${JSON.stringify(root.text)} is immutable in eval.`, target);
@@ -1645,7 +1653,7 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
     const location = rel(statement);
     const expression = statement.expression ? lowerSpan(rel(statement.expression).start, rel(statement.expression).end) : 'null';
     const available = [
-      ...localOptions.map(binding => binding.name),
+      ...localOptions.filter(binding => !shadowedLocals.has(binding.name)).map(binding => binding.name),
       ...bindings.filter(binding => !binding.transient && binding.end + helperPrefix.length < location.start).map(binding => binding.name)];
     return { ...location, text: `return __natlang_finish((${expression}), { ${available.join(', ')} }, true);` };
   });

@@ -369,7 +369,7 @@ export function checkConstrainedSource(file: ts.SourceFile, options: PolicyOptio
   const report = (node: ts.Node, code: NatlangDiagnostic['code'], message: string) =>
     diagnostics.push({ ...spanOf(node, displayPath), code, message, severity: 'error' });
   const loopHint = ' Use `for (const item of array)` or `for (const [index, item] of array.entries())` (also `keys()` and `values()` of an array, Map or Set, and `string.matchAll(regex)`) for bounded collections, `for (const key in record)` for enumerable string keys, ' +
-    'a counter `for (let i = 0; i < n; i++)`, an array method, or `step.iterateOn(initial).until(done)` for open-ended iteration.';
+    'a counted `for (let i = 0; i < n; i++)` or stepped `for (let start = 0; start < total; start += 500)`, an array method, or `step.iterateOn(initial).until(done)` for open-ended iteration.';
   const visit = (node: ts.Node): void => {
     if (ts.isWhileStatement(node)) report(node, 'forbidden-loop', '`while` loops are not allowed here.' + loopHint);
     else if (ts.isDoStatement(node)) report(node, 'forbidden-loop', '`do ... while` loops are not allowed here.' + loopHint);

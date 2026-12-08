@@ -107,6 +107,17 @@ export function info(): { repo: string; branch: string; commits: number; oldest:
   const s = snapshot();
   return { repo: s.repo, branch: s.branch, commits: s.commits.length, oldest: s.commits[s.commits.length - 1]!.sha };
 }
+function compileSearchRegex(pattern: string, flags: unknown = ''): RegExp {
+  const f = typeof flags === 'string' ? flags : (flags && typeof (flags as { flags?: unknown }).flags === 'string' ? (flags as { flags: string }).flags : '');
+  try {
+    return new RegExp(pattern, f.replace(/g/g, ''));
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`Invalid regular expression ${JSON.stringify(pattern)}: ${error.message}. Escape literal regex metacharacters ((, [, ?, +, *) with \\\\.`);
+    }
+    throw error;
+  }
+}
 /**
  * Commits from rev (default HEAD) back to the oldest one held, newest first, like `git log --first-parent`. Filters: path (the commit added, modified or deleted that file, or a file under that directory), author
  * (case-insensitive substring of the author name or email), since/until (dates as YYYY-MM-DD or ISO times, both
@@ -119,7 +130,7 @@ export function log(options: { rev?: string; path?: string; author?: string; sin
   const dir = options.path ? options.path.replace(/^\.\//, '').replace(/\/+$/, '') : undefined;
   const lo = options.since ? (options.since.length === 10 ? options.since + 'T00:00:00Z' : new Date(options.since).toISOString().replace(/\.\d+Z$/, 'Z')) : undefined;
   const hi = options.until ? (options.until.length === 10 ? options.until + 'T23:59:59Z' : new Date(options.until).toISOString().replace(/\.\d+Z$/, 'Z')) : undefined;
-  const re = options.grep !== undefined ? new RegExp(options.grep, (options.flags ?? '').replace(/g/g, '')) : undefined;
+  const re = options.grep !== undefined ? compileSearchRegex(options.grep, options.flags) : undefined;
   const who = options.author?.toLowerCase();
   const out: Commit[] = [];
   for (const c of s.commits.slice(start)) {
@@ -164,9 +175,9 @@ export function cat(rev: string, path: string): string {
   return text;
 }
 /** Every line of the text files at rev (default HEAD) that matches a JavaScript regular expression (flags such as "i"), with its file and 1-based line number, like `git grep -n`. */
-export function grep(pattern: string, rev = 'HEAD', flags = ''): { path: string; line: number; text: string }[] {
+export function grep(pattern: string, rev = 'HEAD', flags: string | { flags?: string } = ''): { path: string; line: number; text: string }[] {
   const s = snapshot();
-  const re = new RegExp(pattern, flags.replace(/g/g, ''));
+  const re = compileSearchRegex(pattern, flags);
   const t = tree(index(rev));
   const out: { path: string; line: number; text: string }[] = [];
   for (const path of Object.keys(t).sort()) {

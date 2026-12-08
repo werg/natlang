@@ -161,9 +161,9 @@ export function checkNeuralese(checker: ts.TypeChecker, file: ts.SourceFile, rep
   const literals: NeuraleseLiteral[] = [];
   const soft = (node: ts.Node | undefined): boolean => !!node && ts.isExpression(node) && isNeuralese(checker, checker.getTypeAtLocation(node));
   const opaque = (node: ts.Node, what: string) => report(node, 'neuralese-opaque-access',
-    `A Neuralese value is opaque: ${what}. Read it with read(value) to get an ordinary value, or pass it to a function that takes it.`);
+    `A Neuralese value is opaque: ${what}. Read it with await read(value) to get an ordinary value, or pass it to a function that takes it.`);
   const condition = (node: ts.Node) => report(node, 'neuralese-condition',
-    'A Neuralese value cannot decide a branch. Read it with read(value), or ask a natural-language function about it.');
+    'A Neuralese value cannot decide a branch. Read it with await read(value), or ask a natural-language function about it.');
   const readout = (node: ts.Expression, kind?: NeuraleseReadout['kind'], conditional = false, argument?: number,
     conversion?: NeuraleseReadout['conversion']) => {
     options.readouts?.push({ ...span(node), ...(kind ? { kind } : {}), ...(argument === undefined ? {} : { argument }),

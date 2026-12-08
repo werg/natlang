@@ -164,10 +164,12 @@ test('eval returns console.log observations without changing the function result
   assert.equal(finished.kind, 'ok'); assert.equal(lam.return, 12); assert.doesNotMatch(finished.text, /average 4/);
 });
 
-test('an eval without a value shows undefined, not a bare null that reads as console output', async () => {
+test('an eval without a value omits noisy trailing undefined after console output, while keeping undefined when nothing was logged', async () => {
   const { session } = open({ type: '() => string', instructions: 'Return text.' });
   const logged = await session.applyAsync('eval', { code: 'console.log("alpha"); console.log(null);' });
-  assert.equal(logged.kind, 'ok'); assert.equal(logged.text.split('\n').slice(0, 4).join('\n'), 'console:\nalpha\nnull\nundefined');
+  assert.equal(logged.kind, 'ok'); assert.equal(logged.text, 'console:\nalpha\nnull');
+  const loggedWithValue = await session.applyAsync('eval', { code: 'console.log("alpha"); 42;' });
+  assert.equal(loggedWithValue.kind, 'ok'); assert.equal(loggedWithValue.text, 'console:\nalpha\n42');
   const declared = await session.applyAsync('eval', { code: 'const answer = 1;' });
   assert.match(declared.text, /^undefined\nStored local answer = 1\./);
   const nothing = await session.applyAsync('eval', { code: 'undefined;' });
@@ -296,7 +298,7 @@ test('scope eval persists locals, calls imports positionally, and treats result 
   const repairedMap = await session.applyAsync('eval', { code: 'const repaired = flags.map(flag => await as_num(flag)); repaired' });
   assert.notEqual(repairedMap.kind, 'ok');
   const names = new NativeToolAgent(() => ({ calls: [] })).tools(session).map(entry => entry.function.name);
-  assert.deepEqual(names, ['eval', 'read_page', 'read_code', 'compact_history', 'edit_code', 'diff_code',
+  assert.deepEqual(names, ['eval', 'read_page', 'compact_history', 'read_code', 'edit_code', 'diff_code',
     'return_result']);   // stable tools first (agent.ts orderedTools)
   const nullCase = open({ type: '() => null', instructions: 'Return null.' });
   assert.equal((await nullCase.session.applyAsync('eval', { code: 'return null' })).kind, 'ok');
@@ -470,7 +472,7 @@ test('in eval, return_result stages its value and blocked ends the call, after t
 test('long text logs and safely sized values retain their read_page route', async () => {
   const { session } = open({ type: '(text: string) => number', instructions: 'Inspect.', args: { text: 'x'.repeat(4500) } });
   const logged = await session.applyAsync('eval', { code: 'console.log("a".repeat(1400) + "b".repeat(2000) + "c".repeat(1100))' });
-  assert.match(logged.text, /^console:\na{1400}b{100}\n<<cut off: 2500 of 4500 characters not shown; only this display is shortened, transcript\.entry\(0\)\.output holds the complete value; read_page\("amber", 2\) shows the next part>>\nc{500}\n/);
+  assert.match(logged.text, /^console:\na{1400}b{100}\n<<cut off: 2500 of 4500 characters not shown; only this display is shortened, transcript\.entry\(0\)\.output holds the complete value; read_page\("amber", 2\) shows the next part>>\nc{500}$/);
   assert.match(session.transcript[0].output, /a{1400}b{2000}c{1100}/, 'the transcript entry holds all of it');
   const second = session.apply('read_page', { id: 'amber', page: 2 });
   assert.equal(second.kind, 'ok');

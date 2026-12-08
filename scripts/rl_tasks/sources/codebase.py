@@ -119,9 +119,20 @@ export function read(path: string): string {
   if (text === undefined) throw new Error(`no file ${path}; files() lists the paths`);
   return text;
 }
+function compileSearchRegex(pattern: string, flags: unknown = ''): RegExp {
+  const f = typeof flags === 'string' ? flags : (flags && typeof (flags as { flags?: unknown }).flags === 'string' ? (flags as { flags: string }).flags : '');
+  try {
+    return new RegExp(pattern, f.replace(/g/g, ''));
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`Invalid regular expression ${JSON.stringify(pattern)}: ${error.message}. Escape literal regex metacharacters ((, [, ?, +, *) with \\\\.`);
+    }
+    throw error;
+  }
+}
 /** Every line matching a regular expression (JavaScript syntax; flags such as "i"), with its file and 1-based line. */
-export function search(pattern: string, flags = ''): { path: string; line: number; text: string }[] {
-  const re = new RegExp(pattern, flags.replace(/g/g, ''));
+export function search(pattern: string, flags: string | { flags?: string } = ''): { path: string; line: number; text: string }[] {
+  const re = compileSearchRegex(pattern, flags);
   const out: { path: string; line: number; text: string }[] = [];
   const all = snapshot();
   for (const path of Object.keys(all).sort()) {

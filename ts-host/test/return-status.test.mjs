@@ -31,12 +31,14 @@ test('return_result accepts a complete later record-union arm and rejects a genu
   assert.deepEqual(value, complete);
 });
 
-test('a value sent as blocked gets stop-shape repair without unconditional success advice', async () => {
+test('a value sent as blocked or failed gets a one-sentence stop-shape repair without success advice', async () => {
   const { results, value } = await script([
     ['return_result', { status: 'blocked', value: 'hello' }],
+    ['return_result', { status: 'failed', value: 'oops' }],
     ['return_result', { status: 'success', value: 'hello' }]]);
-  assert.match(results[0], /keep status "blocked", omit value/);
-  assert.match(results[0], /success" only if the task is actually complete/);
+  assert.match(results[0], /When status is "blocked", omit value and pass reason: "one sentence explaining what is missing"\./);
+  assert.doesNotMatch(results[0], /status "success"/);
+  assert.match(results[1], /When status is "failed", omit value and pass reason: "one sentence explaining why the task cannot be completed"\./);
   assert.equal(value, 'hello');
 });
 
@@ -135,4 +137,64 @@ test('structured-result text that does not check names the fix in one sentence, 
 test('a string result is still text, even when it reads as a literal', async () => {
   const { value } = await script([['return_result', { status: 'success', value: '{ facts: [1] }' }]], 'string');
   assert.equal(value, '{ facts: [1] }');
+});
+
+test('return_result tool schema conditionally forbids value on blocked/failed and requires non-empty reason', async () => {
+  const { NativeToolAgent } = await import('../dist/native/agent.js');
+  const { parseNativeXmlCalls } = await import('../dist/model/native-xml-calls.js');
+  const { session: open } = await import('./support/natlang.mjs');
+  const { session } = open({ type: '() => string', instructions: 'Answer.' });
+  const tools = new NativeToolAgent(() => ({ calls: [] })).tools(session);
+  const ret = tools.find(t => t.function.name === 'return_result');
+  assert.ok(Array.isArray(ret.function.parameters.anyOf), 'return_result schema carries conditional anyOf');
+  const xml = (args) => `<tool_call>\n<function=return_result>\n${Object.entries(args).map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>\n`).join('')}</function>\n</tool_call>`;
+  // Valid shapes: success with value, success omitting value (staged), blocked/failed with non-empty reason.
+  assert.deepEqual(parseNativeXmlCalls(xml({ status: 'success', value: 'ok' }), tools), [['return_result', { status: 'success', value: 'ok' }]]);
+  assert.deepEqual(parseNativeXmlCalls(xml({ status: 'success' }), tools), [['return_result', { status: 'success' }]]);
+  assert.deepEqual(parseNativeXmlCalls(xml({ status: 'blocked', reason: 'Missing file.' }), tools), [['return_result', { status: 'blocked', reason: 'Missing file.' }]]);
+  assert.deepEqual(parseNativeXmlCalls(xml({ status: 'failed', reason: 'Unreachable host.' }), tools), [['return_result', { status: 'failed', reason: 'Unreachable host.' }]]);
+  // Invalid shapes: blocked/failed with value, blocked/failed without reason, blocked/failed with empty reason.
+  assert.throws(() => parseNativeXmlCalls(xml({ status: 'blocked', value: 'ok' }), tools), /violate declared schema/);
+  assert.throws(() => parseNativeXmlCalls(xml({ status: 'blocked', value: 'ok', reason: 'Missing file.' }), tools), /violate declared schema/);
+  assert.throws(() => parseNativeXmlCalls(xml({ status: 'failed', value: 'ok' }), tools), /violate declared schema/);
+  assert.throws(() => parseNativeXmlCalls(xml({ status: 'blocked' }), tools), /violate declared schema/);
+  assert.throws(() => parseNativeXmlCalls(xml({ status: 'blocked', reason: '' }), tools), /violate declared schema/);
+});
+
+test('read_code is omitted when codebase, types and skills are empty; offered when any exists; handles types and file paths', async () => {
+  const { NativeToolAgent } = await import('../dist/native/agent.js');
+  const { Folder } = await import('../dist/index.js');
+  const { session: open, ts } = await import('./support/natlang.mjs');
+  const agent = new NativeToolAgent(() => ({ calls: [] }));
+  const plain = open({ type: '() => string', instructions: 'Answer.' });
+  assert.equal(agent.tools(plain.session).some(t => t.function.name === 'read_code'), false);
+
+  const withTypes = open({ type: '() => string', instructions: 'Answer.', types: { Money: '{ amount: number; currency: string }' } });
+  assert.equal(agent.tools(withTypes.session).some(t => t.function.name === 'read_code'), true);
+  const shownTypes = withTypes.session.apply('read_code', { name: 'types' });
+  assert.equal(shownTypes.kind, 'ok');
+  assert.match(shownTypes.text, /type Money = \{ amount: number; currency: string \};/);
+  const shownTypesTs = withTypes.session.apply('read_code', { name: 'types.ts' });
+  assert.equal(shownTypesTs.kind, 'ok');
+  assert.match(shownTypesTs.text, /type Money = /);
+
+  const withRepo = open({ type: '() => string', instructions: 'Answer.', codebase: { helper: ts('helper', 'export default function helper(): number { return 1; }') } }, {
+    services: { repo: { read: () => 'x', files: () => [] } },
+  });
+  assert.equal(agent.tools(withRepo.session).some(t => t.function.name === 'read_code'), true);
+  const pathErr = withRepo.session.apply('read_code', { name: 'src/app.py' });
+  assert.equal(pathErr.kind, 'rejected');
+  assert.match(pathErr.text, /Use repo\.read\("src\/app\.py"\) in eval to read data or repository files\./);
+
+  const folder = Folder.fromFiles({ 'data.json': '{"a":1}' });
+  const withFolder = open({ type: '() => string', subtype: 'directory-reducer', instructions: 'Answer.',
+    codebase: { helper: ts('helper', 'export default function helper(): number { return 1; }') } });
+  withFolder.lam.projectTransaction = await folder.beginTransaction();
+  try {
+    const folderPathErr = withFolder.session.apply('read_code', { name: 'data.json' });
+    assert.equal(folderPathErr.kind, 'rejected');
+    assert.match(folderPathErr.text, /Use await folder\.file\("data\.json"\)\.readText\(\) in eval to read data or repository files\./);
+  } finally {
+    withFolder.lam.projectTransaction.abort();
+  }
 });
