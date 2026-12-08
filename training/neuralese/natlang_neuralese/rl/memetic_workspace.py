@@ -559,6 +559,8 @@ def collection_evaluator(spec):
     from . import task_rollouts
     settings, endpoint = spec['eval'], spec['endpoint']
     runtime = spec.get('runtime') or str(REPO / 'ts-host')
+    worker_cap = int(settings.get('workers') or 0)
+    worker_sem = threading.Semaphore(worker_cap) if worker_cap > 0 else None
 
     def run_entry(entry, directory):
         workers = directory / 'workers'
@@ -570,8 +572,13 @@ def collection_evaluator(spec):
                    '--model-id', 'natlang-rl', '--model-concurrency', '1', '--neuralese-server']
         if spec.get('sampling_config'):
             command += ['--chat-request-config', spec['sampling_config']]
-        with (workers / f"{entry['key']}.log").open('a') as log:
-            subprocess.run(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
+        if worker_sem is not None:
+            with worker_sem:
+                with (workers / f"{entry['key']}.log").open('a') as log:
+                    subprocess.run(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
+        else:
+            with (workers / f"{entry['key']}.log").open('a') as log:
+                subprocess.run(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
 
     def evaluate(cases, guidance, *, name, samples=None, states=None):
         out = Path(spec['out']) / 'evals' / name
@@ -729,8 +736,15 @@ def prepare(spec, evaluate):
         attempts = [{'digest': attempt_digest(result, attempt_id=f'a{i + 1}', world=world), 'steps': attempt_steps(result)}
                     for i, (world, result) in enumerate(support['results'])]
         resolved = support['scored'] / max(1, support['rollouts'])
-        # a support collection in which no run reached a verdict measures nothing: no evidence, no episode
-        admitted = support['success'] is not None and not all_passed(support)
+        max_baseline = spec.get('max_baseline')
+        baseline_saturated = (
+            max_baseline is not None
+            and support['success'] is not None
+            and float(support['success']) >= float(max_baseline)
+        )
+        # a support collection in which no run reached a verdict measures nothing: no evidence, no episode;
+        # a support collection whose unguided baseline already meets/exceeds max_baseline (default 0.90) is saturated
+        admitted = support['success'] is not None and not all_passed(support) and not baseline_saturated
         prepared = {'schema': 'natlang.memetic-prepared/1', 'support_success': support['success'],
                     'resolved_fraction': round(resolved, 3), 'attempts': attempts, 'admitted': admitted}
         write_json_durable(path, prepared)
@@ -791,15 +805,23 @@ def nested_case_seconds(episode_seconds, evaluations):
     return max(60, int(episode_seconds) // (int(evaluations) + 3))
 
 
-def bind_layout(spec, *, episode_seconds, layout='staged'):
+def bind_layout(spec, *, episode_seconds, layout='staged', max_nested_workers=0):
     """The group's spec under ``layout`` (module docstring): staged derives the nested wall clock from the episode's
-    and starts every run of an evaluation at once; inline keeps the built settings."""
+    and caps concurrent nested runs to ``max_nested_workers`` (0: every run at once); inline keeps the built settings
+    (still capping ``workers`` when ``max_nested_workers > 0``)."""
     if layout not in LAYOUTS:
         raise ValueError(f'memetic layout is one of {LAYOUTS}')
+    cap = int(max_nested_workers or 0)
+    if cap < 0:
+        raise ValueError(f'max_nested_workers must be >= 0, got {max_nested_workers!r}')
     spec = {**spec, 'layout': layout}
     if layout == 'staged':
-        spec['eval'] = {**spec['eval'], 'workers': 0,
+        spec['eval'] = {**spec['eval'], 'workers': cap,
                         'case_seconds': nested_case_seconds(episode_seconds, spec['budget']['evaluations'])}
+    elif cap > 0:
+        existing = int(spec['eval'].get('workers') or 0)
+        if existing > cap:
+            spec['eval'] = {**spec['eval'], 'workers': cap}
     return spec
 
 

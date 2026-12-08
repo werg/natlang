@@ -321,6 +321,11 @@ class Fact:
 RETURN_WITHHELD = 'return_result with the result the steps above computed'
 
 
+def _has_actionable_steps(actions):
+    """Whether ``actions`` contains at least one non-``return_result`` procedure step."""
+    return any(isinstance(action, list) and len(action) == 2 and action[0] != 'return_result' for action in actions)
+
+
 def _action_text(actions, withhold=False):
     """Numbered reference actions. ``withhold``: a ``return_result`` shows no value (the steps that compute it stay), so
     a guide built from the procedure says where the result comes from, never what it is."""
@@ -456,7 +461,9 @@ def case_facts(case, *, custody, teacher_trajectories=(), attempt_feedback=(), a
     else:
         raise ValueError('reference failures must be a nonnegative count or a list of attempts')
     if reference.get('root'):
-        add('reference_solution', 'A verified reference solution:\n' + _action_text(reference['root'], withhold))
+        text = _action_text(reference['root'], withhold)
+        if not withhold or _has_actionable_steps(reference['root']):
+            add('reference_solution', 'A verified reference solution:\n' + text)
     for child in reference.get('children') or []:
         add('child_value', _child_text(child), match=_child_match(child))
     if curriculum.get('minimum_sequence'):
@@ -468,7 +475,9 @@ def case_facts(case, *, custody, teacher_trajectories=(), attempt_feedback=(), a
         if (trajectory.get('case_id') != case['id'] or trajectory.get('split') != 'train'
                 or trajectory.get('verified') is not True or not trajectory.get('actor')):
             raise CustodyError('teacher trajectories must be verified training trajectories of this exact world')
-        add('teacher_trajectory', 'A verified successful trajectory:\n' + _action_text(trajectory['actions'], withhold))
+        text = _action_text(trajectory['actions'], withhold)
+        if not withhold or _has_actionable_steps(trajectory['actions']):
+            add('teacher_trajectory', 'A verified successful trajectory:\n' + text)
     for item in attempt_feedback:
         if item.get('case_id') != case['id'] or type(item.get('attempt')) is not int:
             raise CustodyError('attempt feedback must come from this world\'s own earlier attempts')

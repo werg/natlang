@@ -595,6 +595,7 @@ class Collector:
         self.stop = threading.Event()
         self.paused = threading.Event()             # set during a held measurement on the training actor
         self.active_slots = args.slots
+        self.learner_active = False                 # True while the DGX learner computes the next policy version
         self.running = 0                            # episodes in flight (their node work and KV stay live)
         # slot -> start time of the episode or memetic preparation it runs (``oldest_running_start``: the EI actor's
         # native-state GC, expert_iteration.collect_actor_blocks)
@@ -653,10 +654,12 @@ class Collector:
         if memetic:
             row = self._bind_memetic(row, directory)
         (directory / 'cases.jsonl').write_text(json.dumps(row) + '\n')
+        case_requests = (a.memetic_model_requests if memetic
+                         else task_rollouts.case_model_request_budget(row, a.max_model_requests))
         task_rollouts.prepare(SimpleNamespace(
             cases=directory / 'cases.jsonl', out=directory, rows=1, offset=0,
             group=a.memetic_group if memetic else a.group, temperature=1.,
-            case_seconds=a.case_seconds, max_model_requests=a.memetic_model_requests if memetic else a.max_model_requests,
+            case_seconds=a.case_seconds, max_model_requests=case_requests,
             max_turns=a.max_turns,
             seed_base=a.seed_base + 100 * group, root_mode='student', match_seeds_from=None,
             policy_checkpoint_sha256=self.policy_sha))
@@ -846,12 +849,23 @@ class Collector:
         from natlang_neuralese.rl.memetic_workspace import bind_layout
         world = row['semantics']['world']
         spec = json.loads(Path(world['task']).read_text())
+        max_baseline = check_memetic_max_baseline(
+            getattr(self.args, 'memetic_max_baseline', MEMETIC_MAX_BASELINE_DEFAULT)
+        )
+        max_nested_workers = check_memetic_max_nested_workers(
+            getattr(self.args, 'memetic_max_nested_workers', MEMETIC_MAX_NESTED_WORKERS_DEFAULT)
+        )
         spec.update(out=str(directory / 'memetic'), endpoint=self.args.actor, runtime=str(self.runtime),
-                    sampling_config=str(self.work / 'sampling-config.json'))
+                    sampling_config=str(self.work / 'sampling-config.json'),
+                    max_baseline=max_baseline)
         if spec.get('budget') and spec.get('eval'):
             # the supervisor's clock: the queue entry's (task_rollouts.build_queue: the larger of the run's and the row's)
             seconds = max(int(getattr(self.args, 'case_seconds', 0) or 0), int(world.get('case_seconds') or 0))
-            spec = bind_layout(spec, episode_seconds=seconds, layout=getattr(self.args, 'memetic_layout', 'staged'))
+            spec = bind_layout(
+                spec, episode_seconds=seconds,
+                layout=getattr(self.args, 'memetic_layout', 'staged'),
+                max_nested_workers=max_nested_workers,
+            )
         path = directory / 'memetic-spec.json'
         path.write_text(json.dumps(spec, ensure_ascii=False, sort_keys=True) + '\n')
         row = copy.deepcopy(row)
@@ -1034,13 +1048,48 @@ class Collector:
         expanded = [url for url, count in endpoints for _ in range(max(1, int(count)))]
         return expanded[index % len(expanded)]
 
+    def _is_primary_slot(self, index=0):
+        """Whether slot ``index`` runs on the primary actor (which shares the learner GPU and hosts memetic nested
+        runs), as opposed to an independent ``--extra-actor`` (e.g. Pop)."""
+        slot_url = self.endpoint_for_slot(index)
+        if slot_url is None:
+            return False
+        primary = str(getattr(self.args, 'actor', '') or '').rstrip('/')
+        return (not primary) or (str(slot_url).rstrip('/') == primary)
+
+    def _slot_throttled(self, index=0):
+        """Scope ``learner_phase_slots`` (``self.active_slots``) and ``_nested_slots()`` strictly to primary-actor
+        slots, NEVER freezing independent ``--extra-actor`` slots during the DGX learner phase or memetic runs."""
+        slot_url = self.endpoint_for_slot(index)
+        if slot_url is None:
+            return True
+        if not self._is_primary_slot(index):
+            return False
+        endpoints = getattr(self, 'actor_endpoints', None)
+        primary = str(getattr(self.args, 'actor', '') or '').rstrip('/')
+        if endpoints and primary:
+            expanded = [url for url, count in endpoints for _ in range(max(1, int(count)))]
+            primary_indices = [i for i, url in enumerate(expanded) if str(url).rstrip('/') == primary]
+            pos = index % len(expanded)
+            primary_rank = primary_indices.index(pos) if pos in primary_indices else index
+            primary_slots = len(primary_indices) if primary_indices else self.active_slots
+            primary_cap = min(primary_slots, self.active_slots)
+        else:
+            primary_rank = index
+            primary_cap = self.active_slots
+        nested = self._nested_slots() if getattr(self, 'memetic_rows', None) else 0
+        return primary_rank >= primary_cap - nested
+
     def served_version(self, url):
         """The policy version ``url`` serves now: the primary actor's is ``version``, an extra actor's its own."""
         return self.actor_versions.get(url, self.version) if url != self.args.actor else self.version
 
     def actor_lagging(self, url):
-        """An extra actor more than --max-staleness versions behind (its publication failed): start nothing there."""
-        return self.version - self.served_version(url) > getattr(self.args, 'max_staleness', 2)
+        """An extra actor too far behind ``--max-staleness`` (accounting for an in-progress learner step that will
+        advance ``self.version`` by 1): start nothing there so remote actors never produce stale-dropped groups."""
+        max_stale = getattr(self.args, 'max_staleness', 2)
+        target_version = self.version + (1 if getattr(self, 'learner_active', False) else 0)
+        return target_version - self.served_version(url) > max_stale
 
     def episode_valid(self, actor_url, info):
         """Whether a finished episode on ``actor_url`` is a verdict on its task. An actor this run serves and rebinds
@@ -1057,12 +1106,17 @@ class Collector:
     def slot(self, index=0):
         sampling = self.work / 'sampling-config.json'
         while not self.stop.is_set():
-            # fewer slots while the learner computes (they share the GPU) and while memetic nested runs use the actor
-            if index >= self.active_slots - (self._nested_slots() if getattr(self, 'memetic_rows', None) else 0):
+            # fewer primary-actor slots while the learner computes (they share the GPU) and while memetic nested runs
+            # use the primary actor; independent --extra-actor slots stay unthrottled (within --max-staleness)
+            if self._slot_throttled(index):
                 time.sleep(2)
                 continue
-            if self.endpoint_for_slot(index) is None:   # this slot's actor is down: idle until it serves again
+            actor_url = self.endpoint_for_slot(index)
+            if actor_url is None:   # this slot's actor is down: idle until it serves again
                 time.sleep(2)
+                continue
+            if self.actor_lagging(actor_url):
+                time.sleep(5)
                 continue
             item = self._take()
             if item is None:
@@ -1072,6 +1126,11 @@ class Collector:
             info = self.groups[group]
             starts = self.__dict__.setdefault('slot_starts', {})     # (tests build collectors without __init__)
             if entry.get(MEMETIC_PREPARE):
+                if not self._is_primary_slot(index):
+                    with self.lock:
+                        self.pending.append((group, entry))
+                    time.sleep(2)
+                    continue
                 with self.lock:
                     starts[index] = time.time()
                 try:
@@ -1222,14 +1281,26 @@ class Collector:
             self._drop_memetic(group, 'preparation failed', returncode=process.returncode)
 
     def _memetic_prepared(self, group, info, path):
-        """Read a written preparation: start the supervisors of an admitted group, drop one that is not. True once
-        decided."""
+        """Read a written preparation: start the supervisors of an admitted group, drop one that is not (or whose
+        unguided baseline already meets/exceeds ``--memetic-max-baseline``, default 0.90). True once decided."""
         try:
             prepared = json.loads(path.read_text())
         except (OSError, ValueError):
             return False   # still being written
         if not prepared.get('admitted'):
             self._drop_memetic(group, 'not admitted', support_success=prepared.get('support_success'),
+                               resolved_fraction=prepared.get('resolved_fraction'))
+            return True
+        max_baseline = check_memetic_max_baseline(
+            getattr(self.args, 'memetic_max_baseline', MEMETIC_MAX_BASELINE_DEFAULT)
+        )
+        baseline = prepared.get('without')
+        if baseline is None:
+            baseline = prepared.get('support_success')
+        if baseline is not None and float(baseline) >= max_baseline:
+            self._drop_memetic(group, 'baseline saturated', without=float(baseline),
+                               max_baseline=max_baseline,
+                               support_success=prepared.get('support_success'),
                                resolved_fraction=prepared.get('resolved_fraction'))
             return True
         with self.lock:
@@ -1810,6 +1881,7 @@ def load_group(collector, group, stats):
     from natlang_neuralese.rl.rollout_math import budget_stopped_rollout, truncated_rollout
     info = collector.groups[group]
     episodes = []
+    leaked_teachers = 0
     for row in read_rows(info['dir'] / 'rollouts.jsonl'):
         role = row.get('jolt_role', 'student')
         if role == 'teacher':   # JOLT+: the guided run's actions under the unguided prompt (rl/jolt.py student_episode)
@@ -1818,6 +1890,9 @@ def load_group(collector, group, stats):
                 # its replies quote or name the guidance, or the guidance carried the answer: in student form they would
                 # train text the call never saw; it trains nowhere (episode term, SD replay, reasoning RL)
                 stats['teacher_guidance_leak'] += 1
+                stats['teacher_leaked'] += 1
+                stats['teacher_episodes'] += 1
+                leaked_teachers += 1
                 for reason in leak:
                     stats['teacher_guidance_leak_' + reason] += 1
                 continue
@@ -1852,7 +1927,13 @@ def load_group(collector, group, stats):
         outcome = row.get('outcome')
         reward_mode = getattr(getattr(collector, 'args', None), 'reward', 'bounded-graded')
         memetic = reward.get('memetic') or {}
-        episodes.append({'reward': episode_training_reward(quality, graded, mode=reward_mode, outcome=outcome),
+        # Memetic groups compare raw query quality directly against their unguided/default ``anchor``:
+        # never apply ``bounded-graded`` failure compression (which capped quality < 1.0 to <= 0.49 and
+        # crushed winning rollouts below ``anchor`` into negative advantage!).
+        is_memetic = 'anchor' in memetic or bool(memetic) or outcome == 'memetic_scored'
+        effective_mode = 'graded' if (is_memetic and reward_mode == 'bounded-graded') else reward_mode
+        ep_reward = episode_training_reward(quality, graded, mode=effective_mode, outcome=outcome)
+        episodes.append({'reward': ep_reward,
                          **({'anchor': float(memetic['anchor'])} if 'anchor' in memetic else {}),
                          **({'memetic': memetic} if memetic else {}),
                          'quality': quality, 'sampled_tokens': sampled,
@@ -1867,6 +1948,8 @@ def load_group(collector, group, stats):
     budget_penalty = getattr(getattr(collector, 'args', None), 'budget_exhaustion_penalty', None)
     budget_penalty = 0.10 if budget_penalty is None else float(budget_penalty)
     apply_budget_exhaustion_penalty(episodes, budget_penalty, stats=stats)
+    if leaked_teachers > 0 and not any(e.get('role') == 'teacher' for e in episodes):
+        stats['teacher_groups'] += 1
     return info['task_id'], episodes, info['versions']
 
 
@@ -2511,20 +2594,46 @@ class WeightSync:
 
     def _publish_extra(self, target, timing):
         """Publish the version the primary actor now serves to every ``--extra-actor``: one on this machine reloads the
-        slot directory itself (``_bind``), a remote one gets the export copied to its host and rebinds there
-        (``pop_rl_actor.rebind_actor``: update_weights_from_disk, rebind-policy, attest_all_routes). An actor that fails
-        keeps its last version (``on_actor`` is told nothing new) and the run goes on."""
+        slot directory itself (``_bind``), a remote one gets ~128 MB FP32 LoRA factors shipped and merged locally via
+        ``pop_rl_actor.rebind_actor(..., factors_dir=...)`` when factors are available (falling back cleanly to syncing
+        the full ``export_dir`` when factors are absent or remote merge fails). An actor that fails keeps its last
+        version (``on_actor`` is told nothing new) and the run goes on."""
         report = {}
+        raw_factors = target.get('factors_dir')
+        factors_dir = (
+            str(raw_factors)
+            if raw_factors and (Path(raw_factors) / 'policy_manifest.json').is_file()
+            else None
+        )
         for actor in self.extra_actors:
             t, entry = time.time(), {}
             try:
                 if actor.get('host'):
                     import pop_rl_actor
-                    rebind = pop_rl_actor.rebind_actor(
-                        front_url=actor['front'], sglang_url=actor['sglang'], policy_id=target['policy_id'],
-                        version=target['version'], weights_sha256=target['weights_sha256'],
-                        tensor_identity=target['tensor_identity'], export_dir=str(target['dir']), host=actor['host'],
-                        host_profile=extra_actor_host_profile(actor))
+                    profile = extra_actor_host_profile(actor)
+                    if factors_dir is not None:
+                        try:
+                            rebind = pop_rl_actor.rebind_actor(
+                                front_url=actor['front'], sglang_url=actor['sglang'], policy_id=target['policy_id'],
+                                version=target['version'], weights_sha256=target['weights_sha256'],
+                                tensor_identity=target['tensor_identity'], export_dir=str(target['dir']),
+                                factors_dir=factors_dir, host=actor['host'], host_profile=profile)
+                            entry['transport'] = 'factors'
+                        except Exception as factor_error:
+                            entry['factors_fallback'] = repr(factor_error)[:240]
+                            rebind = pop_rl_actor.rebind_actor(
+                                front_url=actor['front'], sglang_url=actor['sglang'], policy_id=target['policy_id'],
+                                version=target['version'], weights_sha256=target['weights_sha256'],
+                                tensor_identity=target['tensor_identity'], export_dir=str(target['dir']),
+                                host=actor['host'], host_profile=profile)
+                            entry['transport'] = 'export_dir_fallback'
+                    else:
+                        rebind = pop_rl_actor.rebind_actor(
+                            front_url=actor['front'], sglang_url=actor['sglang'], policy_id=target['policy_id'],
+                            version=target['version'], weights_sha256=target['weights_sha256'],
+                            tensor_identity=target['tensor_identity'], export_dir=str(target['dir']),
+                            host=actor['host'], host_profile=profile)
+                        entry['transport'] = 'export_dir'
                     entry['export_dir'] = rebind.get('export_dir')
                 else:
                     self._bind(target, entry, sglang_url=actor['sglang'], front_url=actor['front'])
@@ -2576,9 +2685,10 @@ class WeightSync:
         self.pending = {'kind': 'start', 'policy_id': policy}
         self.publish(version, on_done)
 
-    def publish(self, version, on_done, also=None, policy=None):
+    def publish(self, version, on_done, also=None, policy=None, factors_dir=None):
         """Publish the pending snapshot (or staged checkpoint) as ``version`` in a background thread; ``on_done(version,
-        ok)``. ``also()`` writes the native checkpoint from the same bytes before the actor is updated."""
+        ok)``. ``also()`` writes the native checkpoint from the same bytes before the actor is updated.
+        ``factors_dir`` (optional): FP32 LoRA factor export directory shipped to remote ``--extra-actor`` hosts."""
         pending = self.pending or {'kind': 'none'}
 
         def run():
@@ -2621,7 +2731,8 @@ class WeightSync:
                 timing['merge_s'] = round(time.time() - t, 2)
                 t = time.time()
                 target = {'dir': str(slot['dir']), 'slot': self.staging, 'version': version, 'policy_id': policy_id,
-                          **self._identity(slot)}
+                          **self._identity(slot),
+                          **({'factors_dir': str(factors_dir)} if factors_dir is not None else {})}
                 timing['digest_s'] = round(time.time() - t, 2)
             self.publishing = target
             if also is not None:
@@ -4135,7 +4246,7 @@ class ReplayCorpus:
         return out
 
 
-TEACHER_FIELDS = ('groups', 'episodes', 'successes', 'episodes_trained', 'calls_student_form',
+TEACHER_FIELDS = ('groups', 'episodes', 'leaked', 'successes', 'episodes_trained', 'calls_student_form',
                   'privileged_tokens_removed', 'policy_calls_removed')
 SD_FIELDS = ('added', 'episodes', 'tokens', 'buffer', 'skip_imports', 'own_episodes', 'own_tokens', 'search_added',
              'search_episodes', 'search_tokens', 'rewrite_added', 'rewrite_episodes', 'rewrite_tokens', 'teacher_episodes',
@@ -4326,25 +4437,45 @@ def episode_unit_counts(episodes, decision_weight, decision_cap=8.):
             for key, (tokens, calls, decisions) in episodes.items()}
 
 
-def loss_scales(episodes, norm, decision_weight, decision_cap=8., *, floor_keys=(), unit_floor=None):
+def loss_scales(episodes, norm, decision_weight, decision_cap=8., *, floor_keys=(), unit_floor=None,
+                replay_corpus_of=None, corpus_unit_floor=64.):
     """Per-episode loss scale factors: ``episodes`` {key: (trained tokens, trained calls, trained decisions)} ->
     {key: (factor of each token term, factor of each decision term)}. An episode's units are its tokens plus its
     decisions times ``decision_unit``. ``episode``: every episode with units weighs 1 / episodes and its terms share
     that weight by units (A_i times the mean over its units, averaged over episodes; a chain's factor is
     1 / (episode units * episodes), so accumulating chain by chain is exact). ``token``: one factor 1 / all units.
 
-    For ratio-free auxiliary episodes whose think blocks were masked to zero-weight context (``sd_teacher``, ``replay``:
-    passed in ``floor_keys``), dividing by only their action-token count (~400-800) amplifies per-action-token weight
-    5x-30x over full student episodes (~10k tokens). Flooring their denominator to ``unit_floor`` (default: mean units
-    of the step's trained non-floor episodes) keeps ``--sd-teacher-weight`` at its intended scale per action token."""
+    For think-masked ``sd_teacher`` episodes (passed in ``floor_keys``), flooring their denominator to ``unit_floor``
+    (default: mean units of the step's trained non-floor, non-replay episodes) prevents 5x-30x per-action-token
+    amplification over student episodes.
+
+    For ``replay`` corpus units (passed in ``replay_corpus_of`` mapping ``episode_key -> corpus_name``), each corpus
+    normalizes independently against its own mean unit length (floored at ``corpus_unit_floor``, default 64 tokens, so
+    tiny degenerate corpora never explode) rather than the ~15k student ``unit_floor``. That gives every replay corpus
+    clean step PG weight matching its configured ``weight`` and ``units`` instead of crushing 300-token corpora
+    (``operators``, ``fixup``) by 20x-47x relative to 25k-token corpora."""
     units = episode_unit_counts(episodes, decision_weight, decision_cap)
     trained = sum(1 for total, _ in units.values() if total > 0)
     total_units = sum(total for total, _ in units.values())
-    floor_set = set(floor_keys) if floor_keys else ()
-    if norm == 'episode' and floor_set:
-        if unit_floor is None:
-            base = [total for k, (total, _) in units.items() if total > 0 and k not in floor_set]
-            unit_floor = (sum(base) / len(base)) if base else 0.
+    floor_set = set(floor_keys) if floor_keys else set()
+    replay_map = dict(replay_corpus_of) if replay_corpus_of else {}
+    replay_set = {k for k in replay_map if k in units and units[k][0] > 0}
+    corpus_denoms = {}
+    if norm == 'episode':
+        if floor_set:
+            if unit_floor is None:
+                base = [total for k, (total, _) in units.items()
+                        if total > 0 and k not in floor_set and k not in replay_set]
+                unit_floor = (sum(base) / len(base)) if base else 0.
+        else:
+            unit_floor = 0.
+        if replay_set:
+            by_corpus = collections.defaultdict(list)
+            for k in replay_set:
+                by_corpus[replay_map[k]].append(units[k][0])
+            min_floor = float(corpus_unit_floor or 0.)
+            for cname, totals in by_corpus.items():
+                corpus_denoms[cname] = max(sum(totals) / len(totals), min_floor)
     else:
         unit_floor = 0.
     scales = {}
@@ -4352,7 +4483,12 @@ def loss_scales(episodes, norm, decision_weight, decision_cap=8., *, floor_keys=
         if total <= 0:
             scales[key] = (0., 0.)
         elif norm == 'episode':
-            denom = max(total, unit_floor) if key in floor_set else total
+            if key in replay_set:
+                denom = corpus_denoms[replay_map[key]]
+            elif key in floor_set:
+                denom = max(total, unit_floor)
+            else:
+                denom = total
             scales[key] = (1. / (denom * trained), unit / (denom * trained))
         else:
             scales[key] = (1. / total_units, unit / total_units)
@@ -4383,6 +4519,28 @@ def malformed_close_targets(chain, advantage, close_id, stop_ids):
     if torch.is_tensor(advantage):
         return bad & (advantage.detach().cpu() > 0)
     return bad if advantage > 0 else torch.zeros_like(bad)
+
+
+DECISION_SATURATED_ONE_MINUS_PI = 1e-3
+DECISION_SATURATED_DLOGP = 1e-2
+
+
+def decision_is_saturated(logpi, ref_logpi=None, *, token_d=None,
+                          one_minus_pi_tol=DECISION_SATURATED_ONE_MINUS_PI,
+                          dlogp_tol=DECISION_SATURATED_DLOGP):
+    """Whether a sampled decision's policy + KL gradient is already saturated and safe to skip backward on:
+    ``1 - pi < one_minus_pi_tol`` (default ``1e-3``) AND ``|log_pi_ref - log_pi| < dlogp_tol`` (default ``1e-2``),
+    and (when chosen-option token KL is active) max ``|ref_token_logp - token_logp| < dlogp_tol``."""
+    pi = math.exp(float(logpi))
+    if (1.0 - pi) >= float(one_minus_pi_tol):
+        return False
+    if ref_logpi is not None and abs(float(ref_logpi) - float(logpi)) >= float(dlogp_tol):
+        return False
+    if token_d is not None and getattr(token_d, 'numel', lambda: len(token_d))() > 0:
+        max_abs = float(token_d.detach().abs().max().item()) if hasattr(token_d, 'detach') else max(abs(float(x)) for x in token_d)
+        if max_abs >= float(dlogp_tol):
+            return False
+    return True
 
 
 def decision_token_kl(token_logp, ref_logp, beta, estimator, token_scale):
@@ -4788,13 +4946,19 @@ def save_step_chains(directory, step, chains, scales, keep):
 
 
 RL_THINK_WEIGHT_DEFAULT = 0.20
-RL_THINK_WEIGHT_EXEMPT_ROLES = frozenset({'replay', 'sd_teacher', 'teacher', RRL_ROLE})
+RL_POST_THINK_SHARE_DEFAULT = 0.50
+RL_THINK_MULT_MIN = 0.02
+RL_THINK_MULT_MAX = 8.0
+RL_THINK_WEIGHT_EXEMPT_ROLES = frozenset({'sd_teacher', 'teacher', RRL_ROLE})
+REPLAY_CORPUS_MIN_UNIT_FLOOR = 64.0
 PRIORITY_POOL_SHARE_DEFAULT = 0.25
-PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT = 4
+PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT = 2
 PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.92
 PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT = 0.1
 PRIORITY_ADAPTIVE_WINDOW_DEFAULT = 20
 SOFT_INSTRUCTION_SHARE_DEFAULT = 0.0
+MEMETIC_MAX_BASELINE_DEFAULT = 0.90
+MEMETIC_MAX_NESTED_WORKERS_DEFAULT = 12
 
 
 def check_rl_think_weight(value):
@@ -4803,6 +4967,33 @@ def check_rl_think_weight(value):
     if not math.isfinite(w) or not (0.0 <= w <= 1.0):
         raise ValueError(f'--rl-think-weight must be a finite float in [0.0, 1.0], got {value!r}')
     return w
+
+
+def check_rl_post_think_share(value):
+    """Validate ``--rl-post-think-share`` in ``[0.0, 1.0)`` (default ``0.50`` when ``--rl-think-weight < 1.0``;
+    ``0.0`` opts out back to legacy fixed per-token ``--rl-think-weight``)."""
+    s = float(value)
+    if not math.isfinite(s) or not (0.0 <= s < 1.0):
+        raise ValueError(f'--rl-post-think-share must be a finite float in [0.0, 1.0), got {value!r}')
+    return s
+
+
+def check_memetic_max_baseline(value):
+    """Validate ``--memetic-max-baseline`` in ``(0.0, 1.0]`` (default ``0.90``; ``1.0`` drops only 100%-solved tasks)."""
+    b = float(value)
+    if not math.isfinite(b) or not (0.0 < b <= 1.0):
+        raise ValueError(f'--memetic-max-baseline must be a finite float in (0.0, 1.0], got {value!r}')
+    return b
+
+
+def check_memetic_max_nested_workers(value):
+    """Validate ``--memetic-max-nested-workers`` as a non-negative integer (default ``12``; ``0`` opts out)."""
+    if isinstance(value, bool):
+        raise ValueError(f'--memetic-max-nested-workers must be a non-negative integer, got {value!r}')
+    n = int(value)
+    if n < 0:
+        raise ValueError(f'--memetic-max-nested-workers must be >= 0, got {value!r}')
+    return n
 
 
 def check_soft_instruction_share(value):
@@ -5000,62 +5191,125 @@ def chain_think_mask(chain, close_id):
     return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
 
 
-def episode_think_renorms(chains, think_close, rl_think_weight):
-    """Per-episode PG renormalization factors for ``--rl-think-weight``.
+def _chain_active_think_counts(chain, think_close):
+    """Return ``(active_think, active_post_think)`` token counts for one chain (respecting both ``weight`` and
+    legacy test ``weights`` masks)."""
+    n_think = 0.0
+    n_post = 0.0
+    for _, n, row in chain['segs']:
+        n_int = int(n)
+        if n_int <= 0:
+            continue
+        tm = think_mask(row['sample'], think_close)
+        row_w = row.get('weight')
+        if row_w is None:
+            row_w = row.get('weights')
+        if row_w is not None:
+            active = np.asarray(row_w, dtype=np.float64) > 0.0
+        else:
+            active = np.ones(n_int, dtype=bool)
+        n_think += float(np.sum(active & tm))
+        n_post += float(np.sum(active & ~tm))
+    return n_think, n_post
 
-    For each student RL episode (chains whose role is not in ``RL_THINK_WEIGHT_EXEMPT_ROLES``), computes
-    ``renorm = n_tokens / (w_think * n_think + 1.0 * n_post_think)`` summed across all chains of that episode so the
-    episode's total PG token weight stays invariant to ``rl_think_weight`` while boosting post-think action/answer
-    gradient share without shrinking overall step size.
+
+def episode_think_renorms(chains, think_close, rl_think_weight, rl_post_think_share=0.0, *,
+                          min_mult=RL_THINK_MULT_MIN, max_mult=RL_THINK_MULT_MAX):
+    """Per-episode PG renormalization factors for ``--rl-think-weight`` and ``--rl-post-think-share``.
+
+    Applies to student RL chains AND think-bearing ``replay`` chains (like ``bp_v14``) whose chains contain both
+    active think and active post-think tokens; ``sd_teacher``, ``teacher``, and ``reasoning_rl`` remain exempt, and
+    replay chains with 0 active think or 0 active post-think tokens (e.g. think-masked ``operators``/``fixup``) are
+    skipped (multiplier 1.0).
+
+    - When ``rl_post_think_share > 0`` (budget-split mode, default CLI ``0.50`` when ``rl_think_weight < 1.0``):
+      returns ``{ep: (m_think, m_post)}`` targeting ``m_post * n_post = s * n_tok`` and
+      ``m_think * n_think = (1 - s) * n_tok`` while clamping both per-token multipliers into ``[min_mult, max_mult]``
+      (default ``[0.02, 8.0]``) so a 1-token reply never spikes, and strictly preserving
+      ``m_think * n_think + m_post * n_post == n_tok``.
+    - When ``rl_post_think_share == 0`` (legacy fixed per-token ratio mode):
+      returns ``{ep: renorm}`` with ``renorm = n_tokens / (w_think * n_think + 1.0 * n_post_think)``.
 
     Edge cases:
       - ``rl_think_weight == 1.0`` or ``think_close is None``: returns ``{}`` (all multipliers 1.0).
-      - Exempt roles (``replay``, ``sd_teacher``, ``teacher``, ``reasoning_rl``): omitted (factor 1.0).
-      - All-think episode with ``w_think > 0``: ``renorm = 1 / w_think`` so every token gets ``w_think * renorm == 1.0``.
-      - All-think episode with ``w_think == 0`` (or zero active tokens): ``renorm = 0.0`` (no div-by-zero / NaN).
+      - Exempt roles (``sd_teacher``, ``teacher``, ``reasoning_rl``): omitted (factor 1.0).
+      - Replay chains with 0 think or 0 post-think active tokens: skipped (factor 1.0).
+      - All-think episode with ``w_think > 0``: every token gets ``1.0`` (total weight preserved).
+      - All-think episode with ``w_think == 0`` (or zero active tokens): ``0.0`` (no div-by-zero / NaN).
     """
     w_think = check_rl_think_weight(rl_think_weight)
+    post_share = check_rl_post_think_share(rl_post_think_share)
     if w_think == 1.0 or think_close is None:
         return {}
     counts = {}   # episode -> [active_think, active_post_think]
+    ep_role = {}
     for chain in chains:
-        if (chain.get('role') or 'student') in RL_THINK_WEIGHT_EXEMPT_ROLES:
+        role = chain.get('role') or 'student'
+        if role in RL_THINK_WEIGHT_EXEMPT_ROLES:
+            continue
+        c_think, c_post = _chain_active_think_counts(chain, think_close)
+        if role == 'replay' and (c_think <= 0.0 or c_post <= 0.0):
             continue
         ep = chain['episode']
         bucket = counts.setdefault(ep, [0.0, 0.0])
-        for _, n, row in chain['segs']:
-            n_int = int(n)
-            if n_int <= 0:
-                continue
-            tm = think_mask(row['sample'], think_close)
-            if 'weights' in row:
-                active = np.asarray(row['weights'], dtype=np.float64) > 0.0
-            else:
-                active = np.ones(n_int, dtype=bool)
-            bucket[0] += float(np.sum(active & tm))
-            bucket[1] += float(np.sum(active & ~tm))
+        bucket[0] += c_think
+        bucket[1] += c_post
+        ep_role[ep] = role
     renorms = {}
+    lo_bound = float(min_mult)
+    hi_bound = float(max_mult)
     for ep, (n_think, n_post) in counts.items():
         n_tok = n_think + n_post
-        eff = w_think * n_think + n_post
-        renorms[ep] = (n_tok / eff) if (n_tok > 0.0 and eff > 0.0) else 0.0
+        if ep_role[ep] == 'replay' and (n_think <= 0.0 or n_post <= 0.0):
+            continue
+        if post_share > 0.0:
+            if n_tok <= 0.0:
+                renorms[ep] = (0.0, 0.0)
+            elif n_think <= 0.0 or n_post <= 0.0:
+                if n_post <= 0.0 and w_think == 0.0:
+                    renorms[ep] = (0.0, 0.0)
+                else:
+                    renorms[ep] = (1.0, 1.0)
+            else:
+                lo = max(lo_bound, (n_tok - hi_bound * n_think) / n_post)
+                hi = min(hi_bound, (n_tok - lo_bound * n_think) / n_post)
+                m_post = min(hi, max(lo, post_share * n_tok / n_post))
+                m_think = (n_tok - m_post * n_post) / n_think
+                renorms[ep] = (m_think, m_post)
+        else:
+            eff = w_think * n_think + n_post
+            renorms[ep] = (n_tok / eff) if (n_tok > 0.0 and eff > 0.0) else 0.0
     return renorms
 
 
 def rl_think_token_multipliers(chain, thinking, think_close, rl_think_weight, renorms):
     """Per-token PG multiplier tensor matching ``thinking`` (float32 on ``thinking.device``), or ``None`` when no
-    reweighting applies (``rl_think_weight == 1.0``, ``think_close is None``, or exempt role)."""
+    reweighting applies (``rl_think_weight == 1.0``, ``think_close is None``, exempt role, or replay chain without
+    both active think and active post-think tokens)."""
     import torch
     w_think = float(rl_think_weight)
     if w_think == 1.0 or think_close is None:
         return None
-    if (chain.get('role') or 'student') in RL_THINK_WEIGHT_EXEMPT_ROLES:
+    role = chain.get('role') or 'student'
+    if role in RL_THINK_WEIGHT_EXEMPT_ROLES:
         return None
-    renorm = float(renorms.get(chain['episode'], 1.0))
+    ep = chain['episode']
+    if role == 'replay':
+        if ep not in renorms:
+            return None
+        c_think, c_post = _chain_active_think_counts(chain, think_close)
+        if c_think <= 0.0 or c_post <= 0.0:
+            return None
+    entry = renorms.get(ep, 1.0)
+    if isinstance(entry, tuple):
+        m_think, m_post = float(entry[0]), float(entry[1])
+    else:
+        renorm = float(entry)
+        m_think, m_post = w_think * renorm, renorm
     return torch.where(
         thinking,
-        torch.full(thinking.shape, w_think * renorm, device=thinking.device, dtype=torch.float32),
-        torch.full(thinking.shape, renorm, device=thinking.device, dtype=torch.float32),
+        torch.full(thinking.shape, m_think, device=thinking.device, dtype=torch.float32),
+        torch.full(thinking.shape, m_post, device=thinking.device, dtype=torch.float32),
     )
 
 
@@ -5482,6 +5736,15 @@ def train(args):
     work.mkdir(parents=True, exist_ok=True)
     log = open(work / 'train.jsonl', 'a')
     args.rl_think_weight = check_rl_think_weight(getattr(args, 'rl_think_weight', RL_THINK_WEIGHT_DEFAULT))
+    args.rl_post_think_share = check_rl_post_think_share(
+        getattr(args, 'rl_post_think_share', RL_POST_THINK_SHARE_DEFAULT)
+    )
+    args.memetic_max_baseline = check_memetic_max_baseline(
+        getattr(args, 'memetic_max_baseline', MEMETIC_MAX_BASELINE_DEFAULT)
+    )
+    args.memetic_max_nested_workers = check_memetic_max_nested_workers(
+        getattr(args, 'memetic_max_nested_workers', MEMETIC_MAX_NESTED_WORKERS_DEFAULT)
+    )
     priority_pool_share = resolve_priority_pool_share(args)
     tasks, excluded = load_tasks(args, work)
     priority_tasks = load_priority_tasks(args, tasks)
@@ -5496,12 +5759,14 @@ def train(args):
            'priority_pool_share': priority_pool_share, 'priority_pool_tasks': len(priority_tasks),
            'priority_pool_families': len({r.get('family') for r in priority_tasks}),
            'rl_think_weight': float(args.rl_think_weight),
+           'rl_post_think_share': float(args.rl_post_think_share),
            'held_manifest': args.held_manifest,
            'excluded_ids': excluded, 'eligible_tasks': len(tasks), 'args': vars(args)}
     with (work / 'runs.jsonl').open('a') as handle:
         handle.write(json.dumps(run, default=str) + '\n')
     log_line(log, {'event': 'start', 'code': run['code'], 'eligible_tasks': len(tasks), 'excluded_ids': excluded,
                    'rl_think_weight': float(args.rl_think_weight),
+                   'rl_post_think_share': float(args.rl_post_think_share),
                    'priority_pool_tasks': len(priority_tasks),
                    'priority_pool_families': len({r.get('family') for r in priority_tasks}),
                    'priority_pool_share': priority_pool_share})
@@ -6445,11 +6710,23 @@ def train(args):
             chains, include_masked=args.include_masked_in_loss_denom,
         )
         raw_target_tokens = sum(length for c in chains for _, length, _ in c['segs'])
-        aux_floor_keys = ({c['episode'] for c in chains if c.get('role') in RATIO_FREE_ROLES}
-                          if args.aux_episode_unit_floor else ())
-        scales = loss_scales(episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap,
-                             floor_keys=aux_floor_keys)
-        think_renorms = episode_think_renorms(chains, think_close, args.rl_think_weight)
+        replay_corpus_of = {
+            c['episode']: c['replay_corpus']
+            for c in chains
+            if c.get('role') == 'replay' and c.get('replay_corpus')
+        }
+        aux_floor_keys = (
+            {c['episode'] for c in chains if c.get('role') in RATIO_FREE_ROLES and c['episode'] not in replay_corpus_of}
+            if args.aux_episode_unit_floor else ()
+        )
+        scales = loss_scales(
+            episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap,
+            floor_keys=aux_floor_keys,
+            replay_corpus_of=replay_corpus_of if args.aux_episode_unit_floor else None,
+        )
+        think_renorms = episode_think_renorms(
+            chains, think_close, args.rl_think_weight, args.rl_post_think_share,
+        )
         unit_counts = episode_unit_counts(episode_units, args.decision_weight, args.decision_unit_cap)
         step_data = spread_data([sum(unit_counts[k][0] for k in keys) for keys in spread_keys],
                                 args.lr_reference_group_units)
@@ -6472,6 +6749,7 @@ def train(args):
                   'decisions': len(decisions), 'lowering': dict(stats),
                   'loss_norm': args.loss_norm, 'decision_weight': args.decision_weight,
                   'rl_think_weight': float(args.rl_think_weight),
+                  'rl_post_think_share': float(args.rl_post_think_share),
                   'episodes_trained': episodes_trained,
                   **({'priority_groups': priority_groups, 'priority_groups_with_spread': priority_spread,
                       'priority_pool_share': getattr(collector, 'priority_pool_share', 0.0),
@@ -6526,6 +6804,7 @@ def train(args):
                                 'reserved': round(torch.cuda.max_memory_reserved() / 2**30, 1), **process_memory_gb()}
             torch.cuda.reset_peak_memory_stats()
         collector.active_slots = args.learner_phase_slots
+        collector.learner_active = True
         # episodes still running when the learner starts (they finish while it computes: their collectors and KV are the
         # memory the learner phase shares with them)
         record['episodes_in_flight'] = {'learner_start': collector.running}
@@ -6848,25 +7127,41 @@ def train(args):
                         dec_records.append(decision_record(
                             item, scores[start:start + k].detach().float().cpu().numpy(), row['scores'],
                             None if ref_scores is None else ref_scores[start:start + k].float().cpu().numpy(), log_rho.item()))
-                    term = -(weight * item['advantage'] * logpi)
+                    ref_logpi = None
+                    d = None
                     if ref_scores is not None:
-                        d = torch.log_softmax(ref_scores[start:start + k] / row['temperature'], 0)[row['chosen']] - logpi
-                        term = term + args.kl_beta * kl_term(d, args.kl_estimator)
+                        ref_logpi = torch.log_softmax(ref_scores[start:start + k] / row['temperature'], 0)[row['chosen']]
+                        d = ref_logpi - logpi
                         kl_stats(sums, d, 'decision_')
-                    term = term * decision_scale
+                    token_d = None
+                    chosen = None
                     if ref_tokens is not None and args.decision_token_kl:
                         chosen = owner == start + row['chosen']
-                        term = term + decision_token_kl(token_logp[chosen], ref_tokens[chosen], args.kl_beta, args.kl_estimator,
-                                                        scales[item['episode']][0])
-                        kl_stats(sums, ref_tokens[chosen] - token_logp[chosen], 'decision_token_')
+                        token_d = ref_tokens[chosen] - token_logp[chosen]
+                        kl_stats(sums, token_d, 'decision_token_')
                         sums['decision_token_kl_tokens'] += int(chosen.sum())
-                    terms.append(term)
                     sums['decision_rho'] += rho.item()
                     sums['decision_abs_log_rho'] += log_rho.abs().item()
                     sums['decision_logpi'] += logpi.item()
                     rho_pre_max = max(rho_pre_max, rho.item())
                     rho_post_max = max(rho_post_max, weight.item())
-                torch.stack(terms).sum().backward()
+                    if decision_is_saturated(
+                        logpi.detach().item(),
+                        None if ref_logpi is None else ref_logpi.detach().item(),
+                        token_d=token_d,
+                    ):
+                        sums['decisions_skipped_saturated'] += 1
+                        continue
+                    term = -(weight * item['advantage'] * logpi)
+                    if d is not None:
+                        term = term + args.kl_beta * kl_term(d, args.kl_estimator)
+                    term = term * decision_scale
+                    if chosen is not None:
+                        term = term + decision_token_kl(token_logp[chosen], ref_tokens[chosen], args.kl_beta, args.kl_estimator,
+                                                        scales[item['episode']][0])
+                    terms.append(term)
+                if terms:
+                    torch.stack(terms).sum().backward()
                 forward_tokens += len(ids)
                 del scores, terms, token_logp
                 torch.cuda.synchronize()
@@ -6897,6 +7192,7 @@ def train(args):
             optimizer.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
             sync.restore(step)
+            collector.learner_active = False
             collector.active_slots = args.slots
             log_line(log, {**record, 'event': 'non-finite gradient: update skipped', 'grad_norm': repr(grad_norm),
                            'loss_sums': {k: v for k, v in sums.items() if isinstance(v, float)}})
@@ -6942,6 +7238,7 @@ def train(args):
                 print(f"behaviour shift at step {step + 1} (close_velocity_shift={vel_shift}): {record['behaviour']}", flush=True)
         step += 1
         consumed_groups.update(int(g) for g in groups)
+        collector.learner_active = False
         collector.active_slots = args.slots
         learn_ended, learn_tokens1 = time.time(), actor_generated(args.actor)
         if learn_tokens0 is not None and learn_tokens1 is not None:
@@ -6959,11 +7256,14 @@ def train(args):
         held_due = args.held_every_hours > 0 and not args.held_remote and time.time() - last_held > args.held_every_hours * 3600
         save_native = (step % args.save_every == 0 or (args.max_steps and step == args.max_steps) or held_due
                        or step <= args.keep_checkpoints_until)
-        sync.publish(step, on_published, also=(lambda s=step: write_native(s)) if save_native else None)
-        if getattr(args, 'export_factors_dir', None):
+        fe_dir = None
+        remote_extra = (not args.no_actor_sync) and any(a.get('host') for a in extra_actors)
+        if getattr(args, 'export_factors_dir', None) or remote_extra:
             from natlang_neuralese.train.learner_state import export_adapter_factors
             t_fe = time.time()
-            fe_dir = Path(args.export_factors_dir) / f'step-{step:05d}'
+            factors_root = (Path(args.export_factors_dir) if getattr(args, 'export_factors_dir', None)
+                            else work / 'extra-actor-factors')
+            fe_dir = factors_root / f'step-{step:05d}'
             fe_info = export_adapter_factors(
                 learner, fe_dir, base_checkpoint_sha256=source_sha, learner_step=step,
                 round_id=f'grpo-step-{step:05d}', objective_version='natlang_grpo_v1',
@@ -6972,6 +7272,11 @@ def train(args):
                 'dir': str(fe_dir), 'sha256': fe_info['adapter_factors_sha256'],
                 'bytes': fe_info['adapter_factors_bytes'], 'seconds': round(time.time() - t_fe, 2),
             }
+            if not getattr(args, 'export_factors_dir', None):
+                for old_fe in sorted(factors_root.glob('step-*'))[:-2]:
+                    discard(old_fe)
+        sync.publish(step, on_published, also=(lambda s=step: write_native(s)) if save_native else None,
+                     factors_dir=fe_dir)
         branch = branch_root / f'state-step-{step:05d}' if args.branch_states else None
         if branch is not None or (args.state_every and step % args.state_every == 0):
             if branch is not None:
@@ -7028,6 +7333,7 @@ def train(args):
             nucleus_mass_mean=round(math.exp(sums['nucleus_log_mass'] / max(1, raw_target_tokens)), 5),
             tail_logp_floor=args.tail_logp_floor, tail_masked_fraction=round(sums['tail_masked'] / max(1, raw_target_tokens), 6),
             tail_masked_decisions=sums['tail_masked_decisions'],
+            decisions_skipped_saturated=int(sums['decisions_skipped_saturated']),
             grad_mass_share={k: round(sums['mass_' + k] / mass_total, 4) for k in ('think', 'post_think', 'decision')}
             if think_close is not None and mass_total > 0 else None,
             decision_rho_mean=round(sums['decision_rho'] / n_dec, 4), decision_abs_log_rho_mean=round(sums['decision_abs_log_rho'] / n_dec, 5),
@@ -7127,7 +7433,7 @@ def build_parser():
                         '(>= --priority-adaptive-high-pass) or stuck at 0%% pass / 0 spread so priority slots '
                         'concentrate on families in the active learning band (--no-priority-adaptive-spread opts out)')
     t.add_argument('--priority-adaptive-min-groups', type=int, default=PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT,
-                   help='minimum completed groups for a priority family before adaptive throttling engages (default 4)')
+                   help='minimum completed groups for a priority family before adaptive throttling engages (default 2)')
     t.add_argument('--priority-adaptive-high-pass', type=float, default=PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT,
                    help='rolling pass-rate threshold at or above which a priority family is throttled as saturated '
                         '(default 0.92)')
@@ -7401,6 +7707,12 @@ def build_parser():
                         'episodes (--no-memetic-nested-slots opts out)')
     t.add_argument('--memetic-group', type=int, default=4)
     t.add_argument('--memetic-model-requests', type=int, default=64)
+    t.add_argument('--memetic-max-baseline', type=float, default=MEMETIC_MAX_BASELINE_DEFAULT,
+                   help='drop memetic groups whose unguided baseline already meets/exceeds this success rate '
+                        '(default 0.90; 1.0 drops only 100%%-solved tasks)')
+    t.add_argument('--memetic-max-nested-workers', type=int, default=MEMETIC_MAX_NESTED_WORKERS_DEFAULT,
+                   help='maximum concurrent nested rollout workers launched per memetic group '
+                        '(default 12; 0 opts out to unlimited fanout)')
     t.add_argument('--reward', choices=('graded', 'binary', 'bounded-graded'), default='bounded-graded',
                    help='advantage reward: bounded-graded (default: exact full pass = 1.0, partial failure capped in '
                         '[0.0, 0.49] so passes always dominate partial failures while preserving multi-item gradient '
@@ -7471,11 +7783,15 @@ def build_parser():
     t.add_argument('--clip', type=float, default=1.0)
     t.add_argument('--kl-beta', type=float, default=0.02)
     t.add_argument('--rl-think-weight', type=float, default=RL_THINK_WEIGHT_DEFAULT,
-                   help='per-token policy-gradient multiplier on <think>...</think> tokens in student RL chains '
-                        '(default 0.20, 1.0 opts out; validated in [0.0, 1.0]). Per-episode renormalization keeps total '
-                        'episode PG weight invariant while boosting post-think action/answer gradient share; reverse-KL '
-                        'remains unweighted (1.0) on all student-sampled tokens and replay/sd_teacher/teacher/rrl '
-                        'chains are unaffected')
+                   help='per-token policy-gradient multiplier on <think>...</think> tokens in student RL and '
+                        'think-bearing replay chains (default 0.20, 1.0 opts out; validated in [0.0, 1.0]). When '
+                        '--rl-post-think-share > 0 (default 0.50), balances each episode\'s think vs post-think PG '
+                        'budget while keeping total episode weight invariant; reverse-KL remains unweighted (1.0) on '
+                        'all student-sampled tokens and sd_teacher/teacher/rrl chains are unaffected')
+    t.add_argument('--rl-post-think-share', type=float, default=RL_POST_THINK_SHARE_DEFAULT,
+                   help='target share of each episode\'s raw PG weight placed on post-think tokens (actions/JSON/'
+                        'Neuralese writes) when --rl-think-weight < 1.0 (default 0.50, validated in [0.0, 1.0); '
+                        '0.0 opts out back to legacy fixed per-token --rl-think-weight)')
     t.add_argument('--kl-estimator', choices=('k2', 'k3'), default='k2',
                    help='KL penalty as a loss: k2 = d^2/2 (gradient linear in d = logp_ref - logp), k3 = e^d - d - 1 '
                         '(unbounded gradient on rare tail tokens; grpo-v2-run1 step 7). The logged kl_mean is k3 either way')
@@ -7639,6 +7955,9 @@ def main():
         bound_host_heap()      # collector slot threads + learner: the arenas never keep their peaks (common/host_heap.py)
         args.top_p = check_top_p(args.top_p)
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
+        args.rl_post_think_share = check_rl_post_think_share(args.rl_post_think_share)
+        args.memetic_max_baseline = check_memetic_max_baseline(args.memetic_max_baseline)
+        args.memetic_max_nested_workers = check_memetic_max_nested_workers(args.memetic_max_nested_workers)
         args.priority_pool_share = resolve_priority_pool_share(args)
         resolve_priority_adaptive_config(args)
         args.soft_instruction_share = check_soft_instruction_share(args.soft_instruction_share)

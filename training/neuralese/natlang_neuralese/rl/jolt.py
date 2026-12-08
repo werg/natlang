@@ -674,6 +674,37 @@ def kept_facts(facts, kinds):
     return tuple(facts) if kinds is None else tuple(fact for fact in facts if fact.kind in kinds)
 
 
+_VACUOUS_RETURN_STEP = re.compile(r'^\s*\d+\.\s*return_result\b')
+_VACUOUS_MIN_SEQ_RETURN = re.compile(r'^\s*-\s*["\']?return_result["\']?\s*$')
+
+
+def is_vacuous_teacher_fact(fact):
+    """Whether a withheld teacher fact collapsed to a vacuous shell with no actionable procedure steps (e.g. a
+    reference solution or trajectory containing only ``return_result`` after answer withholding, a ``minimum_sequence``
+    of only ``return_result``, or ``The reference execution recorded 0 failures.``)."""
+    text = (getattr(fact, 'text', '') or '').strip()
+    if not text:
+        return True
+    kind = getattr(fact, 'kind', '')
+    if kind in ('reference_solution', 'teacher_trajectory'):
+        lines = [line.strip() for line in text.splitlines()[1:] if line.strip()]
+        if lines and all(_VACUOUS_RETURN_STEP.match(line) for line in lines):
+            return True
+    elif kind == 'minimum_sequence':
+        lines = [line.strip() for line in text.splitlines()[1:] if line.strip()]
+        if lines and all(_VACUOUS_MIN_SEQ_RETURN.match(line) for line in lines):
+            return True
+    elif kind == 'reference_failure':
+        if text == 'The reference execution recorded 0 failures.':
+            return True
+    return False
+
+
+def actionable_teacher_facts(facts):
+    """Filter out vacuous withheld-fact shells so live ``teacher_attempts`` never burn tokens hallucinating paths."""
+    return tuple(fact for fact in facts if not is_vacuous_teacher_fact(fact))
+
+
 def guided_advantages(students, teachers, eps=1e-6):
     """(student advantages or None, teacher advantages or None) of one group with teacher attempts.
 
@@ -1033,7 +1064,7 @@ def teacher_entries(student_entries, student_rows, *, cases, config, out, attemp
             _, facts = case_facts(case, custody=custody, answers=answers)
         except CustodyError:
             continue
-        facts = kept_facts(facts, fact_kinds)
+        facts = actionable_teacher_facts(kept_facts(facts, fact_kinds))
         if not facts:
             continue
         qualities = [row['reward']['quality'] for row in members if row.get('reward') is not None]
@@ -1054,7 +1085,7 @@ def teacher_entries(student_entries, student_rows, *, cases, config, out, attemp
                                             attempt_feedback=group_feedback(case, members, sample))
             except CustodyError:
                 break
-            facts = kept_facts(facts, fact_kinds)
+            facts = actionable_teacher_facts(kept_facts(facts, fact_kinds))
             if not facts:
                 break
             trajectory = (trajectories or {}).get(case['id'])
