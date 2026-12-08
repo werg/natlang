@@ -73,6 +73,7 @@ function scaleHex(value: number): string {
 export class WeightBinding {
   private readonly byDefinition = new Map<string, WeightBindingEntry>();
   private readonly byComponent = new Map<string, WeightBindingEntry>();
+  private readonly programEntry?: WeightBindingEntry;
   private readonly cache = new Map<string, ResolvedWeightStack>();
   readonly status: WeightStatus;
   readonly reason?: string;
@@ -83,6 +84,7 @@ export class WeightBinding {
       const key = (id: string) => JSON.stringify([id, entry.contextId]);
       if (entry.definitionId) this.byDefinition.set(key(entry.definitionId), entry);
       this.byComponent.set(key(entry.component), entry);
+      if (entry.id === 'program' && entry.contextId === null) this.programEntry = entry;
     }
     let status: WeightStatus = 'ready', reason: string | undefined;
     if (options.incompatible) {
@@ -108,6 +110,7 @@ export class WeightBinding {
 
   get release(): string { return this.manifest.digest; }
   get programId(): string { return this.manifest.program.id; }
+  get isProgramWide(): boolean { return this.programEntry !== undefined; }
 
   /** The stack for one call of a definition (by definition ID or component key) in a context (null: file context). */
   resolve(definitionId: string, component: string | undefined, contextId: string | null): ResolvedWeightStack {
@@ -115,7 +118,9 @@ export class WeightBinding {
     const cached = this.cache.get(cacheKey);
     if (cached) return cached;
     const key = (id: string) => JSON.stringify([id, contextId]);
-    const entry = this.byDefinition.get(key(definitionId)) ?? (component ? this.byComponent.get(key(component)) : undefined);
+    const entry = this.byDefinition.get(key(definitionId))
+      ?? (component ? this.byComponent.get(key(component)) : undefined)
+      ?? (contextId === null ? this.programEntry : undefined);
     const resolved = this.resolveEntry(entry, contextId);
     this.cache.set(cacheKey, resolved);
     return resolved;
@@ -198,8 +203,9 @@ export class WeightBinding {
   }
 }
 
-/** The binding of a definition's owning program among the runtime's releases. */
+/** The binding of a definition's owning program among the runtime's releases (falls back to a program-wide binding). */
 export function weightBindingFor(bindings: readonly WeightBinding[] | undefined, programId: string | undefined): WeightBinding | undefined {
-  return programId ? bindings?.find(binding => binding.programId === programId) : undefined;
+  return (programId ? bindings?.find(binding => binding.programId === programId) : undefined)
+    ?? bindings?.find(binding => binding.isProgramWide);
 }
 

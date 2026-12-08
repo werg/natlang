@@ -472,6 +472,28 @@ export const SAME_QUESTION_REFUSAL = 'not run: it has the same instructions and 
   'hand that question back; that call answers it itself';
 
 /**
+ * Replace a lambda node's body and/or disclosed skill documents with their tuned soft-state sentinels when the
+ * runtime text hashes to the exact `textSha256` each state was primed from. Returns the names of any targets kept as
+ * text because their text differed from the primed text.
+ */
+export function applySoftStates(
+  node: LambdaNode,
+  soft: NonNullable<ResolvedWeightStack['soft']>,
+  instructions?: string,
+): string[] {
+  const text = instructions ?? node.body.replace(/^\n+|\n+$/g, '');
+  const kept: string[] = [];
+  if (soft.instructions && hexDigest(text) === soft.instructions.textSha256) node.body = nativeStateSentinel(soft.instructions.state);
+  else if (soft.instructions) kept.push('instructions');
+  for (const [target, use] of Object.entries(soft.skills)) {
+    if (node.skills?.documents[target] !== undefined && hexDigest(node.skills.documents[target]!) === use.textSha256)
+      node.skills.documents[target] = nativeStateSentinel(use.state);
+    else kept.push(target);
+  }
+  return kept;
+}
+
+/**
  * Run one natlang definition in the given frame and return its checked value. Model code can start a call and never
  * await it (an eval that fails first, a promise left in a variable): its failure is then no one's to handle, and it must
  * not end the host process as an unhandled rejection. Whoever awaits the call still gets the failure.
@@ -1118,14 +1140,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (effectiveWeights?.soft) {
       // Each tuned instruction/skill state replaces exactly the text it was primed from; any other text stays text under
       // the same stack, as training kept it (tune/soft.py `place_states`: an interpolating lambda's other renderings).
-      const soft = effectiveWeights.soft, kept: string[] = [];
-      if (soft.instructions && hexDigest(instructions) === soft.instructions.textSha256) node.body = nativeStateSentinel(soft.instructions.state);
-      else if (soft.instructions) kept.push('instructions');
-      for (const [target, use] of Object.entries(soft.skills)) {
-        if (node.skills?.documents[target] !== undefined && hexDigest(node.skills.documents[target]!) === use.textSha256)
-          node.skills.documents[target] = nativeStateSentinel(use.state);
-        else kept.push(target);
-      }
+      const kept = applySoftStates(node, effectiveWeights.soft, instructions);
       if (kept.length) runtime.trace.emit('soft_state_text', { call_id: callId, binding: effectiveWeights.binding,
         text: kept, reason: 'the text differs from the one its soft state was primed from; it stays text' });
     }

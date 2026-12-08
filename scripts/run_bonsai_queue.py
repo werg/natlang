@@ -740,7 +740,9 @@ class SharedChild:
                      Path(command[4]) if len(command) > 5 and not command[3].startswith('--') else None)
         self.log = log    # the invocation's own log: its error (the server's reply) is written there, not only the server's
         key = hashlib.sha256('\0'.join([str(Path(command[2]).resolve()), os.environ.get('INVOCATION_ID', str(os.getppid())),
-                                          os.environ.get('NATLANG_MODEL_FACING', '')]).encode()).hexdigest()[:16]
+                                          os.environ.get('NATLANG_MODEL_FACING', ''),
+                                          os.environ.get('NATLANG_NEURALESE_PROMPT_STATES', ''),
+                                          os.environ.get('NATLANG_PROGRAM_WEIGHTS', '')]).encode()).hexdigest()[:16]
         root = Path(SharedChild.ROOT) / f'natlang-collector-{os.getuid()}' / key   # short: unix socket paths < 108 bytes
         root.mkdir(parents=True, exist_ok=True)
         request = (json.dumps({'argv': command[3:], 'request_id': self.request_id}) + '\n').encode()
@@ -922,7 +924,7 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
               no_observation_seconds=0, max_batch_cases=5, provider_request_config=None,
               server=None, chat_completions_url=None, api_key_env=None, chat_request_config=None,
               identical_turn_limit=0, neuralese_server=False, drain_file=None,
-              journal_spool_root=None, text_neuralese=True):
+              journal_spool_root=None, text_neuralese=True, program_weights=None):
     if provider and (server or chat_completions_url or api_key_env):
         raise ValueError('Pi provider and external HTTP controls are mutually exclusive')
     if (chat_completions_url or api_key_env) and not server:
@@ -1077,6 +1079,9 @@ def run_queue(queue, journal, runtime, seconds=600, model_id='Ternary-Bonsai-2-2
         if 'program_guidance_file' in entry:
             # Stored native program guidance (memetic binding) that every call of the run carries.
             command += ['--program-guidance-file', entry['program_guidance_file']]
+        entry_program_weights = entry.get('program_weights', program_weights)
+        if entry_program_weights is not None:
+            command += ['--program-weights', str(Path(entry_program_weights).resolve())]
         if 'temperature' in entry:
             # Sampled rollouts (S7 GRPO groups); absent means the collector's greedy default.
             command += ['--temperature', str(entry['temperature'])]
@@ -1385,6 +1390,7 @@ if __name__ == '__main__':
     parser.add_argument('--no-text-neuralese-emulation', dest='text_neuralese', action='store_false',
                         help='do not give a remote transport without --neuralese-server the literal-text Neuralese writer (default: give it)')
     parser.add_argument('--chat-request-config', type=Path, help='external HTTP sampling controls passed unchanged to the collector')
+    parser.add_argument('--program-weights', type=Path, help='compiled program WeightBinding manifest or tune.build directory')
     parser.add_argument('--provider-request-config', type=Path, help='explicit provider request controls passed unchanged to the collector')
     parser.add_argument('--model-concurrency', type=int, help='global request cap, including children (local: 4; provider: 1)')
     parser.add_argument('--min-free-mib', type=int, default=0, help='stop before a case if filesystem free space falls below this floor; zero disables')
@@ -1421,7 +1427,7 @@ if __name__ == '__main__':
               args.no_observation_seconds, args.max_batch_cases, args.provider_request_config,
               args.server, args.chat_completions_url, args.api_key_env, args.chat_request_config,
               args.identical_turn_limit, args.neuralese_server, args.drain_file,
-              args.journal_spool_root, args.text_neuralese)
+              args.journal_spool_root, args.text_neuralese, args.program_weights)
     except SharedCollectorUnjoined as error:
         recorded_timeout = bool(getattr(error, 'recorded_timeout', False))
         payload = {'event': 'shared_collector_unjoined', 'reason': str(error), 'finished': recorded_timeout}

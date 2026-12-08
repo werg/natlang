@@ -61,6 +61,17 @@ def depth_penalty(node_factors, node_lambdas, q):
     return total
 
 
+def k2_kl(logp_theta, logp_ref, token_weights=None):
+    """Schulman k2 KL anchor ``0.5 * (logp_theta - logp_ref)^2`` over supervised tokens (matches ``tune/low_dof.py``)."""
+    diff = logp_theta.float() - logp_ref.detach().to(device=logp_theta.device, dtype=torch.float32)
+    per_token = 0.5 * diff.pow(2)
+    if token_weights is None:
+        return per_token.mean()
+    weights = token_weights.to(device=per_token.device, dtype=torch.float32)
+    denom = weights.sum()
+    return (per_token * weights).sum() / denom if float(denom.detach()) > 0 else per_token.sum() * 0.
+
+
 def total_loss(row_losses, row_bindings, evidence_weights, node_factors, node_lambdas, q, gates, tau, occurrences=None):
     task = program_loss(row_losses, row_bindings, evidence_weights, occurrences)
     depth = depth_penalty(node_factors, node_lambdas, q).to(task)

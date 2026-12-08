@@ -193,3 +193,104 @@ test('soft instruction states replace exactly their trained text, need native-st
   const innerTrace = traces.find(trace => trace.adaptation?.weights?.binding === inner.id);
   assert.notEqual(innerTrace.adaptation.weights.status, 'degraded');
 });
+
+test('binding:program soft state loads via loadProgramWeights (not prompt-states) and replaces matching node.body with sentinel', async () => {
+  const { writeFileSync } = await import('node:fs');
+  const { hexDigest } = await import('../dist/native/hash.js');
+  const { loadPromptStates } = await import('../dist/model/prompt-states.js');
+  const { NodeNativeRuntime } = await import('../dist/node-runtime.js');
+  const { NativeToolAgent } = await import('../dist/native/agent.js');
+  const { lambda } = await import('./support/natlang.mjs');
+
+  const instructions = 'Route each incoming support ticket to billing or technical support.';
+  const stateId = 'nzs1_' + 'p'.repeat(52);
+  const buildDir = mkdtempSync(join(tmpdir(), 'natlang-program-weights-'));
+  try {
+    writeFileSync(join(buildDir, 'result.json'), JSON.stringify({
+      schema: 'natlang.tune.build-result/1',
+      artifacts: [],
+      memberships: [],
+      families: [],
+      softStates: [{
+        binding: 'program',
+        kind: 'instructions',
+        target: null,
+        state: stateId,
+        textSha256: hexDigest(instructions),
+        tokens: 12,
+      }],
+      softStateFiles: { [stateId]: `states/${stateId}.nzs` },
+      receipt: { base_native_identity: base },
+    }));
+
+    // prompt-states.ts stays strictly for prompt:* system pieces and refuses program-only builds.
+    await assert.rejects(
+      loadPromptStates(buildDir, new host.MemoryNeuraleseStore()),
+      /system-prompt-states-empty/,
+    );
+
+    // loadProgramWeights loads binding:'program' cleanly via WeightBinding without throwing.
+    const binding = await host.loadProgramWeights(buildDir, { executor: base, nativeState: true });
+    assert.equal(binding.isProgramWide, true);
+    const resolved = binding.resolve('native:route', undefined, null);
+    assert.equal(resolved.status, 'ready');
+    assert.equal(resolved.binding, 'program');
+    assert.deepEqual(resolved.soft?.instructions, { state: stateId, textSha256: hexDigest(instructions) });
+
+    // Running a standalone root call through NodeNativeRuntime (collector's path) replaces matching node.body with
+    // the native state sentinel (never sending the raw instruction text).
+    const seenRequests = [];
+    const driver = Object.assign(async (request) => {
+      seenRequests.push(request);
+      return { calls: [['return_result', { status: 'success', value: 'billing' }]] };
+    }, { neuralese: true });
+    const store = {
+      async pin() {},
+      async getNativeState(id) {
+        return { id, metadata: { schema: 'neuralese.native-state/1', text: instructions, ...base } };
+      },
+    };
+    const agent = new NativeToolAgent(driver, {
+      maxTurns: 2,
+      neuralese: { store, nativeStateConsumer: { ...base, consumption_modes: ['in-context-text', 'exact'] } },
+    });
+    const runtime = new NodeNativeRuntime({
+      agent: session => agent.run(session),
+      weights: [binding],
+      calls: false,
+      specialization: 'off',
+    });
+    const node = lambda({ type: '() => string', instructions });
+    const res = await runtime.run(node);
+    assert.equal(res.outcome.kind, 'done');
+    assert.equal(res.value, 'billing');
+    assert.equal(seenRequests.length, 1);
+    const opening = seenRequests[0].messages[1].content;
+    assert.ok(Array.isArray(opening), 'opening message should carry content parts with native_state');
+    assert.ok(opening.some(part => part.type === 'native_state' && part.id === stateId),
+      'matching instructions must be replaced by the program soft-state sentinel');
+    assert.ok(!JSON.stringify(opening).includes(instructions), 'raw instruction text must not be sent');
+
+    // Non-matching instruction text stays text without throwing.
+    const seenOther = [];
+    const otherDriver = Object.assign(async (request) => {
+      seenOther.push(request);
+      return { calls: [['return_result', { status: 'success', value: 'ok' }]] };
+    }, { neuralese: true });
+    const otherAgent = new NativeToolAgent(otherDriver, {
+      maxTurns: 2,
+      neuralese: { store, nativeStateConsumer: { ...base, consumption_modes: ['in-context-text', 'exact'] } },
+    });
+    const otherRuntime = new NodeNativeRuntime({
+      agent: session => otherAgent.run(session),
+      weights: [binding],
+      calls: false,
+      specialization: 'off',
+    });
+    const otherNode = lambda({ type: '() => string', instructions: 'Different program instructions.' });
+    await otherRuntime.run(otherNode);
+    assert.ok(String(seenOther[0].messages[1].content).includes('Different program instructions.'));
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
+});

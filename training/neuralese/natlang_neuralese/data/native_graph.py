@@ -48,9 +48,45 @@ def text_graph(row, tokenizer, *, tokenizer_fingerprint, source_id, context_weig
             'nodes': [{'name': 'text', 'token_ids': ids, 'target_weights': weights}]}
 
 
+def graph_supervised_logprobs(model, example, *, chunk_tokens=128, external_blocks=None, external_identity=None):
+    """Base-model log-probabilities on the supervised token positions of ``example`` (1D FP32 CPU tensor, or None)."""
+    if chunk_tokens < 1:
+        raise ValueError('loss chunk size must be positive')
+    queries, targets = [], []
+    for node, offset in zip(example.plan.invocations, example.plan.offsets):
+        for local in range(1, len(node.token_ids)):
+            target = offset + local
+            if example.target_weights[target] > 0:
+                queries.append(target - 1)
+                targets.append(int(node.token_ids[local]))
+    if not queries:
+        return None
+    with torch.no_grad():
+        rows = getattr(model, 'operator_rows', None)
+        embeddings = None
+        if rows is not None and getattr(example, 'operators', ()):
+            from ..model.learned_operators import operator_embeddings, resolve_declared
+            embeddings = operator_embeddings(model, rows, example.plan,
+                                             resolve_declared(example.operators, example.plan, rows.bindings))
+        result = model(example.plan, external_blocks=external_blocks, external_identity=external_identity,
+                       retain_states=False, **({'embeddings': embeddings} if embeddings is not None else {}))
+        hidden = result['h_final'][0]
+        query_ids = torch.tensor(queries, device=hidden.device)
+        target_ids = torch.tensor(targets, device=hidden.device)
+        numerics = stable_softmax.active_policy()
+        parts = []
+        for start in range(0, len(queries), chunk_tokens):
+            stop = start + chunk_tokens
+            logits = model.logits(hidden[query_ids[start:stop]])
+            ce = stable_softmax.cross_entropy(logits, target_ids[start:stop], policy=numerics)
+            parts.append((-ce).float().detach().cpu())
+        return torch.cat(parts, dim=0)
+
+
 def graph_loss(model, example, *, checkpoint_layers=True, chunk_tokens=128,
-               external_blocks=None, external_identity=None, boundary_token_ids=None, objective=None):
-    """One graph forward and token-weighted CE; never recursive producer replay."""
+               external_blocks=None, external_identity=None, boundary_token_ids=None, objective=None,
+               anchor_kl=0.0, anchor_ref_logp=None):
+    """One graph forward and token-weighted CE (plus optional Schulman k2 KL anchor); never recursive producer replay."""
     if chunk_tokens < 1:
         raise ValueError('loss chunk size must be positive')
     model.port.checkpoint_layers = checkpoint_layers
@@ -65,10 +101,12 @@ def graph_loss(model, example, *, checkpoint_layers=True, chunk_tokens=128,
     if objective is not None:
         return objective(model, example, result)
     return graph_loss_from_result(model, example, result, chunk_tokens=chunk_tokens,
-                                  boundary_token_ids=boundary_token_ids)
+                                  boundary_token_ids=boundary_token_ids,
+                                  anchor_kl=anchor_kl, anchor_ref_logp=anchor_ref_logp)
 
 
-def graph_loss_from_result(model, example, result, *, chunk_tokens=128, boundary_token_ids=None):
+def graph_loss_from_result(model, example, result, *, chunk_tokens=128, boundary_token_ids=None,
+                           anchor_kl=0.0, anchor_ref_logp=None):
     """Reuse a producer graph forward for supervision and state adaptation."""
     if chunk_tokens < 1:
         raise ValueError('loss chunk size must be positive')
@@ -105,6 +143,13 @@ def graph_loss_from_result(model, example, result, *, chunk_tokens=128, boundary
     evaluation_sums = hidden.new_zeros((len(evaluation_names), 4), dtype=torch.float32)
     total = hidden.new_zeros((), dtype=torch.float32)
     correct = hidden.new_zeros((), dtype=torch.float32)
+    use_anchor = bool(anchor_kl and float(anchor_kl) > 0.0 and anchor_ref_logp is not None)
+    ref_logp_tensor = None
+    kl_total = hidden.new_zeros((), dtype=torch.float32) if use_anchor else None
+    if use_anchor:
+        ref_logp_tensor = anchor_ref_logp.detach().to(device=hidden.device, dtype=torch.float32).reshape(-1)
+        if ref_logp_tensor.numel() != len(queries):
+            raise ValueError(f'anchor_ref_logp length {ref_logp_tensor.numel()} != supervised tokens {len(queries)}')
     boundaries = None
     if boundary_token_ids is not None:
         boundary_token_ids = tuple(boundary_token_ids)
@@ -115,11 +160,20 @@ def graph_loss_from_result(model, example, result, *, chunk_tokens=128, boundary
         observed = torch.tensor(boundary_token_ids, device=hidden.device, dtype=torch.long)
     numerics = stable_softmax.active_policy()  # bound now: checkpoint recomputation runs in backward
 
-    def loss_chunk(states, labels, token_weights, evaluation_weights):
+    def loss_chunk(states, labels, token_weights, evaluation_weights, ref_chunk):
         logits = model.logits(states)
         ce = stable_softmax.cross_entropy(logits, labels, policy=numerics)
         hits = (logits.argmax(-1) == labels).float()
-        loss_outputs = ((ce * token_weights).sum(), (hits * token_weights).sum())
+        chunk_objective = (ce * token_weights).sum()
+        chunk_kl = None
+        if ref_chunk is not None:
+            # Schulman k2 KL anchor on supervised tokens: 0.5 * (logp_theta - logp_ref)^2
+            kl_per_tok = 0.5 * ((-ce).float() - ref_chunk).pow(2)
+            chunk_kl = (kl_per_tok * token_weights).sum()
+            chunk_objective = chunk_objective + float(anchor_kl) * chunk_kl
+        loss_outputs = (chunk_objective, (hits * token_weights).sum())
+        if ref_chunk is not None:
+            loss_outputs = (*loss_outputs, chunk_kl.detach())
         with torch.no_grad():
             if evaluation_weights is not None:
                 loss_outputs = (*loss_outputs, torch.stack((
@@ -148,12 +202,18 @@ def graph_loss_from_result(model, example, result, *, chunk_tokens=128, boundary
         # The readout/role parameters remain unchanged until this backward ends.
         outputs = checkpoint(loss_chunk, hidden[query_ids[start:stop]],
             target_ids[start:stop], selected[start:stop],
-            None if evaluation is None else evaluation[:, start:stop], use_reentrant=False)
+            None if evaluation is None else evaluation[:, start:stop],
+            None if ref_logp_tensor is None else ref_logp_tensor[start:stop], use_reentrant=False)
         chunk_loss, chunk_correct = outputs[:2]
+        cursor = 2
+        if kl_total is not None:
+            kl_total = kl_total + outputs[cursor]
+            cursor += 1
         if evaluation is not None:
-            evaluation_sums = evaluation_sums + outputs[2]
+            evaluation_sums = evaluation_sums + outputs[cursor]
+            cursor += 1
         if boundaries is not None:
-            boundaries = boundaries + outputs[3 if evaluation is not None else 2]
+            boundaries = boundaries + outputs[cursor]
         total = total + chunk_loss
         correct = correct + chunk_correct
     denominator = selected.sum()
@@ -162,7 +222,8 @@ def graph_loss_from_result(model, example, result, *, chunk_tokens=128, boundary
                                  'physical_tokens': example.plan.token_count,
                                  'logical_slots': sum(len(sequence) for sequence in example.plan.sequences),
                                  'allocated_kv_slots': len(example.plan.slot_sources),
-                                 'kv_padding_slots': sum(source < 0 for source in example.plan.slot_sources)}
+                                 'kv_padding_slots': sum(source < 0 for source in example.plan.slot_sources),
+                                 **({'anchor_kl': float((kl_total / denominator).detach())} if kl_total is not None else {})}
     if evaluation is not None:
         detail['evaluation_sums'] = {name: dict(zip(
             ('weight', 'loss_sum', 'correct_sum', 'supervised_tokens'), values))

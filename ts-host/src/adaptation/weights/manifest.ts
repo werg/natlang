@@ -147,7 +147,9 @@ export function validateManifest(value: unknown): asserts value is WeightManifes
       const node = nodes.get(id) ?? fail(`binding ${binding.id} names unknown scope node ${id}`);
       if (node.parent !== (index ? ancestry[index - 1] : null)) fail(`binding ${binding.id} ancestry is not a root-to-leaf path at ${id}`);
     });
-    if (nodes.get(ancestry.at(-1)!)!.level !== 'lambda') fail(`binding ${binding.id} must end at its lambda node`);
+    const leafLevel = nodes.get(ancestry.at(-1)!)!.level;
+    if (leafLevel !== 'lambda' && !(binding.id === 'program' && ancestry.length === 1 && leafLevel === 'tree'))
+      fail(`binding ${binding.id} must end at its lambda node`);
   }
   const byNode = new Set<string>(), artifacts = new Set<string>();
   for (const artifact of manifest.artifacts ?? fail('artifacts missing')) {

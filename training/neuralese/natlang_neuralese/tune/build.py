@@ -222,10 +222,23 @@ def main(argv=None):
         state_path = out / 'state.json'
         # Published family versions are part of the release: archived beside the fit's own residuals.
         family_artifacts = [item['artifact'] for item in manifest.get('families', [])]
+        def _snapshot_ids(st):
+            extra = []
+            extra.extend((st.get('init_node_artifacts') or {}).values())
+            extra.extend((st.get('init_soft_states') or {}).values())
+            qg = st.get('query_gate') or {}
+            for snap_key in ('step0_snapshot', 'best_snapshot'):
+                snap = qg.get(snap_key) or {}
+                extra.extend((snap.get('node_artifacts') or {}).values())
+                extra.extend((snap.get('optimizer_states') or {}).values())
+                extra.extend((snap.get('soft_states') or {}).values())
+                extra.extend((snap.get('soft_optimizer_states') or {}).values())
+            return extra
         save = lambda: (persist_artifacts(engine, [*trainer.state['node_artifacts'].values(), *trainer.state['optimizer_states'].values(),
                                                    *family_artifacts,
                                                    *trainer.state.get('soft_states', {}).values(),
-                                                   *trainer.state.get('soft_optimizer_states', {}).values()],
+                                                   *trainer.state.get('soft_optimizer_states', {}).values(),
+                                                   *_snapshot_ids(trainer.state)],
                                           out / 'artifacts', out / 'states'), _write(state_path, trainer.state))
         state = json.loads(state_path.read_text()) if state_path.exists() else None
         soft = {}
@@ -273,6 +286,9 @@ def main(argv=None):
                                             sort_keys=True) + '\n')
             print('progress: ' + json.dumps({'step': record['step'], 'objective': record['objective'], 'lr_factor': record['lr_factor'],
                               'mean_row_loss': sum(record['row_losses']) / max(len(record['row_losses']), 1)}), flush=True)
+        qg_summary = trainer.finalize_query_gate()
+        if qg_summary is not None:
+            save()
         fragment = trainer.manifest_fragment()
         families = [dict(item) for item in manifest.get('families', [])]
         if 'gguf' in plan.get('exports', []):
@@ -283,6 +299,7 @@ def main(argv=None):
         soft_states = trainer.soft_fragment(soft) if soft else []
         _write(out / 'result.json', {'schema': 'natlang.tune.build-result/1', **fragment, 'families': families, 'softStates': soft_states,
                                      'softStateFiles': {item['state']: f"states/{item['state']}.nzs" for item in soft_states},
+                                     **({'accepted': qg_summary['accepted']} if qg_summary is not None else {}),
                                      'receipt': trainer.receipt()})
         return 0
 

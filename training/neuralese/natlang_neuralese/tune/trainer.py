@@ -107,6 +107,19 @@ class Recipe:
     # its own state keeps 0 (`resolve_soft_prefix_share`).
     soft_prefix_share: float = .5
     soft_prefix_tokens: list = field(default_factory=lambda: [128, 256])
+    # Few-shot regularization & held-out query gate (off by default so existing callers are unaffected):
+    # - anchor_kl > 0: add anchor_kl * k2_kl(logp_theta, logp_ref) on supervised tokens against the frozen base.
+    # - prox_lambda > 0: unnormalized proximal L2 0.5 * prox_lambda * sum(||param - init_param||^2) on adapters & soft states.
+    # - episode_balanced: divide each row's evidence_weight by the number of admissible turns in its root episode.
+    # - query_gate: when >= 2 distinct tasks/groups exist, hold out a deterministic query split, evaluate query NLL at
+    #   step 0 and every eval_every steps, restore the best-query checkpoint at the end, or roll back to step 0
+    #   (accepted=False) if query NLL fails to improve by min_query_gain.
+    anchor_kl: float = 0.0
+    prox_lambda: float = 0.0
+    episode_balanced: bool = False
+    query_gate: bool = False
+    eval_every: int = 2
+    min_query_gain: float = 0.0
 
     @classmethod
     def from_json(cls, value):
@@ -146,6 +159,14 @@ class Recipe:
             raise TuneMathError('soft_prefix_share lies in [0, 1] and soft_prefix_tokens is [lo, hi] with 0 < lo <= hi')
         if recipe.rl_second_close not in ('context', 'train'):
             raise TuneMathError("rl_second_close is 'context' or 'train'")
+        for field_name in ('anchor_kl', 'prox_lambda', 'min_query_gain'):
+            val = getattr(recipe, field_name)
+            if type(val) not in (int, float) or not math.isfinite(val) or val < 0:
+                raise TuneMathError(f'{field_name} must be a finite nonnegative number')
+        if type(recipe.episode_balanced) is not bool or type(recipe.query_gate) is not bool:
+            raise TuneMathError('episode_balanced and query_gate must be booleans')
+        if type(recipe.eval_every) is not int or recipe.eval_every < 1:
+            raise TuneMathError('eval_every must be a positive integer')
         if recipe.rl_policy_loss is not None:
             from ..rl.policy_math import policy_loss_declaration
             try:
@@ -331,7 +352,9 @@ class JointTrainer:
         episodic = {'rl', 'rft'} & set(recipe.objectives)
         if bool(rollouts) != bool(episodic) or bool(sft) != ('sft' in recipe.objectives):
             raise TuneMathError('the recipe objectives must match the admitted row kinds (sft rows; rollouts for rl/rft)')
-        self.rows = self._admit(sft) if sft else []
+        admitted_sft = self._admit(sft) if sft else []
+        self.rows, self.query_rows = self._split_query_gate(admitted_sft)
+        self._anchor_ref_cache = {}
         self.episodes = {}
         if rollouts:
             if workdir is None:
@@ -377,6 +400,27 @@ class JointTrainer:
                 'exp_avg': torch.tensor(float.fromhex(item['exp_avg'])), 'exp_avg_sq': torch.tensor(float.fromhex(item['exp_avg_sq']))}
                 for index, item in saved['state'].items()}, 'param_groups': saved['param_groups']})
         self._bases = {}
+        if recipe.prox_lambda > 0 or recipe.anchor_kl > 0:
+            self.state.setdefault('init_node_artifacts', dict(self.state['node_artifacts']))
+            self.state.setdefault('init_soft_states', dict(self.state.get('soft_states', {})))
+        if self.query_rows and 'query_gate' not in self.state:
+            step0_nll = self.evaluate_query_nll()
+            snap0 = self._snapshot()
+            self.state['query_gate'] = {
+                'enabled': True,
+                'active': True,
+                'support_rows': len(self.rows),
+                'query_rows': len(self.query_rows),
+                'step0_query_nll': step0_nll,
+                'best_query_nll': step0_nll,
+                'best_step': 0,
+                'min_query_gain': float(recipe.min_query_gain),
+                'accepted': False,
+                'finalized': False,
+                'step0_snapshot': snap0,
+                'best_snapshot': snap0,
+                'history': [{'step': 0, 'query_nll': step0_nll}],
+            }
 
     # -- inputs --------------------------------------------------------------------------------------------------
     def _admit(self, rows):
@@ -417,11 +461,38 @@ class JointTrainer:
                         raise TuneMathError(f'soft state {key} has two initial states across rows')
             elif soft:
                 raise TuneMathError(f'row {index} declares soft states it does not import')
+            ep_root = row.get('root')
+            if not ep_root:
+                parts = str(occurrence).rsplit(':', 2)
+                ep_root = parts[0] if len(parts) == 3 else str(occurrence)
+            component = row.get('component')
+            if not component:
+                src_groups = graph.get('source_groups') or ()
+                component = str(src_groups[0]) if src_groups else str(ep_root)
             admitted.append({'binding': binding, 'graph': graph, 'example': example, 'evidence_weight': float(weight),
-                             'occurrence': occurrence, 'soft': soft, **({'bindings': node_bindings} if node_bindings else {})})
+                             'occurrence': occurrence, 'soft': soft, 'root': str(ep_root), 'component': str(component),
+                             **({'bindings': node_bindings} if node_bindings else {})})
         if not admitted:
             raise TuneMathError('no admitted training rows')
+        if self.recipe.episode_balanced:
+            ep_counts = {}
+            for item in admitted:
+                ep_counts[item['root']] = ep_counts.get(item['root'], 0) + 1
+            for item in admitted:
+                item['evidence_weight'] = item['evidence_weight'] / float(ep_counts[item['root']])
         return admitted
+
+    def _split_query_gate(self, admitted):
+        """Hold out a deterministic group-aware query split when `query_gate` is enabled and >= 2 groups exist."""
+        if not self.recipe.query_gate or len(admitted) < 2:
+            return admitted, []
+        groups = {item['component'] for item in admitted}
+        if len(groups) < 2:
+            return admitted, []
+        from .latent_ttt import split_support_and_query
+        tagged = [{'group': item['component'], 'row': item} for item in admitted]
+        support, query = split_support_and_query(tagged)
+        return [item['row'] for item in support], [item['row'] for item in query]
 
     @property
     def input_sha256(self):
@@ -432,12 +503,23 @@ class JointTrainer:
                   if key not in ('steps', 'epochs', 'rl_policy_loss', 'rl_second_close', 'rl_decision_reasoning')}
         if not recipe['soft_prefix_share']:   # off: the input of fits from before the setting is unchanged
             recipe = {key: value for key, value in recipe.items() if key not in ('soft_prefix_share', 'soft_prefix_tokens')}
+        if not recipe['anchor_kl']:
+            recipe.pop('anchor_kl', None)
+        if not recipe['prox_lambda']:
+            recipe.pop('prox_lambda', None)
+        if not recipe['episode_balanced']:
+            recipe.pop('episode_balanced', None)
+        if not recipe['query_gate']:
+            for k in ('query_gate', 'eval_every', 'min_query_gain'):
+                recipe.pop(k, None)
         # The effective RL loss binds the input; the historical clipped loss keeps pre-2026-10-28 inputs unchanged.
         loss = self.rl_policy_loss if 'rl' in self.episodes and self.rl_policy_loss != LEGACY_RL_POLICY_LOSS else None
         return canonical_json_sha256_hex({'manifest': self.manifest, 'recipe': recipe,
             **({'rl_policy_loss': loss} if loss is not None else {}),
             'rows': [[row['binding'], row['occurrence'], row['evidence_weight'], canonical_json_sha256_hex(row['graph']),
                       *([row['bindings']] if 'bindings' in row else [])] for row in self.rows], 'targets': self.target_names,
+            **({'query_rows': [[row['binding'], row['occurrence'], row['evidence_weight'], canonical_json_sha256_hex(row['graph'])]
+                               for row in self.query_rows]} if self.query_rows else {}),
             **({'pinned': self.pinned} if self.pinned else {}), **({'warm': self.warm} if self.warm else {}),
             **{kind: episodes.digest() for kind, episodes in self.episodes.items()}})
 
@@ -596,14 +678,19 @@ class JointTrainer:
         return torch.randperm(len(self.rows) if count is None else count, generator=generator).tolist()
 
     def _next_batch(self):
-        batch, epoch, position = [], self.state['epoch'], self.state['position']
+        target = min(self.recipe.batch_rows, len(self.rows))
+        batch, seen, epoch, position = [], set(), self.state['epoch'], self.state['position']
         order = self._order(epoch)
-        while len(batch) < min(self.recipe.batch_rows, len(self.rows)):
+        while len(batch) < target:
             if position == len(order):
                 epoch, position = epoch + 1, 0
                 order = self._order(epoch)
-            batch.append(order[position])
+            idx = order[position]
             position += 1
+            if idx in seen:
+                continue
+            seen.add(idx)
+            batch.append(idx)
         return batch, epoch, position
 
     def _stack(self, binding_id):
@@ -696,15 +783,20 @@ class JointTrainer:
 
     def _next_rl_batch(self, kind='rl'):
         graphs = self.episodes[kind].graphs
-        batch, epoch, position = [], self.state[f'{kind}_epoch'], self.state[f'{kind}_position']
+        target = min(self.recipe.batch_rows, len(graphs))
+        batch, seen, epoch, position = [], set(), self.state[f'{kind}_epoch'], self.state[f'{kind}_position']
         salt = 1 if kind == 'rl' else 2
         order = self._order(epoch, len(graphs), salt=salt)
-        while len(batch) < min(self.recipe.batch_rows, len(graphs)):
+        while len(batch) < target:
             if position == len(order):
                 epoch, position = epoch + 1, 0
                 order = self._order(epoch, len(graphs), salt=salt)
-            batch.append(order[position])
+            idx = order[position]
             position += 1
+            if idx in seen:
+                continue
+            seen.add(idx)
+            batch.append(idx)
         return batch, epoch, position
 
     def _graph_request(self, graph, binding_of, leaves, state_of, *, objective=None, behavior_gates=None):
@@ -785,17 +877,147 @@ class JointTrainer:
         return self._graph_request(row['graph'], lambda name: bindings.get(name, row['binding']), leaves,
                                    lambda ident: soft_blocks[imported[ident]])
 
-    def _backward(self, requests, weights):
+    def _anchor_ref_logprobs(self, row):
+        """Cached frozen base-model log-probabilities on ``row``'s supervised tokens (adapters disabled, initial soft states)."""
+        key = row['occurrence']
+        if key in self._anchor_ref_cache:
+            return self._anchor_ref_cache[key]
+        from ..data.native_graph import graph_supervised_logprobs
+        example = row['example']
+        external_blocks, external_identity = None, None
+        if example.external_states:
+            imported = {binding['id']: row['soft'][name] for name, binding in example.external_states.items()}
+            external_blocks, external_identity = {}, {}
+            for name, binding in example.external_states.items():
+                soft_k = imported[binding['id']]
+                init_id = self.state.get('init_soft_states', {}).get(soft_k) or self.state['soft_history'][soft_k][0]
+                block = self.engine.store.get_native_state(init_id).block
+                external_blocks[name] = block
+                external_identity[name] = {k: getattr(block, k) for k in self.engine.native_identity}
+        ref = graph_supervised_logprobs(self.engine.shared_model, example,
+                                        external_blocks=external_blocks, external_identity=external_identity)
+        self._anchor_ref_cache[key] = ref
+        return ref
+
+    def _snapshot(self):
+        return {
+            'step': self.state['step'],
+            'node_artifacts': dict(self.state['node_artifacts']),
+            'optimizer_states': dict(self.state['optimizer_states']),
+            'soft_states': dict(self.state.get('soft_states', {})),
+            'soft_optimizer_states': dict(self.state.get('soft_optimizer_states', {})),
+            'gates': dict(self.state['gates']),
+            'gate_optimizer': json.loads(json.dumps(self.state.get('gate_optimizer'))),
+        }
+
+    def _restore_snapshot(self, snapshot):
+        self.state['node_artifacts'] = dict(snapshot['node_artifacts'])
+        self.state['optimizer_states'] = dict(snapshot['optimizer_states'])
+        self.state['soft_states'] = dict(snapshot.get('soft_states', {}))
+        self.state['soft_optimizer_states'] = dict(snapshot.get('soft_optimizer_states', {}))
+        self.state['gates'] = dict(snapshot['gates'])
+        self.state['gate_optimizer'] = json.loads(json.dumps(snapshot.get('gate_optimizer')))
+        for key, value in self.state['gates'].items():
+            if key in self.gates:
+                with torch.no_grad():
+                    self.gates[key].fill_(float.fromhex(value))
+
+    def evaluate_query_nll(self):
+        """Current evidence-weighted held-out query NLL under the active adapters/soft states (no grad, no KL anchor)."""
+        if not self.query_rows:
+            return None
+        from ..data.native_graph import graph_loss
+        from ..serve.native_grad import native_graph_gradient
+        store = self.engine.store
+        leaves = {node: store.get_native_tensor_artifact(artifact).artifact.tensors
+                  for node, artifact in self.state['node_artifacts'].items()}
+        soft = {key: store.get_native_state(ident).block for key, ident in self.state.get('soft_states', {}).items()}
+        total_loss, total_weight = 0.0, 0.0
+        with torch.no_grad():
+            for row in self.query_rows:
+                body, overrides = self._row_request(row, leaves, soft)
+                if overrides.get('evaluation_target_specs'):
+                    loss_val = native_graph_gradient(
+                        self.engine, body, self.owner,
+                        evaluation_callback=lambda loss, groups, meta: float(loss.detach()),
+                        **overrides,
+                    )
+                else:
+                    loss_t, _ = graph_loss(self.engine.shared_model, row['example'])
+                    loss_val = float(loss_t.detach())
+                w = float(row['evidence_weight'])
+                total_loss += w * float(loss_val)
+                total_weight += w
+        return total_loss / total_weight if total_weight > 0 else 0.0
+
+    def _query_gate_summary(self):
+        if not self.recipe.query_gate:
+            return None
+        qg = self.state.get('query_gate')
+        if qg is None:
+            return {'enabled': True, 'active': False, 'reason': 'fewer than 2 distinct groups', 'accepted': True}
+        return {
+            'enabled': True,
+            'active': True,
+            'accepted': bool(qg['accepted']),
+            'finalized': bool(qg.get('finalized', False)),
+            'best_step': int(qg['best_step']),
+            'step0_query_nll': float(qg['step0_query_nll']),
+            'best_query_nll': float(qg['best_query_nll']),
+            'gain': float(qg['step0_query_nll'] - qg['best_query_nll']),
+            'min_query_gain': float(qg['min_query_gain']),
+            'support_rows': int(qg['support_rows']),
+            'query_rows': int(qg['query_rows']),
+            'history': list(qg.get('history', [])),
+        }
+
+    def finalize_query_gate(self):
+        """Restore the best-query checkpoint if it beat step 0 by min_query_gain; otherwise roll back to step 0."""
+        if not self.recipe.query_gate:
+            return None
+        qg = self.state.get('query_gate')
+        if qg is None:
+            return self._query_gate_summary()
+        if not qg.get('finalized'):
+            # Ensure the final step's query NLL has been evaluated.
+            last_eval_step = qg['history'][-1]['step'] if qg.get('history') else -1
+            if self.state['step'] > last_eval_step:
+                q_nll = self.evaluate_query_nll()
+                qg['history'].append({'step': self.state['step'], 'query_nll': q_nll})
+                if q_nll < qg['best_query_nll']:
+                    qg['best_query_nll'] = q_nll
+                    qg['best_step'] = self.state['step']
+                    qg['best_snapshot'] = self._snapshot()
+            gain = float(qg['step0_query_nll'] - qg['best_query_nll'])
+            min_gain = float(qg['min_query_gain'])
+            accepted = qg['best_step'] > 0 and (gain > 0.0 if min_gain == 0.0 else gain >= min_gain)
+            self._restore_snapshot(qg['best_snapshot'] if accepted else qg['step0_snapshot'])
+            qg['accepted'] = bool(accepted)
+            qg['finalized'] = True
+            qg['gain'] = gain
+        return self._query_gate_summary()
+
+    def _backward(self, requests, weights, *, anchor_kl=0.0, anchor_refs=None, anchor_kl_out=None):
         """Accumulate ``sum_i weight_i * loss_i`` over whole-graph requests into the snapshot leaves; returns the losses.
         A graph whose whole stack is pinned has no gradient path and trains nothing (incremental fits)."""
         from ..serve.native_grad import native_graph_gradient
         losses = []
-        for (body, overrides), weight in zip(requests, weights):
+        refs = anchor_refs if anchor_refs is not None else [None] * len(requests)
+        for (body, overrides), weight, ref_logp in zip(requests, weights, refs):
             def evaluate(loss, groups, meta, weight=weight):
                 if loss.requires_grad:
                     (loss * weight).backward()
+                if anchor_kl_out is not None:
+                    stats = meta.get('stats') or {}
+                    if 'anchor_kl' in stats:
+                        anchor_kl_out.append(float(stats['anchor_kl']))
                 return float(loss.detach())
-            losses.append(native_graph_gradient(self.engine, body, self.owner, evaluation_callback=evaluate, **overrides))
+            losses.append(native_graph_gradient(
+                self.engine, body, self.owner, evaluation_callback=evaluate,
+                anchor_kl=anchor_kl if ref_logp is not None else 0.0,
+                anchor_ref_logp=ref_logp,
+                **overrides,
+            ))
         return losses
 
     def _rl_backward(self, batch, leaves, soft_leaves, kind='rl'):
@@ -852,15 +1074,21 @@ class JointTrainer:
         for binding in bindings_used:
             per_binding[binding] = per_binding.get(binding, 0) + 1
         row_losses = []
+        anchor_kls = []
         if objective != 'sft':
             row_losses = [float(result) for result in self._rl_backward(batch, leaves, soft_leaves, objective)]
         if objective == 'sft':
             # §5.1: mean over lambdas of the mean evidence-weighted row loss, as an exact per-row coefficient.
             soft = {key: value[1] for key, value in soft_leaves.items()}
             rows = [self.rows[index] for index in batch]
+            anchor_refs = [self._anchor_ref_logprobs(row) for row in rows] if recipe.anchor_kl > 0 else None
             row_losses = [float(loss) for loss in self._backward(
                 [self._row_request(row, leaves, soft) for row in rows],
-                [row['evidence_weight'] / (len(per_binding) * per_binding[row['binding']]) for row in rows])]
+                [row['evidence_weight'] / (len(per_binding) * per_binding[row['binding']]) for row in rows],
+                anchor_kl=float(recipe.anchor_kl),
+                anchor_refs=anchor_refs,
+                anchor_kl_out=anchor_kls if recipe.anchor_kl > 0 else None,
+            )]
         # Pinned nodes run in the stacks but are neither penalized nor updated.
         # Every binding that ran in a batch graph trains, whether its loss is its own or reached it through an edge.
         ran = set(per_binding) | ({binding for index in batch for binding in (self.rows[index].get('bindings') or {}).values()
@@ -879,6 +1107,31 @@ class JointTrainer:
         gate_term = gate_l1({binding: torch.stack(values) for binding, values in by_binding.items()}, recipe.tau)
         if penalty.requires_grad or gate_term.requires_grad:
             (penalty + gate_term).backward()
+        prox_val = 0.0
+        if recipe.prox_lambda > 0:
+            half_lam = 0.5 * float(recipe.prox_lambda)
+            init_nodes = self.state.get('init_node_artifacts') or {}
+            init_softs = self.state.get('init_soft_states') or {}
+            for node in active_nodes:
+                init_art = init_nodes.get(node) or self.state['node_history'][node][0]
+                init_tensors = engine.store.get_native_tensor_artifact(init_art).artifact.tensors
+                for name, param in leaves[node].items():
+                    if param.requires_grad and name in init_tensors:
+                        ref = init_tensors[name].to(device=param.device, dtype=param.dtype).detach()
+                        term = half_lam * (param - ref).float().pow(2).sum()
+                        term.backward()
+                        prox_val += float(term.detach())
+            for key in active_soft:
+                init_sid = init_softs.get(key) or self.state['soft_history'][key][0]
+                init_block = engine.store.get_native_state(init_sid).block
+                init_vals = {f'layers.{idx}.{k}': v for idx, layer in enumerate(init_block.layers)
+                             for k, v in layer.items() if k != 'kind'}
+                for name, param in soft_leaves[key][2].items():
+                    if param.requires_grad and name in init_vals:
+                        ref = init_vals[name].to(device=param.device, dtype=param.dtype).detach()
+                        term = half_lam * (param - ref).float().pow(2).sum()
+                        term.backward()
+                        prox_val += float(term.detach())
         # Clip gradients per group before stepping (prevents unclipped Adam blow-ups on small program datasets).
         clip = recipe.grad_clip_norm
         if clip is not None and clip > 0:
@@ -958,16 +1211,34 @@ class JointTrainer:
             saved = self.gate_optimizer.state_dict()
             self.state['gate_optimizer'] = {'param_groups': saved['param_groups'], 'state': {str(index): {
                 key: float(value).hex() for key, value in item.items()} for index, item in saved['state'].items()}}
+        query_nll = None
+        if self.query_rows and 'query_gate' in self.state:
+            step_num = self.state['step']
+            if step_num % recipe.eval_every == 0 or step_num >= self.total_steps:
+                query_nll = self.evaluate_query_nll()
+                qg = self.state['query_gate']
+                qg['history'].append({'step': step_num, 'query_nll': query_nll})
+                if query_nll < qg['best_query_nll']:
+                    qg['best_query_nll'] = query_nll
+                    qg['best_step'] = step_num
+                    qg['best_snapshot'] = self._snapshot()
         record = {'step': self.state['step'], 'objective': objective, 'lr_factor': factor, 'learning_rates': rates,
                   'row_losses': row_losses, 'penalty': float(penalty.detach()),
                   'gate_l1': float(gate_term.detach()), 'active_nodes': active_nodes, 'updated_nodes': sorted(updates),
                   'updated_soft_states': sorted(soft_updates),
+                  **({'anchor_kl': sum(anchor_kls) / len(anchor_kls)} if anchor_kls else {}),
+                  **({'prox_penalty': prox_val} if recipe.prox_lambda > 0 else {}),
+                  **({'query_nll': query_nll} if query_nll is not None else {}),
                   **({'optimizer_restarted': restarted} if restarted else {})}
         self.state['losses'].append(record)
         return record
 
     def run(self, steps=None):
-        return [self.step() for _ in range(self.total_steps - self.state['step'] if steps is None else steps)]
+        count = self.total_steps - self.state['step'] if steps is None else steps
+        records = [self.step() for _ in range(count)]
+        if self.recipe.query_gate and (steps is None or self.state['step'] >= self.total_steps):
+            self.finalize_query_gate()
+        return records
 
     # -- outputs -------------------------------------------------------------------------------------------------
     def stack_members(self, binding_id):
@@ -1030,6 +1301,7 @@ class JointTrainer:
         sft = {key: count for key, count in exposure.items() if not key.startswith(('rl:', 'rft:'))}
         rl = {key: count for key, count in exposure.items() if key.startswith('rl:')}
         rft = {key: count for key, count in exposure.items() if key.startswith('rft:')}
+        qg_summary = self._query_gate_summary()
         return {'schema': 'natlang.tune.training-receipt/1', 'input_sha256': self.input_sha256,
                 'base_native_identity': dict(self.engine.native_identity), 'recipe': self.recipe.as_json(),
                 'schedule': {**self.recipe.schedule, 'total_steps': self.total_steps,
@@ -1052,4 +1324,5 @@ class JointTrainer:
                 'losses': self.state['losses'], **self.manifest_fragment(),
                 'soft_states': dict(self.state.get('soft_states', {})),
                 'optimizer_states': self.state['optimizer_states'],
+                **({'query_gate': qg_summary, 'accepted': qg_summary['accepted']} if qg_summary is not None else {}),
                 **({'incremental': self.state['incremental']} if self.state.get('incremental') else {})}

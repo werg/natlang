@@ -63,8 +63,9 @@ def reply_message(reply):
     return message
 
 
-# Own replies (sft_sources' own episodes, key prefix 'rl'): every sampled token is a target.
-OWN_TEACHERS = ('rl',)
+# Own replies (sft_sources' own episodes, key prefix 'rl'; program_tune.sampled_episodes, key prefix 'sample'):
+# every sampled token is a target.
+OWN_TEACHERS = ('rl', 'sample')
 
 
 def turn_graph(engine, turn, *, prompt_weight, soft=None, prefix=None):
@@ -144,7 +145,8 @@ def turn_graph(engine, turn, *, prompt_weight, soft=None, prefix=None):
                                'values':options, **({'alternatives':alternative_names} if any(alternative_names) else {})}], **({'external_states':external} if external else {}),
                  'source':{'schema':TURN_SCHEMA,'sha256':canonical_json_sha256_hex(turn),'teacher':turn['teacher'],
                            'source':turn['source'],'evidence':turn['evidence'],**_prefix_record(prefix, external)}}
-        row = {'binding':turn['binding'],'graph':graph,'occurrence':occurrence,'evidence_weight':weight}
+        row = {'binding':turn['binding'],'graph':graph,'occurrence':occurrence,'evidence_weight':weight,
+               'root':turn['root'],'component':turn['component']}
         if external:
             keys = {import_name(*json.loads(key)[1:]):key for key in placed}
             row['soft'] = {name:keys[name] for name in external}
@@ -182,7 +184,8 @@ def turn_graph(engine, turn, *, prompt_weight, soft=None, prefix=None):
              **({'external_states': external} if external else {}),
              'source': {'schema': TURN_SCHEMA, 'sha256': canonical_json_sha256_hex(turn), 'teacher': turn['teacher'],
                         'source': turn['source'], 'evidence': turn['evidence'], **_prefix_record(prefix, external)}}
-    row = {'binding': turn['binding'], 'graph': graph, 'occurrence': occurrence, 'evidence_weight': weight}
+    row = {'binding': turn['binding'], 'graph': graph, 'occurrence': occurrence, 'evidence_weight': weight,
+           'root': turn['root'], 'component': turn['component']}
     if external:
         keys = {import_name(*json.loads(key)[1:]): key for key in placed}
         row['soft'] = {name: keys[name] for name in external}

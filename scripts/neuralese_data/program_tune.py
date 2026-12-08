@@ -61,6 +61,89 @@ BINDING = 'program'
 # Runtime error results of a tool call: a thrown JS error, a checker diagnostic (`LINE:COL kind: ...`), a refused
 # return (`rejected`), a failed native call (`name: failed: ...`) or an `Error:` service result.
 ERROR_RESULT = re.compile(r'^\s*(?:[A-Z][A-Za-z]*Error\b|Error\b|\d+:\d+ [a-z][a-z-]*:|rejected\b|[A-Za-z_][\w.]*: failed:)')
+INSTRUCTIONS_OPEN = 'Instructions:\n'
+# Standard runtime section boundaries after `Instructions:\n<body >` in agent.ts `scopeOpening` / `callHeading`.
+INSTRUCTIONS_BOUNDARY = re.compile(
+    r'\n\n(?:'
+    r'Assignments to [^\n]*are written back to the caller|'
+    r'In eval you can use |'
+    r'This call has no directly bound host services\.|'
+    r'Skills bound to this call\.|'
+    r'Eval also has |'
+    r'Eval has |'
+    r'<natlang_program_guidance>'
+    r')'
+)
+SKILL_REPEAT_REMINDER = 'These skill instructions are unchanged since your earlier read.'
+
+
+def extract_turn_texts(messages, existing=None):
+    """Extract ``{'instructions': ..., 'skills': ...}`` matching ``ts-host/src/runtime/kernel.ts:989-991, 1122``.
+
+    Pulls the instruction body after ``Instructions:\\n`` up to the runtime's standard boundary and strips leading/
+    trailing newlines (matching JS ``node.body.replace(/^\\n+|\\n+$/g, '')``), so return-type signature variants share
+    one identical ``textSha256``. Also extracts any skill documents disclosed via ``read_code("skills.<...>")``.
+    """
+    texts = {}
+    if isinstance(existing, dict):
+        if isinstance(existing.get('instructions'), str) and existing['instructions']:
+            texts['instructions'] = existing['instructions']
+        if isinstance(existing.get('skills'), dict):
+            skills_existing = {k: v for k, v in existing['skills'].items() if isinstance(k, str) and isinstance(v, str) and v}
+            if skills_existing:
+                texts['skills'] = skills_existing
+
+    if 'instructions' not in texts:
+        # Prefer the call's opening user message; fall back to system if instructions live there.
+        ordered = [m for m in messages if isinstance(m, dict) and m.get('role') == 'user'] + [
+            m for m in messages if isinstance(m, dict) and m.get('role') == 'system'
+        ]
+        for msg in ordered:
+            content = msg.get('content')
+            if not isinstance(content, str) or INSTRUCTIONS_OPEN not in content:
+                continue
+            start = content.index(INSTRUCTIONS_OPEN) + len(INSTRUCTIONS_OPEN)
+            tail = content[start:]
+            match = INSTRUCTIONS_BOUNDARY.search(tail)
+            body = tail[:match.start()] if match is not None else tail
+            instructions = body.strip('\n')
+            if instructions:
+                texts['instructions'] = instructions
+                break
+
+    skill_calls = {}
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get('role') != 'assistant':
+            continue
+        for call in msg.get('tool_calls') or ():
+            if not isinstance(call, dict):
+                continue
+            fn = call.get('function') or {}
+            if fn.get('name') != 'read_code':
+                continue
+            raw_args = fn.get('arguments')
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args else (raw_args or {})
+            except ValueError:
+                continue
+            target = args.get('name') if isinstance(args, dict) else None
+            cid = call.get('id')
+            if isinstance(target, str) and target.startswith('skills.') and isinstance(cid, str) and cid:
+                skill_calls[cid] = target
+    if skill_calls:
+        skills = dict(texts.get('skills') or {})
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get('role') != 'tool':
+                continue
+            target = skill_calls.get(msg.get('tool_call_id'))
+            content = msg.get('content')
+            if (target and target not in skills and isinstance(content, str) and content
+                    and not ERROR_RESULT.match(content)
+                    and not content.startswith(SKILL_REPEAT_REMINDER)):
+                skills[target] = content
+        if skills:
+            texts['skills'] = skills
+    return texts
 
 
 def logical(path):
@@ -260,9 +343,11 @@ def episode_turns(task_id, key, turns):
         if disposition == 'admissible':
             # The tuner's outcome vocabulary: a verified action is "ok"; ids as reply_message renders them.
             events = [{**e, 'toolCallId': f'call_{i}'} for i, e in enumerate(events)]
+            texts = extract_turn_texts(turn.get('messages') or (), turn.get('texts'))
             rows.append({'schema': TURN_SCHEMA, 'root': f'{task_id}#{key}', 'component': task_id, 'partition': 'train',
                          'binding': BINDING, 'call': turn.get('invocation_id') or 'root', 'turn': index,
                          'messages': turn['messages'], 'tools': turn.get('tools') or [], 'reply': reply_of(target),
+                         **({'texts': texts} if texts else {}),
                          **({'decision_reasoning': {k: turn['decision_reasoning'].get(k)
                                                     for k in ('index', 'samples', 'action')}}
                             if reasoned[index] is not None else {}),
