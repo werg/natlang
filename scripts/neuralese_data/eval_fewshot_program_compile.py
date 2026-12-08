@@ -52,7 +52,26 @@ from natlang_neuralese.common.sampling import rl_sampling_controls  # noqa: E402
 RECEIPT_SCHEMA = 'natlang.fewshot-program-compile-eval/1'
 DEFAULT_MIN_TRAIN_EPISODES = 3
 DEFAULT_MAX_TRAIN_EPISODES = 10
+DEFAULT_PARAMETERIZATION = 'native-subspace'
+DEFAULT_TARGET_CLASSES = 'attention'
+DEFAULT_ANCHOR_KL = 0.05
+DEFAULT_PROX_LAMBDA = 1e-3
+DEFAULT_EPISODE_BALANCED = True
+DEFAULT_QUERY_GATE = True
+DEFAULT_LEVEL_LR_SCALE = 0.25
 DEFAULT_SEED_BASE = 20261207
+
+
+def _parse_target_classes(raw: str | list[str] | tuple[str, ...] | None) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(',') if part.strip()]
+    else:
+        items = [str(part).strip() for part in raw if str(part).strip()]
+    if not items or any(item.lower() == 'all' for item in items):
+        return None
+    return items
 DEFAULT_SAMPLES = 2
 DEFAULT_WORKERS = 8
 DEFAULT_CASE_SECONDS = 900
@@ -588,6 +607,7 @@ def run_live_cases(
     adapters: list[dict[str, Any]] | None = None,
     compile_site_url: str | None = None,
     prompt_states_dir: Path | None = None,
+    program_weights_dir: Path | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run live execution of ``cases`` against ``endpoint`` using ``task_rollouts`` + ``run_bonsai_queue.py``."""
@@ -663,6 +683,10 @@ def run_live_cases(
         env['NATLANG_NEURALESE_PROMPT_STATES'] = str(prompt_states_dir)
     else:
         env.pop('NATLANG_NEURALESE_PROMPT_STATES', None)
+    if program_weights_dir is not None:
+        env['NATLANG_PROGRAM_WEIGHTS'] = str(program_weights_dir)
+    else:
+        env.pop('NATLANG_PROGRAM_WEIGHTS', None)
 
     started = time.time()
     work_dir = out_dir / 'workers'
@@ -701,6 +725,7 @@ def run_live_cases(
                 '1',
                 '--chat-request-config',
                 str(sampling_path),
+                *(['--program-weights', str(program_weights_dir)] if program_weights_dir is not None else []),
                 '--neuralese-server',
             ]
             with (work_dir / f'{key}.log').open('a', encoding='utf-8') as log_f:
@@ -790,7 +815,7 @@ def load_train_episodes_for_program(
             if ep.get('verified', True) is False or ep.get('reward') == 0.0:
                 continue
             tid = str(ep.get('task_id') or ep.get('id') or f'{spec.program_id}-ep{idx}')
-            key = str(ep.get('key') or f'{tid}#ep{idx}')
+            key = str(ep.get('key') or f'sample:{tid}#ep{idx}')
             turns = list(ep.get('turns') or ep.get('trajectory') or ())
             if turns:
                 episodes.append({'task_id': tid, 'key': key, 'turns': turns})
@@ -825,6 +850,13 @@ def compile_program_fewshot(
     compile_mode: str = 'auto',
     checkpoint: Path | None = None,
     base_model: Path | None = None,
+    parameterization: str = DEFAULT_PARAMETERIZATION,
+    target_classes: str | list[str] | None = DEFAULT_TARGET_CLASSES,
+    anchor_kl: float = DEFAULT_ANCHOR_KL,
+    prox_lambda: float = DEFAULT_PROX_LAMBDA,
+    episode_balanced: bool = DEFAULT_EPISODE_BALANCED,
+    query_gate: bool = DEFAULT_QUERY_GATE,
+    level_lr_scale: float = DEFAULT_LEVEL_LR_SCALE,
     rank: int = 8,
     lr: float = 5e-5,
     steps: int = 16,
@@ -960,6 +992,28 @@ def compile_program_fewshot(
         policy_sha = actor_info.get('checkpoint_sha256') or sha256_file_hex(checkpoint)
         # Bound epochs to avoid memorizing few-shot support traces (mirrors program_tune.plan).
         bounded_steps = max(1, min(int(steps), max(1, math.ceil(3.0 * len(tune_rows) / max(1, int(batch_rows))))))
+        if parameterization not in ('native-subspace', 'free-lora', 'soft-only'):
+            raise ValueError(f'unsupported parameterization {parameterization!r}')
+        recipe_param = 'native-subspace' if parameterization == 'soft-only' else parameterization
+        tree_rank = 0 if parameterization == 'soft-only' else int(rank)
+        parsed_targets = _parse_target_classes(target_classes)
+        recipe_body: dict[str, Any] = {
+            'parameterization': recipe_param,
+            'ranks': {'tree': tree_rank, 'folder': 0, 'lambda': 0},
+            'level_lr_scale': {'tree': float(level_lr_scale), 'folder': 0.5, 'lambda': 1.0},
+            'depth_penalty': {'tree': 1e-3, 'folder': 1e-3, 'lambda': 1e-3},
+            'optimizer': {'name': 'adam', 'learning_rate': float(lr)},
+            'batch_rows': int(batch_rows),
+            'prompt_weight': 0.0,
+            'seed': 0,
+            'steps': bounded_steps,
+            'anchor_kl': float(anchor_kl),
+            'prox_lambda': float(prox_lambda),
+            'episode_balanced': bool(episode_balanced),
+            'query_gate': bool(query_gate),
+        }
+        if parsed_targets is not None:
+            recipe_body['target_classes'] = parsed_targets
         plan_body = {
             'manifest': program_tune.manifest(spec.family, {'checkpoint_sha256': policy_sha}),
             'engine': {
@@ -971,17 +1025,8 @@ def compile_program_fewshot(
             'student': {'checkpoint': str(Path(checkpoint).resolve())},
             'rows': str(rows_path.resolve()),
             'softStates': True,
-            'recipe': {
-                'parameterization': 'free-lora',
-                'ranks': {'tree': int(rank), 'folder': 0, 'lambda': 0},
-                'level_lr_scale': {'tree': 1.0, 'folder': 1.0, 'lambda': 1.0},
-                'depth_penalty': {'tree': 1e-3, 'folder': 1e-3, 'lambda': 1e-3},
-                'optimizer': {'name': 'adam', 'learning_rate': float(lr)},
-                'batch_rows': int(batch_rows),
-                'prompt_weight': 0.0,
-                'seed': 0,
-                'steps': bounded_steps,
-            },
+            'fewshot_parameterization': parameterization,
+            'recipe': recipe_body,
             'exports': [],
             'label': f'fewshot:{spec.program_id}',
         }
@@ -1009,19 +1054,44 @@ def compile_program_fewshot(
                 )
             build_result = json.loads((build_out / 'result.json').read_text(encoding='utf-8'))
 
-        upload_info = upload_release(actor_info['endpoint'], build_out)
-        for aid in upload_info['artifact_ids']:
-            if not any(a['id'] == aid for a in attached_adapters):
-                attached_adapters.append({'id': aid, 'scale': float(adapter_scale)})
-        for st in upload_info['soft_states']:
-            attached_soft_states.append({'source': 'tune.build', **st})
-        tune_compiled = {
+        qg_info = (build_result.get('receipt') or {}).get('query_gate')
+        tune_accepted = build_result.get('accepted')
+        if tune_accepted is None and isinstance(qg_info, dict) and 'accepted' in qg_info:
+            tune_accepted = bool(qg_info['accepted'])
+
+        tune_meta = {
             'plan': str(plan_path),
             'build_dir': str(build_out),
             'steps': bounded_steps,
-            'upload': upload_info,
+            'parameterization': parameterization,
+            'target_classes': parsed_targets,
+            'anchor_kl': float(anchor_kl),
+            'prox_lambda': float(prox_lambda),
+            'episode_balanced': bool(episode_balanced),
+            'query_gate': bool(query_gate),
+            'level_lr_scale': float(level_lr_scale),
             'result_schema': build_result.get('schema'),
+            **({'query_gate_summary': qg_info} if qg_info is not None else {}),
         }
+        if tune_accepted is False:
+            tune_compiled = {
+                **tune_meta,
+                'accepted': False,
+                'rejected_reason': 'query_gate_rejected',
+                'upload': None,
+            }
+        else:
+            upload_info = upload_release(actor_info['endpoint'], build_out)
+            for aid in upload_info['artifact_ids']:
+                if not any(a['id'] == aid for a in attached_adapters):
+                    attached_adapters.append({'id': aid, 'scale': float(adapter_scale)})
+            for st in upload_info['soft_states']:
+                attached_soft_states.append({'source': 'tune.build', **st})
+            tune_compiled = {
+                **tune_meta,
+                'accepted': True if tune_accepted is None else bool(tune_accepted),
+                'upload': upload_info,
+            }
 
     return {
         'program_id': spec.program_id,
@@ -1064,6 +1134,13 @@ def run_benchmark(
     seed_base: int = DEFAULT_SEED_BASE,
     min_train_episodes: int = DEFAULT_MIN_TRAIN_EPISODES,
     max_train_episodes: int = DEFAULT_MAX_TRAIN_EPISODES,
+    parameterization: str = DEFAULT_PARAMETERIZATION,
+    target_classes: str | list[str] | None = DEFAULT_TARGET_CLASSES,
+    anchor_kl: float = DEFAULT_ANCHOR_KL,
+    prox_lambda: float = DEFAULT_PROX_LAMBDA,
+    episode_balanced: bool = DEFAULT_EPISODE_BALANCED,
+    query_gate: bool = DEFAULT_QUERY_GATE,
+    level_lr_scale: float = DEFAULT_LEVEL_LR_SCALE,
     rank: int = 8,
     lr: float = 5e-5,
     steps: int = 16,
@@ -1105,6 +1182,7 @@ def run_benchmark(
         adapters: list[dict[str, Any]] | None = None,
         run_compile_site_url: str | None = None,
         prompt_states_dir: Path | None = None,
+        program_weights_dir: Path | None = None,
         arm: str = 'baseline',
         program_id: str = 'cross',
     ) -> dict[str, Any]:
@@ -1120,6 +1198,7 @@ def run_benchmark(
                 adapters=adapters,
                 compile_site_url=run_compile_site_url,
                 prompt_states_dir=prompt_states_dir,
+                program_weights_dir=program_weights_dir,
                 arm=arm,
                 program_id=program_id,
             )
@@ -1141,6 +1220,7 @@ def run_benchmark(
             adapters=adapters,
             compile_site_url=run_compile_site_url,
             prompt_states_dir=prompt_states_dir,
+            program_weights_dir=program_weights_dir,
         )
 
     # Step 1: Baseline live eval on each target program's held cases + cross-program regression set.
@@ -1194,6 +1274,13 @@ def run_benchmark(
             compile_mode=compile_mode,
             checkpoint=checkpoint,
             base_model=base_model,
+            parameterization=parameterization,
+            target_classes=target_classes,
+            anchor_kl=anchor_kl,
+            prox_lambda=prox_lambda,
+            episode_balanced=episode_balanced,
+            query_gate=query_gate,
+            level_lr_scale=level_lr_scale,
             rank=rank,
             lr=lr,
             steps=steps,
@@ -1230,9 +1317,15 @@ def run_benchmark(
             any_compile_site_url = art['compile_site_url']
         match_from = Path(base_run['dir']) if base_run.get('dir') else None
         prompt_states_dir = None
-        tune_build_dir = (art.get('tune_compile') or {}).get('build_dir')
-        if art.get('attached_soft_states') and tune_build_dir and Path(tune_build_dir).is_dir():
-            prompt_states_dir = Path(tune_build_dir)
+        program_weights_dir = None
+        tune_compile = art.get('tune_compile') or {}
+        tune_build_dir = tune_compile.get('build_dir')
+        if tune_compile.get('accepted', True) and tune_build_dir and Path(tune_build_dir).is_dir():
+            tune_softs = [s for s in art.get('attached_soft_states') or () if s.get('source') == 'tune.build']
+            if any(str(s.get('binding') or '').startswith('prompt:') for s in tune_softs):
+                prompt_states_dir = Path(tune_build_dir)
+            if any(not str(s.get('binding') or '').startswith('prompt:') for s in tune_softs):
+                program_weights_dir = Path(tune_build_dir)
         after_run = _run_cases(
             spec.held_cases,
             out_dir / 'compiled' / spec.program_id,
@@ -1240,6 +1333,7 @@ def run_benchmark(
             adapters=art['attached_adapters'] or None,
             run_compile_site_url=art.get('compile_site_url'),
             prompt_states_dir=prompt_states_dir,
+            program_weights_dir=program_weights_dir,
             arm='compiled',
             program_id=spec.program_id,
         )
@@ -1289,6 +1383,13 @@ def run_benchmark(
             'seed_base': seed_base,
             'min_train_episodes': min_train_episodes,
             'max_train_episodes': max_train_episodes,
+            'parameterization': parameterization,
+            'target_classes': _parse_target_classes(target_classes),
+            'anchor_kl': float(anchor_kl),
+            'prox_lambda': float(prox_lambda),
+            'episode_balanced': bool(episode_balanced),
+            'query_gate': bool(query_gate),
+            'level_lr_scale': float(level_lr_scale),
             'rank': rank,
             'lr': lr,
             'steps': steps,
@@ -1327,6 +1428,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE)
     p.add_argument('--min-train-episodes', type=int, default=DEFAULT_MIN_TRAIN_EPISODES)
     p.add_argument('--max-train-episodes', type=int, default=DEFAULT_MAX_TRAIN_EPISODES)
+    p.add_argument('--parameterization', choices=('native-subspace', 'free-lora', 'soft-only'),
+                   default=DEFAULT_PARAMETERIZATION,
+                   help='Adapter parameterization for few-shot tune.build (default: native-subspace)')
+    p.add_argument('--target-classes', default=DEFAULT_TARGET_CLASSES,
+                   help='Comma-separated target classes (e.g. attention, conv-projection, mlp) or all (default: attention)')
+    p.add_argument('--anchor-kl', type=float, default=DEFAULT_ANCHOR_KL,
+                   help='Base-model k2 KL anchor weight on supervised tokens (default: 0.05)')
+    p.add_argument('--prox-lambda', type=float, default=DEFAULT_PROX_LAMBDA,
+                   help='Unnormalized proximal L2 regularization weight (default: 1e-3)')
+    p.add_argument('--episode-balanced', action=argparse.BooleanOptionalAction, default=DEFAULT_EPISODE_BALANCED,
+                   help='Weight turns by 1/(turns in episode) so short and long episodes contribute equally (default: on)')
+    p.add_argument('--query-gate', action=argparse.BooleanOptionalAction, default=DEFAULT_QUERY_GATE,
+                   help='Hold out a deterministic query split and roll back if query NLL does not improve (default: on)')
+    p.add_argument('--level-lr-scale', type=float, default=DEFAULT_LEVEL_LR_SCALE,
+                   help='Tree-level LR multiplier (preserves Recipe default 0.25 unless overridden)')
     p.add_argument('--rank', type=int, default=8, help='LoRA rank for few-shot tune.build')
     p.add_argument('--lr', type=float, default=5e-5, help='Safe LFM3 few-shot LoRA learning rate')
     p.add_argument('--steps', type=int, default=16, help='Max optimization steps for few-shot tune.build')
@@ -1364,6 +1480,13 @@ def main(argv: list[str] | None = None) -> int:
         seed_base=args.seed_base,
         min_train_episodes=args.min_train_episodes,
         max_train_episodes=args.max_train_episodes,
+        parameterization=args.parameterization,
+        target_classes=args.target_classes,
+        anchor_kl=args.anchor_kl,
+        prox_lambda=args.prox_lambda,
+        episode_balanced=args.episode_balanced,
+        query_gate=args.query_gate,
+        level_lr_scale=args.level_lr_scale,
         rank=args.rank,
         lr=args.lr,
         steps=args.steps,

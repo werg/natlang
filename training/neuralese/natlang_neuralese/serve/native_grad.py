@@ -79,7 +79,7 @@ def native_recorded_gradient(engine, request, owner=None):
 
 def native_graph_gradient(engine, body, owner, *, coefficient_targets=None, evaluation_callback=None,
                           adapter_leaves_override=None, native_state_overrides=None, evaluation_targets=None,
-                          evaluation_target_specs=None):
+                          evaluation_target_specs=None, anchor_kl=0.0, anchor_ref_logp=None):
     if body.get('schema') != 'natlang.native-gradient-request/1':
         raise RequestError('neuralese-native-grad-schema', 'native graph gradients require schema natlang.native-gradient-request/1')
     if type(body.get('order',1)) is not int or body.get('order',1) != 1 or body.get('derived') or body.get('create_graph'):
@@ -147,7 +147,7 @@ def native_graph_gradient(engine, body, owner, *, coefficient_targets=None, eval
                 return run_invocation_actors(engine,names,declarations,
                     lambda bank:_native_graph_gradient_impl(engine,body,owner,leaves,actor_bank=bank,coefficient_targets=coefficient_targets,evaluation_callback=evaluation_callback,
                         native_state_overrides=native_state_overrides,evaluation_targets=evaluation_targets,
-                        evaluation_target_specs=evaluation_target_specs),
+                        evaluation_target_specs=evaluation_target_specs,anchor_kl=anchor_kl,anchor_ref_logp=anchor_ref_logp),
                     default=body.get('adapters'),leaves=leaves,
                     gradient_precision=body.get('adapter_gradient_precision','storage'),source_names=source_names,
                     track_adapter_cotangents=(body.get('target',{}).get('kind')!='model-parameters'),
@@ -168,7 +168,7 @@ def native_graph_gradient(engine, body, owner, *, coefficient_targets=None, eval
                 parameter.requires_grad_(True)
             return run_native(engine, lambda: _native_graph_gradient_impl(engine, body, owner, leaves,coefficient_targets=coefficient_targets,evaluation_callback=evaluation_callback,
                 native_state_overrides=native_state_overrides,evaluation_targets=evaluation_targets,
-                evaluation_target_specs=evaluation_target_specs),
+                evaluation_target_specs=evaluation_target_specs,anchor_kl=anchor_kl,anchor_ref_logp=anchor_ref_logp),
                               body.get('adapters'), leaves=leaves,
                               gradient_precision=body.get('adapter_gradient_precision', 'storage'),
                               track_adapter_cotangents=(body.get('target',{}).get('kind')!='model-parameters'),
@@ -186,7 +186,7 @@ def native_graph_gradient(engine, body, owner, *, coefficient_targets=None, eval
 
 def _native_graph_gradient_impl(engine, body, owner, adapter_leaves, *, actor_bank=None, coefficient_targets=None,
                                 evaluation_callback=None,native_state_overrides=None,evaluation_targets=None,
-                                evaluation_target_specs=None):
+                                evaluation_target_specs=None,anchor_kl=0.0,anchor_ref_logp=None):
     """Evaluate one actual native graph and return a durable named gradient.
 
     `target` selects either named native model parameters or one exact imported
@@ -402,7 +402,8 @@ def _native_graph_gradient_impl(engine, body, owner, adapter_leaves, *, actor_ba
             loss, stats = packed_graph_loss(engine.shared_model, [example], objective=objective)
         else:
             loss, stats = graph_loss(engine.shared_model, example, external_blocks=imported,
-                                     external_identity=input_identities,objective=query_objective)
+                                     external_identity=input_identities,objective=query_objective,
+                                     anchor_kl=anchor_kl,anchor_ref_logp=anchor_ref_logp)
         def provenance_for(names):
             recorded=body.get('recorded_objective_request')
             recorded_json=canonical_json_bytes(recorded).decode() if isinstance(recorded,dict) else None

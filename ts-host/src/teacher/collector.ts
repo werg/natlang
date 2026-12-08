@@ -14,6 +14,8 @@ import { observeGreenhouseControl } from './greenhouse-control.js';
 export { trajectoryTurn } from '../runtime/trajectory.js';
 import { nativeStateRuntimeOptions } from '../model/native-state-client.js';
 import { loadPromptStates, promptStatesDirectory } from '../model/prompt-states.js';
+import { loadProgramWeights, programWeightsPath } from '../adaptation/weights/program-weights.js';
+import type { WeightBinding } from '../adaptation/weights/binding.js';
 import { controlledProviderProfile, type ProviderRequestControls } from './provider-request-controls.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { acquireJournalSpool, type JournalSpool } from './journal-spool.js';
@@ -150,7 +152,9 @@ export type ProvenanceOptions = { modelId: string; rootSeed: number; systemPromp
   /** A separately identified model for rubric-backed `judged` oracles. */
   judgeModel?: { modelId: string; endpoint?: string; provider?: string; piOptions?: Record<string, unknown> };
   /** Optional compiler runtime hooks (e.g. live Mode-P T3 HTTP JIT compilation); off unless configured. */
-  compiler?: import('../runtime/runtime.js').NatlangRuntimeOptions['compiler'] };
+  compiler?: import('../runtime/runtime.js').NatlangRuntimeOptions['compiler'];
+  /** Optional compiled program weights manifest or tune.build directory (`binding: 'program'` soft states / adapters). */
+  programWeights?: string };
 export type CollectorConfig = ProvenanceOptions & { jobs: string; output: string; workers: number;
   /** Bounded local durable journal root; completed artifacts are hash-verified into jobs before the spool is retired. */
   journalSpoolRoot?: string;
@@ -326,6 +330,7 @@ export function expectedProvenance(record: ProgramRecord, options: ProvenanceOpt
     tool_surface_sha256: options.toolSurfaceSha256, seed_policy: { mode: 'derived', root: options.rootSeed },
     system_prompt_sha256: sha256(effectiveSystemPrompt(options)), context_tokens: options.contextTokens,
     ...(options.programGuidance ? { program_guidance_sha256: sha256(canonical(programGuidanceIdentity(options.programGuidance))) } : {}),
+    ...(options.programWeights ? { program_weights: options.programWeights } : {}),
     ...(options.compiler?.jit ? { compiler_jit: { compiler_sha: options.compiler.jit.compilerSha, policy_sha: options.compiler.jit.policySha } } : {}),
     ...(options.promptRendering ? { prompt_rendering: options.promptRendering } : {}),
     transport: options.provider ? 'pi-provider' : 'openai-compatible',
@@ -1032,6 +1037,25 @@ export function nativeJobRunner(config: CollectorConfig): JobRunner {
     // (NATLANG_NEURALESE_PROMPT_STATES: a tune build directory; model/prompt-states.ts).
     const promptStates = nativeValueRuntime ? promptStatesDirectory() : undefined;
     if (promptStates) Object.assign(nativeValueRuntime!, { systemPrompts: await loadPromptStates(promptStates, nativeStore!) });
+    // Compiled program weights (binding: 'program' soft states and/or adapters): loaded through WeightBinding
+    // (config.programWeights or NATLANG_PROGRAM_WEIGHTS; adaptation/weights/program-weights.ts), distinct from
+    // NATLANG_NEURALESE_PROMPT_STATES (prompt:* system pieces).
+    const programWeightsSource = config.programWeights ?? programWeightsPath();
+    const boundAdapterIds = new Set(
+      ((config.request?.x_natlang_adapters as readonly { id?: unknown }[] | undefined) ?? [])
+        .map(entry => (typeof entry?.id === 'string' ? entry.id : '')).filter(Boolean));
+    const executorIdentity = nativeValueRuntime?.nativeStateConsumer
+      ? { architecture: nativeValueRuntime.nativeStateConsumer.architecture,
+          checkpoint_sha256: nativeValueRuntime.nativeStateConsumer.checkpoint_sha256,
+          embedding_weight_sha256: nativeValueRuntime.nativeStateConsumer.embedding_weight_sha256,
+          tokenizer_fingerprint: nativeValueRuntime.nativeStateConsumer.tokenizer_fingerprint }
+      : undefined;
+    const programWeightBinding = programWeightsSource ? await loadProgramWeights(programWeightsSource, {
+      store: nativeStore,
+      executor: executorIdentity,
+      nativeState: Boolean(nativeValueRuntime),
+      excludeArtifacts: boundAdapterIds,
+    }) : undefined;
     const teacherTextTransport = config.textNeuraleseEmulation ? createTeacherTextNeuralese() : undefined;
     const inContext = config.inContextNeuralese ? createInContextNeuralese() : undefined;
     const valueRuntime = inContext?.runtime ?? teacherTextTransport?.runtime ?? (nativeStore ? nativeValueRuntime ?? { store: nativeStore, dialect: nativeInfo!.dialects![0]! } : undefined);
@@ -1561,6 +1585,7 @@ export function nativeJobRunner(config: CollectorConfig): JobRunner {
           ...((fatalCollectionError ?? fatalProviderDeadline) ? { failure_reason: (fatalCollectionError ?? fatalProviderDeadline)!.message } : {}),
           logical_run_id: runId, execution_attempt_id: partial.execution_attempt_id }), 'execution_interrupted'),
         ...(valueRuntime ? { neuralese: valueRuntime } : {}),
+        ...(programWeightBinding ? { weights: [programWeightBinding] } : {}),
         ...(judge ? { judge } : {}) })); }
     catch (error) { throw fatalCollectionError ?? fatalProviderDeadline ?? error; }
     throwIfCollectionFatal();
@@ -1685,6 +1710,8 @@ export type ExecuteOptions = { systemPrompt: string; contextTokens: number;
   programGuidance?: ProgramGuidance;
   /** Optional compiler runtime hooks (e.g. live Mode-P T3 HTTP JIT compilation); off unless configured. */
   compiler?: import('../runtime/runtime.js').NatlangRuntimeOptions['compiler'];
+  /** Optional weight bindings (e.g. compiled `binding: 'program'` soft states and/or adapters). */
+  weights?: readonly WeightBinding[];
   /** Persist observed native trace prefixes when execution aborts; snapshots never imply a completed result. */
   onPartialExecution?: (snapshot: PartialExecutionSnapshot) => Promise<void> };
 export type ProgramRun = { outcome: Record<string, unknown> & { accepted: boolean }; trace: Record<string, unknown>[];
@@ -1881,6 +1908,7 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
     specialization: 'off',
     ...(serviceScopes ? { serviceScopes } : {}),
     ...(options.neuralese ? { neuralese: options.neuralese } : {}),
+    ...(options.weights ? { weights: options.weights } : {}),
     ...(options.compiler ? {
       compiler: options.compiler.jit ? {
         ...options.compiler,

@@ -256,6 +256,22 @@ def test_an_own_reply_without_reasoning_trains_its_answer_but_not_the_empty_thin
     assert _own_readout_weights(monkeypatch, readout, answer) == [0., 0., 1., 1., 1., 1., 1.]
 
 
+def test_sample_teacher_is_on_policy_and_retains_student_think_tokens(monkeypatch):
+    from natlang_neuralese.tune.rows import OWN_TEACHERS
+    assert 'sample' in OWN_TEACHERS and 'rl' in OWN_TEACHERS
+    monkeypatch.delenv('NATLANG_TUNE_OWN_EMPTY_THINK', raising=False)
+    monkeypatch.delenv('NATLANG_EMPTY_THINK_FIRST', raising=False)
+    # reply with student reasoning before </think> and answer:
+    # target tokens: [plan(5), </think>(2), "(3), min_payment(7), "(3), <|im_end|>(4)]
+    reasoned = {'text': '"min_payment"', 'calls': [], 'reasoning': 'plan'}
+    target = [5, 2, 3, 7, 3, 4]
+    # On-policy student rollout ('sample' from program_tune.sampled_episodes) retains all think + answer tokens!
+    assert _own_readout_weights(monkeypatch, reasoned, target, teacher='sample') == [0., 0.] + [1.] * 6
+    # Foreign teacher masks out the <think>...</think> block (plan and </think> have weight 0).
+    foreign = _own_readout_weights(monkeypatch, reasoned, target, teacher='teacher:gpt')
+    assert foreign[:4] == [0., 0., 0., 0.] and any(w == 1. for w in foreign[4:])
+
+
 def test_own_empty_think_context_masks_only_an_empty_block(monkeypatch):
     from natlang_neuralese.serve.targets import own_empty_think_context
     monkeypatch.delenv('NATLANG_EMPTY_THINK_FIRST', raising=False)

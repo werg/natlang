@@ -6,14 +6,15 @@ import { CallCapture, definitionKey, interfaceHash, type CallStoreLike } from '.
 import type { DefinitionIdentity } from './native/call-records.js';
 import { formatType } from './native/types.js';
 import type { LambdaNode, Value } from './native/values.js';
-import { toHost } from './runtime/kernel.js';
+import { applySoftStates, toHost } from './runtime/kernel.js';
+import { weightBindingFor, type ResolvedWeightStack } from './adaptation/weights/binding.js';
 import { kernelHooks } from './runtime/hooks.js';
 import { NatlangRuntime, NatlangTask, type NatlangRuntimeOptions } from './runtime/runtime.js';
 import { nodePlatform } from './platform/node.js';
 import { runInFrame } from './runtime/context.js';
 
 export type NodeNativeRuntimeOptions = Partial<NativeRuntimeOptions> & Pick<NatlangRuntimeOptions,
-  'neuralese' | 'nativeProgramGuidance' | 'program' | 'adaptation' | 'executorIdentity' | 'traceStepStates' | 'specialization' |
+  'neuralese' | 'nativeProgramGuidance' | 'program' | 'adaptation' | 'weights' | 'executorIdentity' | 'traceStepStates' | 'specialization' |
   'agentDriver' | 'compiler'> & {
   /** The call store the root run is recorded in: the machine's by default, `false` for none (§3.2). */
   calls?: CallStoreLike | false;
@@ -44,6 +45,7 @@ export class NodeNativeRuntime extends PlatformRuntime {
       ...(options.traceStepStates ? { traceStepStates: true } : {}),
       seed: options.seedPolicy,
       nativeProgramGuidance: options.nativeProgramGuidance, program: options.program, adaptation: options.adaptation,
+      ...(options.weights ? { weights: options.weights } : {}),
       executorIdentity: options.executorIdentity,
       ...(options.compiler ? { compiler: options.compiler } : {}),
       ...(options.specialization ? { specialization: options.specialization } : {}),
@@ -69,8 +71,26 @@ export class NodeNativeRuntime extends PlatformRuntime {
     if(!this.rootOptions.frame){const observe=recordingEffectObserver(this.services);if(observe)this.frame!.task.setInvocationEffectObserver(this.options.runId,observe);}
     capture?.watch(() => this.trace.events as Record<string, unknown>[]);
     let outcome = 'failed', detail = '', output: unknown, hasOutput = false;
+    let runFrame = this.frame;
+    if (!this.rootOptions.frame && runFrame) {
+      const binding = weightBindingFor(runFrame.task.weights, this.rootOptions.program?.id);
+      if (binding) {
+        const manifest = (this.rootOptions.manifest ?? {}) as { definition_id?: string };
+        const defId = manifest.definition_id ?? `native:${node.functionName || 'root'}`;
+        const resolved = binding.resolve(defId, undefined, null);
+        if (resolved.effective.length || resolved.soft) {
+          runFrame = { ...runFrame, weights: resolved };
+          this.frame = runFrame;
+          if (resolved.soft) {
+            const kept = applySoftStates(node, resolved.soft);
+            if (kept.length) this.trace.emit('soft_state_text', { call_id: this.options.runId, binding: resolved.binding,
+              text: kept, reason: 'the text differs from the one its soft state was primed from; it stays text' });
+          }
+        }
+      }
+    }
     try {
-      const result = await super.run(node);
+      const result = await (!this.rootOptions.frame && runFrame ? runInFrame(runFrame, () => super.run(node)) : super.run(node));
       outcome = result.outcome.kind; detail = result.outcome.detail ?? '';
       if (outcome === 'done') { output = toHost(result.value); hasOutput = true; }
       return result;

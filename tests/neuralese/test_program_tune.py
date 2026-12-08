@@ -636,3 +636,53 @@ def test_grpo_pop_start_serve_uses_serve_checkpoint_for_pruned_start_policies():
     assert full_cmd[0] == 'start'
 
 
+def test_episode_turns_extracts_texts_and_initialize_soft_states_shares_signature_variants(tmp_path):
+    """episode_turns populates texts.instructions (and disclosed skills) so initialize_soft_states / _wanted
+    produces one shared soft state across return-type signature variants with identical textSha256."""
+    from natlang_neuralese.tune.soft import _wanted, initialize_soft_states, soft_key, text_sha256
+
+    shared_instructions = 't20 t21 t22'
+    skill_doc = 't30 t31'
+    opening_v1 = (
+        'You are inside this call: solve(x: string): string\n\n'
+        f'Instructions:\n{shared_instructions}\n\n'
+        'In eval you can use x; the first eval below declares them.\n\n'
+        'Eval also has the built-ins nl, iterateOn, transcript, decide and NatlangContext; read_code shows how to use each.'
+    )
+    opening_v2 = (
+        'You are inside this call: solve(x: string): { result: string }\n\n'
+        f'Instructions:\n\n{shared_instructions}\n\n\n'
+        'Eval also has the built-ins nl, iterateOn, transcript, decide and NatlangContext; read_code shows how to use each.'
+    )
+    read_skill = {'role': 'assistant', 'content': '', 'tool_calls': [call('sk0', 'read_code', {'name': 'skills.routing'})]}
+    skill_reply = {'role': 'tool', 'tool_call_id': 'sk0', 'content': skill_doc}
+    final_target = {'role': 'assistant', 'content': 't7', 'tool_calls': [call('c1', 'return_result', {'value': 't7'})]}
+
+    rows1, _ = P.episode_turns('task-1', 'sample:run:g0:0', [{
+        'messages': [{'role': 'system', 'content': 't10'}, {'role': 'user', 'content': opening_v1}, read_skill, skill_reply],
+        'tools': TOOLS, 'target': final_target, 'invocation_id': 'inv-1',
+    }])
+    rows2, _ = P.episode_turns('task-2', 'sample:run:g1:0', [{
+        'messages': [{'role': 'system', 'content': 't10'}, {'role': 'user', 'content': opening_v2}],
+        'tools': TOOLS, 'target': final_target, 'invocation_id': 'inv-2',
+    }])
+    assert len(rows1) == 1 and len(rows2) == 1
+    assert rows1[0]['texts'] == {'instructions': shared_instructions, 'skills': {'skills.routing': skill_doc}}
+    assert rows2[0]['texts'] == {'instructions': shared_instructions}
+    assert _wanted(rows1[0], skills=True) == [
+        ('instructions', None, shared_instructions),
+        ('skill', 'skills.routing', skill_doc),
+    ]
+    assert _wanted(rows2[0], skills=False) == [('instructions', None, shared_instructions)]
+
+    engine = engine_fixture(tmp_path, 'lfm', service_template=True)
+    records = initialize_soft_states(engine, rows1 + rows2, skills=True)
+    inst_key = soft_key(P.BINDING, 'instructions', None)
+    skill_key = soft_key(P.BINDING, 'skill', 'skills.routing')
+    assert inst_key in records and skill_key in records
+    assert records[inst_key]['textSha256'] == text_sha256(shared_instructions)
+    assert records[inst_key]['calls'] == 2 and records[inst_key]['variants'] == 1
+    assert records[skill_key]['textSha256'] == text_sha256(skill_doc)
+
+
+

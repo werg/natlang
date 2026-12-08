@@ -436,12 +436,22 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
     def fake_tune_build(plan_path: Path, build_out: Path) -> dict:
         plan = json.loads(plan_path.read_text(encoding='utf-8'))
         assert plan['softStates'] is True
-        assert plan['recipe']['parameterization'] == 'free-lora'
+        assert plan['recipe']['parameterization'] == 'native-subspace'
+        assert plan['recipe']['target_classes'] == ['attention']
+        assert plan['recipe']['anchor_kl'] == pytest.approx(0.05)
+        assert plan['recipe']['prox_lambda'] == pytest.approx(1e-3)
+        assert plan['recipe']['episode_balanced'] is True
+        assert plan['recipe']['query_gate'] is True
+        assert plan['recipe']['level_lr_scale']['tree'] == pytest.approx(0.25)
+        # Verify emitted rows carry extracted texts.instructions so tune.build produces real softStates.
+        emitted_rows = [json.loads(line) for line in Path(plan['rows']).read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert emitted_rows and all((r.get('texts') or {}).get('instructions') == 'Solve the structured ticket routing task accurately.' for r in emitted_rows)
         build_out.mkdir(parents=True, exist_ok=True)
         (build_out / 'artifacts').mkdir(exist_ok=True)
         (build_out / 'states').mkdir(exist_ok=True)
         res = {
             'schema': 'natlang.tune.build-result/1',
+            'accepted': True,
             'artifacts': [{'artifact': 'nnt1_' + 'd' * 52}],
             'softStates': [{'binding': 'program', 'kind': 'instructions', 'state': 'nzs1_' + 'e' * 52}],
             'softStateFiles': {'nzs1_' + 'e' * 52: 'states/' + 'nzs1_' + 'e' * 52 + '.nzs'},
@@ -465,6 +475,8 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
         run_dir.mkdir(parents=True, exist_ok=True)
         runner_calls.append({'arm': kwargs['arm'], 'program_id': kwargs['program_id'],
                              'adapters': kwargs['adapters'], 'compile_site_url': kwargs['compile_site_url'],
+                             'prompt_states_dir': kwargs.get('prompt_states_dir'),
+                             'program_weights_dir': kwargs.get('program_weights_dir'),
                              'match_seeds_from': kwargs['match_seeds_from']})
         arm = kwargs['arm']
         samples = kwargs['samples']
@@ -479,6 +491,9 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
                     assert kwargs['adapters'] and len(kwargs['adapters']) == 2
                     assert kwargs['compile_site_url'] == 'http://mock-actor:8460'
                     assert kwargs['match_seeds_from'] is not None
+                    # binding:'program' soft states MUST route via program_weights_dir, NOT prompt_states_dir!
+                    assert kwargs.get('program_weights_dir') is not None
+                    assert kwargs.get('prompt_states_dir') is None
                     passed = True
                     calls, ptok, ctok = 3, 2400, 360
                 else:
@@ -556,3 +571,116 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
     assert receipt['cross_program']['invariant'] is True
     assert receipt['cross_program']['comparison']['delta_pass_rate'] == pytest.approx(0.0)
     assert receipt['cross_program']['comparison']['matched_seeds'] is True
+    # Config fields recorded in receipt
+    assert receipt['config']['parameterization'] == 'native-subspace'
+    assert receipt['config']['target_classes'] == ['attention']
+    assert receipt['config']['anchor_kl'] == pytest.approx(0.05)
+    assert receipt['config']['prox_lambda'] == pytest.approx(1e-3)
+    assert receipt['config']['episode_balanced'] is True
+    assert receipt['config']['query_gate'] is True
+    assert receipt['config']['level_lr_scale'] == pytest.approx(0.25)
+
+
+def test_fewshot_query_gate_rejection_soft_only_and_program_weights_routing(tmp_path: Path):
+    # 1. CLI defaults and flag overrides
+    parsed = efpc.build_parser().parse_args(['--spec', 's.json', '--endpoint', 'http://e', '--out', 'o'])
+    assert parsed.min_train_episodes == 3
+    assert parsed.parameterization == 'native-subspace'
+    assert parsed.target_classes == 'attention'
+    assert parsed.anchor_kl == pytest.approx(0.05)
+    assert parsed.prox_lambda == pytest.approx(1e-3)
+    assert parsed.episode_balanced is True
+    assert parsed.query_gate is True
+    assert parsed.level_lr_scale == pytest.approx(0.25)
+
+    overridden = efpc.build_parser().parse_args([
+        '--spec', 's.json', '--endpoint', 'http://e', '--out', 'o',
+        '--parameterization', 'soft-only', '--target-classes', 'all',
+        '--no-episode-balanced', '--no-query-gate', '--level-lr-scale', '0.5',
+    ])
+    assert overridden.parameterization == 'soft-only'
+    assert efpc._parse_target_classes(overridden.target_classes) is None
+    assert overridden.episode_balanced is False
+    assert overridden.query_gate is False
+    assert overridden.level_lr_scale == pytest.approx(0.5)
+
+    # 2. Query gate rejection: accepted=False -> no upload, no degraded adapter/program_weights attached!
+    header_msg = (
+        'You are inside this call: solve(x: string): string\n\n'
+        'Instructions:\nCompute the route.\n\n'
+        'In eval you can use x; the first eval below declares them.'
+    )
+    train_eps = [
+        {
+            'task_id': f'tr-{i}', 'verified': True, 'reward': 1.0,
+            'turns': [{
+                'invocation_id': f'call-{i}',
+                'messages': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': header_msg}],
+                'tools': [],
+                'target': {'role': 'assistant', 'content': 'ok',
+                           'tool_calls': [{'id': 'c0', 'type': 'function',
+                                           'function': {'name': 'return_result', 'arguments': '{"value":"ok"}'}}]},
+            }],
+        }
+        for i in range(3)
+    ]
+    train_ep_path = _write_jsonl(tmp_path / 'train.jsonl', train_eps)
+    prog = efpc.ProgramSpec(
+        program_id='gated_prog', family='fam_gated',
+        train_cases=[_task_row(f'tr-{i}', 'fam_gated', split_group=f'sg-tr-{i}') for i in range(3)],
+        held_cases=[_task_row(f'hd-{i}', 'fam_gated', split_group=f'sg-hd-{i}') for i in range(2)],
+        train_episodes_path=train_ep_path,
+    )
+    cross_cases = [_task_row('cr-0', 'fam_other', split_group='sg-cr-0')]
+    ckpt = tmp_path / 'ckpt.pt'
+    ckpt.write_bytes(b'ckpt')
+
+    uploads = []
+    seen_compiled = {}
+
+    def fake_attest(endpoint, **_):
+        return {'endpoint': endpoint, 'checkpoint_sha256': 'c' * 64, 'capabilities': ['native.adapters'],
+                'native_state_enabled': True, 'compile_site_url': None}
+
+    def rejecting_build(plan_path: Path, build_out: Path) -> dict:
+        plan = json.loads(plan_path.read_text(encoding='utf-8'))
+        # soft-only sets tree rank = 0
+        assert plan['fewshot_parameterization'] == 'soft-only'
+        assert plan['recipe']['ranks']['tree'] == 0
+        build_out.mkdir(parents=True, exist_ok=True)
+        res = {
+            'schema': 'natlang.tune.build-result/1',
+            'accepted': False,
+            'artifacts': [],
+            'softStates': [{'binding': 'program', 'kind': 'instructions', 'state': 'nzs1_' + 'x' * 52}],
+            'receipt': {'query_gate': {'enabled': True, 'active': True, 'accepted': False, 'best_step': 0}},
+        }
+        (build_out / 'result.json').write_text(json.dumps(res), encoding='utf-8')
+        return res
+
+    def fake_runner(cases, run_dir: Path, **kwargs):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if kwargs['arm'] == 'compiled':
+            seen_compiled.update(kwargs)
+        eps = [{
+            'task_id': r['id'], 'family': r['family'], 'sample': 0, 'key': f'{r["id"]}#0',
+            'root_seed': 1, 'outcome': 'passed', 'reward': 1.0, 'passed': True, 'ran': True,
+            'scored': True, 'infra_lost': False, 'timed_out': False, 'call_count': 2,
+            'prompt_tokens': 100, 'completion_tokens': 20, 'elapsed_seconds': 1.0,
+        } for r in cases]
+        return {'dir': str(run_dir), 'episodes': eps, 'summary': efpc.aggregate_episode_metrics(eps)}
+
+    receipt = efpc.run_benchmark(
+        programs=[prog], cross_cases=cross_cases, endpoint='http://mock:8460', out_dir=tmp_path / 'out',
+        compile_mode='tune', checkpoint=ckpt, samples=1, parameterization='soft-only',
+        actor_attester=fake_attest, case_runner=fake_runner,
+        upload_release=lambda e, d: uploads.append((e, d)) or {},
+        run_tune_build=rejecting_build,
+    )
+    assert uploads == [], 'rejected tune.build must not be uploaded to actor'
+    assert seen_compiled['adapters'] is None
+    assert seen_compiled['program_weights_dir'] is None
+    assert seen_compiled['prompt_states_dir'] is None
+    tc = receipt['programs']['gated_prog']['compile']['tune_compile']
+    assert tc['accepted'] is False and tc['rejected_reason'] == 'query_gate_rejected'
+

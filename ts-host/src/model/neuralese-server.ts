@@ -517,7 +517,8 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
   // `scope`: the adapters and soft states of the call that asked (a batched decision readout is sent from another
   // caller's flush context); absent: the live context.
   const nativeStateModesFor = async (messages: readonly unknown[],
-      scope?: { adapters: readonly unknown[]; softStates: readonly string[] }) => {
+      scope?: { adapters: readonly unknown[]; softStates: readonly string[] },
+      boundAdapters: readonly unknown[] = []) => {
     const ids = requestNativeStateIds(messages);
     const actualIds = new Set(ids);
     const modes: Record<string, 'same-base-adapter-state'> = Object.fromEntries(
@@ -527,7 +528,7 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
       if (artifact?.metadata.adapter_binding) modes[id] = 'same-base-adapter-state';
     }
     // A tuned call's own soft states were written by the exact base and are read by its adapted stack.
-    if ((scope?.adapters ?? activeNativeAdapters()).length)
+    if ((scope?.adapters ?? activeNativeAdapters()).length || boundAdapters.length)
       for (const id of scope?.softStates ?? activeSoftStates()) if (actualIds.has(id)) modes[id] = 'same-base-adapter-state';
     return coefficientStateModes(coefficientPolicy, ids, Object.keys(modes).length ? modes : undefined);
   };
@@ -594,7 +595,8 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
         throw Object.assign(new Error(`neuralese-${capability.replaceAll('.', '-')}-unavailable: use a server that implements this typed readout`),
           { code: `neuralese-${capability.replaceAll('.', '-')}-unavailable` });
     }
-    const consumptionModes=await nativeStateModesFor(materializeNativeStateSentinels(body.messages) as unknown[]);
+    const consumptionModes=await nativeStateModesFor(materializeNativeStateSentinels(body.messages) as unknown[],
+      undefined, (body.x_natlang_adapters as unknown[] | undefined) ?? []);
     if (consumptionModes) body = { ...body, x_natlang_native_state_modes: consumptionModes };
     if(coefficientPolicy){body={...body};delete body.x_natlang_native_coefficient_policy;}
     if ((body.x_natlang_adapters as unknown[] | undefined)?.length && (!capabilities || !serves(capabilities, 'native.adapters')))

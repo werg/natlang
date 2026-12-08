@@ -1,0 +1,199 @@
+/**
+ * Load a compiled program's weight binding (program-scoped adapters and/or `binding: 'program'` soft states) from
+ * either a sealed `natlang.adapters/v1` manifest file or a `natlang_neuralese.tune.build` output directory.
+ *
+ * Distinct from `model/prompt-states.ts` (`NATLANG_NEURALESE_PROMPT_STATES`), which serves `prompt:*` system pieces:
+ * program-level soft states (`binding: 'program'`) belong to a `WeightBinding` so `kernel.ts` / `NodeNativeRuntime`
+ * replaces `node.body` (and disclosed skill documents) with the native state sentinel when `hexDigest(text) === textSha256`.
+ */
+import type { NativeModelIdentity, NeuraleseStore } from '../../native/neuralese-store.js';
+import { WeightBinding } from './binding.js';
+import {
+  parseManifest,
+  sealManifest,
+  softStateFile,
+  WEIGHTS_SCHEMA,
+  type SoftState,
+  type WeightArtifact,
+  type WeightBindingEntry,
+  type WeightManifest,
+} from './manifest.js';
+
+const PROMPT_BINDING_PREFIX = 'prompt:';
+
+export type LoadProgramWeightsOptions = {
+  /** Native store to hydrate `.nzs` soft-state wires into when present on disk. */
+  readonly store?: NeuraleseStore;
+  /** Live executing base identity; used for compatibility check and as base fallback for build fragments. */
+  readonly executor?: NativeModelIdentity;
+  /** Whether the serving backend imports native states (defaults to true when soft states are present). */
+  readonly nativeState?: boolean;
+  /** Artifact IDs already attached via request controls (omitted from the WeightBinding to avoid double-application). */
+  readonly excludeArtifacts?: ReadonlySet<string>;
+  /** Strict WeightBinding resolution. */
+  readonly strict?: boolean;
+};
+
+type TuneBuildResult = {
+  schema?: string;
+  artifacts?: Array<{
+    node?: string;
+    artifact: string;
+    rank?: number;
+    parameterization?: 'native-subspace' | 'free-lora';
+    requires?: string[];
+  }>;
+  softStates?: Array<{
+    binding: string;
+    kind: 'instructions' | 'skill';
+    target?: string | null;
+    state: string;
+    textSha256: string;
+    tokens?: number;
+  }>;
+  softStateFiles?: Record<string, string>;
+  receipt?: { base_native_identity?: NativeModelIdentity };
+};
+
+function isNativeIdentity(value: unknown): value is NativeModelIdentity {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return ['architecture', 'checkpoint_sha256', 'embedding_weight_sha256', 'tokenizer_fingerprint']
+    .every(key => typeof candidate[key] === 'string' && (candidate[key] as string).length > 0);
+}
+
+async function hydrateSoftStates(
+  baseDir: string,
+  softStates: readonly SoftState[],
+  softStateFiles: Readonly<Record<string, string>> | undefined,
+  store: NeuraleseStore | undefined,
+): Promise<void> {
+  if (!softStates.length || !store?.putNativeStateWire) return;
+  const { existsSync, readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  for (const stateId of new Set(softStates.map(item => item.state))) {
+    const rel = softStateFiles?.[stateId] ?? softStateFile({ state: stateId });
+    const full = join(baseDir, rel);
+    if (!existsSync(full)) continue;
+    const saved = await store.putNativeStateWire(new Uint8Array(readFileSync(full)));
+    if (saved.id !== stateId) {
+      throw new Error(`neuralese-block-integrity: ${rel} does not hold state ${stateId}`);
+    }
+  }
+}
+
+/**
+ * Load a `WeightBinding` from a sealed `natlang.adapters/v1` manifest JSON file or a `tune.build` output directory.
+ * Ignores `prompt:*` soft states (those belong to `NATLANG_NEURALESE_PROMPT_STATES` / `model/prompt-states.ts`).
+ */
+export async function loadProgramWeights(
+  sourcePath: string,
+  options: LoadProgramWeightsOptions = {},
+): Promise<WeightBinding> {
+  const { readFileSync, statSync } = await import('node:fs');
+  const { dirname, join } = await import('node:path');
+  const isDir = statSync(sourcePath).isDirectory();
+  const baseDir = isDir ? sourcePath : dirname(sourcePath);
+  const jsonPath = isDir ? join(sourcePath, 'result.json') : sourcePath;
+  const rawText = readFileSync(jsonPath, 'utf8');
+  const parsed = JSON.parse(rawText) as Record<string, unknown>;
+
+  if (parsed.schema === WEIGHTS_SCHEMA) {
+    let manifest: WeightManifest = parseManifest(rawText);
+    if (options.excludeArtifacts?.size) {
+      const kept = manifest.artifacts.filter(item => !options.excludeArtifacts!.has(item.artifact));
+      const keptIds = new Set(kept.map(item => item.artifact));
+      const { digest: _digest, ...rest } = manifest;
+      manifest = sealManifest({
+        ...rest,
+        artifacts: kept.map(item => ({ ...item, requires: item.requires.filter(dep => keptIds.has(dep)) })),
+      });
+    }
+    await hydrateSoftStates(baseDir, manifest.softStates, undefined, options.store);
+    return new WeightBinding(manifest, {
+      ...(options.executor ? { executor: options.executor } : {}),
+      nativeState: options.nativeState ?? manifest.softStates.length > 0,
+      ...(options.strict ? { strict: true } : {}),
+    });
+  }
+
+  const result = parsed as TuneBuildResult;
+  const rawSoft = (result.softStates ?? []).filter(item => !item.binding.startsWith(PROMPT_BINDING_PREFIX));
+  const softStates: SoftState[] = rawSoft.map(item => ({
+    binding: item.binding,
+    kind: item.kind,
+    target: item.kind === 'skill' ? (item.target ?? null) : null,
+    state: item.state,
+    textSha256: item.textSha256,
+    tokens: Number.isInteger(item.tokens) && (item.tokens as number) >= 1 ? (item.tokens as number) : 1,
+  }));
+
+  const rawArtifacts = (result.artifacts ?? []).filter(item => !options.excludeArtifacts?.has(item.artifact));
+  const keptArtifactIds = new Set(rawArtifacts.map(item => item.artifact));
+  const artifacts: WeightArtifact[] = rawArtifacts.map(item => ({
+    node: item.node ?? 'tree:',
+    artifact: item.artifact,
+    rank: Number.isInteger(item.rank) && (item.rank as number) >= 1 ? (item.rank as number) : 1,
+    parameterization: item.parameterization === 'free-lora' ? 'free-lora' : 'native-subspace',
+    requires: (item.requires ?? []).filter(dep => keptArtifactIds.has(dep)),
+  }));
+
+  if (!softStates.length && !artifacts.length) {
+    throw new Error(`program-weights-empty: ${sourcePath} holds no program adapters or program soft states`);
+  }
+
+  const base = isNativeIdentity(result.receipt?.base_native_identity)
+    ? result.receipt!.base_native_identity!
+    : isNativeIdentity(options.executor)
+      ? options.executor
+      : undefined;
+  if (!base) {
+    throw new Error(`program-weights-base-missing: ${sourcePath} lacks a base_native_identity and no executor identity was provided`);
+  }
+
+  const bindingIds = [...new Set([...softStates.map(item => item.binding), ...(artifacts.length ? ['program'] : [])])];
+  const bindings: WeightBindingEntry[] = bindingIds.map(id => ({
+    id,
+    component: `program::${id}`,
+    definitionId: id === 'program' ? 'tree:' : id,
+    contextId: null,
+    origin: 'named',
+    ancestry: ['tree:'],
+    semanticHash: id,
+  }));
+
+  const manifest = sealManifest({
+    schema: WEIGHTS_SCHEMA,
+    program: { id: 'program:compiled', buildHash: 'compiled' },
+    base: {
+      architecture: base.architecture,
+      checkpoint_sha256: base.checkpoint_sha256,
+      embedding_weight_sha256: base.embedding_weight_sha256,
+      tokenizer_fingerprint: base.tokenizer_fingerprint,
+    },
+    tree: [{ id: 'tree:', level: 'tree', path: '', parent: null }],
+    bindings,
+    artifacts,
+    families: [],
+    memberships: [],
+    softStates,
+    scales: {},
+    validatedReductions: [],
+    fallback: 'base',
+    receipts: {},
+  });
+
+  await hydrateSoftStates(baseDir, manifest.softStates, result.softStateFiles, options.store);
+  return new WeightBinding(manifest, {
+    ...(options.executor ? { executor: options.executor } : {}),
+    nativeState: options.nativeState ?? true,
+    ...(options.strict ? { strict: true } : {}),
+  });
+}
+
+/** Program weights manifest or tune.build directory from `NATLANG_PROGRAM_WEIGHTS`, unset or `off` for none. */
+export function programWeightsPath(env?: Record<string, string | undefined>): string | undefined {
+  const source = env ?? (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  const value = source?.NATLANG_PROGRAM_WEIGHTS;
+  return value && value !== 'off' ? value : undefined;
+}

@@ -204,9 +204,17 @@ def test_exported_stack_equals_the_native_effective_weights(tmp_path):
     # The release stack the runtime sends: family with its gate as scale, then the ancestry.
     entries = [{'id': family.id, 'scale': members[0].scale}] + [
         {'id': trainer.state['node_artifacts'][node], 'scale': 1.} for node in ('tree:', 'folder:a', 'lambda:x')]
-    # Forward-only: the substituted effective weights (a differentiated operation applies the delta factored instead).
+    # Forward-only: effective linear weights (handles both factored LoRA wrappers and dense parameter substitution).
     with torch.no_grad():
-        effective = run_native(engine, lambda: {name: value.detach().clone() for name, value in target_parameters(engine.shared_model).items()}, entries)
+        def observe_effective():
+            by_id = {id(value): name for name, value in target_parameters(engine.shared_model).items()}
+            out = {name: value.detach().clone() for name, value in target_parameters(engine.shared_model).items()}
+            for module in engine.shared_model.modules():
+                if hasattr(module, 'factor_b') and hasattr(module, 'factor_a') and id(module.weight) in by_id:
+                    name = by_id[id(module.weight)]
+                    out[name] = module.weight.detach() + (module.factor_b.double() @ module.factor_a.double()).to(module.weight)
+            return out
+        effective = run_native(engine, observe_effective, entries)
     for name in trainer.target_names:
         torch.testing.assert_close(stack[name].dense(targets[name]).double(), (effective[name] - available[name]).double(),
                                    rtol=1e-4, atol=1e-6)
@@ -250,3 +258,129 @@ def test_supervised_row_loss_reaches_the_producer_through_its_neuralese_edge(tmp
     for node in ('folder:a', 'lambda:x'):
         old, new = tensors(engine, start[node]), tensors(engine, trainer.state['node_artifacts'][node])
         assert any(not torch.equal(old[key], new[key]) for key in new), node
+
+
+def test_next_batch_never_duplicates_rows_within_a_batch(tmp_path):
+    engine = engine_fixture(tmp_path, 'lfm')
+    # 5 rows with batch_rows=4 wraps epoch boundary on step 2; batch_rows=10 > len(rows)=3 caps at 3.
+    rows5 = rows_for(engine, 'bx', 5)
+    trainer5 = JointTrainer(engine, manifest_for(engine), rows5, Recipe(steps=10, batch_rows=4))
+    for _ in range(10):
+        batch, epoch, position = trainer5._next_batch()
+        assert len(batch) == 4 and len(set(batch)) == 4
+        trainer5.state.update(epoch=epoch, position=position)
+    rows3 = rows_for(engine, 'bx', 3)
+    trainer3 = JointTrainer(engine, manifest_for(engine), rows3, Recipe(steps=4, batch_rows=10))
+    for _ in range(4):
+        batch, epoch, position = trainer3._next_batch()
+        assert len(batch) == 3 and len(set(batch)) == 3
+        trainer3.state.update(epoch=epoch, position=position)
+
+
+def test_episode_balanced_weights_short_and_long_episodes_equally(tmp_path):
+    engine = engine_fixture(tmp_path, 'lfm')
+    # Episode A has 1 turn; Episode B has 6 turns.
+    raw = rows_for(engine, 'bx', 7)
+    raw[0]['root'] = 'ep-short'
+    raw[0]['evidence_weight'] = 1.0
+    for i in range(1, 7):
+        raw[i]['root'] = 'ep-long'
+        raw[i]['evidence_weight'] = 1.0
+    trainer = JointTrainer(engine, manifest_for(engine), raw, Recipe(steps=1, batch_rows=7, episode_balanced=True))
+    by_root = {}
+    for row in trainer.rows:
+        by_root.setdefault(row['root'], []).append(row['evidence_weight'])
+    assert by_root['ep-short'] == [pytest.approx(1.0)]
+    assert len(by_root['ep-long']) == 6
+    assert all(w == pytest.approx(1.0 / 6.0) for w in by_root['ep-long'])
+    assert sum(by_root['ep-short']) == pytest.approx(sum(by_root['ep-long']))
+
+
+def test_anchor_kl_and_prox_lambda_regularize_updates(tmp_path):
+    from natlang_neuralese.tune.objective import k2_kl
+    # Verify k2_kl helper math directly: 0.5 * (logp_theta - logp_ref)^2
+    a = torch.tensor([-1.0, -2.0])
+    b = torch.tensor([-1.5, -2.0])
+    assert float(k2_kl(a, b)) == pytest.approx(0.5 * (0.25 + 0.0) / 2.0)
+
+    engine = engine_fixture(tmp_path, 'lfm')
+    rows = rows_for(engine, 'bx', 2)
+    base_recipe = dict(steps=4, batch_rows=2, optimizer={'name': 'adam', 'learning_rate': 5e-2},
+                       depth_penalty={'tree': 0., 'folder': 0., 'lambda': 0.},
+                       level_lr_scale={'tree': 1., 'folder': 1., 'lambda': 1.}, schedule={'kind': 'constant'})
+    t_plain = JointTrainer(engine, manifest_for(engine), rows, Recipe(**base_recipe))
+    t_reg = JointTrainer(engine, manifest_for(engine), rows, Recipe(**base_recipe, anchor_kl=2.0, prox_lambda=1.0))
+
+    r_plain = t_plain.run()
+    r_reg = t_reg.run()
+    # At step 1 (before update), adapters are zero so step-0 anchor_kl and prox_penalty are ~0; later steps > 0.
+    assert r_reg[0]['anchor_kl'] == pytest.approx(0.0, abs=1e-6)
+    assert r_reg[1]['anchor_kl'] > 0.0
+    assert r_reg[0]['prox_penalty'] == pytest.approx(0.0, abs=1e-6)
+    assert r_reg[1]['prox_penalty'] > 0.0
+
+    def total_drift(trainer):
+        d = 0.0
+        for node, art in trainer.state['node_artifacts'].items():
+            for v in tensors(engine, art).values():
+                d += float(v.float().pow(2).sum())
+        return d
+
+    assert total_drift(t_reg) < total_drift(t_plain), 'anchor_kl + prox_lambda must constrain parameter drift'
+
+
+def test_query_gate_rolls_back_to_step0_on_synthetic_overfit(tmp_path):
+    from natlang_neuralese.tune.latent_ttt import split_support_and_query
+    engine = engine_fixture(tmp_path, 'lfm')
+    fingerprint = engine.native_identity['tokenizer_fingerprint']
+
+    def make_row(group, idx, target_tok):
+        return {
+            'binding': 'bx', 'evidence_weight': 1.0, 'occurrence': f'{group}-{idx}',
+            'root': f'{group}-{idx}', 'component': group,
+            'graph': {
+                'schema': 'natlang.neuralese-native-graph/1', 'id': f'{group}-{idx}', 'split': 'train',
+                'source_groups': [group], 'tokenizer_fingerprint': fingerprint,
+                'nodes': [{'name': 'answer', 'token_ids': [4, 5, 6, target_tok], 'target_weights': [0., 0., 0., 1.]}],
+            },
+        }
+
+    probe = [{'group': f'task-{g}'} for g in range(4)]
+    _, qry_g = split_support_and_query(probe)
+    q_names = {x['group'] for x in qry_g}
+    # Pick the query token whose unembedding is most negatively aligned with support token 7,
+    # guaranteeing that memorizing support token 7 on identical prefix [4, 5, 6] increases query NLL on every step.
+    out_w = engine.shared_model.port.output_weight.detach().float()
+    support_tok = 7
+    dots = out_w @ out_w[support_tok]
+    dots[support_tok] = float('inf')
+    conflict_tok = int(torch.argmin(dots).item())
+    rows = [make_row(f'task-{g}', i, conflict_tok if f'task-{g}' in q_names else support_tok)
+            for g in range(4) for i in range(2)]
+    recipe = Recipe(
+        steps=6, batch_rows=4, optimizer={'name': 'adam', 'learning_rate': 5e-2},
+        depth_penalty={'tree': 0., 'folder': 0., 'lambda': 0.},
+        level_lr_scale={'tree': 1., 'folder': 1., 'lambda': 1.},
+        schedule={'kind': 'constant'},
+        query_gate=True, eval_every=2, min_query_gain=0.0,
+    )
+    trainer = JointTrainer(engine, manifest_for(engine), rows, recipe)
+    step0_artifacts = dict(trainer.state['node_artifacts'])
+    trainer.run()
+    receipt = trainer.receipt()
+    assert receipt['accepted'] is False
+    assert receipt['query_gate']['accepted'] is False
+    assert receipt['query_gate']['best_step'] == 0
+    assert receipt['query_gate']['history'][-1]['query_nll'] > receipt['query_gate']['step0_query_nll']
+    assert trainer.state['node_artifacts'] == step0_artifacts, 'rejected fit must roll back to exact step-0 zero delta'
+
+    # Aligned target token across support and query: query NLL improves -> accepted=True and checkpoint kept.
+    aligned_rows = [make_row(f'task-{g}', i, support_tok) for g in range(4) for i in range(2)]
+    trainer_ok = JointTrainer(engine, manifest_for(engine), aligned_rows, recipe)
+    step0_ok = dict(trainer_ok.state['node_artifacts'])
+    trainer_ok.run()
+    receipt_ok = trainer_ok.receipt()
+    assert receipt_ok['accepted'] is True
+    assert receipt_ok['query_gate']['best_step'] > 0
+    assert receipt_ok['query_gate']['best_query_nll'] < receipt_ok['query_gate']['step0_query_nll']
+    assert trainer_ok.state['node_artifacts'] != step0_ok
