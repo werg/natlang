@@ -585,16 +585,38 @@ def run_live_cases(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    sealed_path = out_dir / 'sealed-queue.jsonl'
+    rewards_path = out_dir / 'rewards.jsonl'
+    journal = out_dir / 'journal.jsonl'
+    expected_eps = len(cases) * int(samples)
+    if rewards_path.is_file() and sealed_path.is_file() and journal.is_file():
+        existing_rewards = list(read_jsonl(rewards_path))
+        existing_entries = list(read_jsonl(sealed_path))
+        if len(existing_rewards) == expected_eps and len(existing_entries) == expected_eps:
+            finishes = {row['key']: row for row in read_jsonl(journal) if row.get('event') == 'finish'}
+            episodes = extract_episode_metrics(
+                out_dir, rewards=existing_rewards, queue_entries=existing_entries, finishes=finishes
+            )
+            return {
+                'dir': str(out_dir),
+                'sealed_queue': str(sealed_path),
+                'elapsed_seconds': 0.0,
+                'reused_existing': True,
+                'episodes': episodes,
+                'summary': aggregate_episode_metrics(episodes),
+            }
+
     cases_path = out_dir / 'cases.jsonl'
     cases_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in cases), encoding='utf-8')
 
+    prepare_group = max(2, int(samples))
     task_rollouts.prepare(
         SimpleNamespace(
             cases=cases_path,
             out=out_dir,
             rows=len(cases),
             offset=0,
-            group=samples,
+            group=prepare_group,
             temperature=1.0,
             case_seconds=case_seconds,
             max_model_requests=max_model_requests,
@@ -606,9 +628,13 @@ def run_live_cases(
         )
     )
     entries = list(read_jsonl(out_dir / 'queue.jsonl'))
+    if int(samples) < prepare_group:
+        entries = [e for e in entries if int(e.get('sample', 0)) < int(samples)]
+        (out_dir / 'queue.jsonl').write_text(
+            ''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries), encoding='utf-8'
+        )
     for entry in entries:
         entry.update(prompt_rendering='full', context_tokens=context_tokens, rl_endpoint=endpoint.rstrip('/'))
-    sealed_path = out_dir / 'sealed-queue.jsonl'
     sealed_path.write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries), encoding='utf-8')
 
     sampling_cfg = dict(rl_sampling_controls(top_p))
@@ -763,7 +789,7 @@ def load_train_episodes_for_program(
             episodes.append({'task_id': tid, 'key': key, 'turns': list(turns)})
     else:
         collect_dir = work_dir / 'train_collect'
-        live_runner(spec.train_cases, collect_dir, samples=1, match_seeds_from=None)
+        live_runner(spec.train_cases, collect_dir, samples=2, match_seeds_from=None)
         for key, tid, _, turns in program_tune.sampled_episodes(collect_dir):
             episodes.append({'task_id': tid, 'key': key, 'turns': list(turns)})
 
@@ -1125,15 +1151,29 @@ def run_benchmark(
     compiled_artifacts: dict[str, dict[str, Any]] = {}
     for spec in programs:
         prog_compile_dir = out_dir / 'compile' / spec.program_id
-        train_eps = load_train_episodes_for_program(
-            spec,
-            work_dir=prog_compile_dir,
-            live_runner=lambda cs, d, samples=1, match_seeds_from=None, pid=spec.program_id: _run_cases(
-                cs, d, run_samples=samples, match_seeds_from=match_seeds_from, arm='train_collect', program_id=pid
-            ),
-            min_episodes=min_train_episodes,
-            max_episodes=max_train_episodes,
-        )
+        try:
+            train_eps = load_train_episodes_for_program(
+                spec,
+                work_dir=prog_compile_dir,
+                live_runner=lambda cs, d, samples=2, match_seeds_from=None, pid=spec.program_id: _run_cases(
+                    cs, d, run_samples=samples, match_seeds_from=match_seeds_from, arm='train_collect', program_id=pid
+                ),
+                min_episodes=min_train_episodes,
+                max_episodes=max_train_episodes,
+            )
+        except ValueError as exc:
+            if 'verified train episodes' in str(exc):
+                compiled_artifacts[spec.program_id] = {
+                    'program_id': spec.program_id,
+                    'family': spec.family,
+                    'skipped': True,
+                    'skip_reason': str(exc),
+                    'attached_adapters': [],
+                    'attached_soft_states': [],
+                    'compile_site_url': None,
+                }
+                continue
+            raise
         compiled_artifacts[spec.program_id] = compile_program_fewshot(
             spec,
             train_eps,
@@ -1163,16 +1203,31 @@ def run_benchmark(
 
     for spec in programs:
         art = compiled_artifacts[spec.program_id]
+        base_run = baseline_programs[spec.program_id]
+        if art.get('skipped'):
+            program_reports[spec.program_id] = {
+                'program_id': spec.program_id,
+                'family': spec.family,
+                'compile': art,
+                'comparison': None,
+                'baseline_episodes': base_run['episodes'],
+                'compiled_episodes': [],
+            }
+            continue
         if art.get('compile_site_url'):
             any_compile_site_url = art['compile_site_url']
-        base_run = baseline_programs[spec.program_id]
         match_from = Path(base_run['dir']) if base_run.get('dir') else None
+        prompt_states_dir = None
+        tune_build_dir = (art.get('tune_compile') or {}).get('build_dir')
+        if art.get('attached_soft_states') and tune_build_dir and Path(tune_build_dir).is_dir():
+            prompt_states_dir = Path(tune_build_dir)
         after_run = _run_cases(
             spec.held_cases,
             out_dir / 'compiled' / spec.program_id,
             match_seeds_from=match_from,
             adapters=art['attached_adapters'] or None,
             run_compile_site_url=art.get('compile_site_url'),
+            prompt_states_dir=prompt_states_dir,
             arm='compiled',
             program_id=spec.program_id,
         )
