@@ -345,15 +345,20 @@ COMPACT_GROUP_SCHEMA = 'natlang.compact-scored-group/2'   # /1 dropped every sam
 
 
 def parse_extra_actor(piece, default_slots=1):
-    """One ``--extra-actor URL[=SLOTS][@HOST]`` spec -> ``{'front', 'slots', 'host', 'sglang'}``: ``HOST`` is the ssh
-    host of a remote actor (Colab G4, Pop; its SGLang server listens on its own loopback, port + 1000), none for an
-    actor on this machine (SGLang on the front's host, port + 1000)."""
+    """One ``--extra-actor URL[=SLOTS][@HOST[:PROFILE]]`` spec -> ``{'front', 'slots', 'host', 'sglang'}`` (plus
+    optional ``'profile'`` when ``:PROFILE`` is given): ``HOST`` is the ssh host of a remote actor (its SGLang server
+    listens on its own loopback, port + 1000), none for an actor on this machine (SGLang on the front's host,
+    port + 1000)."""
     from urllib.parse import urlparse
     piece = piece.strip()
     host = None
+    profile = None
     head, at, tail = piece.rpartition('@')
     if at and '/' not in tail:
         piece, host = head, tail
+        if ':' in host:
+            host, _, profile = host.partition(':')
+            profile = profile.strip() or None
     count = default_slots
     url, eq, value = piece.rpartition('=')
     if eq:
@@ -362,7 +367,27 @@ def parse_extra_actor(piece, default_slots=1):
     parsed = urlparse(front)
     port = (parsed.port or 80) + 1000
     sglang = f'http://127.0.0.1:{port}' if host else f'{parsed.scheme}://{parsed.hostname}:{port}'
-    return {'front': front, 'slots': max(1, int(count)), 'host': host, 'sglang': sglang}
+    spec = {'front': front, 'slots': max(1, int(count)), 'host': host, 'sglang': sglang}
+    if profile:
+        spec['profile'] = profile
+    return spec
+
+
+def extra_actor_host_profile(actor):
+    """Select ``pop_rl_actor.host_config`` profile for a remote ``--extra-actor``: explicit ``profile`` when set,
+    ``'pop'`` when ``host`` matches the configured secondary worker alias, otherwise ``'colab_g4'``."""
+    explicit = actor.get('profile')
+    if explicit:
+        return explicit
+    host = str(actor.get('host') or '').strip()
+    if host:
+        try:
+            import pop_rl_actor
+            if host == pop_rl_actor.POP:
+                return 'pop'
+        except Exception:
+            pass
+    return 'colab_g4'
 
 
 def parse_extra_actors(extra_actors=(), default_slots=1):
@@ -2499,7 +2524,7 @@ class WeightSync:
                         front_url=actor['front'], sglang_url=actor['sglang'], policy_id=target['policy_id'],
                         version=target['version'], weights_sha256=target['weights_sha256'],
                         tensor_identity=target['tensor_identity'], export_dir=str(target['dir']), host=actor['host'],
-                        host_profile=actor.get('profile', 'colab_g4'))
+                        host_profile=extra_actor_host_profile(actor))
                     entry['export_dir'] = rebind.get('export_dir')
                 else:
                     self._bind(target, entry, sglang_url=actor['sglang'], front_url=actor['front'])

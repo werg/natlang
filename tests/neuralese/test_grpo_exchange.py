@@ -122,6 +122,11 @@ def test_extra_actor_specs_name_their_sglang_server_and_host():
                       'sglang': 'http://127.0.0.1:19531'}
     specs = grpo.parse_actor_specs('http://dgx:8460', ['http://g4a:18531=32@g4a', 'http://g4b:18531=32'], default_slots=96)
     assert specs == [('http://dgx:8460', 32), ('http://g4a:18531', 32), ('http://g4b:18531', 32)]
+    explicit = grpo.parse_extra_actor('http://100.64.0.10:18531=8@worker-b:pop')
+    assert explicit == {'front': 'http://100.64.0.10:18531', 'slots': 8, 'host': 'worker-b',
+                        'sglang': 'http://127.0.0.1:19531', 'profile': 'pop'}
+    assert grpo.extra_actor_host_profile(explicit) == 'pop'
+    assert grpo.extra_actor_host_profile(remote) == 'colab_g4'
 
 
 def test_episodes_are_stamped_with_the_version_their_actor_serves():
