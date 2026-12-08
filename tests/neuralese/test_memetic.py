@@ -261,7 +261,12 @@ def test_grpo_binds_a_memetic_row_to_its_group(tmp_path):
     row['semantics']['world']['case_seconds'] = 7200
     c.args.case_seconds = 3600                                     # the episode runs the larger clock (build_queue)
     staged = json.loads(Path(c._bind_memetic(row, directory)['semantics']['world']['task']).read_text())
-    assert staged['layout'] == 'staged' and staged['eval']['case_seconds'] == 1440 and staged['eval']['workers'] == 0
+    assert staged['layout'] == 'staged' and staged['eval']['case_seconds'] == 1440
+    assert staged['eval']['workers'] == grpo.MEMETIC_MAX_NESTED_WORKERS_DEFAULT
+    assert staged['max_baseline'] == pytest.approx(grpo.MEMETIC_MAX_BASELINE_DEFAULT)
+    c.args.memetic_max_nested_workers = 0
+    uncapped = json.loads(Path(c._bind_memetic(row, directory)['semantics']['world']['task']).read_text())
+    assert uncapped['eval']['workers'] == 0
     c.args.memetic_layout = 'inline'
     inline = json.loads(Path(c._bind_memetic(row, directory)['semantics']['world']['task']).read_text())
     assert inline['layout'] == 'inline' and inline['eval'] == {'case_seconds': 900}

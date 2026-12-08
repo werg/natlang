@@ -129,7 +129,7 @@ def _pool_args(
 def test_priority_adaptive_cli_defaults_and_validation():
     parsed = grpo.build_parser().parse_args(['train', '--work', '/tmp/w', '--checkpoint', '/tmp/c'])
     assert parsed.priority_adaptive_spread is True
-    assert parsed.priority_adaptive_min_groups == 4
+    assert parsed.priority_adaptive_min_groups == 2
     assert parsed.priority_adaptive_high_pass == pytest.approx(0.92)
     assert parsed.priority_adaptive_floor_weight == pytest.approx(0.1)
     assert parsed.priority_adaptive_window == 20

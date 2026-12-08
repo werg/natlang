@@ -270,7 +270,7 @@ def test_rl_think_weight_leaves_exempt_roles_unaffected():
     seg = [10] * 19 + [THINK_CLOSE] + [20] * 5
     exempt_chains = [
         _make_chain(i, [seg], role=role, advantage=0.5)
-        for i, role in enumerate(('replay', 'sd_teacher', 'teacher', grpo.RRL_ROLE))
+        for i, role in enumerate(('sd_teacher', 'teacher', grpo.RRL_ROLE))
     ]
     renorms = grpo.episode_think_renorms(exempt_chains, THINK_CLOSE, 0.20)
     assert renorms == {}
@@ -282,6 +282,12 @@ def test_rl_think_weight_leaves_exempt_roles_unaffected():
             think_close=THINK_CLOSE, rl_think_weight=0.20, think_renorms=renorms,
         )
         assert torch.allclose(pg_w, torch.ones(25))
+    # Think-bearing replay chains ARE reweighted, while replay chains with 0 active think or 0 active post-think stay 1.0
+    replay_think_bearing = _make_chain(10, [seg], role='replay', advantage=0.05)
+    replay_post_only = _make_chain(11, [seg], role='replay', advantage=0.05, weights=[[0.0] * 20 + [1.0] * 5])
+    replay_think_only = _make_chain(12, [[10] * 20], role='replay', advantage=0.05)
+    r_renorms = grpo.episode_think_renorms([replay_think_bearing, replay_post_only, replay_think_only], THINK_CLOSE, 0.20)
+    assert 10 in r_renorms and 11 not in r_renorms and 12 not in r_renorms
 
 
 def test_rl_think_weight_edge_cases_none_close_all_think_and_zero_tokens():

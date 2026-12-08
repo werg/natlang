@@ -423,7 +423,7 @@ _REMOTE_MERGE = (
     '    shutil.rmtree(stage, ignore_errors=True)\n'
     '    print(json.dumps({"ok": False, "error": str(error)[:300]}))\n'
     '    sys.exit(0)\n'
-    'ok = rec["checkpoint_sha256"] == expect\n'
+    'ok = rec["checkpoint_sha256"] == expect or rec.get("effective_policy_sha256") == expect\n'
     'if ok:\n'
     '    os.replace(os.path.join(stage, "checkpoint.pt"), target)\n'
     'shutil.rmtree(stage, ignore_errors=True)\n'

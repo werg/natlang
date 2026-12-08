@@ -863,6 +863,51 @@ def memetic_success(memetic: dict[str, Any] | None) -> bool:
     return type(quality) in (int, float) and type(anchor) in (int, float) and quality > anchor
 
 
+def case_model_request_budget(task: dict[str, Any] | None, run_budget: int) -> int:
+    """Whole-case model-request budget for one task: ``run_budget`` raised to ``semantics.episode_model_calls``
+    when declared (never lowered), matching ``ts-host/src/teacher/collector.ts caseModelRequestBudget``.
+    Set ``NATLANG_CASE_MODEL_CALLS=0`` to opt out."""
+    budget = int(run_budget)
+    if os.environ.get("NATLANG_CASE_MODEL_CALLS") == "0" or not isinstance(task, dict):
+        return budget
+    declared = (task.get("semantics") or {}).get("episode_model_calls")
+    if declared is None:
+        return budget
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 1:
+        raise ValueError(f"{task.get('id')}: semantics.episode_model_calls must be a positive integer")
+    return max(budget, declared)
+
+
+def _actual_entry_endpoint(run_dir: Path, entry: dict[str, Any]) -> str | None:
+    """Actual actor endpoint that executed ``entry``: prefers ``workers/<key>.done.json`` (authoritative accepted
+    attempt), then ``workers/<key>.queue.jsonl`` (per-slot dispatch), falling back to ``entry['rl_endpoint']``."""
+    key = entry.get("key")
+    if key:
+        workers = run_dir / "workers"
+        done_path = workers / f"{key}.done.json"
+        if done_path.is_file():
+            try:
+                done = json.loads(done_path.read_text(encoding="utf-8"))
+                if isinstance(done, dict) and done.get("endpoint"):
+                    return str(done["endpoint"])
+            except (OSError, ValueError):
+                pass
+        worker_queue = workers / f"{key}.queue.jsonl"
+        if worker_queue.is_file():
+            try:
+                for line in worker_queue.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if isinstance(row, dict) and row.get("rl_endpoint"):
+                        return str(row["rl_endpoint"])
+                    break
+            except (OSError, ValueError):
+                pass
+    endpoint = entry.get("rl_endpoint")
+    return str(endpoint) if endpoint else None
+
+
 def build_queue(packet: Path, rows: int, group: int, out: Path, *, temperature: float, case_seconds: int,
                 max_model_requests: int, max_turns: int, seed_base: int) -> list[dict[str, Any]]:
     if group < 2:
@@ -878,14 +923,16 @@ def build_queue(packet: Path, rows: int, group: int, out: Path, *, temperature: 
     for index in range(rows):
         # A memetic improvement episode runs its program on support (and, at the end, query) worlds inside the
         # episode; its world declares the wall budget that needs (rl.memetic_tasks).
-        world = ((packet_tasks[index].get("semantics") or {}).get("world") or {}) if packet_tasks else {}
+        task = packet_tasks[index] if packet_tasks else None
+        world = ((task.get("semantics") or {}).get("world") or {}) if task else {}
         seconds = max(case_seconds, int(world.get("case_seconds") or 0)) if world.get("kind") == "memetic" else case_seconds
+        entry_requests = case_model_request_budget(task, max_model_requests)
         for sample in range(group):
             case = out / f"row-{index:03d}" / f"sample-{sample:02d}"
             entries.append({
                 "key": f"s7-task-{index:03d}-{sample:02d}", "index": index, "count": 1, "source": str(packet),
                 "seed": seed_base + 1000 * index + sample, "temperature": temperature,
-                "case_seconds": seconds, "max_model_requests": max_model_requests, "max_turns": max_turns,
+                "case_seconds": seconds, "max_model_requests": entry_requests, "max_turns": max_turns,
                 "request_retries": retries, "jobs": str(case / "jobs"), "log": str(case / "collector.log"), "output": str(case / "results.jsonl"),
                 "group": index, "sample": sample,
                 **({"task_id": packet_tasks[index]["id"], "packet_sha256": packet_sha256}
@@ -1040,7 +1087,7 @@ def score(run_dir: Path, emit: Path | None = None, round_: int = 0,
                             **({"jolt_role": entry["jolt_role"]} if "jolt_role" in entry else {}),
                             "policy": {"temperature": entry.get("temperature"),
                                 "checkpoint_sha256": preparation.get("policy_checkpoint_sha256"),
-                                "endpoint": entry.get("rl_endpoint")},
+                                "endpoint": _actual_entry_endpoint(run_dir, entry)},
                             # the runtime that produced the turns: a later re-render or replay knows what it changes
                             "code": code_provenance(),
                             "model_facing": os.environ.get("NATLANG_MODEL_FACING") or None,
