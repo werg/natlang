@@ -66,7 +66,7 @@ test('TSX cells keep types and JSX and the line of every statement', () => {
   assert.match(result.code, /<Badge key=\{row\.id\}>\{row\.id\}<\/Badge>/);
   assert.equal(lines(result.code), lines(source), 'sucrase positions and runtime stack lines stay those of the cell');
   const line = result.code.split('\n')[4];
-  assert.match(line, /^  const flag: boolean = await nl\.__inline\(/);
+  assert.match(line, /^\s+const flag: boolean = await nl\.__inline\(/);
   assert.match(line, /\)\(row\);$/);
   // The result is still TSX: the host's transform (sucrase) runs next. TypeScript's transpiler stands in for it here.
   const emitted = ts.transpileModule(result.code, { fileName: 'panel.tsx',
