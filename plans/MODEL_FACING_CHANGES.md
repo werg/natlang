@@ -3,6 +3,11 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-09 — reject top-level labeled string literals in `eval`
+
+- **Top-level labeled literal `eval` rejection** (`ts-host/src/compiler/scope.ts`). Live RL forensics turned up malformed `eval` calls such as `eval({ code: 'code: "repo.files()"' })` and ``eval({ code: 'code: `typeof repo`' })``. TypeScript parses those as a valid `LabeledStatement` wrapping a string-literal `ExpressionStatement`, which previously compiled silently to `code: "repo.files()"; return __natlang_finish(undefined);`, returning `undefined` with no error and misleading the model into believing scope bindings were undefined. `compileScopeSnippet` now rejects any top-level `LabeledStatement` whose body is a string literal or no-substitution template literal `ExpressionStatement` with `typescript-syntax`: ``Pass TypeScript code directly in `code`, not a labeled string like `code: "..."`.``, while preserving legitimate labels on loops and blocks (`outer: for (...)`, `block: { ... }`) and ordinary object literals (`{ code: "repo.files()" }`).
+- **Verification & docs.** Covered in `ts-host/test/scope-compiler.test.mjs`; recovery advice added to `skills/natlang-authoring/SKILL.md`. Serving protocols are unchanged; every engine executes the shared `scope.ts` compiler.
+
 ### 2026-12-08 — conditional `return_result` grammar, gated `read_code`, cross-turn REPL redeclaration, crisp eval hints, RL search regex guards, and cleaner eval output
 
 Forensic audit of live GRPO rollouts and held-v3 tasks turned up six runtime/grammar defects fixed directly on first principles across every engine:

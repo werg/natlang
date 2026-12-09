@@ -1005,6 +1005,21 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
   };
   for (const statement of fn.body.statements) if (statement.getStart(file) >= userStart) findAwait(statement);
 
+  // A top-level labeled string literal (e.g. `code: "repo.files()"`) parses as a valid JS label on a no-op
+  // expression statement and would otherwise compile to a silent `undefined` return. Reject it with a clear recovery
+  // while preserving legitimate labels on loops and blocks (`outer: for (...)`, `block: { ... }`).
+  for (const statement of fn.body.statements) {
+    if (statement.getStart(file) < userStart || !ts.isLabeledStatement(statement)) continue;
+    let body: ts.Statement = statement.statement;
+    while (ts.isLabeledStatement(body)) body = body.statement;
+    if (ts.isExpressionStatement(body) &&
+        (ts.isStringLiteral(body.expression) || ts.isNoSubstitutionTemplateLiteral(body.expression))) {
+      add('typescript-syntax',
+        'Pass TypeScript code directly in `code`, not a labeled string like `code: "..."`.',
+        statement);
+    }
+  }
+
   // Constrained-source policy: finite iteration and no recursion among functions authored here.
   const toRaw = (item: NatlangDiagnostic, wrappedOffsets = false): ScopeCompileDiagnostic => {
     const base = (wrappedOffsets ? PREFIX.length : 0) + helperPrefix.length;

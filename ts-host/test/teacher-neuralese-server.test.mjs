@@ -8,8 +8,8 @@ import { test } from 'node:test';
 const dist = process.env.NATLANG_TS_HOST_TEST_DIST;
 const load = name => dist ? import(pathToFileURL(join(dist, name)).href) : import(new URL(`../dist/${name}`, import.meta.url));
 const [{ definitionProject }, { nativeJobRunner, expectedProvenance, defaultToolSurfaceHash, collectBatch },
-  { MemoryNeuraleseStore, encodeNativeState }] = await Promise.all([
-  load('teacher/program.js'), load('teacher/collector.js'), load('native/neuralese-store.js')]);
+  { MemoryNeuraleseStore, encodeNativeState }, { sampleOption }] = await Promise.all([
+  load('teacher/program.js'), load('teacher/collector.js'), load('native/neuralese-store.js'), load('runtime/seeded-decision.js')]);
 import { nativeStateFixture } from './fixtures/native-state.mjs';
 
 test('interrupted collector replays a sampled guided decision without another request or budget charge', async () => {
@@ -170,6 +170,105 @@ for (const {missingOnReplay,namedChild} of [{missingOnReplay:false,namedChild:fa
       assert.equal(row.trajectory.length, 3);
     }
   } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('collector applies NATLANG_RL_UNREASONED_DECISION_TEMPERATURE only to unreasoned RL decisions and records exact temperature', async () => {
+  const prevEnv = process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE;
+  const directory = await mkdtemp(join(tmpdir(), 'native-decision-temp-'));
+  const remote = new MemoryNeuraleseStore();
+  const block = await remote.putNativeState(nativeStateFixture());
+  const logProbs = [-0.1, -3.5];
+  const server = createServer(async (request, response) => {
+    if (request.url === '/v1/neuralese/info') {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ dialects: ['native-state/fixture'], stream: false, capabilities: ['chat'],
+        native_state: { enabled: true, ...block.metadata, consumption_modes: ['exact-native-state'] } })); return;
+    }
+    if (request.url === '/v1/neuralese/decide') {
+      let body = ''; for await (const chunk of request) body += chunk;
+      const item = JSON.parse(body);
+      const actor = { architecture: block.metadata.architecture, checkpoint_sha256: block.metadata.checkpoint_sha256,
+        tokenizer_fingerprint: block.metadata.tokenizer_fingerprint, embedding_weight_sha256: block.metadata.embedding_weight_sha256 };
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ log_probs: [...logProbs],
+        ...(item.reasoning !== undefined ? { reasoning: true } : {}),
+        native_decision_capture: { schema: 'natlang.native-decision-capture/1',
+        policy: actor, prompt: [{ kind: 'tokens', token_ids: [1] }], continuations: [[5], [6]],
+        ...(item.reasoning !== undefined ? { reasoning: item.reasoning } : {}) } })); return;
+    }
+    response.writeHead(404); response.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const project = definitionProject('decision', { returns: 'string', instructions: 'Choose.' });
+    const record = { version: 'natlang.program/2', id: 'decision-temp', kind: 'lambda_source', source: 'test', split: 'train',
+      source_ids: ['decision-temp'], source_groups: ['decision-temp'], license: 'test',
+      semantics: { root: project.root, files: project.files, inputs: {}, expected: 'yes', operation: 'exact' } };
+    const toolSurfaceSha256 = await defaultToolSurfaceHash();
+
+    const runScenario = async (label, envValue, rlCapture) => {
+      if (envValue === undefined) delete process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE;
+      else process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE = envValue;
+      const runDir = join(directory, label);
+      const observed = {};
+      const config = { jobs: join(runDir, 'jobs'), output: join(runDir, 'out.jsonl'), workers: 1,
+        modelId: 'native-decision-temp-fixture', endpoint: `http://127.0.0.1:${server.address().port}`, rootSeed: 42,
+        systemPrompt: 'Test.', contextTokens: 8192, toolSurfaceSha256,
+        neuraleseServer: true, temperature: 0.8, maxModelRequests: 4, transportRetries: 0, requestRetries: 0, retryDelayMs: 0,
+        ...(rlCapture ? { request: { x_natlang_rl_capture: true } } : {}),
+        execution: { identity: 'decision-temp/1', run: async (_record, driver) => {
+          observed.unreasoned = await driver.decide({
+            invocation_id: 'call-unreasoned', invocation_role: 'child',
+            messages: [{ role: 'user', content: 'Choose.' }], options: ['"yes"', '"no"'],
+          });
+          observed.reasoned = await driver.decide({
+            invocation_id: 'call-reasoned', invocation_role: 'child',
+            messages: [{ role: 'user', content: 'Choose.' }], options: ['"yes"', '"no"'],
+            reasoning: 'Let me think carefully.', reasoning_sample: { index: 0, samples: 1, action: true },
+          });
+          return { outcome: { accepted: true }, trace: [] };
+        } } };
+      const prov = expectedProvenance(record, config);
+      const result = await collectBatch([{ index: 0, record }], config, nativeJobRunner(config));
+      assert.equal(result.completed, 1);
+      const row = JSON.parse((await readFile(config.output, 'utf8')).trim());
+      return { observed, prov, row };
+    };
+
+    // (a) Unset env -> both unreasoned and reasoned use base temperature (0.8), provenance unchanged.
+    const unset = await runScenario('unset', undefined, true);
+    assert.equal('unreasoned_decision_temperature' in unset.prov, false);
+    const unsetUnreasoned = unset.observed.unreasoned.native_decision_capture.decision_sample;
+    const unsetReasoned = unset.observed.reasoned.native_decision_capture.decision_sample;
+    assert.equal(unsetUnreasoned.temperature, 0.8);
+    assert.equal(unsetUnreasoned.chosen, sampleOption(unsetUnreasoned.log_probs, 0.8, unsetUnreasoned.seed));
+    assert.equal(unsetReasoned.temperature, 0.8);
+    assert.equal(unsetReasoned.chosen, sampleOption(unsetReasoned.log_probs, 0.8, unsetReasoned.seed));
+
+    // (b) Set env -> applies ONLY to unreasoned decision (3.0) and records exact temperature in trajectory row;
+    //     reasoned decision stays at 0.8 and is NOT perturbed.
+    const set = await runScenario('set', '3.0', true);
+    assert.equal(set.prov.unreasoned_decision_temperature, 3);
+    const setUnreasoned = set.observed.unreasoned.native_decision_capture.decision_sample;
+    const setReasoned = set.observed.reasoned.native_decision_capture.decision_sample;
+    assert.equal(setUnreasoned.temperature, 3);
+    assert.equal(setUnreasoned.chosen, sampleOption(setUnreasoned.log_probs, 3, setUnreasoned.seed));
+    assert.equal(setReasoned.temperature, 0.8);
+    assert.equal(setReasoned.chosen, sampleOption(setReasoned.log_probs, 0.8, setReasoned.seed));
+    assert.equal(set.row.trajectory[0].model_response.rl_sampling.decision_sample.temperature, 3);
+    assert.equal(set.row.trajectory[1].model_response.rl_sampling.decision_sample.temperature, 0.8);
+
+    // (c) Non-RL collection (no x_natlang_rl_capture) is 100% unchanged even if env var is set.
+    const nonRl = await runScenario('non-rl', '3.0', false);
+    assert.equal('unreasoned_decision_temperature' in nonRl.prov, false);
+    assert.equal(nonRl.observed.unreasoned.native_decision_capture.decision_sample, undefined);
+    assert.equal(nonRl.observed.reasoned.native_decision_capture.decision_sample, undefined);
+  } finally {
+    if (prevEnv === undefined) delete process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE;
+    else process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE = prevEnv;
     await new Promise(resolve => server.close(resolve));
     await rm(directory, { recursive: true, force: true });
   }

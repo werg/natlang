@@ -8,7 +8,7 @@ import { activeNativeAdapters } from '../dist/native/model-recording.js';
 import { scaffoldManifest } from '../dist/tune/collect.js';
 import { sealManifest } from '../dist/adaptation/weights/manifest.js';
 import { WeightBinding } from '../dist/adaptation/weights/binding.js';
-import { releaseBehavior, runRollouts } from '../dist/tune/rollouts.js';
+import { releaseBehavior, runRollouts, sampleOption } from '../dist/tune/rollouts.js';
 import { readRounds, runRounds } from '../dist/tune/rounds.js';
 import { scriptedModel } from './support/natlang.mjs';
 
@@ -174,5 +174,74 @@ test('a reasoned readout records every scored entry as a turn, in graph order, a
       assert.equal(other.sampling.decision_sample, undefined);
       assert.equal(other.decision_reasoning.reasoning_sampling, undefined);
     }
+  }
+});
+
+test('NATLANG_RL_UNREASONED_DECISION_TEMPERATURE applies only to unreasoned rollouts and records exact decision_sample temperature', async () => {
+  const prevEnv = process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE;
+  const runCase = async (readout, envValue) => {
+    if (envValue === undefined) delete process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE;
+    else process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE = envValue;
+    const root = mkdtempSync(join(tmpdir(), `natlang-tune-udt-${readout}-`));
+    writeFileSync(join(root, 'invite.nl'), `---\nargs: { invite: string }\nreturns: '"accept" | "decline"'\nreadout: ${readout}\n---\nAnswer the invitation.\n`);
+    writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+    const built = host.buildProject({ project: root, emit: false, write: false });
+    assert.equal(built.ok, true, host.formatDiagnostics(built.diagnostics));
+    const program = built.manifest.adaptation, manifest = release(program);
+    const weights = [new WeightBinding(manifest, { program, available: new Set(manifest.artifacts.map(item => item.artifact)), strict: true })];
+    const capture = ids => ({ schema: 'natlang.native-rl-sampling/2', prompt: [{ kind: 'tokens', token_ids: [1, 2] }],
+      samples: ids.map((token_id, index) => ({ index, token_id, logp: -0.5 })) });
+    const logProbs = [-0.2, -2.4];
+    const driver = Object.assign(async request => ({ text: '"accept"', reasoning: `think ${request.decision_reasoning?.index}`,
+      raw_response: { choices: [{ message: { content: '"accept"' } }], x_natlang_rl_capture: capture([50 + (request.decision_reasoning?.index ?? 9), 99]) } }),
+    { decide: async request => ({ log_probs: [...logProbs], tokens: [2, 2],
+      native_decision_capture: { schema: 'natlang.native-decision-capture/1', prompt: [], continuations: [[11], [13]],
+        ...(request.reasoning !== undefined ? { reasoning: request.reasoning } : {}) } }) });
+    const out = join(root, 'rollouts.jsonl');
+    const examples = [{ id: 'r1', function: 'invite.nl', input: { invite: 'Thu' }, expected: 'accept', component: 'c1', partition: 'train' }];
+    await runRollouts({ root, program, release: manifest, weights, driver, examples, samples: 2, temperature: 0.7, round: 1, out,
+      policyCheckpointSha256: base.checkpoint_sha256 });
+    return readFileSync(out, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  };
+  try {
+    // (a) Unset env -> unchanged behavior for unreasoned decisions.
+    const unsetInstant = await runCase('instant', undefined);
+    for (const row of unsetInstant) {
+      assert.equal(row.episode.turns.length, 1);
+      const sample = row.episode.turns[0].sampling.decision_sample;
+      assert.equal(sample.temperature, 0.7);
+      assert.equal(row.episode.turns[0].replay.temperature, 0.7);
+      assert.equal(sample.chosen, sampleOption(sample.log_probs, 0.7, sample.seed));
+    }
+
+    // (b) Set env -> applies to unreasoned (instant) decisions and records exact temperature.
+    const setInstant = await runCase('instant', '2.5');
+    for (const row of setInstant) {
+      assert.equal(row.episode.turns.length, 1);
+      const sample = row.episode.turns[0].sampling.decision_sample;
+      assert.equal(sample.temperature, 2.5);
+      assert.equal(row.episode.turns[0].replay.temperature, 2.5);
+      assert.equal(sample.chosen, sampleOption(sample.log_probs, 2.5, sample.seed));
+    }
+
+    // (c) Set env -> reasoned decisions are NOT perturbed and keep normal temperature.
+    const setReasoned = await runCase('decision', '2.5');
+    for (const row of setReasoned) {
+      const actions = row.episode.turns.filter(turn => turn.decision_reasoning?.action);
+      assert.equal(actions.length, 1);
+      const sample = actions[0].sampling.decision_sample;
+      assert.equal(sample.temperature, 0.7);
+      assert.equal(actions[0].replay.temperature, 0.7);
+      assert.equal(sample.chosen, sampleOption(sample.log_probs, 0.7, sample.seed));
+    }
+
+    // Invalid/non-positive env values fall back cleanly to normal temperature.
+    for (const invalid of ['0', '-1.5', 'NaN', 'abc']) {
+      const rows = await runCase('instant', invalid);
+      for (const row of rows) assert.equal(row.episode.turns[0].sampling.decision_sample.temperature, 0.7);
+    }
+  } finally {
+    if (prevEnv === undefined) delete process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE;
+    else process.env.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE = prevEnv;
   }
 });

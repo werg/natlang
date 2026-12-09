@@ -61,7 +61,7 @@ import { WorldBridge, type WorldSpec } from './world-bridge.js';
 import { ANSWER_COMPARISON_VERSION, type FilesOracle } from '../evaluation/oracles.js';
 import type { DecisionRequest, DecisionScorer, DecisionScores, ModelStreamProgress, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { activeRecorder } from '../native/model-recording.js';
-import { sampleOption, derivedSeed } from '../runtime/seeded-decision.js';
+import { sampleOption, derivedSeed, decisionSamplingTemperature, resolveUnreasonedDecisionTemperature } from '../runtime/seeded-decision.js';
 import { closeProviderSession, ProviderActionCycleTimeoutError, ProviderRequestTimeoutError,
   withProviderActionCycle, withProviderRequestDeadline } from './provider-deadline.js';
 import type { CollectionLivenessSnapshot } from './collection-liveness.js';
@@ -120,6 +120,10 @@ export type ProvenanceOptions = { modelId: string; rootSeed: number; systemPromp
   /** Sampling temperature; greedy unless set. Reasoning models are tuned for sampling (Ling: 1.0) and, decoded
    * greedily, can skip their thinking. */
   temperature?: number;
+  /** Optional training-only exploration temperature for unreasoned decision readouts (`readout: instant` /
+   * `decisionSamples === 0` / no reasoning stream). Falls back to `NATLANG_RL_UNREASONED_DECISION_TEMPERATURE` when
+   * positive and finite; unset by default. */
+  unreasonedDecisionTemperature?: number;
   /** Reasoning samples per `readout: decision` call (NativeToolAgent `decisionSamples`; default DECISION_SAMPLES). */
   decisionSamples?: number;
   endpoint?: string; chatCompletionsUrl?: string; apiKeyEnv?: string;
@@ -356,6 +360,11 @@ export function expectedProvenance(record: ProgramRecord, options: ProvenanceOpt
     ...(options.execution ? {execution_adapter:options.execution.identity} : {}),
     ...(options.maxTurns === undefined ? {} : { max_turns: options.maxTurns }),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+    ...(() => {
+      const unreasoned = options.unreasonedDecisionTemperature !== undefined || options.request?.x_natlang_rl_capture
+        ? resolveUnreasonedDecisionTemperature(options.unreasonedDecisionTemperature) : undefined;
+      return unreasoned === undefined ? {} : { unreasoned_decision_temperature: unreasoned };
+    })(),
     ...(options.decisionSamples === undefined ? {} : { decision_samples: options.decisionSamples }),
     ...(options.cacheStableTools ? { cache_stable_tools: true } : {}),
     ...(options.executionPlans ? { execution_plans: { version: EXECUTION_PLAN_VERSION,
@@ -1555,10 +1564,11 @@ export function nativeJobRunner(config: CollectorConfig): JobRunner {
             scores = reply.raw_response?.decision as DecisionScores;
             const capture = scores.native_decision_capture;
             if (!capture) throw new Error('decision collection needs its exact native capture');
-            const temperature = config.temperature ?? 0;
+            const baseTemperature = config.temperature ?? 0;
             // A reasoned readout samples its choice on its action sample only; the other samples estimate its
             // probabilities and carry no behaviour law (native/agent.ts decisionReadout).
-            if (config.request?.x_natlang_rl_capture && temperature > 0 && (request.reasoning_sample?.action ?? true)) {
+            if (config.request?.x_natlang_rl_capture && baseTemperature > 0 && (request.reasoning_sample?.action ?? true)) {
+              const temperature = decisionSamplingTemperature(baseTemperature, request, config.unreasonedDecisionTemperature);
               const seed = derivedSeed(config.rootSeed, call, ordinal);
               const chosen = sampleOption(scores.log_probs, temperature, seed);
               capture.decision_sample = {schema:'natlang.decision-sample/1', log_probs:[...scores.log_probs], chosen, temperature, seed};

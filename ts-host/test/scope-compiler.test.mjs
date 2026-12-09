@@ -462,3 +462,38 @@ test('cross-turn eval REPL allows redeclaring prior const/let/class locals inclu
   assert.equal(whileLoop.ok, false);
   assert.match(whileLoop.diagnostics[0].message, /for \(let start = 0; start < total; start \+= 500\)/);
 });
+
+test('scope compiler rejects top-level labeled string literals while preserving labeled loops, blocks and object literals', async () => {
+  const expectedMessage = 'Pass TypeScript code directly in `code`, not a labeled string like `code: "..."`.';
+  for (const bad of [
+    'code: "repo.files()"',
+    "code: 'typeof repo'",
+    'code: `typeof repo`',
+    'const x = 1;\ncode: "repo.files()"',
+    'outer: code: "repo.files()"',
+  ]) {
+    const compiled = compileScopeSnippet(bad, { serviceBindings: ['repo'] });
+    assert.equal(compiled.ok, false, `expected failure for ${bad}`);
+    assert.ok(
+      compiled.diagnostics.some(d => d.code === 'typescript-syntax' && d.message === expectedMessage),
+      `unexpected diagnostics for ${bad}: ${JSON.stringify(compiled.diagnostics)}`,
+    );
+  }
+
+  // Legitimate labeled counted loop compiles and runs cleanly.
+  const labeledFor = compileScopeSnippet(
+    'let hit = -1;\nouter: for (let i = 0; i < 4; i++) { for (let j = 0; j < 4; j++) { if (i * 4 + j === 5) { hit = i * 10 + j; break outer; } } }\nhit',
+  );
+  assert.equal(labeledFor.ok, true, JSON.stringify(labeledFor.diagnostics));
+  assert.equal((await load(labeledFor)({}, {}, {})).result, 11);
+
+  // Legitimate labeled block compiles and runs cleanly.
+  const labeledBlock = compileScopeSnippet('let out = 1;\nblock: { out = 2; break block; out = 3; }\nout');
+  assert.equal(labeledBlock.ok, true, JSON.stringify(labeledBlock.diagnostics));
+  assert.equal((await load(labeledBlock)({}, {}, {})).result, 2);
+
+  // Ordinary object literals with a `code` property still compile and evaluate to the object.
+  const trailingObj = compileScopeSnippet('{ code: "repo.files()" }');
+  assert.equal(trailingObj.ok, true, JSON.stringify(trailingObj.diagnostics));
+  assert.deepEqual((await load(trailingObj)({}, {}, {})).result, { code: 'repo.files()' });
+});

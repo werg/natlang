@@ -1,5 +1,5 @@
-import { derivedSeed, sampleOption } from '../runtime/seeded-decision.js';
-export { derivedSeed, sampleOption } from '../runtime/seeded-decision.js';
+import { decisionSamplingTemperature, derivedSeed, sampleOption } from '../runtime/seeded-decision.js';
+export { decisionSamplingTemperature, derivedSeed, resolveUnreasonedDecisionTemperature, sampleOption } from '../runtime/seeded-decision.js';
 import { tuneRuntime, rethrowInfrastructureFailure, executionKey, mapBounded, tuneConcurrency, type TuneExecution } from './execution.js';
 /**
  * Student rollouts for program RL (plans/HIERARCHICAL_LORA_TUNING.md §5.1a).
@@ -74,6 +74,10 @@ class Skip extends Error {}
  */
 export async function runRollouts(options: { root: string; program: ProgramDescriptor; release: WeightManifest;
   weights: readonly WeightBinding[]; driver: ModelDriver; examples: readonly SplitExample[]; samples: number; temperature: number;
+  /** Optional training-only exploration temperature for unreasoned decision readouts (`readout: instant` /
+   * `decisionSamples === 0` / no reasoning stream). Falls back to `NATLANG_RL_UNREASONED_DECISION_TEMPERATURE` when
+   * positive and finite; unset by default. */
+  unreasonedDecisionTemperature?: number;
   round: number; out: string; policyCheckpointSha256: string; log?: (line: string) => void;
   /** Host services for one root, fresh per rollout (TuneOptions.services). Rollouts in flight: `concurrency`
    * (`tune.concurrency`); each keeps its own seed, so order of completion does not change any sample. */
@@ -149,7 +153,8 @@ async function runOne(options: Parameters<typeof runRollouts>[0], example: Split
     if (!capture) throw fatal ??= new Error('rollout-capture-unavailable: decision readouts need the native server\'s '
       + 'decision capture');
     const action = !request.reasoning_sample || request.reasoning_sample.action;
-    const chosen = action ? sampleOption(scores.log_probs, options.temperature, turnSeed) :
+    const temperature = decisionSamplingTemperature(options.temperature, request, options.unreasonedDecisionTemperature);
+    const chosen = action ? sampleOption(scores.log_probs, temperature, turnSeed) :
       scores.log_probs.indexOf(Math.max(...scores.log_probs));
     const binding = currentFrame()?.weights?.binding ?? null;
     if (call in bindings && bindings[call] !== binding) refuse('one invocation ran under two bindings');
@@ -162,8 +167,8 @@ async function runOne(options: Parameters<typeof runRollouts>[0], example: Split
       ...(request.reasoning_sample ? { decision_reasoning: { ...request.reasoning_sample,
         ...(reasoning !== undefined ? { reasoning_sampling: reasoning } : {}) } } : {}),
       invocation_id: call, sampling: { ...structuredClone(capture), ...(action ? { decision_sample: { schema: 'natlang.decision-sample/1',
-        log_probs: [...scores.log_probs], chosen, temperature: options.temperature, seed: turnSeed } } : {}) },
-      replay: { raw_calls_retained: true, temperature: options.temperature, seed: turnSeed } };
+        log_probs: [...scores.log_probs], chosen, temperature, seed: turnSeed } } : {}) },
+      replay: { raw_calls_retained: true, temperature, seed: turnSeed } };
     return action ? { ...scores, chosen } : scores;
   };
   const driver = wrapDriver(options.driver, { decide: rolloutDecide, turn: async (request: ModelTurnRequest, ...rest: unknown[]) => {

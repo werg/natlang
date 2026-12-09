@@ -18,3 +18,37 @@ export function sampleOption(logProbs: readonly number[], temperature: number, s
 }
 
 export const derivedSeed = (...parts: unknown[]) => Number.parseInt(hash('natlang.tune-rollout-seed/1', ...parts).slice(0, 8), 16) & 0x7fffffff;
+
+/**
+ * Optional training-only exploration temperature for unreasoned decision readouts
+ * (`readout: instant`, `decisionSamples === 0`, or any decision call without a reasoning stream).
+ * Reads `NATLANG_RL_UNREASONED_DECISION_TEMPERATURE` when positive and finite; unset by default
+ * so serving and evaluation are completely unchanged.
+ */
+export function resolveUnreasonedDecisionTemperature(configured?: number): number | undefined {
+  if (configured !== undefined) {
+    return Number.isFinite(configured) && configured > 0 ? configured : undefined;
+  }
+  const raw = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.NATLANG_RL_UNREASONED_DECISION_TEMPERATURE?.trim();
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Effective RL decision sampling temperature for a single scored decision request.
+ * Reasoned decisions always keep `baseTemperature` (their stochastic choice happens inside reasoning);
+ * unreasoned decisions use `resolveUnreasonedDecisionTemperature(configured)` when set, else `baseTemperature`.
+ */
+export function decisionSamplingTemperature(
+  baseTemperature: number,
+  request: { reasoning?: string; reasoning_ids?: readonly number[]; reasoning_sample?: unknown },
+  configured?: number,
+): number {
+  const hasReasoning = request.reasoning_sample !== undefined ||
+    (typeof request.reasoning === 'string' && request.reasoning.length > 0) ||
+    (Array.isArray(request.reasoning_ids) && request.reasoning_ids.length > 0);
+  if (hasReasoning) return baseTemperature;
+  return resolveUnreasonedDecisionTemperature(configured) ?? baseTemperature;
+}
