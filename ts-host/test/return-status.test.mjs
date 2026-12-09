@@ -185,7 +185,7 @@ test('read_code is omitted when codebase, types and skills are empty; offered wh
   assert.equal(agent.tools(withRepo.session).some(t => t.function.name === 'read_code'), true);
   const pathErr = withRepo.session.apply('read_code', { name: 'src/app.py' });
   assert.equal(pathErr.kind, 'rejected');
-  assert.match(pathErr.text, /Use repo\.read\("src\/app\.py"\) in eval to read data or repository files\./);
+  assert.match(pathErr.text, /Use repo\.read\("src\/app\.py"\) in eval to read data or repository files, and parse or search the returned string in TypeScript inside `eval` rather than printing the whole file\./);
 
   const folder = Folder.fromFiles({ 'data.json': '{"a":1}' });
   const withFolder = open({ type: '() => string', subtype: 'directory-reducer', instructions: 'Answer.',
@@ -194,7 +194,7 @@ test('read_code is omitted when codebase, types and skills are empty; offered wh
   try {
     const folderPathErr = withFolder.session.apply('read_code', { name: 'data.json' });
     assert.equal(folderPathErr.kind, 'rejected');
-    assert.match(folderPathErr.text, /Use await folder\.file\("data\.json"\)\.readText\(\) in eval to read data or repository files\./);
+    assert.match(folderPathErr.text, /Use await folder\.file\("data\.json"\)\.readText\(\) in eval to read data or repository files, and parse or search the returned string in TypeScript inside `eval` rather than printing the whole file\./);
   } finally {
     withFolder.lam.projectTransaction.abort();
   }

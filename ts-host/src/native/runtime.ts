@@ -1970,12 +1970,15 @@ export class NativeSession {
       // Only an interpolated template can be the cause of the template advice.
       (code.includes('${') ? ' JavaScript template interpolation runs when the template is created: create an item-specific template inside the callback or loop that binds the item, ' +
         'or mention a future child parameter by name in literal instructions and pass its value when calling the child.' : '') : '';
+    // Calling .then() on a synchronous service/helper result (e.g. repo.files().then(...)) throws a runtime TypeError.
+    const syncThenNote = /(?:\.then|\["then"\]|\['then'\]) is not a function\b/.test(message) ?
+      '\nThat call returned a synchronous value, not a Promise; use the result directly (or with `await`, which accepts sync values) instead of `.then()`.' : '';
     // An nl call asking this call's own question again (kernel SAME_QUESTION_REFUSAL): LFM3 read the refusal as a
     // failed child and retried it in new spellings 6-15 times (triage suite, 2026-11-13), so it says what this call is.
     const sameQuestionNote = message.includes(SAME_QUESTION_REFUSAL) ?
       `\nThat question is this call's own: you are the call that answers it. Any nl call with these instructions and inputs is refused the same way. ${SELF_CALL_ADVICE}` : '';
     const repeatNote = repeated ? '\nThis is the code of your previous eval, and it failed the same way: change it before running it again.' : '';
-    return toolNote + bindingNote + sameQuestionNote + repeatNote + (reaching ? `\n${this.scopeGuide()}` : '') + (logs.length ? `\nconsole:\n${this.show(logs.join('\n'))}` : '') +
+    return toolNote + bindingNote + syncThenNote + sameQuestionNote + repeatNote + (reaching ? `\n${this.scopeGuide()}` : '') + (logs.length ? `\nconsole:\n${this.show(logs.join('\n'))}` : '') +
       (effects.length ? `\nAlready performed before the failure (not undone): ${[...new Set(effects)].join(', ')}.` : '') +
       (receipts.length ? `\nCompleted service calls succeeded:\n${receipts.join('\n')}\nRepair subsequent work without repeating an already completed write.` : '') +
       // Emitted 1,179 times in 512 held-v2 episodes (2026-11-13): one sentence, the prefix kept for the collectors.
@@ -2388,6 +2391,9 @@ export class NativeSession {
     if (!folder) throw new Reject([{ path: 'editor', code: 'bad-action', expected: 'a folder call' }]);
     const command = String(args.command ?? ''), path = String(args.path ?? '');
     if (!path) throw new Reject([{ path: 'path', code: 'bad-action', expected: 'a file path' }]);
+    const originalBefore = (command === 'str_replace' || command === 'insert')
+      ? await originalFileTextForStubWarning(folder, path)
+      : undefined;
     let value: unknown;
     if (command === 'view') {
       const start = args.start_line === undefined ? 1 : Number(args.start_line);
@@ -2413,7 +2419,10 @@ export class NativeSession {
       folder.writeText(path, lines.join('\n'));
       value = { path, changed: true };
     } else throw new Reject([{ path: 'command', code: 'bad-action', expected: 'view, create, str_replace or insert' }]);
-    return { kind: 'ok', text: this.show(typeof value === 'string' ? value : JSON.stringify(value)), value: value as Value };
+    const writtenContent = originalBefore !== undefined ? await folder.readText(path) : undefined;
+    const stubWarning = writtenContent !== undefined ? fileEditStubWarning(path, originalBefore, writtenContent) : undefined;
+    const baseText = typeof value === 'string' ? value : JSON.stringify(value);
+    return { kind: 'ok', text: this.show(stubWarning ? `${baseText}\n${stubWarning}` : baseText), value: value as Value };
   }
   /** Synchronous tools (no eval). */
   apply(name: string, args: Record<string, unknown>): NativeResult {
@@ -2764,7 +2773,7 @@ export class NativeSession {
               ? `repo.read(${JSON.stringify(requested)})`
               : `await folder.file(${JSON.stringify(requested)}).readText()`;
           throw new Reject([{ path: requested, code: 'no-such-function',
-            text: `Use ${how} in eval to read data or repository files.` }]);
+            text: `Use ${how} in eval to read data or repository files, and parse or search the returned string in TypeScript inside \`eval\` rather than printing the whole file.` }]);
         }
       }
       // Say what the name is when it is not the program's: a model asks for the source of its tools and built-ins,
@@ -2875,17 +2884,30 @@ export class NativeSession {
     if (!folder) throw new Reject([{ path, code: 'bad-action', expected: 'a directory reducer folder' }]);
     if (['read_file', 'write_file', 'edit_file'].includes(name) && !path)
       throw new Reject([{ path, code: 'no-such-path', expected: 'a file in the current folder' }]);
+    const originalBefore = (name === 'write_file' || name === 'edit_file')
+      ? await originalFileTextForStubWarning(folder, path)
+      : undefined;
     let value: unknown;
+    let writtenContent: string | undefined;
     if (name === 'list_files') value = folder.listFiles(path, args.pattern === undefined ? undefined : String(args.pattern));
     else if (name === 'search_files') value = await folder.search(String(args.query ?? ''), path,
       args.pattern === undefined ? undefined : String(args.pattern), args.regex === true);
     else if (name === 'read_file') value = await folder.readText(path,
       args.start_line === undefined ? undefined : Number(args.start_line), args.end_line === undefined ? undefined : Number(args.end_line));
-    else if (name === 'write_file') { folder.writeText(path, String(args.content ?? '')); value = { path, changed: true }; }
-    else if (name === 'edit_file') value = await folder.editText(path, String(args.find ?? ''), String(args.replace_with ?? ''), args.fuzzy === true);
-    else value = folder.diffSync(path);
-    const text = name === 'diff_files' ? fileDiffPreview(value as ReturnType<Folder['diffSync']>) :
+    else if (name === 'write_file') {
+      writtenContent = String(args.content ?? '');
+      folder.writeText(path, writtenContent);
+      value = { path, changed: true };
+    } else if (name === 'edit_file') {
+      value = await folder.editText(path, String(args.find ?? ''), String(args.replace_with ?? ''), args.fuzzy === true);
+      if (originalBefore !== undefined) writtenContent = await folder.readText(path);
+    } else value = folder.diffSync(path);
+    const stubWarning = writtenContent !== undefined
+      ? fileEditStubWarning(path, originalBefore, writtenContent)
+      : undefined;
+    const baseText = name === 'diff_files' ? fileDiffPreview(value as ReturnType<Folder['diffSync']>) :
       name === 'list_files' ? fileListingText(value as EntryStat[]) : typeof value === 'string' ? value : JSON.stringify(value, null, 1);
+    const text = stubWarning ? `${baseText}\n${stubWarning}` : baseText;
     // A read_file result is the file's text and nothing else: an appended hint read as file content (and was written into files).
     return { kind: 'ok', text: this.show(text), value: value as Value };
   }
@@ -3714,4 +3736,63 @@ export function callableTypes(codebase: Record<string, unknown>): Record<string,
   }
   return types;
 }
+const STUB_GUARD_FILE_EXT = /\.(?:ts|tsx|js|mjs|mts)$/i;
+
+function hasNotImplementedThrow(source: string): boolean {
+  return source.split(/\r?\n/).some(line =>
+    !/^\s*(?:\/\/|\*)/.test(line) &&
+    /\bthrow\s+new\s+Error\s*\(\s*(['"`])[^'"`]*\bnot\s+implemented\b[^'"`]*\1\s*\)/i.test(line));
+}
+
+function hasExportedName(source: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`^\\s*export\\s+(?:default\\s+)?(?:(?:async\\s+)?function|const|let|var)\\s+${escaped}\\b`, 'm').test(source))
+    return true;
+  for (const match of source.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+    const items = match[1]!.split(',').map(part => part.trim()).filter(Boolean);
+    for (const item of items) {
+      if (/^type\s+/.test(item)) continue;
+      const asMatch = /\bas\s+([A-Za-z_$][\w$]*)$/.exec(item);
+      const exported = asMatch ? asMatch[1]! : /^([A-Za-z_$][\w$]*)$/.exec(item)?.[1];
+      if (exported === name) return true;
+    }
+  }
+  return false;
+}
+
+async function originalFileTextForStubWarning(folder: Folder, path: string): Promise<string | undefined> {
+  if (!STUB_GUARD_FILE_EXT.test(path)) return undefined;
+  try {
+    const changes = folder.diffSync(path).changes;
+    if (changes.length === 1)
+      return changes[0]!.before ? new TextDecoder().decode(changes[0]!.before) : undefined;
+    if (folder.isFile(path)) return await folder.readText(path);
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Non-blocking one-sentence receipt warning when editing an existing JS/TS file that originally exported functions
+ * or threw "not implemented", if the written file still throws "not implemented" or dropped an initially exported
+ * function name.
+ */
+export function fileEditStubWarning(path: string, original: string | undefined, written: string): string | undefined {
+  if (original === undefined || !STUB_GUARD_FILE_EXT.test(path)) return undefined;
+  const originalExports = [...new Set(
+    [...original.matchAll(/^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/gm)].map(m => m[1]!),
+  )];
+  const originallyStub = hasNotImplementedThrow(original);
+  if (!originalExports.length && !originallyStub) return undefined;
+  const stillThrows = hasNotImplementedThrow(written);
+  const dropped = originalExports.filter(name => !hasExportedName(written, name));
+  if (!stillThrows && !dropped.length) return undefined;
+  if (stillThrows && dropped.length)
+    return `Note: ${path} still throws 'not implemented' and removed previously exported function(s): ${dropped.join(', ')} — keep and implement the existing exported function signature.`;
+  if (stillThrows)
+    return `Note: ${path} still throws 'not implemented' — replace the stub with the implementation of the existing exported function signature.`;
+  return `Note: ${path} removed previously exported function(s): ${dropped.join(', ')} — keep and implement the existing exported function signature.`;
+}
+
 import { hexDigest } from './hash.js';

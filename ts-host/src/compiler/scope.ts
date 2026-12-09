@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import { createNatlangCompilerHost } from './host.js';
-import type { InlineLambdaPlan, InlineRebindSite, NatlangDiagnostic } from './inline.js';
+import { NL_TAG_SYNTAX_ERROR, type InlineLambdaPlan, type InlineRebindSite, type NatlangDiagnostic } from './inline.js';
 import type { GenericInstantiation, NeuraleseLiteral, NeuraleseReadout } from './neuralese.js';
 import { authoredCallables, finiteCounterComparison, loopLabel, checkConstrainedSource, guardArguments, makesCalls } from './policy.js';
 import { TOOL_MARKUP } from '../native/tool-markup.js';
@@ -1213,6 +1213,38 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
   let instantiations: GenericInstantiation[] = [];
   if (literalCalls && !options.analyze) diagnostics.push({ ...rawSpan(0, snippetSource.length), code: 'neuralese-untyped-literal',
     message: 'Neuralese literals need the typed eval checker, which this scope does not have.' });
+  if (!options.analyze && /(?<![.\w$])nl\s*[<(]/.test(analysisSource)) {
+    const nlShadowedInScope = injectedNames.has('nl');
+    const checkNlCalls = (node: ts.Node, shadowed: boolean): void => {
+      if (shadowed) return;
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'nl' &&
+          node.getStart(file) >= userStart) {
+        add('nl-not-tag', NL_TAG_SYNTAX_ERROR, node);
+      }
+      if (ts.isBlock(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) {
+        let localShadow = false;
+        for (const stmt of node.statements) {
+          if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'nl') localShadow = true;
+          else if (ts.isClassDeclaration(stmt) && stmt.name?.text === 'nl') localShadow = true;
+          else if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations)
+              if (namesOf(decl.name).some(id => id.text === 'nl')) localShadow = true;
+          }
+        }
+        for (const stmt of node.statements) if (stmt.getStart(file) >= userStart) checkNlCalls(stmt, localShadow);
+        return;
+      }
+      if (ts.isFunctionLike(node)) {
+        const paramShadows = node.parameters.some(param => namesOf(param.name).some(id => id.text === 'nl')) ||
+          (ts.isFunctionExpression(node) && node.name?.text === 'nl');
+        const body = (node as ts.FunctionLikeDeclarationBase).body;
+        if (body) checkNlCalls(body, shadowed || paramShadows);
+        return;
+      }
+      ts.forEachChild(node, child => checkNlCalls(child, shadowed));
+    };
+    checkNlCalls(fn.body, nlShadowedInScope);
+  }
   if (options.analyze && (options.neuralese || literalCalls ||
       /(?<![.\w$])nl\s*[`<(.]|\btypeof\s+nl\b|\b(?:const|let|var|function|class)\s+nl\b/.test(analysisSource))) {
     const analysis = options.analyze(analysisSource);
