@@ -816,7 +816,7 @@ def finalize(directory, spec, started, *, complete):
     with journal.open('w') as merged:
         for path in sorted([*directory.glob('shard-*/journal.jsonl'), *directory.glob('workers/*.journal.jsonl')]):
             merged.write(path.read_text())
-    report = task_rollouts.score(directory)
+    report = task_rollouts.score(directory, neuralese_bonus=0.0)
     rewards = list(read_jsonl(directory / 'rewards.jsonl'))
     queue = {entry['key']: entry for entry in read_jsonl(directory / 'sealed-queue.jsonl')}
     finishes = {row['key']: row for row in read_jsonl(journal) if row.get('event') == 'finish'}

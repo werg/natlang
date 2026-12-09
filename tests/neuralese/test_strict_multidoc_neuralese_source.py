@@ -303,6 +303,57 @@ def test_sequential_hop_chain_strict_isolation_and_strict_handles(n_hops: int):
     assert 'returns: "string"' in final_nl
 
 
+@pytest.mark.parametrize('n_hops', [2, 3, 4])
+def test_sequential_hop_workers_never_receive_full_question_while_finalize_does(n_hops: int):
+    """Regression test for 3-hop & 4-hop question-leak collapse:
+    inspect_hop_1..inspect_hop_N must NOT declare or receive `question`, while root `solve_hop_chain`
+    and final `finalize_answer` DO declare and receive `question`."""
+    rec = _fixture_musique_record(f'{n_hops}hop1__910000_910017', hops=n_hops, answer='KaDeWe')
+    case = smn.make_sequential_hop_case(rec, answer_pool=['Harrods', 'Macy', 'Selfridges'])
+    files = case['semantics']['files']
+
+    root_nl = files['solve_hop_chain.nl']
+    root_header = root_nl.split('---', 2)[1]
+    assert 'question: "string"' in root_header
+    assert 'hop_questions: "string[]"' in root_header
+    assert 'inspect_hop_1(hop_questions[0])' in root_nl
+    assert 'inspect_hop_1(question' not in root_nl
+    for h in range(2, n_hops + 1):
+        assert f'inspect_hop_{h}(hop_questions[{h - 1}], s{h - 1})' in root_nl
+        assert f'inspect_hop_{h}(question' not in root_nl
+    assert f'finalize_answer(question, s{n_hops})' in root_nl
+
+    # Smoke spec must match the exact non-leaking call arity.
+    smoke_code = case['curriculum']['external']['structure']['smoke']['root'][0][1]['code']
+    assert 'inspect_hop_1(hop_questions[0])' in smoke_code
+    assert 'inspect_hop_1(question' not in smoke_code
+    for h in range(2, n_hops + 1):
+        assert f'inspect_hop_{h}(hop_questions[{h - 1}], s{h - 1})' in smoke_code
+        assert f'inspect_hop_{h}(question' not in smoke_code
+    assert f'finalize_answer(question, s{n_hops})' in smoke_code
+
+    # Intermediate workers inspect_hop_1..N MUST NOT declare `question` in their args header.
+    for h in range(1, n_hops + 1):
+        stage_nl = files[f'solve_hop_chain/inspect_hop_{h}.nl']
+        header, body = stage_nl.split('---', 2)[1], stage_nl.split('---', 2)[2]
+        assert 'hop_question: "string"' in header
+        assert 'question: "string"' not in header.replace('hop_question: "string"', '')
+        if h == 1:
+            assert 'prev_state:' not in header
+        else:
+            assert 'prev_state: "Neuralese<string>"' in header
+            assert '#1/#2/#3' in body
+        assert 'ONLY' in body and 'hop_question' in body
+        assert 'later hops' in body
+        assert 'blocked' in body
+
+    # Final consumer MUST keep `question` and `final_state`.
+    final_nl = files['solve_hop_chain/finalize_answer.nl']
+    final_header = final_nl.split('---', 2)[1]
+    assert 'question: "string"' in final_header
+    assert 'final_state: "Neuralese<string>"' in final_header
+
+
 def test_no_dummy_empty_json_handles_in_multidoc_or_hop_chain():
     """Regression test: inspect_chunk and inspect_hop_h must return Neuralese<string> digests,
     never empty `{ inspected: true }` / `{ done: true }` dummy JSON handles that drop all facts."""
@@ -449,6 +500,7 @@ def test_live_ts_host_fixture_verify_smoke_isolation_and_digest_delivery(tmp_pat
         smn.make_fanin_case(_fixture_quality_record('story-live', answer='B'), answer_pool=smn.LETTERS),
         smn.make_sequential_hop_case(_fixture_musique_record('2hop1__920001_920002', hops=2, answer='Berlin'), answer_pool=['Paris', 'Tokyo', 'Madrid']),
         smn.make_sequential_hop_case(_fixture_musique_record('3hop1__920003_920004_920005', hops=3, answer='KaDeWe'), answer_pool=['Harrods', 'Macy', 'Selfridges']),
+        smn.make_sequential_hop_case(_fixture_musique_record('4hop1__920006_920007_920008_920009', hops=4, answer='KaDeWe'), answer_pool=['Harrods', 'Macy', 'Selfridges']),
     ]
     raw_cases = tmp_path / 'fixture_cases.jsonl'
     jsonl_write(raw_cases, cases)
@@ -559,13 +611,14 @@ def test_live_ts_host_fixture_verify_smoke_isolation_and_digest_delivery(tmp_pat
             '\n'
             'async function probeSeqHopDigest(record) {\n'
             '  const transport = createTeacherTextNeuralese();\n'
-            '  let hop2Prompt = "", finalPrompt = "";\n'
+            '  let hop1Prompt = "", hop2Prompt = "", finalPrompt = "";\n'
             '  const driver = async req => {\n'
             '    const name = callName(req.messages);\n'
             '    if (name === "solve_hop_chain") {\n'
-            '      return { calls: [["eval", { code: "const s1 = await inspect_hop_1(question, hop_questions[0]); const s2 = await inspect_hop_2(question, hop_questions[1], s1); return await finalize_answer(question, s2);", finish: true }]] };\n'
+            '      return { calls: [["eval", { code: "const s1 = await inspect_hop_1(hop_questions[0]); const s2 = await inspect_hop_2(hop_questions[1], s1); return await finalize_answer(question, s2);", finish: true }]] };\n'
             '    }\n'
             '    if (name === "inspect_hop_1") {\n'
+            '      hop1Prompt = flatMsgs(req.messages);\n'
             '      return { calls: [["return_result", { status: "success", value: "BRIDGE_HOP1_HEILIGER_3194" }]] };\n'
             '    }\n'
             '    if (name === "inspect_hop_2") {\n'
@@ -579,10 +632,14 @@ def test_live_ts_host_fixture_verify_smoke_isolation_and_digest_delivery(tmp_pat
             '    return { calls: [["return_result", { status: "failed", reason: "unexpected " + name }]] };\n'
             '  };\n'
             '  const run = await executeProgram(record, transport.wrap(driver), { contextTokens: 16384, maxTurns: 12, rootSeed: 0, runId: "seq-digest", runLabel: "seq-digest", systemPrompt: TOOLS_PROMPT, neuralese: transport.runtime });\n'
+            '  const fullQ = record.semantics.inputs.question;\n'
             '  return {\n'
             '    accepted: run.outcome.accepted,\n'
             '    hop1DeliveredToHop2: hop2Prompt.includes("BRIDGE_HOP1_HEILIGER_3194"),\n'
             '    hop2DeliveredToFinal: finalPrompt.includes("BRIDGE_HOP2_BERLIN_6207"),\n'
+            '    hop1HasFullQuestion: hop1Prompt.includes(fullQ),\n'
+            '    hop2HasFullQuestion: hop2Prompt.includes(fullQ),\n'
+            '    finalHasFullQuestion: finalPrompt.includes(fullQ),\n'
             '  };\n'
             '}\n'
             '\n'
@@ -605,6 +662,9 @@ def test_live_ts_host_fixture_verify_smoke_isolation_and_digest_delivery(tmp_pat
     assert res['seqDigest']['accepted'] is True
     assert res['seqDigest']['hop1DeliveredToHop2'] is True
     assert res['seqDigest']['hop2DeliveredToFinal'] is True
+    assert res['seqDigest']['hop1HasFullQuestion'] is False
+    assert res['seqDigest']['hop2HasFullQuestion'] is False
+    assert res['seqDigest']['finalHasFullQuestion'] is True
 
 
 def test_live_ts_host_verify_smoke_and_blindness_both_modes(tmp_path: Path):
@@ -726,7 +786,7 @@ def test_live_ts_host_verify_smoke_and_blindness_both_modes(tmp_path: Path):
             '    const t = turns.get(name) ?? 0;\n'
             '    turns.set(name, t + 1);\n'
             '    if (name === "solve_hop_chain") {\n'
-            '      if (t === 0) return { calls: [["eval", { code: "const s1 = await inspect_hop_1(question, hop_questions[0]); return await inspect_hop_2(question, hop_questions[1], s1);", finish: true }]] };\n'
+            '      if (t === 0) return { calls: [["eval", { code: "const s1 = await inspect_hop_1(hop_questions[0]); return await inspect_hop_2(hop_questions[1], s1);", finish: true }]] };\n'
             '      return { calls: [["return_result", { status: "failed", reason: "done" }]] };\n'
             '    }\n'
             '    if (name === "inspect_hop_1") {\n'

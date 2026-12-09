@@ -812,6 +812,26 @@ def test_a_run_without_rl_capture_measures_neuralese_use_from_its_graph_and_neve
     assert report["neuralese"]["bonus_episodes"] == 1             # an outside writer is never an exchange
 
 
+def test_partial_capture_measures_graph_exchanges_and_never_pays_bonus(tmp_path):
+    """A rollout where only a subset of turns carry ``rl_sampling`` (partial capture) is NOT fully captured:
+    it measures ``neuralese_exchanges`` from the execution graph and never awards a capture-bound bonus."""
+    partial = _neuralese_result(accepted=True)
+    # Remove rl_sampling from only the first turn while leaving the second turn captured (partial capture).
+    partial["trajectory"][0]["model_response"].pop("rl_sampling")
+    partial_other = _neuralese_result(accepted=True)
+    partial_other["trajectory"][1]["model_response"].pop("rl_sampling")
+    full = _neuralese_result(accepted=True)
+    report, rows = _score_results(tmp_path, [partial, partial_other, full])
+    assert "neuralese_bonus" not in rows[0]["reward"]
+    assert "neuralese_bonus" not in rows[1]["reward"]
+    assert rows[2]["reward"]["neuralese_bonus"] == pytest.approx(0.1)
+    assert [row["neuralese_exchanges"] for row in rows] == [1, 1, 1]
+    assert report["neuralese"]["episodes_using_neuralese"] == 3
+    assert report["neuralese"]["exchanges"] == 3
+    assert report["neuralese"]["bonus_episodes"] == 1
+    assert report["neuralese"]["bonus_total"] == pytest.approx(0.1)
+
+
 def test_neuralese_bonus_opt_out_and_teacher_attempts_get_none(tmp_path):
     report, rows = _score_results(tmp_path / "off", [_neuralese_result(accepted=True)] * 2, neuralese_bonus=0)
     assert all(row["reward"]["quality"] == 1.0 and "neuralese_bonus" not in row["reward"]

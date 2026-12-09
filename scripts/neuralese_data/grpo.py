@@ -1988,36 +1988,23 @@ def episode_training_reward(quality, graded, *, mode='bounded-graded', outcome=N
     return q if graded is None else float(graded)
 
 
-def apply_concise_pass_bonus(episodes, bonus):
-    """Reward call- and token-efficient passing rollouts strictly among passing episodes in a mixed (pass + fail) group.
-
-    Ranks passing episodes on normalized call efficiency (``model_calls`` when present with spread) blended 50/50 with
-    normalized token efficiency (``total_tokens`` when available, else ``sampled_tokens``). When only one axis has
-    spread (or ``model_calls`` is omitted), uses the axis with spread so both concise reasoning, fewer model rounds,
-    and prompt-token savings from Neuralese/compaction earn positive tie-breaker credit. Applied ONLY when a group has
-    >= 2 passing episodes AND >= 1 failing episode (never on all-pass groups or memetic anchor groups), so it can
-    never induce ``</think>`` collapse or reward-hack unused writes. Scoped to non-teacher episodes so adding JOLT+
-    teachers never alters student rewards."""
-    b = float(bonus or 0.0)
-    pool = [e for e in episodes if e.get('role') != 'teacher']
-    if b <= 0.0 or len(pool) < 3 or any(e.get('anchor') is not None for e in pool):
-        return
-    passing = [e for e in pool if float(e.get('quality', 0.0)) >= 1.0]
-    failing = [e for e in pool if float(e.get('quality', 0.0)) < 1.0]
-    if len(passing) < 2 or not failing:
-        return
-    tokens = [int(e.get('total_tokens', e.get('sampled_tokens', 0))) for e in passing]
+def _concise_stratum_bonuses(stratum, b):
+    """Compute per-episode concise-pass bonuses in ``[0, b]`` within one passing stratum (>= 2 episodes)."""
+    if len(stratum) < 2:
+        return [0.0] * len(stratum), False
+    tokens = [int(e.get('total_tokens', e.get('sampled_tokens', 0))) for e in stratum]
     lo_tok, hi_tok = min(tokens), max(tokens)
     has_tok_span = hi_tok > lo_tok
-    has_calls = all(e.get('model_calls') is not None for e in passing)
-    calls = [int(e['model_calls']) for e in passing] if has_calls else []
+    has_calls = all(e.get('model_calls') is not None for e in stratum)
+    calls = [int(e['model_calls']) for e in stratum] if has_calls else []
     lo_calls, hi_calls = (min(calls), max(calls)) if has_calls else (0, 0)
     has_call_span = has_calls and hi_calls > lo_calls
     if not has_tok_span and not has_call_span:
-        return
+        return [0.0] * len(stratum), False
     tok_span = float(hi_tok - lo_tok) if has_tok_span else 1.0
     call_span = float(hi_calls - lo_calls) if has_call_span else 1.0
-    for idx, (ep, tok) in enumerate(zip(passing, tokens)):
+    bonuses = []
+    for idx, tok in enumerate(tokens):
         tok_eff = ((hi_tok - tok) / tok_span) if has_tok_span else 0.0
         call_eff = ((hi_calls - calls[idx]) / call_span) if has_call_span else 0.0
         if has_tok_span and has_call_span:
@@ -2026,7 +2013,118 @@ def apply_concise_pass_bonus(episodes, bonus):
             frac = call_eff
         else:
             frac = tok_eff
-        ep['reward'] = float(ep['reward']) + b * frac
+        bonuses.append(b * frac)
+    return bonuses, True
+
+
+def apply_concise_pass_bonus(episodes, bonus):
+    """Reward call- and token-efficient passing rollouts strictly among passing episodes in a mixed (pass + fail) group.
+
+    Ranks passing episodes on normalized call efficiency (``model_calls`` when present with spread) blended 50/50 with
+    normalized token efficiency (``total_tokens`` when available, else ``sampled_tokens``). When only one axis has
+    spread (or ``model_calls`` is omitted), uses the axis with spread so both concise reasoning, fewer model rounds,
+    and prompt-token savings from Neuralese/compaction earn positive tie-breaker credit.
+
+    Stratified by genuine between-call Neuralese use (``neuralese_exchanges > 0`` vs ``0``): when a mixed group has
+    passing episodes in BOTH strata, conciseness is ranked separately within each stratum so extra ``model_calls`` from
+    Neuralese delegation never penalize Neuralese-using passes relative to inline bypass passes. When one stratum has
+    spread and the other has none (e.g., a sole Neuralese-using pass alongside >= 2 inline passes), the non-spread
+    stratum receives the other stratum's mean bonus as a neutral baseline. When all passing episodes are in the same
+    stratum, behavior is 100% identical to the single-stratum ranking. Applied ONLY when a group has >= 2 passing
+    episodes AND >= 1 failing episode (never on all-pass groups or memetic anchor groups), scoped to non-teacher
+    episodes so adding JOLT+ teachers never alters student rewards."""
+    b = float(bonus or 0.0)
+    pool = [e for e in episodes if e.get('role') != 'teacher']
+    if b <= 0.0 or len(pool) < 3 or any(e.get('anchor') is not None for e in pool):
+        return
+    passing = [e for e in pool if float(e.get('quality', 0.0)) >= 1.0]
+    failing = [e for e in pool if float(e.get('quality', 0.0)) < 1.0]
+    if len(passing) < 2 or not failing:
+        return
+    nl_passing = [e for e in passing if int(e.get('neuralese_exchanges') or 0) > 0]
+    plain_passing = [e for e in passing if int(e.get('neuralese_exchanges') or 0) <= 0]
+    if not nl_passing or not plain_passing:
+        bonuses, has_span = _concise_stratum_bonuses(passing, b)
+        if not has_span:
+            return
+        for ep, delta in zip(passing, bonuses):
+            ep['reward'] = float(ep['reward']) + delta
+            ep['concise_pass_bonus'] = delta
+        return
+    nl_bonuses, nl_has_span = _concise_stratum_bonuses(nl_passing, b)
+    plain_bonuses, plain_has_span = _concise_stratum_bonuses(plain_passing, b)
+    if not nl_has_span and not plain_has_span:
+        return
+    if plain_has_span and not nl_has_span:
+        neutral = sum(plain_bonuses) / len(plain_bonuses)
+        nl_bonuses = [neutral] * len(nl_passing)
+    elif nl_has_span and not plain_has_span:
+        neutral = sum(nl_bonuses) / len(nl_bonuses)
+        plain_bonuses = [neutral] * len(plain_passing)
+    for ep, delta in zip(nl_passing, nl_bonuses):
+        ep['reward'] = float(ep['reward']) + delta
+        ep['concise_pass_bonus'] = delta
+    for ep, delta in zip(plain_passing, plain_bonuses):
+        ep['reward'] = float(ep['reward']) + delta
+        ep['concise_pass_bonus'] = delta
+
+
+def apply_neuralese_pass_bonus(episodes, bonus, stats=None):
+    """Reward verified passing student episodes that used genuine between-call Neuralese exchanges.
+
+    Adds ``+bonus`` to student passing episodes (``quality >= 1.0``, ``neuralese_exchanges > 0``,
+    ``neuralese_captured`` True) when the group is either a mixed pass + fail group OR has passing episodes both
+    with and without Neuralese exchanges (so RL actively rewards idiomatic Neuralese communication over inline
+    bypass). Never fires on failing episodes, teacher episodes, memetic anchor groups, uncaptured/partially-captured
+    episodes, or all-pass groups where every passing episode already used Neuralese."""
+    b = float(bonus or 0.0)
+    pool = [e for e in episodes if e.get('role') != 'teacher']
+    if b <= 0.0 or len(pool) < 2 or any(e.get('anchor') is not None for e in pool):
+        return 0
+    passing = [e for e in pool if float(e.get('quality', 0.0)) >= 1.0]
+    failing = [e for e in pool if float(e.get('quality', 0.0)) < 1.0]
+    nl_passing = [
+        e for e in passing
+        if int(e.get('neuralese_exchanges') or 0) > 0 and e.get('neuralese_captured', True)
+    ]
+    plain_passing = [e for e in passing if int(e.get('neuralese_exchanges') or 0) <= 0]
+    if not nl_passing or (not failing and not plain_passing):
+        return 0
+    for ep in nl_passing:
+        ep['reward'] = float(ep['reward']) + b
+        ep['neuralese_pass_bonus'] = b
+    if stats is not None:
+        stats['neuralese_pass_bonus_episodes'] += len(nl_passing)
+        stats['neuralese_pass_bonus_groups'] += 1
+    return len(nl_passing)
+
+
+def _row_neuralese_exchanges(row):
+    """Return ``(exchanges, captured)`` for one rollout row, counting only genuine between-call Neuralese edges
+    (excluding runtime-primed ``soft-instruction`` and ``typed-text-argument`` writes)."""
+    from natlang_neuralese.rl.task_rollouts import neuralese_exchanges
+    turns = row.get('turns') or []
+    if turns and row.get('execution_graph'):
+        captured = all('sampling' in turn for turn in turns)
+        return int(neuralese_exchanges(row, captured=captured)), captured
+    explicit = row.get('neuralese_exchanges')
+    if explicit is not None:
+        captured = all('sampling' in turn for turn in turns) if turns else True
+        return max(0, int(explicit)), captured
+    return 0, bool(turns) and all('sampling' in turn for turn in turns)
+
+
+def student_neuralese_telemetry(stats):
+    """Genuine student between-call Neuralese step telemetry for ``train.jsonl``, strictly separate from
+    runtime-primed ``soft_instruction_writes``."""
+    scored = int(stats.get('student_episodes_scored', 0))
+    using = int(stats.get('student_neuralese_episodes', 0))
+    exchanges = int(stats.get('student_neuralese_exchanges', 0))
+    return {
+        'student_neuralese_episode_rate': round(using / scored, 4) if scored else 0.0,
+        'student_neuralese_exchanges': exchanges,
+        'student_neuralese_episodes': using,
+    }
 
 
 def apply_budget_exhaustion_penalty(episodes, penalty, stats=None):
@@ -2115,18 +2213,29 @@ def load_group(collector, group, stats):
         is_memetic = 'anchor' in memetic or bool(memetic) or outcome == 'memetic_scored'
         effective_mode = 'graded' if (is_memetic and reward_mode == 'bounded-graded') else reward_mode
         ep_reward = episode_training_reward(quality, graded, mode=effective_mode, outcome=outcome)
+        nl_exchanges, nl_captured = _row_neuralese_exchanges(row) if role != 'teacher' else (0, False)
+        if role != 'teacher':
+            stats['student_episodes_scored'] += 1
+            if nl_exchanges > 0:
+                stats['student_neuralese_episodes'] += 1
+                stats['student_neuralese_exchanges'] += nl_exchanges
         episodes.append({'reward': ep_reward,
                          **({'anchor': float(memetic['anchor'])} if 'anchor' in memetic else {}),
                          **({'memetic': memetic} if memetic else {}),
                          'quality': quality, 'sampled_tokens': sampled,
                          'total_tokens': prompt_toks + sampled, 'model_calls': len(rows),
                          'consumed_native_states': consumed_states,
+                         'neuralese_exchanges': nl_exchanges,
+                         'neuralese_captured': nl_captured,
                          'rows': rows, 'decisions': decisions,
                          'task_id': row['task_id'], 'round': group,
                          'outcome': outcome, 'role': role})
     concise_bonus = getattr(getattr(collector, 'args', None), 'concise_pass_bonus', None)
     concise_bonus = 0.05 if concise_bonus is None else float(concise_bonus)
     apply_concise_pass_bonus(episodes, concise_bonus)
+    neuralese_bonus = getattr(getattr(collector, 'args', None), 'neuralese_pass_bonus', None)
+    neuralese_bonus = NEURALESE_PASS_BONUS_DEFAULT if neuralese_bonus is None else float(neuralese_bonus)
+    apply_neuralese_pass_bonus(episodes, neuralese_bonus, stats=stats)
     budget_penalty = getattr(getattr(collector, 'args', None), 'budget_exhaustion_penalty', None)
     budget_penalty = 0.10 if budget_penalty is None else float(budget_penalty)
     apply_budget_exhaustion_penalty(episodes, budget_penalty, stats=stats)
@@ -5184,6 +5293,7 @@ PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.85
 PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT = 0.1
 PRIORITY_ADAPTIVE_WINDOW_DEFAULT = 20
 SOFT_INSTRUCTION_SHARE_DEFAULT = 0.0
+NEURALESE_PASS_BONUS_DEFAULT = 0.05
 MEMETIC_MAX_BASELINE_DEFAULT = 0.90
 MEMETIC_MIN_BASELINE_DEFAULT = 0.0
 MEMETIC_MAX_NESTED_WORKERS_DEFAULT = 12
@@ -5268,6 +5378,16 @@ def check_soft_instruction_share(value):
     if not math.isfinite(s) or not (0.0 <= s <= 1.0):
         raise ValueError(f'--soft-instruction-share must be a finite float in [0.0, 1.0], got {value!r}')
     return s
+
+
+def check_neuralese_pass_bonus(value):
+    """Validate ``--neuralese-pass-bonus`` in ``[0.0, 0.25]`` (default ``0.05``; ``0.0`` opts out)."""
+    if isinstance(value, bool):
+        raise ValueError(f'--neuralese-pass-bonus must be a finite float in [0.0, 0.25], got {value!r}')
+    b = float(value)
+    if not math.isfinite(b) or not (0.0 <= b <= 0.25):
+        raise ValueError(f'--neuralese-pass-bonus must be a finite float in [0.0, 0.25], got {value!r}')
+    return b
 
 
 def resolve_priority_pool_share(args, *, has_priority=None):
@@ -6113,6 +6233,9 @@ def train(args):
     args.sd_max_own_tokens = check_sd_max_own_tokens(
         getattr(args, 'sd_max_own_tokens', SD_MAX_OWN_TOKENS_DEFAULT)
     )
+    args.neuralese_pass_bonus = check_neuralese_pass_bonus(
+        getattr(args, 'neuralese_pass_bonus', NEURALESE_PASS_BONUS_DEFAULT)
+    )
     priority_pool_share = resolve_priority_pool_share(args)
     tasks, excluded = load_tasks(args, work)
     priority_tasks = load_priority_tasks(args, tasks)
@@ -6130,6 +6253,7 @@ def train(args):
            'rl_post_think_share': float(args.rl_post_think_share),
            'rl_decision_temperature': args.rl_decision_temperature,
            'sd_max_own_tokens': int(args.sd_max_own_tokens),
+           'neuralese_pass_bonus': float(args.neuralese_pass_bonus),
            'memetic_max_baseline': float(args.memetic_max_baseline),
            'memetic_min_baseline': float(args.memetic_min_baseline),
            'held_manifest': args.held_manifest,
@@ -6141,6 +6265,7 @@ def train(args):
                    'rl_post_think_share': float(args.rl_post_think_share),
                    'rl_decision_temperature': args.rl_decision_temperature,
                    'sd_max_own_tokens': int(args.sd_max_own_tokens),
+                   'neuralese_pass_bonus': float(args.neuralese_pass_bonus),
                    'memetic_max_baseline': float(args.memetic_max_baseline),
                    'memetic_min_baseline': float(args.memetic_min_baseline),
                    'priority_pool_tasks': len(priority_tasks),
@@ -7126,6 +7251,8 @@ def train(args):
                   'loss_norm': args.loss_norm, 'decision_weight': args.decision_weight,
                   'rl_think_weight': float(args.rl_think_weight),
                   'rl_post_think_share': float(args.rl_post_think_share),
+                  'neuralese_pass_bonus': float(args.neuralese_pass_bonus),
+                  **student_neuralese_telemetry(stats),
                   'episodes_trained': episodes_trained,
                   **({'priority_groups': priority_groups, 'priority_groups_with_spread': priority_spread,
                       'priority_pool_share': getattr(collector, 'priority_pool_share', 0.0),
@@ -8102,8 +8229,14 @@ def build_parser():
                         'binary acceptance. Selection stays binary')
     t.add_argument('--concise-pass-bonus', type=float, default=0.05,
                    help='pass-only 50/50 call+token conciseness tiebreaker (default 0.05; 0.0 opts out) added strictly '
-                        'among >=2 passing episodes in mixed pass+fail groups; never fires on all-pass groups, '
-                        'memetic anchor groups, or failing episodes')
+                        'among >=2 passing episodes in mixed pass+fail groups (stratified by genuine between-call '
+                        'Neuralese use so delegation is never penalized vs inline bypass); never fires on all-pass '
+                        'groups, memetic anchor groups, or failing episodes')
+    t.add_argument('--neuralese-pass-bonus', type=float, default=NEURALESE_PASS_BONUS_DEFAULT,
+                   help='bonus (default 0.05, validated in [0.0, 0.25]; 0.0 opts out) added to verified student '
+                        'passing episodes with genuine between-call Neuralese exchanges (neuralese_exchanges > 0) in '
+                        'mixed pass+fail groups or groups with both Neuralese and non-Neuralese passes; never fires '
+                        'on failing episodes, teachers, memetic anchor groups, or all-pass all-Neuralese groups')
     t.add_argument('--budget-exhaustion-penalty', type=float, default=0.10,
                    help='penalty subtracted from failing budget_exhaustion/repetition episodes in groups with >=1 '
                         'non-exhausted episode (default 0.10; 0.0 opts out), ranking budget exhaustion strictly below '
@@ -8358,6 +8491,7 @@ def main():
         args.memetic_max_nested_workers = check_memetic_max_nested_workers(args.memetic_max_nested_workers)
         args.rl_decision_temperature = check_rl_decision_temperature(args.rl_decision_temperature)
         args.sd_max_own_tokens = check_sd_max_own_tokens(args.sd_max_own_tokens)
+        args.neuralese_pass_bonus = check_neuralese_pass_bonus(args.neuralese_pass_bonus)
         args.priority_pool_share = resolve_priority_pool_share(args)
         resolve_priority_adaptive_config(args)
         args.soft_instruction_share = check_soft_instruction_share(args.soft_instruction_share)

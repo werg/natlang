@@ -1057,8 +1057,9 @@ def score(run_dir: Path, emit: Path | None = None, round_: int = 0,
         turns = budget_prefix["turns"] if budget_prefix else rollout_turns(result)
         execution_graph = budget_prefix["execution_graph"] if budget_prefix else \
             copy.deepcopy(((result or {}).get("outcome") or {}).get("execution_graph") or [])
-        # A run without RL sampling capture (held-out evaluation) is measured over its execution graph alone.
-        captured = any('sampling' in turn for turn in turns)
+        # A run without full RL sampling capture (held-out evaluation or partial capture) is measured over its
+        # execution graph alone and never earns a capture-bound Neuralese bonus.
+        captured = bool(turns) and all('sampling' in turn for turn in turns)
         exchanges = neuralese_exchanges({"turns": turns, "execution_graph": execution_graph},
                                         captured=captured) if turns else 0
         efficiency = execution_efficiency({'turns': turns}, efficiency_weight)
@@ -1092,6 +1093,7 @@ def score(run_dir: Path, emit: Path | None = None, round_: int = 0,
                             "code": code_provenance(),
                             "model_facing": os.environ.get("NATLANG_MODEL_FACING") or None,
                             "turns": turns, "execution_graph": execution_graph,
+                            "neuralese_exchanges": exchanges,
                             "outcome": outcome,
                             **({"structural_constraint_failure": structural_diag} if structural_diag is not None else {}),
                             **({"memetic_success": memetic_success(memetic)} if memetic is not None else {}),

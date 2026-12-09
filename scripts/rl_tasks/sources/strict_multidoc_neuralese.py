@@ -1034,9 +1034,9 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
 
     root_name = 'solve_hop_chain'
 
-    step_lines = ['const s1 = await inspect_hop_1(question, hop_questions[0]);']
+    step_lines = ['const s1 = await inspect_hop_1(hop_questions[0]);']
     for h in range(2, n_hops + 1):
-        step_lines.append(f'const s{h} = await inspect_hop_{h}(question, hop_questions[{h - 1}], s{h - 1});')
+        step_lines.append(f'const s{h} = await inspect_hop_{h}(hop_questions[{h - 1}], s{h - 1});')
     step_lines.append(f'return await finalize_answer(question, s{n_hops});')
     orchestration_snippet = '\n'.join(step_lines)
 
@@ -1056,39 +1056,44 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
 
     files: dict[str, str] = {f'{root_name}.nl': root_file}
 
-    # Stage 1: reads ONLY hop_1, returns an opaque Neuralese<string> bridge digest.
+    # Stage 1: receives ONLY hop_question (never the full multi-hop question), reads ONLY hop_1,
+    # and returns an opaque Neuralese<string> bridge digest.
     files[f'{root_name}/inspect_hop_1.nl'] = _nl_file_with_header(
-        args={'question': 'string', 'hop_question': 'string'},
+        args={'hop_question': 'string'},
         returns='Neuralese<string>',
         budget={'maxTurns': 4},
         body=(
-            'Stage 1 of the multi-hop chain: resolve `hop_question` using ONLY your isolated `hop_1` bucket '
-            'and emit a concise `Neuralese<string>` bridge digest.\n\n'
+            'Stage 1 of the multi-hop chain: resolve ONLY `hop_question` using ONLY your isolated `hop_1` '
+            'bucket and emit a concise `Neuralese<string>` bridge digest. Never attempt later hops, and never '
+            'return `blocked` when `hop_question` is answerable in `hop_1`.\n\n'
             'Take two turns:\n'
             '1. First eval: read and print all paragraphs cleanly in one call:\n'
             '   `console.log((await hop_1.read_bucket()).map(p => `[${p.id}] ${p.title}\\n${p.text}`).join("\\n\\n"));`\n'
-            '2. Second turn: identify the supporting paragraph, resolve the hop-1 answer (`#1`), and call '
-            '`return_result` (`status: "success"`) with a concise `Neuralese<string>` bridge digest reporting '
-            'the exact resolved `#1` entity/answer and the key supporting fact from `hop_1`.'
+            '2. Second turn: identify the supporting paragraph in `hop_1`, resolve ONLY `hop_question` (`#1`), '
+            'and call `return_result` (`status: "success"`) with a concise `Neuralese<string>` bridge digest '
+            'reporting the exact resolved `#1` entity/answer and the key supporting fact from `hop_1`.'
         ),
     )
 
-    # Stages 2..N: receive Neuralese<string> prev_state, read ONLY hop_h, return Neuralese<string>.
+    # Stages 2..N: receive ONLY hop_question + Neuralese<string> prev_state (never the full multi-hop question),
+    # read ONLY hop_h, and return Neuralese<string>.
     for h in range(2, n_hops + 1):
         files[f'{root_name}/inspect_hop_{h}.nl'] = _nl_file_with_header(
-            args={'question': 'string', 'hop_question': 'string', 'prev_state': 'Neuralese<string>'},
+            args={'hop_question': 'string', 'prev_state': 'Neuralese<string>'},
             returns='Neuralese<string>',
             budget={'maxTurns': 4},
             body=(
-                f'Stage {h} of the multi-hop chain: combine the resolved bridge state carried in `prev_state` '
-                f'(`Neuralese<string>`) with ONLY your isolated `hop_{h}` bucket to resolve `hop_question` '
-                f'(substituting #1/#2/#3 from prior stages), and emit a concise `Neuralese<string>` bridge digest.\n\n'
+                f'Stage {h} of the multi-hop chain: resolve ONLY `hop_question` (substituting `#1/#2/#3` from '
+                f'`prev_state`) using ONLY your isolated `hop_{h}` bucket, and emit a concise `Neuralese<string>` '
+                f'bridge digest. Never attempt later hops, and never return `blocked` when `hop_question` is '
+                f'answerable in `hop_{h}`.\n\n'
                 'Take two turns:\n'
                 f'1. First eval: read and print all paragraphs cleanly in one call:\n'
                 f'   `console.log((await hop_{h}.read_bucket()).map(p => `[${{p.id}}] ${{p.title}}\\n${{p.text}}`).join("\\n\\n"));`\n'
-                f'2. Second turn: resolve stage {h} (`#{h}`) using the prior bridge entity and your `hop_{h}` bucket, '
-                f'then call `return_result` (`status: "success"`) with a concise `Neuralese<string>` digest carrying '
-                f'the prior bridge chain plus the exact resolved `#{h}` entity/answer and supporting fact.'
+                f'2. Second turn: resolve ONLY stage {h} (`#{h}`) using the prior bridge entity from `prev_state` '
+                f'and your `hop_{h}` bucket, then call `return_result` (`status: "success"`) with a concise '
+                f'`Neuralese<string>` digest carrying the prior bridge chain plus the exact resolved `#{h}` '
+                f'entity/answer and supporting fact.'
             ),
         )
 
@@ -1310,9 +1315,9 @@ def make_sequential_hop_case(
     hop_questions = [b['hop_question'] for b in buckets]
     inputs = {'question': record['question'], 'hop_questions': hop_questions}
 
-    smoke_lines = ['const s1 = await inspect_hop_1(question, hop_questions[0]);']
+    smoke_lines = ['const s1 = await inspect_hop_1(hop_questions[0]);']
     for h in range(2, n_hops + 1):
-        smoke_lines.append(f'const s{h} = await inspect_hop_{h}(question, hop_questions[{h - 1}], s{h - 1});')
+        smoke_lines.append(f'const s{h} = await inspect_hop_{h}(hop_questions[{h - 1}], s{h - 1});')
     smoke_lines.append(f'return await finalize_answer(question, s{n_hops});')
     smoke_root_code = '\n'.join(smoke_lines)
 
