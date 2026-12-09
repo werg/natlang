@@ -304,6 +304,16 @@ def reply_of(target):
     return reply
 
 
+def _messages_have_native_state(messages):
+    for message in messages or ():
+        content = message.get('content') if isinstance(message, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get('type') == 'native_state':
+                    return True
+    return False
+
+
 def episode_turns(task_id, key, turns):
     """natlang.tune-turn/v1 rows of one verified successful episode, and per-turn dispositions."""
     rows, dispositions = [], []
@@ -325,6 +335,12 @@ def episode_turns(task_id, key, turns):
             # no action (no text, no tool call): its only target would be an immediate end of turn
             # (tune.rows.empty_reply; NATLANG_TUNE_EMPTY_REPLIES=train opts out)
             dispositions.append('empty-reply')
+            continue
+        if _messages_have_native_state(turn.get('messages')) or _messages_have_native_state([target]):
+            # Single-turn natlang.tune-turn/v1 rows are text trajectories whose only imported states are the
+            # binding's own trainable soft prompt states (placed by tune.soft.place_states); runtime-produced
+            # compaction or inter-call native_state values belong in multi-invocation graphs, not text rows.
+            dispositions.append('native-state-turn')
             continue
         later = [t['messages'] for t in turns[index + 1:]]
         events = []
@@ -436,6 +452,7 @@ def rows(args):
             stats['rejected_turns'] += dispositions.count('rejected')
             stats['unverified_turns'] += dispositions.count('unverified')
             stats['empty_reply_turns'] = stats.get('empty_reply_turns', 0) + dispositions.count('empty-reply')
+            stats['native_state_turns'] = stats.get('native_state_turns', 0) + dispositions.count('native-state-turn')
             stats['reasoned_samples_not_used'] = (stats.get('reasoned_samples_not_used', 0)
                                                   + dispositions.count('reasoned-sample-not-used'))
             stats['rows'] += len(made)

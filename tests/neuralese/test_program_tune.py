@@ -685,4 +685,40 @@ def test_episode_turns_extracts_texts_and_initialize_soft_states_shares_signatur
     assert records[skill_key]['textSha256'] == text_sha256(skill_doc)
 
 
+def test_episode_turns_skips_runtime_native_state_turns():
+    """Turns whose messages carry a runtime native_state (e.g. compaction or child Neuralese<T>) are
+    marked native-state-turn and omitted from single-turn text tune rows without breaking earlier text turns."""
+    t0_target = {'role': 'assistant', 'content': '', 'tool_calls': [call('c0', 'eval', {'code': '1'})]}
+    t1_target = {'role': 'assistant', 'content': '', 'tool_calls': [call('c1', 'return_result', {'value': 'ok'})]}
+    t2_target = {'role': 'assistant', 'content': '', 'tool_calls': [call('c2', 'return_result', {'value': 'ok'})]}
+    turns = [
+        {
+            'messages': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'go'}],
+            'tools': TOOLS, 'target': t0_target, 'invocation_id': 'inv-1',
+        },
+        {
+            'messages': [
+                {'role': 'system', 'content': 'sys'},
+                {'role': 'user', 'content': 'go'},
+                t0_target,
+                {'role': 'tool', 'tool_call_id': 'c0', 'content': [
+                    {'type': 'text', 'text': 'Compacted value: '},
+                    {'type': 'native_state', 'id': 'nzs1_compacted123'},
+                ]},
+            ],
+            'tools': TOOLS, 'target': t1_target, 'invocation_id': 'inv-1',
+        },
+        {
+            'messages': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'child'}],
+            'tools': TOOLS, 'target': t2_target, 'invocation_id': 'inv-2',
+        },
+    ]
+    rows, dispositions = P.episode_turns('task-ns', 'sample:run:g0:0', turns)
+    assert dispositions == ['admissible', 'native-state-turn', 'admissible']
+    assert len(rows) == 2
+    assert [r['turn'] for r in rows] == [0, 2]
+    assert all(r['evidence']['failedHistory'] is False for r in rows)
+
+
+
 
