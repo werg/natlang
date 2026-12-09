@@ -391,6 +391,10 @@ const unwrapParentheses = (node: ts.Node): ts.Node => {
 
 type Signature = { parameters?: { name: string; type: ts.Type }[]; returns?: ts.Type; origin: string; open?: boolean; declaredParameters?: true };
 
+/** One-sentence recovery for calling `nl(...)` / `nl<T>(...)` with parentheses instead of a tagged template literal. */
+export const NL_TAG_SYNTAX_ERROR =
+  'nl is a tagged template literal: write await nl<Type>`instruction...` (with backticks), not `nl(...)`.';
+
 export function analyzeInlineLambdas(program: ts.Program, files: readonly ts.SourceFile[],
   options: InlineAnalysisOptions = {}): { plans: InlineLambdaPlan[]; diagnostics: NatlangDiagnostic[]; neuralese: NeuraleseLiteral[];
     readouts: NeuraleseReadout[]; rebinds: InlineRebindSite[]; instantiations: GenericInstantiation[] } {
@@ -1102,13 +1106,14 @@ export function analyzeInlineLambdas(program: ts.Program, files: readonly ts.Sou
       const rewritten = only && ts.isCallExpression(only) && isTemplate(only.expression) ?
         `nl${typeArgs}${only.expression.getText(file)}(${only.arguments.map(arg => arg.getText(file)).join(', ')})` :
         only && isTemplate(only) ? `nl${typeArgs}${only.getText(file)}(...)` : undefined;
-      const built = parent.arguments.length > 0 && !isTemplate(parent.arguments[0]!) && !ts.isStringLiteral(parent.arguments[0]!) &&
-        !ts.isCallExpression(parent.arguments[0]!);
+      const firstArg = parent.arguments[0];
+      const firstType = firstArg ? checker.getTypeAtLocation(firstArg) : undefined;
+      const isRuntimeString = !!firstArg && !isTemplate(firstArg) && !ts.isStringLiteral(firstArg) &&
+        !!firstType && !!(firstType.flags & (ts.TypeFlags.String | ts.TypeFlags.StringLiteral | ts.TypeFlags.TemplateLiteral));
       report(parent, 'nl-not-tag', rewritten && rewritten.length <= 240 ?
-        `nl is a template tag, not a function taking a string: put the template right after nl and the arguments after it, as in ${rewritten}. read_code("nl") shows more.` :
-        built ? 'nl takes its instructions written in place, not as text built at run time: write them as a template right after nl, ' +
-          'with the changing values in ${...} or passed as arguments, for example await nl<{ amount: number }>`Read the amount paid on receipt.`(receipt).' :
-        `nl is a template tag, not a function taking a string: ${TAG_FORM}`);
+        `${NL_TAG_SYNTAX_ERROR.replace(/\.$/, '')} (for example ${rewritten}).` :
+        isRuntimeString ? `nl takes its instructions written in place, not as text built at run time: ${NL_TAG_SYNTAX_ERROR}` :
+        NL_TAG_SYNTAX_ERROR);
     }
     else report(node, 'nl-not-tag', `nl is a template tag with no value of its own to inspect or pass around: ${TAG_FORM}`);
   };
