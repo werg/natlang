@@ -375,7 +375,23 @@ test('exact_ids asks a native server for the RL capture of the reply; other serv
   // a greedy request gets no capture (engines refuse one at temperature 0)
   await chatCompletionModelTurn(transport, { adapters: true })({ ...request(), exact_ids: true, temperature: 0 });
   assert.deepEqual(sent.map(body => body.x_natlang_rl_capture), [true, undefined, undefined, undefined]);
+  assert.deepEqual(sent.map(body => body.x_natlang_rl_top_k), [0, undefined, undefined, undefined]);
   assert.ok(sent.every(body => !('exact_ids' in body)));
+});
+
+test('exact_ids with top_p < 1 defaults x_natlang_rl_top_k to 0 while preserving caller-supplied values', async () => {
+  const sent = [];
+  const transport = async body => { sent.push(body); return { choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }; };
+  await chatCompletionModelTurn(transport, { adapters: true, request: { top_p: 0.95 } })({ ...request(), exact_ids: true, temperature: 1 });
+  await chatCompletionModelTurn(transport, { adapters: true, request: { x_natlang_rl_top_k: 32 } })({ ...request(), exact_ids: true, temperature: 1 });
+  await chatCompletionModelTurn(transport, { adapters: true, request: { x_natlang_rl_capture: true, x_natlang_rl_top_k: 64 } })({ ...request(), exact_ids: true, temperature: 1 });
+  assert.equal(sent[0].top_p, 0.95);
+  assert.equal(sent[0].x_natlang_rl_capture, true);
+  assert.equal(sent[0].x_natlang_rl_top_k, 0);
+  assert.equal(sent[1].x_natlang_rl_capture, true);
+  assert.equal(sent[1].x_natlang_rl_top_k, 32);
+  assert.equal(sent[2].x_natlang_rl_capture, true);
+  assert.equal(sent[2].x_natlang_rl_top_k, 64);
 });
 
 test('thinking: false renders a native call without reasoning (enable_thinking), merged into the profile\'s switches', async () => {

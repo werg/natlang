@@ -73,9 +73,9 @@ test('read_code documents the injected decide helper instead of asking for progr
   const docs = JSON.parse(inspected.results[0]);
   assert.equal(docs, BUILT_IN_DOCS.decide);
   assert.match(docs, /decide\(fn, \.\.\.args\)/);
-  assert.match(docs, /first argument must be a callable function in scope/);
+  assert.match(docs, /first argument must be the actual finite natural-language function in scope/);
   assert.match(docs, /const verdict: Neuralese<\(statement: string\) => Promise</);
-  assert.match(docs, /one probability-1 answer with scored=false/);
+  assert.match(docs, /decision-model-required/);
   assert.match(READ_CODE_DESCRIPTION, /eval built-ins \(nl, iterateOn, transcript, decide\)/);
 });
 
@@ -283,6 +283,45 @@ test('read_code names the executing call, scope values and source file names for
     'root/helper.nl': '---\nargs: { x: string }\nreturns: string\n---\nEcho x.\n' }, 'root.nl');
   const shown = await runtime.run(() => fn());
   assert.match(shown, /Echo x\./);
+});
+
+test('read_code enforces extension parity against item kind and includes kind and direct callable children headers', async () => {
+  const { session: open, nl, ts } = await import('./support/natlang.mjs');
+  const { session } = open({
+    type: '() => string',
+    instructions: 'Coordinate.',
+    codebase: {
+      serve: nl('serve', { returns: 'string', instructions: 'Serve the request.' }, {
+        apply_action: ts('apply_action', 'export default function apply_action(): string { return "ok"; }'),
+        choose_action: nl('choose_action', { returns: 'string', instructions: 'Choose.' }),
+      }),
+      helper: ts('helper', 'export default function helper(): number { return 42; }'),
+    },
+  });
+
+  // Mismatched extensions return crisp recovery errors naming the true kind and bare name.
+  const badNlAsTs = session.apply('read_code', { name: 'serve.ts' });
+  assert.equal(badNlAsTs.kind, 'rejected');
+  assert.match(badNlAsTs.text, /serve is a natural-language function \(serve\.nl\), not a TypeScript module; call read_code\("serve"\)\./);
+
+  const badTsAsNl = session.apply('read_code', { name: 'helper.nl' });
+  assert.equal(badTsAsNl.kind, 'rejected');
+  assert.match(badTsAsNl.text, /helper is a TypeScript module \(helper\.ts\), not a natural-language function; call read_code\("helper"\)\./);
+
+  // Matching extensions and bare names succeed and include kind + direct callable folder items on every read.
+  const firstServe = session.apply('read_code', { name: 'serve.nl' });
+  assert.equal(firstServe.kind, 'ok');
+  assert.match(firstServe.text, /^\/\/ serve \(natural-language function, serve\.nl\)\n\/\/ Direct callable folder items: apply_action \(TypeScript\), choose_action \(natural language\)\nNatural-language function source:/);
+
+  const repeatServe = session.apply('read_code', { name: 'serve' });
+  assert.equal(repeatServe.kind, 'ok');
+  assert.match(repeatServe.text, /^\/\/ serve \(natural-language function, serve\.nl\)\n\/\/ Direct callable folder items: apply_action \(TypeScript\), choose_action \(natural language\)\n/);
+  assert.doesNotMatch(repeatServe.text, /Natural-language function source:/);
+
+  const readHelper = session.apply('read_code', { name: 'helper.ts' });
+  assert.equal(readHelper.kind, 'ok');
+  assert.match(readHelper.text, /^\/\/ helper \(TypeScript module, helper\.ts\)\nexport default function helper/);
+  assert.doesNotMatch(readHelper.text, /Direct callable folder items:/);
 });
 
 test('calling the executing call by name says it is the call being executed', async () => {

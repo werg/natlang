@@ -165,11 +165,11 @@ export const DIFF_CODE_DESCRIPTION = 'Show the changes made to functions of the 
  * declared result. Before 2026-11-23 (NATLANG_PROMPT_REVISION=2026-11-22) the file and code-editing tools sat between
  * eval and compact_history, so calls of different shapes parted right after read_page or read_code.
  */
-export const STABLE_TOOLS = ['eval', 'read_page', 'compact_history'] as const;
+export const STABLE_TOOLS = ['eval', 'compact_history'] as const;
 const TOOL_RANK = (name: string): number => {
   const stable = (STABLE_TOOLS as readonly string[]).indexOf(name);
   return stable >= 0 ? stable : name === 'escalate' ? 10 : name === 'read_code' ? 11 :
-    name === 'edit_code' || name === 'diff_code' ? 11.5 : name === 'return_result' ? 13 : 12;
+    name === 'edit_code' || name === 'diff_code' ? 11.5 : name === 'read_page' ? 12.5 : name === 'return_result' ? 13 : 12;
 };
 export function orderedTools<T extends { function: { name: string } }>(tools: T[]): T[] {
   if (promptRevision() === '2026-11-22') return tools;
@@ -1704,12 +1704,14 @@ export class NativeToolAgent {
           required: ['status', 'reason'],
           additionalProperties: false },
       ] });
+    const hasPagedOutput = (session.pages?.size ?? 0) > 0;
     const tools = [
       tool('eval', 'Run TypeScript in this call\'s persistent scope. Declarations persist. A final expression inspects data. A typed top-level return stages the result; finish:true completes the whole call immediately with the fresh typed value of this action\'s final expression or explicit return. Include every required predicate in that value; a later final action cannot revise it.',
         { code: { type: 'string' }, finish: { type: 'boolean', description: 'Finish this function using the fresh typed final expression or explicit return computed in this eval. Omit finish or set false for inspection or staging; true needs a fresh typed final result and cannot reuse an older staged value.' }, timeout_ms: { type: 'integer', minimum: 1,
           description: 'Optional wall-clock deadline, including all time waiting for natural-language children. Omit timeout_ms for nl calls or iterateOn work unless the task requires a deadline; do not guess a duration from the amount of code.' } }, ['code']),
-      tool('read_page', 'Read one page of output that a tool result cut off, by the ID and page number that result names.',
-        { id: { type: 'string' }, page: { type: 'integer', minimum: 1 } }, ['id', 'page']),
+      ...(hasPagedOutput || promptRevision() === '2026-11-22'
+        ? [tool('read_page', 'Read one page of output that a tool result cut off, by the ID and page number that result names.',
+          { id: { type: 'string' }, page: { type: 'integer', minimum: 1 } }, ['id', 'page'])] : []),
       tool('compact_history', 'Shorten this conversation. Older tool outputs and eval code are replaced by references; the full ' +
         'history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note ' +
         'replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and ' +
@@ -3201,6 +3203,11 @@ export class NativeToolAgent {
     // A model that repeats the same action and gets the same failure back is stuck (greedy decoding reproduces it for
     // ever): the fourth identical failure in a row ends the call instead of running silently without end.
     let repeatedFailure = '', repeatedFailures = 0;
+    const failureSignature = (callList: readonly [string, Record<string, unknown>][], failureText: string): string => {
+      if (failureText.includes('No tool output was cut off') && callList.some(([name]) => name === 'read_page'))
+        return `read_page:no-cutoff\n${failureText}`;
+      return `${JSON.stringify(callList)}\n${failureText}`;
+    };
     const stuck = (signature: string): string | undefined => {
       repeatedFailures = signature === repeatedFailure ? repeatedFailures + 1 : 0; repeatedFailure = signature;
       if (repeatedFailures < 3) return;
@@ -3691,7 +3698,7 @@ export class NativeToolAgent {
         if (action.kind === 'budget') return budgetStop(action.text);
         if (failure?.startsWith('escalation unavailable:') || failure?.startsWith('graph model ')) return failure;
         if (failure) {
-          const repeated = stuck(`${JSON.stringify(calls)}\n${failure}`);
+          const repeated = stuck(failureSignature(calls, failure));
           if (repeated) { const stuckFailure = handoffStuck(repeated); if (stuckFailure) return stuckFailure; continue; }
           if (++failureRepairs > (this.options.maxFailureRepairs ?? Infinity)) return failure;
         }
@@ -3807,7 +3814,7 @@ export class NativeToolAgent {
         continue;
       }
       if (session.failureSerial > previousFailureSerial) {
-        const repeated = stuck(`${JSON.stringify(calls)}\n${session.failureDebug?.message ?? results.at(-1)?.text ?? ''}`);
+        const repeated = stuck(failureSignature(calls, session.failureDebug?.message ?? results.at(-1)?.text ?? ''));
         if (repeated) { const failure = handoffStuck(repeated); if (failure) return failure; continue; }
         if (++failureRepairs > (repairLimit ?? Infinity))
           return `eval repair limit reached: ${session.failureDebug?.message ?? 'failure'}`;
@@ -3815,11 +3822,11 @@ export class NativeToolAgent {
       }
       if (!session.failureDebug && results.some((result, index) => calls[index]?.[0] === 'eval' && result.kind === 'ok'))
         failureRepairs = 0;
-      if (!results.some(result => ['rejected', 'refused'].includes(result.kind))) repeatedFailure = '';
-      // A rejected tool call is reported back to the model like a failed eval, within the same repair budget.
-      const failed = results.find(result => ['rejected', 'refused'].includes(result.kind));
+      if (!results.some(result => ['error', 'rejected', 'refused'].includes(result.kind))) { repeatedFailure = ''; repeatedFailures = 0; }
+      // A rejected or errored tool call is reported back to the model like a failed eval, within the same repair budget.
+      const failed = results.find(result => ['error', 'rejected', 'refused'].includes(result.kind));
       if (failed) {
-        const repeated = stuck(`${JSON.stringify(calls)}\n${failed.text}`);
+        const repeated = stuck(failureSignature(calls, failed.text));
         if (repeated) { const failure = handoffStuck(repeated); if (failure) return failure; continue; }
         if (++failureRepairs > (repairLimit ?? Infinity)) return `repair limit reached: ${failed.text}`;
         continue;

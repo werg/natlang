@@ -57,9 +57,10 @@ test('read_code documents the built-ins of eval, which cannot be edited', async 
 });
 
 test('read_code says when a name is one of the tools, not a function of the program', async () => {
-  const { results } = await script([['read_code', { name: 'read_page' }]]);
-  assert.match(results[0], /^Native tool definition \(not program function source\): read_page/);
+  const { results } = await script([['read_code', { name: 'compact_history' }], ['read_code', { name: 'read_page' }]]);
+  assert.match(results[0], /^Native tool definition \(not program function source\): compact_history/);
   assert.match(results[0], /Invoke this as a separate tool action; it is not callable from eval\./);
+  assert.match(results[1], /read_page is a native tool name but is not offered in this call/);
 });
 
 test('a result sent under another argument name is told to use value', async () => {
@@ -197,4 +198,32 @@ test('read_code is omitted when codebase, types and skills are empty; offered wh
   } finally {
     withFolder.lam.projectTransaction.abort();
   }
+});
+
+test('read_page is gated until output is cut off and varying fake IDs still trip repeated_failed_action', async () => {
+  const { NativeToolAgent } = await import('../dist/native/agent.js');
+  const { session: open } = await import('./support/natlang.mjs');
+  const agent = new NativeToolAgent(() => ({ calls: [] }));
+  const { session } = open({ type: '() => string', instructions: 'Answer.' });
+
+  assert.equal(agent.tools(session).some(t => t.function.name === 'read_page'), false, 'read_page omitted before any cutoff');
+  session.pages.add('x'.repeat(5000), 1000);
+  const toolsAfterCut = agent.tools(session).map(t => t.function.name);
+  assert.ok(toolsAfterCut.includes('read_page'), 'read_page offered once an output is cut off');
+  assert.equal(toolsAfterCut.at(-2), 'read_page', 'read_page sits directly before return_result for prefix cache stability');
+  assert.equal(toolsAfterCut.at(-1), 'return_result');
+
+  // Repeating read_page with varying fake IDs when no output was cut off must trip stuck() after 4 attempts.
+  let turn = 0;
+  const fakeIds = ['missing_a', 'missing_b', 'missing_c', 'missing_d', 'missing_e'];
+  const runtime = createNatlangRuntime({
+    model: async () => ({ calls: [['read_page', { id: fakeIds[turn++] ?? 'extra', page: 1 }]] }),
+  });
+  const fn = loadVirtualNatlang({ 'answer.nl': '---\nargs: {}\nreturns: string\n---\nAnswer.\n' }, 'answer.nl');
+  await assert.rejects(() => runtime.run(() => fn()), error => {
+    assert.match(String(error.message), /repeated_failed_action/);
+    assert.match(String(error.message), /No tool output was cut off/);
+    assert.equal(turn, 4, 'stopped on the fourth consecutive no-cutoff read_page despite varying IDs');
+    return true;
+  });
 });

@@ -497,3 +497,57 @@ test('scope compiler rejects top-level labeled string literals while preserving 
   assert.equal(trailingObj.ok, true, JSON.stringify(trailingObj.diagnostics));
   assert.deepEqual((await load(trailingObj)({}, {}, {})).result, { code: 'repo.files()' });
 });
+
+test('redefining an in-scope function binding teaches removal instead of renaming', () => {
+  const message = (code, helperBindings) => compileScopeSnippet(code, { helperBindings }).diagnostics
+    .filter(item => item.code === 'invalid-binding').map(item => item.message).join('\n');
+  for (const [code, name] of [
+    ['function conflicts(s: unknown) { return []; }', 'conflicts'],
+    ['const conflicts = (s: unknown) => [];', 'conflicts'],
+    ['const resolve = function(x: unknown) { return resolve(x); };', 'resolve'],
+    ['const resolve = ((x: unknown) => x) as any;', 'resolve'],
+    ['const conflicts = () => [];', 'conflicts'],
+    ['const conflicts = otherFn;', 'conflicts'],
+  ]) {
+    assert.equal(
+      message(code, [name]),
+      `${name} is already a function in this scope. Do not redefine or rename ${name}; remove your definition and call the in-scope ${name}(...) directly.`,
+      code,
+    );
+  }
+  // Storing the call's result under the same name still recommends renaming the result variable.
+  assert.equal(
+    message('const plan = await plan(1);', ['plan']),
+    'plan is already a function in this scope; call plan(...) directly and keep its result in a variable with another name, such as planResult.',
+  );
+});
+
+test('compileEval and compileScopeSnippet convert TypeScript internal Debug Failure errors into typescript-syntax', async () => {
+  const { compileEval, isTypeScriptInternalError } = await import('../dist/native/eval-compile.js');
+  assert.equal(isTypeScriptInternalError(new Error('Debug Failure. False expression: synthetic')), true);
+  assert.equal(isTypeScriptInternalError(new Error('ordinary runtime error')), false);
+
+  assert.throws(
+    () => compileEval('import x from "pkg";\nx', {
+      body: false,
+      imports: () => { throw new Error('Debug Failure. False expression: synthetic internal assertion'); },
+    }),
+    error => error instanceof SyntaxError && error.code === 'typescript-syntax' && !/Debug Failure/.test(error.message),
+  );
+  // Non-internal errors (such as package import rejections) still propagate intact.
+  assert.throws(
+    () => compileEval('import x from "pkg";\nx', {
+      body: false,
+      imports: () => { throw new Error('package "pkg" is not allowed'); },
+    }),
+    /package "pkg" is not allowed/,
+  );
+
+  const scoped = compileScopeSnippet('const x = nl<number>`one`();', {
+    analyze: () => { throw new Error('Debug Failure. False expression: synthetic internal assertion'); },
+  });
+  assert.equal(scoped.ok, false);
+  assert.equal(scoped.diagnostics.length, 1);
+  assert.equal(scoped.diagnostics[0].code, 'typescript-syntax');
+  assert.doesNotMatch(scoped.diagnostics[0].message, /Debug Failure/);
+});

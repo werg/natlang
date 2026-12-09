@@ -4,7 +4,7 @@ import type { InlineLambdaPlan, InlineRebindSite, NatlangDiagnostic } from './in
 import type { GenericInstantiation, NeuraleseLiteral, NeuraleseReadout } from './neuralese.js';
 import { authoredCallables, finiteCounterComparison, loopLabel, checkConstrainedSource, guardArguments, makesCalls } from './policy.js';
 import { TOOL_MARKUP } from '../native/tool-markup.js';
-import { parenthesizeTrailingObjectLiteral } from '../native/eval-compile.js';
+import { isTypeScriptInternalError, parenthesizeTrailingObjectLiteral, TYPESCRIPT_INTERNAL_SYNTAX_MESSAGE } from '../native/eval-compile.js';
 import { STD_SPECIFIERS } from './intrinsics.js';
 
 /** Stable front-end contract for model-authored scope eval snippets. */
@@ -613,7 +613,18 @@ function foreignCodeHint(source: string): ScopeCompileDiagnostic | undefined {
 }
 
 export function compileScopeSnippet(source: string, options: ScopeCompileOptions = {}): ScopeCompileResult {
-  const result = compileScopeSnippetUnhinted(source, options);
+  let result: ScopeCompileResult;
+  try {
+    result = compileScopeSnippetUnhinted(source, options);
+  } catch (error) {
+    if (isTypeScriptInternalError(error)) {
+      return { version: SCOPE_COMPILE_VERSION, ok: false, entrypoint: ENTRYPOINT, bindings: [],
+        producesResult: false,
+        diagnostics: [{ code: 'typescript-syntax', message: TYPESCRIPT_INTERNAL_SYNTAX_MESSAGE, start: 0, end: 0, line: 1, column: 1 }],
+        repairs: [] };
+    }
+    throw error;
+  }
   if (!result.ok && typeof source === 'string') {
     const parsed = ts.createSourceFile('eval-source.ts', source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
     if (((parsed as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? []).length) {
@@ -787,6 +798,7 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
   const bindings: ScopeBinding[] = [];
   // Names bound by a lowered `import` (`const { name } = await import(...)`), for the invalid-binding message.
   const importedNames = new Set<string>();
+  const functionBindings = new Set<string>();
   const helperCandidates: { statement: ts.Statement; helper: NonNullable<ReturnType<typeof helperFunction>> }[] = [];
   for (const statement of fn.body.statements) {
     if (statement.getStart(file) < userStart) continue;
@@ -832,6 +844,9 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
           bindingInitializerProjections(declaration.name, initializerText).get(name.text) : undefined;
         let initial = declaration.initializer;
         while (initial && (ts.isAwaitExpression(initial) || ts.isParenthesizedExpression(initial) || ts.isPropertyAccessExpression(initial))) initial = initial.expression;
+        let fnInit = initial;
+        while (fnInit && (ts.isParenthesizedExpression(fnInit) || ts.isAsExpression(fnInit) || ts.isSatisfiesExpression(fnInit))) fnInit = fnInit.expression;
+        if (fnInit && (ts.isArrowFunction(fnInit) || ts.isFunctionExpression(fnInit))) functionBindings.add(name.text);
         const transient = !!(initial && ((ts.isArrowFunction(initial) || ts.isFunctionExpression(initial)) ||
           (ts.isCallExpression(initial) &&
           ((options.allowModules && initial.expression.kind === ts.SyntaxKind.ImportKeyword) ||
@@ -1066,9 +1081,12 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
       const imported = importedNames.has(name);
       // A replacement definition (a stub object or function that does not use the name) rather than a result of it.
       const replacement = !imported && !!binding.initializer && !new RegExp(`(?<![\\w$.])${name}(?![\\w$])`).test(binding.initializer);
+      const definesFunction = binding.kind === 'function' || functionBindings.has(name);
       const message = imported ? `${name} is already in this eval's scope; use it directly instead of importing it.` :
         options.inputBindings?.includes(name) ?
         `${name} is this call's input and already holds the caller's value; use it directly instead of declaring it again.` :
+        helperNames.includes(name) && (definesFunction || replacement) ?
+          `${name} is already a function in this scope. Do not redefine or rename ${name}; remove your definition and call the in-scope ${name}(...) directly.` :
         helperNames.includes(name) ?
           `${name} is already a function in this scope; call ${name}(...) directly and keep its result in a variable with another name, such as ${name}Result.` :
         // Measured 2026-10-13 (LFM2.5-2.6B, 120 replays each; plans/MODEL_FACING_CHANGES.md): the declaration rewritten

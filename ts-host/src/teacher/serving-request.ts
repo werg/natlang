@@ -115,8 +115,10 @@ export function declaredResult(opening: string): { returns: Type; env: TypeEnv }
 }
 
 /** The tool list this runtime offers a call of `surface` with declared result `result` (NativeToolAgent.tools). */
-export function servingTools(surface: CallSurface, result?: { returns: Type; env: TypeEnv }): Record<string, unknown>[] {
-  const session = { rememberOfferedTools() {}, codeReadable: () => surface.ownCode, codeEditable: () => surface.ownCode, runtime: { frame: { adHocDepth: surface.depthLimited ? 1e9 : 0 } },
+export function servingTools(surface: CallSurface, result?: { returns: Type; env: TypeEnv }, paged = false): Record<string, unknown>[] {
+  const session = { rememberOfferedTools() {}, codeReadable: () => surface.ownCode, codeEditable: () => surface.ownCode,
+    pages: { size: paged ? 1 : 0 },
+    runtime: { frame: { adHocDepth: surface.depthLimited ? 1e9 : 0 } },
     env: result?.env ?? new TypeEnv(),
     lam: { type: result ? { kind: 'lambda', params: { kind: 'object', fields: [] }, returns: result.returns } : { kind: 'opaque' },
       codebase: surface.ownCode ? { f: {} } : {},
@@ -152,14 +154,17 @@ export function servingRequest(recorded: { messages: Message[]; tools?: unknown[
   // A recording of this layout (its call notes already in the opening) is what the runtime sends; it is not rebuilt.
   if (findPieces(messages[opening]!.content as string, options.bank)
     .some(([, , piece]) => piece.scope === 'generic' && composedPiece(piece.logical))) return unchanged('notes already in the call opening');
+  const usedTools = calledTools([...messages, ...(target ? [target] : [])]);
+  const paged = usedTools.has('read_page') || messages.some(message =>
+    message.role === 'tool' && typeof message.content === 'string' && message.content.includes('read_page('));
   let offered: Record<string, unknown>[], returnSchema = 'derived';
-  try { offered = servingTools(surface, declaredResult(messages[opening]!.content as string)); } catch (error) {
+  try { offered = servingTools(surface, declaredResult(messages[opening]!.content as string), paged); } catch (error) {
     // Not derivable from the opening: the recording's own value schema of return_result, if it has one.
     const recordedValue = (tools as Message[]).map(tool => (tool?.function ?? tool) as Message)
       .find(fn => fn?.name === 'return_result')?.parameters as Message | undefined;
     const value = (recordedValue?.properties as Message | undefined)?.value as Message | undefined;
     if (!value || typeof value !== 'object') return unchanged('return type not derivable', { detail: String((error as Error).message).slice(0, 200) });
-    offered = servingTools(surface);
+    offered = servingTools(surface, undefined, paged);
     const last = offered.at(-1)!.function as { parameters: { properties: Record<string, Message>;
       anyOf?: { properties?: Record<string, Message> }[] } };
     const { description: _description, ...typed } = value;
@@ -170,7 +175,7 @@ export function servingRequest(recorded: { messages: Message[]; tools?: unknown[
     returnSchema = 'recorded';
   }
   const names = new Set(offered.map(tool => ((tool.function ?? tool) as Message).name));
-  const missing = [...calledTools([...messages, ...(target ? [target] : [])])].filter(name => !names.has(name)).sort();
+  const missing = [...usedTools].filter(name => !names.has(name)).sort();
   if (missing.length) return unchanged('calls tools the surface lacks', { tools: missing });
   let guidance = '', cursor = 0;
   const removed: string[] = [], legacy = new Set<string>();

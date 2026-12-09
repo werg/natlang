@@ -117,8 +117,7 @@ test('a reply without a tool call is not an answer: the model is told to use ret
 test('edit_code and diff_code are offered only to a call that can change code', async () => {
   const { requests } = await run(() => answer('ok'), { maxTurns: 2 });
   const names = requests[0].tools.map(tool => tool.function.name);
-  assert.ok(names.includes('read_code'));
-  assert.ok(!names.includes('edit_code') && !names.includes('diff_code'));
+  assert.ok(!names.includes('read_code') && !names.includes('edit_code') && !names.includes('diff_code'));
 });
 
 test('a truncated tool call preserves reasoning but cannot prefill lost structured arguments', async () => {

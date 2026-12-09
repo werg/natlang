@@ -123,18 +123,36 @@ export function parenthesizeTrailingObjectLiteral(source: string): string {
   return `${source.slice(0, rawStart)}${sep}(${blockText})${source.slice(rawEnd)}`;
 }
 
+/** Whether an error is an internal TypeScript compiler assertion (such as `Debug Failure. ...`). */
+export function isTypeScriptInternalError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const text = `${error.message}\n${error.stack ?? ''}`;
+  return /\bDebug Failure\b/.test(error.message) ||
+    (error.name === 'Error' && /\bDebug\.fail\b|\bDebug\.assert/.test(text));
+}
+
+export const TYPESCRIPT_INTERNAL_SYNTAX_MESSAGE =
+  'Invalid TypeScript syntax in eval snippet; simplify or fix the syntax and try again.';
+
 /** The JavaScript for `code`. A body is a function declaration; call `evalRealmBody` for what a realm runs. */
 export function compileEval(code: string, options: EvalCompileOptions): string {
-  let source = options.body ? `${options.asyncBody ? 'async ' : ''}function ${BODY_FUNCTION}() {\n${code}\n}` :
-    parenthesizeTrailingObjectLiteral(code);
-  // Reparse lowered imports before TS binding; otherwise TS rewrites uses to removed import aliases.
-  if (options.imports) source = lowerStaticImports(source, options.imports);
-  if (options.memoryChecks) source = instrumentMemoryChecks(source);
-  const result = ts.transpileModule(source, {
-    fileName: 'natlang-eval.ts', reportDiagnostics: true,
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None, isolatedModules: true, removeComments: false },
-    transformers: { before: [...(options.imports ? [lowerImportCalls] : []), ...(options.restoreAfterAwait ? [restoreAfterAwait] : [])] },
-  });
+  let result: ts.TranspileOutput;
+  try {
+    let source = options.body ? `${options.asyncBody ? 'async ' : ''}function ${BODY_FUNCTION}() {\n${code}\n}` :
+      parenthesizeTrailingObjectLiteral(code);
+    // Reparse lowered imports before TS binding; otherwise TS rewrites uses to removed import aliases.
+    if (options.imports) source = lowerStaticImports(source, options.imports);
+    if (options.memoryChecks) source = instrumentMemoryChecks(source);
+    result = ts.transpileModule(source, {
+      fileName: 'natlang-eval.ts', reportDiagnostics: true,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None, isolatedModules: true, removeComments: false },
+      transformers: { before: [...(options.imports ? [lowerImportCalls] : []), ...(options.restoreAfterAwait ? [restoreAfterAwait] : [])] },
+    });
+  } catch (error) {
+    if (isTypeScriptInternalError(error))
+      throw Object.assign(new SyntaxError(`typescript-syntax: ${TYPESCRIPT_INTERNAL_SYNTAX_MESSAGE}`), { code: 'typescript-syntax' });
+    throw error;
+  }
   const errors = (result.diagnostics ?? []).filter(d => d.category === ts.DiagnosticCategory.Error);
   if (errors.length) throw new SyntaxError('TypeScript: ' + errors.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')).join('; '));
   return result.outputText;

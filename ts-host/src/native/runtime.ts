@@ -2723,9 +2723,32 @@ export class NativeSession {
           `${requested} is declared by the ${owner} service:\n${declaration}`;
         return { kind: 'ok', text, value: declaration };
       }
-      // A source file name (`resolve.js`, `ticket_kind.nl`) names the function it defines: show that function.
-      const stem = /^(?:\.\/)?(.+?)(?:\.(?:nl|ts|js|mjs|mts))?$/.exec(requested)?.[1];
-      if (stem && stem !== requested && findCodebaseItem(this.lam.codebase, stem)) return this.functionTool(name, { ...args, name: stem });
+      // A source file name (`resolve.js`, `ticket_kind.nl`) names the function it defines when its extension matches
+      // that item's kind; a mismatched extension (e.g. `serve.ts` for `serve.nl`) teaches the true kind and name.
+      const extMatch = /^(?:\.\/)?(.+?)(?:\.(nl|ts|js|mjs|mts))?$/.exec(requested);
+      const stem = extMatch?.[1];
+      const ext = extMatch?.[2];
+      const stemItem = stem && stem !== requested ? findCodebaseItem(this.lam.codebase, stem) : undefined;
+      if (stemItem) {
+        const stemView = this.runtime.frame?.task.programView;
+        const stemRecord = stemView ? stemView.record(stemItem.record) : stemItem.record;
+        if (ext) {
+          const canonical = stemItem.path.join('.');
+          const fileStem = stemItem.path.join('/');
+          const actionHint = name === 'read_code' ? `call read_code(${JSON.stringify(canonical)})` : `call ${name} with name ${JSON.stringify(canonical)}`;
+          const isTsExt = ext === 'ts' || ext === 'js' || ext === 'mjs' || ext === 'mts';
+          if (stemRecord.kind === 'natlang' && isTsExt)
+            throw new Reject([{ path: requested, code: 'no-such-function',
+              text: `${canonical} is a natural-language function (${fileStem}.nl), not a TypeScript module; ${actionHint}.` }]);
+          if (stemRecord.kind === 'module' && ext === 'nl')
+            throw new Reject([{ path: requested, code: 'no-such-function',
+              text: `${canonical} is a TypeScript module (${fileStem}.ts), not a natural-language function; ${actionHint}.` }]);
+          if (stemRecord.kind === 'namespace')
+            throw new Reject([{ path: requested, code: 'no-such-function',
+              text: `${canonical} is a callable namespace folder, not a ${ext === 'nl' ? 'natural-language function' : 'TypeScript module'}; ${actionHint}.` }]);
+        }
+        return this.functionTool(name, { ...args, name: stem });
+      }
       // File paths passed to read_code when repo or folder is in scope get a direct eval recovery.
       const inScope = (this.lam.type.kind === 'lambda' ? this.lam.type.params.fields.map(field => field.name) : [])
         .concat(Object.keys(this.lam.captures ?? {}), Object.keys(this.lam.let));
@@ -2772,12 +2795,29 @@ export class NativeSession {
     if (record.kind === 'namespace')
       throw new Reject([{ path: requested, code: 'no-such-function', expected: `an item inside ${requested}: ${Object.keys(record.codebase).join(', ')}` }]);
     if (name === 'read_code') {
+      const displayName = found.path.join('.');
+      const kindLabel = record.kind === 'natlang' ? 'natural-language function' : 'TypeScript module';
+      const displaySource = record.source
+        ? (/^(?:\/|[A-Za-z]:[\\/])/.test(record.source) ? record.source.split(/[\\/]/).at(-1) : record.source)
+        : undefined;
+      const sourceNote = displaySource && displaySource !== displayName ? `, ${displaySource}` : '';
+      const headerLines = [`// ${displayName} (${kindLabel}${sourceNote})`];
+      const children = Object.entries(record.codebase);
+      if (children.length > 0) {
+        const listed = children.map(([childName, childRecord]) => {
+          const resolvedChild = view ? view.record(childRecord) : childRecord;
+          const childKind = resolvedChild.kind === 'natlang' ? 'natural language' :
+            resolvedChild.kind === 'module' ? 'TypeScript' : 'namespace';
+          return `${childName} (${childKind})`;
+        }).join(', ');
+        headerLines.push(`// Direct callable folder items: ${listed}`);
+      }
       let explanation = '';
       if (record.kind === 'natlang' && !this.explainedNaturalFunctions.has(record.id)) {
         this.explainedNaturalFunctions.add(record.id);
         explanation = 'Natural-language function source: its frontmatter declares parameter and return types; the body contains instructions executed line by line.\n\n';
       }
-      return { kind: 'ok', text: explanation + record.text, value: record.text };
+      return { kind: 'ok', text: `${headerLines.join('\n')}\n${explanation}${record.text}`, value: record.text };
     }
     if (this.codeEditsDenied())
       throw new Reject([{ path: requested, code: 'bad-action', expected: 'code edits are denied by this evaluation policy' }]);

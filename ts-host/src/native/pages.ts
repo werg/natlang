@@ -39,6 +39,9 @@ export class PageStore {
 
   has(id: string): boolean { return this.pages.has(id); }
 
+  /** Number of cut-off outputs currently stored in this call. */
+  get size(): number { return this.pages.size; }
+
   /** One-sentence summary of stored cut-off output IDs and their page counts (bounded for long calls). */
   availableSummary(maxItems = 16): string {
     if (this.pages.size === 0) return 'No cut-off outputs are stored in this call.';
