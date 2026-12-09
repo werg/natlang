@@ -678,7 +678,8 @@ class Collector:
         self.by_id = {row['id']: row for row in tasks}
         self.priority_tasks = list(priority_tasks) if priority_tasks else []
         for row in self.priority_tasks:
-            self.by_id.setdefault(row['id'], row)
+            rid = row['id']
+            self.by_id[rid] = _merge_priority_task_row(self.by_id[rid], row) if rid in self.by_id else row
         self.priority_ids = {row['id'] for row in self.priority_tasks}
         self.priority_pool_share = resolve_priority_pool_share(args, has_priority=bool(self.priority_tasks))
         self.priority_cursor = int(priority_cursor)
@@ -727,6 +728,11 @@ class Collector:
         )
         if self.soft_instruction_share > 0.0:
             self.env['NATLANG_SOFT_INSTRUCTION_SHARE'] = str(self.soft_instruction_share)
+        self.rl_decision_temperature = check_rl_decision_temperature(
+            getattr(args, 'rl_decision_temperature', None)
+        )
+        if self.rl_decision_temperature is not None:
+            self.env['NATLANG_RL_UNREASONED_DECISION_TEMPERATURE'] = str(self.rl_decision_temperature)
         from lower_rollout_turns import NativeStates
         self.states = NativeStates(args.actor_store or work / 'actor')   # imported Neuralese state of consumer calls
         self.custody, self.trajectories = None, None
@@ -973,12 +979,16 @@ class Collector:
         max_baseline = check_memetic_max_baseline(
             getattr(self.args, 'memetic_max_baseline', MEMETIC_MAX_BASELINE_DEFAULT)
         )
+        min_baseline = check_memetic_min_baseline(
+            getattr(self.args, 'memetic_min_baseline', MEMETIC_MIN_BASELINE_DEFAULT),
+            max_baseline=max_baseline,
+        )
         max_nested_workers = check_memetic_max_nested_workers(
             getattr(self.args, 'memetic_max_nested_workers', MEMETIC_MAX_NESTED_WORKERS_DEFAULT)
         )
         spec.update(out=str(directory / 'memetic'), endpoint=self.args.actor, runtime=str(self.runtime),
                     sampling_config=str(self.work / 'sampling-config.json'),
-                    max_baseline=max_baseline)
+                    max_baseline=max_baseline, min_baseline=min_baseline)
         if spec.get('budget') and spec.get('eval'):
             # the supervisor's clock: the queue entry's (task_rollouts.build_queue: the larger of the run's and the row's)
             seconds = max(int(getattr(self.args, 'case_seconds', 0) or 0), int(world.get('case_seconds') or 0))
@@ -1368,12 +1378,13 @@ class Collector:
               flush=True)
 
     def _prepare_memetic(self, group, info):
-        """A staged memetic group's preparation stage (``memetic_workspace prepare``) on this slot: its supervisors
-        start, ahead of other groups, as soon as ``prepared.json`` admits the group; a group that is not admitted (every
-        support sample passed, or none reached a verdict) or whose preparation failed is dropped without starting them.
-        The stage keeps the slot while it measures the anchor's query baselines beside the supervisors."""
+        """A staged memetic group's preparation stage (``memetic_workspace prepare``) on this slot: waits for both
+        ``prepared.json`` and query ``baselines.json`` before releasing supervisors so saturated or below-floor query
+        baselines (``without``) are dropped before any supervisor starts; a group rejected on ``prepared.json`` alone
+        drops immediately."""
         directory = info['dir']
         prepared = directory / 'memetic' / 'prepared.json'
+        baselines_path = directory / 'memetic' / 'baselines.json'
         prepared.parent.mkdir(parents=True, exist_ok=True)
         command = [sys.executable, '-m', 'natlang_neuralese.rl.memetic_workspace', 'prepare',
                    str(directory / 'memetic-spec.json')]
@@ -1387,7 +1398,11 @@ class Collector:
                 while True:
                     done = process.poll() is not None
                     if not released and prepared.exists():
-                        released = self._memetic_prepared(group, info, prepared)
+                        released = self._memetic_prepared(
+                            group, info, prepared,
+                            baselines_path=baselines_path,
+                            require_baselines=not done,
+                        )
                     if done:
                         break
                     if self.stop.wait(2):
@@ -1401,9 +1416,13 @@ class Collector:
         if not released and not info.get('abandoned') and group in self.groups:
             self._drop_memetic(group, 'preparation failed', returncode=process.returncode)
 
-    def _memetic_prepared(self, group, info, path):
-        """Read a written preparation: start the supervisors of an admitted group, drop one that is not (or whose
-        unguided baseline already meets/exceeds ``--memetic-max-baseline``, default 0.90). True once decided."""
+    def _memetic_prepared(self, group, info, path, *, baselines_path=None, require_baselines=False):
+        """Read a written preparation (and sibling ``baselines.json`` when present): drop groups that are not admitted
+        or whose support/query baseline violates ``--memetic-max-baseline`` (``max(support, without) >= max_baseline``)
+        or ``--memetic-min-baseline`` (``max(support, without) < min_baseline`` when ``min_baseline > 0``); otherwise
+        release the held-back supervisors. Returns True once decided (or False while waiting for ``baselines.json``
+        when ``require_baselines=True``)."""
+        path = Path(path)
         try:
             prepared = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -1415,13 +1434,54 @@ class Collector:
         max_baseline = check_memetic_max_baseline(
             getattr(self.args, 'memetic_max_baseline', MEMETIC_MAX_BASELINE_DEFAULT)
         )
-        baseline = prepared.get('without')
-        if baseline is None:
-            baseline = prepared.get('support_success')
-        if baseline is not None and float(baseline) >= max_baseline:
-            self._drop_memetic(group, 'baseline saturated', without=float(baseline),
+        min_baseline = check_memetic_min_baseline(
+            getattr(self.args, 'memetic_min_baseline', MEMETIC_MIN_BASELINE_DEFAULT),
+            max_baseline=max_baseline,
+        )
+        support_raw = prepared.get('support_success')
+        support_success = float(support_raw) if support_raw is not None else None
+        # Check support_success eagerly before waiting on baselines.json: a saturated support baseline drops at once.
+        if support_success is not None and support_success >= max_baseline:
+            self._drop_memetic(group, 'baseline saturated', without=None,
+                               effective_baseline=support_success,
                                max_baseline=max_baseline,
-                               support_success=prepared.get('support_success'),
+                               support_success=support_success,
+                               resolved_fraction=prepared.get('resolved_fraction'))
+            return True
+        query_without = prepared.get('without')
+        if query_without is None:
+            inline_none = (prepared.get('baselines') or {}).get('none')
+            if isinstance(inline_none, dict) and inline_none.get('success') is not None:
+                query_without = inline_none['success']
+        bpath = Path(baselines_path) if baselines_path is not None else path.with_name('baselines.json')
+        if query_without is None:
+            if bpath.exists():
+                try:
+                    bdata = json.loads(bpath.read_text())
+                except (OSError, ValueError):
+                    return False   # still being written
+                none_arm = bdata.get('none') if isinstance(bdata, dict) else None
+                if isinstance(none_arm, dict) and none_arm.get('success') is not None:
+                    query_without = none_arm['success']
+            elif require_baselines:
+                return False   # wait for query baselines.json before releasing supervisors
+        query_without = float(query_without) if query_without is not None else None
+        candidates = [v for v in (support_success, query_without) if v is not None]
+        effective_baseline = max(candidates) if candidates else None
+        if effective_baseline is not None and effective_baseline >= max_baseline:
+            self._drop_memetic(group, 'baseline saturated',
+                               without=query_without if query_without is not None else effective_baseline,
+                               effective_baseline=effective_baseline,
+                               max_baseline=max_baseline,
+                               support_success=support_success,
+                               resolved_fraction=prepared.get('resolved_fraction'))
+            return True
+        if min_baseline > 0.0 and effective_baseline is not None and effective_baseline < min_baseline:
+            self._drop_memetic(group, 'baseline below floor',
+                               without=query_without,
+                               effective_baseline=effective_baseline,
+                               min_baseline=min_baseline,
+                               support_success=support_success,
                                resolved_fraction=prepared.get('resolved_fraction'))
             return True
         with self.lock:
@@ -1430,7 +1490,8 @@ class Collector:
             self.pending.extendleft((group, entry) for entry in reversed(info['held_back']))
             info['held_back'] = []
         print(json.dumps({'event': 'memetic group prepared', 'group': group, 'task_id': info['task_id'],
-                          'support_success': prepared.get('support_success'),
+                          'support_success': support_success,
+                          'without': query_without,
                           'resolved_fraction': prepared.get('resolved_fraction'),
                           'seconds': round(time.time() - info['created'])}), flush=True)
         return True
@@ -3159,13 +3220,58 @@ def sd_add(buffer, episodes, step, args, stats):
         stats['sd_added'] += 1
 
 
+def _sd_episode_tokens(episode):
+    """Estimated active loss tokens of one self-distillation episode."""
+    rows = episode.get('rows')
+    if rows:
+        total = 0
+        for row in rows:
+            sample = row.get('sample')
+            if sample is None:
+                continue
+            w = row.get('weight')
+            if w is None:
+                w = row.get('weights')
+            if w is not None:
+                total += int(np.sum(np.asarray(w, dtype=np.float64) > 0.0))
+            else:
+                total += len(sample)
+        return total
+    return int(episode.get('sampled_tokens') or 0)
+
+
 def sd_take(buffer, step, args, stats):
-    """The episodes replayed at ``step``: those added before it within --sd-window steps, least replayed and newest
-    first, at most --sd-episodes. Older ones leave the buffer."""
+    """The episodes replayed at ``step``: those added before it within --sd-window steps, least replayed first,
+    at most --sd-episodes and (when ``--sd-max-own-tokens > 0``) capping total ``own`` self-distillation tokens
+    per step (shortest-first within each use-count tier so concise successes round-robin cleanly without letting
+    ultra-long episodes swamp the step loss). Older ones leave the buffer."""
     buffer[:] = [item for item in buffer if step - item['version'] <= args.sd_window]
     stats['sd_buffer'] = len(buffer)
-    chosen = sorted((item for item in buffer if item['version'] < step), key=lambda item: (item['uses'], -item['version']))
-    chosen = chosen[:args.sd_episodes]
+    max_own_tokens = check_sd_max_own_tokens(
+        getattr(args, 'sd_max_own_tokens', SD_MAX_OWN_TOKENS_DEFAULT)
+    )
+    eligible = [item for item in buffer if item['version'] < step]
+    if max_own_tokens <= 0:
+        chosen = sorted(eligible, key=lambda item: (item['uses'], -item['version']))[:args.sd_episodes]
+    else:
+        ordered = sorted(
+            eligible,
+            key=lambda item: (item['uses'], _sd_episode_tokens(item['episode']), -item['version']),
+        )
+        chosen = []
+        own_tokens = 0
+        for item in ordered:
+            if len(chosen) >= args.sd_episodes:
+                break
+            episode = item['episode']
+            is_own = episode.get('sd_source', 'own') == 'own'
+            if is_own:
+                ep_tokens = _sd_episode_tokens(episode)
+                if own_tokens + ep_tokens > max_own_tokens:
+                    stats['sd_own_token_cap_skipped'] += 1
+                    continue
+                own_tokens += ep_tokens
+            chosen.append(item)
     for item in chosen:
         item['uses'] += 1
     return [item['episode'] for item in chosen]
@@ -5074,12 +5180,15 @@ RL_THINK_WEIGHT_EXEMPT_ROLES = frozenset({'sd_teacher', 'teacher', RRL_ROLE})
 REPLAY_CORPUS_MIN_UNIT_FLOOR = 64.0
 PRIORITY_POOL_SHARE_DEFAULT = 0.25
 PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT = 2
-PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.92
+PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.85
 PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT = 0.1
 PRIORITY_ADAPTIVE_WINDOW_DEFAULT = 20
 SOFT_INSTRUCTION_SHARE_DEFAULT = 0.0
 MEMETIC_MAX_BASELINE_DEFAULT = 0.90
+MEMETIC_MIN_BASELINE_DEFAULT = 0.0
 MEMETIC_MAX_NESTED_WORKERS_DEFAULT = 12
+SD_MAX_OWN_TOKENS_DEFAULT = 65536
+GRAD_MASS_SHARE_KEYS = ('think', 'post_think', 'decision_reasoning', 'decision')
 
 
 def check_rl_think_weight(value):
@@ -5105,6 +5214,41 @@ def check_memetic_max_baseline(value):
     if not math.isfinite(b) or not (0.0 < b <= 1.0):
         raise ValueError(f'--memetic-max-baseline must be a finite float in (0.0, 1.0], got {value!r}')
     return b
+
+
+def check_memetic_min_baseline(value, max_baseline=None):
+    """Validate ``--memetic-min-baseline`` in ``[0.0, 1.0)`` (default ``0.0``: no floor) and strictly below
+    ``max_baseline`` when provided."""
+    if isinstance(value, bool):
+        raise ValueError(f'--memetic-min-baseline must be a finite float in [0.0, 1.0), got {value!r}')
+    b = float(value)
+    if not math.isfinite(b) or not (0.0 <= b < 1.0):
+        raise ValueError(f'--memetic-min-baseline must be a finite float in [0.0, 1.0), got {value!r}')
+    if max_baseline is not None and b >= float(max_baseline):
+        raise ValueError(f'--memetic-min-baseline ({b}) must be < --memetic-max-baseline ({max_baseline})')
+    return b
+
+
+def check_rl_decision_temperature(value):
+    """Validate ``--rl-decision-temperature``: ``None`` (default, runtime untouched) or a finite float ``> 0``."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f'--rl-decision-temperature must be a finite float > 0 or None, got {value!r}')
+    t = float(value)
+    if not math.isfinite(t) or t <= 0.0:
+        raise ValueError(f'--rl-decision-temperature must be a finite float > 0 or None, got {value!r}')
+    return t
+
+
+def check_sd_max_own_tokens(value):
+    """Validate ``--sd-max-own-tokens`` as a non-negative integer (default ``65536``; ``0`` = unlimited)."""
+    if isinstance(value, bool):
+        raise ValueError(f'--sd-max-own-tokens must be a non-negative integer, got {value!r}')
+    n = int(value)
+    if n < 0:
+        raise ValueError(f'--sd-max-own-tokens must be >= 0, got {value!r}')
+    return n
 
 
 def check_memetic_max_nested_workers(value):
@@ -5312,6 +5456,29 @@ def chain_think_mask(chain, close_id):
     return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
 
 
+def chain_decision_reasoning_mask(chain):
+    """Bool numpy array over all target tokens of ``chain``: True on segments lowered from
+    ``lower_rollout_turns.decision_reasoning_turns`` (``row.get('decision_reasoning')`` or
+    ``chain.get('decision_reasoning')``)."""
+    chain_dr = bool(chain.get('decision_reasoning'))
+    parts = [
+        np.full(int(length), chain_dr or bool(row.get('decision_reasoning')), dtype=bool)
+        for _, length, row in chain['segs']
+    ]
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
+
+
+def format_grad_mass_share(sums, think_close):
+    """Normalized ``grad_mass_share`` breakdown summing to ~1.0 across ``think``, ``post_think``,
+    ``decision_reasoning``, and ``decision`` (post-``</think>`` readout)."""
+    if think_close is None:
+        return None
+    mass_total = sum(float(sums.get('mass_' + k, 0.0)) for k in GRAD_MASS_SHARE_KEYS)
+    if mass_total <= 0.0:
+        return None
+    return {k: round(float(sums.get('mass_' + k, 0.0)) / mass_total, 4) for k in GRAD_MASS_SHARE_KEYS}
+
+
 def _chain_active_think_counts(chain, think_close):
     """Return ``(active_think, active_post_think)`` token counts for one chain (respecting both ``weight`` and
     legacy test ``weights`` masks)."""
@@ -5355,7 +5522,10 @@ def episode_think_renorms(chains, think_close, rl_think_weight, rl_post_think_sh
       - ``rl_think_weight == 1.0`` or ``think_close is None``: returns ``{}`` (all multipliers 1.0).
       - Exempt roles (``sd_teacher``, ``teacher``, ``reasoning_rl``): omitted (factor 1.0).
       - Replay chains with 0 think or 0 post-think active tokens: skipped (factor 1.0).
-      - All-think episode with ``w_think > 0``: every token gets ``1.0`` (total weight preserved).
+      - Decision-reasoning all-think episode (``n_post == 0, n_think > 0``): applies ``w_think`` (instead of
+        falling back to ``1.0``) when ``w_think < 1.0``, so decision reasoning obeys the same think weighting as
+        ordinary episode reasoning while its post-``</think>`` readout trains in ``decisions``.
+      - Non-decision all-think episode with ``w_think > 0``: every token gets ``1.0`` (total weight preserved).
       - All-think episode with ``w_think == 0`` (or zero active tokens): ``0.0`` (no div-by-zero / NaN).
     """
     w_think = check_rl_think_weight(rl_think_weight)
@@ -5364,6 +5534,7 @@ def episode_think_renorms(chains, think_close, rl_think_weight, rl_post_think_sh
         return {}
     counts = {}   # episode -> [active_think, active_post_think]
     ep_role = {}
+    ep_has_dr = {}
     for chain in chains:
         role = chain.get('role') or 'student'
         if role in RL_THINK_WEIGHT_EXEMPT_ROLES:
@@ -5376,6 +5547,8 @@ def episode_think_renorms(chains, think_close, rl_think_weight, rl_post_think_sh
         bucket[0] += c_think
         bucket[1] += c_post
         ep_role[ep] = role
+        if bool(chain_decision_reasoning_mask(chain).any()):
+            ep_has_dr[ep] = True
     renorms = {}
     lo_bound = float(min_mult)
     hi_bound = float(max_mult)
@@ -5389,6 +5562,10 @@ def episode_think_renorms(chains, think_close, rl_think_weight, rl_post_think_sh
             elif n_think <= 0.0 or n_post <= 0.0:
                 if n_post <= 0.0 and w_think == 0.0:
                     renorms[ep] = (0.0, 0.0)
+                elif n_post <= 0.0 and n_think > 0.0 and ep_has_dr.get(ep):
+                    # Decision-reasoning chains intentionally omit post-</think> tokens (those train in `decisions`);
+                    # obey rl_think_weight instead of falling back to 1.0.
+                    renorms[ep] = (w_think, 1.0)
                 else:
                     renorms[ep] = (1.0, 1.0)
             else:
@@ -5398,8 +5575,11 @@ def episode_think_renorms(chains, think_close, rl_think_weight, rl_post_think_sh
                 m_think = (n_tok - m_post * n_post) / n_think
                 renorms[ep] = (m_think, m_post)
         else:
-            eff = w_think * n_think + n_post
-            renorms[ep] = (n_tok / eff) if (n_tok > 0.0 and eff > 0.0) else 0.0
+            if n_post <= 0.0 and n_think > 0.0 and ep_has_dr.get(ep):
+                renorms[ep] = 1.0 if w_think > 0.0 else 0.0
+            else:
+                eff = w_think * n_think + n_post
+                renorms[ep] = (n_tok / eff) if (n_tok > 0.0 and eff > 0.0) else 0.0
     return renorms
 
 
@@ -5453,7 +5633,9 @@ def chain_pg_kl_terms(
         pg_weight = weight if think_mult is None else (weight * think_mult.to(weight.dtype))
         mass = token_scale * abs(advantage) * pg_weight * (1 - policy_logp.detach().exp())
         if sums is not None:
-            sums['mass_think'] += mass[thinking].sum().item()
+            dr_mask = torch.from_numpy(chain_decision_reasoning_mask(chain)).to(logp.device)
+            sums['mass_decision_reasoning'] += mass[dr_mask & thinking].sum().item()
+            sums['mass_think'] += mass[~dr_mask & thinking].sum().item()
             sums['mass_post_think'] += mass[~thinking].sum().item()
     loss_terms = -(pg_weight * advantage * policy_logp)
     kl_pull = None
@@ -5617,33 +5799,83 @@ def task_shapes(rows):
     return shapes(rows)
 
 
+def _merge_priority_task_row(base_row, priority_row):
+    """Merge an updated ``--priority-pool`` row onto a ``--pool`` row with the same task id.
+
+    Preserves priority-pool updates (such as raised ``semantics.episode_model_calls``) rather than letting stale
+    ``--pool`` duplicates clobber them, takes ``max`` of positive ``episode_model_calls`` across both definitions,
+    unions held-exclusion provenance fields (``source_groups``, ``source_ids``), and never upgrades a non-train split
+    to ``train``.
+    """
+    merged = dict(base_row)
+    merged.update(priority_row)
+    base_sem = base_row.get('semantics')
+    prio_sem = priority_row.get('semantics')
+    if isinstance(base_sem, dict) and isinstance(prio_sem, dict):
+        sem = {**base_sem, **prio_sem}
+        valid_calls = [
+            int(v) for v in (base_sem.get('episode_model_calls'), prio_sem.get('episode_model_calls'))
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        ]
+        if valid_calls:
+            sem['episode_model_calls'] = max(valid_calls)
+        merged['semantics'] = sem
+    elif isinstance(base_sem, dict) and prio_sem is None:
+        merged['semantics'] = dict(base_sem)
+    base_cur = base_row.get('curriculum')
+    prio_cur = priority_row.get('curriculum')
+    if isinstance(base_cur, dict) and isinstance(prio_cur, dict):
+        merged['curriculum'] = {**base_cur, **prio_cur}
+    for key in ('source_groups', 'source_ids'):
+        base_vals = base_row.get(key) or ()
+        prio_vals = priority_row.get(key) or ()
+        if base_vals or prio_vals:
+            merged[key] = list(dict.fromkeys([*base_vals, *prio_vals]))
+    if base_row.get('split', 'train') != 'train':
+        merged['split'] = base_row['split']
+    elif priority_row.get('split', 'train') != 'train':
+        merged['split'] = priority_row['split']
+    return merged
+
+
 def load_tasks(args, work=None):
-    """The shuffled train tasks of the pools (first occurrence of an id wins, including any ``--priority-pool``) minus
-    the held set: its tasks, every row of a held ``split_group`` (``held_eval.exclusion_ids``) and every row sharing a
-    ``source_groups`` entry with those. Writes ``WORK/pool.json`` (pool sha256s, counts, sha256 of the eligible ids)."""
+    """The shuffled train tasks of the pools (including any ``--priority-pool``; when a task id appears in both
+    ``--pool`` and ``--priority-pool``, the priority-pool row's updated ``semantics`` merges over the stale pool row
+    while preserving the union of held-exclusion metadata) minus the held set: its tasks, every row of a held
+    ``split_group`` (``held_eval.exclusion_ids``) and every row sharing a ``source_groups`` entry with those.
+    Writes ``WORK/pool.json`` (pool sha256s, counts, sha256 of the eligible ids)."""
     import hashlib
     from natlang_neuralese.common.hashing import sha256_file_hex_cached
     from natlang_neuralese.common.jsonio import read_jsonl
     from natlang_neuralese.rl.held_eval import training_exclusion_ids
     priority_paths = list(getattr(args, 'priority_pool', None) or ())
-    rows, seen = [], set()
+    rows_by_id, row_order, all_raw_rows = {}, [], []
     for path in args.pool:
         for row in read_jsonl(path):
-            if row['id'] not in seen:
-                seen.add(row['id'])
-                rows.append(row)
+            all_raw_rows.append(row)
+            rid = row['id']
+            if rid not in rows_by_id:
+                rows_by_id[rid] = row
+                row_order.append(rid)
     priority_seen = set()
     for path in priority_paths:
         for row in read_jsonl(path):
+            all_raw_rows.append(row)
             rid = row['id']
-            priority_seen.add(rid)
-            if rid not in seen:
-                seen.add(rid)
-                rows.append(row)
+            if rid not in priority_seen:
+                priority_seen.add(rid)
+                if rid in rows_by_id:
+                    rows_by_id[rid] = _merge_priority_task_row(rows_by_id[rid], row)
+                else:
+                    rows_by_id[rid] = row
+                    row_order.append(rid)
+    rows = [rows_by_id[rid] for rid in row_order]
+    seen = set(rows_by_id)
     # every held set (held-v3 and every other `held-eval*` registry role: held-v4 and its reservations) and --exclude-manifest
-    excluded = set(training_exclusion_ids(rows, args.held_manifest, extra=args.exclude_manifest))
-    held_groups = {g for r in rows if r['id'] in excluded for g in r.get('source_groups') or ()}
-    excluded |= {r['id'] for r in rows if held_groups.intersection(r.get('source_groups') or ())}
+    # Check across all raw rows from both --pool and --priority-pool so duplicate definitions can never weaken exclusion.
+    excluded = set(training_exclusion_ids(all_raw_rows, args.held_manifest, extra=args.exclude_manifest))
+    held_groups = {g for r in all_raw_rows if r['id'] in excluded for g in r.get('source_groups') or ()}
+    excluded |= {r['id'] for r in all_raw_rows if held_groups.intersection(r.get('source_groups') or ())}
     if args.task_ids:
         wanted = set(json.loads(Path(args.task_ids).read_text()))
         rows = [r for r in rows if r['id'] in wanted]
@@ -5698,9 +5930,11 @@ def load_tasks(args, work=None):
 def load_priority_tasks(args, eligible_tasks):
     """Eligible ``--priority-pool`` rows in family-balanced round-robin order (shuffled with ``args.seed``).
 
-    Draws strictly from ``eligible_tasks`` produced by ``load_tasks(args, work)``, so every priority task has already
-    passed the exact same held-exclusion (``training_exclusion_ids`` + ``source_groups`` closure), split, errata,
-    family-regex and curriculum qualification filters as ``--pool``.
+    Draws strictly from task ids in ``eligible_tasks`` produced by ``load_tasks(args, work)``, so every priority task
+    has already passed the exact same held-exclusion (``training_exclusion_ids`` + ``source_groups`` closure), split,
+    errata, family-regex and curriculum qualification filters as ``--pool``. Merges each priority-pool row onto the
+    eligible row so updated fields (e.g. raised ``semantics.episode_model_calls``) are never clobbered by stale
+    ``--pool`` duplicates.
     """
     priority_paths = list(getattr(args, 'priority_pool', None) or ())
     if not priority_paths:
@@ -5712,8 +5946,11 @@ def load_priority_tasks(args, eligible_tasks):
         for row in read_jsonl(path):
             rid = row['id']
             if rid not in seen and rid in eligible_by_id:
+                merged = _merge_priority_task_row(eligible_by_id[rid], row)
+                if merged.get('split', 'train') != 'train':
+                    continue
                 seen.add(rid)
-                rows.append(eligible_by_id[rid])
+                rows.append(merged)
     random.Random(args.seed).shuffle(rows)
     return family_round_robin(rows, random.Random(args.seed))
 
@@ -5863,8 +6100,18 @@ def train(args):
     args.memetic_max_baseline = check_memetic_max_baseline(
         getattr(args, 'memetic_max_baseline', MEMETIC_MAX_BASELINE_DEFAULT)
     )
+    args.memetic_min_baseline = check_memetic_min_baseline(
+        getattr(args, 'memetic_min_baseline', MEMETIC_MIN_BASELINE_DEFAULT),
+        max_baseline=args.memetic_max_baseline,
+    )
     args.memetic_max_nested_workers = check_memetic_max_nested_workers(
         getattr(args, 'memetic_max_nested_workers', MEMETIC_MAX_NESTED_WORKERS_DEFAULT)
+    )
+    args.rl_decision_temperature = check_rl_decision_temperature(
+        getattr(args, 'rl_decision_temperature', None)
+    )
+    args.sd_max_own_tokens = check_sd_max_own_tokens(
+        getattr(args, 'sd_max_own_tokens', SD_MAX_OWN_TOKENS_DEFAULT)
     )
     priority_pool_share = resolve_priority_pool_share(args)
     tasks, excluded = load_tasks(args, work)
@@ -5881,6 +6128,10 @@ def train(args):
            'priority_pool_families': len({r.get('family') for r in priority_tasks}),
            'rl_think_weight': float(args.rl_think_weight),
            'rl_post_think_share': float(args.rl_post_think_share),
+           'rl_decision_temperature': args.rl_decision_temperature,
+           'sd_max_own_tokens': int(args.sd_max_own_tokens),
+           'memetic_max_baseline': float(args.memetic_max_baseline),
+           'memetic_min_baseline': float(args.memetic_min_baseline),
            'held_manifest': args.held_manifest,
            'excluded_ids': excluded, 'eligible_tasks': len(tasks), 'args': vars(args)}
     with (work / 'runs.jsonl').open('a') as handle:
@@ -5888,6 +6139,10 @@ def train(args):
     log_line(log, {'event': 'start', 'code': run['code'], 'eligible_tasks': len(tasks), 'excluded_ids': excluded,
                    'rl_think_weight': float(args.rl_think_weight),
                    'rl_post_think_share': float(args.rl_post_think_share),
+                   'rl_decision_temperature': args.rl_decision_temperature,
+                   'sd_max_own_tokens': int(args.sd_max_own_tokens),
+                   'memetic_max_baseline': float(args.memetic_max_baseline),
+                   'memetic_min_baseline': float(args.memetic_min_baseline),
                    'priority_pool_tasks': len(priority_tasks),
                    'priority_pool_families': len({r.get('family') for r in priority_tasks}),
                    'priority_pool_share': priority_pool_share})
@@ -6879,6 +7134,8 @@ def train(args):
                      if priority_track_ids else {}),
                   **({'soft_instruction_share': getattr(collector, 'soft_instruction_share', 0.0)}
                      if getattr(collector, 'soft_instruction_share', 0.0) > 0.0 else {}),
+                  **({'rl_decision_temperature': getattr(collector, 'rl_decision_temperature', None)}
+                     if getattr(collector, 'rl_decision_temperature', None) is not None else {}),
                   'rollouts_archive_free_gib': round(shutil.disk_usage(rollouts_archive).free / 2**30, 1)
                   if rollouts_archive is not None and rollouts_archive.exists() else None,
                   'actor_version': versions_live['actor'], 'imported_state_mb': round(imported_state_mb, 1),
@@ -7430,7 +7687,6 @@ def train(args):
         record['compile_health'] = compile_health.record_step(learner_seconds, is_warmup=(step == 1))
         n_dec = max(1, len(decisions))
         kl_n = max(1, sums['kl_n'])
-        mass_total = sums['mass_think'] + sums['mass_post_think'] + sums['mass_decision']
         elapsed = time.time() - run['started']
         record.update(
             loss_tokens=loss_tokens, masked_zero_tokens=masked_zero_tokens,
@@ -7455,8 +7711,7 @@ def train(args):
             tail_logp_floor=args.tail_logp_floor, tail_masked_fraction=round(sums['tail_masked'] / max(1, raw_target_tokens), 6),
             tail_masked_decisions=sums['tail_masked_decisions'],
             decisions_skipped_saturated=int(sums['decisions_skipped_saturated']),
-            grad_mass_share={k: round(sums['mass_' + k] / mass_total, 4) for k in ('think', 'post_think', 'decision')}
-            if think_close is not None and mass_total > 0 else None,
+            grad_mass_share=format_grad_mass_share(sums, think_close),
             decision_rho_mean=round(sums['decision_rho'] / n_dec, 4), decision_abs_log_rho_mean=round(sums['decision_abs_log_rho'] / n_dec, 5),
             decision_mean_logpi=round(sums['decision_logpi'] / n_dec, 4),
             decision_abs_dscore_mean=round(sums['decision_abs_dscore'] / n_dec, 4),
@@ -7557,7 +7812,7 @@ def build_parser():
                    help='minimum completed groups for a priority family before adaptive throttling engages (default 2)')
     t.add_argument('--priority-adaptive-high-pass', type=float, default=PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT,
                    help='rolling pass-rate threshold at or above which a priority family is throttled as saturated '
-                        '(default 0.92)')
+                        '(default 0.85)')
     t.add_argument('--priority-adaptive-floor-weight', type=float, default=PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT,
                    help='priority sampling weight for throttled (saturated or stuck-zero) families (default 0.1)')
     t.add_argument('--priority-adaptive-window', type=int, default=PRIORITY_ADAPTIVE_WINDOW_DEFAULT,
@@ -7682,6 +7937,9 @@ def build_parser():
                         'weight (0: off; design 0.1)')
     t.add_argument('--sd-window', type=int, default=4, help='steps a rare success stays replayable')
     t.add_argument('--sd-episodes', type=int, default=16, help='replayed episodes per step at most')
+    t.add_argument('--sd-max-own-tokens', type=int, default=SD_MAX_OWN_TOKENS_DEFAULT,
+                   help='maximum total own self-distillation tokens mixed per step (default 65536; 0 opts out to '
+                        'unlimited; selects shortest-first within each use-count tier while keeping sd_teacher untouched)')
     t.add_argument('--sd-max-success', type=float, default=0.25,
                    help="a group's successes are rare when its students' success share is at most this")
     t.add_argument('--sd-teacher-weight', type=float, default=0.05,
@@ -7829,8 +8087,11 @@ def build_parser():
     t.add_argument('--memetic-group', type=int, default=4)
     t.add_argument('--memetic-model-requests', type=int, default=64)
     t.add_argument('--memetic-max-baseline', type=float, default=MEMETIC_MAX_BASELINE_DEFAULT,
-                   help='drop memetic groups whose unguided baseline already meets/exceeds this success rate '
-                        '(default 0.90; 1.0 drops only 100%%-solved tasks)')
+                   help='drop memetic groups whose unguided support or query baseline already meets/exceeds this '
+                        'success rate (default 0.90; 1.0 drops only 100%%-solved tasks)')
+    t.add_argument('--memetic-min-baseline', type=float, default=MEMETIC_MIN_BASELINE_DEFAULT,
+                   help='drop memetic groups whose unguided support and query baselines are below this floor '
+                        '(default 0.0: disabled; e.g. 0.05 skips 0%%-baseline tasks; validated in [0.0, max_baseline))')
     t.add_argument('--memetic-max-nested-workers', type=int, default=MEMETIC_MAX_NESTED_WORKERS_DEFAULT,
                    help='maximum concurrent nested rollout workers launched per memetic group '
                         '(default 12; 0 opts out to unlimited fanout)')
@@ -7970,6 +8231,10 @@ def build_parser():
                         "preserving the runtime default (4) on confidence/probability-reading tasks (e.g. "
                         "auth:confidence-floored-routing, escalate()); 'default' or -1 opts out to runtime default 4 "
                         "everywhere; non-negative integer 0 or >= 2 sets an explicit override. held_eval stays at 4")
+    t.add_argument('--rl-decision-temperature', type=float, default=None,
+                   help='optional temperature override (> 0) for unreasoned decision readouts during RL rollout '
+                        'collection, passed to collector subprocesses via NATLANG_RL_UNREASONED_DECISION_TEMPERATURE '
+                        '(default None: runtime untouched; serving and held_eval are unaffected)')
     t.add_argument('--decision-unit-cap', type=float, default=8.,
                    help='with --decision-weight call, a decision counts at most this many token units (decision_unit); 0: uncapped')
     t.add_argument('--call-fraction', type=float, default=1.,
@@ -8089,7 +8354,10 @@ def main():
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
         args.rl_post_think_share = check_rl_post_think_share(args.rl_post_think_share)
         args.memetic_max_baseline = check_memetic_max_baseline(args.memetic_max_baseline)
+        args.memetic_min_baseline = check_memetic_min_baseline(args.memetic_min_baseline, args.memetic_max_baseline)
         args.memetic_max_nested_workers = check_memetic_max_nested_workers(args.memetic_max_nested_workers)
+        args.rl_decision_temperature = check_rl_decision_temperature(args.rl_decision_temperature)
+        args.sd_max_own_tokens = check_sd_max_own_tokens(args.sd_max_own_tokens)
         args.priority_pool_share = resolve_priority_pool_share(args)
         resolve_priority_adaptive_config(args)
         args.soft_instruction_share = check_soft_instruction_share(args.soft_instruction_share)
