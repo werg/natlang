@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -45,9 +46,10 @@ def _node_binary() -> str | None:
 
 
 def _ts_host_runtime_dir() -> Path | None:
-    candidate = REPO_ROOT / 'ts-host'
-    if (candidate / 'dist' / 'teacher' / 'curriculum.js').exists():
-        return candidate
+    for base in (REPO_ROOT, Path.home() / 'natlang'):
+        candidate = base / 'ts-host'
+        if (candidate / 'dist' / 'teacher' / 'curriculum.js').exists():
+            return candidate
     return None
 
 
@@ -246,13 +248,162 @@ def test_oolong_answer_parser_and_three_shapes():
             assert 'console.log' in inspect_nl and 'return_result' in inspect_nl
             assert 'Neuralese<string>[]' in synth_nl
         elif sh == 'oolong_chunk_json':
-            assert 3 <= chunk_count <= 5
+            assert meta['max_chunk_items'] <= oolong_rl.JSON_MAX_ITEMS_PER_CHUNK
             assert 'Promise.all(chunk_ids.map' in case['semantics']['files']['solve_oolong_json.nl']
             assert 'readout: json' in case['semantics']['files']['solve_oolong_json/extract_chunk_counts.nl']
         elif sh == 'oolong_chunk_decision':
             assert 3 <= chunk_count <= 5
             assert 'Promise.all(chunk_ids.map' in case['semantics']['files']['solve_oolong_decision.nl']
             assert 'readout: decision' in case['semantics']['files']['solve_oolong_decision/classify_item.nl']
+
+
+def _make_sized_oolong_record(n_records: int, *, expected: int = 3, answer_type: str = 'ANSWER_TYPE.NUMERIC') -> dict[str, Any]:
+    ds = 'agnews'
+    labels = oolong_rl.DATASET_LABELS[ds]
+    lines = [
+        f'Date: Feb {(i % 28) + 1:02d}, 2023 || User: {20000 + (i % 7)} || '
+        f'Instance: Article {i} about {labels[i % len(labels)]} news and market updates.'
+        for i in range(n_records)
+    ]
+    ctx = f'The following lines contain {n_records} items from {ds}.\n\n' + '\n'.join(lines)
+    header, parsed_recs = oolong_rl.parse_oolong_context(ctx)
+    ctx_hash = text_digest(oolong_rl._norm_key(ctx))[:16]
+    q_text = f'How many records belong to label {labels[0]} across {n_records} items?'
+    unit = f'oolong-ctx:{ds}:{ctx_hash}'
+    return {
+        'id': f'oolong-sized-{n_records}-{answer_type}',
+        'upstream_split': 'test',
+        'dataset': ds,
+        'context_len': 8192,
+        'context_chars': len(ctx),
+        'context_window_id': f'99000-{n_records}',
+        'task_group': 'counting',
+        'task': 'TASK_TYPE.NUMERIC_ONE_CLASS',
+        'answer_type': answer_type,
+        'question': q_text,
+        'expected': expected if answer_type == 'ANSWER_TYPE.NUMERIC' else labels[0],
+        'aliases': [],
+        'labels': list(labels),
+        'header': header,
+        'records': parsed_recs,
+        'unit': unit,
+        'q_hash': text_digest(oolong_rl._norm_key(q_text))[:16],
+        'ctx_hash': ctx_hash,
+        'source_groups': [unit, f'ext-unit:{oolong_rl.SOURCE}:{unit}'],
+    }
+
+
+@pytest.mark.parametrize('n_records', [16, 71, 144, 164])
+def test_oolong_decision_budget_scales_for_large_record_counts(n_records: int):
+    rec = _make_sized_oolong_record(n_records, expected=12)
+    case = oolong_rl.make_oolong_case(rec, shape='oolong_chunk_decision', split='train')
+    budget = case['semantics']['episode_model_calls']
+    assert budget == max(48, 2 * (n_records + 8))
+    if n_records >= 71:
+        assert budget > 2 * n_records
+
+
+@pytest.mark.parametrize('n_records', [16, 33, 45, 71, 100, 164])
+def test_oolong_chunk_json_bounds_chunk_size_to_at_most_10_items(n_records: int):
+    rec = _make_sized_oolong_record(n_records, expected=9)
+    case = oolong_rl.make_oolong_case(rec, shape='oolong_chunk_json', split='train')
+    meta = case['curriculum']['external'][oolong_rl.SOURCE]
+    assert meta['max_chunk_items'] <= oolong_rl.JSON_MAX_ITEMS_PER_CHUNK
+
+    # Verify the actual serialized CHUNKS map inside dataset_store has <= 10 items per chunk and preserves every record.
+    svc = case['semantics']['services']['dataset_store']
+    marker = 'const CHUNKS: Record<string, { idx: number; date: string; user: string; text: string }[]> = '
+    start = svc.index(marker) + len(marker)
+    end = svc.index(';\n', start)
+    chunk_map = json.loads(svc[start:end])
+    assert len(chunk_map) == meta['chunk_count']
+    assert len(chunk_map) >= (n_records + oolong_rl.JSON_MAX_ITEMS_PER_CHUNK - 1) // oolong_rl.JSON_MAX_ITEMS_PER_CHUNK
+    assert all(1 <= len(items) <= oolong_rl.JSON_MAX_ITEMS_PER_CHUNK for items in chunk_map.values())
+    assert sum(len(items) for items in chunk_map.values()) == n_records
+    assert case['semantics']['episode_model_calls'] >= max(48, 2 * (4 + len(chunk_map) * 5))
+
+
+def test_oolong_numeric_proximity_graded_reward_end_to_end(tmp_path: Path):
+    from natlang_neuralese.rl import task_rollouts, tinker_rubrics
+    from scripts.neuralese_data import grpo
+
+    num_rec = _make_sized_oolong_record(64, expected=3, answer_type='ANSWER_TYPE.NUMERIC')
+    lbl_rec = _make_sized_oolong_record(64, expected=3, answer_type='ANSWER_TYPE.LABEL')
+    num_case = oolong_rl.make_oolong_case(num_rec, shape='oolong_chunk_json', split='train')
+    lbl_case = oolong_rl.make_oolong_case(lbl_rec, shape='oolong_chunk_json', split='train')
+
+    verifier = num_case['semantics'].get('trusted_exact_verifier')
+    assert isinstance(verifier, dict)
+    assert verifier['path'] == oolong_rl.NUMERIC_PROXIMITY_VERIFIER_PATH
+    verifier_file = REPO_ROOT / verifier['path']
+    assert verifier['sha256'] == hashlib.sha256(verifier_file.read_bytes()).hexdigest()
+    assert verifier['oracle'] == {'value': 3, 'decay': 0.75}
+    assert num_case['curriculum']['external'][oolong_rl.SOURCE]['numeric_proximity_decay'] == 0.75
+    assert 'trusted_exact_verifier' not in lbl_case['semantics']
+
+    node = _node_binary()
+    runtime = _ts_host_runtime_dir()
+    if not node or not runtime:
+        pytest.skip('Node or built ts-host/dist unavailable')
+
+    probe = tmp_path / 'probe_numeric_proximity.mjs'
+    probe.write_text(
+        (
+            'const [runtime, specJson] = process.argv.slice(2);\n'
+            'const { checkTrustedExactVerifier } = await import(runtime + "/dist/teacher/trusted-exact-verifier.js");\n'
+            'const spec = JSON.parse(specJson);\n'
+            'const preds = [3, 4, 5, 1, 10, "not-a-number", true];\n'
+            'const out = [];\n'
+            'for (const pred of preds) {\n'
+            '  const v = await checkTrustedExactVerifier(spec, { value: pred, oracle: spec.oracle, inputs: {}, fixture: {} });\n'
+            '  out.push({ pred, accepted: v.accepted, score: v.score });\n'
+            '}\n'
+            'console.log(JSON.stringify(out));\n'
+        ),
+        encoding='utf-8',
+    )
+    proc = subprocess.run(
+        [node, str(probe), str(runtime), json.dumps(verifier)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, 'NATLANG_REPO_ROOT': str(REPO_ROOT)},
+    )
+    verdicts = json.loads(proc.stdout.strip().splitlines()[-1])
+    by_pred = {str(v['pred']): v for v in verdicts}
+
+    # Exact match -> accepted=True, score=1.0, graded=1.0, bounded-graded=1.0.
+    assert by_pred['3']['accepted'] is True
+    assert by_pred['3']['score'] == 1.0
+
+    # Near misses -> accepted=False, score = 0.75 ** abs(pred - gold), smooth bounded-graded spread.
+    for pred_str, diff in (('4', 1), ('5', 2), ('1', 2), ('10', 7)):
+        v = by_pred[pred_str]
+        assert v['accepted'] is False
+        expected_score = 0.75 ** diff
+        assert v['score'] == pytest.approx(expected_score, rel=1e-6)
+        res = {'outcome': {'checks': {'answer': False}, 'oracle': {'accepted': False, 'score': v['score']}}}
+        g = task_rollouts.graded_reward('semantic_mismatch', 0.0, res, num_case['semantics'])
+        assert g == pytest.approx(expected_score, rel=1e-5)
+        bg = grpo.episode_training_reward(0.0, g, mode='bounded-graded', outcome='semantic_mismatch')
+        assert bg == pytest.approx(0.49 * expected_score, rel=1e-5)
+        assert 0.0 < bg < 0.49
+        _, rscore = tinker_rubrics.score_episode_by_rubric(
+            tinker_rubrics.classify_task_rubric(num_case),
+            scored_row={'outcome': 'semantic_mismatch', 'reward': {'quality': 0.0, 'graded': g}},
+            reward_mode='bounded-graded',
+        )
+        assert 0.0 < rscore.reward <= 0.4
+
+    # Off-by-1 strictly beats off-by-2 strictly beats off-by-7.
+    assert by_pred['4']['score'] > by_pred['5']['score'] > by_pred['10']['score'] > 0.0
+
+    # Non-numeric / boolean -> score 0.0; budget_exhaustion -> graded 0.0.
+    assert by_pred['not-a-number']['accepted'] is False and by_pred['not-a-number']['score'] == 0.0
+    assert by_pred['True']['accepted'] is False and by_pred['True']['score'] == 0.0
+    res_near = {'outcome': {'checks': {'answer': False}, 'oracle': {'accepted': False, 'score': 0.75}}}
+    assert task_rollouts.graded_reward('budget_exhaustion', 0.0, res_near, num_case['semantics']) == 0.0
+    assert grpo.episode_training_reward(0.0, 0.75, mode='bounded-graded', outcome='budget_exhaustion') == 0.0
 
 
 def test_browsecomp_decrypt_and_both_shapes():
@@ -404,9 +555,10 @@ def test_live_ts_host_verify_smoke_and_untrusted_fence(tmp_path: Path):
 
     # 1. Official verify.mjs: 100% gold accepted, 0 wrong/hijacked/over-escalated accepted, 0 errors.
     v_dir = tmp_path / 'verified'
+    repo_env = {**os.environ, 'NATLANG_REPO_ROOT': str(REPO_ROOT)}
     subprocess.run(
         [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'verify.mjs'), str(runtime), str(raw_path), str(v_dir), '4'],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=repo_env,
     )
     v_sum = json.loads((v_dir / 'verification.json').read_text(encoding='utf-8'))['summary']
     assert v_sum['cases'] == len(combined)
@@ -420,7 +572,7 @@ def test_live_ts_host_verify_smoke_and_untrusted_fence(tmp_path: Path):
     smoke_path = tmp_path / 'smoke.json'
     subprocess.run(
         [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'structure_smoke.mjs'), str(runtime), str(raw_path), str(smoke_path), '1'],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=repo_env,
     )
     smoke = json.loads(smoke_path.read_text(encoding='utf-8'))
     assert smoke['summary']['runs'] > 0

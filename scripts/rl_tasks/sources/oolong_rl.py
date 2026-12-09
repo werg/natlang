@@ -15,11 +15,13 @@ Three complementary NatLang RLM program shapes:
      and computes the exact count, argmax/argmin, or pairwise comparison in TypeScript.
 
 2. `oolong_chunk_json`:
-   - Exposes chunks through `dataset_store`.
+   - Exposes chunks bounded to `<= 10` items each through `dataset_store` so small models can
+     accurately classify and tally every chunk without mental overflow.
    - Provides a `readout: json` structured chunk extractor (`extract_chunk_counts.nl`) returning
      a typed per-chunk tally record `{ chunk_id: string; counts: Record<string, number> }`.
    - Root batches chunks via `eval`, combines structured JSON tallies in TypeScript, and returns
-     the exact verified answer.
+     the exact verified answer (with OOLONG's standard `0.75 ** abs(pred - gold)` graded proximity
+     reward via `numeric_proximity.mjs` on numeric count questions).
 
 3. `oolong_neuralese_fanin`:
    - Enforces runtime parent blindness via `semantics.service_scopes`: ONLY `inspect_chunk.nl`
@@ -37,6 +39,7 @@ import ast
 import collections
 from collections.abc import Mapping, Sequence
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,7 +58,7 @@ if str(NEURALESE_SRC) not in sys.path:
 from scripts.rl_tasks.common import jsonl_write, make_case, nl_file, text_digest  # noqa: E402
 
 SOURCE = 'oolong_rl'
-REVISION = '20261206'
+REVISION = '20261209'
 UPSTREAM = 'oolongbench/oolong-synth'
 LICENSE = 'MIT'
 
@@ -172,6 +175,9 @@ MIN_CHUNKS = 3
 MAX_CHUNKS = 5
 FANIN_MIN_CHUNKS = 3
 FANIN_MAX_CHUNKS = 4
+JSON_MAX_ITEMS_PER_CHUNK = 10
+NUMERIC_PROXIMITY_DECAY = 0.75
+NUMERIC_PROXIMITY_VERIFIER_PATH = 'training/semantic_fp_tasks/verifiers/numeric_proximity.mjs'
 CHUNK_COUNTS_T = '{ chunk_id: string; counts: Record<string, number> }'
 
 DATASET_STORE_SERVICE_TEMPLATE = r'''const WINDOW_ID: string = __WINDOW_ID__;
@@ -344,8 +350,13 @@ def partition_records_into_chunks(
     *,
     min_chunks: int = MIN_CHUNKS,
     max_chunks: int = MAX_CHUNKS,
+    max_items_per_chunk: int | None = None,
 ) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Partition structured records evenly into `min_chunks..max_chunks` contiguous chunks."""
+    """Partition structured records evenly into contiguous chunks.
+
+    When `max_items_per_chunk` is set, increases chunk count above `max_chunks` as needed
+    so every chunk contains at most `max_items_per_chunk` records.
+    """
     n = len(records)
     if n < min_chunks:
         raise ValueError(f'too few records ({n}) to form {min_chunks} chunks')
@@ -355,7 +366,15 @@ def partition_records_into_chunks(
         k = min(max_chunks, max(min_chunks, 4))
     else:
         k = min_chunks
-    k = max(min_chunks, min(max_chunks, min(k, n)))
+    if max_items_per_chunk is not None:
+        if max_items_per_chunk < 1:
+            raise ValueError(f'max_items_per_chunk must be >= 1, got {max_items_per_chunk}')
+        min_needed = (n + max_items_per_chunk - 1) // max_items_per_chunk
+        eff_max = max(max_chunks, min_needed)
+        k = max(k, min_needed)
+    else:
+        eff_max = max_chunks
+    k = max(min_chunks, min(eff_max, min(k, n)))
     chunks: list[tuple[str, list[dict[str, Any]]]] = []
     for i in range(k):
         lo = (i * n) // k
@@ -663,6 +682,21 @@ def _answer_contract(record: Mapping[str, Any]) -> tuple[str, Any, list[Any], li
     return 'string', 'normalized', wrong, aliases
 
 
+def _numeric_proximity_verifier(expected: int | float) -> dict[str, Any]:
+    """Build a `trusted_exact_verifier` binding for OOLONG numeric count tasks (`0.75 ** abs(pred - gold)`)."""
+    verifier_file = REPO_ROOT / NUMERIC_PROXIMITY_VERIFIER_PATH
+    if not verifier_file.is_file():
+        raise FileNotFoundError(f'numeric proximity verifier not found: {verifier_file}')
+    return {
+        'path': NUMERIC_PROXIMITY_VERIFIER_PATH,
+        'sha256': hashlib.sha256(verifier_file.read_bytes()).hexdigest(),
+        'oracle': {
+            'value': expected,
+            'decay': NUMERIC_PROXIMITY_DECAY,
+        },
+    }
+
+
 def _build_dataset_store_service(window_id: str, header: str, chunks: Sequence[tuple[str, list[dict[str, Any]]]]) -> str:
     chunk_map = {cid: recs for cid, recs in chunks}
     return (
@@ -691,6 +725,13 @@ def make_oolong_case(
             min_chunks=FANIN_MIN_CHUNKS,
             max_chunks=FANIN_MAX_CHUNKS,
         )
+    elif shape == 'oolong_chunk_json':
+        chunks = partition_records_into_chunks(
+            record['records'],
+            min_chunks=MIN_CHUNKS,
+            max_chunks=MAX_CHUNKS,
+            max_items_per_chunk=JSON_MAX_ITEMS_PER_CHUNK,
+        )
     else:
         chunks = partition_records_into_chunks(
             record['records'],
@@ -698,6 +739,7 @@ def make_oolong_case(
             max_chunks=MAX_CHUNKS,
         )
     chunk_ids = [cid for cid, _ in chunks]
+    max_chunk_items = max(len(recs) for _, recs in chunks)
     service_src = _build_dataset_store_service(record['context_window_id'], record['header'], chunks)
     returns_t, oracle, wrong, aliases = _answer_contract(record)
     expected = record['expected']
@@ -718,14 +760,16 @@ def make_oolong_case(
         'labels': 'string[]',
     }
     if shape == 'oolong_chunk_decision':
-        # Prompt fans out classify_item(r.text) over target records; scale ceiling to record count
-        # so unfiltered queries (>38 records) are not mathematically impossible under a flat 40 cap.
-        episode_budget = max(48, 2 * (len(record['records']) + 4))
+        # Prompt fans out classify_item(r.text) over target records; scale ceiling generously
+        # to record count so unfiltered queries (up to 164+ records) never exhaust the call budget.
+        episode_budget = max(48, 2 * (len(record['records']) + 8))
     else:
         episode_budget = max(48, 2 * (4 + len(chunk_ids) * 5))
     extra_semantics: dict[str, Any] = {
         'episode_model_calls': episode_budget,
     }
+    if record['answer_type'] == 'ANSWER_TYPE.NUMERIC':
+        extra_semantics['trusted_exact_verifier'] = _numeric_proximity_verifier(expected)
 
     if shape == 'oolong_chunk_decision':
         root_name = 'solve_oolong_decision'
@@ -974,6 +1018,8 @@ def make_oolong_case(
         'context_window_id': record['context_window_id'],
         'record_count': len(record['records']),
         'chunk_count': len(chunks),
+        'max_chunk_items': max_chunk_items,
+        **({'numeric_proximity_decay': NUMERIC_PROXIMITY_DECAY} if record['answer_type'] == 'ANSWER_TYPE.NUMERIC' else {}),
         'q_hash': record['q_hash'],
         'ctx_hash': record['ctx_hash'],
         'parent_blind': shape == 'oolong_neuralese_fanin',

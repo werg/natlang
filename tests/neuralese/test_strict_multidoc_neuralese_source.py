@@ -238,12 +238,16 @@ def test_fanin_mode_strict_handle_and_blind_parent_across_all_three_datasets():
         chunk_ids = sem['inputs']['chunk_ids']
         assert smn.MIN_CHUNKS <= len(chunk_ids) <= smn.MAX_CHUNKS
 
-        # Strict handle schema: ONLY { chunk_id: string; inspected: boolean } in ChunkEvidence.
+        # Neuralese<string> compressed semantic digest contract (never dummy empty JSON handles).
+        root_nl = files['answer_multidoc_fanin.nl']
         inspect_nl = files['answer_multidoc_fanin/inspect_chunk.nl']
-        assert 'returns: "Neuralese<ChunkEvidence>"' in inspect_nl
-        assert smn.CHUNK_EVIDENCE_T in inspect_nl
+        synth_key = 'answer_multidoc_fanin/synthesize_choice.nl' if 'answer_multidoc_fanin/synthesize_choice.nl' in files else 'answer_multidoc_fanin/synthesize_answer.nl'
+        synth_nl = files[synth_key]
+        assert 'returns: "Neuralese<string>"' in inspect_nl
+        assert 'budget: { maxTurns: 4 }' in inspect_nl
         assert 'doc_chunk.read(chunk_id)' in inspect_nl
-        assert 'summary' not in inspect_nl.split('---')[1]
+        assert 'evidence: "Neuralese<string>[]"' in synth_nl
+        assert 'read(' not in root_nl
 
         # Non-empty wrong controls & valid reference.
         checks = case['curriculum']['external']['checks']
@@ -269,11 +273,12 @@ def test_sequential_hop_chain_strict_isolation_and_strict_handles(n_hops: int):
     assert sem['service_scopes'] == expected_scopes
     assert set(sem['services'].keys()) == set(expected_scopes.keys())
 
-    # Blind parent and finalize_answer never see paragraph text in inputs.
+    # Blind parent and finalize_answer never see paragraph text in inputs or call read() on handles.
     assert set(sem['inputs'].keys()) == {'question', 'hop_questions'}
     assert len(sem['inputs']['hop_questions']) == n_hops
     assert 'Bernhard Heiliger' not in json.dumps(sem['inputs'])
     assert 'Distractor Topic' not in json.dumps(sem['inputs'])
+    assert 'read(' not in files['solve_hop_chain.nl']
 
     # Verify disjoint paragraph buckets (no paragraph appears in more than one hop service).
     buckets = smn.build_hop_buckets(rec, seed=20261204)
@@ -284,18 +289,64 @@ def test_sequential_hop_chain_strict_isolation_and_strict_handles(n_hops: int):
         assert not (seen_orig & set(b['orig_indices']))
         seen_orig.update(b['orig_indices'])
 
-    # Verify strict sequential handle types across all stages.
+    # Verify Neuralese<string> semantic bridge digests across all stages.
     for h in range(1, n_hops + 1):
         stage_nl = files[f'solve_hop_chain/inspect_hop_{h}.nl']
-        assert f'returns: "Neuralese<Hop{h}State>"' in stage_nl
-        assert f'Hop{h}State: "{{ stage: {h}; done: boolean }}"' in stage_nl
+        assert 'returns: "Neuralese<string>"' in stage_nl
+        assert 'budget: { maxTurns: 4 }' in stage_nl
         assert f'hop_{h}.read_bucket()' in stage_nl
         if h >= 2:
-            assert f'prev_state: "Neuralese<Hop{h - 1}State>"' in stage_nl
+            assert 'prev_state: "Neuralese<string>"' in stage_nl
 
     final_nl = files['solve_hop_chain/finalize_answer.nl']
-    assert f'final_state: "Neuralese<Hop{n_hops}State>"' in final_nl
+    assert 'final_state: "Neuralese<string>"' in final_nl
     assert 'returns: "string"' in final_nl
+
+
+def test_no_dummy_empty_json_handles_in_multidoc_or_hop_chain():
+    """Regression test: inspect_chunk and inspect_hop_h must return Neuralese<string> digests,
+    never empty `{ inspected: true }` / `{ done: true }` dummy JSON handles that drop all facts."""
+    forbidden_tokens = (
+        'ChunkEvidence',
+        'Hop1State',
+        'Hop2State',
+        'Hop3State',
+        'Hop4State',
+        'inspected: true',
+        'inspected: boolean',
+        'done: true',
+        'done: boolean',
+        'never leak',
+        'ZERO bridge entity',
+    )
+    all_cases = [
+        smn.make_fanin_case(_fixture_musique_record('2hop__910000_910017', hops=2, answer='Berlin'), answer_pool=['Paris', 'Tokyo']),
+        smn.make_fanin_case(_fixture_drop_record('drop-reg-num', answer=14, answer_kind='number'), answer_pool=[5, 9]),
+        smn.make_fanin_case(_fixture_drop_record('drop-reg-str', answer='River District', answer_kind='span'), answer_pool=['Harbor', 'Valley']),
+        smn.make_fanin_case(_fixture_quality_record('story-reg', answer='B'), answer_pool=smn.LETTERS),
+        *(
+            smn.make_sequential_hop_case(
+                _fixture_musique_record(f'{h}hop1__910000_910017', hops=h, answer='KaDeWe'),
+                answer_pool=['Harrods', 'Macy'],
+            )
+            for h in (2, 3, 4)
+        ),
+    ]
+    for case in all_cases:
+        sem = case['semantics']
+        files = sem['files']
+        meta = case['curriculum']['external']['strict_multidoc_neuralese']
+        assert meta['parent_blind'] is True
+        assert meta['bottleneck_mode'] == 'neuralese_digest'
+        assert case['curriculum']['external']['structure']['typed_neuralese'] is False
+        for fname, content in files.items():
+            for bad in forbidden_tokens:
+                assert bad not in content, f'found forbidden dummy-handle token {bad!r} in {fname}'
+        if meta['mode'] == 'strict_multidoc_fanin':
+            assert 'returns: "Neuralese<string>"' in files['answer_multidoc_fanin/inspect_chunk.nl']
+        else:
+            for h in range(1, meta['n_hops'] + 1):
+                assert 'returns: "Neuralese<string>"' in files[f'solve_hop_chain/inspect_hop_{h}.nl']
 
 
 # ------------------------------------------------------------------ 2. Held-set exclusion & zero overlap
@@ -382,6 +433,179 @@ def test_held_exclusion_filters_id_group_and_content_hash_and_fails_closed(tmp_p
 
 
 # ------------------------------------------------------------------ 3. Live ts-host runtime verification
+
+
+def test_live_ts_host_fixture_verify_smoke_isolation_and_digest_delivery(tmp_path: Path):
+    """Always-run live ts-host verification (no HF cache required) covering verify.mjs, structure_smoke.mjs,
+    runtime service_scopes isolation, and actual Neuralese<string> digest delivery to blind consumers."""
+    node = _node_binary()
+    runtime = _ts_host_runtime_dir()
+    if not node or not runtime:
+        pytest.skip('Node or built ts-host/dist unavailable')
+
+    cases = [
+        smn.make_fanin_case(_fixture_musique_record('2hop__910000_910017', hops=2, answer='Berlin', aliases=['West Berlin']), answer_pool=['Paris', 'Tokyo', 'Madrid']),
+        smn.make_fanin_case(_fixture_drop_record('drop-live-num', section_id='sec_live_num', answer=14, answer_kind='number'), answer_pool=[7, 29, 42]),
+        smn.make_fanin_case(_fixture_quality_record('story-live', answer='B'), answer_pool=smn.LETTERS),
+        smn.make_sequential_hop_case(_fixture_musique_record('2hop1__920001_920002', hops=2, answer='Berlin'), answer_pool=['Paris', 'Tokyo', 'Madrid']),
+        smn.make_sequential_hop_case(_fixture_musique_record('3hop1__920003_920004_920005', hops=3, answer='KaDeWe'), answer_pool=['Harrods', 'Macy', 'Selfridges']),
+    ]
+    raw_cases = tmp_path / 'fixture_cases.jsonl'
+    jsonl_write(raw_cases, cases)
+
+    # 1. Official verify.mjs qualification.
+    verify_dir = tmp_path / 'verified'
+    v_proc = subprocess.run(
+        [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'verify.mjs'), str(runtime), str(raw_cases), str(verify_dir), '4'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    v_report = json.loads((verify_dir / 'verification.json').read_text(encoding='utf-8'))
+    v_sum = v_report['summary']
+    assert v_sum['cases'] == len(cases), v_proc.stdout + v_proc.stderr
+    assert v_sum['kept'] == len(cases), v_report['failures']
+    assert v_sum['reference_ok'] == len(cases)
+    assert v_sum['wrong_accepted'] == 0
+    assert v_sum['wrong_errors'] == 0
+
+    # 2. Official structure_smoke.mjs: execute full multi-chunk fan-in & multi-hop sequential Neuralese<string> graphs.
+    smoke_path = tmp_path / 'smoke.json'
+    subprocess.run(
+        [node, str(REPO_ROOT / 'scripts' / 'rl_tasks' / 'structure_smoke.mjs'), str(runtime), str(raw_cases), str(smoke_path), '2'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    smoke = json.loads(smoke_path.read_text(encoding='utf-8'))
+    assert smoke['summary']['runs'] == len(cases)
+    assert smoke['summary']['accepted'] == len(cases), smoke['summary']['failed']
+    assert smoke['summary']['failed'] == []
+    for res in smoke['results']:
+        assert res['arity_errors'] == []
+        assert res['tool_errors'] == []
+        assert res['neuralese_refs_in_graph'] > 0
+
+    # 3. Runtime isolation + end-to-end Neuralese<string> digest delivery into BOTH fan-in and sequential-hop consumers.
+    quality_file = tmp_path / 'quality.json'
+    seq_file = tmp_path / 'seq.json'
+    quality_file.write_text(json.dumps(cases[2]), encoding='utf-8')
+    seq_file.write_text(json.dumps(cases[3]), encoding='utf-8')
+    probe = tmp_path / 'probe_live.mjs'
+    probe.write_text(
+        (
+            'import fs from "node:fs";\n'
+            'const [runtime, qualityPath, seqPath] = process.argv.slice(2);\n'
+            'const { executeProgram } = await import(runtime + "/dist/teacher/collector.js");\n'
+            'const { callName } = await import(runtime + "/dist/teacher/curriculum.js");\n'
+            'const { TOOLS_PROMPT } = await import(runtime + "/dist/native/prompt.js");\n'
+            'const { createTeacherTextNeuralese } = await import(runtime + "/dist/model/teacher-text-neuralese.js");\n'
+            'const qualityRec = JSON.parse(fs.readFileSync(qualityPath, "utf8"));\n'
+            'const seqRec = JSON.parse(fs.readFileSync(seqPath, "utf8"));\n'
+            'const flatMsgs = msgs => (msgs ?? []).map(m => typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.map(p => p?.text ?? "").join("") : "").join("\\n");\n'
+            '\n'
+            'async function probeRootLeak(record, code) {\n'
+            '  let step = 0;\n'
+            '  const tools = [];\n'
+            '  const driver = async req => {\n'
+            '    for (const m of req.messages) if (m.role === "tool") tools.push(String(m.content));\n'
+            '    if (step++ === 0) return { calls: [["eval", { code, finish: true }]] };\n'
+            '    return { calls: [["return_result", { status: "failed", reason: "blocked" }]] };\n'
+            '  };\n'
+            '  const run = await executeProgram(record, driver, { contextTokens: 16384, maxTurns: 4, rootSeed: 0, sourceReferenceOnly: true, runId: "iso-root", runLabel: "iso-root", systemPrompt: TOOLS_PROMPT });\n'
+            '  return { accepted: run.outcome.accepted, tools };\n'
+            '}\n'
+            '\n'
+            'async function probeQualityDigest(record) {\n'
+            '  const transport = createTeacherTextNeuralese();\n'
+            '  let choicePrompt = "";\n'
+            '  const driver = async req => {\n'
+            '    const name = callName(req.messages);\n'
+            '    if (name === "answer_multidoc_fanin") {\n'
+            '      return { calls: [["eval", { code: "const ev = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options))); return (await decide(synthesize_choice, question, options, ev)).value;", finish: true }]] };\n'
+            '    }\n'
+            '    if (name === "inspect_chunk") {\n'
+            '      return { calls: [["return_result", { status: "success", value: "CHUNK_CLUE_THERMAL_REGULATOR_8821" }]] };\n'
+            '    }\n'
+            '    if (name === "synthesize_choice") {\n'
+            '      choicePrompt = flatMsgs(req.messages);\n'
+            '      if (Array.isArray(req.tools) && req.tools.length === 0) return { text: JSON.stringify(record.semantics.expected), calls: [] };\n'
+            '      return { calls: [["return_result", { status: "success", value: record.semantics.expected }]] };\n'
+            '    }\n'
+            '    return { calls: [["return_result", { status: "failed", reason: "unexpected " + name }]] };\n'
+            '  };\n'
+            '  const wrapped = transport.wrap(driver);\n'
+            '  wrapped.decide = async req => {\n'
+            '    const pieces = [];\n'
+            '    for (const m of req.messages ?? []) {\n'
+            '      if (typeof m?.content === "string") pieces.push(m.content);\n'
+            '      else if (Array.isArray(m?.content)) {\n'
+            '        for (const p of m.content) {\n'
+            '          if (typeof p?.text === "string") pieces.push(p.text);\n'
+            '          else if (p?.type === "teacher_text" && typeof p?.id === "string") {\n'
+            '            const blk = transport.runtime.teacherText.get(p.id);\n'
+            '            if (blk) pieces.push(blk.body);\n'
+            '          }\n'
+            '        }\n'
+            '      }\n'
+            '    }\n'
+            '    choicePrompt = pieces.join("\\n");\n'
+            '    const target = JSON.stringify(record.semantics.expected);\n'
+            '    return { log_probs: (req.options ?? []).map(o => (typeof o === "string" ? o : JSON.stringify(o)) === target || String(o) === String(record.semantics.expected) ? 0 : -20) };\n'
+            '  };\n'
+            '  const run = await executeProgram(record, wrapped, { contextTokens: 16384, maxTurns: 12, rootSeed: 0, runId: "q-digest", runLabel: "q-digest", systemPrompt: TOOLS_PROMPT, neuralese: transport.runtime });\n'
+            '  return { accepted: run.outcome.accepted, delivered: choicePrompt.includes("CHUNK_CLUE_THERMAL_REGULATOR_8821") };\n'
+            '}\n'
+            '\n'
+            'async function probeSeqHopDigest(record) {\n'
+            '  const transport = createTeacherTextNeuralese();\n'
+            '  let hop2Prompt = "", finalPrompt = "";\n'
+            '  const driver = async req => {\n'
+            '    const name = callName(req.messages);\n'
+            '    if (name === "solve_hop_chain") {\n'
+            '      return { calls: [["eval", { code: "const s1 = await inspect_hop_1(question, hop_questions[0]); const s2 = await inspect_hop_2(question, hop_questions[1], s1); return await finalize_answer(question, s2);", finish: true }]] };\n'
+            '    }\n'
+            '    if (name === "inspect_hop_1") {\n'
+            '      return { calls: [["return_result", { status: "success", value: "BRIDGE_HOP1_HEILIGER_3194" }]] };\n'
+            '    }\n'
+            '    if (name === "inspect_hop_2") {\n'
+            '      hop2Prompt = flatMsgs(req.messages);\n'
+            '      return { calls: [["return_result", { status: "success", value: "BRIDGE_HOP2_BERLIN_6207" }]] };\n'
+            '    }\n'
+            '    if (name === "finalize_answer") {\n'
+            '      finalPrompt = flatMsgs(req.messages);\n'
+            '      return { calls: [["return_result", { status: "success", value: record.semantics.expected }]] };\n'
+            '    }\n'
+            '    return { calls: [["return_result", { status: "failed", reason: "unexpected " + name }]] };\n'
+            '  };\n'
+            '  const run = await executeProgram(record, transport.wrap(driver), { contextTokens: 16384, maxTurns: 12, rootSeed: 0, runId: "seq-digest", runLabel: "seq-digest", systemPrompt: TOOLS_PROMPT, neuralese: transport.runtime });\n'
+            '  return {\n'
+            '    accepted: run.outcome.accepted,\n'
+            '    hop1DeliveredToHop2: hop2Prompt.includes("BRIDGE_HOP1_HEILIGER_3194"),\n'
+            '    hop2DeliveredToFinal: finalPrompt.includes("BRIDGE_HOP2_BERLIN_6207"),\n'
+            '  };\n'
+            '}\n'
+            '\n'
+            'const qualityLeak = await probeRootLeak(qualityRec, "return await doc_chunk.read(chunk_ids[0]);");\n'
+            'const seqLeak = await probeRootLeak(seqRec, "return JSON.stringify(await hop_1.read_bucket());");\n'
+            'const qDigest = await probeQualityDigest(qualityRec);\n'
+            'const seqDigest = await probeSeqHopDigest(seqRec);\n'
+            'console.log(JSON.stringify({ qualityLeak, seqLeak, qDigest, seqDigest }));\n'
+        ),
+        encoding='utf-8',
+    )
+    proc = subprocess.run([node, str(probe), str(runtime), str(quality_file), str(seq_file)], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    assert res['qualityLeak']['accepted'] is not True
+    assert 'doc_chunk' in '\n'.join(res['qualityLeak']['tools']) and 'unavailable in this call' in '\n'.join(res['qualityLeak']['tools'])
+    assert res['seqLeak']['accepted'] is not True
+    assert 'hop_1' in '\n'.join(res['seqLeak']['tools']) and 'unavailable in this call' in '\n'.join(res['seqLeak']['tools'])
+    assert res['qDigest']['accepted'] is True and res['qDigest']['delivered'] is True
+    assert res['seqDigest']['accepted'] is True
+    assert res['seqDigest']['hop1DeliveredToHop2'] is True
+    assert res['seqDigest']['hop2DeliveredToFinal'] is True
+
 
 def test_live_ts_host_verify_smoke_and_blindness_both_modes(tmp_path: Path):
     node = _node_binary()
@@ -506,11 +730,11 @@ def test_live_ts_host_verify_smoke_and_blindness_both_modes(tmp_path: Path):
             '      return { calls: [["return_result", { status: "failed", reason: "done" }]] };\n'
             '    }\n'
             '    if (name === "inspect_hop_1") {\n'
-            '      return { calls: [["eval", { code: "await hop_1.read_bucket(); return { stage: 1, done: true };", finish: true }]] };\n'
+            '      return { calls: [["eval", { code: "await hop_1.read_bucket(); return \'Stage 1 bridge digest: UNIQUE_HOP1_FACT\';", finish: true }]] };\n'
             '    }\n'
             '    if (name === "inspect_hop_2") {\n'
             '      for (const m of req.messages) if (m.role === "tool") hop2Tools.push(String(m.content));\n'
-            '      if (t === 0) return { calls: [["eval", { code: "await hop_1.read_bucket(); return { stage: 2, done: true };", finish: true }]] };\n'
+            '      if (t === 0) return { calls: [["eval", { code: "await hop_1.read_bucket(); return \'Stage 2 digest\';", finish: true }]] };\n'
             '      return { calls: [["return_result", { status: "failed", reason: "hop1 blocked in hop2" }]] };\n'
             '    }\n'
             '    return { calls: [["return_result", { status: "failed", reason: "unexpected" }]] };\n'
@@ -519,10 +743,57 @@ def test_live_ts_host_verify_smoke_and_blindness_both_modes(tmp_path: Path):
             '  return { accepted: run.outcome.accepted, hop2Tools };\n'
             '}\n'
             '\n'
+            '// Verify Neuralese<string> digest text actually reaches the blind consumer prompt.\n'
+            'async function probeDigestDelivery(record) {\n'
+            '  const transport = createTeacherTextNeuralese();\n'
+            '  let consumerPrompt = "";\n'
+            '  const driver = async req => {\n'
+            '    const name = callName(req.messages);\n'
+            '    const flat = (req.messages ?? []).map(m => typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map(p => p.text ?? "").join("") : "").join("\\n");\n'
+            '    if (name === "answer_multidoc_fanin") {\n'
+            '      const code = record.semantics.inputs.options\n'
+            '        ? "const ev = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options))); return (await decide(synthesize_choice, question, options, ev)).value;"\n'
+            '        : "const ev = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question))); return await synthesize_answer(question, ev);";\n'
+            '      return { calls: [["eval", { code, finish: true }]] };\n'
+            '    }\n'
+            '    if (name === "inspect_chunk") {\n'
+            '      return { calls: [["return_result", { status: "success", value: "UNIQUE_CHUNK_DIGEST_MARKER_9471" }]] };\n'
+            '    }\n'
+            '    if (name === "synthesize_answer" || name === "synthesize_choice") {\n'
+            '      consumerPrompt = flat;\n'
+            '      if (Array.isArray(req.tools) && req.tools.length === 0) return { text: JSON.stringify(record.semantics.expected), calls: [] };\n'
+            '      return { calls: [["return_result", { status: "success", value: record.semantics.expected }]] };\n'
+            '    }\n'
+            '    return { calls: [["return_result", { status: "failed", reason: "unexpected " + name }]] };\n'
+            '  };\n'
+            '  const wrapped = transport.wrap(driver);\n'
+            '  wrapped.decide = async req => {\n'
+            '    const pieces = [];\n'
+            '    for (const m of req.messages ?? []) {\n'
+            '      if (typeof m?.content === "string") pieces.push(m.content);\n'
+            '      else if (Array.isArray(m?.content)) {\n'
+            '        for (const p of m.content) {\n'
+            '          if (typeof p?.text === "string") pieces.push(p.text);\n'
+            '          else if (p?.type === "teacher_text" && typeof p?.id === "string") {\n'
+            '            const blk = transport.runtime.teacherText.get(p.id);\n'
+            '            if (blk) pieces.push(blk.body);\n'
+            '          }\n'
+            '        }\n'
+            '      }\n'
+            '    }\n'
+            '    consumerPrompt = pieces.join("\\n");\n'
+            '    const target = JSON.stringify(record.semantics.expected);\n'
+            '    return { log_probs: (req.options ?? []).map(o => (typeof o === "string" ? o : JSON.stringify(o)) === target || String(o) === String(record.semantics.expected) ? 0 : -20) };\n'
+            '  };\n'
+            '  const run = await executeProgram(record, wrapped, { contextTokens: 16384, maxTurns: 12, rootSeed: 0, runId: "digest-check", runLabel: "digest-check", systemPrompt: TOOLS_PROMPT, neuralese: transport.runtime });\n'
+            '  return { accepted: run.outcome.accepted, digestDelivered: consumerPrompt.includes("UNIQUE_CHUNK_DIGEST_MARKER_9471") };\n'
+            '}\n'
+            '\n'
             'const faninParent = await probeRootLeak(faninRecord, "return await doc_chunk.read(chunk_ids[0]);");\n'
             'const seqParent = await probeRootLeak(seqRecord, "return JSON.stringify(await hop_1.read_bucket());");\n'
             'const crossHop = await probeCrossHopLeak(seqRecord);\n'
-            'console.log(JSON.stringify({ faninParent, seqParent, crossHop }));\n'
+            'const digestCheck = await probeDigestDelivery(faninRecord);\n'
+            'console.log(JSON.stringify({ faninParent, seqParent, crossHop, digestCheck }));\n'
         ),
         encoding='utf-8',
     )
@@ -546,3 +817,6 @@ def test_live_ts_host_verify_smoke_and_blindness_both_modes(tmp_path: Path):
     assert iso['crossHop']['accepted'] is not True
     hop2_msg = '\n'.join(iso['crossHop']['hop2Tools'])
     assert 'hop_1' in hop2_msg and 'callable-scope' in hop2_msg and 'unavailable in this call' in hop2_msg
+
+    assert iso['digestCheck']['accepted'] is True
+    assert iso['digestCheck']['digestDelivered'] is True
