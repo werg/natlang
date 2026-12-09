@@ -737,14 +737,27 @@ def prepare(spec, evaluate):
                     for i, (world, result) in enumerate(support['results'])]
         resolved = support['scored'] / max(1, support['rollouts'])
         max_baseline = spec.get('max_baseline')
+        min_baseline = spec.get('min_baseline')
         baseline_saturated = (
             max_baseline is not None
             and support['success'] is not None
             and float(support['success']) >= float(max_baseline)
         )
+        baseline_below_floor = (
+            min_baseline is not None
+            and float(min_baseline) > 0.0
+            and support['success'] is not None
+            and float(support['success']) < float(min_baseline)
+        )
         # a support collection in which no run reached a verdict measures nothing: no evidence, no episode;
-        # a support collection whose unguided baseline already meets/exceeds max_baseline (default 0.90) is saturated
-        admitted = support['success'] is not None and not all_passed(support) and not baseline_saturated
+        # a support collection whose unguided baseline already meets/exceeds max_baseline (default 0.90) is saturated,
+        # and one below min_baseline (when configured > 0.0) is skipped as below floor
+        admitted = (
+            support['success'] is not None
+            and not all_passed(support)
+            and not baseline_saturated
+            and not baseline_below_floor
+        )
         prepared = {'schema': 'natlang.memetic-prepared/1', 'support_success': support['success'],
                     'resolved_fraction': round(resolved, 3), 'attempts': attempts, 'admitted': admitted}
         write_json_durable(path, prepared)

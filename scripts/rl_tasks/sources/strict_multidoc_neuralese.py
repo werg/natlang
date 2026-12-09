@@ -17,24 +17,25 @@ Closes two core Neuralese bottleneck gaps with runtime-enforced parent blindness
    - Splits MuSiQue paragraphs / DROP passages / QuALITY articles into 4-6 isolated chunks
      behind a read-only `doc_chunk` host service scoped exclusively to
      `answer_multidoc_fanin/inspect_chunk.nl`.
-   - Each child reads ONLY its assigned chunk via `doc_chunk.read(chunk_id)` and returns ONLY
-     the strict opaque handle `{ chunk_id: string, inspected: boolean }` wrapped in
-     `Neuralese<ChunkEvidence>` (zero answer text or extracted prose leaked in visible JSON).
-   - The blind parent orchestrates parallel chunk inspection and synthesizes the exact answer
-     purely from `Neuralese<ChunkEvidence>[]`.
+   - Each child reads ONLY its assigned chunk via `doc_chunk.read(chunk_id)` and returns an
+     opaque `Neuralese<string>` compressed semantic digest carrying the relevant narrative clues,
+     facts, entities, numbers, or option support/elimination evidence from that chunk.
+   - The blind parent orchestrates parallel chunk inspection and passes `Neuralese<string>[]`
+     directly into `synthesize_choice` / `synthesize_answer` without ever reading any chunk text
+     or calling `read(...)` on the handles.
 
 2. `strict_sequential_hop_chain`:
    - Built directly from MuSiQue's real 2-hop, 3-hop, and 4-hop `question_decomposition` chains.
    - Each hop `h` has its own isolated service `hop_h` holding ONLY hop `h`'s paragraph bucket
      (1 true supporting paragraph + 2-3 disjoint distractor paragraphs), scoped exclusively to
      `solve_hop_chain/inspect_hop_h.nl` via `semantics.service_scopes`.
-   - Stage 1 (`inspect_hop_1`) inspects `hop_1` and returns ONLY `{ stage: 1, done: true }`
-     wrapped in `Neuralese<Hop1State>` (zero bridge entity in text).
-   - Stage `h >= 2` (`inspect_hop_h`) receives `Neuralese<Hop{h-1}State>`, inspects ONLY `hop_h`
-     (cannot see earlier or later hops' paragraphs!), and returns ONLY `{ stage: h, done: true }`
-     wrapped in `Neuralese<Hop{h}State>`.
-   - The blind parent / `finalize_answer` receives ONLY the final `Neuralese<HopNState>`
-     (cannot read ANY paragraphs) and emits the exact verified final answer.
+   - Stage 1 (`inspect_hop_1`) inspects `hop_1` and returns an opaque `Neuralese<string>` bridge
+     digest carrying stage 1's resolved `#1` entity/answer and supporting fact.
+   - Stage `h >= 2` (`inspect_hop_h`) receives `Neuralese<string>` (`prev_state`), inspects ONLY
+     `hop_h` (cannot see earlier or later hops' paragraphs!), and returns an opaque
+     `Neuralese<string>` bridge digest carrying the updated chain state and resolved `#h` entity.
+   - The blind parent passes the final `Neuralese<string>` handle directly into `finalize_answer`
+     (cannot read ANY paragraphs or call `read(...)` on handles) to emit the exact verified answer.
 """
 from __future__ import annotations
 
@@ -61,7 +62,7 @@ from natlang_neuralese.common.paths import resolve_str  # noqa: E402
 from scripts.rl_tasks.common import jsonl_write, make_case, nl_file, text_digest, unit_split  # noqa: E402
 
 SOURCE = 'strict_multidoc_neuralese'
-REVISION = '20261204'
+REVISION = '20261209'
 
 DATASETS: tuple[str, ...] = ('musique', 'drop', 'quality')
 MODES: tuple[str, ...] = ('strict_multidoc_fanin', 'strict_sequential_hop_chain')
@@ -76,7 +77,6 @@ LICENSE_QUALITY = 'CC-BY-4.0'
 
 LETTERS = 'ABCD'
 CHOICE_T = '"A" | "B" | "C" | "D"'
-CHUNK_EVIDENCE_T = '{ chunk_id: string; inspected: boolean }'
 
 QA_SPAN_ORACLE: dict[str, Any] = {'level': 'span', 'normalization': 'qa', 'threshold': 0.8}
 
@@ -180,12 +180,16 @@ def _nl_file_with_header(
     *,
     types: dict[str, str] | None = None,
     readout: str | None = None,
+    budget: dict[str, int] | None = None,
 ) -> str:
-    """Format a `.nl` file with YAML frontmatter supporting `readout:` and `types:`."""
+    """Format a `.nl` file with YAML frontmatter supporting `readout:`, `budget:`, and `types:`."""
     base = nl_file(args, returns, body)
     extra_lines: list[str] = []
     if readout:
         extra_lines.append(f'readout: {readout}')
+    if budget:
+        entries = ', '.join(f'{k}: {int(v)}' for k, v in budget.items())
+        extra_lines.append(f'budget: {{ {entries} }}')
     if types:
         extra_lines.append('types:')
         for name, type_expr in types.items():
@@ -196,10 +200,6 @@ def _nl_file_with_header(
     pos = base.find(marker)
     assert pos != -1
     return base[:pos] + '\n' + '\n'.join(extra_lines) + base[pos:]
-
-
-def _hop_state_type(stage: int) -> str:
-    return f'{{ stage: {stage}; done: boolean }}'
 
 
 def _select_safe_wrong_strings(
@@ -937,7 +937,6 @@ def build_fanin_program_files(
     """Build the 3-file blind-parent `strict_multidoc_fanin` program (`answer_multidoc_fanin.nl` + 2 children)."""
     is_mcq = dataset == 'quality'
     root_name = 'answer_multidoc_fanin'
-    root_types = {'ChunkEvidence': CHUNK_EVIDENCE_T}
 
     if is_mcq:
         root_args = {'question': 'string', 'options': 'Record<string, string>', 'chunk_ids': 'string[]'}
@@ -947,27 +946,28 @@ def build_fanin_program_files(
             'You are a BLIND parent: you do NOT have access to any document text (the `doc_chunk` service '
             'is scoped exclusively to `inspect_chunk`). Orchestrate the reading in one eval:\n'
             '1. Run `const evidence = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options)));` '
-            'to obtain one private `Neuralese<ChunkEvidence>` handle per document chunk.\n'
-            '2. Return `(await decide(synthesize_choice, question, options, evidence)).value;` passing ONLY '
-            'question, options, and the `Neuralese<ChunkEvidence>[]` handles.'
+            'to obtain one opaque `Neuralese<string>` semantic digest per document chunk.\n'
+            '2. Pass `question`, `options`, and the `Neuralese<string>[]` handles directly into '
+            '`return (await decide(synthesize_choice, question, options, evidence)).value;`.'
         )
         inspect_body = (
-            'Inspect one isolated document chunk and encode every narrative detail, event, character action, '
-            'or clue that supports or rules out any of options for question into your private '
-            '`Neuralese<ChunkEvidence>` state.\n\n'
+            'Inspect one isolated document chunk and produce a concise compressed `Neuralese<string>` semantic '
+            'digest carrying every narrative detail, event, character action, quote, or clue in this chunk that '
+            'supports or rules out any of `options` for `question`.\n\n'
             'Take two turns:\n'
             '1. First eval: read and print the raw chunk text with `console.log(await doc_chunk.read(chunk_id));`.\n'
-            '2. Second turn: after reading the printed text in your context, call `return_result` with ONLY the '
-            'strict handle `{ chunk_id, inspected: true }` (never leak answer text or prose summaries into the JSON fields).'
+            '2. Second turn: after reading the printed text in your context, call `return_result` (`status: "success"`) '
+            'with a concise structured `Neuralese<string>` digest reporting `chunk_id`, whether this chunk is relevant '
+            'to `question`, all exact supporting facts/quotes from this chunk, and which option letters in `options` '
+            'are supported or ruled out (or `no relevant evidence` if unrelated).'
         )
         synth_file = _nl_file_with_header(
-            args={'question': 'string', 'options': 'Record<string, string>', 'evidence': 'Neuralese<ChunkEvidence>[]'},
+            args={'question': 'string', 'options': 'Record<string, string>', 'evidence': 'Neuralese<string>[]'},
             returns=CHOICE_T,
-            types={'ChunkEvidence': CHUNK_EVIDENCE_T},
             readout='decision',
             body=(
-                'Choose the single option letter ("A", "B", "C", or "D") that best answers question, '
-                'synthesizing directly from the private `Neuralese<ChunkEvidence>` states already carried in your prompt context.'
+                'Choose the single option letter ("A", "B", "C", or "D") that best answers `question`, '
+                'synthesizing directly from the opaque `Neuralese<string>` chunk digests carried in `evidence`.'
             ),
         )
         synth_name = f'{root_name}/synthesize_choice.nl'
@@ -984,25 +984,27 @@ def build_fanin_program_files(
             'You are a BLIND parent: you do NOT have access to any document text (the `doc_chunk` service '
             'is scoped exclusively to `inspect_chunk`). Orchestrate the synthesis in one eval:\n'
             '1. Run `const evidence = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question)));` '
-            'to obtain one private `Neuralese<ChunkEvidence>` handle per chunk.\n'
-            '2. Return `await synthesize_answer(question, evidence);` passing ONLY question and the '
-            '`Neuralese<ChunkEvidence>[]` handles.'
+            'to obtain one opaque `Neuralese<string>` semantic digest per chunk.\n'
+            '2. Pass `question` and the `Neuralese<string>[]` handles directly into '
+            '`return await synthesize_answer(question, evidence);`.'
         )
         inspect_body = (
-            'Inspect one isolated document chunk and encode every fact, entity, count, date, number, '
-            'or relational bridge bearing on question into your private `Neuralese<ChunkEvidence>` state.\n\n'
+            'Inspect one isolated document chunk and produce a concise compressed `Neuralese<string>` semantic '
+            'digest carrying every fact, entity, count, date, number, quote, or relational bridge in this chunk '
+            'bearing on `question`.\n\n'
             'Take two turns:\n'
             '1. First eval: read and print the raw chunk text with `console.log(await doc_chunk.read(chunk_id));`.\n'
-            '2. Second turn: after reading the printed text in your context, call `return_result` with ONLY the '
-            'strict handle `{ chunk_id, inspected: true }` (never leak extracted prose or candidate answers into the JSON fields).'
+            '2. Second turn: after reading the printed text in your context, call `return_result` (`status: "success"`) '
+            'with a concise structured `Neuralese<string>` digest reporting `chunk_id` and every exact relevant fact, '
+            'entity, date, number, or bridge relation from this chunk needed to answer `question` '
+            '(or `no relevant evidence` if unrelated).'
         )
         synth_file = _nl_file_with_header(
-            args={'question': 'string', 'evidence': 'Neuralese<ChunkEvidence>[]'},
+            args={'question': 'string', 'evidence': 'Neuralese<string>[]'},
             returns=returns_type,
-            types={'ChunkEvidence': CHUNK_EVIDENCE_T},
             body=(
-                f'Synthesize the {answer_hint} to question directly from the private `Neuralese<ChunkEvidence>` '
-                'states already carried in your prompt context, and reply immediately with `return_result`.'
+                f'Synthesize the {answer_hint} to `question` directly from the opaque `Neuralese<string>` '
+                'chunk digests carried in `evidence`, and reply immediately with `return_result`.'
             ),
         )
         synth_name = f'{root_name}/synthesize_answer.nl'
@@ -1010,13 +1012,12 @@ def build_fanin_program_files(
     root_file = _nl_file_with_header(
         args=root_args,
         returns=returns_type,
-        types=root_types,
         body=root_body,
     )
     inspect_file = _nl_file_with_header(
         args=inspect_args,
-        returns='Neuralese<ChunkEvidence>',
-        types={'ChunkEvidence': CHUNK_EVIDENCE_T},
+        returns='Neuralese<string>',
+        budget={'maxTurns': 4},
         body=inspect_body,
     )
     return {
@@ -1032,7 +1033,6 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
         raise ValueError(f'unsupported hop count: {n_hops}; expected 2, 3, or 4')
 
     root_name = 'solve_hop_chain'
-    all_hop_types = {f'Hop{h}State': _hop_state_type(h) for h in range(1, n_hops + 1)}
 
     step_lines = ['const s1 = await inspect_hop_1(question, hop_questions[0]);']
     for h in range(2, n_hops + 1):
@@ -1043,12 +1043,12 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
     root_file = _nl_file_with_header(
         args={'question': 'string', 'hop_questions': 'string[]'},
         returns='string',
-        types=all_hop_types,
         body=(
             f'Answer the {n_hops}-hop question by chaining {n_hops} isolated stage workers in sequence.\n\n'
             'You are a BLIND parent: you do NOT have access to ANY hop paragraph bucket (`hop_1`..`hop_N` '
-            'are each scoped exclusively to their matching `inspect_hop_h` child). Execute the sequential '
-            'Neuralese chain in one eval:\n'
+            'are each scoped exclusively to their matching `inspect_hop_h` child). Each stage returns an '
+            'opaque `Neuralese<string>` bridge digest. Pass those handles directly without unpacking them '
+            'and execute the sequential chain in one eval:\n'
             f'```ts\n{orchestration_snippet}\n```\n'
             'Return the short final answer phrase (name, date, number, or yes/no — not a full sentence).'
         ),
@@ -1056,51 +1056,48 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
 
     files: dict[str, str] = {f'{root_name}.nl': root_file}
 
-    # Stage 1: reads ONLY hop_1, returns Neuralese<Hop1State> with { stage: 1, done: true }.
+    # Stage 1: reads ONLY hop_1, returns an opaque Neuralese<string> bridge digest.
     files[f'{root_name}/inspect_hop_1.nl'] = _nl_file_with_header(
         args={'question': 'string', 'hop_question': 'string'},
-        returns='Neuralese<Hop1State>',
-        types={'Hop1State': _hop_state_type(1)},
+        returns='Neuralese<string>',
+        budget={'maxTurns': 4},
         body=(
-            'Stage 1 of the multi-hop chain: resolve hop_question using ONLY your isolated `hop_1` bucket '
-            'and encode the resolved bridge entity and supporting fact into your private `Neuralese<Hop1State>`.\n\n'
+            'Stage 1 of the multi-hop chain: resolve `hop_question` using ONLY your isolated `hop_1` bucket '
+            'and emit a concise `Neuralese<string>` bridge digest.\n\n'
             'Take two turns:\n'
             '1. First eval: read and print all paragraphs cleanly in one call:\n'
             '   `console.log((await hop_1.read_bucket()).map(p => `[${p.id}] ${p.title}\\n${p.text}`).join("\\n\\n"));`\n'
-            '2. Second turn: identify the supporting paragraph and resolve the hop-1 answer internally, then '
-            'call `return_result` with ONLY the strict handle `{ stage: 1, done: true }` (ZERO bridge entity text in JSON).'
+            '2. Second turn: identify the supporting paragraph, resolve the hop-1 answer (`#1`), and call '
+            '`return_result` (`status: "success"`) with a concise `Neuralese<string>` bridge digest reporting '
+            'the exact resolved `#1` entity/answer and the key supporting fact from `hop_1`.'
         ),
     )
 
-    # Stages 2..N: receive Neuralese<Hop{h-1}State>, read ONLY hop_h, return Neuralese<Hop{h}State>.
+    # Stages 2..N: receive Neuralese<string> prev_state, read ONLY hop_h, return Neuralese<string>.
     for h in range(2, n_hops + 1):
-        prev_t = f'Hop{h - 1}State'
-        curr_t = f'Hop{h}State'
         files[f'{root_name}/inspect_hop_{h}.nl'] = _nl_file_with_header(
-            args={'question': 'string', 'hop_question': 'string', 'prev_state': f'Neuralese<{prev_t}>'},
-            returns=f'Neuralese<{curr_t}>',
-            types={prev_t: _hop_state_type(h - 1), curr_t: _hop_state_type(h)},
+            args={'question': 'string', 'hop_question': 'string', 'prev_state': 'Neuralese<string>'},
+            returns='Neuralese<string>',
+            budget={'maxTurns': 4},
             body=(
-                f'Stage {h} of the multi-hop chain: combine the hidden bridge state already carried in your prompt '
-                f'context from prev_state (`Neuralese<{prev_t}>`) with ONLY your isolated `hop_{h}` bucket to resolve '
-                f'hop_question (substituting #1/#2/#3 from prior stages), and encode the resolved stage-{h} result into '
-                f'your private `Neuralese<{curr_t}>`.\n\n'
+                f'Stage {h} of the multi-hop chain: combine the resolved bridge state carried in `prev_state` '
+                f'(`Neuralese<string>`) with ONLY your isolated `hop_{h}` bucket to resolve `hop_question` '
+                f'(substituting #1/#2/#3 from prior stages), and emit a concise `Neuralese<string>` bridge digest.\n\n'
                 'Take two turns:\n'
                 f'1. First eval: read and print all paragraphs cleanly in one call:\n'
                 f'   `console.log((await hop_{h}.read_bucket()).map(p => `[${{p.id}}] ${{p.title}}\\n${{p.text}}`).join("\\n\\n"));`\n'
-                f'2. Second turn: resolve stage {h} internally and call `return_result` with ONLY the strict handle '
-                f'`{{ stage: {h}, done: true }}` (ZERO bridge entity or answer text leaked in JSON).'
+                f'2. Second turn: resolve stage {h} (`#{h}`) using the prior bridge entity and your `hop_{h}` bucket, '
+                f'then call `return_result` (`status: "success"`) with a concise `Neuralese<string>` digest carrying '
+                f'the prior bridge chain plus the exact resolved `#{h}` entity/answer and supporting fact.'
             ),
         )
 
-    final_t = f'Hop{n_hops}State'
     files[f'{root_name}/finalize_answer.nl'] = _nl_file_with_header(
-        args={'question': 'string', 'final_state': f'Neuralese<{final_t}>'},
+        args={'question': 'string', 'final_state': 'Neuralese<string>'},
         returns='string',
-        types={final_t: _hop_state_type(n_hops)},
         body=(
-            f'You are a BLIND final consumer with no paragraph access. The resolved answer from `final_state` '
-            f'(`Neuralese<{final_t}>`) is already carried in your prompt context; reply directly in one turn using '
+            'You are a BLIND final consumer with no paragraph access. Read the resolved multi-hop bridge chain '
+            'and final answer carried in `final_state` (`Neuralese<string>`), and reply directly in one turn using '
             '`return_result` with ONLY the concise answer phrase (entity, date, number, or yes/no).'
         ),
     )
@@ -1196,23 +1193,23 @@ def make_fanin_case(
         )
         synth_key = 'synthesize_answer'
 
-    inspect_smoke_code = (
-        'await doc_chunk.read(chunk_id);\n'
-        'return { chunk_id, inspected: true };'
-    )
+    inspect_smoke_turns = [
+        ['eval', {'code': 'console.log(await doc_chunk.read(chunk_id));'}],
+        ['return_result', {'status': 'success', 'value': f'chunk evidence digest for {case_key}'}],
+    ]
     smoke_spec = {
         'name': f'strict_multidoc_fanin_{ds}',
         'program': 'strict-multidoc-fanin',
         'depth': 2,
         'producers': ['inspect_chunk'],
         'relay': True,
-        'typed_neuralese': True,
+        'typed_neuralese': False,
         'iterate': False,
         'functions': 3,
         'smoke': {
             'root': [['eval', {'code': smoke_root_code, 'finish': True}]],
             'children': {
-                'inspect_chunk': {'$turns': [['eval', {'code': inspect_smoke_code, 'finish': True}]]},
+                'inspect_chunk': {'$turns': inspect_smoke_turns},
                 synth_key: expected,
             },
         },
@@ -1244,7 +1241,7 @@ def make_fanin_case(
         reference_root=[['return_result', {'status': 'success', 'value': expected}]],
         wrong=wrong,
         aliases=aliases,
-        neuralese_room='inspect_chunk -> Neuralese<ChunkEvidence>[] -> blind parent synthesis',
+        neuralese_room='inspect_chunk -> Neuralese<string>[] -> blind parent synthesis',
         revision=REVISION,
         difficulty=difficulty,
         extra_semantics={
@@ -1252,7 +1249,7 @@ def make_fanin_case(
             'episode_model_calls': max(32, 3 * (len(chunks) + 3)),
         },
         split=eff_split,
-        framing='strict-handle-fanin',
+        framing='neuralese-digest-fanin',
     )
     case['semantics']['files'][f'{root_name}.nl'] = root_text
     case['source_groups'] = sorted(set(record['source_groups']))
@@ -1263,7 +1260,7 @@ def make_fanin_case(
     case['curriculum']['external']['strict_multidoc_neuralese'] = {
         'mode': 'strict_multidoc_fanin',
         'dataset': ds,
-        'bottleneck_mode': 'strict_handle',
+        'bottleneck_mode': 'neuralese_digest',
         'chunk_count': len(chunks),
         'chunk_ids': [c['chunk_id'] for c in chunks],
         'q_hash': record['q_hash'],
@@ -1321,10 +1318,16 @@ def make_sequential_hop_case(
 
     smoke_children: dict[str, Any] = {
         f'inspect_hop_{h}': {
-            '$turns': [[
-                'eval',
-                {'code': f'await hop_{h}.read_bucket(); return {{ stage: {h}, done: true }};', 'finish': True},
-            ]]
+            '$turns': [
+                [
+                    'eval',
+                    {'code': f'console.log((await hop_{h}.read_bucket()).map(p => `[${{p.id}}] ${{p.title}}\\n${{p.text}}`).join("\\n\\n"));'},
+                ],
+                [
+                    'return_result',
+                    {'status': 'success', 'value': f'Stage {h} resolved bridge digest for {record["id"]}.'},
+                ],
+            ]
         }
         for h in range(1, n_hops + 1)
     }
@@ -1336,7 +1339,7 @@ def make_sequential_hop_case(
         'depth': n_hops + 1,
         'producers': [f'inspect_hop_{h}' for h in range(1, n_hops + 1)],
         'relay': True,
-        'typed_neuralese': True,
+        'typed_neuralese': False,
         'iterate': False,
         'functions': n_hops + 2,
         'smoke': {
@@ -1371,7 +1374,7 @@ def make_sequential_hop_case(
         reference_root=[['return_result', {'status': 'success', 'value': expected}]],
         wrong=wrong,
         aliases=aliases,
-        neuralese_room=' -> '.join(f'inspect_hop_{h}(Neuralese<Hop{h}State>)' for h in range(1, n_hops + 1)) + ' -> finalize_answer',
+        neuralese_room=' -> '.join(f'inspect_hop_{h}(Neuralese<string>)' for h in range(1, n_hops + 1)) + ' -> finalize_answer',
         revision=REVISION,
         difficulty=f'{n_hops}hop-chain',
         extra_semantics={
@@ -1379,7 +1382,7 @@ def make_sequential_hop_case(
             'episode_model_calls': max(32, 4 * (n_hops + 3)),
         },
         split=eff_split,
-        framing='strict-handle-sequential-chain',
+        framing='neuralese-digest-sequential-chain',
     )
     case['semantics']['files'][f'{root_name}.nl'] = root_text
     case['source_groups'] = sorted(set(record['source_groups']))
@@ -1390,7 +1393,7 @@ def make_sequential_hop_case(
     case['curriculum']['external']['strict_multidoc_neuralese'] = {
         'mode': 'strict_sequential_hop_chain',
         'dataset': 'musique',
-        'bottleneck_mode': 'strict_handle',
+        'bottleneck_mode': 'neuralese_digest',
         'n_hops': n_hops,
         'is_linear_chain': bool(record['is_linear_chain']),
         'hop_services': [b['service_name'] for b in buckets],
