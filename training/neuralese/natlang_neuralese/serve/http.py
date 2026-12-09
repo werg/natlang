@@ -217,6 +217,10 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                         "routes": routes,
                                         **({"rl_policy_binding": engine.rl_policy_binding}
                                            if getattr(engine, "rl_policy_binding", None) else {}),
+                                        **({"sglang_adapter_slots": int(getattr(engine, "sglang_adapter_slots", 0)),
+                                            "sglang_adapter_rank": int(getattr(engine, "sglang_adapter_rank", 0))}
+                                           if getattr(engine, "sglang_url", None) or hasattr(engine, "sglang_adapter_slots")
+                                           else {}),
                                         "prompt_rendering": engine.prompt_rendering,
                                         "prompt_rendering_identity_sha256": prompt_identity["identity_sha256"],
                                         "serving_config": getattr(engine, "serving_config", None),

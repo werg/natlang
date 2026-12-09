@@ -73,11 +73,12 @@ def _parse_target_classes(raw: str | list[str] | tuple[str, ...] | None) -> list
         return None
     return items
 DEFAULT_SAMPLES = 2
+DEFAULT_TRAIN_SAMPLES = 4
 DEFAULT_WORKERS = 8
 DEFAULT_CASE_SECONDS = 900
 DEFAULT_MAX_MODEL_REQUESTS = 40
-DEFAULT_MAX_TURNS = 24
-DEFAULT_CONTEXT_TOKENS = 16384
+DEFAULT_MAX_TURNS = 128
+DEFAULT_CONTEXT_TOKENS = 131072
 DEFAULT_TOP_P = 0.95
 
 
@@ -129,11 +130,102 @@ def _http_put_bytes(
         return json.loads(raw) if raw.strip() else {}
 
 
-def attest_actor(endpoint: str, *, compile_site_url: str | None = None, timeout: float = 30.0) -> dict[str, Any]:
+def required_sglang_adapter_rank(
+    rank: int,
+    *,
+    parameterization: str = DEFAULT_PARAMETERIZATION,
+    target_classes: str | list[str] | tuple[str, ...] | None = DEFAULT_TARGET_CLASSES,
+) -> int:
+    """Minimum SGLang fused adapter slot rank required for the requested tune.build adapter config."""
+    if parameterization == 'soft-only' or int(rank) <= 0:
+        return 0
+    parsed = _parse_target_classes(target_classes)
+    if parsed is None or 'attention' in parsed:
+        return 3 * int(rank)
+    if 'mlp' in parsed:
+        return 2 * int(rank)
+    return int(rank)
+
+
+def verify_actor_for_compile(
+    actor_info: dict[str, Any],
+    *,
+    checkpoint: Path | None = None,
+    compile_mode: str = 'auto',
+    rank: int = 8,
+    parameterization: str = DEFAULT_PARAMETERIZATION,
+    target_classes: str | list[str] | tuple[str, ...] | None = DEFAULT_TARGET_CLASSES,
+) -> dict[str, Any]:
+    """Fail-closed attestation of checkpoint SHA-256 identity and SGLang LoRA adapter slot/rank capacity."""
+    verified: dict[str, Any] = {'checkpoint_verified': False, 'sglang_adapters_verified': False}
+    actor_sha = actor_info.get('checkpoint_sha256')
+    if checkpoint is not None and actor_sha:
+        ckpt_path = Path(checkpoint)
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f'checkpoint file not found: {ckpt_path}')
+        ckpt_sha = sha256_file_hex(ckpt_path)
+        if ckpt_sha != str(actor_sha):
+            raise ValueError(
+                f'checkpoint SHA-256 mismatch: local {ckpt_path} has {ckpt_sha}, '
+                f'but live actor at {actor_info.get("endpoint")} serves {actor_sha}; '
+                'refusing to compile or evaluate weights built for a different checkpoint'
+            )
+        verified['checkpoint_verified'] = True
+        verified['checkpoint_sha256'] = ckpt_sha
+
+    uses_tune = compile_mode in ('tune', 'both') or (compile_mode == 'auto' and checkpoint is not None)
+    req_rank = required_sglang_adapter_rank(
+        rank, parameterization=parameterization, target_classes=target_classes
+    )
+    if uses_tune and req_rank > 0:
+        is_sglang = (
+            actor_info.get('serving_engine') == 'sglang'
+            or actor_info.get('sglang_adapter_slots') is not None
+            or actor_info.get('sglang_adapter_rank') is not None
+        )
+        if is_sglang:
+            slots = actor_info.get('sglang_adapter_slots')
+            slot_rank = actor_info.get('sglang_adapter_rank')
+            if slots is None or int(slots) <= 0:
+                raise ValueError(
+                    f'SGLang actor at {actor_info.get("endpoint")} reports sglang_adapter_slots={slots!r} '
+                    f'(requires > 0 for compile_mode={compile_mode!r}, parameterization={parameterization!r}, '
+                    f'rank={rank}); relaunch the actor with '
+                    f'--sglang-adapter-slots 8 --sglang-adapter-rank {max(32, req_rank)} --sglang-kv-gb 12'
+                )
+            if slot_rank is None or int(slot_rank) < req_rank:
+                raise ValueError(
+                    f'SGLang actor at {actor_info.get("endpoint")} reports sglang_adapter_rank={slot_rank!r}, '
+                    f'which is below required fused slot rank {req_rank} '
+                    f'(rank={rank}, target_classes={_parse_target_classes(target_classes) or "all"}; '
+                    'fused qkv_proj requires 3*rank); relaunch the actor with '
+                    f'--sglang-adapter-slots {max(8, int(slots))} --sglang-adapter-rank {max(32, req_rank)} '
+                    '--sglang-kv-gb 12'
+                )
+            verified['sglang_adapters_verified'] = True
+            verified['sglang_adapter_slots'] = int(slots)
+            verified['sglang_adapter_rank'] = int(slot_rank)
+            verified['required_sglang_adapter_rank'] = req_rank
+    return verified
+
+
+def attest_actor(
+    endpoint: str,
+    *,
+    compile_site_url: str | None = None,
+    timeout: float = 30.0,
+    checkpoint: Path | None = None,
+    compile_mode: str | None = None,
+    rank: int = 8,
+    parameterization: str = DEFAULT_PARAMETERIZATION,
+    target_classes: str | list[str] | tuple[str, ...] | None = DEFAULT_TARGET_CLASSES,
+) -> dict[str, Any]:
     """Attest the live SGLang/native actor via GET /v1/neuralese/info and probe T3 compile-site health."""
     base = endpoint.rstrip('/')
     info = _http_json(f'{base}/v1/neuralese/info', timeout=timeout)
     native_state = info.get('native_state') or {}
+    rl_binding = info.get('rl_policy_binding') or {}
+    serving_engine = rl_binding.get('serving_engine') if isinstance(rl_binding.get('serving_engine'), dict) else {}
     capabilities = list(info.get('capabilities') or ())
     t3_url = (compile_site_url or '').rstrip('/') or base
     t3_health = None
@@ -143,18 +235,42 @@ def attest_actor(endpoint: str, *, compile_site_url: str | None = None, timeout:
         except (urllib.error.URLError, OSError, ValueError):
             if compile_site_url:
                 raise
-    return {
+    sglang_adapter_slots = info.get('sglang_adapter_slots')
+    if sglang_adapter_slots is None:
+        sglang_adapter_slots = serving_engine.get('adapter_slots')
+    if sglang_adapter_slots is None:
+        sglang_adapter_slots = serving_engine.get('sglang_adapter_slots')
+    sglang_adapter_rank = info.get('sglang_adapter_rank')
+    if sglang_adapter_rank is None:
+        sglang_adapter_rank = serving_engine.get('adapter_rank')
+    if sglang_adapter_rank is None:
+        sglang_adapter_rank = serving_engine.get('sglang_adapter_rank')
+    attested_sha = rl_binding.get('checkpoint_sha256') or native_state.get('checkpoint_sha256')
+    attested = {
         'endpoint': base,
-        'policy_id': info.get('policy_id') or native_state.get('checkpoint_sha256'),
-        'checkpoint_sha256': native_state.get('checkpoint_sha256'),
+        'policy_id': info.get('policy_id') or attested_sha,
+        'checkpoint_sha256': attested_sha,
         'architecture': native_state.get('architecture'),
         'tokenizer_fingerprint': native_state.get('tokenizer_fingerprint'),
         'embedding_weight_sha256': native_state.get('embedding_weight_sha256'),
         'capabilities': capabilities,
         'native_state_enabled': bool(native_state.get('enabled')),
+        'serving_engine': serving_engine.get('engine'),
+        'sglang_adapter_slots': None if sglang_adapter_slots is None else int(sglang_adapter_slots),
+        'sglang_adapter_rank': None if sglang_adapter_rank is None else int(sglang_adapter_rank),
         'compile_site_url': t3_url if t3_health and t3_health.get('ok') else None,
         'compile_site_health': t3_health,
     }
+    if checkpoint is not None or compile_mode is not None:
+        verify_actor_for_compile(
+            attested,
+            checkpoint=checkpoint,
+            compile_mode=compile_mode or 'auto',
+            rank=rank,
+            parameterization=parameterization,
+            target_classes=target_classes,
+        )
+    return attested
 
 
 def upload_release_to_actor(
@@ -373,19 +489,34 @@ def load_benchmark_spec(
 # --------------------------------------------------------------------------- Token & episode metrics extraction
 
 
+def _first_not_none(*values: Any) -> Any:
+    for val in values:
+        if val is not None:
+            return val
+    return None
+
+
 def _turn_token_counts(turn: dict[str, Any]) -> tuple[int, int]:
     """Extract (prompt_tokens, completion_tokens) from one recorded episode turn or trajectory step."""
     usage = turn.get('usage') if isinstance(turn.get('usage'), dict) else {}
     resp = turn.get('response') if isinstance(turn.get('response'), dict) else {}
     resp_usage = resp.get('usage') if isinstance(resp.get('usage'), dict) else {}
-    sampling = turn.get('sampling') if isinstance(turn.get('sampling'), dict) else {}
+    model_resp = turn.get('model_response') if isinstance(turn.get('model_response'), dict) else {}
+    model_resp_usage = model_resp.get('usage') if isinstance(model_resp.get('usage'), dict) else {}
+    sampling = (
+        turn.get('sampling')
+        if isinstance(turn.get('sampling'), dict)
+        else model_resp.get('rl_sampling')
+        if isinstance(model_resp.get('rl_sampling'), dict)
+        else {}
+    )
 
-    prompt_tok = (
-        usage.get('prompt_tokens')
-        if usage.get('prompt_tokens') is not None
-        else resp_usage.get('prompt_tokens')
-        if resp_usage.get('prompt_tokens') is not None
-        else resp.get('prompt_tokens')
+    prompt_tok = _first_not_none(
+        usage.get('prompt_tokens'),
+        model_resp_usage.get('prompt_tokens'),
+        model_resp.get('prompt_tokens'),
+        resp_usage.get('prompt_tokens'),
+        resp.get('prompt_tokens'),
     )
     if prompt_tok is None and isinstance(sampling.get('prompt'), list):
         total = 0
@@ -398,17 +529,42 @@ def _turn_token_counts(turn: dict[str, Any]) -> tuple[int, int]:
         if total > 0:
             prompt_tok = total
 
-    comp_tok = (
-        usage.get('completion_tokens')
-        if usage.get('completion_tokens') is not None
-        else resp_usage.get('completion_tokens')
-        if resp_usage.get('completion_tokens') is not None
-        else resp.get('completion_tokens')
+    comp_tok = _first_not_none(
+        usage.get('completion_tokens'),
+        model_resp_usage.get('completion_tokens'),
+        model_resp.get('completion_tokens'),
+        resp_usage.get('completion_tokens'),
+        resp.get('completion_tokens'),
     )
     if comp_tok is None and isinstance(sampling.get('samples'), list):
         comp_tok = len(sampling['samples'])
 
     return int(prompt_tok or 0), int(comp_tok or 0)
+
+
+def _resolve_results_path(output: str | Path | None) -> Path | None:
+    """Resolve an entry's ``output`` (direct results.jsonl(.zst) file or sample directory) via episode_files.present."""
+    if not output:
+        return None
+    from natlang_neuralese.rl.episode_files import present
+
+    path = Path(output)
+    if path.is_dir():
+        return present(path / 'results.jsonl')
+    found = present(path)
+    if found is not None:
+        return found
+    if path.name not in ('results.jsonl', 'results.jsonl.zst'):
+        return present(path / 'results.jsonl')
+    return None
+
+
+def _read_results_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read a raw or zstd-compacted results.jsonl file using episode_files.read_bytes."""
+    from natlang_neuralese.rl.episode_files import read_bytes
+
+    raw = read_bytes(path).decode('utf-8')
+    return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
 
 def extract_episode_metrics(
@@ -428,13 +584,13 @@ def extract_episode_metrics(
         finish = finishes.get(key) or {}
         efficiency = row.get('execution_efficiency') or {}
 
-        # Read recorded turns from results.jsonl for exact prompt/completion token counts & call counts.
+        # Read recorded turns from results.jsonl (raw or .zst) for exact prompt/completion token & call counts.
         prompt_tokens = 0
         completion_tokens_turns = 0
         turn_calls = 0
-        results_path = Path(entry['output']) / 'results.jsonl' if entry.get('output') else None
-        if results_path is not None and results_path.is_file():
-            for rec in read_jsonl(results_path):
+        results_path = _resolve_results_path(entry.get('output'))
+        if results_path is not None:
+            for rec in _read_results_jsonl(results_path):
                 turns = rec.get('turns') or rec.get('trajectory') or ()
                 for t in turns:
                     p_tok, c_tok = _turn_token_counts(t)
@@ -445,9 +601,11 @@ def extract_episode_metrics(
         if prompt_tokens == 0 and finish.get('prompt_tokens') is not None:
             prompt_tokens = int(finish['prompt_tokens'])
         comp_tokens = (
-            int(finish['completion_tokens'])
+            completion_tokens_turns
+            if completion_tokens_turns > 0
+            else int(finish['completion_tokens'])
             if finish.get('completion_tokens') is not None
-            else completion_tokens_turns
+            else 0
         )
         model_calls = (
             int(efficiency['model_calls'])
@@ -804,10 +962,13 @@ def load_train_episodes_for_program(
     live_runner: Callable[..., dict[str, Any]],
     min_episodes: int,
     max_episodes: int,
+    train_samples: int = DEFAULT_TRAIN_SAMPLES,
 ) -> list[dict[str, Any]]:
     """Load K=3..10 verified native train episodes for ``spec`` (from file/dir or live on-policy collection)."""
     import program_tune
 
+    if int(train_samples) < 1:
+        raise ValueError(f'train_samples must be >= 1, got {train_samples}')
     episodes: list[dict[str, Any]] = []
     if spec.train_episodes_path is not None:
         raw_eps = list(read_jsonl(spec.train_episodes_path))
@@ -824,7 +985,7 @@ def load_train_episodes_for_program(
             episodes.append({'task_id': tid, 'key': key, 'turns': list(turns)})
     else:
         collect_dir = work_dir / 'train_collect'
-        live_runner(spec.train_cases, collect_dir, samples=2, match_seeds_from=None)
+        live_runner(spec.train_cases, collect_dir, samples=int(train_samples), match_seeds_from=None)
         for key, tid, _, turns in program_tune.sampled_episodes(collect_dir):
             episodes.append({'task_id': tid, 'key': key, 'turns': list(turns)})
 
@@ -867,6 +1028,7 @@ def compile_program_fewshot(
     http_json: Callable[..., dict[str, Any]] = _http_json,
     upload_release: Callable[[str, Path], dict[str, Any]] = upload_release_to_actor,
     run_tune_build: Callable[[Path, Path], dict[str, Any]] | None = None,
+    actor_verified: bool = False,
 ) -> dict[str, Any]:
     """Few-shot compile one program's local KB overlay + soft prompt + inference-time LoRA adapter from K train traces.
 
@@ -877,6 +1039,15 @@ def compile_program_fewshot(
     """
     import program_tune
 
+    if not actor_verified:
+        verify_actor_for_compile(
+            actor_info,
+            checkpoint=checkpoint,
+            compile_mode=compile_mode,
+            rank=rank,
+            parameterization=parameterization,
+            target_classes=target_classes,
+        )
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     held_ids = sorted({str(r['id']) for r in spec.held_cases})
@@ -1130,6 +1301,7 @@ def run_benchmark(
     checkpoint: Path | None = None,
     base_model: Path | None = None,
     samples: int = DEFAULT_SAMPLES,
+    train_samples: int = DEFAULT_TRAIN_SAMPLES,
     workers: int = DEFAULT_WORKERS,
     seed_base: int = DEFAULT_SEED_BASE,
     min_train_episodes: int = DEFAULT_MIN_TRAIN_EPISODES,
@@ -1166,11 +1338,21 @@ def run_benchmark(
     started = time.time()
 
     # Verify strict train/held/cross-program disjointness before running a single episode.
+    if int(train_samples) < 1:
+        raise ValueError(f'train_samples must be >= 1, got {train_samples}')
     disjoint_checks = [
         verify_disjoint_sets(spec.program_id, spec.train_cases, spec.held_cases, cross_cases)
         for spec in programs
     ]
     actor_info = actor_attester(endpoint, compile_site_url=compile_site_url)
+    actor_attestation = verify_actor_for_compile(
+        actor_info,
+        checkpoint=checkpoint,
+        compile_mode=compile_mode,
+        rank=rank,
+        parameterization=parameterization,
+        target_classes=target_classes,
+    )
     policy_sha = str(actor_info.get('checkpoint_sha256') or actor_info.get('policy_id') or '0' * 64)
 
     def _run_cases(
@@ -1247,11 +1429,12 @@ def run_benchmark(
             train_eps = load_train_episodes_for_program(
                 spec,
                 work_dir=prog_compile_dir,
-                live_runner=lambda cs, d, samples=2, match_seeds_from=None, pid=spec.program_id: _run_cases(
+                live_runner=lambda cs, d, samples=train_samples, match_seeds_from=None, pid=spec.program_id: _run_cases(
                     cs, d, run_samples=samples, match_seeds_from=match_seeds_from, arm='train_collect', program_id=pid
                 ),
                 min_episodes=min_train_episodes,
                 max_episodes=max_train_episodes,
+                train_samples=train_samples,
             )
         except ValueError as exc:
             if 'verified train episodes' in str(exc):
@@ -1291,6 +1474,7 @@ def run_benchmark(
             http_json=http_json,
             upload_release=upload_release,
             run_tune_build=run_tune_build,
+            actor_verified=True,
         )
 
     # Step 3: Compiled live eval (matched seeds!) on held test cases + cross-program regression set.
@@ -1377,12 +1561,16 @@ def run_benchmark(
         'elapsed_seconds': round(time.time() - started, 2),
         'code': _git_provenance(),
         'actor': actor_info,
+        'actor_attestation': actor_attestation,
         'config': {
             'compile_mode': compile_mode,
             'samples_per_task': samples,
+            'train_samples': int(train_samples),
             'seed_base': seed_base,
             'min_train_episodes': min_train_episodes,
             'max_train_episodes': max_train_episodes,
+            'max_turns': int(max_turns),
+            'context_tokens': int(context_tokens),
             'parameterization': parameterization,
             'target_classes': _parse_target_classes(target_classes),
             'anchor_kl': float(anchor_kl),
@@ -1424,6 +1612,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--checkpoint', type=Path, default=None, help='Frozen native checkpoint .pt (required for tune/both)')
     p.add_argument('--base', type=Path, default=None, help='Optional HF base model directory')
     p.add_argument('--samples', type=int, default=DEFAULT_SAMPLES, help='Samples per held test case (matched seeds)')
+    p.add_argument('--train-samples', type=int, default=DEFAULT_TRAIN_SAMPLES,
+                   help='Samples per train case when collecting live few-shot train episodes (default: 4)')
     p.add_argument('--workers', type=int, default=DEFAULT_WORKERS, help='Concurrent live episode slots')
     p.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE)
     p.add_argument('--min-train-episodes', type=int, default=DEFAULT_MIN_TRAIN_EPISODES)
@@ -1476,6 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint=args.checkpoint,
         base_model=args.base,
         samples=args.samples,
+        train_samples=args.train_samples,
         workers=args.workers,
         seed_base=args.seed_base,
         min_train_episodes=args.min_train_episodes,
