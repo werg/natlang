@@ -413,7 +413,7 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
         return {
             'endpoint': endpoint.rstrip('/'),
             'policy_id': 'p' * 64,
-            'checkpoint_sha256': 'c' * 64,
+            'checkpoint_sha256': efpc.sha256_file_hex(dummy_ckpt),
             'architecture': 'lfm3',
             'capabilities': ['chat', 'native.adapters', 'compiler.compile-site'],
             'native_state_enabled': True,
@@ -639,7 +639,7 @@ def test_fewshot_query_gate_rejection_soft_only_and_program_weights_routing(tmp_
     seen_compiled = {}
 
     def fake_attest(endpoint, **_):
-        return {'endpoint': endpoint, 'checkpoint_sha256': 'c' * 64, 'capabilities': ['native.adapters'],
+        return {'endpoint': endpoint, 'checkpoint_sha256': efpc.sha256_file_hex(ckpt), 'capabilities': ['native.adapters'],
                 'native_state_enabled': True, 'compile_site_url': None}
 
     def rejecting_build(plan_path: Path, build_out: Path) -> dict:

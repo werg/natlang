@@ -429,7 +429,10 @@ class SglangEngine(Engine):
                 'speculative': None if not speculative else dict(speculative),
                 # tool calls drawn under their schemas' grammar (the capture's sampling_law.tool_grammar)
                 'tool_grammar': self.sglang_tool_grammar,
-                'banned_token_ids': list(self.sglang_banned)}
+                'banned_token_ids': list(self.sglang_banned),
+                'adapter_slots': self.sglang_adapter_slots,
+                'adapter_rank': self.sglang_adapter_rank,
+                'shared_basis_slots': self.sglang_shared_basis_slots}
             binding['actor_export'] = dict(self.sglang_actor_export)
         return self
 
