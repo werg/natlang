@@ -279,9 +279,12 @@ def upload_release_to_actor(
     *,
     put_bytes: Callable[[str, bytes], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Upload a tune.build / compile_release directory's .nnt artifacts (in dependency order) and .nzs soft states
-    into a live actor's store via PUT /v1/neuralese/native-tensor-artifacts/<id> and /v1/neuralese/native-states/<id>."""
-    import program_tune
+    """Upload a tune.build / compile_release directory's .nnt artifacts and .nzs soft states (including their full
+    cryptographic parent/optimizer dependency closure, in topological order) into a live actor's store via
+    PUT /v1/neuralese/native-tensor-artifacts/<id> and /v1/neuralese/native-states/<id>."""
+    from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact, native_tensor_dependencies
+    from natlang_neuralese.model.state_block import native_state_dependencies
+    from natlang_neuralese.serve.store import decode_native_state
 
     release_dir = Path(release_dir)
     result_path = release_dir / 'result.json'
@@ -291,54 +294,79 @@ def upload_release_to_actor(
     base = endpoint.rstrip('/')
     uploader = put_bytes or (lambda url, raw: _http_put_bytes(url, raw))
 
-    uploaded_artifacts: list[str] = []
     artifacts_dir = release_dir / 'artifacts'
+    states_dir = release_dir / 'states'
     artifact_ids = [item['artifact'] for item in result.get('artifacts') or () if item.get('artifact')]
-    if artifact_ids and artifacts_dir.is_dir():
-        raw_closure = program_tune.artifact_closure(artifacts_dir, artifact_ids)
-        closure = (
-            dict(raw_closure)
-            if isinstance(raw_closure, dict)
-            else {Path(p).stem: Path(p) for p in raw_closure}
-        )
-        # Upload bases/dependencies before dependent adapters.
-        from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact, native_tensor_dependencies
+    soft_state_files = result.get('softStateFiles') or {}
+    soft_state_ids = [item['state'] for item in result.get('softStates') or () if item.get('state')]
 
-        ordered: list[str] = []
-        visited: set[str] = set()
+    def _resolve_path(ident: str) -> Path:
+        if ident.startswith('nnt1_'):
+            path = artifacts_dir / f'{ident}.nnt'
+            if not path.is_file():
+                raise FileNotFoundError(f'missing native tensor artifact wire file {path}')
+            return path
+        if ident.startswith('nzs1_'):
+            rel_file = soft_state_files.get(ident) or f'states/{ident}.nzs'
+            path = release_dir / rel_file
+            if not path.is_file():
+                alt = states_dir / f'{ident}.nzs'
+                if alt.is_file():
+                    return alt
+                raise FileNotFoundError(f'missing soft state wire file {path}')
+            return path
+        raise ValueError(f'unsupported native store identifier {ident!r}')
 
-        def _visit(aid: str) -> None:
-            if aid in visited or aid not in closure:
-                return
-            visited.add(aid)
-            decoded_res = decode_native_tensor_artifact(closure[aid].read_bytes())
+    ordered: list[tuple[str, Path]] = []
+    visited: set[str] = set()
+
+    def _visit(ident: str) -> None:
+        if ident in visited:
+            return
+        visited.add(ident)
+        path = _resolve_path(ident)
+        raw = path.read_bytes()
+        deps: list[str] = []
+        if ident.startswith('nnt1_'):
+            decoded_res = decode_native_tensor_artifact(raw)
             decoded = decoded_res[0] if isinstance(decoded_res, tuple) else decoded_res
             for dep in native_tensor_dependencies(decoded):
-                if isinstance(dep, str) and dep.startswith('nnt1_'):
-                    _visit(dep)
-            ordered.append(aid)
+                if isinstance(dep, str) and (dep.startswith('nnt1_') or dep.startswith('nzs1_')):
+                    deps.append(dep)
+            source_id = getattr(decoded, 'source_artifact_id', None)
+            if isinstance(source_id, str) and (source_id.startswith('nnt1_') or source_id.startswith('nzs1_')):
+                deps.append(source_id)
+        elif ident.startswith('nzs1_'):
+            decoded_res = decode_native_state(raw)
+            block = decoded_res[0] if isinstance(decoded_res, tuple) else decoded_res
+            for dep in native_state_dependencies(block):
+                if isinstance(dep, str) and (dep.startswith('nnt1_') or dep.startswith('nzs1_')):
+                    deps.append(dep)
+        for dep in deps:
+            _visit(dep)
+        ordered.append((ident, path))
 
-        for aid in artifact_ids:
-            _visit(aid)
-        for aid in ordered:
-            uploader(f'{base}/v1/neuralese/native-tensor-artifacts/{aid}', closure[aid].read_bytes())
-            uploaded_artifacts.append(aid)
-        missing_uploads = [aid for aid in artifact_ids if aid not in uploaded_artifacts]
-        if missing_uploads:
-            raise RuntimeError(f'failed to upload required compiled artifacts to actor: {missing_uploads}')
+    for aid in artifact_ids:
+        _visit(aid)
+    for sid in soft_state_ids:
+        _visit(sid)
 
+    uploaded_artifacts: list[str] = []
     uploaded_states: list[str] = []
-    soft_state_files = result.get('softStateFiles') or {}
-    for item in result.get('softStates') or ():
-        sid = item.get('state')
-        if not sid:
-            continue
-        rel_file = soft_state_files.get(sid) or f'states/{sid}.nzs'
-        state_path = release_dir / rel_file
-        if not state_path.is_file():
-            raise FileNotFoundError(f'missing soft state wire file {state_path}')
-        uploader(f'{base}/v1/neuralese/native-states/{sid}', state_path.read_bytes())
-        uploaded_states.append(sid)
+    for ident, path in ordered:
+        if ident.startswith('nnt1_'):
+            uploader(f'{base}/v1/neuralese/native-tensor-artifacts/{ident}', path.read_bytes())
+            uploaded_artifacts.append(ident)
+        elif ident.startswith('nzs1_'):
+            uploader(f'{base}/v1/neuralese/native-states/{ident}', path.read_bytes())
+            uploaded_states.append(ident)
+
+    missing_uploads = [aid for aid in artifact_ids if aid not in uploaded_artifacts]
+    if missing_uploads:
+        raise RuntimeError(f'failed to upload required compiled artifacts to actor: {missing_uploads}')
+    missing_states = [sid for sid in soft_state_ids if sid not in uploaded_states]
+    if missing_states:
+        raise RuntimeError(f'failed to upload required soft states to actor: {missing_states}')
 
     return {
         'release_dir': str(release_dir),

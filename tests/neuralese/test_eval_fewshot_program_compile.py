@@ -421,3 +421,63 @@ def test_http_info_and_attest_actor_report_sglang_adapter_capacity(tmp_path: Pat
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_upload_release_to_actor_uploads_soft_state_parent_and_artifact_closure(tmp_path, monkeypatch):
+    """upload_release_to_actor uploads soft-state lineage parents and referenced optimizer/adapter .nnt artifacts
+    strictly in topological order before dependent optimized soft states."""
+    import natlang_neuralese.model.native_artifact as na
+    import natlang_neuralese.model.state_block as sb
+    import natlang_neuralese.serve.store as st
+
+    art_dir = tmp_path / 'artifacts'
+    state_dir = tmp_path / 'states'
+    art_dir.mkdir()
+    state_dir.mkdir()
+
+    base_art = 'nnt1_baseartifactaaaaaaa'
+    step_art = 'nnt1_stepartifactbbbbbbb'
+    final_art = 'nnt1_finalartifactcccccc'
+    init_state = 'nzs1_initstateaaaaaaaaaa'
+    opt_state = 'nzs1_optstatebbbbbbbbbbb'
+
+    for ident in (base_art, step_art, final_art):
+        (art_dir / f'{ident}.nnt').write_bytes(ident.encode())
+    for ident in (init_state, opt_state):
+        (state_dir / f'{ident}.nzs').write_bytes(ident.encode())
+
+    (tmp_path / 'result.json').write_text(json.dumps({
+        'artifacts': [{'artifact': final_art}],
+        'softStates': [{'binding': 'program', 'kind': 'instructions', 'state': opt_state}],
+        'softStateFiles': {opt_state: f'states/{opt_state}.nzs'},
+    }), encoding='utf-8')
+
+    art_deps = {
+        base_art: [],
+        step_art: [],
+        final_art: [base_art],
+    }
+    state_deps = {
+        init_state: [],
+        opt_state: [step_art, init_state],
+    }
+
+    monkeypatch.setattr(na, 'decode_native_tensor_artifact', lambda raw: (SimpleNamespace(id=raw.decode(), source_artifact_id=None), raw.decode()))
+    monkeypatch.setattr(na, 'native_tensor_dependencies', lambda decoded: art_deps[decoded.id])
+    monkeypatch.setattr(st, 'decode_native_state', lambda raw: (SimpleNamespace(id=raw.decode()), raw.decode()))
+    monkeypatch.setattr(sb, 'native_state_dependencies', lambda block: state_deps[block.id])
+
+    calls: list[str] = []
+    res = efpc.upload_release_to_actor(
+        'http://actor.test:18530',
+        tmp_path,
+        put_bytes=lambda url, _raw: calls.append(url) or {'ok': True},
+    )
+    assert res['uploaded_artifacts'] == [base_art, final_art, step_art]
+    assert res['uploaded_states'] == [init_state, opt_state]
+    # Every dependency must appear before its dependent in the HTTP PUT order.
+    idx = {url.rsplit('/', 1)[-1]: i for i, url in enumerate(calls)}
+    assert idx[base_art] < idx[final_art]
+    assert idx[step_art] < idx[opt_state]
+    assert idx[init_state] < idx[opt_state]
+
