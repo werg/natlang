@@ -992,6 +992,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   let jitHeaderHash = '';
   let jitModelIdentity = '';
   let jitPendingRecorded = false;
+  const chunkyBridge = task.runtime.options.chunkyBridge;
+  let chunkyParams: Array<{ name: string; type: string; value: unknown }> = [];
   registerTrace(callId, runtime.trace, producerScopeForTrace(runtime.trace));
   const liveCall = task.live && { taskId: task.id, callId, parentCallId: frame.parentCallId ?? null, definitionId: definition.id, name: definition.name };
   if (liveCall) task.live!({ type: 'call_start', ...liveCall });
@@ -1012,6 +1014,20 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     jitInstructions = instructions;
     Object.assign(childFrame.invocationTexts!, { instructions, ...(node.skills ? { skills: { ...node.skills.documents } } : {}) });
     jitLiveArgs = definition.params.map((param, index) => ({ name: param.name, value: normalizedInputs[index] }));
+    if (chunkyBridge) {
+      chunkyParams = definition.params.map((param, index) => ({ name: param.name, type: param.type, value: normalizedInputs[index] }));
+      try {
+        await chunkyBridge.onInvocationStart?.({
+          callId, parentCallId: frame.parentCallId ?? null, taskId: task.id,
+          definitionId: definition.id, name: definition.name, instructions,
+          params: chunkyParams, returns: definition.returns,
+        });
+      } catch (error) {
+        runtime.trace.emit('chunky_megachunk_error', {
+          call_id: callId, phase: 'start', error: String((error as Error)?.message ?? error).slice(0, 300),
+        });
+      }
+    }
     if (compilerOpts?.jit) {
       jitHeaderHash = sha256Hex(instructions);
       jitModelIdentity = compilerOpts.jit.modelIdentity ?? compilerOpts.jit.policySha;
@@ -1249,6 +1265,26 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       } catch { /* JIT trace recording never fails a call */ }
     }
     fusion?.produced?.(hostValue);
+    if (chunkyBridge && frame.parentCallId) {
+      try {
+        const megachunk = await chunkyBridge.onChildComplete({
+          callId, parentCallId: frame.parentCallId, taskId: task.id,
+          definitionId: definition.id, name: definition.name, instructions,
+          params: chunkyParams, returns: definition.returns,
+          outcome, detail, returnValue: hostValue, hasReturnValue: hasValue,
+          events: runtime.trace.events as Record<string, unknown>[],
+        });
+        if (megachunk) {
+          runtime.trace.emit('chunky_megachunk_prefill', megachunk);
+          traceFor(frame.parentCallId)?.emit('chunky_megachunk_received', megachunk);
+        }
+      } catch (error) {
+        runtime.trace.emit('chunky_megachunk_error', {
+          call_id: callId, parent_call_id: frame.parentCallId, phase: 'child_complete',
+          error: String((error as Error)?.message ?? error).slice(0, 300),
+        });
+      }
+    }
     return hostValue;
   } catch (error) {
     const own = error instanceof NatlangCallError && error.callId === callId;
@@ -1267,6 +1303,10 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   } finally {
     await task.drainChildren(callId);
     await childFrame.nativeEffects?.drain();
+    if (chunkyBridge?.onInvocationEnd) {
+      try { await chunkyBridge.onInvocationEnd(callId, frame.parentCallId ?? null); }
+      catch { /* chunky session cleanup never fails a call */ }
+    }
     releaseTrace(callId);
     if (liveCall) task.live!({ type: 'call_end', ...liveCall, outcome, detail });
     task.record({ callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,

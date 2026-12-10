@@ -37,3 +37,30 @@ export type { NeuraleseServerOptions } from './neuralese-server.js';
 export { toPiContext, piToolChoiceOptions, piDeltaTranslator, piAssistantContent, piAssistantToTurn, emptyPiUsage } from './pi-translation.js';
 export type { PiContext, PiMessage, PiTool, PiContentBlock, PiTextBlock, PiThinkingBlock, PiToolCallBlock, PiUsage, PiAssistantMessage,
   PiStreamEvent, PiJsonValue, PiJsonObject } from './pi-translation.js';
+export { ChunkySessionClient, ChunkyClientError, normalizeChunkyEndpoint, formatSubagentTraceForMegachunk } from './chunky-client.js';
+export type {
+  ChunkyClientOptions,
+  ChunkyFetch,
+  ChunkyHealthResponse,
+  ChunkyCreateSessionOptions,
+  ChunkyCreateSessionResponse,
+  ChunkyForkSessionResponse,
+  ChunkyDeleteSessionResponse,
+  EncodedMegachunk,
+  PrefillMegachunkTraceRequest,
+  PrefillMegachunkEncodedRequest,
+  PrefillMegachunkRequest,
+  PrefillMegachunkResponse,
+  ChunkyGenerateRequest,
+  ChunkyGenerateResponse,
+  ChunkyKbDocumentInput,
+  ChunkyKbAttachResponse,
+  ChunkyAdaptLocalRequest,
+  ChunkyAdaptLocalResponse,
+  SubagentTraceToolCall,
+  SubagentTraceTurn,
+  SubagentTraceInput,
+  FormatSubagentTraceOptions,
+} from './chunky-client.js';
+export { ChunkyMegachunkBridge, createChunkyMegachunkBridgeFromEnv } from './chunky-megachunk-bridge.js';
+export type { ChunkyMegachunkBridgeOptions, ChunkyMegachunkBridgeEnvOverrides } from './chunky-megachunk-bridge.js';

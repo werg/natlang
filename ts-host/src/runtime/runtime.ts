@@ -253,6 +253,8 @@ export type NatlangRuntimeOptions = {
   rewrites?: import('../compiler/rewrites.js').RewriteGate;
   /** Fused hand-offs between functions (plans/FUSED_PIPELINES.md); absent or mode `off`, every hand-off is text. */
   fusion?: import('./fusion.js').FusionOptions;
+  /** Optional `chunky` subagent-to-megachunk Neuralese bridge; absent means zero overhead and zero behavioral change. */
+  chunkyBridge?: import('./chunky-hook.js').ChunkyMegachunkHook;
   /**
    * The call record store (plans/TRACE_SPECIALIZATION.md): every call is recorded there and served from its
    * compilations. Default: the platform's (Node: the machine's store, `$NATLANG_CALL_STORE`); `false` records nothing.

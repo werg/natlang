@@ -37,6 +37,7 @@ import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
 import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
+import { createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
 
 export type NatlangRuntimeConfiguration = {
   /** Model selection: a profile name, or a Pi provider / model override (as `--profile`, `--provider`, `--model`). */
@@ -358,8 +359,13 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       log.write(`natlang: live JIT site compilation enabled (${jitUrl}, compiler=${resolvedJit.compilerSha.slice(0, 12)})\n`);
     }
     const compiler = resolvedJit ? { ...configuration.runtime?.compiler, jit: resolvedJit } : configuration.runtime?.compiler;
+    const envChunkyBridge = configuration.runtime?.chunkyBridge ? undefined : createChunkyMegachunkBridgeFromEnv(environment);
+    if (envChunkyBridge) {
+      closers.push(() => envChunkyBridge.close());
+      log.write(`natlang: chunky subagent-to-megachunk bridge enabled (${envChunkyBridge.client.endpoint})\n`);
+    }
     const runtime = createNatlangRuntime({ ...(calls !== undefined ? { calls: calls === null ? false as const : openMachineStore(calls, environment) } : {}),
-      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...student, ...(decision ? { decisionModel: decision.model } : {}), ...(program ? { program } : {}), adaptation, executorIdentity,
+      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...(envChunkyBridge ? { chunkyBridge: envChunkyBridge } : {}), ...student, ...(decision ? { decisionModel: decision.model } : {}), ...(program ? { program } : {}), adaptation, executorIdentity,
       ...(root ? { programRoot: configuration.runtime?.programRoot ?? root } : {}),
       ...traceSinks(configuration.runtime?.trace, escalating?.notice), ...escalating?.options,
       ...(tuned.weights ? { weights: tuned.weights } : {}) });

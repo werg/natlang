@@ -88,3 +88,12 @@ export type {
 } from './jit.js';
 export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './decision-head.js';
 export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './decision-head.js';
+export type {
+  ChunkyChildCompleteContext,
+  ChunkyEncodedMegachunk,
+  ChunkyEncodedMegachunkMeta,
+  ChunkyInvocationParam,
+  ChunkyInvocationStartContext,
+  ChunkyMegachunkHook,
+  ChunkyMegachunkTelemetry,
+} from './chunky-hook.js';

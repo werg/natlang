@@ -150,3 +150,35 @@ export type {
 } from './runtime/jit.js';
 export { isDecisionHeadOptedOut, parseDecisionHeadPolicy, probeDecisionHeadEndpoint, resolveDecisionHeadFromEnv } from './runtime/decision-head.js';
 export type { ResolveDecisionHeadOptions, ResolvedDecisionHead } from './runtime/decision-head.js';
+export {
+  ChunkySessionClient,
+  ChunkyClientError,
+  normalizeChunkyEndpoint,
+  formatSubagentTraceForMegachunk,
+  ChunkyMegachunkBridge,
+  createChunkyMegachunkBridgeFromEnv,
+} from './model/index.js';
+export type {
+  ChunkyClientOptions,
+  ChunkyHealthResponse,
+  ChunkyCreateSessionOptions,
+  ChunkyCreateSessionResponse,
+  ChunkyForkSessionResponse,
+  ChunkyDeleteSessionResponse,
+  EncodedMegachunk,
+  PrefillMegachunkTraceRequest,
+  PrefillMegachunkEncodedRequest,
+  PrefillMegachunkRequest,
+  PrefillMegachunkResponse,
+  ChunkyGenerateRequest,
+  ChunkyGenerateResponse,
+  ChunkyKbDocumentInput,
+  ChunkyKbAttachResponse,
+  ChunkyAdaptLocalRequest,
+  ChunkyAdaptLocalResponse,
+  SubagentTraceToolCall,
+  SubagentTraceTurn,
+  SubagentTraceInput,
+  FormatSubagentTraceOptions,
+  ChunkyMegachunkBridgeOptions,
+} from './model/index.js';
