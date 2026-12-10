@@ -1722,6 +1722,7 @@ class Collector:
 
     def _score(self, group):
         from natlang_neuralese.rl import task_rollouts
+        from natlang_neuralese.rl.episode_files import read_rows
         info = self.groups[group]
         directory = info['dir']
         with (directory / 'journal.jsonl').open('w') as merged:
@@ -1729,6 +1730,20 @@ class Collector:
                 merged.write(path.read_text())
         task_rollouts.score(directory, directory / 'rollouts.jsonl', neuralese_bonus=0., efficiency_weight=0.)
         (directory / 'versions.json').write_text(json.dumps(info['versions']) + '\n')
+        rows = list(read_rows(directory / 'rollouts.jsonl'))
+        drop, scored_count, unscored_count = should_drop_unscored_group(rows)
+        if drop:
+            compact_group_files(directory)
+            try:
+                (directory / RETIRED).touch()
+            except OSError:
+                pass
+            with self.lock:
+                self.groups.pop(group, None)
+                self.outstanding -= 1
+            print(json.dumps({'event': 'group dropped unscored', 'group': group, 'task_id': info.get('task_id'),
+                              'scored': scored_count, 'unscored': unscored_count, 'total': len(rows)}), flush=True)
+            return
         with self.lock:
             self._record_outcome(directory)
         if getattr(self, 'memetic_rows', None) and not info.get('memetic'):
@@ -2287,6 +2302,16 @@ def memetic_step_record(groups, history):
             'gap_mean': round(sum(gaps) / len(gaps), 4) if gaps else None,
             'gap_running_mean': round(history[0] / history[1], 4) if history[1] else None,
             'gap_running_groups': history[1]}
+
+
+def should_drop_unscored_group(rows):
+    """Decide whether a scored rollout group was wrecked by infra/network failures and must not consume a training step.
+    When at least one episode is unscored (missing reward or ``unscored=True``) and fewer than 2 scored episodes remain,
+    GRPO cannot rank any pair in the group: enqueueing such groups during a remote-actor outage fills the batch with dead
+    groups and burns a step."""
+    scored = sum(1 for row in rows if row.get('reward') is not None and not row.get('unscored'))
+    unscored = len(rows) - scored
+    return (unscored > 0 and scored < 2), scored, unscored
 
 
 def episode_advantages(episodes, stats=None):
