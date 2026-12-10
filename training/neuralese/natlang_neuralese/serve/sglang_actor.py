@@ -524,6 +524,25 @@ class SglangEngine(Engine):
                 # New weights: the radix cache holds none of the old policy's openings (update_weights_from_disk flushes it).
                 self.__dict__.pop('_sglang_openings', None)
                 update = dict(binding['in_place_update'])
+            rebind_state_file = os.environ.get('NATLANG_REBIND_STATE_FILE')
+            if rebind_state_file and export_dir:
+                state_payload = {
+                    'policy_id': policy_id,
+                    'version': version,
+                    'export_dir': str(export_dir),
+                    'weights_sha256': served_sha,
+                    'weights_path': str(weights_path) if weights_path else None,
+                    'checkpoint_path': str(checkpoint_path) if checkpoint_path else None,
+                    'tensor_identity': tensor_identity,
+                    'updated_at': time.time(),
+                }
+                state_path = os.path.abspath(rebind_state_file)
+                os.makedirs(os.path.dirname(state_path), exist_ok=True)
+                tmp_path = f'{state_path}.tmp.{os.getpid()}'
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    json.dump(state_payload, f, indent=2)
+                    f.write('\n')
+                os.replace(tmp_path, state_path)
         return {**update, 'routes': self.route_attestation()}
 
     def _sglang_get(self, path):

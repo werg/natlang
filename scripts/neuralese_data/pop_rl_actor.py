@@ -1431,6 +1431,47 @@ def _prepare_remote_rebind_export(*, host, cfg, policy_id, version, export_dir=N
     return str(export_dir), weights_sha
 
 
+def _prune_superseded_remote_exports(host, cfg, *, keep_dir, keep_version, keep_previous=1):
+    """Remove old ``sglang-hf-v<K>-<hash>`` export directories on a remote actor host after a newer version has been
+    attested, retaining ``keep_dir`` and the most recent ``keep_previous`` versions so long RL runs do not accumulate
+    tens of GiB of superseded BF16 exports."""
+    if not host or keep_version is None:
+        return []
+    try:
+        version_int = int(keep_version)
+    except (TypeError, ValueError):
+        return []
+    cutoff = version_int - max(0, int(keep_previous))
+    if cutoff <= 0:
+        return []
+    work_root = cfg.get('work_root')
+    if not work_root:
+        return []
+    prune_script = (
+        'import json, os, re, shutil, sys\n'
+        'root, keep_dir, cutoff = sys.argv[1], os.path.realpath(sys.argv[2]), int(sys.argv[3])\n'
+        'removed = []\n'
+        'if os.path.isdir(root):\n'
+        '    for name in sorted(os.listdir(root)):\n'
+        '        m = re.fullmatch(r"sglang-hf-v(\\d+)-[0-9a-f]+", name)\n'
+        '        if not m or int(m.group(1)) >= cutoff:\n'
+        '            continue\n'
+        '        full = os.path.join(root, name)\n'
+        '        if os.path.realpath(full) == keep_dir or not os.path.isdir(full):\n'
+        '            continue\n'
+        '        shutil.rmtree(full, ignore_errors=True)\n'
+        '        if not os.path.exists(full):\n'
+        '            removed.append(name)\n'
+        'print(json.dumps(removed))\n'
+    )
+    try:
+        out = ssh_host(host, shlex.join(['python3', '-c', prune_script, str(work_root), str(keep_dir), str(cutoff)]),
+                       timeout=120, check=False).strip()
+        return json.loads(out.splitlines()[-1]) if out else []
+    except Exception:
+        return []
+
+
 def rebind_actor(*, front_url, policy_id, version, sglang_url=None, weights_sha256=None, tensor_identity=None,
                  export_dir=None, factors_dir=None, base_checkpoint=None, host=None, host_profile='colab',
                  timeout=600, checkpoint=None):
@@ -1488,6 +1529,10 @@ def rebind_actor(*, front_url, policy_id, version, sglang_url=None, weights_sha2
     result = {'front_url': front_url, 'sglang_url': sglang_url, 'host': host, 'policy_id': policy_id,
               'version': version, 'export_dir': target_dir, 'weights_sha256': weights_sha256,
               'routes_attested': True, 'seconds': round(time.time() - started, 2)}
+    if host:
+        pruned = _prune_superseded_remote_exports(host, cfg, keep_dir=target_dir, keep_version=version)
+        if pruned:
+            result['pruned_exports'] = pruned
     if host and profile_key(host_profile) in ('colab', 'pop'):
         state_file = colab_state_path(host) if profile_key(host_profile) == 'colab' else STATE
         record = rebound_record(read_json(state_file), result, checkpoint)

@@ -182,12 +182,14 @@ def serve_sglang(job, checkpoint, transport, stage, work):
     fork = json.loads((runtime / 'training/neuralese/sglang-fork.json').read_text())
     python = os.path.expanduser(fork['python'])
     sglang = job.get('sglang') or {}
+    sglang_port = int(sglang.get('port', port + 1000))
+    rebind_state_file = work / 'rebound-policy.json'
     command = [python, str(runtime / 'scripts/neuralese_data/serve_native_checkpoint.py'),
                *transport_args(job, transport, stage, checkpoint),
                '--actor-export-format', job['actor_export_format'], '--base', job['base'], '--device', 'cpu',
                '--host', host, '--port', str(port), '--threads', '2', '--store-dir', str(work / 'store'),
                '--prompt-rendering', 'full', '--engine', 'sglang', '--sglang-projection', 'vendor',
-               '--sglang-port', str(sglang.get('port', port + 1000)),
+               '--sglang-port', str(sglang_port),
                '--sglang-mem-fraction', str(sglang.get('mem_fraction', 0.8)),
                '--sglang-max-running', str(sglang.get('max_running', 10)),
                '--sglang-max-total-tokens', str(sglang.get('max_total_tokens', 131072)),
@@ -208,6 +210,7 @@ def serve_sglang(job, checkpoint, transport, stage, work):
            'NATLANG_REPO': str(runtime), 'NATLANG_BF16_REDUCTION': 'fp32-accumulate', 'HF_HUB_OFFLINE': '1',
            'TRANSFORMERS_OFFLINE': '1', 'HF_HOME': str(work / 'hf'), 'TRITON_CACHE_DIR': str(work / 'triton'),
            'FLASHINFER_WORKSPACE_BASE': str(work / 'flashinfer'), 'NATLANG_HASH_CACHE': str(work / 'hash-cache.jsonl'),
+           'NATLANG_REBIND_STATE_FILE': str(rebind_state_file),
            'PYTHONUNBUFFERED': '1', 'CUDA_HOME': cuda, 'PATH': f'{Path(python).parent}:{cuda}/bin:' + os.environ.get('PATH', ''),
            'NATLANG_CODE_COMMIT': (job.get('code') or {}).get('git_commit') or '',
            'NATLANG_CODE_DIRTY': '1' if (job.get('code') or {}).get('dirty') else '0'}
@@ -261,6 +264,14 @@ def serve_sglang(job, checkpoint, transport, stage, work):
                     if info['native_state']['checkpoint_sha256'] != job['source_sha256'] or info['prompt_rendering'] != 'full':
                         current['exit'] = 1
                         raise RuntimeError('actor serves another identity: ' + info['native_state']['checkpoint_sha256'])
+                    restored = reapply_rebound_policy(host, port, sglang_port, rebind_state_file, info)
+                    if restored is not None:
+                        info, rebind_state = restored
+                        print(json.dumps({
+                            'step': job['step'], 'arm': job['arm'], 'state': 'rebound policy restored after relaunch',
+                            'policy_id': rebind_state['policy_id'], 'version': rebind_state.get('version'),
+                            'export_dir': rebind_state['export_dir'], 'pid': process.pid,
+                        }), flush=True)
                     (work / 'actor-info.json').write_text(json.dumps(info, indent=2) + '\n')
                     break
                 except RuntimeError:
@@ -284,6 +295,65 @@ def serve_sglang(job, checkpoint, transport, stage, work):
             time.sleep(10)   # the dead engine's GPU memory returns to the driver
     finally:
         stop()
+
+def _json_request(url, payload=None, timeout=120):
+    data = None if payload is None else json.dumps(payload).encode('utf-8')
+    headers = {'Content-Type': 'application/json'} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method='POST' if data is not None else 'GET')
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode('utf-8')
+    return json.loads(raw) if raw.strip() else {}
+
+
+def reapply_rebound_policy(host, port, sglang_port, state_file, start_info, timeout=300):
+    """After a crash-relaunch of ``serve_native_checkpoint.py``, re-apply the last in-place rebound policy stored in
+    ``state_file`` so an SGLang crash never silently reverts a standing RL actor back to its start checkpoint.
+    Returns ``(updated_info, state)`` when restored, or ``None`` when no distinct rebound export exists on disk."""
+    path = Path(state_file)
+    if not path.is_file():
+        return None
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    policy_id = state.get('policy_id')
+    export_dir = state.get('export_dir')
+    version = state.get('version')
+    if not policy_id or not export_dir or not (Path(export_dir) / 'model.safetensors').is_file():
+        return None
+    current_policy = (start_info.get('native_state') or {}).get('checkpoint_sha256')
+    if policy_id == current_policy:
+        return None
+    front_url = f'http://{host}:{port}'
+    sglang_url = f'http://127.0.0.1:{sglang_port}'
+    _json_request(f'{sglang_url}/pause_generation', {'mode': 'retract'}, timeout=timeout)
+    weights_updated = False
+    restored_ok = False
+    try:
+        upd = _json_request(
+            f'{sglang_url}/update_weights_from_disk',
+            {'model_path': str(export_dir), 'flush_cache': True,
+             'weight_version': str(version) if version is not None else 'rebound'},
+            timeout=timeout,
+        )
+        if not upd.get('success', False):
+            raise RuntimeError(f'relaunch update_weights_from_disk failed: {json.dumps(upd)[:400]}')
+        weights_updated = True
+        rebind_body = {'policy_id': policy_id, 'version': version, 'export_dir': str(export_dir)}
+        for key in ('weights_sha256', 'weights_path', 'checkpoint_path', 'tensor_identity'):
+            if state.get(key) is not None:
+                rebind_body[key] = state[key]
+        _json_request(f'{front_url}/v1/neuralese/rebind-policy', rebind_body, timeout=timeout)
+        info = _json_request(f'{front_url}/v1/neuralese/info', None, timeout=min(timeout, 120))
+        served_policy = (info.get('native_state') or {}).get('checkpoint_sha256')
+        if served_policy != policy_id:
+            raise RuntimeError(f'relaunch rebind policy mismatch: served {served_policy}, expected {policy_id}')
+        restored_ok = True
+        return info, state
+    finally:
+        if not weights_updated or restored_ok:
+            _json_request(f'{sglang_url}/continue_generation', {}, timeout=min(timeout, 120))
+
 
 def keep_crash_tail(work, lines=400):
     """Copy the tail of a dead engine's ``actor.log`` to ``<eval root>/actor-crashes/<actor>-<time>.log``, which
