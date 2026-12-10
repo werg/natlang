@@ -1777,6 +1777,9 @@ function itemResultInvocationLedger(runtime: NodeNativeRuntime, bindingSpec?: It
     const query = events.find(event => event.kind === 'call_retrieval_query');
     return [{ ...(typeof query?.query_text === 'string' ? { experience_query: query.query_text } : {}),
       invocation_id: manifest.run_id, parent_invocation_id: manifest.parent_call_id ?? null,
+      definition_id: manifest.definition_id ?? child?.definitionId ?? null,
+      name: manifest.definition_name ?? child?.name ?? null,
+      definition_source: manifest.definition_source ?? output?.definition_source ?? null,
       ...(inline ? { inline_instruction_site: inline } : {}),
       ...(invocation?.captures && typeof invocation.captures === 'object' ? { captures: structuredClone(invocation.captures) } : {}),
       completion_status: finalState?.outcome ?? child?.outcome ?? null,
@@ -1912,6 +1915,7 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
   // The run is recorded in the machine's call store under its run ID, with the driver's model when it names one.
   const driverModel = (driver as { model?: unknown }).model;
   const stepMarkers = iterationStepMarkers(record);
+  const rootDefinition = programDefinition(record);
   let agent: NativeToolAgent | undefined;
   runtime = new NodeNativeRuntime({ environment, agent: session => agent!.run(session), services, declarations,
     // Refinements (`Is<T, P>` returns, `refine`) are judged on the policy: its decision scorer, else a `holds` call.
@@ -1923,6 +1927,11 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
     ...(serviceScopes ? { serviceScopes } : {}),
     ...(options.neuralese ? { neuralese: options.neuralese } : {}),
     ...(options.weights ? { weights: options.weights } : {}),
+    manifest: {
+      definition_id: rootDefinition.id,
+      definition_name: rootDefinition.name,
+      ...(rootDefinition.source ? { definition_source: rootDefinition.source } : {}),
+    },
     ...(options.compiler ? {
       compiler: options.compiler.jit ? {
         ...options.compiler,
@@ -1957,7 +1966,6 @@ async function executeProgramInEpisode(record: ProgramRecord, driver:(request: M
   agent = makeAgent(judged ? collectorRefinement(runtime) : undefined);
   // The root's own postconditions (`ensures:`): the kernel binds them to the calls it runs, and this root is prepared
   // here, so it binds them itself (before, a root's `ensures:` was never checked in collection, held eval or replay).
-  const rootDefinition = programDefinition(record);
   const rootQuery = resolveJitContextFlags(options.compiler?.jit ?? {}).includeCallContext
     ? buildJitCallContextQuery({ siteId: rootDefinition.id, name: rootDefinition.name,
       resolvedHeaderText: root.body.replace(/^\n+|\n+$/g, ''),

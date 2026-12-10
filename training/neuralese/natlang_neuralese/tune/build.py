@@ -297,10 +297,20 @@ def main(argv=None):
         # Soft states ship as their store files (states/<id>.nzs): every engine loads that file as it is, the llama.cpp
         # fork with --native-state and the in-page engine as native_states.
         soft_states = trainer.soft_fragment(soft) if soft else []
-        _write(out / 'result.json', {'schema': 'natlang.tune.build-result/1', **fragment, 'families': families, 'softStates': soft_states,
-                                     'softStateFiles': {item['state']: f"states/{item['state']}.nzs" for item in soft_states},
-                                     **({'accepted': qg_summary['accepted']} if qg_summary is not None else {}),
-                                     'receipt': trainer.receipt()})
+        _write(out / 'result.json', {
+            'schema': 'natlang.tune.build-result/1',
+            **({'program': dict(manifest['program'])} if isinstance(manifest.get('program'), dict) else {}),
+            **({'tree': [dict(node) for node in manifest['tree']]} if isinstance(manifest.get('tree'), list) else {}),
+            **({'bindings': [{**binding, 'ancestry': list(binding.get('ancestry') or ())} for binding in manifest['bindings']]}
+               if isinstance(manifest.get('bindings'), list) else {}),
+            **({'scales': dict(manifest['scales'])} if isinstance(manifest.get('scales'), dict) and manifest['scales'] else {}),
+            **fragment,
+            'families': families,
+            'softStates': soft_states,
+            'softStateFiles': {item['state']: f"states/{item['state']}.nzs" for item in soft_states},
+            **({'accepted': qg_summary['accepted']} if qg_summary is not None else {}),
+            'receipt': trainer.receipt(),
+        })
         return 0
 
 

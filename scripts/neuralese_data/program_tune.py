@@ -314,7 +314,37 @@ def _messages_have_native_state(messages):
     return False
 
 
-def episode_turns(task_id, key, turns):
+def _valid_definition_id(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned in ('unknown', 'tree:'):
+        return None
+    return cleaned
+
+
+def binding_id_for_definition(definition_id: str) -> str:
+    """Deterministic binding ID for a runtime definition_id (never 'program' or 'prompt:*')."""
+    return f'fn:{definition_id}'
+
+
+def _normalize_source_dirs(definition_source: str | None) -> tuple[str, list[str]]:
+    """Return (normalized_source_path, directory_segments) derived from a definition_source path."""
+    if not isinstance(definition_source, str):
+        return '', []
+    norm = definition_source.replace('\\', '/').strip()
+    if norm.startswith('/project/'):
+        norm = norm[len('/project/'):]
+    norm = norm.strip('/')
+    if not norm:
+        return '', []
+    segments = [seg for seg in norm.split('/') if seg and seg != '.']
+    if not segments or '..' in segments:
+        return '', []
+    return '/'.join(segments), segments[:-1]
+
+
+def episode_turns(task_id, key, turns, *, per_function: bool = False):
     """natlang.tune-turn/v1 rows of one verified successful episode, and per-turn dispositions."""
     rows, dispositions = [], []
     failed = False
@@ -360,8 +390,17 @@ def episode_turns(task_id, key, turns):
             # The tuner's outcome vocabulary: a verified action is "ok"; ids as reply_message renders them.
             events = [{**e, 'toolCallId': f'call_{i}'} for i, e in enumerate(events)]
             texts = extract_turn_texts(turn.get('messages') or (), turn.get('texts'))
+            def_id = _valid_definition_id(turn.get('definition_id'))
+            raw_source = turn.get('definition_source')
+            def_source = raw_source.strip() if isinstance(raw_source, str) and raw_source.strip() else None
+            raw_fn = turn.get('function')
+            fn_name = raw_fn.strip() if isinstance(raw_fn, str) and raw_fn.strip() else None
+            row_binding = binding_id_for_definition(def_id) if (per_function and def_id is not None) else BINDING
             rows.append({'schema': TURN_SCHEMA, 'root': f'{task_id}#{key}', 'component': task_id, 'partition': 'train',
-                         'binding': BINDING, 'call': turn.get('invocation_id') or 'root', 'turn': index,
+                         'binding': row_binding, 'call': turn.get('invocation_id') or 'root', 'turn': index,
+                         **({'definition_id': def_id} if def_id is not None else {}),
+                         **({'definition_source': def_source} if def_source is not None else {}),
+                         **({'function': fn_name} if fn_name is not None else {}),
                          'messages': turn['messages'], 'tools': turn.get('tools') or [], 'reply': reply_of(target),
                          **({'texts': texts} if texts else {}),
                          **({'decision_reasoning': {k: turn['decision_reasoning'].get(k)
@@ -500,12 +539,107 @@ def prompt_parity(directory, arm_dir):
 # ---- plan ------------------------------------------------------------------------------------------------------------
 def manifest(family, base):
     """A one-scope adapter manifest: the program is one tree node every call binds to."""
-    return {'schema': 'natlang.adapters/v1', 'program': {'id': f'program:{family}', 'buildHash': family},
+    label = family or 'program'
+    return {'schema': 'natlang.adapters/v1', 'program': {'id': f'program:{label}', 'buildHash': label},
             'base': base, 'tree': [{'id': 'tree:', 'level': 'tree', 'path': '', 'parent': None}],
-            'bindings': [{'id': BINDING, 'component': f'{family}::program', 'definitionId': 'tree:', 'contextId': None,
-                          'origin': 'named', 'ancestry': ['tree:'], 'semanticHash': family}],
+            'bindings': [{'id': BINDING, 'component': f'{label}::program', 'definitionId': 'tree:', 'contextId': None,
+                          'origin': 'named', 'ancestry': ['tree:'], 'semanticHash': label}],
             'artifacts': [], 'families': [], 'memberships': [], 'scales': {}, 'validatedReductions': [],
             'fallback': 'base', 'receipts': {}}
+
+
+def hierarchical_manifest(family, base, turns):
+    """Hierarchical natlang.adapters/v1 manifest (`tree:` -> `folder:<dir>` -> `lambda:<def_id>`) from observed
+    `(definition_id, definition_source, function)` across ``turns``.
+
+    Emits one binding per distinct observed `definition_id` (matching `ts-host` `WeightBinding.resolve`) plus the
+    `'program'` fallback binding at `['tree:']` for any unseen or ad-hoc call. Falls back to `manifest(family, base)`
+    when no turn carries a valid `definition_id`.
+    """
+    observed: dict[str, dict[str, str | None]] = {}
+    for turn in turns or ():
+        if not isinstance(turn, dict):
+            continue
+        def_id = _valid_definition_id(turn.get('definition_id'))
+        if def_id is None:
+            continue
+        raw_source = turn.get('definition_source')
+        def_source = raw_source.strip() if isinstance(raw_source, str) and raw_source.strip() else None
+        raw_fn = turn.get('function')
+        fn_name = raw_fn.strip() if isinstance(raw_fn, str) and raw_fn.strip() and raw_fn.strip() != 'unknown' else None
+        entry = observed.get(def_id)
+        if entry is None:
+            observed[def_id] = {'definition_source': def_source, 'function': fn_name}
+        else:
+            if entry['definition_source'] is None and def_source is not None:
+                entry['definition_source'] = def_source
+            if entry['function'] is None and fn_name is not None:
+                entry['function'] = fn_name
+
+    if not observed:
+        return manifest(family, base)
+
+    label = family or 'program'
+    nodes: dict[str, dict] = {'tree:': {'id': 'tree:', 'level': 'tree', 'path': '', 'parent': None}}
+    bindings: list[dict] = [{
+        'id': BINDING,
+        'component': f'{label}::program',
+        'definitionId': 'tree:',
+        'contextId': None,
+        'origin': 'named',
+        'ancestry': ['tree:'],
+        'semanticHash': label,
+    }]
+
+    for def_id in sorted(observed):
+        meta = observed[def_id]
+        norm_path, dirs = _normalize_source_dirs(meta['definition_source'])
+        ancestry = ['tree:']
+        for idx in range(1, len(dirs) + 1):
+            folder_path = '/'.join(dirs[:idx])
+            folder_id = f'folder:{folder_path}'
+            if folder_id not in nodes:
+                nodes[folder_id] = {
+                    'id': folder_id,
+                    'level': 'folder',
+                    'path': folder_path,
+                    'parent': ancestry[-1],
+                }
+            ancestry.append(folder_id)
+        lambda_id = f'lambda:{def_id}'
+        nodes[lambda_id] = {
+            'id': lambda_id,
+            'level': 'lambda',
+            'path': norm_path or def_id,
+            'parent': ancestry[-1],
+        }
+        ancestry.append(lambda_id)
+        fn_label = meta['function'] or def_id
+        bindings.append({
+            'id': binding_id_for_definition(def_id),
+            'component': f'{label}::{def_id}',
+            'definitionId': def_id,
+            'contextId': None,
+            'origin': 'named',
+            'ancestry': ancestry,
+            'semanticHash': hashlib.sha256(f'{label}:{def_id}:{fn_label}'.encode('utf-8')).hexdigest()[:32],
+        })
+
+    tree = [nodes['tree:']] + [nodes[k] for k in sorted(nodes) if k != 'tree:']
+    return {
+        'schema': 'natlang.adapters/v1',
+        'program': {'id': f'program:{label}', 'buildHash': label},
+        'base': base,
+        'tree': tree,
+        'bindings': bindings,
+        'artifacts': [],
+        'families': [],
+        'memberships': [],
+        'scales': {},
+        'validatedReductions': [],
+        'fallback': 'base',
+        'receipts': {},
+    }
 
 
 DEFAULT_SFT_LR = 5e-5

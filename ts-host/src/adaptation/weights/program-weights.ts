@@ -19,6 +19,7 @@ import {
   sealManifest,
   softStateFile,
   WEIGHTS_SCHEMA,
+  type ScopeNode,
   type SoftState,
   type WeightArtifact,
   type WeightBindingEntry,
@@ -42,6 +43,10 @@ export type LoadProgramWeightsOptions = {
 
 type TuneBuildResult = {
   schema?: string;
+  program?: { id?: string; buildHash?: string };
+  tree?: ScopeNode[];
+  bindings?: WeightBindingEntry[];
+  scales?: Record<string, number>;
   artifacts?: Array<{
     node?: string;
     artifact: string;
@@ -177,33 +182,68 @@ export async function loadProgramWeights(
     throw new Error(`program-weights-base-missing: ${sourcePath} lacks a base_native_identity and no executor identity was provided`);
   }
 
-  const bindingIds = [...new Set([...softStates.map(item => item.binding), ...(artifacts.length ? ['program'] : [])])];
-  const bindings: WeightBindingEntry[] = bindingIds.map(id => ({
-    id,
-    component: `program::${id}`,
-    definitionId: id === 'program' ? 'tree:' : id,
-    contextId: null,
-    origin: 'named',
-    ancestry: ['tree:'],
-    semanticHash: id,
-  }));
+  const hasHierarchy = Array.isArray(result.tree) && result.tree.length > 0 &&
+    Array.isArray(result.bindings) && result.bindings.length > 0;
+  const tree: ScopeNode[] = hasHierarchy
+    ? result.tree!.map(node => ({
+      id: node.id,
+      level: node.level,
+      path: typeof node.path === 'string' ? node.path : '',
+      parent: node.parent ?? null,
+    }))
+    : [{ id: 'tree:', level: 'tree', path: '', parent: null }];
+  const treeNodeIds = new Set(tree.map(node => node.id));
+  const bindings: WeightBindingEntry[] = hasHierarchy
+    ? result.bindings!
+      .filter(entry => !entry.id.startsWith(PROMPT_BINDING_PREFIX))
+      .map(entry => ({
+        id: entry.id,
+        component: entry.component,
+        ...(entry.site ? { site: entry.site } : {}),
+        definitionId: entry.definitionId ?? null,
+        contextId: entry.contextId ?? null,
+        origin: entry.origin === 'authored-inline' ? 'authored-inline' : 'named',
+        ancestry: [...entry.ancestry],
+        semanticHash: entry.semanticHash,
+      }))
+    : [...new Set([...softStates.map(item => item.binding), ...(artifacts.length ? ['program'] : [])])].map(id => ({
+      id,
+      component: `program::${id}`,
+      definitionId: id === 'program' ? 'tree:' : id,
+      contextId: null,
+      origin: 'named' as const,
+      ancestry: ['tree:'],
+      semanticHash: id,
+    }));
+  const scales: Record<string, number> = {};
+  if (result.scales && typeof result.scales === 'object') {
+    for (const [node, value] of Object.entries(result.scales)) {
+      if (treeNodeIds.has(node) && typeof value === 'number' && Number.isFinite(value)) {
+        scales[node] = value;
+      }
+    }
+  }
+  const program = result.program && typeof result.program.id === 'string' && result.program.id &&
+    typeof result.program.buildHash === 'string' && result.program.buildHash
+    ? { id: result.program.id, buildHash: result.program.buildHash }
+    : { id: 'program:compiled', buildHash: 'compiled' };
 
   const manifest = sealManifest({
     schema: WEIGHTS_SCHEMA,
-    program: { id: 'program:compiled', buildHash: 'compiled' },
+    program,
     base: {
       architecture: base.architecture,
       checkpoint_sha256: base.checkpoint_sha256,
       embedding_weight_sha256: base.embedding_weight_sha256,
       tokenizer_fingerprint: base.tokenizer_fingerprint,
     },
-    tree: [{ id: 'tree:', level: 'tree', path: '', parent: null }],
+    tree,
     bindings,
     artifacts,
     families: [],
     memberships: [],
     softStates,
-    scales: {},
+    scales,
     validatedReductions: [],
     fallback: 'base',
     receipts: {},

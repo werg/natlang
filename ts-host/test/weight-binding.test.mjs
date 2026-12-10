@@ -404,3 +404,128 @@ test('loadProgramWeights hydrates optimized soft-state parent and optimizer arti
     rmSync(buildDir, { recursive: true, force: true });
   }
 });
+
+test('loadProgramWeights preserves hierarchical tree+folder+lambda result.json and routes per-function stacks and soft states', async () => {
+  const { writeFileSync } = await import('node:fs');
+  const { hexDigest } = await import('../dist/native/hash.js');
+  const buildDir = mkdtempSync(join(tmpdir(), 'natlang-hier-program-weights-'));
+  const treeArt = 'nnt1_' + 'a'.repeat(52);
+  const folderArt = 'nnt1_' + 'b'.repeat(52);
+  const solveArt = 'nnt1_' + 'c'.repeat(52);
+  const classifyArt = 'nnt1_' + 'd'.repeat(52);
+  const solveState = 'nzs1_' + 'e'.repeat(52);
+  const classifyState = 'nzs1_' + 'f'.repeat(52);
+  const solveInstr = 'Coordinate ticket triage by calling classify.';
+  const classifyInstr = 'Classify the ticket into billing or technical.';
+  try {
+    writeFileSync(join(buildDir, 'result.json'), JSON.stringify({
+      schema: 'natlang.tune.build-result/1',
+      program: { id: 'program:ticket_router', buildHash: 'ticket_router' },
+      tree: [
+        { id: 'tree:', level: 'tree', path: '', parent: null },
+        { id: 'folder:solve', level: 'folder', path: 'solve', parent: 'tree:' },
+        { id: 'lambda:solve', level: 'lambda', path: 'solve.nl', parent: 'tree:' },
+        { id: 'lambda:solve/classify', level: 'lambda', path: 'solve/classify.nl', parent: 'folder:solve' },
+      ],
+      bindings: [
+        { id: 'program', component: 'ticket_router::program', definitionId: 'tree:', contextId: null, origin: 'named', ancestry: ['tree:'], semanticHash: 'ticket_router' },
+        { id: 'fn:solve', component: 'ticket_router::solve', definitionId: 'solve', contextId: null, origin: 'named', ancestry: ['tree:', 'lambda:solve'], semanticHash: 'h-solve' },
+        { id: 'fn:solve/classify', component: 'ticket_router::solve/classify', definitionId: 'solve/classify', contextId: null, origin: 'named', ancestry: ['tree:', 'folder:solve', 'lambda:solve/classify'], semanticHash: 'h-classify' },
+      ],
+      artifacts: [
+        { node: 'tree:', artifact: treeArt, rank: 8, parameterization: 'native-subspace', requires: [] },
+        { node: 'folder:solve', artifact: folderArt, rank: 4, parameterization: 'native-subspace', requires: [treeArt] },
+        { node: 'lambda:solve', artifact: solveArt, rank: 2, parameterization: 'native-subspace', requires: [treeArt] },
+        { node: 'lambda:solve/classify', artifact: classifyArt, rank: 2, parameterization: 'native-subspace', requires: [treeArt, folderArt] },
+      ],
+      softStates: [
+        { binding: 'fn:solve', kind: 'instructions', target: null, state: solveState, textSha256: hexDigest(solveInstr), tokens: 8 },
+        { binding: 'fn:solve/classify', kind: 'instructions', target: null, state: classifyState, textSha256: hexDigest(classifyInstr), tokens: 9 },
+      ],
+      softStateFiles: {
+        [solveState]: `states/${solveState}.nzs`,
+        [classifyState]: `states/${classifyState}.nzs`,
+      },
+      receipt: { base_native_identity: base },
+    }));
+
+    const binding = await host.loadProgramWeights(buildDir, { executor: base, nativeState: true });
+    assert.equal(binding.isProgramWide, true);
+    assert.equal(binding.programId, 'program:ticket_router');
+
+    const rootResolved = binding.resolve('solve', undefined, null);
+    assert.equal(rootResolved.status, 'ready');
+    assert.equal(rootResolved.binding, 'fn:solve');
+    assert.deepEqual(rootResolved.effective.map(e => e.id), [treeArt, solveArt]);
+    assert.deepEqual(rootResolved.soft?.instructions, { state: solveState, textSha256: hexDigest(solveInstr) });
+
+    const childResolved = binding.resolve('solve/classify', undefined, null);
+    assert.equal(childResolved.status, 'ready');
+    assert.equal(childResolved.binding, 'fn:solve/classify');
+    assert.deepEqual(childResolved.effective.map(e => e.id), [treeArt, folderArt, classifyArt]);
+    assert.deepEqual(childResolved.soft?.instructions, { state: classifyState, textSha256: hexDigest(classifyInstr) });
+
+    const unseenResolved = binding.resolve('nl@adhoc:1', undefined, null);
+    assert.equal(unseenResolved.status, 'ready');
+    assert.equal(unseenResolved.binding, 'program');
+    assert.deepEqual(unseenResolved.effective.map(e => e.id), [treeArt]);
+    assert.equal(unseenResolved.soft, undefined);
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
+});
+
+test('executeProgram invocation_ledger emits definition_id, name, and definition_source for root and child calls', async () => {
+  const { executeProgram } = await import('../dist/teacher/collector.js');
+  const record = {
+    version: 'natlang.program/2',
+    id: 'hier-ledger-fixture',
+    kind: 'lambda_source',
+    source: 'fixture',
+    split: 'test',
+    source_ids: ['hier-ledger-fixture'],
+    source_groups: ['hier-ledger-fixture'],
+    license: 'test',
+    semantics: {
+      root: 'solve.nl',
+      files: {
+        'solve.nl': '---\nargs:\n  text: string\nreturns: string\n---\nCall classify(text) and return its label.\n',
+        'solve/classify.nl': '---\nargs:\n  text: string\nreturns: string\n---\nReturn billing for invoice tickets.\n',
+      },
+      inputs: { text: 'invoice overdue' },
+      expected: 'billing',
+      operation: 'exact',
+    },
+  };
+  let rootStep = 0;
+  const driver = async (request) => {
+    const opening = String(request.messages?.[1]?.content ?? '');
+    if (opening.includes('Return billing for invoice tickets.')) {
+      return { calls: [['return_result', { status: 'success', value: 'billing' }]], completion_tokens: 4 };
+    }
+    rootStep += 1;
+    if (rootStep === 1) {
+      return { calls: [['eval', { code: 'const label = await classify(text); label' }]], completion_tokens: 6 };
+    }
+    return { calls: [['return_result', { status: 'success', value: 'billing' }]], completion_tokens: 4 };
+  };
+  const run = await executeProgram(record, driver, {
+    runId: 'hier-run-1',
+    rootSeed: 11,
+    systemPrompt: 'system',
+    calls: false,
+  });
+  assert.equal(run.outcome.accepted, true);
+  const ledger = run.outcome.invocation_ledger;
+  assert.ok(Array.isArray(ledger) && ledger.length === 2, `expected root + child ledger entries, got ${JSON.stringify(ledger)}`);
+  const rootEntry = ledger.find(entry => entry.parent_invocation_id === null);
+  const childEntry = ledger.find(entry => entry.parent_invocation_id !== null);
+  assert.ok(rootEntry && childEntry);
+  assert.equal(rootEntry.name, 'solve');
+  assert.ok(typeof rootEntry.definition_id === 'string' && rootEntry.definition_id.length > 0);
+  assert.ok(typeof rootEntry.definition_source === 'string' && rootEntry.definition_source.endsWith('solve.nl'));
+  assert.equal(childEntry.name, 'classify');
+  assert.ok(typeof childEntry.definition_id === 'string' && childEntry.definition_id.length > 0);
+  assert.notEqual(childEntry.definition_id, rootEntry.definition_id);
+  assert.ok(typeof childEntry.definition_source === 'string' && childEntry.definition_source.endsWith('solve/classify.nl'));
+});

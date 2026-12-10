@@ -60,6 +60,9 @@ DEFAULT_EPISODE_BALANCED = True
 DEFAULT_QUERY_GATE = True
 DEFAULT_MIN_QUERY_GAIN = 2e-4
 DEFAULT_LEVEL_LR_SCALE = 0.25
+DEFAULT_PER_FUNCTION = True
+DEFAULT_FOLDER_RANK = 4
+DEFAULT_LAMBDA_RANK = 2
 DEFAULT_SEED_BASE = 20261207
 
 
@@ -136,16 +139,33 @@ def required_sglang_adapter_rank(
     *,
     parameterization: str = DEFAULT_PARAMETERIZATION,
     target_classes: str | list[str] | tuple[str, ...] | None = DEFAULT_TARGET_CLASSES,
+    per_function: bool = False,
+    folder_rank: int = 0,
+    lambda_rank: int = 0,
 ) -> int:
-    """Minimum SGLang fused adapter slot rank required for the requested tune.build adapter config."""
-    if parameterization == 'soft-only' or int(rank) <= 0:
+    """Minimum SGLang fused adapter slot rank required for the requested tune.build adapter config.
+
+    For `native-subspace` (`xs`), stacked `tree`/`folder`/`lambda` adapters share one canonical basis and fold inside
+    `max(rank, folder_rank, lambda_rank)` (`native_adapters.lowrank_factors`). For `free-lora`, stacked levels
+    concatenate ranks across `rank + folder_rank + lambda_rank`.
+    """
+    if parameterization == 'soft-only':
+        return 0
+    if per_function:
+        r_tree = max(0, int(rank))
+        r_folder = max(0, int(folder_rank))
+        r_lambda = max(0, int(lambda_rank))
+        effective_rank = max(r_tree, r_folder, r_lambda) if parameterization == 'native-subspace' else (r_tree + r_folder + r_lambda)
+    else:
+        effective_rank = int(rank)
+    if effective_rank <= 0:
         return 0
     parsed = _parse_target_classes(target_classes)
     if parsed is None or 'attention' in parsed:
-        return 3 * int(rank)
+        return 3 * effective_rank
     if 'mlp' in parsed:
-        return 2 * int(rank)
-    return int(rank)
+        return 2 * effective_rank
+    return effective_rank
 
 
 def verify_actor_for_compile(
@@ -156,6 +176,9 @@ def verify_actor_for_compile(
     rank: int = 8,
     parameterization: str = DEFAULT_PARAMETERIZATION,
     target_classes: str | list[str] | tuple[str, ...] | None = DEFAULT_TARGET_CLASSES,
+    per_function: bool = False,
+    folder_rank: int = DEFAULT_FOLDER_RANK,
+    lambda_rank: int = DEFAULT_LAMBDA_RANK,
 ) -> dict[str, Any]:
     """Fail-closed attestation of checkpoint SHA-256 identity and SGLang LoRA adapter slot/rank capacity."""
     verified: dict[str, Any] = {'checkpoint_verified': False, 'sglang_adapters_verified': False}
@@ -176,7 +199,12 @@ def verify_actor_for_compile(
 
     uses_tune = compile_mode in ('tune', 'both') or (compile_mode == 'auto' and checkpoint is not None)
     req_rank = required_sglang_adapter_rank(
-        rank, parameterization=parameterization, target_classes=target_classes
+        rank,
+        parameterization=parameterization,
+        target_classes=target_classes,
+        per_function=per_function,
+        folder_rank=folder_rank,
+        lambda_rank=lambda_rank,
     )
     if uses_tune and req_rank > 0:
         is_sglang = (
@@ -220,6 +248,9 @@ def attest_actor(
     rank: int = 8,
     parameterization: str = DEFAULT_PARAMETERIZATION,
     target_classes: str | list[str] | tuple[str, ...] | None = DEFAULT_TARGET_CLASSES,
+    per_function: bool = False,
+    folder_rank: int = DEFAULT_FOLDER_RANK,
+    lambda_rank: int = DEFAULT_LAMBDA_RANK,
 ) -> dict[str, Any]:
     """Attest the live SGLang/native actor via GET /v1/neuralese/info and probe T3 compile-site health."""
     base = endpoint.rstrip('/')
@@ -270,6 +301,9 @@ def attest_actor(
             rank=rank,
             parameterization=parameterization,
             target_classes=target_classes,
+            per_function=per_function,
+            folder_rank=folder_rank,
+            lambda_rank=lambda_rank,
         )
     return attested
 
@@ -1048,6 +1082,9 @@ def compile_program_fewshot(
     query_gate: bool = DEFAULT_QUERY_GATE,
     min_query_gain: float = DEFAULT_MIN_QUERY_GAIN,
     level_lr_scale: float = DEFAULT_LEVEL_LR_SCALE,
+    per_function: bool = DEFAULT_PER_FUNCTION,
+    folder_rank: int = DEFAULT_FOLDER_RANK,
+    lambda_rank: int = DEFAULT_LAMBDA_RANK,
     rank: int = 8,
     lr: float = 5e-5,
     steps: int = 16,
@@ -1063,7 +1100,8 @@ def compile_program_fewshot(
     """Few-shot compile one program's local KB overlay + soft prompt + inference-time LoRA adapter from K train traces.
 
     Reuses:
-      - ``program_tune.episode_turns`` + ``program_tune.manifest`` + ``natlang_neuralese.tune.build`` (softStates=True),
+      - ``program_tune.episode_turns`` + ``program_tune.manifest`` / ``hierarchical_manifest`` +
+        ``natlang_neuralese.tune.build`` (softStates=True),
       - live T3 ``CompiledSiteService`` endpoints (``/v1/natlang/compile-site/support/record`` + ``/v1/natlang/compile-site``),
       - live actor store upload (``upload_release_to_actor``).
     """
@@ -1077,6 +1115,9 @@ def compile_program_fewshot(
             rank=rank,
             parameterization=parameterization,
             target_classes=target_classes,
+            per_function=per_function,
+            folder_rank=folder_rank,
+            lambda_rank=lambda_rank,
         )
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1088,7 +1129,7 @@ def compile_program_fewshot(
     support_records: list[dict[str, Any]] = []
     all_raw_turns: list[dict[str, Any]] = []
     for ep in train_episodes:
-        made, _ = program_tune.episode_turns(ep['task_id'], ep['key'], ep['turns'])
+        made, _ = program_tune.episode_turns(ep['task_id'], ep['key'], ep['turns'], per_function=per_function)
         tune_rows.extend(made)
         all_raw_turns.extend(ep['turns'])
         summary = _summarize_verified_episode(ep['task_id'], ep['turns'])
@@ -1196,11 +1237,27 @@ def compile_program_fewshot(
         if parameterization not in ('native-subspace', 'free-lora', 'soft-only'):
             raise ValueError(f'unsupported parameterization {parameterization!r}')
         recipe_param = 'native-subspace' if parameterization == 'soft-only' else parameterization
+        if per_function:
+            plan_manifest = program_tune.hierarchical_manifest(
+                spec.family, {'checkpoint_sha256': policy_sha}, tune_rows
+            )
+        else:
+            plan_manifest = program_tune.manifest(spec.family, {'checkpoint_sha256': policy_sha})
+        tree_nodes = plan_manifest.get('tree') or ()
+        has_folder = any(node.get('level') == 'folder' for node in tree_nodes)
+        has_lambda = any(node.get('level') == 'lambda' for node in tree_nodes)
+        is_hierarchical = bool(
+            per_function and (len(plan_manifest.get('bindings') or ()) > 1 or has_folder or has_lambda)
+        )
+        if is_hierarchical and float(adapter_scale) != 1.0:
+            plan_manifest['scales'] = {node['id']: float(adapter_scale) for node in tree_nodes}
         tree_rank = 0 if parameterization == 'soft-only' else int(rank)
+        eff_folder_rank = 0 if (parameterization == 'soft-only' or not is_hierarchical or not has_folder) else int(folder_rank)
+        eff_lambda_rank = 0 if (parameterization == 'soft-only' or not is_hierarchical or not has_lambda) else int(lambda_rank)
         parsed_targets = _parse_target_classes(target_classes)
         recipe_body: dict[str, Any] = {
             'parameterization': recipe_param,
-            'ranks': {'tree': tree_rank, 'folder': 0, 'lambda': 0},
+            'ranks': {'tree': tree_rank, 'folder': eff_folder_rank, 'lambda': eff_lambda_rank},
             'level_lr_scale': {'tree': float(level_lr_scale), 'folder': 0.5, 'lambda': 1.0},
             'depth_penalty': {'tree': 1e-3, 'folder': 1e-3, 'lambda': 1e-3},
             'optimizer': {'name': 'adam', 'learning_rate': float(lr)},
@@ -1217,7 +1274,7 @@ def compile_program_fewshot(
         if parsed_targets is not None:
             recipe_body['target_classes'] = parsed_targets
         plan_body = {
-            'manifest': program_tune.manifest(spec.family, {'checkpoint_sha256': policy_sha}),
+            'manifest': plan_manifest,
             'engine': {
                 'checkpoint': str(Path(checkpoint).resolve()),
                 **({'base': str(Path(base_model).resolve())} if base_model is not None else {}),
@@ -1273,6 +1330,11 @@ def compile_program_fewshot(
             'query_gate': bool(query_gate),
             'min_query_gain': float(min_query_gain),
             'level_lr_scale': float(level_lr_scale),
+            'per_function': bool(per_function),
+            'hierarchical': bool(is_hierarchical),
+            'folder_rank': int(eff_folder_rank),
+            'lambda_rank': int(eff_lambda_rank),
+            'bindings': [b['id'] for b in plan_manifest.get('bindings') or ()],
             'result_schema': build_result.get('schema'),
             **({'query_gate_summary': qg_info} if qg_info is not None else {}),
         }
@@ -1285,9 +1347,12 @@ def compile_program_fewshot(
             }
         else:
             upload_info = upload_release(actor_info['endpoint'], build_out)
-            for aid in upload_info['artifact_ids']:
-                if not any(a['id'] == aid for a in attached_adapters):
-                    attached_adapters.append({'id': aid, 'scale': float(adapter_scale)})
+            # Hierarchical releases route per-call [tree, folder..., lambda] stacks and per-function soft states
+            # through ts-host WeightBinding (--program-weights) rather than global x_natlang_adapters.
+            if not is_hierarchical:
+                for aid in upload_info['artifact_ids']:
+                    if not any(a['id'] == aid for a in attached_adapters):
+                        attached_adapters.append({'id': aid, 'scale': float(adapter_scale)})
             for st in upload_info['soft_states']:
                 attached_soft_states.append({'source': 'tune.build', **st})
             tune_compiled = {
@@ -1346,6 +1411,9 @@ def run_benchmark(
     query_gate: bool = DEFAULT_QUERY_GATE,
     min_query_gain: float = DEFAULT_MIN_QUERY_GAIN,
     level_lr_scale: float = DEFAULT_LEVEL_LR_SCALE,
+    per_function: bool = DEFAULT_PER_FUNCTION,
+    folder_rank: int = DEFAULT_FOLDER_RANK,
+    lambda_rank: int = DEFAULT_LAMBDA_RANK,
     rank: int = 8,
     lr: float = 5e-5,
     steps: int = 16,
@@ -1385,6 +1453,9 @@ def run_benchmark(
         rank=rank,
         parameterization=parameterization,
         target_classes=target_classes,
+        per_function=per_function,
+        folder_rank=folder_rank,
+        lambda_rank=lambda_rank,
     )
     policy_sha = str(actor_info.get('checkpoint_sha256') or actor_info.get('policy_id') or '0' * 64)
 
@@ -1498,6 +1569,9 @@ def run_benchmark(
             query_gate=query_gate,
             min_query_gain=min_query_gain,
             level_lr_scale=level_lr_scale,
+            per_function=per_function,
+            folder_rank=folder_rank,
+            lambda_rank=lambda_rank,
             rank=rank,
             lr=lr,
             steps=steps,
@@ -1542,7 +1616,7 @@ def run_benchmark(
             tune_softs = [s for s in art.get('attached_soft_states') or () if s.get('source') == 'tune.build']
             if any(str(s.get('binding') or '').startswith('prompt:') for s in tune_softs):
                 prompt_states_dir = Path(tune_build_dir)
-            if any(not str(s.get('binding') or '').startswith('prompt:') for s in tune_softs):
+            if tune_compile.get('hierarchical') or any(not str(s.get('binding') or '').startswith('prompt:') for s in tune_softs):
                 program_weights_dir = Path(tune_build_dir)
         after_run = _run_cases(
             spec.held_cases,
@@ -1613,6 +1687,9 @@ def run_benchmark(
             'query_gate': bool(query_gate),
             'min_query_gain': float(min_query_gain),
             'level_lr_scale': float(level_lr_scale),
+            'per_function': bool(per_function),
+            'folder_rank': int(folder_rank),
+            'lambda_rank': int(lambda_rank),
             'rank': rank,
             'lr': lr,
             'steps': steps,
@@ -1670,6 +1747,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Minimum held-out query NLL drop required to accept a few-shot fit (default: 2e-4; 0.0 opt-out)')
     p.add_argument('--level-lr-scale', type=float, default=DEFAULT_LEVEL_LR_SCALE,
                    help='Tree-level LR multiplier (preserves Recipe default 0.25 unless overridden)')
+    p.add_argument('--per-function', action=argparse.BooleanOptionalAction, default=DEFAULT_PER_FUNCTION,
+                   help='Enable hierarchical tree/folder/lambda per-function specialization when definition_id is present (default: on)')
+    p.add_argument('--folder-rank', type=int, default=DEFAULT_FOLDER_RANK,
+                   help='LoRA rank for folder-level nodes in hierarchical per-function mode (default: 4)')
+    p.add_argument('--lambda-rank', type=int, default=DEFAULT_LAMBDA_RANK,
+                   help='LoRA rank for lambda-level nodes in hierarchical per-function mode (default: 2)')
     p.add_argument('--rank', type=int, default=8, help='LoRA rank for few-shot tune.build')
     p.add_argument('--lr', type=float, default=5e-5, help='Safe LFM3 few-shot LoRA learning rate')
     p.add_argument('--steps', type=int, default=16, help='Max optimization steps for few-shot tune.build')
@@ -1716,6 +1799,9 @@ def main(argv: list[str] | None = None) -> int:
         query_gate=args.query_gate,
         min_query_gain=args.min_query_gain,
         level_lr_scale=args.level_lr_scale,
+        per_function=args.per_function,
+        folder_rank=args.folder_rank,
+        lambda_rank=args.lambda_rank,
         rank=args.rank,
         lr=args.lr,
         steps=args.steps,

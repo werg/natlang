@@ -420,12 +420,17 @@ def rollout_turns(result: dict[str, Any] | None) -> list[dict[str, Any]]:
         invocation = invocations.get(step.get('invocation_id')) or {}
         role = ('unknown' if 'parent_invocation_id' not in invocation else
                 'root' if invocation['parent_invocation_id'] is None else 'child')
+        host_result = invocation.get('host_result')
+        definition_source = invocation.get('definition_source') or (
+            host_result.get('definition_source') if isinstance(host_result, dict) else None
+        )
         turns.append({"messages": copy.deepcopy(step["context"]),
                       "tools": copy.deepcopy(step.get("tools_offered") or None), "target": target,
                       "invocation_id": step.get("invocation_id"),
                       **({'experience_query': invocation['experience_query']} if invocation.get('experience_query') else {}),
                       'function': invocation.get('name') or 'unknown',
                       'definition_id': invocation.get('definition_id'),
+                      'definition_source': definition_source,
                       'parent_invocation': invocation.get('parent_invocation_id'), 'invocation_role': role,
                       **({'response_tools':copy.deepcopy(step['response_tools']), 'native_xml_turn':copy.deepcopy(step)} if native_xml else {}),
                       **({'sampling': copy.deepcopy(response['rl_sampling'])} if response.get('rl_sampling') else {}),
