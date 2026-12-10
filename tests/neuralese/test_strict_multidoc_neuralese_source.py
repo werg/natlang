@@ -574,7 +574,7 @@ def test_live_ts_host_fixture_verify_smoke_isolation_and_digest_delivery(tmp_pat
             '  const driver = async req => {\n'
             '    const name = callName(req.messages);\n'
             '    if (name === "answer_multidoc_fanin") {\n'
-            '      return { calls: [["eval", { code: "const ev = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options))); return (await decide(synthesize_choice, question, options, ev)).value;", finish: true }]] };\n'
+            '      return { calls: [["eval", { code: "const ev = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options))); return await synthesize_choice(question, options, ev);", finish: true }]] };\n'
             '    }\n'
             '    if (name === "inspect_chunk") {\n'
             '      return { calls: [["return_result", { status: "success", value: "CHUNK_CLUE_THERMAL_REGULATOR_8821" }]] };\n'

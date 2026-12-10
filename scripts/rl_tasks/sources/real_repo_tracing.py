@@ -44,7 +44,7 @@ if str(NEURALESE_SRC) not in sys.path:
     sys.path.insert(0, str(NEURALESE_SRC))
 
 from natlang_neuralese.common.paths import resolve, resolve_str  # noqa: E402
-from scripts.rl_tasks.common import jsonl_write, make_case, nl_file, pick, text_digest  # noqa: E402
+from scripts.rl_tasks.common import jsonl_write, make_case, nl_file, pick, text_digest, validate_nl_type_expr  # noqa: E402
 
 SOURCE = 'real_repo_tracing'
 
@@ -76,6 +76,19 @@ PERMISSIVE_LICENSE_PATTERNS: tuple[tuple[str, str], ...] = (
 PY_MUTATING_METHODS: frozenset[str] = frozenset({
     'append', 'extend', 'insert', 'pop', 'remove', 'clear', 'update',
     'setdefault', 'add', 'discard', 'sort', 'reverse',
+})
+
+EXTERNAL_RECEIVERS: frozenset[str] = frozenset({
+    'os', 'sys', 'torch', 'json', 're', 'pathlib', 'dict', 'list', 'set', 'str',
+    'logging', 'asyncio', 'threading', 'subprocess', 'shutil', 'collections',
+    'itertools', 'functools', 'typing', 'np', 'numpy', 'pd', 'pandas',
+})
+
+AMBIGUOUS_BUILTIN_METHOD_NAMES: frozenset[str] = frozenset({
+    'device', 'remove', 'clear', 'save', 'load', 'open', 'close', 'read', 'write',
+    'get', 'set', 'update', 'pop', 'add', 'copy', 'items', 'keys', 'values',
+    'format', 'split', 'join', 'strip', 'replace', 'start', 'stop', 'run', 'wait',
+    'send', 'recv',
 })
 
 TS_MUTATING_METHODS: frozenset[str] = frozenset({
@@ -192,6 +205,39 @@ export function search(pattern: string, flags: string | { flags?: string } = '')
   }
   return out;
 }
+
+/** Read a 1-based inclusive line-numbered slice ("120: ...") of one file, bounded cleanly to valid line bounds. */
+export function readLines(path: string, start: number, end: number): string {
+  const lines = read(path).split('\n');
+  const s = Math.max(1, Math.floor(Number.isFinite(start) ? start : 1));
+  const e = Math.min(lines.length, Math.floor(Number.isFinite(end) ? end : lines.length));
+  if (s > e) return '';
+  const out: string[] = [];
+  for (let i = s; i <= e; i++) {
+    out.push(`${i}: ${lines[i - 1]}`);
+  }
+  return out.join('\n');
+}
+
+const DEF_HEADER_RE = /^([ \t]*)(async\s+def|def|class|export\s+(?:default\s+)?(?:async\s+)?function|export\s+(?:default\s+)?(?:abstract\s+)?class|(?:async\s+)?function)\s+[A-Za-z_$][A-Za-z0-9_$]*/;
+
+/** List every class/def/async def/function/export function header in one file with 1-based line number and leading-space indent. */
+export function definitions(path: string): { line: number; indent: number; kind: string; text: string }[] {
+  const lines = read(path).split('\n');
+  const out: { line: number; indent: number; kind: string; text: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = DEF_HEADER_RE.exec(lines[i]);
+    if (m) {
+      out.push({
+        line: i + 1,
+        indent: m[1].replace(/\t/g, '    ').length,
+        kind: m[2].replace(/\s+/g, ' '),
+        text: lines[i].trim(),
+      });
+    }
+  }
+  return out;
+}
 '''
 
 BLIND_CODEBASE_SERVICE_TEMPLATE = r'''const REPO_ID: string = __REPO_ID__;
@@ -252,6 +298,7 @@ def _nl_file_with_header(
     if types:
         extra_lines.append('types:')
         for name, type_expr in types.items():
+            validate_nl_type_expr(type_expr, field=f'types.{name}')
             extra_lines.append(f'  {name}: {json.dumps(type_expr)}')
     if not extra_lines:
         return base
@@ -298,6 +345,169 @@ def _dotted_name(node: ast.AST | None) -> str | None:
     return None
 
 
+def _receiver_chain_name(node: ast.AST | None) -> str | None:
+    dotted = _dotted_name(node)
+    if dotted is not None:
+        return dotted
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'super':
+        return 'super()'
+    return None
+
+
+def _decorator_leaf_name(dec: ast.AST) -> str | None:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return None
+
+
+def _is_property_node(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(_decorator_leaf_name(d) in ('property', 'cached_property') for d in node.decorator_list)
+
+
+def _module_prefixes(mod: str) -> set[str]:
+    parts = [p for p in mod.split('.') if p]
+    return {'.'.join(parts[:i]) for i in range(1, len(parts))}
+
+
+def _resolve_receiver_module(receiver_chain: str, import_aliases: Mapping[str, str]) -> str | None:
+    if receiver_chain in import_aliases:
+        return import_aliases[receiver_chain]
+    parts = receiver_chain.split('.')
+    for i in range(len(parts) - 1, 0, -1):
+        head = '.'.join(parts[:i])
+        if head in import_aliases:
+            return import_aliases[head] + '.' + '.'.join(parts[i:])
+    return None
+
+
+def is_verified_python_caller(
+    *,
+    sym: str,
+    def_info: Mapping[str, Any],
+    def_mod: str,
+    def_short_mod: str,
+    caller_info: Mapping[str, Any],
+    caller_file_imports: Mapping[str, Any],
+    classes_by_key: Mapping[str, set[str]] | None = None,
+    same_file: bool = False,
+) -> bool:
+    """Verify that `caller_info` genuinely calls `sym` defined by `def_info`.
+
+    - Skips `@property` / `@cached_property` definitions and local functions nested inside functions.
+    - For top-level functions (`not is_method`):
+      - Same file: requires bare `sym(...)`.
+      - Cross file: requires caller file to import `sym` or its defining module/package AND invoke
+        it as bare `sym(...)` or `<imported_module_alias>.sym(...)`.
+    - For class methods (`is_method`):
+      - Cross file: requires caller file to import the defining class or defining module/package.
+      - Inspects attribute calls `(receiver_chain, sym)`, excluding known external/stdlib/builtin
+        receivers and guarding generic stdlib/builtin method names when the receiver is ambiguous.
+    """
+    if def_info.get('is_property') or def_info.get('is_nested_func'):
+        return False
+
+    is_method = bool(def_info.get('is_method'))
+    bare_calls = caller_info.get('bare_calls') or ()
+    attr_calls = caller_info.get('attr_calls') or ()
+    import_aliases: Mapping[str, str] = caller_file_imports.get('import_aliases') or {}
+    imported_modules: set[str] = set(caller_file_imports.get('imported_modules') or ())
+    direct_imported_modules: set[str] = set(caller_file_imports.get('direct_imported_modules') or ())
+    imported_from_modules: Mapping[str, set[str]] = caller_file_imports.get('imported_from_modules') or {}
+    imported_orig_names: Mapping[str, set[str]] = caller_file_imports.get('imported_orig_names') or {}
+    wildcard_imports: set[str] = set(caller_file_imports.get('wildcard_imports') or ())
+
+    def_pkgs = _module_prefixes(def_mod) | _module_prefixes(def_short_mod)
+    def_exact_mods = {m for m in (def_mod, def_short_mod) if m}
+    def_mod_and_pkgs = def_exact_mods | def_pkgs
+
+    if not is_method:
+        if same_file:
+            return sym in bare_calls
+        # Bare call `sym(...)`: caller file must import `sym` from defining module/package (or wildcard).
+        if sym in bare_calls:
+            bound_target = import_aliases.get(sym)
+            if bound_target is not None:
+                bound_mod = bound_target.rsplit('.', 1)[0] if '.' in bound_target else bound_target
+                bound_leaf = bound_target.rsplit('.', 1)[-1]
+                if bound_leaf == sym and bound_mod in def_mod_and_pkgs:
+                    return True
+            else:
+                from_mods = imported_from_modules.get(sym) or ()
+                if any(m in def_mod_and_pkgs for m in from_mods):
+                    return True
+                if wildcard_imports & def_mod_and_pkgs:
+                    return True
+        # Qualified call `<module_alias>.sym(...)`: receiver must resolve to defining module or enclosing package.
+        for recv, attr in attr_calls:
+            if attr != sym or not recv:
+                continue
+            resolved = _resolve_receiver_module(recv, import_aliases)
+            if resolved and resolved in def_mod_and_pkgs:
+                return True
+        return False
+
+    # Class method (`is_method` is True).
+    enclosing_class = def_info.get('enclosing_class')
+    if not enclosing_class:
+        return False
+
+    if not same_file:
+        alias_vals = set(import_aliases.values())
+        imports_class = any(m in def_mod_and_pkgs for m in (imported_orig_names.get(enclosing_class) or ()))
+        imports_def_mod = bool(
+            (def_exact_mods & imported_modules)
+            or (def_exact_mods & alias_vals)
+            or (def_pkgs & direct_imported_modules)
+            or (wildcard_imports & def_mod_and_pkgs)
+        )
+        if not (imports_class or imports_def_mod):
+            return False
+
+    caller_class_key = None
+    caller_enclosing = caller_info.get('enclosing_class')
+    if caller_enclosing:
+        caller_class_key = f"{caller_info['path']}:{caller_enclosing}"
+    caller_bases = (classes_by_key or {}).get(caller_class_key, set()) if caller_class_key else set()
+    caller_is_same_or_subclass = bool(
+        caller_enclosing and (caller_enclosing == enclosing_class or enclosing_class in caller_bases)
+    )
+
+    is_ambiguous_name = sym in AMBIGUOUS_BUILTIN_METHOD_NAMES
+    for recv, attr in attr_calls:
+        if attr != sym:
+            continue
+        if recv:
+            root_recv = recv.split('.', 1)[0]
+            if root_recv in EXTERNAL_RECEIVERS:
+                continue
+            resolved = _resolve_receiver_module(recv, import_aliases)
+            if resolved is not None:
+                resolved_root = resolved.split('.', 1)[0]
+                if resolved_root in EXTERNAL_RECEIVERS:
+                    continue
+                resolved_leaf = resolved.rsplit('.', 1)[-1]
+                # Exclude receivers bound to an unrelated imported module/symbol.
+                if resolved not in def_mod_and_pkgs and resolved_leaf != enclosing_class:
+                    continue
+            if is_ambiguous_name:
+                if recv in ('self', 'cls', 'super()'):
+                    if caller_is_same_or_subclass:
+                        return True
+                    continue
+                if recv == enclosing_class or (resolved is not None and resolved.rsplit('.', 1)[-1] == enclosing_class):
+                    return True
+                continue
+            return True
+        else:
+            # Complex expression receiver like `get_obj().method(...)` is ambiguous for generic names.
+            if not is_ambiguous_name:
+                return True
+    return False
+
+
 def _extract_written_attrs(target: ast.AST, out_attrs: set[str], out_names: set[str]) -> None:
     """Extract attribute names and bare variable names mutated by an assignment/delete target."""
     if isinstance(target, ast.Attribute):
@@ -326,9 +536,19 @@ class _PyFileVisitor(ast.NodeVisitor):
         self.module_name = module_name
         self.parent_pkg = module_name if rel_path.endswith('__init__.py') else module_name.rsplit('.', 1)[0]
         self.stack: list[str] = []
+        self.class_stack: list[str] = []
+        self.func_stack: list[str] = []
         self.functions: dict[str, dict[str, Any]] = {}
+        self.classes: dict[str, set[str]] = {}
         self.duplicate: set[str] = set()
         self.raw_imports: set[str] = set()
+        self.imported_names: set[str] = set()
+        self.imported_modules: set[str] = set()
+        self.direct_imported_modules: set[str] = set()
+        self.import_aliases: dict[str, str] = {}
+        self.imported_from_modules: dict[str, set[str]] = collections.defaultdict(set)
+        self.imported_orig_names: dict[str, set[str]] = collections.defaultdict(set)
+        self.wildcard_imports: set[str] = set()
 
     def _qual(self, name: str) -> str:
         return '.'.join([*self.stack, name])
@@ -342,7 +562,13 @@ class _PyFileVisitor(ast.NodeVisitor):
             'path': self.rel_path,
             'name': node.name,
             'qualname': qual,
+            'is_method': bool(self.stack),
+            'enclosing_class': self.class_stack[-1] if self.class_stack else None,
+            'is_nested_func': bool(self.func_stack),
+            'is_property': _is_property_node(node),
             'calls': set(),
+            'bare_calls': set(),
+            'attr_calls': set(),
             'mutated_attrs': set(),
             'read_attrs': set(),
             'global_decls': set(),
@@ -351,8 +577,10 @@ class _PyFileVisitor(ast.NodeVisitor):
         }
         self.functions[key] = info
         self.stack.append(node.name)
-        for child in ast.iter_child_nodes(node):
-            self._walk_own_body(child, info)
+        self.func_stack.append(node.name)
+        for stmt in node.body:
+            self._walk_own_body(stmt, info)
+        self.func_stack.pop()
         self.stack.pop()
         # Global writes: names explicitly declared `global` and assigned/deleted/mutated.
         info['global_writes'] = info['global_decls'] & info['written_names']
@@ -384,13 +612,12 @@ class _PyFileVisitor(ast.NodeVisitor):
             info['read_attrs'].add(node.attr)
         elif isinstance(node, ast.Call):
             dotted = _dotted_name(node.func)
-            call_name = (
-                node.func.attr if isinstance(node.func, ast.Attribute)
-                else node.func.id if isinstance(node.func, ast.Name)
-                else None
-            )
-            if call_name:
-                info['calls'].add(call_name)
+            if isinstance(node.func, ast.Name):
+                info['calls'].add(node.func.id)
+                info['bare_calls'].add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                info['calls'].add(node.func.attr)
+                info['attr_calls'].add((_receiver_chain_name(node.func.value), node.func.attr))
             # Mutating collection method on obj.attr (e.g., self.items.append(...))
             if isinstance(node.func, ast.Attribute) and node.func.attr in PY_MUTATING_METHODS:
                 if isinstance(node.func.value, ast.Attribute):
@@ -422,13 +649,28 @@ class _PyFileVisitor(ast.NodeVisitor):
         self._visit_func(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        class_key = f'{self.rel_path}:{self._qual(node.name)}'
+        self.classes[class_key] = {_dotted_name(b).split('.')[-1] for b in node.bases if _dotted_name(b)}
         self.stack.append(node.name)
+        self.class_stack.append(node.name)
         self.generic_visit(node)
+        self.class_stack.pop()
         self.stack.pop()
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             self.raw_imports.add(alias.name)
+            self.imported_modules.add(alias.name)
+            self.direct_imported_modules.add(alias.name)
+            if alias.asname:
+                self.imported_names.add(alias.asname)
+                self.import_aliases[alias.asname] = alias.name
+            else:
+                parts = alias.name.split('.')
+                self.imported_names.add(parts[0])
+                for i in range(1, len(parts) + 1):
+                    prefix = '.'.join(parts[:i])
+                    self.import_aliases[prefix] = prefix
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         base = node.module or ''
@@ -439,15 +681,42 @@ class _PyFileVisitor(ast.NodeVisitor):
             base = '.'.join(p for p in [*prefix, *([node.module] if node.module else [])] if p)
         if base:
             self.raw_imports.add(base)
+            if node.module:
+                self.imported_modules.add(base)
         for alias in node.names:
-            if alias.name != '*':
-                self.raw_imports.add(f'{base}.{alias.name}' if base else alias.name)
+            if alias.name == '*':
+                if base:
+                    self.wildcard_imports.add(base)
+                    self.imported_modules.add(base)
+                continue
+            full = f'{base}.{alias.name}' if base else alias.name
+            self.raw_imports.add(full)
+            local = alias.asname or alias.name
+            self.imported_names.add(local)
+            self.import_aliases[local] = full
+            if base:
+                self.imported_from_modules[local].add(base)
+                self.imported_orig_names[alias.name].add(base)
+                if not node.module:
+                    self.imported_modules.add(full)
+
+    def file_import_info(self) -> dict[str, Any]:
+        return {
+            'imported_names': set(self.imported_names),
+            'imported_modules': set(self.imported_modules),
+            'direct_imported_modules': set(self.direct_imported_modules),
+            'import_aliases': dict(self.import_aliases),
+            'imported_from_modules': {k: set(v) for k, v in self.imported_from_modules.items()},
+            'imported_orig_names': {k: set(v) for k, v in self.imported_orig_names.items()},
+            'wildcard_imports': set(self.wildcard_imports),
+        }
 
 
 def analyze_python_repo(files: Mapping[str, str], package_name: str) -> dict[str, Any]:
     """Analyze a Python repository snapshot via `ast` for callers, import graph, mutations, and effects."""
     module_to_path: dict[str, str] = {}
     path_to_module: dict[str, str] = {}
+    path_to_short_module: dict[str, str] = {}
     for rel_path in sorted(files):
         if not rel_path.endswith('.py'):
             continue
@@ -461,18 +730,32 @@ def analyze_python_repo(files: Mapping[str, str], package_name: str) -> dict[str
         if short_mod not in module_to_path:
             module_to_path[short_mod] = rel_path
         path_to_module[rel_path] = full_mod
+        path_to_short_module[rel_path] = short_mod
 
     functions: dict[str, dict[str, Any]] = {}
+    classes: dict[str, set[str]] = {}
     imports: dict[str, set[str]] = {p: set() for p in sorted(files) if p.endswith('.py')}
+    file_imports: dict[str, dict[str, Any]] = {}
 
     for rel_path in sorted(imports):
         text = files[rel_path]
         try:
             tree = ast.parse(text)
         except (SyntaxError, ValueError):
+            file_imports[rel_path] = {
+                'imported_names': set(),
+                'imported_modules': set(),
+                'direct_imported_modules': set(),
+                'import_aliases': {},
+                'imported_from_modules': {},
+                'imported_orig_names': {},
+                'wildcard_imports': set(),
+            }
             continue
         visitor = _PyFileVisitor(rel_path, package_name, path_to_module[rel_path])
         visitor.visit(tree)
+        file_imports[rel_path] = visitor.file_import_info()
+        classes.update(visitor.classes)
         for key, info in visitor.functions.items():
             if key not in visitor.duplicate:
                 functions[key] = info
@@ -486,7 +769,11 @@ def analyze_python_repo(files: Mapping[str, str], package_name: str) -> dict[str
     return {
         'language': 'python',
         'functions': functions,
+        'classes': classes,
         'imports': {p: sorted(targets) for p, targets in imports.items()},
+        'file_imports': file_imports,
+        'path_to_module': path_to_module,
+        'path_to_short_module': path_to_short_module,
     }
 
 
@@ -610,12 +897,18 @@ def analyze_typescript_repo(files: Mapping[str, str]) -> dict[str, Any]:
                 if key in functions:
                     continue
                 calls: set[str] = set()
+                bare_calls: set[str] = set()
+                attr_calls: set[tuple[str | None, str]] = set()
                 effects: set[str] = set()
                 for cm in _TS_CALL_RE.finditer(body):
                     owner, callee = cm.group(1) or '', cm.group(2)
                     if callee in _TS_KEYWORDS:
                         continue
                     calls.add(callee)
+                    if owner:
+                        attr_calls.add((owner, callee))
+                    else:
+                        bare_calls.add(callee)
                     full = f'{owner}.{callee}' if owner else callee
                     for kind, spec in TS_EFFECTS.items():
                         if callee in spec['calls'] or full in spec['calls']:
@@ -627,7 +920,13 @@ def analyze_typescript_repo(files: Mapping[str, str]) -> dict[str, Any]:
                     'path': rel_path,
                     'name': name,
                     'qualname': name,
+                    'is_method': False,
+                    'enclosing_class': None,
+                    'is_nested_func': False,
+                    'is_property': False,
                     'calls': calls,
+                    'bare_calls': bare_calls,
+                    'attr_calls': attr_calls,
                     'mutated_attrs': mutated,
                     'read_only_attrs': reads,
                     'global_writes': set(),
@@ -687,14 +986,59 @@ def mine_tracing_questions(analysis: Mapping[str, Any], *, rng: random.Random) -
         for called in info['calls']:
             callers_by_name[called].append(key)
 
+    file_imports: Mapping[str, Mapping[str, Any]] = analysis.get('file_imports') or {}
+    path_to_module: Mapping[str, str] = analysis.get('path_to_module') or {}
+    path_to_short_module: Mapping[str, str] = analysis.get('path_to_short_module') or {}
+    classes_by_key: Mapping[str, set[str]] = analysis.get('classes') or {}
+
     for sym, def_keys in sorted(defs_by_name.items()):
         if len(def_keys) != 1 or sym.startswith('_') or len(sym) <= 3:
             continue
         def_key = def_keys[0]
-        def_path = functions[def_key]['path']
-        all_callers = callers_by_name.get(sym, ())
-        cross_callers = sorted({c for c in all_callers if functions[c]['path'] != def_path})
-        same_file_callers = sorted({c for c in all_callers if functions[c]['path'] == def_path and c != def_key})
+        def_info = functions[def_key]
+        if def_info.get('is_property') or def_info.get('is_nested_func'):
+            continue
+        def_path = def_info['path']
+        candidate_callers = callers_by_name.get(sym, ())
+        if language == 'python' and file_imports:
+            def_mod = path_to_module.get(def_path, '')
+            def_short_mod = path_to_short_module.get(def_path, def_mod)
+            cross_callers = sorted({
+                c for c in candidate_callers
+                if functions[c]['path'] != def_path
+                and is_verified_python_caller(
+                    sym=sym,
+                    def_info=def_info,
+                    def_mod=def_mod,
+                    def_short_mod=def_short_mod,
+                    caller_info=functions[c],
+                    caller_file_imports=file_imports.get(functions[c]['path'], {}),
+                    classes_by_key=classes_by_key,
+                    same_file=False,
+                )
+            })
+            same_file_callers = sorted({
+                c for c in candidate_callers
+                if functions[c]['path'] == def_path
+                and c != def_key
+                and is_verified_python_caller(
+                    sym=sym,
+                    def_info=def_info,
+                    def_mod=def_mod,
+                    def_short_mod=def_short_mod,
+                    caller_info=functions[c],
+                    caller_file_imports=file_imports.get(def_path, {}),
+                    classes_by_key=classes_by_key,
+                    same_file=True,
+                )
+            })
+        else:
+            cross_callers = sorted({
+                c for c in candidate_callers
+                if functions[c]['path'] != def_path
+                and def_path in imports.get(functions[c]['path'], ())
+            })
+            same_file_callers = sorted({c for c in candidate_callers if functions[c]['path'] == def_path and c != def_key})
         cross_files = sorted({functions[c]['path'] for c in cross_callers})
         if 2 <= len(cross_callers) <= 10 and len(cross_files) >= 1:
             near_misses = [def_key, *same_file_callers[:1]]

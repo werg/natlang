@@ -247,27 +247,28 @@ def _scan_symbol_facts(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassD
     uses_exceptions = False
     try_star = getattr(ast, 'TryStar', None)
 
-    for sub in ast.walk(node):
-        if isinstance(sub, (ast.Raise, ast.Try)) or (try_star is not None and isinstance(sub, try_star)):
-            uses_exceptions = True
-        elif isinstance(sub, ast.Global):
-            global_decls.update(sub.names)
-        elif isinstance(sub, ast.Assign):
-            for target in sub.targets:
-                rrt._extract_written_attrs(target, mut_attrs, written_names)
-        elif isinstance(sub, ast.AugAssign):
-            rrt._extract_written_attrs(sub.target, mut_attrs, written_names)
-        elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
-            rrt._extract_written_attrs(sub.target, mut_attrs, written_names)
-        elif isinstance(sub, ast.Delete):
-            for target in sub.targets:
-                rrt._extract_written_attrs(target, mut_attrs, written_names)
-        elif isinstance(sub, ast.Call):
-            if isinstance(sub.func, ast.Attribute) and sub.func.attr in rrt.PY_MUTATING_METHODS:
-                if isinstance(sub.func.value, ast.Attribute):
-                    mut_attrs.add(sub.func.value.attr)
-                elif isinstance(sub.func.value, ast.Name):
-                    written_names.add(sub.func.value.id)
+    for stmt in node.body:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.Raise, ast.Try)) or (try_star is not None and isinstance(sub, try_star)):
+                uses_exceptions = True
+            elif isinstance(sub, ast.Global):
+                global_decls.update(sub.names)
+            elif isinstance(sub, ast.Assign):
+                for target in sub.targets:
+                    rrt._extract_written_attrs(target, mut_attrs, written_names)
+            elif isinstance(sub, ast.AugAssign):
+                rrt._extract_written_attrs(sub.target, mut_attrs, written_names)
+            elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                rrt._extract_written_attrs(sub.target, mut_attrs, written_names)
+            elif isinstance(sub, ast.Delete):
+                for target in sub.targets:
+                    rrt._extract_written_attrs(target, mut_attrs, written_names)
+            elif isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Attribute) and sub.func.attr in rrt.PY_MUTATING_METHODS:
+                    if isinstance(sub.func.value, ast.Attribute):
+                        mut_attrs.add(sub.func.value.attr)
+                    elif isinstance(sub.func.value, ast.Name):
+                        written_names.add(sub.func.value.id)
 
     mutates_state = bool(mut_attrs or (global_decls & written_names))
     return mutates_state, uses_exceptions

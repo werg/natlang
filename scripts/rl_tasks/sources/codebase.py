@@ -35,6 +35,11 @@ from pathlib import Path
 
 from ..common import make_case, pick, resolve_str
 from . import reader_notes
+from .real_repo_tracing import (
+    _is_property_node,
+    _receiver_chain_name,
+    is_verified_python_caller,
+)
 
 V3_ASSETS = resolve_str('repo', 'runs', 'natlang-rl-broad-external-20261031-v3', 'assets')
 BUILD_V3_ASSETS = resolve_str('data_nvme', 'broad-rl-tasks-20261031', 'assets-v3')
@@ -141,6 +146,27 @@ export function search(pattern: string, flags: string | { flags?: string } = '')
   }
   return out;
 }
+/** Read a 1-based inclusive line-numbered slice ("120: ...") of one file, bounded cleanly to valid line bounds. */
+export function readLines(path: string, start: number, end: number): string {
+  const lines = read(path).split('\n');
+  const s = Math.max(1, Math.floor(Number.isFinite(start) ? start : 1));
+  const e = Math.min(lines.length, Math.floor(Number.isFinite(end) ? end : lines.length));
+  if (s > e) return '';
+  const out: string[] = [];
+  for (let i = s; i <= e; i++) out.push(`${i}: ${lines[i - 1]!}`);
+  return out.join('\n');
+}
+const DEF_HEADER_RE = /^([ \t]*)(async\s+def|def|class|export\s+(?:default\s+)?(?:async\s+)?function|export\s+(?:default\s+)?(?:abstract\s+)?class|(?:async\s+)?function)\s+[A-Za-z_$][A-Za-z0-9_$]*/;
+/** List every class/def/async def/function/export function header in one file with 1-based line number and leading-space indent. */
+export function definitions(path: string): { line: number; indent: number; kind: string; text: string }[] {
+  const lines = read(path).split('\n');
+  const out: { line: number; indent: number; kind: string; text: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = DEF_HEADER_RE.exec(lines[i]!);
+    if (m) out.push({ line: i + 1, indent: m[1]!.replace(/\t/g, '    ').length, kind: m[2]!.replace(/\s+/g, ' '), text: lines[i]!.trim() });
+  }
+  return out;
+}
 '''
 
 
@@ -210,8 +236,16 @@ class _Scan(ast.NodeVisitor):
 
     def __init__(self, path, package):
         self.path, self.package, self.stack = path, package, []
+        self.class_stack, self.func_stack = [], []
         self.functions, self.classes, self.imports, self.assigns = {}, {}, set(), set()
         self.duplicate = set()
+        self.imported_names = set()
+        self.imported_modules = set()
+        self.direct_imported_modules = set()
+        self.import_aliases = {}
+        self.imported_from_modules = defaultdict(set)
+        self.imported_orig_names = defaultdict(set)
+        self.wildcard_imports = set()
 
     def _qual(self, name):
         return '.'.join([*self.stack, name])
@@ -221,11 +255,26 @@ class _Scan(ast.NodeVisitor):
         key = f'{self.path}:{qual}'
         if key in self.functions:
             self.duplicate.add(key)
-        info = {'calls': set(), 'raises': set(), 'effects': set(), 'deprecation': False, 'node': node}
+        info = {
+            'path': self.path,
+            'is_method': bool(self.stack),
+            'enclosing_class': self.class_stack[-1] if self.class_stack else None,
+            'is_nested_func': bool(self.func_stack),
+            'is_property': _is_property_node(node),
+            'calls': set(),
+            'bare_calls': set(),
+            'attr_calls': set(),
+            'raises': set(),
+            'effects': set(),
+            'deprecation': False,
+            'node': node,
+        }
         self.functions[key] = info
         self.stack.append(node.name)
-        for child in ast.iter_child_nodes(node):
-            self._own(child, info)
+        self.func_stack.append(node.name)
+        for stmt in node.body:
+            self._own(stmt, info)
+        self.func_stack.pop()
         self.stack.pop()
 
     def _own(self, node, info):
@@ -237,9 +286,12 @@ class _Scan(ast.NodeVisitor):
             return
         if isinstance(node, ast.Call):
             dotted = _dotted(node.func)
-            name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) else None
-            if name:
-                info['calls'].add(name)
+            if isinstance(node.func, ast.Name):
+                info['calls'].add(node.func.id)
+                info['bare_calls'].add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                info['calls'].add(node.func.attr)
+                info['attr_calls'].add((_receiver_chain_name(node.func.value), node.func.attr))
             for kind, spec in EFFECTS.items():
                 if dotted in spec['calls'] or (isinstance(node.func, ast.Attribute) and node.func.attr in spec['methods']
                                                and dotted not in ('str.' + node.func.attr,)):
@@ -271,22 +323,62 @@ class _Scan(ast.NodeVisitor):
             self.duplicate.add(key)
         self.classes[key] = {_dotted(b).split('.')[-1] for b in node.bases if _dotted(b)}
         self.stack.append(node.name)
+        self.class_stack.append(node.name)
         self.generic_visit(node)
+        self.class_stack.pop()
         self.stack.pop()
 
     def visit_Import(self, node):
         for alias in node.names:
             self.imports.add(alias.name)
+            self.imported_modules.add(alias.name)
+            self.direct_imported_modules.add(alias.name)
+            if alias.asname:
+                self.imported_names.add(alias.asname)
+                self.import_aliases[alias.asname] = alias.name
+            else:
+                parts = alias.name.split('.')
+                self.imported_names.add(parts[0])
+                for i in range(1, len(parts) + 1):
+                    prefix = '.'.join(parts[:i])
+                    self.import_aliases[prefix] = prefix
 
     def visit_ImportFrom(self, node):
         base = node.module or ''
         if node.level:
-            parts = self.package.split('.')[: len(self.package.split('.')) - node.level + 1]
+            parts = self.package.split('.')[: max(0, len(self.package.split('.')) - node.level + 1)]
             base = '.'.join(p for p in parts + ([node.module] if node.module else []) if p)
         if base:
             self.imports.add(base)
+            if node.module:
+                self.imported_modules.add(base)
         for alias in node.names:
-            self.imports.add(f'{base}.{alias.name}' if base else alias.name)
+            if alias.name == '*':
+                if base:
+                    self.wildcard_imports.add(base)
+                    self.imported_modules.add(base)
+                continue
+            full = f'{base}.{alias.name}' if base else alias.name
+            self.imports.add(full)
+            local = alias.asname or alias.name
+            self.imported_names.add(local)
+            self.import_aliases[local] = full
+            if base:
+                self.imported_from_modules[local].add(base)
+                self.imported_orig_names[alias.name].add(base)
+                if not node.module:
+                    self.imported_modules.add(full)
+
+    def file_import_info(self):
+        return {
+            'imported_names': set(self.imported_names),
+            'imported_modules': set(self.imported_modules),
+            'direct_imported_modules': set(self.direct_imported_modules),
+            'import_aliases': dict(self.import_aliases),
+            'imported_from_modules': {k: set(v) for k, v in self.imported_from_modules.items()},
+            'imported_orig_names': {k: set(v) for k, v in self.imported_orig_names.items()},
+            'wildcard_imports': set(self.wildcard_imports),
+        }
 
 
 def _analyze(name, files):
@@ -313,6 +405,12 @@ def _questions(name, files, scans, rng):
     """(kind, x, answer, near_misses) for one package."""
     functions = {k: v for scan, _, _ in scans.values() for k, v in scan.functions.items() if k not in scan.duplicate}
     classes = {k: v for scan, _, _ in scans.values() for k, v in scan.classes.items() if k not in scan.duplicate}
+    file_imports = {path: scan.file_import_info() for path, (scan, _, _) in scans.items()}
+    path_to_module = {path: module for path, (_, _, module) in scans.items()}
+    path_to_short_module = {
+        path: (module[len(name) + 1:] if module.startswith(name + '.') else module)
+        for path, module in path_to_module.items()
+    }
     defined = defaultdict(set)
     for key in functions:
         defined[key.rsplit(':', 1)[1].split('.')[-1]].add(key)
@@ -321,9 +419,37 @@ def _questions(name, files, scans, rng):
     for key, info in functions.items():
         for called in info['calls']:
             callers[called].add(key)
-    for x, keys in callers.items():
-        if x in defined and 2 <= len(keys) <= 10 and not x.startswith('__') and len(x) > 3:
-            out.append(('callers', x, sorted(keys), sorted(defined[x] - keys)[:1]))
+    for x, candidate_keys in callers.items():
+        if x not in defined or x.startswith('__') or len(x) <= 3:
+            continue
+        def_keys = defined[x]
+        if any(functions[dk].get('is_property') for dk in def_keys):
+            continue
+        callable_defs = [dk for dk in def_keys if not functions[dk].get('is_nested_func')]
+        if not callable_defs:
+            continue
+        verified_keys = set()
+        for ck in candidate_keys:
+            c_info = functions[ck]
+            c_path = c_info['path']
+            c_imports = file_imports.get(c_path, {})
+            for dk in callable_defs:
+                d_info = functions[dk]
+                d_path = d_info['path']
+                if is_verified_python_caller(
+                    sym=x,
+                    def_info=d_info,
+                    def_mod=path_to_module.get(d_path, ''),
+                    def_short_mod=path_to_short_module.get(d_path, ''),
+                    caller_info=c_info,
+                    caller_file_imports=c_imports,
+                    classes_by_key=classes,
+                    same_file=(c_path == d_path),
+                ):
+                    verified_keys.add(ck)
+                    break
+        if 2 <= len(verified_keys) <= 10:
+            out.append(('callers', x, sorted(verified_keys), sorted(def_keys - verified_keys)[:1]))
     importers = defaultdict(set)
     modules = {module for _, _, module in scans.values()}
     for path, (scan, _, _) in scans.items():
@@ -378,7 +504,7 @@ def _mutations(files, scans, rng, count):
             node = info['node']
             if key in scan.duplicate or not ast.get_docstring(node):
                 continue
-            compares = [c for c in ast.walk(node) if isinstance(c, ast.Compare) and len(c.ops) == 1
+            compares = [c for stmt in node.body for c in ast.walk(stmt) if isinstance(c, ast.Compare) and len(c.ops) == 1
                         and type(c.ops[0]) in FLIP and c.lineno == c.end_lineno]
             if compares:
                 candidates.append((path, key, compares))

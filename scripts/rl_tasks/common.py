@@ -56,13 +56,46 @@ def unit_split(unit: str, upstream_split: str, *, salt: str = 'broad-rl-20261031
     return 'train'
 
 
+def validate_nl_type_expr(type_text: str, *, field: str = 'returns') -> str:
+    """Fail closed if a `.nl` frontmatter type expression is empty or double-quoted.
+
+    Valid TypeScript literal unions such as `'"A" | "B" | "C" | "D"'` or `'"match" | "no_match"'`
+    start and end with `"` but are NOT a single JSON string literal (so `json.loads` rejects them).
+    Accidental double-quoting such as `'"string"'`, `'"number"'`, `'"\\"A\\" | \\"B\\""'`, or
+    `'\\"number\\"'` IS a single JSON/escaped string literal and is rejected immediately.
+    """
+    if not isinstance(type_text, str):
+        raise ValueError(f'nl frontmatter {field} type must be a string, got {type(type_text).__name__}')
+    stripped = type_text.strip()
+    if not stripped:
+        raise ValueError(f'nl frontmatter {field} type must not be empty')
+    if stripped.startswith('\\"') and stripped.endswith('\\"'):
+        raise ValueError(
+            f'double-quoted escaped {field} type expression {type_text!r}; pass the bare TypeScript type '
+            '(e.g. "number", "string", or \'"A" | "B"\')'
+        )
+    if stripped.startswith('"') and stripped.endswith('"'):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, str):
+            raise ValueError(
+                f'double-quoted {field} type expression {type_text!r} (unwraps to {parsed!r}); pass the bare '
+                'TypeScript type so YAML frontmatter is not double-encoded'
+            )
+    return type_text
+
+
 def nl_file(args: dict, returns: str, body: str, kind: str | None = None) -> str:
+    validate_nl_type_expr(returns, field='returns')
     lines = ['---']
     if kind:
         lines.append(f'kind: {kind}')
     if args:
         lines.append('args:')
         for name, type_text in args.items():
+            validate_nl_type_expr(type_text, field=f'args.{name}')
             lines.append(f'  {name}: {json.dumps(type_text)}')
     else:
         lines.append('args: {}')

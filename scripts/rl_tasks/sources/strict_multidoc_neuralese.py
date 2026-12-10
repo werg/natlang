@@ -59,7 +59,7 @@ if str(NEURALESE_SRC) not in sys.path:
     sys.path.insert(0, str(NEURALESE_SRC))
 
 from natlang_neuralese.common.paths import resolve_str  # noqa: E402
-from scripts.rl_tasks.common import jsonl_write, make_case, nl_file, text_digest, unit_split  # noqa: E402
+from scripts.rl_tasks.common import jsonl_write, make_case, nl_file, text_digest, unit_split, validate_nl_type_expr  # noqa: E402
 
 SOURCE = 'strict_multidoc_neuralese'
 REVISION = '20261209'
@@ -193,6 +193,7 @@ def _nl_file_with_header(
     if types:
         extra_lines.append('types:')
         for name, type_expr in types.items():
+            validate_nl_type_expr(type_expr, field=f'types.{name}')
             extra_lines.append(f'  {name}: {json.dumps(type_expr)}')
     if not extra_lines:
         return base
@@ -948,18 +949,19 @@ def build_fanin_program_files(
             '1. Run `const evidence = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options)));` '
             'to obtain one opaque `Neuralese<string>` semantic digest per document chunk.\n'
             '2. Pass `question`, `options`, and the `Neuralese<string>[]` handles directly into '
-            '`return (await decide(synthesize_choice, question, options, evidence)).value;`.'
+            '`return await synthesize_choice(question, options, evidence);`.'
         )
         inspect_body = (
-            'Inspect one isolated document chunk and produce a concise compressed `Neuralese<string>` semantic '
-            'digest carrying every narrative detail, event, character action, quote, or clue in this chunk that '
-            'supports or rules out any of `options` for `question`.\n\n'
-            'Take two turns:\n'
-            '1. First eval: read and print the raw chunk text with `console.log(await doc_chunk.read(chunk_id));`.\n'
-            '2. Second turn: after reading the printed text in your context, call `return_result` (`status: "success"`) '
-            'with a concise structured `Neuralese<string>` digest reporting `chunk_id`, whether this chunk is relevant '
-            'to `question`, all exact supporting facts/quotes from this chunk, and which option letters in `options` '
-            'are supported or ruled out (or `no relevant evidence` if unrelated).'
+            'Inspect one isolated document chunk and return a concise `Neuralese<string>` semantic digest '
+            'of the clues in this chunk relevant to `question` and `options`.\n\n'
+            'Follow this 2-step flow:\n'
+            '1. Call `eval` with `finish: false` to read and print the chunk text: '
+            '`console.log(await doc_chunk.read(chunk_id));`.\n'
+            '2. Finish via `return_result` with `status: "success"` returning a concise 1-4 bullet digest '
+            '(at most ~80 words) listing ONLY the specific entities, dates, numbers, quotes, or brief clues '
+            'from this chunk relevant to `question`, leaving full synthesis and option selection to the '
+            'downstream synthesis stage. An unrelated chunk with no relevant clues is a normal '
+            '`status: "success"` result returning `"<chunk_id>: no relevant evidence"`.'
         )
         synth_file = _nl_file_with_header(
             args={'question': 'string', 'options': 'Record<string, string>', 'evidence': 'Neuralese<string>[]'},
@@ -989,15 +991,16 @@ def build_fanin_program_files(
             '`return await synthesize_answer(question, evidence);`.'
         )
         inspect_body = (
-            'Inspect one isolated document chunk and produce a concise compressed `Neuralese<string>` semantic '
-            'digest carrying every fact, entity, count, date, number, quote, or relational bridge in this chunk '
-            'bearing on `question`.\n\n'
-            'Take two turns:\n'
-            '1. First eval: read and print the raw chunk text with `console.log(await doc_chunk.read(chunk_id));`.\n'
-            '2. Second turn: after reading the printed text in your context, call `return_result` (`status: "success"`) '
-            'with a concise structured `Neuralese<string>` digest reporting `chunk_id` and every exact relevant fact, '
-            'entity, date, number, or bridge relation from this chunk needed to answer `question` '
-            '(or `no relevant evidence` if unrelated).'
+            'Inspect one isolated document chunk and return a concise `Neuralese<string>` semantic digest '
+            'of the clues in this chunk relevant to `question`.\n\n'
+            'Follow this 2-step flow:\n'
+            '1. Call `eval` with `finish: false` to read and print the chunk text: '
+            '`console.log(await doc_chunk.read(chunk_id));`.\n'
+            '2. Finish via `return_result` with `status: "success"` returning a concise 1-4 bullet digest '
+            '(at most ~80 words) listing ONLY the specific entities, dates, numbers, or brief clues from '
+            'this chunk relevant to `question`, leaving full synthesis and option selection to the '
+            'downstream synthesis stage. An unrelated chunk with no relevant clues is a normal '
+            '`status: "success"` result returning `"<chunk_id>: no relevant evidence"`.'
         )
         synth_file = _nl_file_with_header(
             args={'question': 'string', 'evidence': 'Neuralese<string>[]'},
@@ -1188,7 +1191,7 @@ def make_fanin_case(
     if ds == 'quality':
         smoke_root_code = (
             'const evidence = await Promise.all(chunk_ids.map(id => inspect_chunk(id, question, options)));\n'
-            'return (await decide(synthesize_choice, question, options, evidence)).value;'
+            'return await synthesize_choice(question, options, evidence);'
         )
         synth_key = 'synthesize_choice'
     else:
@@ -1199,7 +1202,7 @@ def make_fanin_case(
         synth_key = 'synthesize_answer'
 
     inspect_smoke_turns = [
-        ['eval', {'code': 'console.log(await doc_chunk.read(chunk_id));'}],
+        ['eval', {'code': 'console.log(await doc_chunk.read(chunk_id));', 'finish': False}],
         ['return_result', {'status': 'success', 'value': f'chunk evidence digest for {case_key}'}],
     ]
     smoke_spec = {
