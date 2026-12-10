@@ -248,31 +248,90 @@ def target_shapes(engine):
     return {name: tuple(value.shape) for name, value in target_parameters(engine.shared_model).items()}
 
 
+def _xs_can_fold_right(prev_right, prev_orig, right, orig_right):
+    """Whether two xs right-basis slices share the exact same leading right-basis columns."""
+    r_min = min(prev_right.shape[-1], right.shape[-1])
+    if prev_right.shape[:-1] != right.shape[:-1]:
+        return False
+    if prev_right.requires_grad or right.requires_grad:
+        base_prev = prev_orig._base if prev_orig._base is not None else prev_orig
+        base_cur = orig_right._base if orig_right._base is not None else orig_right
+        if base_prev is not base_cur or prev_orig.storage_offset() != orig_right.storage_offset():
+            return False
+        return bool(torch.equal(prev_right[..., :r_min].detach(), right[..., :r_min].detach()))
+    return bool(torch.equal(prev_right[..., :r_min], right[..., :r_min]))
+
+
 def lowrank_factors(resolved):
     """Each adapted matrix's summed delta as one FP32 low-rank pair (B [out, r], A [r, in]), delta = B @ A: the
-    deltas `_effective_replacements` adds, with ranks of stacked adapters concatenated."""
-    factors = {}
+    deltas `_effective_replacements` adds. Stacked `xs` (`native-subspace`) adapters sharing the same leading right
+    basis fold their `left @ (scale * core)` inside `max_rank` over one shared `right.transpose(-2, -1)` instead of
+    concatenating ranks; free-LoRA and distinct-basis adapters concatenate."""
+    groups_by_name = {}
     for _, scale, spec, coefficients, bases in resolved:
         for name in spec['parameter_names']:
             if spec['kind'] == 'free-lora':
                 factor_b = coefficients['lora_B.'+name].float() * (spec['alpha'] / spec['rank'] * scale)
                 factor_a = coefficients['lora_A.'+name].to(device=factor_b.device, dtype=torch.float32)
+                if factor_b.ndim != 2:
+                    raise ValueError(f'low-rank serving supports 2-D layer matrices, not {name}')
+                groups_by_name.setdefault(name, []).append({'kind': 'free', 'b': factor_b, 'a': factor_a})
             else:
                 core = coefficients[name].float().reshape(*coefficients[name].shape[:-1], spec['rank'], spec['rank'])
+                orig_right = bases['right.'+name]
                 left = bases['left.'+name].to(device=core.device, dtype=torch.float32)
-                right = bases['right.'+name].to(device=core.device, dtype=torch.float32)
-                factor_b, factor_a = (left @ core) * scale, right.transpose(-2, -1)
-            if factor_b.ndim != 2:
-                raise ValueError(f'low-rank serving supports 2-D layer matrices, not {name}')
-            if name in factors:
-                previous_b, previous_a = factors[name]
-                target_dev = factor_b.device if factor_b.device.type != 'cpu' else previous_b.device
-                if previous_b.device != target_dev:
-                    previous_b, previous_a = previous_b.to(target_dev), previous_a.to(target_dev)
-                if factor_b.device != target_dev:
-                    factor_b, factor_a = factor_b.to(target_dev), factor_a.to(target_dev)
-                factor_b, factor_a = torch.cat([previous_b, factor_b], 1), torch.cat([previous_a, factor_a], 0)
-            factors[name] = (factor_b, factor_a)
+                right = orig_right.to(device=core.device, dtype=torch.float32)
+                factor_b = (left @ core) * scale
+                if factor_b.ndim != 2:
+                    raise ValueError(f'low-rank serving supports 2-D layer matrices, not {name}')
+                groups = groups_by_name.setdefault(name, [])
+                folded = False
+                for group in groups:
+                    if group['kind'] != 'xs':
+                        continue
+                    prev_b, prev_right = group['b'], group['right']
+                    target_dev = factor_b.device if factor_b.device.type != 'cpu' else prev_b.device
+                    cmp_prev = prev_right if prev_right.device == target_dev else prev_right.to(target_dev)
+                    cmp_cur = right if right.device == target_dev else right.to(target_dev)
+                    if not _xs_can_fold_right(cmp_prev, group['orig_right'], cmp_cur, orig_right):
+                        continue
+                    if prev_b.device != target_dev:
+                        prev_b = prev_b.to(target_dev)
+                    if factor_b.device != target_dev:
+                        factor_b = factor_b.to(target_dev)
+                    r_prev, r_cur = cmp_prev.shape[-1], cmp_cur.shape[-1]
+                    if r_cur == r_prev:
+                        group['b'] = prev_b + factor_b
+                        group['right'] = cmp_prev
+                    elif r_cur < r_prev:
+                        pad = torch.zeros((*factor_b.shape[:-1], r_prev - r_cur), device=target_dev, dtype=factor_b.dtype)
+                        group['b'] = prev_b + torch.cat([factor_b, pad], dim=-1)
+                        group['right'] = cmp_prev
+                    else:
+                        pad = torch.zeros((*prev_b.shape[:-1], r_cur - r_prev), device=target_dev, dtype=prev_b.dtype)
+                        group['b'] = torch.cat([prev_b, pad], dim=-1) + factor_b
+                        group['right'] = cmp_cur
+                        group['orig_right'] = orig_right
+                    folded = True
+                    break
+                if not folded:
+                    groups.append({'kind': 'xs', 'b': factor_b, 'right': right, 'orig_right': orig_right})
+
+    factors = {}
+    for name, groups in groups_by_name.items():
+        first = groups[0]
+        factor_b = first['b']
+        factor_a = first['right'].transpose(-2, -1) if first['kind'] == 'xs' else first['a']
+        for group in groups[1:]:
+            next_b = group['b']
+            next_a = group['right'].transpose(-2, -1) if group['kind'] == 'xs' else group['a']
+            target_dev = next_b.device if next_b.device.type != 'cpu' else factor_b.device
+            if factor_b.device != target_dev:
+                factor_b, factor_a = factor_b.to(target_dev), factor_a.to(target_dev)
+            if next_b.device != target_dev:
+                next_b, next_a = next_b.to(target_dev), next_a.to(target_dev)
+            factor_b, factor_a = torch.cat([factor_b, next_b], 1), torch.cat([factor_a, next_a], 0)
+        factors[name] = (factor_b, factor_a)
     return factors
 
 
