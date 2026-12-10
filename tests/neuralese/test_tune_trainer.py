@@ -384,3 +384,20 @@ def test_query_gate_rolls_back_to_step0_on_synthetic_overfit(tmp_path):
     assert receipt_ok['query_gate']['best_step'] > 0
     assert receipt_ok['query_gate']['best_query_nll'] < receipt_ok['query_gate']['step0_query_nll']
     assert trainer_ok.state['node_artifacts'] != step0_ok
+
+    # Default min_query_gain is 2e-4 (non-zero noise floor); a gain smaller than min_query_gain rolls back.
+    assert Recipe().min_query_gain == pytest.approx(2e-4)
+    strict_recipe = Recipe(
+        steps=6, batch_rows=4, optimizer={'name': 'adam', 'learning_rate': 5e-2},
+        depth_penalty={'tree': 0., 'folder': 0., 'lambda': 0.},
+        level_lr_scale={'tree': 1., 'folder': 1., 'lambda': 1.},
+        schedule={'kind': 'constant'},
+        query_gate=True, eval_every=2, min_query_gain=receipt_ok['query_gate']['gain'] + 0.05,
+    )
+    trainer_strict = JointTrainer(engine, manifest_for(engine), aligned_rows, strict_recipe)
+    step0_strict = dict(trainer_strict.state['node_artifacts'])
+    trainer_strict.run()
+    receipt_strict = trainer_strict.receipt()
+    assert receipt_strict['accepted'] is False
+    assert receipt_strict['query_gate']['accepted'] is False
+    assert trainer_strict.state['node_artifacts'] == step0_strict

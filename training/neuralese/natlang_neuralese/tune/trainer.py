@@ -119,7 +119,7 @@ class Recipe:
     episode_balanced: bool = False
     query_gate: bool = False
     eval_every: int = 2
-    min_query_gain: float = 0.0
+    min_query_gain: float = 2e-4
 
     @classmethod
     def from_json(cls, value):

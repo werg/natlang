@@ -442,6 +442,7 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
         assert plan['recipe']['prox_lambda'] == pytest.approx(1e-3)
         assert plan['recipe']['episode_balanced'] is True
         assert plan['recipe']['query_gate'] is True
+        assert plan['recipe']['min_query_gain'] == pytest.approx(2e-4)
         assert plan['recipe']['level_lr_scale']['tree'] == pytest.approx(0.25)
         # Verify emitted rows carry extracted texts.instructions so tune.build produces real softStates.
         emitted_rows = [json.loads(line) for line in Path(plan['rows']).read_text(encoding='utf-8').splitlines() if line.strip()]
@@ -578,6 +579,7 @@ def test_fewshot_benchmark_end_to_end_mocked_actor(tmp_path: Path):
     assert receipt['config']['prox_lambda'] == pytest.approx(1e-3)
     assert receipt['config']['episode_balanced'] is True
     assert receipt['config']['query_gate'] is True
+    assert receipt['config']['min_query_gain'] == pytest.approx(2e-4)
     assert receipt['config']['level_lr_scale'] == pytest.approx(0.25)
 
 
@@ -591,17 +593,19 @@ def test_fewshot_query_gate_rejection_soft_only_and_program_weights_routing(tmp_
     assert parsed.prox_lambda == pytest.approx(1e-3)
     assert parsed.episode_balanced is True
     assert parsed.query_gate is True
+    assert parsed.min_query_gain == pytest.approx(2e-4)
     assert parsed.level_lr_scale == pytest.approx(0.25)
 
     overridden = efpc.build_parser().parse_args([
         '--spec', 's.json', '--endpoint', 'http://e', '--out', 'o',
         '--parameterization', 'soft-only', '--target-classes', 'all',
-        '--no-episode-balanced', '--no-query-gate', '--level-lr-scale', '0.5',
+        '--no-episode-balanced', '--no-query-gate', '--min-query-gain', '0.0', '--level-lr-scale', '0.5',
     ])
     assert overridden.parameterization == 'soft-only'
     assert efpc._parse_target_classes(overridden.target_classes) is None
     assert overridden.episode_balanced is False
     assert overridden.query_gate is False
+    assert overridden.min_query_gain == pytest.approx(0.0)
     assert overridden.level_lr_scale == pytest.approx(0.5)
 
     # 2. Query gate rejection: accepted=False -> no upload, no degraded adapter/program_weights attached!

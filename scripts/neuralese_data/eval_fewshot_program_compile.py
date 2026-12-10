@@ -58,6 +58,7 @@ DEFAULT_ANCHOR_KL = 0.05
 DEFAULT_PROX_LAMBDA = 1e-3
 DEFAULT_EPISODE_BALANCED = True
 DEFAULT_QUERY_GATE = True
+DEFAULT_MIN_QUERY_GAIN = 2e-4
 DEFAULT_LEVEL_LR_SCALE = 0.25
 DEFAULT_SEED_BASE = 20261207
 
@@ -1045,6 +1046,7 @@ def compile_program_fewshot(
     prox_lambda: float = DEFAULT_PROX_LAMBDA,
     episode_balanced: bool = DEFAULT_EPISODE_BALANCED,
     query_gate: bool = DEFAULT_QUERY_GATE,
+    min_query_gain: float = DEFAULT_MIN_QUERY_GAIN,
     level_lr_scale: float = DEFAULT_LEVEL_LR_SCALE,
     rank: int = 8,
     lr: float = 5e-5,
@@ -1210,6 +1212,7 @@ def compile_program_fewshot(
             'prox_lambda': float(prox_lambda),
             'episode_balanced': bool(episode_balanced),
             'query_gate': bool(query_gate),
+            'min_query_gain': float(min_query_gain),
         }
         if parsed_targets is not None:
             recipe_body['target_classes'] = parsed_targets
@@ -1268,6 +1271,7 @@ def compile_program_fewshot(
             'prox_lambda': float(prox_lambda),
             'episode_balanced': bool(episode_balanced),
             'query_gate': bool(query_gate),
+            'min_query_gain': float(min_query_gain),
             'level_lr_scale': float(level_lr_scale),
             'result_schema': build_result.get('schema'),
             **({'query_gate_summary': qg_info} if qg_info is not None else {}),
@@ -1340,6 +1344,7 @@ def run_benchmark(
     prox_lambda: float = DEFAULT_PROX_LAMBDA,
     episode_balanced: bool = DEFAULT_EPISODE_BALANCED,
     query_gate: bool = DEFAULT_QUERY_GATE,
+    min_query_gain: float = DEFAULT_MIN_QUERY_GAIN,
     level_lr_scale: float = DEFAULT_LEVEL_LR_SCALE,
     rank: int = 8,
     lr: float = 5e-5,
@@ -1491,6 +1496,7 @@ def run_benchmark(
             prox_lambda=prox_lambda,
             episode_balanced=episode_balanced,
             query_gate=query_gate,
+            min_query_gain=min_query_gain,
             level_lr_scale=level_lr_scale,
             rank=rank,
             lr=lr,
@@ -1605,6 +1611,7 @@ def run_benchmark(
             'prox_lambda': float(prox_lambda),
             'episode_balanced': bool(episode_balanced),
             'query_gate': bool(query_gate),
+            'min_query_gain': float(min_query_gain),
             'level_lr_scale': float(level_lr_scale),
             'rank': rank,
             'lr': lr,
@@ -1659,6 +1666,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Weight turns by 1/(turns in episode) so short and long episodes contribute equally (default: on)')
     p.add_argument('--query-gate', action=argparse.BooleanOptionalAction, default=DEFAULT_QUERY_GATE,
                    help='Hold out a deterministic query split and roll back if query NLL does not improve (default: on)')
+    p.add_argument('--min-query-gain', type=float, default=DEFAULT_MIN_QUERY_GAIN,
+                   help='Minimum held-out query NLL drop required to accept a few-shot fit (default: 2e-4; 0.0 opt-out)')
     p.add_argument('--level-lr-scale', type=float, default=DEFAULT_LEVEL_LR_SCALE,
                    help='Tree-level LR multiplier (preserves Recipe default 0.25 unless overridden)')
     p.add_argument('--rank', type=int, default=8, help='LoRA rank for few-shot tune.build')
@@ -1705,6 +1714,7 @@ def main(argv: list[str] | None = None) -> int:
         prox_lambda=args.prox_lambda,
         episode_balanced=args.episode_balanced,
         query_gate=args.query_gate,
+        min_query_gain=args.min_query_gain,
         level_lr_scale=args.level_lr_scale,
         rank=args.rank,
         lr=args.lr,
