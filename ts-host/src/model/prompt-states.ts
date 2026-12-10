@@ -13,7 +13,12 @@
  * `loadPromptStates` is Node only (reads the build directory); the collector loads the build named by
  * NATLANG_NEURALESE_PROMPT_STATES (teacher/collector.ts).
  */
-import type { NeuraleseStore } from '../native/neuralese-store.js';
+import {
+  archiveNativeArtifactFrom,
+  decodeNativeTensorArtifact,
+  type NativeArtifactSource,
+  type NeuraleseStore,
+} from '../native/neuralese-store.js';
 import { neuraleseRef } from '../native/neuralese.js';
 import { hexDigest } from '../native/hash.js';
 import { PIECE_SCOPE, promptPieces, SYSTEM_PROMPT_TYPE, systemPromptBank, type PromptPiece, type SystemPromptBank } from '../native/system-prompts.js';
@@ -43,16 +48,36 @@ export function promptStateIds(softStates: readonly PromptSoftState[], pieces: r
 
 /** Load a build's prompt-piece soft states into `store` (their wires as stored) and return them as a bank. */
 export async function loadPromptStates(directory: string, store: NeuraleseStore): Promise<SystemPromptBank> {
-  const { readFileSync } = await import('node:fs');
+  const { existsSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const result = JSON.parse(readFileSync(join(directory, 'result.json'), 'utf8')) as {
     softStates?: PromptSoftState[]; softStateFiles?: Record<string, string> };
   const ids = promptStateIds(result.softStates ?? []);
   if (!Object.keys(ids).length) throw new Error(`system-prompt-states-empty: ${directory} holds no prompt-piece soft states`);
   if (!store.putNativeStateWire) throw new Error('neuralese-native-archive-unavailable: prompt states need a native-capable store');
+  const resolveStatePath = (id: string): string => {
+    const file = result.softStateFiles?.[id] ?? `states/${id}.nzs`;
+    const full = join(directory, file);
+    if (existsSync(full)) return full;
+    return join(directory, `states/${id}.nzs`);
+  };
+  const source: NativeArtifactSource = {
+    async getNativeStateWire(id: string) {
+      const full = resolveStatePath(id);
+      return existsSync(full) ? new Uint8Array(readFileSync(full)) : undefined;
+    },
+    async getNativeTensorArtifactWire(id: string) {
+      const full = join(directory, 'artifacts', `${id}.nnt`);
+      return existsSync(full) ? new Uint8Array(readFileSync(full)) : undefined;
+    },
+    async getNativeTensorArtifact(id: string) {
+      const full = join(directory, 'artifacts', `${id}.nnt`);
+      return existsSync(full) ? decodeNativeTensorArtifact(new Uint8Array(readFileSync(full)), id) : undefined;
+    },
+  };
   for (const state of new Set(Object.values(ids))) {
     const file = result.softStateFiles?.[state] ?? `states/${state}.nzs`;
-    const saved = await store.putNativeStateWire(new Uint8Array(readFileSync(join(directory, file))));
+    const saved = await archiveNativeArtifactFrom(source, store, state);
     if (saved.id !== state) throw new Error(`neuralese-block-integrity: ${file} does not hold state ${state}`);
   }
   return systemPromptBank(Object.fromEntries(Object.entries(ids).map(([id, state]) => [id, neuraleseRef(SYSTEM_PROMPT_TYPE, state)])));

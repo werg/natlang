@@ -294,3 +294,113 @@ test('binding:program soft state loads via loadProgramWeights (not prompt-states
     rmSync(buildDir, { recursive: true, force: true });
   }
 });
+
+test('loadProgramWeights hydrates optimized soft-state parent and optimizer artifact closure in dependency order', async () => {
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { hexDigest } = await import('../dist/native/hash.js');
+  const { encodeNativeState, encodeNativeTensorArtifact, nativeStateContentId, nativeTensorArtifactContentId } =
+    await import('../dist/native/neuralese-store.js');
+  const { nativeStateFixture } = await import('./fixtures/native-state.mjs');
+  const buildDir = mkdtempSync(join(tmpdir(), 'natlang-prog-weights-closure-'));
+  try {
+    mkdirSync(join(buildDir, 'states'), { recursive: true });
+    mkdirSync(join(buildDir, 'artifacts'), { recursive: true });
+
+    const parent = nativeStateFixture('lfm2');
+    const parentId = nativeStateContentId(parent.metadata, parent.tensors);
+    writeFileSync(join(buildDir, 'states', `${parentId}.nzs`), encodeNativeState(parent));
+
+    const identity = {
+      checkpoint_sha256: parent.metadata.checkpoint_sha256,
+      architecture: parent.metadata.architecture,
+      tokenizer_fingerprint: parent.metadata.tokenizer_fingerprint,
+      embedding_weight_sha256: parent.metadata.embedding_weight_sha256,
+    };
+    const layerTensor = parent.tensors['layers.0.raw_k'];
+    const tensorDesc = [{ name: 'layers.0.raw_k', dtype: layerTensor.dtype, shape: layerTensor.shape }];
+    const gradMeta = {
+      schema: 'natlang.neuralese-native-tensor-artifact/1',
+      kind: 'state-gradient',
+      source_artifact_id: parentId,
+      native_identity: identity,
+      tensors: tensorDesc,
+      provenance: { objective: 'test-nll', derivative_program_id: null },
+    };
+    const gradTensors = { 'layers.0.raw_k': { dtype: layerTensor.dtype, shape: layerTensor.shape, data: new Uint8Array(layerTensor.data) } };
+    const gradId = nativeTensorArtifactContentId(gradMeta, gradTensors);
+    writeFileSync(join(buildDir, 'artifacts', `${gradId}.nnt`), encodeNativeTensorArtifact({ metadata: gradMeta, tensors: gradTensors }));
+
+    const optimizer = {
+      name: 'adam', learning_rate_hex: '0x1.0000000000000p-3', weight_decay_hex: '0x0.0p+0',
+      beta1_hex: '0x1.999999999999ap-1', beta2_hex: '0x1.fae147ae147aep-1',
+      eps_hex: '0x1.5798ee2308c3ap-27', momentum_hex: '0x0.0p+0',
+    };
+    const arithmetic = {
+      schema: 'natlang.native-state-optimizer-torch-cpu/1', cpu_capability: 'DEFAULT',
+      float32_subnormal_hex: '0x1.0000000000000p-149', implementation_sha256: '4'.repeat(64),
+      libc_version: 'glibc/test', machine: 'test', python_version: '3.12.3',
+      torch_build_sha256: '5'.repeat(64), torch_git_version: 'test', torch_version: '2.11.0',
+    };
+    const updateMeta = {
+      schema: 'natlang.neuralese-native-tensor-artifact/1',
+      kind: 'parameter-update',
+      source_artifact_id: gradId,
+      native_identity: identity,
+      tensors: tensorDesc,
+      provenance: {
+        schema: 'natlang.native-state-derivation/1',
+        parent_state_id: parentId,
+        optimizer,
+        step: 1,
+        optimizer_state_parent_id: null,
+        derivative_program_id: null,
+        arithmetic,
+      },
+    };
+    const updateId = nativeTensorArtifactContentId(updateMeta, gradTensors);
+    writeFileSync(join(buildDir, 'artifacts', `${updateId}.nnt`), encodeNativeTensorArtifact({ metadata: updateMeta, tensors: gradTensors }));
+
+    const derivation = {
+      schema: 'natlang.native-state-derivation/1',
+      kind: 'optimizer',
+      origin_state_ids: [parentId],
+      parent_state_id: parentId,
+      gradient_id: gradId,
+      update_artifact_id: updateId,
+      program_id: null,
+      optimizer_state_parent_id: null,
+      step: 1,
+      optimizer,
+      updated_tensor_names: ['layers.0.raw_k'],
+      arithmetic,
+    };
+    const optimized = { metadata: { ...parent.metadata, derivation }, tensors: parent.tensors };
+    const optimizedId = nativeStateContentId(optimized.metadata, optimized.tensors);
+    writeFileSync(join(buildDir, 'states', `${optimizedId}.nzs`), encodeNativeState(optimized));
+
+    writeFileSync(join(buildDir, 'result.json'), JSON.stringify({
+      schema: 'natlang.tune-build/1',
+      artifacts: [],
+      softStates: [{
+        binding: 'program',
+        kind: 'instructions',
+        target: null,
+        state: optimizedId,
+        textSha256: hexDigest(parent.metadata.text),
+        tokens: 2,
+      }],
+      softStateFiles: { [optimizedId]: `states/${optimizedId}.nzs` },
+      receipt: { base_native_identity: identity },
+    }));
+
+    const store = new host.MemoryNeuraleseStore();
+    const binding = await host.loadProgramWeights(buildDir, { store, executor: identity, nativeState: true });
+    assert.equal(binding.manifest.softStates[0].state, optimizedId);
+    assert.equal(await store.has(parentId), true);
+    assert.equal(await store.has(gradId), true);
+    assert.equal(await store.has(updateId), true);
+    assert.equal(await store.has(optimizedId), true);
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
+});

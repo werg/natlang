@@ -6,7 +6,13 @@
  * program-level soft states (`binding: 'program'`) belong to a `WeightBinding` so `kernel.ts` / `NodeNativeRuntime`
  * replaces `node.body` (and disclosed skill documents) with the native state sentinel when `hexDigest(text) === textSha256`.
  */
-import type { NativeModelIdentity, NeuraleseStore } from '../../native/neuralese-store.js';
+import {
+  archiveNativeArtifactFrom,
+  decodeNativeTensorArtifact,
+  type NativeArtifactSource,
+  type NativeModelIdentity,
+  type NeuraleseStore,
+} from '../../native/neuralese-store.js';
 import { WeightBinding } from './binding.js';
 import {
   parseManifest,
@@ -71,13 +77,33 @@ async function hydrateSoftStates(
   if (!softStates.length || !store?.putNativeStateWire) return;
   const { existsSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
-  for (const stateId of new Set(softStates.map(item => item.state))) {
-    const rel = softStateFiles?.[stateId] ?? softStateFile({ state: stateId });
+  const resolveStatePath = (id: string): string | undefined => {
+    const rel = softStateFiles?.[id] ?? softStateFile({ state: id });
     const full = join(baseDir, rel);
-    if (!existsSync(full)) continue;
-    const saved = await store.putNativeStateWire(new Uint8Array(readFileSync(full)));
+    if (existsSync(full)) return full;
+    const fallback = join(baseDir, softStateFile({ state: id }));
+    return existsSync(fallback) ? fallback : undefined;
+  };
+  const source: NativeArtifactSource = {
+    async getNativeStateWire(id: string) {
+      const full = resolveStatePath(id);
+      return full ? new Uint8Array(readFileSync(full)) : undefined;
+    },
+    async getNativeTensorArtifactWire(id: string) {
+      const full = join(baseDir, 'artifacts', `${id}.nnt`);
+      return existsSync(full) ? new Uint8Array(readFileSync(full)) : undefined;
+    },
+    async getNativeTensorArtifact(id: string) {
+      const full = join(baseDir, 'artifacts', `${id}.nnt`);
+      return existsSync(full) ? decodeNativeTensorArtifact(new Uint8Array(readFileSync(full)), id) : undefined;
+    },
+  };
+  for (const stateId of new Set(softStates.map(item => item.state))) {
+    const full = resolveStatePath(stateId);
+    if (!full) continue;
+    const saved = await archiveNativeArtifactFrom(source, store, stateId);
     if (saved.id !== stateId) {
-      throw new Error(`neuralese-block-integrity: ${rel} does not hold state ${stateId}`);
+      throw new Error(`neuralese-block-integrity: ${full} does not hold state ${stateId}`);
     }
   }
 }

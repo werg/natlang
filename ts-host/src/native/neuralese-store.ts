@@ -170,20 +170,26 @@ export function nativeStateArtifactDependencies(artifact: Pick<NativeStateArtifa
 
 /** Archive either typed native family through one exact dependency mechanism. */
 /** Where archival reads native artifacts from: another store, a server's HTTP store or the page's engine. */
-export type NativeArtifactSource = Partial<Pick<NeuraleseStore, 'getNativeState' | 'getNativeStateWire' | 'getNativeTensorArtifact'>>;
+export type NativeArtifactSource = Partial<Pick<NeuraleseStore, 'getNativeState' | 'getNativeStateWire' | 'getNativeTensorArtifact'>> & {
+  getNativeTensorArtifactWire?(id: string): Promise<Uint8Array | undefined>;
+};
 
 export async function archiveNativeArtifactFrom(remote: NativeArtifactSource, archive: NeuraleseStore,
-    id: string, active = new Set<string>()): Promise<NativeStateArtifact | NativeTensorArtifact> {
+    id: string, active = new Set<string>(), done = new Set<string>()): Promise<NativeStateArtifact | NativeTensorArtifact> {
   if (active.has(id)) throw new Error('neuralese-native-artifact-cycle: exact native dependencies must form a DAG');
   const nested=new Set(active);nested.add(id);
   if(id.startsWith('nzs1_')) {
     if(!archive.getNativeState||!archive.putNativeState) throw new Error('neuralese-native-archive-unavailable: configure a native state archive');
     const found=await archive.getNativeState(id);
+    if(found&&done.has(id))return found;
     // The wire as received: the remote verified it on fetch, the archive keeps those bytes (no decode-encode).
     const wire=found||!remote.getNativeStateWire||!archive.putNativeStateWire?undefined:await remote.getNativeStateWire(id);
     const artifact=found??(wire?decodeNativeState(wire,id):await remote.getNativeState?.(id));
     if(!artifact) throw new Error(`neuralese-unknown-native-state: restore native state ${id}`);
-    for(const dependency of nativeStateArtifactDependencies(artifact)) await archiveNativeArtifactFrom(remote,archive,dependency,nested);
+    for(const dependency of nativeStateArtifactDependencies(artifact)) {
+      if(!done.has(dependency)) await archiveNativeArtifactFrom(remote,archive,dependency,nested,done);
+    }
+    done.add(id);
     if(found)return found;
     if(wire){const saved=await archive.putNativeStateWire!(wire,id);
       if(saved.id!==id)throw new Error('neuralese-block-integrity: native state changed during archival');return saved;}
@@ -193,10 +199,18 @@ export async function archiveNativeArtifactFrom(remote: NativeArtifactSource, ar
   }
   if(!id.startsWith('nnt1_')||!archive.getNativeTensorArtifact||!archive.putNativeTensorArtifact)
     throw new Error('neuralese-native-archive-unavailable: configure a named tensor archive');
-  const found=await archive.getNativeTensorArtifact(id),artifact=found??await remote.getNativeTensorArtifact?.(id);
+  const found=await archive.getNativeTensorArtifact(id);
+  if(found&&done.has(id))return found;
+  const wire=found||!remote.getNativeTensorArtifactWire||!archive.putNativeTensorArtifactWire?undefined:await remote.getNativeTensorArtifactWire(id);
+  const artifact=found??(wire?decodeNativeTensorArtifact(wire,id):await remote.getNativeTensorArtifact?.(id));
   if(!artifact)throw new Error(`neuralese-unknown-native-artifact: restore native tensor ${id}`);
-  for(const dependency of nativeTensorArtifactDependencies(artifact))await archiveNativeArtifactFrom(remote,archive,dependency,nested);
+  for(const dependency of nativeTensorArtifactDependencies(artifact)) {
+    if(!done.has(dependency)) await archiveNativeArtifactFrom(remote,archive,dependency,nested,done);
+  }
+  done.add(id);
   if(found)return found;
+  if(wire){const saved=await archive.putNativeTensorArtifactWire!(wire,id);
+    if(saved.id!==id)throw new Error('neuralese-block-integrity: native artifact changed during archival');return saved;}
   const {id:_,...input}=artifact,saved=await archive.putNativeTensorArtifact(input);
   if(saved.id!==id)throw new Error('neuralese-block-integrity: native artifact changed during archival');
   return saved;
@@ -276,6 +290,7 @@ export interface NeuraleseStore {
   putNativeStateWire?(wire: Uint8Array, verifiedId?: string): Promise<NativeStateArtifact>;
   getNativeStateWire?(id: string): Promise<Uint8Array | undefined>;
   putNativeTensorArtifact(artifact: Omit<NativeTensorArtifact, 'id'>): Promise<NativeTensorArtifact>;
+  putNativeTensorArtifactWire?(wire: Uint8Array, verifiedId?: string): Promise<NativeTensorArtifact>;
   getNativeTensorArtifact(id: string): Promise<NativeTensorArtifact | undefined>;
   hasNativeTensorArtifact(id: string): Promise<boolean>;
 }
@@ -581,7 +596,7 @@ export function encodeNativeTensorArtifact(artifact: Omit<NativeTensorArtifact, 
   return joinBytes([u64(header.length), header, ...payloads]);
 }
 
-export function decodeNativeTensorArtifact(bytes: Uint8Array): NativeTensorArtifact {
+export function decodeNativeTensorArtifact(bytes: Uint8Array, verifiedId?: string): NativeTensorArtifact {
   if (bytes.length < 8) throw new RangeError('not a native tensor artifact safetensors file');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), headerSize = Number(view.getBigUint64(0, true));
   if (!Number.isSafeInteger(headerSize) || 8 + headerSize > bytes.length) throw new RangeError('native tensor artifact header exceeds body');
@@ -600,7 +615,7 @@ export function decodeNativeTensorArtifact(bytes: Uint8Array): NativeTensorArtif
     const [start, end] = entry.data_offsets, count = entry.shape.reduce((n, size) => n * size, 1);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end - start !== count * NATIVE_FLOAT_DTYPE_BYTES[entry.dtype] || end > payload.length)
       throw new RangeError(`invalid native artifact byte range ${name}`);
-    spans.push([start, end]); tensors[name] = { dtype: entry.dtype, shape: [...entry.shape], data: payload.slice(start, end) };
+    spans.push([start, end]); tensors[name] = { dtype: entry.dtype, shape: [...entry.shape], data: payload.subarray(start, end) };
   }
   spans.sort((a, b) => a[0] - b[0]);
   if (!spans.length ? metadata.kind !== 'derivative-program' || payload.length !== 0 :
@@ -609,6 +624,10 @@ export function decodeNativeTensorArtifact(bytes: Uint8Array): NativeTensorArtif
     throw new RangeError('native tensor artifact payload has gaps or overlaps');
   const prefix = `{"id":${JSON.stringify(id)},`;
   const canonicalMetadata = metadataText.startsWith(prefix) ? '{' + metadataText.slice(prefix.length) : undefined;
+  if (verifiedId !== undefined) {
+    if (id !== verifiedId) throw new RangeError(`native tensor artifact ID mismatch: ${String(id)}`);
+    return { id: verifiedId, metadata, tensors, canonicalMetadata };
+  }
   const actual = nativeTensorArtifactContentId(metadata, tensors, canonicalMetadata);
   if (actual !== id) throw new RangeError(`native tensor artifact ID mismatch: ${actual}`);
   return { id: actual, metadata, tensors, canonicalMetadata };
@@ -731,6 +750,18 @@ export function nativeStateView(artifact: NativeStateArtifact): NativeStateArtif
     Object.entries(artifact.tensors).map(([name, tensor]) => [name, { ...tensor, shape: [...tensor.shape] }])) };
 }
 
+/** A caller's handle on a stored native tensor artifact: its own metadata, tensors as views of the stored bytes. */
+export function nativeTensorView(artifact: NativeTensorArtifact): NativeTensorArtifact {
+  return {
+    id: artifact.id,
+    metadata: structuredClone(artifact.metadata),
+    tensors: Object.fromEntries(
+      Object.entries(artifact.tensors).map(([name, tensor]) => [name, { ...tensor, shape: [...tensor.shape] }]),
+    ),
+    ...(artifact.canonicalMetadata !== undefined ? { canonicalMetadata: artifact.canonicalMetadata } : {}),
+  };
+}
+
 /** Process-local store; the default for runtimes without a model-side store, and for tests. */
 export class MemoryNeuraleseStore implements NeuraleseStore {
   /** Native states as their wires (kept as received) and the decoded views of them. */
@@ -753,7 +784,7 @@ export class MemoryNeuraleseStore implements NeuraleseStore {
     const found = verifiedId !== undefined ? this.nativeStates.get(verifiedId) : undefined;
     if (found) return nativeStateView(found);
     const stored = decodeNativeState(wire, verifiedId);
-    if (stored.metadata.derivation) await verifyNativeStateDerivation(this, stored);
+    if (stored.metadata.derivation) await verifyNativeStateDerivation(this, stored, new Set(), false);
     if (!this.nativeStates.has(stored.id)) {
       this.nativeStates.set(stored.id, stored); this.nativeWires.set(stored.id, wire); this.noted.delete(stored.id);
     }
@@ -769,12 +800,22 @@ export class MemoryNeuraleseStore implements NeuraleseStore {
     await verifyNativeDerivativeGradientOrigin(this,artifact);
     const wire = encodeNativeTensorArtifact(artifact), stored = decodeNativeTensorArtifact(wire);
     const found = this.nativeTensorArtifacts.get(stored.id);
-    if (found) return structuredClone(found);
+    if (found) return nativeTensorView(found);
     this.nativeTensorArtifacts.set(stored.id, stored); this.noted.delete(stored.id);
-    return structuredClone(stored);
+    return nativeTensorView(stored);
+  }
+  async putNativeTensorArtifactWire(wire: Uint8Array, verifiedId?: string): Promise<NativeTensorArtifact> {
+    const found = verifiedId !== undefined ? this.nativeTensorArtifacts.get(verifiedId) : undefined;
+    if (found) return nativeTensorView(found);
+    const stored = decodeNativeTensorArtifact(wire, verifiedId);
+    await verifyNativeDerivativeGradientOrigin(this, stored);
+    if (!this.nativeTensorArtifacts.has(stored.id)) {
+      this.nativeTensorArtifacts.set(stored.id, stored); this.noted.delete(stored.id);
+    }
+    return nativeTensorView(this.nativeTensorArtifacts.get(stored.id)!);
   }
   async getNativeTensorArtifact(id: string): Promise<NativeTensorArtifact | undefined> {
-    const found = this.nativeTensorArtifacts.get(id); return found && structuredClone(found);
+    const found = this.nativeTensorArtifacts.get(id); return found && nativeTensorView(found);
   }
   async hasNativeTensorArtifact(id: string): Promise<boolean> { return this.nativeTensorArtifacts.has(id); }
   peek(id: string): NeuraleseBlockMeta | undefined {

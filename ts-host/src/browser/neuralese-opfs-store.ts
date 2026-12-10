@@ -190,7 +190,7 @@ export class OpfsNeuraleseStore implements NeuraleseStore {
     return this.writeNativeArtifact(artifact,wire,nativeTensorArtifactBlockMeta(artifact),()=>this.getNativeTensorArtifact(artifact.id));
   }
   async getNativeTensorArtifact(id:string):Promise<NativeTensorArtifact|undefined>{
-    return /^nnt1_[a-z2-7]{52}$/.test(id)?(await this.readNativeArtifact(id,decodeNativeTensorArtifact))?.[0]:undefined;
+    return /^nnt1_[a-z2-7]{52}$/.test(id)?(await this.readNativeArtifact(id,(wire,resident)=>decodeNativeTensorArtifact(wire,resident?id:undefined)))?.[0]:undefined;
   }
   async hasNativeTensorArtifact(id:string):Promise<boolean>{return /^nnt1_[a-z2-7]{52}$/.test(id)&&await this.has(id);}
 

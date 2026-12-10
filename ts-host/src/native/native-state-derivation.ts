@@ -3,17 +3,32 @@
  * runtime; this codec does not claim to implement Torch's Adam arithmetic. */
 import {nativeCanonicalJson,type NativeStateArtifact,type NativeTensorArtifact,type NeuraleseStore,type NativeStateTensor} from './neuralese-store.js';
 import {validateNativeStateDerivation} from './native-derivative-contract.js';
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  if (a === b) return true;
+  let i = 0;
+  const len = a.length;
+  if (((a.byteOffset | b.byteOffset) & 3) === 0) {
+    const words = len >>> 2;
+    const ua = new Uint32Array(a.buffer, a.byteOffset, words);
+    const ub = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let w = 0; w < words; w++) if (ua[w] !== ub[w]) return false;
+    i = words << 2;
+  }
+  for (; i < len; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 const equalTensor=(a:NativeStateTensor|undefined,b:NativeStateTensor|undefined)=>!!a&&!!b&&a.dtype===b.dtype&&
-  JSON.stringify(a.shape)===JSON.stringify(b.shape)&&a.data.length===b.data.length&&a.data.every((v,i)=>v===b.data[i]);
+  JSON.stringify(a.shape)===JSON.stringify(b.shape)&&equalBytes(a.data,b.data);
 export async function verifyNativeStateDerivation(store:Pick<NeuraleseStore,'getNativeState'|'getNativeTensorArtifact'>,
-    artifact:Omit<NativeStateArtifact,'id'>,seen=new Set<string>()):Promise<void>{
+    artifact:Omit<NativeStateArtifact,'id'>,seen=new Set<string>(),verifyAncestors=true):Promise<void>{
   const value=artifact.metadata.derivation;
   validateNativeStateDerivation(value);if(!value)return;
   if(seen.has(value.parent_state_id))throw new RangeError('native derivation ancestry is cyclic');
   const nested=new Set(seen);nested.add(value.parent_state_id);
   const parent=await store.getNativeState?.(value.parent_state_id);
   if(!parent)throw new RangeError('optimized native state needs its exact archived parent');
-  await verifyNativeStateDerivation(store,parent,nested);
+  if(verifyAncestors)await verifyNativeStateDerivation(store,parent,nested,true);
   const gradient=await store.getNativeTensorArtifact?.(value.gradient_id),update=await store.getNativeTensorArtifact?.(value.update_artifact_id);
   const prior=value.optimizer_state_parent_id===null?undefined:await store.getNativeTensorArtifact?.(value.optimizer_state_parent_id);
   const program=value.program_id===null?undefined:await store.getNativeTensorArtifact?.(value.program_id);
