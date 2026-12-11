@@ -369,3 +369,33 @@ test('teacher-text typed read binding rejects altered IDs, declared types, write
   assert.deepEqual(mergeTeacherTextTypeAliases({ Shared: 'string' }, { InspectionNote: 'Shared' }),
     { Shared: 'string', InspectionNote: 'Shared' });
 });
+
+test('teacher-text transport emulates forced last-turn return_result and compact_history decode templates while rejecting native writes', async () => {
+  const transport = createTeacherTextNeuralese();
+  const seen = [];
+  const wrapped = transport.wrap(async req => {
+    seen.push(req);
+    return { text: '', calls: [] };
+  });
+  const tools = [
+    { type: 'function', function: { name: 'eval', parameters: { type: 'object' } } },
+    { type: 'function', function: { name: 'return_result', parameters: { type: 'object' } } },
+    { type: 'function', function: { name: 'compact_history', parameters: { type: 'object' } } },
+  ];
+  await wrapped({ messages: [{ role: 'user', content: 'finish now' }], tools,
+    template: { call: 'return_result', arguments: {}, argument: 'status', value: 'decode', optional: true } });
+  await wrapped({ messages: [{ role: 'user', content: 'compact now' }], tools,
+    template: { call: 'compact_history', arguments: {}, argument: 'note', value: 'decode', optional: true } });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].tool_choice, 'required');
+  assert.deepEqual(seen[0].tools.map(t => t.function.name), ['return_result']);
+  assert.equal(seen[0].template, undefined);
+  assert.equal(seen[1].tool_choice, 'required');
+  assert.deepEqual(seen[1].tools.map(t => t.function.name), ['compact_history']);
+  assert.equal(seen[1].template, undefined);
+  await assert.rejects(
+    wrapped({ messages: [{ role: 'user', content: 'write native' }], tools,
+      template: { call: 'return_result', arguments: { status: 'success' }, argument: 'value', value: 'write' } }),
+    /teacher-text transport supports only/,
+  );
+});

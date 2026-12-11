@@ -159,18 +159,24 @@ export function createTeacherTextNeuralese(): TeacherTextNeuralese {
       let providerRequest = request;
       if (request.template) {
         const template = request.template;
-        if (template.value !== 'decode' || template.call !== 'return_result' ||
-            Object.keys(template.arguments).length !== 1 || template.arguments.status !== 'success' ||
-            template.argument !== undefined && template.argument !== 'value' ||
-            template.argument_path?.length || template.value_type !== undefined && !['string', 'unknown'].includes(template.value_type))
+        const crispReturnReadout = template.value === 'decode' && template.call === 'return_result' &&
+          Object.keys(template.arguments).length === 1 && template.arguments.status === 'success' &&
+          (template.argument === undefined || template.argument === 'value') &&
+          !template.argument_path?.length &&
+          (template.value_type === undefined || ['string', 'unknown'].includes(template.value_type));
+        const forcedDecodeCall = template.value === 'decode' && template.optional === true &&
+          Object.keys(template.arguments).length === 0 && !template.argument_path?.length &&
+          ((template.call === 'return_result' && template.argument === 'status') ||
+           (template.call === 'compact_history' && template.argument === 'note'));
+        if (!crispReturnReadout && !forcedDecodeCall)
           throw new Error('teacher-text transport supports only a typed crisp return_result readout; native state writes and other templates are unavailable');
-        const returnTool = request.tools.filter(tool => {
+        const targetTools = request.tools.filter(tool => {
           if (!tool || typeof tool !== 'object') return false;
           const fn = (tool as { function?: { name?: unknown } }).function;
           return fn?.name === template.call;
         });
-        if (returnTool.length !== 1) throw new Error('typed teacher-text readout needs exactly one declared return_result tool');
-        providerRequest = { ...request, tools: returnTool, tool_choice: 'required', template: undefined };
+        if (targetTools.length !== 1) throw new Error(`typed teacher-text readout needs exactly one declared ${template.call} tool`);
+        providerRequest = { ...request, tools: targetTools, tool_choice: 'required', template: undefined };
         templateEmulation = { schema: 'natlang.teacher-text-readout-template-emulation/1',
           source_template: structuredClone(template), provider_tool_choice: 'required',
           provider_tool_names: [template.call] };

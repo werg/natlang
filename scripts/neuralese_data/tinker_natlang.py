@@ -305,6 +305,26 @@ def _normalize_message_for_renderer(msg: Mapping[str, Any]) -> dict[str, Any]:
             elif isinstance(part, str):
                 norm_parts.append({'type': 'text', 'text': part})
         out['content'] = norm_parts
+    tool_calls = out.get('tool_calls')
+    if isinstance(tool_calls, list):
+        clean_calls: list[Any] = []
+        for tc in tool_calls:
+            if not isinstance(tc, Mapping):
+                clean_calls.append(tc)
+                continue
+            tc_copy = dict(tc)
+            fn = tc_copy.get('function')
+            if isinstance(fn, Mapping):
+                fn_copy = dict(fn)
+                raw_args = fn_copy.get('arguments')
+                if isinstance(raw_args, str):
+                    try:
+                        json.loads(raw_args)
+                    except ValueError:
+                        fn_copy['arguments'] = json.dumps({'_malformed_arguments': raw_args}, ensure_ascii=False)
+                tc_copy['function'] = fn_copy
+            clean_calls.append(tc_copy)
+        out['tool_calls'] = clean_calls
     return out
 
 

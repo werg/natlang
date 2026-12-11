@@ -1476,3 +1476,66 @@ def test_tinker_generation_preserves_native_stop_reason_after_budget_clamp(monke
     capture = proxy.pop_captures('clamped')[0]
     assert capture['truncated'] == (native_reason == 'length')
     assert capture['completion_tokens'] == token_count
+
+
+def test_tinker_prompt_logprobs_zero_probe_scores_single_decision_options_and_sanitizes_malformed_tool_args(monkeypatch):
+    from tml_renderers.renderers import Inkling2
+    from tinker_natlang import _normalize_message_for_renderer
+
+    renderer = Inkling2()
+    seen_inputs = []
+
+    class Sampler:
+        def compute_logprobs(self, model_input, prompt_logprobs_last_n):
+            ids = [int(token) for chunk in model_input.chunks for token in chunk.tokens]
+            seen_inputs.append((ids, prompt_logprobs_last_n))
+            # Score option 0 ("yes") higher than option 1 ("no")
+            lp = -0.2 if len(seen_inputs) == 1 else -1.5
+            return _FakeFuture([lp] * prompt_logprobs_last_n)
+
+    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer, model_label='test-inkling')
+    proxy.configure_episode('ep_single')
+    base_msgs = [
+        {'role': 'system', 'content': 'Decide cleanly.'},
+        {'role': 'user', 'content': 'Is 2+2=4?'},
+    ]
+    r0 = proxy._handle_chat_completion('ep_single', {
+        'messages': base_msgs + [{'role': 'assistant', 'content': '"yes"'}],
+        'add_generation_prompt': False,
+        'continue_final_message': False,
+        'prompt_logprobs': 0,
+        'max_tokens': 1,
+    })
+    r1 = proxy._handle_chat_completion('ep_single', {
+        'messages': base_msgs + [{'role': 'assistant', 'content': '"no"'}],
+        'add_generation_prompt': False,
+        'continue_final_message': False,
+        'prompt_logprobs': 0,
+        'max_tokens': 1,
+    })
+    assert len(seen_inputs) == 2
+    assert r0['prompt_logprobs'][0] is None and r1['prompt_logprobs'][0] is None
+    assert r0['usage']['completion_tokens'] == 0 and r1['usage']['completion_tokens'] == 0
+    # Shared leading prefix token IDs match identically, and option tail carries exact Tinker logprobs
+    assert r0['prompt_logprobs'][1:5] == r1['prompt_logprobs'][1:5]
+    tail0 = sum(next(iter(row.values()))['logprob'] for row in r0['prompt_logprobs'][1:])
+    tail1 = sum(next(iter(row.values()))['logprob'] for row in r1['prompt_logprobs'][1:])
+    assert tail0 > tail1
+    assert proxy.pop_captures('ep_single') == []
+
+    # Malformed historical tool_call arguments MUST normalize to valid JSON so renderer never throws HTTP 500
+    bad_msg = {
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [{'id': 'tc_1', 'type': 'function', 'function': {'name': 'eval', 'arguments': '{"code": "x" "y"}'}}],
+    }
+    norm = _normalize_message_for_renderer(bad_msg)
+    parsed = json.loads(norm['tool_calls'][0]['function']['arguments'])
+    assert parsed == {'_malformed_arguments': '{"code": "x" "y"}'}
+    # Must render cleanly through Inkling2 without raising JSONDecodeError
+    _mi, ids, _parser = trl.render_oai_request_to_inkling(
+        [{'role': 'user', 'content': 'Try again.'}, bad_msg, {'role': 'tool', 'tool_call_id': 'tc_1', 'content': 'Invalid JSON'}],
+        [{'type': 'function', 'function': {'name': 'eval', 'parameters': {'type': 'object'}}}],
+        renderer,
+    )
+    assert len(ids) > 0

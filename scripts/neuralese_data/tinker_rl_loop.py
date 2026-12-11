@@ -824,14 +824,82 @@ class TinkerSamplingProxy:
                 })
         return {'results': results}
 
+    def _handle_prompt_logprob_probe(
+        self,
+        episode_key: str,
+        body: Mapping[str, Any],
+        compute_fn: Any,
+    ) -> dict[str, Any]:
+        """Score a single ``prompt_logprobs: 0`` option probe on ``/v1/chat/completions`` via Tinker ``compute_logprobs``.
+
+        ``ts-host/src/model/openai-compatible.ts`` uses ``/v1/chat/completions`` with ``prompt_logprobs: 0`` whenever
+        only a single decision call arrives in a tick (below batch ``minItems``). Returning exact ``prompt_logprobs``
+        rows (identical shared prefix token IDs + real option token logprobs) gives full parity with ``/v1/natlang/score``.
+        """
+        import tinker
+
+        messages = list(body.get('messages') or ())
+        if len(messages) < 2 or str((messages[-1] or {}).get('role') or '') != 'assistant':
+            raise ValueError('decision-score-failed: prompt_logprobs probe requires a final assistant option message')
+        prefix_messages = messages[:-1]
+        final_msg = messages[-1]
+        reply = str(final_msg.get('content') or '')
+        raw_reasoning = final_msg.get('reasoning_content')
+        if raw_reasoning is None:
+            raw_reasoning = final_msg.get('reasoning')
+        reasoning = str(raw_reasoning) if isinstance(raw_reasoning, str) and raw_reasoning else None
+
+        prompt_ids = _render_tinker_prompt_ids(
+            [_normalize_message_for_renderer(m) for m in prefix_messages],
+            self.tokenizer, renderer=self.renderer, reasoning=reasoning,
+        )
+        if len(prompt_ids) > self.max_prompt_tokens:
+            raise ValueError(f'decision-score-failed: Prompt length {len(prompt_ids)} exceeds max_prompt_tokens {self.max_prompt_tokens}')
+        opt_ids = [int(tok) for tok in _encode_tinker_text(self.tokenizer, reply)]
+        if not opt_ids:
+            raise ValueError('decision-score-failed: option tokenized to an empty sequence')
+        full_ids = list(prompt_ids) + opt_ids
+        if len(full_ids) > DEFAULT_MAX_SEQ_LEN:
+            raise ValueError('decision-score-failed: option plus prompt exceeds model context capacity')
+
+        fut = compute_fn(tinker.ModelInput.from_ints(full_ids), prompt_logprobs_last_n=len(opt_ids))
+        fut_getter = getattr(fut, 'future', None)
+        wait_target = fut_getter() if callable(fut_getter) else fut
+        lps = wait_target.result() if hasattr(wait_target, 'result') else wait_target
+        opt_lps = [float(x) for x in lps[-len(opt_ids):] if x is not None]
+        if len(opt_lps) != len(opt_ids) or any(not math.isfinite(x) for x in opt_lps):
+            raise ValueError('decision-score-failed: non-finite or incomplete logprobs from compute_logprobs')
+
+        # Build vLLM/SGLang-compatible prompt_logprobs rows: None at BOS (idx 0), 0.0 on shared prefix (identical
+        # token IDs cancel across options in scoresFromPromptLogprobs), and exact Tinker logprobs on option tokens.
+        prompt_logprobs: list[dict[str, dict[str, float]] | None] = [None]
+        for tok_id in prompt_ids[1:]:
+            prompt_logprobs.append({str(tok_id): {'logprob': 0.0}})
+        for tok_id, lp in zip(opt_ids, opt_lps):
+            prompt_logprobs.append({str(tok_id): {'logprob': float(lp)}})
+
+        return {
+            'id': 'chatcmpl-tinker-decision-scored',
+            'object': 'chat.completion',
+            'created': int(time.time()),
+            'model': str(body.get('model') or self.model_label),
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': ''}, 'finish_reason': 'length'}],
+            'prompt_logprobs': prompt_logprobs,
+            'usage': {'prompt_tokens': len(full_ids), 'completion_tokens': 0, 'total_tokens': len(full_ids)},
+        }
+
     def _handle_chat_completion(self, episode_key: str, body: dict[str, Any]) -> dict[str, Any]:
         import tinker
 
         # Intercept ts-host decision-scoring prompt_logprobs probes BEFORE sampling or capturing:
         # promptLogprobRequest sends {prompt_logprobs: 0, add_generation_prompt: false, max_tokens: 1}.
-        # Sampling it produced garbage control tokens with finish_reason='length' -> truncated=True,
-        # which falsely marked 100% of passing decision-readout episodes as timed_out/reward=0.0!
+        # When score_decisions is enabled (default), score with real Tinker compute_logprobs so single-item
+        # decision calls work identically to batched /v1/natlang/score calls.
         if self.intercept_scoring_probes and is_scoring_probe_request(body):
+            client, _model_label = self.get_sampling_client()
+            compute_fn = getattr(client, 'compute_logprobs', None)
+            if self.score_decisions and callable(compute_fn):
+                return self._handle_prompt_logprob_probe(episode_key, body, compute_fn)
             with self._lock:
                 self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + 1
             return {
