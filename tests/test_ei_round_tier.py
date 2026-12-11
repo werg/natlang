@@ -442,3 +442,31 @@ def test_retain_keeps_what_a_configured_consumer_names_between_its_runs(tmp_path
     m.retain(root, consumer_configs=False)
     assert not (hdd / 'actor' / 'sglang-hf').exists()
     assert not (root / 'r0002' / 'policy' / 'sglang-hf').exists()
+
+
+def test_plan_skips_already_trimmed_and_compacted_moved_hdd_collections(tmp_path):
+    """Cold HDD collections already trimmed or group-compacted must not be re-crawled every 30 min."""
+    m = load()
+    c = _collection(tmp_path / 'hdd')
+    driver_dir = tmp_path / 'aei1'
+    (driver_dir / 'collect').mkdir(parents=True)
+    link = driver_dir / 'collect' / c.name
+    link.symlink_to(c)
+    state = {'lineage': [{'sha256': 'f' * 64, 'round_id': 'r0007'}, {'sha256': 'e' * 64, 'round_id': 'r0008'}]}
+    # Before trimming or compacting: both actions planned
+    ops_before = [a['op'] for a in m.plan(driver_dir, state, None)]
+    assert 'trim' in ops_before and 'compact-groups' in ops_before
+    # After trim() writes trimmed.json (newer than collect.log): trim is skipped
+    m.trim(c, apply=True)
+    assert 'trim' not in [a['op'] for a in m.plan(driver_dir, state, None, drop=False)]
+    # After compact_groups() completes on closed symlinked collection: compact-groups is skipped too
+    m.compact_groups(link)
+    assert (c / m.COLLECTION_GROUPS_COMPACTED).exists()
+    ops_after = [a['op'] for a in m.plan(driver_dir, state, None)]
+    assert 'trim' not in ops_after and 'compact-groups' not in ops_after
+    # If collect.log is written again (reopened collection), both actions re-enable
+    future = time.time() + 10
+    (c / 'collect.log').write_text('reopened')
+    os.utime(c / 'collect.log', (future, future))
+    ops_reopened = [a['op'] for a in m.plan(driver_dir, state, None)]
+    assert 'trim' in ops_reopened and 'compact-groups' in ops_reopened

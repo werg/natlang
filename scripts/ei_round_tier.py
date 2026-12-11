@@ -236,6 +236,8 @@ def plan(driver: Path, state: dict, current_policy: dict | None, drop: bool = Tr
         newest = sorted((driver / 'collect').iterdir(), key=lambda p: p.name, reverse=True)
         for d in sorted(newest, key=lambda p: p.is_symlink()):
             if COLLECTION.match(d.name) and d.is_dir() and (d / 'groups').is_dir():
+                if d.is_symlink() and _collection_marker_fresh(d.resolve(), COLLECTION_GROUPS_COMPACTED):
+                    continue
                 actions.append({'op': 'compact-groups', 'path': str(d),
                                 'why': 'scored groups: quiet episodes compacted (episode_files.compact_results)'})
     if drop:
@@ -267,8 +269,10 @@ def _tier_plan(driver: Path, state: dict, current_policy: dict | None) -> list[d
             m = COLLECTION.match(d.name)
             if not m or not d.is_dir() or m.group(2) in keep12:
                 continue
-            actions.append({'op': 'trim', 'path': str(d.resolve() if d.is_symlink() else d),
-                            'why': f'collection of unprotected policy {m.group(2)}: reproducible and diagnostic files'})
+            target = d.resolve() if d.is_symlink() else d
+            if not _collection_marker_fresh(target, 'trimmed.json'):
+                actions.append({'op': 'trim', 'path': str(target),
+                                'why': f'collection of unprotected policy {m.group(2)}: reproducible and diagnostic files'})
             if d.is_symlink():          # moved earlier: only the trim applies
                 continue
             export = d / 'actor' / 'sglang-hf'
@@ -488,7 +492,25 @@ def compact_campaign(campaign: Path, quiet_seconds: int = 3600) -> dict:
 
 # ---------- scored groups of any collection ----------
 GROUP_COMPACTED = '.episodes-compacted'
+COLLECTION_GROUPS_COMPACTED = '.collection-groups-compacted'
 GROUP_QUIET_SECONDS = 1800
+
+
+def _collection_marker_fresh(collection: Path, marker_name: str) -> bool:
+    """True when MARKER_NAME exists in COLLECTION and is at least as new as collect.log (if present).
+    Prevents 30-minute storage sweeps from re-crawling already-trimmed/compacted cold HDD archives."""
+    marker = collection / marker_name
+    try:
+        marker_mtime = marker.stat().st_mtime
+    except OSError:
+        return False
+    log_file = collection / 'collect.log'
+    try:
+        if log_file.exists() and log_file.stat().st_mtime > marker_mtime:
+            return False
+    except OSError:
+        return False
+    return True
 
 
 def remote_puller_blocks(collection: Path, procs, units, needle_constant='COMPACTED_RESULTS_EXCLUDED') -> str | None:
@@ -554,8 +576,10 @@ def compact_groups(collection: Path, quiet_seconds: int = GROUP_QUIET_SECONDS, d
     rollouts = rollouts and episode_files.rollouts_enabled()
     held = episode_files.open_paths(collection / 'groups')
     stop = time.time() + max_seconds if deadline is None else min(deadline, time.time() + max_seconds)
+    hit_stop = False
     for group in sorted((collection / 'groups').glob('g*')):
         if time.time() > stop:
+            hit_stop = True
             break
         if group.is_symlink() or not group.is_dir() or not (group / 'score.json').is_file():
             continue
@@ -585,6 +609,19 @@ def compact_groups(collection: Path, quiet_seconds: int = GROUP_QUIET_SECONDS, d
         groups += 1
     if packed:
         record_packed(collection, packed)
+    if not hit_stop and skipped == 0 and not total.get('errors') and rollouts:
+        log_file = collection / 'collect.log'
+        try:
+            closed = (not log_file.exists()) or (time.time() - log_file.stat().st_mtime >= QUIET_SECONDS)
+        except OSError:
+            closed = False
+        if closed and collection.is_symlink():
+            try:
+                (collection.resolve() / COLLECTION_GROUPS_COMPACTED).write_text(
+                    json.dumps({'at': time.time(), 'groups': groups}) + '\n'
+                )
+            except OSError:
+                pass
     return {**dict(total), 'freed': episode_files.freed(total), 'groups': groups, 'skipped': skipped}
 
 
@@ -677,6 +714,15 @@ def trim(collection: Path, apply: bool) -> dict:
         return {**dict(by_kind), **({'episode-raw (compacts ~30x)': raw} if raw else {})}
     if not planned:
         compacted = episode_files.freed(episode_files.compact_group(collection / 'groups'))
+        record = collection / 'trimmed.json'
+        if not _collection_marker_fresh(collection, 'trimmed.json'):
+            previous = json.loads(record.read_text()) if record.exists() else {'schema': 'natlang.ei-collection-trim/1',
+                                                                               'passes': []}
+            previous['passes'].append({'at': time.time(), 'by': 'scripts/ei_round_tier.py',
+                                       'kinds': {'episode-compaction': compacted} if compacted else {}, 'files': []})
+            tmp = record.with_name(record.name + '.partial')
+            tmp.write_text(json.dumps(previous) + '\n')
+            os.replace(tmp, record)
         return {'episode-compaction': compacted} if compacted else {}
     record = collection / 'trimmed.json'
     previous = json.loads(record.read_text()) if record.exists() else {'schema': 'natlang.ei-collection-trim/1',
