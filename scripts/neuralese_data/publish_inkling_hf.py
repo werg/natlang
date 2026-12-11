@@ -551,6 +551,21 @@ def export_from_tinker(
         str(out_dir),
     ]
     subprocess.run(cmd, check=True)
+    # Clean up the temporary remote external_weights pointer after verified local download.
+    mf_path = out_dir / 'tinker-export-manifest.json'
+    if mf_path.is_file():
+        ext_path = load_json(mf_path).get('external_path')
+        if ext_path:
+            try:
+                import tinker  # type: ignore
+                from scripts.neuralese_data.tinker_natlang import load_tinker_api_key
+
+                rc = tinker.RestClient(api_key=load_tinker_api_key(str(key_file)))
+                fut = rc.delete_checkpoint_from_tinker_path(str(ext_path))
+                if hasattr(fut, 'result'):
+                    fut.result()
+            except Exception as exc:
+                print(json.dumps({'event': 'tinker_export_cleanup_warning', 'path': ext_path, 'error': str(exc)}), flush=True)
     return out_dir
 
 

@@ -161,7 +161,16 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     api_key = load_tinker_api_key(args.key_file)
     service_client = tinker.ServiceClient(api_key=api_key)
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(service_client, args.base_model)
-    if args.sampler_path:
+    temp_sampler_path: str | None = None
+    effective_sampler_path: str | None = args.sampler_path
+    if args.state_path:
+        tc_or_fut = service_client.create_training_client_from_state(args.state_path)
+        tc = tc_or_fut.result() if hasattr(tc_or_fut, 'result') else tc_or_fut
+        temp_sampler_path = tc.save_weights_for_sampler(f'eval-held-{int(time.time())}').result().path
+        effective_sampler_path = temp_sampler_path
+        sampling_client = service_client.create_sampling_client(model_path=effective_sampler_path)
+        model_label = args.model_label or args.state_path
+    elif args.sampler_path:
         sampling_client = service_client.create_sampling_client(model_path=args.sampler_path)
         model_label = args.model_label or args.sampler_path
     else:
@@ -276,6 +285,14 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
         scored = list(read_jsonl(out_dir / 'rollouts.jsonl')) if (out_dir / 'rollouts.jsonl').exists() else []
     finally:
         proxy.stop()
+        if temp_sampler_path:
+            try:
+                rc = tinker.RestClient(api_key=api_key)
+                fut = rc.delete_checkpoint_from_tinker_path(temp_sampler_path)
+                if hasattr(fut, 'result'):
+                    fut.result()
+            except Exception as exc:
+                print(json.dumps({'event': 'temp_sampler_cleanup_warning', 'path': temp_sampler_path, 'error': str(exc)}), flush=True)
 
     summary = summarize_scored_rollouts(
         scored,
@@ -283,7 +300,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
         suite=args.suite,
         suite_description=args.suite_description,
         model_label=model_label,
-        sampler_path=args.sampler_path,
+        sampler_path=args.state_path or effective_sampler_path,
         elapsed_s=time.monotonic() - t0,
     )
     summary_path = out_dir / 'eval_summary.json'
@@ -299,6 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--key-file', required=True, help='Tinker API key file')
     p.add_argument('--base-model', default='thinkingmachines/Inkling-2-Mini:peft:65536:free')
     p.add_argument('--sampler-path', default=None, help='Tinker sampler_weights path (omit for base model)')
+    p.add_argument('--state-path', default=None, help='Tinker training state path (creates & cleans up a dedicated eval sampler)')
     p.add_argument('--model-label', default=None)
     p.add_argument('--suite', default='held-v3-stratified-24x2')
     p.add_argument('--suite-description', default='Stratified 24-task held-v3 NatLang split × 2 matched seeds (48 episodes)')
