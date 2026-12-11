@@ -21,6 +21,8 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(data_edits, 'LAYER', str(tmp_path / 'data-edits'))
     monkeypatch.setattr(data_edits, 'ERRATA_FILE', str(tmp_path / 'pool-errata' / 'ops-dashboard.jsonl'))
     monkeypatch.setattr(data_edits, 'is_held', lambda tid, row=None: tid.startswith('held:'))
+    # The held-out manifests live in one deployment's data directory; these unit tests do not read it.
+    monkeypatch.setattr(data_items, 'held_ids', lambda: ({'held:1'}, set()))
 
 
 def write_jsonl(path, recs, zst=False):

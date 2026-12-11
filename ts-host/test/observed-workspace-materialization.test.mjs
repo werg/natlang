@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
 import {mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -8,7 +9,12 @@ import {createHash} from 'node:crypto';
 import {verifyObservedWorkspaceEvidence,verifyOriginalRejection,reviewedDecisionOrdinals} from '../scripts/observed-workspace-evidence.mjs';
 import {materializeNativeRows} from '../dist/teacher/native-materializer.js';
 const repo = resolve(import.meta.dirname, '../..');
-const python = join(repo, '.venv-neuralese/bin/python');
+// The fixtures are built by the Neuralese training tools, so they need a Python with those tools' dependencies:
+// NATLANG_NEURALESE_PYTHON, or the repository's .venv-neuralese. Without one (as in CI's runtime step, which runs
+// before the training dependencies are installed) these tests skip rather than fail.
+const python = process.env.NATLANG_NEURALESE_PYTHON || join(repo, '.venv-neuralese/bin/python');
+const pythonMissing = !existsSync(python) && `needs the Neuralese training Python (${python}); set NATLANG_NEURALESE_PYTHON`;
+const fixtureTest = (name, fn) => test(name, {skip: pythonMissing}, fn);
 const fixtureCode = String.raw`
 import copy,hashlib,json,sys
 from pathlib import Path
@@ -181,7 +187,7 @@ async function fixture(kind) {
   return {root, row: JSON.parse(await readFile(join(root, 'input.jsonl'), 'utf8'))};
 }
 for (const [kind, expected] of [['incidental-format-only',1],['goal-reference-review',1],['goal-nonvoid-error',1],['goal-void-error',1],['goal-root-error',1],['goal-root-error-text',1],['reasoned-readout',1],['redacted-thinking',1],['historical-redacted-thinking',1],['decision-review',0],['legacy',1],['native-bridge',1],['typed',1],['masked',1],['typed-masked',1],['masked-historical',1],['masked-only',0],['caught-child',2],['completed',1],['completed-roles',1],['completed-review',1],['completed-promoted',1],['incidental',1],['incidental-nested',1]]) {
-  test(`Python native IR -> disk verifier -> TS materializer -> CLI: ${kind}`, async () => {
+  fixtureTest(`Python native IR -> disk verifier -> TS materializer -> CLI: ${kind}`, async () => {
     const {root,row} = await fixture(kind);
     try {
       await verifyObservedWorkspaceEvidence(row);
@@ -208,7 +214,7 @@ for (const [kind, expected] of [['incidental-format-only',1],['goal-reference-re
   });
 }
 for (const kind of ['masked','incidental','incidental-format-only']) {
-  test(`rejects forged decision admission from independently excluded ${kind} evidence`, async () => {
+  fixtureTest(`rejects forged decision admission from independently excluded ${kind} evidence`, async () => {
     const {root,row}=await fixture(kind);
     try {
       const excluded=row.trajectory.at(-1);
@@ -226,7 +232,7 @@ for (const kind of ['masked','incidental','incidental-format-only']) {
     } finally {await rm(root,{recursive:true,force:true});}
   });
 }
-for (const forgery of ['input','path','callable']) test(`rejects self-consistent forged application ${forgery}`,async()=>{
+for (const forgery of ['input','path','callable']) fixtureTest(`rejects self-consistent forged application ${forgery}`,async()=>{
   const {root,row}=await fixture('typed');
   try {
     const manifest=JSON.parse(await readFile(join(root,'manifest.json'),'utf8'));
@@ -262,7 +268,7 @@ test('actual recovered archived Luna capture materializes from its original boun
     } finally {await rm(root,{recursive:true,force:true});}
   });
 
-for(const mutation of ['actual-result','native-evidence','completion-status'])test(`completed reassessment rejects ${mutation} forgery`,async()=>{
+for(const mutation of ['actual-result','native-evidence','completion-status'])fixtureTest(`completed reassessment rejects ${mutation} forgery`,async()=>{
  const {root,row}=await fixture('completed');
  try {
   const manifest=JSON.parse(await readFile(row.provenance.source_manifest.path,'utf8'));
@@ -282,7 +288,7 @@ for(const mutation of ['actual-result','native-evidence','completion-status'])te
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
-for(const kind of ['partial','partial-error','partial-assessor'])test(`rejects uncertified legacy private decisions: ${kind}`,async()=>{
+for(const kind of ['partial','partial-error','partial-assessor'])fixtureTest(`rejects uncertified legacy private decisions: ${kind}`,async()=>{
  const {root,row}=await fixture(kind);
  try{
   await assert.rejects(verifyObservedWorkspaceEvidence(row),/partial training scope/);
@@ -293,10 +299,10 @@ for(const kind of ['partial','partial-error','partial-assessor'])test(`rejects u
  }finally{await rm(root,{recursive:true,force:true})}
 });
 
-for(const kind of ['incidental-forged-hash','incidental-foreign-call','decision-review-hash','decision-review-score'])test(`rejects ${kind} output exclusion`,async()=>{
+for(const kind of ['incidental-forged-hash','incidental-foreign-call','decision-review-hash','decision-review-score'])fixtureTest(`rejects ${kind} output exclusion`,async()=>{
  await assert.rejects(fixture(kind),/incorrect return|decision review/);
 });
-for(const mutation of ['hash','foreign-source','value'])test(`independent disk verifier rejects incidental ${mutation} forgery`,async()=>{
+for(const mutation of ['hash','foreign-source','value'])fixtureTest(`independent disk verifier rejects incidental ${mutation} forgery`,async()=>{
  const {root,row}=await fixture('incidental');
  try {
   const manifest=JSON.parse(await readFile(join(root,'manifest.json'),'utf8'));
@@ -334,7 +340,7 @@ test('source-bound check roles preserve omitted false observations and reject in
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
-for (const mutation of ['root','hash','selected']) test(`native bridge disk verification rejects ${mutation} forgery`, async()=>{
+for (const mutation of ['root','hash','selected']) fixtureTest(`native bridge disk verification rejects ${mutation} forgery`, async()=>{
   const {root,row}=await fixture('native-bridge');
   try {
     const manifestBinding=row.provenance.source_manifest;
@@ -387,7 +393,7 @@ test('independent decision-quality holds bind exact captured bytes and cannot re
  assert.throws(()=>reviewedDecisionOrdinals([selector,selector],record,artifact,new Set()),/decision review/);
 });
 
-test('goal completion does not supervise unexecuted prose after an executor error',async()=>{
+fixtureTest('goal completion does not supervise unexecuted prose after an executor error',async()=>{
   const {root,row}=await fixture('goal-root-error-text');
   try {
     const last=row.trajectory.at(-1);

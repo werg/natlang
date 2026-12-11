@@ -47,3 +47,27 @@ def protected_worlds_available():
         ProtectedWorlds.load()
     except CustodyError as error:
         pytest.skip(f'protected-worlds sources are not available: {error}')
+
+
+# Research dependencies that no extra in pyproject.toml installs: hindsight-kb (its own repository, found by
+# natlang_neuralese.compiler.hkb_dependency) and the Tinker SDK. Where one is absent (a fresh clone, CI), a test module
+# that imports it is reported as skipped with the reason; any other missing module is still a collection error.
+OPTIONAL_MODULES = {
+    'hindsight_kb': 'hindsight-kb (set NATLANG_HINDSIGHT_KB to its checkout)',
+    'tinker': 'the Tinker SDK',
+}
+
+
+class _OptionalDependencyModule(pytest.Module):
+    def _getobj(self):
+        try:
+            return super()._getobj()
+        except self.CollectError as error:
+            missing = error.__cause__
+            if isinstance(missing, ModuleNotFoundError) and missing.name in OPTIONAL_MODULES:
+                pytest.skip(f'{self.path.name} needs {OPTIONAL_MODULES[missing.name]}', allow_module_level=True)
+            raise
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    return _OptionalDependencyModule.from_parent(parent, path=module_path)
