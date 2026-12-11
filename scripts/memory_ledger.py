@@ -1004,8 +1004,10 @@ def launch(spec):
                '-E', 'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True']
     # CPU niceness does not prioritize a contended external disk. Bulk conversion
     # yields to training/source reads; recovery owners explicitly select BE2.
-    if spec['priority'] == 'low':
+    if spec['priority'] == 'low' or spec.get('io_idle'):
         command += ['-p', 'IOSchedulingClass=idle']
+        if spec.get('io_idle'):
+            command += ['-p', 'Nice=19']
     else:
         io_priority = 0 if spec['priority'] == 'high' else 4
         command += ['-p', 'IOSchedulingClass=best-effort', '-p', f'IOSchedulingPriority={io_priority}']
@@ -1130,6 +1132,7 @@ def run(args):
                         'stop_seconds': args.stop_seconds, 'command': args.command, 'priority': priority,
                         'resumable': args.resumable if args.resumable is not None else args.cls != 'service',
                         'hold_budget': args.hold_budget, 'reserve': reserve, 'reserve_explicit': explicit_reserve,
+                        'io_idle': bool(getattr(args, 'io_idle', False)),
                         'containers': args.container, 'cancel_generation': request_generation}
                 state['claims'][unit] = claim_for(spec)
                 if head != unit:
@@ -1829,6 +1832,8 @@ def main():
                         'restore): admit it at --budget-gb, not the family\'s learned peak (which stays its MemoryMax)')
     r.add_argument('--hold-budget', '--fixed-claim', action='store_true',
                    help='always count the whole unspent budget, even after the job settles (working set grows later)')
+    r.add_argument('--io-idle', action='store_true',
+                   help='launch with IOSchedulingClass=idle and Nice=19 even at higher memory priority')
     r.add_argument('--stop-seconds', type=float, default=None,
                    help='seconds the job gets to write its full state when stopped (planned or by the guard); default: '
                         'its family\'s measured checkpoint size over the measured write throughput')

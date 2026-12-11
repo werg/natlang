@@ -249,3 +249,75 @@ def test_wait_command_prints_and_exits(tmp_path, monkeypatch, capsys):
     wd.main(['--alerts', str(alerts), 'wait', '--state', str(tmp_path / 'cur.json'), '--interval', '0.01',
              '--timeout', '0.05'])
     assert capsys.readouterr().out.strip() == 'quiet'
+
+
+def test_host_check_detects_io_cgroup_swap_and_network_degradation(env, monkeypatch, tmp_path):
+    machine, config, tmp = env
+    # Fake cgroup slice with one thrashing unit and one healthy unit
+    slice_dir = tmp_path / 'app.slice'
+    thrash = slice_dir / 'natlang-drive-tier-run.service'
+    thrash.mkdir(parents=True)
+    (thrash / 'memory.max').write_text(str(3 * 2**30))
+    (thrash / 'memory.current').write_text(str(int(2.97 * 2**30)))
+    (thrash / 'memory.pressure').write_text(
+        'some avg10=24.00 avg60=22.50 avg300=18.00 total=100\n'
+        'full avg10=16.00 avg60=14.20 avg300=11.00 total=100\n'
+    )
+    ok = slice_dir / 'healthy.service'
+    ok.mkdir(parents=True)
+    (ok / 'memory.max').write_text(str(10 * 2**30))
+    (ok / 'memory.current').write_text(str(2 * 2**30))
+    (ok / 'memory.pressure').write_text('some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n')
+
+    units = wd.cgroup_memory_pressure_units(slice_dir=slice_dir)
+    assert len(units) == 1 and units[0]['unit'] == 'natlang-drive-tier-run.service'
+    assert units[0]['full_avg60'] == pytest.approx(14.2)
+
+    snap = {
+        'psi': {
+            'io': {'some': {'avg10': 20.0, 'avg60': 22.0, 'avg300': 18.0},
+                   'full': {'avg10': 18.0, 'avg60': 16.5, 'avg300': 14.0}},
+            'cpu': {'some': {'avg10': 5.0, 'avg60': 4.0, 'avg300': 3.0}},
+            'memory': {'some': {'avg10': 1.0, 'avg60': 1.0, 'avg300': 0.5},
+                       'full': {'avg10': 0.2, 'avg60': 0.1, 'avg300': 0.1}},
+        },
+        'swap': {'pswpin': 500_000, 'pswpout': 400_000, 'swap_total_gb': 16.0, 'swap_used_gb': 8.0},
+        'd_state': [{'pid': 786141, 'comm': 'python3', 'wchan': 'wait_on_buffer', 'unit': 'natlang-drive-tier-run.service'}],
+        'cgroup_thrash': units,
+        'network': {'gateway': '192.168.0.1', 'loss_pct': 33.3, 'avg_ms': 85.0, 'max_ms': 120.0, 'error': None},
+    }
+    monkeypatch.setattr(wd, 'collect_host_snapshot', lambda cfg=None: snap)
+    state = {'host': {'swap_ts': NOW - 60, 'swap_pages': 870_000}}  # 30_000 pages / 60 s = 500 pages/s
+    out = checks(config, state, NOW, tmp, ['host'])
+    keys = {a['key']: a for a in out}
+    assert set(keys) == {
+        'host:io_stall',
+        'host:swap_thrash',
+        'host:cgroup_thrash:natlang-drive-tier-run.service',
+        'host:network',
+    }
+    assert 'natlang-drive-tier-run.service' in keys['host:io_stall']['message']
+    assert keys['host:swap_thrash']['detail']['pages_per_s'] == pytest.approx(500.0)
+
+
+def test_host_check_quiet_when_healthy_and_cli_prints_snapshot(env, monkeypatch, capsys):
+    machine, config, tmp = env
+    healthy = {
+        'psi': {
+            'io': {'some': {'avg10': 0.5, 'avg60': 0.4, 'avg300': 0.3},
+                   'full': {'avg10': 0.1, 'avg60': 0.1, 'avg300': 0.1}},
+            'cpu': {'some': {'avg10': 1.0, 'avg60': 0.8, 'avg300': 0.5}},
+            'memory': {'some': {'avg10': 0.0, 'avg60': 0.0, 'avg300': 0.0},
+                       'full': {'avg10': 0.0, 'avg60': 0.0, 'avg300': 0.0}},
+        },
+        'swap': {'pswpin': 1000, 'pswpout': 1000, 'swap_total_gb': 16.0, 'swap_used_gb': 4.0},
+        'd_state': [],
+        'cgroup_thrash': [],
+        'network': {'gateway': '192.168.0.1', 'loss_pct': 0.0, 'avg_ms': 4.2, 'max_ms': 5.1, 'error': None},
+    }
+    monkeypatch.setattr(wd, 'collect_host_snapshot', lambda cfg=None: healthy)
+    state = {'host': {'swap_ts': NOW - 60, 'swap_pages': 2000}}
+    assert checks(config, state, NOW, tmp, ['host']) == []
+    wd.main(['--alerts', str(tmp / 'alerts.jsonl'), 'host', '--config', str(tmp / 'absent.json')])
+    printed = capsys.readouterr().out
+    assert 'PSI io' in printed and 'Gateway   : 192.168.0.1' in printed and 'no user units thrashing MemoryMax' in printed

@@ -2062,3 +2062,39 @@ def test_deactivating_cuda_and_legacy_optout(monkeypatch):
     assert ledger.unit_usage('stopping.service', {}) is None
     assert ledger.resource_bearing_state('active')
     assert not ledger.resource_bearing_state('failed')
+
+
+def test_launch_io_idle_sets_idle_io_and_nice19_even_at_medium_priority(monkeypatch, tmp_path):
+    captured = []
+
+    class Done:
+        returncode = 0
+
+    def fake_run(cmd, *a, **k):
+        captured.append(cmd)
+        return Done()
+
+    monkeypatch.setattr(ledger.subprocess, 'run', fake_run)
+    monkeypatch.setattr(ledger, 'checkpoint_writes', lambda: [])
+    spec = {
+        'unit': 'natlang-drive-tier-run.service',
+        'budget': 1 * GIB,
+        'host_max_gb': None,
+        'cls': 'service',
+        'cuda_budget': None,
+        'oom_policy': 'stop',
+        'workdir': str(tmp_path),
+        'env': [],
+        'stop_seconds': 30.0,
+        'command': ['/usr/bin/true'],
+        'priority': 'medium',
+        'resumable': False,
+        'hold_budget': False,
+        'io_idle': True,
+        'containers': [],
+    }
+    assert ledger.launch(spec) == 0
+    launch_cmd = next(c for c in captured if c and c[0] == 'systemd-run')
+    assert 'IOSchedulingClass=idle' in launch_cmd
+    assert 'Nice=19' in launch_cmd
+    assert 'IOSchedulingClass=best-effort' not in launch_cmd

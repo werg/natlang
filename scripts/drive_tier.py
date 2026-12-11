@@ -216,6 +216,11 @@ class Drive:
                         log(event='upload chunk retry', key=key, offset=sent, error=repr(error)[:120])
                         time.sleep(2 ** attempt)
                 sent += len(block)
+                if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+                    try:
+                        os.posix_fadvise(stream.fileno(), 0, sent, os.POSIX_FADV_DONTNEED)
+                    except (AttributeError, OSError):
+                        pass
                 if getattr(resp, 'code', None) in (200, 201):
                     result = _json(resp.read())
                     break

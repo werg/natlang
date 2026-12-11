@@ -23,6 +23,10 @@ condition clears and returns. Checks:
   driver      an experiment's ``drive_log`` with no new stage line in ``stall_hours`` while its units are active
   health      new flags in an experiment's ``health_glob`` files (``collection_health.py``); new lines matching a
               ``logs`` pattern (``COLLECTION HEALTH`` in ``storage-alerts.log``)
+  host        host responsiveness & bottlenecks: kernel PSI stalls (``/proc/pressure/{io,cpu,memory}``), ``D``-state
+              disk-blocked processes, active swap thrashing, user systemd cgroups pinned at ``MemoryMax`` with memory
+              reclaim pressure, and local gateway network latency / packet loss (also runnable interactively via
+              ``ops_watchdog.py host``)
 
 The in-flight experiments (``experiments``) and every threshold come from ``OPS/watchdog.json``, which the heartbeat
 edits; keys it leaves out take the defaults below. ``wait`` keeps a byte cursor in ``--state`` and resumes exactly where
@@ -55,7 +59,7 @@ WAIT_STATE = Path.home() / '.cache/natlang-watch/ops-watchdog-wait.json'
 UNIT_FAILED_MESSAGE_ID = 'd9b373ed55a64feb8242e02dbe79a49c'   # systemd "Failed with result" (unit_log_failure)
 GPU_SAMPLE = ('for i in 1 2 3; do nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits; '
               'sleep 1; done')
-CHECKS = ('disk', 'gpu', 'colab', 'units', 'ledger', 'driver', 'health')
+CHECKS = ('disk', 'gpu', 'colab', 'units', 'ledger', 'driver', 'health', 'host')
 
 DEFAULTS = {
     'realert_minutes': 60,
@@ -72,6 +76,18 @@ DEFAULTS = {
     'storm': {'failures': 3, 'window_minutes': 30, 'ignore': [r'^snap\.']},
     'ledger': {'headroom_gb': 15, 'queue_wait_minutes': 60},
     'logs': [{'path': 'storage-alerts.log', 'pattern': 'COLLECTION HEALTH'}],
+    'host': {
+        'io_full_avg60': 10.0,
+        'io_full_crit': 25.0,
+        'cpu_some_avg60': 30.0,
+        'mem_full_avg60': 5.0,
+        'swap_pages_per_s': 250.0,
+        'cgroup_mem_ratio': 0.95,
+        'cgroup_full_avg60': 5.0,
+        'cgroup_some_avg60': 15.0,
+        'net_rtt_ms': 50.0,
+        'net_loss_pct': 20.0,
+    },
     # [{"name", "units": [glob], "gpus": [gpu name], "drive_log", "stall_hours", "health_glob"}]; paths relative to OPS
     'experiments': [],
 }
@@ -470,8 +486,228 @@ def check_health(w):
                 w.alert('health', f'log:{path.name}:{offset}:{n}', 'warning', line[:500], {'log': key}, once=True)
 
 
+def parse_psi_text(text):
+    """Parse Linux PSI text (``some avg10=... avg60=... avg300=... total=...``) into nested floats."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if not parts or parts[0] not in ('some', 'full'):
+            continue
+        vals = {}
+        for item in parts[1:]:
+            if '=' in item:
+                k, v = item.split('=', 1)
+                try:
+                    vals[k] = float(v)
+                except ValueError:
+                    pass
+        if vals:
+            out[parts[0]] = vals
+    return out
+
+
+def read_psi(resource, proc_root=Path('/proc')):
+    path = Path(proc_root) / 'pressure' / resource
+    try:
+        return parse_psi_text(path.read_text())
+    except OSError:
+        return None
+
+
+def read_swap_counters(proc_root=Path('/proc')):
+    """Return {'pswpin', 'pswpout', 'swap_total_gb', 'swap_used_gb'} from /proc."""
+    out = {}
+    try:
+        for line in (Path(proc_root) / 'vmstat').read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in ('pswpin', 'pswpout'):
+                out[parts[0]] = int(parts[1])
+    except (OSError, ValueError):
+        pass
+    try:
+        mem = {}
+        for line in (Path(proc_root) / 'meminfo').read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ('SwapTotal:', 'SwapFree:'):
+                mem[parts[0][:-1]] = int(parts[1]) * 1024
+        total = mem.get('SwapTotal', 0)
+        free = mem.get('SwapFree', 0)
+        out['swap_total_gb'] = round(total / 2**30, 2)
+        out['swap_used_gb'] = round(max(total - free, 0) / 2**30, 2)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def d_state_processes(proc_root=Path('/proc'), limit=10):
+    """Processes currently in uninterruptible sleep (D state), typically waiting on disk I/O."""
+    root = Path(proc_root)
+    found = []
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pdir = root / name
+        try:
+            stat = (pdir / 'stat').read_text()
+            rparen = stat.rfind(')')
+            if rparen < 0:
+                continue
+            fields = stat[rparen + 2:].split()
+            if not fields or fields[0] != 'D':
+                continue
+            comm = stat[stat.find('(') + 1:rparen]
+            wchan = (pdir / 'wchan').read_text().strip() if (pdir / 'wchan').exists() else ''
+            cg = (pdir / 'cgroup').read_text().strip() if (pdir / 'cgroup').exists() else ''
+            unit_m = re.search(r'/([^/\s]+\.service)\b', cg)
+            found.append({'pid': int(name), 'comm': comm, 'wchan': wchan,
+                          'unit': unit_m.group(1) if unit_m else None})
+        except OSError:
+            continue
+    found.sort(key=lambda r: (r['unit'] is None, r['pid']))
+    return found[:limit]
+
+
+def user_cgroup_app_slice(uid=None):
+    uid = os.getuid() if uid is None else uid
+    return Path(f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice')
+
+
+def cgroup_memory_pressure_units(slice_dir=None, mem_ratio=0.95, full_avg60=5.0, some_avg60=15.0):
+    """Running user systemd units pinned near MemoryMax with active cgroup memory reclaim pressure."""
+    root = Path(slice_dir) if slice_dir is not None else user_cgroup_app_slice()
+    if not root.is_dir():
+        return []
+    thrashing = []
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return []
+    for unit_dir in children:
+        if not unit_dir.is_dir() or not unit_dir.name.endswith('.service'):
+            continue
+        try:
+            raw_max = (unit_dir / 'memory.max').read_text().strip()
+            if raw_max == 'max':
+                continue
+            mem_max = int(raw_max)
+            if mem_max <= 0:
+                continue
+            mem_cur = int((unit_dir / 'memory.current').read_text().strip())
+            ratio = mem_cur / mem_max
+            if ratio < mem_ratio:
+                continue
+            psi = parse_psi_text((unit_dir / 'memory.pressure').read_text())
+        except (OSError, ValueError):
+            continue
+        full60 = psi.get('full', {}).get('avg60', 0.0)
+        some60 = psi.get('some', {}).get('avg60', 0.0)
+        if full60 >= full_avg60 or some60 >= some_avg60:
+            thrashing.append({
+                'unit': unit_dir.name,
+                'mem_current_gb': round(mem_cur / 2**30, 2),
+                'mem_max_gb': round(mem_max / 2**30, 2),
+                'mem_ratio': round(ratio, 4),
+                'full_avg60': round(full60, 2),
+                'some_avg60': round(some60, 2),
+            })
+    return thrashing
+
+
+def gateway_ping():
+    """Quick 3-packet ping to the local default gateway to separate network issues from host stalls."""
+    rc, out, err = run(['ip', 'route', 'show', 'default'], timeout=5)
+    if rc != 0:
+        return {'gateway': None, 'error': (err or out).strip()[-120:] or f'ip route exit {rc}'}
+    m = re.search(r'\bvia\s+(\S+)', out)
+    if not m:
+        return {'gateway': None, 'error': 'no default gateway'}
+    gw = m.group(1)
+    rc, out, err = run(['ping', '-c', '3', '-i', '0.2', '-W', '2', gw], timeout=10)
+    loss_m = re.search(r'(\d+(?:\.\d+)?)%\s+packet\s+loss', out)
+    rtt_m = re.search(r'=\s*[\d.]+/([\d.]+)/([\d.]+)/[\d.]+\s*ms', out)
+    loss_pct = float(loss_m.group(1)) if loss_m else (100.0 if rc != 0 else 0.0)
+    avg_ms = float(rtt_m.group(1)) if rtt_m else None
+    max_ms = float(rtt_m.group(2)) if rtt_m else None
+    return {'gateway': gw, 'loss_pct': loss_pct, 'avg_ms': avg_ms, 'max_ms': max_ms,
+            'error': None if avg_ms is not None else ((err or out).strip()[-120:] or f'ping exit {rc}')}
+
+
+def collect_host_snapshot(cfg=None):
+    cfg = cfg or DEFAULTS['host']
+    return {
+        'psi': {res: read_psi(res) for res in ('io', 'cpu', 'memory')},
+        'swap': read_swap_counters(),
+        'd_state': d_state_processes(),
+        'cgroup_thrash': cgroup_memory_pressure_units(
+            mem_ratio=cfg['cgroup_mem_ratio'],
+            full_avg60=cfg['cgroup_full_avg60'],
+            some_avg60=cfg['cgroup_some_avg60'],
+        ),
+        'network': gateway_ping(),
+    }
+
+
+def check_host(w):
+    cfg = w.config['host']
+    hst = w.state.setdefault('host', {})
+    snap = collect_host_snapshot(cfg)
+    psi = snap['psi']
+    io_psi = psi.get('io') or {}
+    io_full60 = io_psi.get('full', {}).get('avg60', 0.0)
+    io_some60 = io_psi.get('some', {}).get('avg60', 0.0)
+    if io_full60 >= cfg['io_full_avg60']:
+        sev = 'critical' if io_full60 >= cfg['io_full_crit'] else 'warning'
+        offenders = ', '.join(
+            f'{p["comm"]}({p["unit"] or p["pid"]})' for p in snap['d_state'][:4]
+        ) or 'none in D-state right now'
+        w.alert('host', 'io_stall', sev,
+                f'host disk I/O stall full avg60={io_full60:.1f}% (some={io_some60:.1f}%); D-state: {offenders}',
+                {'psi_io': io_psi, 'd_state': snap['d_state']})
+    cpu_psi = psi.get('cpu') or {}
+    cpu_some60 = cpu_psi.get('some', {}).get('avg60', 0.0)
+    if cpu_some60 >= cfg['cpu_some_avg60']:
+        w.alert('host', 'cpu_pressure', 'warning',
+                f'host CPU contention some avg60={cpu_some60:.1f}%', {'psi_cpu': cpu_psi})
+    mem_psi = psi.get('memory') or {}
+    mem_full60 = mem_psi.get('full', {}).get('avg60', 0.0)
+    if mem_full60 >= cfg['mem_full_avg60']:
+        w.alert('host', 'memory_pressure', 'critical',
+                f'host memory stall full avg60={mem_full60:.1f}%', {'psi_memory': mem_psi, 'swap': snap['swap']})
+    swap = snap['swap']
+    if 'pswpin' in swap and 'pswpout' in swap:
+        total_pages = swap['pswpin'] + swap['pswpout']
+        prev_ts = hst.get('swap_ts')
+        prev_pages = hst.get('swap_pages')
+        hst['swap_ts'] = w.now
+        hst['swap_pages'] = total_pages
+        if prev_ts is not None and prev_pages is not None and w.now > prev_ts and total_pages >= prev_pages:
+            rate = (total_pages - prev_pages) / (w.now - prev_ts)
+            if rate >= cfg['swap_pages_per_s']:
+                w.alert('host', 'swap_thrash', 'warning',
+                        f'host active swap thrashing {rate:.0f} pages/s ({swap.get("swap_used_gb", 0):.1f} GiB used)',
+                        {'pages_per_s': round(rate, 1), 'swap': swap})
+    for u in snap['cgroup_thrash']:
+        w.alert('host', f'cgroup_thrash:{u["unit"]}', 'warning',
+                f'{u["unit"]} pinned at {u["mem_current_gb"]:.2f}/{u["mem_max_gb"]:.2f} GiB '
+                f'({u["mem_ratio"] * 100:.0f}% of MemoryMax) with memory pressure full={u["full_avg60"]:.1f}% '
+                f'some={u["some_avg60"]:.1f}%',
+                u)
+    net = snap['network']
+    if net.get('gateway') is not None:
+        loss = net.get('loss_pct', 0.0)
+        avg_ms = net.get('avg_ms')
+        if loss >= cfg['net_loss_pct'] or (avg_ms is not None and avg_ms >= cfg['net_rtt_ms']):
+            w.alert('host', 'network', 'warning',
+                    f'local gateway {net["gateway"]} degraded: loss={loss:.0f}%, avg_rtt={avg_ms} ms',
+                    net)
+
+
 CHECK_FUNCS = {'disk': check_disk, 'gpu': check_gpu, 'colab': check_colab, 'units': check_units,
-               'ledger': check_ledger, 'driver': check_driver, 'health': check_health}
+               'ledger': check_ledger, 'driver': check_driver, 'health': check_health, 'host': check_host}
 
 
 def run_checks(config, state, now, alerts_path, only=None):
@@ -598,6 +834,42 @@ def cmd_wait(a):
         time.sleep(a.interval)
 
 
+def cmd_host(a):
+    config = load_config(Path(a.config))
+    snap = collect_host_snapshot(config['host'])
+    if a.json:
+        print(json.dumps(snap, indent=2, sort_keys=True))
+        return
+    psi = snap['psi']
+    for res in ('io', 'cpu', 'memory'):
+        p = psi.get(res) or {}
+        s = p.get('some', {})
+        f = p.get('full', {})
+        full_part = f'  full avg10={f.get("avg10", 0):.1f}% avg60={f.get("avg60", 0):.1f}% avg300={f.get("avg300", 0):.1f}%' if f else ''
+        print(f'PSI {res:6s}: some avg10={s.get("avg10", 0):.1f}% avg60={s.get("avg60", 0):.1f}% avg300={s.get("avg300", 0):.1f}%{full_part}')
+    sw = snap['swap']
+    print(f'Swap      : {sw.get("swap_used_gb", 0):.2f} / {sw.get("swap_total_gb", 0):.2f} GiB')
+    net = snap['network']
+    if net.get('gateway'):
+        print(f'Gateway   : {net["gateway"]}  loss={net.get("loss_pct", 0):.0f}%  avg={net.get("avg_ms")} ms  max={net.get("max_ms")} ms')
+    else:
+        print(f'Gateway   : unavailable ({net.get("error")})')
+    if snap['d_state']:
+        def _fmt_d(p):
+            extra = p['unit'] or (p['wchan'] if p['wchan'] and p['wchan'] != '0' else None)
+            return f'{p["comm"]}[{p["pid"]}]({extra})' if extra else f'{p["comm"]}[{p["pid"]}]'
+        items = ', '.join(_fmt_d(p) for p in snap['d_state'])
+        print(f'D-state   : {items}')
+    else:
+        print('D-state   : none')
+    if snap['cgroup_thrash']:
+        for u in snap['cgroup_thrash']:
+            print(f'Cgroup cap: {u["unit"]} {u["mem_current_gb"]:.2f}/{u["mem_max_gb"]:.2f} GiB '
+                  f'({u["mem_ratio"] * 100:.0f}%, full60={u["full_avg60"]:.1f}%, some60={u["some_avg60"]:.1f}%)')
+    else:
+        print('Cgroup cap: no user units thrashing MemoryMax')
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--alerts', default=str(OPS / 'alerts.jsonl'))
@@ -606,6 +878,10 @@ def main(argv=None):
     c.add_argument('--config', default=str(OPS / 'watchdog.json'))
     c.add_argument('--only', action='append', choices=CHECKS)
     c.set_defaults(func=cmd_check)
+    h = sub.add_parser('host', help='print a live host + network bottleneck snapshot')
+    h.add_argument('--config', default=str(OPS / 'watchdog.json'))
+    h.add_argument('--json', action='store_true')
+    h.set_defaults(func=cmd_host)
     wt = sub.add_parser('wait', help='block until unseen alerts exist, print them, exit')
     wt.add_argument('--state', default=str(WAIT_STATE), help='JSON file holding this waiter\'s cursor')
     wt.add_argument('--interval', type=float, default=15)
