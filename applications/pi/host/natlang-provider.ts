@@ -193,11 +193,12 @@ export function modelTurnRequest(model: Model<Api>, context: TranscriptContext, 
 /** A reply's text as pi content: text, with each block a Neuralese part where the server wrote one. */
 function replyContent(text: string): (AssistantMessage['content'][number] | NativeStateContent)[] {
   if (!hasNeuraleseSentinel(text)) return text ? [{ type: 'text', text }] : [];
-  return textToParts(text).flatMap((part): (AssistantMessage['content'][number] | NativeStateContent)[] => {
+  // An assistant reply has no image part in pi, so image references stay text (inlineImages: false).
+  return textToParts(text, { inlineImages: false }).flatMap((part): (AssistantMessage['content'][number] | NativeStateContent)[] => {
     if (part.type === 'native_state') return [{ type: 'native_state', id: part.id }];
     if (part.type === 'teacher_text')
       throw new NeuraleseUnsupportedError('teacher-text references require their case-local teacher body store; return native state to the agent transport');
-    return part.text ? [{ type: 'text', text: part.text }] : [];
+    return part.type === 'text' && part.text ? [{ type: 'text', text: part.text }] : [];
   });
 }
 
