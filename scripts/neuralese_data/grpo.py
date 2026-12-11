@@ -2084,25 +2084,39 @@ def apply_concise_pass_bonus(episodes, bonus):
         ep['concise_pass_bonus'] = delta
 
 
+NEURALESE_MAX_REPEATED_ACTIONS = 1
+NEURALESE_BLOAT_CALL_RATIO = 2.5
+NEURALESE_BLOAT_MIN_CALLS = 12
+LOOPING_FAILURE_REPEATED_ACTIONS = 4
+
+
 def apply_neuralese_pass_bonus(episodes, bonus, stats=None):
     """Reward verified passing student episodes that used genuine between-call Neuralese exchanges.
 
-    Adds ``+bonus`` to student passing episodes (``quality >= 1.0``, ``neuralese_exchanges > 0``,
-    ``neuralese_captured`` True) when the group is either a mixed pass + fail group OR has passing episodes both
-    with and without Neuralese exchanges (so RL actively rewards idiomatic Neuralese communication over inline
-    bypass). Never fires on failing episodes, teacher episodes, memetic anchor groups, uncaptured/partially-captured
-    episodes, or all-pass groups where every passing episode already used Neuralese."""
+    Adds ``+bonus`` to clean student passing episodes (``quality >= 1.0``, ``neuralese_exchanges > 0``,
+    ``neuralese_captured`` True, ``repeated_actions <= NEURALESE_MAX_REPEATED_ACTIONS``) when the group is either a
+    mixed pass + fail group OR has passing episodes both with and without Neuralese exchanges (so RL actively rewards
+    idiomatic Neuralese communication over inline bypass). Withholds the bonus from bloated Neuralese passes whose
+    ``model_calls`` exceed ``max(12, 2.5 * min_plain_calls)`` when a concise plain pass exists in the group, so bloated
+    multi-turn traces never outscore concise solutions. Never fires on failing episodes, teacher episodes, memetic
+    anchor groups, uncaptured/partially-captured episodes, or all-pass groups where every passing episode already used
+    Neuralese."""
     b = float(bonus or 0.0)
     pool = [e for e in episodes if e.get('role') != 'teacher']
     if b <= 0.0 or len(pool) < 2 or any(e.get('anchor') is not None for e in pool):
         return 0
     passing = [e for e in pool if float(e.get('quality', 0.0)) >= 1.0]
     failing = [e for e in pool if float(e.get('quality', 0.0)) < 1.0]
+    plain_passing = [e for e in passing if int(e.get('neuralese_exchanges') or 0) <= 0]
+    plain_calls = [int(e['model_calls']) for e in plain_passing if int(e.get('model_calls') or 0) > 0]
+    call_cap = max(NEURALESE_BLOAT_MIN_CALLS, NEURALESE_BLOAT_CALL_RATIO * min(plain_calls)) if plain_calls else None
     nl_passing = [
         e for e in passing
-        if int(e.get('neuralese_exchanges') or 0) > 0 and e.get('neuralese_captured', True)
+        if int(e.get('neuralese_exchanges') or 0) > 0
+        and e.get('neuralese_captured', True)
+        and int(e.get('repeated_actions') or 0) <= NEURALESE_MAX_REPEATED_ACTIONS
+        and (call_cap is None or int(e.get('model_calls') or 0) <= call_cap)
     ]
-    plain_passing = [e for e in passing if int(e.get('neuralese_exchanges') or 0) <= 0]
     if not nl_passing or (not failing and not plain_passing):
         return 0
     for ep in nl_passing:
@@ -2155,7 +2169,11 @@ def apply_budget_exhaustion_penalty(episodes, penalty, stats=None):
         return 0
     exhausted = [
         e for e in pool
-        if float(e.get('quality', 0.0)) < 1.0 and e.get('outcome') in BUDGET_EXHAUSTION_OUTCOMES
+        if float(e.get('quality', 0.0)) < 1.0
+        and (
+            e.get('outcome') in BUDGET_EXHAUSTION_OUTCOMES
+            or int(e.get('repeated_actions') or 0) >= LOOPING_FAILURE_REPEATED_ACTIONS
+        )
     ]
     if not exhausted or len(exhausted) == len(pool):
         return 0
@@ -2234,11 +2252,13 @@ def load_group(collector, group, stats):
             if nl_exchanges > 0:
                 stats['student_neuralese_episodes'] += 1
                 stats['student_neuralese_exchanges'] += nl_exchanges
+        repeated_actions = int((reward.get('efficiency') or {}).get('repeated_actions') or 0)
         episodes.append({'reward': ep_reward,
                          **({'anchor': float(memetic['anchor'])} if 'anchor' in memetic else {}),
                          **({'memetic': memetic} if memetic else {}),
                          'quality': quality, 'sampled_tokens': sampled,
                          'total_tokens': prompt_toks + sampled, 'model_calls': len(rows),
+                         'repeated_actions': repeated_actions,
                          'consumed_native_states': consumed_states,
                          'neuralese_exchanges': nl_exchanges,
                          'neuralese_captured': nl_captured,

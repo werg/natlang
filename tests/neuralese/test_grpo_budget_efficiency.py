@@ -163,6 +163,17 @@ def test_budget_exhaustion_and_repetition_zero_graded_credit_and_penalty():
     assert grpo.apply_budget_exhaustion_penalty(memetic, 0.10) == 0
     assert [e['reward'] for e in memetic] == [0.0, 0.0]
 
+    # Heavy action-looping failures (repeated_actions >= 4) get penalized even when terminating as semantic_mismatch.
+    loopy_fail = [
+        {'quality': 0.0, 'reward': 0.2, 'outcome': 'semantic_mismatch', 'repeated_actions': 6},
+        {'quality': 0.0, 'reward': 0.2, 'outcome': 'semantic_mismatch', 'repeated_actions': 1},
+        {'quality': 1.0, 'reward': 1.0, 'outcome': 'task_success', 'repeated_actions': 0},
+    ]
+    assert grpo.apply_budget_exhaustion_penalty(loopy_fail, 0.15) == 1
+    assert loopy_fail[0]['reward'] == pytest.approx(0.05)
+    assert loopy_fail[1]['reward'] == pytest.approx(0.2)
+    assert loopy_fail[2]['reward'] == pytest.approx(1.0)
+
 
 def test_load_group_defaults_and_opt_outs_end_to_end(tmp_path):
     rows = [

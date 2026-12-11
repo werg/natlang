@@ -286,6 +286,16 @@ def test_apply_neuralese_pass_bonus_rules_and_guards():
     assert grpo.apply_neuralese_pass_bonus(uncaptured_group, 0.05) == 0
     assert uncaptured_group[0]['reward'] == 1.0
 
+    # 5. Loopy or bloated Neuralese passes MUST NOT earn bonus over concise plain passes.
+    loopy_and_bloated = [
+        {'quality': 1.0, 'reward': 1.0, 'neuralese_exchanges': 2, 'model_calls': 6, 'repeated_actions': 3},
+        {'quality': 1.0, 'reward': 1.0, 'neuralese_exchanges': 2, 'model_calls': 30, 'repeated_actions': 0},
+        {'quality': 1.0, 'reward': 1.0, 'neuralese_exchanges': 2, 'model_calls': 8, 'repeated_actions': 0},
+        {'quality': 1.0, 'reward': 1.0, 'neuralese_exchanges': 0, 'model_calls': 4, 'repeated_actions': 0},
+    ]
+    assert grpo.apply_neuralese_pass_bonus(loopy_and_bloated, 0.05) == 1
+    assert [e['reward'] for e in loopy_and_bloated] == pytest.approx([1.0, 1.0, 1.05, 1.0])
+
 
 def test_load_group_end_to_end_neuralese_incentive_and_genuine_telemetry(tmp_path):
     """End-to-end load_group verification:
