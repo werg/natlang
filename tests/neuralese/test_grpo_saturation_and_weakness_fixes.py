@@ -551,21 +551,21 @@ def test_sd_max_own_tokens_caps_own_sd_shortest_first_round_robin_and_leaves_non
     assert len(taken_uncapped) == 16 and sum(e['sampled_tokens'] for e in taken_uncapped) == 192000
 
 
-# --------------------------------------------------------------------------- 5. --priority-adaptive-high-pass default 0.85
+# --------------------------------------------------------------------------- 5. --priority-adaptive-high-pass default 0.80
 
 
-def test_priority_adaptive_high_pass_default_is_085_and_throttles_earlier():
+def test_priority_adaptive_high_pass_default_is_080_and_throttles_earlier():
     parsed = grpo.build_parser().parse_args(['train', '--work', '/tmp/w', '--checkpoint', '/tmp/c'])
-    assert parsed.priority_adaptive_high_pass == pytest.approx(0.85)
-    assert grpo.resolve_priority_adaptive_config(SimpleNamespace())['high_pass'] == pytest.approx(0.85)
+    assert parsed.priority_adaptive_high_pass == pytest.approx(0.80)
+    assert grpo.resolve_priority_adaptive_config(SimpleNamespace())['high_pass'] == pytest.approx(0.80)
 
     tracker = grpo.PriorityFamilyTracker(**grpo.resolve_priority_adaptive_config(parsed))
-    # 7/8 = 87.5% across 2 groups -> throttled as saturated under 0.85 (would have stayed active at 0.92)
-    tracker.record('fam_875', 7, 8, True, group_key='g1')
-    ev = tracker.record('fam_875', 7, 8, True, group_key='g2')
+    # 13/16 = 81.25% across 2 groups -> throttled as saturated under 0.80 (catches chunk-decision families)
+    tracker.record('fam_8125', 7, 8, True, group_key='g1')
+    ev = tracker.record('fam_8125', 6, 8, True, group_key='g2')
     assert ev is not None and ev['status'] == 'saturated'
-    assert tracker.family_info('fam_875')['status'] == 'saturated'
-    assert tracker.weight('fam_875') == pytest.approx(0.1)
+    assert tracker.family_info('fam_8125')['status'] == 'saturated'
+    assert tracker.weight('fam_8125') == pytest.approx(0.1)
 
     # 6/8 = 75.0% across 2 groups -> stays active
     tracker.record('fam_750', 6, 8, True, group_key='g3')

@@ -175,10 +175,10 @@ MIN_CHUNKS = 3
 MAX_CHUNKS = 5
 FANIN_MIN_CHUNKS = 3
 FANIN_MAX_CHUNKS = 4
-JSON_MAX_ITEMS_PER_CHUNK = 10
+JSON_MAX_ITEMS_PER_CHUNK = 5
 NUMERIC_PROXIMITY_DECAY = 0.75
 NUMERIC_PROXIMITY_VERIFIER_PATH = 'training/semantic_fp_tasks/verifiers/numeric_proximity.mjs'
-CHUNK_COUNTS_T = '{ chunk_id: string; counts: Record<string, number> }'
+CHUNK_COUNTS_T = '{ chunk_id: string; item_labels: string[]; counts: Record<string, number> }'
 
 DATASET_STORE_SERVICE_TEMPLATE = r'''const WINDOW_ID: string = __WINDOW_ID__;
 const TASK_HEADER: string = __TASK_HEADER__;
@@ -763,8 +763,10 @@ def make_oolong_case(
         # Prompt fans out classify_item(r.text) over target records; scale ceiling generously
         # to record count so unfiltered queries (up to 164+ records) never exhaust the call budget.
         episode_budget = max(48, 2 * (len(record['records']) + 8))
+    elif shape == 'oolong_neuralese_fanin':
+        episode_budget = max(64, 3 * (4 + len(chunk_ids) * 5))
     else:
-        episode_budget = max(48, 2 * (4 + len(chunk_ids) * 5))
+        episode_budget = max(56, 2 * (4 + len(chunk_ids) * 5))
     extra_semantics: dict[str, Any] = {
         'episode_model_calls': episode_budget,
     }
@@ -845,9 +847,10 @@ def make_oolong_case(
             readout='json',
             body=(
                 f'{classify_hint}\n\n'
-                'Classify every item in `records_json` into exactly one label from `labels` and return '
-                'the strict JSON object `{ chunk_id, counts }` mapping each label in `labels` to its exact '
-                'integer count in this chunk (include zero counts).'
+                'Classify every item in `records_json` in input order into exactly one label from `labels`, '
+                'and return the strict JSON object `{ chunk_id, item_labels, counts }` where `item_labels` lists '
+                'the chosen label for each item in order and `counts` maps every label in `labels` to its exact '
+                'integer count in `item_labels` (include zero counts).'
             ),
         )
         extra_files = {f'{root_name}/extract_chunk_counts.nl': child_json}
@@ -871,7 +874,7 @@ def make_oolong_case(
             'functions': 2,
             'smoke': {
                 'root': [['eval', {'code': smoke_root_code, 'finish': True}]],
-                'children': {'extract_chunk_counts': {'chunk_id': chunk_ids[0], 'counts': zero_counts}},
+                'children': {'extract_chunk_counts': {'chunk_id': chunk_ids[0], 'item_labels': [], 'counts': zero_counts}},
             },
         }
         framing = 'rlm-chunk-json'
@@ -906,7 +909,7 @@ def make_oolong_case(
             body=(
                 f'{classify_hint}\n\n'
                 'Your sole assignment is the single chunk identified by `chunk_id`. Finish in TWO turns:\n'
-                '1. Turn 1: Run one `eval` call to read your assigned chunk and print every record to stdout '
+                '1. Turn 1: Run one `eval` call with `finish: false` to read your assigned chunk and print every record to stdout '
                 'so all records appear in your context:\n'
                 '   `const recs = await dataset_store.read_chunk(chunk_id); '
                 'console.log(recs.map(r => `[${r.idx}] ${r.date} | ${r.user} | ${r.text}`).join("\\n"));`\n'
@@ -914,7 +917,8 @@ def make_oolong_case(
                 '`return_result` (`status: "success"`) with a concise structured summary string reporting:\n'
                 '   - `chunk_id` and total records inspected,\n'
                 '   - exact count for EVERY label in `labels` in this chunk (plus any user/date-filtered sub-counts asked by `question`),\n'
-                '   - exact per-user or per-date counts and key matching records needed to answer `question`.'
+                '   - for timeline/date questions, exact per-date counts in chronological order plus earliest and latest matching dates,\n'
+                '   - exact per-user counts and key matching records needed to answer `question`.'
             ),
         )
         synth_readout = 'decision' if is_finite_answer else None

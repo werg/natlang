@@ -290,11 +290,15 @@ def _nl_file_with_header(
     *,
     types: dict[str, str] | None = None,
     readout: str | None = None,
+    budget: dict[str, int] | None = None,
 ) -> str:
     base = nl_file(args, returns, body)
     extra_lines: list[str] = []
     if readout:
         extra_lines.append(f'readout: {readout}')
+    if budget:
+        entries = ', '.join(f'{k}: {int(v)}' for k, v in budget.items())
+        extra_lines.append(f'budget: {{ {entries} }}')
     if types:
         extra_lines.append('types:')
         for name, type_expr in types.items():

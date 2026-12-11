@@ -1031,9 +1031,9 @@ def build_fanin_program_files(
 
 
 def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
-    """Build the multi-stage blind-parent `strict_sequential_hop_chain` program for N hops (2, 3, or 4)."""
-    if n_hops not in (2, 3, 4):
-        raise ValueError(f'unsupported hop count: {n_hops}; expected 2, 3, or 4')
+    """Build the multi-stage blind-parent `strict_sequential_hop_chain` program for N hops (2, 3, 4, or 5)."""
+    if n_hops not in (2, 3, 4, 5):
+        raise ValueError(f'unsupported hop count: {n_hops}; expected 2, 3, 4, or 5')
 
     root_name = 'solve_hop_chain'
 
@@ -1070,10 +1070,10 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
             'bucket and emit a concise `Neuralese<string>` bridge digest. Never attempt later hops, and never '
             'return `blocked` when `hop_question` is answerable in `hop_1`.\n\n'
             'Take two turns:\n'
-            '1. First eval: read and print all paragraphs cleanly in one call:\n'
+            '1. First eval (with `finish: false`): read and print all paragraphs cleanly in one call:\n'
             '   `console.log((await hop_1.read_bucket()).map(p => `[${p.id}] ${p.title}\\n${p.text}`).join("\\n\\n"));`\n'
             '2. Second turn: identify the supporting paragraph in `hop_1`, resolve ONLY `hop_question` (`#1`), '
-            'and call `return_result` (`status: "success"`) with a concise `Neuralese<string>` bridge digest '
+            'and call `return_result` (`status: "success"`) with a concise (<= 80 words) `Neuralese<string>` bridge digest '
             'reporting the exact resolved `#1` entity/answer and the key supporting fact from `hop_1`.'
         ),
     )
@@ -1086,16 +1086,16 @@ def build_sequential_hop_program_files(n_hops: int) -> dict[str, str]:
             returns='Neuralese<string>',
             budget={'maxTurns': 4},
             body=(
-                f'Stage {h} of the multi-hop chain: resolve ONLY `hop_question` (substituting `#1/#2/#3` from '
+                f'Stage {h} of the multi-hop chain: resolve ONLY `hop_question` (substituting `#1/#2/#3/#4` from '
                 f'`prev_state`) using ONLY your isolated `hop_{h}` bucket, and emit a concise `Neuralese<string>` '
                 f'bridge digest. Never attempt later hops, and never return `blocked` when `hop_question` is '
                 f'answerable in `hop_{h}`.\n\n'
                 'Take two turns:\n'
-                f'1. First eval: read and print all paragraphs cleanly in one call:\n'
+                f'1. First eval (with `finish: false`): read and print all paragraphs cleanly in one call:\n'
                 f'   `console.log((await hop_{h}.read_bucket()).map(p => `[${{p.id}}] ${{p.title}}\\n${{p.text}}`).join("\\n\\n"));`\n'
                 f'2. Second turn: resolve ONLY stage {h} (`#{h}`) using the prior bridge entity from `prev_state` '
                 f'and your `hop_{h}` bucket, then call `return_result` (`status: "success"`) with a concise '
-                f'`Neuralese<string>` digest carrying the prior bridge chain plus the exact resolved `#{h}` '
+                f'(<= 80 words) `Neuralese<string>` digest carrying the prior bridge chain plus the exact resolved `#{h}` '
                 f'entity/answer and supporting fact.'
             ),
         )
@@ -1254,7 +1254,7 @@ def make_fanin_case(
         difficulty=difficulty,
         extra_semantics={
             'service_scopes': {'doc_chunk': [f'{root_name}/inspect_chunk.nl']},
-            'episode_model_calls': max(32, 3 * (len(chunks) + 3)),
+            'episode_model_calls': max(64, 5 * (len(chunks) + 4)),
         },
         split=eff_split,
         framing='neuralese-digest-fanin',
@@ -1290,7 +1290,7 @@ def make_sequential_hop_case(
     if record['dataset'] != 'musique':
         raise ValueError(f'strict_sequential_hop_chain requires musique records, got {record["dataset"]!r}')
     n_hops = int(record['hops'])
-    if n_hops not in (2, 3, 4):
+    if n_hops not in (2, 3, 4, 5):
         raise ValueError(f'unsupported MuSiQue hop count {n_hops} for {record["id"]}')
 
     root_name = 'solve_hop_chain'
@@ -1387,7 +1387,7 @@ def make_sequential_hop_case(
         difficulty=f'{n_hops}hop-chain',
         extra_semantics={
             'service_scopes': service_scopes,
-            'episode_model_calls': max(32, 4 * (n_hops + 3)),
+            'episode_model_calls': max(56, 6 * (n_hops + 4)),
         },
         split=eff_split,
         framing='neuralese-digest-sequential-chain',

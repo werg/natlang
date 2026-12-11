@@ -685,24 +685,30 @@ def build_triage_fanin_program_files(
     if strict:
         inspect_body = (
             'Take two turns:\n'
-            '1. First eval: read and print this isolated Python module via `console.log(await codebase.read_module({ module_id }));`.\n'
+            '1. First eval (with `finish: false`): read this isolated Python module and print a compact view '
+            'around `target_symbol` (all matching lines plus top-level definitions and imports) via:\n'
+            '   `const mod = await codebase.read_module({ module_id }); '
+            'const lines = mod.content.split("\\n"); '
+            'const hits = lines.map((l, i) => `${i + 1}: ${l}`).filter(l => l.includes(target_symbol) || /^\\s*(def |async def |class |import |from |__all__|global |raise |except )/.test(l.split(": ", 2)[1] || "")); '
+            'console.log(JSON.stringify({ path: mod.path, total_lines: lines.length, excerpt: hits.slice(0, 120) }));`\n'
             '2. Second turn: encode into your private `Neuralese<ModuleTriageNote>` whether this module:\n'
             '- defines `target_symbol` at top level (and if so, its `__all__`/public API visibility, whether its '
             'body mutates attributes or `global` state, and whether its body raises or handles exceptions),\n'
             '- or references `target_symbol` via call, class inheritance, or package import.\n'
-            'Call `return_result` with ONLY the strict opaque handle `{ module_id }`.'
+            'Call `return_result` (`status: "success"`) with ONLY the strict opaque handle `{ module_id }`.'
         )
     else:
         inspect_body = (
             'Inspect one isolated Python module via `await codebase.read_module({ module_id })` for `target_symbol` '
-            'and return its structured AST triage summary `{ module_id, path, defines_symbol, is_public_api, '
-            'mutates_state, uses_exceptions, references_symbol }`.'
+            'in one `eval` call and return its structured AST triage summary `{ module_id, path, defines_symbol, '
+            'is_public_api, mutates_state, uses_exceptions, references_symbol }`.'
         )
 
     inspect_nl = rrt._nl_file_with_header(
         args={'module_id': 'string', 'target_symbol': 'string'},
         returns='Neuralese<ModuleTriageNote>',
         types={'ModuleTriageNote': note_t},
+        budget={'maxTurns': 4},
         body=inspect_body,
     )
 
@@ -1131,7 +1137,10 @@ def build_impact_triage_case(
             types=root_types,
             body=(
                 'Triage the codebase impact of modifying `target_symbol` across the Python files served by `repo` '
-                '(`repo.files()`, `repo.read(path)`, `repo.search(pattern)`).\n\n'
+                '(`repo.files()`, `repo.search(pattern)`, `repo.definitions(path)`, `repo.readLines(path, start, end)`, `repo.read(path)`).\n\n'
+                'Work concisely in 1–2 `eval` calls: start with `repo.search(target_symbol)` to find candidate files, '
+                'inspect only the defining symbol with `repo.definitions(path)` / `repo.readLines(path, start, end)`, '
+                'and verify cross-file callers/importers before returning.\n\n'
                 + TRIAGE_RULES_TEXT
                 + '\n\nReturn `{ repo_id, symbol_module, risk_tier, requires_migration, affected_modules }` where '
                 '`symbol_module` and each entry in `affected_modules` are exact repo-relative file paths from `repo.files()`.'
@@ -1179,7 +1188,7 @@ def build_impact_triage_case(
             revision=repo_spec['revision'],
             difficulty=f'files-{len(selected_paths)}',
             extra_semantics={
-                'episode_model_calls': max(48, 2 * (4 + len(selected_paths) * 4)),
+                'episode_model_calls': max(64, 3 * (4 + len(selected_paths) * 4)),
             },
             split=eff_split,
             framing='plain',
@@ -1318,7 +1327,7 @@ def build_impact_triage_case(
         },
     }
 
-    episode_budget = max(48, 2 * (7 + len(module_ids) * 5))
+    episode_budget = max(64, 3 * (7 + len(module_ids) * 5))
     item_id = f'{repo_spec["name"]}:triage-fanin:{def_path}:{sym}'
     case = make_case(
         source=SOURCE,
