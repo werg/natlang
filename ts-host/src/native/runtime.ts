@@ -13,7 +13,7 @@ import { arrayToStringNeuralese, concatNeuralese, instantiate, invokeWithReceive
 import { EvalFailure, type EvalEnvironment, type HostEvent } from './evaluator.js';
 import { PageStore } from './pages.js';
 import { NativeEffectOwner, isRecording, recordingServices, type EffectEvent } from './effects.js';
-import { DEFAULT_DIALECT, TypeEnv, TypeSyntaxError, containsRefinement, formatType, formatTypeScript, parseType, parseTypeCached, typeAliasNames, type Type } from './types.js';
+import { DEFAULT_DIALECT, TypeEnv, TypeSyntaxError, containsRefinement, formatType, parseType, parseTypeCached, typeAliasNames, type Type } from './types.js';
 import { evalTypeDeclarations, inlineDeclaredTypes } from './eval-types.js';
 import { MISSING, Reject, coerce, hostCopy, mapCopiedParts, withSourceIdentity, dump, isLive, isPending, liveLabel, problems, unboundParts, createLiveIdentity, scopedLiveIdentity,
   isPlainRecord, type LambdaNode, type Value } from './values.js';
@@ -1901,9 +1901,12 @@ export class NativeSession {
     const known = types.get(source);
     if (known !== undefined) return known;
     const transferred = transferCallableType(record, source, this.env);
-    // TypeScript text, as the eval checker reads it: a callback slot written `(t: Ticket) => Promise<boolean>` keeps its
-    // promise, so an `nl` function (which returns one) is accepted there instead of refused as a synchronous slot.
-    const text = transferred ? formatTypeScript(transferred) : source;
+    // The eval checker reads TypeScript. When the transfer changed nothing, the helper's own text is exact: a natlang
+    // type drops a function type's Promise, so `(t: Ticket) => Promise<boolean>` would read as a synchronous callback
+    // slot (refusing an nl function) and a synchronous `(id: string) => Row` would gain one if every result were
+    // promised. Only a type whose private aliases were inlined is written from the natlang type.
+    const text = !transferred ? source : formatType(transferred) === formatType(parseTypeCached(source)) ? source
+      : formatType(transferred);
     types.set(source, text);
     return text;
   }
