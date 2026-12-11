@@ -540,9 +540,9 @@ def export_from_tinker(
     cmd = [
         python_bin,
         str(script),
-        'export',
         '--key-file',
         str(key_file),
+        'export',
         '--state-path',
         state_path,
         '--export-name',

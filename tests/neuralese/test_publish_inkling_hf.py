@@ -226,3 +226,23 @@ def test_eval_inkling_held_summary_compatible_with_publisher():
     assert callable(load_tinker_renderer_and_tokenizer)
     assert TinkerSamplingProxy is not None
 
+
+def test_export_from_tinker_places_key_file_before_subcommand(monkeypatch, tmp_path: Path):
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, check=False):
+        captured.append(list(cmd))
+        return None
+
+    monkeypatch.setattr(pub.subprocess, 'run', fake_run)
+    pub.export_from_tinker(
+        state_path='tinker://test/weights/rl-state-000340',
+        key_file=Path('/tmp/fake-key'),
+        out_dir=tmp_path / 'out',
+        export_name='champion-step-000340',
+    )
+    assert len(captured) == 1
+    cmd = captured[0]
+    assert cmd.index('--key-file') < cmd.index('export')
+    assert '--state-path' in cmd[cmd.index('export') + 1 :]
+
