@@ -371,7 +371,8 @@ export async function diagnoseAndFixCi(
   const undecidedPartition = undecided.length > 0
     ? await semanticPartition<FailureTrace, FailureKind>(
         undecided,
-        trace => classifyFailure(trace),
+        // The Natlang function itself, not a wrapper: with a confidence floor, semanticPartition scores it with decide().
+        classifyFailure,
         { floor: partitionFloor, concurrency: options.concurrency ?? 6 },
       )
     : { groups: {} as Record<FailureKind, FailureTrace[]>, uncertain: [] };
