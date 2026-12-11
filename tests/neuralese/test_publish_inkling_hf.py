@@ -177,3 +177,29 @@ def test_stage_and_card_update_end_to_end(tmp_path: Path):
     assert rc == 0
     assert not stage3.exists()
     assert json.loads(ledger.read_text(encoding='utf-8'))['current_champion']['step'] == 300
+
+
+def test_eval_inkling_held_summary_compatible_with_publisher():
+    from scripts.neuralese_data.eval_inkling_held import summarize_scored_rollouts
+
+    rows = [
+        {'family': 'fam_a', 'reward': {'outcome': 'task_success', 'graded_reward': 1.0, 'efficiency': {'model_calls': 4, 'completion_tokens': 300}}},
+        {'family': 'fam_a', 'reward': {'outcome': 'semantic_mismatch', 'graded_reward': 0.25, 'efficiency': {'model_calls': 6, 'completion_tokens': 500}}},
+        {'family': 'fam_b', 'reward': {'outcome': 'task_success', 'graded_reward': 1.0, 'efficiency': {'model_calls': 2, 'completion_tokens': 200}}},
+    ]
+    summary = summarize_scored_rollouts(
+        rows,
+        expected_episodes=4,
+        suite='held-v3-stratified-24x2',
+        suite_description='Test suite',
+        model_label='step-300',
+        sampler_path='tinker://test/rl-step-000300',
+        elapsed_s=12.3,
+    )
+    assert summary['episodes'] == 4
+    assert summary['passed'] == 2
+    assert summary['pass_rate'] == 0.5
+    assert summary['provider_failures'] == 1
+    ok, _ = pub.should_promote_candidate(None, {**summary, 'provider_failures': 0})
+    assert ok
+

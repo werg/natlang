@@ -135,7 +135,10 @@ def summarize_unseen_manifest(manifest_path: Path, *, label: str, description: s
             tok_sum += float(ep.get('completion_tokens') or 0.0)
     top_families = [
         {'family': fam, 'passed': p, 'total': t, 'pass_rate': round(p / max(t, 1), 4)}
-        for fam, (p, t) in sorted(families.items(), key=lambda kv: (-kv[1][1], kv[0]))[:10]
+        for fam, (p, t) in sorted(
+            families.items(),
+            key=lambda kv: (-(kv[1][0] / max(kv[1][1], 1)), -kv[1][1], kv[0]),
+        )[:15]
     ]
     return {
         'label': label,
