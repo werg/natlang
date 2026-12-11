@@ -203,3 +203,11 @@ def test_eval_inkling_held_summary_compatible_with_publisher():
     ok, _ = pub.should_promote_candidate(None, {**summary, 'provider_failures': 0})
     assert ok
 
+    # Verify runtime imports referenced inside run_held_eval exist.
+    from scripts.neuralese_data.tinker_natlang import load_tinker_api_key, load_tinker_renderer_and_tokenizer
+    from scripts.neuralese_data.tinker_rl_loop import TinkerSamplingProxy
+
+    assert callable(load_tinker_api_key)
+    assert callable(load_tinker_renderer_and_tokenizer)
+    assert TinkerSamplingProxy is not None
+

@@ -106,8 +106,8 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     from natlang_neuralese.rl import task_rollouts
     from scripts.neuralese_data.tinker_natlang import (
         TINKER_FREE_MODEL,
+        load_tinker_api_key,
         load_tinker_renderer_and_tokenizer,
-        read_api_key,
     )
     from scripts.neuralese_data.tinker_rl_loop import TinkerSamplingProxy
 
@@ -123,7 +123,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     cases_path = out_dir / 'cases.jsonl'
     cases_path.write_text('\n'.join(raw_tasks) + '\n', encoding='utf-8')
 
-    api_key = read_api_key(args.key_file)
+    api_key = load_tinker_api_key(args.key_file)
     service_client = tinker.ServiceClient(api_key=api_key)
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(service_client, args.base_model)
     if args.sampler_path:
