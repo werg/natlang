@@ -552,21 +552,21 @@ def build_2stage_chain_program_files(
     if strict:
         stage1_body = (
             'Take two turns:\n'
-            '1. First eval: read and print Module A via `console.log(await mod_a_repo.read());`.\n'
+            '1. First eval (with `finish: false`): read and print Module A via `console.log(await mod_a_repo.read());`.\n'
             '2. Second turn: locate the `target_ordinal`-th (1-based, in source order) top-level `def`, `async def`, or `class` '
             'definition in Module A, encode its exact symbol name, whether it is a `"function"` or `"class"`, '
             'and its key exposed methods/attributes into your private `Neuralese<DefinitionState>`, and call `return_result` '
-            'with ONLY the strict opaque handle `{ module_id: "mod-a", inspected: true }` (no symbol names, line numbers, or code in visible fields).'
+            '(`status: "success"`) with ONLY the strict opaque handle `{ module_id: "mod-a", inspected: true }` (no symbol names, line numbers, or code in visible fields).'
         )
         stage2_body = (
             'Using the private `Neuralese<DefinitionState>` already carried in your prompt context from Stage 1, '
             'take two turns:\n'
-            '1. First eval: read and print every downstream module in one call:\n'
+            '1. First eval (with `finish: false`): read and print every downstream module in one call:\n'
             '   `for (const id of downstream_module_ids) { console.log("=== " + id + " ===\\n" + await downstream_repo.read(id)); }`\n'
             '2. Second turn: a downstream module matches the Stage-1 target symbol `S` iff its Python code calls `S` '
             '(`S(...)` or `obj.S(...)`), subclasses `S` (`class ... (..., S, ...)`), or imports `S` from this '
             'package (`from ... import S`). Encode the Stage-1 `target_kind` (`"function"` or `"class"`) and the exact set of matching '
-            'downstream `mod_id`s into your private `Neuralese<ImpactState>`, and call `return_result` with ONLY '
+            'downstream `mod_id`s into your private `Neuralese<ImpactState>`, and call `return_result` (`status: "success"`) with ONLY '
             '`{ checked_modules: [...downstream_module_ids].sort() }` (no matched module names in visible fields).'
         )
     else:
@@ -585,6 +585,7 @@ def build_2stage_chain_program_files(
         args={'target_ordinal': 'number'},
         returns='Neuralese<DefinitionState>',
         types={'TargetKind': TARGET_KIND_T, 'DefinitionState': def_state_t},
+        budget={'maxTurns': 4},
         body=stage1_body,
     )
 
@@ -599,6 +600,7 @@ def build_2stage_chain_program_files(
             'DefinitionState': def_state_t,
             'ImpactState': impact_state_t,
         },
+        budget={'maxTurns': 4},
         body=stage2_body,
     )
 
@@ -828,8 +830,8 @@ def build_2stage_chain_case(
     rng.shuffle(matching_pool)
     rng.shuffle(non_matching_pool)
 
-    # Pick 3..5 downstream modules (target 4 when available): 1..3 true matches + >=1 distractor.
-    n_downstream = min(5, max(3, min(4, len(matching_pool) + len(non_matching_pool))))
+    # Pick 3..6 downstream modules (target 5 when available): 1..3 true matches + >=1 distractor.
+    n_downstream = min(6, max(3, min(5, len(matching_pool) + len(non_matching_pool))))
     max_matches = min(len(matching_pool), max(1, n_downstream - 1), 3)
     chosen_matches = matching_pool[:max_matches]
     need_distractors = n_downstream - len(chosen_matches)
