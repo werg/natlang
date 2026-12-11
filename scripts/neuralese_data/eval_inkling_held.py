@@ -61,18 +61,35 @@ def summarize_scored_rollouts(
         if outcome == 'task_success':
             passed += 1
             fc[0] += 1
-        if outcome in ('provider_failure', 'infra_lost', 'timeout', 'unresolved'):
+        if outcome in ('provider_failure', 'infra_lost'):
             provider_failures += 1
-        graded = reward_info.get('graded_reward')
+        graded = reward_info.get('graded')
+        if graded is None:
+            graded = reward_info.get('graded_reward')
+        if graded is None:
+            graded = reward_info.get('quality')
         if graded is None:
             graded = reward_info.get('reward')
         if graded is None:
             graded = 1.0 if outcome == 'task_success' else 0.0
         graded_sum += float(graded or 0.0)
-        eff = reward_info.get('efficiency') if isinstance(reward_info.get('efficiency'), dict) else {}
-        turns = eff.get('model_calls') or row.get('turns') or 0
-        toks = eff.get('completion_tokens') or row.get('completion_tokens') or 0
-        turns_sum += float(turns or 0.0)
+        eff = (
+            reward_info.get('execution_efficiency')
+            if isinstance(reward_info.get('execution_efficiency'), dict)
+            else reward_info.get('efficiency')
+            if isinstance(reward_info.get('efficiency'), dict)
+            else {}
+        )
+        raw_turns = eff.get('model_calls')
+        if raw_turns is None:
+            raw_turns = row.get('turns')
+        turns = len(raw_turns) if isinstance(raw_turns, list) else float(raw_turns or 0.0)
+        toks = eff.get('generated_tokens')
+        if toks is None:
+            toks = eff.get('completion_tokens')
+        if toks is None:
+            toks = row.get('completion_tokens') or 0
+        turns_sum += float(turns)
         tok_sum += float(toks or 0.0)
 
     denom = max(expected_episodes, len(rollouts), 1)
@@ -101,8 +118,27 @@ def summarize_scored_rollouts(
 
 
 def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
-    import tinker
     from natlang_neuralese.common.jsonio import read_jsonl
+
+    out_dir = Path(args.out_dir)
+    if args.score_only:
+        scored = list(read_jsonl(out_dir / 'rollouts.jsonl'))
+        expected = len(list(read_jsonl(out_dir / 'queue.jsonl'))) if (out_dir / 'queue.jsonl').is_file() else len(scored)
+        summary = summarize_scored_rollouts(
+            scored,
+            expected_episodes=expected,
+            suite=args.suite,
+            suite_description=args.suite_description,
+            model_label=args.model_label or args.sampler_path or args.base_model,
+            sampler_path=args.sampler_path,
+            elapsed_s=0.0,
+        )
+        summary_path = out_dir / 'eval_summary.json'
+        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        print(json.dumps({'event': 'held_eval_done', 'summary_path': str(summary_path), **summary}, indent=2), flush=True)
+        return summary
+
+    import tinker
     from natlang_neuralese.rl import task_rollouts
     from scripts.neuralese_data.tinker_natlang import (
         TINKER_FREE_MODEL,
@@ -111,7 +147,6 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     )
     from scripts.neuralese_data.tinker_rl_loop import TinkerSamplingProxy
 
-    out_dir = Path(args.out_dir)
     if out_dir.exists() and args.clean:
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--seed-base', type=int, default=1000)
     p.add_argument('--sample-timeout-s', type=float, default=120.0)
     p.add_argument('--clean', action='store_true')
+    p.add_argument('--score-only', action='store_true', help='Summarize an existing rollouts.jsonl without re-running')
     return p
 
 

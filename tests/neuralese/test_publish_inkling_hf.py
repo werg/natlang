@@ -183,9 +183,22 @@ def test_eval_inkling_held_summary_compatible_with_publisher():
     from scripts.neuralese_data.eval_inkling_held import summarize_scored_rollouts
 
     rows = [
-        {'family': 'fam_a', 'reward': {'outcome': 'task_success', 'graded_reward': 1.0, 'efficiency': {'model_calls': 4, 'completion_tokens': 300}}},
-        {'family': 'fam_a', 'reward': {'outcome': 'semantic_mismatch', 'graded_reward': 0.25, 'efficiency': {'model_calls': 6, 'completion_tokens': 500}}},
-        {'family': 'fam_b', 'reward': {'outcome': 'task_success', 'graded_reward': 1.0, 'efficiency': {'model_calls': 2, 'completion_tokens': 200}}},
+        {
+            'family': 'fam_a',
+            'outcome': 'task_success',
+            'turns': [{}, {}, {}, {}],
+            'reward': {'graded': 1.0, 'execution_efficiency': {'model_calls': 4, 'generated_tokens': 300}},
+        },
+        {
+            'family': 'fam_a',
+            'outcome': 'semantic_mismatch',
+            'turns': [{}, {}, {}, {}, {}, {}],
+            'reward': {'graded': 0.25, 'execution_efficiency': {'generated_tokens': 500}},
+        },
+        {
+            'family': 'fam_b',
+            'reward': {'outcome': 'task_success', 'graded_reward': 1.0, 'efficiency': {'model_calls': 2, 'completion_tokens': 200}},
+        },
     ]
     summary = summarize_scored_rollouts(
         rows,
@@ -199,6 +212,8 @@ def test_eval_inkling_held_summary_compatible_with_publisher():
     assert summary['episodes'] == 4
     assert summary['passed'] == 2
     assert summary['pass_rate'] == 0.5
+    assert summary['mean_turns'] == 4.0
+    assert summary['mean_completion_tokens'] == 333.3
     assert summary['provider_failures'] == 1
     ok, _ = pub.should_promote_candidate(None, {**summary, 'provider_failures': 0})
     assert ok
