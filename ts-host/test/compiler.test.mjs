@@ -185,7 +185,8 @@ test('record captures evaluate once after substitutions and snapshot the current
   const printed = ts.createPrinter().printFile(transformed.transformed[0]);
   transformed.dispose();
   const javascript = ts.transpileModule(printed, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const nl = { __inline: (_plan, _values, accessors) => {
+  // Unconstrained lowering wraps authored functions in nl.own (runtime/context.ts own), which runs them as they are here.
+  const nl = { own: fn => fn(), __inline: (_plan, _values, accessors) => {
     const captured = accessors.rubric[0]();
     return async () => captured;
   } };

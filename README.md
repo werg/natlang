@@ -57,11 +57,12 @@ import { nl } from '@natlang/node';
 import { escalate, semanticRepair } from '@natlang/node/std';
 import classify from './classify.nl';
 import isUrgent from './is_urgent.nl';
+// ...
 
 export async function triage(tickets: Untrusted<string>[], rubric: string): Promise<Report> {
-  // Only tickets the local model is unsure of go to the stronger model.
+  // Only the tickets the local model is unsure of go to the stronger model.
   const classifyTicket = escalate(classify, { to: 'teacher', floor: 0.8 });
-  const labels = (await Promise.all(tickets.map(ticket => classifyTicket(ticket, rubric)))).map(r => r.value);
+  const labels = (await Promise.all(tickets.map(ticket => classifyTicket(ticket, rubric)))).map(result => result.value);
   const real = tickets.filter((_, i) => labels[i] !== 'spam');
   const flags = await Promise.all(real.map(ticket => isUrgent(ticket)));
   const urgent = real.filter((_, i) => flags[i]);

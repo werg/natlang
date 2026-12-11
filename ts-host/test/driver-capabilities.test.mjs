@@ -6,7 +6,10 @@ import { promptLogprobDecider } from '../dist/model/chat-completion.js';
 
 const turn = Object.assign(async () => ({ calls: [], prompt_tokens: 10, completion_tokens: 2 }), {
   contextWindow: () => Promise.resolve(4096), guidance: true,
-  decide: Object.assign(async request => ({ log_probs: request.options.map(() => -1), prompt_tokens: 7 }), { scoreMany: async () => [] }) });
+  // A scorer reports its physical work; a decision that samples nothing reports zero completion tokens (an unreported
+  // count leaves output usage unknown: protocol/decision-usage.ts).
+  decide: Object.assign(async request => ({ log_probs: request.options.map(() => -1), prompt_tokens: 7,
+    work: { requests: 1, completion_tokens: 0 } }), { scoreMany: async () => [] }) });
 const request = { messages: [], options: ['"a"', '"b"'] };
 const limits = overrides => ({ maxRollouts: 4, maxProposals: 3, maxModelCalls: 8, ...overrides });
 
@@ -45,6 +48,7 @@ test('the usage gateway meters decision readouts like turns and keeps the driver
   assert.equal(gateway.ledger.usage.inputTokens, 17);
   assert.equal(gateway.ledger.usage.outputTokens, 2, 'a decision generates nothing');
   assert.equal(gateway.ledger.roles.executor.modelCalls, 2);
+  assert.equal(gateway.ledger.usage.scoringRequests, 1);
   // A scorer that reports no prompt size leaves the input unknown, as a turn without usage does.
   const silent = gateway.driver(Object.assign(async () => ({ calls: [] }), { decide: async () => ({ log_probs: [0, 0] }) }), 'judge');
   await silent.decide(request);
