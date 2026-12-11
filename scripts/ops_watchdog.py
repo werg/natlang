@@ -562,9 +562,9 @@ def d_state_processes(proc_root=Path('/proc'), limit=10):
             comm = stat[stat.find('(') + 1:rparen]
             wchan = (pdir / 'wchan').read_text().strip() if (pdir / 'wchan').exists() else ''
             cg = (pdir / 'cgroup').read_text().strip() if (pdir / 'cgroup').exists() else ''
-            unit_m = re.search(r'/([^/\s]+\.service)\b', cg)
+            units = re.findall(r'/([^/\s]+\.service)\b', cg)
             found.append({'pid': int(name), 'comm': comm, 'wchan': wchan,
-                          'unit': unit_m.group(1) if unit_m else None})
+                          'unit': units[-1] if units else None})
         except OSError:
             continue
     found.sort(key=lambda r: (r['unit'] is None, r['pid']))

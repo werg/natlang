@@ -321,3 +321,13 @@ def test_host_check_quiet_when_healthy_and_cli_prints_snapshot(env, monkeypatch,
     wd.main(['--alerts', str(tmp / 'alerts.jsonl'), 'host', '--config', str(tmp / 'absent.json')])
     printed = capsys.readouterr().out
     assert 'PSI io' in printed and 'Gateway   : 192.168.0.1' in printed and 'no user units thrashing MemoryMax' in printed
+
+
+def test_d_state_processes_reports_leaf_service_not_user_manager(tmp_path):
+    p = tmp_path / '12345'
+    p.mkdir()
+    (p / 'stat').write_text('12345 (python3) D 1 2 3\n')
+    (p / 'wchan').write_text('wait_on_buffer\n')
+    (p / 'cgroup').write_text('0::/user.slice/user-1000.slice/user@1000.service/app.slice/natlang-drive-tier-run.service\n')
+    found = wd.d_state_processes(proc_root=tmp_path)
+    assert found == [{'pid': 12345, 'comm': 'python3', 'wchan': 'wait_on_buffer', 'unit': 'natlang-drive-tier-run.service'}]

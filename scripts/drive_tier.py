@@ -464,10 +464,34 @@ def registered(path: Path) -> bool:
         return True
 
 
+def _io_stall_pct(proc_io: Path = Path('/proc/pressure/io')) -> float:
+    """Host disk I/O full-stall avg10 percentage from Linux PSI, or 0.0 when unavailable."""
+    try:
+        for line in proc_io.read_text().splitlines():
+            if line.startswith('full '):
+                for tok in line.split()[1:]:
+                    if tok.startswith('avg10='):
+                        return float(tok.split('=', 1)[1])
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def _yield_on_io_stall(until=None, *, threshold: float = 25.0, pause_s: float = 5.0) -> bool:
+    """Pause HDD directory walks while the host is under heavy disk I/O stall (mq-deadline ignores ionice idle).
+    Returns False if UNTIL elapsed while waiting."""
+    while _io_stall_pct() >= threshold:
+        if until is not None and time.time() > until:
+            return False
+        time.sleep(pause_s)
+    return True
+
+
 def candidates(roots, *, min_mb, min_age_days, exclude, links, held, until=None):
     """Archivable files under ROOTS. UNTIL (a time) ends the walk: on a busy HDD a walk between two files outlasted
     the unit's hard timeout (2026-11-26 07:15)."""
     now = time.time()
+    dirs_seen = 0
     for name in roots:
         top = HDD / name
         if not top.is_dir() or top.is_symlink() or any(fnmatch.fnmatch(name, n) for n in NEVER):
@@ -478,6 +502,9 @@ def candidates(roots, *, min_mb, min_age_days, exclude, links, held, until=None)
         keep = KEEP_SUBPATHS.get(name, ())
         for directory, children, files in os.walk(top):
             if until is not None and time.time() > until:
+                return
+            dirs_seen += 1
+            if dirs_seen % 64 == 0 and not _yield_on_io_stall(until):
                 return
             children[:] = sorted(c for c in children if not os.path.islink(os.path.join(directory, c))
                                  and not (directory == str(top) and c in keep))

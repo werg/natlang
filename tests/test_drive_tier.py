@@ -275,3 +275,18 @@ def test_symlink_targets_resolves_lexically_and_stops_at_the_deadline(tmp_path, 
     assert m.symlink_targets(roots=(root,)) == sorted([str(hdd / 'gone' / 'x'), str(hdd / 'rel' / 'y')])
     with pytest.raises(m.ScanDeadline):
         m.symlink_targets(roots=(root,), until=0)
+
+
+def test_yield_on_io_stall_pauses_and_respects_deadline(tmp_path, monkeypatch):
+    m = load()
+    psi = tmp_path / 'io'
+    psi.write_text('some avg10=80.00 avg60=60.00 avg300=40.00 total=1\nfull avg10=42.50 avg60=30.00 avg300=20.00 total=1\n')
+    assert m._io_stall_pct(psi) == pytest.approx(42.5)
+    sleeps = []
+    readings = iter([40.0, 30.0, 5.0])
+    monkeypatch.setattr(m, '_io_stall_pct', lambda: next(readings))
+    monkeypatch.setattr(m.time, 'sleep', lambda s: sleeps.append(s))
+    assert m._yield_on_io_stall(until=time.time() + 60, threshold=25.0, pause_s=2.0) is True
+    assert sleeps == [2.0, 2.0]
+    monkeypatch.setattr(m, '_io_stall_pct', lambda: 50.0)
+    assert m._yield_on_io_stall(until=0, threshold=25.0, pause_s=2.0) is False
