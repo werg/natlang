@@ -1201,8 +1201,10 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
         lambda comp_tokens, parser, tokenizer: {'role': 'assistant', 'content': '"yes"'},
     )
 
-    # 1. Default mode (score_decisions=False): decline scoring probes cleanly, record generated decision metadata
-    proxy = trl.TinkerSamplingProxy(_FakeClient(), renderer=None, tokenizer=_FakeTok(), model_label='test-inkling')
+    # 1. Opt-out mode (score_decisions=False): decline scoring probes cleanly, record generated decision metadata
+    proxy = trl.TinkerSamplingProxy(
+        _FakeClient(), renderer=None, tokenizer=_FakeTok(), model_label='test-inkling', score_decisions=False,
+    )
     port = proxy.start()
     try:
         proxy.configure_episode('ep_dec')
@@ -1268,12 +1270,15 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
     finally:
         proxy.stop()
 
-    # 2. Opt-in score_decisions=True: /v1/natlang/score scores via compute_logprobs & records scored decision turn
+    # 2. Default mode (score_decisions=True): /v1/natlang/score scores via compute_logprobs & records scored decision turn
     fake_tinker = SimpleNamespace(ModelInput=SimpleNamespace(from_ints=lambda ids: SimpleNamespace(chunks=[SimpleNamespace(tokens=list(ids))])))
     monkeypatch.setitem(sys.modules, 'tinker', fake_tinker)
     proxy_score = trl.TinkerSamplingProxy(
-        _FakeClient(), renderer=None, tokenizer=_FakeTok(), model_label='test-inkling', score_decisions=True,
+        _FakeClient(), renderer=None, tokenizer=_FakeTok(), model_label='test-inkling',
     )
+    assert proxy_score.score_decisions is True
+    assert trl.parse_args(['--work', '/tmp/tinker-test-parse']).no_score_decisions is False
+    assert trl.parse_args(['--work', '/tmp/tinker-test-parse', '--no-score-decisions']).no_score_decisions is True
     port2 = proxy_score.start()
     try:
         proxy_score.configure_episode('ep_scored')

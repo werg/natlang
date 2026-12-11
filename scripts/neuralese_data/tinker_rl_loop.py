@@ -548,7 +548,7 @@ class TinkerSamplingProxy:
         native_state_timeout_s: float = 300.0,
         sample_timeout_s: float = 90.0,
         intercept_scoring_probes: bool = True,
-        score_decisions: bool = False,
+        score_decisions: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self._sampling_client = sampling_client
@@ -754,10 +754,18 @@ class TinkerSamplingProxy:
             completed_requests = 0
             attempted_requests = 0
             try:
+                pending: list[tuple[list[int], list[int], Any]] = []
+                dispatch_exc: Exception | None = None
                 for opt_ids in option_ids:
                     full_ids = list(prompt_ids) + opt_ids
                     attempted_requests += 1
-                    fut = compute_fn(tinker.ModelInput.from_ints(full_ids), prompt_logprobs_last_n=len(opt_ids))
+                    try:
+                        fut = compute_fn(tinker.ModelInput.from_ints(full_ids), prompt_logprobs_last_n=len(opt_ids))
+                    except Exception as exc:
+                        dispatch_exc = exc
+                        break
+                    pending.append((full_ids, opt_ids, fut))
+                for full_ids, opt_ids, fut in pending:
                     fut_getter = getattr(fut, 'future', None)
                     wait_target = fut_getter() if callable(fut_getter) else fut
                     lps = wait_target.result() if hasattr(wait_target, 'result') else wait_target
@@ -768,6 +776,8 @@ class TinkerSamplingProxy:
                         raise ValueError('non-finite or incomplete logprobs from compute_logprobs')
                     log_probs.append(float(sum(opt_lps)))
                     tok_counts.append(len(opt_ids))
+                if dispatch_exc is not None:
+                    raise dispatch_exc
                 max_lp = max(log_probs)
                 exps = [math.exp(lp - max_lp) for lp in log_probs]
                 z = sum(exps) or 1.0
@@ -2390,6 +2400,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Per-turn Tinker sample() timeout in seconds; returns HTTP 504 cleanly without deprecated cancel/resubmit thrash (0 disables)')
     p.add_argument('--no-retry-empty-step', action='store_true', default=False,
                    help='Opt-out of refreshing SamplingClient and retrying once if a step captures zero model turns')
+    p.add_argument('--no-score-decisions', action='store_true', default=False,
+                   help='Opt-out of Tinker compute_logprobs continuation scoring on /v1/natlang/score (enabled by default)')
 
     args = p.parse_args(argv)
     if args.no_concise_pass_bonus:
@@ -2569,6 +2581,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             worker_fallback_to_inkling=bool(args.worker_fallback_to_inkling),
             native_state_endpoint=effective_native_state_endpoint,
             sample_timeout_s=float(args.sample_timeout_s),
+            score_decisions=not bool(args.no_score_decisions),
         )
         proxy.start()
         recorder = TrajectoryRecorder(
