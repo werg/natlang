@@ -3,9 +3,14 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createNatlangRuntime, loadNatlang } from '../dist/index.js';
 import { scriptedModel } from './support/natlang.mjs';
+import { isCompactArguments } from '../dist/runtime/conversation.js';
 
 const path = fileURLToPath(new URL('../../skills/natlang-authoring/assets/review/review.nl', import.meta.url));
 const decisions = { one: 'supported', two: 'contradicted', three: 'uncertain' };
+// Where a decision request carries its argument values: the scope tool results of the legacy opening, or the argument
+// listing of the compact decision opening (runtime/conversation.ts).
+const argumentWire = request => request.messages.filter(message => message.role === 'tool' || isCompactArguments(message))
+  .map(message => typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).join('\n');
 
 for (const observations of [[], ['one', 'two', 'three']]) {
   test(`distributed authoring example: ${observations.length} inputs, scripted semantics`, async () => {
@@ -17,8 +22,7 @@ for (const observations of [[], ['one', 'two', 'three']]) {
     const review = loadNatlang(path);
     const driver = request => {
       if (request.tools.length) return model.driver(request);
-      const wire = request.messages.filter(message => message.role === 'tool').map(message =>
-        typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).join('\n');
+      const wire = argumentWire(request);
       const observation = Object.keys(decisions).find(value => new RegExp('\\b' + value + '\\b').test(wire));
       assert.ok(observation, `the decision opening must carry its actual observation: ${wire}`);
       return { text: JSON.stringify(decisions[observation]), calls: [] };
@@ -26,7 +30,7 @@ for (const observations of [[], ['one', 'two', 'three']]) {
     driver.decide = async request => {
       const all = request.messages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
       if (/Property: the value is/.test(all)) return { log_probs: [Math.log(0.95), Math.log(0.05)] };
-      const wire = request.messages.filter(m => m.role === 'tool').map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+      const wire = argumentWire(request);
       const observation = Object.keys(decisions).find(value => new RegExp('\\b' + value + '\\b').test(wire));
       const expected = decisions[observation];
       return { log_probs: request.options.map(option => Math.log(JSON.parse(option) === expected ? 0.9 : 0.05)) };

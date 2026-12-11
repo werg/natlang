@@ -43,6 +43,7 @@ async function pinNativeProgramGuidance(store: NeuraleseStore, id: string): Prom
 }
 import { listingViewInstructions, viewNote } from './prompt.js';
 import { pluggable, pluggableMode, type PluggableSetting } from '../runtime/pluggable.js';
+import { COMPACT_ARGUMENTS_HEADER } from '../runtime/conversation.js';
 import { modelFacing, promptRevision } from '../runtime/model-facing.js';
 import { argumentInstructions, boundOperatorValue, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
 import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
@@ -3078,7 +3079,7 @@ export class NativeToolAgent {
         // Use exactly the shared complete-value renderer (including Untrusted and payload handling).
         const args = inputsListing(session, views, sealed);
         return [{ role: 'system', content: systemPrompt() }, { role: 'user', content: heading },
-          ...(args ? [{ role: 'user', content: 'Arguments as supplied by the caller:\n' + args }] : [])];
+          ...(args ? [{ role: 'user', content: COMPACT_ARGUMENTS_HEADER + args }] : [])];
       }
       const reading = this.scopeReading(session, views, sealed);
       const scopeOpening = withCallNotes(this.scopeOpening(session), notes);

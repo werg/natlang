@@ -64,22 +64,19 @@
     {
      "type": "function",
      "function": {
-      "name": "read_page",
-      "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
+      "name": "compact_history",
+      "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
       "parameters": {
        "type": "object",
        "properties": {
-        "id": {
-         "type": "string"
-        },
-        "page": {
-         "type": "integer",
-         "minimum": 1
+        "note": {
+         "type": "string",
+         "maxLength": 2000,
+         "description": "What you are doing, what you have found and ruled out, and what is left."
         }
        },
        "required": [
-        "id",
-        "page"
+        "note"
        ],
        "additionalProperties": false
       }
@@ -99,27 +96,6 @@
        },
        "required": [
         "name"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
-      "name": "compact_history",
-      "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "note": {
-         "type": "string",
-         "maxLength": 2000,
-         "description": "What you are doing, what you have found and ruled out, and what is left."
-        }
-       },
-       "required": [
-        "note"
        ],
        "additionalProperties": false
       }
@@ -169,7 +145,68 @@
        "required": [
         "status"
        ],
-       "additionalProperties": false
+       "additionalProperties": false,
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "const": "success"
+          },
+          "value": {
+           "type": "object",
+           "properties": {
+            "verdict": {
+             "enum": [
+              "continue",
+              "divergent"
+             ]
+            },
+            "reason": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "verdict",
+            "reason"
+           ],
+           "additionalProperties": false,
+           "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "blocked",
+            "failed"
+           ]
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+           "minLength": 1
+          }
+         },
+         "required": [
+          "status",
+          "reason"
+         ],
+         "additionalProperties": false
+        }
+       ]
       }
      }
     }
@@ -244,49 +281,6 @@
      {
       "type": "function",
       "function": {
-       "name": "read_page",
-       "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "id": {
-          "type": "string"
-         },
-         "page": {
-          "type": "integer",
-          "minimum": 1
-         }
-        },
-        "required": [
-         "id",
-         "page"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
-       "name": "read_code",
-       "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "name": {
-          "type": "string"
-         }
-        },
-        "required": [
-         "name"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
        "name": "compact_history",
        "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
        "parameters": {
@@ -333,7 +327,52 @@
         "required": [
          "status"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "const": "success"
+           },
+           "value": {
+            "type": "boolean",
+            "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+           }
+          },
+          "required": [
+           "status"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "enum": [
+             "blocked",
+             "failed"
+            ]
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "status",
+           "reason"
+          ],
+          "additionalProperties": false
+         }
+        ]
        }
       }
      }
@@ -405,49 +444,6 @@
      {
       "type": "function",
       "function": {
-       "name": "read_page",
-       "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "id": {
-          "type": "string"
-         },
-         "page": {
-          "type": "integer",
-          "minimum": 1
-         }
-        },
-        "required": [
-         "id",
-         "page"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
-       "name": "read_code",
-       "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "name": {
-          "type": "string"
-         }
-        },
-        "required": [
-         "name"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
        "name": "compact_history",
        "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
        "parameters": {
@@ -494,7 +490,52 @@
         "required": [
          "status"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "const": "success"
+           },
+           "value": {
+            "type": "boolean",
+            "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+           }
+          },
+          "required": [
+           "status"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "enum": [
+             "blocked",
+             "failed"
+            ]
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "status",
+           "reason"
+          ],
+          "additionalProperties": false
+         }
+        ]
        }
       }
      }
@@ -566,49 +607,6 @@
      {
       "type": "function",
       "function": {
-       "name": "read_page",
-       "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "id": {
-          "type": "string"
-         },
-         "page": {
-          "type": "integer",
-          "minimum": 1
-         }
-        },
-        "required": [
-         "id",
-         "page"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
-       "name": "read_code",
-       "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "name": {
-          "type": "string"
-         }
-        },
-        "required": [
-         "name"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
        "name": "compact_history",
        "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
        "parameters": {
@@ -655,7 +653,52 @@
         "required": [
          "status"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "const": "success"
+           },
+           "value": {
+            "type": "boolean",
+            "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+           }
+          },
+          "required": [
+           "status"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "enum": [
+             "blocked",
+             "failed"
+            ]
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "status",
+           "reason"
+          ],
+          "additionalProperties": false
+         }
+        ]
        }
       }
      }
@@ -727,49 +770,6 @@
      {
       "type": "function",
       "function": {
-       "name": "read_page",
-       "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "id": {
-          "type": "string"
-         },
-         "page": {
-          "type": "integer",
-          "minimum": 1
-         }
-        },
-        "required": [
-         "id",
-         "page"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
-       "name": "read_code",
-       "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "name": {
-          "type": "string"
-         }
-        },
-        "required": [
-         "name"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
        "name": "compact_history",
        "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
        "parameters": {
@@ -816,7 +816,52 @@
         "required": [
          "status"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "const": "success"
+           },
+           "value": {
+            "type": "boolean",
+            "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+           }
+          },
+          "required": [
+           "status"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "enum": [
+             "blocked",
+             "failed"
+            ]
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "status",
+           "reason"
+          ],
+          "additionalProperties": false
+         }
+        ]
        }
       }
      }
@@ -888,49 +933,6 @@
      {
       "type": "function",
       "function": {
-       "name": "read_page",
-       "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "id": {
-          "type": "string"
-         },
-         "page": {
-          "type": "integer",
-          "minimum": 1
-         }
-        },
-        "required": [
-         "id",
-         "page"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
-       "name": "read_code",
-       "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "name": {
-          "type": "string"
-         }
-        },
-        "required": [
-         "name"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
        "name": "compact_history",
        "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
        "parameters": {
@@ -977,7 +979,52 @@
         "required": [
          "status"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "const": "success"
+           },
+           "value": {
+            "type": "boolean",
+            "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+           }
+          },
+          "required": [
+           "status"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "enum": [
+             "blocked",
+             "failed"
+            ]
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "status",
+           "reason"
+          ],
+          "additionalProperties": false
+         }
+        ]
        }
       }
      }
@@ -1049,49 +1096,6 @@
      {
       "type": "function",
       "function": {
-       "name": "read_page",
-       "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "id": {
-          "type": "string"
-         },
-         "page": {
-          "type": "integer",
-          "minimum": 1
-         }
-        },
-        "required": [
-         "id",
-         "page"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
-       "name": "read_code",
-       "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-       "parameters": {
-        "type": "object",
-        "properties": {
-         "name": {
-          "type": "string"
-         }
-        },
-        "required": [
-         "name"
-        ],
-        "additionalProperties": false
-       }
-      }
-     },
-     {
-      "type": "function",
-      "function": {
        "name": "compact_history",
        "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
        "parameters": {
@@ -1138,7 +1142,52 @@
         "required": [
          "status"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "const": "success"
+           },
+           "value": {
+            "type": "boolean",
+            "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+           }
+          },
+          "required": [
+           "status"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "type": "string",
+            "enum": [
+             "blocked",
+             "failed"
+            ]
+           },
+           "reason": {
+            "type": "string",
+            "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+            "minLength": 1
+           }
+          },
+          "required": [
+           "status",
+           "reason"
+          ],
+          "additionalProperties": false
+         }
+        ]
        }
       }
      }
@@ -1214,49 +1263,6 @@
     {
      "type": "function",
      "function": {
-      "name": "read_page",
-      "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "id": {
-         "type": "string"
-        },
-        "page": {
-         "type": "integer",
-         "minimum": 1
-        }
-       },
-       "required": [
-        "id",
-        "page"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
-      "name": "read_code",
-      "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "name": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "name"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
       "name": "compact_history",
       "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
       "parameters": {
@@ -1307,7 +1313,56 @@
        "required": [
         "status"
        ],
-       "additionalProperties": false
+       "additionalProperties": false,
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "const": "success"
+          },
+          "value": {
+           "enum": [
+            "first",
+            "second",
+            "equal"
+           ],
+           "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "blocked",
+            "failed"
+           ]
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+           "minLength": 1
+          }
+         },
+         "required": [
+          "status",
+          "reason"
+         ],
+         "additionalProperties": false
+        }
+       ]
       }
      }
     }
@@ -1379,49 +1434,6 @@
     {
      "type": "function",
      "function": {
-      "name": "read_page",
-      "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "id": {
-         "type": "string"
-        },
-        "page": {
-         "type": "integer",
-         "minimum": 1
-        }
-       },
-       "required": [
-        "id",
-        "page"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
-      "name": "read_code",
-      "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "name": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "name"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
       "name": "compact_history",
       "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
       "parameters": {
@@ -1472,7 +1484,56 @@
        "required": [
         "status"
        ],
-       "additionalProperties": false
+       "additionalProperties": false,
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "const": "success"
+          },
+          "value": {
+           "enum": [
+            "first",
+            "second",
+            "equal"
+           ],
+           "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "blocked",
+            "failed"
+           ]
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+           "minLength": 1
+          }
+         },
+         "required": [
+          "status",
+          "reason"
+         ],
+         "additionalProperties": false
+        }
+       ]
       }
      }
     }
@@ -1544,49 +1605,6 @@
     {
      "type": "function",
      "function": {
-      "name": "read_page",
-      "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "id": {
-         "type": "string"
-        },
-        "page": {
-         "type": "integer",
-         "minimum": 1
-        }
-       },
-       "required": [
-        "id",
-        "page"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
-      "name": "read_code",
-      "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "name": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "name"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
       "name": "compact_history",
       "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
       "parameters": {
@@ -1637,7 +1655,56 @@
        "required": [
         "status"
        ],
-       "additionalProperties": false
+       "additionalProperties": false,
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "const": "success"
+          },
+          "value": {
+           "enum": [
+            "first",
+            "second",
+            "equal"
+           ],
+           "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "blocked",
+            "failed"
+           ]
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+           "minLength": 1
+          }
+         },
+         "required": [
+          "status",
+          "reason"
+         ],
+         "additionalProperties": false
+        }
+       ]
       }
      }
     }
@@ -1709,49 +1776,6 @@
     {
      "type": "function",
      "function": {
-      "name": "read_page",
-      "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "id": {
-         "type": "string"
-        },
-        "page": {
-         "type": "integer",
-         "minimum": 1
-        }
-       },
-       "required": [
-        "id",
-        "page"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
-      "name": "read_code",
-      "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "name": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "name"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
       "name": "compact_history",
       "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
       "parameters": {
@@ -1802,7 +1826,56 @@
        "required": [
         "status"
        ],
-       "additionalProperties": false
+       "additionalProperties": false,
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "const": "success"
+          },
+          "value": {
+           "enum": [
+            "first",
+            "second",
+            "equal"
+           ],
+           "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "blocked",
+            "failed"
+           ]
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+           "minLength": 1
+          }
+         },
+         "required": [
+          "status",
+          "reason"
+         ],
+         "additionalProperties": false
+        }
+       ]
       }
      }
     }
@@ -1878,49 +1951,6 @@
     {
      "type": "function",
      "function": {
-      "name": "read_page",
-      "description": "Read one page of output that a tool result cut off, by the ID and page number that result names.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "id": {
-         "type": "string"
-        },
-        "page": {
-         "type": "integer",
-         "minimum": 1
-        }
-       },
-       "required": [
-        "id",
-        "page"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
-      "name": "read_code",
-      "description": "Inspect a named item this call can use but does not show: source of a function in the program's codebase; documentation for eval built-ins (nl, iterateOn, transcript, decide); a declaration for an external service or importable package (\"pkg\" lists its exports, \"pkg.name\" shows one); the type-only member shape of a host service object visible to this call; or the exact schema and instructions of a native tool currently offered to this call. Tool schemas and service shapes are metadata, not program function source or service implementation. Standard JavaScript built-ins and methods are used directly through their TypeScript library types; read_code does not show their library implementation.",
-      "parameters": {
-       "type": "object",
-       "properties": {
-        "name": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "name"
-       ],
-       "additionalProperties": false
-      }
-     }
-    },
-    {
-     "type": "function",
-     "function": {
       "name": "compact_history",
       "description": "Shorten this conversation. Older tool outputs and eval code are replaced by references; the full history stays searchable in your eval scope as transcript. Your note is kept right after the instructions (a newer note replaces it) and is what you continue from: write it so that you can go on from the note alone, with the facts and values you will need, what you have ruled out, and what is left. Long details that are only occasionally needed can stay in transcript.",
       "parameters": {
@@ -1967,7 +1997,52 @@
        "required": [
         "status"
        ],
-       "additionalProperties": false
+       "additionalProperties": false,
+       "anyOf": [
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "const": "success"
+          },
+          "value": {
+           "type": "string",
+           "description": "For success, provide a value of the declared return type, or omit it only to return the exact complete result already staged."
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility."
+          }
+         },
+         "required": [
+          "status"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "string",
+           "enum": [
+            "blocked",
+            "failed"
+           ]
+          },
+          "reason": {
+           "type": "string",
+           "description": "For \"blocked\": what information is missing. For \"failed\": what you could not complete and why. Quote relevant observed tool errors; do not invent missing information or claim a recoverable error proves impossibility.",
+           "minLength": 1
+          }
+         },
+         "required": [
+          "status",
+          "reason"
+         ],
+         "additionalProperties": false
+        }
+       ]
       }
      }
     }

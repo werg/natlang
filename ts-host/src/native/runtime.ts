@@ -1901,7 +1901,12 @@ export class NativeSession {
     const known = types.get(source);
     if (known !== undefined) return known;
     const transferred = transferCallableType(record, source, this.env);
-    const text = transferred ? formatType(transferred) : source;
+    // The eval checker reads TypeScript. When the transfer changed nothing, the helper's own text is exact: a natlang
+    // type drops a function type's Promise, so `(t: Ticket) => Promise<boolean>` would read as a synchronous callback
+    // slot (refusing an nl function) and a synchronous `(id: string) => Row` would gain one if every result were
+    // promised. Only a type whose private aliases were inlined is written from the natlang type.
+    const text = !transferred ? source : formatType(transferred) === formatType(parseTypeCached(source)) ? source
+      : formatType(transferred);
     types.set(source, text);
     return text;
   }

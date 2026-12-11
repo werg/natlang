@@ -507,7 +507,14 @@ def test_held_exclusion_fail_closed_across_all_three_sources(tmp_path: Path):
     )
     esc_cases = escalate_rl.cases(train_target=12, dev_target=4, enforce_held_exclusion=False)
 
-    # First verify ZERO overlap with real pinned held manifests (held-v3, held-inv, held-v4, reservations).
+    # Every check reads the real pinned held manifests (held-v3, held-inv, held-v4, reservations), which live in the
+    # deployment's data directory and fail closed when absent; a fresh clone or CI does not have them.
+    from natlang_neuralese.rl import held_eval
+    registered = [Path(path) for _, path in held_eval.held_manifests()]
+    if not registered or not all(path.exists() for path in registered):
+        pytest.skip('the registered held-eval manifests are not on this machine')
+
+    # First verify ZERO overlap with real pinned held manifests.
     assert oolong_rl.verify_zero_held_overlap(oolong_cases)['overlap_count'] == 0
     assert browsecomp_rl.verify_zero_held_overlap(dr_cases)['overlap_count'] == 0
     assert escalate_rl.verify_zero_held_overlap(esc_cases)['overlap_count'] == 0

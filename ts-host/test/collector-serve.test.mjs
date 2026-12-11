@@ -35,12 +35,13 @@ test('a shared collector survives peers that leave and keeps its capacity', asyn
     // Probes (no request) hold no capacity.
     for (let i = 0; i < 5; i++) await request(socket, null);
     await delay(100);
-    assert.deepEqual((await request(socket, [1]))?.at(-1), { exit: 1, error: 'argv must be a list of strings' });
+    // A reply names the request it answers; one refused before its request_id is read answers null.
+    assert.deepEqual((await request(socket, [1]))?.at(-1), { exit: 1, error: 'argv must be a list of strings', request_id: null });
     // Peers that send a request and leave before the reply: every write to them fails with EPIPE.
     await Promise.all(Array.from({ length: 50 }, () => request(socket, [1], { abandon: true })));
     await delay(300);
     assert.equal(server.exitCode, null, `server still running: ${stderr}`);
-    assert.deepEqual((await request(socket, [1]))?.at(-1), { exit: 1, error: 'argv must be a list of strings' },
+    assert.deepEqual((await request(socket, [1]))?.at(-1), { exit: 1, error: 'argv must be a list of strings', request_id: null },
       'capacity is free again');
   } finally {
     server.kill();

@@ -47,3 +47,54 @@ def protected_worlds_available():
         ProtectedWorlds.load()
     except CustodyError as error:
         pytest.skip(f'protected-worlds sources are not available: {error}')
+
+
+# Research dependencies that no extra in pyproject.toml installs: hindsight-kb (its own repository, found by
+# natlang_neuralese.compiler.hkb_dependency) and the Tinker SDK. Where one is absent (a fresh clone, CI), a test module
+# that imports it is reported as skipped with the reason; any other missing module is still a collection error.
+OPTIONAL_MODULES = {
+    'hindsight_kb': 'hindsight-kb (set NATLANG_HINDSIGHT_KB to its checkout)',
+    'tinker': 'the Tinker SDK',
+    'tml_renderers': "the Tinker SDK's renderers",
+}
+
+
+class _OptionalDependencyModule(pytest.Module):
+    def _getobj(self):
+        try:
+            return super()._getobj()
+        except self.CollectError as error:
+            missing = error.__cause__
+            if isinstance(missing, ModuleNotFoundError) and missing.name in OPTIONAL_MODULES:
+                pytest.skip(f'{self.path.name} needs {OPTIONAL_MODULES[missing.name]}', allow_module_level=True)
+            raise
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    return _OptionalDependencyModule.from_parent(parent, path=module_path)
+
+
+def _missing_on_this_machine(error):
+    """Why a test that raised ``error`` cannot run here, or None. Only two causes count: an undeclared optional
+    module above, and a registered held-eval manifest that this machine does not have (they live on the DGX)."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ModuleNotFoundError) and error.name in OPTIONAL_MODULES:
+            return f'needs {OPTIONAL_MODULES[error.name]}'
+        if isinstance(error, FileNotFoundError) and error.filename:
+            from natlang_neuralese.rl import held_eval
+            if str(error.filename) in {str(path) for _, path in held_eval.held_manifests()}:
+                return 'the registered held-eval manifests are not on this machine'
+        error = error.__cause__ or error.__context__
+    return None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    outcome = yield
+    if outcome.excinfo is None:
+        return
+    reason = _missing_on_this_machine(outcome.excinfo[1])
+    if reason:
+        outcome.force_exception(pytest.skip.Exception(reason, _use_item_location=True))

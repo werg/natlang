@@ -103,6 +103,18 @@ test('a decision child no entry matches is named, not reported as a malformed ch
   assert.match(seen[0].shown, /a receipt for the tax return/);
 });
 
+test('a decision child entry matches on the argument values of the compact decision opening', async () => {
+  // The compact decision opening lists the arguments in their own message after the heading; a children entry whose
+  // fragment appears only in those values must still match the call.
+  const record = stage('return await keep(note);', [{ match: ['worth keeping', 'tax return'], value: 'keep' }]);
+  record.semantics.files['root/keep.nl'] = record.semantics.files['root/keep.nl'].replace('---\nDecide', 'readout: decision\n---\nDecide');
+  const seen = [];
+  const { run } = await replayReference(record, TOOLS_PROMPT, undefined, { onChild: answer => seen.push(answer) });
+  assert.deepEqual(seen.map(({ name, entry }) => ({ name, entry })), [{ name: 'keep', entry: 0 }]);
+  assert.match(seen[0].opening, /a receipt for the tax return/);
+  assert.equal(run.outcome.accepted, true);
+});
+
 test('a counted loop may run downwards to its bound', () => {
   const compiled = check({ 'root.nl': ROOT, 'root/find.ts': 'export default function find(tokens: string[]): number {\n' +
     '  let last = -1;\n  for (let i = tokens.length - 1; i >= 0; i--) if (last < 0 && tokens[i] === \'a\') last = i;\n  return last;\n}\n' });

@@ -2,8 +2,18 @@
 export type Message = { role: string; content?: unknown; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
   tool_call_id?: string };
 
-/** Length of the opening: system, user, and the runtime's pre-filled `scope_` exchanges. */
+/** How the compact decision opening's message with the argument values starts (native/agent.ts openingMessages). */
+export const COMPACT_ARGUMENTS_HEADER = 'Arguments as supplied by the caller:\n';
+/** Whether a message is the compact decision opening's argument listing, which follows its heading. */
+export const isCompactArguments = (message: { role?: unknown; content?: unknown } | undefined) =>
+  message?.role === 'user' && typeof message.content === 'string' && message.content.startsWith(COMPACT_ARGUMENTS_HEADER);
+
+/**
+ * Length of the opening: system, user, and either the runtime's pre-filled `scope_` exchanges or, in the compact
+ * decision opening, the user message that lists the argument values.
+ */
 export function openingLength(context: Message[]): number {
+  if (isCompactArguments(context[2])) return 3;
   let length = 2;
   while (context[length]?.role === 'assistant' && (context[length]!.tool_calls ?? []).length &&
       context[length]!.tool_calls!.every(call => String(call.id).startsWith('scope_')))

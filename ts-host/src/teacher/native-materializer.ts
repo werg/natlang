@@ -17,6 +17,7 @@ import { stagedResultBody } from '../native/staged-result.js';
 import { authenticateNativeXmlTurn } from '../model/native-xml-custody.js';
 import { materializeObservedWorkspace, OBSERVED_WORKSPACE_EXECUTION } from './observed-workspace.js';
 import { isPlainObject } from '../runtime/plain-object.js';
+import { isCompactArguments } from '../runtime/conversation.js';
 
 // The materializer reads two explicitly identified source dialects: exact
 // historical receipts remain reusable, and current collectors emit native
@@ -1809,8 +1810,12 @@ function validateRow(raw: unknown): NativeRow {
   return row;
 }
 
-/** The system and user messages plus the runtime's pre-filled scope exchanges (tool calls with `scope_` ids). */
+/**
+ * The system and user messages plus the runtime's pre-filled scope exchanges (tool calls with `scope_` ids) or the
+ * compact decision opening's argument listing (runtime/conversation.ts openingLength).
+ */
 function openingLength(context: Dict[]): number {
+  if (isCompactArguments(context[2])) return 3;
   const calls = (message: Dict | undefined) => ((message?.tool_calls ?? []) as Dict[]);
   let length = 2;
   while (context[length]?.role === 'assistant' && calls(context[length]).length &&

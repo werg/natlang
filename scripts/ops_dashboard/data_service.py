@@ -23,7 +23,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 CONFIG = json.load(open(os.path.join(HERE, 'config.json')))
 DATA = os.path.expanduser(CONFIG['data_dir'])
-REPO = os.path.expanduser(CONFIG['repo'])
+# The checkout to read code from: NATLANG_OPS_REPO, else the configured repo where it exists on this machine, else the
+# checkout this service runs from (config.json names one deployment's paths; a fresh clone or CI has its own checkout).
+_CHECKOUT = os.path.dirname(os.path.dirname(HERE))
+_CONFIGURED_REPO = os.path.expanduser(CONFIG.get('repo') or '')
+REPO = os.environ.get('NATLANG_OPS_REPO') or (_CONFIGURED_REPO if _CONFIGURED_REPO and os.path.isdir(_CONFIGURED_REPO)
+                                              else _CHECKOUT)
 DASH = DATA + '/ops/dashboard'
 OUT = os.environ.get('NATLANG_OPS_OUT') or DASH + '/out'     # the preview can read a scratch exporter output
 
