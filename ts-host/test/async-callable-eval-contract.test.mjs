@@ -64,3 +64,20 @@ for(const mode of ['node','workerd'])test(`${mode} imported TS helper retains an
 test('ordinary TS import aliases keep their native contract in eval ambient declarations',()=>{
  const text=scopeDeclarations({...scope,inputs:[],typeScriptAliases:['Reader'],imports:[{name:'makeReader',params:[],returns:'Reader',async:false,kind:'TypeScript',children:[]}]});assert.match(text,/type Reader = \(id:string\)=>Snapshot\|null;/);assert.doesNotMatch(text,/type Reader[^\n]*Promise/);
 });
+test('imported TS helper with a private alias preserves Promise on async callback slots and keeps sync callbacks sync',async()=>{
+ const platform=core.nodePlatform();
+ const runtime=core.createNatlangRuntime({platform,calls:false,agent:async session=>{
+  const asyncRes=await session.applyAsync('eval',{code:'const kept=await filterRows([{id:"a"}], async row => row.id === "a");const reader=makeSyncReader();return kept.map(r=>reader(r.id).id).join(",");',finish:true});
+  assert.equal(asyncRes.kind,'completed',asyncRes.text);
+ }});
+ try{
+  const project=core.compileVirtualProject({root:'/imported-private-alias-callbacks',files:{
+   'entry.ts':'import owner from "./owner.nl";export default async function entry():Promise<string>{return owner();}',
+   'owner.nl':'---\nargs: {}\nreturns: string\n---\nFilter rows with an async callback.',
+   'owner/filterRows.ts':'type LocalRow={id:string};export default async function filterRows(rows:LocalRow[],judge:(row:LocalRow)=>Promise<boolean>):Promise<LocalRow[]>{const out:LocalRow[]=[];for(const r of rows)if(await judge(r))out.push(r);return out;}',
+   'owner/makeSyncReader.ts':'type LocalRow={id:string};export default function makeSyncReader():(id:string)=>LocalRow{return id=>({id});}',
+  }},core,{platform});
+  assert.equal(project.ok,true,JSON.stringify(project.diagnostics));
+  assert.equal(await runtime.run(()=>project.require('entry.ts').default()),'a');
+ }finally{runtime.close();}
+});

@@ -59,14 +59,21 @@ OPTIONAL_MODULES = {
 }
 
 
+def _optional_module_reason(missing):
+    if not isinstance(missing, ModuleNotFoundError) or not missing.name:
+        return None
+    top = missing.name.split('.', 1)[0]
+    return OPTIONAL_MODULES.get(top)
+
+
 class _OptionalDependencyModule(pytest.Module):
     def _getobj(self):
         try:
             return super()._getobj()
         except self.CollectError as error:
-            missing = error.__cause__
-            if isinstance(missing, ModuleNotFoundError) and missing.name in OPTIONAL_MODULES:
-                pytest.skip(f'{self.path.name} needs {OPTIONAL_MODULES[missing.name]}', allow_module_level=True)
+            reason = _optional_module_reason(error.__cause__)
+            if reason:
+                pytest.skip(f'{self.path.name} needs {reason}', allow_module_level=True)
             raise
 
 
@@ -76,15 +83,20 @@ def pytest_pycollect_makemodule(module_path, parent):
 
 def _missing_on_this_machine(error):
     """Why a test that raised ``error`` cannot run here, or None. Only two causes count: an undeclared optional
-    module above, and a registered held-eval manifest that this machine does not have (they live on the DGX)."""
+    module above, and a registered held-eval manifest that this machine does not have (they live on the training host)."""
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
-        if isinstance(error, ModuleNotFoundError) and error.name in OPTIONAL_MODULES:
-            return f'needs {OPTIONAL_MODULES[error.name]}'
+        reason = _optional_module_reason(error)
+        if reason:
+            return f'needs {reason}'
         if isinstance(error, FileNotFoundError) and error.filename:
-            from natlang_neuralese.rl import held_eval
-            if str(error.filename) in {str(path) for _, path in held_eval.held_manifests()}:
+            try:
+                from natlang_neuralese.rl import held_eval
+                manifest_paths = {str(path) for _, path in held_eval.held_manifests()}
+            except Exception:
+                manifest_paths = set()
+            if str(error.filename) in manifest_paths:
                 return 'the registered held-eval manifests are not on this machine'
         error = error.__cause__ or error.__context__
     return None

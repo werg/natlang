@@ -243,7 +243,8 @@ class Parser {
             // A natlang function is awaited: `=> Promise<R>` (the TypeScript spelling) is the same type as `=> R`.
             const promised = this.peek()?.value === 'Promise' && this.tokens[this.index + 1]?.value === '<';
             if (promised) this.eat();
-            return { kind: 'lambda', params: { kind: 'record', fields }, returns: promised ? this.args(1)[0]! : this.union() };
+            const node: Type = { kind: 'lambda', params: { kind: 'record', fields }, returns: promised ? this.args(1)[0]! : this.union() };
+            return promised ? markPromisedLambda(node) : node;
           }
         }
       }
@@ -719,6 +720,28 @@ export function formatTypeScript(type: Type): string {
   return formatType(promised(type));
 }
 
+const promisedLambdas = new WeakSet<Type>();
+
+/** Side-table flag recording that a parsed lambda declared `=> Promise<...>` without altering Type identity. */
+export function markPromisedLambda<T extends Type>(node: T, source?: Type): T {
+  if (source === undefined || promisedLambdas.has(source)) promisedLambdas.add(node);
+  return node;
+}
+
+/**
+ * TypeScript text for a transferred TypeScript signature: preserves `Promise<...>` on every function type that
+ * declared it while leaving synchronous function types synchronous, even after private type aliases are inlined.
+ */
+export function formatTypePreservingPromises(type: Type): string {
+  const keep = (inner: Type): Type => inner.kind === 'lambda' ?
+    { ...inner, params: keep(inner.params) as typeof inner.params,
+      returns: promisedLambdas.has(inner)
+        ? { kind: 'host', name: `Promise<${formatTypePreservingPromises(inner.returns)}>`, contract: { kind: 'any' } }
+        : keep(inner.returns) } :
+    mapChildTypes(inner, keep);
+  return formatType(keep(type));
+}
+
 /** `type` with each direct child type replaced by `child(type)`. */
 function mapChildTypes(type: Type, child: (inner: Type) => Type): Type {
   switch (type.kind) {
@@ -730,7 +753,7 @@ function mapChildTypes(type: Type, child: (inner: Type) => Type): Type {
     case 'index': case 'refined': case 'untrusted': return { ...type, base: child(type.base) };
     case 'utility': return type.op === 'Pick' || type.op === 'Omit' ?
       { ...type, target: child(type.target), keys: child(type.keys) } : { ...type, target: child(type.target) };
-    case 'lambda': return { ...type, params: child(type.params) as typeof type.params, returns: child(type.returns) };
+    case 'lambda': return markPromisedLambda({ ...type, params: child(type.params) as typeof type.params, returns: child(type.returns) }, type);
     default: return type;
   }
 }

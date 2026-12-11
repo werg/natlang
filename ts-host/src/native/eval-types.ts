@@ -3,7 +3,7 @@
  * local annotated with one is checked and stored like any other.
  */
 import ts from 'typescript';
-import { parseTypeCached, typeAliasName, type Type } from './types.js';
+import { markPromisedLambda, parseTypeCached, typeAliasName, type Type } from './types.js';
 
 /**
  * The top-level type aliases and interfaces (without type parameters or heritage) that `code` declares. One the type
@@ -60,7 +60,7 @@ export function inlineDeclaredTypes(type: Type, declared: Record<string, Type>, 
     case 'union': case 'intersection': return { ...type, members: type.members.map(inline) };
     case 'index': case 'refined': case 'untrusted': return { ...type, base: inline(type.base) };
     case 'neuralese': return { ...type, element: inline(type.element) };
-    case 'lambda': return { ...type, params: inline(type.params) as typeof type.params, returns: inline(type.returns) };
+    case 'lambda': return markPromisedLambda({ ...type, params: inline(type.params) as typeof type.params, returns: inline(type.returns) }, type);
     default: return type;
   }
 }
