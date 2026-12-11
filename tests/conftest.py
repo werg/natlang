@@ -55,6 +55,7 @@ def protected_worlds_available():
 OPTIONAL_MODULES = {
     'hindsight_kb': 'hindsight-kb (set NATLANG_HINDSIGHT_KB to its checkout)',
     'tinker': 'the Tinker SDK',
+    'tml_renderers': "the Tinker SDK's renderers",
 }
 
 
@@ -71,3 +72,29 @@ class _OptionalDependencyModule(pytest.Module):
 
 def pytest_pycollect_makemodule(module_path, parent):
     return _OptionalDependencyModule.from_parent(parent, path=module_path)
+
+
+def _missing_on_this_machine(error):
+    """Why a test that raised ``error`` cannot run here, or None. Only two causes count: an undeclared optional
+    module above, and a registered held-eval manifest that this machine does not have (they live on the DGX)."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ModuleNotFoundError) and error.name in OPTIONAL_MODULES:
+            return f'needs {OPTIONAL_MODULES[error.name]}'
+        if isinstance(error, FileNotFoundError) and error.filename:
+            from natlang_neuralese.rl import held_eval
+            if str(error.filename) in {str(path) for _, path in held_eval.held_manifests()}:
+                return 'the registered held-eval manifests are not on this machine'
+        error = error.__cause__ or error.__context__
+    return None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    outcome = yield
+    if outcome.excinfo is None:
+        return
+    reason = _missing_on_this_machine(outcome.excinfo[1])
+    if reason:
+        outcome.force_exception(pytest.skip.Exception(reason, _use_item_location=True))
