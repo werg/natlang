@@ -518,6 +518,15 @@ def validate_memetic_native_state_args(
             )
 
 
+class _ProxyHttpError(Exception):
+    """Structured HTTP error returned directly by ``TinkerSamplingProxy`` with its exact status code."""
+
+    def __init__(self, status: int, payload: Mapping[str, Any]) -> None:
+        super().__init__(str(payload))
+        self.status = int(status)
+        self.payload = dict(payload)
+
+
 class TinkerSamplingProxy:
     """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode.
 
@@ -549,6 +558,7 @@ class TinkerSamplingProxy:
         sample_timeout_s: float = 90.0,
         intercept_scoring_probes: bool = True,
         score_decisions: bool = True,
+        score_prompt_logprobs: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._sampling_client = sampling_client
@@ -570,6 +580,7 @@ class TinkerSamplingProxy:
         self.sample_timeout_s = float(sample_timeout_s)
         self.intercept_scoring_probes = bool(intercept_scoring_probes)
         self.score_decisions = bool(score_decisions)
+        self.score_prompt_logprobs = bool(score_prompt_logprobs)
         self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
         self._worker_captures: dict[str, list[dict[str, Any]]] = {}
@@ -796,6 +807,18 @@ class TinkerSamplingProxy:
                     'chosen_option': chosen_opt, 'chosen_index': int(chosen_idx),
                     'log_probs': list(log_probs), 'probabilities': list(probs), 'scored': True,
                 }
+                native_capture: dict[str, Any] = {
+                    'schema': 'natlang.native-decision-capture/1',
+                    'policy': {'model': str(_model_label or self.model_label), 'provider': 'tinker'},
+                    'adapter_binding': None,
+                    'prompt': [{'kind': 'tokens', 'ids': [int(tok) for tok in prompt_ids]}],
+                    'continuations': [[int(tok) for tok in ids] for ids in option_ids],
+                    'native_state_imports': [],
+                }
+                if open_reply:
+                    native_capture['open_reply'] = True
+                if reasoning is not None:
+                    native_capture['reasoning'] = reasoning
                 turn_rec = {
                     'turn_index': turn_index, 'actor_role': 'inkling', 'invocation_role': inv_role,
                     'is_decision_score': True, 'prompt_ids': prompt_ids, 'completion_ids': [],
@@ -803,6 +826,7 @@ class TinkerSamplingProxy:
                     'context_tokens': len(prompt_ids), 'model_requests': completed_requests,
                     'completion_tokens': 0, 'messages': messages, 'tools': None,
                     'assistant_message': assistant_msg, 'truncated': False, 'decision': dec_meta,
+                    'native_decision_capture': native_capture,
                 }
                 with self._lock:
                     self._captures.setdefault(episode_key, []).append(turn_rec)
@@ -814,6 +838,8 @@ class TinkerSamplingProxy:
                     res_entry['open_reply'] = True
                 if reasoning is not None:
                     res_entry['reasoning'] = True
+                if item.get('native_recording') is not False:
+                    res_entry['native_decision_capture'] = native_capture
                 results.append(res_entry)
             except Exception as exc:
                 results.append({
@@ -893,23 +919,33 @@ class TinkerSamplingProxy:
 
         # Intercept ts-host decision-scoring prompt_logprobs probes BEFORE sampling or capturing:
         # promptLogprobRequest sends {prompt_logprobs: 0, add_generation_prompt: false, max_tokens: 1}.
-        # When score_decisions is enabled (default), score with real Tinker compute_logprobs so single-item
-        # decision calls work identically to batched /v1/natlang/score calls.
+        # ts-host/src/teacher/collector.ts requires ``native_decision_capture`` on any scored decision, which
+        # ``scoresFromPromptLogprobs`` never produces; returning HTTP 200 with ``prompt_logprobs`` therefore crashes
+        # collector.ts:1566 ("decision collection needs its exact native capture"), while HTTP 200 without
+        # ``prompt_logprobs`` throws non-fallback ``decision-score-failed``. Declining with HTTP 400 (without
+        # "decision-score-failed") lets ``promptLogprobDecider`` map the refusal to ``decision-unsupported`` so
+        # ``agent.ts`` falls back cleanly to generated decision turns with real Tinker sampling logprobs.
+        # Opt-in ``score_prompt_logprobs=True`` enables direct ``prompt_logprobs`` scoring for standalone hosts.
         if self.intercept_scoring_probes and is_scoring_probe_request(body):
             client, _model_label = self.get_sampling_client()
             compute_fn = getattr(client, 'compute_logprobs', None)
-            if self.score_decisions and callable(compute_fn):
+            if self.score_decisions and self.score_prompt_logprobs and callable(compute_fn):
                 return self._handle_prompt_logprob_probe(episode_key, body, compute_fn)
             with self._lock:
                 self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + 1
-            return {
-                'id': 'chatcmpl-tinker-decision-unscored',
-                'object': 'chat.completion',
-                'created': int(time.time()),
-                'model': str(body.get('model') or self.model_label),
-                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': ''}, 'finish_reason': 'length'}],
-                'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
-            }
+            raise _ProxyHttpError(
+                400,
+                {
+                    'error': {
+                        'message': (
+                            'prompt_logprobs scoring is not supported on chat completions without '
+                            'native_decision_capture; use /v1/natlang/score or generated decision readout'
+                        ),
+                        'type': 'invalid_request_error',
+                        'code': 'prompt_logprobs_unsupported',
+                    },
+                },
+            )
 
         messages = body.get('messages') or []
         tools = body.get('tools') or None
@@ -1098,6 +1134,9 @@ class TinkerSamplingProxy:
                     self._send_raw(status, ctype, payload)
                 except (BrokenPipeError, ConnectionResetError):
                     return
+                except _ProxyHttpError as exc:
+                    err = json.dumps(exc.payload, ensure_ascii=False).encode('utf-8')
+                    self._send_raw(exc.status, 'application/json', err)
                 except TimeoutError as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
                     self._send_raw(504, 'application/json', err)
@@ -1117,6 +1156,9 @@ class TinkerSamplingProxy:
                     self._send_raw(status, ctype, payload)
                 except (BrokenPipeError, ConnectionResetError):
                     return
+                except _ProxyHttpError as exc:
+                    err = json.dumps(exc.payload, ensure_ascii=False).encode('utf-8')
+                    self._send_raw(exc.status, 'application/json', err)
                 except TimeoutError as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
                     self._send_raw(504, 'application/json', err)
@@ -1151,6 +1193,9 @@ class TinkerSamplingProxy:
                     self._send_raw(200, 'application/json', payload)
                 except (BrokenPipeError, ConnectionResetError):
                     return
+                except _ProxyHttpError as exc:
+                    err = json.dumps(exc.payload, ensure_ascii=False).encode('utf-8')
+                    self._send_raw(exc.status, 'application/json', err)
                 except TimeoutError as exc:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_timeout'}}).encode('utf-8')
                     self._send_raw(504, 'application/json', err)
@@ -2144,6 +2189,8 @@ def run_task_group(
         proxy.configure_episode(ep_key, delegate_children=delegate_children)
         entry = dict(entry)
         entry.update(prompt_rendering='full', context_tokens=60000, request_retries=req_retries)
+        if not bool(getattr(proxy, 'score_prompt_logprobs', False)):
+            entry.setdefault('decision_samples', 0)
         qfile = gdir / f"{entry['key']}.queue.jsonl"
         jfile = gdir / f"{entry['key']}.journal.jsonl"
         lfile = gdir / f"{entry['key']}.log"
@@ -2316,6 +2363,7 @@ def run_task_group(
             'inkling_completion_tokens': eff_inkling_tokens,
             'worker_completion_tokens': eff_worker_tokens,
             'total_tokens': total_prompt_toks + total_comp_toks,
+            'repeated_actions': int(idiomatic_sig.repeated_actions),
             'idiomatic_signals': idiomatic_sig.to_dict(),
             'turns': rec_turns,
         }
@@ -2337,6 +2385,7 @@ def run_task_group(
                 'completion_ids': t['completion_ids'],
                 'sampling_logprobs': t['sampling_logprobs'],
                 'reward': float(rubric_score.reward),
+                'passed': bool(rubric_score.passed),
                 'timed_out': bool(rubric_score.timed_out),
                 'truncated': any_trunc,
             })

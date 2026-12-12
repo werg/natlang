@@ -173,23 +173,140 @@ def test_redundant_worker_call_earns_zero_extra_reward_in_mixed_delegation_group
         },
     ]
 
-    # Works even when concise_pass_bonus=0.0 and idiomatic_bonus=0.0!
-    apply_tinker_reward_shaping(group, concise_pass_bonus=0.0, idiomatic_bonus=0.0)
+    # Default shape_all_pass=False: an ALL-PASS group zeroes all rubric micro-bonuses so token jitter cannot
+    # create spurious intra-group GRPO spread!
+    all_pass_default = [dict(ep) for ep in group]
+    apply_tinker_reward_shaping(all_pass_default, concise_pass_bonus=0.0, idiomatic_bonus=0.0)
+    assert all(ep['reward'] == pytest.approx(1.0) for ep in all_pass_default)
+    assert all(ep['rubric_score'].components['inkling_efficiency'] == 0.0 for ep in all_pass_default)
+    assert all(ep['rubric_score'].components['worker_delegation'] == 0.0 for ep in all_pass_default)
+
+    # Mixed pass/fail group (default shape_all_pass=False) enforces the redundant-worker gate even when
+    # concise_pass_bonus=0.0 and idiomatic_bonus=0.0!
+    mixed_group = [dict(ep) for ep in group] + [{
+        'passed': False, 'timed_out': False, 'rubric_kind': 'delegation_steering',
+        'rubric_score': score_delegation_steering_rubric(task_passed=False), 'reward': 0.0,
+        'inkling_completion_tokens': 200, 'worker_completion_tokens': 0,
+        'worker_calls_total': 0, 'completion_tokens': 200, 'turns': [],
+    }]
+    apply_tinker_reward_shaping(mixed_group, concise_pass_bonus=0.0, idiomatic_bonus=0.0)
 
     # Redundant delegated pass with equal Inkling tokens earns EXACTLY 0.0 extra reward vs non-delegated pass!
-    assert group[1]['worker_delegation_zeroed'] is True
-    assert group[1]['rubric_score'].components['worker_delegation'] == 0.0
-    assert group[1]['reward'] == pytest.approx(group[0]['reward'])
+    assert mixed_group[1]['worker_delegation_zeroed'] is True
+    assert mixed_group[1]['rubric_score'].components['worker_delegation'] == 0.0
+    assert mixed_group[1]['reward'] == pytest.approx(mixed_group[0]['reward'])
 
     # Redundant delegated pass with higher Inkling tokens has worker_delegation zeroed and scores strictly LOWER!
-    assert group[2]['worker_delegation_zeroed'] is True
-    assert group[2]['rubric_score'].components['worker_delegation'] == 0.0
-    assert group[2]['reward'] < group[0]['reward']
+    assert mixed_group[2]['worker_delegation_zeroed'] is True
+    assert mixed_group[2]['rubric_score'].components['worker_delegation'] == 0.0
+    assert mixed_group[2]['reward'] < mixed_group[0]['reward']
 
     # Genuine offload pass (strictly fewer Inkling tokens) keeps its delegation bonus and beats non-delegated pass!
-    assert not group[3].get('worker_delegation_zeroed', False)
-    assert group[3]['rubric_score'].components['worker_delegation'] > 0.0
+    assert not mixed_group[3].get('worker_delegation_zeroed', False)
+    assert mixed_group[3]['rubric_score'].components['worker_delegation'] > 0.0
+    assert mixed_group[3]['reward'] > mixed_group[0]['reward']
+
+    # Explicit opt-in shape_all_pass=True also enforces the redundant-worker gate on all-pass groups.
+    apply_tinker_reward_shaping(group, concise_pass_bonus=0.0, idiomatic_bonus=0.0, shape_all_pass=True)
+    assert group[1]['worker_delegation_zeroed'] is True
+    assert group[1]['reward'] == pytest.approx(group[0]['reward'])
+    assert group[2]['reward'] < group[0]['reward']
     assert group[3]['reward'] > group[0]['reward']
+
+
+def test_all_pass_group_gates_rubric_micro_bonuses_and_idiomatic_bonus():
+    """All-pass groups strip efficiency/compactness/inkling_efficiency/worker_delegation and idiomatic_bonus by default."""
+    # 1. repo_swe all-pass with differing model_calls -> zero intra-group spread
+    swe_a = score_repo_swe_rubric(all_tests_passed=True, model_calls=5, call_budget=30)
+    swe_b = score_repo_swe_rubric(all_tests_passed=True, model_calls=6, call_budget=30)
+    assert swe_a.reward > swe_b.reward > 1.0
+    sig_good = IdiomaticSignals(natlang_eval_calls=2, nl_subcalls=1, child_invocations=1, neuralese_exchanges=1)
+    sig_plain = IdiomaticSignals()
+    swe_group = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'repo_swe', 'rubric_score': swe_a, 'reward': swe_a.reward,
+         'model_calls': 5, 'completion_tokens': 100, 'idiomatic_signals': sig_good.to_dict(), 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'repo_swe', 'rubric_score': swe_b, 'reward': swe_b.reward,
+         'model_calls': 6, 'completion_tokens': 120, 'idiomatic_signals': sig_plain.to_dict(), 'turns': []},
+    ]
+    apply_tinker_reward_shaping(swe_group, concise_pass_bonus=0.05, idiomatic_bonus=0.05)
+    assert [ep['reward'] for ep in swe_group] == pytest.approx([1.0, 1.0])
+    assert swe_group[0]['idiomatic_bonus'] == 0.0 and swe_group[0]['concise_pass_bonus'] == 0.0
+    assert swe_group[0]['all_pass_micro_bonuses_zeroed'] is True
+    assert swe_group[0]['rubric_score'].components['efficiency'] == 0.0
+
+    # 2. program_authoring all-pass with differing program_chars -> zero intra-group spread
+    pa_a = score_program_authoring_rubric(confirmation_passed=4, confirmation_total=4, program_chars=400, char_budget=4000)
+    pa_b = score_program_authoring_rubric(confirmation_passed=4, confirmation_total=4, program_chars=420, char_budget=4000)
+    pa_group = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'program_authoring', 'rubric_score': pa_a, 'reward': pa_a.reward,
+         'idiomatic_signals': sig_good.to_dict(), 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'program_authoring', 'rubric_score': pa_b, 'reward': pa_b.reward,
+         'idiomatic_signals': sig_plain.to_dict(), 'turns': []},
+    ]
+    apply_tinker_reward_shaping(pa_group, concise_pass_bonus=0.05, idiomatic_bonus=0.05)
+    assert [ep['reward'] for ep in pa_group] == pytest.approx([1.0, 1.0])
+    assert pa_group[0]['rubric_score'].components['compactness'] == 0.0
+
+
+def test_apply_tinker_reward_shaping_penalizes_high_repetition_loops_even_on_timeout():
+    """Failing episodes with repeated_actions >= 4 receive budget_exhaustion_penalty even on wall-clock timeout."""
+    # Build proxy-style turns WITHOUT invocation_id where the model repeats the exact same bash call 6 times
+    # and receives identical tool output every time (4 proven no-progress cross-turn repeats: turns 2, 3, 4, 5).
+    loop_turns = []
+    history: list[dict] = [{'role': 'system', 'content': 'Solve'}, {'role': 'user', 'content': 'Fix bug'}]
+    for i in range(6):
+        cid = f'call_{i}'
+        tc = {'id': cid, 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"cmd":"pytest"}'}}
+        loop_turns.append({
+            'messages': list(history),
+            'target': {'role': 'assistant', 'tool_calls': [tc]},
+            'invocation_role': 'root',
+        })
+        history.append({'role': 'assistant', 'content': '', 'tool_calls': [tc]})
+        history.append({'role': 'tool', 'tool_call_id': cid, 'content': 'FAILED test_x.py'})
+
+    sig_loop = extract_idiomatic_signals(loop_turns, scored_row=None)
+    assert sig_loop.repeated_actions >= 4
+
+    # 1. Wall-clock timeout with looping turns (outcome='timeout', not 'budget_exhaustion') gets penalized!
+    timeout_group = [
+        {
+            'passed': False, 'timed_out': True, 'outcome': 'timeout', 'reward': 0.0,
+            'rubric_kind': 'repo_swe',
+            'rubric_score': RubricScore('repo_swe', 0.0, False, True, {'base': 0.0}),
+            'turns': loop_turns,
+        },
+        {
+            'passed': False, 'timed_out': False, 'outcome': 'semantic_mismatch', 'reward': 0.0,
+            'rubric_kind': 'repo_swe',
+            'rubric_score': RubricScore('repo_swe', 0.0, False, False, {'base': 0.0}),
+            'repeated_actions': 1,
+            'turns': [],
+        },
+        {
+            'passed': True, 'timed_out': False, 'outcome': 'task_success', 'reward': 1.0,
+            'rubric_kind': 'repo_swe',
+            'rubric_score': RubricScore('repo_swe', 1.0, True, False, {'base': 1.0}),
+            'repeated_actions': 5,  # passing episode must NEVER be penalized!
+            'turns': [],
+        },
+    ]
+    apply_tinker_reward_shaping(timeout_group, budget_exhaustion_penalty=0.10)
+    assert timeout_group[0]['reward'] == pytest.approx(-0.10)
+    assert timeout_group[0]['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert timeout_group[0]['rubric_score'].components['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert timeout_group[1]['reward'] == pytest.approx(0.0)
+    assert timeout_group[1]['budget_exhaustion_penalty'] == 0.0
+    assert timeout_group[2]['reward'] == pytest.approx(1.0)
+    assert timeout_group[2]['budget_exhaustion_penalty'] == 0.0
+
+    # 2. All-looping group stays untouched (no fabricated spread).
+    all_loop = [
+        {'passed': False, 'timed_out': True, 'outcome': 'timeout', 'reward': 0.0, 'repeated_actions': 5, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'semantic_mismatch', 'reward': 0.0, 'repeated_actions': 4, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(all_loop, budget_exhaustion_penalty=0.10)
+    assert [e['reward'] for e in all_loop] == [0.0, 0.0]
 
 
 def test_counterfactual_lift_rubric_rewards_lift_and_penalizes_regressions():

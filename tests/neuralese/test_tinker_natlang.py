@@ -240,6 +240,62 @@ def test_build_grpo_datums_preserves_negative_counterfactual_timeout_penalty():
     assert datums[1].loss_fn_inputs['advantages'].to_torch().tolist()[-1] == pytest.approx(-1.0, rel=1e-5)
 
 
+def test_build_grpo_datums_min_std_and_all_pass_jitter_guards():
+    # 1. 4/4 all-pass group with 0.0004 token jitter MUST be skipped (never Z-score amplified to ±1.73!)
+    all_pass_jitter = [
+        {
+            'task_id': 'del-1', 'group_id': 'g_ap', 'episode_id': f'ep_{i}',
+            'prompt_ids': [10, 11], 'completion_ids': [20 + i], 'sampling_logprobs': [-0.3],
+            'reward': r, 'passed': True, 'timed_out': False,
+        }
+        for i, r in enumerate([1.0766, 1.0762, 1.0762, 1.0762])
+    ]
+    datums_ap, stats_ap = tn.build_grpo_datums(all_pass_jitter)
+    assert datums_ap == []
+    assert stats_ap['groups_with_spread'] == 0
+    assert stats_ap['skipped_all_pass_small_spread'] == 1
+
+    # Also skipped when `passed` flag is absent (inferred from all rewards >= 1.0)
+    all_pass_no_flag = [{k: v for k, v in row.items() if k != 'passed'} for row in all_pass_jitter]
+    datums_nf, stats_nf = tn.build_grpo_datums(all_pass_no_flag)
+    assert datums_nf == []
+    assert stats_nf['skipped_all_pass_small_spread'] == 1
+
+    # 2. Sub-1e-4 jitter on non-all-pass group is skipped cleanly
+    tiny_fail_jitter = [
+        {
+            'task_id': 'f-1', 'group_id': 'g_tiny', 'episode_id': f'ep_{i}',
+            'prompt_ids': [10, 11], 'completion_ids': [20 + i], 'sampling_logprobs': [-0.3],
+            'reward': r, 'passed': False, 'timed_out': False,
+        }
+        for i, r in enumerate([0.0, 5e-5])
+    ]
+    datums_tiny, stats_tiny = tn.build_grpo_datums(tiny_fail_jitter)
+    assert datums_tiny == []
+    assert stats_tiny['skipped_small_spread'] == 1
+
+    # 3. Non-all-pass group with 0.10 budget exhaustion penalty uses min_std=0.25 floor (no ±1.73 blow-up!)
+    penalty_group = [
+        {
+            'task_id': 'f-2', 'group_id': 'g_pen', 'episode_id': f'ep_{i}',
+            'prompt_ids': [10, 11], 'completion_ids': [20 + i], 'sampling_logprobs': [-0.3],
+            'reward': r, 'passed': False, 'timed_out': (r < 0.0),
+        }
+        for i, r in enumerate([0.0, 0.0, 0.0, -0.10])
+    ]
+    datums_pen, stats_pen = tn.build_grpo_datums(penalty_group)
+    assert stats_pen['groups_with_spread'] == 1
+    assert stats_pen['min_std'] == pytest.approx(0.25)
+    advs = [d.loss_fn_inputs['advantages'].to_torch().tolist()[-1] for d in datums_pen]
+    # mean = -0.025, std = 0.0433 < min_std=0.25 -> adv = (r - (-0.025)) / 0.25 = [+0.10, +0.10, +0.10, -0.30]
+    assert advs == pytest.approx([0.10, 0.10, 0.10, -0.30], abs=1e-5)
+
+    # 4. Explicit opt-out min_std=1e-6 restores raw Z-score normalization
+    datums_raw, _ = tn.build_grpo_datums(penalty_group, min_std=1e-6)
+    advs_raw = [d.loss_fn_inputs['advantages'].to_torch().tolist()[-1] for d in datums_raw]
+    assert advs_raw[-1] == pytest.approx(-1.73205, abs=1e-3)
+
+
 def test_download_external_weights_atomic_and_safe(tmp_path: Path):
     urls = {'adapter_config.json': 'https://example/cfg', 'adapter_model.safetensors': 'https://example/w'}
     blobs = {'https://example/cfg': b'{"r": 64}', 'https://example/w': b'WEIGHTS'}

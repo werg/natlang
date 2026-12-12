@@ -65,6 +65,7 @@ def main():
     ap.add_argument('--max-model-requests', type=int, default=64)
     ap.add_argument('--max-turns', type=int, default=128)
     ap.add_argument('--context-tokens', type=int, default=131072, help="call budget; follows the actor's served window when smaller")
+    ap.add_argument('--max-tokens', type=int, default=None, help='optional per-turn completion token cap (prevents runaway decodes from stalling batches)')
     ap.add_argument('--seed-base', type=int, default=SEED_BASE)
     ap.add_argument('--attempts', type=int, default=3, help='tries per episode after an infrastructure failure')
     ap.add_argument('--stagger', type=float, default=1.0, help='seconds between slot starts (a simultaneous start of 100+ collector processes peaks in memory)')
@@ -90,9 +91,15 @@ def main():
         (out / 'queue.jsonl').write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries))
     entries = list(read_jsonl(out / 'queue.jsonl'))
     from natlang_neuralese.common.sampling import rl_sampling_controls, sampling_law_of
-    (out / 'sampling-config.json').write_text(json.dumps(rl_sampling_controls(args.top_p, capture=True)) + '\n')
+    controls = rl_sampling_controls(args.top_p, capture=True)
+    if args.max_tokens is not None:
+        if args.max_tokens < 1:
+            raise SystemExit('--max-tokens must be a positive integer')
+        controls['max_tokens'] = int(args.max_tokens)
+    (out / 'sampling-config.json').write_text(json.dumps(controls) + '\n')
     spec = {'series': series(), 'endpoints': endpoints, 'policy_id': args.policy_id, 'samples': args.samples,
-            'sampling': {**sampling_law_of(args.top_p), 'temperature': args.temperature},
+            'sampling': {**sampling_law_of(args.top_p), 'temperature': args.temperature,
+                         **({'max_tokens': int(args.max_tokens)} if args.max_tokens is not None else {})},
             'started': time.time()}
     (out / 'collect-run.json').write_text(json.dumps(spec, indent=1) + '\n')
     work = out / 'workers'

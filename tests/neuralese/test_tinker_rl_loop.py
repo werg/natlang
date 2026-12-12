@@ -1213,7 +1213,10 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
             {'role': 'user', 'content': 'Judge whether item qualifies.'},
             {'role': 'user', 'content': decision_prompt(['"yes"', '"no"'])},
         ]
-        # Exact ts-host promptLogprobRequest: prompt_logprobs=0 (falsy!), add_generation_prompt=False, max_tokens=1
+        # Exact ts-host promptLogprobRequest: prompt_logprobs=0 (falsy!), add_generation_prompt=False, max_tokens=1.
+        # Declining MUST return HTTP 400 (without 'decision-score-failed') so ts-host promptLogprobDecider maps it
+        # cleanly to 'decision-unsupported' and falls back to generatedDecision!
+        import urllib.error
         probe_body = {
             'messages': dec_msgs + [{'role': 'assistant', 'content': '"yes"', 'reasoning': '', 'reasoning_content': ''}],
             'add_generation_prompt': False,
@@ -1227,9 +1230,11 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
             headers={'Content-Type': 'application/json'},
             method='POST',
         )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            probe_resp = json.loads(resp.read().decode('utf-8'))
-        assert 'prompt_logprobs' not in probe_resp
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5.0)
+        assert exc_info.value.code == 400
+        err_body = exc_info.value.read().decode('utf-8')
+        assert 'decision-score-failed' not in err_body
         assert len(sample_calls) == 0  # MUST NOT call Tinker sampler!
 
         # Batch /v1/natlang/score route MUST also decline cleanly without calling sampler
@@ -1296,6 +1301,11 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
             sresp = json.loads(resp.read().decode('utf-8'))
         r0 = sresp['results'][0]
         assert len(r0['log_probs']) == 2 and r0['log_probs'][0] > r0['log_probs'][1]
+        cap0 = r0['native_decision_capture']
+        assert cap0['schema'] == 'natlang.native-decision-capture/1'
+        assert isinstance(cap0['prompt'], list) and cap0['prompt'][0]['kind'] == 'tokens'
+        assert isinstance(cap0['continuations'], list) and len(cap0['continuations']) == 2
+        assert cap0['native_state_imports'] == []
         caps2, _ = proxy_score.pop_episode_captures('ep_scored')
         assert len(caps2) == 1
         assert caps2[0]['is_decision_score'] is True
@@ -1304,6 +1314,7 @@ def test_tinker_proxy_intercepts_prompt_logprobs_zero_and_records_decision_metad
         assert caps2[0]['decision']['options'] == ['"yes"', '"no"']
         assert caps2[0]['decision']['chosen_option'] == '"yes"'
         assert caps2[0]['decision']['chosen_index'] == 0
+        assert caps2[0]['native_decision_capture'] == cap0
     finally:
         proxy_score.stop()
 
@@ -1493,12 +1504,30 @@ def test_tinker_prompt_logprobs_zero_probe_scores_single_decision_options_and_sa
             lp = -0.2 if len(seen_inputs) == 1 else -1.5
             return _FakeFuture([lp] * prompt_logprobs_last_n)
 
-    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer, model_label='test-inkling')
-    proxy.configure_episode('ep_single')
+    # Default score_prompt_logprobs=False declines prompt_logprobs=0 with HTTP 400 (collector.ts compatibility)
+    proxy_default = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer, model_label='test-inkling')
+    assert proxy_default.score_prompt_logprobs is False
     base_msgs = [
         {'role': 'system', 'content': 'Decide cleanly.'},
         {'role': 'user', 'content': 'Is 2+2=4?'},
     ]
+    with pytest.raises(trl._ProxyHttpError) as exc_info:
+        proxy_default._handle_chat_completion('ep_declined', {
+            'messages': base_msgs + [{'role': 'assistant', 'content': '"yes"'}],
+            'add_generation_prompt': False,
+            'continue_final_message': False,
+            'prompt_logprobs': 0,
+            'max_tokens': 1,
+        })
+    assert exc_info.value.status == 400
+    assert 'decision-score-failed' not in json.dumps(exc_info.value.payload)
+    assert len(seen_inputs) == 0
+
+    # Explicit opt-in score_prompt_logprobs=True scores single-item probes via compute_logprobs
+    proxy = trl.TinkerSamplingProxy(
+        Sampler(), renderer, renderer.tokenizer, model_label='test-inkling', score_prompt_logprobs=True,
+    )
+    proxy.configure_episode('ep_single')
     r0 = proxy._handle_chat_completion('ep_single', {
         'messages': base_msgs + [{'role': 'assistant', 'content': '"yes"'}],
         'add_generation_prompt': False,
@@ -1539,3 +1568,84 @@ def test_tinker_prompt_logprobs_zero_probe_scores_single_decision_options_and_sa
         renderer,
     )
     assert len(ids) > 0
+
+
+def test_tinker_score_route_emits_exact_native_decision_capture_and_declines_collector_prompt_logprobs():
+    """/v1/natlang/score emits natlang.native-decision-capture/1 matching collector.ts/neuralese-server.ts,
+    while default /v1/chat/completions declines prompt_logprobs=0 with HTTP 400 so collector.ts never crashes."""
+    import urllib.error
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+
+    class Sampler:
+        def compute_logprobs(self, model_input, prompt_logprobs_last_n):
+            return _FakeFuture([-0.3] * prompt_logprobs_last_n)
+
+    proxy = trl.TinkerSamplingProxy(Sampler(), renderer, renderer.tokenizer, model_label='tinker://inkling-v1')
+    port = proxy.start()
+    try:
+        # 1. /v1/natlang/score with native_recording=True returns exact native_decision_capture payload
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/cap1/v1/natlang/score',
+            data=json.dumps({
+                'items': [{
+                    'messages': [{'role': 'user', 'content': 'Choose.'}],
+                    'continuations': ['"yes"', '"no"'],
+                    'open_reply': True,
+                    'reasoning': 'checked inputs',
+                    'native_recording': True,
+                }],
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            r0 = json.loads(resp.read().decode('utf-8'))['results'][0]
+        cap = r0['native_decision_capture']
+        assert cap['schema'] == 'natlang.native-decision-capture/1'
+        assert cap['open_reply'] is True
+        assert cap['reasoning'] == 'checked inputs'
+        assert cap['policy'] == {'model': 'tinker://inkling-v1', 'provider': 'tinker'}
+        assert cap['adapter_binding'] is None
+        assert cap['native_state_imports'] == []
+        assert len(cap['prompt']) == 1 and cap['prompt'][0]['kind'] == 'tokens' and len(cap['prompt'][0]['ids']) > 0
+        assert len(cap['continuations']) == 2 and all(len(c) > 0 for c in cap['continuations'])
+
+        # 2. Explicit native_recording=False omits native_decision_capture
+        req_no = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/cap2/v1/natlang/score',
+            data=json.dumps({
+                'items': [{
+                    'messages': [{'role': 'user', 'content': 'Choose.'}],
+                    'continuations': ['"yes"', '"no"'],
+                    'native_recording': False,
+                }],
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req_no, timeout=5.0) as resp:
+            r_no = json.loads(resp.read().decode('utf-8'))['results'][0]
+        assert 'native_decision_capture' not in r_no
+
+        # 3. Default /v1/chat/completions declines prompt_logprobs=0 with HTTP 400 (no 'decision-score-failed')
+        probe = urllib.request.Request(
+            f'http://127.0.0.1:{port}/ep/cap3/v1/chat/completions',
+            data=json.dumps({
+                'messages': [{'role': 'user', 'content': 'Choose.'}, {'role': 'assistant', 'content': '"yes"'}],
+                'add_generation_prompt': False,
+                'continue_final_message': False,
+                'prompt_logprobs': 0,
+                'max_tokens': 1,
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(probe, timeout=5.0)
+        assert exc_info.value.code == 400
+        err_text = exc_info.value.read().decode('utf-8')
+        assert 'decision-score-failed' not in err_text
+    finally:
+        proxy.stop()

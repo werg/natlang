@@ -566,6 +566,11 @@ def build_sft_datum(
     return datum, 'ok'
 
 
+DEFAULT_GRPO_MIN_STD = 0.25
+DEFAULT_GRPO_MIN_REWARD_SPREAD = 1e-4
+DEFAULT_GRPO_ALL_PASS_MIN_SPREAD = 0.05
+
+
 def build_grpo_datums(
     rollouts: Sequence[Mapping[str, Any]],
     *,
@@ -573,6 +578,9 @@ def build_grpo_datums(
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     score_timed_out_zero: bool = True,
     adv_eps: float = 1e-6,
+    min_std: float = DEFAULT_GRPO_MIN_STD,
+    min_reward_spread: float = DEFAULT_GRPO_MIN_REWARD_SPREAD,
+    all_pass_min_spread: float = DEFAULT_GRPO_ALL_PASS_MIN_SPREAD,
     loss_fn: str = 'importance_sampling',
     rl_think_weight: float = RL_THINK_WEIGHT_DEFAULT,
     tokenizer: Any | None = None,
@@ -582,12 +590,24 @@ def build_grpo_datums(
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
 
     Timed-out and truncated episodes are scored as ``0.0`` by default (never dropped), ensuring runaway reasoning
-    receives negative advantage signal. When ``tokenizer`` or ``think_close_id`` is provided and
+    receives negative advantage signal. Advantages divide by ``max(std_r, min_std, adv_eps)`` (default
+    ``min_std=0.25``) and groups with ``max(r) - min(r) < min_reward_spread`` (default ``1e-4``) or all-pass groups
+    with spread ``< all_pass_min_spread`` (default ``0.05``) are skipped so tiny token/call/floating jitter cannot be
+    Z-score amplified into full policy gradients. When ``tokenizer`` or ``think_close_id`` is provided and
     ``rl_think_weight < 1.0``, thinking tokens are multiplied by ``rl_think_weight * renorm`` and post-think tokens by
     ``1.0 * renorm`` (per-episode ``renorm = n_tokens / (w_think * n_think + n_post_think)``) so total episode PG
     weight stays invariant while boosting action/answer gradient share.
     """
     w_think = check_rl_think_weight(rl_think_weight)
+    eff_min_std = float(min_std)
+    eff_min_spread = float(min_reward_spread)
+    eff_all_pass_spread = float(all_pass_min_spread)
+    if not math.isfinite(eff_min_std) or eff_min_std < 0.0:
+        raise ValueError(f'min_std must be finite and >= 0, got {min_std!r}')
+    if not math.isfinite(eff_min_spread) or eff_min_spread < 0.0:
+        raise ValueError(f'min_reward_spread must be finite and >= 0, got {min_reward_spread!r}')
+    if not math.isfinite(eff_all_pass_spread) or eff_all_pass_spread < 0.0:
+        raise ValueError(f'all_pass_min_spread must be finite and >= 0, got {all_pass_min_spread!r}')
     if tinker_mod is None:
         import tinker as tinker_mod
 
@@ -599,10 +619,13 @@ def build_grpo_datums(
         'scored_timed_out_zero': 0,
         'skipped_invalid': 0,
         'skipped_too_long': 0,
+        'skipped_small_spread': 0,
+        'skipped_all_pass_small_spread': 0,
         'groups_total': 0,
         'groups_with_spread': 0,
         'datums_built': 0,
         'reward_mean': 0.0,
+        'min_std': eff_min_std,
         'rl_think_weight': float(w_think),
         'think_tokens': 0,
         'post_think_tokens': 0,
@@ -638,6 +661,8 @@ def build_grpo_datums(
         reward = min(0.0, raw_reward) if is_to else raw_reward
         if is_to:
             stats['scored_timed_out_zero'] = int(stats['scored_timed_out_zero']) + 1
+        raw_passed = row.get('passed')
+        passed_flag: bool | None = None if raw_passed is None else (False if is_to else bool(raw_passed))
         gkey = (str(row.get('task_id') or ''), str(row.get('group_id') or '0'))
         groups[gkey].append({
             'episode_id': str(row.get('episode_id')) if row.get('episode_id') is not None else None,
@@ -645,6 +670,7 @@ def build_grpo_datums(
             'completion_ids': [int(t) for t in comp_ids],
             'sampling_logprobs': [float(lp) for lp in comp_lps],
             'reward': reward,
+            'passed': passed_flag,
         })
 
     stats['groups_total'] = len(groups)
@@ -655,19 +681,34 @@ def build_grpo_datums(
         # Compute group mean/std at episode granularity when episode_id is present (so multi-turn episodes aren't
         # over-counted in the group baseline).
         ep_rewards: dict[str, float] = {}
+        ep_passed: dict[str, bool | None] = {}
         for idx_i, x in enumerate(items):
             ekey = x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
             if ekey not in ep_rewards:
                 ep_rewards[ekey] = x['reward']
+                ep_passed[ekey] = x['passed']
         rewards = list(ep_rewards.values())
         all_rewards.extend(rewards)
         if len(rewards) < 2:
+            continue
+        reward_spread = max(rewards) - min(rewards)
+        if reward_spread < eff_min_spread:
+            stats['skipped_small_spread'] = int(stats['skipped_small_spread']) + 1
+            continue
+        passed_vals = list(ep_passed.values())
+        if all(p is not None for p in passed_vals):
+            is_all_pass = all(p is True for p in passed_vals)
+        else:
+            is_all_pass = all(r >= 1.0 for r in rewards)
+        if is_all_pass and eff_all_pass_spread > 0.0 and reward_spread < eff_all_pass_spread:
+            stats['skipped_all_pass_small_spread'] = int(stats['skipped_all_pass_small_spread']) + 1
             continue
         mean_r = sum(rewards) / len(rewards)
         var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
         std_r = math.sqrt(var_r)
         if std_r <= float(adv_eps):
             continue
+        adv_denom = max(std_r, eff_min_std, float(adv_eps))
         stats['groups_with_spread'] = int(stats['groups_with_spread']) + 1
         item_keys = [
             x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
@@ -703,7 +744,7 @@ def build_grpo_datums(
                 ep_renorm[ekey] = (n_tok / eff) if (n_tok > 0 and eff > 0.0) else 0.0
 
         for ekey, x, tmask in zip(item_keys, items, item_masks):
-            adv = (x['reward'] - mean_r) / max(std_r, float(adv_eps))
+            adv = (x['reward'] - mean_r) / adv_denom
             full_ids = x['prompt_ids'] + x['completion_ids']
             input_ids = full_ids[:-1]
             target_ids = full_ids[1:]

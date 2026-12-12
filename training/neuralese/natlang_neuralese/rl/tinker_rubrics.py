@@ -305,16 +305,41 @@ def extract_idiomatic_signals(
                     if blk in writers and writers[blk] != reader:
                         neuralese_exchanges += 1
 
-    # Repeated actions from task_rollouts execution_efficiency or rollout_math.
+    # Repeated actions from task_rollouts execution_efficiency/efficiency or rollout_math.
     repeated_actions = 0
-    eff = ((scored_row or {}).get('reward') or {}).get('execution_efficiency') if isinstance((scored_row or {}).get('reward'), Mapping) else None
-    if isinstance(eff, Mapping) and eff.get('repeated_actions') is not None:
+    raw_reward = (scored_row or {}).get('reward')
+    eff: Mapping[str, Any] | None = None
+    if isinstance(raw_reward, Mapping):
+        for eff_key in ('execution_efficiency', 'efficiency'):
+            cand = raw_reward.get(eff_key)
+            if isinstance(cand, Mapping) and cand.get('repeated_actions') is not None:
+                eff = cand
+                break
+    if eff is None and isinstance(scored_row, Mapping):
+        top_eff = scored_row.get('execution_efficiency')
+        if isinstance(top_eff, Mapping) and top_eff.get('repeated_actions') is not None:
+            eff = top_eff
+    if eff is not None:
         repeated_actions = int(eff.get('repeated_actions') or 0)
     elif source_turns:
         try:
             from .rollout_math import execution_efficiency_counters
 
-            repeated_actions = int(execution_efficiency_counters([dict(t) for t in source_turns]).get('repeated_actions') or 0)
+            # Tinker proxy captures lack explicit invocation_id; synthesize a stable key per invocation prefix
+            # so cross-turn identical no-progress repeats in the same invocation are still detected on timeouts.
+            norm_turns: list[dict[str, Any]] = []
+            sig_to_inv: dict[str, str] = {}
+            for t in source_turns:
+                td = dict(t)
+                if not (isinstance(td.get('invocation_id'), str) and td['invocation_id']):
+                    msgs = td.get('messages')
+                    if isinstance(msgs, list) and msgs:
+                        sig = json.dumps(msgs[:2], sort_keys=True, ensure_ascii=False, default=str)
+                    else:
+                        sig = str(td.get('invocation_role') or 'root')
+                    td['invocation_id'] = sig_to_inv.setdefault(sig, f'__synth_inv_{len(sig_to_inv)}')
+                norm_turns.append(td)
+            repeated_actions = int(execution_efficiency_counters(norm_turns).get('repeated_actions') or 0)
         except Exception:
             repeated_actions = 0
 
@@ -396,7 +421,29 @@ def _episode_has_delegation(ep: Mapping[str, Any]) -> bool:
     return False
 
 
+def _episode_repeated_actions(ep: Mapping[str, Any]) -> int:
+    """Extract repeated no-progress action count for one episode."""
+    if ep.get('repeated_actions') is not None:
+        return int(ep['repeated_actions'] or 0)
+    sig_raw = ep.get('idiomatic_signals')
+    if isinstance(sig_raw, IdiomaticSignals):
+        return int(sig_raw.repeated_actions or 0)
+    if isinstance(sig_raw, Mapping) and sig_raw.get('repeated_actions') is not None:
+        return int(sig_raw.get('repeated_actions') or 0)
+    turns = ep.get('turns')
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) and turns:
+        return int(extract_idiomatic_signals(turns).repeated_actions)
+    return 0
+
+
 BUDGET_EXHAUSTION_OUTCOMES = frozenset(('budget_exhaustion', 'repetition'))
+LOOPING_FAILURE_REPEATED_ACTIONS = 4
+ALL_PASS_GATED_RUBRIC_BONUSES = (
+    'efficiency',
+    'compactness',
+    'inkling_efficiency',
+    'worker_delegation',
+)
 
 
 def apply_tinker_reward_shaping(
@@ -405,6 +452,7 @@ def apply_tinker_reward_shaping(
     concise_pass_bonus: float = 0.0,
     idiomatic_bonus: float = 0.0,
     concise_all_pass: bool = False,
+    shape_all_pass: bool = False,
     max_total_shaping_bonus: float = 0.15,
     gate_redundant_delegation: bool = True,
     budget_exhaustion_penalty: float = 0.10,
@@ -413,19 +461,24 @@ def apply_tinker_reward_shaping(
 
     Invariants preserved:
       1. Pass-only: failing and timed-out episodes receive 0.0 shaping bonus.
-      2. Mixed-delegation gate (``gate_redundant_delegation=True``, default): when a passing group contains BOTH
-         delegated and non-delegated passes, any delegated pass whose Inkling token usage is ``>=`` the best
-         non-delegated pass has its ``worker_delegation`` bonus zeroed out so redundant child calls earn ``0.0``
-         extra credit.
-      3. Concise pass bonus ranks passing episodes on combined fewer model calls (50%) and fewer completion tokens
+      2. All-pass micro-bonus gate (``shape_all_pass=False``, default): when every episode in a multi-episode group
+         passes, rubric micro-bonuses (``efficiency``, ``compactness``, ``inkling_efficiency``, ``worker_delegation``)
+         and ``idiomatic_bonus`` are withheld/zeroed so tiny call/token differences do not create spurious intra-group
+         reward spread that GRPO Z-score normalization amplifies into full policy gradients.
+      3. Mixed-delegation gate (``gate_redundant_delegation=True``, default): when a passing group contains BOTH
+         delegated and non-delegated passes (in a mixed pass/fail group, or when ``shape_all_pass=True``), any
+         delegated pass whose Inkling token usage is ``>=`` the best non-delegated pass has its ``worker_delegation``
+         bonus zeroed out so redundant child calls earn ``0.0`` extra credit.
+      4. Concise pass bonus ranks passing episodes on combined fewer model calls (50%) and fewer completion tokens
          (50%), applied strictly on mixed (pass + fail) groups by default (``concise_all_pass=False``) so all-pass
          groups never suffer ``</think>`` collapse (matching ``grpo.apply_concise_pass_bonus``).
-      4. Budget exhaustion / repetition penalty (``budget_exhaustion_penalty=0.10`` default, ``0.0`` opt-out): when a
-         group contains >= 1 failing ``budget_exhaustion``/``repetition`` episode AND >= 1 non-exhausted episode,
-         subtracts ``budget_exhaustion_penalty`` from the exhausted/looping episodes so hitting the call limit ranks
-         strictly below concise wrong answers without fabricating spread on all-exhausted groups.
-      5. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) and memetic anchor groups are never shifted.
-      6. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
+      5. Budget exhaustion / repetition / action-loop penalty (``budget_exhaustion_penalty=0.10`` default, ``0.0``
+         opt-out): when a group contains >= 1 failing episode that hit ``budget_exhaustion``/``repetition`` OR
+         ``repeated_actions >= 4`` (including wall-clock timeouts before ``max_model_requests``) AND >= 1
+         non-exhausted episode, subtracts ``budget_exhaustion_penalty`` from the exhausted/looping episodes without
+         fabricating spread on all-exhausted groups.
+      6. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) and memetic anchor groups are never shifted.
+      7. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
          dominates every partial failure.
     """
     if not episodes:
@@ -437,9 +490,43 @@ def apply_tinker_reward_shaping(
 
     passing = [ep for ep in episodes if bool(ep.get('passed')) and not bool(ep.get('timed_out'))]
     failing = [ep for ep in episodes if not bool(ep.get('passed')) or bool(ep.get('timed_out'))]
+    is_all_pass_group = len(episodes) >= 2 and not failing and len(passing) == len(episodes)
+
+    # 0a. All-pass micro-bonus gate: strip call/token/char/delegation rubric micro-bonuses on all-pass groups
+    # so 0.0004 token/char jitter can never manufacture intra-group GRPO spread.
+    if is_all_pass_group and not shape_all_pass:
+        for ep in passing:
+            sc = ep.get('rubric_score')
+            stripped = 0.0
+            if isinstance(sc, RubricScore):
+                new_comps = dict(sc.components)
+                for bonus_key in ALL_PASS_GATED_RUBRIC_BONUSES:
+                    val = float(new_comps.get(bonus_key) or 0.0)
+                    if val > 0.0:
+                        stripped += val
+                        new_comps[bonus_key] = 0.0
+                if stripped > 0.0:
+                    ep['reward'] = float(ep['reward']) - stripped
+                    ep['all_pass_micro_bonuses_zeroed'] = True
+                    new_comps['all_pass_micro_bonuses_zeroed'] = 1.0
+                    ep['rubric_score'] = RubricScore(
+                        family=sc.family,
+                        reward=float(ep['reward']),
+                        passed=sc.passed,
+                        timed_out=sc.timed_out,
+                        components=new_comps,
+                    )
+            else:
+                for bonus_key in ALL_PASS_GATED_RUBRIC_BONUSES:
+                    val = float(ep.get(bonus_key) or 0.0)
+                    if val > 0.0:
+                        stripped += val
+                if stripped > 0.0:
+                    ep['reward'] = float(ep['reward']) - stripped
+                    ep['all_pass_micro_bonuses_zeroed'] = True
 
     # 0. Mixed-delegation redundant-worker gate: zero out worker_delegation when Inkling tokens >= best non-delegated pass.
-    if gate_redundant_delegation and len(passing) >= 2:
+    if gate_redundant_delegation and len(passing) >= 2 and (not is_all_pass_group or shape_all_pass):
         non_deleg_passes = [ep for ep in passing if not _episode_has_delegation(ep)]
         deleg_passes = [ep for ep in passing if _episode_has_delegation(ep)]
         if non_deleg_passes and deleg_passes:
@@ -467,14 +554,17 @@ def apply_tinker_reward_shaping(
                             components=new_comps,
                         )
 
-    # 0b. Explicit budget_exhaustion / repetition penalty (mixed groups only; skips all-exhausted groups).
+    # 0b. Explicit budget_exhaustion / repetition / action-loop penalty (mixed groups only; skips all-exhausted groups).
     b_pen = max(0.0, float(budget_exhaustion_penalty or 0.0))
     penalized_ids: set[int] = set()
     if b_pen > 0.0 and len(episodes) >= 2:
         exhausted = [
             ep for ep in episodes
             if (not bool(ep.get('passed')) or bool(ep.get('timed_out')))
-            and str(ep.get('outcome') or '') in BUDGET_EXHAUSTION_OUTCOMES
+            and (
+                str(ep.get('outcome') or '') in BUDGET_EXHAUSTION_OUTCOMES
+                or _episode_repeated_actions(ep) >= LOOPING_FAILURE_REPEATED_ACTIONS
+            )
         ]
         if exhausted and len(exhausted) < len(episodes):
             penalized_ids = {id(ep) for ep in exhausted}
@@ -529,6 +619,7 @@ def apply_tinker_reward_shaping(
                 concise_map[id(ep)] = c_cap * _clamp01(frac)
 
     # 2. Apply idiomatic + concise shaping with strict cap and update RubricScore provenance.
+    can_idiomatic = i_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
     for ep in episodes:
         passed = bool(ep.get('passed'))
         timed_out = bool(ep.get('timed_out'))
@@ -542,7 +633,7 @@ def apply_tinker_reward_shaping(
             sig = extract_idiomatic_signals(ep.get('turns') or ())
             ep['idiomatic_signals'] = sig.to_dict()
 
-        ib = compute_idiomatic_bonus(sig, passed=passed, timed_out=timed_out, cap=i_cap)
+        ib = compute_idiomatic_bonus(sig, passed=passed, timed_out=timed_out, cap=i_cap) if can_idiomatic else 0.0
         raw_total = cb + ib
         if raw_total > total_cap and raw_total > 0.0:
             scale = total_cap / raw_total
