@@ -2631,6 +2631,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         init_sampler_path = tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}').result().path
         sampling_client = sc.create_sampling_client(model_path=init_sampler_path).result()
         saved_samplers: list[str] = [init_sampler_path]
+        saved_milestone_samplers: list[str] = []
         saved_states: list[str] = [args.resume_state] if (args.resume_state and args.prune_resume_state) else []
         cur_sampler_path = init_sampler_path
         cur_state_path = args.resume_state
@@ -2682,7 +2683,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'oai_base_url': TINKER_OAI_BASE_URL,
                 'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
                 'commit': _git_commit(),
-            }, rc, saved_samplers, saved_states, args.keep_checkpoints)
+            }, rc, saved_samplers, saved_states, args.keep_checkpoints, milestone_samplers=saved_milestone_samplers)
 
         while step < int(args.start_step) + int(args.max_steps):
             step += 1
@@ -2822,12 +2823,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 last_updated_sched_state = scheduler.state_dict(step=step)
 
                 # Refresh on-policy sampler weights. Prune only after publishing the recovery pointer.
+                # Retain milestone samplers (at save_state_every steps) on the slower state retention cadence
+                # so held-out champion evaluations never lose their sampler weights mid-run.
+                is_state_milestone = int(args.save_state_every) > 0 and step % int(args.save_state_every) == 0
                 cur_sampler_path = tc.save_weights_for_sampler(f'rl-step-{step:06d}').result().path
-                saved_samplers.append(cur_sampler_path)
+                if is_state_milestone:
+                    saved_milestone_samplers.append(cur_sampler_path)
+                else:
+                    saved_samplers.append(cur_sampler_path)
                 new_client = sc.create_sampling_client(model_path=cur_sampler_path).result()
                 proxy.set_sampling_client(new_client, model_label=cur_sampler_path)
 
-                if int(args.save_state_every) > 0 and step % int(args.save_state_every) == 0:
+                if is_state_milestone:
                     cur_state_path = tc.save_state(f'rl-state-{step:06d}').result().path
                     last_state_step = step
                     saved_states.append(cur_state_path)

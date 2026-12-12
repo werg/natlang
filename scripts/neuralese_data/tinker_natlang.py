@@ -822,12 +822,25 @@ def _prune_old_checkpoints(
     return deleted
 
 
-def _publish_recovery_pointer(path, metadata, rest_client, samplers, states, keep):
+def _publish_recovery_pointer(
+    path,
+    metadata,
+    rest_client,
+    samplers,
+    states,
+    keep,
+    milestone_samplers=None,
+):
     """Make the new recovery pointer durable before deleting its predecessors."""
     write_json_durable(path, metadata)
     retention = max(1, keep) if keep >= 0 else -1
-    return (_prune_old_checkpoints(rest_client, samplers, retention)
-            + _prune_old_checkpoints(rest_client, states, retention))
+    deleted = (
+        _prune_old_checkpoints(rest_client, samplers, retention)
+        + _prune_old_checkpoints(rest_client, states, retention)
+    )
+    if milestone_samplers is not None:
+        deleted += _prune_old_checkpoints(rest_client, milestone_samplers, retention)
+    return deleted
 
 
 def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:

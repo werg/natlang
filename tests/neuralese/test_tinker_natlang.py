@@ -316,6 +316,46 @@ def test_prune_old_checkpoints_keeps_newest():
     assert history == ['tinker://r/w/3']
 
 
+def test_publish_recovery_pointer_retains_milestone_samplers_separately(tmp_path):
+    deleted: list[str] = []
+
+    class _FakeRC:
+        def delete_checkpoint_from_tinker_path(self, path: str):
+            deleted.append(path)
+            return _FakeFuture(None)
+
+    latest = tmp_path / 'latest.json'
+    samplers = ['tinker://r/s/441', 'tinker://r/s/442', 'tinker://r/s/443', 'tinker://r/s/444']
+    milestone_samplers = ['tinker://r/s/430', 'tinker://r/s/440']
+    states = ['tinker://r/st/430', 'tinker://r/st/440']
+    pruned = tn._publish_recovery_pointer(
+        latest,
+        {'step': 440, 'sampler_step': 444},
+        _FakeRC(),
+        samplers,
+        states,
+        keep=3,
+        milestone_samplers=milestone_samplers,
+    )
+    assert pruned == ['tinker://r/s/441']
+    assert samplers == ['tinker://r/s/442', 'tinker://r/s/443', 'tinker://r/s/444']
+    # Milestone samplers survive rolling sampler pruning until >keep milestones exist.
+    assert milestone_samplers == ['tinker://r/s/430', 'tinker://r/s/440']
+    assert states == ['tinker://r/st/430', 'tinker://r/st/440']
+    milestone_samplers.extend(['tinker://r/s/450', 'tinker://r/s/460'])
+    pruned2 = tn._publish_recovery_pointer(
+        latest,
+        {'step': 460, 'sampler_step': 460},
+        _FakeRC(),
+        samplers,
+        states,
+        keep=3,
+        milestone_samplers=milestone_samplers,
+    )
+    assert pruned2 == ['tinker://r/s/430']
+    assert milestone_samplers == ['tinker://r/s/440', 'tinker://r/s/450', 'tinker://r/s/460']
+
+
 def test_inkling2_renderer_normalizes_teacher_text_content_parts():
     from tml_renderers.renderers import Inkling2
 
