@@ -6590,7 +6590,9 @@ def train(args):
 
     behaviour = None
     if args.behaviour_probe != '-':
-        if Path(args.behaviour_probe).exists():
+        if disaggregated and learner_device.type == 'cpu':
+            log_line(log, {'event': 'behaviour probe skipped on cpu disaggregated mirror', 'path': args.behaviour_probe})
+        elif Path(args.behaviour_probe).exists():
             behaviour = json.loads(Path(args.behaviour_probe).read_text())
         else:
             log_line(log, {'event': 'no behaviour probe', 'path': args.behaviour_probe})
@@ -6625,7 +6627,8 @@ def train(args):
             if probes and not args.no_actor_sync:
                 log_probe(version, 'actor')
     if probes:
-        log_probe(step, 'learner')
+        if not (disaggregated and learner_device.type == 'cpu'):
+            log_probe(step, 'learner')
         log_probe(step, 'actor')
     strict_series = ['--strict-series'] if args.held_strict_series else []
     step0 = work / 'held' / 'step-00000'
