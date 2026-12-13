@@ -484,12 +484,14 @@ def test_upload_release_to_actor_uploads_soft_state_parent_and_artifact_closure(
 
 def test_sglang_release_for_compile_releases_and_restores_even_on_error() -> None:
     """SGLang memory-saver release/resume must retract, release, resume, reload weights, and continue."""
-    calls: list[tuple[str, dict | None]] = []
+    calls: list[tuple[str, str, dict | None]] = []
 
-    def fake_http(url: str, body=None, **_kw):
-        calls.append((url, body))
+    def fake_http(url: str, *, method: str = 'GET', payload=None, timeout: float = 60.0):
+        calls.append((method, url, payload))
         if url.endswith('/get_model_info'):
+            assert method == 'GET'
             return {'model_path': '/tmp/exported-hf'}
+        assert method == 'POST'
         if url.endswith('/update_weights_from_disk'):
             return {'success': True}
         return {'status': 'ok'}
@@ -498,12 +500,12 @@ def test_sglang_release_for_compile_releases_and_restores_even_on_error() -> Non
     with efpc._sglang_release_for_compile('http://127.0.0.1:19530', 'kv_cache,weights,cuda_graph', http_json=fake_http) as info:
         assert info['released'] is True
         assert info['model_path'] == '/tmp/exported-hf'
-        assert [u.rsplit('/', 1)[-1] for u, _ in calls] == [
-            'get_model_info', 'pause_generation', 'release_memory_occupation',
+        assert [(m, u.rsplit('/', 1)[-1]) for m, u, _ in calls] == [
+            ('GET', 'get_model_info'), ('POST', 'pause_generation'), ('POST', 'release_memory_occupation'),
         ]
-    assert [u.rsplit('/', 1)[-1] for u, _ in calls] == [
-        'get_model_info', 'pause_generation', 'release_memory_occupation',
-        'resume_memory_occupation', 'update_weights_from_disk', 'continue_generation',
+    assert [(m, u.rsplit('/', 1)[-1]) for m, u, _ in calls] == [
+        ('GET', 'get_model_info'), ('POST', 'pause_generation'), ('POST', 'release_memory_occupation'),
+        ('POST', 'resume_memory_occupation'), ('POST', 'update_weights_from_disk'), ('POST', 'continue_generation'),
     ]
 
     # Error inside compile body still restores & continues generation!
@@ -511,9 +513,9 @@ def test_sglang_release_for_compile_releases_and_restores_even_on_error() -> Non
     with pytest.raises(RuntimeError, match='boom'):
         with efpc._sglang_release_for_compile('http://127.0.0.1:19530', 'kv_cache', http_json=fake_http):
             raise RuntimeError('boom')
-    assert [u.rsplit('/', 1)[-1] for u, _ in calls] == [
-        'pause_generation', 'release_memory_occupation',
-        'resume_memory_occupation', 'continue_generation',
+    assert [(m, u.rsplit('/', 1)[-1]) for m, u, _ in calls] == [
+        ('POST', 'pause_generation'), ('POST', 'release_memory_occupation'),
+        ('POST', 'resume_memory_occupation'), ('POST', 'continue_generation'),
     ]
 
     # Disabled when sglang_url is None

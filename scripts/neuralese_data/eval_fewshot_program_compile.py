@@ -1089,31 +1089,32 @@ def _sglang_release_for_compile(
     base = sglang_url.rstrip('/')
     resolved_model_path = model_path
     if 'weights' in tags and not resolved_model_path:
-        info = http_json(f'{base}/get_model_info', timeout=min(timeout, 30.0))
+        info = http_json(f'{base}/get_model_info', method='GET', timeout=min(timeout, 30.0))
         resolved_model_path = str(info.get('model_path') or '').strip() or None
         if not resolved_model_path:
             raise RuntimeError(f'SGLang {base}/get_model_info did not return model_path required to reload weights')
-    http_json(f'{base}/pause_generation', {'mode': 'retract'}, timeout=timeout)
+    http_json(f'{base}/pause_generation', method='POST', payload={'mode': 'retract'}, timeout=timeout)
     try:
-        http_json(f'{base}/release_memory_occupation', {'tags': tags}, timeout=timeout)
+        http_json(f'{base}/release_memory_occupation', method='POST', payload={'tags': tags}, timeout=timeout)
     except Exception:
-        http_json(f'{base}/continue_generation', {}, timeout=timeout)
+        http_json(f'{base}/continue_generation', method='POST', payload={}, timeout=timeout)
         raise
     try:
         yield {'released': True, 'tags': tags, 'model_path': resolved_model_path}
     finally:
         try:
-            http_json(f'{base}/resume_memory_occupation', {'tags': tags}, timeout=timeout)
+            http_json(f'{base}/resume_memory_occupation', method='POST', payload={'tags': tags}, timeout=timeout)
             if 'weights' in tags and resolved_model_path:
                 upd = http_json(
                     f'{base}/update_weights_from_disk',
-                    {'model_path': resolved_model_path, 'flush_cache': True},
+                    method='POST',
+                    payload={'model_path': resolved_model_path, 'flush_cache': True},
                     timeout=timeout,
                 )
                 if not upd.get('success', False):
                     raise RuntimeError(f'SGLang weight reload after compile failed: {json.dumps(upd)[:400]}')
         finally:
-            http_json(f'{base}/continue_generation', {}, timeout=timeout)
+            http_json(f'{base}/continue_generation', method='POST', payload={}, timeout=timeout)
 
 
 def compile_program_fewshot(
