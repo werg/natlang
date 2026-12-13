@@ -85,7 +85,7 @@ def test_colab_bootstrap_tpu_mode_skips_sglang_node_and_mps(tmp_path: Path):
     env_txt = colab_bootstrap.env_script(tmp_path / 'natlang', tmp_path / 'venv', None, tmp_path, mode='tpu')
     assert 'NATLANG_STATIC_BUCKETS=1' in env_txt
     assert 'CUDA_MPS_PIPE_DIRECTORY' not in env_txt
-    assert 'xgrammar' in colab_bootstrap.TPU_NO_DEPS_REQUIREMENTS
+    assert 'xgrammar==0.2.7' in colab_bootstrap.TPU_NO_DEPS_REQUIREMENTS
     assert 'apache-tvm-ffi' in colab_bootstrap.TPU_NO_DEPS_REQUIREMENTS
 
     ready = colab_bootstrap.bootstrap(

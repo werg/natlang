@@ -99,7 +99,7 @@ TPU_REQUIREMENTS = (
 # Grammar masking (`tool_grammar.py`) needs xgrammar + apache-tvm-ffi; install --no-deps on TPU VMs
 # so xgrammar's Linux x86_64 `triton` metadata never pulls CUDA wheels over preinstalled TorchTPU.
 TPU_NO_DEPS_REQUIREMENTS = (
-    'xgrammar',
+    'xgrammar==0.2.7',
     'apache-tvm-ffi',
 )
 
