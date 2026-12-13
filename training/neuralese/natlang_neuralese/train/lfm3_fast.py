@@ -299,9 +299,9 @@ def _dense_attend(q, k, v, mask, scale):
     return out[0].transpose(0, 1)
 
 
-_TILED_ATTN_Q_BLOCK = 512
-_TILED_ATTN_K_BLOCK = 512
-_TILED_ATTN_MIN_LEN = 2048
+_TILED_ATTN_Q_BLOCK = 2048
+_TILED_ATTN_K_BLOCK = 2048
+_TILED_ATTN_MIN_LEN = 4096
 
 
 class _TiledCausalAttention(torch.autograd.Function):
@@ -333,7 +333,6 @@ class _TiledCausalAttention(torch.autograd.Function):
             q1 = min(total, q0 + q_block)
             bq = q1 - q0
             q_blk = qt[:, q0:q1, :]                                   # (Hq, Bq, D)
-            q_blk_f = q_blk.float()
             q_doc = doc[q0:q1]                                         # (Bq,)
             q_idx = torch.arange(q0, q1, device=device)
 
@@ -355,7 +354,7 @@ class _TiledCausalAttention(torch.autograd.Function):
                 if window >= 0:
                     mask = mask & ((q_idx[:, None] - k_idx[None, :]) <= window)
 
-                scores = torch.matmul(q_blk_f, k_blk.float().transpose(-1, -2)) * scale
+                scores = torch.matmul(q_blk, k_blk.transpose(-1, -2)).float() * scale
                 scores = scores.masked_fill(~mask[None, :, :], -1e30)
                 tile_max = scores.amax(dim=-1, keepdim=True)
                 new_max = torch.maximum(m, tile_max)
@@ -402,9 +401,7 @@ class _TiledCausalAttention(torch.autograd.Function):
             q1 = min(total, q0 + q_block)
             bq = q1 - q0
             q_blk = qt[:, q0:q1, :]
-            q_blk_f = q_blk.float()
             go_blk = go_t[:, q0:q1, :]
-            go_blk_f = go_blk.float()
             lse_blk = lse[:, q0:q1, :]
             delta_blk = delta_all[:, q0:q1, :]
             q_doc = doc[q0:q1]
@@ -430,11 +427,11 @@ class _TiledCausalAttention(torch.autograd.Function):
                 if window >= 0:
                     mask = mask & ((q_idx[:, None] - k_idx[None, :]) <= window)
 
-                scores = torch.matmul(q_blk_f, k_blk.float().transpose(-1, -2)) * scale
+                scores = torch.matmul(q_blk, k_blk.transpose(-1, -2)).float() * scale
                 p = torch.exp(scores - lse_blk).masked_fill(~mask[None, :, :], 0.0)
 
                 dv_hq = torch.matmul(p.to(go_blk.dtype).transpose(-1, -2), go_blk).float()
-                dp = torch.matmul(go_blk_f, v_blk.float().transpose(-1, -2))
+                dp = torch.matmul(go_blk, v_blk.transpose(-1, -2)).float()
                 ds = p * (dp - delta_blk) * scale
                 dq_blk = dq_blk + torch.matmul(ds.to(k_blk.dtype), k_blk).float()
                 dk_hq = torch.matmul(ds.to(q_blk.dtype).transpose(-1, -2), q_blk).float()

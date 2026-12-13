@@ -21,6 +21,7 @@ ideal for Colab TPU over an existing SSH ControlMaster tunnel).
 from __future__ import annotations
 
 import collections
+import http.client
 import http.server
 import json
 import math
@@ -583,10 +584,14 @@ def execute_disaggregated_rl_step(
         acc = DeferredMetricAccumulator()
 
         # 1. Reference pass (frozen start policy via reference_view, zero base weight copy).
+        # On TPU, flush the lazy XLA graph per microbatch and offload reference log-probs to CPU so
+        # host RAM stays O(1) across steps with hundreds of microbatches instead of queuing the entire
+        # reference pass into one giant lazy IR trace.
         t_ref = time.time()
+        n_batches = len(batches)
         if reference_active and batches:
             with torch.no_grad():
-                for batch_idx in batches:
+                for bi, batch_idx in enumerate(batches, 1):
                     if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') for i in batch_idx):
                         continue
                     ids_t, pos_t, tgt_t, lengths, imports_d, meta, _ = _build_batch_tensors(
@@ -611,9 +616,21 @@ def execute_disaggregated_rl_step(
                             trainable_rows=ref_rows if ref_rows is not None else False,
                             static_buckets=use_static,
                         )
+                    if device.type == 'tpu':
+                        synchronize_device(device)
+                        logp_ref = logp_ref.detach().cpu()
                     counts = [m[1] for m in meta]
                     for (idx, _cnt, _alp, _w), part in zip(meta, logp_ref.split(counts)):
                         refs[idx] = part.detach()
+                    if device.type == 'tpu' and (bi == 1 or bi % 50 == 0 or bi == n_batches):
+                        print(json.dumps({
+                            'event': 'tpu_rl_phase',
+                            'step': int(packet.step),
+                            'phase': 'reference',
+                            'done': bi,
+                            'total': n_batches,
+                            'elapsed_s': round(time.time() - t_ref, 1),
+                        }), flush=True)
         synchronize_device(device)
         phase_s['reference_forward'] = round(time.time() - t_ref, 3)
 
@@ -621,7 +638,7 @@ def execute_disaggregated_rl_step(
         t_pol = time.time()
         learner.zero_grad(set_to_none=True)
         total_loss_tokens = 0
-        for batch_idx in batches:
+        for bi, batch_idx in enumerate(batches, 1):
             ids_t, pos_t, tgt_t, lengths, imports_d, meta, pos_np = _build_batch_tensors(
                 chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
             )
@@ -704,9 +721,11 @@ def execute_disaggregated_rl_step(
                 pg_loss = -(pg_weight * adv * eff_policy_logp).sum() * token_scale
                 loss = loss + pg_loss
 
-                ref = refs.get(idx)
+                ref = refs.pop(idx, None)
                 kl_val = None
                 if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
+                    if ref.device != device:
+                        ref = ref.to(device)
                     d_kl = ref - logp
                     kl_term_val = _kl_term(d_kl, kl_estimator) * row_w
                     loss = loss + (kl_beta * kl_term_val.sum() * token_scale)
@@ -724,8 +743,17 @@ def execute_disaggregated_rl_step(
 
             if loss.requires_grad:
                 loss.backward()
-                if device.type == 'tpu':
-                    synchronize_device(device)
+            if device.type == 'tpu':
+                synchronize_device(device)
+                if bi == 1 or bi % 50 == 0 or bi == n_batches:
+                    print(json.dumps({
+                        'event': 'tpu_rl_phase',
+                        'step': int(packet.step),
+                        'phase': 'policy',
+                        'done': bi,
+                        'total': n_batches,
+                        'elapsed_s': round(time.time() - t_pol, 1),
+                    }), flush=True)
             forward_tokens += int(ids_t.shape[0])
 
         # 3. Decision option-softmax + optional decision token KL
@@ -821,6 +849,17 @@ def execute_disaggregated_rl_step(
                 term.backward()
                 decisions_trained += 1
                 forward_tokens += int(d_ids.shape[0])
+                if device.type == 'tpu':
+                    synchronize_device(device)
+                    if decisions_trained == 1 or decisions_trained % 100 == 0 or decisions_trained == len(decisions):
+                        print(json.dumps({
+                            'event': 'tpu_rl_phase',
+                            'step': int(packet.step),
+                            'phase': 'decisions',
+                            'done': decisions_trained,
+                            'total': len(decisions),
+                            'elapsed_s': round(time.time() - t_pol, 1),
+                        }), flush=True)
 
         synchronize_device(device)
         phase_s['policy_forward_backward'] = round(time.time() - t_pol, 3)
@@ -1022,18 +1061,30 @@ class DisaggregatedHTTPClient:
 
     def submit_batch(self, packet: RolloutBatchPacket) -> dict[str, Any]:
         blob, codec = serialize_batch_bytes(packet)
-        req = urllib.request.Request(
-            f'{self.base_url}/v1/rl/batch',
-            data=blob,
-            headers={
-                'Content-Type': 'application/octet-stream',
-                'X-Natlang-Codec': codec,
-                'X-Natlang-Step': str(packet.step),
-            },
-            method='POST',
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            return json.loads(resp.read().decode('utf-8'))
+        last_err: Exception | None = None
+        for attempt in range(5):
+            req = urllib.request.Request(
+                f'{self.base_url}/v1/rl/batch',
+                data=blob,
+                headers={
+                    'Content-Type': 'application/octet-stream',
+                    'X-Natlang-Codec': codec,
+                    'X-Natlang-Step': str(packet.step),
+                },
+                method='POST',
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    return json.loads(resp.read().decode('utf-8'))
+            except urllib.error.HTTPError as err:
+                if err.code < 500:
+                    raise
+                last_err = err
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as err:
+                last_err = err
+            time.sleep(min(15.0, 2.0 ** attempt))
+        assert last_err is not None
+        raise last_err
 
     def wait_for_result(
         self,
@@ -1056,8 +1107,11 @@ class DisaggregatedHTTPClient:
                             )
                         return res
             except urllib.error.HTTPError as err:
-                if err.code != 202:
+                if err.code != 202 and err.code < 500:
                     raise
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError):
+                # Transient learner restart or SSH tunnel blip: keep polling until deadline.
+                pass
             if time.time() >= deadline:
                 raise TimeoutError(f'timed out waiting {timeout_s:.1f}s for remote learner step {step}')
             time.sleep(poll_s)
@@ -1071,8 +1125,22 @@ class DisaggregatedHTTPClient:
         try:
             for filename in ('policy_manifest.json', 'adapter_factors_fp32.safetensors'):
                 url = f'{self.base_url}/v1/rl/factors/{int(step)}/{filename}'
-                with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
-                    (stage / filename).write_bytes(resp.read())
+                last_err: Exception | None = None
+                for attempt in range(5):
+                    try:
+                        with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
+                            (stage / filename).write_bytes(resp.read())
+                        last_err = None
+                        break
+                    except urllib.error.HTTPError as err:
+                        if err.code < 500:
+                            raise
+                        last_err = err
+                    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as err:
+                        last_err = err
+                    time.sleep(min(15.0, 2.0 ** attempt))
+                if last_err is not None:
+                    raise last_err
             manifest = json.loads((stage / 'policy_manifest.json').read_text())
             if manifest.get('schema') != FACTOR_EXPORT_SCHEMA:
                 raise ValueError(f'unexpected factor manifest schema {manifest.get("schema")!r}')
