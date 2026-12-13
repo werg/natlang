@@ -445,23 +445,38 @@ def _chain_think_mask(chain: dict[str, Any], think_close: int | None) -> np.ndar
 
 
 def _pack_chains_for_step(chains: list[dict[str, Any]], pack_tokens: int) -> list[list[int]]:
-    """Order-preserving greedy packing of chain indices into batches <= ``pack_tokens``."""
+    """First-Fit Decreasing bin packing of chain indices into batches <= ``pack_tokens``.
+
+    Gradient accumulation across chains is commutative; FFD eliminates fragmented small bins when
+    short and long chains interleave, cutting TPU batch count and padding waste.
+    """
     limit = max(1, int(pack_tokens))
-    batches: list[list[int]] = []
-    cur: list[int] = []
-    total = 0
+    sizes: list[tuple[int, int]] = []
     for idx, chain in enumerate(chains):
         n = len(chain['ids'])
         sources = chain.get('sources') or {}
         if sources and chain.get('imports'):
             n += sum(len(s['ids']) for s in sources.values() if isinstance(s, dict) and 'ids' in s)
-        if cur and total + n > limit:
-            batches.append(cur)
-            cur, total = [], 0
-        cur.append(idx)
-        total += n
-    if cur:
-        batches.append(cur)
+        sizes.append((n, idx))
+    # Sort descending by token cost, preserving original order on ties.
+    sizes.sort(key=lambda item: (-item[0], item[1]))
+    batches: list[list[int]] = []
+    totals: list[int] = []
+    for n, idx in sizes:
+        if n >= limit:
+            batches.append([idx])
+            totals.append(n)
+            continue
+        placed = False
+        for bi, tot in enumerate(totals):
+            if tot + n <= limit:
+                batches[bi].append(idx)
+                totals[bi] = tot + n
+                placed = True
+                break
+        if not placed:
+            batches.append([idx])
+            totals.append(n)
     return batches
 
 
@@ -473,8 +488,15 @@ def _build_batch_tensors(
     passthrough: bool,
     fixed_blocks: dict[str, Any] | None = None,
     model=None,
+    static_buckets: bool = False,
 ):
-    """Pack a subset of chains (plus any pass-through producer docs) into tensors on ``device``."""
+    """Pack a subset of chains (plus any pass-through producer docs) into tensors on ``device``.
+
+    When ``static_buckets=True``, pre-pads ``ids`` to ``static_bucket_tokens``, pre-pads head
+    ``positions``/``targets`` to ``head_bucket_rows``, and converts pass-through splices into
+    fixed-shape ``(bucket_t,)`` ``pass_gather`` indices on CPU so TPU/XLA never sees variable
+    input lengths or dynamic ``F.pad`` / ``index_put`` shapes.
+    """
     id_parts, pos_parts, tgt_parts, lengths = [], [], [], []
     plan_parts = []
     offset = 0
@@ -493,26 +515,64 @@ def _build_batch_tensors(
         offset += len(ids_np)
 
     all_ids_np = np.concatenate(id_parts)
-    imports_dict = None
+    plan = None
     if plan_parts:
         plan = lfm3_fast.passthrough_plan(plan_parts, len(all_ids_np), frozen_all=not passthrough)
         if plan['documents']:
             doc_arrays = [np.asarray(d, dtype=np.int64) for d in plan['documents']]
             all_ids_np = np.concatenate([all_ids_np, *doc_arrays])
             lengths.extend(len(d) for d in doc_arrays)
+
+    orig_total = int(len(all_ids_np))
+    if static_buckets:
+        bucket_t = lfm3_fast.static_bucket_tokens(orig_total)
+        pad_t = bucket_t - orig_total
+        if pad_t > 0:
+            all_ids_np = np.pad(all_ids_np, (0, pad_t), constant_values=0)
+            lengths.append(pad_t)
+    else:
+        bucket_t = orig_total
+
+    imports_dict = None
+    if plan is not None:
         stored = None
         if plan['fixed']:
             if fixed_blocks is None or model is None:
                 raise ValueError(f'{len(plan["fixed"])} fixed imports require serialized fixed_states')
             spans = [(row, fixed_blocks[key]) for row, key in plan['fixed']]
             stored = lfm3_fast.import_tensors(model, spans, device=device)
-        imports_dict = lfm3_fast.passthrough_tensors(plan, device, stored)
+        if static_buckets and plan['rows']:
+            imports_dict = dict(stored) if stored is not None else {}
+            gather_np = np.arange(bucket_t, dtype=np.int64)
+            rows_arr = np.asarray(plan['rows'], dtype=np.int64)
+            src_arr = np.asarray(plan['source'], dtype=np.int64)
+            gather_np[rows_arr] = src_arr
+            imports_dict['pass_gather'] = torch.from_numpy(gather_np).to(device)
+            if any(plan['frozen']):
+                frozen_np = np.zeros(bucket_t, dtype=np.bool_)
+                frozen_np[rows_arr] = np.asarray(plan['frozen'], dtype=np.bool_)
+                imports_dict['pass_frozen_full'] = torch.from_numpy(frozen_np).to(device)
+        else:
+            imports_dict = lfm3_fast.passthrough_tensors(plan, device, stored)
+
+    pos_np_raw = np.ascontiguousarray(np.concatenate(pos_parts), dtype=np.int64)
+    tgt_np_raw = np.ascontiguousarray(np.concatenate(tgt_parts), dtype=np.int64)
+    orig_m = int(len(pos_np_raw))
+    if static_buckets and orig_m > 0:
+        padded_m = lfm3_fast.head_bucket_rows(orig_m, lfm3_fast.LOGIT_CHUNK)
+        pad_m = padded_m - orig_m
+        if pad_m > 0:
+            pos_np = np.pad(pos_np_raw, (0, pad_m), constant_values=0)
+            tgt_np = np.pad(tgt_np_raw, (0, pad_m), constant_values=0)
+        else:
+            pos_np, tgt_np = pos_np_raw, tgt_np_raw
+    else:
+        pos_np, tgt_np = pos_np_raw, tgt_np_raw
 
     ids_t = torch.from_numpy(np.ascontiguousarray(all_ids_np, dtype=np.int64)).to(device)
-    pos_np = np.ascontiguousarray(np.concatenate(pos_parts), dtype=np.int64)
-    pos_t = torch.from_numpy(pos_np).to(device)
-    tgt_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(tgt_parts), dtype=np.int64)).to(device)
-    return ids_t, pos_t, tgt_t, lengths, imports_dict, per_chain_meta, pos_np
+    pos_t = torch.from_numpy(np.ascontiguousarray(pos_np, dtype=np.int64)).to(device)
+    tgt_t = torch.from_numpy(np.ascontiguousarray(tgt_np, dtype=np.int64)).to(device)
+    return ids_t, pos_t, tgt_t, lengths, imports_dict, per_chain_meta, pos_np, orig_m
 
 
 def execute_disaggregated_rl_step(
@@ -584,9 +644,9 @@ def execute_disaggregated_rl_step(
         acc = DeferredMetricAccumulator()
 
         # 1. Reference pass (frozen start policy via reference_view, zero base weight copy).
-        # On TPU, flush the lazy XLA graph per microbatch and offload reference log-probs to CPU so
-        # host RAM stays O(1) across steps with hundreds of microbatches instead of queuing the entire
-        # reference pass into one giant lazy IR trace.
+        # On TPU, inputs are pre-padded to static buckets on CPU and reference log-probs are copied
+        # to CPU at full static bucket length before slicing, so zero dynamic shapes ever hit XLA
+        # and host RAM stays O(1) across steps with hundreds of microbatches.
         t_ref = time.time()
         n_batches = len(batches)
         if reference_active and batches:
@@ -594,31 +654,28 @@ def execute_disaggregated_rl_step(
                 for bi, batch_idx in enumerate(batches, 1):
                     if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') for i in batch_idx):
                         continue
-                    ids_t, pos_t, tgt_t, lengths, imports_d, meta, _ = _build_batch_tensors(
-                        chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
+                    ids_t, pos_t, tgt_t, lengths, imports_d, meta, _, orig_m = _build_batch_tensors(
+                        chains, batch_idx, device, passthrough=passthrough,
+                        fixed_blocks=fixed_blocks, model=model, static_buckets=use_static,
                     )
+                    if orig_m == 0:
+                        continue
                     lfm3_fast.set_checkpointing(model, int(ids_t.shape[0]), cur_act, parameterization='lora+rows')
                     h_ref = lfm3_fast.hidden(
                         model, ids_t, lengths, imports_d,
                         adapters=ref_bundles, trainable_rows=ref_rows if ref_rows is not None else False,
                         fp8_base=learner.fp8_base, static_buckets=use_static, keep_padded=use_static,
                     )
-                    if use_static:
-                        p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
-                        logp_ref = -lfm3_fast.linear_nll(
-                            h_ref.index_select(0, p_pos), model.lm_head.weight, p_tgt,
-                            trainable_rows=ref_rows if ref_rows is not None else False,
-                            static_buckets=use_static,
-                        )[:orig_m]
-                    else:
-                        logp_ref = -lfm3_fast.linear_nll(
-                            h_ref.index_select(0, pos_t), model.lm_head.weight, tgt_t,
-                            trainable_rows=ref_rows if ref_rows is not None else False,
-                            static_buckets=use_static,
-                        )
+                    logp_ref_full = -lfm3_fast.linear_nll(
+                        h_ref.index_select(0, pos_t), model.lm_head.weight, tgt_t,
+                        trainable_rows=ref_rows if ref_rows is not None else False,
+                        static_buckets=use_static,
+                    )
                     if device.type == 'tpu':
                         synchronize_device(device)
-                        logp_ref = logp_ref.detach().cpu()
+                        logp_ref = logp_ref_full.detach().cpu()[:orig_m]
+                    else:
+                        logp_ref = logp_ref_full.detach()[:orig_m]
                     counts = [m[1] for m in meta]
                     for (idx, _cnt, _alp, _w), part in zip(meta, logp_ref.split(counts)):
                         refs[idx] = part.detach()
@@ -634,112 +691,204 @@ def execute_disaggregated_rl_step(
         synchronize_device(device)
         phase_s['reference_forward'] = round(time.time() - t_ref, 3)
 
-        # 2. Policy forward + backward across packed static-bucketed batches (zero mid-step host syncs).
+        # 2. Policy forward + backward across packed static-bucketed batches.
         t_pol = time.time()
         learner.zero_grad(set_to_none=True)
         total_loss_tokens = 0
         for bi, batch_idx in enumerate(batches, 1):
-            ids_t, pos_t, tgt_t, lengths, imports_d, meta, pos_np = _build_batch_tensors(
-                chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
+            ids_t, pos_t, tgt_t, lengths, imports_d, meta, pos_np, orig_m = _build_batch_tensors(
+                chains, batch_idx, device, passthrough=passthrough,
+                fixed_blocks=fixed_blocks, model=model, static_buckets=use_static,
             )
+            if orig_m == 0:
+                continue
             lfm3_fast.set_checkpointing(model, int(ids_t.shape[0]), cur_act, parameterization='lora+rows')
             h = lfm3_fast.hidden(
                 model, ids_t, lengths, imports_d,
                 adapters=learner.bundles, trainable_rows=learner.trainable_rows,
                 fp8_base=learner.fp8_base, static_buckets=use_static, keep_padded=use_static,
             )
-            if use_static:
-                p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
-                inv_cpu = lfm3_fast.build_gather_inverse(
-                    pos_np, int(h.shape[0]), padded_len=int(p_pos.shape[0]), orig_len=orig_m,
-                ) if device.type == 'tpu' else None
-                inv_t = None if inv_cpu is None else inv_cpu.to(device)
-                h_head = lfm3_fast.gather_rows(h, p_pos, inv_t)
-                tgt_head = p_tgt
-            else:
-                orig_m = int(pos_t.shape[0])
-                inv_cpu = lfm3_fast.build_gather_inverse(pos_np, int(h.shape[0])) if device.type == 'tpu' else None
-                inv_t = None if inv_cpu is None else inv_cpu.to(device)
-                h_head = lfm3_fast.gather_rows(h, pos_t, inv_t)
-                tgt_head = tgt_t
+            padded_m = int(pos_t.shape[0])
+            inv_cpu = lfm3_fast.build_gather_inverse(
+                pos_np, int(h.shape[0]), padded_len=padded_m, orig_len=orig_m,
+            ) if device.type == 'tpu' else None
+            inv_t = None if inv_cpu is None else inv_cpu.to(device)
+            h_head = lfm3_fast.gather_rows(h, pos_t, inv_t)
             if top_p < 1.0:
-                nll, nucleus_nll, outside = lfm3_fast.linear_nll_nucleus(
-                    h_head, model.lm_head.weight, tgt_head, top_p,
+                nll_full, nucleus_nll_full, _outside_full = lfm3_fast.linear_nll_nucleus(
+                    h_head, model.lm_head.weight, tgt_t, top_p,
                     trainable_rows=learner.trainable_rows, static_buckets=use_static,
                 )
-                logp_rows, policy_rows = -nll[:orig_m], -nucleus_nll[:orig_m]
-                outside = outside[:orig_m]
+                logp_full, policy_full = -nll_full, -nucleus_nll_full
             else:
-                logp_rows = policy_rows = -lfm3_fast.linear_nll(
-                    h_head, model.lm_head.weight, tgt_head,
+                logp_full = policy_full = -lfm3_fast.linear_nll(
+                    h_head, model.lm_head.weight, tgt_t,
                     trainable_rows=learner.trainable_rows, static_buckets=use_static,
-                )[:orig_m]
-                outside = None
+                )
 
-            counts = [m[1] for m in meta]
-            loss = torch.zeros((), dtype=torch.float32, device=device)
-            for (idx, cnt, actor_lp_np, w_np), logp, policy_logp in zip(
-                meta, logp_rows.split(counts), policy_rows.split(counts)
-            ):
-                if cnt == 0:
-                    continue
-                total_loss_tokens += cnt
-                chain = chains[idx]
-                role = chain.get('role')
-                ep_key = chain.get('episode')
-                token_scale = float(scales.get(ep_key, (1.0 / max(1, len(chains)), 0.0))[0])
-                adv = float(chain.get('advantage', 0.0))
-                is_ratio_free = role in RATIO_FREE_ROLES or bool(np.isnan(actor_lp_np).any())
-                if is_ratio_free:
-                    actor_lp = logp.detach()
-                else:
-                    actor_lp = torch.from_numpy(np.ascontiguousarray(actor_lp_np, dtype=np.float32)).to(device)
-                row_w = torch.from_numpy(np.ascontiguousarray(w_np, dtype=np.float32)).to(device)
-                if non_student_loss == 'full' and role in ('sd_teacher', 'replay', 'teacher', 'teacher_action'):
-                    eff_policy_logp = logp
-                else:
-                    eff_policy_logp = policy_logp
-
-                with torch.no_grad():
-                    log_rho = logp.detach() - actor_lp
-                    rho = log_rho.clamp(max=20.0).exp()
+            if use_static:
+                # Vectorize the entire GRPO/LUFFY/think-weight/KL loss over the flat static
+                # ``(padded_m,)`` tensor so TPU/XLA executes one static-shape loss graph per
+                # head bucket with zero dynamic ``[:orig_m]`` or per-chain ``.split(counts)``.
+                valid_np = np.zeros(padded_m, dtype=np.float32)
+                actor_lp_pad = np.zeros(padded_m, dtype=np.float32)
+                ratio_free_np = np.ones(padded_m, dtype=np.bool_)
+                row_w_pad = np.zeros(padded_m, dtype=np.float32)
+                adv_pad = np.zeros(padded_m, dtype=np.float32)
+                scale_pad = np.zeros(padded_m, dtype=np.float32)
+                think_mul_pad = np.ones(padded_m, dtype=np.float32)
+                use_full_np = np.zeros(padded_m, dtype=np.bool_)
+                luffy_np = np.zeros(padded_m, dtype=np.bool_)
+                apply_tail_np = np.zeros(padded_m, dtype=np.bool_)
+                kl_active_np = np.zeros(padded_m, dtype=np.float32)
+                ref_pad = np.zeros(padded_m, dtype=np.float32)
+                kl_tokens = 0
+                cur_off = 0
+                for idx, cnt, actor_lp_np, w_np in meta:
+                    if cnt == 0:
+                        continue
+                    end = cur_off + cnt
+                    total_loss_tokens += cnt
+                    chain = chains[idx]
+                    role = chain.get('role')
+                    ep_key = chain.get('episode')
+                    token_scale = float(scales.get(ep_key, (1.0 / max(1, len(chains)), 0.0))[0])
+                    adv = float(chain.get('advantage', 0.0))
+                    is_ratio_free = role in RATIO_FREE_ROLES or bool(np.isnan(actor_lp_np).any())
+                    valid_np[cur_off:end] = 1.0
+                    ratio_free_np[cur_off:end] = is_ratio_free
+                    if not is_ratio_free:
+                        actor_lp_pad[cur_off:end] = actor_lp_np
+                    row_w_pad[cur_off:end] = w_np
+                    adv_pad[cur_off:end] = adv
+                    scale_pad[cur_off:end] = token_scale
+                    if non_student_loss == 'full' and role in ('sd_teacher', 'replay', 'teacher', 'teacher_action'):
+                        use_full_np[cur_off:end] = True
                     if role == 'teacher' and jolt_is_shaping == 'luffy':
-                        p_stu = logp.detach().exp().float()
-                        weight = p_stu / (p_stu + 0.1)
-                    else:
-                        tf = None if role in ('replay', 'sd_teacher') else tail_logp_floor
-                        weight, _tail = _policy_weight(rho, actor_lp, adv, rho_cap, tf)
-                    weight = weight * row_w
-                    # Apply rl_think_weight & rl_post_think_share renorms when present
+                        luffy_np[cur_off:end] = True
+                    elif tail_logp_floor is not None and role not in ('replay', 'sd_teacher'):
+                        apply_tail_np[cur_off:end] = True
                     if rl_think_weight < 1.0 and think_close is not None and role not in ('sd_teacher', 'teacher', 'rrl'):
-                        t_mask = torch.from_numpy(_chain_think_mask(chain, think_close)).to(device)
+                        t_mask_np = _chain_think_mask(chain, think_close)
                         t_mul, a_mul = think_renorms.get(ep_key, (rl_think_weight, 1.0))
-                        pg_weight = weight * torch.where(t_mask, float(t_mul), float(a_mul))
-                    else:
-                        pg_weight = weight
+                        think_mul_pad[cur_off:end] = np.where(t_mask_np, float(t_mul), float(a_mul))
+                    ref = refs.pop(idx, None)
+                    if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
+                        ref_pad[cur_off:end] = ref.detach().cpu().numpy()
+                        kl_active_np[cur_off:end] = 1.0
+                        kl_tokens += cnt
+                    cur_off = end
 
-                pg_loss = -(pg_weight * adv * eff_policy_logp).sum() * token_scale
-                loss = loss + pg_loss
+                valid_t = torch.from_numpy(valid_np).to(device)
+                actor_lp_t = torch.from_numpy(actor_lp_pad).to(device)
+                ratio_free_t = torch.from_numpy(ratio_free_np).to(device)
+                row_w_t = torch.from_numpy(row_w_pad).to(device)
+                adv_t = torch.from_numpy(adv_pad).to(device)
+                scale_t = torch.from_numpy(scale_pad).to(device)
+                think_mul_t = torch.from_numpy(think_mul_pad).to(device)
+                use_full_t = torch.from_numpy(use_full_np).to(device)
+                luffy_t = torch.from_numpy(luffy_np).to(device)
+                apply_tail_t = torch.from_numpy(apply_tail_np).to(device)
 
-                ref = refs.pop(idx, None)
+                eff_policy_logp = torch.where(use_full_t, logp_full, policy_full)
+                with torch.no_grad():
+                    eff_actor_lp = torch.where(ratio_free_t, logp_full.detach(), actor_lp_t)
+                    log_rho = (logp_full.detach() - eff_actor_lp) * valid_t
+                    rho = log_rho.clamp(max=20.0).exp()
+                    std_w = rho.clamp(max=float(rho_cap))
+                    if tail_logp_floor is not None:
+                        tail_mask = apply_tail_t & (eff_actor_lp < float(tail_logp_floor)) & (adv_t > 0.0)
+                        std_w = torch.where(tail_mask, torch.zeros_like(std_w), std_w)
+                    p_stu = logp_full.detach().exp().float()
+                    luffy_w = p_stu / (p_stu + 0.1)
+                    weight = torch.where(luffy_t, luffy_w, std_w) * row_w_t
+                    pg_weight = weight * think_mul_t
+
+                loss = -(pg_weight * adv_t * eff_policy_logp * scale_t * valid_t).sum()
                 kl_val = None
-                if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
-                    if ref.device != device:
-                        ref = ref.to(device)
-                    d_kl = ref - logp
-                    kl_term_val = _kl_term(d_kl, kl_estimator) * row_w
-                    loss = loss + (kl_beta * kl_term_val.sum() * token_scale)
-                    kl_val = (torch.expm1(d_kl.detach().clamp(max=20.0)) - d_kl.detach()).mean()
+                if kl_tokens > 0:
+                    kl_active_t = torch.from_numpy(kl_active_np).to(device)
+                    ref_t = torch.from_numpy(ref_pad).to(device)
+                    d_kl = (ref_t - logp_full) * kl_active_t
+                    kl_term_val = _kl_term(d_kl, kl_estimator) * row_w_t * kl_active_t
+                    loss = loss + (kl_beta * (kl_term_val * scale_t).sum())
+                    kl_val = ((torch.expm1(d_kl.detach().clamp(max=20.0)) - d_kl.detach()) * kl_active_t).sum() / float(kl_tokens)
 
-                step_metrics = {
-                    'rho': rho.mean(),
-                    'abs_log_rho': log_rho.abs().mean(),
-                    'rho_capped': (rho > rho_cap).float().mean(),
-                    'logp': logp.detach().mean(),
-                }
+                denom = float(max(1, orig_m))
+                acc.update({
+                    'rho': (rho * valid_t).sum() / denom,
+                    'abs_log_rho': (log_rho.abs() * valid_t).sum() / denom,
+                    'rho_capped': ((rho > rho_cap).float() * valid_t).sum() / denom,
+                    'logp': (logp_full.detach() * valid_t).sum() / denom,
+                }, weight=float(orig_m))
                 if kl_val is not None:
-                    step_metrics['kl_mean'] = kl_val
-                acc.update(step_metrics, weight=float(cnt))
+                    acc.update({'kl_mean': kl_val}, weight=float(kl_tokens))
+            else:
+                logp_rows, policy_rows = logp_full[:orig_m], policy_full[:orig_m]
+                counts = [m[1] for m in meta]
+                loss = torch.zeros((), dtype=torch.float32, device=device)
+                for (idx, cnt, actor_lp_np, w_np), logp, policy_logp in zip(
+                    meta, logp_rows.split(counts), policy_rows.split(counts)
+                ):
+                    if cnt == 0:
+                        continue
+                    total_loss_tokens += cnt
+                    chain = chains[idx]
+                    role = chain.get('role')
+                    ep_key = chain.get('episode')
+                    token_scale = float(scales.get(ep_key, (1.0 / max(1, len(chains)), 0.0))[0])
+                    adv = float(chain.get('advantage', 0.0))
+                    is_ratio_free = role in RATIO_FREE_ROLES or bool(np.isnan(actor_lp_np).any())
+                    if is_ratio_free:
+                        actor_lp = logp.detach()
+                    else:
+                        actor_lp = torch.from_numpy(np.ascontiguousarray(actor_lp_np, dtype=np.float32)).to(device)
+                    row_w = torch.from_numpy(np.ascontiguousarray(w_np, dtype=np.float32)).to(device)
+                    if non_student_loss == 'full' and role in ('sd_teacher', 'replay', 'teacher', 'teacher_action'):
+                        eff_policy_logp = logp
+                    else:
+                        eff_policy_logp = policy_logp
+
+                    with torch.no_grad():
+                        log_rho = logp.detach() - actor_lp
+                        rho = log_rho.clamp(max=20.0).exp()
+                        if role == 'teacher' and jolt_is_shaping == 'luffy':
+                            p_stu = logp.detach().exp().float()
+                            weight = p_stu / (p_stu + 0.1)
+                        else:
+                            tf = None if role in ('replay', 'sd_teacher') else tail_logp_floor
+                            weight, _tail = _policy_weight(rho, actor_lp, adv, rho_cap, tf)
+                        weight = weight * row_w
+                        # Apply rl_think_weight & rl_post_think_share renorms when present
+                        if rl_think_weight < 1.0 and think_close is not None and role not in ('sd_teacher', 'teacher', 'rrl'):
+                            t_mask = torch.from_numpy(_chain_think_mask(chain, think_close)).to(device)
+                            t_mul, a_mul = think_renorms.get(ep_key, (rl_think_weight, 1.0))
+                            pg_weight = weight * torch.where(t_mask, float(t_mul), float(a_mul))
+                        else:
+                            pg_weight = weight
+
+                    pg_loss = -(pg_weight * adv * eff_policy_logp).sum() * token_scale
+                    loss = loss + pg_loss
+
+                    ref = refs.pop(idx, None)
+                    kl_val = None
+                    if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
+                        if ref.device != device:
+                            ref = ref.to(device)
+                        d_kl = ref - logp
+                        kl_term_val = _kl_term(d_kl, kl_estimator) * row_w
+                        loss = loss + (kl_beta * kl_term_val.sum() * token_scale)
+                        kl_val = (torch.expm1(d_kl.detach().clamp(max=20.0)) - d_kl.detach()).mean()
+
+                    step_metrics = {
+                        'rho': rho.mean(),
+                        'abs_log_rho': log_rho.abs().mean(),
+                        'rho_capped': (rho > rho_cap).float().mean(),
+                        'logp': logp.detach().mean(),
+                    }
+                    if kl_val is not None:
+                        step_metrics['kl_mean'] = kl_val
+                    acc.update(step_metrics, weight=float(cnt))
 
             if loss.requires_grad:
                 loss.backward()
@@ -772,7 +921,14 @@ def execute_disaggregated_rl_step(
                         seq_owners.append(opt_i)
                 docs = [np.concatenate([prompt_ids, s]) for s in opt_seqs]
                 d_lengths = [len(d) for d in docs]
-                d_ids = torch.from_numpy(np.concatenate(docs)).to(device)
+                d_ids_np = np.ascontiguousarray(np.concatenate(docs), dtype=np.int64)
+                if use_static:
+                    d_bucket_t = lfm3_fast.static_bucket_tokens(len(d_ids_np))
+                    d_pad_t = d_bucket_t - len(d_ids_np)
+                    if d_pad_t > 0:
+                        d_ids_np = np.pad(d_ids_np, (0, d_pad_t), constant_values=0)
+                        d_lengths.append(d_pad_t)
+                d_ids = torch.from_numpy(d_ids_np).to(device)
                 pos_list, tgt_list, own_list = [], [], []
                 off = 0
                 for seq_i, s in enumerate(opt_seqs):
@@ -781,10 +937,24 @@ def execute_disaggregated_rl_step(
                     tgt_list.append(s)
                     own_list.append(np.full(len(s), seq_i, dtype=np.int64))
                     off += len(prompt_ids) + len(s)
-                d_pos_np = np.concatenate(pos_list)
+                d_pos_raw = np.ascontiguousarray(np.concatenate(pos_list), dtype=np.int64)
+                d_tgt_raw = np.ascontiguousarray(np.concatenate(tgt_list), dtype=np.int64)
+                d_own_raw = np.ascontiguousarray(np.concatenate(own_list), dtype=np.int64)
+                orig_dm = int(len(d_pos_raw))
+                if use_static and orig_dm > 0:
+                    padded_dm = lfm3_fast.head_bucket_rows(orig_dm, lfm3_fast.LOGIT_CHUNK)
+                    d_pad_m = padded_dm - orig_dm
+                    d_pos_np = np.pad(d_pos_raw, (0, d_pad_m), constant_values=0) if d_pad_m > 0 else d_pos_raw
+                    d_tgt_np = np.pad(d_tgt_raw, (0, d_pad_m), constant_values=0) if d_pad_m > 0 else d_tgt_raw
+                else:
+                    padded_dm = orig_dm
+                    d_pos_np, d_tgt_np = d_pos_raw, d_tgt_raw
                 d_pos = torch.from_numpy(d_pos_np).to(device)
-                d_tgt = torch.from_numpy(np.concatenate(tgt_list)).to(device)
-                d_own = torch.from_numpy(np.concatenate(own_list)).to(device)
+                d_tgt = torch.from_numpy(d_tgt_np).to(device)
+                own_mask_np = np.zeros((len(opt_seqs), padded_dm), dtype=np.float32)
+                if orig_dm > 0:
+                    own_mask_np[d_own_raw, np.arange(orig_dm)] = 1.0
+                own_mask_t = torch.from_numpy(own_mask_np).to(device)
 
                 def _score_dec(adapters_arg, rows_arg):
                     dh = lfm3_fast.hidden(
@@ -792,27 +962,15 @@ def execute_disaggregated_rl_step(
                         adapters=adapters_arg, trainable_rows=rows_arg,
                         fp8_base=learner.fp8_base, static_buckets=use_static, keep_padded=use_static,
                     )
-                    if use_static:
-                        dp_pos, dp_tgt, _, _, _, dp_m = lfm3_fast.pad_head_batch(d_pos, d_tgt)
-                        d_inv_cpu = lfm3_fast.build_gather_inverse(
-                            d_pos_np, int(dh.shape[0]), padded_len=int(dp_pos.shape[0]), orig_len=dp_m,
-                        ) if (device.type == 'tpu' and torch.is_grad_enabled()) else None
-                        d_inv = None if d_inv_cpu is None else d_inv_cpu.to(device)
-                        tok_lp = -lfm3_fast.linear_nll(
-                            lfm3_fast.gather_rows(dh, dp_pos, d_inv), model.lm_head.weight, dp_tgt,
-                            trainable_rows=rows_arg, static_buckets=use_static,
-                        )[:dp_m]
-                    else:
-                        d_inv_cpu = lfm3_fast.build_gather_inverse(
-                            d_pos_np, int(dh.shape[0]),
-                        ) if (device.type == 'tpu' and torch.is_grad_enabled()) else None
-                        d_inv = None if d_inv_cpu is None else d_inv_cpu.to(device)
-                        tok_lp = -lfm3_fast.linear_nll(
-                            lfm3_fast.gather_rows(dh, d_pos, d_inv), model.lm_head.weight, d_tgt,
-                            trainable_rows=rows_arg, static_buckets=use_static,
-                        )
-                    own_mask = (torch.arange(len(opt_seqs), device=device)[:, None] == d_own[None, :]).to(tok_lp.dtype)
-                    seq_scores = own_mask @ tok_lp
+                    d_inv_cpu = lfm3_fast.build_gather_inverse(
+                        d_pos_np, int(dh.shape[0]), padded_len=padded_dm, orig_len=orig_dm,
+                    ) if (device.type == 'tpu' and torch.is_grad_enabled()) else None
+                    d_inv = None if d_inv_cpu is None else d_inv_cpu.to(device)
+                    tok_lp = -lfm3_fast.linear_nll(
+                        lfm3_fast.gather_rows(dh, d_pos, d_inv), model.lm_head.weight, d_tgt,
+                        trainable_rows=rows_arg, static_buckets=use_static,
+                    )
+                    seq_scores = own_mask_t.to(tok_lp.dtype) @ tok_lp
                     return option_sequence_scores(seq_scores, seq_owners, len(options)), tok_lp
 
                 ref_scores, ref_tok = (None, None)
@@ -840,12 +998,15 @@ def execute_disaggregated_rl_step(
                     term = term + kl_beta * _kl_term(ref_logpi - logpi, kl_estimator)
                 term = term * dec_scale
                 if ref_tok is not None and decision_token_kl:
-                    chosen_mask = torch.as_tensor(
-                        [seq_owners[int(o)] == chosen for o in d_own.tolist()], dtype=torch.bool, device=device
-                    )
-                    if bool(chosen_mask.any()):
+                    chosen_mask_np = np.zeros(padded_dm, dtype=np.float32)
+                    for ti, o in enumerate(d_own_raw):
+                        if seq_owners[int(o)] == chosen:
+                            chosen_mask_np[ti] = 1.0
+                    if chosen_mask_np.any():
+                        chosen_mask_t = torch.from_numpy(chosen_mask_np).to(device)
                         ep_tok_scale = float(scales.get(item.get('episode'), (0.0, 0.0))[0])
-                        term = term + kl_beta * _kl_term(ref_tok[chosen_mask] - tok_lp[chosen_mask], kl_estimator).sum() * ep_tok_scale
+                        d_tok_kl = (ref_tok - tok_lp) * chosen_mask_t
+                        term = term + kl_beta * (_kl_term(d_tok_kl, kl_estimator) * chosen_mask_t).sum() * ep_tok_scale
                 term.backward()
                 decisions_trained += 1
                 forward_tokens += int(d_ids.shape[0])

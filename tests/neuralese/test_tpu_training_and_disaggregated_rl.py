@@ -405,3 +405,130 @@ def test_portable_logaddexp_matches_torch_including_infinities_and_grads():
     assert torch.allclose(ag.grad, ag_ref.grad, atol=1e-6)
     assert torch.allclose(bg.grad, bg_ref.grad, atol=1e-6)
 
+
+def test_disaggregated_rl_static_vectorized_matches_dynamic_with_passthrough():
+    """Verify static-bucket CPU pre-padded vectorized RL + static pass_gather matches dynamic reference."""
+    learner_dyn = _make_tiny_learner(seed=71, static_buckets=False, dtype=torch.float32)
+    learner_sta = _make_tiny_learner(seed=71, static_buckets=True, dtype=torch.float32)
+    # Give LoRA B non-zero values so reference != policy (non-zero KL) and gradients flow everywhere.
+    with torch.no_grad():
+        for (_, pd), (_, ps) in zip(
+            learner_dyn.named_trainable_tensors().items(),
+            learner_sta.named_trainable_tensors().items(),
+        ):
+            delta = torch.randn_like(pd) * 0.02
+            pd.add_(delta)
+            ps.add_(delta)
+
+    opt_dyn = learner_dyn.build_optimizer(lr=1e-3, betas=(0.9, 0.99), eps=1e-8)
+    opt_sta = learner_sta.build_optimizer(lr=1e-3, betas=(0.9, 0.99), eps=1e-8)
+    # Snapshot an earlier reference that differs slightly from current policy.
+    ref_b_dyn, ref_r_dyn = learner_dyn.snapshot_reference()
+    ref_b_sta, ref_r_sta = learner_sta.snapshot_reference()
+    with torch.no_grad():
+        for (_, pd), (_, ps) in zip(
+            learner_dyn.named_trainable_tensors().items(),
+            learner_sta.named_trainable_tensors().items(),
+        ):
+            shift = torch.randn_like(pd) * 0.01
+            pd.add_(shift)
+            ps.add_(shift)
+
+    rng = np.random.default_rng(314)
+    prod_ids = rng.integers(1, 240, size=16, dtype=np.int64)
+    prod_ids_frozen = rng.integers(1, 240, size=14, dtype=np.int64)
+    chains = []
+    scales = {}
+    think_renorms = {}
+    roles = [('student', 1.2), ('student', -0.8), ('teacher', 0.9), ('replay', 0.3), ('sd_teacher', 0.5)]
+    for idx, (role, adv) in enumerate(roles):
+        prompt = rng.integers(1, 240, size=24 + idx * 5, dtype=np.int64)
+        sample = rng.integers(1, 240, size=11 + idx * 3, dtype=np.int64)
+        sample[3] = 252  # think_close_id
+        logp = None if role in ('replay', 'sd_teacher') else rng.uniform(-8.0, -1.0, size=len(sample)).astype(np.float32)
+        weights = rng.uniform(0.5, 1.5, size=len(sample)).astype(np.float32)
+        imports = []
+        sources = {}
+        if idx == 0:
+            imports = [(4, 'k_live'), (10, 'k_frz')]
+            sources = {
+                'k_live': {'ids': prod_ids, 'start': 4, 'stop': 8, 'frozen': False},
+                'k_frz': {'ids': prod_ids_frozen, 'start': 2, 'stop': 5, 'frozen': True},
+            }
+        ep_key = f'ep-{idx}'
+        chains.append({
+            'ids': np.concatenate([prompt, sample]),
+            'segs': [(len(prompt), len(sample), {
+                'sample': sample,
+                'weight': weights,
+                **({'logp': logp} if logp is not None else {}),
+            })],
+            'imports': imports,
+            'sources': sources,
+            'episode': ep_key,
+            'advantage': adv,
+            'role': role,
+        })
+        scales[ep_key] = (1.0 / (len(roles) * len(sample)), 0.0)
+        think_renorms[ep_key] = (0.25, 1.15)
+
+    dec_prompt = rng.integers(1, 240, size=19, dtype=np.int64)
+    decisions = [{
+        'episode': 'ep-dec',
+        'advantage': 0.75,
+        'row': {
+            'prompt': dec_prompt,
+            'options': [np.array([10, 11, 12], dtype=np.int64), np.array([13, 14], dtype=np.int64)],
+            'chosen': 0,
+            'temperature': 0.8,
+            'behavior_logq': -0.9,
+        },
+    }]
+    scales['ep-dec'] = (0.04, 0.3)
+
+    pkt = RolloutBatchPacket(
+        step=2,
+        base_checkpoint_sha256='c' * 64,
+        actor_policy_version=1,
+        chains=chains,
+        decisions=decisions,
+        scales=scales,
+        think_renorms=think_renorms,
+        step_data=6.0,
+        hyperparams={
+            'kl_beta': 0.05,
+            'kl_estimator': 'k3',
+            'rho_cap': 2.0,
+            'top_p': 0.95,
+            'tail_logp_floor': -5.0,
+            'lr': 1e-3,
+            'warmup': 2,
+            'lr_reference_spread': 6.0,
+            'clip': 1.0,
+            'pack_tokens': 100,
+            'activation_gib': 4.0,
+            'think_close_id': 252,
+            'rl_think_weight': 0.2,
+            'jolt_is_shaping': 'luffy',
+        },
+    )
+
+    u_dyn, m_dyn = execute_disaggregated_rl_step(
+        learner_dyn, opt_dyn, pkt, ref_bundles=ref_b_dyn, ref_rows=ref_r_dyn, static_buckets=False
+    )
+    u_sta, m_sta = execute_disaggregated_rl_step(
+        learner_sta, opt_sta, pkt, ref_bundles=ref_b_sta, ref_rows=ref_r_sta, static_buckets=True
+    )
+    assert u_dyn is True and u_sta is True
+    assert m_sta['loss_tokens'] == m_dyn['loss_tokens']
+    assert m_sta['decisions_trained'] == m_dyn['decisions_trained']
+    assert abs(m_sta['grad_norm'] - m_dyn['grad_norm']) < 1e-4, f'{m_sta} vs {m_dyn}'
+    assert abs(m_sta['kl_mean'] - m_dyn['kl_mean']) < 1e-5, f'{m_sta} vs {m_dyn}'
+    assert abs(m_sta['rho'] - m_dyn['rho']) < 1e-5, f'{m_sta} vs {m_dyn}'
+    for (name, pd), (_, ps) in zip(
+        learner_dyn.named_trainable_tensors().items(),
+        learner_sta.named_trainable_tensors().items(),
+    ):
+        torch.testing.assert_close(ps, pd, atol=1e-5, rtol=1e-5, msg=f'param mismatch on {name}')
+
+

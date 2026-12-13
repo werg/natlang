@@ -493,6 +493,15 @@ def _passed(t, source, frozen):
     return torch.where(frozen.view(-1, *([1] * (value.dim() - 1))), value.detach(), value)
 
 
+def _apply_pass_gather(t, gather_idx, frozen_mask):
+    """Static-shape ``(T,)`` pass-through splice equivalent to ``index_put((pass_rows,), _passed(...))`` with zero
+    variable-length scatter ops (for zero-recompilation TPU/XLA execution)."""
+    out = t.index_select(0, gather_idx)
+    if frozen_mask is None:
+        return out
+    return torch.where(frozen_mask.view(-1, *([1] * (out.dim() - 1))), out.detach(), out)
+
+
 def _ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
          w1_a=None, w1_b=None, w1_s: float = 1.0,
          w3_a=None, w3_b=None, w3_s: float = 1.0,
@@ -516,7 +525,8 @@ def conv_layer(x, pos, operator_norm, in_proj, conv_weight, out_proj, post_opera
                w2_a=None, w2_b=None, w2_s: float = 1.0,
                fp8_base='bf16',
                import_rows=None, import_bx=None,
-               pass_rows=None, pass_source=None, pass_frozen=None, pred=None):
+               pass_rows=None, pass_source=None, pass_frozen=None,
+               pass_gather=None, pass_frozen_full=None, pred=None):
     """`Lfm3DecoderLayer` with `Lfm3ShortConv` on (T, D): depthwise width-7 causal conv with adapter-aware projections."""
     length = x.shape[0]
     taps = conv_weight.shape[-1]
@@ -525,7 +535,9 @@ def conv_layer(x, pos, operator_norm, in_proj, conv_weight, out_proj, post_opera
     bx = b * xx
     if import_rows is not None:
         bx = bx.index_put((import_rows,), import_bx)
-    if pass_rows is not None:
+    if pass_gather is not None:
+        bx = _apply_pass_gather(bx, pass_gather, pass_frozen_full)
+    elif pass_rows is not None:
         bx = bx.index_put((pass_rows,), _passed(bx, pass_source, pass_frozen))
     weight = conv_weight.reshape(conv_weight.shape[0], taps).float()
     if pred is None:
@@ -558,7 +570,7 @@ def attention_layer(x, cos, sin, cu, max_len: int, doc, pos, operator_norm, wq, 
                     w2_a=None, w2_b=None, w2_s: float = 1.0,
                     fp8_base='bf16',
                     import_rows=None, import_k=None, import_v=None, pass_rows=None, pass_source=None,
-                    pass_frozen=None, tree_mask=None):
+                    pass_frozen=None, pass_gather=None, pass_frozen_full=None, tree_mask=None):
     """`Lfm3DecoderLayer` with `Lfm3Attention` on (T, D): QK-norm, fp32 RoPE, flash attention, sigmoid head gate,
     with explicit flat LoRA factor leaves."""
     length = x.shape[0]
@@ -569,7 +581,10 @@ def attention_layer(x, cos, sin, cu, max_len: int, doc, pos, operator_norm, wq, 
     if import_rows is not None:
         k = k.index_put((import_rows,), import_k)
         v = v.index_put((import_rows,), import_v)
-    if pass_rows is not None:
+    if pass_gather is not None:
+        k = _apply_pass_gather(k, pass_gather, pass_frozen_full)
+        v = _apply_pass_gather(v, pass_gather, pass_frozen_full)
+    elif pass_rows is not None:
         k = k.index_put((pass_rows,), _passed(k, pass_source, pass_frozen))
         v = v.index_put((pass_rows,), _passed(v, pass_source, pass_frozen))
     q, k = _rope(q, cos, sin), _rope(k, cos, sin)
@@ -1259,7 +1274,9 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
             if imports.get('rows') is not None:
                 fields = ('import_bx',) if kind == 'conv' else ('import_k', 'import_v')
                 kwargs.update(import_rows=imports['rows'], **dict(zip(fields, imports['layers'][index])))
-            if imports.get('pass_rows') is not None:
+            if imports.get('pass_gather') is not None:
+                kwargs.update(pass_gather=imports['pass_gather'], pass_frozen_full=imports.get('pass_frozen_full'))
+            elif imports.get('pass_rows') is not None:
                 kwargs.update(pass_rows=imports['pass_rows'], pass_source=imports['pass_source'],
                               pass_frozen=imports.get('pass_frozen'))
         if grad and getattr(layer, 'gradient_checkpointing', False):
