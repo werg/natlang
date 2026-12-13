@@ -14,5 +14,5 @@ Follow these steps in order:
 1. Compare brand or manufacturer and product line. Conflicting brands indicate different products unless one record omits the brand.
 2. Compare model numbers, SKU codes, part numbers, capacities, sizes, quantities, pack counts, editions, and platform variants. Conflicting model numbers, capacities, pack counts, or incompatible editions indicate different products even when titles look nearly identical.
 3. Treat missing descriptions, reordered words, abbreviations, retailer-specific wording, or moderate price differences across stores as compatible when the underlying product identity matches.
-4. When `examples` or `domainNotes` are supplied, apply those labeled reference decisions and domain distinctions consistently to the candidate pair.
+4. When `examples` or `domainNotes` are supplied, apply any directly relevant domain distinctions to the candidate pair, without copying the label distribution of unrelated examples when `left` and `right` conflict on brand, model/SKU, capacity, pack count, or edition.
 5. Return true when both records refer to the same real-world product and false otherwise.

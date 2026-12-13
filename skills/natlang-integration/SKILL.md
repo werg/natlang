@@ -22,9 +22,12 @@ Read [hosts and model drivers](references/hosts.md) for the runtime, compilation
 When the workflow decides things repeatedly and its results can be checked, make the whole workflow a natlang
 program rather than a host with a few calls in it: the host keeps the state machine, the stores, the timers and the
 effects, and every policy is a natural-language function with typed results, behind a `pluggable` setting where an
-exact rule competes with it. `applications/helpdesk` is such a host: per-ticket `KeyedEventLoop`s commit crisply, and
-triage, missing details, the draft reply, the response deadline, the queue order and the escalation plan are `.nl`
-functions ([composition](../natlang-authoring/references/composition.md) shows the forms).
+exact rule competes with it. Gate risky or low-confidence decisions in host code with `decide(fn, ...args)` and
+`escalate(fn, { to, floor, risk? })`, rebind per-tenant policies or helpers with `fn.in(Context.empty().with({ ... }))`,
+and express multi-pass convergence with `iterateOn(step, initial).withMeasure(...).until(...)`. `applications/helpdesk`
+is such a host: per-ticket `KeyedEventLoop`s commit crisply, and triage, missing details, the draft reply, the response
+deadline, the queue order and the escalation plan are `.nl` functions ([composition](../natlang-authoring/references/composition.md)
+shows the forms).
 
 ## Operational commitments
 

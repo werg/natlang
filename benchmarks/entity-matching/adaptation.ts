@@ -20,13 +20,9 @@ type IndexedCorrection = {
 };
 
 function compactProduct(rec: ProductRecord): ProductRecord {
-  const desc = rec.description && rec.description.length > 180
-    ? `${rec.description.slice(0, 177)}...`
-    : rec.description;
   return {
     id: rec.id,
-    name: rec.name.slice(0, 180),
-    ...(desc ? { description: desc } : {}),
+    name: rec.name.slice(0, 140),
     ...(rec.brand ? { brand: rec.brand } : {}),
     ...(rec.price ? { price: rec.price } : {}),
     ...(rec.currency ? { currency: rec.currency } : {}),
@@ -136,10 +132,11 @@ export class CorrectionMemory {
   }
 
   /**
-   * Retrieve up to `topK` most similar reference pairs, balancing positive matches and non-matches
-   * (at most `ceil(topK / 2)` from each class when both classes exist in memory).
+   * Retrieve up to `topK` most similar reference pairs whose similarity meets `minSimilarity`,
+   * balancing positive matches and non-matches (at most `ceil(topK / 2)` from each class when
+   * both classes have relevant matches) without forcing unrelated pairs into the prompt.
    */
-  retrieve(left: ProductRecord, right: ProductRecord, topK = 4): ReferencePair[] {
+  retrieve(left: ProductRecord, right: ProductRecord, topK = 4, minSimilarity = 0.12): ReferencePair[] {
     if (this.entries.length === 0 || topK <= 0) return [];
     const queryTokens = new Set([
       ...normalizeTokens(`${left.name} ${left.brand ?? ''}`),
@@ -150,20 +147,23 @@ export class CorrectionMemory {
       ...extractSkuTokens(`${right.name} ${right.description ?? ''}`),
     ]);
 
-    const scored = this.entries.map((entry, idx) => {
-      let score = 0;
-      for (const sku of querySkus) {
-        if (entry.skus.has(sku)) score += 6.0;
-      }
-      for (const tok of queryTokens) {
-        if (entry.tokens.has(tok)) {
-          score += 1.0 / Math.log2(2 + (this.df.get(tok) ?? 1));
+    const scored = this.entries
+      .map((entry, idx) => {
+        let score = 0;
+        for (const sku of querySkus) {
+          if (entry.skus.has(sku)) score += 6.0;
         }
-      }
-      const denom = Math.sqrt(Math.max(1, queryTokens.size) * Math.max(1, entry.tokens.size));
-      return { entry, score: score / denom, idx };
-    });
+        for (const tok of queryTokens) {
+          if (entry.tokens.has(tok)) {
+            score += 1.0 / Math.log2(2 + (this.df.get(tok) ?? 1));
+          }
+        }
+        const denom = Math.sqrt(Math.max(1, queryTokens.size) * Math.max(1, entry.tokens.size));
+        return { entry, score: score / denom, idx };
+      })
+      .filter(item => item.score >= minSimilarity);
 
+    if (scored.length === 0) return [];
     scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
 
     const maxPerClass = Math.ceil(topK / 2);

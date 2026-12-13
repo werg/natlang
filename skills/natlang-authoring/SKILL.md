@@ -123,29 +123,37 @@ projects with `natlang build` (or `natlang run`) so `nl` is lowered. Inline call
    Quantities are read, not computed: the judgment returns `{ amount: 6, unit: 'lb/gal', substance: 'glucose' }` or
    `{ value: 15, approx: true }`, and code converts units, adds durations, compares amounts and dates, and applies
    tolerances, also when the judgment compares two statements (pass it the code's comparison).
-4. **Finite answers are decisions.** `readout: decision` on a literal-union, boolean or finite-record result: the
-   model reasons, then every value is scored, and `decide(fn, ...args)` returns the probabilities. Gate actions and
-   escalate unsure or high-risk cases with `escalate(fn, { to: 'teacher', floor, risk?, policy? })` from
-   `@natlang/node/std` (`policy: 'nl'` uses history-aware `shouldEscalate.nl`, reading prior escalation and disagreement
-   rates from the call store). `readout: instant` scores without reasoning, in one pass, for calls where latency
-   matters more than accuracy.
-5. **Compose with `@natlang/node/std`.** Use the standard library's typed combinators instead of hand-rolling loops:
-   collections (`semanticMap`, `semanticFilter`, `semanticPartition`, `semanticReduce`, `semanticMatch`,
-   `semanticRank`), convergence (`semanticRepair`, `fixedPoint`, `semanticMerge`), policy (`escalate`, `withContext`,
-   `compileRule`), and verified workspaces (`proposeAndVerify`, `branchAndSelect`). Pass semantic functions as
-   arguments, bind leading args with `.partial(...)`, and use `pluggable({ crisp, nl })` where a rule and a judgment
-   compete ([composition](references/composition.md)). The model running a `.nl` function has the same combinators
-   in its eval by name, without an import, so instructions can ask it to map, filter, reduce or rank with them.
+4. **Choose the right readout.** Use `readout: decision` on a finite result (literal union, `boolean`, or finite record): the model reasons, every option is scored, and `decide(fn, ...args)` returns `{ value, confidence, probabilities, scored }`. Use `readout: instant` on latency-critical hot paths without reasoning. Use `readout: json` on pure tool-free structured extraction (records, arrays, strings, numbers): it skips the tool loop, validates against `returns` and `Is<T, P>` / `ensures:`, and performs one targeted repair turn on mismatch. Reserve the full eval/tool loop for multi-step or helper-calling functions.
+5. **Compose with `@natlang/node/std` and calibrated policy wrappers.** Reach for these idiomatic primitives whenever a workflow gates risk, varies by tenant/policy, converges over passes, or blends crisp rules with semantic judgment ([composition](references/composition.md)):
+   ```ts
+   import { Context, decide, pluggable } from '@natlang/node';
+   import { escalate } from '@natlang/node/std';
+
+   // Confidence & asymmetric-risk escalation over a readout: decision function
+   const { value, confidence, probabilities } = await decide(verdict, item);
+   const gatedVerdict = escalate(verdict, { to: 'teacher', floor: 0.85, risk: { approve: 0.2 } });
+
+   // Swap tenant policy / helpers cleanly with Context instead of threading extra parameters
+   const shopVerdict = verdict.in(Context.empty().with({ policy: policies[shop] }));
+
+   // Keep one typed interface where an exact fast-path rule and a semantic function compete
+   const matchPolicy = pluggable({ crisp: exactSkuMatch, nl: semanticMatch }, setting, { name: 'matcher' });
+
+   // Structural convergence with a crisp measure or a natural-language stopping predicate
+   const refined = await iterateOn(revise, draft).withMeasure(s => s.remaining).until(s => s.remaining === 0);
+   ```
+   The standard library also ships typed collections (`semanticMap`, `semanticFilter`, `semanticPartition`, `semanticReduce`, `semanticMatch`, `semanticRank`), convergence (`semanticRepair`, `fixedPoint`, `semanticMerge`), `withContext`, `compileRule`, and verified workspaces (`proposeAndVerify`, `branchAndSelect`). The model running a `.nl` function has these combinators in eval by name without an import.
 6. **Iterate structurally.** `iterateOn(step, state).until(check)`, where the check can be code or `nl`; recursion
    only on a smaller argument; `for...of`, `for...in` over a record's keys, counted `for` loops whose bound is read
    once (`p <= store.pages()`) and array methods. There are no while loops. A TypeScript check needs
    `withMeasure(state => remaining)` or `withLimit({ maxSteps })`; a natural-language check needs neither. Add no
    turn, token or depth limits to make a run finish; a deployment that bounds its model declares
    `budget: { maxTurns, maxTokens }` on the functions that need more or less.
-7. **Change files and code through transactions.** `folder.propose(reducer)`, check `proposal.folder` and
+7. **Keep precedent examples relevant and compact.** When grounding a `readout: decision` function with labeled precedent examples, retrieve only precedents with real similarity to the current item, keep their fields concise, and preserve realistic class balance (or calibrate the probability threshold from `decide(...)` on labeled dev data) rather than flooding every call with unrelated examples.
+8. **Change files and code through transactions.** `folder.propose(reducer)`, check `proposal.folder` and
    `proposal.diff`, then `folder.accept(proposal)`; `folder.apply(reducer)` when success is the check. A verifier is
    a service, never a helper the model can edit.
-8. **Close the loop.** `examples.json` holds the cases. `natlang profile` reports call-store latency, tokens,
+9. **Close the loop.** `examples.json` holds the cases. `natlang profile` reports call-store latency, tokens,
    confidence, escalation rate, and the recommended next optimization; `natlang specialize` compiles hot paths to crisp
    cases, `natlang tune` adapts the local model, and `natlang improve DIR --model MODEL` diagnoses recorded runs,
    rewrites instructions, gates on dev/confirmation splits, and installs with a rollback record.
@@ -196,7 +204,8 @@ captured `let` is written back only after a successful eval. Every call is recor
 | `nl-not-tag` | `nl` is a tagged template literal: write ``await nl<Type>`instruction...`(x)`` (with backticks), not `nl(...)` with an object or arbitrary call arguments; put changing values in `${...}` or pass them as arguments, never build the instruction text at run time, and never use `nl` itself as a value. |
 | `... .then is not a function` (in eval) | The called service or helper returned a synchronous value rather than a Promise (for example `repo.files()` or `repo.read(...)`): use the result directly (or with `await`, which accepts sync values) instead of `.then()`. |
 | `Note: <file> still throws 'not implemented'` / `removed previously exported function(s)` (from `write_file` / `edit_file`) | Non-blocking receipt warning on an edited JS/TS file: keep and implement the existing exported function signature rather than leaving a `"not implemented"` stub or replacing the exported name with a different function. |
-| `readout must be decision (reason, then score the values), instant (score them without reasoning) or template` | Write `readout: decision`, or `readout: instant` for a hot-path call that should skip the reasoning. |
+| `readout must be decision (reason, then score the values), instant (score them without reasoning), json or template` | Write `readout: decision`, `readout: instant` (skip reasoning on hot paths), or `readout: json` (compact tool-free structured JSON extraction). |
+| `json-readout-invalid` | A `readout: json` call did not return valid JSON matching `returns` (or its `Is<T, P>` / `ensures:` checks) after its repair turn: tighten field doc comments/types or split complex multi-step extraction into smaller functions. |
 | `readout: decision needs a finite returns type` (or `readout: instant ...`) | Declare a finite `returns` (a literal union, `boolean`, or a record whose fields are all finite), or drop `readout:` and let the call run its tool loop. |
 | `idiom-code-in-prose` (warning) | Move the step the instructions describe as code into a TypeScript helper in the function's companion folder, and let the instructions call it by name. |
 | `idiom-fixed-cursor-iterate` (warning) | Map the step over the list (`await Promise.all(items.map(item => judge(item)))`) and keep `iterateOn` for steps that read the previous state. |
