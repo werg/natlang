@@ -59,6 +59,17 @@ def test_tpu_execution_profiles_and_layouts():
     assert p_w[:3].tolist() == [1.0, 0.5, 2.0] and float(p_w[3:].abs().sum()) == 0.0
     assert p_samp[:3].tolist() == [True, False, True] and not bool(p_samp[3:].any())
     assert p_extra.shape == (64, 4) and float(p_extra[3:].abs().sum()) == 0.0
+
+    # Verify HeadMask gather path (used on TPU to avoid tt_jit_index_put_) matches indexed path bit-for-bit.
+    table = torch.tensor([[0b101], [0b110]], dtype=torch.int32)
+    hm = lfm3_fast.HeadMask(rows=[1, 3], table=table, which=[0, 1])
+    logits = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    expected = hm.apply(logits.clone(), 0, 5)
+    row_idx = hm._row_table_indices(0, 5, torch.device('cpu'))
+    allowed_gather = hm._allowed_table_with_open(4, torch.device('cpu')).index_select(0, row_idx)
+    actual = logits.masked_fill(~allowed_gather, float('-inf'))
+    assert torch.equal(actual, expected)
+    assert torch.equal(allowed_gather, hm.allowed_rows(0, 5, 4, torch.device('cpu')))
     assert not is_device_oom(RuntimeError('unrelated runtime error'))
 
     prof = resolve_profile('tpu')

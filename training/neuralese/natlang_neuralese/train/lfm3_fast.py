@@ -1627,8 +1627,10 @@ def _head_chunk(chunk, h):
 def _head_logits_chunk(rows, weight, sparse_ids, sparse_rows):
     logits = _head_linear(rows, weight)
     if sparse_ids is not None and sparse_rows is not None and sparse_ids.numel():
-        logits = logits.clone()
-        logits[:, sparse_ids] = _head_linear(rows, sparse_rows.to(rows.dtype)).to(logits.dtype)
+        sparse_logits = _head_linear(rows, sparse_rows.to(rows.dtype)).to(logits.dtype)
+        # Use out-of-place index_copy instead of `logits[:, sparse_ids] = ...` (avoids TorchTPU
+        # `tt_jit_index_put_` / `scatter_custom_fusion` TensorCore halts and eliminates an extra full clone).
+        logits = logits.index_copy(1, sparse_ids, sparse_logits)
     return logits
 
 
@@ -1667,8 +1669,35 @@ class HeadMask:
                                   torch.zeros((0, width), dtype=torch.bool, device=device))
         return self._allowed[key]
 
+    def _allowed_table_with_open(self, width, device):
+        """bool [masks + 1, width] on ``device`` with row 0 all-True (unmasked) followed by ``allowed_table``."""
+        key = ('open', str(device), int(width))
+        if key not in self._allowed:
+            base = self.allowed_table(width, device)
+            open_row = torch.ones((1, width), dtype=torch.bool, device=device)
+            self._allowed[key] = torch.cat([open_row, base], dim=0)
+        return self._allowed[key]
+
+    def _row_table_indices(self, start, stop, device):
+        """int64 [stop - start] into ``_allowed_table_with_open`` (0 = unmasked, which + 1 = masked row)."""
+        lo, hi = (int(x) for x in np.searchsorted(self.rows_host, [start, stop]))
+        if lo == hi:
+            return None
+        row_idx = np.zeros(stop - start, dtype=np.int64)
+        local_np = self.rows_host[lo:hi] - start
+        which_np = self.which[lo:hi].cpu().numpy()
+        row_idx[local_np] = which_np + 1
+        return torch.from_numpy(row_idx).to(device)
+
     def apply(self, logits, start, stop):
-        """``logits`` of rows [start, stop) with the disallowed tokens of their masked rows at -inf (in place)."""
+        """``logits`` of rows [start, stop) with the disallowed tokens of their masked rows at -inf."""
+        if logits.device.type == 'tpu':
+            # Static-shape gather + masked_fill: avoids dynamic (hi-lo) TorchTPU `tt_jit_index_put_` scatter halts.
+            row_idx = self._row_table_indices(start, stop, logits.device)
+            if row_idx is None:
+                return logits
+            allowed = self._allowed_table_with_open(logits.shape[-1], logits.device).index_select(0, row_idx)
+            return logits.masked_fill(~allowed, float('-inf'))
         lo, hi = (int(x) for x in np.searchsorted(self.rows_host, [start, stop]))
         if lo == hi:
             return logits
@@ -1679,6 +1708,11 @@ class HeadMask:
 
     def allowed_rows(self, start, stop, width, device):
         """bool [stop - start, width]: the allowed tokens of rows [start, stop) (every token at an unmasked row)."""
+        if torch.device(device).type == 'tpu':
+            row_idx = self._row_table_indices(start, stop, device)
+            if row_idx is None:
+                return torch.ones(stop - start, width, dtype=torch.bool, device=device)
+            return self._allowed_table_with_open(width, device).index_select(0, row_idx)
         out = torch.ones(stop - start, width, dtype=torch.bool, device=device)
         lo, hi = (int(x) for x in np.searchsorted(self.rows_host, [start, stop]))
         if lo < hi:
