@@ -600,13 +600,13 @@ def execute_disaggregated_rl_step(
                     if use_static:
                         p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
                         logp_ref = -lfm3_fast.linear_nll(
-                            h_ref[p_pos], model.lm_head.weight, p_tgt,
+                            h_ref.index_select(0, p_pos), model.lm_head.weight, p_tgt,
                             trainable_rows=ref_rows if ref_rows is not None else False,
                             static_buckets=use_static,
                         )[:orig_m]
                     else:
                         logp_ref = -lfm3_fast.linear_nll(
-                            h_ref[pos_t], model.lm_head.weight, tgt_t,
+                            h_ref.index_select(0, pos_t), model.lm_head.weight, tgt_t,
                             trainable_rows=ref_rows if ref_rows is not None else False,
                             static_buckets=use_static,
                         )
@@ -632,11 +632,11 @@ def execute_disaggregated_rl_step(
             )
             if use_static:
                 p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
-                h_head = h[p_pos]
+                h_head = h.index_select(0, p_pos)
                 tgt_head = p_tgt
             else:
                 orig_m = int(pos_t.shape[0])
-                h_head = h[pos_t]
+                h_head = h.index_select(0, pos_t)
                 tgt_head = tgt_t
             if top_p < 1.0:
                 nll, nucleus_nll, outside = lfm3_fast.linear_nll_nucleus(
@@ -717,6 +717,8 @@ def execute_disaggregated_rl_step(
 
             if loss.requires_grad:
                 loss.backward()
+                if device.type == 'tpu':
+                    synchronize_device(device)
             forward_tokens += int(ids_t.shape[0])
 
         # 3. Decision option-softmax + optional decision token KL
@@ -757,12 +759,12 @@ def execute_disaggregated_rl_step(
                     if use_static:
                         dp_pos, dp_tgt, _, _, _, dp_m = lfm3_fast.pad_head_batch(d_pos, d_tgt)
                         tok_lp = -lfm3_fast.linear_nll(
-                            dh[dp_pos], model.lm_head.weight, dp_tgt,
+                            dh.index_select(0, dp_pos), model.lm_head.weight, dp_tgt,
                             trainable_rows=rows_arg, static_buckets=use_static,
                         )[:dp_m]
                     else:
                         tok_lp = -lfm3_fast.linear_nll(
-                            dh[d_pos], model.lm_head.weight, d_tgt,
+                            dh.index_select(0, d_pos), model.lm_head.weight, d_tgt,
                             trainable_rows=rows_arg, static_buckets=use_static,
                         )
                     seq_scores = torch.zeros(len(opt_seqs), device=device, dtype=tok_lp.dtype).index_add(0, d_own, tok_lp)

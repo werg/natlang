@@ -222,11 +222,11 @@ def token_nll(model, h, positions, targets, chunk=2048, *, trainable_rows=None, 
     sampling-law masks of those rows, ``law_mask``)."""
     rows = getattr(model, '_lfm3_trainable_rows', None) if trainable_rows is None else trainable_rows
     if getattr(model, '_lfm3_fast', None) is not None:
-        return lfm3_fast_train.linear_nll(h[positions], model.lm_head.weight, targets, trainable_rows=rows, mask=mask)
+        return lfm3_fast_train.linear_nll(h.index_select(0, positions), model.lm_head.weight, targets, trainable_rows=rows, mask=mask)
     out = []
     weight = model.lm_head.weight
     for start in range(0, len(positions), chunk):
-        h_rows = h[positions[start:start + chunk]]
+        h_rows = h.index_select(0, positions[start:start + chunk])
         target = targets[start:start + chunk]
         allowed = (mask.allowed_rows(start, start + len(target), weight.shape[0], h.device)
                    if mask is not None and len(mask) else None)
@@ -243,7 +243,7 @@ def token_nll_nucleus(model, h, positions, targets, top_p, *, trainable_rows=Non
     if getattr(model, '_lfm3_fast', None) is None:
         raise ValueError('the nucleus NLL needs a lfm3_fast.prepare()d model')
     rows = getattr(model, '_lfm3_trainable_rows', None) if trainable_rows is None else trainable_rows
-    return lfm3_fast_train.linear_nll_nucleus(h[positions], model.lm_head.weight, targets, top_p, trainable_rows=rows,
+    return lfm3_fast_train.linear_nll_nucleus(h.index_select(0, positions), model.lm_head.weight, targets, top_p, trainable_rows=rows,
                                               mask=mask)
 
 
@@ -1173,7 +1173,7 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
             positions, targets, weights, sampled, teacher, _ = lfm3_fast_train.pad_head_batch(
                 positions, targets, weights, sampled, extra_rows=teacher,
             )
-        ce, entropy = tm_ce(model.lm_head.weight, h[positions], teacher, ambient['head'], ambient['temperature'],
+        ce, entropy = tm_ce(model.lm_head.weight, h.index_select(0, positions), teacher, ambient['head'], ambient['temperature'],
                             trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
                             teacher_trainable_rows=ambient.get('teacher_trainable_rows'), mask=mask)
         ambient_acc['kl'] = ambient_acc.get('kl', torch.zeros((), dtype=torch.float32, device=device)) + ((ce.detach() - entropy) * weights).sum()
@@ -1228,6 +1228,10 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
         sampled = sampled_mask_if_any([chains[index] for index, _ in items], device)
         nll = loss_of(h, positions, targets, weights, [index for index, _ in items], sampled)
         (nll.sum() / denominator).backward()
+        if device.type == 'tpu':
+            # Drain TorchTPU's async command/buffer queue per microbatch so 100+ microbatch steps with
+            # 16k-token nucleus+masked chains never pile up in HBM or trip PJRT sync-flag halts.
+            synchronize_device(device)
         clock['end'] = mark('loss_backward', t)
         total_nll_acc = total_nll_acc + nll.detach().sum()
     clock['start'] = time.time()
@@ -1266,7 +1270,9 @@ def ambient_teacher_rows_lora(learner: Lfm3Learner, chains, ref_bundles, ref_row
     def leaf(items, run):
         ids, positions, _targets, _, lengths, imports = row_inputs(
             [chains[index] for index, _ in items], device, passthrough, starts=[start for _, start in items])
-        h = run(ids, lengths, imports, keep_padded=use_static)[positions].detach()
+        h = run(ids, lengths, imports, keep_padded=use_static).index_select(0, positions).detach()
+        if device.type == 'tpu':
+            synchronize_device(device)
         counts = [chain_loss_tokens(chains[index]) for index, _ in items]
         for (index, _), part in zip(items, h.split(counts)):
             rows[index] = part
