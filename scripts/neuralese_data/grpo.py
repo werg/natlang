@@ -111,6 +111,17 @@ sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO), str(HERE)]
 from natlang_neuralese.common import data_registry  # noqa: E402
 from natlang_neuralese.common.paths import resolve_str  # noqa: E402
 from natlang_neuralese.common.sampling import RL_TOP_P, check_top_p, sampling_law_of  # noqa: E402
+from natlang_neuralese.devices import (  # noqa: E402
+    empty_cache as device_empty_cache,
+    free_memory_bytes as device_free_memory_bytes,
+    memory_allocated_gib as device_memory_allocated_gib,
+    memory_reserved_gib as device_memory_reserved_gib,
+    peak_memory_allocated_gib as device_peak_memory_allocated_gib,
+    peak_memory_reserved_gib as device_peak_memory_reserved_gib,
+    reset_peak_memory_stats as device_reset_peak_memory_stats,
+    resolve_device,
+    synchronize_device,
+)
 from natlang_neuralese.rl.held_eval import EPISODE_MODEL_CALLS, LEGACY_SAMPLING  # noqa: E402
 from natlang_neuralese.common.decision_objective import option_sequence_scores  # noqa: E402
 # the program-shape cap of collection orders: one implementation
@@ -3154,6 +3165,11 @@ def free_cuda_cache(collect=True):
     the collection freed, allocated, and reserved before and after."""
     import torch
     started = time.time()
+    if not torch.cuda.is_available():
+        if collect:
+            release_host_memory()
+        return {'gc_freed_gb': 0.0, 'allocated_gb': 0.0, 'reserved_before_gb': 0.0,
+                'reserved_gb': 0.0, 'seconds': round(time.time() - started, 2)}
     before = torch.cuda.memory_allocated()
     if collect:
         release_host_memory()
@@ -6389,10 +6405,26 @@ def train(args):
             resume_dir = candidates[-1]
     if args.resume:
         refuse_legacy_resume(resume_dir, Path(args.state_dir), source_sha)
+    disaggregated = bool(getattr(args, 'disaggregated_exchange', None) or getattr(args, 'disaggregated_url', None))
+    learner_device = torch.device('cpu') if disaggregated else resolve_device(getattr(args, 'device', 'auto'))
     learner = Lfm3Learner.from_checkpoint(
-        args.checkpoint, args.base, spec, device='cuda', base_weights_sha256=source_sha,
-        fp8_base=True if args.fp8_base else None, compile_layers=not args.no_compile, marker_init=args.marker_init,
+        args.checkpoint, args.base, spec, device=learner_device, base_weights_sha256=source_sha,
+        fp8_base=True if (args.fp8_base and not disaggregated) else None,
+        compile_layers=(False if disaggregated else not args.no_compile),
+        marker_init=args.marker_init,
+        static_buckets=getattr(args, 'static_buckets', None),
     )
+    remote_exchange = None
+    remote_http_client = None
+    if disaggregated:
+        from natlang_neuralese.train.disaggregated_rl import DisaggregatedExchange, DisaggregatedHTTPClient
+        if getattr(args, 'disaggregated_url', None):
+            remote_http_client = DisaggregatedHTTPClient(args.disaggregated_url)
+            health = remote_http_client.health()
+            log_line(log, {'event': 'disaggregated remote learner connected', 'url': args.disaggregated_url, 'health': health})
+        else:
+            remote_exchange = DisaggregatedExchange(args.disaggregated_exchange)
+            log_line(log, {'event': 'disaggregated exchange configured', 'dir': str(remote_exchange.root)})
     model = learner.model
     special = learner.special_ids
     native_rows = learner.native_rows
@@ -6465,7 +6497,7 @@ def train(args):
         raise SystemExit(f'the checkpoint has a producer adapter {producer_adapter_keys(state["interface_state"])}: '
                          'the producer table is not the embedding (use --frozen-producer-table)')
     release_tags = [t for t in args.actor_release_tags.split(',') if t] if (
-        args.actor_release and actor_thread is not None and not args.no_actor_sync) else []
+        args.actor_release and actor_thread is not None and not args.no_actor_sync and not disaggregated) else []
     sentinel_ids = None
     if not args.no_publication_sentinel:
         from tokenizers import Tokenizer
@@ -6569,10 +6601,10 @@ def train(args):
         total, count = 0., 0
         for chain in probes:
             positions, targets = targets_of(chain)
-            ids = torch.from_numpy(chain['ids'].astype(np.int64)).cuda()
+            ids = torch.from_numpy(chain['ids'].astype(np.int64)).to(learner_device)
             logp = lfm3_fast_train.token_logprobs(
-                model, ids, torch.from_numpy(positions).cuda(),
-                torch.from_numpy(targets.astype(np.int64)).cuda(),
+                model, ids, torch.from_numpy(positions).to(learner_device),
+                torch.from_numpy(targets.astype(np.int64)).to(learner_device),
                 adapters=learner.bundles, trainable_rows=learner.trainable_rows, fp8_base=learner.fp8_base,
             )
             total -= logp.sum().item()
@@ -6659,10 +6691,11 @@ def train(args):
         except Exception:
             pass
     log_line(log, {'event': 'learner ready', 'init_s': round(time.time() - t0, 1), 'meminfo_gib': meminfo(),
+                   'device': str(learner_device), 'disaggregated': disaggregated,
                    'marker_lr_scale': float(args.row_lr_scale),
                    'token_override_lr_scale': float(args.token_override_lr_scale),
-                   'cuda_allocated_gib': round(torch.cuda.memory_allocated() / 2**30, 1),
-                   'cuda_reserved_gib': round(torch.cuda.memory_reserved() / 2**30, 1)})
+                   'cuda_allocated_gib': round(device_memory_allocated_gib(learner_device), 1),
+                   'cuda_reserved_gib': round(device_memory_reserved_gib(learner_device), 1)})
     if args.held_every_hours > 0 and not (work / 'held' / 'step-00000' / 'result.json').exists() \
             and not args.skip_base_held and not args.held_baseline and not args.held_remote:
         collector.paused.set()            # the start policy's held measurement goes first (held() resumes collection)
@@ -7337,22 +7370,131 @@ def train(args):
             log_line(log, {**record, 'event': 'no learning signal in these groups',
                            'phase_s': {k: round(v, 1) for k, v in phase.items()}})
             continue
+        if disaggregated:
+            import pickle
+            from natlang_neuralese.train.disaggregated_rl import RolloutBatchPacket
+            from natlang_neuralese.train.learner_state import load_adapter_factors
+
+            t_dis = time.time()
+            # Serialize any fixed imported native-state blocks not covered by producer documents so the remote
+            # TPU learner stays completely independent of the GPU actor's local block store.
+            fixed_states: dict[str, bytes] = {}
+            for ch in chains:
+                src_map = ch.get('sources') or {}
+                for _, block_id in ch.get('imports') or ():
+                    if block_id not in src_map and block_id not in fixed_states:
+                        fixed_states[block_id] = pickle.dumps(collector.states.load(block_id), protocol=pickle.HIGHEST_PROTOCOL)
+            packet = RolloutBatchPacket(
+                step=step + 1,
+                base_checkpoint_sha256=source_sha,
+                actor_policy_version=versions_live['actor'],
+                chains=chains,
+                decisions=decisions,
+                scales=scales,
+                think_renorms=think_renorms,
+                step_data=float(step_data),
+                fixed_states=fixed_states,
+                hyperparams={
+                    'kl_beta': float(args.kl_beta),
+                    'kl_estimator': str(args.kl_estimator),
+                    'rho_cap': float(args.rho_cap),
+                    'top_p': float(args.top_p),
+                    'non_student_loss': str(args.non_student_loss),
+                    'tail_logp_floor': float(args.tail_logp_floor),
+                    'rl_think_weight': float(args.rl_think_weight),
+                    'rl_post_think_share': float(args.rl_post_think_share),
+                    'jolt_is_shaping': str(getattr(args, 'jolt_is_shaping', 'luffy')),
+                    'lr': float(args.lr),
+                    'warmup': int(args.warmup),
+                    'lr_reference_spread': float(args.lr_reference_spread),
+                    'data_scaled_gradient': bool(args.data_scaled_gradient),
+                    'clip': float(args.clip),
+                    'no_neuralese_passthrough': bool(args.no_neuralese_passthrough),
+                    'think_close_id': think_close,
+                    'decision_token_kl': bool(args.decision_token_kl),
+                    'pack_tokens': int(oom_plan.pack_tokens),
+                    'activation_gib': float(oom_plan.activation_gib),
+                },
+                summary={
+                    'groups': len(groups),
+                    'groups_with_spread': spread,
+                    'episodes': len(rewards),
+                    'reward_mean': record['reward_mean'],
+                    'loss_tokens': loss_tokens,
+                    'decisions': len(decisions),
+                },
+            )
+            timeout_s = float(getattr(args, 'disaggregated_timeout', 3600.0))
+            if remote_http_client is not None:
+                remote_http_client.submit_batch(packet)
+                remote_res = remote_http_client.wait_for_result(
+                    step + 1, expected_base_sha=source_sha, timeout_s=timeout_s
+                )
+            else:
+                remote_exchange.submit_batch(packet)
+                remote_res = remote_exchange.wait_for_result(
+                    step + 1, expected_base_sha=source_sha, timeout_s=timeout_s
+                )
+            phase['disaggregated_learner'] = time.time() - t_dis
+            if remote_res.skipped_nonfinite:
+                log_line(log, {**record, 'event': 'disaggregated non-finite gradient: update skipped',
+                               'remote_metrics': remote_res.metrics,
+                               'phase_s': {k: round(v, 1) for k, v in phase.items()}})
+                continue
+            factors_root = (Path(args.export_factors_dir) if getattr(args, 'export_factors_dir', None)
+                            else work / 'disaggregated-factors')
+            local_fe_dir = factors_root / f'step-{step + 1:05d}'
+            if remote_http_client is not None:
+                remote_http_client.download_factors(step + 1, local_fe_dir)
+            else:
+                src_fe = remote_exchange.root / remote_res.factors_relpath
+                if local_fe_dir.exists():
+                    shutil.rmtree(local_fe_dir)
+                shutil.copytree(src_fe, local_fe_dir)
+            load_adapter_factors(local_fe_dir, learner, verify_base_sha=source_sha)
+            step += 1
+            consumed_groups.update(int(g) for g in groups)
+            t_snap = time.time()
+            sync.snapshot()
+            phase['snapshot'] = time.time() - t_snap
+            if sync.last and not sync.last.get('ok'):
+                raise RuntimeError(f"publishing version {sync.last.get('version')} failed twice: {sync.last}")
+            held_due = args.held_every_hours > 0 and not args.held_remote and time.time() - last_held > args.held_every_hours * 3600
+            save_native = (step % args.save_every == 0 or (args.max_steps and step == args.max_steps) or held_due
+                           or step <= args.keep_checkpoints_until)
+            sync.publish(step, on_published, also=(lambda s=step: write_native(s)) if save_native else None,
+                         factors_dir=local_fe_dir)
+            if not getattr(args, 'export_factors_dir', None):
+                for old_fe in sorted(factors_root.glob('step-*'))[:-2]:
+                    discard(old_fe)
+            record.update(
+                disaggregated=True,
+                effective_policy_sha256=remote_res.effective_policy_sha256,
+                adapter_factors_sha256=remote_res.adapter_factors_sha256,
+                remote_metrics=remote_res.metrics,
+                phase_s={k: round(v, 1) for k, v in phase.items()},
+            )
+            log_line(log, record)
+            if args.max_steps and step >= args.max_steps:
+                break
+            continue
+
         # learner
-        torch.cuda.reset_peak_memory_stats()
+        device_reset_peak_memory_stats(learner_device)
         cuda_peaks = {}                   # per learner phase: allocated / reserved peak (GB) and this process's host memory
         cache_release = {}                # per cache release (free_cuda_cache): what gc freed, allocated, reserved
         peak_events = {}                  # per pass: the leaf batches where the allocated peak grew by >= 1 GB
 
         def note_peak(name, tokens, chains_in_batch):
-            peak = torch.cuda.max_memory_allocated() / 2**30      # monotone within a phase (phase_peak resets it)
+            peak = device_peak_memory_allocated_gib(learner_device)
             events = peak_events.setdefault(name, [])
             if len(events) < 16 and (not events or peak >= events[-1]['allocated_gib'] + 1):
                 events.append({'allocated_gib': round(peak, 1), 'batch_tokens': int(tokens), 'chains': chains_in_batch})
 
         def phase_peak(name):
-            cuda_peaks[name] = {'allocated': round(torch.cuda.max_memory_allocated() / 2**30, 1),
-                                'reserved': round(torch.cuda.max_memory_reserved() / 2**30, 1), **process_memory_gb()}
-            torch.cuda.reset_peak_memory_stats()
+            cuda_peaks[name] = {'allocated': round(device_peak_memory_allocated_gib(learner_device), 1),
+                                'reserved': round(device_peak_memory_reserved_gib(learner_device), 1), **process_memory_gb()}
+            device_reset_peak_memory_stats(learner_device)
         collector.active_slots = args.learner_phase_slots
         collector.learner_active = True
         # episodes still running when the learner starts (they finish while it computes: their collectors and KV are the
@@ -7362,9 +7504,10 @@ def train(args):
         if release_tags:
             # the actor's KV, weights and CUDA graphs go back to the system for this phase; episodes in flight wait in its
             # queues (case_seconds counts the wait) and continue after the step's weight update (WeightSync.publish)
-            free0 = torch.cuda.mem_get_info()[0]
+            free0 = device_free_memory_bytes(learner_device) or 0
             phase['actor_release'] = sync.release(release_tags)
-            record['actor_release_freed_gib'] = round((torch.cuda.mem_get_info()[0] - free0) / 2**30, 1)
+            free1 = device_free_memory_bytes(learner_device) or free0
+            record['actor_release_freed_gib'] = round((free1 - free0) / 2**30, 1)
         swap0, mem0 = vmstat(), meminfo()
         progress_mark = time.time()
         if phase_mark['tokens'] is not None and learn_tokens0 is not None:
@@ -7383,6 +7526,8 @@ def train(args):
         # computed once per pass and every batch is packed: a prefix tree over the step's chains (`--share-prefix-tokens`;
         # chains reading imported native state stay whole), exact gradients (lfm3_fast_train.run_prefix_tree).
         share_prefix_tokens, tree_mode = exp0_sft.prefix_tree_settings(args)
+        if learner_device.type == 'tpu' and tree_mode == 'levels':
+            share_prefix_tokens, tree_mode = 0, 'levels'
         nodes = exp0_sft.step_tree(chains, share_prefix_tokens)
 
         def tokens_of(index, start):
@@ -7393,7 +7538,7 @@ def train(args):
 
         def ids_of(index, start, end):
             if index not in cuda_ids:
-                cuda_ids[index] = torch.from_numpy(chains[index]['ids'].astype(np.int64)).cuda()
+                cuda_ids[index] = torch.from_numpy(chains[index]['ids'].astype(np.int64)).to(learner_device)
             return cuda_ids[index][start:end]
 
         def chain_states(spans):
@@ -7413,7 +7558,7 @@ def train(args):
             Neuralese state is computed in the same forward from its producer document (``exp0_sft.row_inputs``: the
             documents follow the batch's chains); a block without one is the actor's stored state as fixed context."""
             ids, positions, targets, _, lengths, imports = exp0_sft.row_inputs(
-                [chains[index] for index, _ in items], 'cuda', not args.no_neuralese_passthrough, stored_states(net),
+                [chains[index] for index, _ in items], learner_device, not args.no_neuralese_passthrough, stored_states(net),
                 starts=[start for _, start in items])
             counts = [exp0_sft.chain_loss_tokens(chains[index]) for index, _ in items]
             # the masks the actor drew these targets under (a tool grammar, guidance bans): the policy, the reference and
@@ -7435,14 +7580,14 @@ def train(args):
         batches = list(decision_batches(decisions, args.decision_batch_tokens))
 
         def decision_inputs(batch):
-            ids, lengths, positions, targets, owner, counts, spans, sources = decision_tensors(batch, 'cuda')
+            ids, lengths, positions, targets, owner, counts, spans, sources = decision_tensors(batch, learner_device)
             plan = lfm3_fast_train.passthrough_plan([(0, spans, sources)], len(ids),
                                                     frozen_all=args.no_neuralese_passthrough)
             if plan['documents']:
-                ids = torch.cat([ids] + [torch.from_numpy(np.asarray(d, np.int64)).cuda() for d in plan['documents']])
+                ids = torch.cat([ids] + [torch.from_numpy(np.asarray(d, np.int64)).to(learner_device) for d in plan['documents']])
                 lengths = lengths + [len(d) for d in plan['documents']]
             stored = lfm3_fast_train.import_tensors(model, chain_states(plan['fixed'])) if plan['fixed'] else None
-            imports = lfm3_fast_train.passthrough_tensors(plan, 'cuda', stored)
+            imports = lfm3_fast_train.passthrough_tensors(plan, learner_device, stored)
             options = sum(counts)
             sequence_options = decision_sequence_options(batch)
 
@@ -7450,7 +7595,7 @@ def train(args):
                 h = forward(net, ids, lengths, imports, adapters=adapters, trainable_rows=trainable_rows,
                             fp8_base=learner.fp8_base)
                 token = -exp0_sft.token_nll(net, h, positions, targets, trainable_rows=trainable_rows)
-                sequences = torch.zeros(len(sequence_options), device='cuda', dtype=token.dtype).index_add(0, owner, token)
+                sequences = torch.zeros(len(sequence_options), device=learner_device, dtype=token.dtype).index_add(0, owner, token)
                 # an option's score is the logsumexp over its sequences, as the actor served it
                 scores = option_sequence_scores(sequences, sequence_options, options)
                 return (scores, token, owner) if tokens else scores
@@ -7487,7 +7632,7 @@ def train(args):
                     ref_tokens_of.append(ref_tokens.detach())
             for leaf in reference_tensors(ref_bundles, ref_rows):
                 leaf.grad = None
-            torch.cuda.synchronize()
+            synchronize_device(learner_device)
             phase['reference_forward'] = phase.get('reference_forward', 0.) + time.time() - t
             phase_peak('reference')
             if not args.keep_learner_cache:
@@ -7620,7 +7765,7 @@ def train(args):
                     if chain.get('imports'):
                         consumer = torch.from_numpy(np.concatenate([
                             np.full(n, bool(row.get('imports')) or len(chain['segs']) == 1)
-                            for _, n, row in chain['segs']])).cuda()
+                            for _, n, row in chain['segs']])).to(learner_device)
                         sums['consumer_tokens'] += int(consumer.sum())
                         sums['consumer_abs_log_rho'] += log_rho.abs()[consumer].sum().item()
                     if chain.get('role') not in RATIO_FREE_ROLES:
@@ -7645,7 +7790,7 @@ def train(args):
                 train_leaves, adapters=learner.bundles, trainable_rows=learner.trainable_rows,
                 cur_pack=cur_pack, cur_act=cur_act,
             )
-            torch.cuda.synchronize()
+            synchronize_device(learner_device)
             phase['policy_forward_backward'] = time.time() - policy_started
             phase_peak('policy')
             dec_records = []
@@ -7666,13 +7811,13 @@ def train(args):
                     with torch.no_grad():
                         log_rho = logpi.detach() - row['behavior_logq']
                         rho = log_rho.clamp(max=20).exp()
-                        weight, tail = policy_weight(rho, torch.as_tensor(row['behavior_logq'], device='cuda'),
+                        weight, tail = policy_weight(rho, torch.as_tensor(row['behavior_logq'], device=learner_device),
                                                      item['advantage'], args.rho_cap, args.tail_logp_floor)
                         decision_scale = scales[item['episode']][1]
                         sums['mass_decision'] += (decision_scale * abs(item['advantage']) * weight
                                                   * (1 - logpi.detach().exp())).item()
                         sums['tail_masked_decisions'] += int(tail)
-                        actor_scores = torch.from_numpy(row['scores']).cuda()
+                        actor_scores = torch.from_numpy(row['scores']).to(learner_device)
                         sums['decision_abs_dscore'] += (scores[start:start + k].detach() - actor_scores).abs().mean().item()
                         dec_records.append(decision_record(
                             item, scores[start:start + k].detach().float().cpu().numpy(), row['scores'],
@@ -7714,7 +7859,7 @@ def train(args):
                     torch.stack(terms).sum().backward()
                 forward_tokens += len(ids)
                 del scores, terms, token_logp
-                torch.cuda.synchronize()
+                synchronize_device(learner_device)
                 phase['decision_forward_backward'] = phase.get('decision_forward_backward', 0.) + time.time() - t
             return prefix_info, dec_records
 
@@ -7740,7 +7885,7 @@ def train(args):
         record['grad_norm_applied'] = round(grad_norm_applied, 5)
         if not math.isfinite(grad_norm):
             optimizer.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
+            device_empty_cache(learner_device)
             sync.restore(step)
             collector.learner_active = False
             collector.active_slots = args.slots
@@ -7754,18 +7899,18 @@ def train(args):
             g['lr'] = lr * g.get('lr_scale', 1.0)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
-        torch.cuda.synchronize()
+        synchronize_device(learner_device)
         phase['optimizer'] = time.time() - t
         phase_peak('optimizer')
         cache_release['collect'] = free_cuda_cache(not args.no_learner_gc)
         if args.no_learner_gc:
             release_host_memory()
-        record['cuda_reserved_collect_gib'] = round(torch.cuda.memory_reserved() / 2**30, 1)
+        record['cuda_reserved_collect_gib'] = round(device_memory_reserved_gib(learner_device), 1)
         record['cuda_cache_release'] = cache_release
         record['family_grad_norms'] = fam_grads
         record['oom_retries'] = oom_plan.retries
         record['effective_policy_sha256'] = learner.effective_policy_sha256()
-        torch.cuda.reset_peak_memory_stats()
+        device_reset_peak_memory_stats(learner_device)
         if probes:
             record['probe_learner_nll'] = round(probe_learner_nll(), 5)
         if behaviour is not None:
@@ -7963,6 +8108,16 @@ def build_parser():
                    help='additional BF16 actor front URL[=SLOTS] for multi-actor GRPO collection (async-train §7.1)')
     t.add_argument('--export-factors-dir', help='directory to export ~130 MB FP32 r=32 LoRA factors per step for WAN '
                    'shipping to DGX/G4 actors (async-train §7.1)')
+    t.add_argument('--device', default='auto', help='learner accelerator device: auto (default), tpu, cuda, or cpu')
+    t.add_argument('--static-buckets', action=argparse.BooleanOptionalAction, default=None,
+                   help='pad packed sequences and head chunks to fixed token buckets (default: on for TPU)')
+    t.add_argument('--disaggregated-exchange', default=None,
+                   help='shared/synced directory queue for a remote TPU learner (tpu_rl_learner.py serve); keeps DGX '
+                        'GPU 100%% dedicated to SGLang rollouts without --actor-release')
+    t.add_argument('--disaggregated-url', default=None,
+                   help='HTTP base URL of a remote TPU learner (tpu_rl_learner.py serve --listen ...) over SSH tunnel')
+    t.add_argument('--disaggregated-timeout', type=float, default=3600.0,
+                   help='seconds to wait for a remote TPU learner step result (default 3600)')
     t.add_argument('--actor-port', type=int, default=8460, help='port of the child actor (its SGLang server: +1000)')
     t.add_argument('--actor-arg', action='append', default=[], help='extra serve_native_checkpoint.py argument')
     t.add_argument('--sglang', help='its SGLang server (default: actor port + 1000)')
@@ -8540,8 +8695,10 @@ def main():
         args.priority_pool_share = resolve_priority_pool_share(args)
         resolve_priority_adaptive_config(args)
         args.soft_instruction_share = check_soft_instruction_share(args.soft_instruction_share)
-        from natlang_neuralese.common.cuda_context import ensure_context
-        ensure_context()   # GB10: a context can fail to create under host-memory fragmentation; retried
+        disaggregated = bool(getattr(args, 'disaggregated_exchange', None) or getattr(args, 'disaggregated_url', None))
+        if not disaggregated and resolve_device(getattr(args, 'device', 'auto')).type == 'cuda':
+            from natlang_neuralese.common.cuda_context import ensure_context
+            ensure_context()   # GB10: a context can fail to create under host-memory fragmentation; retried
         args.pool = args.pool or default_pools()
         args.held_manifest = args.held_manifest or default_held()
         args.memetic_tasks = args.memetic_tasks or default_memetic_tasks()

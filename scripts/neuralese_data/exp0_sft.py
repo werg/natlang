@@ -52,6 +52,13 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'training/neuralese'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from natlang_neuralese.devices import (
+    autocast_context,
+    peak_memory_allocated_gib,
+    reset_peak_memory_stats,
+    resolve_device,
+    synchronize_device,
+)
 from natlang_neuralese.train import lfm3_fast as lfm3_fast_train
 from natlang_neuralese.train.learner_state import (
     export_merged_checkpoint,
@@ -1292,13 +1299,14 @@ def validation_loss(model, forward, chains, pack_tokens=0, student_top_p=1.):
     """Weighted mean NLL over prebuilt validation chains (no gradient; packed rows on the fast path), under the
     training objective (``targets_nll``). Excludes decision-objective chains (scored separately by
     ``decision_validation``) so decision rows are neither scored as token CE nor double-counted across field steps."""
+    device = model.lm_head.weight.device
     token_chains = [c for c in chains if not c.get('decision_objective')]
     total, mass = 0., 0.
     with torch.no_grad():
         for row in packed_rows(token_chains, pack_tokens):
-            ids, positions, targets, weights, lengths, imports = row_inputs(row, 'cuda')
+            ids, positions, targets, weights, lengths, imports = row_inputs(row, device)
             h = forward(model, ids, lengths, imports) if imports is not None or len(lengths) > 1 else forward(model, ids)
-            nll = targets_nll(model, h, positions, targets, sampled_mask(row, 'cuda'), student_top_p,
+            nll = targets_nll(model, h, positions, targets, sampled_mask(row, device), student_top_p,
                               law_mask(row, model.lm_head.weight.shape[0]))
             total += (nll * weights).sum().item()
             mass += weights.sum().item()
@@ -1356,17 +1364,18 @@ def decision_validation(model, forward, val_sets, pack_tokens=0, activation_gb=0
 
 
 def parity(args):
+    device = resolve_device(getattr(args, 'device', 'auto'))
     episodes = pickle.load(open(args.turns, 'rb'))['episodes']
     chains = [c for c in chains_of(episodes) if len(c['ids']) < args.max_tokens][:args.samples]
-    model, _, _ = load_model(args.checkpoint, args.base, dtype=torch.bfloat16 if args.bf16_params else torch.float32)
+    model, _, _ = load_model(args.checkpoint, args.base, device=device, dtype=torch.bfloat16 if args.bf16_params else torch.float32)
     model.eval()
     diffs, nll = [], []
     for chain in chains:
-        ids, positions, targets = chain_tensors(chain, 'cuda')
-        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=not args.bf16_params):
+        ids, positions, targets = chain_tensors(chain, device)
+        with torch.no_grad(), autocast_context(device, bf16=not args.bf16_params):
             h = hidden(model, ids)
             value = -token_nll(model, h, positions, targets, mask=law_mask([chain], model.lm_head.weight.shape[0]))
-        recorded = torch.from_numpy(np.concatenate([row['logp'] for _, _, row in chain['segs']])).cuda()
+        recorded = torch.from_numpy(np.concatenate([row['logp'] for _, _, row in chain['segs']])).to(device)
         diffs.append((value.float() - recorded))
         nll.append(-value.float().mean().item())
         d = diffs[-1]
@@ -1457,10 +1466,12 @@ def train(args):
         trainable_rows=not args.no_trainable_rows,
         gate_rank=args.gate_rank,
     )
+    device = resolve_device(getattr(args, 'device', 'auto'))
     learner = Lfm3Learner.from_checkpoint(
-        args.checkpoint, args.base, spec, device='cuda', dtype=torch.bfloat16,
+        args.checkpoint, args.base, spec, device=device, dtype=torch.bfloat16,
         compile_layers=not args.no_compile, fp8_base=False if args.no_fp8_base else None,
         seed=args.seed, base_weights_sha256=source_sha, marker_init=args.marker_init,
+        static_buckets=getattr(args, 'static_buckets', None),
     )
     model, state = learner.model, learner.state
     if learner.marker_init:
@@ -1570,6 +1581,9 @@ def train(args):
                           'effective_policy_sha256': learner.effective_policy_sha256(source_sha)}), flush=True)
 
     share_prefix_tokens, tree_mode = prefix_tree_settings(args)
+    if device.type == 'tpu' and tree_mode == 'levels':
+        # On TPU, static-bucketed packed sequences avoid ragged Past caches and XLA recompilations.
+        share_prefix_tokens, tree_mode = 0, 'levels'
     importing = sum(1 for chain in chains if chain.get('imports'))
     adapter = sorted(k for k in state['interface_state'] if k.startswith('adapter.'))
     if importing and adapter:
@@ -1611,13 +1625,13 @@ def train(args):
     peak_by_phase = {}
 
     def mark(name, since):
-        torch.cuda.synchronize()
+        synchronize_device(device)
         now = time.time()
         phase[name] += now - since
-        # the CUDA peak of the phase that just ended (each mark starts a new peak window)
-        peak = torch.cuda.max_memory_allocated() / 2**30
+        # the accelerator peak of the phase that just ended (each mark starts a new peak window)
+        peak = peak_memory_allocated_gib(device)
         peak_by_phase[name] = round(max(peak_by_phase.get(name, 0.), peak), 2)
-        torch.cuda.reset_peak_memory_stats()
+        reset_peak_memory_stats(device)
         return now
 
     def save_state_now(next_step_idx: int, *, mark_round_done: bool = False):
@@ -1673,7 +1687,7 @@ def train(args):
             g['lr'] = args.lr * scale * g.get('lr_scale', 1.0)
         denominator = sum(chain_mass(chains[i]) for i in group)
         step_started = time.time()
-        torch.cuda.reset_peak_memory_stats()
+        reset_peak_memory_stats(device)
         peak_by_phase.clear()
         # decision chains take the decision objective in every step (``decision_backward``); the rest the step's
         # token loss (plain SFT or Temperature Matching)
@@ -1806,7 +1820,8 @@ def train(args):
                   'forward_tokens_per_s': round(forward_tokens / max(1e-6, time.time() - started)),
                   'step_seconds': round(step_s, 1),
                   'phase_seconds': {k: round(v, 1) for k, v in phase.items()},
-                  'cuda_peak_gib': round(max([torch.cuda.max_memory_allocated() / 2**30, *peak_by_phase.values()]), 1),
+                  'cuda_peak_gib': round(max([peak_memory_allocated_gib(device), *peak_by_phase.values()]), 1),
+                  'device': str(device),
                   'cuda_peak_by_phase_gb': dict(peak_by_phase),
                   'oom_plan': {'pack_tokens': oom_plan.pack_tokens, 'activation_gib': oom_plan.activation_gib},
                   'oom_retries': oom_plan.retries,
@@ -1910,9 +1925,11 @@ def bench(args):
     spec = AdapterSpec.for_sft()
 
     def run_variant(compile_layers, label):
+        device = resolve_device(getattr(args, 'device', 'auto'))
         learner = Lfm3Learner.from_checkpoint(
-            args.checkpoint, args.base, spec, device='cuda',
+            args.checkpoint, args.base, spec, device=device,
             fp8_base=False if getattr(args, 'no_fp8_base', False) else None, compile_layers=compile_layers,
+            static_buckets=getattr(args, 'static_buckets', None),
         )
         model = learner.model
         params = learner.trainable_parameters()
@@ -1922,15 +1939,15 @@ def bench(args):
             if repeat == 1:
                 seconds, tokens = 0., 0
             for chain in chains:
-                ids, positions, targets = chain_tensors(chain, 'cuda')
+                ids, positions, targets = chain_tensors(chain, device)
                 set_checkpointing(model, len(ids), args.activation_gb, parameterization='lora')
-                torch.cuda.synchronize()
+                synchronize_device(device)
                 started = time.time()
                 h = lfm3_fast_train.hidden(model, ids, adapters=learner.bundles,
                                            trainable_rows=learner.trainable_rows, fp8_base=learner.fp8_base)
                 nll = token_nll(model, h, positions, targets, trainable_rows=learner.trainable_rows)
                 (nll.sum() / len(targets)).backward()
-                torch.cuda.synchronize()
+                synchronize_device(device)
                 seconds += time.time() - started
                 tokens += len(ids)
                 if repeat == 0:
@@ -1940,9 +1957,10 @@ def bench(args):
                             g.add_(p.grad.float())
                 for p in params:
                     p.grad = None
-        print(json.dumps({'impl': label, 'chain_tokens': [len(c['ids']) for c in chains], 'loss': [round(x, 5) for x in losses],
+        print(json.dumps({'impl': label, 'device': str(device), 'chain_tokens': [len(c['ids']) for c in chains],
+                          'loss': [round(x, 5) for x in losses],
                           'fwd_bwd_tokens_per_s': round(tokens / max(seconds, 1e-6)),
-                          'cuda_peak_gib': round(torch.cuda.max_memory_allocated() / 2**30, 1)}), flush=True)
+                          'cuda_peak_gib': round(peak_memory_allocated_gib(device), 1)}), flush=True)
         return losses, grads
 
     eager_losses, eager_grads = run_variant(False, 'lora-eager')
@@ -1969,6 +1987,9 @@ def main():
         p.add_argument('--turns', required=name != 'train')
         p.add_argument('--checkpoint', required=True)
         p.add_argument('--base', required=True)
+        p.add_argument('--device', default='auto', help='accelerator device: auto (default), tpu, cuda, or cpu')
+        p.add_argument('--static-buckets', action=argparse.BooleanOptionalAction, default=None,
+                       help='pad packed sequences and head chunks to fixed token buckets (default: on for TPU, off for CUDA/CPU)')
     p = sub.choices['parity']
     p.add_argument('--samples', type=int, default=6)
     p.add_argument('--max-tokens', type=int, default=14000)
@@ -2102,8 +2123,10 @@ def main():
                    help='Opt-out: allow --resume --compiler-joint when state-dir has no matching compiler-hook-state.pt')
     args = parser.parse_args()
     LAW_BASE['path'] = getattr(args, 'base', None)
-    from natlang_neuralese.common.cuda_context import ensure_context
-    ensure_context()   # GB10: a context can fail to create under host-memory fragmentation; retried
+    resolved_dev = resolve_device(getattr(args, 'device', 'auto'))
+    if resolved_dev.type == 'cuda':
+        from natlang_neuralese.common.cuda_context import ensure_context
+        ensure_context()   # GB10: a context can fail to create under host-memory fragmentation; retried
     {'parity': parity, 'train': train, 'bench': bench}[args.command](args)
 
 

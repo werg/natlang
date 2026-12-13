@@ -32,6 +32,7 @@ import numpy as np
 import torch
 
 from ..common.hashing import canonical_json_sha256_hex
+from ..devices import empty_cache as _empty_cache, resolve_device as _resolve_device
 from ..tune.targets import LFM3_LORA_FAMILIES, resolve_lfm3_lora_targets
 from . import lfm3_fast
 
@@ -77,13 +78,15 @@ def text_marker_rows(embedding: torch.Tensor, tokenizer, names, *, ordinary_stop
     """FP32 rows [len(names), D] for the role markers ``names`` (``MARKER_PHRASES``): the mean embedding of each phrase's
     tokens, re-centred on the mean ordinary row (ids below ``ordinary_stop``) with its deviation scaled to the mean
     ordinary deviation."""
-    total = torch.zeros(embedding.shape[1], dtype=torch.float64, device=embedding.device)
+    # Compute in float64 on CPU when embedding lives on TPU (TPUs emulate/reject float64).
+    work_emb = embedding.detach().cpu() if embedding.device.type == 'tpu' else embedding
+    total = torch.zeros(work_emb.shape[1], dtype=torch.float64, device=work_emb.device)
     for start in range(0, ordinary_stop, 16384):
-        total += embedding[start:min(ordinary_stop, start + 16384)].double().sum(0)
+        total += work_emb[start:min(ordinary_stop, start + 16384)].double().sum(0)
     mean = (total / ordinary_stop).float()
     spread = 0.0
     for start in range(0, ordinary_stop, 16384):
-        spread += float((embedding[start:min(ordinary_stop, start + 16384)].float() - mean).norm(dim=1).double().sum())
+        spread += float((work_emb[start:min(ordinary_stop, start + 16384)].float() - mean).norm(dim=1).double().sum())
     spread /= ordinary_stop
     rows = []
     for name in names:
@@ -92,9 +95,9 @@ def text_marker_rows(embedding: torch.Tensor, tokenizer, names, *, ordinary_stop
         ids = tokenizer(MARKER_PHRASES[name], add_special_tokens=False)['input_ids']
         if not ids or max(ids) >= ordinary_stop:
             raise ValueError(f'the phrase of {name!r} does not tokenize into ordinary tokens')
-        deviation = embedding[torch.tensor(ids, device=embedding.device)].float().mean(0) - mean
+        deviation = work_emb[torch.tensor(ids, device=work_emb.device)].float().mean(0) - mean
         rows.append(mean + deviation * (spread / float(deviation.norm())))
-    return torch.stack(rows)
+    return torch.stack(rows).to(device=embedding.device)
 
 
 @dataclass(frozen=True)
@@ -335,6 +338,7 @@ def load_base_model(checkpoint, base, *, device='cuda', dtype=torch.bfloat16):
     from ..third_party import lfm3
     from .checkpoint_policy import CheckpointPolicy
 
+    target_device = _resolve_device(device)
     lfm3.register()
     state = CheckpointPolicy.load(Path(checkpoint))
     config = AutoConfig.from_pretrained(base, trust_remote_code=False)
@@ -373,7 +377,7 @@ def load_base_model(checkpoint, base, *, device='cuda', dtype=torch.bfloat16):
         raise ValueError(f'state mismatch {missing}')
     # Drop unused legacy optimizer state from source checkpoint to keep host RAM lean.
     trimmed_state = {k: v for k, v in state.items() if k != 'training'}
-    model.to(device=device, dtype=dtype)
+    model.to(device=target_device, dtype=dtype)
     # the interface rows at the checkpoint's own precision (FP32 in merged checkpoints): the learner's trainable rows
     # start from these, not from their cast into the BF16 embedding
     model._natlang_interface_rows = exact_rows
@@ -400,7 +404,8 @@ class Lfm3Learner:
                  base_checkpoint_path: str | None = None,
                  base_weights_sha256: str = '',
                  compile_layers: bool = True,
-                 fp8_base: bool | None = None):
+                 fp8_base: bool | None = None,
+                 static_buckets: bool | None = None):
         self.model = model
         self.spec = spec
         self.bundles = bundles
@@ -412,7 +417,8 @@ class Lfm3Learner:
         self.model._lfm3_adapters = self.bundles
         self.model._lfm3_trainable_rows = self.trainable_rows
         self._special_ids: tuple[int, ...] = ()
-        lfm3_fast.prepare(self.model, compile_layers=compile_layers, fp8_base=fp8_base, parameterization='lora+rows')
+        lfm3_fast.prepare(self.model, compile_layers=compile_layers, fp8_base=fp8_base,
+                          parameterization='lora+rows', static_buckets=static_buckets)
         self.model.config.use_cache = False
 
     @classmethod
@@ -420,7 +426,8 @@ class Lfm3Learner:
                    state: dict | None = None, base_checkpoint_path: str | None = None,
                    base_weights_sha256: str = '', compile_layers: bool = True,
                    fp8_base: bool | None = None, seed: int = 0, tokenizer=None,
-                   marker_names=None, marker_init: str = MARKER_INIT) -> 'Lfm3Learner':
+                   marker_names=None, marker_init: str = MARKER_INIT,
+                   static_buckets: bool | None = None) -> 'Lfm3Learner':
         """Attach frozen BF16 base + FP32 LoRA leaves + optional FP32 trainable Neuralese rows onto ``model``.
 
         The trainable rows start from the checkpoint's interface rows at their own precision; with ``marker_init``
@@ -508,14 +515,15 @@ class Lfm3Learner:
                 )
         learner = cls(model, spec, tuple(bundles), target_map, trainable_rows=t_rows, state=state,
                       base_checkpoint_path=base_checkpoint_path, base_weights_sha256=base_weights_sha256,
-                      compile_layers=compile_layers, fp8_base=fp8_base)
+                      compile_layers=compile_layers, fp8_base=fp8_base, static_buckets=static_buckets)
         learner._special_ids = ordered_special_ids
         return learner
 
     @classmethod
     def from_checkpoint(cls, checkpoint, base, spec: AdapterSpec, *, device='cuda', dtype=torch.bfloat16,
                         compile_layers: bool = True, fp8_base: bool | None = None, seed: int = 0,
-                        base_weights_sha256: str = '', marker_init: str = MARKER_INIT) -> 'Lfm3Learner':
+                        base_weights_sha256: str = '', marker_init: str = MARKER_INIT,
+                        static_buckets: bool | None = None) -> 'Lfm3Learner':
         model, state, special, marker_ids, override_ids = load_base_model(checkpoint, base, device=device, dtype=dtype)
         from transformers import AutoTokenizer
         return cls.from_model(
@@ -524,6 +532,7 @@ class Lfm3Learner:
             compile_layers=compile_layers, fp8_base=fp8_base, seed=seed,
             tokenizer=AutoTokenizer.from_pretrained(base, trust_remote_code=False) if marker_init == 'text-v1' else None,
             marker_names=(state.get('interface_state') or {}).get('marker_names'), marker_init=marker_init,
+            static_buckets=static_buckets,
         )
 
     @property
@@ -629,7 +638,7 @@ class Lfm3Learner:
         frozen_ids = {id(p) for p in self.model.parameters()}
         if any(id(p) in frozen_ids for p in params):
             raise RuntimeError('frozen base parameter leaked into trainable optimizer set')
-        use_fused = (self.device.type == 'cuda') if fused is None else bool(fused)
+        use_fused = (self.device.type in ('cuda', 'tpu')) if fused is None else bool(fused)
         row_leaves = [] if self.trainable_rows is None else self.trainable_rows.leaf_tensors()
         factors = [p for p in params if all(p is not r for r in row_leaves)]
         groups = [{'name': 'factors', 'params': factors, 'weight_decay': float(weight_decay),
@@ -655,35 +664,41 @@ class Lfm3Learner:
             p.grad = None if set_to_none else torch.zeros_like(p)
 
     def family_grad_norms(self) -> dict[str, float]:
-        """Per-projection-family L2 gradient norm (plus trainable_rows / marker_rows / token_override_rows)."""
-        sq: dict[str, float] = {}
+        """Per-projection-family L2 gradient norm (plus trainable_rows / marker_rows / token_override_rows).
+
+        Accumulates squared norms on-device and performs a single host transfer so TPU/XLA never stalls
+        on hundreds of per-leaf ``.item()`` syncs.
+        """
+        sq_tensors: dict[str, list[torch.Tensor]] = {}
         for param_name, (layer_idx, _kind, short_name) in self.target_map.items():
             family = '.'.join(param_name.split('.')[3:5])
             leaf = getattr(self.bundles[layer_idx], short_name)
-            acc = sq.get(family, 0.0)
+            bucket = sq_tensors.setdefault(family, [])
             if leaf.a.grad is not None:
-                acc += float(leaf.a.grad.detach().float().pow(2).sum().item())
+                bucket.append(leaf.a.grad.detach().float().pow(2).sum())
             if leaf.b.grad is not None:
-                acc += float(leaf.b.grad.detach().float().pow(2).sum().item())
-            sq[family] = acc
+                bucket.append(leaf.b.grad.detach().float().pow(2).sum())
         if self.trainable_rows is not None:
-            total_row_sq = 0.0
-            any_row_grad = False
+            row_terms: list[torch.Tensor] = []
             if self.trainable_rows.marker_rows is not None and self.trainable_rows.marker_rows.grad is not None:
-                g2 = float(self.trainable_rows.marker_rows.grad.detach().float().pow(2).sum().item())
-                total_row_sq += g2
-                any_row_grad = True
+                g2 = self.trainable_rows.marker_rows.grad.detach().float().pow(2).sum()
+                row_terms.append(g2)
                 if self.trainable_rows.is_split:
-                    sq['marker_rows'] = g2
+                    sq_tensors['marker_rows'] = [g2]
             if self.trainable_rows.override_rows is not None and self.trainable_rows.override_rows.grad is not None:
-                g2 = float(self.trainable_rows.override_rows.grad.detach().float().pow(2).sum().item())
-                total_row_sq += g2
-                any_row_grad = True
+                g2 = self.trainable_rows.override_rows.grad.detach().float().pow(2).sum()
+                row_terms.append(g2)
                 if self.trainable_rows.is_split:
-                    sq['token_override_rows'] = g2
-            if any_row_grad:
-                sq['trainable_rows'] = total_row_sq
-        return {k: round(math.sqrt(v), 6) for k, v in sorted(sq.items())}
+                    sq_tensors['token_override_rows'] = [g2]
+            if row_terms:
+                sq_tensors['trainable_rows'] = row_terms
+        if not sq_tensors:
+            return {}
+        zero = torch.zeros((), dtype=torch.float32, device=self.device)
+        keys = sorted(sq_tensors)
+        summed = torch.stack([torch.stack(sq_tensors[k]).sum() if sq_tensors[k] else zero for k in keys])
+        values = summed.tolist()
+        return {k: round(math.sqrt(max(0.0, float(v))), 6) for k, v in zip(keys, values)}
 
     def snapshot_reference(self) -> tuple[tuple[LayerAdapterBundle, ...], TrainableRows | None]:
         """Immutable frozen FP32 snapshot of the current effective policy for KL / Ambient reference passes.
@@ -911,8 +926,7 @@ def run_step_with_oom_retry(step_fn, learner: Lfm3Learner, plan: OOMRetryPlan, *
         plan.retries += 1
         learner.zero_grad(set_to_none=True)
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _empty_cache(learner.device)
         restore_rng_state(entry_rng)
         if attempt > max_retries:
             raise RuntimeError(json.dumps({

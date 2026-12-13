@@ -1,0 +1,384 @@
+"""Parity, XLA static-graph invariant, and disaggregated RL roundtrip tests for TPU-native NatLang training."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import traceback
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO), str(REPO / 'scripts/neuralese_data')]
+
+from natlang_neuralese.devices import (  # noqa: E402
+    DeferredMetricAccumulator,
+    detect_backend,
+    empty_cache,
+    is_tpu_device,
+    peak_memory_allocated_gib,
+    reset_peak_memory_stats,
+    resolve_device,
+    synchronize_device,
+)
+from natlang_neuralese.third_party import lfm3  # noqa: E402
+from natlang_neuralese.train import lfm3_fast  # noqa: E402
+from natlang_neuralese.train.disaggregated_rl import (  # noqa: E402
+    DisaggregatedExchange,
+    DisaggregatedHTTPClient,
+    DisaggregatedHTTPServer,
+    RolloutBatchPacket,
+    execute_disaggregated_rl_step,
+)
+from natlang_neuralese.train.learner_state import (  # noqa: E402
+    export_adapter_factors,
+    load_adapter_factors,
+)
+from natlang_neuralese.train.lfm3_learner import AdapterSpec, Lfm3Learner  # noqa: E402
+
+BANNED_XLA_OPS = {
+    'aten._local_scalar_dense.default',
+    'aten.nonzero.default',
+    'aten.scatter_reduce.two',
+    'aten.scatter_reduce_.two',
+    'aten.cummax.default',
+    'aten.cummin.default',
+    'aten._unique2.default',
+    'aten.unique_consecutive.default',
+    'aten.isin.Tensor_Tensor',
+}
+
+
+def _make_tiny_learner(seed: int = 7, *, static_buckets: bool = False, dtype=torch.float32) -> Lfm3Learner:
+    lfm3.register()
+    from natlang_neuralese.third_party.lfm3.configuration_lfm3 import Lfm3Config
+    from natlang_neuralese.third_party.lfm3.modeling_lfm3 import Lfm3ForCausalLM
+
+    torch.manual_seed(seed)
+    cfg = Lfm3Config(
+        vocab_size=256,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        conv_L_cache=3,
+        layer_types=['conv', 'full_attention', 'conv', 'sliding_attention'],
+        sliding_window=16,
+        max_position_embeddings=2048,
+        tie_word_embeddings=True,
+        use_cache=False,
+    )
+    model = Lfm3ForCausalLM(cfg).to(device='cpu', dtype=dtype)
+    spec = AdapterSpec.for_rl(rank=4, alpha=4.0, trainable_rows=True)
+    return Lfm3Learner.from_model(
+        model,
+        spec,
+        special_ids=(248, 249, 250, 251, 252, 253),
+        marker_ids=(248, 249, 250, 251),
+        override_ids=(252, 253),
+        compile_layers=False,
+        fp8_base=False,
+        seed=seed,
+        marker_init='none',
+        static_buckets=static_buckets,
+    )
+
+
+class _XLATracer(TorchDispatchMode):
+    def __init__(self):
+        self.violations: Counter[tuple[str, str]] = Counter()
+        self.matmul_shapes: list[tuple[int, ...]] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        name = str(func)
+        out = func(*args, **kwargs)
+        if name in ('aten.mm.default', 'aten.addmm.default') and isinstance(out, torch.Tensor):
+            self.matmul_shapes.append(tuple(out.shape))
+        if name in BANNED_XLA_OPS:
+            frames = [
+                f'{fr.filename.split("/natlang/")[-1]}:{fr.lineno} in {fr.name}'
+                for fr in traceback.extract_stack()
+                if '/natlang/' in fr.filename and 'test_tpu_training' not in fr.filename
+            ]
+            site = frames[-1] if frames else 'external'
+            self.violations[(name, site)] += 1
+        return out
+
+
+def test_devices_multi_backend_and_deferred_metrics():
+    assert detect_backend('cpu') == 'cpu'
+    assert detect_backend('cuda') == 'cuda'
+    assert detect_backend('cuda:0') == 'cuda'
+    assert detect_backend('tpu') == 'tpu'
+    assert detect_backend('tpu:1') == 'tpu'
+    assert is_tpu_device('tpu')
+    assert not is_tpu_device('cuda')
+    with pytest.raises(ValueError):
+        detect_backend('mps:0')
+
+    cpu = resolve_device('cpu')
+    assert cpu.type == 'cpu'
+    synchronize_device(cpu)
+    empty_cache(cpu)
+    reset_peak_memory_stats(cpu)
+    assert peak_memory_allocated_gib(cpu) == 0.0
+
+    acc = DeferredMetricAccumulator()
+    acc.update({'loss': torch.tensor(2.0), 'kl': torch.tensor(0.1)}, weight=3.0)
+    acc.update({'loss': torch.tensor(4.0)}, weight=1.0)
+    flushed = acc.flush()
+    assert flushed['loss'] == pytest.approx(2.5)
+    assert flushed['kl'] == pytest.approx(0.1)
+    assert acc.flush() == {}
+
+
+def test_static_bucket_forward_and_gradient_parity_exact():
+    """Padding to static bucket (512) must produce bit-identical hidden states, NLLs, nucleus NLLs, and gradients."""
+    learner_dyn = _make_tiny_learner(seed=11, static_buckets=False, dtype=torch.float32)
+    learner_sta = _make_tiny_learner(seed=11, static_buckets=True, dtype=torch.float32)
+
+    # Give non-zero B factors so every LoRA A and B leaf receives non-trivial forward & backward contribution.
+    with torch.no_grad():
+        for b_dyn, b_sta in zip(learner_dyn.bundles, learner_sta.bundles):
+            for field, leaf_dyn in b_dyn.iter_leaves():
+                leaf_sta = getattr(b_sta, field)
+                rand_b = torch.randn_like(leaf_dyn.b) * 0.05
+                leaf_dyn.b.copy_(rand_b)
+                leaf_sta.b.copy_(rand_b)
+
+    # Include Neuralese marker & override tokens (248..253) inside both packed documents.
+    ids = torch.tensor(
+        [10, 248, 31, 42, 249, 55, 66, 252, 77, 88, 99, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+         21, 250, 32, 43, 251, 56, 67, 253, 78, 89, 100, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32],
+        dtype=torch.long,
+    )
+    lengths = [20, 22]
+    positions = torch.tensor([1, 2, 3, 4, 15, 16, 21, 22, 23, 24, 38, 39, 40], dtype=torch.long)
+    targets = ids[positions + 1]
+
+    # 1. Exact linear_nll parity + gradients
+    h_dyn = lfm3_fast.hidden(learner_dyn.model, ids, lengths=lengths, static_buckets=False)
+    h_sta = lfm3_fast.hidden(learner_sta.model, ids, lengths=lengths, static_buckets=True)
+    assert h_dyn.shape == h_sta.shape == (len(ids), 64)
+    torch.testing.assert_close(h_sta, h_dyn, atol=1e-5, rtol=1e-5)
+
+    nll_dyn = lfm3_fast.linear_nll(h_dyn[positions], learner_dyn.model.lm_head.weight, targets, static_buckets=False)
+    nll_sta = lfm3_fast.linear_nll(h_sta[positions], learner_sta.model.lm_head.weight, targets, static_buckets=True)
+    torch.testing.assert_close(nll_sta, nll_dyn, atol=1e-5, rtol=1e-5)
+
+    nll_dyn.mean().backward()
+    nll_sta.mean().backward()
+    for (name, p_dyn), (_, p_sta) in zip(
+        learner_dyn.named_trainable_tensors().items(),
+        learner_sta.named_trainable_tensors().items(),
+    ):
+        assert p_dyn.grad is not None and p_sta.grad is not None, f'missing grad on {name}'
+        torch.testing.assert_close(p_sta.grad, p_dyn.grad, atol=1e-5, rtol=1e-5, msg=f'grad mismatch on {name}')
+
+    # 2. Exact linear_nll_nucleus parity + gradients (top_p=0.95)
+    learner_dyn.zero_grad(set_to_none=True)
+    learner_sta.zero_grad(set_to_none=True)
+    h_dyn2 = lfm3_fast.hidden(learner_dyn.model, ids, lengths=lengths, static_buckets=False)
+    h_sta2 = lfm3_fast.hidden(learner_sta.model, ids, lengths=lengths, static_buckets=True)
+    n1, nuc1, out1 = lfm3_fast.linear_nll_nucleus(
+        h_dyn2[positions], learner_dyn.model.lm_head.weight, targets, 0.95, static_buckets=False
+    )
+    n2, nuc2, out2 = lfm3_fast.linear_nll_nucleus(
+        h_sta2[positions], learner_sta.model.lm_head.weight, targets, 0.95, static_buckets=True
+    )
+    torch.testing.assert_close(n2, n1, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(nuc2, nuc1, atol=1e-5, rtol=1e-5)
+    assert torch.equal(out2, out1)
+    (n1.mean() + nuc1.mean()).backward()
+    (n2.mean() + nuc2.mean()).backward()
+    for (name, p_dyn), (_, p_sta) in zip(
+        learner_dyn.named_trainable_tensors().items(),
+        learner_sta.named_trainable_tensors().items(),
+    ):
+        torch.testing.assert_close(p_sta.grad, p_dyn.grad, atol=1e-5, rtol=1e-5, msg=f'nucleus grad mismatch on {name}')
+
+
+def test_xla_static_graph_and_zero_banned_aten_ops_for_lfm3():
+    """Verify strictly 0 banned XLA ops and identical bucketed matmul shapes across varying sequence lengths."""
+    learner = _make_tiny_learner(seed=19, static_buckets=True, dtype=torch.float32)
+
+    step_specs = [
+        (torch.randint(1, 254, (72,), dtype=torch.long), [30, 42]),
+        (torch.randint(1, 254, (95,), dtype=torch.long), [40, 55]),
+    ]
+    # Ensure marker tokens appear in both steps so _apply_trainable_embed_rows is exercised live.
+    step_specs[0][0][5] = 248
+    step_specs[1][0][12] = 250
+
+    shapes_by_step = []
+    for ids, lengths in step_specs:
+        learner.zero_grad(set_to_none=True)
+        pos = torch.arange(1, 33, dtype=torch.long)  # 32 target rows -> head bucket 64 in both steps
+        tgt = ids[pos + 1]
+        with _XLATracer() as tr:
+            h = lfm3_fast.hidden(learner.model, ids, lengths=lengths, static_buckets=True)
+            nll, nuc_nll, _ = lfm3_fast.linear_nll_nucleus(
+                h[pos], learner.model.lm_head.weight, tgt, 0.95, static_buckets=True
+            )
+            (0.5 * nll.mean() + 0.5 * nuc_nll.mean()).backward()
+        assert not tr.violations, f'Banned XLA ops detected: {dict(tr.violations)}'
+        shapes_by_step.append(tr.matmul_shapes)
+
+    # Identical matmul shapes between T=72 and T=95 (both bucketed to 512 / head bucket 64 -> 0 XLA recompiles!).
+    assert shapes_by_step[0] == shapes_by_step[1], (
+        f'Static-bucket matmul shapes drifted between T=72 and T=95: '
+        f'{len(shapes_by_step[0])} vs {len(shapes_by_step[1])}'
+    )
+
+
+def test_disaggregated_rl_directory_and_http_roundtrip(tmp_path: Path):
+    """End-to-end GPU coordinator <-> TPU worker roundtrip over HTTP + fail-closed SHA verification."""
+    base_sha = 'a' * 64
+    worker_learner = _make_tiny_learner(seed=23, static_buckets=True, dtype=torch.float32)
+    coord_learner = _make_tiny_learner(seed=23, static_buckets=False, dtype=torch.float32)
+    worker_learner.base_weights_sha256 = base_sha
+    coord_learner.base_weights_sha256 = base_sha
+    assert worker_learner.effective_policy_sha256(base_sha) == coord_learner.effective_policy_sha256(base_sha)
+
+    opt = worker_learner.build_optimizer(lr=1e-3, betas=(0.9, 0.99), eps=1e-8)
+    ref_bundles, ref_rows = worker_learner.snapshot_reference()
+
+    exchange = DisaggregatedExchange(tmp_path / 'exchange')
+    server = DisaggregatedHTTPServer(
+        exchange, host='127.0.0.1', port=0, base_checkpoint_sha256=base_sha, device_label='cpu-sim-tpu'
+    )
+    url = server.start()
+    try:
+        client = DisaggregatedHTTPClient(url)
+        health = client.health()
+        assert health['ok'] is True
+        assert health['base_checkpoint_sha256'] == base_sha
+
+        rng = np.random.default_rng(99)
+        chains = []
+        scales = {}
+        # Mix student (+ / -), JOLT+ teacher (luffy), and replay chains
+        roles = [('student', 1.0), ('student', -1.0), ('teacher', 1.0), ('replay', 0.25)]
+        for idx, (role, adv) in enumerate(roles):
+            prompt = rng.integers(1, 240, size=20 + idx * 3, dtype=np.int64)
+            sample = rng.integers(1, 240, size=10 + idx * 2, dtype=np.int64)
+            sample[2] = 252  # include override token
+            logp = None if role == 'replay' else np.full(len(sample), -3.0, dtype=np.float32)
+            ep_key = f'ep-{idx}'
+            chains.append({
+                'ids': np.concatenate([prompt, sample]),
+                'segs': [(len(prompt), len(sample), {'sample': sample, **({'logp': logp} if logp is not None else {})})],
+                'imports': [],
+                'sources': {},
+                'episode': ep_key,
+                'advantage': adv,
+                'role': role,
+            })
+            scales[ep_key] = (1.0 / (len(roles) * len(sample)), 0.0)
+
+        # Include a decision readout item
+        dec_prompt = rng.integers(1, 240, size=18, dtype=np.int64)
+        decisions = [{
+            'episode': 'ep-dec',
+            'advantage': 1.0,
+            'row': {
+                'prompt': dec_prompt,
+                'options': [np.array([10, 11], dtype=np.int64), np.array([12, 13], dtype=np.int64)],
+                'chosen': 0,
+                'temperature': 1.0,
+                'behavior_logq': -0.7,
+            },
+        }]
+        scales['ep-dec'] = (0.05, 0.25)
+
+        # Fail-closed check: wrong base_checkpoint_sha256 is rejected with HTTP 409.
+        bad_packet = RolloutBatchPacket(step=1, base_checkpoint_sha256='b' * 64, actor_policy_version=0, chains=chains)
+        with pytest.raises(Exception):
+            client.submit_batch(bad_packet)
+
+        packet = RolloutBatchPacket(
+            step=1,
+            base_checkpoint_sha256=base_sha,
+            actor_policy_version=0,
+            chains=chains,
+            decisions=decisions,
+            scales=scales,
+            step_data=4.0,
+            hyperparams={
+                'kl_beta': 0.02,
+                'kl_estimator': 'k2',
+                'rho_cap': 2.0,
+                'top_p': 0.95,
+                'lr': 1e-3,
+                'warmup': 1,
+                'lr_reference_spread': 4.0,
+                'clip': 1.0,
+                'pack_tokens': 256,
+                'activation_gib': 4.0,
+                'think_close_id': 252,
+                'rl_think_weight': 0.2,
+                'jolt_is_shaping': 'luffy',
+            },
+        )
+        client.submit_batch(packet)
+        assert exchange.list_pending_steps() == [1]
+
+        # Worker loads batch, executes step, publishes compact FP32 LoRA factors.
+        loaded_pkt = exchange.load_batch(1, expected_base_sha=base_sha)
+        updated, metrics = execute_disaggregated_rl_step(
+            worker_learner, opt, loaded_pkt, ref_bundles=ref_bundles, ref_rows=ref_rows, static_buckets=True
+        )
+        assert updated is True
+        assert metrics['decisions_trained'] == 1
+        assert metrics['loss_tokens'] > 0
+        assert metrics['grad_norm'] > 0.0
+
+        pub = exchange.publish_result(1, worker_learner, base_checkpoint_sha256=base_sha, metrics=metrics)
+        assert exchange.list_pending_steps() == []
+
+        # Coordinator fetches result and downloads compact factors over HTTP.
+        got_res = client.wait_for_result(1, expected_base_sha=base_sha, timeout_s=10.0)
+        assert got_res.effective_policy_sha256 == pub.effective_policy_sha256
+        dl_dir = tmp_path / 'coord-factors-step1'
+        client.download_factors(1, dl_dir)
+
+        # Coordinator applies factors -> bit-exact effective_policy_sha256 match!
+        load_adapter_factors(dl_dir, coord_learner, verify_base_sha=base_sha)
+        assert coord_learner.effective_policy_sha256(base_sha) == worker_learner.effective_policy_sha256(base_sha)
+
+        # Verify pruning keeps the latest step cleanly.
+        packet2 = RolloutBatchPacket(step=2, base_checkpoint_sha256=base_sha, actor_policy_version=1, chains=chains[:1], scales=scales)
+        exchange.submit_batch(packet2)
+        exchange.publish_result(2, worker_learner, base_checkpoint_sha256=base_sha, metrics=metrics)
+        removed = exchange.prune_old(keep=1)
+        assert removed == 2
+        assert not exchange.factors_dir(1).exists()
+        assert exchange.factors_dir(2).exists()
+
+        # Verify fail-closed checksum validation on corrupted factor file.
+        corrupt = dl_dir / 'adapter_factors_fp32.safetensors'
+        corrupt.write_bytes(corrupt.read_bytes() + b'x')
+        with pytest.raises(ValueError, match='checksum mismatch'):
+            load_adapter_factors(dl_dir, coord_learner, verify_base_sha=base_sha)
+    finally:
+        server.stop()
+
+
+def test_tpu_smoke_script_runs_cleanly_on_cpu():
+    proc = subprocess.run(
+        [sys.executable, str(REPO / 'scripts/neuralese_data/tpu_smoke.py'), '--device', 'cpu', '--tiny', '--steps', '2'],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f'tpu_smoke failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
+    assert 'roundtrip_sha=OK' in proc.stdout

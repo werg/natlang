@@ -48,8 +48,9 @@ LOGIT_CHUNK = 4096
 COMPILE_OPTIONS = ({} if _os.environ.get('NATLANG_FAST_TRAIN_INDUCTOR') == 'fast'
                    else {'emulate_precision_casts': True, 'deterministic': True})
 
-# Token-length buckets for torch.compile shape stability (lfm3opti.md §6 item 2; NATLANG_COMPILE_BUCKETS=0 opts out).
+# Token-length buckets for torch.compile / TPU XLA shape stability (lfm3opti.md §6 item 2; NATLANG_COMPILE_BUCKETS=0 opts out).
 TOKEN_BUCKETS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768)
+HEAD_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 
 
 def bucket_tokens(length: int, buckets: tuple[int, ...] = TOKEN_BUCKETS) -> int:
@@ -62,8 +63,36 @@ def bucket_tokens(length: int, buckets: tuple[int, ...] = TOKEN_BUCKETS) -> int:
     return int(length)
 
 
+def static_bucket_tokens(length: int, buckets: tuple[int, ...] = TOKEN_BUCKETS, *, overflow_step: int = 4096) -> int:
+    """Smallest static bucket >= ``length`` for zero-recompilation TPU/XLA execution.
+
+    Above the largest named bucket, rounds up to the next multiple of ``overflow_step`` so long
+    sequences still share a tiny fixed set of compiled XLA graphs.
+    """
+    n = max(1, int(length))
+    for b in buckets:
+        if n <= b:
+            return b
+    step = max(1, int(overflow_step))
+    return ((n + step - 1) // step) * step
+
+
+def head_bucket_rows(rows: int, chunk: int, buckets: tuple[int, ...] = HEAD_BUCKETS) -> int:
+    """Smallest static row count >= ``rows`` aligned to ``HEAD_BUCKETS`` or a multiple of ``chunk``."""
+    n = max(1, int(rows))
+    c = max(1, int(chunk))
+    if n < c:
+        for b in buckets:
+            if n <= b <= c:
+                return b
+        return c
+    return ((n + c - 1) // c) * c
+
+
 def blackwell_attention_config(device=None) -> dict:
-    """Attention kernel configuration for the active CUDA device (sm_120 G4 / sm_121 GB10 / fallback)."""
+    """Attention kernel configuration for the active device (TPU SDPA / Blackwell sm_120+ / CUDA / CPU)."""
+    if device is not None and torch.device(device).type == 'tpu':
+        return {'sm': None, 'backend': 'tpu_sdpa', 'varlen_gqa': False, 'cudnn_sdpa': False, 'is_blackwell': False}
     if not torch.cuda.is_available():
         return {'sm': None, 'backend': 'cpu_sdpa', 'varlen_gqa': bool(_GQA), 'cudnn_sdpa': False}
     dev = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
@@ -77,7 +106,9 @@ def blackwell_attention_config(device=None) -> dict:
 
 
 def causal_conv_launch_config(device=None) -> dict:
-    """SM-count-aware launch parameters for LFM3's depthwise causal convolution on G4 (~188 SMs) vs GB10 (~48 SMs)."""
+    """Device-aware launch parameters for LFM3's depthwise causal convolution (TPU / G4 / GB10 / CPU)."""
+    if device is not None and torch.device(device).type == 'tpu':
+        return {'device': 'tpu', 'sm_count': 0, 'tile_tokens': 128, 'warps': 0, 'unroll_taps': True}
     if not torch.cuda.is_available():
         return {'device': 'cpu', 'sm_count': 0, 'tile_tokens': 128, 'warps': 4, 'unroll_taps': True}
     dev = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
@@ -126,7 +157,12 @@ class CompileHealthTracker:
         return {**snap, 'compile_seconds': round(self.compile_seconds, 2)}
 
 
-def _compile(function, **kwargs):
+def _compile(function, *, device_type: str = 'cuda', **kwargs):
+    if device_type == 'tpu':
+        # Native TorchTPU compiles static-bucketed graphs without CUDA Inductor options or dynamic=True.
+        return torch.compile(function, fullgraph=bool(kwargs.get('fullgraph', False)))
+    if device_type != 'cuda':
+        return torch.compile(function, **kwargs)
     return torch.compile(function, dynamic=True, options=dict(COMPILE_OPTIONS) or None, **kwargs)
 
 
@@ -369,17 +405,23 @@ _COMPILED = {}
 RECOMPILE_LIMIT = 64
 
 
-def _kernel(name, compiled):
+def _kernel(name, compiled, device_type: str = 'cuda'):
     function = {'conv': conv_layer, 'attention': attention_layer,
                 'conv_past': conv_layer_past, 'attention_past': attention_layer_past}[name]
     if not compiled:
         return function
-    if name not in _COMPILED:
+    key = (name, device_type)
+    if key not in _COMPILED:
         # One shared graph per layer kind specializes on window (full/sliding), grad mode, imported rows, packing,
         # adapter presence and prefix-tree passes: more than dynamo's default 8 variants.
-        torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, RECOMPILE_LIMIT)
-        _COMPILED[name] = _compile(function, fullgraph=True)
-    return _COMPILED[name]
+        dynamo_cfg = getattr(getattr(torch, '_dynamo', None), 'config', None)
+        if dynamo_cfg is not None:
+            if hasattr(dynamo_cfg, 'recompile_limit'):
+                dynamo_cfg.recompile_limit = max(dynamo_cfg.recompile_limit, RECOMPILE_LIMIT)
+            if hasattr(dynamo_cfg, 'cache_size_limit'):
+                dynamo_cfg.cache_size_limit = max(dynamo_cfg.cache_size_limit, RECOMPILE_LIMIT)
+        _COMPILED[key] = _compile(function, device_type=device_type, fullgraph=(device_type != 'tpu'))
+    return _COMPILED[key]
 
 
 def _weight(module):
@@ -436,7 +478,11 @@ def _resolve_fp8(model, fp8_base):
 
 
 def _apply_trainable_embed_rows(x: torch.Tensor, ids: torch.Tensor, trainable_rows) -> torch.Tensor:
-    """Differentiably splice FP32 trainable Neuralese marker/override rows into input embeddings."""
+    """Differentiably splice FP32 trainable Neuralese marker/override rows into input embeddings.
+
+    Uses static-shape ``torch.where`` + ``index_select`` (zero host syncs, zero ``aten.nonzero``)
+    so CPU, CUDA, and native TorchTPU/XLA execute the exact same differentiable graph.
+    """
     if trainable_rows is None:
         return x
     token_ids = trainable_rows.token_ids
@@ -447,11 +493,9 @@ def _apply_trainable_embed_rows(x: torch.Tensor, ids: torch.Tensor, trainable_ro
         token_ids = token_ids.to(ids.device)
     matches = ids[:, None] == token_ids[None, :]
     hit = matches.any(dim=-1)
-    if not bool(hit.any()):
-        return x
-    pos = hit.nonzero(as_tuple=False)[:, 0]
-    which = matches[pos].to(torch.int64).argmax(dim=-1)
-    return x.index_put((pos,), rows.index_select(0, which).to(x.dtype))
+    which = matches.to(torch.int64).argmax(dim=-1)
+    spliced = rows.index_select(0, which).to(x.dtype)
+    return torch.where(hit[:, None], spliced, x)
 
 
 def _layer_call(layer, compiled):
@@ -475,27 +519,41 @@ def _layer_call(layer, compiled):
                           eps, attn.head_dim, window))
 
 
-def prepare(model, compile_layers=True, *, fp8_base: bool | None = None, parameterization: str | None = None):
+def prepare(model, compile_layers=True, *, fp8_base: bool | None = None, parameterization: str | None = None,
+            static_buckets: bool | None = None):
     """Mark a loaded HF `Lfm3ForCausalLM` for the fast path (`hidden`, `token_logprobs`, fused `linear_nll`).
     The HF modules and parameters are untouched. Returns the model."""
     for layer in model.model.layers:
         _layer_call(layer, False)                       # refuse unsupported configurations now
     device = model.model.embed_tokens.weight.device
     use_fp8 = fp8_base_default(device) if fp8_base is None else bool(fp8_base)
+    if device.type == 'tpu':
+        use_fp8 = False
     # Only enable FP8 frozen-base GEMMs when the base backbone is actually frozen (LoRA) or explicitly requested.
     if fp8_base is None and any(p.requires_grad for p in model.model.layers.parameters()):
         use_fp8 = False
     param_mode = parameterization_key(parameterization) or (
         'lora+rows' if getattr(model, '_lfm3_adapters', None) is not None else 'full')
-    if _os.environ.get('NATLANG_BF16_REDUCED_REDUCTION') != '1':
+    if device.type == 'cuda' and _os.environ.get('NATLANG_BF16_REDUCED_REDUCTION') != '1':
         # cuBLAS may otherwise reduce split-K partial sums of BF16-output GEMMs (head logits, low-rank branch) in BF16
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    env_static = _os.environ.get('NATLANG_STATIC_BUCKETS')
+    if static_buckets is not None:
+        use_static = bool(static_buckets)
+    elif env_static == '0':
+        use_static = False
+    elif env_static == '1':
+        use_static = True
+    else:
+        use_static = device.type == 'tpu'
     import weakref
     model.lm_head.weight._lfm3_owner = weakref.ref(model)     # linear_nll's default trainable rows (_head_rows)
     model._lfm3_fast = {
         'compile': bool(compile_layers),
         'fp8_base': bool(use_fp8),
         'parameterization': param_mode,
+        'device_type': device.type,
+        'static_buckets': bool(use_static),
         'attention_config': blackwell_attention_config(device),
         'conv_config': causal_conv_launch_config(device),
     }
@@ -724,7 +782,7 @@ def _hidden_past(model, ids, lengths, pasts, compiled, keep, *, adapters=None, t
         total += n
     for index, layer in enumerate(model.model.layers):
         kind, static = _layer_call(layer, compiled)
-        function = _kernel(kind + '_past', compiled)
+        function = _kernel(kind + '_past', compiled, device_type=device.type)
         key = inputs['keys'][index]
         plan = inputs['plans'][key]
         bundle = None if bundles is None else bundles[index]
@@ -839,11 +897,36 @@ def tree_masks(pos, doc, ancestors, windows, device):
     return masks
 
 
+def _use_static_buckets(model, device_type: str, static_buckets: bool | None) -> bool:
+    if static_buckets is not None:
+        return bool(static_buckets)
+    fast = getattr(model, '_lfm3_fast', None)
+    if fast is not None and 'static_buckets' in fast:
+        return bool(fast['static_buckets'])
+    env_static = _os.environ.get('NATLANG_STATIC_BUCKETS')
+    if env_static == '0':
+        return False
+    if env_static == '1':
+        return True
+    return device_type == 'tpu'
+
+
+def _documents_static(device, lengths):
+    """Build ``pos`` and ``doc`` for packed documents using host-built NumPy arrays transferred once (zero dynamic ATen ops)."""
+    lengths = [int(n) for n in lengths]
+    total = int(sum(lengths))
+    doc_np = np.repeat(np.arange(len(lengths), dtype=np.int64), lengths)
+    starts = np.cumsum([0] + lengths[:-1], dtype=np.int64)
+    pos_np = np.arange(total, dtype=np.int64) - starts[doc_np]
+    return torch.from_numpy(pos_np).to(device), torch.from_numpy(doc_np).to(device)
+
+
 def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
-           adapters=None, trainable_rows=None, fp8_base=None, inputs_embeds=None):
+           adapters=None, trainable_rows=None, fp8_base=None, inputs_embeds=None,
+           static_buckets: bool | None = None):
     """Final hidden states (T, D) of ``ids`` (1-D) or ``inputs_embeds`` (T, D), with optional packing, imports, pasts,
-    flattened tree parents, adapter bundles (``adapters``), trainable Neuralese rows (``trainable_rows``), and Blackwell
-    FP8 frozen base."""
+    flattened tree parents, adapter bundles (``adapters``), trainable Neuralese rows (``trainable_rows``), Blackwell
+    FP8 frozen base, and static bucket padding (``static_buckets``; automatic on TPU for zero XLA recompilations)."""
     config = model.model.config
     fast = getattr(model, '_lfm3_fast', None)
     compiled = fast is not None and fast['compile']
@@ -858,6 +941,24 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
                                    ('fp8_base', fp8_base)) if v is not None}
         return _hidden_past(model, ids, lengths, pasts, compiled, keep=False, **extra)[0]
     anchor = inputs_embeds if inputs_embeds is not None else ids
+    device_type = anchor.device.type
+    orig_total = int(anchor.shape[0])
+    use_static = _use_static_buckets(model, device_type, static_buckets)
+    pad_len = 0
+    if use_static:
+        bucket = static_bucket_tokens(orig_total)
+        pad_len = bucket - orig_total
+        if pad_len > 0:
+            lengths = [orig_total] if lengths is None else [int(n) for n in lengths]
+            lengths = list(lengths) + [pad_len]
+            if parents is not None:
+                parents = list(parents) + [-1] * (len(lengths) - len(parents))
+            if inputs_embeds is not None:
+                inputs_embeds = F.pad(inputs_embeds, (0, 0, 0, pad_len))
+                anchor = inputs_embeds
+            else:
+                ids = F.pad(ids, (0, pad_len), value=0)
+                anchor = ids
     tree = None
     if parents is not None and any(p >= 0 for p in parents):
         lengths = [int(anchor.shape[0])] if lengths is None else [int(n) for n in lengths]
@@ -867,7 +968,17 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
         windows = [key[1] for key in _layer_keys(model) if key[0] == 'attention']
         tree = {'pred': torch.from_numpy(pred).to(anchor.device),
                 'masks': tree_masks(tree_pos, tree_doc, ancestors, windows, anchor.device)}
-    pos, doc, cu, max_len = _documents(anchor, lengths)
+    if use_static and device_type != 'cuda':
+        norm_lengths = [int(anchor.shape[0])] if lengths is None else [int(n) for n in lengths]
+        if sum(norm_lengths) != int(anchor.shape[0]) or min(norm_lengths) < 1:
+            raise ValueError(f'document lengths {norm_lengths} do not tile {int(anchor.shape[0])} tokens')
+        pos, doc = _documents_static(anchor.device, norm_lengths)
+        cu, max_len = None, 0
+    else:
+        pos, doc, cu, max_len = _documents(anchor, lengths)
+        if device_type != 'cuda':
+            # Non-CUDA attention ignores cu/max_len; keep them constant so torch.compile never specializes on max_len.
+            cu, max_len = None, 0
     if tree is not None:
         pos = torch.from_numpy(tree_pos).to(anchor.device)
     if inputs_embeds is not None:
@@ -880,7 +991,7 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
     use_fp8 = _resolve_fp8(model, fp8_base)
     for index, layer in enumerate(model.model.layers):
         kind, static = _layer_call(layer, compiled)
-        function = _kernel(kind, compiled)
+        function = _kernel(kind, compiled, device_type=device_type)
         bundle = None if bundles is None else bundles[index]
         adapter_flat = _bundle_args(kind, bundle, use_fp8)
         if kind == 'conv':
@@ -903,7 +1014,8 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
         else:
             x = function(*args, **kwargs)
     norm = model.model.embedding_norm
-    return _rms(x, norm.weight, norm.variance_epsilon)
+    out = _rms(x, norm.weight, norm.variance_epsilon)
+    return out[:orig_total] if pad_len > 0 else out
 
 
 # --- shared prefixes -------------------------------------------------------------------------------------------------
@@ -974,6 +1086,8 @@ ACTIVATION_BYTES_PER_TOKEN_LAYER = 88e3
 
 
 def _device_arch(device=None) -> str:
+    if device is not None and torch.device(device).type == 'tpu':
+        return 'tpu'
     if not torch.cuda.is_available():
         return 'default'
     try:
@@ -1422,10 +1536,11 @@ def _ce_backward(logits, lse, target, grad, out_dtype=None):
 _CE = {}
 
 
-def _ce(name):
-    if name not in _CE:
-        _CE[name] = _compile({'forward': _ce_forward, 'backward': _ce_backward}[name])
-    return _CE[name]
+def _ce(name, device_type: str = 'cuda'):
+    key = (name, device_type)
+    if key not in _CE:
+        _CE[key] = _compile({'forward': _ce_forward, 'backward': _ce_backward}[name], device_type=device_type)
+    return _CE[key]
 
 
 # Head logits leave the GEMM in FP32 (BF16 inputs, FP32 accumulate and output; torch.mm out_dtype): a BF16 logit near
@@ -1457,16 +1572,19 @@ class _HeadMMFP32(torch.autograd.Function):
 
 
 def _head_linear(rows, weight):
-    if HEAD_LOGITS_FP32 and rows.is_cuda and rows.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
-        if torch.is_grad_enabled() and (rows.requires_grad or weight.requires_grad):
-            return _HeadMMFP32.apply(rows, weight)
-        return torch.mm(rows, weight.t(), out_dtype=torch.float32)
+    if HEAD_LOGITS_FP32 and rows.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+        if rows.is_cuda:
+            if torch.is_grad_enabled() and (rows.requires_grad or weight.requires_grad):
+                return _HeadMMFP32.apply(rows, weight)
+            return torch.mm(rows, weight.t(), out_dtype=torch.float32)
+        if rows.device.type == 'tpu':
+            return F.linear(rows, weight).float()
     return F.linear(rows, weight)
 
 
 def _head_chunk(chunk, h):
     """Rows per head chunk: half of ``chunk`` when the logits are FP32, so a chunk's logits keep their bytes."""
-    return max(1, chunk // 2) if HEAD_LOGITS_FP32 and h.is_cuda and h.dtype == torch.bfloat16 else chunk
+    return max(1, chunk // 2) if HEAD_LOGITS_FP32 and h.device.type in ('cuda', 'tpu') and h.dtype == torch.bfloat16 else chunk
 
 
 def _head_logits_chunk(rows, weight, sparse_ids, sparse_rows):
@@ -1546,27 +1664,34 @@ class _LinearNLL(torch.autograd.Function):
     """Per-row NLL of ``target`` under logits ``h @ weight.T`` with optional tied trainable sparse rows, in chunks."""
 
     @staticmethod
-    def forward(ctx, h, weight, target, chunk, sparse_ids, sparse_rows, mask=None):
+    def forward(ctx, h, weight, target, chunk, sparse_ids, sparse_rows, mask=None, static_pad=False):
         rows, chunk = h.shape[0], _head_chunk(chunk, h)
-        nll = torch.empty(rows, dtype=torch.float32, device=h.device)
-        lse = torch.empty(rows, dtype=torch.float32, device=h.device)
-        forward_ce = _ce('forward') if h.is_cuda else _ce_forward
-        for start in range(0, rows, chunk):
-            stop = min(rows, start + chunk)
-            logits = _masked(_head_logits_chunk(h[start:stop], weight, sparse_ids, sparse_rows), mask, start, stop)
-            lse[start:stop], nll[start:stop] = forward_ce(logits, target[start:stop])
-        ctx.save_for_backward(h, weight, target, lse,
+        use_pad = bool(static_pad) and rows > 0
+        padded_rows = head_bucket_rows(rows, chunk) if use_pad else rows
+        pad_tail = padded_rows - rows
+        h_in = F.pad(h, (0, 0, 0, pad_tail)) if pad_tail > 0 else h
+        target_in = F.pad(target, (0, pad_tail), value=0) if pad_tail > 0 else target
+        nll = torch.empty(padded_rows, dtype=torch.float32, device=h.device)
+        lse = torch.empty(padded_rows, dtype=torch.float32, device=h.device)
+        forward_ce = _ce('forward', h.device.type) if h.device.type in ('cuda', 'tpu') else _ce_forward
+        for start in range(0, padded_rows, chunk):
+            stop = min(padded_rows, start + chunk)
+            logits = _masked(_head_logits_chunk(h_in[start:stop], weight, sparse_ids, sparse_rows), mask, start, stop)
+            lse[start:stop], nll[start:stop] = forward_ce(logits, target_in[start:stop])
+        ctx.save_for_backward(h_in, weight, target_in, lse,
                               sparse_ids if sparse_ids is not None else torch.empty(0, dtype=torch.long, device=h.device),
                               sparse_rows if sparse_rows is not None else torch.empty(0, dtype=torch.float32, device=h.device))
         ctx.has_sparse = sparse_ids is not None and sparse_rows is not None and sparse_ids.numel() > 0
-        ctx.chunk, ctx.mask = chunk, mask
-        return nll
+        ctx.chunk, ctx.mask, ctx.orig_rows, ctx.pad_tail = chunk, mask, rows, pad_tail
+        return nll[:rows] if pad_tail > 0 else nll
 
     @staticmethod
     def backward(ctx, grad):
         h, weight, target, lse, sparse_ids, sparse_rows = ctx.saved_tensors
         grad = grad.float().contiguous()
-        backward_ce = _ce('backward') if h.is_cuda else _ce_backward
+        if ctx.pad_tail > 0:
+            grad = F.pad(grad, (0, ctx.pad_tail), value=0.0)
+        backward_ce = _ce('backward', h.device.type) if h.device.type in ('cuda', 'tpu') else _ce_backward
         need_h, need_w, need_s = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[5]
         dh = torch.empty_like(h) if need_h else None
         dw = torch.zeros(weight.shape, dtype=torch.float32, device=weight.device) if need_w else None
@@ -1594,7 +1719,8 @@ class _LinearNLL(torch.autograd.Function):
                 ds += d_s.t().float() @ rows.float()
         if dw is not None and ctx.has_sparse:
             dw.index_fill_(0, s_ids, 0.)
-        return dh, None if dw is None else dw.to(weight.dtype), None, None, None, ds, None
+        dh_out = (dh[:ctx.orig_rows] if (dh is not None and ctx.pad_tail > 0) else dh)
+        return dh_out, None if dw is None else dw.to(weight.dtype), None, None, None, ds, None, None
 
 
 def _head_rows(weight, trainable_rows):
@@ -1610,7 +1736,15 @@ def _head_rows(weight, trainable_rows):
     return None if model is None else getattr(model, '_lfm3_trainable_rows', None)
 
 
-def linear_nll(h, weight, target, chunk=LOGIT_CHUNK, *, trainable_rows=None, mask=None):
+def _head_static_pad(weight, device_type: str, static_buckets: bool | None) -> bool:
+    if static_buckets is not None:
+        return bool(static_buckets)
+    owner = getattr(weight, '_lfm3_owner', None)
+    model = owner() if owner is not None else None
+    return _use_static_buckets(model, device_type, None) if model is not None else (device_type == 'tpu')
+
+
+def linear_nll(h, weight, target, chunk=LOGIT_CHUNK, *, trainable_rows=None, mask=None, static_buckets=None):
     """fp32 NLL per row of ``target`` (int64) from hidden rows ``h`` (N, D) and the tied head ``weight`` (V, D).
     ``trainable_rows`` (``_head_rows``: default the owning model's rows, ``False`` none) splices FP32 rows into the head
     and accumulates gradients directly into them without touching the frozen head weights. ``mask`` (``HeadMask``):
@@ -1618,7 +1752,9 @@ def linear_nll(h, weight, target, chunk=LOGIT_CHUNK, *, trainable_rows=None, mas
     trainable_rows = _head_rows(weight, trainable_rows)
     s_ids = trainable_rows.token_ids.to(h.device) if trainable_rows is not None else None
     s_rows = trainable_rows.rows if trainable_rows is not None else None
-    return _LinearNLL.apply(h, weight, target, chunk, s_ids, s_rows, mask if mask is not None and len(mask) else None)
+    use_pad = _head_static_pad(weight, h.device.type, static_buckets)
+    return _LinearNLL.apply(h, weight, target, chunk, s_ids, s_rows,
+                            mask if mask is not None and len(mask) else None, use_pad)
 
 
 NUCLEUS_TOP_K = 1024
@@ -1633,13 +1769,17 @@ def _cut_of(values, row_lse, top_p):
     return values.gather(1, (count - 1)[:, None])[:, 0]
 
 
-def _nucleus_cut_lse(lf, lse, top_p, top_k, wide_k=None):
-    """Per row of fp32 logits ``lf`` (log-sum-exp ``lse``): the cut logit of the top-p nucleus and its log-sum-exp."""
+def _nucleus_cut_lse(lf, lse, top_p, top_k, wide_k=None, *, static: bool = False):
+    """Per row of fp32 logits ``lf`` (log-sum-exp ``lse``): the cut logit of the top-p nucleus and its log-sum-exp.
+
+    When ``static=True`` (automatic on TPU / static-bucket mode), skips the data-dependent ``.nonzero()`` wide-tail
+    branch so XLA/TorchTPU executes a strictly static graph with zero host syncs.
+    """
     vocab = lf.shape[-1]
     values = lf.topk(min(top_k, vocab), dim=-1).values.float()
     cut = _cut_of(values, lse, top_p)
     inside = torch.logsumexp(values.masked_fill(values < cut[:, None], float('-inf')), dim=-1)
-    if values.shape[-1] < vocab:
+    if not static and values.shape[-1] < vocab:
         wide = (cut <= values[:, -1]).nonzero()[:, 0]
         if wide.numel():
             rows, row_lse = lf[wide].float(), lse[wide]
@@ -1654,9 +1794,9 @@ def _nucleus_cut_lse(lf, lse, top_p, top_k, wide_k=None):
     return cut, inside
 
 
-def _nucleus_cut(lf, lse, top_p, top_k):
+def _nucleus_cut(lf, lse, top_p, top_k, *, static: bool = False):
     """The cut logit of ``_nucleus_cut_lse``."""
-    return _nucleus_cut_lse(lf, lse, top_p, top_k)[0]
+    return _nucleus_cut_lse(lf, lse, top_p, top_k, static=static)[0]
 
 
 def _nucleus_logit_grad(logits, target, lse, set_lse, cut, grad, grad_nucleus, out_dtype=None):
@@ -1674,44 +1814,62 @@ _NUCLEUS_GRAD = {}
 
 def _nucleus_grad_kernel(device_type):
     """``_nucleus_logit_grad`` compiled (one fused pass over the chunk's logits)."""
-    if device_type != 'cuda':
+    if device_type not in ('cuda', 'tpu'):
         return _nucleus_logit_grad
-    if 'cuda' not in _NUCLEUS_GRAD:
-        _NUCLEUS_GRAD['cuda'] = _compile(_nucleus_logit_grad)
-    return _NUCLEUS_GRAD['cuda']
+    if device_type not in _NUCLEUS_GRAD:
+        _NUCLEUS_GRAD[device_type] = _compile(_nucleus_logit_grad, device_type=device_type)
+    return _NUCLEUS_GRAD[device_type]
 
 
 class _LinearNLLNucleus(torch.autograd.Function):
     """``_LinearNLL`` plus the NLL under the top-p nucleus of each row's own distribution, with optional sparse rows."""
 
     @staticmethod
-    def forward(ctx, h, weight, target, chunk, top_p, top_k, sparse_ids, sparse_rows, mask=None):
+    def forward(ctx, h, weight, target, chunk, top_p, top_k, sparse_ids, sparse_rows, mask=None, static_pad=False):
         rows, chunk = h.shape[0], _head_chunk(chunk, h)
-        nll, lse, set_lse, cut = (torch.empty(rows, dtype=torch.float32, device=h.device) for _ in range(4))
-        outside = torch.empty(rows, dtype=torch.bool, device=h.device)
-        forward_ce = _ce('forward') if h.is_cuda else _ce_forward
-        for start in range(0, rows, chunk):
-            stop = min(rows, start + chunk)
-            logits = _masked(_head_logits_chunk(h[start:stop], weight, sparse_ids, sparse_rows), mask, start, stop)
-            own = logits.gather(-1, target[start:stop, None])[:, 0].float()
-            lse[start:stop], nll[start:stop] = forward_ce(logits, target[start:stop])
-            cut[start:stop], inside = _nucleus_cut_lse(logits, lse[start:stop], top_p, top_k)
+        use_pad = bool(static_pad) and rows > 0
+        padded_rows = head_bucket_rows(rows, chunk) if use_pad else rows
+        pad_tail = padded_rows - rows
+        h_in = F.pad(h, (0, 0, 0, pad_tail)) if pad_tail > 0 else h
+        target_in = F.pad(target, (0, pad_tail), value=0) if pad_tail > 0 else target
+        nll, lse, set_lse, cut = (torch.empty(padded_rows, dtype=torch.float32, device=h.device) for _ in range(4))
+        outside = torch.empty(padded_rows, dtype=torch.bool, device=h.device)
+        forward_ce = _ce('forward', h.device.type) if h.device.type in ('cuda', 'tpu') else _ce_forward
+        static_nuc = bool(static_pad) or h.device.type == 'tpu'
+        for start in range(0, padded_rows, chunk):
+            stop = min(padded_rows, start + chunk)
+            logits = _masked(_head_logits_chunk(h_in[start:stop], weight, sparse_ids, sparse_rows), mask, start, stop)
+            own = logits.gather(-1, target_in[start:stop, None])[:, 0].float()
+            lse[start:stop], nll[start:stop] = forward_ce(logits, target_in[start:stop])
+            cut[start:stop], inside = _nucleus_cut_lse(logits, lse[start:stop], top_p, top_k, static=static_nuc)
             outside[start:stop] = own < cut[start:stop]
             set_lse[start:stop] = torch.where(outside[start:stop], torch.logaddexp(inside, own), inside)
-        ctx.save_for_backward(h, weight, target, lse, set_lse, cut,
+        ctx.save_for_backward(h_in, weight, target_in, lse, set_lse, cut,
                               sparse_ids if sparse_ids is not None else torch.empty(0, dtype=torch.long, device=h.device),
                               sparse_rows if sparse_rows is not None else torch.empty(0, dtype=torch.float32, device=h.device))
         ctx.has_sparse = sparse_ids is not None and sparse_rows is not None and sparse_ids.numel() > 0
-        ctx.chunk, ctx.mask = chunk, mask
+        ctx.chunk, ctx.mask, ctx.orig_rows, ctx.pad_tail = chunk, mask, rows, pad_tail
         ctx.mark_non_differentiable(outside)
+        if pad_tail > 0:
+            return nll[:rows], (set_lse - (lse - nll))[:rows], outside[:rows]
         return nll, set_lse - (lse - nll), outside
 
     @staticmethod
     def backward(ctx, grad, grad_nucleus, _):
         h, weight, target, lse, set_lse, cut, sparse_ids, sparse_rows = ctx.saved_tensors
         zeros = torch.zeros(h.shape[0], dtype=torch.float32, device=h.device)
-        grad = zeros if grad is None else grad.float()
-        grad_nucleus = zeros if grad_nucleus is None else grad_nucleus.float()
+        if grad is None:
+            grad = zeros
+        else:
+            grad = grad.float()
+            if ctx.pad_tail > 0:
+                grad = F.pad(grad, (0, ctx.pad_tail), value=0.0)
+        if grad_nucleus is None:
+            grad_nucleus = zeros
+        else:
+            grad_nucleus = grad_nucleus.float()
+            if ctx.pad_tail > 0:
+                grad_nucleus = F.pad(grad_nucleus, (0, ctx.pad_tail), value=0.0)
         need_h, need_w, need_s = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[7]
         dh = torch.empty_like(h) if need_h else None
         dw = torch.zeros(weight.shape, dtype=torch.float32, device=weight.device) if need_w else None
@@ -1741,11 +1899,12 @@ class _LinearNLLNucleus(torch.autograd.Function):
                 ds += d_s.t().float() @ rows.float()
         if dw is not None and ctx.has_sparse:
             dw.index_fill_(0, s_ids, 0.)
-        return dh, None if dw is None else dw.to(weight.dtype), None, None, None, None, None, ds, None
+        dh_out = (dh[:ctx.orig_rows] if (dh is not None and ctx.pad_tail > 0) else dh)
+        return dh_out, None if dw is None else dw.to(weight.dtype), None, None, None, None, None, ds, None, None
 
 
 def linear_nll_nucleus(h, weight, target, top_p, chunk=NUCLEUS_CHUNK, top_k=NUCLEUS_TOP_K, *, trainable_rows=None,
-                       mask=None):
+                       mask=None, static_buckets=None):
     """(nll, nucleus nll, outside): ``linear_nll`` and the NLL of ``target`` under the row's top-p nucleus (of the
     masked law at ``mask``'s rows, as the engines draw: mask, then temperature, then nucleus)."""
     if not 0. < top_p < 1.:
@@ -1753,19 +1912,22 @@ def linear_nll_nucleus(h, weight, target, top_p, chunk=NUCLEUS_CHUNK, top_k=NUCL
     trainable_rows = _head_rows(weight, trainable_rows)
     s_ids = trainable_rows.token_ids.to(h.device) if trainable_rows is not None else None
     s_rows = trainable_rows.rows if trainable_rows is not None else None
+    use_pad = _head_static_pad(weight, h.device.type, static_buckets)
     return _LinearNLLNucleus.apply(h, weight, target, chunk, float(top_p), int(top_k), s_ids, s_rows,
-                                   mask if mask is not None and len(mask) else None)
+                                   mask if mask is not None and len(mask) else None, use_pad)
 
 
 @torch.no_grad()
 def token_logprobs(model, ids, positions, targets, lengths=None, chunk=LOGIT_CHUNK, imports=None, top_p=1.0, *,
-                   adapters=None, trainable_rows=None, fp8_base=None, mask=None):
+                   adapters=None, trainable_rows=None, fp8_base=None, mask=None, static_buckets=None):
     """Log-probabilities (fp32) of ``targets`` predicted at rows ``positions`` of the packed ``ids`` (``mask``: a
     ``HeadMask`` over the rows of ``positions``)."""
     resolved_rows = _resolve_trainable_rows(model, trainable_rows) or False
-    h = hidden(model, ids, lengths, imports, adapters=adapters, trainable_rows=trainable_rows, fp8_base=fp8_base)
+    h = hidden(model, ids, lengths, imports, adapters=adapters, trainable_rows=trainable_rows, fp8_base=fp8_base,
+               static_buckets=static_buckets)
     if top_p >= 1.:
-        return -linear_nll(h[positions], model.lm_head.weight, targets, chunk, trainable_rows=resolved_rows, mask=mask)
+        return -linear_nll(h[positions], model.lm_head.weight, targets, chunk, trainable_rows=resolved_rows,
+                           mask=mask, static_buckets=static_buckets)
     nll, nucleus, outside = linear_nll_nucleus(h[positions], model.lm_head.weight, targets, top_p,
-                                               trainable_rows=resolved_rows, mask=mask)
+                                               trainable_rows=resolved_rows, mask=mask, static_buckets=static_buckets)
     return -nll, -nucleus, outside

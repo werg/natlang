@@ -1,0 +1,1061 @@
+"""Disaggregated RL exchange protocol and TPU-native RL learner step for NatLang LFM3.
+
+Decouples rollout collection (GPU SGLang actors on DGX / Pop running dynamic multi-turn NatLang
+programs) from gradient updates (TPU v5e/v6e or remote accelerator running static-bucketed
+``Lfm3Learner`` steps).
+
+Wire protocol:
+- GPU rollout coordinator lowers verified groups into a self-contained ``RolloutBatchPacket``
+  (chains, decisions, episode advantages/scales, actor log-probs, replay chains, hyperparameters).
+- TPU learner executes the exact NatLang GRPO/GSPO + KL + LUFFY + decision objective in fixed
+  token buckets (zero mid-step host syncs, zero XLA recompilations) and publishes compact
+  ~130 MB FP32 LoRA factors + trainable rows (``learner_state.export_adapter_factors``).
+- GPU rollout coordinator pulls the ~130 MB factors, merges them on CPU (``merge_policy_state``),
+  and hot-rebinds local + remote SGLang actors in place — without ever pausing SGLang to free
+  GPU memory for training.
+
+Supports both an atomic directory queue (``DisaggregatedExchange`` — local, NFS, rsync, or GCS)
+and a zero-dependency HTTP bridge (``DisaggregatedHTTPServer`` / ``DisaggregatedHTTPClient`` —
+ideal for Colab TPU over an existing SSH ControlMaster tunnel).
+"""
+from __future__ import annotations
+
+import collections
+import http.server
+import json
+import math
+import os
+import pickle
+import shutil
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from ..common.decision_objective import option_sequence_scores
+from ..common.hashing import sha256_file_hex
+from ..common.jsonio import write_json_durable
+from ..devices import (
+    DeferredMetricAccumulator,
+    empty_cache,
+    peak_memory_allocated_gib,
+    reset_peak_memory_stats,
+    synchronize_device,
+)
+from . import lfm3_fast
+from .learner_state import FACTOR_EXPORT_SCHEMA, export_adapter_factors
+from .lfm3_learner import Lfm3Learner, OOMRetryPlan, run_step_with_oom_retry
+
+BATCH_SCHEMA = 'natlang.disaggregated-rl-batch/1'
+RESULT_SCHEMA = 'natlang.disaggregated-rl-result/1'
+RATIO_FREE_ROLES = ('sd_teacher', 'replay', 'rrl', 'teacher_action')
+
+
+def _compress_bytes(raw: bytes) -> tuple[bytes, str]:
+    try:
+        import zstandard as zstd
+        return zstd.ZstdCompressor(level=3).compress(raw), 'zstd'
+    except ImportError:
+        import gzip
+        return gzip.compress(raw, compresslevel=3), 'gzip'
+
+
+def _decompress_bytes(raw: bytes, codec: str) -> bytes:
+    if codec == 'zstd':
+        import zstandard as zstd
+        return zstd.ZstdDecompressor().decompress(raw)
+    if codec == 'gzip':
+        import gzip
+        return gzip.decompress(raw)
+    if codec in ('none', 'raw', ''):
+        return raw
+    raise ValueError(f'unsupported batch compression codec {codec!r}')
+
+
+@dataclass
+class RolloutBatchPacket:
+    """Self-contained lowered RL rollout batch transferred from GPU actors to a remote/TPU learner."""
+
+    step: int
+    base_checkpoint_sha256: str
+    actor_policy_version: int
+    chains: list[dict[str, Any]]
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+    scales: dict[Any, tuple[float, float]] = field(default_factory=dict)
+    think_renorms: dict[Any, tuple[float, float]] = field(default_factory=dict)
+    step_data: float = 1.0
+    hyperparams: dict[str, Any] = field(default_factory=dict)
+    fixed_states: dict[str, bytes] = field(default_factory=dict)
+    summary: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            'schema': BATCH_SCHEMA,
+            'step': int(self.step),
+            'base_checkpoint_sha256': str(self.base_checkpoint_sha256),
+            'actor_policy_version': int(self.actor_policy_version),
+            'chains': self.chains,
+            'decisions': self.decisions,
+            'scales': self.scales,
+            'think_renorms': self.think_renorms,
+            'step_data': float(self.step_data),
+            'hyperparams': dict(self.hyperparams),
+            'fixed_states': dict(self.fixed_states),
+            'summary': dict(self.summary),
+            'created_at': float(self.created_at),
+        }
+
+    @classmethod
+    def from_payload(cls, data: dict[str, Any]) -> 'RolloutBatchPacket':
+        if data.get('schema') != BATCH_SCHEMA:
+            raise ValueError(f'unsupported rollout batch schema {data.get("schema")!r}')
+        return cls(
+            step=int(data['step']),
+            base_checkpoint_sha256=str(data['base_checkpoint_sha256']),
+            actor_policy_version=int(data.get('actor_policy_version', 0)),
+            chains=list(data.get('chains') or ()),
+            decisions=list(data.get('decisions') or ()),
+            scales=dict(data.get('scales') or {}),
+            think_renorms=dict(data.get('think_renorms') or {}),
+            step_data=float(data.get('step_data', 1.0)),
+            hyperparams=dict(data.get('hyperparams') or {}),
+            fixed_states=dict(data.get('fixed_states') or {}),
+            summary=dict(data.get('summary') or {}),
+            created_at=float(data.get('created_at', 0.0)),
+        )
+
+
+@dataclass
+class LearnerStepResult:
+    """Published outcome of one disaggregated learner step, referencing its compact FP32 LoRA factors."""
+
+    step: int
+    base_checkpoint_sha256: str
+    effective_policy_sha256: str
+    adapter_factors_sha256: str
+    factors_relpath: str
+    skipped_nonfinite: bool = False
+    metrics: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'schema': RESULT_SCHEMA,
+            'step': int(self.step),
+            'base_checkpoint_sha256': str(self.base_checkpoint_sha256),
+            'effective_policy_sha256': str(self.effective_policy_sha256),
+            'adapter_factors_sha256': str(self.adapter_factors_sha256),
+            'factors_relpath': str(self.factors_relpath),
+            'skipped_nonfinite': bool(self.skipped_nonfinite),
+            'metrics': dict(self.metrics),
+            'created_at': float(self.created_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> 'LearnerStepResult':
+        if data.get('schema') != RESULT_SCHEMA:
+            raise ValueError(f'unsupported learner result schema {data.get("schema")!r}')
+        return cls(
+            step=int(data['step']),
+            base_checkpoint_sha256=str(data['base_checkpoint_sha256']),
+            effective_policy_sha256=str(data['effective_policy_sha256']),
+            adapter_factors_sha256=str(data['adapter_factors_sha256']),
+            factors_relpath=str(data['factors_relpath']),
+            skipped_nonfinite=bool(data.get('skipped_nonfinite', False)),
+            metrics=dict(data.get('metrics') or {}),
+            created_at=float(data.get('created_at', 0.0)),
+        )
+
+
+def serialize_batch_bytes(packet: RolloutBatchPacket) -> tuple[bytes, str]:
+    raw = pickle.dumps(packet.to_payload(), protocol=pickle.HIGHEST_PROTOCOL)
+    return _compress_bytes(raw)
+
+
+def deserialize_batch_bytes(blob: bytes, codec: str) -> RolloutBatchPacket:
+    payload = pickle.loads(_decompress_bytes(blob, codec))
+    return RolloutBatchPacket.from_payload(payload)
+
+
+class DisaggregatedExchange:
+    """Atomic directory-backed queue connecting GPU rollout coordinators and a remote/TPU learner."""
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.batches_dir = self.root / 'batches'
+        self.results_dir = self.root / 'results'
+        self.control_dir = self.root / 'control'
+        for d in (self.batches_dir, self.results_dir, self.control_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def batch_manifest_path(self, step: int) -> Path:
+        return self.batches_dir / f'step-{int(step):06d}-batch.json'
+
+    def result_manifest_path(self, step: int) -> Path:
+        return self.results_dir / f'step-{int(step):06d}-result.json'
+
+    def factors_dir(self, step: int) -> Path:
+        return self.results_dir / f'step-{int(step):06d}-factors'
+
+    def stop_requested(self) -> bool:
+        return (self.control_dir / 'stop').exists()
+
+    def request_stop(self) -> Path:
+        path = self.control_dir / 'stop'
+        path.write_text(f'stopped at {time.time()}\n')
+        return path
+
+    def submit_batch(self, packet: RolloutBatchPacket) -> dict[str, Any]:
+        """Atomically write rollout batch blob first, then commit its checksummed manifest."""
+        step = int(packet.step)
+        blob, codec = serialize_batch_bytes(packet)
+        ext = 'pkl.zst' if codec == 'zstd' else 'pkl.gz' if codec == 'gzip' else 'pkl'
+        blob_name = f'step-{step:06d}-batch.{ext}'
+        blob_path = self.batches_dir / blob_name
+        tmp_blob = self.batches_dir / f'.{blob_name}.tmp-{uuid.uuid4().hex[:8]}'
+        try:
+            tmp_blob.write_bytes(blob)
+            os.replace(tmp_blob, blob_path)
+        except BaseException:
+            tmp_blob.unlink(missing_ok=True)
+            raise
+        blob_sha = sha256_file_hex(blob_path)
+        manifest = {
+            'schema': BATCH_SCHEMA,
+            'step': step,
+            'base_checkpoint_sha256': packet.base_checkpoint_sha256,
+            'actor_policy_version': int(packet.actor_policy_version),
+            'blob_file': blob_name,
+            'blob_sha256': blob_sha,
+            'blob_bytes': len(blob),
+            'codec': codec,
+            'chains': len(packet.chains),
+            'decisions': len(packet.decisions),
+            'created_at': float(packet.created_at),
+            'summary': dict(packet.summary),
+        }
+        write_json_durable(self.batch_manifest_path(step), manifest)
+        return manifest
+
+    def list_batch_steps(self) -> list[int]:
+        steps: list[int] = []
+        for path in sorted(self.batches_dir.glob('step-*-batch.json')):
+            try:
+                steps.append(int(json.loads(path.read_text())['step']))
+            except (OSError, ValueError, KeyError):
+                continue
+        return sorted(set(steps))
+
+    def list_pending_steps(self) -> list[int]:
+        return [s for s in self.list_batch_steps() if not self.result_manifest_path(s).is_file()]
+
+    def load_batch(self, step: int, *, expected_base_sha: str | None = None) -> RolloutBatchPacket:
+        manifest_path = self.batch_manifest_path(step)
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get('schema') != BATCH_SCHEMA:
+            raise ValueError(f'unsupported batch manifest schema {manifest.get("schema")!r}')
+        if expected_base_sha and manifest.get('base_checkpoint_sha256') != expected_base_sha:
+            raise ValueError(
+                f'step {step} base_checkpoint_sha256 {manifest.get("base_checkpoint_sha256")} != {expected_base_sha}'
+            )
+        blob_path = self.batches_dir / manifest['blob_file']
+        actual_sha = sha256_file_hex(blob_path)
+        if actual_sha != manifest['blob_sha256']:
+            raise ValueError(f'step {step} batch blob checksum mismatch: {actual_sha} != {manifest["blob_sha256"]}')
+        packet = deserialize_batch_bytes(blob_path.read_bytes(), manifest.get('codec', 'none'))
+        if expected_base_sha and packet.base_checkpoint_sha256 != expected_base_sha:
+            raise ValueError(
+                f'step {step} packet base_checkpoint_sha256 {packet.base_checkpoint_sha256} != {expected_base_sha}'
+            )
+        return packet
+
+    def publish_result(
+        self,
+        step: int,
+        learner: Lfm3Learner,
+        *,
+        base_checkpoint_sha256: str,
+        metrics: dict[str, Any],
+        skipped_nonfinite: bool = False,
+        source_checkpoint_id: str = '',
+    ) -> LearnerStepResult:
+        """Export compact FP32 LoRA factors first, then atomically commit the step result manifest."""
+        fdir = self.factors_dir(step)
+        fe = export_adapter_factors(
+            learner,
+            fdir,
+            base_checkpoint_sha256=base_checkpoint_sha256,
+            learner_step=int(step),
+            round_id=f'disaggregated-grpo-step-{int(step):06d}',
+            source_checkpoint_id=source_checkpoint_id,
+            objective_version='natlang_grpo_v1',
+        )
+        rel = str(fdir.relative_to(self.root))
+        result = LearnerStepResult(
+            step=int(step),
+            base_checkpoint_sha256=str(base_checkpoint_sha256),
+            effective_policy_sha256=str(fe['effective_policy_sha256']),
+            adapter_factors_sha256=str(fe['adapter_factors_sha256']),
+            factors_relpath=rel,
+            skipped_nonfinite=bool(skipped_nonfinite),
+            metrics=dict(metrics),
+        )
+        write_json_durable(self.result_manifest_path(step), result.to_dict())
+        return result
+
+    def load_result(self, step: int, *, expected_base_sha: str | None = None) -> LearnerStepResult:
+        data = json.loads(self.result_manifest_path(step).read_text())
+        res = LearnerStepResult.from_dict(data)
+        if expected_base_sha and res.base_checkpoint_sha256 != expected_base_sha:
+            raise ValueError(
+                f'step {step} result base_checkpoint_sha256 {res.base_checkpoint_sha256} != {expected_base_sha}'
+            )
+        return res
+
+    def wait_for_result(
+        self,
+        step: int,
+        *,
+        expected_base_sha: str | None = None,
+        timeout_s: float = 3600.0,
+        poll_s: float = 0.5,
+    ) -> LearnerStepResult:
+        deadline = time.time() + float(timeout_s)
+        path = self.result_manifest_path(step)
+        while not path.is_file():
+            if time.time() >= deadline:
+                raise TimeoutError(f'timed out waiting {timeout_s:.1f}s for disaggregated learner step {step}')
+            time.sleep(poll_s)
+        return self.load_result(step, expected_base_sha=expected_base_sha)
+
+    def prune_old(self, *, keep: int = 3) -> int:
+        """Delete old batch blobs and superseded factor directories, keeping the newest ``keep`` steps."""
+        removed = 0
+        keep_n = max(1, int(keep))
+        for pattern, is_dir in (
+            ('step-*-batch.json', False),
+            ('step-*-factors', True),
+        ):
+            base = self.batches_dir if 'batch' in pattern else self.results_dir
+            entries = sorted(base.glob(pattern))
+            for victim in entries[:-keep_n]:
+                if is_dir:
+                    shutil.rmtree(victim, ignore_errors=True)
+                    removed += 1
+                else:
+                    try:
+                        meta = json.loads(victim.read_text())
+                        blob = self.batches_dir / str(meta.get('blob_file', ''))
+                        if blob.is_file():
+                            blob.unlink(missing_ok=True)
+                    except (OSError, ValueError):
+                        pass
+                    victim.unlink(missing_ok=True)
+                    removed += 1
+        return removed
+
+
+# ---------------------------------------------------------------------------
+# Pure multi-backend RL learner step (TPU / CUDA / CPU)
+# ---------------------------------------------------------------------------
+
+def _kl_term(d: torch.Tensor, estimator: str) -> torch.Tensor:
+    if estimator == 'k2':
+        return 0.5 * d * d
+    if estimator == 'k3':
+        return torch.expm1(d.clamp(max=20.0)) - d
+    raise ValueError(f'unknown kl_estimator {estimator!r}')
+
+
+def _policy_weight(
+    rho: torch.Tensor,
+    actor_logp: torch.Tensor,
+    advantage: float | torch.Tensor,
+    rho_cap: float,
+    tail_floor: float | None,
+    unsampled_exempt: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    weight = rho.clamp(max=float(rho_cap))
+    if tail_floor is not None and float(tail_floor) < 0.0:
+        adv_pos = (advantage > 0) if isinstance(advantage, torch.Tensor) else (float(advantage) > 0.0)
+        tail = (actor_logp < float(tail_floor)) & adv_pos
+        if unsampled_exempt is not None:
+            tail = tail & (~unsampled_exempt)
+        weight = torch.where(tail, torch.zeros_like(weight), weight)
+    else:
+        tail = torch.zeros_like(weight, dtype=torch.bool)
+    return weight, tail
+
+
+def _lr_data_scale(step_data: float, ref_spread: float) -> float:
+    if ref_spread <= 0:
+        return 1.0
+    return min(1.0, max(0.0, float(step_data)) / float(ref_spread))
+
+
+def _chain_target_arrays(chain: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract (ids, positions, targets, actor_logp, row_weight) for one lowered RL chain."""
+    ids = np.asarray(chain['ids'], dtype=np.int64)
+    pos_parts, tgt_parts, lp_parts, w_parts = [], [], [], []
+    has_weight = False
+    for start, length, row in chain['segs']:
+        start_i, len_i = int(start), int(length)
+        pos_parts.append(np.arange(start_i - 1, start_i + len_i - 1, dtype=np.int64))
+        tgt_parts.append(np.asarray(row['sample'], dtype=np.int64))
+        if 'logp' in row and row['logp'] is not None:
+            lp_parts.append(np.asarray(row['logp'], dtype=np.float32))
+        else:
+            lp_parts.append(np.full(len_i, np.nan, dtype=np.float32))
+        if 'weight' in row and row['weight'] is not None:
+            has_weight = True
+            w_parts.append(np.asarray(row['weight'], dtype=np.float32))
+        else:
+            w_parts.append(np.ones(len_i, dtype=np.float32))
+    positions = np.concatenate(pos_parts) if pos_parts else np.zeros(0, dtype=np.int64)
+    targets = np.concatenate(tgt_parts) if tgt_parts else np.zeros(0, dtype=np.int64)
+    actor_lp = np.concatenate(lp_parts) if lp_parts else np.zeros(0, dtype=np.float32)
+    weights = np.concatenate(w_parts) if (w_parts and has_weight) else np.ones(len(targets), dtype=np.float32)
+    return ids, positions, targets, actor_lp, weights
+
+
+def _chain_think_mask(chain: dict[str, Any], think_close: int | None) -> np.ndarray:
+    """Boolean array marking tokens up to and including the first ``</think>`` per segment."""
+    parts = []
+    for _, length, row in chain['segs']:
+        n = int(length)
+        mask = np.zeros(n, dtype=bool)
+        if think_close is not None:
+            sample = np.asarray(row['sample'], dtype=np.int64)
+            hits = np.nonzero(sample == int(think_close))[0]
+            if len(hits):
+                mask[: int(hits[0]) + 1] = True
+            else:
+                mask[:] = True
+        parts.append(mask)
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
+
+
+def _pack_chains_for_step(chains: list[dict[str, Any]], pack_tokens: int) -> list[list[int]]:
+    """Order-preserving greedy packing of chain indices into batches <= ``pack_tokens``."""
+    limit = max(1, int(pack_tokens))
+    batches: list[list[int]] = []
+    cur: list[int] = []
+    total = 0
+    for idx, chain in enumerate(chains):
+        n = len(chain['ids'])
+        sources = chain.get('sources') or {}
+        if sources and chain.get('imports'):
+            n += sum(len(s['ids']) for s in sources.values() if isinstance(s, dict) and 'ids' in s)
+        if cur and total + n > limit:
+            batches.append(cur)
+            cur, total = [], 0
+        cur.append(idx)
+        total += n
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _build_batch_tensors(
+    chains: list[dict[str, Any]],
+    indices: list[int],
+    device: torch.device,
+    *,
+    passthrough: bool,
+    fixed_blocks: dict[str, Any] | None = None,
+    model=None,
+):
+    """Pack a subset of chains (plus any pass-through producer docs) into tensors on ``device``."""
+    id_parts, pos_parts, tgt_parts, lengths = [], [], [], []
+    plan_parts = []
+    offset = 0
+    per_chain_meta = []
+    for idx in indices:
+        chain = chains[idx]
+        ids_np, pos_np, tgt_np, actor_lp_np, w_np = _chain_target_arrays(chain)
+        id_parts.append(ids_np)
+        pos_parts.append(pos_np + offset)
+        tgt_parts.append(tgt_np)
+        lengths.append(len(ids_np))
+        imports = chain.get('imports') or ()
+        if imports:
+            plan_parts.append((offset, imports, chain.get('sources') or {}))
+        per_chain_meta.append((idx, len(tgt_np), actor_lp_np, w_np))
+        offset += len(ids_np)
+
+    all_ids_np = np.concatenate(id_parts)
+    imports_dict = None
+    if plan_parts:
+        plan = lfm3_fast.passthrough_plan(plan_parts, len(all_ids_np), frozen_all=not passthrough)
+        if plan['documents']:
+            doc_arrays = [np.asarray(d, dtype=np.int64) for d in plan['documents']]
+            all_ids_np = np.concatenate([all_ids_np, *doc_arrays])
+            lengths.extend(len(d) for d in doc_arrays)
+        stored = None
+        if plan['fixed']:
+            if fixed_blocks is None or model is None:
+                raise ValueError(f'{len(plan["fixed"])} fixed imports require serialized fixed_states')
+            spans = [(row, fixed_blocks[key]) for row, key in plan['fixed']]
+            stored = lfm3_fast.import_tensors(model, spans, device=device)
+        imports_dict = lfm3_fast.passthrough_tensors(plan, device, stored)
+
+    ids_t = torch.from_numpy(np.ascontiguousarray(all_ids_np, dtype=np.int64)).to(device)
+    pos_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(pos_parts), dtype=np.int64)).to(device)
+    tgt_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(tgt_parts), dtype=np.int64)).to(device)
+    return ids_t, pos_t, tgt_t, lengths, imports_dict, per_chain_meta
+
+
+def execute_disaggregated_rl_step(
+    learner: Lfm3Learner,
+    optimizer: torch.optim.Optimizer,
+    packet: RolloutBatchPacket,
+    *,
+    ref_bundles: tuple = (),
+    ref_rows=None,
+    oom_plan: OOMRetryPlan | None = None,
+    static_buckets: bool | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Execute one exact NatLang GRPO/GSPO + KL + decision step on ``learner.device`` (TPU, CUDA, or CPU).
+
+    Uses static bucket padding on TPU (or when ``static_buckets=True``) and accumulates all inner-loop
+    diagnostics in a device-resident ``DeferredMetricAccumulator`` so zero mid-step host syncs occur
+    during gradient accumulation.
+
+    Returns ``(updated, metrics_dict)`` where ``updated=False`` indicates a non-finite gradient skip.
+    """
+    model = learner.model
+    device = learner.device
+    hp = packet.hyperparams
+    kl_beta = float(hp.get('kl_beta', 0.02))
+    kl_estimator = str(hp.get('kl_estimator', 'k2'))
+    rho_cap = float(hp.get('rho_cap', 2.0))
+    top_p = float(hp.get('top_p', 0.95))
+    non_student_loss = str(hp.get('non_student_loss', 'full'))
+    tail_logp_floor = hp.get('tail_logp_floor', -7.0)
+    tail_logp_floor = None if (tail_logp_floor is None or float(tail_logp_floor) >= 0.0) else float(tail_logp_floor)
+    rl_think_weight = float(hp.get('rl_think_weight', 0.20))
+    jolt_is_shaping = str(hp.get('jolt_is_shaping', 'luffy'))
+    lr_base = float(hp.get('lr', 1e-4))
+    warmup = max(1, int(hp.get('warmup', 2)))
+    lr_ref_spread = float(hp.get('lr_reference_spread', 12.0))
+    data_scaled_gradient = bool(hp.get('data_scaled_gradient', True))
+    clip = float(hp.get('clip', 1.0))
+    passthrough = not bool(hp.get('no_neuralese_passthrough', False))
+    think_close = hp.get('think_close_id', None)
+    decision_token_kl = bool(hp.get('decision_token_kl', True))
+    activation_gib = float(hp.get('activation_gib', 22.0))
+    pack_tokens = int(hp.get('pack_tokens', -1))
+    if pack_tokens <= 0:
+        pack_tokens = max(512, lfm3_fast.resident_tokens(model, activation_gib, parameterization='lora+rows'))
+
+    plan = oom_plan or OOMRetryPlan(pack_tokens=pack_tokens, activation_gib=activation_gib)
+    use_static = bool(static_buckets) if static_buckets is not None else (device.type == 'tpu')
+    reference_active = kl_beta > 0.0
+
+    # Decode any serialized fixed native states lazily once.
+    fixed_blocks: dict[str, Any] | None = None
+    if packet.fixed_states:
+        fixed_blocks = {k: pickle.loads(v) for k, v in packet.fixed_states.items()}
+
+    t_start = time.time()
+    phase_s: dict[str, float] = {}
+    reset_peak_memory_stats(device)
+    model.train()
+
+    chains = packet.chains
+    decisions = packet.decisions
+    scales = packet.scales
+    think_renorms = packet.think_renorms
+
+    def _run_step_body(cur_pack: int, cur_act: float):
+        batches = _pack_chains_for_step(chains, cur_pack)
+        refs: dict[int, torch.Tensor] = {}
+        forward_tokens = 0
+        acc = DeferredMetricAccumulator()
+
+        # 1. Reference pass (frozen start policy via reference_view, zero base weight copy).
+        t_ref = time.time()
+        if reference_active and batches:
+            with torch.no_grad():
+                for batch_idx in batches:
+                    if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') for i in batch_idx):
+                        continue
+                    ids_t, pos_t, tgt_t, lengths, imports_d, meta = _build_batch_tensors(
+                        chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
+                    )
+                    lfm3_fast.set_checkpointing(model, int(ids_t.shape[0]), cur_act, parameterization='lora+rows')
+                    h_ref = lfm3_fast.hidden(
+                        model, ids_t, lengths, imports_d,
+                        adapters=ref_bundles, trainable_rows=ref_rows if ref_rows is not None else False,
+                        fp8_base=learner.fp8_base, static_buckets=use_static,
+                    )
+                    logp_ref = -lfm3_fast.linear_nll(
+                        h_ref[pos_t], model.lm_head.weight, tgt_t,
+                        trainable_rows=ref_rows if ref_rows is not None else False,
+                        static_buckets=use_static,
+                    )
+                    counts = [m[1] for m in meta]
+                    for (idx, _cnt, _alp, _w), part in zip(meta, logp_ref.split(counts)):
+                        refs[idx] = part.detach()
+        synchronize_device(device)
+        phase_s['reference_forward'] = round(time.time() - t_ref, 3)
+
+        # 2. Policy forward + backward across packed static-bucketed batches (zero mid-step host syncs).
+        t_pol = time.time()
+        learner.zero_grad(set_to_none=True)
+        total_loss_tokens = 0
+        for batch_idx in batches:
+            ids_t, pos_t, tgt_t, lengths, imports_d, meta = _build_batch_tensors(
+                chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
+            )
+            lfm3_fast.set_checkpointing(model, int(ids_t.shape[0]), cur_act, parameterization='lora+rows')
+            h = lfm3_fast.hidden(
+                model, ids_t, lengths, imports_d,
+                adapters=learner.bundles, trainable_rows=learner.trainable_rows,
+                fp8_base=learner.fp8_base, static_buckets=use_static,
+            )
+            if top_p < 1.0:
+                nll, nucleus_nll, outside = lfm3_fast.linear_nll_nucleus(
+                    h[pos_t], model.lm_head.weight, tgt_t, top_p,
+                    trainable_rows=learner.trainable_rows, static_buckets=use_static,
+                )
+                logp_rows, policy_rows = -nll, -nucleus_nll
+            else:
+                logp_rows = policy_rows = -lfm3_fast.linear_nll(
+                    h[pos_t], model.lm_head.weight, tgt_t,
+                    trainable_rows=learner.trainable_rows, static_buckets=use_static,
+                )
+                outside = None
+
+            counts = [m[1] for m in meta]
+            loss = torch.zeros((), dtype=torch.float32, device=device)
+            for (idx, cnt, actor_lp_np, w_np), logp, policy_logp in zip(
+                meta, logp_rows.split(counts), policy_rows.split(counts)
+            ):
+                if cnt == 0:
+                    continue
+                total_loss_tokens += cnt
+                chain = chains[idx]
+                role = chain.get('role')
+                ep_key = chain.get('episode')
+                token_scale = float(scales.get(ep_key, (1.0 / max(1, len(chains)), 0.0))[0])
+                adv = float(chain.get('advantage', 0.0))
+                is_ratio_free = role in RATIO_FREE_ROLES or bool(np.isnan(actor_lp_np).any())
+                if is_ratio_free:
+                    actor_lp = logp.detach()
+                else:
+                    actor_lp = torch.from_numpy(np.ascontiguousarray(actor_lp_np, dtype=np.float32)).to(device)
+                row_w = torch.from_numpy(np.ascontiguousarray(w_np, dtype=np.float32)).to(device)
+                if non_student_loss == 'full' and role in ('sd_teacher', 'replay', 'teacher', 'teacher_action'):
+                    eff_policy_logp = logp
+                else:
+                    eff_policy_logp = policy_logp
+
+                with torch.no_grad():
+                    log_rho = logp.detach() - actor_lp
+                    rho = log_rho.clamp(max=20.0).exp()
+                    if role == 'teacher' and jolt_is_shaping == 'luffy':
+                        p_stu = logp.detach().exp().float()
+                        weight = p_stu / (p_stu + 0.1)
+                    else:
+                        tf = None if role in ('replay', 'sd_teacher') else tail_logp_floor
+                        weight, _tail = _policy_weight(rho, actor_lp, adv, rho_cap, tf)
+                    weight = weight * row_w
+                    # Apply rl_think_weight & rl_post_think_share renorms when present
+                    if rl_think_weight < 1.0 and think_close is not None and role not in ('sd_teacher', 'teacher', 'rrl'):
+                        t_mask = torch.from_numpy(_chain_think_mask(chain, think_close)).to(device)
+                        t_mul, a_mul = think_renorms.get(ep_key, (rl_think_weight, 1.0))
+                        pg_weight = weight * torch.where(t_mask, float(t_mul), float(a_mul))
+                    else:
+                        pg_weight = weight
+
+                pg_loss = -(pg_weight * adv * eff_policy_logp).sum() * token_scale
+                loss = loss + pg_loss
+
+                ref = refs.get(idx)
+                kl_val = None
+                if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
+                    d_kl = ref - logp
+                    kl_term_val = _kl_term(d_kl, kl_estimator) * row_w
+                    loss = loss + (kl_beta * kl_term_val.sum() * token_scale)
+                    kl_val = (torch.expm1(d_kl.detach().clamp(max=20.0)) - d_kl.detach()).mean()
+
+                step_metrics = {
+                    'rho': rho.mean(),
+                    'abs_log_rho': log_rho.abs().mean(),
+                    'rho_capped': (rho > rho_cap).float().mean(),
+                    'logp': logp.detach().mean(),
+                }
+                if kl_val is not None:
+                    step_metrics['kl_mean'] = kl_val
+                acc.update(step_metrics, weight=float(cnt))
+
+            if loss.requires_grad:
+                loss.backward()
+            forward_tokens += int(ids_t.shape[0])
+
+        # 3. Decision option-softmax + optional decision token KL
+        decisions_trained = 0
+        if decisions:
+            for item in decisions:
+                row = item['row']
+                prompt_ids = np.asarray(row['prompt'], dtype=np.int64)
+                options = row['options']
+                opt_seqs = []
+                seq_owners = []
+                for opt_i, opt in enumerate(options):
+                    seqs = opt if (isinstance(opt, list) and opt and isinstance(opt[0], (list, np.ndarray))) else [opt]
+                    for s in seqs:
+                        opt_seqs.append(np.asarray(s, dtype=np.int64))
+                        seq_owners.append(opt_i)
+                docs = [np.concatenate([prompt_ids, s]) for s in opt_seqs]
+                d_lengths = [len(d) for d in docs]
+                d_ids = torch.from_numpy(np.concatenate(docs)).to(device)
+                pos_list, tgt_list, own_list = [], [], []
+                off = 0
+                for seq_i, s in enumerate(opt_seqs):
+                    p0 = off + len(prompt_ids) - 1
+                    pos_list.append(np.arange(p0, p0 + len(s), dtype=np.int64))
+                    tgt_list.append(s)
+                    own_list.append(np.full(len(s), seq_i, dtype=np.int64))
+                    off += len(prompt_ids) + len(s)
+                d_pos = torch.from_numpy(np.concatenate(pos_list)).to(device)
+                d_tgt = torch.from_numpy(np.concatenate(tgt_list)).to(device)
+                d_own = torch.from_numpy(np.concatenate(own_list)).to(device)
+
+                def _score_dec(adapters_arg, rows_arg):
+                    dh = lfm3_fast.hidden(
+                        model, d_ids, d_lengths,
+                        adapters=adapters_arg, trainable_rows=rows_arg,
+                        fp8_base=learner.fp8_base, static_buckets=use_static,
+                    )
+                    tok_lp = -lfm3_fast.linear_nll(
+                        dh[d_pos], model.lm_head.weight, d_tgt,
+                        trainable_rows=rows_arg, static_buckets=use_static,
+                    )
+                    seq_scores = torch.zeros(len(opt_seqs), device=device, dtype=tok_lp.dtype).index_add(0, d_own, tok_lp)
+                    return option_sequence_scores(seq_scores, seq_owners, len(options)), tok_lp
+
+                ref_scores, ref_tok = (None, None)
+                if reference_active:
+                    with torch.no_grad():
+                        ref_scores, ref_tok = _score_dec(
+                            ref_bundles, ref_rows if ref_rows is not None else False
+                        )
+                scores, tok_lp = _score_dec(learner.bundles, learner.trainable_rows)
+                temp = float(row.get('temperature', 1.0))
+                chosen = int(row['chosen'])
+                logpi = torch.log_softmax(scores / temp, dim=0)[chosen]
+                adv = float(item.get('advantage', 0.0))
+                beh = float(row.get('behavior_logq', float(logpi.detach())))
+                dec_scale = float(scales.get(item.get('episode'), (0.0, 1.0 / max(1, len(decisions))))[1])
+                with torch.no_grad():
+                    log_rho_d = logpi.detach() - beh
+                    rho_d = log_rho_d.clamp(max=20.0).exp()
+                    w_d, _ = _policy_weight(
+                        rho_d, torch.as_tensor(beh, device=device), adv, rho_cap, tail_logp_floor
+                    )
+                term = -(w_d * adv * logpi)
+                if ref_scores is not None:
+                    ref_logpi = torch.log_softmax(ref_scores / temp, dim=0)[chosen]
+                    term = term + kl_beta * _kl_term(ref_logpi - logpi, kl_estimator)
+                term = term * dec_scale
+                if ref_tok is not None and decision_token_kl:
+                    chosen_mask = torch.as_tensor(
+                        [seq_owners[int(o)] == chosen for o in d_own.tolist()], dtype=torch.bool, device=device
+                    )
+                    if bool(chosen_mask.any()):
+                        ep_tok_scale = float(scales.get(item.get('episode'), (0.0, 0.0))[0])
+                        term = term + kl_beta * _kl_term(ref_tok[chosen_mask] - tok_lp[chosen_mask], kl_estimator).sum() * ep_tok_scale
+                term.backward()
+                decisions_trained += 1
+                forward_tokens += int(d_ids.shape[0])
+
+        synchronize_device(device)
+        phase_s['policy_forward_backward'] = round(time.time() - t_pol, 3)
+        return forward_tokens, total_loss_tokens, decisions_trained, acc.flush()
+
+    forward_tokens, total_loss_tokens, decisions_trained, flushed = run_step_with_oom_retry(
+        _run_step_body, learner, plan
+    )
+
+    # 4. Data-scaled gradient clipping + AdamW step
+    t_opt = time.time()
+    parameters = learner.trainable_parameters()
+    data_scale = _lr_data_scale(packet.step_data, lr_ref_spread)
+    grad_scale = data_scale if data_scaled_gradient else 1.0
+    if grad_scale != 1.0:
+        with torch.no_grad():
+            for p in parameters:
+                if p.grad is not None:
+                    p.grad.mul_(grad_scale)
+    raw_norm = float(torch.nn.utils.clip_grad_norm_(parameters, clip).item())
+    grad_norm_unscaled = raw_norm / max(grad_scale, 1e-12) if grad_scale > 0 else 0.0
+    if not math.isfinite(raw_norm):
+        optimizer.zero_grad(set_to_none=True)
+        empty_cache(device)
+        synchronize_device(device)
+        return False, {
+            'step': int(packet.step),
+            'device': str(device),
+            'static_buckets': use_static,
+            'skipped_nonfinite': True,
+            'grad_norm': repr(raw_norm),
+            'forward_tokens': forward_tokens,
+            'loss_tokens': total_loss_tokens,
+            'phase_seconds': phase_s,
+            'step_seconds': round(time.time() - t_start, 3),
+        }
+
+    fam_grads = learner.family_grad_norms()
+    step_lr = lr_base * min(1.0, float(packet.step) / float(warmup)) * data_scale
+    for g in optimizer.param_groups:
+        g['lr'] = step_lr * float(g.get('lr_scale', 1.0))
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    synchronize_device(device)
+    phase_s['optimizer'] = round(time.time() - t_opt, 3)
+
+    metrics = {
+        'step': int(packet.step),
+        'device': str(device),
+        'static_buckets': use_static,
+        'lr': step_lr,
+        'data_scale': round(data_scale, 5),
+        'grad_norm': round(grad_norm_unscaled, 5),
+        'grad_norm_applied': round(min(raw_norm, clip), 5),
+        'family_grad_norms': fam_grads,
+        'forward_tokens': int(forward_tokens),
+        'loss_tokens': int(total_loss_tokens),
+        'decisions_trained': int(decisions_trained),
+        'peak_allocated_gib': round(peak_memory_allocated_gib(device), 2),
+        'phase_seconds': phase_s,
+        'step_seconds': round(time.time() - t_start, 3),
+        **{k: round(float(v), 6) for k, v in flushed.items() if math.isfinite(float(v))},
+    }
+    return True, metrics
+
+
+# ---------------------------------------------------------------------------
+# Lightweight stdlib HTTP bridge (Colab TPU <-> DGX ControlMaster friendly)
+# ---------------------------------------------------------------------------
+
+class DisaggregatedHTTPServer:
+    """Thin HTTP server fronting a ``DisaggregatedExchange`` directory for remote GPU<->TPU transport."""
+
+    def __init__(
+        self,
+        exchange: DisaggregatedExchange,
+        *,
+        host: str = '127.0.0.1',
+        port: int = 8780,
+        base_checkpoint_sha256: str = '',
+        device_label: str = 'unknown',
+    ):
+        self.exchange = exchange
+        self.base_checkpoint_sha256 = base_checkpoint_sha256
+        self.device_label = device_label
+        self._lock = threading.Lock()
+        self.last_completed_step = 0
+
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # noqa: A002
+                return
+
+            def _send_json(self, code: int, payload: dict[str, Any]):
+                body = json.dumps(payload).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):  # noqa: N802
+                if self.path == '/health':
+                    self._send_json(200, {
+                        'ok': True,
+                        'device': parent.device_label,
+                        'base_checkpoint_sha256': parent.base_checkpoint_sha256,
+                        'last_completed_step': parent.last_completed_step,
+                        'pending_steps': parent.exchange.list_pending_steps(),
+                    })
+                    return
+                if self.path.startswith('/v1/rl/result/'):
+                    try:
+                        step = int(self.path.rsplit('/', 1)[-1])
+                    except ValueError:
+                        self._send_json(400, {'error': 'invalid step'})
+                        return
+                    res_path = parent.exchange.result_manifest_path(step)
+                    if not res_path.is_file():
+                        self._send_json(202, {'status': 'pending', 'step': step})
+                        return
+                    self._send_json(200, json.loads(res_path.read_text()))
+                    return
+                if self.path.startswith('/v1/rl/factors/'):
+                    parts = self.path[len('/v1/rl/factors/'):].split('/', 1)
+                    if len(parts) != 2 or parts[1] not in ('policy_manifest.json', 'adapter_factors_fp32.safetensors'):
+                        self._send_json(404, {'error': 'unknown factor asset'})
+                        return
+                    try:
+                        step = int(parts[0])
+                    except ValueError:
+                        self._send_json(400, {'error': 'invalid step'})
+                        return
+                    target = parent.exchange.factors_dir(step) / parts[1]
+                    if not target.is_file():
+                        self._send_json(404, {'error': 'factors not found'})
+                        return
+                    data = target.read_bytes()
+                    ctype = 'application/json' if parts[1].endswith('.json') else 'application/octet-stream'
+                    self.send_response(200)
+                    self.send_header('Content-Type', ctype)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {'error': 'not found'})
+
+            def do_POST(self):  # noqa: N802
+                if self.path != '/v1/rl/batch':
+                    self._send_json(404, {'error': 'not found'})
+                    return
+                length = int(self.headers.get('Content-Length', '0'))
+                codec = self.headers.get('X-Natlang-Codec', 'zstd')
+                raw = self.rfile.read(length)
+                try:
+                    packet = deserialize_batch_bytes(raw, codec)
+                    if parent.base_checkpoint_sha256 and packet.base_checkpoint_sha256 != parent.base_checkpoint_sha256:
+                        self._send_json(409, {
+                            'error': 'base_checkpoint_sha256 mismatch',
+                            'expected': parent.base_checkpoint_sha256,
+                            'got': packet.base_checkpoint_sha256,
+                        })
+                        return
+                    with parent._lock:
+                        manifest = parent.exchange.submit_batch(packet)
+                    self._send_json(200, {'ok': True, 'manifest': manifest})
+                except Exception as exc:
+                    self._send_json(400, {'error': str(exc)})
+
+        self.httpd = http.server.ThreadingHTTPServer((host, int(port)), Handler)
+        self.thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        host, port = self.httpd.server_address
+        return f'http://{host}:{port}'
+
+    def start(self) -> str:
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return self.url
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class DisaggregatedHTTPClient:
+    """GPU rollout coordinator client talking to a remote TPU learner's ``DisaggregatedHTTPServer``."""
+
+    def __init__(self, base_url: str, *, timeout_s: float = 300.0):
+        self.base_url = base_url.rstrip('/')
+        self.timeout_s = float(timeout_s)
+
+    def health(self) -> dict[str, Any]:
+        with urllib.request.urlopen(f'{self.base_url}/health', timeout=30) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    def submit_batch(self, packet: RolloutBatchPacket) -> dict[str, Any]:
+        blob, codec = serialize_batch_bytes(packet)
+        req = urllib.request.Request(
+            f'{self.base_url}/v1/rl/batch',
+            data=blob,
+            headers={
+                'Content-Type': 'application/octet-stream',
+                'X-Natlang-Codec': codec,
+                'X-Natlang-Step': str(packet.step),
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    def wait_for_result(
+        self,
+        step: int,
+        *,
+        expected_base_sha: str | None = None,
+        timeout_s: float = 3600.0,
+        poll_s: float = 1.0,
+    ) -> LearnerStepResult:
+        deadline = time.time() + float(timeout_s)
+        url = f'{self.base_url}/v1/rl/result/{int(step)}'
+        while True:
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp:
+                    if resp.status == 200:
+                        res = LearnerStepResult.from_dict(json.loads(resp.read().decode('utf-8')))
+                        if expected_base_sha and res.base_checkpoint_sha256 != expected_base_sha:
+                            raise ValueError(
+                                f'step {step} base_checkpoint_sha256 mismatch: {res.base_checkpoint_sha256} != {expected_base_sha}'
+                            )
+                        return res
+            except urllib.error.HTTPError as err:
+                if err.code != 202:
+                    raise
+            if time.time() >= deadline:
+                raise TimeoutError(f'timed out waiting {timeout_s:.1f}s for remote learner step {step}')
+            time.sleep(poll_s)
+
+    def download_factors(self, step: int, dest_dir: str | Path) -> Path:
+        """Download and checksum-verify a step's compact FP32 LoRA factor bundle into ``dest_dir``."""
+        dest = Path(dest_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        stage = dest.parent / f'.{dest.name}.dl-{uuid.uuid4().hex[:8]}'
+        stage.mkdir(parents=True, exist_ok=True)
+        try:
+            for filename in ('policy_manifest.json', 'adapter_factors_fp32.safetensors'):
+                url = f'{self.base_url}/v1/rl/factors/{int(step)}/{filename}'
+                with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
+                    (stage / filename).write_bytes(resp.read())
+            manifest = json.loads((stage / 'policy_manifest.json').read_text())
+            if manifest.get('schema') != FACTOR_EXPORT_SCHEMA:
+                raise ValueError(f'unexpected factor manifest schema {manifest.get("schema")!r}')
+            actual_sha = sha256_file_hex(stage / 'adapter_factors_fp32.safetensors')
+            if actual_sha != manifest.get('adapter_factors_sha256'):
+                raise ValueError(
+                    f'downloaded factor checksum mismatch: {actual_sha} != {manifest.get("adapter_factors_sha256")}'
+                )
+            if dest.exists():
+                shutil.rmtree(dest)
+            os.replace(stage, dest)
+            return dest
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+
+__all__ = [
+    'BATCH_SCHEMA',
+    'RESULT_SCHEMA',
+    'DisaggregatedExchange',
+    'DisaggregatedHTTPClient',
+    'DisaggregatedHTTPServer',
+    'LearnerStepResult',
+    'RolloutBatchPacket',
+    'deserialize_batch_bytes',
+    'execute_disaggregated_rl_step',
+    'serialize_batch_bytes',
+]

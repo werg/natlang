@@ -35,9 +35,11 @@ FACTOR_EXPORT_SCHEMA = 'natlang.lfm3-adapter-factors/1'
 
 
 def hardware_profile(device=None) -> dict:
-    """Capture GPU SKU, usable GiB, host RAM GiB, driver/CUDA/PyTorch versions, and TF32 flags."""
+    """Capture accelerator SKU/backend, usable GiB, host RAM GiB, driver/CUDA/PyTorch versions, and TF32 flags."""
+    dev = torch.device(device) if device is not None else None
     profile: dict = {
         'pytorch_version': torch.__version__,
+        'accelerator': dev.type if dev is not None else ('cuda' if torch.cuda.is_available() else 'cpu'),
         'cuda_version': torch.version.cuda,
         'allow_tf32_matmul': bool(torch.backends.cuda.matmul.allow_tf32),
         'allow_tf32_cudnn': bool(torch.backends.cudnn.allow_tf32),
@@ -55,11 +57,20 @@ def hardware_profile(device=None) -> dict:
         profile['host_ram_available_gib'] = mem.get('MemAvailable')
     except OSError:
         pass
+    if dev is not None and dev.type == 'tpu':
+        profile['tpu_device'] = str(dev)
+        acc = getattr(torch, 'accelerator', None)
+        if acc is not None and hasattr(acc, 'device_count'):
+            try:
+                profile['tpu_device_count'] = int(acc.device_count())
+            except Exception:
+                pass
+        return profile
     if torch.cuda.is_available():
-        dev = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
-        if dev.type == 'cuda':
-            props = torch.cuda.get_device_properties(dev)
-            free_b, total_b = torch.cuda.mem_get_info(dev)
+        cuda_dev = dev if dev is not None else torch.device('cuda', torch.cuda.current_device())
+        if cuda_dev.type == 'cuda':
+            props = torch.cuda.get_device_properties(cuda_dev)
+            free_b, total_b = torch.cuda.mem_get_info(cuda_dev)
             profile.update({
                 'gpu_sku': props.name,
                 'sm_capability': f'{props.major}.{props.minor}',
@@ -304,8 +315,15 @@ def load_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.O
                         leaf.copy_(handle.get_tensor(name).to(device=device, dtype=torch.float32))
 
     if optimizer is not None and (root / 'optimizer_state.pt').is_file():
-        opt_state = torch.load(root / 'optimizer_state.pt', map_location=device, weights_only=False)
-        optimizer.load_state_dict(regroup_optimizer_state(opt_state, optimizer))
+        # Load to CPU first so cross-backend resume (CUDA <-> TPU <-> CPU) never fails on map_location='tpu'.
+        opt_state = torch.load(root / 'optimizer_state.pt', map_location='cpu', weights_only=False)
+        regrouped = regroup_optimizer_state(opt_state, optimizer)
+        for p_state in regrouped.get('state', {}).values():
+            if isinstance(p_state, dict):
+                for key, val in list(p_state.items()):
+                    if isinstance(val, torch.Tensor):
+                        p_state[key] = val.to(device=device)
+        optimizer.load_state_dict(regrouped)
 
     ref_bundles: tuple[LayerAdapterBundle, ...] = ()
     ref_rows: TrainableRows | None = None
@@ -500,3 +518,39 @@ def merge_factors_to_checkpoint(base_checkpoint_path, factors_dir, out_checkpoin
     return {**record, 'base_checkpoint_sha256': actual_base_sha, 'adapter_factors_sha256': actual_factors_sha,
             'merged_matrices': len(manifest.get('scales') or {}), 'changed_elements': changed,
             'round_id': manifest.get('round_id')}
+
+
+def load_adapter_factors(factors_dir, learner: Lfm3Learner, *, verify_base_sha: str | None = None) -> dict:
+    """Load an exported FP32 factor bundle (``export_adapter_factors``) into ``learner`` in place.
+
+    Fail-closed: verifies the manifest schema, factor safetensors SHA-256, optional base checkpoint SHA-256,
+    and AdapterSpec compatibility before copying weights onto ``learner.device``.
+    """
+    fdir = Path(factors_dir).resolve(strict=True)
+    manifest = json.loads((fdir / 'policy_manifest.json').read_text())
+    if manifest.get('schema') != FACTOR_EXPORT_SCHEMA:
+        raise ValueError(f'unsupported factor export schema {manifest.get("schema")!r}')
+    factors_path = fdir / manifest.get('adapter_factors_file', 'adapter_factors_fp32.safetensors')
+    actual_factors_sha = sha256_file_hex(factors_path)
+    if actual_factors_sha != manifest.get('adapter_factors_sha256'):
+        raise ValueError(f'factor checksum mismatch: {actual_factors_sha} != {manifest.get("adapter_factors_sha256")}')
+    if verify_base_sha and manifest.get('base_checkpoint_sha256') and manifest['base_checkpoint_sha256'] != verify_base_sha:
+        raise ValueError(
+            f'base checkpoint mismatch: {manifest["base_checkpoint_sha256"]} != {verify_base_sha}'
+        )
+    saved_spec = AdapterSpec.from_dict(manifest['adapter_spec'])
+    if saved_spec != learner.spec:
+        raise ValueError(f'factor export AdapterSpec {saved_spec} != live {learner.spec}')
+    device = learner.device
+    with safe_open(str(factors_path), framework='pt', device='cpu') as handle:
+        keys = set(handle.keys())
+        with torch.no_grad():
+            for name, leaf in learner.named_trainable_tensors().items():
+                if name.startswith('trainable_rows.'):
+                    continue
+                if name not in keys:
+                    raise ValueError(f'factor bundle missing tensor {name}')
+                leaf.copy_(handle.get_tensor(name).to(device=device, dtype=torch.float32))
+            if learner.trainable_rows is not None and 'trainable_rows.rows' in keys:
+                learner.trainable_rows.copy_rows_(handle.get_tensor('trainable_rows.rows'))
+    return manifest

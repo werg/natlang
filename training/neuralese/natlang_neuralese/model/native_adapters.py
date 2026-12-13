@@ -509,6 +509,9 @@ def _frozen_linear_f32_op(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     x2d = x.reshape(-1, x.shape[-1])
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and weight.dtype == x.dtype:
         out = torch.mm(x2d, weight.t(), out_dtype=torch.float32)     # tensor cores, FP32 accumulator kept
+    elif x.device.type == 'tpu' and x.dtype in (torch.bfloat16, torch.float16) and weight.dtype == x.dtype:
+        # TPU MXUs accumulate BF16 matmuls in FP32 natively without upcasting frozen 1.7B weights to FP32.
+        out = torch.nn.functional.linear(x2d, weight).float()
     else:
         out = torch.mm(x2d.float(), weight.float().t())
     return out.reshape(*x.shape[:-1], weight.shape[0])
