@@ -300,18 +300,20 @@ def check_colab(w):
     else:
         sessions = colab_sessions(out)
     wanted = {s['session'] for s in cfg['sessions']}
+    ignored = set(cfg.get('ignore_sessions') or ())
     tunnels = w.state.setdefault('tunnels', {})
     for s in cfg['sessions']:
         name = s['session']
+        expected_variant = str(s.get('variant') or 'GPU').upper()
         if sessions is not None:
             found = [x for x in sessions if x['name'] == name]
             if not found:
                 w.alert('colab', f'missing:{name}', 'critical', f'Colab session {name} is gone',
                         {'session': name, 'sessions': sessions})
             for x in found:
-                if x['hardware'].upper() == 'CPU' or x['variant'].upper() != 'GPU':
+                if x['hardware'].upper() == 'CPU' or x['variant'].upper() != expected_variant:
                     w.alert('colab', f'not_gpu:{name}', 'critical',
-                            f'Colab session {name} is {x["hardware"]} ({x["variant"]}), not a GPU: {x["id"]}', x)
+                            f'Colab session {name} is {x["hardware"]} ({x["variant"]}), not a {expected_variant}: {x["id"]}', x)
         unit = s.get('tunnel_unit')
         if unit:
             rc, out, _ = run(['systemctl', '--user', 'show', unit, '-p', 'NRestarts', '-p', 'ActiveState',
@@ -328,7 +330,7 @@ def check_colab(w):
                         f'(+{max(rose, 0)} since the last check)',
                         {'unit': unit, 'restarts': restarts, 'rose': rose, 'tail': unit_tail(unit)})
     for x in sessions or []:
-        if x['name'] not in wanted:
+        if x['name'] not in wanted and x['name'] not in ignored:
             w.alert('colab', f'stray:{x["id"]}', 'warning',
                     f'Colab assignment {x["id"]} ([{x["name"]}], {x["hardware"]}) is in no configured session and '
                     f'may burn credit', x)

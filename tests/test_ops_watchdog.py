@@ -363,3 +363,24 @@ def test_host_check_alerts_on_gpu_and_soc_thermal_thresholds(env, monkeypatch, t
     assert keys['host:gpu_temp']['severity'] == 'critical'
     assert keys['host:soc_temp']['severity'] == 'critical'
 
+
+def test_colab_check_accepts_configured_tpu_and_ignored_siblings(env, monkeypatch):
+    machine, config, tmp = env
+    config['colab']['sessions'] = [{'session': 'natlang-tpu', 'variant': 'TPU'}]
+    config['colab']['ignore_sessions'] = ['chunky-tpu-prod', 'chunky-v6e-prod']
+
+    def fake_run(cmd, timeout=30):
+        if 'sessions' in cmd:
+            return 0, (
+                '[natlang-tpu] tpu-v5e1-abc | Hardware: V5E1 | Shape: Standard | Variant: TPU\n'
+                '[chunky-tpu-prod] tpu-v5e1-def | Hardware: V5E1 | Shape: Standard | Variant: TPU\n'
+            ), ''
+        if 'usage' in cmd:
+            return 0, 'balance: 1500.0\nrate: 3.5\n', ''
+        return 0, '', ''
+
+    monkeypatch.setattr(wd, 'run', fake_run)
+    out = checks(config, {}, NOW, tmp, ['colab'])
+    assert out == []
+
+
