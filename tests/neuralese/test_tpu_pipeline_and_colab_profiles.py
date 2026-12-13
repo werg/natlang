@@ -219,3 +219,60 @@ def test_bootstrap_env_script_exports_tpu_container_vars(tmp_path):
     assert "export XRT_TPU_CONFIG='localservice;0;localhost:51011'" in script
     assert 'CUDA_MPS_PIPE_DIRECTORY' not in script
 
+
+def test_gather_rows_inverse_matches_index_select_and_handles_padded_zeros():
+    import types
+    import numpy as np
+    import torch
+    from natlang_neuralese.train import lfm3_fast
+
+    torch.manual_seed(0)
+    T, D = 64, 16
+    pos_np = np.array([3, 7, 15, 22, 40, 51], dtype=np.int64)
+    pos_t = torch.from_numpy(pos_np)
+    tgt_t = torch.arange(len(pos_np), dtype=torch.long)
+    w_t = torch.ones(len(pos_np), dtype=torch.float32)
+
+    p_pos, _p_tgt, p_w, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t, w_t, chunk=32)
+    assert orig_m == len(pos_np)
+    assert int(p_pos.shape[0]) == 32
+
+    inv = lfm3_fast.build_gather_inverse(pos_np, T, padded_len=int(p_pos.shape[0]), orig_len=orig_m)
+    assert inv is not None
+    assert inv.shape == (T,)
+
+    h1 = torch.randn(T, D, requires_grad=True)
+    h2 = h1.detach().clone().requires_grad_(True)
+    coeff = torch.randn(int(p_pos.shape[0]), D) * p_w[:, None]
+
+    y1 = lfm3_fast.gather_rows(h1, p_pos, inv)
+    y2 = h2.index_select(0, p_pos)
+    torch.testing.assert_close(y1, y2)
+
+    (y1 * coeff).sum().backward()
+    (y2 * coeff).sum().backward()
+    torch.testing.assert_close(h1.grad, h2.grad)
+
+    # Duplicate valid positions return None so callers fall back safely.
+    assert lfm3_fast.build_gather_inverse(np.array([2, 2, 5]), T) is None
+
+    # Matmul embed-row splice matches reference index_select in both forward and backward.
+    rows1 = torch.randn(5, D, requires_grad=True)
+    rows2 = rows1.detach().clone().requires_grad_(True)
+    token_ids = torch.tensor([10, 20, 30, 40, 50], dtype=torch.long)
+    ids = torch.tensor([1, 20, 3, 50, 20, 9, 10, 7], dtype=torch.long)
+    x = torch.randn(len(ids), D)
+    out_new = lfm3_fast._apply_trainable_embed_rows(x, ids, types.SimpleNamespace(token_ids=token_ids, rows=rows1))
+
+    matches = ids[:, None] == token_ids[None, :]
+    hit = matches.any(dim=-1)
+    which = matches.to(torch.int64).argmax(dim=-1)
+    out_ref = torch.where(hit[:, None], rows2.index_select(0, which).to(x.dtype), x)
+    torch.testing.assert_close(out_new, out_ref)
+
+    grad_out = torch.randn_like(out_new)
+    (out_new * grad_out).sum().backward()
+    (out_ref * grad_out).sum().backward()
+    torch.testing.assert_close(rows1.grad, rows2.grad)
+
+

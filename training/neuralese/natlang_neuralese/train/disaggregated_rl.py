@@ -508,9 +508,10 @@ def _build_batch_tensors(
         imports_dict = lfm3_fast.passthrough_tensors(plan, device, stored)
 
     ids_t = torch.from_numpy(np.ascontiguousarray(all_ids_np, dtype=np.int64)).to(device)
-    pos_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(pos_parts), dtype=np.int64)).to(device)
+    pos_np = np.ascontiguousarray(np.concatenate(pos_parts), dtype=np.int64)
+    pos_t = torch.from_numpy(pos_np).to(device)
     tgt_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(tgt_parts), dtype=np.int64)).to(device)
-    return ids_t, pos_t, tgt_t, lengths, imports_dict, per_chain_meta
+    return ids_t, pos_t, tgt_t, lengths, imports_dict, per_chain_meta, pos_np
 
 
 def execute_disaggregated_rl_step(
@@ -588,7 +589,7 @@ def execute_disaggregated_rl_step(
                 for batch_idx in batches:
                     if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') for i in batch_idx):
                         continue
-                    ids_t, pos_t, tgt_t, lengths, imports_d, meta = _build_batch_tensors(
+                    ids_t, pos_t, tgt_t, lengths, imports_d, meta, _ = _build_batch_tensors(
                         chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
                     )
                     lfm3_fast.set_checkpointing(model, int(ids_t.shape[0]), cur_act, parameterization='lora+rows')
@@ -621,7 +622,7 @@ def execute_disaggregated_rl_step(
         learner.zero_grad(set_to_none=True)
         total_loss_tokens = 0
         for batch_idx in batches:
-            ids_t, pos_t, tgt_t, lengths, imports_d, meta = _build_batch_tensors(
+            ids_t, pos_t, tgt_t, lengths, imports_d, meta, pos_np = _build_batch_tensors(
                 chains, batch_idx, device, passthrough=passthrough, fixed_blocks=fixed_blocks, model=model
             )
             lfm3_fast.set_checkpointing(model, int(ids_t.shape[0]), cur_act, parameterization='lora+rows')
@@ -632,11 +633,17 @@ def execute_disaggregated_rl_step(
             )
             if use_static:
                 p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
-                h_head = h.index_select(0, p_pos)
+                inv_cpu = lfm3_fast.build_gather_inverse(
+                    pos_np, int(h.shape[0]), padded_len=int(p_pos.shape[0]), orig_len=orig_m,
+                ) if device.type == 'tpu' else None
+                inv_t = None if inv_cpu is None else inv_cpu.to(device)
+                h_head = lfm3_fast.gather_rows(h, p_pos, inv_t)
                 tgt_head = p_tgt
             else:
                 orig_m = int(pos_t.shape[0])
-                h_head = h.index_select(0, pos_t)
+                inv_cpu = lfm3_fast.build_gather_inverse(pos_np, int(h.shape[0])) if device.type == 'tpu' else None
+                inv_t = None if inv_cpu is None else inv_cpu.to(device)
+                h_head = lfm3_fast.gather_rows(h, pos_t, inv_t)
                 tgt_head = tgt_t
             if top_p < 1.0:
                 nll, nucleus_nll, outside = lfm3_fast.linear_nll_nucleus(
@@ -746,7 +753,8 @@ def execute_disaggregated_rl_step(
                     tgt_list.append(s)
                     own_list.append(np.full(len(s), seq_i, dtype=np.int64))
                     off += len(prompt_ids) + len(s)
-                d_pos = torch.from_numpy(np.concatenate(pos_list)).to(device)
+                d_pos_np = np.concatenate(pos_list)
+                d_pos = torch.from_numpy(d_pos_np).to(device)
                 d_tgt = torch.from_numpy(np.concatenate(tgt_list)).to(device)
                 d_own = torch.from_numpy(np.concatenate(own_list)).to(device)
 
@@ -758,16 +766,25 @@ def execute_disaggregated_rl_step(
                     )
                     if use_static:
                         dp_pos, dp_tgt, _, _, _, dp_m = lfm3_fast.pad_head_batch(d_pos, d_tgt)
+                        d_inv_cpu = lfm3_fast.build_gather_inverse(
+                            d_pos_np, int(dh.shape[0]), padded_len=int(dp_pos.shape[0]), orig_len=dp_m,
+                        ) if (device.type == 'tpu' and torch.is_grad_enabled()) else None
+                        d_inv = None if d_inv_cpu is None else d_inv_cpu.to(device)
                         tok_lp = -lfm3_fast.linear_nll(
-                            dh.index_select(0, dp_pos), model.lm_head.weight, dp_tgt,
+                            lfm3_fast.gather_rows(dh, dp_pos, d_inv), model.lm_head.weight, dp_tgt,
                             trainable_rows=rows_arg, static_buckets=use_static,
                         )[:dp_m]
                     else:
+                        d_inv_cpu = lfm3_fast.build_gather_inverse(
+                            d_pos_np, int(dh.shape[0]),
+                        ) if (device.type == 'tpu' and torch.is_grad_enabled()) else None
+                        d_inv = None if d_inv_cpu is None else d_inv_cpu.to(device)
                         tok_lp = -lfm3_fast.linear_nll(
-                            dh.index_select(0, d_pos), model.lm_head.weight, d_tgt,
+                            lfm3_fast.gather_rows(dh, d_pos, d_inv), model.lm_head.weight, d_tgt,
                             trainable_rows=rows_arg, static_buckets=use_static,
                         )
-                    seq_scores = torch.zeros(len(opt_seqs), device=device, dtype=tok_lp.dtype).index_add(0, d_own, tok_lp)
+                    own_mask = (torch.arange(len(opt_seqs), device=device)[:, None] == d_own[None, :]).to(tok_lp.dtype)
+                    seq_scores = own_mask @ tok_lp
                     return option_sequence_scores(seq_scores, seq_owners, len(options)), tok_lp
 
                 ref_scores, ref_tok = (None, None)

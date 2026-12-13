@@ -217,12 +217,15 @@ def _nll(weight, h, target, allowed=None):
     return F.cross_entropy(logits, target, reduction='none')
 
 
-def token_nll(model, h, positions, targets, chunk=2048, *, trainable_rows=None, mask=None):
+def token_nll(model, h, positions, targets, chunk=2048, *, trainable_rows=None, mask=None, inv_pos=None):
     """NLL (fp32) of ``targets`` predicted from hidden rows ``positions`` (fused chunked linear NLL; ``mask``: the
     sampling-law masks of those rows, ``law_mask``)."""
     rows = getattr(model, '_lfm3_trainable_rows', None) if trainable_rows is None else trainable_rows
     if getattr(model, '_lfm3_fast', None) is not None:
-        return lfm3_fast_train.linear_nll(h.index_select(0, positions), model.lm_head.weight, targets, trainable_rows=rows, mask=mask)
+        return lfm3_fast_train.linear_nll(
+            lfm3_fast_train.gather_rows(h, positions, inv_pos), model.lm_head.weight, targets,
+            trainable_rows=rows, mask=mask,
+        )
     out = []
     weight = model.lm_head.weight
     for start in range(0, len(positions), chunk):
@@ -237,14 +240,16 @@ def token_nll(model, h, positions, targets, chunk=2048, *, trainable_rows=None, 
     return torch.cat(out)
 
 
-def token_nll_nucleus(model, h, positions, targets, top_p, *, trainable_rows=None, mask=None):
+def token_nll_nucleus(model, h, positions, targets, top_p, *, trainable_rows=None, mask=None, inv_pos=None):
     """(nll, nll under each row's own top-p nucleus, target outside the nucleus) of ``targets`` at hidden rows
     ``positions`` (`lfm3_fast.linear_nll_nucleus`; prepared models only)."""
     if getattr(model, '_lfm3_fast', None) is None:
         raise ValueError('the nucleus NLL needs a lfm3_fast.prepare()d model')
     rows = getattr(model, '_lfm3_trainable_rows', None) if trainable_rows is None else trainable_rows
-    return lfm3_fast_train.linear_nll_nucleus(h.index_select(0, positions), model.lm_head.weight, targets, top_p, trainable_rows=rows,
-                                              mask=mask)
+    return lfm3_fast_train.linear_nll_nucleus(
+        lfm3_fast_train.gather_rows(h, positions, inv_pos), model.lm_head.weight, targets, top_p,
+        trainable_rows=rows, mask=mask,
+    )
 
 
 # The tokenizer a row's tool grammar is replayed over (`common.tool_grammar.info_from_base`): the learner's --base
@@ -356,14 +361,18 @@ def student_sampled(chain):
     return bool(chain.get('sampled', chain_source(chain) in STUDENT_SOURCES))
 
 
-def targets_nll(model, h, positions, targets, sampled, top_p, mask=None):
+def targets_nll(model, h, positions, targets, sampled, top_p, mask=None, *, inv_pos=None):
     """Per-target NLL: under each row's top-p nucleus (``token_nll_nucleus``) where ``sampled`` (bool per target), the
     full softmax elsewhere. The student sampled its own replies at top-p ``top_p``, so their likelihood is the
     nucleus-renormalized one; the full-softmax NLL of such samples is not zero in expectation on the student's own
     distribution: it drains the tail into the nucleus and so raises every token that sits inside it, ``</think>`` at
     the points where reasoning may end among them (sft-v4-run1's behaviour probe: hazard 0.546 -> 1.03; one fresh-Adam
     step on the base's own samples raised it 5x under the full NLL and lowered it under the nucleus NLL)."""
-    law = {} if mask is None else {'mask': mask}
+    law = {}
+    if mask is not None:
+        law['mask'] = mask
+    if inv_pos is not None:
+        law['inv_pos'] = inv_pos
     if top_p >= 1. or sampled is None or (sampled.device.type != 'tpu' and not bool(sampled.any())):
         return token_nll(model, h, positions, targets, **law)
     nll, nucleus, _ = token_nll_nucleus(model, h, positions, targets, top_p, **law)
@@ -552,6 +561,19 @@ def packed_rows(chains, max_tokens):
     if row:
         rows.append(row)
     return rows
+
+
+def row_positions_np(row, starts=None):
+    """CPU int64 array of target hidden-row indices matching ``row_tensors(row, ..., starts)`` (zero device sync)."""
+    starts = starts or [0] * len(row)
+    lengths = [len(chain['ids']) - start for chain, start in zip(row, starts)]
+    offsets = np.cumsum([0] + lengths[:-1])
+    parts = [
+        np.concatenate([np.arange(start_i - 1, start_i + length_i - 1, dtype=np.int64)
+                        for start_i, length_i, _ in chain['segs']]) + int(o - start)
+        for chain, o, start in zip(row, offsets, starts)
+    ]
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
 
 def row_tensors(row, device, starts=None):
@@ -893,22 +915,31 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                     if teacher_hiddens[idx] is not None:
                         last_hidden_states[idx] = h[int(offsets[doc_idx]) + int(pos_in_doc)]
             use_static = lfm3_fast_train._use_static_buckets(model, device.type, None)
-            pos_t = torch.from_numpy(np.concatenate([o + r for o, r in zip(offsets, local)])).to(device)
+            pos_np = np.concatenate([o + r for o, r in zip(offsets, local)])
+            pos_t = torch.from_numpy(pos_np).to(device)
             tgt_t = torch.from_numpy(np.concatenate(targets)).to(device)
             if student_top_p < 1. and any(span_is_reasoning) and getattr(model, '_lfm3_fast', None) is not None:
                 sampled_t = torch.from_numpy(np.concatenate([
                     np.full(n, is_r, dtype=bool) for n, is_r in zip(spans, span_is_reasoning)])).to(device)
                 if use_static:
                     pos_t, tgt_t, _, sampled_t, _, orig_m = lfm3_fast_train.pad_head_batch(pos_t, tgt_t, sampled=sampled_t)
-                    nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p)[:orig_m]
+                    inv_cpu = lfm3_fast_train.build_gather_inverse(pos_np, int(h.shape[0]), padded_len=int(pos_t.shape[0]), orig_len=orig_m) if device.type == 'tpu' else None
+                    inv_t = None if inv_cpu is None else inv_cpu.to(device)
+                    nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p, inv_pos=inv_t)[:orig_m]
                 else:
-                    nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p)
+                    inv_cpu = lfm3_fast_train.build_gather_inverse(pos_np, int(h.shape[0])) if device.type == 'tpu' else None
+                    inv_t = None if inv_cpu is None else inv_cpu.to(device)
+                    nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p, inv_pos=inv_t)
             else:
                 if use_static:
                     pos_t, tgt_t, _, _, _, orig_m = lfm3_fast_train.pad_head_batch(pos_t, tgt_t)
-                    nll = token_nll(model, h, pos_t, tgt_t)[:orig_m]
+                    inv_cpu = lfm3_fast_train.build_gather_inverse(pos_np, int(h.shape[0]), padded_len=int(pos_t.shape[0]), orig_len=orig_m) if device.type == 'tpu' else None
+                    inv_t = None if inv_cpu is None else inv_cpu.to(device)
+                    nll = token_nll(model, h, pos_t, tgt_t, inv_pos=inv_t)[:orig_m]
                 else:
-                    nll = token_nll(model, h, pos_t, tgt_t)
+                    inv_cpu = lfm3_fast_train.build_gather_inverse(pos_np, int(h.shape[0])) if device.type == 'tpu' else None
+                    inv_t = None if inv_cpu is None else inv_cpu.to(device)
+                    nll = token_nll(model, h, pos_t, tgt_t, inv_pos=inv_t)
         else:                        # the stock path: one document per forward
             if plan_parts:
                 raise ValueError('imported Neuralese state in decision_backward needs the fast path (lfm3_fast_train)')
@@ -1160,28 +1191,44 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
     total_nll_acc = torch.zeros((), dtype=torch.float32, device=device)
     ambient_acc = {}
 
-    def loss_of(h, positions, targets, weights, indices, sampled):
+    def loss_of(h, positions, targets, weights, indices, sampled, pos_np=None):
         mask = law_mask([chains[index] for index in indices], model.lm_head.weight.shape[0])
+        orig_m = int(positions.shape[0])
         if ambient is None:
             if use_static:
-                positions, targets, weights, sampled, _, _ = lfm3_fast_train.pad_head_batch(
+                positions, targets, weights, sampled, _, orig_m = lfm3_fast_train.pad_head_batch(
                     positions, targets, weights, sampled,
                 )
-            return targets_nll(model, h, positions, targets, sampled, student_top_p, mask) * weights
+            inv_pos = None
+            if device.type == 'tpu' and pos_np is not None:
+                inv_cpu = lfm3_fast_train.build_gather_inverse(
+                    pos_np, int(h.shape[0]), padded_len=int(positions.shape[0]), orig_len=orig_m,
+                )
+                inv_pos = None if inv_cpu is None else inv_cpu.to(device)
+            return targets_nll(model, h, positions, targets, sampled, student_top_p, mask, inv_pos=inv_pos) * weights
         teacher = torch.cat([ambient['rows'][index] for index in indices])
         if use_static:
-            positions, targets, weights, sampled, teacher, _ = lfm3_fast_train.pad_head_batch(
+            positions, targets, weights, sampled, teacher, orig_m = lfm3_fast_train.pad_head_batch(
                 positions, targets, weights, sampled, extra_rows=teacher,
             )
-        ce, entropy = tm_ce(model.lm_head.weight, h.index_select(0, positions), teacher, ambient['head'], ambient['temperature'],
-                            trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
-                            teacher_trainable_rows=ambient.get('teacher_trainable_rows'), mask=mask)
+        inv_pos = None
+        if device.type == 'tpu' and pos_np is not None:
+            inv_cpu = lfm3_fast_train.build_gather_inverse(
+                pos_np, int(h.shape[0]), padded_len=int(positions.shape[0]), orig_len=orig_m,
+            )
+            inv_pos = None if inv_cpu is None else inv_cpu.to(device)
+        ce, entropy = tm_ce(
+            model.lm_head.weight, lfm3_fast_train.gather_rows(h, positions, inv_pos), teacher,
+            ambient['head'], ambient['temperature'],
+            trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
+            teacher_trainable_rows=ambient.get('teacher_trainable_rows'), mask=mask,
+        )
         ambient_acc['kl'] = ambient_acc.get('kl', torch.zeros((), dtype=torch.float32, device=device)) + ((ce.detach() - entropy) * weights).sum()
         ambient_acc['tm_nll'] = ambient_acc.get('tm_nll', torch.zeros((), dtype=torch.float32, device=device)) + (ce.detach() * weights).sum()
         if ambient.get('mode') == 'additive':
             # Keep 1.0x SFT supervision on every unique batch (preventing 1-epoch + max_prior_exposures=1 from
             # permanently discarding 25% of unique data) while adding weighted TM to preserve exact Eq. 4 balance.
-            sft_loss = targets_nll(model, h, positions, targets, sampled, student_top_p, mask) * weights
+            sft_loss = targets_nll(model, h, positions, targets, sampled, student_top_p, mask, inv_pos=inv_pos) * weights
             ambient_acc['sft_nll'] = ambient_acc.get('sft_nll', torch.zeros((), dtype=torch.float32, device=device)) + sft_loss.detach().sum()
             tm_weight = float(ambient.get('weight', 1.0))
             return sft_loss + (tm_weight * ce * weights)
@@ -1221,12 +1268,15 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
         if clock['leaves'] is None:
             clock['leaves'] = mark('prefix_forward', clock['start'])
         t = time.time()
+        batch_chains = [chains[index] for index, _ in items]
+        batch_starts = [start for _, start in items]
         ids, positions, targets, weights, lengths, imports = row_inputs(
-            [chains[index] for index, _ in items], device, passthrough, starts=[start for _, start in items])
+            batch_chains, device, passthrough, starts=batch_starts)
+        pos_np = row_positions_np(batch_chains, starts=batch_starts) if device.type == 'tpu' else None
         h = run(ids, lengths, imports, keep_padded=use_static)
         t = mark('forward', t)
-        sampled = sampled_mask_if_any([chains[index] for index, _ in items], device)
-        nll = loss_of(h, positions, targets, weights, [index for index, _ in items], sampled)
+        sampled = sampled_mask_if_any(batch_chains, device)
+        nll = loss_of(h, positions, targets, weights, [index for index, _ in items], sampled, pos_np=pos_np)
         (nll.sum() / denominator).backward()
         if device.type == 'tpu':
             # Drain TorchTPU's async command/buffer queue per microbatch so 100+ microbatch steps with

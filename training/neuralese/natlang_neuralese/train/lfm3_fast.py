@@ -117,6 +117,64 @@ def pad_head_batch(
     return positions, targets, weights, sampled, extra_rows, orig
 
 
+class _GatherUniqueRows(torch.autograd.Function):
+    """Gather rows from ``h`` at unique valid ``positions`` using an inverse gather in backward.
+
+    Replaces PyTorch's default ``index_select`` backward (``index_add_`` -> XLA ``scatter_custom_fusion``),
+    which triggers ``SLICE_FAILURE_SW_INJECT_ERROR`` TensorCore halts on TorchTPU ``libtpu 0.0.50``
+    (especially with zero-padded static head buckets). Both forward and backward execute as pure
+    static-shape ``index_select`` gathers with zero scatter ops.
+    """
+
+    @staticmethod
+    def forward(ctx, h: torch.Tensor, positions: torch.Tensor, inv_pos: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(inv_pos)
+        return h.index_select(0, positions)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (inv_pos,) = ctx.saved_tensors
+        padded = F.pad(grad_out, (0, 0, 0, 1))
+        return padded.index_select(0, inv_pos), None, None
+
+
+def build_gather_inverse(
+    positions_cpu,
+    total_rows: int,
+    *,
+    padded_len: int | None = None,
+    orig_len: int | None = None,
+) -> torch.Tensor | None:
+    """Build CPU inverse-gather indices ``[total_rows]`` for unique valid ``positions_cpu[:orig_len]``.
+
+    Unselected rows (and any zero-weight padded head tail past ``orig_len``) map to ``padded_len``,
+    where ``_GatherUniqueRows.backward`` appends a zero row. Returns ``None`` if valid positions
+    contain duplicates or fall out of range.
+    """
+    pos_np = np.asarray(positions_cpu.detach().cpu() if isinstance(positions_cpu, torch.Tensor) else positions_cpu, dtype=np.int64)
+    total = int(total_rows)
+    orig = int(pos_np.shape[0]) if orig_len is None else int(orig_len)
+    out_len = int(pos_np.shape[0]) if padded_len is None else int(padded_len)
+    inv = np.full(total, out_len, dtype=np.int64)
+    if orig > 0:
+        valid = pos_np[:orig]
+        if int(valid.min()) < 0 or int(valid.max()) >= total:
+            return None
+        seen = np.zeros(total, dtype=np.bool_)
+        seen[valid] = True
+        if int(seen.sum()) != orig:
+            return None
+        inv[valid] = np.arange(orig, dtype=np.int64)
+    return torch.from_numpy(inv)
+
+
+def gather_rows(h: torch.Tensor, positions: torch.Tensor, inv_pos: torch.Tensor | None = None) -> torch.Tensor:
+    """Gather ``h[positions]``, using zero-scatter inverse-gather backward when ``inv_pos`` is provided."""
+    if inv_pos is not None and torch.is_grad_enabled() and h.requires_grad:
+        return _GatherUniqueRows.apply(h, positions, inv_pos)
+    return h.index_select(0, positions)
+
+
 def blackwell_attention_config(device=None) -> dict:
     """Attention kernel configuration for the active device (TPU SDPA / Blackwell sm_120+ / CUDA / CPU)."""
     if device is not None and torch.device(device).type == 'tpu':
@@ -514,8 +572,9 @@ def _resolve_fp8(model, fp8_base):
 def _apply_trainable_embed_rows(x: torch.Tensor, ids: torch.Tensor, trainable_rows) -> torch.Tensor:
     """Differentiably splice FP32 trainable Neuralese marker/override rows into input embeddings.
 
-    Uses static-shape ``torch.where`` + ``index_select`` (zero host syncs, zero ``aten.nonzero``)
-    so CPU, CUDA, and native TorchTPU/XLA execute the exact same differentiable graph.
+    Uses static-shape ``torch.where`` + dense matmul ``matches @ rows`` (zero host syncs, zero
+    ``aten.nonzero``, zero ``index_add_``/``scatter_custom_fusion`` in backward) so CPU, CUDA, and
+    native TorchTPU/XLA execute the exact same differentiable graph.
     """
     if trainable_rows is None:
         return x
@@ -527,8 +586,7 @@ def _apply_trainable_embed_rows(x: torch.Tensor, ids: torch.Tensor, trainable_ro
         token_ids = token_ids.to(ids.device)
     matches = ids[:, None] == token_ids[None, :]
     hit = matches.any(dim=-1)
-    which = matches.to(torch.int64).argmax(dim=-1)
-    spliced = rows.index_select(0, which).to(x.dtype)
+    spliced = (matches.to(rows.dtype) @ rows).to(x.dtype)
     return torch.where(hit[:, None], spliced, x)
 
 
@@ -1312,7 +1370,7 @@ def _run_tree_mask(model, nodes, ids_of, leaf, tokens, batch_tokens, activation_
             stack.extend((child, here) for child in reversed(node['children']))
         prefix_ids = [ids_of(node['first'], node['start'], node['end']) for node, _ in prefixes]
 
-        def forward(ids, lengths=None, imports=None):
+        def forward(ids, lengths=None, imports=None, *, keep_padded: bool = False):
             lengths = [int(ids.shape[0])] if lengths is None else [int(n) for n in lengths]
             offset = sum(int(t.shape[0]) for t in prefix_ids)
             if activation_gib is not None:
@@ -1320,7 +1378,7 @@ def _run_tree_mask(model, nodes, ids_of, leaf, tokens, batch_tokens, activation_
                 set_checkpointing(model, rows, _resident_gib(model, rows, activation_gib))
             if not prefixes:
                 return hidden(model, ids, lengths, imports, adapters=adapters,
-                              trainable_rows=trainable_rows, fp8_base=fp8_base)
+                              trainable_rows=trainable_rows, fp8_base=fp8_base, keep_padded=keep_padded)
             flat = torch.cat(prefix_ids + [ids])
             parents = [p for _, p in prefixes] + leaf_parent + [-1] * (len(lengths) - len(items))
             if imports is not None:
