@@ -1649,3 +1649,40 @@ def test_tinker_score_route_emits_exact_native_decision_capture_and_declines_col
         assert 'decision-score-failed' not in err_text
     finally:
         proxy.stop()
+
+
+def test_resolve_auto_resume_advances_from_latest_json_and_respects_opt_out(tmp_path: Path) -> None:
+    """Auto-resume advances to latest.json when state_step > start_step so preemption restarts never rewind."""
+    (tmp_path / 'latest.json').write_text(json.dumps({
+        'state_path': 'tinker://run/weights/rl-state-000460',
+        'state_step': 460,
+        'step': 460,
+        'loop_step': 464,
+    }), encoding='utf-8')
+
+    # Default (auto_resume=True): advances 430 -> 460 while preserving target end step 510 (remaining=50)
+    state, start, rem, info = trl.resolve_auto_resume(
+        tmp_path, 'tinker://old/weights/rl-state-000430', 430, 80, auto_resume=True,
+    )
+    assert state == 'tinker://run/weights/rl-state-000460'
+    assert start == 460
+    assert rem == 50
+    assert info is not None and info['from_latest_json'] is True and info['target_end_step'] == 510
+
+    # Opt-out (--no-auto-resume): preserves explicit CLI start_step and resume_state
+    state_no, start_no, rem_no, info_no = trl.resolve_auto_resume(
+        tmp_path, 'tinker://old/weights/rl-state-000430', 430, 80, auto_resume=False,
+    )
+    assert state_no == 'tinker://old/weights/rl-state-000430'
+    assert start_no == 430 and rem_no == 80 and info_no is None
+
+    # Never rewinds when explicit start_step is already >= latest.json state_step
+    state_eq, start_eq, rem_eq, info_eq = trl.resolve_auto_resume(
+        tmp_path, 'tinker://new/weights/rl-state-000470', 470, 40, auto_resume=True,
+    )
+    assert state_eq == 'tinker://new/weights/rl-state-000470'
+    assert start_eq == 470 and rem_eq == 40 and info_eq is None
+
+    assert trl.parse_args(['--work', str(tmp_path)]).auto_resume is True
+    assert trl.parse_args(['--work', str(tmp_path), '--no-auto-resume']).auto_resume is False
+

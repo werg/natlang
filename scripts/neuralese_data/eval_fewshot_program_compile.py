@@ -23,6 +23,7 @@ reinventing compiler, adapter, or rollout mechanisms:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -1065,6 +1066,56 @@ def min_train_label(n: int) -> int:
     return int(n)
 
 
+@contextmanager
+def _sglang_release_for_compile(
+    sglang_url: str | None,
+    release_tags: str | list[str] | tuple[str, ...] | None = 'kv_cache,weights,cuda_graph',
+    *,
+    http_json: Callable[..., dict[str, Any]] = _http_json,
+    model_path: str | None = None,
+    timeout: float = 180.0,
+):
+    """Temporarily release a local SGLang engine's GPU/RAM occupation during ``tune.build`` on unified-memory hosts."""
+    if not sglang_url:
+        yield {'released': False, 'tags': []}
+        return
+    if isinstance(release_tags, str):
+        tags = [t.strip() for t in release_tags.split(',') if t.strip()]
+    else:
+        tags = [str(t).strip() for t in (release_tags or ()) if str(t).strip()]
+    if not tags:
+        yield {'released': False, 'tags': []}
+        return
+    base = sglang_url.rstrip('/')
+    resolved_model_path = model_path
+    if 'weights' in tags and not resolved_model_path:
+        info = http_json(f'{base}/get_model_info', timeout=min(timeout, 30.0))
+        resolved_model_path = str(info.get('model_path') or '').strip() or None
+        if not resolved_model_path:
+            raise RuntimeError(f'SGLang {base}/get_model_info did not return model_path required to reload weights')
+    http_json(f'{base}/pause_generation', {'mode': 'retract'}, timeout=timeout)
+    try:
+        http_json(f'{base}/release_memory_occupation', {'tags': tags}, timeout=timeout)
+    except Exception:
+        http_json(f'{base}/continue_generation', {}, timeout=timeout)
+        raise
+    try:
+        yield {'released': True, 'tags': tags, 'model_path': resolved_model_path}
+    finally:
+        try:
+            http_json(f'{base}/resume_memory_occupation', {'tags': tags}, timeout=timeout)
+            if 'weights' in tags and resolved_model_path:
+                upd = http_json(
+                    f'{base}/update_weights_from_disk',
+                    {'model_path': resolved_model_path, 'flush_cache': True},
+                    timeout=timeout,
+                )
+                if not upd.get('success', False):
+                    raise RuntimeError(f'SGLang weight reload after compile failed: {json.dumps(upd)[:400]}')
+        finally:
+            http_json(f'{base}/continue_generation', {}, timeout=timeout)
+
+
 def compile_program_fewshot(
     spec: ProgramSpec,
     train_episodes: list[dict[str, Any]],
@@ -1096,6 +1147,8 @@ def compile_program_fewshot(
     upload_release: Callable[[str, Path], dict[str, Any]] = upload_release_to_actor,
     run_tune_build: Callable[[Path, Path], dict[str, Any]] | None = None,
     actor_verified: bool = False,
+    sglang_url: str | None = None,
+    sglang_release_tags: str | list[str] | tuple[str, ...] | None = 'kv_cache,weights,cuda_graph',
 ) -> dict[str, Any]:
     """Few-shot compile one program's local KB overlay + soft prompt + inference-time LoRA adapter from K train traces.
 
@@ -1293,7 +1346,8 @@ def compile_program_fewshot(
         plan_path.write_text(json.dumps(plan_body, indent=1) + '\n', encoding='utf-8')
         build_out = fit_dir / 'build'
         if run_tune_build is not None:
-            build_result = run_tune_build(plan_path, build_out)
+            with _sglang_release_for_compile(sglang_url, sglang_release_tags, http_json=http_json):
+                build_result = run_tune_build(plan_path, build_out)
         elif (build_out / 'result.json').is_file():
             build_result = json.loads((build_out / 'result.json').read_text(encoding='utf-8'))
         else:
@@ -1306,7 +1360,8 @@ def compile_program_fewshot(
                 '--out',
                 str(build_out),
             ]
-            res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False)
+            with _sglang_release_for_compile(sglang_url, sglang_release_tags, http_json=http_json):
+                res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False)
             if res.returncode != 0:
                 raise RuntimeError(
                     f'tune.build failed for {spec.program_id} (rc={res.returncode}): {res.stderr[-600:]}'
@@ -1426,6 +1481,8 @@ def run_benchmark(
     max_turns: int = DEFAULT_MAX_TURNS,
     context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     top_p: float = DEFAULT_TOP_P,
+    sglang_url: str | None = None,
+    sglang_release_tags: str | list[str] | tuple[str, ...] | None = 'kv_cache,weights,cuda_graph',
     # Injectable hooks for deterministic mocked-actor testing
     actor_attester: Callable[..., dict[str, Any]] = attest_actor,
     case_runner: Callable[..., dict[str, Any]] | None = None,
@@ -1583,6 +1640,8 @@ def run_benchmark(
             upload_release=upload_release,
             run_tune_build=run_tune_build,
             actor_verified=True,
+            sglang_url=sglang_url,
+            sglang_release_tags=sglang_release_tags,
         )
 
     # Step 3: Compiled live eval (matched seeds!) on held test cases + cross-program regression set.
@@ -1765,6 +1824,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--max-turns', type=int, default=DEFAULT_MAX_TURNS)
     p.add_argument('--context-tokens', type=int, default=DEFAULT_CONTEXT_TOKENS)
     p.add_argument('--top-p', type=float, default=DEFAULT_TOP_P)
+    p.add_argument('--sglang-url', default=None,
+                   help='Optional local SGLang backend URL (e.g. http://127.0.0.1:19530) started with '
+                        '--sglang-memory-saver so GPU/RAM is released during tune.build and resumed after')
+    p.add_argument('--sglang-release-tags', default='kv_cache,weights,cuda_graph',
+                   help='Comma-separated SGLang memory_saver tags to release during tune.build')
     return p
 
 
@@ -1814,6 +1878,8 @@ def main(argv: list[str] | None = None) -> int:
         max_turns=args.max_turns,
         context_tokens=args.context_tokens,
         top_p=args.top_p,
+        sglang_url=args.sglang_url,
+        sglang_release_tags=args.sglang_release_tags,
     )
     print(json.dumps({
         'receipt': str(Path(args.out) / 'receipt.json'),

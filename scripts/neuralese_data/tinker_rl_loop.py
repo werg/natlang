@@ -2431,6 +2431,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--max-workers', type=int, default=8, help='Concurrent local Natlang episode workers')
     p.add_argument('--max-steps', type=int, default=50)
     p.add_argument('--start-step', type=int, default=0)
+    p.add_argument('--auto-resume', action=argparse.BooleanOptionalAction, default=True,
+                   help='Automatically resume from <work>/latest.json when it records a saved state ahead of '
+                        '--start-step (prevents preemption restarts from rewinding training; --no-auto-resume opts out)')
     p.add_argument('--scheduler-state', default=None,
                    help='Optional path to scheduler-state.json (defaults to <work>/scheduler-state.json on resume)')
     p.add_argument('--no-advance-scheduler', action='store_true', default=False,
@@ -2547,6 +2550,53 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def resolve_auto_resume(
+    work: Path,
+    resume_state: str | None,
+    start_step: int,
+    max_steps: int,
+    *,
+    auto_resume: bool = True,
+) -> tuple[str | None, int, int, dict[str, Any] | None]:
+    """Advance ``(resume_state, start_step, max_steps)`` from ``work/latest.json`` when a newer state exists.
+
+    Preserves the original target end step (``start_step + max_steps``) so a preempted/restarted unit resumes
+    forward from the latest persisted checkpoint instead of rewinding to its launch-time ``--start-step``.
+    """
+    init_start = int(start_step)
+    init_max = int(max_steps)
+    target_end = init_start + init_max
+    latest_path = Path(work) / 'latest.json'
+    if not auto_resume or not latest_path.is_file():
+        return resume_state, init_start, init_max, None
+    try:
+        payload = json.loads(latest_path.read_text(encoding='utf-8'))
+    except Exception:
+        return resume_state, init_start, init_max, None
+    if not isinstance(payload, dict):
+        return resume_state, init_start, init_max, None
+    saved_state = payload.get('state_path')
+    saved_step = payload.get('state_step', payload.get('step'))
+    if (
+        isinstance(saved_state, str)
+        and saved_state.strip()
+        and isinstance(saved_step, int)
+        and not isinstance(saved_step, bool)
+        and saved_step > init_start
+    ):
+        resumed_state = saved_state.strip()
+        remaining_steps = max(0, target_end - saved_step)
+        return resumed_state, saved_step, remaining_steps, {
+            'from_latest_json': True,
+            'previous_start_step': init_start,
+            'resumed_state_step': saved_step,
+            'resumed_state_path': resumed_state,
+            'target_end_step': target_end,
+            'remaining_steps': remaining_steps,
+        }
+    return resume_state, init_start, init_max, None
+
+
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     import tinker
 
@@ -2556,6 +2606,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     work.mkdir(parents=True, exist_ok=True)
     log_path = work / 'rl-train.jsonl'
     latest_path = work / 'latest.json'
+
+    args.resume_state, args.start_step, args.max_steps, auto_resume_info = resolve_auto_resume(
+        work,
+        args.resume_state,
+        int(args.start_step),
+        int(args.max_steps),
+        auto_resume=bool(getattr(args, 'auto_resume', True)),
+    )
 
     rubric_mix = parse_rubric_mix(args.rubric_mix)
     validate_memetic_native_state_args(args, rubric_mix)
@@ -2648,6 +2706,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             'active_rubric_mix': scheduler.active_mix,
             'missing_rubric_buckets': missing_buckets,
             'bucket_sizes': {k: len(v) for k, v in buckets.items()},
+            'auto_resume': auto_resume_info,
             'scheduler_resumed_from': scheduler_resumed_from,
             'concise_pass_bonus': float(args.concise_pass_bonus),
             'idiomatic_bonus': float(args.idiomatic_bonus),
