@@ -1,0 +1,212 @@
+import { admit, balance, spend, setRate } from './vigil.mjs'
+import { createServer } from 'node:http'
+import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { join, extname } from 'node:path'
+import { brain, model } from './mind.mjs'
+import { fresh, view, chat, tick, seal, rehearse } from './world.mjs'
+import { ranks } from './ranks.mjs'
+
+const root = import.meta.dirname,
+  save = join(root, '.save'),
+  file = join(save, 'river.json')
+mkdirSync(save, { recursive: true })
+const port = Number(process.env.PORT || 4173)
+const origin = 'http://127.0.0.1:' + port
+const counsel = brain()
+const troops = await ranks()
+const jobs = new Map()
+let state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fresh()
+let busy = false,
+  consulting = false,
+  epoch = 0
+function display() {
+  const result = view(state)
+  const { blue, red } = state.vigil
+  for (const a of result.local) {
+    const person = state.units.find((u) => u.id === a.id)
+    a.waiting = a.thinking && !jobs.has(person.pending.key)
+  }
+  return {
+    ...result,
+    busy,
+    model,
+    ranks: troops.label,
+    vigil: { flames: balance(blue), blue: blue.rate, red: red.rate, spent: blue.spent },
+  }
+}
+function saveState(next, bump = true) {
+  next.rev = state.rev + Number(bump)
+  writeFileSync(file + '.tmp', JSON.stringify(next), { mode: 0o600 })
+  renameSync(file + '.tmp', file)
+  state = next
+}
+function schedule(accepted) {
+  const live = new Set()
+  for (const a of state.units) {
+    if (!a.pending || state.end) continue
+    const { key, input } = a.pending
+    live.add(key)
+    if (jobs.has(key) || !accepted.includes(a.id)) continue
+    const job = {}
+    jobs.set(key, job)
+    const run = a.id === 'regent' ? counsel : troops.think
+    run(a, input).then(
+      (answer) => {
+        job.answer = answer
+      },
+      (error) => {
+        job.error = error
+      },
+    )
+  }
+  for (const key of jobs.keys()) if (!live.has(key)) jobs.delete(key)
+}
+function answers() {
+  const ready = new Map()
+  for (const [key, job] of jobs) {
+    if (job.error) {
+      jobs.delete(key)
+      throw job.error
+    }
+    if (job.answer !== undefined) ready.set(key, job.answer)
+  }
+  return ready
+}
+const assets = {
+  '/': 'index.html',
+  '/game.mjs': 'game.mjs',
+  '/style.css': 'style.css',
+  '/vale.png': 'vale.png',
+  '/mira.png': 'mira.png',
+}
+const mime = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css',
+  '.mjs': 'text/javascript',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.svg': 'image/svg+xml',
+}
+function asset(url) {
+  if (Object.hasOwn(assets, url)) return join(root, 'public', assets[url])
+  if (/^\/icons\/[a-z0-9-]+\.svg$/.test(url)) return join(root, 'node_modules/lucide-static', url)
+  const font = url.match(/^\/(cinzel|lora|inter)-(400|500|600|700)\.woff2$/)
+  if (font)
+    return join(
+      root,
+      'node_modules/@fontsource',
+      font[1],
+      'files',
+      font[1] + '-latin-' + font[2] + '-normal.woff2',
+    )
+}
+const server = createServer(async (req, res) => {
+  const send = (v, code = 200) => {
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+    res.end(JSON.stringify(v))
+  }
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  )
+  if (req.headers.host !== origin.slice(7)) return send({}, 403)
+  if (req.method === 'GET') {
+    if (req.url === '/world') return send(display())
+    const path = asset(req.url)
+    if (!path || !existsSync(path)) return send({}, 404)
+    res.setHeader('Content-Type', mime[extname(path)])
+    return res.end(readFileSync(path))
+  }
+  if (
+    req.method !== 'POST' ||
+    req.url !== '/play' ||
+    req.headers.origin !== origin ||
+    req.headers['content-type'] !== 'application/json'
+  )
+    return send({}, 403)
+  let locked = false
+  try {
+    let raw = ''
+    for await (const part of req) raw += part
+    const { rev, action, message, setting } = JSON.parse(raw)
+    if (action === 'rehearse') {
+      const [id, scenario] = setting.split(':')
+      return send(await rehearse(state, id, scenario))
+    }
+    if (busy || rev !== state.rev)
+      return send({ world: display(), error: 'The campaign changed. Refresh the atlas.' }, 409)
+    let next = structuredClone(state)
+    if (next.end && action !== 'new') throw Error('The crossing has been decided.')
+    if (action === 'chat') {
+      if (consulting) return send({ error: 'Mira is still writing.' }, 409)
+      if (!spend(next.vigil.blue, 2))
+        throw Error('Mira needs two flames. Let the Vigil replenish, then send again.')
+      saveState({ ...state, vigil: next.vigil }, false)
+      consulting = true
+      const generation = epoch
+      try {
+        await chat(next, message, counsel)
+        if (epoch !== generation || state.end) throw Error('This campaign ended.')
+        // A conversation never replaces newer simulation state. Recheck presence on seal.
+        saveState({ ...state, chat: next.chat, draft: next.draft })
+        return send(display())
+      } finally {
+        consulting = false
+      }
+    }
+    busy = true
+    locked = true
+    switch (action) {
+      case 'rate': {
+        const [side, n] = setting.split(':')
+        if (!['blue', 'red'].includes(side)) throw Error('Select one of the keeps.')
+        setRate(next.vigil[side], Number(n))
+        break
+      }
+      case 'seal':
+        seal(next)
+        break
+      case 'discard':
+        next.draft = null
+        break
+      case 'tick': {
+        await tick(next, answers())
+        if (next.rev !== state.rev) {
+          next.chat = state.chat
+          next.draft = state.draft
+        }
+        break
+      }
+      case 'new':
+        next = fresh()
+        epoch++
+        jobs.clear()
+        break
+      default:
+        throw Error('Unknown action')
+    }
+    const accepted = next.end ? [] : admit(next, jobs)
+    saveState(next)
+    schedule(accepted)
+    send({ ...display(), busy: false })
+  } catch (e) {
+    console.error(e.message)
+    send(
+      {
+        world: display(),
+        error: e.message.includes('Astra')
+          ? 'Astra is unavailable. Check your Codex connection.'
+          : e.message.slice(0, 240),
+      },
+      422,
+    )
+  } finally {
+    if (locked) busy = false
+  }
+})
+server.listen(port, '127.0.0.1', () => console.log('Greyvale · ' + origin))
+for (const event of ['SIGINT', 'SIGTERM'])
+  process.once(event, async () => {
+    server.close()
+    await troops.close()
+  })

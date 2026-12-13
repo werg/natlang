@@ -3,6 +3,16 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-13 — Greyvale individual programs
+
+Astra receives dated local evidence in separate council and marshal calls. Each other person
+runs private TypeScript and chooses when to request a typed NatLang judgment. The LFM3 fine-tune
+receives only legal actions or the actor's explicit alternatives. A trial with three independent
+scoring rounds per actor stalled play for over two minutes on CPU. A single structured readout
+now carries speech, action and lessons when needed. Field trials found confusion about routes
+and voice fields, so the actor sees exact next hops and uniform testimony records. This is
+application behavior only. See [the design](../applications/greyvale/DECOMPOSITION.md).
+
 ### 2026-12-13 — Readout context-derived `max_tokens`, `/v1/models` context advertisement, multi-turn `target_items` think stripping, and thread-safe `split_special_tokens` tokenization
 
 Benchmarking Wave-19 SFT on the newly built Frontier-Authored Repeat-Execution suites (`catalog_clean`, `incident_triage`) and SemBench Movies (`Q7`) exposed four runtime/serving bugs that directly truncated or failed model replies, fixed on first principles:

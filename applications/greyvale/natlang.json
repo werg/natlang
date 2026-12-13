@@ -1,0 +1,15 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "greyvale",
+  "version": "0.1.0",
+  "description": "The river compact, a live campaign.",
+  "include": ["answer.nl", "watch.nl", "choose.nl", "question.nl", "package.json", "README.md"],
+  "targets": {
+    "main": {
+      "entry": "answer.nl",
+      "arguments": [
+        { "name": "message", "type": "string", "default": "Introduce yourself briefly. No company present." }
+      ]
+    }
+  }
+}

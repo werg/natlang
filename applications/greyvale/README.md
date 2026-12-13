@@ -1,0 +1,73 @@
+# Greyvale · The River Compact
+
+A single-player, live NatLang campaign in a fictional alpine valley in 1372. You command Greykeep.
+Mira Vale is your lieutenant. Your rival Marshal Vey has to make his people listen, too.
+
+![Greyvale at dawn](preview.jpg)
+
+## First evening
+
+Open the game at [Greykeep](http://127.0.0.1:4173). The clock starts paused. Try this in Council.
+
+> Recruit Elin under Captain Alden. Write her own loop. Carry reports from the bridge, share spare
+> bread with hungry friends and ask for a second opinion only when she hears a doubtful rumor.
+> Wear a moon when hungry and a star otherwise.
+
+Read the draft. Rehearse it with two hungry friends, then a rumor. A rehearsal executes real charter
+code and stops at the next action or question. Seal to pay for training. You can also revise or
+copy a person who is present. A copy inherits program text and lessons and starts with its own
+food, thoughts and relationships. Click Garrison to read a person's files and reporting line.
+
+Run the clock or step a beat. You can keep chatting. Four beats make a watch, four watches make a
+day. Each person can take one physical action per watch. The cost of thought is real time. If
+someone leaves before you seal an order, send a messenger. Click a map label to inspect the last
+report and roads. Outside Greykeep the badges show sightings. Witnesses may be mistaken or lie.
+
+A successful claim rings the bell. Six bells win, or lead after sixteen watches. A tie means a truce.
+Only claimants contribute. Each contributes three times skill plus resolve less fatigue, plus three
+if fed, with a minimum of one. Losing costs resolve. Exhausted losers lose skill and withdraw.
+A ration feeds one person for a watch. Drill, rest, load, recruitment and travel all consume an
+action. The resource bar opens the accounts.
+
+**Vigil** is the attention of each army. Its six flames replenish at 3, 6 or 12 per real minute
+including while paused. Choose rates separately by clicking the flame. One private NatLang decision
+costs one flame. Mira and Vey each cost their own side two per consultation. Each new decision
+is charged at dispatch. Older questions wait first. Scripts can keep working for free.
+This bounds the rate of admitted decisions, not generated tokens or provider charges. Real model
+requests can incur costs. Pause to stop new beats. In-flight calls finish in the background.
+
+## Start in this checkout
+
+Use the repository's built Node workspace with Node 24, a signed-in Codex CLI with access to
+gpt-6.3-astra and a configured NatLang model profile for a compatible fine-tune.
+From this directory on a development machine run the following.
+
+```sh
+npm ci
+natlang check --json
+npm test
+npm start
+```
+
+The default rank-and-file profile is the local LFM3 fine-tune named `lfm-latest-gguf`.
+Set `GREYVALE_PROFILE` to an existing named Inkling2 Mini or LFM3 fine-tune to change it.
+There is no model download, embedded credential, escalation or scripted play mode.
+See [native model setup](../../docs/NATIVE_MODELS.md). A game-specific profile can live under
+`.save/config/config.json`. With that private GGUF configuration only, run `node prepare.mjs`
+to disable the long thinking prelude for fast field actions and bind an explicitly selected
+llama-server. Supplying GREYVALE_PROFILE uses the ordinary NatLang configuration instead.
+
+On shared training or serving hosts use [the repository memory ledger](../../AGENTS.md) for all
+commands including the server. Keep the server running for the duration of play. It listens on
+loopback only. The optional PORT setting changes the port. Use one browser tab to drive the clock.
+The game persists one local campaign in `.save/river.json`. Refreshing pauses the clock.
+Changing campaigns replaces this save. Pending decisions can be dispatched again after a restart.
+
+Astra receives Council messages, the command-room projection and the enemy marshal's own isolated
+observations through separate ephemeral Codex sessions. Keep private information out of game messages.
+The game assumes a trusted local player. The save contains both armies. Only the server reads it.
+The browser receives your commander's projection.
+
+See [the program design](DECOMPOSITION.md) and [the actor interface](charter.mjs).
+The painted map and portrait are generated for Greyvale. Fonts and icons are served locally from
+the locked Fontsource and Lucide packages.
