@@ -39,7 +39,13 @@ def test_tpu_execution_profiles_and_layouts():
     lay_v5 = colab_layout(TPU_V5E_HARDWARE)
     assert lay_v5['is_tpu'] is True
     assert lay_v5['sft_beats_dgx'] is True
-    assert lay_v5['learner_alone']['pack_tokens'] == 4096
+    assert lay_v5['learner_alone']['pack_tokens'] == 2048
+    assert lay_v5['learner_alone']['activation_gib'] == 4
+
+    from natlang_neuralese.train.lfm3_learner import is_device_oom
+    assert is_device_oom(RuntimeError('RESOURCE_EXHAUSTED: RuntimeProgramAllocationFailure'))
+    assert is_device_oom(RuntimeError('failed to prepare compiled mode arguments: a required argument is in a failed state'))
+    assert not is_device_oom(RuntimeError('unrelated runtime error'))
 
     prof = resolve_profile('tpu')
     assert prof.name == 'colab_tpu'

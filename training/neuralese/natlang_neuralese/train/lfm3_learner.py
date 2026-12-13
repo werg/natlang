@@ -903,12 +903,30 @@ class OOMRetryPlan:
                    min_pack_tokens=int(data.get('min_pack_tokens', 1)), retries=int(data.get('retries', 0)))
 
 
+_TPU_OOM_MARKERS = (
+    'resource_exhausted',
+    'runtimeprogramallocationfailure',
+    'out of memory',
+    'a required argument is in a failed state',
+)
+
+
+def is_device_oom(error: BaseException) -> bool:
+    """Return True for CUDA/CPU ``torch.OutOfMemoryError`` or TorchTPU/XLA HBM allocation exhaustion."""
+    if isinstance(error, torch.OutOfMemoryError):
+        return True
+    if isinstance(error, RuntimeError):
+        msg = str(error).lower()
+        return any(m in msg for m in _TPU_OOM_MARKERS)
+    return False
+
+
 def run_step_with_oom_retry(step_fn, learner: Lfm3Learner, plan: OOMRetryPlan, *, max_retries: int = 8,
                             on_retry=None):
     """Execute one optimizer step body ``step_fn(pack_tokens, activation_gib)`` with deterministic OOM recovery:
     1. Snapshot RNG state.
     2. On OOM: leave the ``except`` block first (its traceback holds the failed graph's frames and tensors), then clear
-       the trainable gradients, collect, empty the CUDA cache and restore the RNG; first lower ``activation_gib``
+       the trainable gradients, collect, empty the device cache and restore the RNG; first lower ``activation_gib``
        (halve, then 0 = full checkpointing), then halve ``pack_tokens`` down to ``min_pack_tokens`` (single chain), and
        retry the exact same batch. ``on_retry(plan, attempt, error_text)`` is called before each retry.
     3. Hard abort with structured diagnostics if a single chain OOMs at full checkpointing.
@@ -919,7 +937,9 @@ def run_step_with_oom_retry(step_fn, learner: Lfm3Learner, plan: OOMRetryPlan, *
         error_text = None
         try:
             return step_fn(plan.pack_tokens, plan.activation_gib)
-        except torch.OutOfMemoryError as error:
+        except Exception as error:
+            if not is_device_oom(error):
+                raise
             error_text = str(error)[:400]
         # outside the except clause: the exception, its traceback and the frames holding the graph are released here
         attempt += 1
