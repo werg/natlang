@@ -284,9 +284,17 @@ def cmd_start_rl_learner(args: argparse.Namespace) -> None:
     q = shlex.quote
     inner = f'. {q(cfg["env"])} && exec {shlex.join(full_cmd)}'
     # Stop any previous learner on the same run dir before starting fresh/resuming.
+    # TorchTPU processes in C++ kernels can ignore SIGTERM; wait briefly and SIGKILL so the new
+    # process never collides on libtpu lock or hits the stale process's /health endpoint.
     pop_rl_actor.ssh_host(
         host,
-        f'if [ -f {q(remote_run + "/learner.pid")} ]; then kill "$(cat {q(remote_run + "/learner.pid")})" 2>/dev/null || true; sleep 2; fi; '
+        f'if [ -f {q(remote_run + "/learner.pid")} ]; then '
+        f'OLD_PID="$(cat {q(remote_run + "/learner.pid")})"; '
+        f'if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then '
+        f'kill "$OLD_PID" 2>/dev/null || true; '
+        f'for _ in 1 2 3 4 5; do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done; '
+        f'kill -0 "$OLD_PID" 2>/dev/null && kill -9 "$OLD_PID" 2>/dev/null || true; '
+        f'sleep 1; fi; fi; '
         f'setsid nohup bash -c {q(inner)} >> {q(remote_run + "/learner.log")} 2>&1 < /dev/null & echo $! > {q(remote_run + "/learner.pid")}',
         timeout=60,
     )
