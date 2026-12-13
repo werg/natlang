@@ -96,6 +96,13 @@ TPU_REQUIREMENTS = (
     'pytest',
 )
 
+# Grammar masking (`tool_grammar.py`) needs xgrammar + apache-tvm-ffi; install --no-deps on TPU VMs
+# so xgrammar's Linux x86_64 `triton` metadata never pulls CUDA wheels over preinstalled TorchTPU.
+TPU_NO_DEPS_REQUIREMENTS = (
+    'xgrammar',
+    'apache-tvm-ffi',
+)
+
 
 TPU_ENV_PREFIXES = ('TPU_', 'PJRT_', 'XRT_', 'COLAB_IMAGE_TYPE', 'LIBTPU_')
 
@@ -415,6 +422,7 @@ def bootstrap(
     if effective_mode == 'tpu':
         # Keep Colab's preinstalled native TorchTPU wheel untouched via --system-site-packages.
         _run([pip, 'install', '-q', *TPU_REQUIREMENTS], dry_run=dry_run)
+        _run([pip, 'install', '-q', '--no-deps', *TPU_NO_DEPS_REQUIREMENTS], dry_run=dry_run)
         env_file = Path(plan['env_file'])
         if not dry_run:
             env_file.write_text(env_script(repo_dir, venv_dir, None, root_path, mode='tpu'))
