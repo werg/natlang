@@ -74,7 +74,7 @@ BF16_DENSE_TFLOPS_BY_NAME = (('V6E', 918.0), ('TPU v6e', 918.0), ('H200', 989.0)
 SFT_MIN_SPEEDUP = 2.0
 SFT_MIN_ACTIVATION_GIB = 16
 TPU_SFT_MIN_SPEEDUP = 1.5
-TPU_SFT_MIN_ACTIVATION_GIB = 4
+TPU_SFT_MIN_ACTIVATION_GIB = 0
 FP8_MIN_COMPUTE_CAPABILITY = (8, 9)    # SGLang FP8 weight GEMMs: Ada / Hopper / Blackwell, not Ampere (sm_80)
 # compute capability by GPU name when a session's ready file predates its probe (bootstrap probes compute_cap now)
 COMPUTE_CAPABILITY_BY_NAME = (('A100', '8.0'), ('A10', '8.6'), ('L4', '8.9'), ('L40', '8.9'), ('H100', '9.0'),
@@ -140,9 +140,11 @@ def colab_layout(hardware: dict) -> dict:
         host = float(hardware.get('host_ram_total_gib') or 0.) or 48.0
         usable = max(8.0, total - 2.0)
         # TPU HBM holds frozen BF16 base (~3.4 GiB) + FP32 LoRA+AdamW (~0.5-1.0 GiB) + XLA workspace (~4 GiB) + activations.
-        # Measured on live Colab V5E1 (16 GiB HBM, rank=64): pack=4096/act=8 GiB missed by ~86 MiB; pack=2048/act=4 GiB fits cleanly.
-        act_gib = max(4, int(usable - 10.0)) if total < 28.0 else max(8, int(usable - 8.0))
-        pack_tokens = 8192 if total >= 28.0 else 2048
+        # Measured on live Colab V5E1 (16 GiB HBM, rank=64): full layer checkpointing (activation_gib=0) fits every bucket
+        # up to 16,384 tokens with zero OOM, keeps XLA checkpoint masks uniform across all buckets, and runs 5-10k tok/s
+        # (2048: 0.20s, 8192: 1.26s, 16384: 3.07s). On V6E1 (32 GiB HBM), 20+ GiB activations fit cleanly at pack=8192.
+        act_gib = 0 if total < 28.0 else max(8, int(usable - 8.0))
+        pack_tokens = 8192
         tflops = bf16_dense_tflops(hardware) or (918.0 if total >= 28.0 else 197.0)
         speedup = round(tflops / GB10_BF16_TFLOPS, 2)
         sft = bool(speedup >= TPU_SFT_MIN_SPEEDUP and act_gib >= TPU_SFT_MIN_ACTIVATION_GIB)

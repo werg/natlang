@@ -39,12 +39,26 @@ def test_tpu_execution_profiles_and_layouts():
     lay_v5 = colab_layout(TPU_V5E_HARDWARE)
     assert lay_v5['is_tpu'] is True
     assert lay_v5['sft_beats_dgx'] is True
-    assert lay_v5['learner_alone']['pack_tokens'] == 2048
-    assert lay_v5['learner_alone']['activation_gib'] == 4
+    assert lay_v5['learner_alone']['pack_tokens'] == 8192
+    assert lay_v5['learner_alone']['activation_gib'] == 0
 
     from natlang_neuralese.train.lfm3_learner import is_device_oom
     assert is_device_oom(RuntimeError('RESOURCE_EXHAUSTED: RuntimeProgramAllocationFailure'))
     assert is_device_oom(RuntimeError('failed to prepare compiled mode arguments: a required argument is in a failed state'))
+
+    import torch
+    from natlang_neuralese.train import lfm3_fast
+    pos = torch.tensor([1, 2, 3], dtype=torch.long)
+    tgt = torch.tensor([4, 5, 6], dtype=torch.long)
+    w = torch.tensor([1.0, 0.5, 2.0], dtype=torch.float32)
+    samp = torch.tensor([True, False, True], dtype=torch.bool)
+    extra = torch.ones((3, 4), dtype=torch.float32)
+    p_pos, p_tgt, p_w, p_samp, p_extra, orig = lfm3_fast.pad_head_batch(pos, tgt, w, samp, extra_rows=extra)
+    assert orig == 3
+    assert p_pos.shape == (64,) and p_tgt.shape == (64,)
+    assert p_w[:3].tolist() == [1.0, 0.5, 2.0] and float(p_w[3:].abs().sum()) == 0.0
+    assert p_samp[:3].tolist() == [True, False, True] and not bool(p_samp[3:].any())
+    assert p_extra.shape == (64, 4) and float(p_extra[3:].abs().sum()) == 0.0
     assert not is_device_oom(RuntimeError('unrelated runtime error'))
 
     prof = resolve_profile('tpu')

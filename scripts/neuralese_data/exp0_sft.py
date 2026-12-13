@@ -881,14 +881,23 @@ def decision_backward(model, forward, chains, denominator, pack_tokens, activati
                 for idx, (doc_idx, pos_in_doc) in enumerate(decision_doc_pos):
                     if teacher_hiddens[idx] is not None:
                         last_hidden_states[idx] = h[int(offsets[doc_idx]) + int(pos_in_doc)]
+            use_static = lfm3_fast_train._use_static_buckets(model, device.type, None)
             pos_t = torch.from_numpy(np.concatenate([o + r for o, r in zip(offsets, local)])).to(device)
             tgt_t = torch.from_numpy(np.concatenate(targets)).to(device)
             if student_top_p < 1. and any(span_is_reasoning) and getattr(model, '_lfm3_fast', None) is not None:
                 sampled_t = torch.from_numpy(np.concatenate([
                     np.full(n, is_r, dtype=bool) for n, is_r in zip(spans, span_is_reasoning)])).to(device)
-                nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p)
+                if use_static:
+                    pos_t, tgt_t, _, sampled_t, _, orig_m = lfm3_fast_train.pad_head_batch(pos_t, tgt_t, sampled=sampled_t)
+                    nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p)[:orig_m]
+                else:
+                    nll = targets_nll(model, h, pos_t, tgt_t, sampled_t, student_top_p)
             else:
-                nll = token_nll(model, h, pos_t, tgt_t)
+                if use_static:
+                    pos_t, tgt_t, _, _, _, orig_m = lfm3_fast_train.pad_head_batch(pos_t, tgt_t)
+                    nll = token_nll(model, h, pos_t, tgt_t)[:orig_m]
+                else:
+                    nll = token_nll(model, h, pos_t, tgt_t)
         else:                        # the stock path: one document per forward
             if plan_parts:
                 raise ValueError('imported Neuralese state in decision_backward needs the fast path (lfm3_fast_train)')
@@ -1135,24 +1144,34 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
     ``denominator`` instead, and ``ambient['kl']`` collects sum(weight * KL) (telemetry).
     Returns (sum of the weighted loss, tokens computed)."""
     mark = mark or (lambda name, since: time.time())
-    total_nll = 0.
     device = model.lm_head.weight.device
+    use_static = lfm3_fast_train._use_static_buckets(model, device.type, None)
+    total_nll_acc = torch.zeros((), dtype=torch.float32, device=device)
+    ambient_acc = {}
 
     def loss_of(h, positions, targets, weights, indices, sampled):
         mask = law_mask([chains[index] for index in indices], model.lm_head.weight.shape[0])
         if ambient is None:
+            if use_static:
+                positions, targets, weights, sampled, _, _ = lfm3_fast_train.pad_head_batch(
+                    positions, targets, weights, sampled,
+                )
             return targets_nll(model, h, positions, targets, sampled, student_top_p, mask) * weights
         teacher = torch.cat([ambient['rows'][index] for index in indices])
+        if use_static:
+            positions, targets, weights, sampled, teacher, _ = lfm3_fast_train.pad_head_batch(
+                positions, targets, weights, sampled, extra_rows=teacher,
+            )
         ce, entropy = tm_ce(model.lm_head.weight, h[positions], teacher, ambient['head'], ambient['temperature'],
                             trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
                             teacher_trainable_rows=ambient.get('teacher_trainable_rows'), mask=mask)
-        ambient['kl'] = ambient.get('kl', 0.) + ((ce.detach() - entropy) * weights).sum().item()
-        ambient['tm_nll'] = ambient.get('tm_nll', 0.) + (ce.detach() * weights).sum().item()
+        ambient_acc['kl'] = ambient_acc.get('kl', torch.zeros((), dtype=torch.float32, device=device)) + ((ce.detach() - entropy) * weights).sum()
+        ambient_acc['tm_nll'] = ambient_acc.get('tm_nll', torch.zeros((), dtype=torch.float32, device=device)) + (ce.detach() * weights).sum()
         if ambient.get('mode') == 'additive':
             # Keep 1.0x SFT supervision on every unique batch (preventing 1-epoch + max_prior_exposures=1 from
             # permanently discarding 25% of unique data) while adding weighted TM to preserve exact Eq. 4 balance.
             sft_loss = targets_nll(model, h, positions, targets, sampled, student_top_p, mask) * weights
-            ambient['sft_nll'] = ambient.get('sft_nll', 0.) + sft_loss.detach().sum().item()
+            ambient_acc['sft_nll'] = ambient_acc.get('sft_nll', torch.zeros((), dtype=torch.float32, device=device)) + sft_loss.detach().sum()
             tm_weight = float(ambient.get('weight', 1.0))
             return sft_loss + (tm_weight * ce * weights)
         return ce * weights
@@ -1167,9 +1186,12 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
             nll = loss_of(h, positions, targets, weights, [index], sampled_mask([chain], device))
             (nll.sum() / denominator).backward()
             mark('loss_backward', t)
-            total_nll += nll.sum().item()
+            total_nll_acc = total_nll_acc + nll.detach().sum()
             del h, nll
-        return total_nll, sum(len(chain['ids']) for chain in chains)
+        if ambient is not None:
+            for k, v in ambient_acc.items():
+                ambient[k] = ambient.get(k, 0.) + float(v.item())
+        return float(total_nll_acc.item()), sum(len(chain['ids']) for chain in chains)
     nodes = step_tree(chains, share_prefix_tokens)
     cuda_ids = {}
 
@@ -1184,26 +1206,29 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
     clock = {'leaves': None, 'end': None}
 
     def leaf(items, run):
-        nonlocal total_nll
+        nonlocal total_nll_acc
         if clock['leaves'] is None:
             clock['leaves'] = mark('prefix_forward', clock['start'])
         t = time.time()
         ids, positions, targets, weights, lengths, imports = row_inputs(
             [chains[index] for index, _ in items], device, passthrough, starts=[start for _, start in items])
-        h = run(ids, lengths, imports)
+        h = run(ids, lengths, imports, keep_padded=use_static)
         t = mark('forward', t)
         sampled = sampled_mask([chains[index] for index, _ in items], device)
         nll = loss_of(h, positions, targets, weights, [index for index, _ in items], sampled)
         (nll.sum() / denominator).backward()
         clock['end'] = mark('loss_backward', t)
-        total_nll += nll.sum().item()
+        total_nll_acc = total_nll_acc + nll.detach().sum()
     clock['start'] = time.time()
     lfm3_fast_train.run_prefix_tree(model, nodes, ids_of, leaf, tokens, pack_tokens or 1, activation_gb,
                                     mode=mode if share_prefix_tokens > 0 else 'levels', batch_tokens=tree_batch_tokens,
                                     retained_gb=retained_gb)
     if clock['end'] is not None:
         mark('prefix_backward', clock['end'])
-    return total_nll, lfm3_fast_train.tree_tokens(nodes, [tokens(i, 0) for i in range(len(chains))])
+    if ambient is not None:
+        for k, v in ambient_acc.items():
+            ambient[k] = ambient.get(k, 0.) + float(v.item())
+    return float(total_nll_acc.item()), lfm3_fast_train.tree_tokens(nodes, [tokens(i, 0) for i in range(len(chains))])
 
 
 def ambient_teacher_rows_lora(learner: Lfm3Learner, chains, ref_bundles, ref_rows, pack_tokens, activation_gb,
@@ -1225,10 +1250,12 @@ def ambient_teacher_rows_lora(learner: Lfm3Learner, chains, ref_bundles, ref_row
     def tokens(index, start):
         return len(chains[index]['ids']) - start + source_tokens(chains[index])
 
+    use_static = lfm3_fast_train._use_static_buckets(model, device.type, None)
+
     def leaf(items, run):
         ids, positions, _targets, _, lengths, imports = row_inputs(
             [chains[index] for index, _ in items], device, passthrough, starts=[start for _, start in items])
-        h = run(ids, lengths, imports)[positions].detach()
+        h = run(ids, lengths, imports, keep_padded=use_static)[positions].detach()
         counts = [chain_loss_tokens(chains[index]) for index, _ in items]
         for (index, _), part in zip(items, h.split(counts)):
             rows[index] = part

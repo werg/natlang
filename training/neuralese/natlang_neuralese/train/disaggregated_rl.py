@@ -595,13 +595,21 @@ def execute_disaggregated_rl_step(
                     h_ref = lfm3_fast.hidden(
                         model, ids_t, lengths, imports_d,
                         adapters=ref_bundles, trainable_rows=ref_rows if ref_rows is not None else False,
-                        fp8_base=learner.fp8_base, static_buckets=use_static,
+                        fp8_base=learner.fp8_base, static_buckets=use_static, keep_padded=use_static,
                     )
-                    logp_ref = -lfm3_fast.linear_nll(
-                        h_ref[pos_t], model.lm_head.weight, tgt_t,
-                        trainable_rows=ref_rows if ref_rows is not None else False,
-                        static_buckets=use_static,
-                    )
+                    if use_static:
+                        p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
+                        logp_ref = -lfm3_fast.linear_nll(
+                            h_ref[p_pos], model.lm_head.weight, p_tgt,
+                            trainable_rows=ref_rows if ref_rows is not None else False,
+                            static_buckets=use_static,
+                        )[:orig_m]
+                    else:
+                        logp_ref = -lfm3_fast.linear_nll(
+                            h_ref[pos_t], model.lm_head.weight, tgt_t,
+                            trainable_rows=ref_rows if ref_rows is not None else False,
+                            static_buckets=use_static,
+                        )
                     counts = [m[1] for m in meta]
                     for (idx, _cnt, _alp, _w), part in zip(meta, logp_ref.split(counts)):
                         refs[idx] = part.detach()
@@ -620,19 +628,28 @@ def execute_disaggregated_rl_step(
             h = lfm3_fast.hidden(
                 model, ids_t, lengths, imports_d,
                 adapters=learner.bundles, trainable_rows=learner.trainable_rows,
-                fp8_base=learner.fp8_base, static_buckets=use_static,
+                fp8_base=learner.fp8_base, static_buckets=use_static, keep_padded=use_static,
             )
+            if use_static:
+                p_pos, p_tgt, _, _, _, orig_m = lfm3_fast.pad_head_batch(pos_t, tgt_t)
+                h_head = h[p_pos]
+                tgt_head = p_tgt
+            else:
+                orig_m = int(pos_t.shape[0])
+                h_head = h[pos_t]
+                tgt_head = tgt_t
             if top_p < 1.0:
                 nll, nucleus_nll, outside = lfm3_fast.linear_nll_nucleus(
-                    h[pos_t], model.lm_head.weight, tgt_t, top_p,
+                    h_head, model.lm_head.weight, tgt_head, top_p,
                     trainable_rows=learner.trainable_rows, static_buckets=use_static,
                 )
-                logp_rows, policy_rows = -nll, -nucleus_nll
+                logp_rows, policy_rows = -nll[:orig_m], -nucleus_nll[:orig_m]
+                outside = outside[:orig_m]
             else:
                 logp_rows = policy_rows = -lfm3_fast.linear_nll(
-                    h[pos_t], model.lm_head.weight, tgt_t,
+                    h_head, model.lm_head.weight, tgt_head,
                     trainable_rows=learner.trainable_rows, static_buckets=use_static,
-                )
+                )[:orig_m]
                 outside = None
 
             counts = [m[1] for m in meta]
@@ -735,12 +752,19 @@ def execute_disaggregated_rl_step(
                     dh = lfm3_fast.hidden(
                         model, d_ids, d_lengths,
                         adapters=adapters_arg, trainable_rows=rows_arg,
-                        fp8_base=learner.fp8_base, static_buckets=use_static,
+                        fp8_base=learner.fp8_base, static_buckets=use_static, keep_padded=use_static,
                     )
-                    tok_lp = -lfm3_fast.linear_nll(
-                        dh[d_pos], model.lm_head.weight, d_tgt,
-                        trainable_rows=rows_arg, static_buckets=use_static,
-                    )
+                    if use_static:
+                        dp_pos, dp_tgt, _, _, _, dp_m = lfm3_fast.pad_head_batch(d_pos, d_tgt)
+                        tok_lp = -lfm3_fast.linear_nll(
+                            dh[dp_pos], model.lm_head.weight, dp_tgt,
+                            trainable_rows=rows_arg, static_buckets=use_static,
+                        )[:dp_m]
+                    else:
+                        tok_lp = -lfm3_fast.linear_nll(
+                            dh[d_pos], model.lm_head.weight, d_tgt,
+                            trainable_rows=rows_arg, static_buckets=use_static,
+                        )
                     seq_scores = torch.zeros(len(opt_seqs), device=device, dtype=tok_lp.dtype).index_add(0, d_own, tok_lp)
                     return option_sequence_scores(seq_scores, seq_owners, len(options)), tok_lp
 

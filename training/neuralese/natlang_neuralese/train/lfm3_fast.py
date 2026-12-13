@@ -89,6 +89,34 @@ def head_bucket_rows(rows: int, chunk: int, buckets: tuple[int, ...] = HEAD_BUCK
     return ((n + c - 1) // c) * c
 
 
+def pad_head_batch(
+    positions: torch.Tensor,
+    targets: torch.Tensor,
+    weights: torch.Tensor | None = None,
+    sampled: torch.Tensor | None = None,
+    *,
+    chunk: int = LOGIT_CHUNK,
+    extra_rows: torch.Tensor | None = None,
+):
+    """Pad head-gather tensors along dim 0 to ``head_bucket_rows`` with zero weight so TPU/XLA never recompiles per M."""
+    orig = int(positions.shape[0])
+    if orig == 0:
+        return positions, targets, weights, sampled, extra_rows, 0
+    padded = head_bucket_rows(orig, chunk)
+    pad = padded - orig
+    if pad <= 0:
+        return positions, targets, weights, sampled, extra_rows, orig
+    positions = F.pad(positions, (0, pad), value=0)
+    targets = F.pad(targets, (0, pad), value=0)
+    if weights is not None:
+        weights = F.pad(weights, (0, pad), value=0.0)
+    if sampled is not None:
+        sampled = F.pad(sampled, (0, pad), value=False)
+    if extra_rows is not None:
+        extra_rows = F.pad(extra_rows, (0, 0, 0, pad), value=0.0)
+    return positions, targets, weights, sampled, extra_rows, orig
+
+
 def blackwell_attention_config(device=None) -> dict:
     """Attention kernel configuration for the active device (TPU SDPA / Blackwell sm_120+ / CUDA / CPU)."""
     if device is not None and torch.device(device).type == 'tpu':
@@ -923,7 +951,7 @@ def _documents_static(device, lengths):
 
 def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
            adapters=None, trainable_rows=None, fp8_base=None, inputs_embeds=None,
-           static_buckets: bool | None = None):
+           static_buckets: bool | None = None, keep_padded: bool = False):
     """Final hidden states (T, D) of ``ids`` (1-D) or ``inputs_embeds`` (T, D), with optional packing, imports, pasts,
     flattened tree parents, adapter bundles (``adapters``), trainable Neuralese rows (``trainable_rows``), Blackwell
     FP8 frozen base, and static bucket padding (``static_buckets``; automatic on TPU for zero XLA recompilations)."""
@@ -1015,7 +1043,7 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
             x = function(*args, **kwargs)
     norm = model.model.embedding_norm
     out = _rms(x, norm.weight, norm.variance_epsilon)
-    return out[:orig_total] if pad_len > 0 else out
+    return out[:orig_total] if (pad_len > 0 and not keep_padded) else out
 
 
 # --- shared prefixes -------------------------------------------------------------------------------------------------
@@ -1164,7 +1192,9 @@ def set_checkpointing(model, tokens, activation_gib, *, parameterization: str | 
     """Recompute (gradient-checkpoint) only as many layers as keep saved activations of ``tokens`` under ``activation_gib``."""
     layers = model.model.layers
     per_layer = activation_bytes_per_token_layer(model, parameterization=parameterization)
-    count = recomputed_layers(len(layers), tokens, activation_gib, bytes_per_token_layer=per_layer)
+    dev_type = model.model.embed_tokens.weight.device.type
+    eff_tokens = static_bucket_tokens(tokens) if _use_static_buckets(model, dev_type, None) else tokens
+    count = recomputed_layers(len(layers), eff_tokens, activation_gib, bytes_per_token_layer=per_layer)
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = index >= len(layers) - count
     return count
@@ -1406,11 +1436,12 @@ def run_prefix_tree(model, nodes, ids_of, leaf, tokens, pack_tokens, activation_
         items = [(index, start) for index, start, _ in batch]
         pasts = [Past() if parent is None else past_of(parent) for _, _, parent in batch]
 
-        def forward(ids, lengths=None, imports=None, pasts=pasts, batch=batch):
+        def forward(ids, lengths=None, imports=None, pasts=pasts, batch=batch, *, keep_padded=False):
             if leaf_gib is not None:
                 set_checkpointing(model, effective(batch), leaf_gib)
             return hidden(model, ids, lengths, imports, pasts=pasts,
-                          adapters=adapters, trainable_rows=trainable_rows, fp8_base=fp8_base)
+                          adapters=adapters, trainable_rows=trainable_rows, fp8_base=fp8_base,
+                          keep_padded=keep_padded)
         leaf(items, forward)
     for entry in reversed(graphs):
         if entry is None:
