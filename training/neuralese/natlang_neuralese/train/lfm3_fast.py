@@ -49,7 +49,7 @@ COMPILE_OPTIONS = ({} if _os.environ.get('NATLANG_FAST_TRAIN_INDUCTOR') == 'fast
                    else {'emulate_precision_casts': True, 'deterministic': True})
 
 # Token-length buckets for torch.compile / TPU XLA shape stability (lfm3opti.md §6 item 2; NATLANG_COMPILE_BUCKETS=0 opts out).
-TOKEN_BUCKETS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768)
+TOKEN_BUCKETS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 40960, 49152, 65536)
 HEAD_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 
 
@@ -299,6 +299,168 @@ def _dense_attend(q, k, v, mask, scale):
     return out[0].transpose(0, 1)
 
 
+_TILED_ATTN_Q_BLOCK = 512
+_TILED_ATTN_K_BLOCK = 512
+_TILED_ATTN_MIN_LEN = 2048
+
+
+class _TiledCausalAttention(torch.autograd.Function):
+    """Exact O(T) HBM online-softmax tiled causal/sliding-window packed-document attention.
+
+    Avoids materializing dense (T, T) masks and (H, T, T) attention matrices on TPU/CPU (which hit
+    XLA CompileTimeHbmOom on 15.75 GiB TPU v5e-1 for RL sequences > 8K tokens). Forward saves only
+    O(T) tensors (q, k, v, out, lse, doc) and backward recomputes fixed-shape (Q_BLK, K_BLK) tiles
+    with zero scatter/in-place ops.
+    """
+
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, doc: torch.Tensor,
+                window: int, scale: float, q_block: int, k_block: int):
+        total, h_q, head_dim = q.shape
+        h_kv = k.shape[1]
+        groups = h_q // h_kv
+        device = q.device
+
+        # Transpose once to (H, T, D) so tile slices along sequence dim are simple contiguous views.
+        qt = q.transpose(0, 1).contiguous()
+        kt = k.transpose(0, 1).contiguous()
+        vt = v.transpose(0, 1).contiguous()
+
+        out_chunks: list[torch.Tensor] = []
+        lse_chunks: list[torch.Tensor] = []
+
+        for q0 in range(0, total, q_block):
+            q1 = min(total, q0 + q_block)
+            bq = q1 - q0
+            q_blk = qt[:, q0:q1, :]                                   # (Hq, Bq, D)
+            q_blk_f = q_blk.float()
+            q_doc = doc[q0:q1]                                         # (Bq,)
+            q_idx = torch.arange(q0, q1, device=device)
+
+            m = torch.full((h_q, bq, 1), -1e30, dtype=torch.float32, device=device)
+            l = torch.zeros((h_q, bq, 1), dtype=torch.float32, device=device)
+            acc = torch.zeros((h_q, bq, head_dim), dtype=torch.float32, device=device)
+
+            k_start = 0 if window < 0 else (max(0, q0 - window) // k_block) * k_block
+            for k0 in range(k_start, q1, k_block):
+                k1 = min(total, k0 + k_block)
+                k_blk_kv = kt[:, k0:k1, :]
+                v_blk_kv = vt[:, k0:k1, :]
+                k_blk = k_blk_kv if groups == 1 else k_blk_kv.repeat_interleave(groups, dim=0)
+                v_blk = v_blk_kv if groups == 1 else v_blk_kv.repeat_interleave(groups, dim=0)
+
+                k_doc = doc[k0:k1]
+                k_idx = torch.arange(k0, k1, device=device)
+                mask = (q_doc[:, None] == k_doc[None, :]) & (k_idx[None, :] <= q_idx[:, None])
+                if window >= 0:
+                    mask = mask & ((q_idx[:, None] - k_idx[None, :]) <= window)
+
+                scores = torch.matmul(q_blk_f, k_blk.float().transpose(-1, -2)) * scale
+                scores = scores.masked_fill(~mask[None, :, :], -1e30)
+                tile_max = scores.amax(dim=-1, keepdim=True)
+                new_max = torch.maximum(m, tile_max)
+                alpha = torch.exp(m - new_max)
+                exp_s = torch.exp(scores - new_max).masked_fill(~mask[None, :, :], 0.0)
+                l = l * alpha + exp_s.sum(dim=-1, keepdim=True)
+                acc = acc * alpha + torch.matmul(exp_s.to(v_blk.dtype), v_blk).float()
+                m = new_max
+
+            l_safe = l.clamp_min(1e-30)
+            out_chunks.append((acc / l_safe).to(q.dtype))
+            lse_chunks.append(m + torch.log(l_safe))
+
+        out_t = torch.cat(out_chunks, dim=1)                           # (Hq, T, D)
+        lse = torch.cat(lse_chunks, dim=1)                             # (Hq, T, 1)
+        out = out_t.transpose(0, 1).contiguous()                       # (T, Hq, D)
+        ctx.save_for_backward(qt, kt, vt, out_t, lse, doc)
+        ctx.window = int(window)
+        ctx.scale = float(scale)
+        ctx.q_block = int(q_block)
+        ctx.k_block = int(k_block)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        qt, kt, vt, out_t, lse, doc = ctx.saved_tensors
+        window, scale, q_block, k_block = ctx.window, ctx.scale, ctx.q_block, ctx.k_block
+        h_q, total, head_dim = qt.shape
+        h_kv = kt.shape[0]
+        groups = h_q // h_kv
+        device = qt.device
+
+        go_t = grad_out.transpose(0, 1).contiguous()                   # (Hq, T, D)
+        delta_all = (go_t.float() * out_t.float()).sum(dim=-1, keepdim=True)  # (Hq, T, 1)
+
+        k_starts = list(range(0, total, k_block))
+        dk_chunks = [torch.zeros((h_kv, min(total, k0 + k_block) - k0, head_dim), dtype=torch.float32, device=device)
+                     for k0 in k_starts]
+        dv_chunks = [torch.zeros((h_kv, min(total, k0 + k_block) - k0, head_dim), dtype=torch.float32, device=device)
+                     for k0 in k_starts]
+        dq_chunks: list[torch.Tensor] = []
+
+        for q0 in range(0, total, q_block):
+            q1 = min(total, q0 + q_block)
+            bq = q1 - q0
+            q_blk = qt[:, q0:q1, :]
+            q_blk_f = q_blk.float()
+            go_blk = go_t[:, q0:q1, :]
+            go_blk_f = go_blk.float()
+            lse_blk = lse[:, q0:q1, :]
+            delta_blk = delta_all[:, q0:q1, :]
+            q_doc = doc[q0:q1]
+            q_idx = torch.arange(q0, q1, device=device)
+
+            dq_blk = torch.zeros((h_q, bq, head_dim), dtype=torch.float32, device=device)
+            k_first_idx = 0 if window < 0 else (max(0, q0 - window) // k_block)
+
+            for ki in range(k_first_idx, len(k_starts)):
+                k0 = k_starts[ki]
+                if k0 >= q1:
+                    break
+                k1 = min(total, k0 + k_block)
+                bk = k1 - k0
+                k_blk_kv = kt[:, k0:k1, :]
+                v_blk_kv = vt[:, k0:k1, :]
+                k_blk = k_blk_kv if groups == 1 else k_blk_kv.repeat_interleave(groups, dim=0)
+                v_blk = v_blk_kv if groups == 1 else v_blk_kv.repeat_interleave(groups, dim=0)
+
+                k_doc = doc[k0:k1]
+                k_idx = torch.arange(k0, k1, device=device)
+                mask = (q_doc[:, None] == k_doc[None, :]) & (k_idx[None, :] <= q_idx[:, None])
+                if window >= 0:
+                    mask = mask & ((q_idx[:, None] - k_idx[None, :]) <= window)
+
+                scores = torch.matmul(q_blk_f, k_blk.float().transpose(-1, -2)) * scale
+                p = torch.exp(scores - lse_blk).masked_fill(~mask[None, :, :], 0.0)
+
+                dv_hq = torch.matmul(p.to(go_blk.dtype).transpose(-1, -2), go_blk).float()
+                dp = torch.matmul(go_blk_f, v_blk.float().transpose(-1, -2))
+                ds = p * (dp - delta_blk) * scale
+                dq_blk = dq_blk + torch.matmul(ds.to(k_blk.dtype), k_blk).float()
+                dk_hq = torch.matmul(ds.to(q_blk.dtype).transpose(-1, -2), q_blk).float()
+
+                if groups == 1:
+                    dk_chunks[ki] = dk_chunks[ki] + dk_hq
+                    dv_chunks[ki] = dv_chunks[ki] + dv_hq
+                else:
+                    dk_chunks[ki] = dk_chunks[ki] + dk_hq.view(h_kv, groups, bk, head_dim).sum(dim=1)
+                    dv_chunks[ki] = dv_chunks[ki] + dv_hq.view(h_kv, groups, bk, head_dim).sum(dim=1)
+
+            dq_chunks.append(dq_blk.to(qt.dtype))
+
+        dq = torch.cat(dq_chunks, dim=1).transpose(0, 1).contiguous()
+        dk = torch.cat(dk_chunks, dim=1).to(kt.dtype).transpose(0, 1).contiguous()
+        dv = torch.cat(dv_chunks, dim=1).to(vt.dtype).transpose(0, 1).contiguous()
+        return dq, dk, dv, None, None, None, None, None
+
+
+@torch._dynamo.disable
+def _tiled_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, doc: torch.Tensor,
+                  window: int, scale: float, *,
+                  q_block: int = _TILED_ATTN_Q_BLOCK, k_block: int = _TILED_ATTN_K_BLOCK) -> torch.Tensor:
+    return _TiledCausalAttention.apply(q, k, v, doc, int(window), float(scale), int(q_block), int(k_block))
+
+
 def _attend(q, k, v, docs, window, tree_mask=None):
     """Causal attention within each document, keys at most ``window`` positions back (-1: unbounded). (T, H, D) -> same.
     ``tree_mask`` (a flattened prefix tree, ``tree_masks``): each query sees its own path instead, a flex-attention
@@ -315,7 +477,9 @@ def _attend(q, k, v, docs, window, tree_mask=None):
     if q.is_cuda:
         from torch.nn.attention.varlen import varlen_attn
         return varlen_attn(q, k, v, cu, cu, max_len, max_len, scale=scale, window_size=(window, 0), **_GQA)
-    # reference path (CPU tests): the same key sets as an explicit mask
+    if q.device.type == 'tpu' and q.shape[0] > _TILED_ATTN_MIN_LEN:
+        return _tiled_attend(q, k, v, doc, window, scale)
+    # reference path (CPU tests and short TPU sequences <= 2048): the same key sets as an explicit mask
     i = torch.arange(q.shape[0], device=q.device)
     mask = (doc[:, None] == doc[None, :]) & (i[None, :] <= i[:, None])
     if window >= 0:
@@ -494,7 +658,7 @@ def attention_layer_past(x, cos, sin, src_k, src_v, past_index, key_order, cu_q,
 
 
 _COMPILED = {}
-RECOMPILE_LIMIT = 64
+RECOMPILE_LIMIT = 256
 
 
 def _kernel(name, compiled, device_type: str = 'cuda'):
