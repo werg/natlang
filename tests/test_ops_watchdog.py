@@ -331,3 +331,35 @@ def test_d_state_processes_reports_leaf_service_not_user_manager(tmp_path):
     (p / 'cgroup').write_text('0::/user.slice/user-1000.slice/user@1000.service/app.slice/natlang-drive-tier-run.service\n')
     found = wd.d_state_processes(proc_root=tmp_path)
     assert found == [{'pid': 12345, 'comm': 'python3', 'wchan': 'wait_on_buffer', 'unit': 'natlang-drive-tier-run.service'}]
+
+
+def test_host_check_alerts_on_gpu_and_soc_thermal_thresholds(env, monkeypatch, tmp_path):
+    machine, config, tmp = env
+    z0 = tmp_path / 'thermal_zone0'
+    z0.mkdir()
+    (z0 / 'type').write_text('acpitz\n')
+    (z0 / 'temp').write_text('96500\n')
+    (z0 / 'trip_point_0_type').write_text('critical\n')
+    (z0 / 'trip_point_0_temp').write_text('104800\n')
+    zones = wd.read_thermal_zones(tmp_path)
+    assert zones == [{'zone': 'thermal_zone0', 'type': 'acpitz', 'temp_c': 96.5, 'critical_c': 104.8}]
+
+    hot = {
+        'psi': {'io': {'some': {'avg60': 0.0}, 'full': {'avg60': 0.0}},
+                'cpu': {'some': {'avg60': 0.0}},
+                'memory': {'some': {'avg60': 0.0}, 'full': {'avg60': 0.0}}},
+        'swap': {'pswpin': 10, 'pswpout': 10, 'swap_total_gb': 15.0, 'swap_used_gb': 0.0},
+        'd_state': [],
+        'cgroup_thrash': [],
+        'network': {'gateway': '192.168.0.1', 'loss_pct': 0.0, 'avg_ms': 1.0, 'max_ms': 2.0, 'error': None},
+        'gpu_thermal': {'temp_c': 87.0, 'power_w': 88.5, 'clock_mhz': 2250.0,
+                        'hw_thermal_slowdown': True, 'sw_thermal_slowdown': False},
+        'thermal_zones': zones,
+    }
+    monkeypatch.setattr(wd, 'collect_host_snapshot', lambda cfg=None: hot)
+    out = checks(config, {'host': {'swap_ts': NOW - 60, 'swap_pages': 20}}, NOW, tmp, ['host'])
+    keys = {a['key']: a for a in out}
+    assert set(keys) == {'host:gpu_temp', 'host:gpu_thermal_throttle', 'host:soc_temp'}
+    assert keys['host:gpu_temp']['severity'] == 'critical'
+    assert keys['host:soc_temp']['severity'] == 'critical'
+

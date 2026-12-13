@@ -87,6 +87,11 @@ DEFAULTS = {
         'cgroup_some_avg60': 15.0,
         'net_rtt_ms': 50.0,
         'net_loss_pct': 20.0,
+        'gpu_temp_warn_c': 80.0,
+        'gpu_temp_crit_c': 86.0,
+        'soc_temp_warn_c': 90.0,
+        'soc_temp_crit_c': 96.0,
+        'soc_trip_margin_c': 10.0,
     },
     # [{"name", "units": [glob], "gpus": [gpu name], "drive_log", "stall_hours", "health_glob"}]; paths relative to OPS
     'experiments': [],
@@ -636,6 +641,60 @@ def gateway_ping():
             'error': None if avg_ms is not None else ((err or out).strip()[-120:] or f'ping exit {rc}')}
 
 
+def read_thermal_zones(thermal_root=Path('/sys/class/thermal')):
+    """Read Linux ACPI/SoC thermal zones and their critical trip points in Celsius."""
+    zones = []
+    if not thermal_root.is_dir():
+        return zones
+    for z in sorted(thermal_root.glob('thermal_zone*')):
+        try:
+            temp_c = int((z / 'temp').read_text().strip()) / 1000.0
+        except (OSError, ValueError):
+            continue
+        try:
+            ztype = (z / 'type').read_text().strip()
+        except OSError:
+            ztype = z.name
+        crit_c = None
+        for tp in sorted(z.glob('trip_point_*_type')):
+            try:
+                if tp.read_text().strip().lower() == 'critical':
+                    val_path = tp.with_name(tp.name.replace('_type', '_temp'))
+                    crit_c = int(val_path.read_text().strip()) / 1000.0
+                    break
+            except (OSError, ValueError):
+                continue
+        zones.append({'zone': z.name, 'type': ztype, 'temp_c': round(temp_c, 1),
+                      'critical_c': round(crit_c, 1) if crit_c is not None else None})
+    return zones
+
+
+def read_gpu_thermal():
+    """Read local NVIDIA GPU temperature, power draw, graphics clock, and thermal slowdown flags."""
+    rc, out, err = run([
+        'nvidia-smi',
+        '--query-gpu=temperature.gpu,power.draw,clocks.current.graphics,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown',
+        '--format=csv,noheader,nounits',
+    ], timeout=10)
+    if rc != 0 or not out.strip():
+        return None
+    parts = [p.strip() for p in out.strip().splitlines()[0].split(',')]
+    if len(parts) < 5:
+        return None
+    def _num(v):
+        try:
+            return float(v)
+        except ValueError:
+            return None
+    return {
+        'temp_c': _num(parts[0]),
+        'power_w': _num(parts[1]),
+        'clock_mhz': _num(parts[2]),
+        'hw_thermal_slowdown': parts[3].lower() == 'active',
+        'sw_thermal_slowdown': parts[4].lower() == 'active',
+    }
+
+
 def collect_host_snapshot(cfg=None):
     cfg = cfg or DEFAULTS['host']
     return {
@@ -648,6 +707,8 @@ def collect_host_snapshot(cfg=None):
             some_avg60=cfg['cgroup_some_avg60'],
         ),
         'network': gateway_ping(),
+        'gpu_thermal': read_gpu_thermal(),
+        'thermal_zones': read_thermal_zones(),
     }
 
 
@@ -704,6 +765,34 @@ def check_host(w):
             w.alert('host', 'network', 'warning',
                     f'local gateway {net["gateway"]} degraded: loss={loss:.0f}%, avg_rtt={avg_ms} ms',
                     net)
+    gpu_t = snap.get('gpu_thermal')
+    if gpu_t and gpu_t.get('temp_c') is not None:
+        temp_c = gpu_t['temp_c']
+        warn_c = cfg.get('gpu_temp_warn_c', 80.0)
+        crit_c = cfg.get('gpu_temp_crit_c', 86.0)
+        if temp_c >= warn_c:
+            sev = 'critical' if temp_c >= crit_c else 'warning'
+            w.alert('host', 'gpu_temp', sev,
+                    f'local GPU temperature {temp_c:.0f}C (power={gpu_t.get("power_w")}W, clock={gpu_t.get("clock_mhz")}MHz)',
+                    gpu_t)
+        if gpu_t.get('hw_thermal_slowdown') or gpu_t.get('sw_thermal_slowdown'):
+            w.alert('host', 'gpu_thermal_throttle', 'warning',
+                    f'local GPU thermal slowdown active at {temp_c:.0f}C '
+                    f'(hw={gpu_t.get("hw_thermal_slowdown")}, sw={gpu_t.get("sw_thermal_slowdown")})',
+                    gpu_t)
+    zones = snap.get('thermal_zones') or []
+    if zones:
+        hottest = max(zones, key=lambda z: z['temp_c'])
+        warn_c = cfg.get('soc_temp_warn_c', 90.0)
+        crit_c = cfg.get('soc_temp_crit_c', 96.0)
+        margin_c = cfg.get('soc_trip_margin_c', 10.0)
+        near_trip = hottest['critical_c'] is not None and hottest['temp_c'] >= hottest['critical_c'] - margin_c
+        if hottest['temp_c'] >= warn_c or near_trip:
+            sev = 'critical' if (hottest['temp_c'] >= crit_c or near_trip) else 'warning'
+            trip_str = f' / critical {hottest["critical_c"]:.1f}C' if hottest['critical_c'] is not None else ''
+            w.alert('host', 'soc_temp', sev,
+                    f'host SoC thermal zone {hottest["zone"]} ({hottest["type"]}) at {hottest["temp_c"]:.1f}C{trip_str}',
+                    {'hottest': hottest, 'zones': zones})
 
 
 CHECK_FUNCS = {'disk': check_disk, 'gpu': check_gpu, 'colab': check_colab, 'units': check_units,
@@ -854,6 +943,15 @@ def cmd_host(a):
         print(f'Gateway   : {net["gateway"]}  loss={net.get("loss_pct", 0):.0f}%  avg={net.get("avg_ms")} ms  max={net.get("max_ms")} ms')
     else:
         print(f'Gateway   : unavailable ({net.get("error")})')
+    gpu_t = snap.get('gpu_thermal')
+    if gpu_t and gpu_t.get('temp_c') is not None:
+        print(f'GPU therm : {gpu_t["temp_c"]:.0f}C  power={gpu_t.get("power_w")}W  clock={gpu_t.get("clock_mhz")}MHz'
+              f'  hw_throttle={gpu_t.get("hw_thermal_slowdown")}  sw_throttle={gpu_t.get("sw_thermal_slowdown")}')
+    zones = snap.get('thermal_zones') or []
+    if zones:
+        hottest = max(zones, key=lambda z: z['temp_c'])
+        trip = f' (crit {hottest["critical_c"]:.1f}C)' if hottest.get('critical_c') is not None else ''
+        print(f'SoC therm : peak {hottest["zone"]}={hottest["temp_c"]:.1f}C{trip}  all={[z["temp_c"] for z in zones]}')
     if snap['d_state']:
         def _fmt_d(p):
             extra = p['unit'] or (p['wchan'] if p['wchan'] and p['wchan'] != '0' else None)
