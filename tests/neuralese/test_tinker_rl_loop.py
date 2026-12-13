@@ -1686,3 +1686,18 @@ def test_resolve_auto_resume_advances_from_latest_json_and_respects_opt_out(tmp_
     assert trl.parse_args(['--work', str(tmp_path)]).auto_resume is True
     assert trl.parse_args(['--work', str(tmp_path), '--no-auto-resume']).auto_resume is False
 
+
+def test_load_persisted_remote_checkpoints_restores_prior_session_lists(tmp_path: Path) -> None:
+    """Persisted remote checkpoint lists in latest.json allow restarts to prune prior-session weights."""
+    (tmp_path / 'latest.json').write_text(json.dumps({
+        'sampler_path': 'tinker://run1/sampler_weights/rl-step-000461',
+        'remote_samplers': ['tinker://run1/sampler_weights/rl-step-000461'],
+        'remote_states': ['tinker://run1/weights/rl-state-000460'],
+        'remote_milestone_samplers': ['tinker://run1/sampler_weights/rl-step-000460'],
+    }), encoding='utf-8')
+    samplers, states, milestones = trl.load_persisted_remote_checkpoints(tmp_path)
+    assert samplers == ['tinker://run1/sampler_weights/rl-step-000461']
+    assert states == ['tinker://run1/weights/rl-state-000460']
+    assert milestones == ['tinker://run1/sampler_weights/rl-step-000460']
+
+

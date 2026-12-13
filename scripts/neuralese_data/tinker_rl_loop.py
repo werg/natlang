@@ -74,6 +74,7 @@ from tinker_natlang import (  # noqa: E402
     TINKER_OAI_BASE_URL,
     _git_commit,
     _normalize_message_for_renderer,
+    _prune_old_checkpoints,
     _publish_recovery_pointer,
     build_grpo_datums,
     check_rl_think_weight,
@@ -2597,6 +2598,39 @@ def resolve_auto_resume(
     return resume_state, init_start, init_max, None
 
 
+def load_persisted_remote_checkpoints(work: Path) -> tuple[list[str], list[str], list[str]]:
+    """Load persisted Tinker checkpoint lists from ``work/latest.json`` so restarts prune prior-session weights."""
+    latest_path = Path(work) / 'latest.json'
+    if not latest_path.is_file():
+        return [], [], []
+    try:
+        payload = json.loads(latest_path.read_text(encoding='utf-8'))
+    except Exception:
+        return [], [], []
+    if not isinstance(payload, dict):
+        return [], [], []
+
+    def _clean_list(key: str) -> list[str]:
+        raw = payload.get(key)
+        if not isinstance(raw, list):
+            return []
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip() and item.strip() not in out:
+                out.append(item.strip())
+        return out
+
+    samplers = _clean_list('remote_samplers')
+    states = _clean_list('remote_states')
+    milestones = _clean_list('remote_milestone_samplers')
+    legacy_sampler = payload.get('sampler_path')
+    if isinstance(legacy_sampler, str) and legacy_sampler.strip():
+        ls = legacy_sampler.strip()
+        if ls not in samplers and ls not in milestones:
+            samplers.append(ls)
+    return samplers, states, milestones
+
+
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     import tinker
 
@@ -2738,9 +2772,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
         init_sampler_path = tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}').result().path
         sampling_client = sc.create_sampling_client(model_path=init_sampler_path).result()
-        saved_samplers: list[str] = [init_sampler_path]
-        saved_milestone_samplers: list[str] = []
-        saved_states: list[str] = [args.resume_state] if (args.resume_state and args.prune_resume_state) else []
+        prev_samplers, prev_states, prev_milestones = load_persisted_remote_checkpoints(work)
+        saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path] + [init_sampler_path]
+        saved_milestone_samplers: list[str] = list(prev_milestones)
+        saved_states: list[str] = list(prev_states)
+        if args.resume_state and args.prune_resume_state and args.resume_state not in saved_states:
+            saved_states.append(args.resume_state)
+        elif args.resume_state and not args.prune_resume_state and auto_resume_info is None:
+            saved_states = [p for p in saved_states if p != args.resume_state]
+        if int(args.keep_checkpoints) >= 0 and len(saved_samplers) > 1:
+            _prune_old_checkpoints(rc, saved_samplers, keep=1)
         cur_sampler_path = init_sampler_path
         cur_state_path = args.resume_state
 
@@ -2774,6 +2815,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         last_updated_sched_state: dict[str, Any] | None = None
         t0 = time.monotonic()
         def publish_recovery():
+            keep_n = max(1, int(args.keep_checkpoints)) if int(args.keep_checkpoints) >= 0 else -1
             _publish_recovery_pointer(latest_path, {
                 'mode': 'online_grpo',
                 'base_model': args.base_model,
@@ -2788,10 +2830,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'sampler_step': last_updated_step,
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
+                'remote_samplers': list(saved_samplers[-1:]) if (keep_n >= 0 and saved_samplers) else list(saved_samplers),
+                'remote_states': list(saved_states[-keep_n:]) if (keep_n >= 0 and saved_states) else list(saved_states),
+                'remote_milestone_samplers': (
+                    list(saved_milestone_samplers[-keep_n:])
+                    if (keep_n >= 0 and saved_milestone_samplers)
+                    else list(saved_milestone_samplers)
+                ),
                 'oai_base_url': TINKER_OAI_BASE_URL,
                 'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
                 'commit': _git_commit(),
-            }, rc, saved_samplers, saved_states, args.keep_checkpoints, milestone_samplers=saved_milestone_samplers)
+            }, rc, saved_samplers, saved_states, args.keep_checkpoints,
+                milestone_samplers=saved_milestone_samplers, keep_samplers=1)
 
         while step < int(args.start_step) + int(args.max_steps):
             step += 1

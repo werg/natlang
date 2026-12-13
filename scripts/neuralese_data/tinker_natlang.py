@@ -871,12 +871,19 @@ def _publish_recovery_pointer(
     states,
     keep,
     milestone_samplers=None,
+    *,
+    keep_samplers: int | None = None,
 ):
     """Make the new recovery pointer durable before deleting its predecessors."""
     write_json_durable(path, metadata)
     retention = max(1, keep) if keep >= 0 else -1
+    sampler_retention = (
+        max(1, int(keep_samplers))
+        if (keep >= 0 and keep_samplers is not None)
+        else retention
+    )
     deleted = (
-        _prune_old_checkpoints(rest_client, samplers, retention)
+        _prune_old_checkpoints(rest_client, samplers, sampler_retention)
         + _prune_old_checkpoints(rest_client, states, retention)
     )
     if milestone_samplers is not None:
@@ -1185,18 +1192,30 @@ def cmd_export(args: argparse.Namespace) -> dict[str, Any]:
     rc = tinker.RestClient()
 
     external_path = args.external_path
+    created_remote = False
     if not external_path:
         if not args.state_path:
             raise ValueError('Specify either --external-path or --state-path')
         sc = tinker.ServiceClient()
         tc = sc.create_training_client_from_state(args.state_path).result()
         external_path = tc.save_weights_external(args.export_name).result().path
+        created_remote = True
 
     resp = rc.get_external_weights_urls(external_path).result()
     files = download_external_weights(resp.urls, args.out_dir)
+    remote_deleted = False
+    if created_remote and not bool(getattr(args, 'keep_remote_export', False)):
+        try:
+            fut = rc.delete_checkpoint_from_tinker_path(external_path)
+            if hasattr(fut, 'result'):
+                fut.result()
+            remote_deleted = True
+        except Exception:
+            remote_deleted = False
     manifest = {
         'event': 'tinker_weights_exported',
         'external_path': external_path,
+        'remote_deleted': remote_deleted,
         'out_dir': str(Path(args.out_dir).resolve()),
         'files': files,
         'commit': _git_commit(),
@@ -1283,6 +1302,8 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument('--external-path', default=None, help='Existing tinker://.../external_weights/... path')
     pe.add_argument('--export-name', default='natlang-inkling-lora')
     pe.add_argument('--out-dir', required=True, help='Local directory to save downloaded LoRA adapter files')
+    pe.add_argument('--keep-remote-export', action='store_true', default=False,
+                    help='Opt-out: keep the temporary remote external_weights checkpoint on Tinker after download')
     pe.set_defaults(func=cmd_export)
 
     return p

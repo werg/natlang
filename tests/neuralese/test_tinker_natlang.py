@@ -411,6 +411,69 @@ def test_publish_recovery_pointer_retains_milestone_samplers_separately(tmp_path
     assert pruned2 == ['tinker://r/s/430']
     assert milestone_samplers == ['tinker://r/s/440', 'tinker://r/s/450', 'tinker://r/s/460']
 
+    # keep_samplers=1 caps rolling non-milestone samplers to 1 while preserving keep=3 milestones/states.
+    pruned3 = tn._publish_recovery_pointer(
+        latest,
+        {'step': 460, 'sampler_step': 464},
+        _FakeRC(),
+        samplers,
+        states,
+        keep=3,
+        milestone_samplers=milestone_samplers,
+        keep_samplers=1,
+    )
+    assert pruned3 == ['tinker://r/s/442', 'tinker://r/s/443']
+    assert samplers == ['tinker://r/s/444']
+    assert states == ['tinker://r/st/430', 'tinker://r/st/440']
+    assert milestone_samplers == ['tinker://r/s/440', 'tinker://r/s/450', 'tinker://r/s/460']
+
+
+def test_cmd_export_deletes_temporary_remote_external_weights_by_default(tmp_path, monkeypatch):
+    """Exporting from --state-path must delete the temporary remote external_weights checkpoint after download."""
+    deleted: list[str] = []
+
+    class _FakeTC:
+        def save_weights_external(self, name: str):
+            return _FakeFuture(SimpleNamespace(path=f'tinker://exp/external_weights/{name}'))
+
+    class _FakeSC:
+        def create_training_client_from_state(self, _state_path: str):
+            return _FakeFuture(_FakeTC())
+
+    class _FakeRC:
+        def get_external_weights_urls(self, _ext_path: str):
+            return _FakeFuture(SimpleNamespace(urls={'adapter.safetensors': 'http://unused'}))
+
+        def delete_checkpoint_from_tinker_path(self, path: str):
+            deleted.append(path)
+            return _FakeFuture(None)
+
+    monkeypatch.setitem(sys.modules, 'tinker', SimpleNamespace(ServiceClient=_FakeSC, RestClient=_FakeRC))
+    monkeypatch.setattr(tn, 'load_tinker_api_key', lambda _kf: 'k')
+    monkeypatch.setattr(tn, 'download_external_weights', lambda _urls, out_dir: [{'file': 'adapter.safetensors', 'bytes': 4}])
+
+    out1 = tmp_path / 'exp1'
+    out1.mkdir()
+    args1 = tn.build_parser().parse_args([
+        'export', '--state-path', 'tinker://r/weights/st1', '--export-name', 'tmp-exp', '--out-dir', str(out1),
+    ])
+    m1 = tn.cmd_export(args1)
+    assert m1['remote_deleted'] is True
+    assert deleted == ['tinker://exp/external_weights/tmp-exp']
+
+    # Opt-out (--keep-remote-export) preserves the remote external_weights checkpoint.
+    deleted.clear()
+    out2 = tmp_path / 'exp2'
+    out2.mkdir()
+    args2 = tn.build_parser().parse_args([
+        'export', '--state-path', 'tinker://r/weights/st1', '--export-name', 'keep-exp',
+        '--out-dir', str(out2), '--keep-remote-export',
+    ])
+    m2 = tn.cmd_export(args2)
+    assert m2['remote_deleted'] is False
+    assert deleted == []
+
+
 
 def test_inkling2_renderer_normalizes_teacher_text_content_parts():
     from tml_renderers.renderers import Inkling2
