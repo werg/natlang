@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "policy-gate",
+  "version": "1.0.0",
+  "description": "Evaluate a Harborline member action against trusted policy and untrusted evidence.",
+  "include": ["package.json", "tsconfig.json", "types.ts", "policy.ts", "main.ts", "screen.nl", "examples.json"],
+  "recording": { "exclude": ["screen.nl"] },
+  "targets": {
+    "main": {
+      "entry": "main.ts",
+      "description": "Read one member request and emit its policy decision.",
+      "arguments": [
+        {"name":"input","type":"string","required":true},
+        {"name":"output","type":"string","required":false},
+        {"name":"mode","type":"string","default":"cold"},
+        {"name":"state-dir","type":"string","required":false}
+      ]
+    }
+  }
+}

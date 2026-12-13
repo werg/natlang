@@ -1,0 +1,14 @@
+Implemented the reusable NatLang package in the workspace root, including typed semantic functions, predicate validation, concurrent classification, SHA-256 caching, and sorted pair enumeration with zero model calls per pair.
+
+| Verification | Result |
+|---|---|
+| `natlang check --json` | Passed, zero diagnostics |
+| `natlang build` | Passed |
+| `python3 dev_fixtures/check_dev.py` | Passed |
+| Offline development fixtures | 3/3 exact matches |
+| Cache reuse | Passed |
+| Predicate and pair enumeration tests | Passed |
+
+**Live model accuracy remains unverified** because the configured model endpoint is unreachable. Both NatLang functions were exercised through a scripted local endpoint to verify runtime integration.
+
+Usage instructions are in `README.md`.

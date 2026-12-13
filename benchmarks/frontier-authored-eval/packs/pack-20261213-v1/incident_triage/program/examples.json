@@ -1,0 +1,54 @@
+[
+  {
+    "name": "simulated outage in passing test",
+    "function": "cause.nl",
+    "inputs": {
+      "log": "test retry_503 ... injected HTTP 503 ... ok\ntest limits ... FAILED\nassertion failed at services/proxy/rate.go:73 expected 4 got 6",
+      "job": "proxy-tests",
+      "changes": ["services/proxy/rate.go"]
+    },
+    "expected": "test_failure"
+  },
+  {
+    "name": "runner interrupted compilation",
+    "function": "cause.nl",
+    "inputs": {
+      "log": "Building indexer\nrunner lost heartbeat, spot VM reclaimed during compilation",
+      "job": "compile",
+      "changes": ["lib/index/mod.rs"]
+    },
+    "expected": "transient_infra"
+  },
+  {
+    "name": "credential expiry at setup",
+    "function": "cause.nl",
+    "inputs": {
+      "log": "CI setup aborted. Cannot exchange OIDC token for artifact credentials because token has expired.",
+      "job": "publish",
+      "changes": []
+    },
+    "expected": "systemic_infra"
+  },
+  {
+    "name": "broken CI script",
+    "function": "cause.nl",
+    "inputs": {
+      "log": "ci/check.sh: line 12: syntax error near unexpected token 'fi'",
+      "job": "lint",
+      "changes": ["ci/check.sh"]
+    },
+    "expected": "code_or_config"
+  },
+  {
+    "name": "namespace identifies unrelated flaky test",
+    "function": "owner.nl",
+    "inputs": {
+      "log": "test vault::rotation::renew ... FAILED\nport already in use",
+      "job": "test-vault",
+      "ownership": [{"team":"security-platform","paths":["services/vault/"]},{"team":"query-planner","paths":["lib/query/"]}],
+      "changes": ["lib/query/hints.rs"],
+      "classification": "flake"
+    },
+    "expected": "security-platform"
+  }
+]

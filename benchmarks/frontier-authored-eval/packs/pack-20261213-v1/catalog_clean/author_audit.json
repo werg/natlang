@@ -1,0 +1,166 @@
+{
+  "suite": "catalog_clean",
+  "created_utc": "2026-12-13T19:46:23.067474+00:00",
+  "author_tool": "codex exec",
+  "author_model": "gpt-6.3-astra",
+  "status": "frozen",
+  "passed_attempt_1": true,
+  "passed_final": true,
+  "attempts": 1,
+  "repaired": false,
+  "wall_time_seconds": 243.031,
+  "token_usage": {
+    "input_tokens": 925084,
+    "cached_input_tokens": 890624,
+    "output_tokens": 7262,
+    "reasoning_output_tokens": 218,
+    "total_tokens": 932346
+  },
+  "program_dir": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/catalog_clean/program",
+  "program_sha256": "8a7bf01b0302bc9afbae50a24b192262f61f803b969c1bea64d70c7031e1ac74",
+  "zero_leakage_report": {
+    "ok": true,
+    "suite": "catalog_clean",
+    "files_scanned": 34,
+    "test_needles_checked": 50,
+    "violations": []
+  },
+  "idiom_audit": {
+    "has_natlang_json": true,
+    "has_examples_json": true,
+    "nl_file_count": 2,
+    "ts_file_count": 3,
+    "nl_files": [
+      "category.nl",
+      "extract.nl"
+    ],
+    "ts_files": [
+      "main.ts",
+      "normalize.ts",
+      "types.ts"
+    ],
+    "total_nl_lines": 39,
+    "total_ts_lines": 199,
+    "primitives_used": [
+      "readout_decision",
+      "typed_nl_imports",
+      "untrusted_type"
+    ],
+    "primitives": {
+      "readout_decision": {
+        "count": 1,
+        "files": [
+          "category.nl"
+        ]
+      },
+      "readout_instant": {
+        "count": 0,
+        "files": []
+      },
+      "ensures_postcondition": {
+        "count": 0,
+        "files": []
+      },
+      "context_binding": {
+        "count": 0,
+        "files": []
+      },
+      "escalate": {
+        "count": 0,
+        "files": []
+      },
+      "decide_scored": {
+        "count": 0,
+        "files": []
+      },
+      "iterate_on": {
+        "count": 0,
+        "files": []
+      },
+      "pluggable": {
+        "count": 0,
+        "files": []
+      },
+      "typed_nl_imports": {
+        "count": 2,
+        "files": [
+          "main.ts"
+        ]
+      },
+      "inline_nl": {
+        "count": 0,
+        "files": []
+      },
+      "untrusted_type": {
+        "count": 3,
+        "files": [
+          "category.nl",
+          "extract.nl",
+          "main.ts"
+        ]
+      },
+      "refinement_is": {
+        "count": 0,
+        "files": []
+      },
+      "std_combinators": {
+        "count": 0,
+        "files": []
+      },
+      "crisp_invariants": {
+        "count": 0,
+        "files": []
+      },
+      "callable_folders": {
+        "count": 0,
+        "files": []
+      }
+    },
+    "anti_patterns_found": [],
+    "anti_patterns": {
+      "forbidden_while_loop": {
+        "count": 0,
+        "files": []
+      },
+      "direct_llm_http_bypass": {
+        "count": 0,
+        "files": []
+      }
+    }
+  },
+  "errors_encountered": {
+    "compiler_errors": [],
+    "compiler_error_codes": [],
+    "build_errors": [],
+    "runtime_errors": []
+  },
+  "attempt_details": [
+    {
+      "attempt": 1,
+      "kind": "initial",
+      "codex_returncode": 0,
+      "wall_time_seconds": 243.031,
+      "usage": {
+        "input_tokens": 925084,
+        "cached_input_tokens": 890624,
+        "output_tokens": 7262,
+        "reasoning_output_tokens": 218,
+        "total_tokens": 932346
+      },
+      "check_passed": true,
+      "errors": {
+        "compiler_errors": [],
+        "compiler_error_codes": [],
+        "build_errors": [],
+        "runtime_errors": []
+      },
+      "logs": {
+        "stdout_jsonl": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/catalog_clean/logs/attempt1_stdout.jsonl",
+        "stderr_log": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/catalog_clean/logs/attempt1_stderr.log",
+        "last_message_md": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/catalog_clean/logs/attempt1_last_message.md"
+      }
+    }
+  ],
+  "git_commit": "2b0810528a0617b87c06d1dc6c58d483cc5e3ab5",
+  "git_dirty": true
+}

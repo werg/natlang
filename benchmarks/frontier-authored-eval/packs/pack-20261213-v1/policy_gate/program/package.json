@@ -1,0 +1,7 @@
+{
+  "name": "policy-gate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "check": "natlang check --json", "build": "natlang build", "test": "natlang test --json" }
+}

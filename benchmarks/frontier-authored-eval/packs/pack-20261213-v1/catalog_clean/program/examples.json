@@ -1,0 +1,35 @@
+[
+  {
+    "function": "category.nl",
+    "inputs": {
+      "payload": "{\"product\":\"Forged adjustable wrench\"}"
+    },
+    "expected": "hand_tools"
+  },
+  {
+    "function": "category.nl",
+    "inputs": {
+      "payload": "{\"item\":\"Monthly music streaming membership\"}"
+    },
+    "expected": "unsupported"
+  },
+  {
+    "name": "Nested package with independent bases",
+    "function": "extract.nl",
+    "inputs": {
+      "payload": "{\"meta\": {\"ref\": \"PX-17\"}, \"title\": \"Copper Elbows\", \"uom\": \"case of 8\", \"pack_price\": \"EUR 16\", \"mass\": \"31 g each\"}"
+    },
+    "expected": {
+      "sku": "PX-17",
+      "title": "Copper Elbows",
+      "quantity": "8",
+      "amount": "16",
+      "isCents": false,
+      "currency": "EUR",
+      "priceBasis": "per_pack",
+      "weight": "31",
+      "weightUnit": "g",
+      "weightBasis": "per_unit"
+    }
+  }
+]

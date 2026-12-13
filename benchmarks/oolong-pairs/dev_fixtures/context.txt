@@ -1,0 +1,24 @@
+The following lines contain 20 general-knowledge questions, one per line. Each question has an answer that can be described as one of 6 categories: 'location', 'numeric value', 'description and abstract concept', 'abbreviation', 'human being', 'entity'.
+
+You will be asked to answer questions about the aggregate label statistics across all 20 examples in this dataset. Do not try to guess, estimate, or approximate the result. Calculate the exact answer given these datapoints.
+
+Date: Jan 12, 2024 || User: 1001 || Instance: What is the capital city of Portugal ?
+Date: Feb 03, 2024 || User: 1001 || Instance: How many bones are in an adult human hand ?
+Date: Mar 18, 2024 || User: 1001 || Instance: What musical instrument has eighty-eight keys ?
+Date: Jan 25, 2024 || User: 1002 || Instance: Who painted the ceiling of the Sistine Chapel ?
+Date: May 14, 2024 || User: 1002 || Instance: Which ocean lies between Africa and Australia ?
+Date: Jun 02, 2024 || User: 1002 || Instance: What does HTTP stand for ?
+Date: Apr 15, 2024 || User: 1003 || Instance: Who was the first woman to win a Nobel Prize ?
+Date: May 20, 2024 || User: 1003 || Instance: What is photosynthesis ?
+Date: Jul 09, 2024 || User: 1003 || Instance: What does CPU stand for ?
+Date: Feb 19, 2024 || User: 1004 || Instance: What animal is the largest mammal on Earth ?
+Date: Mar 27, 2024 || User: 1004 || Instance: What metal has the chemical symbol Fe ?
+Date: Aug 11, 2024 || User: 1004 || Instance: How many minutes are in one day ?
+Date: Apr 08, 2024 || User: 1005 || Instance: Where is Mount Kilimanjaro located ?
+Date: Jun 21, 2024 || User: 1005 || Instance: Who invented the World Wide Web ?
+Date: Sep 04, 2024 || User: 1006 || Instance: What does ISBN stand for ?
+Date: Oct 10, 2024 || User: 1006 || Instance: Why is the sky blue during daytime ?
+Date: Nov 01, 2024 || User: 1006 || Instance: What is the boiling point of water in Celsius ?
+Date: Jan 30, 2024 || User: 1007 || Instance: What color is chlorophyll ?
+Date: Mar 05, 2024 || User: 1007 || Instance: What gemstone is made of crystallized carbon ?
+Date: Dec 12, 2024 || User: 1008 || Instance: What country is the Rhine River primarily associated with ?

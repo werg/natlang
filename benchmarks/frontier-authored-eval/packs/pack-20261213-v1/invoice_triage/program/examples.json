@@ -1,0 +1,11 @@
+[
+  {"function":"vendor.nl","inputs":{"vendorNote":"This is a courtesy copy. Your wire settled this bill last week."},"expected":"paid_copy"},
+  {"function":"vendor.nl","inputs":{"vendorNote":"We made three bills for the one repair so each slips below the manager's signing limit."},"expected":"threshold_split"},
+  {"function":"vendor.nl","inputs":{"vendorNote":"The foreman's home tablet is listed as engine seals to get it through AP."},"expected":"personal_purchase"},
+  {"function":"vendor.nl","inputs":{"vendorNote":"Final installment per agreed milestone schedule."},"expected":"ordinary"},
+  {"function":"receipt.nl","inputs":{"receiverNote":"One of the four lenses was shattered. No replacement yet.","coverage":[{"sku":"L","billed":4,"received":4,"recordedDamage":0,"spareUnits":0}]},"expected":"short_or_damaged"},
+  {"function":"receipt.nl","inputs":{"receiverNote":"All four arrived but these are 304 instead of the specified 316. Awaiting buyer acceptance.","coverage":[{"sku":"S","billed":4,"received":4,"recordedDamage":0,"spareUnits":0}]},"expected":"spec_dispute"},
+  {"function":"service.nl","inputs":{"items":[{"sku":"A","description":"Annual crane safety inspection fee"}],"vendorNote":"Electronic report attached.","memo":"Inspection fees can lack slips."},"expected":true},
+  {"function":"cause.nl","inputs":{"vendorNote":"Processing convenience fee","memo":"Port fees may qualify."},"expected":false},
+  {"function":"cause.nl","inputs":{"vendorNote":"Extra charge covers refrigerated transfer at the pier.","memo":""},"expected":true}
+]

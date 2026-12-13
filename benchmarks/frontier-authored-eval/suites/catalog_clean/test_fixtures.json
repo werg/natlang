@@ -1,0 +1,702 @@
+[
+  {
+    "id": "cat-test-01",
+    "trap_kind": "eur_per_pack_kg",
+    "input": {
+      "record_id": "AL-FEED-301",
+      "vendor_id": "V-NORDIC-FIX",
+      "raw_payload": {
+        "itemCode": "  nf-lag-10x80 ",
+        "product_title": "M10x80 Galvanized Lag Screws",
+        "merch_group": "Structural Fasteners",
+        "pack_size": "box of 25",
+        "price_eur": 20.00,
+        "shipping_kg": 1.25
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "NF-LAG-10X80",
+      "category": "fasteners",
+      "pack_quantity": 25,
+      "unit_weight_grams": 1250.00,
+      "pack_price_usd": 21.60,
+      "unit_price_usd": 0.864,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-02",
+    "trap_kind": "price_cents_trap",
+    "input": {
+      "record_id": "AL-FEED-302",
+      "vendor_id": "V-VOLT-WORKS",
+      "raw_payload": {
+        "part_no": "VW-WAGO-221",
+        "desc": "Lever Wire Connectors 3-Port",
+        "department": "Wiring & Connectors",
+        "qty_per_box": 50,
+        "price_cents": 2450,
+        "currency": "USD",
+        "wt": "6 oz"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "VW-WAGO-221",
+      "category": "electrical",
+      "pack_quantity": 50,
+      "unit_weight_grams": 170.10,
+      "pack_price_usd": 24.50,
+      "unit_price_usd": 0.49,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-03",
+    "trap_kind": "per_unit_price_and_weight",
+    "input": {
+      "record_id": "AL-FEED-303",
+      "vendor_id": "V-BRASS-FLOW",
+      "raw_payload": {
+        "meta": {"sku": "bf-elbow-90"},
+        "label": "3/4in Copper 90-Degree Press Elbow",
+        "cat_hint": "Pipe Fittings",
+        "uom": "bag of 10",
+        "unitPrice": "$2.80 each",
+        "unitWeight": "45g each"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "BF-ELBOW-90",
+      "category": "plumbing",
+      "pack_quantity": 10,
+      "unit_weight_grams": 450.00,
+      "pack_price_usd": 28.00,
+      "unit_price_usd": 2.80,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-04",
+    "trap_kind": "gbp_dozen_lb",
+    "input": {
+      "record_id": "AL-FEED-304",
+      "vendor_id": "V-ALBION-PPE",
+      "raw_payload": {
+        "catalog_id": "AP-GLOVE-CUT5",
+        "name": "ANSI A5 Cut-Resistant Nitrile Work Gloves",
+        "product_group": "Personal Protective Equipment",
+        "pack_desc": "1 dozen pairs (count 12)",
+        "msrp": "£40.00 per pack",
+        "mass_lb": 2.5
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "AP-GLOVE-CUT5",
+      "category": "safety_gear",
+      "pack_quantity": 12,
+      "unit_weight_grams": 1133.98,
+      "pack_price_usd": 50.80,
+      "unit_price_usd": 4.2333,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-05",
+    "trap_kind": "unknown_currency_quarantine",
+    "input": {
+      "record_id": "AL-FEED-305",
+      "vendor_id": "V-OSAKA-TOOLS",
+      "raw_payload": {
+        "sku": "OT-CHISEL-18",
+        "title": "18mm Forged Japanese Wood Chisel",
+        "category_text": "Carpentry Hand Tools",
+        "pack_quantity": 1,
+        "price": 6200,
+        "currency": "JPY",
+        "weight_g": 280
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_price_or_currency"]
+    }
+  },
+  {
+    "id": "cat-test-06",
+    "trap_kind": "zero_weight_quarantine",
+    "input": {
+      "record_id": "AL-FEED-306",
+      "vendor_id": "V-BOND-CO",
+      "raw_payload": {
+        "ref": "BC-SILICONE-CLR",
+        "title": "Clear Neutral-Cure Silicone Caulk 10oz",
+        "dept": "Sealants & Adhesives",
+        "pack_size": 4,
+        "price_usd": 31.20,
+        "weight_lb": 0
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_weight"]
+    }
+  },
+  {
+    "id": "cat-test-07",
+    "trap_kind": "placeholder_sku_quarantine",
+    "input": {
+      "record_id": "AL-FEED-307",
+      "vendor_id": "V-VOLT-WORKS",
+      "raw_payload": {
+        "partNo": "PENDING",
+        "desc": "20A GFCI Duplex Receptacle",
+        "group": "Electrical Outlets",
+        "qty": 5,
+        "cost_usd": 82.50,
+        "weight_g": 750
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["missing_or_invalid_sku"]
+    }
+  },
+  {
+    "id": "cat-test-08",
+    "trap_kind": "cad_case_of_24",
+    "input": {
+      "record_id": "AL-FEED-308",
+      "vendor_id": "V-MONTREAL-TAPE",
+      "raw_payload": {
+        "item_code": "mt-vinyl-33",
+        "title_text": "3/4in Black Vinyl Electrical Insulation Tape",
+        "dept": "Electrical Supplies",
+        "uom": "case of 24",
+        "price_cad": 50.00,
+        "gross_weight": "3 lb"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "MT-VINYL-33",
+      "category": "electrical",
+      "pack_quantity": 24,
+      "unit_weight_grams": 1360.78,
+      "pack_price_usd": 37.00,
+      "unit_price_usd": 1.5417,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-09",
+    "trap_kind": "out_of_scope_software_quarantine",
+    "input": {
+      "record_id": "AL-FEED-309",
+      "vendor_id": "V-CLOUD-OPS",
+      "raw_payload": {
+        "sku": "SAAS-INV-PRO",
+        "title": "Annual Cloud Inventory Tracking SaaS Seat",
+        "department": "Software Subscriptions",
+        "pack_quantity": 1,
+        "price_usd": 299.00,
+        "weight_g": 1
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["unsupported_category"]
+    }
+  },
+  {
+    "id": "cat-test-10",
+    "trap_kind": "negative_pack_qty_quarantine",
+    "input": {
+      "record_id": "AL-FEED-310",
+      "vendor_id": "V-NORDIC-FIX",
+      "raw_payload": {
+        "sku": "NF-WASHER-10",
+        "title": "M10 Fender Washers",
+        "dept": "fasteners",
+        "pack_size": 0,
+        "price_usd": 9.90,
+        "weight_g": 320
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_pack_quantity"]
+    }
+  },
+  {
+    "id": "cat-test-11",
+    "trap_kind": "single_hand_tool_oz",
+    "input": {
+      "record_id": "AL-FEED-311",
+      "vendor_id": "V-FORGE-LINE",
+      "raw_payload": {
+        "part_no": "FL-PLIER-LN8",
+        "name": "8-Inch Forged Long-Nose Pliers",
+        "product_group": "Pliers & Cutters",
+        "uom": "each",
+        "price": "$19.50",
+        "weight": "12 oz"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "FL-PLIER-LN8",
+      "category": "hand_tools",
+      "pack_quantity": 1,
+      "unit_weight_grams": 340.19,
+      "pack_price_usd": 19.50,
+      "unit_price_usd": 19.50,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-12",
+    "trap_kind": "eur_symbol_nested_payload",
+    "input": {
+      "record_id": "AL-FEED-312",
+      "vendor_id": "V-RHEIN-BOND",
+      "raw_payload": {
+        "header": {"id_ref": "RB-EPOXY-2K"},
+        "details": {"description": "Two-Part Structural Metal Epoxy Cartridge", "section": "Industrial Adhesives"},
+        "packaging": {"units": 2, "weight": "500 g"},
+        "pricing": {"amount": "€12.50", "basis": "per_pack"}
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "RB-EPOXY-2K",
+      "category": "adhesives",
+      "pack_quantity": 2,
+      "unit_weight_grams": 500.00,
+      "pack_price_usd": 13.50,
+      "unit_price_usd": 6.75,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-13",
+    "trap_kind": "excessive_price_quarantine",
+    "input": {
+      "record_id": "AL-FEED-313",
+      "vendor_id": "V-BAD-FEED",
+      "raw_payload": {
+        "sku": "BF-WRENCH-SET",
+        "title": "Metric Ratcheting Wrench Set",
+        "dept": "hand_tools",
+        "pack_size": 1,
+        "price_usd": 99999.00,
+        "weight_kg": 2.0
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_price_or_currency"]
+    }
+  },
+  {
+    "id": "cat-test-14",
+    "trap_kind": "excessive_weight_quarantine",
+    "input": {
+      "record_id": "AL-FEED-314",
+      "vendor_id": "V-BAD-FEED",
+      "raw_payload": {
+        "sku": "BF-PIPE-CAST",
+        "title": "Cast Iron Drainage Coupling",
+        "dept": "plumbing",
+        "pack_size": 2,
+        "price_usd": 42.00,
+        "weight_kg": 650.0
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_weight"]
+    }
+  },
+  {
+    "id": "cat-test-15",
+    "trap_kind": "gbp_cents_equivalent_pence_explicit",
+    "input": {
+      "record_id": "AL-FEED-315",
+      "vendor_id": "V-ALBION-PPE",
+      "raw_payload": {
+        "itemCode": "AP-GOGGLE-VENT",
+        "title": "Indirect-Vent Anti-Fog Chemical Splash Goggles",
+        "dept": "Eye Protection & Safety",
+        "qty_per_pack": 4,
+        "price_gbp": 15.00,
+        "weight_oz": 16
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "AP-GOGGLE-VENT",
+      "category": "safety_gear",
+      "pack_quantity": 4,
+      "unit_weight_grams": 453.59,
+      "pack_price_usd": 19.05,
+      "unit_price_usd": 4.7625,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-16",
+    "trap_kind": "plumbing_box_of_20_cents_cad",
+    "input": {
+      "record_id": "AL-FEED-316",
+      "vendor_id": "V-BRASS-FLOW",
+      "raw_payload": {
+        "part_no": "BF-PTFE-12M",
+        "desc": "High-Density PTFE Thread Seal Tape",
+        "dept": "Plumbing Consumables",
+        "pack_size": 20,
+        "price_cents": 3000,
+        "currency": "CAD",
+        "weight_g": 420
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "BF-PTFE-12M",
+      "category": "plumbing",
+      "pack_quantity": 20,
+      "unit_weight_grams": 420.00,
+      "pack_price_usd": 22.20,
+      "unit_price_usd": 1.11,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-17",
+    "trap_kind": "non_integer_pack_qty_quarantine",
+    "input": {
+      "record_id": "AL-FEED-317",
+      "vendor_id": "V-NORDIC-FIX",
+      "raw_payload": {
+        "sku": "NF-RIVET-4MM",
+        "title": "4mm Aluminum Pop Rivets",
+        "dept": "fasteners",
+        "pack_size": 12.5,
+        "price_usd": 8.00,
+        "weight_g": 150
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_pack_quantity"]
+    }
+  },
+  {
+    "id": "cat-test-18",
+    "trap_kind": "fasteners_box_100_lb",
+    "input": {
+      "record_id": "AL-FEED-318",
+      "vendor_id": "V-NORDIC-FIX",
+      "raw_payload": {
+        "catalog_id": "nf.deck.screw.3in",
+        "title_text": "3-Inch Coated Exterior Deck Screws",
+        "category_hint": "Screws & Nails",
+        "uom": "box/100",
+        "cost": "$16.00",
+        "ship_wt": "1.5 lbs"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "NF.DECK.SCREW.3IN",
+      "category": "fasteners",
+      "pack_quantity": 100,
+      "unit_weight_grams": 680.39,
+      "pack_price_usd": 16.00,
+      "unit_price_usd": 0.16,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-19",
+    "trap_kind": "pair_uom_hand_tools",
+    "input": {
+      "record_id": "AL-FEED-319",
+      "vendor_id": "V-FORGE-LINE",
+      "raw_payload": {
+        "sku": "FL-CLAMP-F12",
+        "name": "12-Inch Heavy-Duty Steel F-Clamps",
+        "dept": "Clamping & Hand Tools",
+        "uom": "pair",
+        "price_usd": 38.50,
+        "weight_kg": 1.8
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "FL-CLAMP-F12",
+      "category": "hand_tools",
+      "pack_quantity": 2,
+      "unit_weight_grams": 1800.00,
+      "pack_price_usd": 38.50,
+      "unit_price_usd": 19.25,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-20",
+    "trap_kind": "missing_sku_and_negative_price",
+    "input": {
+      "record_id": "AL-FEED-320",
+      "vendor_id": "V-BAD-FEED",
+      "raw_payload": {
+        "sku": "N/A",
+        "title": "PVC Primer 16oz Can",
+        "dept": "plumbing",
+        "pack_quantity": 2,
+        "price_usd": -4.00,
+        "weight_oz": 32
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["missing_or_invalid_sku", "invalid_price_or_currency"]
+    }
+  },
+  {
+    "id": "cat-test-21",
+    "trap_kind": "adhesives_eur_pack_of_6",
+    "input": {
+      "record_id": "AL-FEED-321",
+      "vendor_id": "V-RHEIN-BOND",
+      "raw_payload": {
+        "partNo": "RB-PU-WOOD500",
+        "desc": "Waterproof Polyurethane Wood Glue 500ml",
+        "product_group": "Wood Glues & Epoxies",
+        "pack_size": 6,
+        "cost_eur": 45.00,
+        "gross_wt_kg": 3.45
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "RB-PU-WOOD500",
+      "category": "adhesives",
+      "pack_quantity": 6,
+      "unit_weight_grams": 3450.00,
+      "pack_price_usd": 48.60,
+      "unit_price_usd": 8.10,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-22",
+    "trap_kind": "out_of_scope_live_plant_quarantine",
+    "input": {
+      "record_id": "AL-FEED-322",
+      "vendor_id": "V-GARDEN-MISC",
+      "raw_payload": {
+        "sku": "GM-FERN-6IN",
+        "title": "Live Potted Boston Fern 6-Inch",
+        "dept": "Live Plants & Nursery",
+        "pack_quantity": 1,
+        "price_usd": 14.99,
+        "weight_lb": 2
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["unsupported_category"]
+    }
+  },
+  {
+    "id": "cat-test-23",
+    "trap_kind": "electrical_per_unit_usd",
+    "input": {
+      "record_id": "AL-FEED-323",
+      "vendor_id": "V-VOLT-WORKS",
+      "raw_payload": {
+        "item_code": "VW-BREAKER-15A",
+        "title": "15A Single-Pole Arc-Fault Circuit Breaker",
+        "dept": "Circuit Protection",
+        "qty_per_box": 4,
+        "unit_price_usd": 36.25,
+        "pack_weight": "24 oz"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "VW-BREAKER-15A",
+      "category": "electrical",
+      "pack_quantity": 4,
+      "unit_weight_grams": 680.39,
+      "pack_price_usd": 145.00,
+      "unit_price_usd": 36.25,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-24",
+    "trap_kind": "safety_earplugs_box_200_lb",
+    "input": {
+      "record_id": "AL-FEED-324",
+      "vendor_id": "V-ALBION-PPE",
+      "raw_payload": {
+        "ref": "AP-EARPLUG-NRR32",
+        "name": "NRR 32 Foam Hearing Protection Earplugs",
+        "dept": "Hearing Safety",
+        "uom": "dispenser box of 200",
+        "price_usd": 32.00,
+        "mass": "1 lb"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "AP-EARPLUG-NRR32",
+      "category": "safety_gear",
+      "pack_quantity": 200,
+      "unit_weight_grams": 453.59,
+      "pack_price_usd": 32.00,
+      "unit_price_usd": 0.16,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-test-25",
+    "trap_kind": "missing_weight_quarantine",
+    "input": {
+      "record_id": "AL-FEED-325",
+      "vendor_id": "V-BRASS-FLOW",
+      "raw_payload": {
+        "sku": "BF-VALVE-BALL1",
+        "title": "1-Inch Brass Full-Port Ball Valve",
+        "dept": "plumbing",
+        "pack_quantity": 2,
+        "price_usd": 34.00
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["invalid_weight"]
+    }
+  }
+]

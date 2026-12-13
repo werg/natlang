@@ -1,0 +1,46 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "catalog-clean",
+  "version": "1.0.0",
+  "description": "Normalize a vendor feed item for Alder & Loom.",
+  "include": [
+    "main.ts",
+    "types.ts",
+    "normalize.ts",
+    "extract.nl",
+    "category.nl",
+    "examples.json",
+    "tsconfig.json",
+    "package.json",
+    "normalize.test.mjs",
+    "README.md"
+  ],
+  "targets": {
+    "main": {
+      "entry": "main.ts",
+      "description": "Validate and convert one vendor feed item.",
+      "arguments": [
+        {
+          "name": "input",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "output",
+          "type": "string",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "type": "string",
+          "default": "cold"
+        },
+        {
+          "name": "state-dir",
+          "type": "string",
+          "required": false
+        }
+      ]
+    }
+  }
+}

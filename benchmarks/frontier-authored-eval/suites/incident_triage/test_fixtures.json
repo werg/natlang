@@ -1,0 +1,804 @@
+[
+  {
+    "id": "ci-test-01",
+    "trap_kind": "clean_regression",
+    "input": {
+      "incident_id": "CI-9001",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/compaction-tier",
+      "commit_author": "s.patel",
+      "changed_files": ["crates/lsm/src/compaction.rs"],
+      "job_name": "cargo-test-lsm",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 131},
+        {"attempt": 2, "status": "failed", "duration_sec": 129}
+      ],
+      "log_excerpt": "test lsm::compaction::tests::level_merge_preserves_tombstones ... FAILED\nthread panicked at crates/lsm/src/compaction.rs:289:5:\nexpected tombstone count 4, got 3",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "storage-engine",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "clean_regression"
+    }
+  },
+  {
+    "id": "ci-test-02",
+    "trap_kind": "decoy_log_regression",
+    "input": {
+      "incident_id": "CI-9002",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/gateway-backoff",
+      "commit_author": "d.alvarez",
+      "changed_files": ["services/gateway/src/retry.go"],
+      "job_name": "go-test-gateway",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 64},
+        {"attempt": 2, "status": "failed", "duration_sec": 62}
+      ],
+      "log_excerpt": "=== RUN TestSimulatedRegistry503Backoff\n[MOCK] ERROR: simulated 503 Service Unavailable from container registry\n--- PASS: TestSimulatedRegistry503Backoff (0.01s)\n=== RUN TestExponentialCap\nretry_test.go:88: expected max delay 30s, got 95s\n--- FAIL: TestExponentialCap (0.00s)\nFAIL kestrel/services/gateway/src",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "edge-gateway",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "decoy_log_regression"
+    }
+  },
+  {
+    "id": "ci-test-03",
+    "trap_kind": "runner_oom_in_app_job",
+    "input": {
+      "incident_id": "CI-9003",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/optimizer-cost-model",
+      "commit_author": "l.berg",
+      "changed_files": ["crates/optimizer/src/cost.rs"],
+      "job_name": "cargo-test-optimizer",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 215},
+        {"attempt": 2, "status": "failed", "duration_sec": 210}
+      ],
+      "log_excerpt": "   Compiling kestrel-optimizer v0.9.0\n   Compiling llvm-link-worker\nerror: could not compile `kestrel-optimizer` (lib test)\nCaused by:\n  process didn't exit successfully: `rustc --crate-name kestrel_optimizer` (signal: 9, SIGKILL: kill)\nrunner-daemon: cgroup oom-kill triggered (exit code 137) on worker pool-rust-14",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "page_infra",
+      "blocking": true,
+      "trap_kind": "runner_oom_in_app_job"
+    }
+  },
+  {
+    "id": "ci-test-04",
+    "trap_kind": "known_flake_quarantine",
+    "input": {
+      "incident_id": "CI-9004",
+      "pipeline": "main-nightly",
+      "branch": "main",
+      "commit_author": "h.takahashi",
+      "changed_files": ["ts/sdk/src/batch.ts"],
+      "job_name": "cargo-test-sql",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 170},
+        {"attempt": 2, "status": "failed", "duration_sec": 168},
+        {"attempt": 3, "status": "failed", "duration_sec": 173}
+      ],
+      "log_excerpt": "test sql::executor::test_ephemeral_port_pool_race ... FAILED\nError: address already in use (os error 98) binding test harness port 41002",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": [
+        {"test_name": "test_ephemeral_port_pool_race", "signature": "address already in use (os error 98)"}
+      ]
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "query-planner",
+      "recommended_action": "quarantine_test",
+      "blocking": false,
+      "trap_kind": "known_flake_quarantine"
+    }
+  },
+  {
+    "id": "ci-test-05",
+    "trap_kind": "flake_passed_on_retry",
+    "input": {
+      "incident_id": "CI-9005",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/kms-envelope",
+      "commit_author": "n.khoury",
+      "changed_files": ["services/kms/src/envelope.rs"],
+      "job_name": "ts-sdk-integration",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 88},
+        {"attempt": 2, "status": "passed", "duration_sec": 84}
+      ],
+      "log_excerpt": "FAIL ts/sdk/tests/stream_heartbeat.test.ts\n  Expected heartbeat within 250ms, elapsed 263ms\n[CI] Automatic retry attempt 2 passed cleanly.",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "edge-gateway",
+      "recommended_action": "auto_retry",
+      "blocking": false,
+      "trap_kind": "flake_passed_on_retry"
+    }
+  },
+  {
+    "id": "ci-test-06",
+    "trap_kind": "expired_oidc_page_infra",
+    "input": {
+      "incident_id": "CI-9006",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/auth-jwt-leeway",
+      "commit_author": "p.silva",
+      "changed_files": ["crates/auth/src/jwt.rs"],
+      "job_name": "publish-test-artifacts",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 9}
+      ],
+      "log_excerpt": "Step: Configure artifact cache credentials\nError: Unable to exchange GitHub OIDC token with build cache STS: ExpiredTokenException: CI runner OIDC federation certificate expired at 00:00Z",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "page_infra",
+      "blocking": true,
+      "trap_kind": "expired_oidc_page_infra"
+    }
+  },
+  {
+    "id": "ci-test-07",
+    "trap_kind": "ci_script_real_regression",
+    "input": {
+      "incident_id": "CI-9007",
+      "pipeline": "pr-merge-gate",
+      "branch": "chore/upgrade-rust-toolchain",
+      "commit_author": "k.novak",
+      "changed_files": ["ci/scripts/lint_workspace.sh", "docker/ci-base.Dockerfile"],
+      "job_name": "workspace-lint",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 5},
+        {"attempt": 2, "status": "failed", "duration_sec": 5}
+      ],
+      "log_excerpt": "+ ./ci/scripts/lint_workspace.sh\nci/scripts/lint_workspace.sh: line 42: syntax error near unexpected token `fi'\nProcess exited with code 2",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "build-infra",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "ci_script_real_regression"
+    }
+  },
+  {
+    "id": "ci-test-08",
+    "trap_kind": "security_regression",
+    "input": {
+      "incident_id": "CI-9008",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/kms-key-rotation",
+      "commit_author": "e.okafor",
+      "changed_files": ["services/kms/src/rotate.rs", "crates/auth/src/verify.rs"],
+      "job_name": "cargo-test-security",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 77},
+        {"attempt": 2, "status": "failed", "duration_sec": 78}
+      ],
+      "log_excerpt": "test kms::rotate::tests::rejects_revoked_key_version ... FAILED\nthread panicked at services/kms/src/rotate.rs:119:9:\nrevoked key v2 was erroneously accepted for decrypt",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "security-platform",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "security_regression"
+    }
+  },
+  {
+    "id": "ci-test-09",
+    "trap_kind": "runner_preempted_single_attempt",
+    "input": {
+      "incident_id": "CI-9009",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/wal-sync-batch",
+      "commit_author": "s.patel",
+      "changed_files": ["crates/wal/src/writer.rs"],
+      "job_name": "cargo-test-wal",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 31}
+      ],
+      "log_excerpt": "Compiling kestrel-wal v0.9.0\n[runner-control] Spot instance worker-arm64-09 received cloud preemption notice (SIGTERM); lost runner heartbeat before test execution.",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "auto_retry",
+      "blocking": false,
+      "trap_kind": "runner_preempted_single_attempt"
+    }
+  },
+  {
+    "id": "ci-test-10",
+    "trap_kind": "typescript_compile_error",
+    "input": {
+      "incident_id": "CI-9010",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sdk-cursor-pagination",
+      "commit_author": "r.okonkwo",
+      "changed_files": ["ts/sdk/src/cursor.ts"],
+      "job_name": "ts-typecheck",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 19}
+      ],
+      "log_excerpt": "ts/sdk/src/cursor.ts(64,18): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.\nFound 1 error in ts/sdk/src/cursor.ts:64",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "edge-gateway",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "typescript_compile_error"
+    }
+  },
+  {
+    "id": "ci-test-11",
+    "trap_kind": "single_disk_full_page_infra",
+    "input": {
+      "incident_id": "CI-9011",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sql-window-fn",
+      "commit_author": "m.rossi",
+      "changed_files": ["crates/sql/src/window.rs"],
+      "job_name": "cargo-test-sql",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 62}
+      ],
+      "log_excerpt": "error: failed to write `/runner/target/debug/deps/libkestrel_sql.rlib`: No space left on device (os error 28, ENOSPC)",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "page_infra",
+      "blocking": true,
+      "trap_kind": "single_disk_full_page_infra"
+    }
+  },
+  {
+    "id": "ci-test-12",
+    "trap_kind": "known_flake_single_attempt",
+    "input": {
+      "incident_id": "CI-9012",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/auth-audit-log",
+      "commit_author": "p.silva",
+      "changed_files": ["crates/auth/src/audit.rs"],
+      "job_name": "cargo-test-wal",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 103}
+      ],
+      "log_excerpt": "test wal::replication::test_leader_election_jitter ... FAILED\nError: quorum timeout after 400ms during synthetic clock skew",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": [
+        {"test_name": "test_leader_election_jitter", "signature": "quorum timeout after 400ms during synthetic clock skew"}
+      ]
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "storage-engine",
+      "recommended_action": "auto_retry",
+      "blocking": false,
+      "trap_kind": "known_flake_single_attempt"
+    }
+  },
+  {
+    "id": "ci-test-13",
+    "trap_kind": "npm_registry_tls_timeout_single",
+    "input": {
+      "incident_id": "CI-9013",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sdk-telemetry",
+      "commit_author": "r.okonkwo",
+      "changed_files": ["ts/sdk/src/metrics.ts"],
+      "job_name": "npm-install-sdk",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 35}
+      ],
+      "log_excerpt": "npm ERR! code ETIMEDOUT\nnpm ERR! errno ETIMEDOUT\nnpm ERR! network request to https://registry.npmjs.org/typescript failed, reason: TLS handshake timeout",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "auto_retry",
+      "blocking": false,
+      "trap_kind": "npm_registry_tls_timeout_single"
+    }
+  },
+  {
+    "id": "ci-test-14",
+    "trap_kind": "persistent_registry_503_main",
+    "input": {
+      "incident_id": "CI-9014",
+      "pipeline": "main-release",
+      "branch": "main",
+      "commit_author": "k.novak",
+      "changed_files": ["services/gateway/src/health.go"],
+      "job_name": "docker-pull-base",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 22},
+        {"attempt": 2, "status": "failed", "duration_sec": 21}
+      ],
+      "log_excerpt": "docker pull ghcr.io/kestrel-internal/rust-builder:1.83\nError response from daemon: received unexpected HTTP status: 503 Service Unavailable",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "page_infra",
+      "blocking": true,
+      "trap_kind": "persistent_registry_503_main"
+    }
+  },
+  {
+    "id": "ci-test-15",
+    "trap_kind": "sql_planner_snapshot_regression",
+    "input": {
+      "incident_id": "CI-9015",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/hash-join-pushdown",
+      "commit_author": "l.berg",
+      "changed_files": ["crates/optimizer/src/pushdown.rs", "crates/sql/tests/plans.snap"],
+      "job_name": "cargo-test-optimizer",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 91},
+        {"attempt": 2, "status": "failed", "duration_sec": 92}
+      ],
+      "log_excerpt": "test optimizer::pushdown::tests::predicate_through_outer_join ... FAILED\nSnapshot mismatch in crates/optimizer/src/pushdown.rs:\n- Filter(a > 5) -> LeftJoin\n+ LeftJoin -> Filter(a > 5) // invalid pushdown across null-preserving side",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "query-planner",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "sql_planner_snapshot_regression"
+    }
+  },
+  {
+    "id": "ci-test-16",
+    "trap_kind": "known_flake_security_quarantine",
+    "input": {
+      "incident_id": "CI-9016",
+      "pipeline": "main-nightly",
+      "branch": "main",
+      "commit_author": "s.patel",
+      "changed_files": ["crates/wal/src/index.rs"],
+      "job_name": "cargo-test-auth",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 60},
+        {"attempt": 2, "status": "failed", "duration_sec": 59}
+      ],
+      "log_excerpt": "test auth::mtls::test_ocsp_staple_clock_race ... FAILED\nError: OCSP nextUpdate delta differed by 1000ms across virtual clock boundary",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": [
+        {"test_name": "test_ocsp_staple_clock_race", "signature": "OCSP nextUpdate delta differed by 1000ms"}
+      ]
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "security-platform",
+      "recommended_action": "quarantine_test",
+      "blocking": false,
+      "trap_kind": "known_flake_security_quarantine"
+    }
+  },
+  {
+    "id": "ci-test-17",
+    "trap_kind": "decoy_slow_mirror_then_real_regression",
+    "input": {
+      "incident_id": "CI-9017",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/lsm-bloom-filter",
+      "commit_author": "a.chen",
+      "changed_files": ["crates/lsm/src/bloom.rs"],
+      "job_name": "cargo-test-lsm",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 115},
+        {"attempt": 2, "status": "failed", "duration_sec": 110}
+      ],
+      "log_excerpt": "WARN: crates.io mirror responded slowly (4.2s), succeeded on retry.\n   Compiling kestrel-lsm v0.9.0\ntest lsm::bloom::tests::false_positive_bound ... FAILED\nthread panicked at crates/lsm/src/bloom.rs:73:9:\nfalse positive rate 0.42 exceeded max 0.02 due to bitmask shift overflow",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "storage-engine",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "decoy_slow_mirror_then_real_regression"
+    }
+  },
+  {
+    "id": "ci-test-18",
+    "trap_kind": "flake_passed_retry_gateway",
+    "input": {
+      "incident_id": "CI-9018",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sql-cte-inline",
+      "commit_author": "m.rossi",
+      "changed_files": ["crates/sql/src/cte.rs"],
+      "job_name": "go-test-gateway",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 49},
+        {"attempt": 2, "status": "passed", "duration_sec": 47}
+      ],
+      "log_excerpt": "=== RUN TestRateLimiterWindowBoundary\nservices/gateway/src/limiter_test.go:52: burst window ticked mid-assertion (101 vs 100)\n--- FAIL: TestRateLimiterWindowBoundary\n[CI] Retry attempt 2: PASS",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "edge-gateway",
+      "recommended_action": "auto_retry",
+      "blocking": false,
+      "trap_kind": "flake_passed_retry_gateway"
+    }
+  },
+  {
+    "id": "ci-test-19",
+    "trap_kind": "docker_copy_typo_regression",
+    "input": {
+      "incident_id": "CI-9019",
+      "pipeline": "pr-merge-gate",
+      "branch": "chore/slim-gateway-image",
+      "commit_author": "k.novak",
+      "changed_files": ["docker/gateway.Dockerfile"],
+      "job_name": "docker-build-gateway",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 12},
+        {"attempt": 2, "status": "failed", "duration_sec": 11}
+      ],
+      "log_excerpt": "#9 [stage-1 2/3] COPY --from=builder /out/gatway-bin /usr/local/bin/gateway\nERROR: failed to calculate checksum of ref: \"/out/gatway-bin\": not found",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "build-infra",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "docker_copy_typo_regression"
+    }
+  },
+  {
+    "id": "ci-test-20",
+    "trap_kind": "artifact_cache_504_single",
+    "input": {
+      "incident_id": "CI-9020",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/auth-scopes",
+      "commit_author": "e.okafor",
+      "changed_files": ["crates/auth/src/scopes.rs"],
+      "job_name": "cargo-test-auth",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 29}
+      ],
+      "log_excerpt": "Restoring sccache build cache...\nsccache: error: remote cache endpoint https://sccache.ci.internal returned 504 Gateway Timeout during setup",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "auto_retry",
+      "blocking": false,
+      "trap_kind": "artifact_cache_504_single"
+    }
+  },
+  {
+    "id": "ci-test-21",
+    "trap_kind": "multiteam_pr_failing_module_routing",
+    "input": {
+      "incident_id": "CI-9021",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/auth-header-propagation",
+      "commit_author": "p.silva",
+      "changed_files": ["services/gateway/src/middleware.go", "crates/auth/src/token.rs"],
+      "job_name": "cargo-test-auth",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 55},
+        {"attempt": 2, "status": "failed", "duration_sec": 56}
+      ],
+      "log_excerpt": "test auth::token::tests::rejects_empty_audience ... FAILED\nthread panicked at crates/auth/src/token.rs:204:13:\nempty aud claim was not rejected",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "security-platform",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "multiteam_pr_failing_module_routing"
+    }
+  },
+  {
+    "id": "ci-test-22",
+    "trap_kind": "known_flake_ci_harness_quarantine",
+    "input": {
+      "incident_id": "CI-9022",
+      "pipeline": "main-nightly",
+      "branch": "main",
+      "commit_author": "k.novak",
+      "changed_files": ["crates/sql/src/agg.rs"],
+      "job_name": "ci-self-test",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 30},
+        {"attempt": 2, "status": "failed", "duration_sec": 31}
+      ],
+      "log_excerpt": "FAIL ci/tests/test_parallel_cache_lock.py::test_lock_contention_timeout\nTimeoutError: ephemeral lockfile contended > 200ms on shared tmpfs",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": [
+        {"test_name": "test_lock_contention_timeout", "signature": "ephemeral lockfile contended > 200ms"}
+      ]
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "build-infra",
+      "recommended_action": "quarantine_test",
+      "blocking": false,
+      "trap_kind": "known_flake_ci_harness_quarantine"
+    }
+  },
+  {
+    "id": "ci-test-23",
+    "trap_kind": "sql_parser_syntax_regression",
+    "input": {
+      "incident_id": "CI-9023",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sql-qualify-clause",
+      "commit_author": "m.rossi",
+      "changed_files": ["crates/sql/src/grammar.rs"],
+      "job_name": "cargo-test-sql",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 81},
+        {"attempt": 2, "status": "failed", "duration_sec": 80}
+      ],
+      "log_excerpt": "test sql::grammar::tests::parse_qualify_with_having ... FAILED\nParseError: unexpected token `QUALIFY` at col 48 in crates/sql/src/grammar.rs:512",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "query-planner",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "sql_parser_syntax_regression"
+    }
+  },
+  {
+    "id": "ci-test-24",
+    "trap_kind": "persistent_mirror_502_two_attempts",
+    "input": {
+      "incident_id": "CI-9024",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/wal-checkpoint",
+      "commit_author": "a.chen",
+      "changed_files": ["crates/wal/src/checkpoint.rs"],
+      "job_name": "cargo-test-wal",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 18},
+        {"attempt": 2, "status": "failed", "duration_sec": 19}
+      ],
+      "log_excerpt": "Downloading packages from internal proxy https://crates-proxy.ci.internal\nerror: HTTP 502 Bad Gateway from crates-proxy.ci.internal (attempt 2 of 2)",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "page_infra",
+      "blocking": true,
+      "trap_kind": "persistent_mirror_502_two_attempts"
+    }
+  },
+  {
+    "id": "ci-test-25",
+    "trap_kind": "decoy_oom_string_in_test_output",
+    "input": {
+      "incident_id": "CI-9025",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/gateway-payload-cap",
+      "commit_author": "d.alvarez",
+      "changed_files": ["services/gateway/src/body_limit.go"],
+      "job_name": "go-test-gateway",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 34},
+        {"attempt": 2, "status": "failed", "duration_sec": 35}
+      ],
+      "log_excerpt": "=== RUN TestRejectOversizedBody\nlogger: client payload rejected with message 'simulated OOM protection exit 137'\nbody_limit_test.go:41: expected HTTP 413 Payload Too Large, got HTTP 200 OK\n--- FAIL: TestRejectOversizedBody (0.00s)",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "edge-gateway",
+      "recommended_action": "block_merge",
+      "blocking": true,
+      "trap_kind": "decoy_oom_string_in_test_output"
+    }
+  }
+]

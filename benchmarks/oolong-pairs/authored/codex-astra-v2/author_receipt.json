@@ -1,0 +1,62 @@
+{
+  "run_id": "codex-astra-v2",
+  "created_utc": "2026-12-13T19:32:21.370112+00:00",
+  "benchmark": "oolong-pairs",
+  "author_tool": "codex exec",
+  "author_model": "gpt-6.3-astra",
+  "status": "frozen",
+  "attempts": 1,
+  "repaired": false,
+  "wall_time_seconds": 233.916,
+  "token_usage": {
+    "input_tokens": 838817,
+    "cached_input_tokens": 808320,
+    "output_tokens": 7674,
+    "reasoning_output_tokens": 265,
+    "total_tokens": 846491
+  },
+  "program_dir": "/home/werg/natlang/benchmarks/oolong-pairs/authored/codex-astra-v2/program",
+  "program_sha256": "10cff9d40a29d082ed885d4837e4d7bddf7b8bdc1eebde4d669f5426dd0607f2",
+  "zero_leakage_report": {
+    "ok": true,
+    "files_scanned": 35,
+    "real_needles_checked": 105,
+    "violations": []
+  },
+  "final_check": {
+    "ok": true,
+    "nl_files": [
+      "classifyInstance.nl",
+      "parseQuestion.nl"
+    ],
+    "dev_results": [],
+    "returncode": 0
+  },
+  "attempt_details": [
+    {
+      "attempt": 1,
+      "kind": "initial",
+      "codex_returncode": 0,
+      "wall_time_seconds": 233.916,
+      "usage": {
+        "input_tokens": 838817,
+        "cached_input_tokens": 808320,
+        "output_tokens": 7674,
+        "reasoning_output_tokens": 265,
+        "total_tokens": 846491
+      },
+      "check_passed": true,
+      "check_result": {
+        "ok": true,
+        "nl_files": [
+          "classifyInstance.nl",
+          "parseQuestion.nl"
+        ],
+        "dev_results": [],
+        "returncode": 0
+      }
+    }
+  ],
+  "git_commit": "2b0810528a0617b87c06d1dc6c58d483cc5e3ab5",
+  "git_dirty": true
+}

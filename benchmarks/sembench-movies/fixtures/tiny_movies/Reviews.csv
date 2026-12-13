@@ -1,0 +1,17 @@
+id,reviewId,creationDate,criticName,isTopCritic,originalScore,reviewState,publicatioName,reviewText,scoreSentiment,reviewUrl
+taken_3,t3_1,2015-01-10,Critic A,False,4/5,fresh,Daily Film,"A thrilling, entertaining, and surprisingly fun action ride with strong pacing.",POSITIVE,http://example.org/t3_1
+taken_3,t3_2,2015-01-11,Critic B,False,4/5,fresh,Cinema Weekly,"Surprisingly enjoyable and gripping entertainment from start to finish.",POSITIVE,http://example.org/t3_2
+taken_3,t3_3,2015-01-12,Critic C,True,1/5,rotten,Metro Review,"A terrible, boring, and exhausting mess with awful editing.",NEGATIVE,http://example.org/t3_3
+taken_3,t3_4,2015-01-13,Critic D,False,2/5,rotten,Screen Notes,"Dull, tedious, and disappointing sequel that feels completely lifeless.",NEGATIVE,http://example.org/t3_4
+taken_3,t3_5,2015-01-14,Critic E,False,1/5,rotten,Reel Watch,"Awful plot, chaotic action, and painfully dull performances.",NEGATIVE,http://example.org/t3_5
+taken_3,t3_6,2015-01-15,Critic F,True,2/5,rotten,Film Ledger,"A weak, tired, and frustratingly mediocre thriller.",NEGATIVE,http://example.org/t3_6
+ant_man_and_the_wasp_quantumania,am_1,2023-02-18,Critic G,True,5/5,fresh,CineStar,"Brilliant, joyful, and wonderfully imaginative sci-fi adventure.",POSITIVE,http://example.org/am_1
+ant_man_and_the_wasp_quantumania,am_2,2023-02-19,Critic H,False,4/5,fresh,Pop Review,"Fun, lively, and genuinely entertaining with great chemistry.",POSITIVE,http://example.org/am_2
+ant_man_and_the_wasp_quantumania,am_3,2023-02-20,Critic I,False,4/5,fresh,Orbit Mag,"Charming, exciting, and well-crafted spectacle that delights.",POSITIVE,http://example.org/am_3
+ant_man_and_the_wasp_quantumania,am_4,2023-02-21,Critic J,True,2/5,rotten,Critic Wire,"Boring, messy, and visually dull with a weak script.",NEGATIVE,http://example.org/am_4
+ant_man_and_the_wasp_quantumania,am_5,2023-02-22,Critic K,False,1/5,rotten,Sound & Frame,"Terrible pacing, awful dialogue, and thoroughly disappointing.",NEGATIVE,http://example.org/am_5
+ant_man_and_the_wasp_quantumania,am_6,2023-02-23,Critic L,False,2/5,rotten,Film Desk,"Tedious, flat, and uninspired superhero clutter.",NEGATIVE,http://example.org/am_6
+get_out,go_1,2017-02-25,Critic M,True,5/5,fresh,Arts Daily,"Masterpiece! Brilliant, sharp, thrilling, and deeply unforgettable.",POSITIVE,http://example.org/go_1
+get_out,go_2,2017-02-26,Critic N,True,5/5,fresh,Screen Journal,"An extraordinary, gripping, and superlative triumph of filmmaking.",POSITIVE,http://example.org/go_2
+west_side_story_2021,ws_1,2021-12-11,Critic O,True,5/5,fresh,Stage & Film,"Glorious, radiant, wonderful, and breathtaking musical mastery.",POSITIVE,http://example.org/ws_1
+west_side_story_2021,ws_2,2021-12-12,Critic P,False,5/5,fresh,City Arts,"Superb, joyful, and magnificent revival with thrilling energy.",POSITIVE,http://example.org/ws_2

@@ -1,0 +1,37 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "@natlang/sembench-movies",
+  "version": "0.1.0",
+  "description": "NatLang semantic-operator adapter for the 10 SemBench Movies queries (Q1-Q10) with typed per-row decisions and content-addressed judgment caching.",
+  "include": [
+    "package.json",
+    "types.ts",
+    "isPositiveReview.nl",
+    "classifySentiment.nl",
+    "compareSentimentPair.nl",
+    "scoreReview.nl",
+    "adapter.ts",
+    "main.ts"
+  ],
+  "targets": {
+    "sembench-movies": {
+      "entry": "main.ts",
+      "authority": [
+        "filesystem:workspace"
+      ],
+      "description": "Execute one SemBench Movies query (Q1-Q10) over visible Movies/Reviews rows with optional per-row judgment cache.",
+      "arguments": [
+        {
+          "name": "input",
+          "type": "string",
+          "path": "file",
+          "description": "Path to JSON payload containing { queryId, movies, reviews, cachePath?, joinMode?, concurrency?, modelId? }."
+        }
+      ]
+    }
+  },
+  "engines": {
+    "natlang": ">=0.1.0",
+    "node": ">=22.13.0"
+  }
+}

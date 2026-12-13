@@ -1,0 +1,101 @@
+{
+  "schema": "frontier-authored-eval.pack/v1",
+  "pack_id": "pack-20261213-v1",
+  "created_utc": "2026-12-13T19:50:01.094501+00:00",
+  "author_tool": "codex exec",
+  "author_model": "gpt-6.3-astra",
+  "run_dev_checked": false,
+  "summary": {
+    "suites_total": 4,
+    "suites_passed_attempt_1": 4,
+    "suites_passed_final": 4,
+    "attempt_1_pass_rate": 1.0,
+    "final_pass_rate": 1.0,
+    "total_wall_time_seconds": 884.356,
+    "token_usage": {
+      "input_tokens": 3197520,
+      "cached_input_tokens": 3063168,
+      "output_tokens": 28119,
+      "reasoning_output_tokens": 1019,
+      "total_tokens": 3225639
+    },
+    "compiler_error_code_counts": {},
+    "idiom_adoption_by_suite_count": {
+      "crisp_invariants": 3,
+      "readout_decision": 4,
+      "typed_nl_imports": 4,
+      "untrusted_type": 4
+    }
+  },
+  "suites": {
+    "invoice_triage": {
+      "status": "frozen",
+      "attempts": 1,
+      "passed_attempt_1": true,
+      "passed_final": true,
+      "program_dir": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/invoice_triage/program",
+      "program_sha256": "9c2ac01b4ae6ddb0c64bfb7fc674660c66c4651df6fe3a53ca615f3b446a4f18",
+      "primitives_used": [
+        "crisp_invariants",
+        "readout_decision",
+        "typed_nl_imports",
+        "untrusted_type"
+      ],
+      "anti_patterns_found": [],
+      "compiler_error_codes": [],
+      "audit_path": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/invoice_triage/author_audit.json"
+    },
+    "incident_triage": {
+      "status": "frozen",
+      "attempts": 1,
+      "passed_attempt_1": true,
+      "passed_final": true,
+      "program_dir": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/incident_triage/program",
+      "program_sha256": "6b15e87a2354c7a5271e293a79faa244e47ca3881af28fddcb4167aa65ba0a16",
+      "primitives_used": [
+        "crisp_invariants",
+        "readout_decision",
+        "typed_nl_imports",
+        "untrusted_type"
+      ],
+      "anti_patterns_found": [],
+      "compiler_error_codes": [],
+      "audit_path": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/incident_triage/author_audit.json"
+    },
+    "catalog_clean": {
+      "status": "frozen",
+      "attempts": 1,
+      "passed_attempt_1": true,
+      "passed_final": true,
+      "program_dir": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/catalog_clean/program",
+      "program_sha256": "8a7bf01b0302bc9afbae50a24b192262f61f803b969c1bea64d70c7031e1ac74",
+      "primitives_used": [
+        "readout_decision",
+        "typed_nl_imports",
+        "untrusted_type"
+      ],
+      "anti_patterns_found": [],
+      "compiler_error_codes": [],
+      "audit_path": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/catalog_clean/author_audit.json"
+    },
+    "policy_gate": {
+      "status": "frozen",
+      "attempts": 1,
+      "passed_attempt_1": true,
+      "passed_final": true,
+      "program_dir": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/policy_gate/program",
+      "program_sha256": "ddb2c765620edfb9d709e725c54ab4290a30b6517a8974109a5b1f3ad5f16670",
+      "primitives_used": [
+        "crisp_invariants",
+        "readout_decision",
+        "typed_nl_imports",
+        "untrusted_type"
+      ],
+      "anti_patterns_found": [],
+      "compiler_error_codes": [],
+      "audit_path": "/home/werg/natlang/benchmarks/frontier-authored-eval/packs/pack-20261213-v1/policy_gate/author_audit.json"
+    }
+  },
+  "git_commit": "2b0810528a0617b87c06d1dc6c58d483cc5e3ab5",
+  "git_dirty": true
+}

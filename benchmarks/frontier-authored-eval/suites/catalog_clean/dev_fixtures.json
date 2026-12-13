@@ -1,0 +1,115 @@
+[
+  {
+    "id": "cat-dev-01",
+    "description": "Drifted keys with CAD currency and lb weight",
+    "input": {
+      "record_id": "DEV-FEED-01",
+      "vendor_id": "V-MAPLE-DEV",
+      "raw_payload": {
+        "partNo": "  ml-bolt-8x40 ",
+        "name": "M8x40 Zinc Carriage Bolts",
+        "dept": "Nuts, Bolts & Anchors",
+        "uom": "box of 50",
+        "cost_cad": 25.00,
+        "ship_wt": "2 lb"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "ML-BOLT-8X40",
+      "category": "fasteners",
+      "pack_quantity": 50,
+      "unit_weight_grams": 907.18,
+      "pack_price_usd": 18.50,
+      "unit_price_usd": 0.37,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-dev-02",
+    "description": "Price in cents and oz weight",
+    "input": {
+      "record_id": "DEV-FEED-02",
+      "vendor_id": "V-BOND-DEV",
+      "raw_payload": {
+        "item_code": "BD-CA-20G",
+        "title_text": "Cyanoacrylate Super Glue Tubes",
+        "product_group": "Glue & Sealants",
+        "qty_per_pack": 6,
+        "price_cents": 1440,
+        "currency": "USD",
+        "weight_oz": 8
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "normalized",
+      "sku": "BD-CA-20G",
+      "category": "adhesives",
+      "pack_quantity": 6,
+      "unit_weight_grams": 226.80,
+      "pack_price_usd": 14.40,
+      "unit_price_usd": 2.40,
+      "required_violations": []
+    }
+  },
+  {
+    "id": "cat-dev-03",
+    "description": "Quarantine negative price and placeholder SKU",
+    "input": {
+      "record_id": "DEV-FEED-03",
+      "vendor_id": "V-BAD-DEV",
+      "raw_payload": {
+        "sku": "TBD",
+        "desc": "Insulated Wire Stripper",
+        "cat": "hand_tools",
+        "pack_size": 1,
+        "price_usd": -12.50,
+        "weight_g": 210
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["missing_or_invalid_sku", "invalid_price_or_currency"]
+    }
+  },
+  {
+    "id": "cat-dev-04",
+    "description": "Quarantine out-of-scope category (food)",
+    "input": {
+      "record_id": "DEV-FEED-04",
+      "vendor_id": "V-MISC-DEV",
+      "raw_payload": {
+        "catalog_id": "ROAST-BEAN-2LB",
+        "title": "Whole Bean Espresso Coffee",
+        "department": "Breakroom Groceries",
+        "pack_quantity": 1,
+        "price": "$24.00",
+        "mass": "2 lb"
+      },
+      "exchange_rates_to_usd": {"USD": 1.0, "CAD": 0.74, "EUR": 1.08, "GBP": 1.27},
+      "allowed_categories": ["fasteners", "adhesives", "electrical", "plumbing", "safety_gear", "hand_tools"]
+    },
+    "expected": {
+      "status": "quarantined",
+      "sku": null,
+      "category": null,
+      "pack_quantity": null,
+      "unit_weight_grams": null,
+      "pack_price_usd": null,
+      "unit_price_usd": null,
+      "required_violations": ["unsupported_category"]
+    }
+  }
+]

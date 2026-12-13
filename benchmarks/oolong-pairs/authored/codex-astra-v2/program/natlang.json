@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "oolong-pairs",
+  "version": "1.0.0",
+  "description": "Find distinct pairs of users by TREC answer types and dates.",
+  "include": ["main.ts", "types.ts", "parseQuestion.nl", "classifyInstance.nl", "records.ts", "predicate.ts", "cache.ts", "offline.ts", "examples.json"],
+  "targets": {
+    "main": {
+      "entry": "main.ts",
+      "description": "Read context and question files and write sorted pairs.",
+      "arguments": [
+        {"name":"context","type":"string","required":true},
+        {"name":"question","type":"string","required":true},
+        {"name":"output","type":"string","required":true},
+        {"name":"cache","type":"string"},
+        {"name":"mock-labels","type":"string","description":"Offline fixture label map"}
+      ]
+    }
+  }
+}

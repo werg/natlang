@@ -1,0 +1,4 @@
+.natlang/
+dist/
+node_modules/
+*.d.nl.ts

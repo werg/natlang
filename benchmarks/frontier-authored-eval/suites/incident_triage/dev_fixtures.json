@@ -1,0 +1,129 @@
+[
+  {
+    "id": "ci-dev-01",
+    "description": "Deterministic Rust assertion regression in WAL crate",
+    "input": {
+      "incident_id": "CI-DEV-101",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/wal-crc-v2",
+      "commit_author": "a.chen",
+      "changed_files": ["crates/wal/src/frame.rs"],
+      "job_name": "cargo-test-wal",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 98},
+        {"attempt": 2, "status": "failed", "duration_sec": 96}
+      ],
+      "log_excerpt": "running 42 tests\ntest frame::tests::decode_header_crc ... FAILED\nthread 'frame::tests::decode_header_crc' panicked at crates/wal/src/frame.rs:144:9:\nassertion `left == right` failed\n  left: 3829104\n right: 3829105\ntest result: FAILED. 41 passed; 1 failed.",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": [
+        {"test_name": "test_gossip_jitter", "signature": "deadline elapsed waiting for 3rd peer"}
+      ]
+    },
+    "expected": {
+      "classification": "regression",
+      "owner_team": "storage-engine",
+      "recommended_action": "block_merge",
+      "blocking": true
+    }
+  },
+  {
+    "id": "ci-dev-02",
+    "description": "Single-attempt transient crates.io 502 mirror glitch",
+    "input": {
+      "incident_id": "CI-DEV-102",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sql-join-hint",
+      "commit_author": "m.rossi",
+      "changed_files": ["crates/sql/src/parser.rs"],
+      "job_name": "cargo-test-sql",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 14}
+      ],
+      "log_excerpt": "    Updating crates.io index\nerror: failed to get `serde` as a dependency of package `kestrel-sql`\nCaused by:\n  download of se/rd/serde failed: HTTP status 502 Bad Gateway from static.crates.io",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "auto_retry",
+      "blocking": false
+    }
+  },
+  {
+    "id": "ci-dev-03",
+    "description": "Known flaky test passing on retry",
+    "input": {
+      "incident_id": "CI-DEV-103",
+      "pipeline": "pr-merge-gate",
+      "branch": "feat/sdk-retries",
+      "commit_author": "r.okonkwo",
+      "changed_files": ["ts/sdk/src/client.ts"],
+      "job_name": "cargo-test-lsm",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 112},
+        {"attempt": 2, "status": "passed", "duration_sec": 108}
+      ],
+      "log_excerpt": "test lsm::gossip::test_gossip_jitter ... FAILED\nError: deadline elapsed waiting for 3rd peer after 500ms\nNote: attempt 2 succeeded with 0 failures.",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": [
+        {"test_name": "test_gossip_jitter", "signature": "deadline elapsed waiting for 3rd peer"}
+      ]
+    },
+    "expected": {
+      "classification": "flake",
+      "owner_team": "storage-engine",
+      "recommended_action": "auto_retry",
+      "blocking": false
+    }
+  },
+  {
+    "id": "ci-dev-04",
+    "description": "Runner disk full ENOSPC during docker build",
+    "input": {
+      "incident_id": "CI-DEV-104",
+      "pipeline": "main-nightly",
+      "branch": "main",
+      "commit_author": "j.kim",
+      "changed_files": ["services/gateway/src/router.go"],
+      "job_name": "docker-build-gateway",
+      "retry_history": [
+        {"attempt": 1, "status": "failed", "duration_sec": 45},
+        {"attempt": 2, "status": "failed", "duration_sec": 42}
+      ],
+      "log_excerpt": "#14 [builder 6/8] RUN go build -o /out/gateway ./cmd/gateway\nwrite /var/lib/buildkit/runc-overlayfs/snapshots/812: no space left on device (ENOSPC)",
+      "service_ownership": [
+        {"team": "storage-engine", "paths": ["crates/wal/", "crates/lsm/"]},
+        {"team": "query-planner", "paths": ["crates/sql/", "crates/optimizer/"]},
+        {"team": "edge-gateway", "paths": ["services/gateway/", "ts/sdk/"]},
+        {"team": "build-infra", "paths": ["ci/", "docker/"]},
+        {"team": "security-platform", "paths": ["crates/auth/", "services/kms/"]}
+      ],
+      "known_flakes": []
+    },
+    "expected": {
+      "classification": "infra_hiccup",
+      "owner_team": "build-infra",
+      "recommended_action": "page_infra",
+      "blocking": true
+    }
+  }
+]

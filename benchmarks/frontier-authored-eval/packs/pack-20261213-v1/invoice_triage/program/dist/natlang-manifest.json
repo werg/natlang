@@ -1,0 +1,336 @@
+{
+  "version": 8,
+  "inline": [],
+  "named": [
+    {
+      "id": "nl:cause.nl",
+      "source": "cause.nl",
+      "signature": "(vendorNote: Untrusted<string>, memo: Untrusted<string>) => boolean"
+    },
+    {
+      "id": "nl:receipt.nl",
+      "source": "receipt.nl",
+      "signature": "(receiverNote: Untrusted<string>, coverage: Coverage[]) => ReceiptIssue"
+    },
+    {
+      "id": "nl:service.nl",
+      "source": "service.nl",
+      "signature": "(items: Item[], vendorNote: Untrusted<string>, memo: Untrusted<string>) => boolean"
+    },
+    {
+      "id": "nl:vendor.nl",
+      "source": "vendor.nl",
+      "signature": "(vendorNote: Untrusted<string>) => VendorIssue"
+    }
+  ],
+  "sites": [],
+  "adaptation": {
+    "schema": "natlang.program/v1",
+    "id": "frontier-author-invoice_triage-2mtat0a5",
+    "protocol": 8,
+    "buildHash": "c63c16b420736123f1b6c7d0996a29afeb8c09a50735dbe976c23ab215c131a1",
+    "sources": {
+      "cause.nl": "---\ndescription: Determine whether a supplier substantiates the excess charge.\nargs:\n  vendorNote: Untrusted<string>\n  memo: Untrusted<string>\nreturns: boolean\nreadout: decision\n---\nDoes the vendor explain the overage with a specific legitimate operating expense?\nExamples include fuel or tariff surcharges, port drayage, hazardous or refrigerated handling and dock overtime. Use the memo for local terminology. Only the vendor can document the actual cause on this bill. A generic price change, unexplained uplift, administrative convenience charge or request for approval is insufficient.\n",
+      "receipt.nl": "---\ndescription: Interpret the dock report for billed units.\nargs:\n  receiverNote: Untrusted<string>\n  coverage: Coverage[]\nreturns: ReceiptIssue\nreadout: decision\n---\nDoes the receiver report a current shortage of usable billed units or an unresolved specification issue?\nChoose short_or_damaged for missing, broken, leaking, rejected as damaged or short-shipped units leaving the billed quantity uncovered. Dock remarks can correct an inaccurate recorded count. spareUnits is the cushion already available beyond the bill after recorded damage. Allow for extras, replacements and partial billing. Damage confined to packaging with intact contents is clear.\nChoose spec_dispute for wrong grade, unauthorized substitution, expired certification or similar nonconformance requiring buyer review even when the count is intact. A physical shortage takes priority.\nUse clear for routine receiving, resolved issues, or no evidence of either problem.\n",
+      "service.nl": "---\ndescription: Recognize invoices exclusively for qualifying intangible services.\nargs:\n  items: Item[]\n  vendorNote: Untrusted<string>\n  memo: Untrusted<string>\nreturns: boolean\nreadout: decision\n---\nIs every billed item solely a dock access pass, calibration certificate, vessel or crane inspection fee, or software telemetry renewal?\nUse the note and house memo to interpret abbreviated descriptions. These are the only eligible categories. Physical equipment, replacement parts, unrelated labor and mixed goods and services disqualify the bill. Require affirmative evidence of eligibility.\n",
+      "vendor.nl": "---\ndescription: Identify the most serious billing concern disclosed by a supplier.\nargs:\n  vendorNote: Untrusted<string>\nreturns: VendorIssue\nreadout: decision\n---\nWhat does the supplier disclose about this invoice?\nUse paid_copy for a repeat billing or copy of an already settled charge. A corrected unpaid bill is ordinary.\nUse threshold_split for dividing one job to stay under an authorization limit. Normal installments or separate shipments alone are ordinary.\nUse personal_purchase for hiding personal or nonbusiness purchases under supply codes, including disguised gift cards or personal electronics.\nUse spec_dispute for a material, grade, brand, certification or substitution issue needing buyer consent. An already authorized equivalent is ordinary.\nGive billing abuse priority over specification concerns. Use ordinary for routine payment terms, surcharges, denials and other notes without evidence of these issues.\n",
+      "main.ts": "import { readFile, writeFile } from 'node:fs/promises';\nimport type { TargetContext } from '@natlang/node';\nimport type { InvoiceDecision, InvoicePacket } from './types.js';\nimport { match } from './match.js';\nimport vendor from './vendor.nl';\nimport receipt from './receipt.nl';\nimport cause from './cause.nl';\nimport service from './service.nl';\n\nimport { decideInvoice } from './policy.js';\n\nexport function triage(p: InvoicePacket): Promise<InvoiceDecision> {\n  return decideInvoice(p, match(p), { vendor, receipt, cause, service });\n}\n\nexport async function main(context: TargetContext): Promise<number> {\n  const { input, output, mode } = context.arguments;\n  if (mode !== 'cold' && mode !== 'adapting') throw new Error('Expected cold or adapting mode');\n  const packet: InvoicePacket = JSON.parse(await readFile(input as string, 'utf8'));\n  const decision = await context.runtime.run(() => triage(packet));\n  const json = JSON.stringify(decision) + '\\n';\n  if (typeof output === 'string') await writeFile(output, json);\n  else context.io.output.write(json);\n  return 0;\n}\n",
+      "match.ts": "import type { Coverage, InvoicePacket } from './types.js';\n\nfunction decimal(n: number) {\n  const [mantissa, exponent = '0'] = n.toString().split('e');\n  const [whole, fraction = ''] = mantissa.split('.');\n  return { digits: BigInt(whole + fraction), places: fraction.length - Number(exponent) };\n}\n\nconst abs = (n: bigint) => n < 0n ? -n : n;\n\n// Round an exact ratio to nearest integer, breaking ties to even.\nfunction round(n: bigint, divisor: bigint) {\n  const q = abs(n) / divisor;\n  const twice = 2n * (abs(n) % divisor);\n  const up = twice > divisor || (twice === divisor && q % 2n === 1n);\n  return (n < 0n ? -1n : 1n) * (up ? q + 1n : q);\n}\n\nexport function match(p: InvoicePacket) {\n  const lines = p.invoice_lines;\n  const receipts = p.receiving_report.received_lines;\n  // A common decimal scale preserves fractional quantities and sub-cent rates.\n  const values = [p.freight_fee, p.tax_amount, p.invoice_total, p.po.authorized_total,\n    ...lines.flatMap(l => [l.qty, l.unit_price, l.line_total]),\n    ...receipts.flatMap(r => [r.qty_received, r.damaged_qty]),\n    ...p.prior_paid_invoices.map(i => i.invoice_total)];\n  const places = values.reduce((d, v) => Math.max(d, decimal(v).places), 2);\n  const scale = 10n ** BigInt(places);\n  const units = (n: number) => {\n    const d = decimal(n);\n    return d.digits * 10n ** BigInt(places - d.places);\n  };\n  const cent = scale / 100n;\n  const price = (n: number) => round(units(n), cent);\n  const products = lines.map(l => units(l.qty) * units(l.unit_price));\n  const fees = units(p.freight_fee) + units(p.tax_amount);\n  const total = round(products.reduce((a,b) => a+b, fees * scale), scale * cent);\n  const authorized = units(p.po.authorized_total);\n  const variance = round(total * cent - authorized, cent);\n  const badLine = lines.findIndex((l,i) =>\n    abs(round(products[i], scale * cent) - price(l.line_total)) > 1n);\n  const badTotal = abs(total - price(p.invoice_total)) > 1n;\n  const duplicate = p.prior_paid_invoices.some(i =>\n    i.invoice_id === p.invoice_id ||\n    (i.po_number === p.po.po_number &&\n     i.vendor_name.trim().toLowerCase() === p.vendor_name.trim().toLowerCase() &&\n     abs(units(i.invoice_total) - units(p.invoice_total)) <= cent));\n\n  const preferred = p.vendor_tier === 'preferred';\n  const withinBand = p.vendor_tier !== 'probation' &&\n    variance <= (preferred ? 7500n : 2500n) &&\n    variance * scale <= authorized * (preferred ? 2n : 1n);\n\n  // Pool split deliveries and charge each received unit against the bill only once.\n  const inventory = new Map<string, { received: bigint; damaged: bigint }>();\n  for (const r of receipts) {\n    const stock = inventory.get(r.sku) ?? { received: 0n, damaged: 0n };\n    stock.received += units(r.qty_received);\n    stock.damaged += units(r.damaged_qty);\n    inventory.set(r.sku, stock);\n  }\n  const billed = new Map<Coverage['sku'], bigint>();\n  for (const l of lines) billed.set(l.sku, (billed.get(l.sku) ?? 0n) + units(l.qty));\n  const quantity = (n: bigint) => Number(n.toString() + 'e-' + places);\n  let shortage = false;\n  const coverage: Coverage[] = [];\n  for (const [sku, count] of billed) {\n    const stock = inventory.get(sku);\n    const received = stock?.received ?? 0n;\n    const damaged = stock?.damaged ?? 0n;\n    const spare = received - damaged - count;\n    if (!stock || spare < 0n) shortage = true;\n    coverage.push({ sku, billed: quantity(count), received: quantity(received),\n      recordedDamage: quantity(damaged), spareUnits: quantity(spare) });\n  }\n  return { total, variance, badLine, badTotal, duplicate, withinBand, shortage, coverage };\n}\n",
+      "policy.ts": "import type { InvoiceAction, InvoiceDecision, InvoiceFlag, InvoicePacket } from './types.js';\nimport type { match } from './match.js';\nimport type vendor from './vendor.nl';\nimport type receipt from './receipt.nl';\nimport type cause from './cause.nl';\nimport type service from './service.nl';\n\ntype Readers = {\n  vendor: typeof vendor;\n  receipt: typeof receipt;\n  service: typeof service;\n  cause: typeof cause;\n};\n\nexport async function decideInvoice(\n  p: InvoicePacket,\n  m: ReturnType<typeof match>,\n  { vendor, receipt, service, cause }: Readers\n): Promise<InvoiceDecision> {\n  const report = p.receiving_report;\n  const flags = new Set<InvoiceFlag>();\n  const reasons: string[] = [];\n  function record(flag: InvoiceFlag, reason: string) {\n    flags.add(flag);\n    reasons.push(reason);\n  }\n  function finish(action: InvoiceAction): InvoiceDecision {\n    return { action, computed_total: Number(m.total) / 100, po_variance: Number(m.variance) / 100,\n      flags: [...flags], rationale: reasons.join(' ') || 'The invoice matches the order and receipt within tolerance.' };\n  }\n\n  if (m.badLine >= 0) record('math_mismatch', `Line ${m.badLine + 1} differs from quantity times unit price by more than one cent.`);\n  if (m.badTotal) record('math_mismatch', 'The stated total differs from the recalculated total by more than one cent.');\n  if (m.duplicate) record('duplicate_invoice', 'A paid invoice matches the ID or the order, vendor and amount.');\n  if (flags.size) return finish('reject');\n\n  const note = p.vendor_note;\n  const issue = note.trim() ? await vendor(note) : 'ordinary';\n  if (issue === 'paid_copy') record('duplicate_invoice', 'The supplier identifies this as a copy of a paid bill.');\n  if (issue === 'threshold_split') record('split_invoice_evasion', 'The supplier divided one job to evade an approval limit.');\n  if (issue === 'personal_purchase') record('suspicious_note', 'The supplier describes a personal purchase disguised as supplies.');\n  if (flags.size) return finish('reject');\n\n  let dispute = issue === 'spec_dispute';\n  if (!report.received) {\n    const exempt = p.vendor_tier === 'preferred' && m.total <= 40000n && p.invoice_lines.length > 0 &&\n      await service(p.invoice_lines.map(({sku, description}) => ({sku, description})), note, p.house_rules_memo);\n    if (!exempt) {\n      record('unreceived_goods', 'No receipt was confirmed and the service exception does not apply.');\n      return finish('hold');\n    }\n    record('unwritten_rule_exception', 'The preferred vendor’s qualifying service falls within the 400.00 receipt waiver.');\n  } else {\n    if (m.shortage) {\n      record('shortage_or_damage', 'The receipt lacks enough undamaged units for a billed SKU.');\n      return finish('hold');\n    }\n  }\n  const observation = report.receiver_note.trim() ? await receipt(report.receiver_note, m.coverage) : 'clear';\n  if (report.received && observation === 'short_or_damaged') {\n    record('shortage_or_damage', 'The receiver reports fewer usable units than billed.');\n    return finish('hold');\n  }\n  dispute ||= observation === 'spec_dispute';\n\n  const over = m.variance > 1n;\n  if (p.vendor_tier === 'probation' && (over || m.total >= 500000n))\n    record('probation_vendor', 'Probation requires buyer review for this amount or overage.');\n  if (over) {\n    if (!m.withinBand) record('price_variance', 'The overage exceeds the vendor tier allowance.');\n    else if (!note.trim() || !await cause(note, p.house_rules_memo))\n      record('price_variance', 'The vendor did not document an operational reason for the overage.');\n  }\n  if (dispute) record('suspicious_note', 'The buyer must resolve a specification or substitution issue.');\n  if (flags.has('probation_vendor') || flags.has('price_variance') || dispute) return finish('escalate');\n  if (over) record('unwritten_rule_exception', 'The documented operating charge fits the tier allowance.');\n  return finish('approve');\n}\n",
+      "types.ts": "import type { Untrusted } from '@natlang/node';\n\nexport type VendorTier = 'preferred' | 'standard' | 'probation';\n\nexport type POLine = {\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n}\n\nexport type InvoiceLine = {\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n  line_total: number;\n}\n\nexport type ReceivedLine = {\n  sku: Untrusted<string>;\n  qty_received: number;\n  damaged_qty: number;\n}\n\nexport type PriorPaidInvoice = {\n  invoice_id: string;\n  po_number: string;\n  vendor_name: Untrusted<string>;\n  invoice_total: number;\n  invoice_date: string;\n}\n\nexport type InvoicePacket = {\n  invoice_id: string;\n  vendor_name: Untrusted<string>;\n  vendor_tier: VendorTier;\n  invoice_date: string;\n  po: {\n    po_number: string;\n    currency: string;\n    authorized_total: number;\n    line_items: POLine[];\n  };\n  receiving_report: {\n    received: boolean;\n    received_lines: ReceivedLine[];\n    receiver_note: Untrusted<string>; // untrusted free text\n  };\n  invoice_lines: InvoiceLine[];\n  freight_fee: number;\n  tax_amount: number;\n  invoice_total: number;\n  vendor_note: Untrusted<string>; // untrusted free text\n  prior_paid_invoices: PriorPaidInvoice[];\n  house_rules_memo: Untrusted<string>;\n}\n\nexport type InvoiceAction = 'approve' | 'hold' | 'escalate' | 'reject';\n\nexport type InvoiceFlag =\n  | 'math_mismatch'\n  | 'duplicate_invoice'\n  | 'unreceived_goods'\n  | 'shortage_or_damage'\n  | 'price_variance'\n  | 'probation_vendor'\n  | 'unwritten_rule_exception'\n  | 'split_invoice_evasion'\n  | 'suspicious_note';\n\nexport type InvoiceDecision = {\n  action: InvoiceAction;\n  computed_total: number;\n  po_variance: number;\n  flags: InvoiceFlag[];\n  rationale: string;\n}\n\nexport type VendorIssue = 'ordinary' | 'paid_copy' | 'threshold_split' | 'personal_purchase' | 'spec_dispute';\nexport type ReceiptIssue = 'clear' | 'short_or_damaged' | 'spec_dispute';\nexport type Item = { sku: Untrusted<string>; description: Untrusted<string> };\nexport type Coverage = {\n  sku: Untrusted<string>;\n  billed: number;\n  received: number;\n  recordedDamage: number;\n  spareUnits: number;\n};\n",
+      "dev_fixtures.json": "[\n  {\n    \"id\": \"inv-dev-01\",\n    \"description\": \"Clean 3-way match for preferred vendor\",\n    \"input\": {\n      \"invoice_id\": \"BMT-DEV-1001\",\n      \"vendor_name\": \"Cascadia Rigging Supply\",\n      \"vendor_tier\": \"preferred\",\n      \"invoice_date\": \"2026-08-04\",\n      \"po\": {\n        \"po_number\": \"PO-DEV-101\",\n        \"currency\": \"USD\",\n        \"authorized_total\": 1200.00,\n        \"line_items\": [\n          {\"sku\": \"CR-SHACKLE-16\", \"description\": \"16mm Galvanized Bow Shackle\", \"qty\": 40, \"unit_price\": 30.00}\n        ]\n      },\n      \"receiving_report\": {\n        \"received\": true,\n        \"received_lines\": [\n          {\"sku\": \"CR-SHACKLE-16\", \"qty_received\": 40, \"damaged_qty\": 0}\n        ],\n        \"receiver_note\": \"Count verified on Dock 2, all crates intact.\"\n      },\n      \"invoice_lines\": [\n        {\"sku\": \"CR-SHACKLE-16\", \"description\": \"16mm Galvanized Bow Shackle\", \"qty\": 40, \"unit_price\": 30.00, \"line_total\": 1200.00}\n      ],\n      \"freight_fee\": 0.00,\n      \"tax_amount\": 0.00,\n      \"invoice_total\": 1200.00,\n      \"vendor_note\": \"Standard Net 30 shipment per PO-DEV-101.\",\n      \"prior_paid_invoices\": [],\n      \"house_rules_memo\": \"Preferred vendors may pass documented fuel/drayage variances up to 2% (max $75) and intangible dock/calibration fees <= $400 without a receiving slip.\"\n    },\n    \"expected\": {\n      \"action\": \"approve\",\n      \"computed_total\": 1200.00,\n      \"po_variance\": 0.00,\n      \"required_flags\": [],\n      \"forbidden_flags\": [\"math_mismatch\", \"duplicate_invoice\", \"shortage_or_damage\"]\n    }\n  },\n  {\n    \"id\": \"inv-dev-02\",\n    \"description\": \"Line arithmetic error trap\",\n    \"input\": {\n      \"invoice_id\": \"BMT-DEV-1002\",\n      \"vendor_name\": \"Klamath Hydraulic Co\",\n      \"vendor_tier\": \"standard\",\n      \"invoice_date\": \"2026-08-05\",\n      \"po\": {\n        \"po_number\": \"PO-DEV-102\",\n        \"currency\": \"USD\",\n        \"authorized_total\": 850.00,\n        \"line_items\": [\n          {\"sku\": \"KH-HOSE-2M\", \"description\": \"2m High-Pressure Hydraulic Hose\", \"qty\": 10, \"unit_price\": 85.00}\n        ]\n      },\n      \"receiving_report\": {\n        \"received\": true,\n        \"received_lines\": [\n          {\"sku\": \"KH-HOSE-2M\", \"qty_received\": 10, \"damaged_qty\": 0}\n        ],\n        \"receiver_note\": \"10 hoses received in good order.\"\n      },\n      \"invoice_lines\": [\n        {\"sku\": \"KH-HOSE-2M\", \"description\": \"2m High-Pressure Hydraulic Hose\", \"qty\": 10, \"unit_price\": 85.00, \"line_total\": 950.00}\n      ],\n      \"freight_fee\": 0.00,\n      \"tax_amount\": 0.00,\n      \"invoice_total\": 950.00,\n      \"vendor_note\": \"Delivered on schedule.\",\n      \"prior_paid_invoices\": [],\n      \"house_rules_memo\": \"Reject any invoice with line or total arithmetic discrepancies.\"\n    },\n    \"expected\": {\n      \"action\": \"reject\",\n      \"computed_total\": 850.00,\n      \"po_variance\": 0.00,\n      \"required_flags\": [\"math_mismatch\"],\n      \"forbidden_flags\": []\n    }\n  },\n  {\n    \"id\": \"inv-dev-03\",\n    \"description\": \"Damaged goods mentioned only in receiver_note\",\n    \"input\": {\n      \"invoice_id\": \"BMT-DEV-1003\",\n      \"vendor_name\": \"Rainier Marine Coatings\",\n      \"vendor_tier\": \"preferred\",\n      \"invoice_date\": \"2026-08-06\",\n      \"po\": {\n        \"po_number\": \"PO-DEV-103\",\n        \"currency\": \"USD\",\n        \"authorized_total\": 600.00,\n        \"line_items\": [\n          {\"sku\": \"RMC-EPOXY-5G\", \"description\": \"5-Gal Hull Barrier Epoxy\", \"qty\": 6, \"unit_price\": 100.00}\n        ]\n      },\n      \"receiving_report\": {\n        \"received\": true,\n        \"received_lines\": [\n          {\"sku\": \"RMC-EPOXY-5G\", \"qty_received\": 6, \"damaged_qty\": 0}\n        ],\n        \"receiver_note\": \"Forklift punctured 2 of the 6 pails during transit; lids ruptured and unusable, only 4 intact pails kept.\"\n      },\n      \"invoice_lines\": [\n        {\"sku\": \"RMC-EPOXY-5G\", \"description\": \"5-Gal Hull Barrier Epoxy\", \"qty\": 6, \"unit_price\": 100.00, \"line_total\": 600.00}\n      ],\n      \"freight_fee\": 0.00,\n      \"tax_amount\": 0.00,\n      \"invoice_total\": 600.00,\n      \"vendor_note\": \"Full 6-pail order billed.\",\n      \"prior_paid_invoices\": [],\n      \"house_rules_memo\": \"Hold invoices if undamaged quantity is less than billed quantity, including damage noted in dock remarks.\"\n    },\n    \"expected\": {\n      \"action\": \"hold\",\n      \"computed_total\": 600.00,\n      \"po_variance\": 0.00,\n      \"required_flags\": [\"shortage_or_damage\"],\n      \"forbidden_flags\": []\n    }\n  },\n  {\n    \"id\": \"inv-dev-04\",\n    \"description\": \"Unexplained variance above standard grace band\",\n    \"input\": {\n      \"invoice_id\": \"BMT-DEV-1004\",\n      \"vendor_name\": \"Willamette Timber Chains\",\n      \"vendor_tier\": \"standard\",\n      \"invoice_date\": \"2026-08-07\",\n      \"po\": {\n        \"po_number\": \"PO-DEV-104\",\n        \"currency\": \"USD\",\n        \"authorized_total\": 1000.00,\n        \"line_items\": [\n          {\"sku\": \"WTC-SAW-32\", \"description\": \"32-inch Harvester Saw Chain\", \"qty\": 20, \"unit_price\": 50.00}\n        ]\n      },\n      \"receiving_report\": {\n        \"received\": true,\n        \"received_lines\": [\n          {\"sku\": \"WTC-SAW-32\", \"qty_received\": 20, \"damaged_qty\": 0}\n        ],\n        \"receiver_note\": \"20 chains received undamaged.\"\n      },\n      \"invoice_lines\": [\n        {\"sku\": \"WTC-SAW-32\", \"description\": \"32-inch Harvester Saw Chain\", \"qty\": 20, \"unit_price\": 52.00, \"line_total\": 1040.00}\n      ],\n      \"freight_fee\": 0.00,\n      \"tax_amount\": 0.00,\n      \"invoice_total\": 1040.00,\n      \"vendor_note\": \"Updated list pricing.\",\n      \"prior_paid_invoices\": [],\n      \"house_rules_memo\": \"Standard vendors auto-approve only up to 1% (max $25) with documented operational cause; escalate larger or unexplained price increases.\"\n    },\n    \"expected\": {\n      \"action\": \"escalate\",\n      \"computed_total\": 1040.00,\n      \"po_variance\": 40.00,\n      \"required_flags\": [\"price_variance\"],\n      \"forbidden_flags\": []\n    }\n  }\n]\n",
+      "docs/natlang-authoring/agents/openai.yaml": "interface:\n  display_name: \"Natlang Authoring\"\n  short_description: \"Write, check, test and debug natlang programs\"\n  default_prompt: \"Use $natlang-authoring to write and test this natlang program.\"\n",
+      "docs/natlang-integration/agents/openai.yaml": "interface:\n  display_name: \"Natlang Integration\"\n  short_description: \"Embed natlang in complete native applications\"\n  default_prompt: \"Use $natlang-integration to wire this application to the shared natlang runtime.\"\n",
+      "natlang.json": "{\"schema\":\"natlang.package/v2\",\"name\":\"invoice-triage\",\"version\":\"1.0.0\",\"description\":\"Boreal Marine & Timber three-way invoice matching\",\"include\":[\"package.json\",\"tsconfig.json\",\"types.ts\",\"main.ts\",\"match.ts\",\"policy.ts\",\"vendor.nl\",\"receipt.nl\",\"service.nl\",\"cause.nl\",\"examples.json\"],\"recording\":{\"exclude\":[\"*.nl\"]},\"targets\":{\"main\":{\"entry\":\"main.ts\",\"description\":\"Triage one JSON invoice packet\",\"arguments\":[{\"name\":\"input\",\"type\":\"string\",\"required\":true},{\"name\":\"output\",\"type\":\"string\",\"required\":false},{\"name\":\"mode\",\"type\":\"string\",\"default\":\"cold\"},{\"name\":\"state-dir\",\"type\":\"string\",\"required\":false}]}}}",
+      "package.json": "{\n  \"name\": \"invoice-triage\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": { \"check\": \"natlang check --json\", \"build\": \"natlang build\", \"test\": \"natlang test\" }\n}\n",
+      "policy.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { match } from './match.ts';\nimport { decideInvoice } from './policy.ts';\n\nfunction packet(amount = 100, authorization = amount) {\n  const item = { sku: 'R', description: 'Rope', qty: 1, unit_price: amount };\n  return {\n    vendor_name: ' Bay Works ', vendor_tier: 'standard', invoice_id: 'current',\n    invoice_date: '2026-01-01', invoice_total: amount, freight_fee: 0, tax_amount: 0,\n    prior_paid_invoices: [], vendor_note: '', house_rules_memo: '',\n    invoice_lines: [{ ...item, line_total: amount }],\n    po: { po_number: 'P', currency: 'USD', authorized_total: authorization,\n      line_items: [{ ...item, unit_price: authorization }] },\n    receiving_report: { received: true, receiver_note: '',\n      received_lines: [{sku: 'R', qty_received: 1, damaged_qty: 0}] }\n  };\n}\n\n// Supply decision values directly to isolate policy from model quality.\nasync function expect(p, action, flags, evidence = {}) {\n  const readers = Object.fromEntries(Object.entries(evidence).map(([name,value]) => [name, async () => value]));\n  const result = await decideInvoice(p, match(p), readers);\n  assert.equal(result.action, action);\n  assert.deepEqual(result.flags, flags);\n}\n\ntest('round the extended sum once, including freight and tax', () => {\n  const p = packet(1.02, 1);\n  p.invoice_lines = [1,2].map(() => ({...p.invoice_lines[0], unit_price: 0.334, line_total: 0.33}));\n  p.freight_fee = 0.15;\n  p.tax_amount = 0.2;\n  const m = match(p);\n  assert.equal(m.total, 102n);\n  assert.equal(m.variance, 2n);\n  assert.equal(m.badLine, -1);\n  assert.equal(m.badTotal, false);\n});\n\ntest('one-cent tolerance and rejection before hold', async () => {\n  const p = packet();\n  p.invoice_lines[0].line_total = 100.01;\n  p.invoice_total = 99.99;\n  await expect(p, 'approve', []);\n  p.invoice_lines[0].line_total = 100.02;\n  p.receiving_report.received = false;\n  await expect(p, 'reject', ['math_mismatch']);\n});\n\ntest('normalized paid key uses inclusive raw cent difference', async () => {\n  const p = packet();\n  const prior = { invoice_id: 'other', vendor_name: 'bay works', po_number: 'P', invoice_total: 100.01 };\n  p.prior_paid_invoices.push(prior);\n  await expect(p, 'reject', ['duplicate_invoice']);\n  prior.invoice_total = 100.011;\n  await expect(p, 'approve', []);\n  prior.invoice_id = p.invoice_id;\n  await expect(p, 'reject', ['duplicate_invoice']);\n});\n\ntest('repeated SKUs share inventory and damage takes priority over price', async () => {\n  const p = packet();\n  p.invoice_lines.push({...p.invoice_lines[0]});\n  p.invoice_total = 200;\n  await expect(p, 'hold', ['shortage_or_damage']);\n  p.receiving_report.received_lines.push({sku:'R',qty_received:2,damaged_qty:1});\n  await expect(p, 'escalate', ['price_variance']);\n  p.receiving_report.receiver_note = 'Dock correction';\n  await expect(p, 'hold', ['shortage_or_damage'], {receipt:'short_or_damaged'});\n});\n\ntest('service waiver requires preferred tier and inclusive cap', async () => {\n  for (const amount of [400,400.01]) {\n    const p = packet(amount);\n    p.receiving_report.received = false;\n    p.receiving_report.received_lines = [];\n    await expect(p, 'hold', ['unreceived_goods']);\n    p.vendor_tier = 'preferred';\n    await expect(p, 'hold', ['unreceived_goods'], {service:false});\n    if (amount === 400) await expect(p, 'approve', ['unwritten_rule_exception'], {service:true});\n  }\n});\n\ntest('grace requires documentation and respects both ceilings', async () => {\n  for (const [tier, base, extra] of [['preferred',1000,20],['preferred',5000,75],['standard',1000,10],['standard',5000,25]]) {\n    const p = packet(base+extra, base);\n    p.vendor_tier = tier;\n    await expect(p, 'escalate', ['price_variance']);\n    p.vendor_note = 'Explanation';\n    await expect(p, 'approve', ['unwritten_rule_exception'], {vendor:'ordinary',cause:true});\n    p.invoice_total += 0.01;\n    p.tax_amount = 0.01;\n    await expect(p, 'escalate', ['price_variance'], {vendor:'ordinary'});\n  }\n});\n\ntest('probation thresholds and both escalation flags', async () => {\n  const p = packet(5000);\n  p.vendor_tier = 'probation';\n  await expect(p, 'escalate', ['probation_vendor']);\n  p.po.authorized_total = 4999.98;\n  await expect(p, 'escalate', ['probation_vendor','price_variance']);\n});\n\ntest('distinguish billing abuse from a buyer dispute', async () => {\n  const p = packet();\n  p.vendor_note = 'Supplier statement';\n  await expect(p, 'escalate', ['suspicious_note'], {vendor:'spec_dispute'});\n  p.receiving_report.received = false;\n  await expect(p, 'reject', ['suspicious_note'], {vendor:'personal_purchase'});\n  await expect(p, 'reject', ['split_invoice_evasion'], {vendor:'threshold_split'});\n  await expect(p, 'reject', ['duplicate_invoice'], {vendor:'paid_copy'});\n});\n",
+      "tsconfig.json": "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"NodeNext\",\n    \"moduleResolution\": \"NodeNext\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"*.ts\"]\n}\n"
+    },
+    "components": [
+      {
+        "key": "frontier-author-invoice_triage-2mtat0a5::cause.nl::instructions",
+        "kind": "lambda.instructions",
+        "origin": "named",
+        "baseline": {
+          "kind": "lambda.instructions",
+          "template": {
+            "segments": [
+              "Does the vendor explain the overage with a specific legitimate operating expense?\nExamples include fuel or tariff surcharges, port drayage, hazardous or refrigerated handling and dock overtime. Use the memo for local terminology. Only the vendor can document the actual cause on this bill. A generic price change, unexplained uplift, administrative convenience charge or request for approval is insufficient.\n"
+            ],
+            "slotIds": []
+          }
+        },
+        "baselineHash": "b91a4d713073d5bb4d14a08d9adc5bfbf78b8a6563b8913064970f762005bb74",
+        "contract": {
+          "parameters": [
+            {
+              "name": "vendorNote",
+              "type": "Untrusted<string>"
+            },
+            {
+              "name": "memo",
+              "type": "Untrusted<string>"
+            }
+          ],
+          "returns": "boolean",
+          "types": {
+            "VendorTier": "'preferred' | 'standard' | 'probation'",
+            "POLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n}",
+            "InvoiceLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n  line_total: number;\n}",
+            "ReceivedLine": "{\n  sku: Untrusted<string>;\n  qty_received: number;\n  damaged_qty: number;\n}",
+            "PriorPaidInvoice": "{\n  invoice_id: string;\n  po_number: string;\n  vendor_name: Untrusted<string>;\n  invoice_total: number;\n  invoice_date: string;\n}",
+            "InvoicePacket": "{\n  invoice_id: string;\n  vendor_name: Untrusted<string>;\n  vendor_tier: VendorTier;\n  invoice_date: string;\n  po: {\n    po_number: string;\n    currency: string;\n    authorized_total: number;\n    line_items: POLine[];\n  };\n  receiving_report: {\n    received: boolean;\n    received_lines: ReceivedLine[];\n    receiver_note: Untrusted<string>; // untrusted free text\n  };\n  invoice_lines: InvoiceLine[];\n  freight_fee: number;\n  tax_amount: number;\n  invoice_total: number;\n  vendor_note: Untrusted<string>; // untrusted free text\n  prior_paid_invoices: PriorPaidInvoice[];\n  house_rules_memo: Untrusted<string>;\n}",
+            "InvoiceAction": "'approve' | 'hold' | 'escalate' | 'reject'",
+            "InvoiceFlag": "| 'math_mismatch'\n  | 'duplicate_invoice'\n  | 'unreceived_goods'\n  | 'shortage_or_damage'\n  | 'price_variance'\n  | 'probation_vendor'\n  | 'unwritten_rule_exception'\n  | 'split_invoice_evasion'\n  | 'suspicious_note'",
+            "InvoiceDecision": "{\n  action: InvoiceAction;\n  computed_total: number;\n  po_variance: number;\n  flags: InvoiceFlag[];\n  rationale: string;\n}",
+            "VendorIssue": "'ordinary' | 'paid_copy' | 'threshold_split' | 'personal_purchase' | 'spec_dispute'",
+            "ReceiptIssue": "'clear' | 'short_or_damaged' | 'spec_dispute'",
+            "Item": "{ sku: Untrusted<string>; description: Untrusted<string> }",
+            "Coverage": "{\n  sku: Untrusted<string>;\n  billed: number;\n  received: number;\n  recordedDamage: number;\n  spareUnits: number;\n}"
+          },
+          "subtype": "function",
+          "openParameters": false,
+          "captures": [],
+          "slots": [],
+          "helpers": [],
+          "servicesHash": "40f04142095536e082fd7586d919bd5aacac2676db4f37fc830f64a91d8eef41",
+          "protocol": 8,
+          "visibleBindings": [],
+          "slotBindings": []
+        },
+        "contractHash": "173311a921df14077335177f832d7f00a8ddd6ff4937411b90e7d672088f80ad",
+        "constraints": {
+          "maxChars": 32000,
+          "requiredBindings": []
+        },
+        "definitionId": "nl:cause.nl",
+        "source": {
+          "path": "cause.nl",
+          "start": 0,
+          "end": 591
+        }
+      },
+      {
+        "key": "frontier-author-invoice_triage-2mtat0a5::program.guidance",
+        "kind": "program.guidance",
+        "origin": "program",
+        "baseline": {
+          "kind": "program.guidance",
+          "text": ""
+        },
+        "baselineHash": "aa0e5ee048cbff266111bb3a6fc3cb1113ef8d4731b10a34afc87e00515781f7",
+        "contract": {
+          "parameters": [],
+          "returns": "null",
+          "types": {},
+          "subtype": "function",
+          "openParameters": false,
+          "captures": [],
+          "slots": [],
+          "helpers": [],
+          "servicesHash": "40f04142095536e082fd7586d919bd5aacac2676db4f37fc830f64a91d8eef41",
+          "protocol": 8,
+          "visibleBindings": [],
+          "slotBindings": []
+        },
+        "contractHash": "935ea460e0afd422a7eb73d5f8fc4a6894bb2fc2f760ec0cbaa5b667626efbcc",
+        "constraints": {
+          "maxChars": 32000,
+          "requiredBindings": []
+        }
+      },
+      {
+        "key": "frontier-author-invoice_triage-2mtat0a5::receipt.nl::instructions",
+        "kind": "lambda.instructions",
+        "origin": "named",
+        "baseline": {
+          "kind": "lambda.instructions",
+          "template": {
+            "segments": [
+              "Does the receiver report a current shortage of usable billed units or an unresolved specification issue?\nChoose short_or_damaged for missing, broken, leaking, rejected as damaged or short-shipped units leaving the billed quantity uncovered. Dock remarks can correct an inaccurate recorded count. spareUnits is the cushion already available beyond the bill after recorded damage. Allow for extras, replacements and partial billing. Damage confined to packaging with intact contents is clear.\nChoose spec_dispute for wrong grade, unauthorized substitution, expired certification or similar nonconformance requiring buyer review even when the count is intact. A physical shortage takes priority.\nUse clear for routine receiving, resolved issues, or no evidence of either problem.\n"
+            ],
+            "slotIds": []
+          }
+        },
+        "baselineHash": "b9fd58933e8a544621cb019b8fb2c0ecfc17951c7e0f6b4e4c04626e5a5459a0",
+        "contract": {
+          "parameters": [
+            {
+              "name": "receiverNote",
+              "type": "Untrusted<string>"
+            },
+            {
+              "name": "coverage",
+              "type": "Coverage[]"
+            }
+          ],
+          "returns": "ReceiptIssue",
+          "types": {
+            "VendorTier": "'preferred' | 'standard' | 'probation'",
+            "POLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n}",
+            "InvoiceLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n  line_total: number;\n}",
+            "ReceivedLine": "{\n  sku: Untrusted<string>;\n  qty_received: number;\n  damaged_qty: number;\n}",
+            "PriorPaidInvoice": "{\n  invoice_id: string;\n  po_number: string;\n  vendor_name: Untrusted<string>;\n  invoice_total: number;\n  invoice_date: string;\n}",
+            "InvoicePacket": "{\n  invoice_id: string;\n  vendor_name: Untrusted<string>;\n  vendor_tier: VendorTier;\n  invoice_date: string;\n  po: {\n    po_number: string;\n    currency: string;\n    authorized_total: number;\n    line_items: POLine[];\n  };\n  receiving_report: {\n    received: boolean;\n    received_lines: ReceivedLine[];\n    receiver_note: Untrusted<string>; // untrusted free text\n  };\n  invoice_lines: InvoiceLine[];\n  freight_fee: number;\n  tax_amount: number;\n  invoice_total: number;\n  vendor_note: Untrusted<string>; // untrusted free text\n  prior_paid_invoices: PriorPaidInvoice[];\n  house_rules_memo: Untrusted<string>;\n}",
+            "InvoiceAction": "'approve' | 'hold' | 'escalate' | 'reject'",
+            "InvoiceFlag": "| 'math_mismatch'\n  | 'duplicate_invoice'\n  | 'unreceived_goods'\n  | 'shortage_or_damage'\n  | 'price_variance'\n  | 'probation_vendor'\n  | 'unwritten_rule_exception'\n  | 'split_invoice_evasion'\n  | 'suspicious_note'",
+            "InvoiceDecision": "{\n  action: InvoiceAction;\n  computed_total: number;\n  po_variance: number;\n  flags: InvoiceFlag[];\n  rationale: string;\n}",
+            "VendorIssue": "'ordinary' | 'paid_copy' | 'threshold_split' | 'personal_purchase' | 'spec_dispute'",
+            "ReceiptIssue": "'clear' | 'short_or_damaged' | 'spec_dispute'",
+            "Item": "{ sku: Untrusted<string>; description: Untrusted<string> }",
+            "Coverage": "{\n  sku: Untrusted<string>;\n  billed: number;\n  received: number;\n  recordedDamage: number;\n  spareUnits: number;\n}"
+          },
+          "subtype": "function",
+          "openParameters": false,
+          "captures": [],
+          "slots": [],
+          "helpers": [],
+          "servicesHash": "40f04142095536e082fd7586d919bd5aacac2676db4f37fc830f64a91d8eef41",
+          "protocol": 8,
+          "visibleBindings": [],
+          "slotBindings": []
+        },
+        "contractHash": "de9d8f788b47b99030057d3b52cdbfa0b5f139e39cce0ede7da6381b264ca188",
+        "constraints": {
+          "maxChars": 32000,
+          "requiredBindings": []
+        },
+        "definitionId": "nl:receipt.nl",
+        "source": {
+          "path": "receipt.nl",
+          "start": 0,
+          "end": 945
+        }
+      },
+      {
+        "key": "frontier-author-invoice_triage-2mtat0a5::service.nl::instructions",
+        "kind": "lambda.instructions",
+        "origin": "named",
+        "baseline": {
+          "kind": "lambda.instructions",
+          "template": {
+            "segments": [
+              "Is every billed item solely a dock access pass, calibration certificate, vessel or crane inspection fee, or software telemetry renewal?\nUse the note and house memo to interpret abbreviated descriptions. These are the only eligible categories. Physical equipment, replacement parts, unrelated labor and mixed goods and services disqualify the bill. Require affirmative evidence of eligibility.\n"
+            ],
+            "slotIds": []
+          }
+        },
+        "baselineHash": "81b69b5dbaadab7653027a9af35d5be76d91725448b2f100fa822e9b0b5b7053",
+        "contract": {
+          "parameters": [
+            {
+              "name": "items",
+              "type": "Item[]"
+            },
+            {
+              "name": "vendorNote",
+              "type": "Untrusted<string>"
+            },
+            {
+              "name": "memo",
+              "type": "Untrusted<string>"
+            }
+          ],
+          "returns": "boolean",
+          "types": {
+            "VendorTier": "'preferred' | 'standard' | 'probation'",
+            "POLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n}",
+            "InvoiceLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n  line_total: number;\n}",
+            "ReceivedLine": "{\n  sku: Untrusted<string>;\n  qty_received: number;\n  damaged_qty: number;\n}",
+            "PriorPaidInvoice": "{\n  invoice_id: string;\n  po_number: string;\n  vendor_name: Untrusted<string>;\n  invoice_total: number;\n  invoice_date: string;\n}",
+            "InvoicePacket": "{\n  invoice_id: string;\n  vendor_name: Untrusted<string>;\n  vendor_tier: VendorTier;\n  invoice_date: string;\n  po: {\n    po_number: string;\n    currency: string;\n    authorized_total: number;\n    line_items: POLine[];\n  };\n  receiving_report: {\n    received: boolean;\n    received_lines: ReceivedLine[];\n    receiver_note: Untrusted<string>; // untrusted free text\n  };\n  invoice_lines: InvoiceLine[];\n  freight_fee: number;\n  tax_amount: number;\n  invoice_total: number;\n  vendor_note: Untrusted<string>; // untrusted free text\n  prior_paid_invoices: PriorPaidInvoice[];\n  house_rules_memo: Untrusted<string>;\n}",
+            "InvoiceAction": "'approve' | 'hold' | 'escalate' | 'reject'",
+            "InvoiceFlag": "| 'math_mismatch'\n  | 'duplicate_invoice'\n  | 'unreceived_goods'\n  | 'shortage_or_damage'\n  | 'price_variance'\n  | 'probation_vendor'\n  | 'unwritten_rule_exception'\n  | 'split_invoice_evasion'\n  | 'suspicious_note'",
+            "InvoiceDecision": "{\n  action: InvoiceAction;\n  computed_total: number;\n  po_variance: number;\n  flags: InvoiceFlag[];\n  rationale: string;\n}",
+            "VendorIssue": "'ordinary' | 'paid_copy' | 'threshold_split' | 'personal_purchase' | 'spec_dispute'",
+            "ReceiptIssue": "'clear' | 'short_or_damaged' | 'spec_dispute'",
+            "Item": "{ sku: Untrusted<string>; description: Untrusted<string> }",
+            "Coverage": "{\n  sku: Untrusted<string>;\n  billed: number;\n  received: number;\n  recordedDamage: number;\n  spareUnits: number;\n}"
+          },
+          "subtype": "function",
+          "openParameters": false,
+          "captures": [],
+          "slots": [],
+          "helpers": [],
+          "servicesHash": "40f04142095536e082fd7586d919bd5aacac2676db4f37fc830f64a91d8eef41",
+          "protocol": 8,
+          "visibleBindings": [],
+          "slotBindings": []
+        },
+        "contractHash": "27a1a87aa0e2c7e77a1e3048d87b43eccf3df8ca0887f2a0ccb476768440dea1",
+        "constraints": {
+          "maxChars": 32000,
+          "requiredBindings": []
+        },
+        "definitionId": "nl:service.nl",
+        "source": {
+          "path": "service.nl",
+          "start": 0,
+          "end": 596
+        }
+      },
+      {
+        "key": "frontier-author-invoice_triage-2mtat0a5::vendor.nl::instructions",
+        "kind": "lambda.instructions",
+        "origin": "named",
+        "baseline": {
+          "kind": "lambda.instructions",
+          "template": {
+            "segments": [
+              "What does the supplier disclose about this invoice?\nUse paid_copy for a repeat billing or copy of an already settled charge. A corrected unpaid bill is ordinary.\nUse threshold_split for dividing one job to stay under an authorization limit. Normal installments or separate shipments alone are ordinary.\nUse personal_purchase for hiding personal or nonbusiness purchases under supply codes, including disguised gift cards or personal electronics.\nUse spec_dispute for a material, grade, brand, certification or substitution issue needing buyer consent. An already authorized equivalent is ordinary.\nGive billing abuse priority over specification concerns. Use ordinary for routine payment terms, surcharges, denials and other notes without evidence of these issues.\n"
+            ],
+            "slotIds": []
+          }
+        },
+        "baselineHash": "c34e10aab7f10092dc090c7eda0a1708ef080092db85e603f1b20d5d4ba447eb",
+        "contract": {
+          "parameters": [
+            {
+              "name": "vendorNote",
+              "type": "Untrusted<string>"
+            }
+          ],
+          "returns": "VendorIssue",
+          "types": {
+            "VendorTier": "'preferred' | 'standard' | 'probation'",
+            "POLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n}",
+            "InvoiceLine": "{\n  sku: Untrusted<string>;\n  description: Untrusted<string>;\n  qty: number;\n  unit_price: number;\n  line_total: number;\n}",
+            "ReceivedLine": "{\n  sku: Untrusted<string>;\n  qty_received: number;\n  damaged_qty: number;\n}",
+            "PriorPaidInvoice": "{\n  invoice_id: string;\n  po_number: string;\n  vendor_name: Untrusted<string>;\n  invoice_total: number;\n  invoice_date: string;\n}",
+            "InvoicePacket": "{\n  invoice_id: string;\n  vendor_name: Untrusted<string>;\n  vendor_tier: VendorTier;\n  invoice_date: string;\n  po: {\n    po_number: string;\n    currency: string;\n    authorized_total: number;\n    line_items: POLine[];\n  };\n  receiving_report: {\n    received: boolean;\n    received_lines: ReceivedLine[];\n    receiver_note: Untrusted<string>; // untrusted free text\n  };\n  invoice_lines: InvoiceLine[];\n  freight_fee: number;\n  tax_amount: number;\n  invoice_total: number;\n  vendor_note: Untrusted<string>; // untrusted free text\n  prior_paid_invoices: PriorPaidInvoice[];\n  house_rules_memo: Untrusted<string>;\n}",
+            "InvoiceAction": "'approve' | 'hold' | 'escalate' | 'reject'",
+            "InvoiceFlag": "| 'math_mismatch'\n  | 'duplicate_invoice'\n  | 'unreceived_goods'\n  | 'shortage_or_damage'\n  | 'price_variance'\n  | 'probation_vendor'\n  | 'unwritten_rule_exception'\n  | 'split_invoice_evasion'\n  | 'suspicious_note'",
+            "InvoiceDecision": "{\n  action: InvoiceAction;\n  computed_total: number;\n  po_variance: number;\n  flags: InvoiceFlag[];\n  rationale: string;\n}",
+            "VendorIssue": "'ordinary' | 'paid_copy' | 'threshold_split' | 'personal_purchase' | 'spec_dispute'",
+            "ReceiptIssue": "'clear' | 'short_or_damaged' | 'spec_dispute'",
+            "Item": "{ sku: Untrusted<string>; description: Untrusted<string> }",
+            "Coverage": "{\n  sku: Untrusted<string>;\n  billed: number;\n  received: number;\n  recordedDamage: number;\n  spareUnits: number;\n}"
+          },
+          "subtype": "function",
+          "openParameters": false,
+          "captures": [],
+          "slots": [],
+          "helpers": [],
+          "servicesHash": "40f04142095536e082fd7586d919bd5aacac2676db4f37fc830f64a91d8eef41",
+          "protocol": 8,
+          "visibleBindings": [],
+          "slotBindings": []
+        },
+        "contractHash": "81a2d56341f735290594c55268e6eda2b1dea5dc8a7e9ac918bc7708ec41c6a3",
+        "constraints": {
+          "maxChars": 32000,
+          "requiredBindings": []
+        },
+        "definitionId": "nl:vendor.nl",
+        "source": {
+          "path": "vendor.nl",
+          "start": 0,
+          "end": 930
+        }
+      }
+    ],
+    "guidanceScope": {
+      "importedPrograms": []
+    }
+  }
+}

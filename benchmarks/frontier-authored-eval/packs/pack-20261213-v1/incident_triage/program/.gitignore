@@ -1,0 +1,6 @@
+.natlang/
+.home/
+.tmp/
+dist/
+*.d.nl.ts
+node_modules/

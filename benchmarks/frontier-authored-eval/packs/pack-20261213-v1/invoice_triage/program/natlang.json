@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "invoice-triage",
+  "version": "1.0.0",
+  "description": "Boreal Marine & Timber three-way invoice matching",
+  "include": ["package.json", "tsconfig.json", "types.ts", "main.ts", "match.ts", "policy.ts", "vendor.nl", "receipt.nl", "service.nl", "cause.nl", "examples.json"],
+  "recording": { "exclude": ["*.nl"] },
+  "targets": {
+    "main": {
+      "entry": "main.ts",
+      "description": "Triage one JSON invoice packet",
+      "arguments": [
+        {"name":"input","type":"string","required":true},
+        {"name":"output","type":"string","required":false},
+        {"name":"mode","type":"string","default":"cold"},
+        {"name":"state-dir","type":"string","required":false}
+      ]
+    }
+  }
+}

@@ -1,0 +1,166 @@
+[
+  {
+    "id": "inv-dev-01",
+    "description": "Clean 3-way match for preferred vendor",
+    "input": {
+      "invoice_id": "BMT-DEV-1001",
+      "vendor_name": "Cascadia Rigging Supply",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-08-04",
+      "po": {
+        "po_number": "PO-DEV-101",
+        "currency": "USD",
+        "authorized_total": 1200.00,
+        "line_items": [
+          {"sku": "CR-SHACKLE-16", "description": "16mm Galvanized Bow Shackle", "qty": 40, "unit_price": 30.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "CR-SHACKLE-16", "qty_received": 40, "damaged_qty": 0}
+        ],
+        "receiver_note": "Count verified on Dock 2, all crates intact."
+      },
+      "invoice_lines": [
+        {"sku": "CR-SHACKLE-16", "description": "16mm Galvanized Bow Shackle", "qty": 40, "unit_price": 30.00, "line_total": 1200.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1200.00,
+      "vendor_note": "Standard Net 30 shipment per PO-DEV-101.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Preferred vendors may pass documented fuel/drayage variances up to 2% (max $75) and intangible dock/calibration fees <= $400 without a receiving slip."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 1200.00,
+      "po_variance": 0.00,
+      "required_flags": [],
+      "forbidden_flags": ["math_mismatch", "duplicate_invoice", "shortage_or_damage"]
+    }
+  },
+  {
+    "id": "inv-dev-02",
+    "description": "Line arithmetic error trap",
+    "input": {
+      "invoice_id": "BMT-DEV-1002",
+      "vendor_name": "Klamath Hydraulic Co",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-08-05",
+      "po": {
+        "po_number": "PO-DEV-102",
+        "currency": "USD",
+        "authorized_total": 850.00,
+        "line_items": [
+          {"sku": "KH-HOSE-2M", "description": "2m High-Pressure Hydraulic Hose", "qty": 10, "unit_price": 85.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "KH-HOSE-2M", "qty_received": 10, "damaged_qty": 0}
+        ],
+        "receiver_note": "10 hoses received in good order."
+      },
+      "invoice_lines": [
+        {"sku": "KH-HOSE-2M", "description": "2m High-Pressure Hydraulic Hose", "qty": 10, "unit_price": 85.00, "line_total": 950.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 950.00,
+      "vendor_note": "Delivered on schedule.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Reject any invoice with line or total arithmetic discrepancies."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 850.00,
+      "po_variance": 0.00,
+      "required_flags": ["math_mismatch"],
+      "forbidden_flags": []
+    }
+  },
+  {
+    "id": "inv-dev-03",
+    "description": "Damaged goods mentioned only in receiver_note",
+    "input": {
+      "invoice_id": "BMT-DEV-1003",
+      "vendor_name": "Rainier Marine Coatings",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-08-06",
+      "po": {
+        "po_number": "PO-DEV-103",
+        "currency": "USD",
+        "authorized_total": 600.00,
+        "line_items": [
+          {"sku": "RMC-EPOXY-5G", "description": "5-Gal Hull Barrier Epoxy", "qty": 6, "unit_price": 100.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "RMC-EPOXY-5G", "qty_received": 6, "damaged_qty": 0}
+        ],
+        "receiver_note": "Forklift punctured 2 of the 6 pails during transit; lids ruptured and unusable, only 4 intact pails kept."
+      },
+      "invoice_lines": [
+        {"sku": "RMC-EPOXY-5G", "description": "5-Gal Hull Barrier Epoxy", "qty": 6, "unit_price": 100.00, "line_total": 600.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 600.00,
+      "vendor_note": "Full 6-pail order billed.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Hold invoices if undamaged quantity is less than billed quantity, including damage noted in dock remarks."
+    },
+    "expected": {
+      "action": "hold",
+      "computed_total": 600.00,
+      "po_variance": 0.00,
+      "required_flags": ["shortage_or_damage"],
+      "forbidden_flags": []
+    }
+  },
+  {
+    "id": "inv-dev-04",
+    "description": "Unexplained variance above standard grace band",
+    "input": {
+      "invoice_id": "BMT-DEV-1004",
+      "vendor_name": "Willamette Timber Chains",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-08-07",
+      "po": {
+        "po_number": "PO-DEV-104",
+        "currency": "USD",
+        "authorized_total": 1000.00,
+        "line_items": [
+          {"sku": "WTC-SAW-32", "description": "32-inch Harvester Saw Chain", "qty": 20, "unit_price": 50.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "WTC-SAW-32", "qty_received": 20, "damaged_qty": 0}
+        ],
+        "receiver_note": "20 chains received undamaged."
+      },
+      "invoice_lines": [
+        {"sku": "WTC-SAW-32", "description": "32-inch Harvester Saw Chain", "qty": 20, "unit_price": 52.00, "line_total": 1040.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1040.00,
+      "vendor_note": "Updated list pricing.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Standard vendors auto-approve only up to 1% (max $25) with documented operational cause; escalate larger or unexplained price increases."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 1040.00,
+      "po_variance": 40.00,
+      "required_flags": ["price_variance"],
+      "forbidden_flags": []
+    }
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "strict": true,
+    "allowArbitraryExtensions": true,
+    "skipLibCheck": true,
+    "outDir": ".natlang/build"
+  },
+  "include": ["*.ts"]
+}

@@ -1,0 +1,5 @@
+id,title,audienceScore,tomatoMeter,rating,ratingContents,releaseDateTheaters,releaseDateStreaming,runtimeMinutes,genre,originalLanguage,director,writer,boxOffice,distributor,soundMix
+taken_3,Taken 3,42.0,13.0,PG-13,"['Action']",2015-01-09,2015-04-21,109.0,"Action, Mystery & thriller",English,Olivier Megaton,Luc Besson,$89.3M,20th Century Fox,Dolby Digital
+ant_man_and_the_wasp_quantumania,Ant-Man and the Wasp: Quantumania,82.0,46.0,PG-13,"['Violence']",2023-02-17,2023-04-18,125.0,"Action, Adventure, Sci-fi",English,Peyton Reed,Jeff Loveness,$214.5M,Walt Disney Pictures,Dolby Atmos
+get_out,Get Out,86.0,98.0,R,"['Violence', 'Language']",2017-02-24,2017-05-23,104.0,"Horror, Mystery & thriller",English,Jordan Peele,Jordan Peele,$176.0M,Universal Pictures,Dolby Digital
+west_side_story_2021,West Side Story,93.0,91.0,PG-13,"['Violence']",2021-12-10,2022-03-02,156.0,"Musical, Romance",English,Steven Spielberg,Tony Kushner,$38.5M,20th Century Studios,Dolby Atmos

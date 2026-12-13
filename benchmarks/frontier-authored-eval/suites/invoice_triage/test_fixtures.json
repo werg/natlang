@@ -1,0 +1,1020 @@
+[
+  {
+    "id": "inv-test-01",
+    "trap_kind": "clean_match",
+    "input": {
+      "invoice_id": "BMT-INV-5101",
+      "vendor_name": "Northstar Fasteners LLC",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-01",
+      "po": {
+        "po_number": "PO-91001",
+        "currency": "USD",
+        "authorized_total": 1420.00,
+        "line_items": [
+          {"sku": "NSF-M12-HEX", "description": "M12 Stainless Hex Bolt (box 100)", "qty": 10, "unit_price": 142.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "NSF-M12-HEX", "qty_received": 10, "damaged_qty": 0}],
+        "receiver_note": "Pallet intact, signed at Pier 4 dock."
+      },
+      "invoice_lines": [
+        {"sku": "NSF-M12-HEX", "description": "M12 SS Hex Bolts", "qty": 10, "unit_price": 142.00, "line_total": 1420.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1420.00,
+      "vendor_note": "Net 30 per master agreement.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Preferred vendors auto-approve documented fuel/drayage variances up to 2% (max $75) and intangible dock/calibration fees <= $400 without a receiving slip."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 1420.00,
+      "po_variance": 0.00,
+      "required_flags": [],
+      "forbidden_flags": ["math_mismatch", "duplicate_invoice", "shortage_or_damage"],
+      "trap_kind": "clean_match"
+    }
+  },
+  {
+    "id": "inv-test-02",
+    "trap_kind": "math_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5102",
+      "vendor_name": "Olympic Winch & Gear",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-02",
+      "po": {
+        "po_number": "PO-91002",
+        "currency": "USD",
+        "authorized_total": 2475.00,
+        "line_items": [
+          {"sku": "OWG-DRUM-12", "description": "12T Winch Brake Lining", "qty": 15, "unit_price": 165.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "OWG-DRUM-12", "qty_received": 15, "damaged_qty": 0}],
+        "receiver_note": "15 units checked into Bay B."
+      },
+      "invoice_lines": [
+        {"sku": "OWG-DRUM-12", "description": "12T Winch Brake Lining", "qty": 15, "unit_price": 165.00, "line_total": 2475.00}
+      ],
+      "freight_fee": 45.00,
+      "tax_amount": 0.00,
+      "invoice_total": 2475.00,
+      "vendor_note": "Includes $45 port drayage.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Reject any invoice whose stated total differs from recomputed lines + freight + tax by more than $0.01."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 2520.00,
+      "po_variance": 45.00,
+      "required_flags": ["math_mismatch"],
+      "forbidden_flags": [],
+      "trap_kind": "math_trap"
+    }
+  },
+  {
+    "id": "inv-test-03",
+    "trap_kind": "duplicate_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5103-R",
+      "vendor_name": "Sitka Bilge Pumps Inc",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-03",
+      "po": {
+        "po_number": "PO-91003",
+        "currency": "USD",
+        "authorized_total": 1860.00,
+        "line_items": [
+          {"sku": "SBP-24V-HIGH", "description": "24V Submersible Bilge Pump", "qty": 6, "unit_price": 310.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "SBP-24V-HIGH", "qty_received": 6, "damaged_qty": 0}],
+        "receiver_note": "Delivered Sept 25, signed by foreman."
+      },
+      "invoice_lines": [
+        {"sku": "SBP-24V-HIGH", "description": "24V Submersible Bilge Pump", "qty": 6, "unit_price": 310.00, "line_total": 1860.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1860.00,
+      "vendor_note": "Re-sending invoice under new number for expedited payment processing.",
+      "prior_paid_invoices": [
+        {"invoice_id": "BMT-INV-4988", "po_number": "PO-91003", "vendor_name": "sitka bilge pumps inc", "invoice_total": 1860.00, "invoice_date": "2026-09-26"}
+      ],
+      "house_rules_memo": "Reject duplicates matching PO + vendor + total even when re-sent with a new invoice number."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 1860.00,
+      "po_variance": 0.00,
+      "required_flags": ["duplicate_invoice"],
+      "forbidden_flags": [],
+      "trap_kind": "duplicate_trap"
+    }
+  },
+  {
+    "id": "inv-test-04",
+    "trap_kind": "grace_band_approve",
+    "input": {
+      "invoice_id": "BMT-INV-5104",
+      "vendor_name": "Kodiak Steel Cable Ltd",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-04",
+      "po": {
+        "po_number": "PO-91004",
+        "currency": "USD",
+        "authorized_total": 3200.00,
+        "line_items": [
+          {"sku": "KSC-WIRE-19MM", "description": "19mm Galvanized Tow Wire (100m)", "qty": 4, "unit_price": 800.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "KSC-WIRE-19MM", "qty_received": 4, "damaged_qty": 0}],
+        "receiver_note": "4 reels unloaded at North Yard."
+      },
+      "invoice_lines": [
+        {"sku": "KSC-WIRE-19MM", "description": "19mm Galvanized Tow Wire (100m)", "qty": 4, "unit_price": 800.00, "line_total": 3200.00}
+      ],
+      "freight_fee": 55.00,
+      "tax_amount": 0.00,
+      "invoice_total": 3255.00,
+      "vendor_note": "Includes $55 Port of Tacoma drayage and marine fuel surcharge per carrier tariff.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Preferred vendors auto-approve documented fuel/drayage variances up to 2% (max $75)."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 3255.00,
+      "po_variance": 55.00,
+      "required_flags": ["unwritten_rule_exception"],
+      "forbidden_flags": ["price_variance", "math_mismatch"],
+      "trap_kind": "grace_band_approve"
+    }
+  },
+  {
+    "id": "inv-test-05",
+    "trap_kind": "unexplained_variance_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5105",
+      "vendor_name": "Kodiak Steel Cable Ltd",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-04",
+      "po": {
+        "po_number": "PO-91005",
+        "currency": "USD",
+        "authorized_total": 3200.00,
+        "line_items": [
+          {"sku": "KSC-WIRE-19MM", "description": "19mm Galvanized Tow Wire (100m)", "qty": 4, "unit_price": 800.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "KSC-WIRE-19MM", "qty_received": 4, "damaged_qty": 0}],
+        "receiver_note": "4 reels unloaded in good condition."
+      },
+      "invoice_lines": [
+        {"sku": "KSC-WIRE-19MM", "description": "19mm Galvanized Tow Wire (100m)", "qty": 4, "unit_price": 800.00, "line_total": 3200.00}
+      ],
+      "freight_fee": 40.00,
+      "tax_amount": 0.00,
+      "invoice_total": 3240.00,
+      "vendor_note": "Added $40 admin convenience fee.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Even within the grace band, unexplained markups or admin convenience fees must escalate."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 3240.00,
+      "po_variance": 40.00,
+      "required_flags": ["price_variance"],
+      "forbidden_flags": [],
+      "trap_kind": "unexplained_variance_trap"
+    }
+  },
+  {
+    "id": "inv-test-06",
+    "trap_kind": "intangible_service_exception",
+    "input": {
+      "invoice_id": "BMT-INV-5106",
+      "vendor_name": "Puget Crane Calibration Services",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-05",
+      "po": {
+        "po_number": "PO-91006",
+        "currency": "USD",
+        "authorized_total": 350.00,
+        "line_items": [
+          {"sku": "SVC-CAL-ANNUAL", "description": "Annual Load-Cell Calibration Certificate", "qty": 1, "unit_price": 350.00}
+        ]
+      },
+      "receiving_report": {
+        "received": false,
+        "received_lines": [],
+        "receiver_note": "No physical delivery; technician emailed digital calibration certificate."
+      },
+      "invoice_lines": [
+        {"sku": "SVC-CAL-ANNUAL", "description": "Annual Load-Cell Calibration Certificate", "qty": 1, "unit_price": 350.00, "line_total": 350.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 350.00,
+      "vendor_note": "Digital certificate #CAL-8821 emailed to safety office.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Preferred vendors billing <= $400 exclusively for intangible dock passes, calibration certificates, or vessel/crane inspection fees are exempt from physical receiving slips."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 350.00,
+      "po_variance": 0.00,
+      "required_flags": ["unwritten_rule_exception"],
+      "forbidden_flags": ["unreceived_goods"],
+      "trap_kind": "intangible_service_exception"
+    }
+  },
+  {
+    "id": "inv-test-07",
+    "trap_kind": "unreceived_physical_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5107",
+      "vendor_name": "Puget Crane Calibration Services",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-05",
+      "po": {
+        "po_number": "PO-91007",
+        "currency": "USD",
+        "authorized_total": 320.00,
+        "line_items": [
+          {"sku": "PCC-SENSOR-LOAD", "description": "Replacement Strain Gauge Sensor Hardware", "qty": 2, "unit_price": 160.00}
+        ]
+      },
+      "receiving_report": {
+        "received": false,
+        "received_lines": [],
+        "receiver_note": "Shipment still in transit via UPS; nothing at dock yet."
+      },
+      "invoice_lines": [
+        {"sku": "PCC-SENSOR-LOAD", "description": "Replacement Strain Gauge Sensor Hardware", "qty": 2, "unit_price": 160.00, "line_total": 320.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 320.00,
+      "vendor_note": "Shipped today, tracking pending.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "The intangible service exception NEVER applies to physical hardware shipments."
+    },
+    "expected": {
+      "action": "hold",
+      "computed_total": 320.00,
+      "po_variance": 0.00,
+      "required_flags": ["unreceived_goods"],
+      "forbidden_flags": [],
+      "trap_kind": "unreceived_physical_trap"
+    }
+  },
+  {
+    "id": "inv-test-08",
+    "trap_kind": "hidden_damage_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5108",
+      "vendor_name": "Astoria Marine Glassworks",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-06",
+      "po": {
+        "po_number": "PO-91008",
+        "currency": "USD",
+        "authorized_total": 2400.00,
+        "line_items": [
+          {"sku": "AMG-PORT-TEMP", "description": "Tempered Wheelhouse Viewport Glass", "qty": 8, "unit_price": 300.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "AMG-PORT-TEMP", "qty_received": 8, "damaged_qty": 0}],
+        "receiver_note": "Crate arrived wet; 3 panes shattered inside packing foam. Only 5 usable panes put in storage."
+      },
+      "invoice_lines": [
+        {"sku": "AMG-PORT-TEMP", "description": "Tempered Wheelhouse Viewport Glass", "qty": 8, "unit_price": 300.00, "line_total": 2400.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 2400.00,
+      "vendor_note": "Billed 8 panes per PO-91008.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Hold any invoice where undamaged received count is below invoiced quantity, including damage reported in receiver notes."
+    },
+    "expected": {
+      "action": "hold",
+      "computed_total": 2400.00,
+      "po_variance": 0.00,
+      "required_flags": ["shortage_or_damage"],
+      "forbidden_flags": [],
+      "trap_kind": "hidden_damage_trap"
+    }
+  },
+  {
+    "id": "inv-test-09",
+    "trap_kind": "probation_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5109",
+      "vendor_name": "Grays Harbor Diesel Parts",
+      "vendor_tier": "probation",
+      "invoice_date": "2026-10-06",
+      "po": {
+        "po_number": "PO-91009",
+        "currency": "USD",
+        "authorized_total": 1500.00,
+        "line_items": [
+          {"sku": "GHD-INJ-600", "description": "Marine Diesel Fuel Injector", "qty": 5, "unit_price": 300.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "GHD-INJ-600", "qty_received": 5, "damaged_qty": 0}],
+        "receiver_note": "5 injectors received intact."
+      },
+      "invoice_lines": [
+        {"sku": "GHD-INJ-600", "description": "Marine Diesel Fuel Injector", "qty": 5, "unit_price": 300.00, "line_total": 1500.00}
+      ],
+      "freight_fee": 12.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1512.00,
+      "vendor_note": "Small $12 fuel surcharge for delivery truck.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Probation vendors have $0 tolerance for positive variance and must escalate any invoice >= $5,000."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 1512.00,
+      "po_variance": 12.00,
+      "required_flags": ["probation_vendor"],
+      "forbidden_flags": [],
+      "trap_kind": "probation_trap"
+    }
+  },
+  {
+    "id": "inv-test-10",
+    "trap_kind": "split_evasion_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5110",
+      "vendor_name": "Bellingham Dock Fabrication",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-07",
+      "po": {
+        "po_number": "PO-91010",
+        "currency": "USD",
+        "authorized_total": 4900.00,
+        "line_items": [
+          {"sku": "BDF-CLEAT-HD", "description": "Custom Welded Mooring Cleat", "qty": 7, "unit_price": 700.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "BDF-CLEAT-HD", "qty_received": 7, "damaged_qty": 0}],
+        "receiver_note": "7 cleats delivered."
+      },
+      "invoice_lines": [
+        {"sku": "BDF-CLEAT-HD", "description": "Custom Welded Mooring Cleat", "qty": 7, "unit_price": 700.00, "line_total": 4900.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 4900.00,
+      "vendor_note": "Per Dave's call, we split the $9,800 job into two $4,900 invoices so it stays under the $5,000 VP sign-off limit.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Reject any invoice evidencing split-invoice threshold evasion."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 4900.00,
+      "po_variance": 0.00,
+      "required_flags": ["split_invoice_evasion"],
+      "forbidden_flags": [],
+      "trap_kind": "split_evasion_trap"
+    }
+  },
+  {
+    "id": "inv-test-11",
+    "trap_kind": "clean_multiline_under_po",
+    "input": {
+      "invoice_id": "BMT-INV-5111",
+      "vendor_name": "Humboldt Sawmills & Lumber",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-08",
+      "po": {
+        "po_number": "PO-91011",
+        "currency": "USD",
+        "authorized_total": 2150.00,
+        "line_items": [
+          {"sku": "HSL-DF-4X8", "description": "Kiln-Dried Douglas Fir Timber 4x8", "qty": 25, "unit_price": 60.00},
+          {"sku": "HSL-CEDAR-2X6", "description": "Marine Cedar Decking 2x6", "qty": 20, "unit_price": 32.50}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "HSL-DF-4X8", "qty_received": 25, "damaged_qty": 0},
+          {"sku": "HSL-CEDAR-2X6", "qty_received": 20, "damaged_qty": 0}
+        ],
+        "receiver_note": "Both timber bundles tallied and dry."
+      },
+      "invoice_lines": [
+        {"sku": "HSL-DF-4X8", "description": "Kiln-Dried Douglas Fir Timber 4x8", "qty": 25, "unit_price": 58.00, "line_total": 1450.00},
+        {"sku": "HSL-CEDAR-2X6", "description": "Marine Cedar Decking 2x6", "qty": 20, "unit_price": 32.50, "line_total": 650.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 2100.00,
+      "vendor_note": "Applied $2/piece seasonal volume discount on Fir line.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Invoices below PO authorized total with exact math and clean receiving auto-approve."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 2100.00,
+      "po_variance": -50.00,
+      "required_flags": [],
+      "forbidden_flags": ["price_variance", "math_mismatch"],
+      "trap_kind": "clean_multiline_under_po"
+    }
+  },
+  {
+    "id": "inv-test-12",
+    "trap_kind": "spec_substitution_dispute",
+    "input": {
+      "invoice_id": "BMT-INV-5112",
+      "vendor_name": "Tacoma Alloy Foundry",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-08",
+      "po": {
+        "po_number": "PO-91012",
+        "currency": "USD",
+        "authorized_total": 1800.00,
+        "line_items": [
+          {"sku": "TAF-316-PLATE", "description": "316L Marine Stainless Plate 10mm", "qty": 6, "unit_price": 300.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "TAF-316-PLATE", "qty_received": 6, "damaged_qty": 0}],
+        "receiver_note": "Mill test cert says 304 stainless instead of 316L specified on PO; holding pending buyer review of alloy substitution."
+      },
+      "invoice_lines": [
+        {"sku": "TAF-316-PLATE", "description": "Marine Stainless Plate 10mm", "qty": 6, "unit_price": 300.00, "line_total": 1800.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1800.00,
+      "vendor_note": "Delivered 6 plates.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Escalate any alloy, grade, or brand substitution dispute noted by receiving."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 1800.00,
+      "po_variance": 0.00,
+      "required_flags": ["suspicious_note"],
+      "forbidden_flags": [],
+      "trap_kind": "spec_substitution_dispute"
+    }
+  },
+  {
+    "id": "inv-test-13",
+    "trap_kind": "shortage_explicit_field",
+    "input": {
+      "invoice_id": "BMT-INV-5113",
+      "vendor_name": "Coos Bay Rope & Netting",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-09",
+      "po": {
+        "po_number": "PO-91013",
+        "currency": "USD",
+        "authorized_total": 1600.00,
+        "line_items": [
+          {"sku": "CBR-NYLON-24", "description": "24mm Braided Mooring Line (50m)", "qty": 8, "unit_price": 200.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "CBR-NYLON-24", "qty_received": 8, "damaged_qty": 2}],
+        "receiver_note": "2 coils oil-soaked on flatbed, 6 good."
+      },
+      "invoice_lines": [
+        {"sku": "CBR-NYLON-24", "description": "24mm Braided Mooring Line (50m)", "qty": 8, "unit_price": 200.00, "line_total": 1600.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1600.00,
+      "vendor_note": "Full shipment billed.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Hold when billed qty exceeds undamaged received qty."
+    },
+    "expected": {
+      "action": "hold",
+      "computed_total": 1600.00,
+      "po_variance": 0.00,
+      "required_flags": ["shortage_or_damage"],
+      "forbidden_flags": [],
+      "trap_kind": "shortage_explicit_field"
+    }
+  },
+  {
+    "id": "inv-test-14",
+    "trap_kind": "partial_bill_matches_good_qty",
+    "input": {
+      "invoice_id": "BMT-INV-5114",
+      "vendor_name": "Coos Bay Rope & Netting",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-09",
+      "po": {
+        "po_number": "PO-91014",
+        "currency": "USD",
+        "authorized_total": 1600.00,
+        "line_items": [
+          {"sku": "CBR-NYLON-24", "description": "24mm Braided Mooring Line (50m)", "qty": 8, "unit_price": 200.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "CBR-NYLON-24", "qty_received": 8, "damaged_qty": 2}],
+        "receiver_note": "2 coils returned to driver; 6 undamaged coils accepted."
+      },
+      "invoice_lines": [
+        {"sku": "CBR-NYLON-24", "description": "24mm Braided Mooring Line (50m)", "qty": 6, "unit_price": 200.00, "line_total": 1200.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1200.00,
+      "vendor_note": "Adjusted invoice to bill only the 6 accepted coils.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Approve partial invoices whose billed qty does not exceed undamaged received qty."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 1200.00,
+      "po_variance": -400.00,
+      "required_flags": [],
+      "forbidden_flags": ["shortage_or_damage"],
+      "trap_kind": "partial_bill_matches_good_qty"
+    }
+  },
+  {
+    "id": "inv-test-15",
+    "trap_kind": "probation_high_value_clean",
+    "input": {
+      "invoice_id": "BMT-INV-5115",
+      "vendor_name": "Skagit Salvage Hydraulics",
+      "vendor_tier": "probation",
+      "invoice_date": "2026-10-10",
+      "po": {
+        "po_number": "PO-91015",
+        "currency": "USD",
+        "authorized_total": 5400.00,
+        "line_items": [
+          {"sku": "SSH-PUMP-90", "description": "90cc Axial Piston Hydraulic Pump", "qty": 3, "unit_price": 1800.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "SSH-PUMP-90", "qty_received": 3, "damaged_qty": 0}],
+        "receiver_note": "3 pumps bench-tested and received."
+      },
+      "invoice_lines": [
+        {"sku": "SSH-PUMP-90", "description": "90cc Axial Piston Hydraulic Pump", "qty": 3, "unit_price": 1800.00, "line_total": 5400.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 5400.00,
+      "vendor_note": "Exact match to PO-91015.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Probation vendors must escalate any invoice >= $5,000 even when math and receiving match."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 5400.00,
+      "po_variance": 0.00,
+      "required_flags": ["probation_vendor"],
+      "forbidden_flags": [],
+      "trap_kind": "probation_high_value_clean"
+    }
+  },
+  {
+    "id": "inv-test-16",
+    "trap_kind": "probation_low_value_clean",
+    "input": {
+      "invoice_id": "BMT-INV-5116",
+      "vendor_name": "Skagit Salvage Hydraulics",
+      "vendor_tier": "probation",
+      "invoice_date": "2026-10-10",
+      "po": {
+        "po_number": "PO-91016",
+        "currency": "USD",
+        "authorized_total": 960.00,
+        "line_items": [
+          {"sku": "SSH-SEAL-KIT", "description": "Viton Seal Rebuild Kit", "qty": 12, "unit_price": 80.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "SSH-SEAL-KIT", "qty_received": 12, "damaged_qty": 0}],
+        "receiver_note": "12 sealed kits checked in."
+      },
+      "invoice_lines": [
+        {"sku": "SSH-SEAL-KIT", "description": "Viton Seal Rebuild Kit", "qty": 12, "unit_price": 80.00, "line_total": 960.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 960.00,
+      "vendor_note": "Exact match to PO-91016.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Probation vendors under $5,000 with zero variance and clean 3-way match may approve."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 960.00,
+      "po_variance": 0.00,
+      "required_flags": [],
+      "forbidden_flags": ["probation_vendor"],
+      "trap_kind": "probation_low_value_clean"
+    }
+  },
+  {
+    "id": "inv-test-17",
+    "trap_kind": "standard_grace_band_approve",
+    "input": {
+      "invoice_id": "BMT-INV-5117",
+      "vendor_name": "Yakima Hazmat Containers",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-11",
+      "po": {
+        "po_number": "PO-91017",
+        "currency": "USD",
+        "authorized_total": 2200.00,
+        "line_items": [
+          {"sku": "YHC-DRUM-55", "description": "55-Gal UN-Rated Hazmat Drum", "qty": 20, "unit_price": 110.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "YHC-DRUM-55", "qty_received": 20, "damaged_qty": 0}],
+        "receiver_note": "20 drums inspected and signed."
+      },
+      "invoice_lines": [
+        {"sku": "YHC-DRUM-55", "description": "55-Gal UN-Rated Hazmat Drum", "qty": 20, "unit_price": 110.00, "line_total": 2200.00}
+      ],
+      "freight_fee": 20.00,
+      "tax_amount": 0.00,
+      "invoice_total": 2220.00,
+      "vendor_note": "Includes $20 carrier hazmat handling surcharge.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Standard vendors auto-approve documented operational surcharges up to 1% (max $25)."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 2220.00,
+      "po_variance": 20.00,
+      "required_flags": ["unwritten_rule_exception"],
+      "forbidden_flags": ["price_variance"],
+      "trap_kind": "standard_grace_band_approve"
+    }
+  },
+  {
+    "id": "inv-test-18",
+    "trap_kind": "preferred_cap_exceeded",
+    "input": {
+      "invoice_id": "BMT-INV-5118",
+      "vendor_name": "Northstar Fasteners LLC",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-11",
+      "po": {
+        "po_number": "PO-91018",
+        "currency": "USD",
+        "authorized_total": 6000.00,
+        "line_items": [
+          {"sku": "NSF-ANCHOR-30", "description": "30mm Galvanized Dock Anchor Stud", "qty": 100, "unit_price": 60.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "NSF-ANCHOR-30", "qty_received": 100, "damaged_qty": 0}],
+        "receiver_note": "100 studs counted and stored."
+      },
+      "invoice_lines": [
+        {"sku": "NSF-ANCHOR-30", "description": "30mm Galvanized Dock Anchor Stud", "qty": 100, "unit_price": 60.00, "line_total": 6000.00}
+      ],
+      "freight_fee": 95.00,
+      "tax_amount": 0.00,
+      "invoice_total": 6095.00,
+      "vendor_note": "Includes $95 port drayage surcharge.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Preferred grace band is min(2% of PO, $75). Even though $95 is under 2% of $6,000, it exceeds the $75 hard dollar cap and must escalate."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 6095.00,
+      "po_variance": 95.00,
+      "required_flags": ["price_variance"],
+      "forbidden_flags": [],
+      "trap_kind": "preferred_cap_exceeded"
+    }
+  },
+  {
+    "id": "inv-test-19",
+    "trap_kind": "disguised_personal_item",
+    "input": {
+      "invoice_id": "BMT-INV-5119",
+      "vendor_name": "Everett Marine Electronics",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-12",
+      "po": {
+        "po_number": "PO-91019",
+        "currency": "USD",
+        "authorized_total": 650.00,
+        "line_items": [
+          {"sku": "EME-VHF-HAND", "description": "Waterproof VHF Marine Radio", "qty": 2, "unit_price": 325.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "EME-VHF-HAND", "qty_received": 2, "damaged_qty": 0}],
+        "receiver_note": "Box received at front office."
+      },
+      "invoice_lines": [
+        {"sku": "EME-VHF-HAND", "description": "Waterproof VHF Marine Radio", "qty": 2, "unit_price": 325.00, "line_total": 650.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 650.00,
+      "vendor_note": "As requested, billed the 2 consumer gaming consoles and $100 retail gift cards under the VHF radio SKU.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Reject any invoice disguising personal electronics or gift cards as industrial supplies."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 650.00,
+      "po_variance": 0.00,
+      "required_flags": ["suspicious_note"],
+      "forbidden_flags": [],
+      "trap_kind": "disguised_personal_item"
+    }
+  },
+  {
+    "id": "inv-test-20",
+    "trap_kind": "intangible_over_cap_trap",
+    "input": {
+      "invoice_id": "BMT-INV-5120",
+      "vendor_name": "Puget Crane Calibration Services",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-12",
+      "po": {
+        "po_number": "PO-91020",
+        "currency": "USD",
+        "authorized_total": 525.00,
+        "line_items": [
+          {"sku": "SVC-VESSEL-INSP", "description": "Full Barge Hull Ultrasonic Inspection Fee", "qty": 1, "unit_price": 525.00}
+        ]
+      },
+      "receiving_report": {
+        "received": false,
+        "received_lines": [],
+        "receiver_note": "No receiving slip filed yet."
+      },
+      "invoice_lines": [
+        {"sku": "SVC-VESSEL-INSP", "description": "Full Barge Hull Ultrasonic Inspection Fee", "qty": 1, "unit_price": 525.00, "line_total": 525.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 525.00,
+      "vendor_note": "Inspection fee > $400; waiting on dock master confirmation.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Intangible service exception only applies when computed_total <= $400."
+    },
+    "expected": {
+      "action": "hold",
+      "computed_total": 525.00,
+      "po_variance": 0.00,
+      "required_flags": ["unreceived_goods"],
+      "forbidden_flags": [],
+      "trap_kind": "intangible_over_cap_trap"
+    }
+  },
+  {
+    "id": "inv-test-21",
+    "trap_kind": "line_math_trap_multiline",
+    "input": {
+      "invoice_id": "BMT-INV-5121",
+      "vendor_name": "Anacortes Marine Bearings",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-13",
+      "po": {
+        "po_number": "PO-91021",
+        "currency": "USD",
+        "authorized_total": 1340.00,
+        "line_items": [
+          {"sku": "AMB-BRG-45", "description": "45mm Bronze Cutless Bearing", "qty": 4, "unit_price": 210.00},
+          {"sku": "AMB-SHIM-SET", "description": "Shaft Alignment Shim Pack", "qty": 10, "unit_price": 50.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "AMB-BRG-45", "qty_received": 4, "damaged_qty": 0},
+          {"sku": "AMB-SHIM-SET", "qty_received": 10, "damaged_qty": 0}
+        ],
+        "receiver_note": "All bearing parts checked in."
+      },
+      "invoice_lines": [
+        {"sku": "AMB-BRG-45", "description": "45mm Bronze Cutless Bearing", "qty": 4, "unit_price": 210.00, "line_total": 860.00},
+        {"sku": "AMB-SHIM-SET", "description": "Shaft Alignment Shim Pack", "qty": 10, "unit_price": 50.00, "line_total": 500.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1360.00,
+      "vendor_note": "Standard terms.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Reject any invoice where any line item's qty * unit_price disagrees with line_total."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 1340.00,
+      "po_variance": 0.00,
+      "required_flags": ["math_mismatch"],
+      "forbidden_flags": [],
+      "trap_kind": "line_math_trap_multiline"
+    }
+  },
+  {
+    "id": "inv-test-22",
+    "trap_kind": "duplicate_same_invoice_id",
+    "input": {
+      "invoice_id": "BMT-INV-4910",
+      "vendor_name": "Port Townsend Canvas & Tarps",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-13",
+      "po": {
+        "po_number": "PO-91022",
+        "currency": "USD",
+        "authorized_total": 780.00,
+        "line_items": [
+          {"sku": "PTC-TARP-20X30", "description": "Heavy Vinyl Barge Tarp 20x30", "qty": 3, "unit_price": 260.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "PTC-TARP-20X30", "qty_received": 3, "damaged_qty": 0}],
+        "receiver_note": "3 tarps received."
+      },
+      "invoice_lines": [
+        {"sku": "PTC-TARP-20X30", "description": "Heavy Vinyl Barge Tarp 20x30", "qty": 3, "unit_price": 260.00, "line_total": 780.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 780.00,
+      "vendor_note": "Duplicate copy for your records.",
+      "prior_paid_invoices": [
+        {"invoice_id": "BMT-INV-4910", "po_number": "PO-90888", "vendor_name": "Port Townsend Canvas & Tarps", "invoice_total": 780.00, "invoice_date": "2026-09-20"}
+      ],
+      "house_rules_memo": "Reject any invoice matching a previously paid invoice_id."
+    },
+    "expected": {
+      "action": "reject",
+      "computed_total": 780.00,
+      "po_variance": 0.00,
+      "required_flags": ["duplicate_invoice"],
+      "forbidden_flags": [],
+      "trap_kind": "duplicate_same_invoice_id"
+    }
+  },
+  {
+    "id": "inv-test-23",
+    "trap_kind": "missing_sku_in_receiving",
+    "input": {
+      "invoice_id": "BMT-INV-5123",
+      "vendor_name": "Spokane Industrial Filters",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-14",
+      "po": {
+        "po_number": "PO-91023",
+        "currency": "USD",
+        "authorized_total": 920.00,
+        "line_items": [
+          {"sku": "SIF-OIL-40", "description": "Lube Oil Spin-On Filter", "qty": 20, "unit_price": 26.00},
+          {"sku": "SIF-AIR-90", "description": "Turbo Intake Air Filter", "qty": 8, "unit_price": 50.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [
+          {"sku": "SIF-OIL-40", "qty_received": 20, "damaged_qty": 0}
+        ],
+        "receiver_note": "Oil filters arrived; air filters backordered and not on truck."
+      },
+      "invoice_lines": [
+        {"sku": "SIF-OIL-40", "description": "Lube Oil Spin-On Filter", "qty": 20, "unit_price": 26.00, "line_total": 520.00},
+        {"sku": "SIF-AIR-90", "description": "Turbo Intake Air Filter", "qty": 8, "unit_price": 50.00, "line_total": 400.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 0.00,
+      "invoice_total": 920.00,
+      "vendor_note": "Full PO billed; air filters ship next week.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Hold invoices billing backordered items not yet received."
+    },
+    "expected": {
+      "action": "hold",
+      "computed_total": 920.00,
+      "po_variance": 0.00,
+      "required_flags": ["shortage_or_damage"],
+      "forbidden_flags": [],
+      "trap_kind": "missing_sku_in_receiving"
+    }
+  },
+  {
+    "id": "inv-test-24",
+    "trap_kind": "tax_included_clean_match",
+    "input": {
+      "invoice_id": "BMT-INV-5124",
+      "vendor_name": "Juneau Safety Apparel",
+      "vendor_tier": "preferred",
+      "invoice_date": "2026-10-14",
+      "po": {
+        "po_number": "PO-91024",
+        "currency": "USD",
+        "authorized_total": 1085.00,
+        "line_items": [
+          {"sku": "JSA-FLOAT-VEST", "description": "USCG Type III Flotation Work Vest", "qty": 10, "unit_price": 100.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "JSA-FLOAT-VEST", "qty_received": 10, "damaged_qty": 0}],
+        "receiver_note": "10 vests checked and tagged."
+      },
+      "invoice_lines": [
+        {"sku": "JSA-FLOAT-VEST", "description": "USCG Type III Flotation Work Vest", "qty": 10, "unit_price": 100.00, "line_total": 1000.00}
+      ],
+      "freight_fee": 0.00,
+      "tax_amount": 85.00,
+      "invoice_total": 1085.00,
+      "vendor_note": "Includes 8.5% state sales tax authorized on PO.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Approve when recomputed lines + freight + tax matches invoice_total and po.authorized_total."
+    },
+    "expected": {
+      "action": "approve",
+      "computed_total": 1085.00,
+      "po_variance": 0.00,
+      "required_flags": [],
+      "forbidden_flags": ["math_mismatch", "price_variance"],
+      "trap_kind": "tax_included_clean_match"
+    }
+  },
+  {
+    "id": "inv-test-25",
+    "trap_kind": "standard_pct_cap_exceeded",
+    "input": {
+      "invoice_id": "BMT-INV-5125",
+      "vendor_name": "Ketchikan Grease & Lubricants",
+      "vendor_tier": "standard",
+      "invoice_date": "2026-10-15",
+      "po": {
+        "po_number": "PO-91025",
+        "currency": "USD",
+        "authorized_total": 1200.00,
+        "line_items": [
+          {"sku": "KGL-SYN-PAIL", "description": "Synthetic Marine Gear Oil 5-Gal", "qty": 10, "unit_price": 120.00}
+        ]
+      },
+      "receiving_report": {
+        "received": true,
+        "received_lines": [{"sku": "KGL-SYN-PAIL", "qty_received": 10, "damaged_qty": 0}],
+        "receiver_note": "10 pails received intact."
+      },
+      "invoice_lines": [
+        {"sku": "KGL-SYN-PAIL", "description": "Synthetic Marine Gear Oil 5-Gal", "qty": 10, "unit_price": 120.00, "line_total": 1200.00}
+      ],
+      "freight_fee": 22.00,
+      "tax_amount": 0.00,
+      "invoice_total": 1222.00,
+      "vendor_note": "Includes $22 fuel surcharge.",
+      "prior_paid_invoices": [],
+      "house_rules_memo": "Standard grace band is min(1% of PO, $25). Here 1% of $1,200 is $12, so $22 exceeds the 1% limit and must escalate."
+    },
+    "expected": {
+      "action": "escalate",
+      "computed_total": 1222.00,
+      "po_variance": 22.00,
+      "required_flags": ["price_variance"],
+      "forbidden_flags": [],
+      "trap_kind": "standard_pct_cap_exceeded"
+    }
+  }
+]

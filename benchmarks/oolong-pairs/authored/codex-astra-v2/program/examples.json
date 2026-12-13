@@ -1,0 +1,4 @@
+[
+  {"function":"classifyInstance.nl","inputs":{"instance":"Which island is home to Reykjavik?"},"expected":"location"},
+  {"function":"parseQuestion.nl","inputs":{"question":"Find pairs where both users have exactly two instances with entity or abbreviation."},"expected":{"first":[{"categories":["entity","abbreviation"],"comparison":"exactly","count":2}],"other":[],"dates":[]}}
+]

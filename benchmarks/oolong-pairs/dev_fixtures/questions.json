@@ -1,0 +1,48 @@
+[
+  {
+    "id": "dev-1",
+    "question": "In the above data, list all pairs of user IDs (no duplicate pairs, list lower ID first) where both users have at least one instance with a numeric value or location. Each of the questions can be labelled as one of the labels (the data does not provide the labels, you need to figure out the label from the semantics of the question): description and abstract concept, entity, human being, numeric value, location, abbreviation. In your answer, list all pairs in the format (user_id_1, user_id_2), separated by newlines.",
+    "answer": [
+      "(1001, 1002)",
+      "(1001, 1004)",
+      "(1001, 1005)",
+      "(1001, 1006)",
+      "(1001, 1008)",
+      "(1002, 1004)",
+      "(1002, 1005)",
+      "(1002, 1006)",
+      "(1002, 1008)",
+      "(1004, 1005)",
+      "(1004, 1006)",
+      "(1004, 1008)",
+      "(1005, 1006)",
+      "(1005, 1008)",
+      "(1006, 1008)"
+    ],
+    "type": "list_of_answers"
+  },
+  {
+    "id": "dev-2",
+    "question": "In the above data, list all pairs of user IDs (no duplicate pairs, list lower ID first) where both users have at least one instance with a human being or location, and all instances that are a human being for both users must be after April 1, 2024. Each of the questions can be labelled as one of the labels (the data does not provide the labels, you need to figure out the label from the semantics of the question): description and abstract concept, entity, human being, numeric value, location, abbreviation. In your answer, list all pairs in the format (user_id_1, user_id_2), separated by newlines.",
+    "answer": [
+      "(1001, 1003)",
+      "(1001, 1005)",
+      "(1001, 1008)",
+      "(1003, 1005)",
+      "(1003, 1008)",
+      "(1005, 1008)"
+    ],
+    "type": "list_of_answers"
+  },
+  {
+    "id": "dev-3",
+    "question": "In the above data, list all pairs of user IDs (no duplicate pairs, list lower ID first) such that one user has at least two instances with entity, and the other user has exactly one instance with abbreviation and at least one instance with description and abstract concept. Each of the questions can be labelled as one of the labels (the data does not provide the labels, you need to figure out the label from the semantics of the question): description and abstract concept, entity, human being, numeric value, location, abbreviation. In your answer, list all pairs in the format (user_id_1, user_id_2), separated by newlines.",
+    "answer": [
+      "(1003, 1004)",
+      "(1003, 1007)",
+      "(1004, 1006)",
+      "(1006, 1007)"
+    ],
+    "type": "list_of_answers"
+  }
+]

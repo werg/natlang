@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "incident-triage",
+  "version": "1.0.0",
+  "description": "Classify and route a Kestrel CI failure.",
+  "include": ["package.json", "tsconfig.json", "main.ts", "types.ts", "policy.ts", "policy.test.mjs", "cause.nl", "evidence.nl", "owner.nl", "examples.json"],
+  "recording": {"exclude": ["cause.nl", "evidence.nl", "owner.nl"]},
+  "targets": {
+    "main": {
+      "entry": "main.ts",
+      "description": "Triage a single CI incident.",
+      "arguments": [
+        {"name": "input", "type": "string", "required": true},
+        {"name": "output", "type": "string", "required": false},
+        {"name": "mode", "type": "string", "default": "cold"},
+        {"name": "state-dir", "type": "string", "required": false}
+      ]
+    }
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "@natlang/benchmark-entity-matching",
+  "version": "0.1.0",
+  "description": "Entity matching benchmark (Abt-Buy, Amazon-Google, WDC Products hard) using typed NatLang decision readouts, exact blocking, and zero-leakage runtime adaptation.",
+  "include": [
+    "DECOMPOSITION.md",
+    "adaptation.ts",
+    "blocking.ts",
+    "datasets.ts",
+    "engine.ts",
+    "main.ts",
+    "package.json",
+    "run_benchmark.mjs",
+    "same_entity.nl",
+    "scorer.py",
+    "scorer.ts",
+    "types.ts"
+  ],
+  "targets": {
+    "entity-matching": {
+      "entry": "main.ts",
+      "authority": [
+        "filesystem:workspace"
+      ],
+      "description": "Run the Entity Matching benchmark over Abt-Buy, Amazon-Google, or WDC Products hard (frozen or runtime-adapting arms).",
+      "arguments": [
+        {
+          "name": "dataset",
+          "type": "string",
+          "description": "Evaluation dataset: abt-buy, amazon-google, or wdc-hard."
+        },
+        {
+          "name": "adaptDataset",
+          "type": "string",
+          "description": "Optional source dataset for training corrections (defaults to dataset; set differently for cross-domain transfer)."
+        },
+        {
+          "name": "arm",
+          "type": "string",
+          "description": "Benchmark arm: frozen or adapting."
+        },
+        {
+          "name": "corrections",
+          "type": "string",
+          "description": "Comma-separated labeled training correction counts (e.g. 0,20,50,100,200)."
+        },
+        {
+          "name": "maxPairs",
+          "type": "number",
+          "description": "Optional maximum evaluation pairs for bounded smoke runs."
+        }
+      ]
+    }
+  },
+  "engines": {
+    "natlang": ">=0.1.0",
+    "node": ">=22.13.0"
+  }
+}
