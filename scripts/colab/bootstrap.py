@@ -85,18 +85,67 @@ def node_ok(version: str) -> bool:
     return bool(match) and (int(match.group(1)), int(match.group(2))) >= NODE_MIN
 
 
-def env_script(repo_dir: Path, venv_dir: Path, node_bin: Path, root: Path) -> str:
+TPU_REQUIREMENTS = (
+    'transformers',
+    'peft',
+    'accelerate',
+    'safetensors',
+    'huggingface_hub',
+    'numpy',
+    'zstandard==0.25.0',
+    'pytest',
+)
+
+
+def env_script(repo_dir: Path, venv_dir: Path, node_bin: Path | None, root: Path, *, mode: str = 'gpu') -> str:
     """natlang-env.sh: what a DGX ledger unit sets (NATLANG_REPO, PYTHONPATH over the repository, HF offline after the
-    fetch), plus Node and the MPS pipe directory. Sourced by every remote command (pop_rl_actor colab paths)."""
-    return '\n'.join([
+    fetch), plus Node/MPS on GPU VMs or static-bucket settings on TPU VMs."""
+    path_parts = [str(venv_dir / 'bin')]
+    if node_bin is not None:
+        path_parts.insert(0, str(node_bin))
+    lines = [
         f'export NATLANG_REPO={shlex.quote(str(repo_dir))}',
         f'export PYTHONPATH={shlex.quote(f"{repo_dir}/training/neuralese:{repo_dir}:{repo_dir}/scripts/neuralese_data")}',
-        f'export PATH={shlex.quote(str(node_bin))}:{shlex.quote(str(venv_dir / "bin"))}:$PATH',
+        f'export PATH={":".join(shlex.quote(p) for p in path_parts)}:$PATH',
         'export HF_HUB_OFFLINE=1',
         f'export HF_HOME={shlex.quote(str(root / "hf"))}',
-        f'export CUDA_MPS_PIPE_DIRECTORY={shlex.quote(str(root / "mps/pipe"))}',
-        f'export CUDA_MPS_LOG_DIRECTORY={shlex.quote(str(root / "mps/log"))}',
-        'export OMP_NUM_THREADS=2 MKL_NUM_THREADS=1', ''])
+        'export OMP_NUM_THREADS=2 MKL_NUM_THREADS=1',
+    ]
+    if mode == 'tpu':
+        lines.append('export NATLANG_STATIC_BUCKETS=1')
+    else:
+        lines.extend([
+            f'export CUDA_MPS_PIPE_DIRECTORY={shlex.quote(str(root / "mps/pipe"))}',
+            f'export CUDA_MPS_LOG_DIRECTORY={shlex.quote(str(root / "mps/log"))}',
+        ])
+    lines.append('')
+    return '\n'.join(lines)
+
+
+def detect_bootstrap_mode(mode: str = 'auto') -> str:
+    """Resolve ``'auto'`` to ``'tpu'`` on a native TorchTPU VM (no nvidia-smi) or ``'gpu'`` on a CUDA VM."""
+    if mode in ('gpu', 'tpu'):
+        return mode
+    if mode != 'auto':
+        raise ValueError(f'unsupported bootstrap mode {mode!r}; expected auto, gpu, or tpu')
+    try:
+        res = subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True, timeout=10)
+        if res.returncode == 0 and 'GPU ' in res.stdout:
+            return 'gpu'
+    except OSError:
+        pass
+    if (os.environ.get('TPU_NAME') or os.environ.get('COLAB_TPU_ADDR')
+            or os.environ.get('PJRT_DEVICE', '').upper() == 'TPU'
+            or Path('/dev/vfio').exists()):
+        return 'tpu'
+    try:
+        import torch
+        acc = getattr(torch, 'accelerator', None)
+        if acc is not None and acc.is_available() and getattr(acc.current_accelerator(), 'type', None) == 'tpu':
+            return 'tpu'
+    except Exception:
+        pass
+    return 'gpu'
 
 
 def build_bootstrap_plan(
@@ -110,11 +159,27 @@ def build_bootstrap_plan(
     base_model: str = DEFAULT_BASE_MODEL,
     base_revision: str = DEFAULT_BASE_REVISION,
     ssh_port: int = 22,
+    mode: str = 'gpu',
 ) -> dict:
     """Return the structured step plan (inspectable and unit-testable without mutating the host; holds no secret)."""
     root = Path(root)
     repo_dir = root / 'natlang'
+    is_tpu = mode == 'tpu'
+    steps = [
+        'install_tailscale_userspace',
+        'join_tailnet',
+        'configure_sshd',
+        'clone_and_checkout_repo',
+        'setup_python_venv',
+    ]
+    if not is_tpu:
+        steps.extend(['install_sglang_fork', 'install_node', 'build_ts_host'])
+    steps.append('fetch_base_model')
+    if not is_tpu:
+        steps.append('start_mps')
+    steps.append('probe_hardware_and_write_ready')
     return {
+        'mode': mode,
         'root': str(root),
         'repo_dir': str(repo_dir),
         'venv_dir': str(repo_dir / '.venv-neuralese'),
@@ -130,30 +195,21 @@ def build_bootstrap_plan(
         'base_model': base_model,
         'base_revision': base_revision,
         'ssh_port': int(ssh_port),
-        'steps': [
-            'install_tailscale_userspace',
-            'join_tailnet',
-            'configure_sshd',
-            'clone_and_checkout_repo',
-            'setup_python_venv',
-            'install_sglang_fork',
-            'install_node',
-            'build_ts_host',
-            'fetch_base_model',
-            'start_mps',
-            'probe_hardware_and_write_ready',
-        ],
+        'steps': steps,
     }
 
 
 def probe_host_hardware() -> dict:
-    """Probe GPU SKU, VRAM GiB, host RAM GiB, driver, and Tailscale IPv4."""
+    """Probe GPU or TPU SKU, VRAM/HBM GiB, host RAM GiB, driver, and Tailscale IPv4."""
     info: dict = {
         'hostname': os.uname().nodename,
+        'accelerator': 'cpu',
         'tailscale_ip': None,
         'gpu_name': None,
+        'tpu_name': None,
         'vram_total_gib': None,
         'vram_free_gib': None,
+        'hbm_total_gib': None,
         'driver_version': None,
         'compute_cap': None,
         'host_ram_total_gib': None,
@@ -173,6 +229,7 @@ def probe_host_hardware() -> dict:
         if out:
             name, tot, free, drv, cap = [x.strip() for x in out.splitlines()[0].split(',')]
             info.update(
+                accelerator='cuda',
                 gpu_name=name,
                 vram_total_gib=round(float(tot) / 1024.0, 2),
                 vram_free_gib=round(float(free) / 1024.0, 2),
@@ -181,6 +238,46 @@ def probe_host_hardware() -> dict:
             )
     except Exception:
         pass
+    if info['accelerator'] != 'cuda':
+        try:
+            import torch
+            acc = getattr(torch, 'accelerator', None)
+            is_tpu = bool(acc is not None and acc.is_available()
+                          and getattr(acc.current_accelerator(), 'type', None) == 'tpu')
+            if is_tpu:
+                info['accelerator'] = 'tpu'
+                info['torch_version'] = torch.__version__
+                if hasattr(acc, 'device_count'):
+                    info['tpu_device_count'] = int(acc.device_count())
+                # Detect v6e vs v5e from TPU_NAME / PCI / host RAM heuristic (v6e Colab has ~170 GiB RAM, v5e ~48 GiB).
+                raw_tpu = (os.environ.get('TPU_ACCELERATOR_TYPE') or os.environ.get('TPU_NAME')
+                           or os.environ.get('COLAB_TPU_TYPE') or '').upper()
+                if 'V6E' in raw_tpu:
+                    tpu_label, hbm = 'TPU v6e (V6E1)', 32.0
+                elif 'V5E' in raw_tpu:
+                    tpu_label, hbm = 'TPU v5e (V5E1)', 16.0
+                else:
+                    # Inspect PCI device IDs for Google TPU v6e (0x006f) vs v5e (0x0063) if readable.
+                    pci = ''
+                    try:
+                        pci = subprocess.check_output(['lspci', '-nn'], text=True, stderr=subprocess.DEVNULL, timeout=5)
+                    except Exception:
+                        pass
+                    if '1ae0:006f' in pci.lower():
+                        tpu_label, hbm = 'TPU v6e (V6E1)', 32.0
+                    elif '1ae0:0063' in pci.lower():
+                        tpu_label, hbm = 'TPU v5e (V5E1)', 16.0
+                    else:
+                        tpu_label, hbm = 'TPU v5e (V5E1)', 16.0
+                info.update(
+                    tpu_name=tpu_label,
+                    gpu_name=tpu_label,
+                    hbm_total_gib=hbm,
+                    vram_total_gib=hbm,
+                    vram_free_gib=hbm,
+                )
+        except Exception:
+            pass
     try:
         fields = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
         info['host_ram_total_gib'] = round(int(fields['MemTotal'].split()[0]) / 2**20, 2)
@@ -201,14 +298,19 @@ def bootstrap(
     base_model: str = DEFAULT_BASE_MODEL,
     base_revision: str = DEFAULT_BASE_REVISION,
     ssh_port: int = 22,
+    mode: str = 'auto',
     dry_run: bool = False,
 ) -> dict:
-    """Execute the complete Colab G4 bootstrap and return the ready manifest."""
+    """Execute the complete Colab GPU or TPU bootstrap and return the ready manifest."""
     _SECRETS[:] = [tailscale_authkey, os.environ.get('HF_TOKEN', '')]
     started = time.time()
+    effective_mode = mode if (dry_run and mode in ('gpu', 'tpu')) else (
+        'gpu' if dry_run else detect_bootstrap_mode(mode)
+    )
     plan = build_bootstrap_plan(tailscale_authkey=tailscale_authkey, ssh_authorized_key=ssh_authorized_key,
                                 hostname=hostname, repo_url=repo_url, commit=commit, root=Path(root),
-                                base_model=base_model, base_revision=base_revision, ssh_port=ssh_port)
+                                base_model=base_model, base_revision=base_revision, ssh_port=ssh_port,
+                                mode=effective_mode)
     root_path, repo_dir = Path(plan['root']), Path(plan['repo_dir'])
     venv_dir, base_dir, ts_state = Path(plan['venv_dir']), Path(plan['base_dir']), Path(plan['tailscale_state_dir'])
     sglang_dir, sglang_venv, node_dir = Path(plan['sglang_dir']), Path(plan['sglang_venv']), Path(plan['node_dir'])
@@ -274,52 +376,61 @@ def bootstrap(
         _run([sys.executable, '-m', 'uv', 'venv', '-q', '--seed', '--system-site-packages', '-p', sys.executable,
               str(venv_dir)], dry_run=dry_run)
     _run([pip, 'install', '-q', '--upgrade', 'pip', 'uv'], dry_run=dry_run)
-    _run([pip, 'install', '-q', '-r', str(repo_dir / 'training/neuralese/docker/requirements.txt'),
-          'huggingface_hub', 'numpy'], dry_run=dry_run)
-
-    # 6. The SGLang fork (Liquid LFM3 support + natlang hooks) at its pinned commit, in its own venv, as on the DGX
-    # a dry run reads the pin of the checkout it runs from (nothing is cloned)
-    fork = json.loads(((Path(__file__).resolve().parents[2] if dry_run else repo_dir)
-                       / 'training/neuralese/sglang-fork.json').read_text())
-    shipped = sglang_dir / '.natlang-archive'   # the fork repository is private: the DGX ships `git archive COMMIT`
-    if not dry_run and shipped.exists():
-        if shipped.read_text().strip() != fork['commit']:
-            raise RuntimeError(f'shipped SGLang fork is {shipped.read_text().strip()}, the pin wants {fork["commit"]}')
+    if effective_mode == 'tpu':
+        # Keep Colab's preinstalled native TorchTPU wheel untouched via --system-site-packages.
+        _run([pip, 'install', '-q', *TPU_REQUIREMENTS], dry_run=dry_run)
+        env_file = Path(plan['env_file'])
+        if not dry_run:
+            env_file.write_text(env_script(repo_dir, venv_dir, None, root_path, mode='tpu'))
+        fork_commit = None
     else:
-        if not dry_run and (sglang_dir / '.git').is_dir():
-            _run(['git', '-C', str(sglang_dir), 'fetch', '-q', 'origin'], dry_run=dry_run)
+        _run([pip, 'install', '-q', '-r', str(repo_dir / 'training/neuralese/docker/requirements.txt'),
+              'huggingface_hub', 'numpy'], dry_run=dry_run)
+
+        # 6. The SGLang fork (Liquid LFM3 support + natlang hooks) at its pinned commit, in its own venv, as on the DGX
+        # a dry run reads the pin of the checkout it runs from (nothing is cloned)
+        fork = json.loads(((Path(__file__).resolve().parents[2] if dry_run else repo_dir)
+                           / 'training/neuralese/sglang-fork.json').read_text())
+        fork_commit = fork['commit']
+        shipped = sglang_dir / '.natlang-archive'   # the fork repository is private: the DGX ships `git archive COMMIT`
+        if not dry_run and shipped.exists():
+            if shipped.read_text().strip() != fork['commit']:
+                raise RuntimeError(f'shipped SGLang fork is {shipped.read_text().strip()}, the pin wants {fork["commit"]}')
         else:
-            _run(['git', 'clone', '-q', fork['repository'], str(sglang_dir)], dry_run=dry_run)
-        _run(['git', '-C', str(sglang_dir), 'checkout', '-q', '-f', fork['commit']], dry_run=dry_run)
-    # uv's binary: the venv's own, else the one on PATH (Colab installs it system-wide, outside the venv)
-    import shutil
-    uv = [next((str(p) for p in (venv_dir / 'bin' / 'uv',) if p.exists()), None) or shutil.which('uv') or 'uv']
-    if dry_run or not (sglang_venv / 'bin' / 'python').exists():
-        _run([*uv, 'venv', '-q', '-p', '3.12', str(sglang_venv)], dry_run=dry_run)
-    # the fork's Rust extensions (router, gateway) are not used by the single-engine actor and Colab has no cargo
-    os.environ.setdefault('SGLANG_BUILD_RUST_EXTS', 'none')
-    pins = [f'{name.replace("_", "-")}=={version}' for name, version in (fork.get('dependency_pins') or {}).items()
-            if not name.startswith('changed') and re.match(r'^[\d.]+$', str(version))]
-    _run([*uv, 'pip', 'install', '-q', '-p', str(sglang_venv / 'bin' / 'python'), '-e', str(sglang_dir / 'python'), *pins,
-          '--extra-index-url', 'https://download.pytorch.org/whl/cu130', '--index-strategy', 'unsafe-best-match'],
-         dry_run=dry_run)
+            if not dry_run and (sglang_dir / '.git').is_dir():
+                _run(['git', '-C', str(sglang_dir), 'fetch', '-q', 'origin'], dry_run=dry_run)
+            else:
+                _run(['git', 'clone', '-q', fork['repository'], str(sglang_dir)], dry_run=dry_run)
+            _run(['git', '-C', str(sglang_dir), 'checkout', '-q', '-f', fork['commit']], dry_run=dry_run)
+        # uv's binary: the venv's own, else the one on PATH (Colab installs it system-wide, outside the venv)
+        import shutil
+        uv = [next((str(p) for p in (venv_dir / 'bin' / 'uv',) if p.exists()), None) or shutil.which('uv') or 'uv']
+        if dry_run or not (sglang_venv / 'bin' / 'python').exists():
+            _run([*uv, 'venv', '-q', '-p', '3.12', str(sglang_venv)], dry_run=dry_run)
+        # the fork's Rust extensions (router, gateway) are not used by the single-engine actor and Colab has no cargo
+        os.environ.setdefault('SGLANG_BUILD_RUST_EXTS', 'none')
+        pins = [f'{name.replace("_", "-")}=={version}' for name, version in (fork.get('dependency_pins') or {}).items()
+                if not name.startswith('changed') and re.match(r'^[\d.]+$', str(version))]
+        _run([*uv, 'pip', 'install', '-q', '-p', str(sglang_venv / 'bin' / 'python'), '-e', str(sglang_dir / 'python'), *pins,
+              '--extra-index-url', 'https://download.pytorch.org/whl/cu130', '--index-strategy', 'unsafe-best-match'],
+             dry_run=dry_run)
 
-    # 7. Node >= 22.13 (ts-host); Colab ships an older one
-    node_bin = node_dir / 'bin'
-    have = _run('node --version 2>/dev/null || true', shell=True, dry_run=dry_run, check=False)
-    if dry_run or not node_ok(have):
-        arch = {'x86_64': 'x64', 'aarch64': 'arm64'}.get(os.uname().machine, 'x64')
-        tarball = f'node-v{NODE_VERSION}-linux-{arch}'
-        _run(f'mkdir -p {shlex.quote(str(node_dir))} && curl -fsSL https://nodejs.org/dist/v{NODE_VERSION}/{tarball}.tar.xz '
-             f'| tar -xJ -C {shlex.quote(str(node_dir))} --strip-components=1', shell=True, dry_run=dry_run)
-    else:
-        node_bin = Path(_run('dirname "$(command -v node)"', shell=True).strip())
-    env_file = Path(plan['env_file'])
-    if not dry_run:
-        env_file.write_text(env_script(repo_dir, venv_dir, node_bin, root_path))
-    node_env = {**os.environ, 'PATH': f'{node_bin}:{os.environ.get("PATH", "")}'}
-    _run(['npm', 'ci', '--no-audit', '--no-fund'], cwd=str(repo_dir / 'ts-host'), dry_run=dry_run, env=node_env)
-    _run(['npm', 'run', 'build:node'], cwd=str(repo_dir / 'ts-host'), dry_run=dry_run, env=node_env)
+        # 7. Node >= 22.13 (ts-host); Colab ships an older one
+        node_bin = node_dir / 'bin'
+        have = _run('node --version 2>/dev/null || true', shell=True, dry_run=dry_run, check=False)
+        if dry_run or not node_ok(have):
+            arch = {'x86_64': 'x64', 'aarch64': 'arm64'}.get(os.uname().machine, 'x64')
+            tarball = f'node-v{NODE_VERSION}-linux-{arch}'
+            _run(f'mkdir -p {shlex.quote(str(node_dir))} && curl -fsSL https://nodejs.org/dist/v{NODE_VERSION}/{tarball}.tar.xz '
+                 f'| tar -xJ -C {shlex.quote(str(node_dir))} --strip-components=1', shell=True, dry_run=dry_run)
+        else:
+            node_bin = Path(_run('dirname "$(command -v node)"', shell=True).strip())
+        env_file = Path(plan['env_file'])
+        if not dry_run:
+            env_file.write_text(env_script(repo_dir, venv_dir, node_bin, root_path, mode='gpu'))
+        node_env = {**os.environ, 'PATH': f'{node_bin}:{os.environ.get("PATH", "")}'}
+        _run(['npm', 'ci', '--no-audit', '--no-fund'], cwd=str(repo_dir / 'ts-host'), dry_run=dry_run, env=node_env)
+        _run(['npm', 'run', 'build:node'], cwd=str(repo_dir / 'ts-host'), dry_run=dry_run, env=node_env)
 
     # 8. The base model (LiquidAI/LFM3-1.7B is not gated; HF_TOKEN from the environment is used when set)
     fetch_code = ('import os; from huggingface_hub import snapshot_download; '
@@ -328,21 +439,23 @@ def bootstrap(
     _run([str(venv_dir / 'bin' / 'python'), '-c', fetch_code], dry_run=dry_run,
          env={k: v for k, v in os.environ.items() if k != 'HF_HUB_OFFLINE'})
 
-    # 9. CUDA MPS: the SFT learner and a capped actor share the GPU (async-train §1)
-    _run(f'mkdir -p {shlex.quote(str(root_path / "mps/pipe"))} {shlex.quote(str(root_path / "mps/log"))} && '
-         f'export CUDA_MPS_PIPE_DIRECTORY={shlex.quote(str(root_path / "mps/pipe"))} '
-         f'CUDA_MPS_LOG_DIRECTORY={shlex.quote(str(root_path / "mps/log"))} && '
-         '(pgrep -x nvidia-cuda-mps-control >/dev/null 2>&1 || nvidia-cuda-mps-control -d)', shell=True, dry_run=dry_run)
+    if effective_mode != 'tpu':
+        # 9. CUDA MPS: the SFT learner and a capped actor share the GPU (async-train §1)
+        _run(f'mkdir -p {shlex.quote(str(root_path / "mps/pipe"))} {shlex.quote(str(root_path / "mps/log"))} && '
+             f'export CUDA_MPS_PIPE_DIRECTORY={shlex.quote(str(root_path / "mps/pipe"))} '
+             f'CUDA_MPS_LOG_DIRECTORY={shlex.quote(str(root_path / "mps/log"))} && '
+             '(pgrep -x nvidia-cuda-mps-control >/dev/null 2>&1 || nvidia-cuda-mps-control -d)', shell=True, dry_run=dry_run)
 
     # 10. Probe hardware and write the ready manifest
-    hw = probe_host_hardware() if not dry_run else {'dry_run': True}
+    hw = probe_host_hardware() if not dry_run else {'dry_run': True, 'accelerator': effective_mode}
     ready = {
         'schema': 'natlang.colab-ready/1',
         'ready': True,
+        'mode': effective_mode,
         'dry_run': dry_run,
         'elapsed_seconds': round(time.time() - started, 1),
         'plan': plan,
-        'sglang_fork_commit': fork['commit'],
+        'sglang_fork_commit': fork_commit,
         'hardware': hw,
     }
     if not dry_run:
@@ -361,6 +474,8 @@ def main(argv=None) -> int:
     parser.add_argument('--base-model', default=DEFAULT_BASE_MODEL)
     parser.add_argument('--base-revision', default=DEFAULT_BASE_REVISION)
     parser.add_argument('--ssh-port', type=int, default=22)
+    parser.add_argument('--mode', choices=('auto', 'gpu', 'tpu'), default='auto',
+                        help='auto (default) detects TorchTPU vs CUDA; tpu skips SGLang/Node/MPS')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     # secrets come from the environment only: a command-line flag would show in ps and in shell history
@@ -370,7 +485,8 @@ def main(argv=None) -> int:
     try:
         ready = bootstrap(tailscale_authkey=authkey, ssh_authorized_key=ssh_key, hostname=args.hostname,
                           repo_url=args.repo_url, commit=args.commit, root=args.root, base_model=args.base_model,
-                          base_revision=args.base_revision, ssh_port=args.ssh_port, dry_run=args.dry_run)
+                          base_revision=args.base_revision, ssh_port=args.ssh_port, mode=args.mode,
+                          dry_run=args.dry_run)
     except RuntimeError as error:
         raise SystemExit(redact(str(error)))
     print(json.dumps(ready, indent=1, sort_keys=True))

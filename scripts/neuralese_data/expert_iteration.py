@@ -85,7 +85,8 @@ ROUND_TARGET_TOKENS = 12_000_000
 # 337-532 at 9.4 s/step, the GB10 1-354 at 48.8 s/step), else the GB10's times sft_speedup.
 COLAB_ROUND_HOURS = 2.0
 ROUND_SPEED_FILE = 'round-speed.json'
-DEFAULT_CHAIN_TOKENS_PER_S = (('A100', 30_800), ('GB10', 5_900))
+DEFAULT_CHAIN_TOKENS_PER_S = (('V6E', 55_000), ('TPU v6e', 55_000), ('A100', 30_800),
+                              ('V5E', 20_000), ('TPU v5e', 20_000), ('GB10', 5_900))
 DGX_GPU = 'GB10'
 FORWARD_PER_TARGET = 10.7
 # FALLOW-22 (DECISIONS 2026-11-24 "fallow-22 in the round mix"): 11,259 reference-program fan-in episodes (fetaqa,
@@ -4633,7 +4634,7 @@ class AsyncRoundDriver:
         (no session, an unfit one, ``--colab-round-hours 0``, a DGX-profile driver) the DGX round
         (``--round-target-tokens``, ``--teacher-budget``)."""
         hours = getattr(self.a, 'colab_round_hours', COLAB_ROUND_HOURS)
-        if hours <= 0 or self.a.sft_profile != 'colab' or not self.colab_hosts:
+        if hours <= 0 or self.a.sft_profile not in ('colab', 'colab_tpu', 'tpu') or not self.colab_hosts:
             return self.dgx_round_size('placement sizing off or no Colab hosts')
         try:
             import pop_rl_actor
@@ -5102,7 +5103,7 @@ class AsyncRoundDriver:
         while not (factors / 'policy_manifest.json').exists():
             # a DGX learner of this round that runs (a driver restarted mid-SFT) is joined, never raced by a second
             # learner on the session: the hand-back moves it, verified, when that pays
-            if self.a.sft_profile == 'colab' and not self.dgx_sft_running(round_dir, unit):
+            if self.a.sft_profile in ('colab', 'colab_tpu', 'tpu') and not self.dgx_sft_running(round_dir, unit):
                 self.colab_sft(round_dir, policy)
                 if (factors / 'policy_manifest.json').exists():
                     break
@@ -5351,7 +5352,7 @@ class AsyncRoundDriver:
         SFT_HANDBACK_MAX moves a round; never for a round whose Colab learner failed. ``--no-sft-handback`` opts out.
         Sets ``handed_back`` (the unit's end then ends the wait)."""
         name = round_dir.name
-        if (self.a.sft_profile != 'colab' or not self.colab_hosts or getattr(self.a, 'no_sft_handback', False)
+        if (self.a.sft_profile not in ('colab', 'colab_tpu', 'tpu') or not self.colab_hosts or getattr(self.a, 'no_sft_handback', False)
                 or name in self.handback_blocked or time.time() < self.handback_next.get(name, 0.0)):
             return
         now = time.time()
@@ -6239,7 +6240,7 @@ def main():
     y.add_argument('--collect-profile', choices=('dgx', 'colab', 'colab_g4'), default='dgx',
                    help='execution profile for collection (colab, old name colab_g4: shards across the up Colab '
                         'sessions; 30-min DGX fallback)')
-    y.add_argument('--sft-profile', choices=('dgx', 'colab', 'colab_g4'), default='dgx',
+    y.add_argument('--sft-profile', choices=('dgx', 'colab', 'colab_g4', 'colab_tpu', 'tpu'), default='dgx',
                    help='execution profile for SFT (colab, old name colab_g4: remote with 15-min state sync; 30-min '
                         'DGX fallback)')
     y.add_argument('--held-profile', choices=('dgx', 'pop'), default='dgx',
@@ -6306,7 +6307,7 @@ def main():
                     help='a growing WORK of observed-live teacher episodes (live_campaign_ingest.py): each round links '
                          'its extractions into --sft-work and builds against its holdout registry; the fill takes '
                          'its episodes first and rescans it')
-    ad.add_argument('--sft-profile', choices=('colab', 'dgx'), default='dgx',
+    ad.add_argument('--sft-profile', choices=('colab', 'colab_tpu', 'tpu', 'dgx'), default='dgx',
                     help='where rounds train: colab (a reachable Colab session, DGX takeover after '
                          '--fallback-wait-minutes) or dgx')
     ad.add_argument('--colab-hosts', default=None, help='Colab SSH host aliases (overrides NATLANG_COLAB_HOSTS)')

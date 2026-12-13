@@ -57,8 +57,9 @@ WORKSPACE = Path(os.environ.get('NATLANG_LFM3_WORKSPACE', str(resolve('data_nvme
 OPS = WORKSPACE / 'ops/ei/colab'
 SGLANG_CHECKOUT = Path(os.environ.get('NATLANG_SGLANG_CHECKOUT', str(Path.home() / 'sglang-natlang')))
 VM_ROOT = '/content/natlang-work'
-# preference order: (label as `colab sessions` shows it, --gpu value, --high-mem)
+# preference order: (label as `colab sessions` shows it, --gpu/--tpu value, --high-mem)
 DEFAULT_ORDER = (('A100', 'A100', True), ('G4', 'G4', False), ('L4', 'L4', False))
+TPU_TIERS = frozenset({'V6E1', 'V5E1', 'V5E4', 'V5E8', 'V6E4', 'V6E8'})
 SECRET = re.compile(r'(?i)(token|authorization|cookie|key)(["\'=:\s]+)[^\s"\',]+|[A-Za-z0-9_\-]{40,}')
 
 
@@ -192,12 +193,18 @@ class Keeper:
         m = re.search(r'Usage rate:\s*([0-9.]+)', out or '')
         return float(m.group(1)) if rc == 0 and m else None
 
+    def is_tpu_order(self) -> bool:
+        return bool(self.order) and all(accel.upper() in TPU_TIERS for _, accel, _ in self.order)
+
     def request(self, name: str, gpu: str, high_mem: bool, *, retries: int) -> str | None:
-        """Ask for a session; the hardware it got (as `colab sessions` lists it) or None."""
+        """Ask for a GPU or TPU session; returns the hardware it got (as `colab sessions` lists it) or None."""
         env = {**os.environ, 'COLAB_CLI_ASSIGN_RETRIES': str(retries)}
-        rc, out = self.colab('new', '-s', name, '--gpu', gpu, *(['--high-mem'] if high_mem else []), env=env)
+        is_tpu = gpu.upper() in TPU_TIERS
+        hw_args = ['--tpu', gpu.upper()] if is_tpu else ['--gpu', gpu, *(['--high-mem'] if high_mem else [])]
+        rc, out = self.colab('new', '-s', name, *hw_args, env=env)
         got = next((s for s in (self.sessions() or []) if s['name'] == name), None)
-        log('request', name=name, gpu=gpu, high_mem=high_mem, rc=rc, got=got and got['hardware'],
+        log('request', name=name, accelerator=gpu, is_tpu=is_tpu, high_mem=high_mem, rc=rc,
+            got=got and got['hardware'],
             answer=(out or '').strip().splitlines()[-1][-160:] if (out or '').strip() else '')
         if got and got['hardware'].strip().upper() != gpu.upper():
             log('request gave other hardware: stopping it', name=name, hardware=got['hardware'])
@@ -303,23 +310,18 @@ class Keeper:
             return {}
 
     def bootstrap_and_serve(self) -> bool:
-        """Bootstrap the new VM at the actor's commit and serve the actor again from its record's arguments."""
-        record = self.actor_record()
-        serve = record.get('serve_args') or self.a.serve_default and json.loads(Path(self.a.serve_default).read_text())
-        if not serve:
+        """Bootstrap the new VM at the actor's commit (or origin/main for TPU learners) and serve if GPU."""
+        tpu_only = self.is_tpu_order()
+        record = {} if tpu_only else self.actor_record()
+        serve = None if tpu_only else (
+            record.get('serve_args') or self.a.serve_default and json.loads(Path(self.a.serve_default).read_text())
+        )
+        if not serve and not tpu_only:
             log('no actor record to serve again: bootstrap only')
         commit = (serve or {}).get('commit') or run(['git', '-C', str(REPO), 'rev-parse', 'origin/main'],
                                                     check=True)[1].strip()
-        fork = json.loads(run(['git', '-C', str(REPO), 'show', f'{commit}:training/neuralese/sglang-fork.json'],
-                              check=True)[1])['commit']
         scratch = Path(self.a.scratch)
         scratch.mkdir(parents=True, exist_ok=True)
-        archive = scratch / f'sglang-{fork[:12]}.tgz'
-        if not archive.exists():
-            self.run(['/bin/sh', '-c', f'git -C {shlex.quote(str(SGLANG_CHECKOUT))} archive --format=tar {fork} | '
-                                       f'gzip -1 > {shlex.quote(str(archive))}.partial && '
-                                       f'mv {shlex.quote(str(archive))}.partial {shlex.quote(str(archive))}'],
-                     timeout=600, check=True)
         boot = scratch / f'bootstrap-{commit[:12]}.py'
         boot.write_text(run(['git', '-C', str(REPO), 'show', f'{commit}:scripts/colab/bootstrap.py'], check=True)[1])
         for _ in range(30):      # the restarted tunnel's master
@@ -328,12 +330,26 @@ class Keeper:
             time.sleep(20)
         alias = self.a.alias
         self.run(['scp', '-q', str(boot), f'{alias}:/content/bootstrap.py'], timeout=300, check=True)
-        self.run(['scp', '-q', str(archive), f'{alias}:/content/sglang.tgz'], timeout=1800, check=True)
-        start = (f'D={VM_ROOT}/sglang-natlang; mkdir -p $D && tar -xzf /content/sglang.tgz -C $D && echo {fork} > '
-                 f'$D/.natlang-archive && cd /content && (setsid nohup python3 /content/bootstrap.py --commit {commit} '
-                 f'> {VM_ROOT}/bootstrap.log 2>&1 < /dev/null &)')
-        self.run(['ssh', alias, start], timeout=300, check=True)
-        log('bootstrap started', commit=commit, sglang_fork=fork)
+        if tpu_only:
+            start = (f'mkdir -p {VM_ROOT} && cd /content && (setsid nohup python3 /content/bootstrap.py '
+                     f'--mode tpu --commit {commit} > {VM_ROOT}/bootstrap.log 2>&1 < /dev/null &)')
+            self.run(['ssh', alias, start], timeout=300, check=True)
+            log('bootstrap started', commit=commit, mode='tpu')
+        else:
+            fork = json.loads(run(['git', '-C', str(REPO), 'show', f'{commit}:training/neuralese/sglang-fork.json'],
+                                  check=True)[1])['commit']
+            archive = scratch / f'sglang-{fork[:12]}.tgz'
+            if not archive.exists():
+                self.run(['/bin/sh', '-c', f'git -C {shlex.quote(str(SGLANG_CHECKOUT))} archive --format=tar {fork} | '
+                                           f'gzip -1 > {shlex.quote(str(archive))}.partial && '
+                                           f'mv {shlex.quote(str(archive))}.partial {shlex.quote(str(archive))}'],
+                         timeout=600, check=True)
+            self.run(['scp', '-q', str(archive), f'{alias}:/content/sglang.tgz'], timeout=1800, check=True)
+            start = (f'D={VM_ROOT}/sglang-natlang; mkdir -p $D && tar -xzf /content/sglang.tgz -C $D && echo {fork} > '
+                     f'$D/.natlang-archive && cd /content && (setsid nohup python3 /content/bootstrap.py --commit {commit} '
+                     f'> {VM_ROOT}/bootstrap.log 2>&1 < /dev/null &)')
+            self.run(['ssh', alias, start], timeout=300, check=True)
+            log('bootstrap started', commit=commit, sglang_fork=fork)
         deadline = time.time() + 60 * self.a.bootstrap_minutes
         while time.time() < deadline:
             rc, out = self.run(['ssh', alias, f'cat {VM_ROOT}/colab-ready.json'], timeout=60)
@@ -344,7 +360,7 @@ class Keeper:
             _, tail = self.run(['ssh', alias, f'tail -5 {VM_ROOT}/bootstrap.log'], timeout=60)
             log('bootstrap did not finish', tail=tail[-600:])
             return False
-        log('bootstrap ready')
+        log('bootstrap ready', mode='tpu' if tpu_only else 'gpu')
         if not serve:
             return True
         log('serving the recorded policy', policy=serve['policy_id'][:12], checkpoint=serve['checkpoint'],
@@ -389,6 +405,8 @@ class Keeper:
     def actor_dead(self) -> bool:
         """The recorded actor's admission process is gone from the VM (2026-11-24 03:47: the actor's engine died with
         a tenant's GPU fault and its record still named it, so the keeper answered 'serves' for 25 min)."""
+        if self.is_tpu_order():
+            return False
         record = self.actor_record()
         if not record and self.yielded_record().get('serve_args'):
             return True      # yielded for a round that is over (no learner targets the session), never served again
@@ -401,6 +419,8 @@ class Keeper:
     def actor_oversized(self) -> bool:
         """The recorded actor (alone, not beside a learner) claims more VRAM than ``colab_layout`` gives an actor alone
         on this session now."""
+        if self.is_tpu_order():
+            return False
         record = self.actor_record()
         claim = (record.get('claim') or {}).get('vram_gib')
         if not claim or record.get('beside_learner') or not record.get('serve_args'):

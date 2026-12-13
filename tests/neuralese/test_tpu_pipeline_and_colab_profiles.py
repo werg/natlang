@@ -1,0 +1,165 @@
+"""Unit tests for TPU execution profiles, fast TPU Colab bootstrap, keeper TPU tiers, and TPU pipeline builders."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO), str(REPO / 'scripts/neuralese_data')]
+
+from natlang_neuralese.common.execution_profile import (  # noqa: E402
+    TPU_V5E_HARDWARE,
+    TPU_V6E_HARDWARE,
+    bf16_dense_tflops,
+    colab_layout,
+    is_tpu_hardware,
+    resolve_profile,
+)
+from scripts.colab import bootstrap as colab_bootstrap  # noqa: E402
+from scripts.colab import session_keeper  # noqa: E402
+import tpu_pipeline  # noqa: E402
+
+
+def test_tpu_execution_profiles_and_layouts():
+    assert is_tpu_hardware(TPU_V6E_HARDWARE)
+    assert is_tpu_hardware(TPU_V5E_HARDWARE)
+    assert not is_tpu_hardware({'gpu_name': 'NVIDIA A100-SXM4-80GB', 'vram_total_gib': 80.0})
+
+    assert bf16_dense_tflops(TPU_V6E_HARDWARE) == 918.0
+    assert bf16_dense_tflops(TPU_V5E_HARDWARE) == 197.0
+
+    lay_v6 = colab_layout(TPU_V6E_HARDWARE)
+    assert lay_v6['is_tpu'] is True
+    assert lay_v6['can_serve_sglang'] is False
+    assert lay_v6['sft_beats_dgx'] is True
+    assert lay_v6['learner_alone']['device'] == 'tpu'
+    assert lay_v6['learner_alone']['static_buckets'] is True
+    assert lay_v6['learner_alone']['pack_tokens'] == 8192
+
+    lay_v5 = colab_layout(TPU_V5E_HARDWARE)
+    assert lay_v5['is_tpu'] is True
+    assert lay_v5['sft_beats_dgx'] is True
+    assert lay_v5['learner_alone']['pack_tokens'] == 4096
+
+    prof = resolve_profile('tpu')
+    assert prof.name == 'colab_tpu'
+    assert prof.sglang_max_running == 0
+    assert prof.fallback_profile == 'dgx'
+
+
+def test_colab_bootstrap_tpu_mode_skips_sglang_node_and_mps(tmp_path: Path):
+    plan_tpu = colab_bootstrap.build_bootstrap_plan(
+        tailscale_authkey='',
+        ssh_authorized_key='',
+        hostname='colab-tpu',
+        root=tmp_path,
+        mode='tpu',
+    )
+    assert plan_tpu['mode'] == 'tpu'
+    assert 'install_sglang_fork' not in plan_tpu['steps']
+    assert 'install_node' not in plan_tpu['steps']
+    assert 'build_ts_host' not in plan_tpu['steps']
+    assert 'start_mps' not in plan_tpu['steps']
+    assert 'fetch_base_model' in plan_tpu['steps']
+
+    env_txt = colab_bootstrap.env_script(tmp_path / 'natlang', tmp_path / 'venv', None, tmp_path, mode='tpu')
+    assert 'NATLANG_STATIC_BUCKETS=1' in env_txt
+    assert 'CUDA_MPS_PIPE_DIRECTORY' not in env_txt
+
+    ready = colab_bootstrap.bootstrap(
+        tailscale_authkey='',
+        ssh_authorized_key='',
+        hostname='colab-tpu',
+        root=tmp_path,
+        mode='tpu',
+        dry_run=True,
+    )
+    assert ready['ready'] is True
+    assert ready['mode'] == 'tpu'
+    assert ready['sglang_fork_commit'] is None
+
+
+def test_session_keeper_tpu_order_and_sibling_isolation(tmp_path: Path):
+    order = session_keeper.parse_order('V6E1,V5E1')
+    assert order == (('V6E1', 'V6E1', False), ('V5E1', 'V5E1', False))
+
+    calls = []
+
+    def fake_run(cmd, *, timeout=600, env=None, check=False):
+        calls.append(cmd)
+        if 'sessions' in cmd:
+            return 0, (
+                '[chunky-tpu-prod] tpu-v5e1-abc | Hardware: V5E1 | Shape: Standard | Variant: TPU\n'
+                '[natlang-tpu] tpu-v6e1-xyz | Hardware: V6E1 | Shape: Standard | Variant: TPU\n'
+            )
+        return 0, ''
+
+    args = type('Args', (), {
+        'order': 'V6E1,V5E1',
+        'state': str(tmp_path / 'state.json'),
+        'alias': 'colab-tpu',
+        'session': 'natlang-tpu',
+        'siblings': ['chunky-tpu-prod'],
+        'actor_root': str(tmp_path),
+        'scratch': str(tmp_path / 'scratch'),
+        'serve_default': None,
+        'tunnel_unit': 'colab-natlang-tpu-tunnel',
+        'forward': ['18941:8780'],
+        'bootstrap_minutes': 15,
+    })()
+    keeper = session_keeper.Keeper(args, runner=fake_run)
+    assert keeper.is_tpu_order() is True
+    assert keeper.actor_dead() is False
+    assert keeper.actor_oversized() is False
+
+    got = keeper.request('natlang-tpu', 'V6E1', False, retries=1)
+    assert got == 'V6E1'
+    new_cmd = next(c for c in calls if 'new' in c)
+    assert '--tpu' in new_cmd and 'V6E1' in new_cmd and '--gpu' not in new_cmd
+
+    # Sibling chunky-tpu-prod must NOT block replacement of natlang-tpu.
+    obs = session_keeper.Observation(
+        sessions=[{'name': 'chunky-tpu-prod', 'endpoint': 'e1', 'hardware': 'V5E1', 'shape': 'Standard', 'variant': 'TPU'}],
+        ssh_ok=False,
+        now=1000.0,
+    )
+    decision = session_keeper.decide(obs, {}, session='natlang-tpu', order=order, siblings=('chunky-tpu-prod',))
+    assert decision.action == 'replace'
+    assert [t[0] for t in decision.tiers] == ['V6E1', 'V5E1']
+
+
+def test_tpu_pipeline_arg_builders_and_ssh_alias(tmp_path: Path):
+    cfg_file = tmp_path / 'ssh_config'
+    assert tpu_pipeline.ensure_ssh_alias('colab-tpu', 'natlang-tpu', config_path=cfg_file) is True
+    assert tpu_pipeline.ensure_ssh_alias('colab-tpu', 'natlang-tpu', config_path=cfg_file) is False
+    txt = cfg_file.read_text()
+    assert 'Host colab-tpu' in txt
+    assert 'ssh --proxy-mode -s natlang-tpu' in txt
+
+    lay = colab_layout(TPU_V6E_HARDWARE)
+    sft_args = tpu_pipeline.build_tpu_sft_args(
+        chains_remote='/r/chains.pkl',
+        checkpoint_remote='/r/ckpt.pt',
+        base_remote='/r/base',
+        out_dir_remote='/r/out',
+        factors_dir_remote='/r/factors',
+        layout=lay,
+    )
+    assert '--device' in sft_args and sft_args[sft_args.index('--device') + 1] == 'tpu'
+    assert '--static-buckets' in sft_args
+    assert '--factors-only' in sft_args
+    assert sft_args[sft_args.index('--pack-tokens') + 1] == '8192'
+
+    rl_args = tpu_pipeline.build_tpu_rl_learner_args(
+        exchange_remote='/r/ex',
+        state_remote='/r/state',
+        checkpoint_remote='/r/ckpt.pt',
+        checkpoint_sha256='0' * 64,
+        base_remote='/r/base',
+        remote_port=8780,
+        layout=lay,
+    )
+    assert '--device' in rl_args and rl_args[rl_args.index('--device') + 1] == 'tpu'
+    assert '--compile' in rl_args
+    assert '--static-buckets' in rl_args
+    assert '127.0.0.1:8780' in rl_args

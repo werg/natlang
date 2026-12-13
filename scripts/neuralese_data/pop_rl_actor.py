@@ -108,13 +108,18 @@ POP_MAX_RUNNING = 20
 POP_MEM_FRACTION = 0.77
 
 
-from natlang_neuralese.common.execution_profile import PROFILE_ALIASES, colab_layout  # noqa: E402
+from natlang_neuralese.common.execution_profile import (  # noqa: E402
+    PROFILE_ALIASES,
+    colab_layout,
+    is_tpu_hardware,
+)
 
 
 def profile_key(profile):
-    """A host profile's name: ``pop`` or ``colab`` (``colab_g4``, the old name, is accepted)."""
+    """A host profile's name: ``pop`` or ``colab`` (``colab_g4`` and ``colab_tpu`` map to ``colab`` transport)."""
     key = str(profile).lower().replace('-', '_')
-    return PROFILE_ALIASES.get(key, key)
+    mapped = PROFILE_ALIASES.get(key, key)
+    return 'colab' if mapped == 'colab_tpu' else mapped
 
 COLAB_ROOT = os.environ.get('NATLANG_COLAB_ROOT', '/content/natlang-work')
 COLAB_SGLANG_EXPORT_FORMAT = 'sglang-colab-bf16-vendor-projection'
@@ -1307,13 +1312,14 @@ def actor_claim_pids(status_text):
 
 
 def colab_hardware(host):
-    """The session's attested hardware: ``colab-ready.json`` ``hardware`` (bootstrap's probe: GPU name, VRAM, host
-    RAM, compute capability), the compute capability asked of nvidia-smi when the ready file predates that field."""
+    """The session's attested hardware: ``colab-ready.json`` ``hardware`` (GPU or TorchTPU)."""
     cfg = host_config('colab', host=host)
     ready = json.loads(ssh_host(host, shlex.join(['cat', f'{cfg["root"]}/colab-ready.json']), timeout=60))
     hardware = dict(ready.get('hardware') or {})
+    if is_tpu_hardware(hardware):
+        return hardware
     if not hardware.get('vram_total_gib'):
-        raise RuntimeError(f'{host}: colab-ready.json records no GPU (bootstrap the session first)')
+        raise RuntimeError(f'{host}: colab-ready.json records no GPU or TPU (bootstrap the session first)')
     if not hardware.get('compute_cap'):
         cap = ssh_host(host, 'nvidia-smi --query-gpu=compute_cap --format=csv,noheader', check=False, timeout=60).strip()
         hardware['compute_cap'] = cap.splitlines()[0].strip() if cap else None
@@ -1772,13 +1778,15 @@ def colab_sft_fit(host):
 
 
 def colab_learner_layout(host):
-    """The SFT learner's claims on ``host`` (``colab_layout``): beside the capped actor when this DGX's record of
-    the session's actor says it was served beside the learner, else alone."""
+    """The SFT learner's claims on ``host`` (``colab_layout``): dedicated TPU layout, or beside/alone GPU layout."""
     layout = colab_layout(colab_hardware(host))
+    if layout.get('is_tpu'):
+        return {**layout['learner_alone'], 'beside_actor': False, 'is_tpu': True,
+                'gpu': layout.get('tpu_name') or layout['gpu_name']}
     actor = read_json(colab_state_path(host)) or {}
     beside = bool(actor.get('beside_learner')) and actor.get('pid') is not None
     return {**layout['learner_beside_actor' if beside else 'learner_alone'], 'beside_actor': beside,
-            'gpu': layout['gpu_name']}
+            'is_tpu': False, 'gpu': layout['gpu_name']}
 
 
 def remap_sft_args(argv, mapping):
@@ -2200,6 +2208,18 @@ def run_remote_sft(args):
         sft_args[sft_args.index('--activation-gb') + 1] = str(learner['activation_gib'])
     else:
         sft_args += ['--activation-gb', str(learner['activation_gib'])]
+    is_tpu = bool(learner.get('is_tpu'))
+    if is_tpu:
+        if '--device' not in sft_args:
+            sft_args += ['--device', 'tpu']
+        if '--static-buckets' not in sft_args and '--no-static-buckets' not in sft_args:
+            sft_args += ['--static-buckets']
+        if '--prefix-tree-mode' in sft_args:
+            sft_args[sft_args.index('--prefix-tree-mode') + 1] = 'off'
+        else:
+            sft_args += ['--prefix-tree-mode', 'off']
+        if learner.get('pack_tokens') and '--pack-tokens' not in sft_args:
+            sft_args += ['--pack-tokens', str(learner['pack_tokens'])]
     log(event='Colab SFT layout', host=host, **learner, yielded_actor=bool(yielded), **timings)
     # the data registry lives on the DGX: the run's reads are recorded there (refused when unregistered, as exp0_sft
     # refuses on the DGX), and the VM learner reads its sha-verified copies without a registry of its own
@@ -2209,9 +2229,10 @@ def run_remote_sft(args):
     sft_cmd = ['/usr/bin/env', f'{data_registry.ALLOW_ENV}=1', cfg['python'],
                f'{cfg["repo"]}/scripts/neuralese_data/exp0_sft.py', *sft_args,
                *([] if '--resume' in recipe else ['--resume']), '--state-save-minutes', str(args.state_sync_minutes)]
-    admitted = [cfg['python'], cfg['admission'], 'run', '--vram-gib', str(vram_gib), '--host-ram-gib',
-                str(host_ram_gib), '--label', f'sft-{args.run_name}', '--wait', '600', '--workdir', cfg['repo'],
-                '--', *sft_cmd]
+    admitted = (sft_cmd if is_tpu else
+                [cfg['python'], cfg['admission'], 'run', '--vram-gib', str(vram_gib), '--host-ram-gib',
+                 str(host_ram_gib), '--label', f'sft-{args.run_name}', '--wait', '600', '--workdir', cfg['repo'],
+                 '--', *sft_cmd])
     stop_sync = threading.Event()
     sync_interval = max(60.0, float(args.state_sync_minutes) * 60.0)
     pulling = threading.Lock()      # one pull at a time (a 2 GB state takes ~8 min at 4.8 MB/s)

@@ -1250,7 +1250,7 @@ class Collector:
         while not self.stop.is_set():
             # fewer primary-actor slots while the learner computes (they share the GPU) and while memetic nested runs
             # use the primary actor; independent --extra-actor slots stay unthrottled (within --max-staleness)
-            if self._slot_throttled(index):
+            if hasattr(self, '_slot_throttled') and self._slot_throttled(index):
                 time.sleep(2)
                 continue
             actor_url = self.endpoint_for_slot(index)

@@ -32,7 +32,10 @@ EXCLUDED_PROFILES = frozenset({'l4', 'colab_l4', 'colab-l4'})
 DEFAULT_FALLBACK_WAIT_MINUTES = 30.0
 DEFAULT_COLAB_STATE_SYNC_MINUTES = 15.0
 DEFAULT_G4_CU_PER_HOUR = 13.0
-PROFILE_ALIASES = {'colab_g4': 'colab'}     # the profile's old, hardware-specific name
+DEFAULT_TPU_V6E_CU_PER_HOUR = 5.0
+DEFAULT_TPU_V5E_CU_PER_HOUR = 3.5
+PROFILE_ALIASES = {'colab_g4': 'colab', 'tpu': 'colab_tpu', 'colab-tpu': 'colab_tpu'}
+TPU_HARDWARE_NAMES = ('V6E', 'V5E', 'TPU')
 
 # The LoRA learner's measured memory model (DECISIONS 2026-11-22 "LoRA core fixes", GB10 and compiled LoRA r=128):
 # CUDA peak ~= LEARNER_FIXED_GIB (BF16 base, FP32 factors and AdamW, workspace) + LEARNER_ACTIVATION_FACTOR x
@@ -65,14 +68,27 @@ TENANT_MEASURE_KV_GB = 8
 # layers recompute and long chains split). An L4 (121 TFLOPS, 300 GB/s, ~10 GiB of activations) is the GB10's class
 # with an eighth of its memory: slower, so its rounds stay on the DGX. An unknown GPU stays on the DGX.
 GB10_BF16_TFLOPS = 125.0
-BF16_DENSE_TFLOPS_BY_NAME = (('A100', 312.0), ('H100', 756.0), ('H200', 989.0), ('RTX PRO 6000', 500.0),
-                             ('L40', 362.0), ('A10', 125.0), ('L4', 121.0), ('T4', 65.0))
+BF16_DENSE_TFLOPS_BY_NAME = (('V6E', 918.0), ('TPU v6e', 918.0), ('H200', 989.0), ('H100', 756.0),
+                             ('RTX PRO 6000', 500.0), ('L40', 362.0), ('A100', 312.0),
+                             ('V5E', 197.0), ('TPU v5e', 197.0), ('A10', 125.0), ('L4', 121.0), ('T4', 65.0))
 SFT_MIN_SPEEDUP = 2.0
 SFT_MIN_ACTIVATION_GIB = 16
+TPU_SFT_MIN_SPEEDUP = 1.5
+TPU_SFT_MIN_ACTIVATION_GIB = 8
 FP8_MIN_COMPUTE_CAPABILITY = (8, 9)    # SGLang FP8 weight GEMMs: Ada / Hopper / Blackwell, not Ampere (sm_80)
 # compute capability by GPU name when a session's ready file predates its probe (bootstrap probes compute_cap now)
 COMPUTE_CAPABILITY_BY_NAME = (('A100', '8.0'), ('A10', '8.6'), ('L4', '8.9'), ('L40', '8.9'), ('H100', '9.0'),
                               ('H200', '9.0'), ('B200', '10.0'), ('RTX PRO 6000', '12.0'))
+
+
+def is_tpu_hardware(hardware: dict) -> bool:
+    """Whether ``hardware`` describes a Colab TPU session (V6E1 / V5E1) rather than a CUDA GPU."""
+    if not isinstance(hardware, dict):
+        return False
+    if str(hardware.get('accelerator') or '').strip().lower() == 'tpu':
+        return True
+    label = f"{hardware.get('tpu_name') or ''} {hardware.get('gpu_name') or ''}".upper()
+    return any(tok in label for tok in TPU_HARDWARE_NAMES)
 
 
 def compute_capability(hardware: dict) -> tuple[int, int] | None:
@@ -107,17 +123,60 @@ def sft_speedup(hardware: dict, measured: dict | None = None) -> tuple[float | N
 
 
 def bf16_dense_tflops(hardware: dict) -> float | None:
-    """Peak dense BF16 TFLOPS of a session's GPU by name (None when unknown)."""
-    name = str(hardware.get('gpu_name') or '')
-    return next((tflops for key, tflops in BF16_DENSE_TFLOPS_BY_NAME if key in name), None)
+    """Peak dense BF16 TFLOPS of a session's GPU or TPU by name (None when unknown)."""
+    name = str(hardware.get('tpu_name') or hardware.get('gpu_name') or '')
+    upper = name.upper()
+    return next((tflops for key, tflops in BF16_DENSE_TFLOPS_BY_NAME if key.upper() in upper), None)
 
 
 def colab_layout(hardware: dict) -> dict:
     """Admission claims and engine sizes of a Colab session from its attested hardware (``colab-ready.json``
-    ``hardware``: ``vram_total_gib``, ``host_ram_total_gib``, ``gpu_name``, ``compute_cap``), by the measured memory
-    model above, for the four layouts: the learner alone, the learner beside a capped actor (MPS), that actor, and an
-    actor alone. Every claim fits the GPU: learner + actor + reserve <= usable VRAM. ``fp8``: whether FP8 weights
-    serve here (an sm_80 A100 has no FP8 GEMMs: an FP8 request picks BF16)."""
+    ``hardware``: ``vram_total_gib``, ``host_ram_total_gib``, ``gpu_name``/``tpu_name``, ``compute_cap``),
+    supporting both CUDA GPU sessions and dedicated TorchTPU learner sessions (V6E1 / V5E1)."""
+    if is_tpu_hardware(hardware):
+        tpu_name = str(hardware.get('tpu_name') or hardware.get('gpu_name') or 'TPU')
+        default_hbm = 32.0 if 'V6E' in tpu_name.upper() else 16.0
+        total = float(hardware.get('hbm_total_gib') or hardware.get('vram_total_gib') or default_hbm)
+        host = float(hardware.get('host_ram_total_gib') or 0.) or 48.0
+        usable = max(8.0, total - 2.0)
+        # TPU HBM holds frozen BF16 base (~3.4 GiB) + FP32 LoRA+AdamW (~0.5 GiB) + XLA workspace (~3.5 GiB) + activations.
+        act_gib = max(8, int(usable - 8.0))
+        pack_tokens = 8192 if total >= 28.0 else 4096
+        tflops = bf16_dense_tflops(hardware) or (918.0 if total >= 28.0 else 197.0)
+        speedup = round(tflops / GB10_BF16_TFLOPS, 2)
+        sft = bool(speedup >= TPU_SFT_MIN_SPEEDUP and act_gib >= TPU_SFT_MIN_ACTIVATION_GIB)
+        learner_box = {
+            'vram_gib': round(usable, 1),
+            'host_ram_gib': round(min(40.0, 0.6 * host), 1),
+            'activation_gib': act_gib,
+            'pack_tokens': pack_tokens,
+            'peak_gib': round(min(usable, 7.5 + act_gib), 1),
+            'resident_tokens': pack_tokens,
+            'device': 'tpu',
+            'static_buckets': True,
+        }
+        empty_actor = {'kv_gb': 0, 'max_running': 0, 'vram_gib': 0.0, 'host_ram_gib': 0.0}
+        return {
+            'accelerator': 'tpu',
+            'is_tpu': True,
+            'can_serve_sglang': False,
+            'gpu_name': tpu_name,
+            'tpu_name': tpu_name,
+            'vram_total_gib': total,
+            'usable_gib': usable,
+            'compute_capability': None,
+            'fp8': False,
+            'sft_beats_dgx': sft,
+            'sft_reason': (
+                f'{tpu_name}: {speedup}x the GB10 BF16 throughput (TPU static buckets, {act_gib} GiB activations, '
+                f'pack={pack_tokens})'
+            ),
+            'learner_alone': learner_box,
+            'learner_beside_actor': learner_box,
+            'actor_beside_learner': empty_actor,
+            'actor_alone': empty_actor,
+            'tenants': {'vram_gib': 0.0, 'fit': dict(TENANT_FIT), 'measure_actor': empty_actor},
+        }
     total = float(hardware['vram_total_gib'])
     host = float(hardware.get('host_ram_total_gib') or 0.) or 64.0
     usable = total - VRAM_UNREPORTED_GIB
@@ -148,7 +207,8 @@ def colab_layout(hardware: dict) -> dict:
     tflops = bf16_dense_tflops(hardware)
     speedup = round(tflops / GB10_BF16_TFLOPS, 2) if tflops else None
     sft = bool(speedup and speedup >= SFT_MIN_SPEEDUP and learner_alone['activation_gib'] >= SFT_MIN_ACTIVATION_GIB)
-    return {'gpu_name': hardware.get('gpu_name'), 'vram_total_gib': total, 'usable_gib': usable,
+    return {'accelerator': 'cuda', 'is_tpu': False, 'can_serve_sglang': True,
+            'gpu_name': hardware.get('gpu_name'), 'vram_total_gib': total, 'usable_gib': usable,
             'compute_capability': '.'.join(map(str, cap)) if cap else None,
             'fp8': bool(cap and cap >= FP8_MIN_COMPUTE_CAPABILITY),
             'sft_beats_dgx': sft,
@@ -162,6 +222,10 @@ def colab_layout(hardware: dict) -> dict:
 
 G4_HARDWARE = {'gpu_name': 'NVIDIA RTX PRO 6000 Blackwell Server Edition', 'vram_total_gib': 96.0,
                'host_ram_total_gib': 176.0, 'compute_cap': '12.0'}
+TPU_V6E_HARDWARE = {'accelerator': 'tpu', 'tpu_name': 'TPU v6e (V6E1)', 'gpu_name': 'TPU v6e (V6E1)',
+                    'hbm_total_gib': 32.0, 'vram_total_gib': 32.0, 'host_ram_total_gib': 170.0}
+TPU_V5E_HARDWARE = {'accelerator': 'tpu', 'tpu_name': 'TPU v5e (V5E1)', 'gpu_name': 'TPU v5e (V5E1)',
+                    'hbm_total_gib': 16.0, 'vram_total_gib': 16.0, 'host_ram_total_gib': 48.0}
 
 
 @dataclass(frozen=True)
@@ -235,6 +299,26 @@ BUILTIN_PROFILES: dict[str, ExecutionProfile] = {
         scratch_dir='/content/natlang-work',
         held_series_host=None,
     ),
+    'colab_tpu': ExecutionProfile(
+        name='colab_tpu',
+        is_discrete_gpu=True,
+        vram_budget_gib=30.0,
+        host_ram_budget_gib=40.0,
+        combined_budget_gib=None,
+        activation_gib=float(colab_layout(TPU_V6E_HARDWARE)['learner_alone']['activation_gib']),
+        sglang_kv_cache_dtype='fp8_e4m3',
+        sglang_max_running=0,         # TPU runs learners (SFT + disaggregated RL); DGX/Pop run SGLang actors
+        sglang_mem_fraction=None,
+        sglang_export_format='',
+        collect_slots=0,
+        held_samples=0,
+        cu_per_hour=DEFAULT_TPU_V6E_CU_PER_HOUR,
+        fallback_profile='dgx',
+        fallback_wait_minutes=DEFAULT_FALLBACK_WAIT_MINUTES,
+        state_sync_minutes=DEFAULT_COLAB_STATE_SYNC_MINUTES,
+        scratch_dir='/content/natlang-work',
+        held_series_host=None,
+    ),
     'pop': ExecutionProfile(
         name='pop',
         is_discrete_gpu=True,
@@ -298,7 +382,7 @@ def resolve_profile(
     if key not in BUILTIN_PROFILES:
         raise ValueError(f'Unknown ExecutionProfile {name!r}; expected one of {sorted(BUILTIN_PROFILES)}')
     base = BUILTIN_PROFILES[key]
-    resolved_hosts = parse_colab_hosts(hosts, config_path) if key == 'colab' else (
+    resolved_hosts = parse_colab_hosts(hosts, config_path) if key in ('colab', 'colab_tpu') else (
         tuple(hosts) if isinstance(hosts, (list, tuple)) else ((hosts,) if isinstance(hosts, str) and hosts else base.hosts)
     )
     return ExecutionProfile(
