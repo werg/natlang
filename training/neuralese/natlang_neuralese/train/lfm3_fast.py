@@ -1843,7 +1843,8 @@ class _LinearNLLNucleus(torch.autograd.Function):
             lse[start:stop], nll[start:stop] = forward_ce(logits, target_in[start:stop])
             cut[start:stop], inside = _nucleus_cut_lse(logits, lse[start:stop], top_p, top_k, static=static_nuc)
             outside[start:stop] = own < cut[start:stop]
-            set_lse[start:stop] = torch.where(outside[start:stop], torch.logaddexp(inside, own), inside)
+            from natlang_neuralese.common.stable_softmax import logaddexp as _logaddexp
+            set_lse[start:stop] = torch.where(outside[start:stop], _logaddexp(inside, own), inside)
         ctx.save_for_backward(h_in, weight, target_in, lse, set_lse, cut,
                               sparse_ids if sparse_ids is not None else torch.empty(0, dtype=torch.long, device=h.device),
                               sparse_rows if sparse_rows is not None else torch.empty(0, dtype=torch.float32, device=h.device))

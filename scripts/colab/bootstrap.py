@@ -97,9 +97,39 @@ TPU_REQUIREMENTS = (
 )
 
 
-def env_script(repo_dir: Path, venv_dir: Path, node_bin: Path | None, root: Path, *, mode: str = 'gpu') -> str:
+TPU_ENV_PREFIXES = ('TPU_', 'PJRT_', 'XRT_', 'COLAB_IMAGE_TYPE', 'LIBTPU_')
+
+
+def _tpu_runtime_env(proc_environ: Path = Path('/proc/1/environ')) -> dict[str, str]:
+    """Collect container TPU env vars (which sshd strips) from PID 1 and the current process."""
+    found: dict[str, str] = {}
+    try:
+        raw = proc_environ.read_bytes().split(b'\0')
+    except OSError:
+        raw = []
+    for item in raw:
+        text = item.decode('utf-8', 'ignore')
+        if '=' in text:
+            k, v = text.split('=', 1)
+            if k.startswith(TPU_ENV_PREFIXES):
+                found[k] = v
+    for k, v in os.environ.items():
+        if k.startswith(TPU_ENV_PREFIXES):
+            found[k] = v
+    return found
+
+
+def env_script(
+    repo_dir: Path,
+    venv_dir: Path,
+    node_bin: Path | None,
+    root: Path,
+    *,
+    mode: str = 'gpu',
+    tpu_env: dict[str, str] | None = None,
+) -> str:
     """natlang-env.sh: what a DGX ledger unit sets (NATLANG_REPO, PYTHONPATH over the repository, HF offline after the
-    fetch), plus Node/MPS on GPU VMs or static-bucket settings on TPU VMs."""
+    fetch), plus Node/MPS on GPU VMs or static-bucket + TPU container env vars on TPU VMs."""
     path_parts = [str(venv_dir / 'bin')]
     if node_bin is not None:
         path_parts.insert(0, str(node_bin))
@@ -113,6 +143,12 @@ def env_script(repo_dir: Path, venv_dir: Path, node_bin: Path | None, root: Path
     ]
     if mode == 'tpu':
         lines.append('export NATLANG_STATIC_BUCKETS=1')
+        runtime_env = _tpu_runtime_env() if tpu_env is None else dict(tpu_env)
+        for k in sorted(runtime_env):
+            lines.append(f'export {k}={shlex.quote(runtime_env[k])}')
+        tcmalloc = Path('/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4')
+        if tcmalloc.is_file():
+            lines.append(f'export LD_PRELOAD={shlex.quote(str(tcmalloc))}')
     else:
         lines.extend([
             f'export CUDA_MPS_PIPE_DIRECTORY={shlex.quote(str(root / "mps/pipe"))}',

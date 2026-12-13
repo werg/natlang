@@ -346,8 +346,8 @@ def _divergence_chunk(zs, zt, kind, beta, need_grad, need_value=None):
         log_tail = torch.logsumexp(off, -1, keepdim=True)
         s = em1 + log_tail.exp()
         exact = torch.log1p(s)
-        fallback = torch.logaddexp(torch.logsumexp(torch.where(both, logp + d, torch.full_like(d, float('-inf'))),
-                                                   -1, keepdim=True), log_tail)
+        fallback = logaddexp(torch.logsumexp(torch.where(both, logp + d, torch.full_like(d, float('-inf'))),
+                                             -1, keepdim=True), log_tail)
         c = torch.where(torch.isfinite(s) & (s < 1e30), exact, fallback)
         # Teacher mass where the student has none: KL is infinite there.
         r = torch.where(both, d - c, torch.where(support, torch.full_like(d, float('-inf')),
@@ -398,7 +398,7 @@ def _log_normalizer(p, d, zt):
 def _jsd_h(r, beta):
     """log(q / m) = -log1p(beta expm1(-r)), m = beta p + (1-beta) q; log-domain where q << p."""
     h = -torch.log1p(beta * torch.expm1(-r))
-    far = -torch.logaddexp(math.log(beta) - r, torch.full_like(r, math.log1p(-beta)))
+    far = -logaddexp(math.log(beta) - r, torch.full_like(r, math.log1p(-beta)))
     return torch.where(r < -1, far, h)
 
 
@@ -492,7 +492,7 @@ def _legacy_divergence(zs, zt, kind, beta):
         return torch.where(p > 0, p * (logp - logq), torch.zeros_like(p)).sum(-1)
     if kind == 'reverse_kl':
         return torch.where(q > 0, q * (logq - logp), torch.zeros_like(q)).sum(-1)
-    logm = torch.logaddexp(math.log(beta) + logp, math.log1p(-beta) + logq)
+    logm = logaddexp(math.log(beta) + logp, math.log1p(-beta) + logq)
     return (beta * torch.where(p > 0, p * (logp - logm), torch.zeros_like(p)).sum(-1)
             + (1 - beta) * torch.where(q > 0, q * (logq - logm), torch.zeros_like(q)).sum(-1))
 
@@ -605,6 +605,25 @@ def topk_forward_kl(student_logits, teacher_ids, teacher_logits, *, tail=True, t
     return divergence(student_logits, teacher_logits, 'forward_kl', teacher_ids=teacher_ids, **kw)
 
 
+def _logaddexp_portable(a_t, b_t):
+    m = torch.maximum(a_t, b_t)
+    finite = torch.isfinite(m)
+    diff = torch.where(finite, (a_t - b_t).abs(), torch.zeros_like(m))
+    return torch.where(finite, m + torch.log1p(torch.exp(-diff)), m)
+
+
+def logaddexp(a, b):
+    """Backend-portable ``log(exp(a) + exp(b))`` (native TorchTPU lacks ``aten::logaddexp.out``).
+
+    Matches ``torch.logaddexp`` across finite, ``-inf``, ``+inf``, and ``nan`` inputs without NaN gradients.
+    """
+    a_t = torch.as_tensor(a)
+    b_t = torch.as_tensor(b, dtype=a_t.dtype, device=a_t.device)
+    if a_t.device.type != 'tpu' and b_t.device.type != 'tpu':
+        return torch.logaddexp(a_t, b_t)
+    return _logaddexp_portable(a_t, b_t)
+
+
 def _log1mexp(x):
     """log(1 - exp(x)) for x <= 0, stable on both ends (-inf at x = 0)."""
     x = x.clamp(max=0.)
@@ -663,7 +682,7 @@ def topk_tail_divergence(student_logits, teacher_ids, teacher_logprobs, kind, *,
         # so q_tail * (logq_tail - logp_tail) stays finite and backward never yields NaN.
         values = kl(logq, q, logp.clamp(min=-80.0))
     else:
-        logm = torch.logaddexp(logp + math.log(beta), logq + math.log1p(-beta))
+        logm = logaddexp(logp + math.log(beta), logq + math.log1p(-beta))
         values = beta * kl(logp, p, logm) + (1. - beta) * kl(logq, q, logm)
     return _reduce(values, weights, reduction)
 

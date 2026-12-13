@@ -382,3 +382,26 @@ def test_tpu_smoke_script_runs_cleanly_on_cpu():
     )
     assert proc.returncode == 0, f'tpu_smoke failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
     assert 'roundtrip_sha=OK' in proc.stdout
+
+
+def test_portable_logaddexp_matches_torch_including_infinities_and_grads():
+    from natlang_neuralese.common.stable_softmax import _logaddexp_portable
+
+    a = torch.tensor([-100.0, -1.5, 0.0, 2.5, float('-inf'), float('-inf'), 3.0, float('inf')], dtype=torch.float32)
+    b = torch.tensor([-99.0, -1.5, 1.0, -50.0, float('-inf'), 2.0, float('-inf'), 1.0], dtype=torch.float32)
+    got = _logaddexp_portable(a, b)
+    ref = torch.logaddexp(a, b)
+    assert torch.equal(torch.isinf(got), torch.isinf(ref))
+    finite = torch.isfinite(ref)
+    assert torch.allclose(got[finite], ref[finite], atol=1e-6, rtol=1e-6)
+
+    # Verify finite gradients through finite operands
+    ag = torch.tensor([-2.0, 0.5, 3.0], requires_grad=True)
+    bg = torch.tensor([-1.0, 0.5, -5.0], requires_grad=True)
+    _logaddexp_portable(ag, bg).sum().backward()
+    ag_ref = ag.detach().clone().requires_grad_(True)
+    bg_ref = bg.detach().clone().requires_grad_(True)
+    torch.logaddexp(ag_ref, bg_ref).sum().backward()
+    assert torch.allclose(ag.grad, ag_ref.grad, atol=1e-6)
+    assert torch.allclose(bg.grad, bg_ref.grad, atol=1e-6)
+

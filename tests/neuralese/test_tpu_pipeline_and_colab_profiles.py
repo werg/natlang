@@ -163,3 +163,26 @@ def test_tpu_pipeline_arg_builders_and_ssh_alias(tmp_path: Path):
     assert '--compile' in rl_args
     assert '--static-buckets' in rl_args
     assert '127.0.0.1:8780' in rl_args
+
+
+def test_bootstrap_env_script_exports_tpu_container_vars(tmp_path):
+    from scripts.colab import bootstrap
+
+    fake_proc = tmp_path / 'environ'
+    fake_proc.write_bytes(
+        b'PATH=/usr/bin\0TPU_SKIP_MDS_QUERY=1\0PJRT_DEVICE=TPU\0XRT_TPU_CONFIG=localservice;0;localhost:51011\0UNRELATED=foo\0'
+    )
+    found = bootstrap._tpu_runtime_env(fake_proc)
+    assert found['TPU_SKIP_MDS_QUERY'] == '1'
+    assert found['PJRT_DEVICE'] == 'TPU'
+    assert found['XRT_TPU_CONFIG'] == 'localservice;0;localhost:51011'
+    assert 'UNRELATED' not in found
+
+    script = bootstrap.env_script(
+        tmp_path / 'natlang', tmp_path / 'venv', None, tmp_path, mode='tpu', tpu_env=found
+    )
+    assert 'export NATLANG_STATIC_BUCKETS=1' in script
+    assert 'export TPU_SKIP_MDS_QUERY=1' in script
+    assert "export XRT_TPU_CONFIG='localservice;0;localhost:51011'" in script
+    assert 'CUDA_MPS_PIPE_DIRECTORY' not in script
+
