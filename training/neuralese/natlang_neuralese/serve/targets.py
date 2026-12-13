@@ -77,9 +77,17 @@ def target_items(engine, messages, tools, target, *, response_tools=None):
     if found:
         rest = after[found[0] + len(prefix):]
     else:
-        rest = _split_boundary(engine, prefix, after)
-        if rest is None:
-            raise RequestError("neuralese-grad-target", "the target's rendering has no assistant prefix")
+        # Multi-turn templates (e.g. LFM3/Qwen) may strip an earlier assistant turn's <think> block when a newer
+        # assistant target is appended, making `after[:index]` shorter than `before[:min_index]` while keeping the
+        # exact final assistant prefix before the target continuation.
+        tail_found = [index for index in range(len(after) - len(prefix), -1, -1)
+                      if after[index:index + len(prefix)] == prefix]
+        if tail_found:
+            rest = after[tail_found[0] + len(prefix):]
+        else:
+            rest = _split_boundary(engine, prefix, after)
+            if rest is None:
+                raise RequestError("neuralese-grad-target", "the target's rendering has no assistant prefix")
     im_end = engine.tokenizer.convert_tokens_to_ids("<|im_end|>")
     ends = [index for index, item in enumerate(rest) if item == ("tok", im_end)]
     if ends:

@@ -177,7 +177,12 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     return self._error(404, "not-found", self.path)
                 return self._json(200, decision_head)
             if self.path == "/v1/models":
-                return self._json(200, {"object": "list", "data": [{"id": engine.model_name, "object": "model"}]})
+                entry = {"id": engine.model_name, "object": "model"}
+                ctx = getattr(engine, "context", None)
+                if isinstance(ctx, int) and ctx > 0:
+                    entry["max_model_len"] = ctx
+                    entry["context_length"] = ctx
+                return self._json(200, {"object": "list", "data": [entry]})
             if self.path == "/v1/neuralese/info":
                 from ..data.prompt_rendering import prompt_rendering_identity
                 prompt_identity = prompt_rendering_identity(engine.prompt_rendering)

@@ -675,3 +675,85 @@ def test_cross_checkpoint_raw_splice_guard_and_attestation(tmp_path, monkeypatch
         server.server_close()
         engine.stop()
 
+
+def test_models_endpoint_advertises_context_length():
+    import urllib.request
+    from types import SimpleNamespace
+    from natlang_neuralese.serve.http import make_handler
+    from http.server import ThreadingHTTPServer
+
+    fake_engine = SimpleNamespace(model_name='native-lfm3', context=131072)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(fake_engine))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/v1/models') as resp:
+            payload = json.loads(resp.read().decode())
+        assert payload['data'][0]['id'] == 'native-lfm3'
+        assert payload['data'][0]['max_model_len'] == 131072
+        assert payload['data'][0]['context_length'] == 131072
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_target_items_handles_template_stripping_earlier_think():
+    from types import SimpleNamespace
+    from natlang_neuralese.serve.targets import target_items
+
+    vocab = {
+        '<|im_start|>': 1, '<|im_end|>': 2, 'user': 3, 'assistant': 4,
+        '<think>': 5, '</think>': 6, 'old': 7, 'hi': 8, 'yes': 9,
+    }
+    inv = {v: k for k, v in vocab.items()}
+
+    class FakeTok:
+        def convert_tokens_to_ids(self, tok):
+            return vocab.get(tok, -1)
+
+        def decode(self, ids):
+            return ' '.join(inv[i] for i in ids)
+
+        def apply_chat_template(self, msgs, tools=None, tokenize=False, add_generation_prompt=False):
+            # Simulate a multi-turn template that strips prior assistant <think> once a newer assistant reply is added.
+            out = []
+            for idx, m in enumerate(msgs):
+                out.append('<|im_start|>')
+                out.append(m['role'])
+                if m['role'] == 'assistant' and idx == len(msgs) - 1 and not add_generation_prompt:
+                    out.extend(['<think>', '</think>'])
+                elif m['role'] == 'assistant' and m.get('thinking') and add_generation_prompt:
+                    out.extend(['<think>', m['thinking'], '</think>'])
+                out.append(m['content'])
+                out.append('<|im_end|>')
+            if add_generation_prompt:
+                out.extend(['<|im_start|>', 'assistant', '<think>'])
+            return ' '.join(out)
+
+    class FakeEngine:
+        tokenizer = FakeTok()
+
+        def _template(self, msgs, tools):
+            return self.tokenizer.apply_chat_template(msgs, tools=tools, tokenize=False, add_generation_prompt=True)
+
+        def _template_tokens(self, seg, _nonce=''):
+            return [vocab[w] for w in seg.split()]
+
+        def render_request(self, msgs, tools, template=None, **_kw):
+            text = template(msgs, tools) if template else self._template(msgs, tools)
+            return SimpleNamespace(
+                segments=[text], blocks=[], escape_nonce='',
+                block_stop_gradients=None, block_source_occurrences=None, images=None,
+            )
+
+    msgs = [
+        {'role': 'user', 'content': 'hi'},
+        {'role': 'assistant', 'thinking': 'old', 'content': 'hi'},
+        {'role': 'user', 'content': 'hi'},
+    ]
+    before, rest = target_items(FakeEngine(), msgs, None, {'role': 'assistant', 'content': 'yes'})
+    assert before[-3:] == [('tok', 1), ('tok', 4), ('tok', 5)]
+    assert ('tok', 9) in rest
+
+
