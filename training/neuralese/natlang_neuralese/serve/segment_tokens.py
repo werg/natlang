@@ -14,8 +14,48 @@ from __future__ import annotations
 import os
 import re
 import threading
+import weakref
 from array import array
 from collections import OrderedDict
+
+_LOCKS_GUARD = threading.Lock()
+_TOKENIZER_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_FALLBACK_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _tokenizer_lock(tokenizer) -> threading.Lock:
+    with _LOCKS_GUARD:
+        try:
+            lock = _TOKENIZER_LOCKS.get(tokenizer)
+            if lock is None:
+                lock = threading.Lock()
+                _TOKENIZER_LOCKS[tokenizer] = lock
+            return lock
+        except TypeError:
+            key = id(tokenizer)
+            lock = _FALLBACK_LOCKS.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                _FALLBACK_LOCKS[key] = lock
+            return lock
+
+
+def tokenize_ids(tokenizer, text: str, *, split_special_tokens: bool = False) -> list[int]:
+    """Thread-safe ``tokenizer(text, add_special_tokens=False, split_special_tokens=...)['input_ids']``.
+
+    ``transformers.TokenizersBackend`` mutates ``backend_tokenizer.encode_special_tokens`` in place when
+    ``split_special_tokens`` changes, and does not restore it afterward. Without serialization across all callers,
+    one thread calling ``split_special_tokens=True`` (e.g. ``decide`` reasoning text) corrupts concurrent threads
+    encoding ``<|im_start|>`` special tokens and permanently poisons ``SegmentTokenCache``.
+    """
+    backend = getattr(tokenizer, 'backend_tokenizer', None) or getattr(tokenizer, '_tokenizer', None)
+    default_split = bool(getattr(tokenizer, 'split_special_tokens', False))
+    with _tokenizer_lock(tokenizer):
+        try:
+            return list(tokenizer(text, add_special_tokens=False, split_special_tokens=split_special_tokens)['input_ids'])
+        finally:
+            if backend is not None and hasattr(backend, 'encode_special_tokens'):
+                backend.encode_special_tokens = default_split
 
 
 class SegmentTokenCache:
@@ -49,7 +89,7 @@ class SegmentTokenCache:
                    for t in tokenizer.added_tokens_decoder.values())
 
     def _encode(self, text, escaped):
-        return array('i', self.tokenizer(text, add_special_tokens=False, split_special_tokens=escaped)['input_ids'])
+        return array('i', tokenize_ids(self.tokenizer, text, split_special_tokens=escaped))
 
     def _piece(self, text, escaped):
         key = (text, escaped)

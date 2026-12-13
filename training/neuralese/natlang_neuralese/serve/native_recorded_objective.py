@@ -102,8 +102,8 @@ def lower_recorded_objective(engine,turns,events,terms,*,owner=None):
             elif kind in ('block','block_stop'):
                 block=fetch(value['id'] if isinstance(value,dict) else value)
                 same=block.tokenizer_fingerprint==identity['tokenizer_fingerprint']
-                ids=block.token_ids.tolist() if same else engine.tokenizer(block.text,
-                    add_special_tokens=False,split_special_tokens=True)['input_ids']
+                from .segment_tokens import tokenize_ids
+                ids=block.token_ids.tolist() if same else tokenize_ids(engine.tokenizer,block.text,split_special_tokens=True)
                 tokens.extend([engine.role_tokens.produce_open,*ids,engine.role_tokens.produce_close])
                 flags.extend([False,*([True]*len(ids)),False])
                 target_values.append({'id':value,'tokenizer_fingerprint':block.tokenizer_fingerprint,

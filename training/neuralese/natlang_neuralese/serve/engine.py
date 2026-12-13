@@ -574,15 +574,17 @@ class Engine:
         cache = getattr(self, '_token_cache', None)
         if cache is not None and cache.tokenizer is self.tokenizer:
             return cache.tokens(text)
-        return self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        from .segment_tokens import tokenize_ids
+        return tokenize_ids(self.tokenizer, text, split_special_tokens=False)
 
     def _template_tokens(self, text: str, escape_nonce: str = "") -> list[int]:
         """Template text: structure as special tokens, escaped content runs as plain text (spec §3.3)."""
+        from .segment_tokens import tokenize_ids
         ids: list[int] = []
         for run, escaped in split_escaped(text, escape_nonce):
             cache = getattr(self, '_token_cache', None)
             ids.extend(cache.tokens(run, escaped=escaped) if cache is not None and cache.tokenizer is self.tokenizer
-                       else self.tokenizer(run, add_special_tokens=False, split_special_tokens=escaped)["input_ids"])
+                       else tokenize_ids(self.tokenizer, run, split_special_tokens=escaped))
         return ids
 
     @property
@@ -1895,7 +1897,8 @@ class Engine:
                 if (not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_]{2,}',token) or
                         token in self.specials or token_id in special_ids or token_id in self.stop_ids or
                         token in supplied or token in body or token in markers):continue
-                ids=self.tokenizer(token,add_special_tokens=False,split_special_tokens=True)['input_ids']
+                from .segment_tokens import tokenize_ids
+                ids=tokenize_ids(self.tokenizer,token,split_special_tokens=True)
                 if ids==[token_id]:
                     markers[token]=body
                     return token
@@ -1988,9 +1991,10 @@ class Engine:
             call_format=getattr(self,"tool_call_format",None),tools=tools)
         if segments is None:raise RequestError('forced-message','assistant response does not continue this exact actual prompt')
         plan=[];found={marker:0 for marker in markers}
+        from .segment_tokens import tokenize_ids
         def append_text(text,escaped):
             if text:
-                plan.extend(self.tokenizer(text,add_special_tokens=False,split_special_tokens=True)['input_ids']
+                plan.extend(tokenize_ids(self.tokenizer,text,split_special_tokens=True)
                     if escaped else self._template_tokens(text))
         for text,escaped in segments:
             cursor=0
@@ -2001,7 +2005,7 @@ class Engine:
                     append_text(text[cursor:],escaped);break
                 start,marker,body=min(positions,key=lambda item:item[0])
                 append_text(text[cursor:start],escaped)
-                body_ids=self.tokenizer(body,add_special_tokens=False,split_special_tokens=True)['input_ids']
+                body_ids=tokenize_ids(self.tokenizer,body,split_special_tokens=True)
                 if not body_ids or any(token in self.stop_ids for token in body_ids):
                     raise RequestError('forced-message','native teacher text is empty or contains an exact model stop token')
                 plan.extend([self.role_tokens.produce_open,*body_ids,self.role_tokens.produce_close])

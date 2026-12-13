@@ -2526,7 +2526,8 @@ export class NativeToolAgent {
     const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns;
     const maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
     const turnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
-    const contextTokens = callBudget?.contextTokens ?? this.options.contextTokens;
+    const configuredContext = callBudget?.contextTokens ?? this.options.contextTokens;
+    const contextTokens = configuredContext === undefined ? await defaultContextBudget(this.driver) : configuredContext;
     if (maxTurns === 0 || maxTokens === 0) return budgetStop();
     const adapters = adapterCells(session.lam);
     if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
@@ -2599,7 +2600,8 @@ export class NativeToolAgent {
     const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns;
     const maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
     const turnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
-    const contextTokens = callBudget?.contextTokens ?? this.options.contextTokens;
+    const configuredContext = callBudget?.contextTokens ?? this.options.contextTokens;
+    const contextTokens = configuredContext === undefined ? await defaultContextBudget(this.driver) : configuredContext;
     if (maxTurns === 0 || maxTokens === 0) return budgetStop();
     const adapters = adapterCells(session.lam);
     if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
@@ -2672,7 +2674,8 @@ export class NativeToolAgent {
     const maxTurns = callBudget?.maxTurns ?? this.options.maxTurns;
     const maxTokens = callBudget?.maxTokens ?? this.options.maxTokens;
     const turnTokens = callBudget?.turnTokens ?? this.options.turnTokens;
-    const contextTokens = callBudget?.contextTokens ?? this.options.contextTokens;
+    const configuredContext = callBudget?.contextTokens ?? this.options.contextTokens;
+    const contextTokens = configuredContext === undefined ? await defaultContextBudget(this.driver) : configuredContext;
     if (maxTurns === 0 || maxTokens === 0) return budgetStop();
     const guidancePolicy = this.options.trainingGuidance?.activePolicy(session);
     const modelBudget = guidancePolicy ? undefined : this.options.modelBudget;

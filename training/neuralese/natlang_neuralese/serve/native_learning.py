@@ -129,7 +129,8 @@ def split_pieces(options):
 
 def _content_tokens(renderer, text):
     """``text`` tokenized as message content: no special-token parsing (the template renders content as text)."""
-    return list(renderer.tokenizer(text, add_special_tokens=False, split_special_tokens=True)["input_ids"])
+    from .segment_tokens import tokenize_ids
+    return tokenize_ids(renderer.tokenizer, text, split_special_tokens=True)
 
 
 def reasoning_ids_of(item):

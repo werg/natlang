@@ -164,8 +164,8 @@ class Call:
             if sid == self.header_id:
                 header_count += 1
                 if isinstance(lesson, str):
-                    pending.extend(engine.tokenizer(lesson, add_special_tokens=False,
-                                                    split_special_tokens=True)['input_ids'])
+                    from ..serve.segment_tokens import tokenize_ids
+                    pending.extend(tokenize_ids(engine.tokenizer, lesson, split_special_tokens=True))
                 elif lesson is not None:
                     splice(lesson)
             pending.append(engine.role_tokens.consume_close)

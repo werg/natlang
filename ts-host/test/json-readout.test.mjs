@@ -39,6 +39,9 @@ test('readout: json uses a compact no-tool opening and omits tools on the wire',
   const result = await runtime.run(() => fn('Ada scored 98.'));
   assert.deepEqual(result, { name: 'Ada', score: 98 });
   assert.equal(requests.length, 1);
+  assert.ok(Number.isInteger(requests[0].max_tokens) && requests[0].max_tokens >= 2048,
+    `readout: json sets a positive context-derived max_tokens (got ${requests[0].max_tokens}) instead of null`);
+  assert.equal(wireBodies[0].max_tokens, requests[0].max_tokens);
   assert.deepEqual(requests[0].tools, []);
   assert.equal('tools' in wireBodies[0], false, 'wire request omits tools when empty');
   assert.equal('tool_choice' in wireBodies[0], false);

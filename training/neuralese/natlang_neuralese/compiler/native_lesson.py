@@ -39,7 +39,8 @@ class NativeLessonCodec(nn.Module):
                 raise ValueError('encode native lessons on the base policy outside a per-call adapter')
             model = engine.shared_model
             device = engine.device
-            body = engine.tokenizer(text, add_special_tokens=False, split_special_tokens=True)['input_ids']
+            from ..serve.segment_tokens import tokenize_ids
+            body = tokenize_ids(engine.tokenizer, text, split_special_tokens=True)
             count = min(self.slot_offsets.shape[0], len(body))
             if not count:
                 raise ValueError('native lesson text encoded to zero tokens')

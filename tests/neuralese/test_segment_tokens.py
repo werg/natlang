@@ -52,3 +52,35 @@ def test_a_tokenizer_not_exact_by_pieces_gets_no_cache(monkeypatch):
     assert SegmentTokenCache.for_tokenizer(tok) is None
     monkeypatch.setenv('NATLANG_SEGMENT_TOKEN_CACHE', '0')
     assert SegmentTokenCache.for_tokenizer(tokenizer()) is None
+
+
+def test_concurrent_escaped_and_unescaped_tokenization_never_splits_specials():
+    import concurrent.futures
+    from natlang_neuralese.serve.segment_tokens import tokenize_ids
+
+    tok = tokenizer()
+    im_start = tok.convert_tokens_to_ids('<|im_start|>')
+    im_end = tok.convert_tokens_to_ids('<|im_end|>')
+    cache = SegmentTokenCache.for_tokenizer(tok, budget_chars=512)
+    assert cache is not None
+    errors = []
+
+    def worker(idx: int):
+        for step in range(80):
+            if idx % 2 == 0:
+                ids = tokenize_ids(tok, f'review {idx}-{step} <|im_start|> text', split_special_tokens=True)
+                if im_start in ids:
+                    errors.append(f'escaped call emitted special token: {ids}')
+            else:
+                prompt = f'<|im_start|>user\nitem {idx}-{step}<|im_end|>\n<|im_start|>assistant\n'
+                ids = cache.tokens(prompt, escaped=False)
+                if ids.count(im_start) != 2 or ids.count(im_end) != 1:
+                    errors.append(f'unescaped call lost special tokens: {ids}')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(worker, i) for i in range(8)]
+        for fut in futs:
+            fut.result()
+
+    assert not errors, errors[:5]
+    assert tok.backend_tokenizer.encode_special_tokens is False

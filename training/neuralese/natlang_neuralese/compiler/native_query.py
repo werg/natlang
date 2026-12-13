@@ -17,7 +17,8 @@ def call_query_block(engine, text):
     from ..model.shared_state import native_step
     from ..model.state_block import NativeStateBlock
 
-    ids = engine.tokenizer(text, add_special_tokens=False, split_special_tokens=True)['input_ids']
+    from ..serve.segment_tokens import tokenize_ids
+    ids = tokenize_ids(engine.tokenizer, text, split_special_tokens=True)
     if not ids:
         raise ValueError('empty native retrieval query')
 
