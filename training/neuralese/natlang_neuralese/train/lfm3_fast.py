@@ -186,6 +186,12 @@ class CompileHealthTracker:
 
 
 def _compile(function, *, device_type: str = 'cuda', **kwargs):
+    dynamo_cfg = getattr(getattr(torch, '_dynamo', None), 'config', None)
+    if dynamo_cfg is not None:
+        if hasattr(dynamo_cfg, 'recompile_limit'):
+            dynamo_cfg.recompile_limit = max(dynamo_cfg.recompile_limit, RECOMPILE_LIMIT)
+        if hasattr(dynamo_cfg, 'cache_size_limit'):
+            dynamo_cfg.cache_size_limit = max(dynamo_cfg.cache_size_limit, RECOMPILE_LIMIT)
     if device_type == 'tpu':
         # Native TorchTPU compiles static-bucketed graphs without CUDA Inductor options or dynamic=True.
         return torch.compile(function, fullgraph=bool(kwargs.get('fullgraph', False)))

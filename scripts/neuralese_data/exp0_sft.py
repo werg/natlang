@@ -364,7 +364,7 @@ def targets_nll(model, h, positions, targets, sampled, top_p, mask=None):
     the points where reasoning may end among them (sft-v4-run1's behaviour probe: hazard 0.546 -> 1.03; one fresh-Adam
     step on the base's own samples raised it 5x under the full NLL and lowered it under the nucleus NLL)."""
     law = {} if mask is None else {'mask': mask}
-    if top_p >= 1. or sampled is None or not bool(sampled.any()):
+    if top_p >= 1. or sampled is None or (sampled.device.type != 'tpu' and not bool(sampled.any())):
         return token_nll(model, h, positions, targets, **law)
     nll, nucleus, _ = token_nll_nucleus(model, h, positions, targets, top_p, **law)
     return torch.where(sampled, nucleus, nll)
@@ -387,7 +387,18 @@ def sampled_targets(chain):
 
 def sampled_mask(chains, device):
     """Per-target ``sampled_targets`` flags of chains packed back to back (``row_tensors`` order)."""
-    return torch.cat([torch.from_numpy(np.ascontiguousarray(sampled_targets(chain))).to(device) for chain in chains])
+    parts = [np.ascontiguousarray(sampled_targets(chain)) for chain in chains]
+    if not parts:
+        return torch.zeros(0, dtype=torch.bool, device=device)
+    return torch.from_numpy(np.concatenate(parts)).to(device)
+
+
+def sampled_mask_if_any(chains, device):
+    """Like ``sampled_mask`` but returns ``None`` on CPU when no target is student-sampled (zero TPU D2H sync)."""
+    parts = [np.ascontiguousarray(sampled_targets(chain)) for chain in chains]
+    if not parts or not any(bool(p.any()) for p in parts):
+        return None
+    return torch.from_numpy(np.concatenate(parts)).to(device)
 
 
 def chain_tensors(chain, device):
@@ -1183,7 +1194,7 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
                 raise ValueError('imported Neuralese state needs the fast path (lfm3_fast_train)')
             h = forward(model, ids)
             t = mark('forward', t)
-            nll = loss_of(h, positions, targets, weights, [index], sampled_mask([chain], device))
+            nll = loss_of(h, positions, targets, weights, [index], sampled_mask_if_any([chain], device))
             (nll.sum() / denominator).backward()
             mark('loss_backward', t)
             total_nll_acc = total_nll_acc + nll.detach().sum()
@@ -1214,7 +1225,7 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
             [chains[index] for index, _ in items], device, passthrough, starts=[start for _, start in items])
         h = run(ids, lengths, imports, keep_padded=use_static)
         t = mark('forward', t)
-        sampled = sampled_mask([chains[index] for index, _ in items], device)
+        sampled = sampled_mask_if_any([chains[index] for index, _ in items], device)
         nll = loss_of(h, positions, targets, weights, [index for index, _ in items], sampled)
         (nll.sum() / denominator).backward()
         clock['end'] = mark('loss_backward', t)
@@ -1333,7 +1344,7 @@ def validation_loss(model, forward, chains, pack_tokens=0, student_top_p=1.):
         for row in packed_rows(token_chains, pack_tokens):
             ids, positions, targets, weights, lengths, imports = row_inputs(row, device)
             h = forward(model, ids, lengths, imports) if imports is not None or len(lengths) > 1 else forward(model, ids)
-            nll = targets_nll(model, h, positions, targets, sampled_mask(row, device), student_top_p,
+            nll = targets_nll(model, h, positions, targets, sampled_mask_if_any(row, device), student_top_p,
                               law_mask(row, model.lm_head.weight.shape[0]))
             total += (nll * weights).sum().item()
             mass += weights.sum().item()
