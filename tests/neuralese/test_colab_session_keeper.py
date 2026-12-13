@@ -257,3 +257,35 @@ def test_an_actor_yielded_for_a_finished_round_is_served_again(tmp_path, monkeyp
     assert k.step().action == 'serve'                     # the fake runner's serve-checkpoint answers 0
     assert not (tmp_path / 'actors' / 'colab-actor-colab-g4.yielded.json').exists()
     assert k.step().action == 'ok'
+
+
+def test_allow_coexist_requests_beside_other_projects_tpus_but_still_guards_own_orphan(tmp_path, monkeypatch):
+    """When multiple projects share one Colab account (--allow-coexist), other projects' named or unnamed
+    accelerators must not block requesting or upgrading our session, while an unnamed assignment matching our
+    own last_endpoint still blocks so we never duplicate an orphaned runtime of our own."""
+    tpu_order = sk.parse_order('V6E1,V5E1')
+    other_tpus = [
+        {'name': 'chunky-tpu-prod', 'endpoint': 'tpu-v6e1-other', 'hardware': 'V6E1', 'shape': 'Standard', 'variant': 'TPU'},
+        {'name': '?', 'endpoint': 'tpu-v5e1-other', 'hardware': 'V5E1', 'shape': 'Standard', 'variant': 'TPU'},
+    ]
+    obs = sk.Observation(sessions=other_tpus, ssh_ok=False, now=10_000.0)
+    # Without allow_coexist, the unnamed '?' V5E1 blocks replacement.
+    assert sk.decide(obs, {}, session='natlang-tpu', order=tpu_order, siblings=('chunky-tpu-prod',)).action == 'wait'
+    # With allow_coexist, unrelated sessions (named or unnamed) do not block replacement or upgrade.
+    d_rep = sk.decide(obs, {'last_endpoint': 'tpu-v6e1-old-mine'}, session='natlang-tpu',
+                      order=tpu_order, allow_coexist=True)
+    assert d_rep.action == 'replace' and [t[0] for t in d_rep.tiers] == ['V6E1', 'V5E1']
+    # If our own last_endpoint appears unnamed ('?'), still wait so we do not duplicate our own orphan.
+    own_orphan = [{'name': '?', 'endpoint': 'tpu-v5e1-mine', 'hardware': 'V5E1', 'shape': 'Standard', 'variant': 'TPU'}]
+    d_orphan = sk.decide(sk.Observation(sessions=own_orphan, ssh_ok=False, now=10_000.0),
+                         {'last_endpoint': 'tpu-v5e1-mine'}, session='natlang-tpu',
+                         order=tpu_order, allow_coexist=True)
+    assert d_orphan.action == 'wait'
+    # Upgrade from V5E1 to V6E1 is also allowed alongside other projects' TPUs when allow_coexist=True.
+    on_v5 = [*other_tpus, {'name': 'natlang-tpu', 'endpoint': 'tpu-v5e1-mine', 'hardware': 'V5E1',
+                           'shape': 'Standard', 'variant': 'TPU'}]
+    d_upg = sk.decide(sk.Observation(sessions=on_v5, ssh_ok=True, now=10_000.0),
+                      {'last_endpoint': 'tpu-v5e1-mine', 'last_upgrade_try': 0}, session='natlang-tpu',
+                      order=tpu_order, allow_coexist=True)
+    assert d_upg.action == 'upgrade' and [t[0] for t in d_upg.tiers] == ['V6E1']
+

@@ -109,14 +109,21 @@ class Decision:
 
 
 def decide(obs: Observation, state: dict, *, session: str, order=DEFAULT_ORDER, tunnel_fail_minutes=15.0,
-           upgrade_minutes=20.0, request_minutes=5.0, serve_minutes=10.0, siblings=()) -> Decision:
+           upgrade_minutes=20.0, request_minutes=5.0, serve_minutes=10.0, siblings=(),
+           allow_coexist: bool = False) -> Decision:
     """What the keeper does now. ``state`` (persisted, updated by the caller): ``ssh_fail_since``,
-    ``last_upgrade_try``, ``last_request_try``."""
+    ``last_upgrade_try``, ``last_request_try``, ``last_endpoint``."""
     mine = [s for s in obs.sessions if s['name'] == session]
     # siblings: sessions another keeper keeps on purpose (program tuning's L4 'g4b' beside aei1's A100 'g4a'), not
-    # strays that would block this session's replacement or upgrade
-    others = [s for s in obs.sessions if s['name'] != session and s['name'] not in siblings
-              and tier(s['hardware'], order) is not None]
+    # strays that would block this session's replacement or upgrade. With allow_coexist=True, other projects'
+    # accelerators (even unnamed '?' sessions) do not block us unless the unnamed endpoint is our own last_endpoint.
+    last_endpoint = state.get('last_endpoint')
+    if allow_coexist:
+        others = [s for s in obs.sessions if s['name'] == '?' and last_endpoint
+                  and s.get('endpoint') == last_endpoint and tier(s['hardware'], order) is not None]
+    else:
+        others = [s for s in obs.sessions if s['name'] != session and s['name'] not in siblings
+                  and tier(s['hardware'], order) is not None]
     current = mine[0] if mine else None
     rank = tier(current['hardware'], order) if current else None
     lost = (f'session {session} is missing' if current is None else
@@ -457,10 +464,14 @@ class Keeper:
                           sft_active=sft, now=now,
                           actor_down=bool(state.get('pending_serve') or (due and self.actor_dead())),
                           actor_oversized=bool(due and not state.get('pending_serve') and self.actor_oversized()))
+        mine_now = next((s for s in sessions if s['name'] == self.a.session), None)
+        if mine_now and mine_now.get('endpoint'):
+            state['last_endpoint'] = mine_now['endpoint']
         d = decide(obs, state, session=self.a.session, order=self.order,
                    tunnel_fail_minutes=self.a.tunnel_fail_minutes, upgrade_minutes=self.a.upgrade_minutes,
                    request_minutes=self.a.request_minutes, serve_minutes=self.a.serve_minutes,
-                   siblings=tuple(getattr(self.a, 'siblings', None) or ()))
+                   siblings=tuple(getattr(self.a, 'siblings', None) or ()),
+                   allow_coexist=bool(getattr(self.a, 'allow_coexist', False)))
         if d.action != state.get('last_action') or d.action not in ('ok', 'wait'):
             log('decision', action=d.action, reason=d.reason, tiers=[t[0] for t in d.tiers])
         state['last_action'] = d.action
@@ -482,11 +493,15 @@ class Keeper:
             self.save(state)
             if any(s['name'] == self.a.session for s in sessions):
                 self.stop_session(self.a.session)
+                state['last_endpoint'] = None
+                self.save(state)
             before = self.usage_rate()
             for label, gpu, high_mem in d.tiers:
                 got = self.request(self.a.session, gpu, high_mem, retries=3)
                 if got:
-                    state.update(ssh_fail_since=None, last_upgrade_try=time.time(), hardware=got)
+                    assigned = next((s for s in (self.sessions() or []) if s['name'] == self.a.session), None)
+                    state.update(ssh_fail_since=None, last_upgrade_try=time.time(), hardware=got,
+                                 last_endpoint=(assigned or {}).get('endpoint'))
                     self.save(state)
                     self.after_new_session(got, before)
                     break
@@ -501,7 +516,9 @@ class Keeper:
                     # the new session is assigned: the old one goes at once (two GPU sessions only for these seconds)
                     self.stop_session(self.a.session)
                     self.rename(nxt, self.a.session)
-                    state.update(ssh_fail_since=None, hardware=got)
+                    assigned = next((s for s in (self.sessions() or []) if s['name'] == self.a.session), None)
+                    state.update(ssh_fail_since=None, hardware=got,
+                                 last_endpoint=(assigned or {}).get('endpoint'))
                     self.save(state)
                     self.after_new_session(got, before)
                     break
@@ -540,6 +557,8 @@ def main(argv=None) -> int:
     p.add_argument('--bootstrap-minutes', type=float, default=45)
     p.add_argument('--siblings', nargs='*', default=[],
                    help='other sessions kept on purpose by their own keeper (not strays that block this one)')
+    p.add_argument('--allow-coexist', action='store_true',
+                   help='coexist with other projects accelerators (even unnamed ones) unless endpoint matches ours')
     p.add_argument('--serve-minutes', type=float, default=10,
                    help='retry a failed actor serve / re-serve an oversized actor at most this often')
     p.add_argument('--state', default=str(OPS / 'session-keeper.json'))
