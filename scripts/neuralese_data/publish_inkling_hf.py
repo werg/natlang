@@ -529,13 +529,18 @@ def should_promote_candidate(
 
 def export_from_tinker(
     *,
-    state_path: str,
+    state_path: str | None = None,
+    external_path: str | None = None,
     key_file: Path,
     out_dir: Path,
     export_name: str,
     python_bin: str = sys.executable,
 ) -> Path:
-    """Export a Tinker training state to local PEFT LoRA files via tinker_natlang.py."""
+    """Export Tinker LoRA weights to local PEFT files via tinker_natlang.py.
+
+    When ``external_path`` is provided, downloads directly via RestClient with zero TrainingClient
+    (avoiding concurrent-training-client rate limits while online RL is running).
+    """
     script = Path(__file__).resolve().parent / 'tinker_natlang.py'
     cmd = [
         python_bin,
@@ -543,19 +548,21 @@ def export_from_tinker(
         '--key-file',
         str(key_file),
         'export',
-        '--state-path',
-        state_path,
-        '--export-name',
-        export_name,
-        '--out-dir',
-        str(out_dir),
     ]
+    if external_path:
+        cmd.extend(['--external-path', external_path])
+    elif state_path:
+        cmd.extend(['--state-path', state_path, '--export-name', export_name])
+    else:
+        raise ValueError('export_from_tinker requires external_path or state_path')
+    cmd.extend(['--out-dir', str(out_dir)])
     subprocess.run(cmd, check=True)
-    # Clean up the temporary remote external_weights pointer after verified local download.
+    # Clean up the temporary remote external_weights pointer after verified local download (only when created from state_path).
     mf_path = out_dir / 'tinker-export-manifest.json'
-    if mf_path.is_file():
-        ext_path = load_json(mf_path).get('external_path')
-        if ext_path:
+    if not external_path and mf_path.is_file():
+        mf_data = load_json(mf_path)
+        ext_path = mf_data.get('external_path')
+        if ext_path and not mf_data.get('remote_deleted'):
             try:
                 import tinker  # type: ignore
                 from scripts.neuralese_data.tinker_natlang import load_tinker_api_key
@@ -645,17 +652,18 @@ def cmd_publish(args: argparse.Namespace) -> int:
         adapter_dir: Path
         if args.adapter_dir:
             adapter_dir = Path(args.adapter_dir)
-        elif args.tinker_state_path:
+        elif args.tinker_external_path or args.tinker_state_path:
             if not args.export_out_dir or not args.key_file:
-                raise SystemExit('--tinker-state-path requires --export-out-dir and --key-file')
+                raise SystemExit('--tinker-external-path/--tinker-state-path requires --export-out-dir and --key-file')
             adapter_dir = export_from_tinker(
                 state_path=args.tinker_state_path,
+                external_path=args.tinker_external_path,
                 key_file=Path(args.key_file),
                 out_dir=Path(args.export_out_dir),
                 export_name=args.version or f'natlang-inkling-step-{args.step}',
             )
         else:
-            raise SystemExit('provide --adapter-dir, --tinker-state-path, or --card-only')
+            raise SystemExit('provide --adapter-dir, --tinker-external-path, --tinker-state-path, or --card-only')
         adapter_info = verify_adapter_dir(adapter_dir)
 
     unseen_evals: list[dict[str, Any]] = []
@@ -771,6 +779,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--stage-dir', required=True, help='Clean local staging directory')
     p.add_argument('--adapter-dir', help='Local exported LoRA directory')
     p.add_argument('--tinker-state-path', help='Tinker state path to export if --adapter-dir is omitted')
+    p.add_argument('--tinker-external-path', help='Tinker external_weights path for direct zero-TrainingClient REST export')
     p.add_argument('--tinker-sampler-path', help='Tinker sampler path for provenance')
     p.add_argument('--key-file', help='Tinker API key file for export')
     p.add_argument('--export-out-dir', help='Destination directory for Tinker LoRA export')

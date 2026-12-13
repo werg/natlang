@@ -246,3 +246,25 @@ def test_export_from_tinker_places_key_file_before_subcommand(monkeypatch, tmp_p
     assert cmd.index('--key-file') < cmd.index('export')
     assert '--state-path' in cmd[cmd.index('export') + 1 :]
 
+
+def test_export_from_tinker_prefers_external_path_without_training_client(monkeypatch, tmp_path: Path):
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, check=False):
+        captured.append(list(cmd))
+        return None
+
+    monkeypatch.setattr(pub.subprocess, 'run', fake_run)
+    pub.export_from_tinker(
+        state_path='tinker://test/weights/rl-state-000480',
+        external_path='tinker://test/external_weights/rl-external-000480',
+        key_file=Path('/tmp/fake-key'),
+        out_dir=tmp_path / 'out',
+        export_name='champion-v7-step-000480',
+    )
+    assert len(captured) == 1
+    cmd = captured[0]
+    assert '--external-path' in cmd
+    assert '--state-path' not in cmd
+
+

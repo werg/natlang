@@ -2440,6 +2440,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--no-advance-scheduler', action='store_true', default=False,
                    help='Opt-out: when resuming with --start-step > 0 without scheduler-state.json, do not fast-forward cursors')
     p.add_argument('--save-state-every', type=int, default=5)
+    p.add_argument('--save-external-milestones', action=argparse.BooleanOptionalAction, default=True,
+                   help='Also save external_weights at each state milestone on the active TrainingClient so champion '
+                        'Hugging Face exports download directly over REST without needing a second TrainingClient')
     p.add_argument('--keep-checkpoints', type=int, default=1)
     p.add_argument('--prune-resume-state', action='store_true', default=False)
     p.add_argument('--case-seconds', type=int, default=420)
@@ -2776,6 +2779,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path] + [init_sampler_path]
         saved_milestone_samplers: list[str] = list(prev_milestones)
         saved_states: list[str] = list(prev_states)
+        saved_external_weights: list[str] = []
+        cur_external_path: str | None = None
         if args.resume_state and args.prune_resume_state and args.resume_state not in saved_states:
             saved_states.append(args.resume_state)
         elif args.resume_state and not args.prune_resume_state and auto_resume_info is None:
@@ -2830,8 +2835,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'sampler_step': last_updated_step,
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
+                'external_path': cur_external_path,
                 'remote_samplers': list(saved_samplers[-1:]) if (keep_n >= 0 and saved_samplers) else list(saved_samplers),
                 'remote_states': list(saved_states[-keep_n:]) if (keep_n >= 0 and saved_states) else list(saved_states),
+                'remote_external_weights': (
+                    list(saved_external_weights[-keep_n:])
+                    if (keep_n >= 0 and saved_external_weights)
+                    else list(saved_external_weights)
+                ),
                 'remote_milestone_samplers': (
                     list(saved_milestone_samplers[-keep_n:])
                     if (keep_n >= 0 and saved_milestone_samplers)
@@ -2996,6 +3007,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     cur_state_path = tc.save_state(f'rl-state-{step:06d}').result().path
                     last_state_step = step
                     saved_states.append(cur_state_path)
+                    if bool(getattr(args, 'save_external_milestones', True)) and hasattr(tc, 'save_weights_external'):
+                        try:
+                            cur_external_path = tc.save_weights_external(f'rl-external-{step:06d}').result().path
+                            saved_external_weights.append(cur_external_path)
+                            if int(args.keep_checkpoints) >= 0:
+                                _prune_old_checkpoints(rc, saved_external_weights, keep=int(args.keep_checkpoints))
+                        except Exception:
+                            pass
                     write_json_durable(work / f'scheduler-state-{step:06d}.json', last_updated_sched_state)
 
             pass_cnt = sum(1 for e in all_eps if e['passed'])
@@ -3031,6 +3050,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'recorded_total': recorder.written,
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
+                'external_path': cur_external_path,
                 'step_s': round(time.monotonic() - st0, 1),
                 'metrics': fb_metrics,
             }
