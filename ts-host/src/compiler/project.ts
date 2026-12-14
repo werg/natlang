@@ -680,7 +680,14 @@ function compileProjectInSession(options: BuildOptions, files: SourceFiles): Bui
     readouts.set(file, analysis.readouts);
     instantiations.set(file, analysis.instantiations);
     if (collectAdaptation) {
-      optimizationSources[rel(file.fileName)] = file.text;
+      // A subproject inherits ambient declarations from its enclosing package.
+      // Keep them in the fingerprint, outside the set of writable patch paths.
+      const path = rel(file.fileName);
+      if (file.isDeclarationFile && path.startsWith('../')) {
+        optimizationSources['@natlang/ambient/' + encodeURIComponent(path)] = file.text;
+        continue;
+      }
+      optimizationSources[path] = file.text;
       optimizationComponents.push(...analysis.plans.map(plan => inlineDescriptor(programId, plan)));
     }
   }

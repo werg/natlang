@@ -405,3 +405,29 @@ test('nested programs with identical relative definition names have separate rec
   assert.equal(await runtime.run(() => caller('input')), 'from library');
   assert.equal(ownerSeen, 'library');
 });
+
+test('subproject adaptation fingerprints enclosing declarations without exporting them', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { exportAdaptationPatch } = await import('../dist/optimization/index.js');
+  const parent = mkdtempSync(join(tmpdir(), 'natlang-parent-'));
+  const root = join(parent, 'dialogue');
+  mkdirSync(root);
+  writeFileSync(join(parent, 'package.json'), '{"type":"module"}');
+  const ambient = join(parent, 'actor.d.ts');
+  writeFileSync(ambient, 'type Actor = { name: string };');
+  writeFileSync(join(root, 'echo.nl'), named('Return value.'));
+  writeFileSync(join(root, 'main.ts'), 'import echo from "./echo.nl"; export function run(a:Actor){return echo(a.name)}');
+  const build = () => {
+    const result = host.buildProject({ project: root, write: false });
+    assert.ok(result.ok, host.formatDiagnostics(result.diagnostics));
+    return result.manifest.adaptation;
+  };
+  const program = build(), component = program.components.find(c => c.origin === 'named');
+  const artifact = overlay(program, { [component.key]: { ...component.baseline,
+    template: { ...component.baseline.template, segments: ['Repeat value.'] } } });
+  assert.deepEqual(exportAdaptationPatch(artifact, program, identity, root).manifest.map(m => m.path), ['echo.nl']);
+  writeFileSync(ambient, 'type Actor = { name: string; age: number };');
+  assert.notDeepEqual(build().sources, program.sources);
+});

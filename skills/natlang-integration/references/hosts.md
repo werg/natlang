@@ -220,6 +220,10 @@ does not turn them into generation. A capture path that cannot represent scored 
 score-aware collection path rather than treating scoring as a generated demonstration. An executor identity override cannot accompany an adaptation candidate: evaluate the
 candidate on its bound executor. Ordinary evaluation keeps its existing behavior and omits `modelTurns`.
 
+When adapting a subdirectory, ambient declarations inherited from a parent package
+contribute to the program fingerprint. Source export leaves those declarations in place.
+Rebuild and revalidate the adaptation after changing an inherited declaration.
+
 Evaluation fixtures read source assets relative to `context.programRoot`, the absolute authored program directory
 also available as `PreparedSuite.programRoot`. Preflight, normal evaluation and source optimization pass the same
 root to fresh workers. Use it for JSON, documentation and other fixture files; `import.meta.url` identifies the
