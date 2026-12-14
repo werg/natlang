@@ -60,7 +60,8 @@ def main():
     if manifest.get("require_full") and not a.compiler:
         p.error("full release requires a compiler endpoint")
     conf = write_config(a.config_dir, {"defaultProfile": "runpod", "profiles": {"runpod": profile(a.endpoint, a.serverless, a.model)}})
-    settings = {"NATLANG_CONFIG_HOME": str(conf), "NATLANG_PROFILE": "runpod", "NATLANG_PREPUBLISHED_WEIGHTS": "1"}
+    settings = {"NATLANG_CONFIG_HOME": str(conf), "NATLANG_PROFILE": "runpod", "NATLANG_PREPUBLISHED_WEIGHTS": "1",
+                "NATLANG_EXPECTED_RELEASE_SHA256": os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"]}
     if a.compiler:
         settings["NATLANG_COMPILE_SITE_URL"] = endpoint(a.compiler)
     if "prompt_states" in parts:
