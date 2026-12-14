@@ -9,6 +9,10 @@ on:
       image:
         description: Private inference image pinned by SHA-256 digest
         required: true
+      role:
+        type: choice
+        options: [inference, compiler, vision, native]
+        default: inference
       mode:
         type: choice
         options: [pod, serverless]
@@ -42,6 +46,9 @@ jobs:
         env:
           REF: ${{ inputs.natlang_ref }}
           IMAGE: ${{ inputs.image }}
+          ROLE: ${{ inputs.role }}
+          CPU_FLAVOR: ${{ vars.RUNPOD_CPU_FLAVOR }}
+          CPU_VCPUS: ${{ vars.RUNPOD_CPU_VCPUS }}
           MODE: ${{ inputs.mode }}
           MAX_WORKERS: ${{ inputs.max_workers }}
           MIN_WORKERS: ${{ inputs.min_workers }}
@@ -61,7 +68,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         run: |
           [[ "$REF" =~ ^[a-f0-9]{40}$ ]]
-          args=("$MODE" --image "$IMAGE" --registry "$REGISTRY"
+          args=("$MODE" --role "$ROLE" --image "$IMAGE" --registry "$REGISTRY"
+                --cpu-flavor "$CPU_FLAVOR" --vcpus "${CPU_VCPUS:-8}"
                 --gpu "${GPU:-NVIDIA L4}" --pool "${POOL:-ADA_24}"
                 --min-workers "$MIN_WORKERS" --max-workers "$MAX_WORKERS"
                 --requests-per-worker "$REQUESTS_PER_WORKER")
