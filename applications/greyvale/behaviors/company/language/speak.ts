@@ -62,7 +62,8 @@ export async function speak(meeting: Meeting) {
       : []),
   ]
   const reply = await voice(knowledge.voice, facts, role, visitor + ' asks you: ' + question)
-  if (reply.response === 'conversation') return reference ? { ...reply, debtor } : reply
+  const result = reference ? { ...reply, debtor } : reply
+  if (reply.response === 'conversation') return result
   const heard = await agreement(meeting.question, reply.words, knowledge.agreement)
-  return heard.agreement === reply.response ? reply : { ...reply, response: 'conversation' as const }
+  return heard.agreement === reply.response ? result : { ...result, response: 'conversation' as const }
 }

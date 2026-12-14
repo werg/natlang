@@ -1485,3 +1485,32 @@ test('private loan accounts persist by physical identity across a save and a sec
     store.close()
   }
 })
+
+test('checking an invitation preserves an independent loan lookup for both verdicts', async () => {
+  const { speak, program } = await residentSpeech()
+  const { cases, decision } = await import('./voice-lessons.mjs')
+  const meeting = cases.find((c) => c.group === 'Oswin').input
+  for (const agreement of ['conversation', 'accept invitation']) {
+    const replies = [
+      { item: 'the cask' },
+      { words: 'I shall come.', response: 'accept invitation', tone: 'plain', trust: 'unchanged' },
+      { agreement },
+    ]
+    const runtime = createNatlangRuntime({
+      program,
+      calls: false,
+      model: {
+        driver: chatCompletionModelTurn(async () => ({
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }],
+        })),
+      },
+    })
+    try {
+      const result = await runtime.run(() => speak(meeting))
+      assert.deepEqual(decision(result), { response: agreement, debtor: 'Dena' })
+      assert.equal(replies.length, 0)
+    } finally {
+      await runtime.close()
+    }
+  }
+})

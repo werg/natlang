@@ -181,8 +181,8 @@ const stranger = {
 }
 const scene = (s) => (s.item ? account(s) : s)
 export const decision = (line) =>
-  line?.response === talk && line.debtor
-    ? { response: talk, debtor: line.debtor }
+  line?.debtor
+    ? { response: line.response, debtor: line.debtor }
     : (line?.response ?? 'unavailable')
 export const rehearsal = defineRehearsal({
   identity: 'greyvale.word/v4',

@@ -244,3 +244,9 @@ Store witnessed roles and settlement with the personal SQL event. Reduce events 
 identity, newest first. The model resolves the visitor's reference against remembered titles.
 The host looks up the selected record, rejecting ambiguous titles. The resident still decides
 what to say. The scorer independently derives expected obligations from the imagined transaction.
+
+### Preserve independent observations
+
+Keep the loan lookup attached to the result across every agreement outcome. The agreement
+check can change only the proposed action. Replay projects the action and available lookup
+together, so a failed movement check cannot erase the evidence for the relationship check.
