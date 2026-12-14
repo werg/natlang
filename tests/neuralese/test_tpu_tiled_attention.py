@@ -4,11 +4,22 @@ from __future__ import annotations
 import pytest
 import torch
 
-from natlang_neuralese.train.lfm3_fast import _chunked_ffn, _dense_attend, _ffn_core, _sliding_window_attend, _tiled_attend
+from natlang_neuralese.train.lfm3_fast import (
+    _apply_pass_gather,
+    _chunked_conv_in,
+    _chunked_conv_tap_out,
+    _chunked_ffn,
+    _chunked_sliding_window_attend,
+    _dense_attend,
+    _ffn_core,
+    _sliding_window_attend,
+    _tiled_attend,
+    conv_layer,
+)
 
 
 @pytest.mark.parametrize('window', [-1, 0, 19, 64])
-@pytest.mark.parametrize('seq_len,q_blk,k_blk', [(67, 16, 16), (130, 32, 24), (128, 32, 32)])
+@pytest.mark.parametrize('seq_len,q_blk,k_blk', [(67, 16, 16), (130, 32, 24), (128, 16, 32)])
 @pytest.mark.parametrize('h_q,h_kv', [(4, 4), (8, 2)])
 def test_tiled_attend_matches_dense_forward_and_backward_fp32(window, seq_len, q_blk, k_blk, h_q, h_kv):
     torch.manual_seed(1234 + seq_len + (0 if window < 0 else window) + h_q)
@@ -139,6 +150,99 @@ def test_chunked_ffn_matches_ffn_core_forward_and_backward():
     xc = x0.clone().requires_grad_(True)
     ac = make_adapters()
     yc = _chunked_ffn(xc, ffn_norm, w1, w3, w2, None, 1e-5, ac[0], ac[1], 1.0, ac[2], ac[3], 1.0, ac[4], ac[5], 1.0, 'bf16', chunk_size=32)
+    yc.backward(go)
+
+    assert torch.allclose(yc, yr, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(xc.grad, xr.grad, atol=1e-4, rtol=1e-4)
+    for gc, gr in zip(ac, ar):
+        assert torch.allclose(gc.grad, gr.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize('window', [0, 63, 255])
+@pytest.mark.parametrize('h_q,h_kv', [(4, 4), (8, 2)])
+def test_chunked_sliding_window_matches_sliding_window_forward_and_backward(window, h_q, h_kv):
+    torch.manual_seed(777 + window + h_q)
+    seq_len, head_dim = 1024, 16
+    scale = head_dim ** -0.5
+    doc = torch.zeros(seq_len, dtype=torch.long)
+    # Place document boundaries both inside chunks and crossing chunk boundaries (512).
+    doc[200:550] = 1
+    doc[550:900] = 2
+    doc[900:] = 3
+
+    q0 = torch.randn(seq_len, h_q, head_dim, dtype=torch.float32) * 0.4
+    k0 = torch.randn(seq_len, h_kv, head_dim, dtype=torch.float32) * 0.4
+    v0 = torch.randn(seq_len, h_kv, head_dim, dtype=torch.float32) * 0.4
+    go = torch.randn(seq_len, h_q, head_dim, dtype=torch.float32)
+
+    qr, kr, vr = (t.clone().requires_grad_(True) for t in (q0, k0, v0))
+    out_r = _sliding_window_attend(qr, kr, vr, doc, window, scale)
+    out_r.backward(go)
+
+    qc, kc, vc = (t.clone().requires_grad_(True) for t in (q0, k0, v0))
+    out_c = _chunked_sliding_window_attend(qc, kc, vc, doc, window, scale, chunk_size=512)
+    out_c.backward(go)
+
+    assert torch.allclose(out_c, out_r, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(qc.grad, qr.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(kc.grad, kr.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(vc.grad, vr.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize('use_pass_gather', [False, True])
+def test_chunked_conv_matches_conv_layer_forward_and_backward(use_pass_gather):
+    torch.manual_seed(314 + int(use_pass_gather))
+    t_len, d_model, d_ff, taps, rank = 130, 32, 64, 4, 4
+    x0 = torch.randn(t_len, d_model, dtype=torch.float32)
+    # Two packed documents: [0..70) and [70..130), crossing chunk boundaries (32, 64, 96, 128).
+    pos = torch.cat([torch.arange(70), torch.arange(60)])
+    op_norm = torch.ones(d_model)
+    in_proj = torch.randn(3 * d_model, d_model) * 0.1
+    conv_w = torch.randn(d_model, 1, taps) * 0.2
+    out_proj = torch.randn(d_model, d_model) * 0.1
+    ffn_norm = torch.ones(d_model)
+    w1 = torch.randn(d_ff, d_model) * 0.1
+    w3 = torch.randn(d_ff, d_model) * 0.1
+    w2 = torch.randn(d_model, d_ff) * 0.1
+    go = torch.randn(t_len, d_model)
+
+    pass_gather = None
+    pass_frozen = None
+    if use_pass_gather:
+        pass_gather = torch.arange(t_len, dtype=torch.long)
+        # Copy producer slice [10..22) into consumer slice [80..92), half frozen, half differentiable.
+        pass_gather[80:92] = torch.arange(10, 22, dtype=torch.long)
+        pass_frozen = torch.zeros(t_len, dtype=torch.bool)
+        pass_frozen[80:86] = True
+
+    def make_adapters():
+        torch.manual_seed(123)
+        return (
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(3 * d_model, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(d_model, rank) * 0.1).requires_grad_(True),
+        )
+
+    # Unchunked reference (CPU path in conv_layer with zero-effect FFN removed by comparing conv output directly)
+    xr = x0.clone().requires_grad_(True)
+    ar = make_adapters()
+    yr = conv_layer(
+        xr, pos, op_norm, in_proj, conv_w, out_proj, None,
+        ffn_norm, w1, w3, w2, None, 1e-5,
+        in_a=ar[0], in_b=ar[1], in_s=1.0, out_a=ar[2], out_b=ar[3], out_s=1.0,
+        pass_gather=pass_gather, pass_frozen_full=pass_frozen,
+    )
+    yr.backward(go)
+
+    # Chunked conv path + chunked FFN
+    xc = x0.clone().requires_grad_(True)
+    ac = make_adapters()
+    bx, c = _chunked_conv_in(xc, op_norm, in_proj, 1e-5, ac[0], ac[1], 1.0, 'bf16', chunk_size=32)
+    if pass_gather is not None:
+        bx = _apply_pass_gather(bx, pass_gather, pass_frozen)
+    y_conv = _chunked_conv_tap_out(bx, c, pos, conv_w, out_proj, None, 1e-5, ac[2], ac[3], 1.0, 'bf16', chunk_size=32)
+    yc = _chunked_ffn(xc + y_conv, ffn_norm, w1, w3, w2, None, 1e-5, fp8_base='bf16', chunk_size=32)
     yc.backward(go)
 
     assert torch.allclose(yc, yr, atol=1e-5, rtol=1e-5)

@@ -671,10 +671,12 @@ def execute_disaggregated_rl_step(
     decisions = packet.decisions
     scales = packet.scales
     think_renorms = packet.think_renorms
+    # Preserve per-chain reference log-probs across any OOM retry of the policy backward pass so
+    # Loop 1 never has to recompute already-cached chains if Loop 2 shrinks pack_tokens/activation_gib.
+    refs: dict[int, torch.Tensor] = {}
 
     def _run_step_body(cur_pack: int, cur_act: float):
         batches = _pack_chains_for_step(chains, cur_pack)
-        refs: dict[int, torch.Tensor] = {}
         forward_tokens = 0
         acc = DeferredMetricAccumulator()
 
@@ -697,7 +699,7 @@ def execute_disaggregated_rl_step(
         if reference_active and batches and not ref_identical:
             with torch.no_grad():
                 for bi, batch_idx in enumerate(batches, 1):
-                    if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') for i in batch_idx):
+                    if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') or i in refs for i in batch_idx):
                         continue
                     ids_t, pos_t, tgt_t, lengths, imports_d, meta, _, orig_m = _build_batch_tensors(
                         chains, batch_idx, device, passthrough=passthrough,
@@ -818,7 +820,7 @@ def execute_disaggregated_rl_step(
                         t_mask_np = _chain_think_mask(chain, think_close)
                         t_mul, a_mul = think_renorms.get(ep_key, (rl_think_weight, 1.0))
                         think_mul_pad[cur_off:end] = np.where(t_mask_np, float(t_mul), float(a_mul))
-                    ref = refs.pop(idx, None)
+                    ref = refs.get(idx)
                     if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
                         ref_pad[cur_off:end] = ref.detach().cpu().numpy()
                         kl_active_np[cur_off:end] = 1.0
@@ -918,7 +920,7 @@ def execute_disaggregated_rl_step(
                     pg_loss = -(pg_weight * adv * eff_policy_logp).sum() * token_scale
                     loss = loss + pg_loss
 
-                    ref = refs.pop(idx, None)
+                    ref = refs.get(idx)
                     kl_val = None
                     if ref is not None and kl_beta > 0.0 and role not in ('sd_teacher', 'replay', 'teacher'):
                         if ref.device != device:
@@ -1085,8 +1087,18 @@ def execute_disaggregated_rl_step(
         phase_s['policy_forward_backward'] = round(time.time() - t_pol, 3)
         return forward_tokens, total_loss_tokens, decisions_trained, acc.flush()
 
+    def _log_oom_retry(cur_plan, attempt, err_text):
+        print(json.dumps({
+            'event': 'tpu_rl_oom_retry',
+            'step': int(packet.step),
+            'attempt': int(attempt),
+            'pack_tokens': int(cur_plan.pack_tokens),
+            'activation_gib': float(cur_plan.activation_gib),
+            'error': str(err_text)[:240],
+        }), flush=True)
+
     forward_tokens, total_loss_tokens, decisions_trained, flushed = run_step_with_oom_retry(
-        _run_step_body, learner, plan
+        _run_step_body, learner, plan, on_retry=_log_oom_retry,
     )
 
     # 4. Data-scaled gradient clipping + AdamW step
