@@ -23,7 +23,8 @@ node server.mjs            # http://127.0.0.1:4175
 Each machine's mind thinks on the local model (natlang's shared server, on the GPU when the machine has one). A
 machine writes new controller code on the frontier tier (`TINY_AUTHOR=local` keeps it local). `TINY_MODEL=off` runs
 the mechanical lane: controllers run, but nobody can think. On a shared machine, start the server through the memory
-ledger.
+ledger with `NATLANG_SHARED_SERVER=attach`, so it uses the machine's standing model server instead of starting one
+inside its own unit.
 
 ## Develop
 
