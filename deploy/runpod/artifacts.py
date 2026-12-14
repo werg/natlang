@@ -77,8 +77,28 @@ def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
     for name in seen:
         if any(str(parent) in seen for parent in Path(name).parents):
             raise ValueError("file and directory path collision")
+    # The descriptor is generated from the hash-verified release manifest, not
+    # from mutable S3 metadata. SQLite validates every fetched byte range.
+    remote_paths = {}
+    kb_names = {manifest.get("components", {}).get(n): n for n in ("scoped_kb", "seed_kb")}
     def fetch(entry):
         path = cache / relative(entry["path"])
+        ranges = entry.get("sqlite_ranges")
+        if ranges and entry["path"] in kb_names and role not in ("all", "author"):
+            if ranges.get("key") != entry["key"]:
+                raise ValueError("remote SQLite key differs from release inventory")
+            descriptor = path.with_suffix(".r2.json")
+            descriptor.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(ranges, sort_keys=True, separators=(",", ":")).encode()
+            fd, scratch = tempfile.mkstemp(dir=descriptor.parent, prefix=".ranges-")
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                os.replace(scratch, descriptor)
+            finally:
+                Path(scratch).unlink(missing_ok=True)
+            remote_paths[kb_names[entry["path"]]] = str(descriptor.relative_to(cache))
+            return
         sha = entry["sha256"]
         if path.is_file() and digest(path) == sha:
             return
@@ -101,6 +121,8 @@ def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
                 Path(scratch).unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(fetch, (e for e in manifest["files"] if selected(manifest, e["path"], role))))
+    if remote_paths:
+        manifest = {**manifest, "components": {**manifest["components"], **remote_paths}}
     return cache, manifest, seen[checkpoint]
 
 def artifact_key(prefix, ident):
