@@ -299,8 +299,8 @@ def _dense_attend(q, k, v, mask, scale):
     return out[0].transpose(0, 1)
 
 
-_TILED_ATTN_Q_BLOCK = 4096
-_TILED_ATTN_K_BLOCK = 4096
+_TILED_ATTN_Q_BLOCK = 2048
+_TILED_ATTN_K_BLOCK = 2048
 _TILED_ATTN_MIN_LEN = 4096
 
 

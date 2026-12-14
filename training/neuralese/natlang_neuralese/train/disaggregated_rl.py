@@ -575,6 +575,33 @@ def _build_batch_tensors(
     return ids_t, pos_t, tgt_t, lengths, imports_dict, per_chain_meta, pos_np, orig_m
 
 
+def _reference_matches_learner(learner: Lfm3Learner, ref_bundles: tuple, ref_rows) -> bool:
+    """Return True iff the frozen reference policy is bit-identical to the current learner policy.
+
+    Before optimizer step 1 (all LoRA B factors identically zero and trainable rows unchanged),
+    ``logp_ref == logp_policy`` identically, so both ``k2`` and ``k3`` KL values and their
+    derivatives w.r.t. ``logp_policy`` are identically zero. Skipping the reference forward pass
+    in that exact case saves an entire forward pass over all chains with bit-identical gradients.
+    """
+    cur_bundles = learner.bundles
+    if len(cur_bundles) != len(ref_bundles):
+        return False
+    for cur_b, ref_b in zip(cur_bundles, ref_bundles):
+        cur_leaves = list(cur_b.iter_leaves()) if hasattr(cur_b, 'iter_leaves') else []
+        ref_leaves = list(ref_b.iter_leaves()) if hasattr(ref_b, 'iter_leaves') else []
+        if len(cur_leaves) != len(ref_leaves):
+            return False
+        for (ck, cl), (rk, rl) in zip(cur_leaves, ref_leaves):
+            if ck != rk or not (torch.equal(cl.a, rl.a) and torch.equal(cl.b, rl.b)):
+                return False
+    cur_rows = learner.trainable_rows
+    if cur_rows is None and ref_rows is None:
+        return True
+    if cur_rows is None or ref_rows is None:
+        return False
+    return torch.equal(cur_rows.rows, ref_rows.rows)
+
+
 def execute_disaggregated_rl_step(
     learner: Lfm3Learner,
     optimizer: torch.optim.Optimizer,
@@ -647,9 +674,19 @@ def execute_disaggregated_rl_step(
         # On TPU, inputs are pre-padded to static buckets on CPU and reference log-probs are copied
         # to CPU at full static bucket length before slicing, so zero dynamic shapes ever hit XLA
         # and host RAM stays O(1) across steps with hundreds of microbatches.
+        # When the learner is bit-identical to the reference (e.g. step 1 before the first update),
+        # KL and dKL/dlogp are identically zero, so we skip the redundant forward pass.
         t_ref = time.time()
         n_batches = len(batches)
-        if reference_active and batches:
+        ref_identical = reference_active and bool(ref_bundles) and _reference_matches_learner(learner, ref_bundles, ref_rows)
+        if ref_identical and device.type == 'tpu':
+            print(json.dumps({
+                'event': 'tpu_rl_phase',
+                'step': int(packet.step),
+                'phase': 'reference_skipped_identical',
+                'total': n_batches,
+            }), flush=True)
+        if reference_active and batches and not ref_identical:
             with torch.no_grad():
                 for bi, batch_idx in enumerate(batches, 1):
                     if all(chains[i].get('role') in ('sd_teacher', 'replay', 'teacher') for i in batch_idx):
@@ -824,6 +861,8 @@ def execute_disaggregated_rl_step(
                 }, weight=float(orig_m))
                 if kl_val is not None:
                     acc.update({'kl_mean': kl_val}, weight=float(kl_tokens))
+                elif ref_identical and kl_beta > 0.0:
+                    acc.update({'kl_mean': torch.zeros((), dtype=torch.float32, device=device)}, weight=float(orig_m))
             else:
                 logp_rows, policy_rows = logp_full[:orig_m], policy_full[:orig_m]
                 counts = [m[1] for m in meta]
@@ -895,6 +934,10 @@ def execute_disaggregated_rl_step(
                 loss.backward()
             if device.type == 'tpu':
                 synchronize_device(device)
+                # Force a tiny host readback so TorchTPU's async MaterializationWorker actually
+                # drains per microbatch (keeping host RAM flat and surfacing any HBM OOM on
+                # batch 1 instead of silently queuing hundreds of failed tasks).
+                _batch_loss_val = float(loss.detach().cpu().item())
                 if bi <= 10 or (bi <= 50 and bi % 10 == 0) or bi % 50 == 0 or bi == n_batches:
                     print(json.dumps({
                         'event': 'tpu_rl_phase',
@@ -903,9 +946,11 @@ def execute_disaggregated_rl_step(
                         'done': bi,
                         'total': n_batches,
                         'bucket': int(ids_t.shape[0]),
+                        'loss': round(_batch_loss_val, 4),
                         'elapsed_s': round(time.time() - t_pol, 1),
                     }), flush=True)
             forward_tokens += int(ids_t.shape[0])
+            del ids_t, pos_t, tgt_t, h, h_head, logp_full, policy_full, loss
 
         # 3. Decision option-softmax + optional decision token KL
         decisions_trained = 0
@@ -959,6 +1004,7 @@ def execute_disaggregated_rl_step(
                 own_mask_t = torch.from_numpy(own_mask_np).to(device)
 
                 def _score_dec(adapters_arg, rows_arg):
+                    lfm3_fast.set_checkpointing(model, int(d_ids.shape[0]), cur_act, parameterization='lora+rows')
                     dh = lfm3_fast.hidden(
                         model, d_ids, d_lengths,
                         adapters=adapters_arg, trainable_rows=rows_arg,
@@ -976,7 +1022,7 @@ def execute_disaggregated_rl_step(
                     return option_sequence_scores(seq_scores, seq_owners, len(options)), tok_lp
 
                 ref_scores, ref_tok = (None, None)
-                if reference_active:
+                if reference_active and not ref_identical:
                     with torch.no_grad():
                         ref_scores, ref_tok = _score_dec(
                             ref_bundles, ref_rows if ref_rows is not None else False
@@ -1014,13 +1060,16 @@ def execute_disaggregated_rl_step(
                 forward_tokens += int(d_ids.shape[0])
                 if device.type == 'tpu':
                     synchronize_device(device)
-                    if decisions_trained == 1 or decisions_trained % 100 == 0 or decisions_trained == len(decisions):
+                    _dec_term_val = float(term.detach().cpu().item())
+                    if decisions_trained <= 5 or decisions_trained % 50 == 0 or decisions_trained == len(decisions):
                         print(json.dumps({
                             'event': 'tpu_rl_phase',
                             'step': int(packet.step),
                             'phase': 'decisions',
                             'done': decisions_trained,
                             'total': len(decisions),
+                            'bucket': int(d_ids.shape[0]),
+                            'term': round(_dec_term_val, 4),
                             'elapsed_s': round(time.time() - t_pol, 1),
                         }), flush=True)
 
