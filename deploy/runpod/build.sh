@@ -13,7 +13,7 @@ sglang=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit
 hindsight=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$tmp/natlang/deploy/runpod/hindsight-pin.json")
 python3 -c 'import json,sys; print(json.dumps(dict(zip(("natlang","sglang","hindsight"),sys.argv[1:]))))' "$rev" "$sglang" "$hindsight" > "$tmp/natlang/deploy/runpod/image-source.json"
 case "$role" in
-    inference|vision)
+    inference|vision|native)
         : "${NATLANG_CUDA_BASE:?Set a digest-pinned CUDA 13 development base}"
         : "${NATLANG_SGLANG_CHECKOUT:?Set the local private fork checkout path}"
         base="$NATLANG_CUDA_BASE"; fork="$NATLANG_SGLANG_CHECKOUT"; pin="$sglang"
