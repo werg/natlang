@@ -140,6 +140,8 @@ def build_parser():
                              'NATLANG_SPECULATIVE_NGRAM serves without it)')
     parser.add_argument('--sglang-arg', action='append', default=[], help='extra sglang.launch_server argument')
     parser.add_argument('--hf-export-dir', type=Path, help='HF export cache (default: <store-dir or checkpoint dir>/sglang-hf/<sha>)')
+    parser.add_argument('--t3-share-sglang-engine', action='store_true',
+                        help='use SGLang native-state capture and one resident LFM3 for compiler serving')
     parser.add_argument('--t3-compiler-state', type=Path, default=None,
                         help='optional T2 learner-state.pt or best-compiler-state.pt to co-host '
                              'POST /v1/natlang/compile-site and GET /v1/natlang/compile-site/health sharing engine.store')
@@ -284,6 +286,10 @@ def main(*, store_factory=None) -> None:
         from natlang_neuralese.serve.store import TensorStore
         engine.store = (store_factory or TensorStore)(args.store_dir)
     compile_site_service = build_t3_compile_site_service(engine, args, checkpoint)
+    # Bind learned assets while the exact native model is already resident for export.
+    if args.adapter_release is not None:
+        bind_adapter_release(engine, args.adapter_release, args.adapter_scale)
+    decision_head = load_decision_head_for_engine(engine, getattr(args, 'decision_head', None))
     if args.engine == 'sglang':
         # The native model is loaded again only when a turn SGLang cannot serve arrives (serve/sglang_actor.py); it is
         # released once exported, before the server starts (Pop's 14 GB host held both and was OOM-killed).
@@ -291,9 +297,6 @@ def main(*, store_factory=None) -> None:
             'checkpoint': str(checkpoint), 'base': str(args.base) if args.base else None, 'device': args.device,
             'participant': args.native_participant,
             **{key: view_options[key] for key in ('actor_view', 'transported_actor') if key in view_options}})
-    if args.adapter_release is not None:
-        bind_adapter_release(engine, args.adapter_release, args.adapter_scale)
-    decision_head = load_decision_head_for_engine(engine, getattr(args, 'decision_head', None))
     if args.actor_export_format:
         engine.set_actor_export({'kind': 'exact', 'format': args.actor_export_format, 'sha256': args.checkpoint_sha256})
     engine.start()
@@ -372,7 +375,10 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         index=str(getattr(args, 't3_seed_kb_index', 'ivf') or 'ivf'),
         immutable=bool(getattr(args, 't3_immutable_kb', False)),
     )
-    reuse_engine = (args.engine == 'native' and str(t3_device) == str(args.device))
+    share_sglang = bool(getattr(args, 't3_share_sglang_engine', False))
+    if share_sglang and (args.engine != 'sglang' or str(t3_device) != str(args.device)):
+        raise ValueError('shared compiler engine requires SGLang and matching model/compiler device')
+    reuse_engine = share_sglang or (args.engine == 'native' and str(t3_device) == str(args.device))
     service = CompiledSiteService.from_t2_state(
         state_path=state_path,
         checkpoint=None if reuse_engine else checkpoint,
@@ -387,6 +393,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         seed_kb=seed_kb,
         native_query_projector=nqp,
         writer_snapshot=getattr(args, 't3_writer_snapshot', None),
+        immutable_basis=share_sglang,
     )
     if (args.engine == 'sglang'
             and not getattr(args, 'sglang_shared_basis', None)
