@@ -51,3 +51,12 @@ Rather than exposing fifteen overlapping ML-ops APIs, the host supplies **five s
 | Executable campaign orchestrator (`adapt()`) | crisp host | `ts-host/src/optimization/campaign.ts`, exported via `ts-host/src/optimization/index.ts` & CLI | Fixed durability, budget protection, frozen-exam isolation, rollback, and Pareto reporting around the `.nl` strategist. |
 | Frontier adaptation skill & references | docs / skill | `skills/natlang-adaptation/SKILL.md`, `skills/README.md`, `skills/natlang-authoring/references/adaptation.md`, `ts-host/src/cli/commands.ts`, `scripts/stage-npm-package.mjs` | Teaches external frontier agents the full campaign workflow and installs cleanly via `natlang skills install`. |
 | Adaptation-efficiency benchmark protocol | spec | `plans/BENCHMARK_SPEC.md` (Column 4) | Pins the matched-budget benchmark measuring verified unseen local capability installed per unit of frontier intelligence spent. |
+
+## Review and field use in Greyvale
+
+The campaign strategist chooses contrasting exercises by index from training probes. It sees
+the changed outcomes, practice history, actual remaining allowance and prior interventions.
+The lesson admits only independent labels after checking protected inputs and source groups.
+Method dispatch uses the same lesson state and allowance. Arithmetic, receipt binding, weight
+loading and isolation from active releases belong to the host. Selection uses held-out evidence.
+Probe inputs and teacher traces stay out of portable artifacts.

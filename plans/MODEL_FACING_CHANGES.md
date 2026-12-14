@@ -3,6 +3,16 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Campaign evidence and Greyvale promises
+
+The strategist sees the remaining allowance, outcomes and eligible probe exercises.
+A lesson can select actual teacher calls by function and preserve their argument
+names when compiling a demonstration. Pair rescues measure residual failures.
+Greyvale combines what the resident says and intends in one turn and checks
+assent separately before changing company. The speaker and an understanding
+listener recall the exchange separately. Rehearsal compares decisions rather
+than surface forms. Training probes are development evidence only.
+
 ### 2026-12-14 — Teacher-guided practice
 
 The program improver has a typed lesson decision over the objective, training outcomes, generated turns, available demonstrations and previous interventions. The controller can request an independently labeled contrast, retrieve a prior exercise, demonstrate a single failed turn, teach by example, rewrite instruction segments, select an authorized fitter or stop. Only training data enters the decision. A perfect practice set calls for probing an uncovered distinction or stopping. The compiler checks edits before execution. The evaluator preserves solved exercises and separates validation selection from the frozen final comparison.

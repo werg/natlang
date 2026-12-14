@@ -1,5 +1,5 @@
 import { cloneData, fingerprint } from '../adaptation/identity.js';
-import type { Candidate, ExecutorIdentity } from '../adaptation/types.js';
+import type { AdaptationArtifact, ExecutorIdentity } from '../adaptation/types.js';
 import type { PreparedSuite } from '../evaluation/types.js';
 import { UsageGateway } from '../evaluation/usage.js';
 import { AUTHORED_IMPROVER } from '../improvement/authored-source.js';
@@ -7,7 +7,6 @@ import { createNatlangRuntime } from '../platform/node.js';
 import type { ModelDriver } from '../runtime/runtime.js';
 import { loadVirtualNatlang } from '../runtime/virtual-project.js';
 import type { CausalDiagnosisReport, LocalProbeReport, ProbeLocalWeaknessesOptions } from './causal.js';
-import type { InterventionKind, ParetoEntry } from './pareto.js';
 import {
   listSkillBundles,
   matchSkillBundles,
@@ -19,11 +18,12 @@ import {
   type SkillBundleMatch,
   type SkillTransferScreenResult,
 } from './skill-bundles.js';
-import { teach, type TeachingMethod, type TeachingOptions, type TeachingStudent } from './teaching.js';
+import { teach, type TeachingMethod, type TeachingOptions } from './teaching.js';
 
 export type CampaignMove =
   | 'diagnose'
   | 'probe'
+  | 'curriculum'
   | 'transfer'
   | 'memory-probe'
   | 'practice'
@@ -39,6 +39,7 @@ export type CampaignDecision = {
   method?: string;
   bundleId?: string;
   steps?: number;
+  exercises?: number[];
 };
 
 export type AdaptCampaignOptions = Omit<TeachingOptions, 'teacher' | 'teacherIdentity'> & {
@@ -49,6 +50,7 @@ export type AdaptCampaignOptions = Omit<TeachingOptions, 'teacher' | 'teacherIde
   perturb?: ProbeLocalWeaknessesOptions['perturb'];
   /** Local consistency replicates for `probe()` (default 2). */
   probeReplicates?: number;
+  project?: ProbeLocalWeaknessesOptions['project'];
   /** Optional directory or explicit list of cross-application typed skill bundles to match & screen. */
   skillBundleIndexDir?: string;
   skillBundles?: readonly SkillBundle[];
@@ -63,6 +65,7 @@ export type AdaptCampaignOptions = Omit<TeachingOptions, 'teacher' | 'teacherIde
 const VALID_MOVES: ReadonlySet<CampaignMove> = new Set([
   'diagnose',
   'probe',
+  'curriculum',
   'transfer',
   'memory-probe',
   'practice',
@@ -81,11 +84,16 @@ const VALID_MOVES: ReadonlySet<CampaignMove> = new Set([
  * bounded by crisp verifiers and a shared budget gateway.
  */
 export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
-  const lesson = teach(prepared, {
-    ...options,
-    teacher: options.strategist,
-    teacherIdentity: options.strategistIdentity,
-  });
+  const gateway = new UsageGateway(prepared.suite.budget);
+  const lesson = teach(
+    prepared,
+    {
+      ...options,
+      teacher: options.strategist,
+      teacherIdentity: options.strategistIdentity,
+    },
+    gateway,
+  );
 
   const methods: Readonly<Record<string, TeachingMethod>> = options.methods ?? {};
   const availableMethods = Object.keys(methods);
@@ -98,13 +106,29 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       ? matchSkillBundles(loadedBundles, options.skillQuery)
       : loadedBundles.map((bundle) => ({ bundle, score: 1, matchedTags: [], contractMatched: false }));
 
+  const compatible = matchedBundles.filter(
+    ({ bundle }) =>
+      !bundle.payload.instruction ||
+      prepared.program.components.filter(
+        (c) =>
+          prepared.components.includes(c.key) &&
+          c.kind === 'lambda.instructions' &&
+          c.contractHash === bundle.payload.instruction!.contractHash,
+      ).length === 1,
+  );
+  let published: AdaptationArtifact | undefined;
+  async function publish() {
+    published = await lesson.publish();
+    return published;
+  }
+
   const campaignSource = (AUTHORED_IMPROVER as Record<string, string>)['adaptCampaign.nl'];
-  const strategistGateway = new UsageGateway(prepared.suite.budget);
+
   const strategistFn = campaignSource
     ? loadVirtualNatlang({ 'adaptCampaign.nl': campaignSource }, 'adaptCampaign.nl')
     : null;
   const strategistRuntime = createNatlangRuntime({
-    model: { driver: strategistGateway.driver(options.strategist, 'reflection', options.signal) },
+    model: { driver: gateway.driver(options.strategist, 'reflection', options.signal) },
     calls: false,
     signal: options.signal,
   });
@@ -121,10 +145,11 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     return causalReport;
   }
 
-  async function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates'>) {
+  async function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates' | 'project'>) {
     probeReport = await lesson.probe({
       caseIds: opts?.caseIds,
       perturb: opts?.perturb ?? options.perturb,
+      project: opts?.project ?? options.project,
       replicates: opts?.replicates ?? options.probeReplicates,
     });
     return probeReport;
@@ -132,12 +157,13 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
 
   async function transfer(bundleId?: string): Promise<SkillTransferScreenResult | null> {
     const match = bundleId
-      ? matchedBundles.find((m) => m.bundle.id === bundleId)
-      : matchedBundles.find((m) => !transferResults.some((r) => r.bundleId === m.bundle.id));
+      ? compatible.find((m) => m.bundle.id === bundleId)
+      : compatible.find((m) => !transferResults.some((r) => r.bundleId === m.bundle.id));
     if (!match) return null;
     const screen = await screenSkillTransfer(prepared, match.bundle, {
       student: options.student,
       studentIdentity: prepared.suite.executorIdentity,
+      gateway,
       maxCases: options.transferScreenCases ?? 8,
       seed: options.seed,
       signal: options.signal,
@@ -145,11 +171,12 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       decisionModel: options.decisionModel,
     });
     transferResults.push(screen);
-    if (screen.accepted && screen.student) {
+    if (screen.accepted && (screen.student || screen.candidate)) {
       await lesson.registerCandidate({
         label: `skill-transfer:${match.bundle.id}`,
         interventionKind: 'skill-transfer',
-        student: screen.student,
+        student: screen.student ?? { driver: options.student, identity: prepared.suite.executorIdentity },
+        candidate: screen.candidate,
         meta: {
           bundleId: match.bundle.id,
           bundleDigest: match.bundle.digest,
@@ -160,31 +187,34 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     return screen;
   }
 
-  async function runMethod(name: string, fallbackKind: InterventionKind) {
-    const method = methods[name];
+  async function runMethod(name: string) {
+    const method = Object.hasOwn(methods, name) ? methods[name] : undefined;
     if (!method) {
-      throw new Error(`Adaptation method ${name} is not registered. Available: ${availableMethods.join(', ') || 'none'}.`);
+      throw new Error(
+        `Adaptation method ${name} is not registered. Available: ${availableMethods.join(', ') || 'none'}.`,
+      );
     }
     triedMethods.add(name);
-    const t0 = Date.now();
-    const descriptors = prepared.program.components.filter((d) => prepared.components.includes(d.key));
-    const baselineCandidate: Candidate = Object.fromEntries(descriptors.map((d) => [d.key, d.baseline]));
-    const student: TeachingStudent = await method.fit({
-      objective: options.objective ?? prepared.suite.teaching?.objective ?? '',
-      cases: prepared.cases.filter((c) => c.split === 'train'),
-      corrections: [],
-      instructions: baselineCandidate,
-      causal: causalReport,
-      signal: options.signal,
-    });
-    const trainingMs = Date.now() - t0;
-    return lesson.registerCandidate({
-      label: `${method.interventionKind ?? fallbackKind}:${name}`,
-      interventionKind: method.interventionKind ?? fallbackKind,
-      student,
-      trainingMs,
-      meta: student.meta,
-    });
+    return lesson.fit(name);
+  }
+
+  const used = new Set<string>();
+  function exercises() {
+    if (!prepared.suite.teaching?.oracle) return [];
+    return (probeReport?.boundaryInputs ?? []).filter(
+      (b) =>
+        !used.has(fingerprint(b.input)) && !prepared.cases.some((c) => fingerprint(c.input) === fingerprint(b.input)),
+    );
+  }
+
+  async function curriculum(indices: readonly number[]) {
+    const pool = exercises();
+    const chosen = [...new Set(indices)].map((i) => pool[i]);
+    if (!chosen.length || chosen.some((b) => !b)) throw Error('Choose exercise indices from the current probe.');
+    const accepted = await lesson.demonstrate(chosen.map((b) => b!.input));
+    for (const b of chosen) used.add(fingerprint(b!.input));
+    causalReport = null;
+    return { accepted };
   }
 
   async function experiment(spec: {
@@ -196,10 +226,10 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       return lesson.practice(spec.steps ?? options.practiceStepsPerMove ?? 2);
     }
     if (spec.kind === 'memory-probe') {
-      return runMethod(spec.method ?? 'memory-probe', 'memory-probe');
+      return runMethod(spec.method ?? 'memory-probe');
     }
     if (spec.kind === 'refactor') {
-      return runMethod(spec.method ?? 'structural-refactor', 'structural');
+      return runMethod(spec.method ?? 'structural-refactor');
     }
     if (spec.kind === 'compress') {
       const target =
@@ -209,22 +239,26 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
           : availableMethods.includes('decision-compile')
             ? 'decision-compile'
             : '');
-      return runMethod(target, 'crisp-promote');
+      return runMethod(target);
     }
     const fitTarget =
       spec.method ??
-      availableMethods.find((m) => !['memory-probe', 'structural-refactor', 'decision-compile', 'crisp-promote'].includes(m)) ??
+      availableMethods.find(
+        (m) => !['memory-probe', 'structural-refactor', 'decision-compile', 'crisp-promote'].includes(m),
+      ) ??
       availableMethods[0] ??
       '';
-    return runMethod(fitTarget, 'fit');
+    return runMethod(fitTarget);
   }
 
   async function confirm() {
     confirmedReport = await lesson.examine();
-    return confirmedReport;
+    return cloneData(confirmedReport);
   }
 
   async function run(maxRounds = 6) {
+    if (confirmedReport) throw Error('Start a new campaign after confirmation.');
+    if (!Number.isSafeInteger(maxRounds) || maxRounds < 0) throw Error('Supply a nonnegative round count.');
     if (!strategistFn) {
       throw new Error('adaptCampaign.nl is not bundled in AUTHORED_IMPROVER; rebuild with bundle-improver.mjs.');
     }
@@ -232,9 +266,11 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       const view = {
         objective: options.objective ?? prepared.suite.teaching?.objective ?? '',
         remainingRounds: maxRounds - round,
+        allowance: { limits: gateway.limits, spent: gateway.snapshot() },
+        exercises: exercises().map((b, index) => ({ index, ...b })),
         availableMethods,
         hasPerturbations: Boolean(options.perturb),
-        matchedBundleIds: matchedBundles.map((m) => m.bundle.id),
+        matchedBundleIds: compatible.map((m) => m.bundle.id),
         causalDone: causalReport !== null,
         probeDone: probeReport !== null,
         transferredBundleIds: transferResults.map((r) => r.bundleId),
@@ -264,7 +300,11 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
             }
           : {}),
         pareto: lesson.pareto(),
-        history: campaignHistory.map((h) => ({ move: h.decision.move, reason: h.decision.reason })),
+        history: campaignHistory.map((h) => ({
+          move: h.decision.move,
+          reason: h.decision.reason,
+          ...(['diagnose', 'probe'].includes(h.decision.move) ? {} : { result: h.outcome }),
+        })),
       };
 
       const rawDecision = (await strategistRuntime.run(() =>
@@ -281,8 +321,14 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
         outcome = await diagnose();
       } else if (move === 'probe') {
         outcome = await probe();
+      } else if (move === 'curriculum') {
+        outcome =
+          decision.exercises?.length && decision.exercises.every((i) => Number.isSafeInteger(i) && exercises()[i])
+            ? await curriculum(decision.exercises)
+            : { skipped: 'Choose available exercise indices.' };
       } else if (move === 'transfer') {
-        outcome = await transfer(decision.bundleId);
+        const screen = await transfer(decision.bundleId);
+        outcome = screen ? { accepted: screen.accepted, reason: screen.reason } : null;
       } else if (move === 'memory-probe') {
         outcome = availableMethods.includes(decision.method ?? 'memory-probe')
           ? await experiment({ kind: 'memory-probe', method: decision.method })
@@ -305,9 +351,10 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
             : availableMethods.includes('decision-compile')
               ? 'decision-compile'
               : undefined);
-        outcome = compMethod && availableMethods.includes(compMethod)
-          ? await experiment({ kind: 'compress', method: compMethod })
-          : { skipped: 'no compression method registered' };
+        outcome =
+          compMethod && availableMethods.includes(compMethod)
+            ? await experiment({ kind: 'compress', method: compMethod })
+            : { skipped: 'no compression method registered' };
       } else if (move === 'confirm') {
         outcome = await confirm();
         campaignHistory.push({ decision, outcome });
@@ -323,7 +370,7 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       transfers: transferResults,
       pareto: lesson.pareto(),
       paretoTable: lesson.paretoTable(),
-      confirmed: confirmedReport,
+      confirmed: cloneData(confirmedReport),
       history: cloneData(campaignHistory),
       strategistDigest: fingerprint({ moves: campaignHistory.map((h) => h.decision.move) }),
     };
@@ -334,27 +381,40 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     name: string;
     contract: SkillBundleContract;
     instructionGuidance?: string;
+    component?: string;
     indexDir?: string;
   }): { bundle: SkillBundle; path?: string } {
-    const entries: readonly ParetoEntry[] = lesson.pareto();
-    const base = entries.find((e) => e.interventionKind === 'baseline');
-    const best = entries.reduce<ParetoEntry | undefined>(
-      (acc, e) => (!acc || e.quality > acc.quality ? e : acc),
-      undefined,
-    );
-    const verifiedLift = best && base ? Number((best.quality - base.quality).toFixed(4)) : 0;
+    if (!published) throw Error('Publish the confirmed adaptation before exporting a skill.');
+    if (!confirmedReport?.passed || !confirmedReport.test || !confirmedReport.baselineTest)
+      throw Error('Confirm a successful candidate before exporting a skill.');
+    const verifiedLift = Number((confirmedReport.test.quality! - confirmedReport.baselineTest.quality!).toFixed(4));
+    const selected = published.components.find((c) => c.key === spec.component);
+    if (
+      spec.component &&
+      (!selected ||
+        selected.value.kind !== 'lambda.instructions' ||
+        fingerprint(selected.value) === selected.baselineHash)
+    )
+      throw Error('Choose a changed function from the published adaptation.');
+    if (!selected && !spec.instructionGuidance?.trim())
+      throw Error('Choose a published component or supply guidance for independent screening.');
     const bundle = packageSkillBundle({
       id: spec.id,
       name: spec.name,
       contract: spec.contract,
-      contrastInputs: probeReport?.boundaryInputs.map((b) => b.input) ?? [],
+      contrastInputs: options.exportTraining ? (probeReport?.boundaryInputs.map((b) => b.input) ?? []) : [],
       payload: {
-        ...(spec.instructionGuidance ? { instructionGuidance: spec.instructionGuidance } : {}),
+        ...(selected
+          ? { instruction: { contractHash: selected.contractHash, value: selected.value } }
+          : spec.instructionGuidance
+            ? { instructionGuidance: spec.instructionGuidance }
+            : {}),
       },
       sourceEvidence: {
         originApp: prepared.program.id,
         verifiedLift,
-        regressions: best?.regressions ?? 0,
+        regressions: 0,
+        notes: 'Source campaign outcome only. Revalidate this guidance in the receiving program.',
       },
     });
     const outDir = spec.indexDir ?? options.skillBundleIndexDir;
@@ -376,13 +436,17 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     probe,
     transfer,
     experiment,
+    exercises,
+    curriculum,
+    review: lesson.review,
+    usage: () => gateway.snapshot(),
     demonstrate: lesson.demonstrate,
     reuse: lesson.reuse,
     registerCandidate: lesson.registerCandidate,
     pareto: lesson.pareto,
     paretoTable: lesson.paretoTable,
     confirm,
-    publish: lesson.publish,
+    publish,
     exportSkillBundle,
     run,
     close,

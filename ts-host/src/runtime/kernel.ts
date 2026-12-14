@@ -1,3 +1,4 @@
+import { cloneData } from '../adaptation/identity.js';
 import { NativeEffectOwner } from '../native/effects.js';
 import { unrecordedServices } from '../native/effects.js';
 import {openCrispTrace} from './crisp-trace.js';
@@ -987,6 +988,13 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
         realized_instruction: options.instructions ?? definition.body } } : {}) } });
   let outcome = 'failed', detail = '';
   let hostValue: unknown, hasValue = false;
+  let boundaryInputs: Record<string, unknown> | undefined;
+  if (task.runtime.options.evaluation?.captureBoundaries && adaptationProvenance?.component) {
+    try {
+      if (pureDecisionValues(inputs)) boundaryInputs = cloneData(Object.fromEntries(
+        definition.params.map((p, i) => [p.name, inputs[i]]).filter(([, value]) => value !== undefined)));
+    } catch { /* Live and non-JSON arguments cannot supply a portable example. */ }
+  }
   let jitInstructions = '';
   let jitLiveArgs: Array<{ name: string; value: unknown }> = [];
   let jitQueryText = '';
@@ -1310,7 +1318,14 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     }
     releaseTrace(callId);
     if (liveCall) task.live!({ type: 'call_end', ...liveCall, outcome, detail });
-    task.record({ callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,
+    let boundary;
+    if (boundaryInputs && hasValue && outcome === 'done') {
+      try {
+        if (pureDecisionValues([hostValue])) boundary = { inputs: boundaryInputs, output: cloneData(hostValue),
+          signature: '(' + definition.params.map(p => p.name + ': ' + p.type).join(', ') + ') => ' + definition.returns };
+      } catch { /* A nonportable output remains available only to its caller. */ }
+    }
+    task.record({ ...(boundary ? { boundary } : {}), callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,
       name: definition.name, outcome, detail, adaptation: adaptationProvenance, events: runtime.trace.events as Record<string, unknown>[] });
     if (!compilerOpts?.jit && resolveJitContextFlags({}).includeCallContext) {
       if (outcome === 'done') jitContextStorePeek(task.runtime)?.clearError(definition.id);

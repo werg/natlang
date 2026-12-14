@@ -13,6 +13,7 @@ import {
   matchSkillBundles,
   packageSkillBundle,
   ParetoLedger,
+  pairedBootstrapCI,
   probeLocalWeaknesses,
   saveSkillBundle,
   screenSkillTransfer,
@@ -54,7 +55,13 @@ async function twoStageFixture(t, extraTrainCases = 0) {
   const cases = [
     { id: 'train-0', split: 'train', group: 'alice', input: 'alice lent bob cart', expected: 'bob-returns' },
     { id: 'train-1', split: 'train', group: 'carol', input: 'carol lent dave lamp', expected: 'dave-returns' },
-    { id: 'train-impossible', split: 'train', group: 'unsolvable-oracle-bug', input: 'unsolvable-oracle-bug', expected: 'impossible' },
+    {
+      id: 'train-impossible',
+      split: 'train',
+      group: 'unsolvable-oracle-bug',
+      input: 'unsolvable-oracle-bug',
+      expected: 'impossible',
+    },
   ];
   for (let i = 0; i < extraTrainCases; i++) {
     cases.push({
@@ -157,6 +164,14 @@ test('bidirectional causal attribution catches AND-gate culprits, separates enve
   assert.equal(report.pairRescues.length, 1);
   assert.equal(report.pairRescues[0].tasksRescued, 2);
   assert.equal(report.recommendedTargets.length, 2);
+  assert.ok(
+    report.boundaryUnitCases.some(
+      (c) =>
+        c.inputs?.text === 'alice lent bob cart' &&
+        c.teacherOutput === 'borrower:bob' &&
+        c.signature.includes('string'),
+    ),
+  );
   assert.ok(report.boundaryUnitCases.length >= 2, 'teacher-down ablation should emit boundary unit cases');
 });
 
@@ -182,9 +197,7 @@ test('probeLocalWeaknesses finds metamorphic role-swap violations and self-disag
     caseIds: ['train-0', 'train-1'],
     replicates: 3,
     perturb: (tc) =>
-      tc.id === 'train-0'
-        ? [{ label: 'role-reversal', input: 'bob lent alice cart', expectSame: false }]
-        : [],
+      tc.id === 'train-0' ? [{ label: 'role-reversal', input: 'bob lent alice cart', expectSame: false }] : [],
   });
 
   assert.equal(probe.frontierCallsSpent, 0);
@@ -233,7 +246,10 @@ test('two-tier screening filters regressing candidates early and records 3-axis 
   });
   assert.equal(badRes.screenRejected, true);
   // 2 calls per case (interpret + decide); screened subset is 5 cases (3 failing + 2 canaries) = 10 calls < 20 full calls
-  assert.ok(studentCalls - callsAfterBase < 20, `expected screened run < 20 calls, got ${studentCalls - callsAfterBase}`);
+  assert.ok(
+    studentCalls - callsAfterBase < 20,
+    `expected screened run < 20 calls, got ${studentCalls - callsAfterBase}`,
+  );
 
   // Register a genuinely improved candidate -> clears screen (rescuing alice) and runs the remaining 5 cases!
   const goodStudent = driver((msg) => {
@@ -463,8 +479,16 @@ test('executable Natlang adaptation strategist adapt() orchestrates diagnose -> 
   const moves = [
     { move: 'diagnose', reason: 'Isolate causal culprits first.' },
     { move: 'probe', reason: 'Check local role-swap invariance at zero teacher cost.' },
-    { move: 'memory-probe', method: 'memory-probe', reason: 'Test whether capability is reachable with verified examples.' },
-    { move: 'compress', method: 'crisp-promote', reason: 'Compress solved behavior into a 0-FP deterministic fast-path.' },
+    {
+      move: 'memory-probe',
+      method: 'memory-probe',
+      reason: 'Test whether capability is reachable with verified examples.',
+    },
+    {
+      move: 'compress',
+      method: 'crisp-promote',
+      reason: 'Compress solved behavior into a 0-FP deterministic fast-path.',
+    },
     { move: 'confirm', reason: 'Freeze candidates and verify on validation and locked test splits.' },
   ];
 
@@ -576,4 +600,117 @@ test('executable Natlang adaptation strategist adapt() orchestrates diagnose -> 
   });
   assert.equal(verifySkillBundle(exported.bundle), true);
   assert.ok(exported.path && existsSync(exported.path));
+});
+
+test('campaign admission, fitting and strategy share the lesson state and allowance', async (t) => {
+  const suite = await twoStageFixture(t);
+  const calls = [];
+  const original = suite.suite.teaching.oracle.expected;
+  suite.suite.teaching.oracle.expected = async (x) => {
+    calls.push(x);
+    return original(x);
+  };
+  const steps = [
+    { move: 'curriculum', exercises: [0], reason: 'isolate a reversal' },
+    { move: 'fit', method: 'local', reason: 'learn' },
+  ];
+  let fitted;
+  const student = driver(() => 'wrong');
+  const campaign = adapt(suite, {
+    student,
+    strategist: driver(() => steps.shift()),
+    strategistIdentity: { id: 'teacher', configuration: {} },
+    probeReplicates: 1,
+    project: (r) => r.outcome.value,
+    perturb: (c) =>
+      c.id === 'train-0'
+        ? ['eve lent frank rope', 'grace lent jess bow', 'bob lent alice cart'].map((input) => ({
+            input,
+            label: 'swap',
+            expectSame: false,
+          }))
+        : [],
+    methods: {
+      local: {
+        identity: 'fit/v1',
+        async fit(data) {
+          fitted = data;
+          return { driver: student, identity: { id: 'new', configuration: {} } };
+        },
+      },
+    },
+  });
+  t.after(() => campaign.close());
+  assert.throws(() => campaign.exportSkillBundle({}), /Publish/);
+  const probe = await campaign.probe();
+  assert.equal(probe.boundaryInputs.length, 1);
+  assert.deepEqual(calls, ['bob lent alice cart']);
+  await campaign.run(2);
+  assert.equal(campaign.usage().roles.reflection.modelCalls, 2);
+  assert.equal(campaign.usage().proposals, 2);
+  assert.equal(campaign.usage().rollouts, 3 + 1 + 1 + 4);
+  assert.equal(fitted.cases.length, 4);
+  assert.equal(fitted.cases.at(-1).expected, 'alice-returns');
+  assert.equal(campaign.exercises().length, 0);
+  assert.deepEqual(
+    campaign.pareto().filter((x) => x.meta?.screenRejected && x.paretoOptimal),
+    [],
+  );
+});
+
+test('published typed instructions transfer through the compiler with the original executor', async (t) => {
+  const suite = await twoStageFixture(t);
+  suite.cases = suite.cases.filter((c) => c.id !== 'train-impossible');
+  const component = suite.program.components.find((d) => d.key.includes('interpret.nl'));
+  const student = driver((msg) => {
+    if (msg.includes('Read borrower from text')) return 'borrower:' + msg.match(/lent (\w+)/)?.[1];
+    return (msg.match(/borrower:(\w+)/)?.[1] ?? 'wrong') + '-returns';
+  });
+  const opts = {
+    student,
+    strategist: driver(() => ({
+      action: 'edit',
+      reason: 'read',
+      key: component.key,
+      segments: ['Read borrower from text.'],
+    })),
+    strategistIdentity: { id: 'teacher', configuration: {} },
+  };
+  const source = adapt(suite, opts);
+  t.after(() => source.close());
+  await source.experiment({ kind: 'practice', steps: 1 });
+  assert.equal((await source.confirm()).passed, true);
+  await source.publish();
+  const { bundle } = source.exportSkillBundle({
+    id: 'roles',
+    name: 'roles',
+    component: component.key,
+    contract: { inputShape: 'text', outputShape: 'role', tags: ['roles'], componentKinds: ['lambda.instructions'] },
+  });
+  assert.equal(bundle.payload.instruction.contractHash, component.contractHash);
+  assert.deepEqual(matchSkillBundles([bundle], { inputShape: 'other', tags: ['roles'] }), []);
+  const dest = adapt(suite, { ...opts, skillBundles: [bundle] });
+  t.after(() => dest.close());
+  const screen = await dest.transfer();
+  assert(screen.accepted);
+  assert(screen.candidate);
+  assert.equal(dest.usage().rollouts, 8);
+  assert.equal((await dest.confirm()).passed, true);
+  bindAdaptation(await dest.publish(), suite.program, suite.suite.executorIdentity);
+});
+
+test('campaign intervals keep case weights and withhold single-family uncertainty', () => {
+  const rows = [0, 1, 2, 3].map((i) => ({ caseId: String(i), quality: 0, outcome: { kind: 'returned' } }));
+  const cases = rows.map(({ caseId }) => ({ id: caseId, group: caseId === '0' ? 'short' : 'long' }));
+  const before = { results: rows };
+  const after = { results: rows.map((r) => ({ ...r, quality: Number(r.caseId === '0') })) };
+  assert.equal(pairedBootstrapCI(before, after, cases).meanDelta, 0.25);
+  assert.equal(
+    pairedBootstrapCI(
+      before,
+      after,
+      cases.map((c) => ({ ...c, group: 'single' })),
+    ),
+    null,
+  );
 });

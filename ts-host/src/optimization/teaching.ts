@@ -37,12 +37,7 @@ import {
   type LocalProbeReport,
   type ProbeLocalWeaknessesOptions,
 } from './causal.js';
-import {
-  ParetoLedger,
-  pairedBootstrapCI,
-  selectScreenCases,
-  type InterventionKind,
-} from './pareto.js';
+import { ParetoLedger, pairedBootstrapCI, selectScreenCases, type InterventionKind } from './pareto.js';
 import type { OptimizationOptions, SearchCandidate } from './types.js';
 
 // Invocation ids are allocated afresh in each worker. Compare the rest of the wire request exactly.
@@ -61,6 +56,7 @@ export type TeachingCorrection = {
 };
 type Correction = TeachingCorrection;
 export type TeachingStudent = {
+  weights?: import('../evaluation/types.js').EvaluationWeights;
   driver: ModelDriver;
   identity: ExecutorIdentity;
   close?: () => Promise<void>;
@@ -151,7 +147,9 @@ export function checkTeaching(prepared: PreparedSuite, objective = prepared.suit
 }
 
 /** One owner, one exam. The teacher never gets validation feedback or a second attempt after the exam. */
-export function teach(base: PreparedSuite, options: TeachingOptions) {
+export function teach(base: PreparedSuite, options: TeachingOptions, gateway = new UsageGateway(base.suite.budget)) {
+  if (fingerprint(gateway.limits) !== fingerprint(base.suite.budget))
+    throw Error('Use the suite budget for a teaching session.');
   const objective = checkTeaching(base, options.objective);
   if (!options.teacherIdentity?.id || (options.judge && !options.judgeIdentity?.id))
     throw Error('Pin teacher and judge identities before teaching.');
@@ -161,7 +159,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
   const { oracle, memory, demonstration } = base.suite.teaching ?? {};
   if (!Number.isSafeInteger(seed)) throw Error('Use an integer teaching seed.');
   const decision = decisionModel === undefined ? null : decisionModelConfig(decisionModel, { requireIdentity: true });
-  const gateway = new UsageGateway(base.suite.budget);
+
   gateway.protect(options.holdoutReservation ?? {});
   const decide = loadVirtualNatlang({ 'teachStep.nl': source }, 'teachStep.nl');
   const runtime = createNatlangRuntime({
@@ -290,10 +288,31 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     const trainList = training();
     const screenEnabled = options.screening?.enabled ?? true;
     const minFull = options.screening?.minFullThreshold ?? 6;
-    const useScreen = screenEnabled && Boolean(current) && trainList.length > minFull;
+    const useScreen =
+      screenEnabled &&
+      Boolean(current) &&
+      current!.train.results.length === trainList.length &&
+      trainList.length > minFull;
     let train: EvaluationBatch;
     let screenRejected = false;
-    if (useScreen) {
+    const extending =
+      current &&
+      current.student === student &&
+      current.value === value &&
+      current.train.results.length < trainList.length;
+    if (extending) {
+      const prior = current!;
+      const extra = await evaluate(target(student), {
+        ...common,
+        driver: student.driver,
+        weights: student.weights,
+        candidate: value,
+        caseIds: trainList.filter((c) => !prior.train.results.some((r) => r.caseId === c.id)).map((c) => c.id),
+        capture: 'generated-only',
+      });
+      train = summarize([...prior.train.results, ...extra.results]);
+      meta = { label: prior.label, interventionKind: prior.interventionKind, trainingMs: prior.trainingMs };
+    } else if (useScreen) {
       const screen = selectScreenCases(trainList, current!.train, {
         canaryCount: options.screening?.canaryCount,
         focusIds: meta.focusIds,
@@ -303,6 +322,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         train = await evaluate(target(student), {
           ...common,
           driver: student.driver,
+          weights: student.weights,
           candidate: value,
           split: 'train',
           capture: 'generated-only',
@@ -311,6 +331,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         const screenBatch = await evaluate(target(student), {
           ...common,
           driver: student.driver,
+          weights: student.weights,
           candidate: value,
           caseIds: screen.caseIds,
           capture: 'generated-only',
@@ -325,7 +346,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
           screen.failingIds.length === 0 ||
           screen.failingIds.some((fid) => {
             const n = screenBatch.results.find((r) => r.caseId === fid);
-            return Boolean(n && verified(n));
+            return Boolean(n && (verified(n) || (n.quality ?? 0) > (baseById.get(fid)?.quality ?? 0)));
           });
         const screenModelCalls = screenBatch.results.reduce((s, r) => s + r.usage.modelCalls, 0);
         const baseScreenModelCalls = screen.caseIds.reduce(
@@ -343,6 +364,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
             ? await evaluate(target(student), {
                 ...common,
                 driver: student.driver,
+                weights: student.weights,
                 candidate: value,
                 caseIds: restIds,
                 capture: 'generated-only',
@@ -355,6 +377,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
       train = await evaluate(target(student), {
         ...common,
         driver: student.driver,
+        weights: student.weights,
         candidate: value,
         split: 'train',
         capture: 'generated-only',
@@ -399,7 +422,8 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
       batch: train,
       cases: prepared.cases,
       examplesCount: trainList.length,
-      frontierCallsSpent: gateway.ledger.roles?.reflection?.modelCalls ?? 0,
+      frontierCallsSpent:
+        (gateway.ledger.roles?.reflection?.modelCalls ?? 0) + (gateway.ledger.roles?.judge?.modelCalls ?? 0),
       trainingMs: meta.trainingMs ?? 0,
       meta: Object.keys(entryMeta).length ? entryMeta : undefined,
     });
@@ -446,6 +470,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     const after = await evaluate(target(trial.student), {
       ...common,
       driver: trial.student.driver,
+      weights: trial.student.weights,
       candidate: trial.value,
       caseIds: [row.caseId],
       trainingTurn,
@@ -512,6 +537,17 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     if (!Object.hasOwn(trial.value, key) || !component) return 'Choose one of the editable keys.';
     const old = component.kind === 'lambda.instructions' ? component.template.segments : [component.text];
     let segments = step.segments;
+    if (step.action === 'boundary') {
+      const examples = step.ids?.map((id) =>
+        lastCausal?.boundaryUnitCases.find((c) => c.component === key && c.callId === id),
+      );
+      if (!examples?.length || examples.some((c) => !c))
+        return 'Choose teacher call IDs from this function’s diagnosis.';
+      segments = [...old];
+      segments[segments.length - 1] +=
+        '\nExamples (named arguments and return value)\n' +
+        examples.map((c) => canonical([c!.inputs, c!.teacherOutput])).join('\n');
+    }
     if (step.action === 'examples') {
       const rows = step.ids?.map((id) => training().find((c) => c.id === id && demonstrations.has(id)));
       if (!rows?.length || rows.some((r) => !r)) return 'Choose labeled training ids.';
@@ -535,8 +571,8 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
       return String(e);
     }
     return attempt(value, trial.student, {
-      label: step.action === 'examples' ? `examples:${key}` : `edit:${key}`,
-      interventionKind: step.action === 'examples' ? 'examples' : 'instruction',
+      label: ['examples', 'boundary'].includes(step.action) ? `examples:${key}` : `edit:${key}`,
+      interventionKind: ['examples', 'boundary'].includes(step.action) ? 'examples' : 'instruction',
     });
   }
   function demonstrate(inputs: readonly unknown[]) {
@@ -561,6 +597,13 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     )
       throw Error('Use an intact exercise bank from an exported lesson.');
     return demonstrate(bank.inputs);
+  }
+  function fit(name: string) {
+    return exclusive('open', async () => {
+      gateway.reserve('proposals', 1, signal);
+      if (!current) await attempt(baseline, original);
+      return apply({ action: 'fit', method: name, reason: 'Campaign experiment' }, current!);
+    });
   }
   function practice(steps = base.suite.budget.maxProposals - gateway.ledger.proposals) {
     return exclusive('open', async () => {
@@ -588,6 +631,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
             ? {
                 causal: {
                   recommendedTargets: lastCausal.recommendedTargets,
+                  boundaryUnitCases: lastCausal.boundaryUnitCases,
                   designOrOracleGaps: lastCausal.designOrOracleGaps,
                   components: lastCausal.components.map((c) => ({
                     component: c.component,
@@ -619,7 +663,13 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
       store.write('frozen.json', { suite: prepared.suiteHash, candidates: trials.map((t) => t.id) });
       const policy = base.suite.selection;
       const measure = (t: Trial, split: 'validation' | 'test') =>
-        evaluate(target(t.student), { ...common, driver: t.student.driver, candidate: t.value, split });
+        evaluate(target(t.student), {
+          ...common,
+          driver: t.student.driver,
+          weights: t.student.weights,
+          candidate: t.value,
+          split,
+        });
       const first = trials[0]!;
       // Compare on the same exercises, including ones discovered after an earlier edit.
       for (const trial of trials) {
@@ -630,6 +680,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         const extra = await evaluate(target(trial.student), {
           ...common,
           driver: trial.student.driver,
+          weights: trial.student.weights,
           candidate: trial.value,
           caseIds: missing,
         });
@@ -701,8 +752,8 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         testPairedCI95: before && test ? pairedBootstrapCI(before, test, prepared.cases) : null,
         pareto: pareto.snapshot(),
         paretoTable: pareto.formatTable(),
-        ...(lastCausal ? { causal: lastCausal } : {}),
-        ...(lastProbe ? { probe: lastProbe } : {}),
+        ...(lastCausal ? { causalDigest: fingerprint(lastCausal) } : {}),
+        ...(lastProbe ? { probeDigest: fingerprint(lastProbe) } : {}),
         ledger: gateway.snapshot(),
         manifest: fingerprint(manifest),
         steps: history.map((h) => h.step.action),
@@ -755,6 +806,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
       if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
       const report = await diagnoseCausal(target(current!.student), {
         student: current!.student.driver,
+        weights: current!.student.weights,
         teacher,
         teacherIdentity: options.teacherIdentity,
         candidate: current!.value,
@@ -769,19 +821,21 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         gateway,
       });
       lastCausal = report;
-      store.write('causal-diagnosis.json', report);
+      if (options.exportTraining) store.write('causal-diagnosis.json', report);
       return report;
     });
   }
-  function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates'>) {
+  function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates' | 'project'>) {
     return exclusive('open', async () => {
       if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
       const report = await probeLocalWeaknesses(target(current!.student), {
         student: current!.student.driver,
+        weights: current!.student.weights,
         candidate: current!.value,
         studentBatch: current!.train,
         caseIds: opts?.caseIds,
         perturb: opts?.perturb,
+        project: opts?.project,
         replicates: opts?.replicates,
         seed,
         runId,
@@ -791,7 +845,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         gateway,
       });
       lastProbe = report;
-      store.write('local-probe.json', report);
+      if (options.exportTraining) store.write('local-probe.json', report);
       return report;
     });
   }
@@ -815,6 +869,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         });
       }
       if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
+      gateway.reserve('proposals', 1, signal);
       const nextStudent = spec.student ?? current!.student;
       if (spec.student) fitted.push(spec.student);
       return attempt(spec.candidate ?? current!.value, nextStudent, {
@@ -833,6 +888,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     diagnose,
     probe,
     registerCandidate,
+    fit,
     demonstrate,
     reuse,
     practice,

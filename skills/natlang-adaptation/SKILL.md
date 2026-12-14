@@ -13,20 +13,21 @@ Keep the core metric in view at every step: **verified unseen local capability i
 
 ### Phase 1 — Establish the envelope and isolate causal culprits
 
-Never tune blindly across a whole program. Run `diagnoseCausal` (or `campaign.diagnose()`) on the training split first:
+Choose training cases with observable outcomes. For inexpensive initial discovery use the local probes below. Use `diagnoseCausal` or `campaign.diagnose()` on the training split for targeted comparisons.
 
-1. **Envelope separation:** Split student failures into `teacherPassingFailedCases` (real local-model capability gaps) versus `designOrOracleGaps` (cases where even the frontier model fails — fix the program design, missing environment facts, or oracle first before adapting).
+1. **Envelope separation:** Split student failures into `teacherPassingFailedCases` (observed local failures rescued by this teacher) versus `designOrOracleGaps` (cases where even the frontier model fails — inspect the program, context, oracle and teacher behavior before adapting).
 2. **Bidirectional function-level attribution:**
-   - **Teacher-down ablation** runs the frontier model everywhere except swaps one authored Natlang component at a time to the local student. This exposes *every* non-student-ready function, even when multiple functions fail jointly ("AND-gates"), and automatically extracts typed per-function boundary unit cases (`boundaryUnitCases`).
+   - **Teacher-down ablation** runs the frontier model everywhere except swaps one authored Natlang component at a time to the local student. Inspect teacher-down breaks alongside student-up rescues. For matching named JSON arguments, `boundaryUnitCases` carries the signature and actual teacher and student returns. A teacher passing the root task provides evidence for the example. Individually check it before training on it.
    - **Student-up rescue** swaps each culprit (and minimal culprit pairs when singles rescue zero tasks) to the frontier model to prove end-to-end rescue leverage.
 
 ### Phase 2 — Discover boundaries at zero frontier cost
 
 Before spending frontier calls on large synthetic datasets, run `probeLocalWeaknesses` (or `campaign.probe()`):
 
-- Supply domain **metamorphic / invariance perturbations** (role reversals such as lender/borrower swaps, argument reorderings, paraphrases, irrelevant distractors). Any flip or failed postcondition is a guaranteed high-leverage bug found for **zero frontier calls**.
+- Supply domain **metamorphic / invariance perturbations** (role reversals such as lender/borrower swaps, argument reorderings, paraphrases, irrelevant distractors). Pass `project` to compare the observable decision when wording may vary. Check apparent violations against the oracle. Use a training scorer without remote judges and a local decision backend for a fully local probe. Check `campaign.usage()` for actual role totals.
 - Run 2–4 cheap local replicates to surface **sampled self-disagreement** on boundary cases.
-- Feed only the discovered `boundaryInputs` into the independent oracle (`demonstrate()`).
+- Inspect `campaign.exercises()` and submit complementary zero-based indices through `campaign.curriculum(indices)`. The suite oracle must label valid variations and reproduce source groups. An empty pool means no eligible new inputs. Use independent families for confirmation.
+- The strategist, routed teacher, transfers and teaching session share a budget. Separate fitter jobs have their own external costs. Register methods with distinct release identities. The native fitter validates a staged release without activating it. Use the existing native tuning data path to prepare its examples.
 
 ### Phase 3 — Check cheap cross-application reuse
 
@@ -37,15 +38,15 @@ If a shared typed skill-bundle index exists (`skillBundleIndexDir`), call `match
 Track every candidate on one 3-axis Pareto ledger (`quality`, `servingCostMultiplier`, `frontierCallsSpent`, `regressions`, paired 95% group-clustered bootstrap CI). Use **two-tier screening** (target failures + deterministic passing canary slice) so bad proposals fail fast without re-running the entire training suite.
 
 1. **Diagnostic probe first (`memory-probe`):** Inject 4–8 verified contrastive lessons via scoped experience memory (`createMemoryProbeMethod`).
-   - **If memory fixes the component:** you have proven the capability is reachable on the local model. Do **not** stop at prompt-bloated examples — absorb them down the ladder (cleaner instructions, soft prompt, or hierarchical LoRA via `createNativeTuneMethod`) so serving cost returns to $\le 1.0\times$.
-   - **If clear contrastive examples still fail:** stop spending weight-fitting compute and escalate to **program refactoring** (`createStructuralRefactorMethod`): split an entangled function into typed stages, move exact counting/joins/bookkeeping into crisp TypeScript, tighten an output type, or add an `ensures:` postcondition.
+   - **If memory fixes the component:** check that the gain transfers to fresh situations. Do **not** stop at prompt-bloated examples — absorb them down the ladder (cleaner instructions, soft prompt, or hierarchical LoRA via `createNativeTuneMethod`) so serving cost returns to $\le 1.0\times$.
+   - **If clear contrastive examples still fail:** consider **program refactoring** (`createStructuralRefactorMethod`): split an entangled function into typed stages, move exact counting/joins/bookkeeping into crisp TypeScript, tighten an output type, or add an `ensures:` postcondition.
 2. **Compress winning behavior down the cost ladder:**
    - Replace multi-turn finite classifications with single-pass calibrated scored decisions (`createDecisionCompileMethod`).
    - Promote predictable high-frequency slices to guarded crisp TypeScript fast-paths under the strict 0-FP dev + confirmation gate (`createCrispPromoteMethod`), with automatic fallback to the neural function on misses or contract violations.
 
 ### Phase 5 — Confirm once and publish (or roll back)
 
-Call `campaign.confirm()` (or `lesson.examine()`) to freeze candidates, verify zero practice regressions and full component coverage, measure on the validation split, and open the locked confirmation test split **once** with paired whole-group 95% bootstrap intervals. Publish only when confirmation passes with zero regressions; optionally call `campaign.exportSkillBundle(...)` to package the verified capability for future applications.
+Call `campaign.confirm()` (or `lesson.examine()`) to freeze candidates, verify zero practice regressions and full component coverage, measure on the validation split, and open the locked confirmation test split **once** with paired whole-group 95% bootstrap intervals. Publish only when confirmation passes with zero regressions; after `campaign.publish()`, pass a changed lambda key as `component` to `campaign.exportSkillBundle(...)` for a compiler-bound transfer. A receiving suite needs one matching selected contract. Narrow component selection if ambiguous. Treat free-text guidance as a fresh hypothesis. The reported gain belongs to the source campaign as a whole. Store bundles privately when instructions include examples.
 
 ## Executable SDK entry points (`@natlang/node/optimize`)
 

@@ -1,13 +1,8 @@
 import { cloneData, canonical, fingerprint } from '../adaptation/identity.js';
 import type { Candidate, ExecutorIdentity } from '../adaptation/types.js';
 import { evaluate } from '../evaluation/runner.js';
-import type {
-  EvaluationBatch,
-  EvaluationCase,
-  EvaluationResult,
-  PreparedSuite,
-} from '../evaluation/types.js';
-import type { UsageGateway } from '../evaluation/usage.js';
+import type { EvaluationBatch, EvaluationCase, EvaluationResult, PreparedSuite } from '../evaluation/types.js';
+import { UsageGateway } from '../evaluation/usage.js';
 import type { InvocationTrace, ModelDriver, NatlangRuntimeOptions } from '../runtime/runtime.js';
 
 export type BoundaryUnitCase = {
@@ -15,6 +10,7 @@ export type BoundaryUnitCase = {
   component: string;
   callId: string;
   inputs: unknown;
+  signature: string;
   teacherOutput: unknown;
   studentOutput: unknown;
   brokeTask: boolean;
@@ -59,6 +55,7 @@ export type CausalDiagnosisReport = {
 };
 
 export type DiagnoseCausalOptions = {
+  weights?: import('../evaluation/types.js').EvaluationWeights;
   student: ModelDriver;
   teacher: ModelDriver;
   teacherIdentity?: ExecutorIdentity;
@@ -67,7 +64,7 @@ export type DiagnoseCausalOptions = {
   studentBatch?: EvaluationBatch;
   /** Optional subset of training case IDs to diagnose (defaults to all training cases). */
   caseIds?: readonly string[];
-  /** Maximum number of culprit pairs to test when AND-gate failures are detected (default 3). */
+  /** Maximum number of culprit pairs to test when AND-gate failures are detected (default all unresolved pairs). */
   maxPairChecks?: number;
   seed?: number;
   runId?: string;
@@ -78,29 +75,7 @@ export type DiagnoseCausalOptions = {
 };
 
 const isVerified = (r: EvaluationResult): boolean =>
-  r.status === 'scored' &&
-  r.outcome.kind === 'returned' &&
-  r.quality === 1 &&
-  Object.values(r.gates).every(Boolean);
-
-function extractTraceBoundary(trace: InvocationTrace): { inputs: unknown; output: unknown } {
-  let inputs: unknown = undefined;
-  let output: unknown = undefined;
-  for (const ev of trace.events) {
-    if (ev.kind === 'invocation' && ev.phase === 'start' && 'arguments' in ev) {
-      inputs = ev.arguments;
-    } else if (ev.kind === 'invocation' && (ev.phase === 'end' || ev.phase === 'finish')) {
-      if ('result' in ev) output = ev.result;
-      else if ('value' in ev) output = ev.value;
-    } else if (ev.kind === 'return_result' && 'value' in ev) {
-      output = ev.value;
-    } else if (ev.kind === 'decision_readout' && ev.phase === 'scored' && Array.isArray(ev.options)) {
-      const chosen = typeof ev.chosen === 'number' ? ev.chosen : 0;
-      output = ev.options[chosen];
-    }
-  }
-  return { inputs: cloneData(inputs ?? null), output: cloneData(output ?? null) };
-}
+  r.status === 'scored' && r.outcome.kind === 'returned' && r.quality === 1 && Object.values(r.gates).every(Boolean);
 
 function componentTraces(result: EvaluationResult, component: string): InvocationTrace[] {
   return result.traces.filter((tr) => tr.adaptation?.component === component);
@@ -129,6 +104,7 @@ export async function diagnoseCausal(
   }
 
   const common = {
+    weights: options.weights,
     seed: options.seed ?? 0,
     runId: options.runId,
     signal: options.signal,
@@ -142,8 +118,7 @@ export async function diagnoseCausal(
 
   // 1. Student baseline on requested training cases
   const studentBatch =
-    options.studentBatch &&
-    requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
+    options.studentBatch && requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
       ? options.studentBatch
       : await evaluate(prepared, {
           ...common,
@@ -224,6 +199,7 @@ export async function diagnoseCausal(
   }
   const coveredComponents = [...coveredSet].sort();
 
+  const solvedByOne = new Set<string>();
   const attributions: ComponentAttribution[] = [];
   const allBoundaryCases: BoundaryUnitCase[] = [];
 
@@ -256,15 +232,20 @@ export async function diagnoseCausal(
       const tRow = teacherByCase.get(ablRow.caseId);
       const tTraces = tRow ? componentTraces(tRow, component) : [];
       const sTraces = componentTraces(ablRow, component);
-      const count = Math.max(tTraces.length, sTraces.length);
-      for (let i = 0; i < count; i++) {
-        const tB = tTraces[i] ? extractTraceBoundary(tTraces[i]!) : { inputs: null, output: null };
-        const sB = sTraces[i] ? extractTraceBoundary(sTraces[i]!) : { inputs: null, output: null };
+      // Match actual calls by named arguments. Different branches can reorder or skip calls.
+      const unmatched = [...sTraces];
+      for (const trace of tTraces) {
+        const tB = trace.boundary;
+        if (!tB) continue;
+        const index = unmatched.findIndex((t) => t.boundary && canonical(t.boundary.inputs) === canonical(tB.inputs));
+        if (index < 0) continue;
+        const sB = unmatched.splice(index, 1)[0]!.boundary!;
         const unitCase: BoundaryUnitCase = {
           caseId: ablRow.caseId,
           component,
-          callId: sTraces[i]?.callId ?? tTraces[i]?.callId ?? `${ablRow.caseId}:${component}:${i}`,
-          inputs: tB.inputs !== null ? tB.inputs : sB.inputs,
+          callId: trace.callId,
+          signature: tB.signature,
+          inputs: tB.inputs,
           teacherOutput: tB.output,
           studentOutput: sB.output,
           brokeTask,
@@ -291,7 +272,10 @@ export async function diagnoseCausal(
 
     let studentUpRescues = 0;
     for (const resRow of rescueBatch.results) {
-      if (isVerified(resRow)) studentUpRescues++;
+      if (isVerified(resRow)) {
+        studentUpRescues++;
+        solvedByOne.add(resRow.caseId);
+      }
     }
 
     // Weight teacher-down breaks and student-up rescues equally so AND-gate culprits stay high-ranked
@@ -319,9 +303,9 @@ export async function diagnoseCausal(
   // 4. Automatic AND-gate pair rescue when >= 2 components break teacher runs but single rescues miss tasks
   const pairRescues: PairRescueAttribution[] = [];
   const culprits = attributions.filter((a) => a.ablationBreaks > 0);
-  const maxSingleRescue = attributions.reduce((m, a) => Math.max(m, a.studentUpRescues), 0);
-  const maxPairChecks = options.maxPairChecks ?? 3;
-  if (culprits.length >= 2 && maxSingleRescue < teacherPassingFailedCases.length && maxPairChecks > 0) {
+  const unresolved = teacherPassingFailedCases.filter((id) => !solvedByOne.has(id));
+  const maxPairChecks = options.maxPairChecks ?? (culprits.length * (culprits.length - 1)) / 2;
+  if (culprits.length >= 2 && unresolved.length && maxPairChecks > 0) {
     let checked = 0;
     for (let i = 0; i < culprits.length && checked < maxPairChecks; i++) {
       for (let j = i + 1; j < culprits.length && checked < maxPairChecks; j++) {
@@ -332,7 +316,7 @@ export async function diagnoseCausal(
           ...common,
           driver: options.student,
           candidate: options.candidate,
-          caseIds: teacherPassingFailedCases,
+          caseIds: unresolved,
           routingHasDecisions,
           componentRouting: (meta) =>
             meta.component && pairSet.has(meta.component)
@@ -340,7 +324,7 @@ export async function diagnoseCausal(
               : { driver: options.student, role: 'executor' },
         });
         const rescuedCaseIds = pairBatch.results.filter(isVerified).map((r) => r.caseId);
-        if (rescuedCaseIds.length > Math.max(culprits[i]!.studentUpRescues, culprits[j]!.studentUpRescues)) {
+        if (rescuedCaseIds.length) {
           pairRescues.push({
             components: pair,
             tasksRescued: rescuedCaseIds.length,
@@ -397,7 +381,7 @@ export type SelfDisagreement = {
 
 export type LocalProbeReport = {
   schema: 'natlang.local-probe/v1';
-  frontierCallsSpent: 0;
+  frontierCallsSpent: number;
   studentRolloutsSpent: number;
   invarianceViolations: readonly InvarianceViolation[];
   selfDisagreements: readonly SelfDisagreement[];
@@ -406,6 +390,7 @@ export type LocalProbeReport = {
 };
 
 export type ProbeLocalWeaknessesOptions = {
+  weights?: import('../evaluation/types.js').EvaluationWeights;
   student: ModelDriver;
   candidate?: Candidate;
   /** Optional training subset to probe (defaults to all training cases). */
@@ -414,6 +399,8 @@ export type ProbeLocalWeaknessesOptions = {
   studentBatch?: EvaluationBatch;
   /** Metamorphic / invariance perturbations generated locally from each training case. */
   perturb?: (testCase: EvaluationCase) => readonly LocalPerturbation[];
+  /** Compare the decision or observable effect rather than incidental wording. */
+  project?: (result: EvaluationResult) => unknown;
   /** Number of local replicates for sampled self-disagreement probing (default 2; set 1 to skip multi-sample). */
   replicates?: number;
   seed?: number;
@@ -439,11 +426,12 @@ export async function probeLocalWeaknesses(
   const trainCases = prepared.cases.filter((c) => c.split === 'train');
   const requestedIds = options.caseIds ? [...options.caseIds] : trainCases.map((c) => c.id);
   const selectedCases = trainCases.filter((c) => requestedIds.includes(c.id));
-  if (!selectedCases.length) {
+  if (!selectedCases.length || selectedCases.length !== requestedIds.length) {
     throw new Error('Local weakness probing requires at least one training case.');
   }
 
   const common = {
+    weights: options.weights,
     seed: options.seed ?? 0,
     runId: options.runId,
     signal: options.signal,
@@ -453,12 +441,17 @@ export async function probeLocalWeaknesses(
     calls: false as const,
   };
 
+  const gateway = (common.gateway ??= new UsageGateway(prepared.suite.budget));
+  const judgeBefore = gateway.ledger.roles?.judge?.modelCalls ?? 0;
+  const project =
+    options.project ??
+    ((r: EvaluationResult) =>
+      r.outcome.kind === 'returned' ? (r.outcome.value ?? null) : { threw: r.outcome.error?.message ?? 'error' });
   let studentRolloutsSpent = 0;
 
   // 1. Baseline replicate 0
   const baseBatch =
-    options.studentBatch &&
-    requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
+    options.studentBatch && requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
       ? options.studentBatch
       : await evaluate(prepared, {
           ...common,
@@ -471,7 +464,8 @@ export async function probeLocalWeaknesses(
   const baseById = new Map(baseBatch.results.map((r) => [r.caseId, r]));
 
   // 2. Sampled self-consistency across additional local replicates
-  const replicates = Math.max(1, options.replicates ?? 2);
+  const replicates = options.replicates ?? 2;
+  if (!Number.isSafeInteger(replicates) || replicates < 1) throw Error('Use a positive integer replicate count.');
   const outputsByCase = new Map<string, EvaluationResult[]>();
   for (const id of requestedIds) {
     const r0 = baseById.get(id);
@@ -497,7 +491,7 @@ export async function probeLocalWeaknesses(
     if (runs.length < 2) continue;
     const counts = new Map<string, { value: unknown; count: number }>();
     for (const run of runs) {
-      const val = run.outcome.kind === 'returned' ? run.outcome.value : { threw: run.outcome.error?.message ?? 'error' };
+      const val = project(run);
       const key = canonical(val ?? null);
       const entry = counts.get(key);
       if (entry) entry.count++;
@@ -518,19 +512,33 @@ export async function probeLocalWeaknesses(
   // 3. Metamorphic / invariance perturbations (local student only!)
   const invarianceViolations: InvarianceViolation[] = [];
   if (options.perturb) {
+    const held = prepared.cases.filter((c) => c.split !== 'train');
+    const protectedInputs = new Set(held.map((c) => fingerprint(c.input)));
+    const protectedGroups = new Set(held.map((c) => c.group));
+    const oracle = prepared.suite.teaching?.oracle;
     const pertCases: EvaluationCase[] = [];
+    const seen = new Set(prepared.cases.map((c) => fingerprint(c.input)));
     const pertMeta = new Map<string, { base: EvaluationCase; spec: LocalPerturbation }>();
     for (const tc of selectedCases) {
       const specs = options.perturb(tc);
       for (let i = 0; i < specs.length; i++) {
         const spec = specs[i]!;
+        const hash = fingerprint(spec.input);
+        if (protectedInputs.has(hash) || seen.has(hash)) continue;
+        seen.add(hash);
+        const group = oracle ? oracle.group(spec.input) : tc.group;
+        if (!group || protectedGroups.has(group)) continue;
         const pid = `probe:${tc.id}:${i}:${fingerprint(spec.input).slice(0, 8)}`;
         pertCases.push({
           id: pid,
           split: 'train',
-          group: tc.group,
+          group,
           input: cloneData(spec.input),
-          expected: tc.expected,
+          ...(oracle
+            ? { expected: await oracle.expected(spec.input) }
+            : tc.expected === undefined
+              ? {}
+              : { expected: tc.expected }),
         });
         pertMeta.set(pid, { base: tc, spec });
       }
@@ -554,8 +562,8 @@ export async function probeLocalWeaknesses(
         const bRow = baseById.get(info.base.id);
         if (!bRow) continue;
         const expectSame = info.spec.expectSame !== false;
-        const bOut = bRow.outcome.kind === 'returned' ? bRow.outcome.value : null;
-        const pOut = pRow.outcome.kind === 'returned' ? pRow.outcome.value : null;
+        const bOut = project(bRow);
+        const pOut = project(pRow);
         const ok = info.spec.invariant
           ? info.spec.invariant(bRow, pRow)
           : expectSame
@@ -583,7 +591,7 @@ export async function probeLocalWeaknesses(
     seenInputs.add(h);
     boundaryInputs.push({
       input: v.perturbedInput,
-      reason: `invariance violation (${v.label}): expected ${v.expectSame ? 'same' : 'different'} answer`,
+      reason: `failed postcondition (${v.label})`,
       baseCaseId: v.baseCaseId,
     });
   }
@@ -600,7 +608,7 @@ export async function probeLocalWeaknesses(
 
   return {
     schema: 'natlang.local-probe/v1',
-    frontierCallsSpent: 0,
+    frontierCallsSpent: (gateway.ledger.roles?.judge?.modelCalls ?? 0) - judgeBefore,
     studentRolloutsSpent,
     invarianceViolations,
     selfDisagreements,

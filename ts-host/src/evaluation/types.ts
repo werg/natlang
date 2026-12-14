@@ -59,7 +59,12 @@ export type ComponentRouteMeta = {
   callId: string | null;
   kind: 'turn' | 'decision';
 };
-export type EvaluateOptions = { split?: Split; caseIds?: readonly string[]; candidate?: Candidate; seed?: number; replicate?: number;
+export type EvaluationWeights = {
+  manifest: import('../adaptation/weights/manifest.js').WeightManifest;
+  available: ReadonlySet<string>; nativeState: boolean;
+  executor: import('../native/neuralese-store.js').NativeModelIdentity;
+};
+export type EvaluateOptions = { weights?: EvaluationWeights; split?: Split; caseIds?: readonly string[]; candidate?: Candidate; seed?: number; replicate?: number;
   driver: ModelDriver; signal?: AbortSignal; timeoutMs?: number; retries?: number; runId?: string;
   /** Training only. Invoked before metering so replayed prefixes consume no provider calls. */
   trainingTurn?: (caseId: string, request: ModelTurnRequest, meta?: ComponentRouteMeta) => { replay: ModelTurn } | { teacher: ModelDriver } | undefined;

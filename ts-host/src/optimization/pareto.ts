@@ -57,10 +57,7 @@ export type ScreenSelection = {
 };
 
 const isVerified = (r: EvaluationResult): boolean =>
-  r.status === 'scored' &&
-  r.outcome.kind === 'returned' &&
-  r.quality === 1 &&
-  Object.values(r.gates).every(Boolean);
+  r.status === 'scored' && r.outcome.kind === 'returned' && r.quality === 1 && Object.values(r.gates).every(Boolean);
 
 /** Deterministic PRNG (Mulberry32) for reproducible canary selection and group-level bootstrap CIs. */
 function mulberry32(seed: number): () => number {
@@ -100,9 +97,7 @@ export function selectScreenCases(
   const canaryCount = Math.max(1, options.canaryCount ?? Math.min(4, Math.ceil(passing.length * 0.25)));
 
   // Pick passing canaries deterministically, preferring distinct source groups first.
-  const orderedPassing = [...passing].sort((a, b) =>
-    fingerprint(a.id).localeCompare(fingerprint(b.id)),
-  );
+  const orderedPassing = [...passing].sort((a, b) => fingerprint(a.id).localeCompare(fingerprint(b.id)));
   const canaryIds: string[] = [];
   const seenGroups = new Set<string>();
   for (const tc of orderedPassing) {
@@ -148,27 +143,24 @@ export function pairedBootstrapCI(
     list.push(ch.delta!);
     byGroup.set(g, list);
   }
-  const groupMeans = [...byGroup.values()].map(
-    (vals) => vals.reduce((acc, v) => acc + v, 0) / vals.length,
-  );
-  const n = groupMeans.length;
-  const meanDelta = groupMeans.reduce((acc, v) => acc + v, 0) / n;
+  // The evaluator reports the mean over cases. Resample whole source groups
+  // while retaining every case's weight, including for unequal group sizes.
+  const groups = [...byGroup.values()].map((vals) => ({ sum: vals.reduce((s, v) => s + v, 0), size: vals.length }));
+  const n = groups.length;
+  if (n < 2) return null;
+  const meanDelta = groups.reduce((s, g) => s + g.sum, 0) / changes.length;
   const samples = Math.max(100, options.samples ?? 1000);
-  if (n === 1) {
-    return {
-      meanDelta: Number(meanDelta.toFixed(4)),
-      lower95: Number(meanDelta.toFixed(4)),
-      upper95: Number(meanDelta.toFixed(4)),
-      groups: 1,
-      samples,
-    };
-  }
   const rand = mulberry32(options.seed ?? 1337);
   const means = new Float64Array(samples);
   for (let s = 0; s < samples; s++) {
-    let sum = 0;
-    for (let i = 0; i < n; i++) sum += groupMeans[Math.floor(rand() * n)]!;
-    means[s] = sum / n;
+    let sum = 0,
+      count = 0;
+    for (let i = 0; i < n; i++) {
+      const group = groups[Math.floor(rand() * n)]!;
+      sum += group.sum;
+      count += group.size;
+    }
+    means[s] = sum / count;
   }
   means.sort();
   const lo = means[Math.floor(0.025 * (samples - 1))]!;
@@ -193,7 +185,8 @@ function batchStats(batch: EvaluationBatch): {
   const quality = batch.quality ?? 0;
   const meanModelCalls = rows.reduce((s, r) => s + r.usage.modelCalls, 0) / n;
   const meanLatencyMs = rows.reduce((s, r) => s + r.latencyMs, 0) / n;
-  const allTokensKnown = rows.length > 0 && rows.every((r) => r.usage.inputTokens !== null && r.usage.outputTokens !== null);
+  const allTokensKnown =
+    rows.length > 0 && rows.every((r) => r.usage.inputTokens !== null && r.usage.outputTokens !== null);
   const meanTokens = allTokensKnown
     ? rows.reduce((s, r) => s + (r.usage.inputTokens ?? 0) + (r.usage.outputTokens ?? 0), 0) / n
     : null;
@@ -227,7 +220,7 @@ export class ParetoLedger {
   }): ParetoEntry {
     const stats = batchStats(input.batch);
     if (!this.baselineBatch || input.interventionKind === 'baseline') {
-      if (!this.baselineBatch) {
+      if (!this.baselineBatch || input.batch.results.length > this.baselineBatch.results.length) {
         this.baselineBatch = input.batch;
         this.baselineCalls = Math.max(1e-6, stats.meanModelCalls);
         this.baselineLatency = Math.max(1e-6, stats.meanLatencyMs);
@@ -257,7 +250,13 @@ export class ParetoLedger {
       meanTokens: stats.meanTokens,
       frontierCallsSpent: input.frontierCallsSpent ?? 0,
       trainingMs: input.trainingMs ?? 0,
-      pairedDelta: ci ? ci.meanDelta : isBase ? 0 : null,
+      pairedDelta: ci
+        ? ci.meanDelta
+        : isBase
+          ? 0
+          : changes.length && changes.every((c) => c.delta !== null)
+            ? Number((changes.reduce((sum, c) => sum + c.delta!, 0) / changes.length).toFixed(4))
+            : null,
       pairedCI95: ci,
       regressions,
       improvements,
@@ -274,18 +273,24 @@ export class ParetoLedger {
 
   private recomputeFrontier(): void {
     for (const a of this.entries) {
+      if (a.meta?.screenRejected || a.regressions || !a.gatesPassed) {
+        a.paretoOptimal = false;
+        continue;
+      }
       let dominated = false;
       for (const b of this.entries) {
-        if (a === b) continue;
-        // b dominates a if b has >= quality AND <= servingCostMultiplier AND <= regressions, strictly better on >= 1 axis
+        if (a === b || b.meta?.screenRejected || b.regressions || !b.gatesPassed || a.examplesCount !== b.examplesCount)
+          continue;
+        // b dominates a if b has >= quality AND <= servingCostMultiplier AND <= frontier calls and fitting time, strictly better on >= 1 axis
         const geQuality = b.quality >= a.quality;
         const leCost = b.servingCostMultiplier <= a.servingCostMultiplier;
-        const leReg = b.regressions <= a.regressions;
+        const leSpend = b.frontierCallsSpent <= a.frontierCallsSpent && b.trainingMs <= a.trainingMs;
         const strict =
           b.quality > a.quality ||
           b.servingCostMultiplier < a.servingCostMultiplier ||
-          b.regressions < a.regressions;
-        if (geQuality && leCost && leReg && strict) {
+          b.frontierCallsSpent < a.frontierCallsSpent ||
+          b.trainingMs < a.trainingMs;
+        if (geQuality && leCost && leSpend && strict) {
           dominated = true;
           break;
         }

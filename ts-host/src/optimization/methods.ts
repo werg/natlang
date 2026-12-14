@@ -81,7 +81,7 @@ export function createMemoryProbeMethod(options: MemoryProbeMethodOptions): Teac
             recordId: `boundary:${bc.caseId}:${bc.component}`,
             scope: `fn:${bc.component}`,
             kind: 'repair',
-            text: `Component ${bc.component} on ${JSON.stringify(bc.inputs)}: prefer ${JSON.stringify(bc.teacherOutput)} (not ${JSON.stringify(bc.studentOutput)})`,
+            text: `Component ${bc.component} on ${JSON.stringify(bc.inputs)}: prefer ${JSON.stringify(bc.teacherOutput)}`,
             taskIds: [bc.caseId],
             similarity: 1.0,
             weight: bc.brokeTask ? 1.0 : 0.7,
@@ -139,8 +139,8 @@ export function createNativeTuneMethod(options: NativeTuneMethodOptions): Teachi
     identity: options.identity ?? `natlang.method.native-tune.${kind}/v1`,
     interventionKind: kind,
     async fit(): Promise<TeachingStudent> {
-      const report = await (options.runTune ?? tuneProgram)(options.tuneOptions);
-      if (!report.release) {
+      const report = await (options.runTune ?? tuneProgram)({ ...options.tuneOptions, activate: false });
+      if (!report.release || report.activated || report.reason || !report.validation) {
         throw new Error(`Native tune did not produce a release (${report.reason ?? 'unknown reason'}).`);
       }
       const manifest = readRelease(options.tuneOptions.root, report.release);
@@ -151,6 +151,7 @@ export function createNativeTuneMethod(options: NativeTuneMethodOptions): Teachi
       });
       return {
         driver: served.driver,
+        weights: { manifest, available: served.loaded, nativeState: !!served.nativeState, executor: options.tuneOptions.student.base },
         identity: {
           id: `${options.tuneOptions.student.name}+tune:${report.release.slice(0, 16)}`,
           configuration: {

@@ -1,11 +1,11 @@
 ---
 args:
-  campaign: '{ objective: string; remainingRounds: number; availableMethods: string[]; hasPerturbations: boolean; matchedBundleIds: string[]; causalDone: boolean; probeDone: boolean; transferredBundleIds: string[]; triedMethods: string[]; causal?: unknown; probe?: unknown; pareto: unknown[]; history: unknown[] }'
-returns: '{ move: "diagnose" | "probe" | "transfer" | "memory-probe" | "practice" | "refactor" | "fit" | "compress" | "confirm" | "stop"; reason: string; method?: string; bundleId?: string; steps?: number }'
+  campaign: '{ objective: string; remainingRounds: number; allowance: unknown; exercises: unknown[]; availableMethods: string[]; hasPerturbations: boolean; matchedBundleIds: string[]; causalDone: boolean; probeDone: boolean; transferredBundleIds: string[]; triedMethods: string[]; causal?: unknown; probe?: unknown; pareto: unknown[]; history: unknown[] }'
+returns: '{ move: "diagnose" | "probe" | "curriculum" | "transfer" | "memory-probe" | "practice" | "refactor" | "fit" | "compress" | "confirm" | "stop"; reason: string; method?: string; bundleId?: string; steps?: number; exercises?: number[] }'
 readout: json
 ---
 Choose the next highest-leverage move for a sample-efficient local-model adaptation campaign.
-1. If causalDone is false, choose diagnose to separate design/oracle gaps from local-model weaknesses and rank components by bidirectional causal leverage.
+1. Reserve capacity for paired validation and confirmation using allowance. When exercises are available choose curriculum with indices of complementary probes that expose distinct mistakes. Prefer one decisive change per example. If causalDone is false, choose diagnose to separate design/oracle gaps from local-model weaknesses and rank components by bidirectional causal leverage.
 2. If probeDone is false and hasPerturbations is true, choose probe to discover local invariance violations and self-disagreements at zero frontier cost.
 3. If matchedBundleIds contains a bundle not yet in transferredBundleIds, choose transfer with that bundleId to test cheap cross-application reuse before fitting from scratch.
 4. Before spending compute on weight fitting, if "memory-probe" is in availableMethods and not in triedMethods, choose memory-probe as a fast diagnostic probe.

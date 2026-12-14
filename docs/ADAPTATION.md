@@ -146,3 +146,43 @@ The optional suite field `teaching` accepts a default objective and these hooks.
 The SDK accepts host-authorized `methods` keyed by name. Each has a pinned identity and `fit` receives the objective, training cases, verified corrections, current instructions and cancellation signal. Return a driver and a fresh executor identity including a durable release digest, optionally with an asynchronous close method. The host owns fitting costs and storage. The selected artifact binds to that exact executor. No fitting service runs by default.
 
 Practice sends training inputs, labels, feedback and generated replies to the configured teacher. Keep protected or private material out of these projections. Review is in memory. Use `--export-training` or `exportTraining: true` only with permission to retain practice data. The exam then writes a private review file and an input-only exercise bank. A later lesson can call `await lesson.reuse(path)` on the bank with its own oracle. The digest checks integrity. Establish trust in the source separately. The review file has no automatic admission to model training.
+
+## Running a campaign
+
+`adapt(prepared, { student, strategist, strategistIdentity, ... })` from
+`@natlang/node/optimize` runs the authored campaign strategist. Model
+drivers, the scoring fixture and any fitting methods come from the host.
+See the [Greyvale dialogue campaign](../applications/greyvale/adapt-voice.mjs)
+for a working example.
+
+1. Supply a training oracle that recognizes source groups and a perturbation
+   function that varies one relevant fact. Project generated replies onto a
+   meaningful observable effect with `project(result)`. Use a local training
+   scorer to keep this step free of remote calls. `campaign.probe()` measures
+   these variations. `campaign.usage()` includes the initial student pass.
+2. Let `campaign.run()` choose exercises or call `campaign.curriculum(indices)`
+   with indices from the current `campaign.exercises()`. The session rechecks
+   source eligibility, asks the independent oracle for labels and only runs
+   the added cases for an unchanged candidate.
+3. `campaign.diagnose()` compares student failures with the teacher. Treat
+   failures shared by both as prompts for investigation. A typed boundary
+   example needs matching serializable arguments and successful returns from
+   both runs. The teacher can select specific calls for function-local examples.
+   Local traces, corrections and exercise banks require explicit training
+   export. Embedded examples become part of the published instruction text.
+4. Strategy calls, interventions, transfer screens, practice and the exam
+   share the suite allowance. External retrieval and training jobs need
+   separate accounting. A native fit uses its configured tuning dataset,
+   stages the release and evaluates with strict per-call bindings. Publishing
+   a teaching artifact leaves the active native release untouched.
+5. Call `confirm()` only if the strategist has yet to confirm. A single
+   independent group supplies a paired difference but no uncertainty interval.
+   The live table shows practice results. Use the paired validation and final
+   comparisons for release decisions.
+6. After `publish()`, pass a changed lambda key as the `component` field
+   of `exportSkillBundle`. Only one selected destination may match the
+   compiler contract. The transfer screen recompiles the template and the
+   destination can deploy the resulting artifact on its original executor.
+   Free-text guidance uses a driver wrapper and needs that same wrapper at
+   deployment. The source campaign score measures the complete selected
+   program. Confirm each transfer again at its destination.

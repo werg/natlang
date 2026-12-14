@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cloneData, fingerprint } from '../adaptation/identity.js';
-import type { Candidate, ExecutorIdentity } from '../adaptation/types.js';
-import { evaluate } from '../evaluation/runner.js';
+import type { Candidate, ExecutorIdentity, ComponentValue } from '../adaptation/types.js';
+import { exportAdaptationPatch } from './export-patch.js';
+import { candidateArtifact, evaluate } from '../evaluation/runner.js';
 import { pairedChanges } from '../evaluation/report.js';
 import type { EvaluationBatch, PreparedSuite } from '../evaluation/types.js';
 import type { UsageGateway } from '../evaluation/usage.js';
@@ -26,6 +27,8 @@ export type SkillBundleContract = {
 };
 
 export type SkillBundlePayload = {
+  /** Exact compiler contract and selected instruction template of an authored function. */
+  instruction?: { contractHash: string; value: ComponentValue };
   /** Optional transferable natural-language instruction guidance / rule addendum. */
   instructionGuidance?: string;
   /** Optional verified contrastive demonstrations (Stage-A format). */
@@ -75,6 +78,7 @@ export type SkillTransferScreenResult = {
   regressions: number;
   improvements: number;
   pairedCI95: PairedBootstrapCI | null;
+  candidate?: Candidate;
   /** Wrapped student driver with transferred bundle applied when `accepted === true`. */
   student?: { driver: ModelDriver; identity: ExecutorIdentity };
 };
@@ -164,6 +168,7 @@ export function matchSkillBundles(
     const matchedTags = bundle.contract.tags.filter((t) => qTags.has(t));
     const inMatch = Boolean(qIn && bundle.contract.inputShape.toLowerCase() === qIn);
     const outMatch = Boolean(qOut && bundle.contract.outputShape.toLowerCase() === qOut);
+    if ((qIn && !inMatch) || (qOut && !outMatch)) continue;
     const contractMatched = inMatch || outMatch;
     if (!matchedTags.length && !contractMatched) continue;
     const tagScore = qTags.size ? matchedTags.length / qTags.size : 0;
@@ -199,6 +204,27 @@ export async function screenSkillTransfer(
 ): Promise<SkillTransferScreenResult> {
   if (!verifySkillBundle(bundle)) {
     throw new Error(`Skill bundle ${bundle.id} failed integrity verification.`);
+  }
+  const instruction = bundle.payload.instruction;
+  let transferredCandidate: Candidate | undefined;
+  if (instruction) {
+    const selected = prepared.program.components.filter((d) => prepared.components.includes(d.key));
+    const matches = selected.filter(
+      (d) => d.kind === 'lambda.instructions' && d.contractHash === instruction.contractHash,
+    );
+    if (matches.length !== 1) throw Error('Select exactly one function matching the transferred instruction contract.');
+    transferredCandidate = {
+      ...(options.candidate ?? Object.fromEntries(selected.map((d) => [d.key, d.baseline]))),
+      [matches[0]!.key]: instruction.value,
+    };
+    exportAdaptationPatch(
+      candidateArtifact(prepared, transferredCandidate),
+      prepared.program,
+      prepared.suite.executorIdentity,
+      prepared.programRoot,
+    );
+  } else if (!bundle.payload.instructionGuidance?.trim() && !bundle.payload.demonstrations?.length) {
+    throw Error('Supply a compiled instruction, guidance or demonstrations to screen a transfer.');
   }
   const trainCases = prepared.cases.filter((c) => c.split === 'train');
   const limit = Math.max(1, options.maxCases ?? 8);
@@ -257,27 +283,31 @@ export async function screenSkillTransfer(
     suite: { ...prepared.suite, executorIdentity: transferredIdentity },
     suiteHash: fingerprint({ suite: prepared.suiteHash, executor: transferredIdentity }),
   };
-  const transferredBatch = await evaluate(transferredSuite, {
+  const transferredBatch = await evaluate(transferredCandidate ? prepared : transferredSuite, {
     ...common,
-    driver: transferredDriver,
-    candidate: options.candidate,
+    driver: transferredCandidate ? options.student : transferredDriver,
+    candidate: transferredCandidate ?? options.candidate,
     caseIds: sliceIds,
   });
 
-  const baseQ = baselineBatch.results.reduce((s, r) => s + (r.quality ?? 0), 0) / Math.max(1, baselineBatch.results.length);
-  const nextQ = transferredBatch.results.reduce((s, r) => s + (r.quality ?? 0), 0) / Math.max(1, transferredBatch.results.length);
+  const baseQ =
+    baselineBatch.results.reduce((s, r) => s + (r.quality ?? 0), 0) / Math.max(1, baselineBatch.results.length);
+  const nextQ =
+    transferredBatch.results.reduce((s, r) => s + (r.quality ?? 0), 0) / Math.max(1, transferredBatch.results.length);
   const changes = pairedChanges(baselineBatch, transferredBatch);
   const regressions = changes.filter((c) => c.delta !== null && c.delta < 0).length;
   const improvements = changes.filter((c) => c.delta !== null && c.delta > 0).length;
   const pairedDelta = Number((nextQ - baseQ).toFixed(4));
   const pairedCI95 = pairedBootstrapCI(baselineBatch, transferredBatch, prepared.cases);
 
-  const accepted = regressions === 0 && pairedDelta > 0;
+  const accepted = transferredBatch.gatesPassed && regressions === 0 && pairedDelta > 0;
   const reason = accepted
     ? `positive transfer (+${(pairedDelta * 100).toFixed(1)}%, ${improvements} improved, 0 regressions)`
-    : regressions > 0
-      ? `rejected: ${regressions} paired regression(s) on local transfer slice`
-      : `rejected: no quality lift (${(pairedDelta * 100).toFixed(1)}%)`;
+    : !transferredBatch.gatesPassed
+      ? 'rejected: transfer failed required gates'
+      : regressions > 0
+        ? `rejected: ${regressions} paired regression(s) on local transfer slice`
+        : `rejected: no quality lift (${(pairedDelta * 100).toFixed(1)}%)`;
 
   return {
     bundleId: bundle.id,
@@ -291,6 +321,10 @@ export async function screenSkillTransfer(
     regressions,
     improvements,
     pairedCI95,
-    ...(accepted ? { student: { driver: transferredDriver, identity: transferredIdentity } } : {}),
+    ...(accepted && transferredCandidate
+      ? { candidate: transferredCandidate }
+      : accepted
+        ? { student: { driver: transferredDriver, identity: transferredIdentity } }
+        : {}),
   };
 }

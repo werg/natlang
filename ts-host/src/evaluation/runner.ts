@@ -48,13 +48,14 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
   for (const testCase of cases.sort((a, b) => a.id.localeCompare(b.id))) {
     const seed = parseInt(fingerprint({ seed: options.seed ?? 0, case: testCase.id, replicate: options.replicate ?? 0 }).slice(0, 8), 16) >>> 0;
     const id = fingerprint({ decisionInputs: DECISION_INPUT_RENDERING, suite: prepared.suiteHash, case: testCase.id, candidate: candidate ?? null, seed, replicate: options.replicate ?? 0, policy: prepared.suite.policy ?? null,
+      ...(options.weights ? { release: options.weights.manifest.digest } : {}),
       ...(options.executorIdentity ? { executorIdentity: options.executorIdentity } : {}),
       ...(decisionSettings ? { decisionModel: decisionSettings } : {}) });
     let attempt = 0;
     while (true) {
       gateway.reserve('rollouts', 1, options.signal);
       try { results.push(await runWorker({ moduleURL: prepared.moduleURL, compiledEntry: prepared.compiledEntry, program: prepared.program, programRoot: prepared.programRoot,
-        testCase, artifact, ...(options.calls === false ? { calls: false as const } : {}), ...(options.fixtureEntry ? { fixtureEntry: options.fixtureEntry } : {}), seed, replicate: options.replicate ?? 0, id,
+        testCase, artifact, captureBoundaries: !!options.componentRouting && testCase.split === 'train', weights: options.weights, ...(options.calls === false ? { calls: false as const } : {}), ...(options.fixtureEntry ? { fixtureEntry: options.fixtureEntry } : {}), seed, replicate: options.replicate ?? 0, id,
         ...(options.capture ? { capture: options.capture } : {}), executorIdentity: options.executorIdentity ?? prepared.suite.executorIdentity },
       options.driver, gateway, options.signal, options.timeoutMs, options.judge, decision, options.trainingTurn, options.componentRouting, options.routingHasDecisions)); break; }
       catch (error) {

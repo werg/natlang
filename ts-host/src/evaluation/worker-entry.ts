@@ -1,3 +1,4 @@
+import { WeightBinding } from '../adaptation/weights/binding.js';
 import { parentPort, workerData } from 'node:worker_threads';
 import { enterEpisodeCallStore } from '../runtime/episode-call-store.js';
 import { dirname, resolve } from 'node:path';
@@ -49,7 +50,8 @@ async function run(): Promise<void> {
     const slot = modelTurns.length;
     if (capture) modelTurns.length++; // Preserve request order when concurrent replies finish out of order.
     const reply = await new Promise<unknown>((resolve, reject) => {
-      const id = ++sequence; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, role, call, component, callId: invocation });
+      const id = ++sequence; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, role, call, component, callId: invocation,
+        ...(input.weights && role === 'executor' ? { weights: frame?.weights } : {}) });
     });
     if (capture) modelTurns[slot] = { invocation_id: invocation, parent_call_id: null, turn,
       request: request!, reply: structuredClone(reply) as ModelTurn };
@@ -62,9 +64,10 @@ async function run(): Promise<void> {
     return { ...settings, driver: Object.assign(remoteDriver(call => requestModel('decision', call), scoresReplies, continuesReplies),
       images ? { images: true as const } : {}) };
   })();
-  const runtime = createNatlangRuntime({ program: input.program, adaptation: input.artifact ? bindAdaptation(input.artifact, input.program, executorIdentity) : null,
+  const runtime = createNatlangRuntime({ program: input.program,
+    weights: input.weights ? [new WeightBinding(input.weights.manifest, { ...input.weights, program: input.program, strict: true })] : undefined, adaptation: input.artifact ? bindAdaptation(input.artifact, input.program, executorIdentity) : null,
     ...(input.calls === false ? { calls: false } : {}), limits: suite.policy?.limits, systemPrompt: suite.systemPrompt,
-    evaluation: { id: input.id, caseId: input.testCase.id, replicate: input.replicate },
+    evaluation: { id: input.id, caseId: input.testCase.id, replicate: input.replicate, captureBoundaries: input.captureBoundaries },
     executorIdentity, ...(decisionModel ? { decisionModel } : {}), serviceDeclarations: suite.services?.declarations,
     serviceScopes: suite.services?.scopes as Record<string, string[]> | undefined,
     signal: abort.signal, isolateModules: true, codeEdits: suite.policy?.codeEdits ?? 'deny', trace: trace => traces.push(trace),
