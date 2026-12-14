@@ -67,13 +67,13 @@ def main():
         store = R2Store(work/"native-store")
         with contextlib.ExitStack() as cleanup:
             cleanup.callback(store.close)
-            cleanup.callback(kb.close)
             engine = load_native_engine(str(root/manifest["checkpoint"]), base=str(root/manifest["base"]),
                                         device="cpu", training_state=False, store=store)
             service = CompiledSiteService.from_t2_state(state_path=state, engine=engine, store=store,
                 policy_sha=sha, release_root=work/"compiled", scoped_kb=kb,
                 native_query_projector=projector, device="cpu", allow_kb_writes=True,
                 writer_snapshot=root/writer if writer else None)
+            cleanup.callback(lambda: service.compiler.scoped_kb.close())
             cleanup.callback(service.close)
             count = written = 0
             with args.records.open() as stream:
@@ -81,6 +81,8 @@ def main():
                     if not line.strip():
                         continue
                     body = json.loads(line)
+                    if not body.get("record_id") or (body.get("rule_id") and body.get("revision") is None):
+                        raise ValueError("reviewed support needs a stable record_id and explicit rule revision")
                     result = record_verified_support_from_body(service, body)
                     count += 1
                     written += int(bool(result.get("kbWritten")))
