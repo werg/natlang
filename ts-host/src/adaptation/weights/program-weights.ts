@@ -39,6 +39,8 @@ export type LoadProgramWeightsOptions = {
   readonly excludeArtifacts?: ReadonlySet<string>;
   /** Strict WeightBinding resolution. */
   readonly strict?: boolean;
+  /** The release publisher already admitted every object to the remote store. */
+  readonly publishedOnly?: boolean;
 };
 
 type TuneBuildResult = {
@@ -78,7 +80,14 @@ async function hydrateSoftStates(
   softStates: readonly SoftState[],
   softStateFiles: Readonly<Record<string, string>> | undefined,
   store: NeuraleseStore | undefined,
+  publishedOnly = false,
 ): Promise<void> {
+  if (publishedOnly) {
+    if (!store) throw new Error('published program weights require a native store');
+    for (const state of softStates) if (!(await store.hasNativeState(state.state)))
+      throw new Error(`program-weights-unpublished: ${state.state}`);
+    return;
+  }
   if (!softStates.length || !store?.putNativeStateWire) return;
   const { existsSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
@@ -129,6 +138,13 @@ export async function loadProgramWeights(
   const rawText = readFileSync(jsonPath, 'utf8');
   const parsed = JSON.parse(rawText) as Record<string, unknown>;
 
+  const checkPublished = async (manifest: WeightManifest) => {
+    if (!options.publishedOnly) return;
+    if (!options.store) throw new Error('published program weights require a native store');
+    const ids = new Set([...manifest.artifacts.map(item => item.artifact), ...manifest.families.map(item => item.artifact)]);
+    for (const id of ids) if (!(await options.store.hasNativeTensorArtifact(id)))
+      throw new Error(`program-weights-unpublished: ${id}`);
+  };
   if (parsed.schema === WEIGHTS_SCHEMA) {
     let manifest: WeightManifest = parseManifest(rawText);
     if (options.excludeArtifacts?.size) {
@@ -140,7 +156,8 @@ export async function loadProgramWeights(
         artifacts: kept.map(item => ({ ...item, requires: item.requires.filter(dep => keptIds.has(dep)) })),
       });
     }
-    await hydrateSoftStates(baseDir, manifest.softStates, undefined, options.store);
+    await hydrateSoftStates(baseDir, manifest.softStates, undefined, options.store, options.publishedOnly);
+    await checkPublished(manifest);
     return new WeightBinding(manifest, {
       ...(options.executor ? { executor: options.executor } : {}),
       nativeState: options.nativeState ?? manifest.softStates.length > 0,
@@ -249,7 +266,8 @@ export async function loadProgramWeights(
     receipts: {},
   });
 
-  await hydrateSoftStates(baseDir, manifest.softStates, result.softStateFiles, options.store);
+  await hydrateSoftStates(baseDir, manifest.softStates, result.softStateFiles, options.store, options.publishedOnly);
+  await checkPublished(manifest);
   return new WeightBinding(manifest, {
     ...(options.executor ? { executor: options.executor } : {}),
     nativeState: options.nativeState ?? true,
