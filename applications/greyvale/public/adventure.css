@@ -520,3 +520,104 @@ pre {
 .folio pre {
   overflow-wrap: anywhere;
 }
+#campaign {
+  display: block;
+  color: #ffdc94;
+  font: 12px Inter;
+  margin-top: 10px;
+  padding: 7px 10px;
+  background: #102633e8;
+}
+dialog:has(.chart) {
+  width: min(875px, 96vw);
+  max-height: 92dvh;
+}
+.chart .leaves {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  gap: 22px;
+}
+.chart svg {
+  display: block;
+  width: 100%;
+  margin-bottom: 13px;
+  border: 1px solid #c1af83;
+  border-radius: 9px;
+}
+.chart svg g[role] {
+  cursor: pointer;
+  font: 15px Lora;
+}
+.chart svg g[role]:hover text {
+  fill: #fff;
+}
+.chart small,
+.chart a {
+  color: var(--teal);
+  font: 12px Inter;
+}
+.chart h2,
+.chart h3,
+.chart h4 {
+  font-family: Cinzel;
+  color: var(--accent);
+  margin: 7px 0;
+}
+.chart p {
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 8px 0 16px;
+}
+.chart .tally {
+  display: flex;
+  justify-content: space-between;
+  font: 17px Cinzel;
+  background: linear-gradient(90deg, #22525b, #132431, #673734);
+  border-radius: 5px;
+  padding: 10px;
+  color: #ffe1a3;
+}
+.dispatch textarea,
+.dispatch select {
+  display: block;
+  width: 100%;
+  color: #fff3db;
+  font: 14px Lora;
+  line-height: 1.5;
+  resize: vertical;
+  padding: 9px;
+  margin: 6px 0;
+  border-radius: 6px;
+  background: #091d25;
+  border: 1px solid #8da49e77;
+}
+.dispatch button {
+  margin: 4px 5px 7px 0;
+  font: 14px Inter;
+}
+.dispatch button[data-op^='commission'] {
+  background: #e5c286;
+  color: #10242e;
+}
+@media (max-width: 720px) {
+  #campaign {
+    margin-top: 5px;
+    padding: 4px 6px;
+    font-size: 10px;
+  }
+  #reports {
+    top: 153px;
+  }
+  dialog:has(.chart) {
+    padding: 14px;
+  }
+  .chart .leaves {
+    display: block;
+  }
+  .chart svg g[role] {
+    font-size: 18px;
+  }
+  .chart .tally {
+    font-size: 13px;
+  }
+}

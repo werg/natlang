@@ -1,10 +1,11 @@
+import { readerFor } from './memory.mjs'
 import { move, travel, start, walk, active } from './motion.mjs'
 import { actorEvents, residents as people, cost } from './actors.mjs'
-import { contents, transfer, nearbyItems } from './possessions.mjs'
+import { reports, write, contents, transfer, nearbyItems } from './possessions.mjs'
 import { bindBook } from './books.mjs'
 import { centers, point, gap, landmarks, lights } from './public/paths.mjs'
 import { sight, levels } from './public/valley.mjs'
-import { hear } from './world.mjs'
+import { hear, observe } from './world.mjs'
 import { queue, interact } from './life.mjs'
 import { pulse } from './charter.mjs'
 import { spend } from './vigil.mjs'
@@ -57,7 +58,12 @@ function targets(s) {
       const o = s.fixtures.find((o) => o.id === b.id)
       return {
         ...b,
-        verbs: [...(b.building ? ['enter'] : []), ...(o.act === 'load' ? ['load'] : []), 'inspect'],
+        verbs: [
+          ...(b.building ? ['enter'] : []),
+          ...(o.act === 'load' ? ['load'] : []),
+          ...(o.act === 'claim' && !a.claim ? ['claim'] : []),
+          'inspect',
+        ],
       }
     }),
     ...lights.map((o) => ({ ...o, verbs: s.journey.lights.includes(o.id) ? ['inspect'] : ['kindle'] })),
@@ -78,6 +84,8 @@ export function field(s) {
     weather: s.weather,
     end: s.end,
     bells: s.bells,
+    reports: reports(a),
+    claim: a.claim,
     player: {
       ...record(a),
       food: a.food,
@@ -90,6 +98,9 @@ export function field(s) {
     objects,
     council: council(s),
     following: s.mira.motion?.person === a.id && near.some((b) => b.id === s.mira.id),
+    companionMoving: people(s).some(
+      (b) => b.motion?.person === a.id && active(b) && near.some((p) => p.id === b.id),
+    ),
     moving: near.some((b) => active(people(s).find((a) => a.id === b.id))),
     lights: j.lights,
     goal,
@@ -100,7 +111,7 @@ export function field(s) {
     sounds: a.sounds.slice(-5),
   }
 }
-const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. Use say to invite a nearby person to follow you or ask them to wait. They choose whether to agree. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?,hook?}. For an event method specify hook from ${actorEvents.join(', ')}. It receives ctx.event and may use await this.resumeIn(beats,progress) to revisit it with ctx.event.progress. Without hook it teaches a daily method. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). hand gives a carried item from ctx.world.player.pack to a nearby person {op:"hand",item:itemId,id:personId,delivery?:{site:siteId,reader:personName}}. Use "latest" for the newest book. Inside a room use {op:"put",item:itemId} to leave a possession or {op:"take",item:itemId} for an item in ctx.world.nearbyItems. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
+const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. Use say to invite a nearby person to follow you or ask them to wait. They choose whether to agree. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?,hook?}. For an event method specify hook from ${actorEvents.join(', ')}. It receives ctx.event and may use await this.resumeIn(beats,progress) to revisit it with ctx.event.progress. Without hook it teaches a daily method. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). hand gives a carried item from ctx.world.player.pack to a nearby person {op:"hand",item:itemId,id:personId,delivery?:{site:siteId,reader:personName}}. write creates a physical letter {op:"write",text,site?,request?}. site attaches one known report. request asks the reader to visit that site id and bring back news. Use "latest" for the newest item. claim at the bell pledges presence for this watch. Inside a room use {op:"put",item:itemId} to leave a possession or {op:"take",item:itemId} for an item in ctx.world.nearbyItems. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
 export async function envision(s, words, think) {
   const { code: previous, structures, ...observed } = field(s)
   const world = { ...observed, sites: centers }
@@ -116,6 +127,8 @@ export async function envision(s, words, think) {
           'give',
           'bind',
           'hand',
+          'write',
+          'claim',
           'take',
           'put',
 
@@ -171,6 +184,18 @@ export async function act(s, p) {
   const a = s.player,
     j = s.journey
   const target = people(s).find((b) => b.id === p.id)
+  if (p.op === 'write') {
+    observe(s, a)
+    if (p.id) check(target && close(a, target), 'Stand beside the bearer to give them a letter.')
+    const letter = write(s, a, a, p.text, p.site, p.request)
+    if (p.id) {
+      transfer(s, a, { method: 'pass', id: letter.id, version: letter.version, to: p.id })
+      note(s, 'Journal', target.name + ' received your letter. Run the clock to hear their answer.')
+      return
+    }
+    note(s, 'Journal', letter.title + ' · Ready to hand to someone nearby.')
+    return
+  }
   if (p.op === 'bind') {
     const book = bindBook(s, a, p)
     note(s, 'The Scriptorium', 'Bound ' + book.title + ' in thread of dawn.')
@@ -178,8 +203,7 @@ export async function act(s, p) {
   }
   if (['hand', 'take', 'put'].includes(p.op)) {
     const list = p.op === 'take' ? nearbyItems(s, a) : a.pack
-    const item =
-      p.item === 'latest' && p.op !== 'take' ? contents(a, 'book').at(-1) : list.find((o) => o.id === p.item)
+    const item = p.item === 'latest' && p.op !== 'take' ? a.pack.at(-1) : list.find((o) => o.id === p.item)
     check(item, 'Choose a current item in your pack or room.')
     const moved = transfer(s, a, {
       method: p.op === 'hand' ? 'pass' : p.op,
@@ -202,6 +226,7 @@ export async function act(s, p) {
     )
     check(!p.id || (target && visible(s, a).some((b) => b.id === p.id)), 'That person has left your sight.')
     const before = target?.heard.length
+    const prior = target && readerFor(s, target)
     broadcast(s, a, { speech: p.text, volume, to: p.id })
     note(s, 'You · ' + volume, p.text)
     if (!target) return
@@ -224,6 +249,11 @@ export async function act(s, p) {
         here: target.at,
         voice,
         memory: target.memory,
+        recollections: [
+          ...prior({ source: 'voice', person: voice.speaker, limit: 1 }),
+          ...prior({ source: 'note', limit: 1 }),
+          ...prior({ source: 'report', limit: 1 }),
+        ],
         lessons: target.lessons,
         weather: s.weather,
         letters: contents(target, 'letter'),
@@ -266,6 +296,12 @@ export async function act(s, p) {
   }
   const o = targets(s).find((o) => o.id === p.id)
   check(o && gap(point(a), o) < 3.6 && o.verbs.includes(p.op), 'Move closer to an available interaction.')
+  if (p.op === 'claim') {
+    check(!s.end && !a.claim, 'Stand by until the next watch.')
+    a.claim = true
+    note(s, o.name, 'You have pledged your presence. Stay on the bridge until the watch closes.')
+    return
+  }
   if (p.op === 'kindle') {
     j.lights.push(o.id)
     note(
@@ -316,8 +352,9 @@ export async function advance(s, input) {
     const n = Math.ceil(budget / 0.25)
     for (let i = 0; i < n; i++) move(s, a, ((dx / len) * budget) / n, ((dz / len) * budget) / n, buildings)
   }
-  walk(s, seconds)
-  j.walked = (j.walked ?? 0) + seconds
+  observe(s, a)
+  walk(s, seconds, input.running === false)
+  if (input.running !== false) j.walked = (j.walked ?? 0) + seconds
   const p = j.plan[0]
   if (!p) return
   try {

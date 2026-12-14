@@ -499,8 +499,10 @@ export function paint(canvas, initial) {
       const d = Math.hypot(dx, dz)
       m.book.visible = a.carrying
       r.visible = true
-      if (d > 0.04) r.rotation.y = Math.atan2(dx, dz)
-      else if (a.id === 'commander' && a.heading === 0 && !m.moved) r.rotation.y = pi
+      if (d > 0.04) {
+        const delta = Math.atan2(dx, dz) - r.rotation.y
+        r.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * (1 - Math.exp(-dt * 12))
+      } else if (a.id === 'commander' && a.heading === 0 && !m.moved) r.rotation.y = pi
       if (d > 0.04) m.moved = true
       r.position.lerp(new T.Vector3(a.x, y, a.z), d > 40 ? 1 : 1 - Math.exp(-dt * 13))
       m.pose(t, Math.min(d * 3, 1))

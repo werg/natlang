@@ -20,20 +20,28 @@ The game starts with *The Borrowed Road* in your pack. It contains the same rece
 that residents know at the beginning. A different edition could teach someone to bring an
 unfamiliar volume to a trusted friend first. A reader can still decline that edition.
 
+## Travel and testimony
+
+People share a walking controller for roads, following and approaches. Entering a
+district does not put a traveler at the door. A report can travel in a letter, and
+a returning witness can share newer observations in person. Each actor has a private
+SQLite history and can choose which observations to consult in a program.
+
+The design draws on [implementation intentions](https://bpb-us-e1.wpmucdn.com/wp.nyu.edu/dist/c/6235/files/2019/02/gollwitzer-1999-implementation-intentions.pdf)
+for cue-triggered commitments and [goal resumption](https://www.sciencedirect.com/science/article/abs/pii/S0364021301000581)
+for picking up an interrupted errand. [Source monitoring](https://pubmed.ncbi.nlm.nih.gov/8346328/)
+inspired the distinction between seeing and hearing about an event.
+[Feedback control](https://homes.cs.washington.edu/~todorov/papers/TodorovNatNeurosci02.pdf)
+inspired the tolerance for small changes in following distance. These are game mechanics.
+
 ## Remaining boundaries
 
-1. **Travel is the largest remaining split.** Following and circuits use continuous movement.
-   Travel between settlements can still spend a watch to cross a road. Many workshop actions
-   use the settlement as their range. A shared path and doorway check would make road travel,
-   shelter and arrival obey the same geography. A good test would put someone at the far
-   edge of Greykeep and require them to reach the granary door before loading food.
+1. **Knowledge has no automatic truth ranking.** A character can compare evidence or
+   ask a model to interpret it. A trusted source can still pass on an incorrect claim.
 2. **Bulk stores and pay use separate accounting.** Food, grain and gold have numeric balances.
    The pack represents distinct copies. A future generalization would let a market, store or
    person own quantities and use one transfer operation with capacity checks.
-3. **Knowledge can travel without a physical dispatch.** People still exchange whole report
-   records through the existing dispatch action. Copying selected observations into a letter
-   would give reports a date, an author and the same opportunity for loss as other items.
-4. **The adventure and council are authored.** The player controls one body, Mira opens the
+3. **The adventure and council are authored.** The player controls one body, Mira opens the
    council at Greykeep, and the lights and bell contest have scenario-specific rules.
    The lantern, council desk and bell are good candidates for object programs if another
    scenario needs different rules.

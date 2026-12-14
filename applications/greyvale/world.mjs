@@ -1,3 +1,5 @@
+import { recallService, readerFor, rememberFact } from './memory.mjs'
+import { ready as cueReady } from './cognition.mjs'
 import { delivery } from './speech.mjs'
 import {
   reminders,
@@ -30,15 +32,15 @@ import {
   sound,
   sight,
   path,
-  position,
   levels,
   objectiveSite,
 } from './public/valley.mjs'
 import { actorEvents, residents, cast as allPeople } from './actors.mjs'
-import { contents, write, inventory, nearbyItems } from './possessions.mjs'
+import { reports, contents, write, inventory, nearbyItems } from './possessions.mjs'
 import { library, bindBook, validateBook, judgments } from './books.mjs'
 import { start, walk } from './motion.mjs'
 
+import { present, landmarks, reachable } from './public/paths.mjs'
 export { atlas }
 export function embody(s) {
   s.player ??= {
@@ -83,6 +85,7 @@ export function hear(s, b, a, d) {
   if (!v) return
   if (a === s.player && v.understood && b !== a) v.audio = delivery(s, b, d)
   a.heard.push(v)
+  if (v.understood) rememberFact(s, a, 'voice', v.text, { person: v.speaker })
   queue(s, a, 'onHear', { voice: v })
   if (v.direct && v.understood) queue(s, a, 'onAddressed', { voice: v })
   if (v.direct && v.understood && d.command && b.side === a.side && b.id === a.superior) {
@@ -96,7 +99,7 @@ export function hear(s, b, a, d) {
 }
 const objective =
   'Ring Crown Bridge bell for six watches, or lead after 16. Ring by using claim on the bridge with the highest total presence. Tied contests give neither side a bell. Every person consumes one ration per watch.'
-const here = (s, x) => s.units.filter((a) => a.at === x)
+const here = (s, x) => s.units.filter((a) => present(a, x))
 const label = (x) => atlas[x][0]
 const check = (v, m) => {
   if (!v) throw Error(m)
@@ -269,6 +272,7 @@ export function fresh() {
   for (const a of s.units.filter((u) => u.side === 'blue')) remember(s, a)
   s.intel.keep = record(s, 'keep')
   s.intel.west = record(s, 'west')
+  observe(s, s.player)
   return s
 }
 const facts = (s, a) => ({
@@ -293,12 +297,14 @@ function publicUnit(s, a) {
     device: hook(a.device, facts(s, a), true),
   }
 }
-function record(s, x, news = []) {
+function record(s, x, news = [], witness) {
   return {
     at: x,
     t: s.t,
+    beat: s.beat,
+    witness: witness?.name ?? 'Council',
     units: here(s, x)
-      .filter((a) => !a.inside)
+      .filter((a) => !a.inside && (!witness || sight(witness, a, s.t, s.weather)))
       .map((a) => publicUnit(s, a)),
     stock: s.stores[x],
     news,
@@ -322,7 +328,15 @@ function remember(s, a) {
   }
 }
 function merge(dest, src) {
-  for (const [x, r] of Object.entries(src)) if (!dest[x] || r.t >= dest[x].t) dest[x] = r
+  for (const [x, r] of Object.entries(src))
+    if (!dest[x] || r.t * 4 + r.beat >= dest[x].t * 4 + dest[x].beat) dest[x] = r
+}
+export function observe(s, a) {
+  if (a.inside || !present(a)) return
+  const prior = a.papers[a.at]
+  if (prior?.t !== s.t) rememberFact(s, a, 'sight', label(a.at) + ' · ' + (s.stores[a.at] ?? 0) + ' rations')
+  a.papers[a.at] = record(s, a.at, prior?.t === s.t ? prior.news : [], a)
+  if (a === s.player && a.at === 'keep') merge(a.papers, s.intel)
 }
 function local(s) {
   return here(s, 'keep')
@@ -419,7 +433,7 @@ export async function chat(s, message, think) {
     syntax,
     pupils: base.local.map((a) => ({ ...a, ...books[a.id] })),
     terms:
-      'Hire or copy costs 8 crowns, 1 recruit and 4 food. Revise costs 3 crowns. All require a training watch in keep. Orders replace previous orders. Only present people hear you. Routes are ids. Walk one edge each watch. A handoff needs both parties in one place. Arrivals bring their reports.',
+      'Hire or copy costs 8 crowns, 1 recruit and 4 food. Revise costs 3 crowns. All require a training watch in keep. Orders replace previous orders. Only present people hear you. Routes are ids. Walking an edge takes real time. Allow a traveler to reach the next site. A handoff needs both parties in one place. Arrivals bring their reports.',
   }
   const p = await think(null, input)
   const building = p.proposal === 'workshop'
@@ -456,7 +470,7 @@ export async function chat(s, message, think) {
   if (['hire', 'revise', 'copy'].includes(p.proposal)) {
     check(p.name.trim() && p.oath.trim(), 'The charter needs a name and oath. Ask for a new draft.')
     const target =
-      s.units.find((a) => a.id === p.pupil && a.side === 'blue' && a.at === 'keep' && !a.inside) ||
+      s.units.find((a) => a.id === p.pupil && a.side === 'blue' && present(a, 'keep') && !a.inside) ||
       unit('pupil', p.name, 'keep', p.oath, 'moon')
     if (!p.tactics.trim()) p.tactics = target.tactics
     await plans(scene(s, target), p.tactics)
@@ -576,19 +590,14 @@ export function scene(s, a) {
   const steps = a.training || a.inside ? [a.at] : [a.at, ...atlas[a.at][4].split(' ')]
   const acts = ['rest']
   if (!a.training) {
-    if (!a.inside) acts.push('claim', 'drill')
-    if (
-      s.stores[a.at] > 0 &&
-      a.food < 10 &&
-      (!a.inside || s.fixtures.some((o) => o.id === a.inside && o.act === 'load'))
-    )
-      acts.push('load')
+    if (!a.inside && present(a)) acts.push('drill')
+    if (!a.inside && present(a) && feature(a.at, 'score')) acts.push('claim')
+    const doors = landmarks(s.fixtures)
+    const canUse = (act) =>
+      s.fixtures.some((o, i) => o.at === a.at && o.act === act && reachable(a, doors[i]))
+    if (s.stores[a.at] > 0 && a.food < 10 && canUse('load')) acts.push('load')
     if (a.food > 1 && friends.some((b) => b.food < 10)) acts.push('give')
-    if (
-      s.fixtures.some((o) => o.at === a.at && (!a.inside || a.inside === o.id) && o.act === 'recruit') &&
-      s.stores[a.at] >= 3
-    )
-      acts.push('recruit')
+    if (canUse('recruit') && s.stores[a.at] >= 3) acts.push('recruit')
   }
   const f = facts(s, a)
   const visible = cast.filter((b) => local(b) || (!a.inside && !b.inside && sight(a, b, s.t, s.weather)))
@@ -598,7 +607,10 @@ export function scene(s, a) {
     objectiveSite,
     ...terrain(a.at),
     learned: a.learned,
+    [recallService]: readerFor(s, a),
+    intentions: a.events.filter((t) => t.event.goal).map(({ event: { goal, cue } }) => ({ goal, cue })),
     motion: a.motion ?? null,
+    inTown: present(a),
 
     lessons: a.lessons,
     objects: survey(s, a, acts),
@@ -622,13 +634,13 @@ export function scene(s, a) {
     home: a.side === 'blue' ? 'keep' : 'red',
     roads: Object.fromEntries(Object.entries(atlas).map(([k, v]) => [k, v[4]])),
     ...f,
-    stock: s.stores[a.at] ?? 0,
+    stock: present(a) ? (s.stores[a.at] ?? 0) : 0,
     steps,
     acts,
     receivers: friends.filter((b) => b.food < 10).map((b) => b.id),
     letters: contents(a, 'letter'),
     state: a.state,
-    receipts: Object.values(a.papers),
+    receipts: Object.values(reports(a)),
     sealed: a.order,
     memory: a.memory,
     voices: a.heard,
@@ -652,7 +664,10 @@ export function scene(s, a) {
               'surroundings',
               'bind',
               'remind',
-              ...(a.methods && Object.keys(a.methods).length ? ['resumeIn'] : []),
+              'remember',
+              'recall',
+              'write',
+              ...(a.methods && Object.keys(a.methods).length ? ['resumeIn', 'intend'] : []),
             ]
           : local(b)
             ? ['approach', 'tell']
@@ -726,7 +741,17 @@ function checkPlans(v, list) {
       check(p.bind && p.motion === undefined, 'Choose a single physical action.')
       validateBook(p.bind)
     }
-    if (p.motion !== undefined || p.bind !== undefined) {
+    if (p.write !== undefined)
+      check(
+        p.write &&
+          typeof p.write.text === 'string' &&
+          p.write.text.trim() &&
+          (p.write.site === undefined || v.receipts.some((r) => r.at === p.write.site)) &&
+          !p.bind &&
+          p.motion === undefined,
+        'Write a letter using a report you possess.',
+      )
+    if (p.motion !== undefined || p.bind !== undefined || p.write !== undefined) {
       check(
         !v.training &&
           (p.step ?? v.here) === v.here &&
@@ -764,7 +789,8 @@ function checkPlans(v, list) {
           Number.isInteger(t.food) &&
           t.food >= 0 &&
           t.food + b.food <= 10 &&
-          typeof t.text === 'string',
+          typeof t.text === 'string' &&
+          (t.dispatch === undefined || (t.text.trim() && v.receipts.some((r) => r.at === t.dispatch))),
         'Only transfer food and letters to a present ally with pack space.',
       )
       total += t.food
@@ -800,6 +826,7 @@ function immediate(a, p) {
     to: p.to,
     motion: p.motion,
     bind: p.bind,
+    write: p.write,
 
     approach: p.approach,
     interact: p.interact,
@@ -856,7 +883,7 @@ async function runActor(s, a, answers) {
     // Ask the actor to reconsider using ordinary actions, preserving its last good state.
     a.replies = []
     v.charterError = e.message
-    if (a.at === 'keep' && !a.inside) log(s, a.name + ' · ' + e.message)
+    if (present(a, 'keep') && !a.inside) log(s, a.name + ' · ' + e.message)
     issue(s, a, { ...v, plans: [] })
     return
   }
@@ -865,7 +892,7 @@ async function runActor(s, a, answers) {
   if (turn.kind === 'play') return immediate(a, turn.list[0])
   if (turn.kind === 'ask') {
     const { key, question, options, evidence } = turn
-    if (a.at === 'keep' && !a.inside) log(s, a.name + ' paused to consider.')
+    if (present(a, 'keep') && !a.inside) log(s, a.name + ' paused to consider.')
     issue(s, a, {
       rule: Object.hasOwn(a.judgments ?? {}, key) ? a.judgments[key] : undefined,
       verse: key.startsWith('verse/') ? a.learned?.[key.slice(6)]?.verse : a.verse,
@@ -890,10 +917,12 @@ async function react(s, a, answers) {
     if (b.id === a.id) continue
     if (a.memories[b.id] && a.memories[b.id].watch < s.t - 1)
       queue(s, a, 'onRecognize', { visitor: b.name, at: b.at })
+    if (a.memories[b.id]?.watch !== s.t || a.memories[b.id]?.at !== b.at)
+      rememberFact(s, a, 'sight', b.name, { person: b.id, at: b.at })
     a.memories[b.id] = { id: b.id, name: b.name, at: b.at, watch: s.t }
   }
   for (const task of incoming) {
-    if (task.event.due > s.t * 4 + s.beat) {
+    if (task.event.due > s.t * 4 + s.beat || (!task.pending && !cueReady(task.event.cue, snapshot))) {
       keep.push(task)
       continue
     }
@@ -930,7 +959,7 @@ async function react(s, a, answers) {
       }
       a.state = turn.kind === 'play' && action.state ? action.state : turn.state
     } catch (e) {
-      if (a.at === 'keep' && !a.inside) log(s, a.name + ' · ' + event.name + ' · ' + e.message)
+      if (present(a, 'keep') && !a.inside) log(s, a.name + ' · ' + event.name + ' · ' + e.message)
     }
   }
   a.events = [...keep, ...a.events]
@@ -942,6 +971,7 @@ export async function tick(s, answers = new Map(), seconds = 5.5) {
   check(!s.end, 'This campaign is over.')
   initialize(s)
   walk(s, seconds)
+  for (const a of allPeople(s)) observe(s, a)
   await resumeFixtures(s, answers)
   s.travel = []
   await react(s, s.player, answers)
@@ -959,8 +989,7 @@ export async function tick(s, answers = new Map(), seconds = 5.5) {
 async function settle(s, by) {
   const commander = s.player
   const closing = s.beat === 3
-  const moves = new Map(),
-    places = new Map()
+  const moves = new Map()
   for (const [a, d] of by) {
     a.acted = true
     if (d.motion !== undefined) start(a, d.motion)
@@ -973,10 +1002,10 @@ async function settle(s, by) {
       b.food += n
       if (n) queue(s, b, 'onGift', { from: a.name, food: n })
       if (t.text) {
-        write(s, a, b, t.text)
+        write(s, a, b, t.text, t.dispatch)
       }
-      if (t.dispatch) merge(b.papers, structuredClone(a.papers))
-      if (a.at === 'keep' && !a.inside)
+
+      if (present(a, 'keep') && !a.inside)
         log(
           s,
           a.name + ' passed ' + n + ' food' + (t.text ? ' and a sealed note' : '') + ' to ' + b.name + '.',
@@ -1030,6 +1059,10 @@ async function settle(s, by) {
         events.push(a.name + ' completed training.')
         continue
       }
+      if (d.write) {
+        write(s, a, a, d.write.text, d.write.site)
+        continue
+      }
       if (d.bind) {
         bindBook(s, a, d.bind)
         continue
@@ -1037,10 +1070,11 @@ async function settle(s, by) {
       if (d.motion !== undefined) continue
       if (d.step !== x) {
         moves.set(a, d.step)
-        a.fatigue = bound(
-          a.fatigue + 1 + Math.max(0, Math.floor((terrain(d.step).elevation - terrain(x).elevation) / 10)),
-        )
-        events.push(a.name + ' left for ' + label(d.step) + '.')
+        if (present(a)) events.push(a.name + ' left for ' + label(d.step) + '.')
+        continue
+      }
+      if (d.interact?.method === 'approach') {
+        start(a, { fixture: d.interact.id })
         continue
       }
       if (d.interact) {
@@ -1048,10 +1082,10 @@ async function settle(s, by) {
         if (d.interact.method !== 'use') continue
       }
       if (d.approach) {
-        places.set(a, position([...locals, s.player].find((b) => b.id === d.approach)))
+        start(a, { person: d.approach, distance: 1, lost: 'stop', once: true })
         continue
       }
-      if (d.act === 'rest') {
+      if (d.act === 'rest' && !a.motion) {
         a.fatigue = bound(a.fatigue - 4 - feature(x, 'recovery'))
         a.morale = bound(a.morale + 2)
       }
@@ -1094,7 +1128,9 @@ async function settle(s, by) {
         if (!a.inside) events.push(a.name + ' gave ' + n + ' rations to ' + b.name + '.')
       }
     }
-    const bands = closing ? locals.filter((a) => !moves.has(a) && a.claim) : []
+    const bands = closing
+      ? [...locals, s.player].filter((a) => !a.inside && present(a, x) && !moves.has(a) && a.claim)
+      : []
     const power = (side) =>
       bands
         .filter((a) => a.side === side)
@@ -1134,46 +1170,36 @@ async function settle(s, by) {
     // Every witness keeps an independent dispatch. Only returning witnesses
     // and written transfers can carry a report. A rank conveys no remote sight.
     for (const a of locals) {
-      if (a.inside) continue
+      if (a.inside || !present(a)) continue
       const prior = a.papers[x]?.t === s.t ? a.papers[x].news : []
       const report = by.has(a) ? [a.name + ' · ' + by.get(a).report] : []
-      a.papers[x] = record(s, x, [...prior, ...events, ...report])
+      a.papers[x] = record(s, x, [...prior, ...events, ...report], a)
     }
     if (x === 'keep') {
       s.intel.keep = record(s, x, [...(s.intel.keep.t === s.t ? s.intel.keep.news : []), ...events])
       events.forEach((e) => log(s, e))
     }
   }
-  for (const [a, place] of places) a.place = place
   for (const [a, dest] of moves) {
-    if (a.at !== dest) {
-      if (a.at === 'keep' || dest === 'keep') s.travel.push({ actor: publicUnit(s, a), from: a.at, to: dest })
-      a.previous = a.at
-      start(a)
-      delete a.place
-      delete a.inside
-      a.at = dest
-      queue(s, a, 'onArrival', { at: dest })
-      a.replies = []
-      a.pending = null
-    }
-    if (dest === 'keep' && a.side === 'blue') {
-      merge(s.intel, a.papers)
-      remember(s, a)
-      log(s, a.name + ' arrived from ' + label(a.previous) + '. ' + (a.lastReport || ''))
-    }
+    if (a.at === dest || a.inside) continue
+    start(a, { sites: [dest], road: true })
+    if (present(a, 'keep')) s.travel.push({ actor: publicUnit(s, a), from: a.at, to: dest })
+    a.replies = []
+    a.pending = null
   }
   for (const a of s.units)
-    if (a.at === 'keep' && !a.inside && a.side === 'blue') {
+    if (present(a, 'keep') && !a.inside && a.side === 'blue') {
       remember(s, a)
-      merge(s.intel, a.papers)
+      merge(s.intel, reports(a))
     }
+  observe(s, s.player)
   s.beat = (s.beat + 1) % 4
   if (!closing) return
   for (const a of residents(s)) {
     a.acted = false
     a.claim = false
   }
+  s.player.claim = false
   s.t++
   await calendar(s)
   if (s.player.food > 0) s.player.food--

@@ -1,6 +1,7 @@
 type Volume = 'whisper' | 'speak' | 'shout'
 type Act = 'rest' | 'drill' | 'claim' | 'load' | 'recruit'
-type Motion = { person: string; distance: number; lost: 'last' | 'stop' } | { sites: string[] }
+type Motion =
+  { fixture: string } | { person: string; distance: number; lost: 'last' | 'stop' } | { sites: string[] }
 interface Book {
   id: string
   title: string
@@ -9,6 +10,7 @@ interface Book {
   body?: string
 }
 interface Plan {
+  write?: { text: string; site?: string }
   bind?: { title: string; verse: string; body?: string; hook?: string }
   motion?: Motion | null
 
@@ -21,7 +23,7 @@ interface Plan {
   approach?: string
   interact?: { id: string; method: string; version: number; to?: string; delivery?: Address }
   volume?: Volume
-  transfers?: { to: string; food: number; text: string; dispatch?: boolean }[]
+  transfers?: { to: string; food: number; text: string; dispatch?: string }[]
   state?: Record<string, unknown>
   device?: string
   lesson?: string
@@ -64,6 +66,7 @@ interface Details {
   practice?: number
 }
 interface Fixture extends Details, Reference {
+  approach(): Promise<Plan>
   version: number
   enter(): Promise<Plan>
   leave(): Promise<Plan>
@@ -73,7 +76,31 @@ interface Fixture extends Details, Reference {
   inspect(): Promise<Details>
   use(): Promise<Plan>
 }
+interface Cue {
+  at?: string
+  person?: string
+  idle?: true
+  watch?: number
+}
+interface Episode {
+  source: 'sight' | 'report' | 'letter' | 'voice' | 'note' | 'lesson'
+  watch: number
+  person?: string | null
+  text: string
+  at?: string
+}
 interface Actor extends Person {
+  intend(goal: string, cue: Cue, progress: unknown): Promise<void>
+  remember(text: string): Promise<void>
+  recall(query?: {
+    source?: Episode['source']
+    person?: string
+    at?: string
+    since?: number
+    contains?: string
+    limit?: number
+  }): Promise<Episode[]>
+  write(text: string, site?: string): Promise<Plan>
   bind(title: string, verse: string, body?: string, hook?: string): Promise<Plan>
   resumeIn(beats: number, progress: unknown): Promise<void>
   remind(beats: number, text: string): Promise<void>
@@ -89,7 +116,9 @@ interface Turn {
   practice(id: string): Promise<ReturnType<Turn['play']> | ReturnType<Turn['wait']> | Plan[]>
   lessons: string[]
 
+  intentions: { goal: string; cue: Cue }[]
   motion: Motion | null
+  inTown: boolean
   follow(person: Person, distance?: number, lost?: 'last' | 'stop'): Plan
   circuit(sites: string[]): Plan
   stop(): Plan
@@ -162,6 +191,9 @@ interface Possession extends Reference {
   version: number
   title: string
   open?(): Promise<string>
+  request?: { site: string; returnTo: string; author: string }
+  report?: { at: string; t: number; witness: string }
+  from?: string
   study?(): Promise<Plan>
   put?(): Promise<Plan>
   take?(): Promise<Plan>
@@ -171,6 +203,7 @@ interface EventData {
   item?: string
   version?: number
   delivery?: Address
+  goal?: string
   progress?: unknown
   person?: string
   name: string

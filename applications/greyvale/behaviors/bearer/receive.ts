@@ -2,6 +2,50 @@ export async function receive(this: Actor, ctx: Turn) {
   const { item, version, from, delivery, progress } = ctx.event
   const object = ctx.possessions.find((o) => o.id === item && o.version === version)
   if (!object) return ctx.wait()
+  // The promise belongs to this copy and this person. A new owner decides afresh.
+  if (object.request && !delivery) {
+    const { site, returnTo, author } = object.request
+    if (!progress) {
+      const history = await this.recall({ at: site })
+      const answer = await this.decide(
+        'bearer/read',
+        'Will I go there and bring back my own report?',
+        ['accept', 'decline'],
+        { object, from, history },
+      )
+      if (answer === 'decline') return ctx.play(await this.say('I cannot promise that journey.'))
+      await this.remember('Promised ' + object.from + ' news from ' + site)
+      await this.intend('Visit ' + site, { idle: true }, { phase: 'out' })
+      return ctx.play({ ...ctx.stop(), speech: 'I will bring you news.' })
+    }
+    const phase = (progress as { phase: string }).phase
+    const returning = phase === 'back'
+    const destination = returning ? returnTo : site
+    const recipient = ctx.visible.find((person) => person.id === author)
+    if (returning && recipient && recipient.distance <= 4) {
+      const report = ctx.possessions
+        .slice()
+        .reverse()
+        .find((o) => o.report?.at === site && o.from === ctx.name)
+      if (report?.pass) return ctx.play({ ...(await report.pass(recipient)), speech: 'Here is what I saw.' })
+      return ctx.wait()
+    }
+    if (!ctx.inside && ctx.inTown && ctx.here === destination) {
+      if (!returning) {
+        await this.intend('Return to ' + returnTo, { idle: true }, { phase: 'back' })
+        return ctx.play(await this.write('My account of ' + site + ' on watch ' + ctx.watch, site))
+      }
+      if (!recipient) {
+        await this.intend('Give my report to ' + object.from, { person: author }, progress)
+        return ctx.play(await this.say('I have returned with news.'))
+      }
+    }
+    await this.intend('Reach ' + destination, { idle: true }, progress)
+    const door = ctx.objects.find((o) => o.id === ctx.inside)
+    if (door) return ctx.play(await door.leave())
+    if (returning && recipient) return ctx.play(ctx.follow(recipient, 2, 'last'))
+    return ctx.play(ctx.circuit([destination]))
+  }
   if (!progress) {
     if (!delivery && !object.study) return ctx.wait()
     const options = ['decline']
@@ -28,7 +72,11 @@ export async function receive(this: Actor, ctx: Turn) {
   const { reader, site } = delivery
   const to = ctx.visible.find((b) => b.id !== ctx.id && (b.name === reader || b.id === reader))
   if (to && to.distance <= 4 && object.pass) return ctx.play(await object.pass(to))
-  if (!to && ctx.here === site) {
+  if (ctx.motion && !('person' in ctx.motion)) {
+    await this.resumeIn(1, progress)
+    return ctx.wait()
+  }
+  if (!to && ctx.here === site && ctx.inTown && !ctx.inside) {
     const decision = await this.decide(
       'missing',
       'The reader is absent. Wait here or abandon the errand and keep the object?',

@@ -22,6 +22,37 @@ The **Mira** tab speaks directly to your lieutenant within earshot. Invite her t
 you or let her wait behind. Find the lights at Greykeep, the Elms and Amber Mill to unlock
 a journey home for you and nearby companions who are following you.
 
+## Send someone for news
+
+Press **M** for the field map. Select Amber Mill, write a request, choose someone within
+reach and seal the letter. Run the clock. The reader can decline. If they agree, you can
+walk alongside them, wait at home or leave and risk missing them on their return. Their
+written report preserves the watch, witness and supplies they saw. A later visitor can
+bring newer news. **Copy report** puts one known observation into a transferable letter.
+
+![The field map and a request for news](field-map.jpg)
+
+## Personal memory
+
+Each person can search their own past from a daily routine or a learned event method.
+For example, a reader considering a commission can compare these two results.
+
+```ts
+const seen = await this.recall({ source: 'sight', at: 'mill', limit: 1 })
+const heard = await this.recall({ source: 'report', person: 'Mira Vale', at: 'mill' })
+```
+
+Results come newest addition first. Check the watch on the evidence, since a letter
+can arrive late. Sight identifies people by id. Voices, letters and reports use the
+speaker, author or witness name. Other filters include `contains` for text and `since`
+for the earliest watch. Notes written with `await this.remember(text)` become available
+on commit. A memory gives no access to the live person or object.
+
+Inside an event method, `await this.intend('Thank Pip', { person: 'pip' }, { ready: true })`
+revisits that event with `ctx.event.progress.ready` when Pip is visible. Check progress
+before scheduling again. A cue can also require a place, a watch or idle movement.
+See [the carrier's program](behaviors/bearer/receive.ts) for a round trip.
+
 ## The living bindings
 
 Open **Journal** to read the pages and inspect their code. Enter a training yard or mill to
@@ -123,7 +154,9 @@ llama-server. Supplying GREYVALE_PROFILE uses the ordinary NatLang configuration
 On shared training or serving hosts use [the repository memory ledger](../../AGENTS.md) for all
 commands including the server. Keep the server running for the duration of play. It listens on
 loopback only. The optional PORT setting changes the port. Use one browser tab to drive the clock.
-The game persists one local campaign in `.save/river.json`. Refreshing pauses the clock.
+The game saves the world in `.save/river.json` and personal memories in
+`.save/river.json.memory.sqlite`. Stop the server before backing up or restoring both files
+together. Refreshing pauses the clock.
 Changing campaigns replaces this save. Pending decisions can be dispatched again after a restart.
 
 Astra receives private instructions with your observations, direct conversations with Mira, Council messages, the command-room projection and the enemy marshal's own isolated
@@ -141,7 +174,7 @@ Switch to **Relief** to see roads, contours and which landmarks are visible from
 Select any place to see a west-to-east elevation profile and its fixtures. Greykeep also lists
 the voices you heard. The valley uses a fictional height field with sampled sight lines, a shorter
 view after dark, uphill fatigue and extra height at watch platforms. Positions within each site
-persist until someone approaches a neighbor or takes a road. Roads still take one action.
+persist until someone approaches a neighbor or takes a road. People walk the distance between settlements over multiple beats.
 
 Whisper, speak and shout use 34, 62 and 88 game dB at one metre. Distance and intervening
 terrain soften the sound. Mills and rapids raise the background. A voice at the background

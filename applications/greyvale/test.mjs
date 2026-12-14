@@ -31,6 +31,7 @@ test('a witness must travel home before a remote observation reaches the atlas',
   await watch(s)
   assert(!view(s).intel.bridge)
   await watch(s)
+  for (let i = 0; i < 5 && !view(s).intel.bridge; i++) await tick(s)
   assert.equal(view(s).intel.bridge.t, 2)
 })
 test('ranks have no remote hearing and no shared memory', async () => {
@@ -41,7 +42,8 @@ test('ranks have no remote hearing and no shared memory', async () => {
   p.at = 'mill'
   a.tactics = 'return ctx.play({title:"Brief",command:"Report to mill",speech:"Listen.",step:"west"})'
   await tick(s)
-  assert.equal(a.at, 'west')
+  assert.equal(a.at, 'keep')
+  assert.equal(a.motion.sites[0], 'west')
   assert.equal(n.order, 'Report to mill')
   assert.equal(p.order, '')
   assert.equal(named(s, 'lark').order, '')
@@ -54,7 +56,7 @@ test('a slow model blocks only its caller and resumes on fresh state', async () 
     a = named(s, 'ash'),
     scout = named(s, 'oak')
   await tick(s)
-  assert.equal(scout.at, 'bridge')
+  assert.equal(scout.motion.sites[0], 'bridge')
   assert.equal(a.at, 'keep')
   assert.equal(a.pending.input.inquiry.key, 'duty')
   const key = a.pending.key
@@ -62,7 +64,7 @@ test('a slow model blocks only its caller and resumes on fresh state', async () 
   assert.equal(a.pending.key, key)
   named(s, 'pip').at = 'watch'
   await tick(s, new Map([[key, 'bridge']]))
-  assert.equal(a.at, 'west')
+  assert.equal(a.motion.sites[0], 'west')
   assert(named(s, 'nell').order.includes('bridge'))
   assert(!named(s, 'pip').order)
   assert.equal(a.pending, null)
@@ -76,7 +78,7 @@ test('a single program divides bread, writes private letters, remembers and trav
     .replace('return parcels.length ? [{', 'return parcels.length ? ctx.play({ step:"west",')
     .replace('}] : []', '}) : []')
   await tick(s)
-  assert.equal(a.at, 'west')
+  assert.equal(a.motion.sites[0], 'west')
   assert.equal(a.state.trips, 1)
   assert.equal(b.pack.find((o) => o.kind === 'letter').from, 'Captain Alden')
   assert.equal(b.food, 4)
@@ -183,8 +185,8 @@ test('no flames needed to march or speak from an established routine', async () 
   const s = fresh()
   spend(s.vigil.blue, 6)
   await tick(s)
-  assert.equal(named(s, 'oak').at, 'bridge')
-  assert.equal(named(s, 'lark').at, 'west')
+  assert.equal(named(s, 'oak').motion.sites[0], 'bridge')
+  assert.equal(named(s, 'lark').motion.sites[0], 'west')
   assert(!admit(s, new Map()).includes('ash'))
   assert.equal(named(s, 'ash').at, 'keep')
   assert.equal(named(s, 'ash').pending.input.inquiry.key, 'duty')
@@ -197,7 +199,7 @@ test('a courier can ask about rumor without spending inference on a clear road',
  if(ctx.voices.some(v=>v.text.includes('?')))return ctx.ask("word","Believe this?",["verify","accept"],ctx.voices)
  return ctx.play({title:"Travel",step:ctx.next.bridge})`
   await tick(s)
-  assert.equal(a.at, 'west')
+  assert.equal(a.motion.sites[0], 'west')
   assert(!a.pending)
   await tick(s)
   await tick(s)
@@ -241,15 +243,23 @@ test('standing together, using fixtures and moving away', async () => {
     b = named(s, 'lark')
   a.tactics = 'return ctx.play(await ctx.visible.find(b=>b.id==="lark").approach())'
   await watch(s)
-  assert.equal(scene(s, a).visible.find((p) => p.id === b.id).distance, 1)
+  assert(gap(point(a), point(b)) <= 1.03)
+  const door = landmarks(s.fixtures).find((o) => o.id === 'keep-granary')
+  assert(!scene(s, a).acts.includes('load'))
+  a.tactics = 'return ctx.play(await ctx.objects.find(o=>o.kind==="granary").approach())'
+  await watch(s)
+  assert(gap(point(a), door) < 1)
   a.tactics =
     'const o=ctx.objects.find(o=>o.kind==="granary");ctx.state.stock=(await o.inspect()).remaining;return ctx.play(await o.use())'
   await watch(s)
   assert.equal(a.food, 9)
-  assert.equal(a.state.stock, 30)
+  assert.equal(a.state.stock, 32)
   a.tactics = 'return ctx.play(await ctx.self.travelTo("mill"))'
   await tick(s)
-  assert(!a.place)
+  assert(a.place)
+  assert.equal(a.motion.sites[0], 'mill')
+  a.tactics = idle
+  for (let i = 0; i < 9 && a.motion; i++) await tick(s)
   assert.equal(a.at, 'mill')
 })
 test('a persistent scene replays two semantic awaits once each and commits one delivery', async () => {
@@ -324,6 +334,7 @@ test('scoped interfaces follow distance, entry, exit and memory without retainin
     b = named(s, 'lark')
   b.at = 'watch'
   s.t = 2
+  a.place = pointToPlace(landmarks(s.fixtures).find((o) => o.id === 'keep-granary'))
   const body = `const friend=ctx.visible.find(p=>p.id==="lark")
  const methods=await friend.methods()
  ctx.state.outer=[typeof friend.tell,Object.keys(methods),await friend.describe()]
@@ -359,7 +370,7 @@ test('a semantic reaction persists through a save while another event and a jour
   queue(s, a, 'onNoise', { sound: { kind: 'bell' } })
   a.tactics = 'return ctx.play(await this.travelTo("mill"))'
   await tick(s)
-  assert.equal(a.at, 'mill')
+  assert.equal(a.motion.sites[0], 'mill')
   assert.equal(a.state.noises, 1)
   const job = minds(s).find((t) => t.pending)
   assert(admit(s, new Map()).includes(job.id))
@@ -367,6 +378,8 @@ test('a semantic reaction persists through a save while another event and a jour
   a = named(s, 'ash')
   await tick(s, new Map([[job.pending.key, 'yes']]))
   assert.equal(a.state.decision, 'yes')
+  a.tactics = idle
+  for (let i = 0; i < 10 && a.motion; i++) await tick(s)
   assert.equal(a.state.lastArrival, 'mill')
   assert.equal(a.events.length, 0)
 })
@@ -429,6 +442,7 @@ test('Mira can charter a workshop, welcome a visitor and consume finite grain', 
   seal(s)
   const o = s.fixtures.at(-1)
   assert.equal(s.gold, 21)
+  a.place = pointToPlace(landmarks(s.fixtures).find((d) => d.id === o.id))
   a.tactics = 'return ctx.play(await ctx.objects.find(o=>o.name==="Sunloaf").enter())'
   await watch(s)
   assert.equal(o.notice, 'Hello Captain Alden')
@@ -479,6 +493,7 @@ test('a workshop decision uses the army queue and loses access on exit or revisi
   const s = yard(),
     a = named(s, 'ash'),
     o = s.fixtures.find((o) => o.id === 'keep-yard')
+  a.place = pointToPlace(landmarks(s.fixtures).find((d) => d.id === o.id))
   o.methods.onEnter =
     'const greeting=await this.decide("welcome","How to greet?",["hello","hail"],event); await this.post(greeting)'
   a.tactics = 'return ctx.play(await ctx.objects.find(o=>o.kind==="yard").enter())'
@@ -521,7 +536,7 @@ test('a tired scout can rest before resuming the recurring method', async () => 
   assert.equal(a.at, 'west')
   assert.equal(a.fatigue, 3) // Rest removes four fatigue and the elm bower removes two more.
   await tick(s)
-  assert.equal(a.at, 'keep')
+  assert.equal(a.motion.sites[0], 'keep')
 })
 
 import { act, advance, council, envision, field, respond } from './adventure.mjs'
@@ -550,8 +565,14 @@ test('private Animus computes over visible objects and travels through all three
 })
 test('direct speech is heard separately and a reply cannot follow a departed listener', async () => {
   const s = yard()
+  rememberFact(s, s.mira, 'note', 'Keep a promise')
+  rememberFact(s, named(s, 'ash'), 'note', 'Secret')
   const job = await act(s, { op: 'say', text: 'Good morning', id: 'mira' })
   assert.equal(job.input.voice.text, 'Good morning')
+  assert.deepEqual(
+    job.input.recollections.map((r) => r.text),
+    ['Keep a promise'],
+  )
   assert(named(s, 'ash').heard.at(-1).overheard)
   assert(s.mira.heard.at(-1).direct)
   s.player.place = { x: 82, y: 74 }
@@ -873,4 +894,116 @@ test('a volume teaches a resumable event without replacing the daily routine or 
     act(s, { op: 'bind', title: 'Errata', verse: 'Try again', hook: 'unlisted', body: idle }),
     /listed event/,
   )
+})
+
+import { start, walk } from './motion.mjs'
+import { openMemory, readerFor, rememberFact } from './memory.mjs'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+test('private SQL recall survives restart, rejects a different actor and ignores unpublished facts', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'greyvale-')),
+    file = join(folder, 'memories.sqlite')
+  let db = openMemory(file)
+  try {
+    let s = db.restore(yard())
+    const a = named(s, 'ash'),
+      b = named(s, 'pip')
+    rememberFact(s, b, 'note', 'Private')
+    rememberFact(s, a, 'note', 'Old bridge')
+    const saved = db.publish(s, () => {})
+    const failed = db.attach(structuredClone(saved))
+    rememberFact(failed, a, 'note', 'Unpublished')
+    assert.throws(
+      () =>
+        db.publish(failed, () => {
+          throw Error('interrupted')
+        }),
+      /interrupted/,
+    )
+    db.close()
+    db = openMemory(file)
+    s = db.restore(JSON.parse(JSON.stringify(saved)))
+    const author = named(s, a.id)
+    const prior = readerFor(s, author)
+    rememberFact(s, author, 'voice', 'Bridge at dawn', { person: 'Mira', at: 'bridge' })
+    assert.equal(prior({}).length, 1)
+    author.tactics = `ctx.id='pip';ctx.state.result=await this.recall({contains:'BRIDGE',limit:1})
+    ctx.state.all=await this.recall()
+    await this.remember("A promise")
+    return ctx.wait()`
+    await tick(s)
+    assert.equal(author.state.result[0].person, 'Mira')
+    assert(!JSON.stringify(author.state.all).includes('Private'))
+    assert(!JSON.stringify(author.state.all).includes('Unpublished'))
+    assert.throws(() => readerFor(s, author)({ actor: 'pip' }), /Filter/)
+    assert.deepEqual(
+      readerFor(s, author)({ source: 'note', since: 1 }).map((r) => r.text),
+      ['A promise', 'Old bridge'],
+    )
+    assert.deepEqual(readerFor(db.attach(yard()), { id: 'ash' })({ source: 'note' }), [])
+  } finally {
+    db.close()
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+test('a suspended intention wakes on personal sight and recall does not grant access', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    b = named(s, 'pip')
+  b.at = 'red'
+  a.methods.onGift =
+    'if(!event.progress){await this.intend("Thank Pip",{person:"pip"},{name:"Pip"});return ctx.wait()}ctx.state.thanks=event.progress.name'
+  queue(s, a, 'onGift', { food: 1 })
+  await tick(s)
+  assert.equal(scene(s, a).intentions[0].goal, 'Thank Pip')
+  await tick(s)
+  assert(!a.state.thanks)
+  b.at = 'keep'
+  await tick(s)
+  assert.equal(a.state.thanks, 'Pip')
+  assert(!readerFor(s, a)({ person: 'pip' })[0].grants)
+})
+test('a written request survives an interruption, returns with one dated report and never reveals remote changes', async () => {
+  let s = yard()
+  const a = named(s, 'nell')
+  a.place = { ...s.player.place }
+  await act(s, { op: 'write', text: 'Please report on the mill.', request: 'mill' })
+  await act(s, { op: 'hand', id: a.id, item: 'latest' })
+  await tick(s)
+  const job = a.events.find((t) => t.pending)
+  assert(job.pending.input.inquiry.options.includes('accept'))
+  await tick(s, new Map([[job.pending.key, 'accept']]))
+  for (let i = 0; i < 4; i++) await tick(s)
+  assert(!field(s).reports.mill)
+  assert(a.motion)
+  start(a)
+  s = JSON.parse(JSON.stringify(s))
+  for (let i = 0; i < 32 && !s.player.pack.some((o) => o.report?.at === 'mill'); i++) await tick(s)
+  const letter = s.player.pack.find((o) => o.report?.at === 'mill')
+  assert(letter)
+  assert.equal(letter.report.witness, 'Nell')
+  assert(letter.report.t < s.t)
+  const stock = letter.report.stock,
+    latest = field(s).reports.mill.stock
+  s.stores.mill += 80
+  assert.equal(letter.report.stock, stock)
+  assert.equal(field(s).reports.mill.stock, latest)
+  await assert.rejects(act(s, { op: 'write', text: 'Unknown', site: 'ford' }), /seen/)
+})
+test('a traveler accelerates gradually and reaches the settlement on foot', () => {
+  const s = yard()
+  const a = named(s, 'nell')
+  a.place = { ...s.player.place }
+  start(a, { sites: ['mill'] })
+  const from = point(a)
+  walk(s, 0.1)
+  const first = point(a)
+  walk(s, 0.1)
+  assert(gap(from, first) > 0)
+  assert(gap(first, point(a)) > gap(from, first))
+  assert.equal(a.at, 'keep')
+  walk(s, 60)
+  assert.equal(a.at, 'mill')
+  assert.equal(a.motion, null)
 })

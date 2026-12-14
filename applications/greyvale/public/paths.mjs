@@ -72,3 +72,11 @@ export function route(start, target, buildings) {
   }
   throw Error('There is no open path to that spot.')
 }
+
+// District membership and being in a settlement are separate observations.
+export const present = (a, at = a.at) => a.at === at && gap(point(a), centers[at]) <= 14
+export const reachable = (a, door) => (a.inside ? a.inside === door.id : gap(point(a), door) < 3.6)
+export function anchor(a, at, buildings) {
+  const destination = point({ id: a.id, at })
+  return clear(destination, buildings) ? destination : centers[at]
+}

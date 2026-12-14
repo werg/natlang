@@ -22,8 +22,8 @@ Redhaven including its marshal. No captain owns the state of a follower.
 4. **Time and information.** The server queues decisions independently. The oldest request in each
    army has priority. Simulated time continues during inference. A failed call pauses the clock.
    Each listener gets an acoustic projection before departure. A direct report can adopt a superior's
-   order, a bystander hears a claim. A letter goes only to its named recipient. A dispatch copies a
-   witness's packet. Arrivals bring their own dated evidence. Public bells carry no field detail.
+   order, a bystander hears a claim. A holder can read a letter and copy one
+   dated report into a new letter. Arrivals bring their own dated evidence. Public bells carry no field detail.
 5. **Exact mechanisms.** JavaScript owns adjacency and shortest routes, inventory and wages,
    beat order, resolve and contest arithmetic, versioned atomic saves, wall-clock replenishment,
    runtime transport, validation, map projection and rendering. Arrival order cannot grant a
@@ -99,3 +99,26 @@ Rooms have packs too. A visitor sees a cover and must take the copy before openi
 Books can teach a named event independently of the daily method. The Borrowed Road
 contains the same receipt method as the starting characters. A change of method cancels
 suspended calls to that method. Other methods keep their state and pending questions.
+
+## Playing the strategy on foot
+
+1. A road choice, approaching a person, a walk to a fixture and a player journey share terrain, speed and arrival checks. Sites label districts. Physical presence gates news, council, resources and scoring. A settlement boundary alone cannot deliver a report.
+2. Each witness observes a dated local record. Letters copy one chosen record from the author's knowledge and retain provenance through handoffs. Handwriting is testimony. The author cannot fabricate an attached snapshot. A typed Natlang judgement in the receipt method decides whether to take a written assignment.
+3. The field chart projects geography, personal observations, letters and council knowledge last acquired in person. It supplies travel and writing controls. No click can change a distant mind. Nearby people can carry a request, undertake it, or refuse.
+4. The player can contribute to the public bell contest in person. Shared stocks obey the same physical capacity and conservation rules for all people. The score and deadline stay visible during the adventure.
+
+## Remembering what to do next
+
+* A character's event program names an intention, its perceptible cue and a continuation. Matching a place, visible person, time or idle movement uses that character's current observation. The continuation owns the choice to resume, abandon or ask for help.
+* Recall returns dated, source-labelled observations, testimony and private notes. A program chooses what matters. A memory carries no current object methods. Guest writes are proposals and a suspended judgement replays without duplicating them.
+* Motor control uses short steps, acceleration and braking, a tolerance band for following and smooth turning. This is a game controller inspired by feedback control. It does not fit human movement data.
+
+## Personal knowledge
+
+SQLite indexes each actor's own evidence by campaign, owner, source, place, person and time.
+The game binds campaign and actor identity outside the guest. The caller supplies only search
+filters. The guest sees data records without object capabilities. Each decision reads a fixed
+prefix of saved evidence plus its observation's uncommitted records. Only a successful world
+save publishes additions. The JSON snapshot holds a sequence number. If publication stops
+between the SQLite commit and the snapshot rename, records past that number are discarded
+on recovery. Movement and current goals stay in the simulation.

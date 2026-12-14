@@ -1,3 +1,4 @@
+import { rememberFact } from './memory.mjs'
 import { reference } from './charter.mjs'
 import { centers, point, gap } from './public/paths.mjs'
 import { queue } from './life.mjs'
@@ -23,23 +24,55 @@ export function nearbyItems(s, a) {
 export function receive(s, a, item, from, delivery) {
   a.pack.push(item)
   queue(s, a, 'onReceive', { item: item.id, version: item.version, from, delivery })
-  if (item.kind === 'letter') queue(s, a, 'onLetter', { from, text: item.text })
+  if (item.kind === 'letter') {
+    rememberFact(s, a, 'letter', item.text, { person: item.from })
+    if (item.report) {
+      const r = item.report
+      rememberFact(
+        s,
+        a,
+        'report',
+        [
+          centers[r.at].name,
+          ...(r.stock === undefined ? [] : [r.stock + ' rations']),
+          ...r.units.map((b) => b.name),
+          ...r.news,
+        ].join(' · '),
+        { person: r.witness, watch: r.t, at: r.at },
+      )
+    }
+    queue(s, a, 'onLetter', { from, text: item.text })
+  }
 }
-export function write(s, a, b, text) {
+export function reports(a) {
+  const known = { ...a.papers }
+  for (const { report: r } of a.pack) {
+    if (r && (!known[r.at] || known[r.at].t * 4 + known[r.at].beat < r.t * 4 + r.beat)) known[r.at] = r
+  }
+  return known
+}
+export function write(s, a, b, text, site, request) {
+  if (typeof text !== 'string' || !text.trim()) throw Error('Write a message before folding the letter.')
+  const report = site === undefined ? undefined : reports(a)[site]
+  if (site !== undefined && (!Object.hasOwn(centers, site) || !report))
+    throw Error('Attach a report you have seen.')
+  if (request !== undefined && (typeof request !== 'string' || !Object.hasOwn(centers, request)))
+    throw Error('Select a mapped destination.')
   s.serial = (s.serial ?? 0) + 1
-  receive(
-    s,
-    b,
-    {
-      id: 'letter-' + s.serial,
-      version: 1,
-      kind: 'letter',
-      title: 'Letter from ' + a.name,
-      from: a.name,
-      text,
-    },
-    a.name,
-  )
+  const letter = {
+    id: 'letter-' + s.serial,
+    version: 1,
+    kind: 'letter',
+    title: request ? 'Commission for ' + centers[request].name : 'Letter from ' + a.name,
+    from: a.name,
+    watch: s.t,
+    text,
+    report: structuredClone(report),
+    request: request ? { site: request, returnTo: a.at, author: a.id } : undefined,
+  }
+  if (a === b) a.pack.push(letter)
+  else receive(s, b, letter, a.name)
+  return letter
 }
 export function checkAddress(address) {
   if (

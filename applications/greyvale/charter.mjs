@@ -1,3 +1,4 @@
+import { recallService } from './memory.mjs'
 import { interfaceMethods } from '@natlang/node'
 import { getQuickJS } from 'quickjs-emscripten'
 import { readFileSync } from 'node:fs'
@@ -74,6 +75,9 @@ function inhabit(ctx) {
   ctx.objects = (ctx.objects ?? []).map((o) => {
     const action = (method) => ({ title: o.name, interact: { id: o.id, method, version: o.version } })
     return bind(o, {
+      async approach() {
+        return action('approach')
+      },
       async inspect() {
         return { ...o }
       },
@@ -100,6 +104,21 @@ function inhabit(ctx) {
     side: ctx.side,
     async bind(title, verse, body, hook) {
       return { title: 'Bind ' + title, bind: { title, verse, body, hook } }
+    },
+    async intend(goal, cue, progress) {
+      if (!ctx.event || ctx.event.name === 'live') throw Error('Use intend inside an event method.')
+      ctx.timers.push({ beats: 1, resume: true, goal, cue, progress })
+    },
+    async remember(text) {
+      ctx.timers.push({ note: text })
+    },
+    async recall(query = {}) {
+      const result = JSON.parse(readMemory(JSON.stringify(query)))
+      if (result.error) throw Error(result.error)
+      return result.rows
+    },
+    async write(text, site) {
+      return { title: 'Write a letter', write: { text, site } }
     },
     async resumeIn(beats, progress) {
       if (!ctx.event || ctx.event.name === 'live') throw Error('Use resumeIn inside an event method.')
@@ -198,6 +217,17 @@ export async function pulse(body, ctx, method = 'live') {
   rt.setInterruptHandler(() => ++ticks > 200)
   const sandbox = rt.newContext()
   try {
+    const read = sandbox.newFunction('readMemory', (input) => {
+      try {
+        const query = JSON.parse(sandbox.getString(input))
+        const rows = ctx[recallService]?.(query) ?? []
+        return sandbox.newString(JSON.stringify({ rows }))
+      } catch (e) {
+        return sandbox.newString(JSON.stringify({ error: e.message }))
+      }
+    })
+    sandbox.setProp(sandbox.global, 'readMemory', read)
+    read.dispose()
     const packet = sandbox.evalCode(`"use strict"; Date = undefined; Math.random = undefined;
       ${js}
       const observation = ${JSON.stringify(ctx)}
@@ -273,13 +303,18 @@ if(ctx.foes && voices.length && !ctx.state.heard){
  const response=await ctx.self.decide("rumour","Do these voices warrant caution?",["hold","press"],voices)
  if(response==="hold")return ctx.play(await ctx.self.say("I want another witness."))
 }
+if(ctx.food<3&&ctx.stock){
+ const shop=ctx.objects.find(o=>o.at===ctx.here&&["granary","mill"].includes(o.kind))
+ if(shop?.approach)return ctx.play(await shop.approach())
+}
 if (ctx.food < 3 && ctx.acts.includes("load")) return ctx.play({title:"Replenish", act:"load"})
-if (ctx.food < 2) return ctx.play({title:"Return for bread",step:ctx.next[ctx.home],speech:"We are low on bread."})
+if (ctx.food < 2 && ctx.here!==ctx.home) return ctx.play({title:"Return for bread",step:ctx.next[ctx.home],speech:"We are low on bread."})
 if(ctx.here!==ctx.state.destination)return ctx.play({
  ...await ctx.self.travelTo(ctx.state.destination),speech:"On to "+ctx.state.destination+"."
 })
 const bell=ctx.objects.find(o=>o.kind==="bell")
-if(bell && ctx.fatigue<8)return ctx.play({...await bell.use(),volume:"shout",speech:ctx.state.call || "Ring the bell for "+ctx.name+"!"})
+if(bell?.at===ctx.here&&bell.approach)return ctx.play(await bell.approach())
+if(bell?.use && ctx.fatigue<8)return ctx.play({...await bell.use(),volume:"shout",speech:ctx.state.call || "Ring the bell for "+ctx.name+"!"})
 return []`
 }
 export const march = route()
@@ -294,6 +329,10 @@ export const carrier =
 if (ctx.sealed && ctx.state.lastOrder !== ctx.sealed) {
   ctx.state.lastOrder = ctx.sealed
   return []
+}
+if(ctx.here===ctx.home&&ctx.food<6&&ctx.stock){
+ const shop=ctx.objects.find(o=>o.at===ctx.home&&o.kind==="granary")
+ if(shop?.approach)return ctx.play(await shop.approach())
 }
 if (ctx.here === ctx.home && ctx.food < 6 && ctx.acts.includes("load"))
   return ctx.play({title:"Load cart",act:"load",speech:"Fresh loaves for the road."})

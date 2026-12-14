@@ -1,3 +1,4 @@
+import { openMemory } from './memory.mjs'
 import { synthesize, closeSpeech } from './speech.mjs'
 import { advance, field, council, envision, respond } from './adventure.mjs'
 import { initialize } from './life.mjs'
@@ -19,6 +20,8 @@ const counsel = brain()
 const troops = await ranks()
 const jobs = new Map()
 let state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fresh()
+const memories = openMemory(file + '.memory.sqlite')
+memories.restore(state)
 embody(state)
 initialize(state)
 const spirit = adventureMind()
@@ -44,9 +47,10 @@ function display() {
 }
 function saveState(next, bump = true) {
   next.rev = state.rev + Number(bump)
-  writeFileSync(file + '.tmp', JSON.stringify(next), { mode: 0o600 })
-  renameSync(file + '.tmp', file)
-  state = next
+  state = memories.publish(next, (snapshot) => {
+    writeFileSync(file + '.tmp', JSON.stringify(snapshot), { mode: 0o600 })
+    renameSync(file + '.tmp', file)
+  })
 }
 function schedule(accepted) {
   const live = new Set()
@@ -84,6 +88,7 @@ const assets = {
   '/': 'adventure.html',
   '/atlas': 'index.html',
   '/adventure.css': 'adventure.css',
+  '/chart.mjs': 'chart.mjs',
   '/journey.mjs': 'journey.mjs',
   '/scenery.mjs': 'scenery.mjs',
   '/paths.mjs': 'paths.mjs',
@@ -141,7 +146,7 @@ function dispatch() {
   )
 }
 async function journey(input, words) {
-  const next = structuredClone(state),
+  const next = memories.attach(structuredClone(state)),
     j = next.journey
   const completed = work?.answer || work?.error
   if (completed) {
@@ -250,7 +255,7 @@ const server = createServer(async (req, res) => {
     }
     if (busy || rev !== state.rev)
       return send({ world: display(), error: 'The campaign changed. Refresh the atlas.' }, 409)
-    let next = structuredClone(state)
+    let next = memories.attach(structuredClone(state))
     if (next.end && action !== 'new') throw Error('The crossing has been decided.')
     if (action === 'chat') {
       if (consulting) return send({ error: 'Mira is still writing.' }, 409)
@@ -323,7 +328,7 @@ const server = createServer(async (req, res) => {
 server.listen(port, '127.0.0.1', () => console.log('Greyvale · ' + origin))
 for (const event of ['SIGINT', 'SIGTERM'])
   process.once(event, async () => {
-    server.close()
+    server.close(() => memories.close())
     closeSpeech()
     await troops.close()
   })

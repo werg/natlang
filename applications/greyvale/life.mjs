@@ -1,3 +1,6 @@
+import { rememberFact } from './memory.mjs'
+import { validateCue } from './cognition.mjs'
+import { landmarks, reachable } from './public/paths.mjs'
 import { cast, actorEvents } from './actors.mjs'
 import { transfer, checkAddress } from './possessions.mjs'
 import { learn, reader } from './books.mjs'
@@ -91,30 +94,42 @@ export function reminders(s, a, turn, event) {
   const timers = turn.timers ?? []
   if (
     !Array.isArray(timers) ||
-    !timers.every(
-      (t) =>
-        Number.isSafeInteger(t.beats) &&
-        t.beats > 0 &&
-        (t.resume === true ? !!event : typeof t.text === 'string'),
+    timers.some((t) => !t || typeof t !== 'object') ||
+    !timers.every((t) =>
+      'note' in t
+        ? typeof t.note === 'string' && !!t.note.trim()
+        : Number.isSafeInteger(t.beats) &&
+          t.beats > 0 &&
+          (t.resume === true ? !!event : typeof t.text === 'string'),
     )
   )
     throw Error('Use a positive whole number of beats and reminder text.')
+  for (const t of timers) if (t.goal !== undefined || t.cue !== undefined) validateCue(t.goal, t.cue, sites)
   for (const t of timers) {
+    if (t.note) {
+      rememberFact(s, a, 'note', t.note)
+      continue
+    }
     const due = s.t * 4 + s.beat + t.beats
-    if (t.resume) queue(s, a, event.name, { ...event, due, progress: t.progress })
+    if (t.resume) queue(s, a, event.name, { ...event, due, progress: t.progress, goal: t.goal, cue: t.cue })
     else queue(s, a, 'onTimer', { due, text: t.text })
   }
 }
 export function survey(s, a, acts = []) {
   const result = []
-  for (const o of s.fixtures) {
+  const doors = landmarks(s.fixtures)
+  for (const [index, o] of s.fixtures.entries()) {
     const inside = a.inside === o.id
     if (a.inside && !inside) continue
-    const local = a.at === o.at
-    if (!local && !sight(a, o, s.t, s.weather)) continue
+    const local = reachable(a, doors[index])
+    if (
+      !local &&
+      !sight(a, { ...o, place: { x: doors[index].x / 5, y: doors[index].z / 4 } }, s.t, s.weather)
+    )
+      continue
     const { id, kind, name, at, version } = o
     const details = { id, kind, name, at, version }
-    const grants = []
+    const grants = !a.inside && !local ? ['approach'] : []
     if (local) {
       grants.push('inspect')
       if (o.act && acts.includes(o.act)) grants.push('use')
@@ -137,7 +152,7 @@ export function checkInteraction(v, p) {
     !ref ||
     ref.version !== i.version ||
     !Object.hasOwn(ref.grants, i.method) ||
-    !['enter', 'leave', 'visit', 'use', 'pass', 'study', 'put', 'take'].includes(i.method)
+    !['enter', 'leave', 'visit', 'use', 'pass', 'study', 'put', 'take', 'approach'].includes(i.method)
   )
     throw Error('Refresh the object and choose an available operation.')
   if (
@@ -256,6 +271,7 @@ export async function interact(s, a, i) {
   if (i.method === 'study') {
     const book = a.pack.find((b) => b.id === i.id && b.version === i.version && b.kind === 'book')
     if (!book) throw Error('Choose a book still in your pack.')
+    rememberFact(s, a, 'lesson', book.title + ' · ' + book.verse)
     return learn(a, book)
   }
   const o = s.fixtures.find((o) => o.id === i.id)

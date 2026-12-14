@@ -1,3 +1,4 @@
+import { chart } from './chart.mjs'
 import { paint } from './scenery.mjs'
 import { centers, gap } from './paths.mjs'
 const $ = (q) => document.querySelector(q),
@@ -117,6 +118,13 @@ function shelf() {
           '</small><p>' +
           esc(b.verse ?? b.text ?? 'Protection from rain.') +
           '</p>' +
+          (b.report
+            ? story({
+                who: b.report.witness + ' · watch ' + b.report.t,
+                text:
+                  b.report.units.map((u) => u.name).join(', ') + ' · ' + (b.report.stock ?? 0) + ' rations',
+              })
+            : '') +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
           (s.player.inside ? btn('put:' + b.id + ':' + b.version, 'Leave here') : '') +
           (readers.length
@@ -171,7 +179,7 @@ $('#help').onclick = () =>
 <p>Find three floating crystals at Greykeep, the Elms and Amber Mill. Walk close and kindle each one. They will enchant your lantern.</p>
 <p>Move with WASD or the arrow keys. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass points to the next light. A direction or Escape takes control back from the Animus.</p>
 <p><strong>Animus</strong> is a private conversation. Try “Walk to the first light, kindle it, then whisper to Mira.”</p>
-<p><strong>Speak</strong> broadcasts to anyone in earshot. Select a person’s name for a direct conversation. Others can overhear. Mira can wait or follow. Return together to Greykeep for the Atlas, training and workshops.</p>
+<p><strong>Speak</strong> broadcasts to anyone in earshot. Select a person’s name for a direct conversation. Others can overhear. Mira can wait or follow. Open the field map with M to send a request. Return together to Greykeep for council, training and workshops.</p>
 <p>Walking and actions work while the campaign clock is paused. Start time to let the residents go about their business. Decisions use the shared Vigil.</p>`)
 function setMode(m, id = '') {
   mode = m
@@ -191,16 +199,10 @@ for (const el of document.querySelectorAll('[data-mode]'))
     setMode(el.dataset.mode)
     input.focus()
   }
-$('#map').onclick = () => {
-  if (s.council) location.href = '/atlas'
-  else
-    show(
-      '<h2>Wayfarer’s map</h2><p>Meet Mira at Greykeep for the council atlas. Ask the Animus for a route.</p>' +
-        Object.values(centers)
-          .map((o) => btn('way:' + o.id, o.name + ' · ' + Math.round(gap(o, s.player)) + ' m'))
-          .join(''),
-    )
+function fieldMap(id = 'bridge') {
+  show(chart(s, id, esc, btn))
 }
+$('#map').onclick = $('#campaign').onclick = () => fieldMap()
 $('#clock').onclick = () => {
   running = !running
   lastTick = performance.now()
@@ -224,7 +226,19 @@ $('form').onsubmit = (e) => {
   input.blur()
 }
 function run(k) {
+  if (k.startsWith('pin:')) return fieldMap(k.slice(4))
   modal.close()
+  if (k.startsWith('commission:') || k.startsWith('report:')) {
+    const [op, site] = k.split(':')
+    enqueue({
+      op: 'write',
+      id: $('#bearer').value || undefined,
+      ...(op === 'commission'
+        ? { text: $('#instructions').value.trim(), request: site }
+        : { text: 'An account of ' + centers[site].name, site }),
+    })
+    return
+  }
   if (k === 'pilgrim' || k.startsWith('way:')) {
     const id = k === 'pilgrim' ? s.goal?.id : k.slice(4)
     if (id) queue.push({ words: 'Walk to ' + id + (k === 'pilgrim' ? ' and kindle it.' : '.') })
@@ -275,6 +289,7 @@ document.addEventListener('click', (e) => {
   if (el) run(el.dataset.op)
 })
 const labels = {
+  claim: 'Pledge ·',
   enter: 'Enter',
   leave: 'Exit',
   kindle: 'Kindle',
@@ -286,6 +301,8 @@ function render() {
   listen()
   const a = s.player
   $('#clock').textContent = s.end ? 'Ended' : running ? 'Ⅱ Pause' : '▶ Run'
+  $('#campaign').textContent =
+    'Field map　' + s.bells[0] + ' – ' + s.bells[1] + '　·　' + Math.min(16, s.t) + '/16'
   $('#where').textContent =
     centers[a.at].name + ' · ' + s.weather + ' · ' + ['Dawn', 'Noon', 'Dusk', 'Night'][(s.t - 1) % 4]
   $('#gems').textContent = '◆'.repeat(s.lights.length) + '◇'.repeat(3 - s.lights.length)
@@ -381,13 +398,17 @@ function markers() {
   for (const [id, el] of marks) el.hidden = !shown.has(id)
 }
 addEventListener('keydown', (e) => {
-  if (modal.open) return
+  if (modal.open) {
+    if (e.key === 'Enter' && e.target.matches('g[data-op]')) run(e.target.dataset.op)
+    return
+  }
   if (e.key === 'Escape') {
     input.blur()
     queue.push({ cancel: true })
     return
   }
   if (document.activeElement === input || document.activeElement === volume) return
+  if (e.code === 'KeyM') return fieldMap()
   if (e.key === 'Enter') {
     e.preventDefault()
     setMode('say')
@@ -431,7 +452,7 @@ async function sync(now) {
     Number(keys.has('KeyW') || keys.has('ArrowUp')) +
     joy[1]
   const tick = running && !s.end && now - lastTick >= 5500
-  const follow = s.moving
+  const follow = running ? s.moving : s.companionMoving
   if (
     !x &&
     !z &&
@@ -451,6 +472,7 @@ async function sync(now) {
     dx: x * Math.cos(r) + z * Math.sin(r),
     dz: z * Math.cos(r) - x * Math.sin(r),
     tick,
+    running,
     ...cmd,
   }
   last = now

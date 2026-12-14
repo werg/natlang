@@ -3,6 +3,15 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Greyvale personal evidence
+
+A reader deciding whether to accept a journey receives their own memories of the destination.
+Conversation includes the last understood words from the speaker, most recent note and most
+recent received report, each dated and labelled by source. Actor programs can select additional
+evidence for a judgement. The Animus can write a request or copy one known report. This keeps
+remote knowledge tied to witnesses. Coverage includes isolation, interrupted saves, delayed
+delivery and resuming a journey. A live acceptance and return checks integration only.
+
 ### 2026-12-13 — Greyvale individual programs
 
 Astra receives dated local evidence in separate council and marshal calls. Each other person
