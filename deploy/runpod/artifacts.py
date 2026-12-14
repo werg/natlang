@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 SHA = re.compile(r"[0-9a-f]{64}")
 ARTIFACT = re.compile(r"(?:nzs1|nnt1)_[a-z2-7]{52}")
@@ -27,7 +28,7 @@ def client():
     import boto3
     from botocore.config import Config
     return boto3.client("s3", endpoint_url=os.environ["NATLANG_R2_ENDPOINT"],
-                        region_name="auto", config=Config(retries={"mode": "standard", "max_attempts": 4}))
+                        region_name="auto", config=Config(retries={"mode": "standard", "max_attempts": 4}, max_pool_connections=64))
 
 def download(s3, bucket, key, destination, expected=None):
     destination = Path(destination)
@@ -64,10 +65,16 @@ def stage(s3, bucket, key, manifest_sha, cache):
         if str(path) == ".release.json" or str(path) in seen:
             raise ValueError("duplicate or reserved release path")
         sha = require_sha(entry["sha256"])
-        target = cache / path
-        if not target.is_file() or digest(target) != sha:
-            download(s3, bucket, entry["key"], target, sha)
         seen[str(path)] = sha
+    def fetch(entry):
+        path = cache / relative(entry["path"])
+        sha = entry["sha256"]
+        if not path.is_file() or digest(path) != sha:
+            download(s3, bucket, entry["key"], path, sha)
+    # Independent model shards and tokenizer files can hydrate concurrently.
+    # Check all paths before starting any transfers.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(fetch, manifest["files"]))
     checkpoint = str(relative(manifest["checkpoint"]))
     base = str(relative(manifest["base"]))
     if checkpoint not in seen or not any(p.startswith(base + "/") for p in seen):
