@@ -1,0 +1,71 @@
+# Install in the same PRIVATE deployment repository as private-build.workflow.yml.
+name: Deploy private NatLang image to Runpod
+on:
+  workflow_dispatch:
+    inputs:
+      natlang_ref:
+        description: Immutable NatLang deployment source commit SHA
+        required: true
+      image:
+        description: Private inference image pinned by SHA-256 digest
+        required: true
+      mode:
+        type: choice
+        options: [pod, serverless]
+        required: true
+      max_workers:
+        type: number
+        default: 2
+      min_workers:
+        type: number
+        default: 0
+      requests_per_worker:
+        type: number
+        default: 4
+      apply:
+        description: Create paid Runpod resources (false plans only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: natlang-runpod
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: werg/natlang
+          ref: ${{ inputs.natlang_ref }}
+          persist-credentials: false
+      - name: Plan or create immutable deployment
+        env:
+          REF: ${{ inputs.natlang_ref }}
+          IMAGE: ${{ inputs.image }}
+          MODE: ${{ inputs.mode }}
+          MAX_WORKERS: ${{ inputs.max_workers }}
+          MIN_WORKERS: ${{ inputs.min_workers }}
+          REQUESTS_PER_WORKER: ${{ inputs.requests_per_worker }}
+          APPLY: ${{ inputs.apply }}
+          REGISTRY: ${{ vars.RUNPOD_REGISTRY_ID }}
+          GPU: ${{ vars.RUNPOD_POD_GPU }}
+          POOL: ${{ vars.RUNPOD_SERVERLESS_POOL }}
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          NATLANG_R2_ENDPOINT: ${{ vars.NATLANG_R2_ENDPOINT }}
+          NATLANG_R2_BUCKET: ${{ vars.NATLANG_R2_BUCKET }}
+          NATLANG_R2_STATE_PREFIX: ${{ vars.NATLANG_R2_STATE_PREFIX }}
+          NATLANG_DEPLOY_MANIFEST_KEY: ${{ vars.NATLANG_DEPLOY_MANIFEST_KEY }}
+          NATLANG_DEPLOY_MANIFEST_SHA256: ${{ vars.NATLANG_DEPLOY_MANIFEST_SHA256 }}
+          NATLANG_SERVICE_TOKEN: ${{ secrets.NATLANG_SERVICE_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          [[ "$REF" =~ ^[a-f0-9]{40}$ ]]
+          args=("$MODE" --image "$IMAGE" --registry "$REGISTRY"
+                --gpu "${GPU:-NVIDIA L4}" --pool "${POOL:-ADA_24}"
+                --min-workers "$MIN_WORKERS" --max-workers "$MAX_WORKERS"
+                --requests-per-worker "$REQUESTS_PER_WORKER")
+          python3 deploy/runpod/deploy.py "${args[@]}"
+          if [[ "$APPLY" == true ]]; then
+            python3 deploy/runpod/deploy.py "${args[@]}" --apply
+          fi
