@@ -1,3 +1,23 @@
+import {
+  reminders,
+  resume,
+  suspend,
+  resumeFixtures,
+  starter,
+  initialize,
+  queue,
+  nearby,
+  inventory,
+  survey,
+  checkInteraction,
+  interact,
+  calendar,
+  bodies,
+  actorEvents,
+  buildingEvents,
+  invoke,
+} from './life.mjs'
+import { reference } from './charter.mjs'
 import { vigil } from './vigil.mjs'
 import { execute, manual, pulse, loopManual, march, carrier, retainer, captain } from './charter.mjs'
 import { hook, syntax, program } from './mind.mjs'
@@ -18,9 +38,11 @@ import {
 export { atlas }
 const commander = { id: 'commander', at: 'keep', side: 'blue', name: 'Commander' }
 function hear(s, b, a, d) {
-  const v = listen(b, a, d, s.t)
+  const v = listen(b, a, d, s.t, 0, s.weather)
   if (!v) return
   a.heard.push(v)
+  queue(s, a, 'onHear', { voice: v })
+  if (v.direct && v.understood) queue(s, a, 'onAddressed', { voice: v })
   if (v.direct && v.understood && d.command && b.side === a.side && b.id === a.superior) {
     a.order = d.command
     a.pending = null
@@ -59,6 +81,11 @@ function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior
     superior,
     oath,
     tactics,
+    methods: { ...starter },
+    events: [],
+    memories: {},
+    wetness: 0,
+    coat: rank === 'Courier',
     letters: [],
     state: rank === 'Scout' ? { lastOrder: '', destination: objectiveSite } : {},
     device: JSON.stringify(glyph),
@@ -198,6 +225,7 @@ export function fresh() {
     if (a.rank === 'Captain' && s.units.some((b) => b.id === a.superior && b.rank === 'General'))
       a.tactics = 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + a.tactics
   }
+  initialize(s)
   for (const a of s.units.filter((u) => u.side === 'blue')) remember(s, a)
   s.intel.keep = record(s, 'keep')
   s.intel.west = record(s, 'west')
@@ -210,7 +238,7 @@ const facts = (s, a) => ({
   fatigue: a.fatigue,
   skill: a.skill,
   watch: s.t,
-  foes: here(s, a.at).filter((b) => b.side !== a.side).length,
+  foes: here(s, a.at).filter((b) => b.side !== a.side && nearby(a, b)).length,
   here: a.at,
 })
 function publicUnit(s, a) {
@@ -226,7 +254,15 @@ function publicUnit(s, a) {
   }
 }
 function record(s, x, news = []) {
-  return { at: x, t: s.t, units: here(s, x).map((a) => publicUnit(s, a)), stock: s.stores[x], news }
+  return {
+    at: x,
+    t: s.t,
+    units: here(s, x)
+      .filter((a) => !a.inside)
+      .map((a) => publicUnit(s, a)),
+    stock: s.stores[x],
+    news,
+  }
 }
 function remember(s, a) {
   const { oath, advice, device, version, name, id, tactics } = a
@@ -236,6 +272,7 @@ function remember(s, a) {
     rank: a.rank,
     superior: a.superior,
     tactics,
+    methods: a.methods,
     oath,
     advice,
     device,
@@ -249,11 +286,14 @@ function merge(dest, src) {
 }
 function local(s) {
   return here(s, 'keep')
-    .filter((a) => a.side === 'blue')
+    .filter((a) => a.side === 'blue' && !a.inside)
     .map((a) => ({
       ...publicUnit(s, a),
       ...facts(s, a),
       thinking: !!a.pending,
+      wetness: a.wetness,
+      inside: a.inside ?? null,
+      activities: a.events.map((e) => ({ name: e.event.name, thinking: !!e.pending })),
       acted: !!a.acted,
       training: a.training,
       order: a.order,
@@ -264,12 +304,26 @@ export function view(s) {
   const intel = { ...s.intel, keep: record(s, 'keep', s.intel.keep.news) }
   return {
     rev: s.rev,
+    weather: s.weather,
+    workshops: s.fixtures
+      .filter((o) => o.at === 'keep')
+      .map(({ id, kind, name, notice, methods, version, grain, fault, events }) => ({
+        id,
+        kind,
+        name,
+        notice,
+        methods,
+        version,
+        grain,
+        fault,
+        waiting: events?.length ?? 0,
+      })),
     beat: s.beat,
     t: s.t,
     time: today(s.t),
     day: Math.ceil(s.t / 4),
     sightings: s.units
-      .filter((b) => b.at !== 'keep' && sight(commander, b, s.t))
+      .filter((b) => b.at !== 'keep' && !b.inside && sight(commander, b, s.t, s.weather))
       .map((b) => publicUnit(s, b)),
     atlas,
     voices: s.voices ?? [],
@@ -280,7 +334,7 @@ export function view(s) {
         {
           ...terrain(at),
           objects: objects(at).map((o) => o.name),
-          visible: sight(commander, { at, id: 'landmark' }, s.t),
+          visible: sight(commander, { at, id: 'landmark' }, s.t, s.weather),
         },
       ]),
     ),
@@ -306,7 +360,14 @@ export async function chat(s, message, think) {
   check(message.trim(), 'Write to Mira first.')
   const { books, chat, atlas, intel, chronicle, ...base } = view(s)
   const input = {
-    manual,
+    manual:
+      manual +
+      ' Guard calls using ref.grants. To set a timer, await this.remind(beats,text) and handle onTimer via event.text.' +
+      '\nActor events: ' +
+      actorEvents.join(', ') +
+      '. Use event, this and ctx. Return nothing after updating ctx.state, or ctx.play(plan). Workshop events: ' +
+      buildingEvents.join(', ') +
+      '. Use this.state, this.weather, event.visitor and await this.post(text), await this.grind(amount) or await this.dry() for a visitor. Each new workshop gets eight grain. A workshop may ask a private question when judgment is useful.',
     loopManual,
     ...base,
     atlas,
@@ -320,10 +381,41 @@ export async function chat(s, message, think) {
       'Hire or copy costs 8 crowns, 1 recruit and 4 food. Revise costs 3 crowns. All require a training watch in keep. Orders replace previous orders. Only present people hear you. Routes are ids. Walk one edge each watch. A handoff needs both parties in one place. Arrivals bring their reports.',
   }
   const p = await think(null, input)
+  const building = p.proposal === 'workshop'
+  const changes = {}
+  for (const { name, body, question, options } of p.handlers ?? []) {
+    if (question) {
+      check(
+        options?.length >= 2 && options.every((v) => v.trim()),
+        'Supply at least two answers for a personal decision.',
+      )
+      changes[name] =
+        'event.choice=await this.decide(' +
+        [name, question, options].map((x) => JSON.stringify(x)).join(',') +
+        ',event)\n' +
+        body
+    } else changes[name] = body
+  }
+  p.methods = bodies(changes, building)
+  if (building) {
+    const original = s.fixtures.find((o) => o.id === p.pupil && o.at === 'keep')
+    check(!p.pupil || original, 'Choose a local workshop.')
+    check(p.name.trim() && Object.keys(p.methods).length, 'Give the workshop a name and a method.')
+    p.version = original?.version
+    const sample = { name: p.name, grain: 8, methods: p.methods, state: {}, at: 'keep' }
+    const trial = fresh()
+    for (const name of Object.keys(p.methods))
+      await invoke(
+        trial,
+        sample,
+        name,
+        name === 'onWatch' || name === 'onWeatherChanged' ? null : trial.units[0],
+      )
+  }
   if (['hire', 'revise', 'copy'].includes(p.proposal)) {
     check(p.name.trim() && p.oath.trim(), 'The charter needs a name and oath. Ask for a new draft.')
     const target =
-      s.units.find((a) => a.id === p.pupil && a.side === 'blue' && a.at === 'keep') ||
+      s.units.find((a) => a.id === p.pupil && a.side === 'blue' && a.at === 'keep' && !a.inside) ||
       unit('pupil', p.name, 'keep', p.oath, 'moon')
     if (!p.tactics.trim()) p.tactics = target.tactics
     await plans(scene(s, target), p.tactics)
@@ -336,7 +428,36 @@ export async function chat(s, message, think) {
 export function seal(s) {
   const p = s.draft
   check(p, 'Speak with Mira first.')
-  let a = here(s, 'keep').find((u) => u.id === p.pupil && !u.training && u.side === 'blue')
+  if (p.proposal === 'workshop') {
+    check(s.gold >= 3, 'You need three crowns.')
+    let o = s.fixtures.find((o) => o.at === 'keep' && o.id === p.pupil)
+    check(!p.pupil || (o && o.version === p.version), 'This workshop changed. Request a fresh charter.')
+    if (!o) {
+      s.serial = (s.serial ?? 0) + 1
+      o = {
+        id: 'shop-' + s.serial,
+        at: 'keep',
+        kind: 'workshop',
+        building: true,
+        version: 0,
+        state: {},
+        methods: {},
+        grain: 8,
+        notice: '',
+      }
+      s.fixtures.push(o)
+    }
+    o.name = p.name
+    o.version++
+    o.events = []
+    delete o.fault
+    Object.assign(o.methods, p.methods)
+    s.gold -= 3
+    log(s, o.name + ' received its charter.')
+    s.draft = null
+    return
+  }
+  let a = here(s, 'keep').find((u) => u.id === p.pupil && !u.inside && !u.training && u.side === 'blue')
   if (p.proposal !== 'hire') check(a, 'That person must be ready at Greykeep. Ask Mira for a new draft.')
   if (p.proposal === 'order') {
     check(p.words.trim(), 'The order is empty.')
@@ -365,6 +486,7 @@ export function seal(s) {
         p.superior === 'commander' ? 'commander' : 'ash',
       )
       if (a) {
+        u.methods = { ...a.methods }
         u.rank = a.rank
         u.superior = a.superior
         u.lessons = [...a.lessons]
@@ -378,6 +500,8 @@ export function seal(s) {
     } else a.version++
     Object.assign(a, {
       tactics: p.tactics,
+      methods: { ...a.methods, ...p.methods },
+      events: [],
       name: p.name,
       device: p.device,
       advice: p.advice,
@@ -396,27 +520,41 @@ export function seal(s) {
   s.draft = null
 }
 export function scene(s, a) {
-  const crew = here(s, a.at),
+  const crew = here(s, a.at).filter((b) => nearby(a, b)),
     friends = crew.filter((b) => b !== a && b.side === a.side)
-  const steps = a.training ? [a.at] : [a.at, ...atlas[a.at][4].split(' ')]
+  const steps = a.training || a.inside ? [a.at] : [a.at, ...atlas[a.at][4].split(' ')]
   const acts = ['rest']
   if (!a.training) {
-    acts.push('claim', 'drill')
-    if (s.stores[a.at] > 0 && a.food < 10) acts.push('load')
+    if (!a.inside) acts.push('claim', 'drill')
+    if (
+      s.stores[a.at] > 0 &&
+      a.food < 10 &&
+      (!a.inside || s.fixtures.some((o) => o.id === a.inside && o.act === 'load'))
+    )
+      acts.push('load')
     if (a.food > 1 && friends.some((b) => b.food < 10)) acts.push('give')
-    if (objects(a.at).some((o) => o.act === 'recruit') && s.stores[a.at] >= 3) acts.push('recruit')
+    if (
+      s.fixtures.some((o) => o.at === a.at && (!a.inside || a.inside === o.id) && o.act === 'recruit') &&
+      s.stores[a.at] >= 3
+    )
+      acts.push('recruit')
   }
   const f = facts(s, a)
-  const visible = s.units.filter((b) => b.at === a.at || sight(a, b, s.t))
+  const visible = s.units.filter(
+    (b) => nearby(a, b) || (!a.inside && !b.inside && sight(a, b, s.t, s.weather)),
+  )
   if (!visible.includes(a)) visible.push(a)
   return {
     objective,
     objectiveSite,
     ...terrain(a.at),
-    objects: objects(a.at).map(({ stock, ...o }) => ({
-      ...o,
-      remaining: stock ? s.stores[a.at] : undefined,
-    })),
+    objects: survey(s, a, acts),
+    possessions: inventory(a),
+    inside: a.inside ?? null,
+    weather: s.weather,
+    wetness: a.wetness ?? 0,
+    memories: Object.values(a.memories ?? {}),
+    event: { name: 'live', watch: s.t },
     beat: s.beat,
     answer: a.answer ?? null,
     next: Object.fromEntries(Object.keys(atlas).map((x) => [x, direction(a.at, x)])),
@@ -441,11 +579,22 @@ export function scene(s, a) {
     memory: a.memory,
     voices: a.heard,
     sounds: a.sounds ?? [],
-    visible: visible.map((b) => ({
-      ...publicUnit(s, b),
-      distance: a === b ? 0 : Math.round(path(a, b).distance),
-      food: b.at === a.at && b.side === a.side ? b.food : undefined,
-    })),
+    visible: visible.map((b) =>
+      reference(
+        a === b ? 'Actor' : 'Person',
+        {
+          ...publicUnit(s, b),
+          distance: a === b ? 0 : Math.round(path(a, b).distance),
+          food: b.at === a.at && b.side === a.side ? b.food : undefined,
+        },
+        b.at === a.at ? 'local' : 'distant',
+        a === b
+          ? ['look', 'listen', 'say', 'travelTo', 'decide', 'surroundings', 'remind']
+          : b.at === a.at
+            ? ['approach', 'tell']
+            : [],
+      ),
+    ),
     bells: s.bells,
     adviceNow: hook(a.advice, f),
     device: a.device,
@@ -509,6 +658,7 @@ function checkPlans(v, list) {
           (p.act ?? 'rest') === 'rest',
         'Approach a person here as your action.',
       )
+    checkInteraction(v, p)
     const seen = new Set()
     let total = 0
     for (const t of p.transfers ?? []) {
@@ -554,6 +704,7 @@ function immediate(a, p) {
     volume: p.volume,
     to: p.to,
     approach: p.approach,
+    interact: p.interact,
     advice: a.advice,
     device: p.device ?? a.device,
     lesson: p.lesson ?? '',
@@ -602,11 +753,12 @@ async function runActor(s, a, answers) {
     if (!turn.state || typeof turn.state !== 'object' || Array.isArray(turn.state))
       throw Error('Keep private state as an object.')
     if (turn.list) checkPlans(v, turn.list)
+    reminders(s, a, turn)
   } catch (e) {
     // Ask the actor to reconsider using ordinary actions, preserving its last good state.
     a.replies = []
     v.charterError = e.message
-    if (a.at === 'keep') log(s, a.name + ' · ' + e.message)
+    if (a.at === 'keep' && !a.inside) log(s, a.name + ' · ' + e.message)
     issue(s, a, { ...v, plans: [] })
     return
   }
@@ -615,7 +767,7 @@ async function runActor(s, a, answers) {
   if (turn.kind === 'play') return immediate(a, turn.list[0])
   if (turn.kind === 'ask') {
     const { key, question, options, evidence } = turn
-    if (a.at === 'keep') log(s, a.name + ' paused to consider.')
+    if (a.at === 'keep' && !a.inside) log(s, a.name + ' paused to consider.')
     issue(s, a, {
       inquiry: { key, question, options, evidence, resume: turn.resume },
       here: a.at,
@@ -626,21 +778,81 @@ async function runActor(s, a, answers) {
   } else issue(s, a, { ...v, plans: turn.list })
 }
 
+// A reaction can wait on intelligence independently of the recurring method.
+// Commit state in arrival order. Only the first ready physical proposal can act.
+async function react(s, a, answers) {
+  let action
+  const keep = []
+  const snapshot = scene(s, a)
+  const incoming = a.events
+  a.events = []
+  for (const b of snapshot.visible) {
+    if (b.id === a.id) continue
+    if (a.memories[b.id] && a.memories[b.id].watch < s.t - 1)
+      queue(s, a, 'onRecognize', { visitor: b.name, at: b.at })
+    a.memories[b.id] = { id: b.id, name: b.name, at: b.at, watch: s.t }
+  }
+  for (const task of incoming) {
+    if (task.event.name === 'onTimer' && task.event.due > s.t * 4 + s.beat) {
+      keep.push(task)
+      continue
+    }
+    const { event } = task
+    const method = a.methods[event.name]
+    if (!method) continue
+    if (!resume(task, answers)) {
+      keep.push(task)
+      continue
+    }
+    try {
+      const v = { ...snapshot, state: a.state, event, replies: task.replies }
+      const turn = await pulse(method, v, event.name)
+      if (turn.kind === 'ask') {
+        suspend(s, task, a, turn)
+        keep.push(task)
+        continue
+      }
+      check(turn.kind === 'wait' || turn.kind === 'play', 'Return ctx.play or finish the event.')
+      check(
+        turn.state && typeof turn.state === 'object' && !Array.isArray(turn.state),
+        'Keep event state in an object.',
+      )
+      if (turn.kind === 'play') {
+        if (a.acted || a.training || action) {
+          keep.push(task)
+          continue
+        }
+        checkPlans(v, turn.list)
+      }
+      reminders(s, a, turn)
+      if (turn.kind === 'play') action = turn.list[0]
+      a.state = turn.kind === 'play' && action.state ? action.state : turn.state
+    } catch (e) {
+      if (a.at === 'keep' && !a.inside) log(s, a.name + ' · ' + event.name + ' · ' + e.message)
+    }
+  }
+  a.events = [...keep, ...a.events]
+  if (action) return immediate(a, { ...action, state: a.state })
+}
+
 // Only ready decisions commit. A suspended actor has no vote on the world clock.
 export async function tick(s, answers = new Map()) {
   check(!s.end, 'This campaign is over.')
+  initialize(s)
+  await resumeFixtures(s, answers)
   s.travel = []
   const ready = new Map()
   for (const a of s.units) {
-    const d = await runActor(s, a, answers)
+    const d = (await react(s, a, answers)) ?? (await runActor(s, a, answers))
     if (d) {
       validate(s, a, d)
       ready.set(a, d)
     }
   }
-  settle(s, ready)
+  await settle(s, ready)
+  initialize(s)
 }
-function settle(s, by) {
+async function settle(s, by) {
   const closing = s.beat === 3
   const moves = new Map(),
     places = new Map()
@@ -652,9 +864,13 @@ function settle(s, by) {
       const n = Math.min(t.food, 10 - b.food)
       a.food -= n
       b.food += n
-      if (t.text) b.letters.push({ from: a.name, text: t.text })
+      if (n) queue(s, b, 'onGift', { from: a.name, food: n })
+      if (t.text) {
+        b.letters.push({ from: a.name, text: t.text })
+        queue(s, b, 'onLetter', { from: a.name, text: t.text })
+      }
       if (t.dispatch) merge(b.papers, structuredClone(a.papers))
-      if (a.at === 'keep')
+      if (a.at === 'keep' && !a.inside)
         log(
           s,
           a.name + ' passed ' + n + ' food' + (t.text ? ' and a sealed note' : '') + ' to ' + b.name + '.',
@@ -668,7 +884,10 @@ function settle(s, by) {
     for (const listener of [...s.units, commander]) {
       if (listener === source) continue
       const event = sound(source, listener, kind, s.t)
-      if (event) (listener === commander ? s : listener).sounds.push(event)
+      if (event) {
+        ;(listener === commander ? s : listener).sounds.push(event)
+        if (listener !== commander) queue(s, listener, 'onNoise', { sound: event })
+      }
     }
   }
   for (const a of s.units) a.heard = a.heard.filter(recent)
@@ -677,7 +896,7 @@ function settle(s, by) {
     else if (d.act === 'drill' || b.training) emit(b, 'practice')
     else if (d.act === 'load') emit(b, 'loading')
     for (const a of s.units) hear(s, b, a, d)
-    const voice = listen(b, commander, d, s.t)
+    const voice = listen(b, commander, d, s.t, 0, s.weather)
     if (voice) {
       s.voices.push(voice)
       log(s, voice.speaker + ' · ' + voice.db + ' dB · ' + (voice.text || 'Indistinct voice'))
@@ -712,6 +931,10 @@ function settle(s, by) {
         events.push(a.name + ' left for ' + label(d.step) + '.')
         continue
       }
+      if (d.interact) {
+        await interact(s, a, d.interact)
+        if (d.interact.method !== 'use') continue
+      }
       if (d.approach) {
         places.set(a, position(locals.find((b) => b.id === d.approach)))
         continue
@@ -728,7 +951,7 @@ function settle(s, by) {
         const n = Math.min(10 - a.food, s.stores[x])
         a.food += n
         s.stores[x] -= n
-        events.push(a.name + ' loaded ' + n + ' rations.')
+        if (!a.inside) events.push(a.name + ' loaded ' + n + ' rations.')
       }
       if (d.act === 'recruit' && s.stores[x] >= 3) {
         s.stores[x] -= 3
@@ -743,18 +966,20 @@ function settle(s, by) {
           'Guard',
           a.id,
         )
+        recruit.inside = a.inside
         recruit.food = 3
         recruit.training = true
         recruit.acted = true
         s.units.push(recruit)
-        events.push(a.name + ' enrolled ' + recruit.name + '.')
+        if (!a.inside) events.push(a.name + ' enrolled ' + recruit.name + '.')
       }
       if (d.act === 'give') {
         const b = locals.find((b) => b.id === d.recipient)
         const n = Math.min(4, 10 - b.food, a.food - 1)
         b.food += n
         a.food -= n
-        events.push(a.name + ' gave ' + n + ' rations to ' + b.name + '.')
+        if (n) queue(s, b, 'onGift', { from: a.name, food: n })
+        if (!a.inside) events.push(a.name + ' gave ' + n + ' rations to ' + b.name + '.')
       }
     }
     const bands = closing ? locals.filter((a) => !moves.has(a) && a.claim) : []
@@ -797,6 +1022,7 @@ function settle(s, by) {
     // Every witness keeps an independent dispatch. Only returning witnesses
     // and written transfers can carry a report. A rank conveys no remote sight.
     for (const a of locals) {
+      if (a.inside) continue
       const prior = a.papers[x]?.t === s.t ? a.papers[x].news : []
       const report = by.has(a) ? [a.name + ' · ' + by.get(a).report] : []
       a.papers[x] = record(s, x, [...prior, ...events, ...report])
@@ -812,7 +1038,9 @@ function settle(s, by) {
       if (a.at === 'keep' || dest === 'keep') s.travel.push({ actor: publicUnit(s, a), from: a.at, to: dest })
       a.previous = a.at
       delete a.place
+      delete a.inside
       a.at = dest
+      queue(s, a, 'onArrival', { at: dest })
       a.replies = []
       a.pending = null
     }
@@ -823,7 +1051,7 @@ function settle(s, by) {
     }
   }
   for (const a of s.units)
-    if (a.at === 'keep' && a.side === 'blue') {
+    if (a.at === 'keep' && !a.inside && a.side === 'blue') {
       remember(s, a)
       merge(s.intel, a.papers)
     }
@@ -834,8 +1062,9 @@ function settle(s, by) {
     a.claim = false
   }
   s.t++
+  await calendar(s)
   if (s.t <= 16 && s.t % 4 === 1) {
-    for (const x of Object.keys(s.stores)) s.stores[x] += feature(x, 'market')
+    for (const o of s.fixtures) if (o.market) o.grain += o.market
     s.levy += 4
     const pay = s.units.filter((a) => a.side === 'blue').length
     s.gold += 10 - pay

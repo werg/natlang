@@ -1,8 +1,15 @@
+import { interfaceMethods } from '@natlang/node'
 import { getQuickJS } from 'quickjs-emscripten'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 
 export const contract = readFileSync(new URL('turn.d.ts', import.meta.url), 'utf8')
+const describe = Object.fromEntries(
+  ['Person', 'Fixture', 'Actor', 'Letter'].map((name) => [name, interfaceMethods(contract, name)]),
+)
+export function reference(type, fields, scope, names) {
+  return { ...fields, scope, grants: describe[type](['describe', 'methods', ...names]) }
+}
 export const manual =
   `Write an async TypeScript method BODY following turn.d.ts. The receiver this is ctx.self. Return ctx.play(plan) to commit or an array of plans for a NatLang decision. Transfers and addressed speech require local presence. Reserve one food and respect capacity 10. Only direct reports who understand command adopt it. Others may overhear. No imports.
 ` + contract
@@ -10,31 +17,77 @@ export const manual =
 // Installed inside the guest, without references to host objects.
 function inhabit(ctx) {
   const speech = (speech, volume = 'speak') => ({ title: 'Speak', speech, volume })
-  ctx.visible = (ctx.visible ?? []).map((p) => ({
-    ...p,
-    async approach() {
-      return { title: 'Join ' + p.name, approach: p.id }
-    },
-    async tell(text, volume) {
-      return { ...speech(text, volume), to: p.id }
-    },
-  }))
-  ctx.objects = (ctx.objects ?? []).map((o) => ({
-    ...o,
-    async inspect() {
-      return { ...o }
-    },
-    async use() {
-      if (!o.act || !ctx.acts.includes(o.act)) throw Error('Choose a usable fixture.')
-      return { title: o.name, act: o.act }
-    },
-  }))
+  function bind(ref, operations) {
+    const target = { ...ref }
+    const available = {
+      async describe() {
+        return ref.name + ' · ' + ref.at + ' · ' + ref.scope
+      },
+      async methods() {
+        return { ...ref.grants }
+      },
+      ...operations,
+    }
+    for (const name of Object.keys(ref.grants ?? {}))
+      if (Object.hasOwn(available, name)) target[name] = available[name]
+    return target
+  }
+  ctx.visible = (ctx.visible ?? []).map((p) =>
+    bind(p, {
+      async approach() {
+        return { title: 'Join ' + p.name, approach: p.id }
+      },
+      async tell(text, volume) {
+        return { ...speech(text, volume), to: p.id }
+      },
+    }),
+  )
+  ctx.possessions = (ctx.possessions ?? []).map((o) =>
+    bind(o, {
+      async open() {
+        return o.text
+      },
+      async pass(person) {
+        return {
+          title: 'Pass letter',
+          interact: { id: o.id, method: 'pass', version: o.version, to: person.id },
+        }
+      },
+    }),
+  )
+  ctx.objects = (ctx.objects ?? []).map((o) => {
+    const action = (method) => ({ title: o.name, interact: { id: o.id, method, version: o.version } })
+    return bind(o, {
+      async inspect() {
+        return { ...o }
+      },
+      async use() {
+        return { ...action('use'), act: o.act }
+      },
+      async visit() {
+        return action('visit')
+      },
+      async enter() {
+        return action('enter')
+      },
+      async leave() {
+        return action('leave')
+      },
+    })
+  })
+  ctx.timers = []
   ctx.self = {
     ...ctx.visible.find((p) => p.id === ctx.id),
     id: ctx.id,
     name: ctx.name,
     at: ctx.here,
     side: ctx.side,
+    async remind(beats, text) {
+      ctx.timers.push({ beats, text })
+    },
+    async surroundings() {
+      return [...ctx.visible.filter((p) => p.id !== ctx.id), ...ctx.objects, ...ctx.possessions]
+    },
     async look() {
       return ctx.visible
     },
@@ -53,6 +106,25 @@ function inhabit(ctx) {
       if (memo && options.includes(memo.value)) return memo.value
       throw { ...ctx.ask(key, question, options, evidence), resume: true }
     },
+  }
+  if (ctx.workshop) {
+    const effects = []
+    ctx.self = {
+      decide: ctx.self.decide,
+      ...ctx.workshop,
+      state: ctx.state,
+      weather: ctx.weather,
+      async grind(amount) {
+        effects.push({ kind: 'grind', amount })
+      },
+      async post(text) {
+        effects.push({ kind: 'post', text })
+      },
+      async dry() {
+        effects.push({ kind: 'dry' })
+      },
+    }
+    ctx.effects = effects
   }
   return ctx
 }
@@ -75,12 +147,19 @@ export const provision =
 }] : []`
 // A guest VM has no host bindings, file access, timers or network. A broken actor
 // must not exhaust the server or wedge the campaign while its draft is tested.
-export async function pulse(body, ctx) {
-  const built = ts.transpileModule('async function moves(this:Actor,ctx:Turn){\n' + body + '\n}', {
-    reportDiagnostics: true,
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  })
+export function compile(body) {
+  const built = ts.transpileModule(
+    'async function moves(this:Actor,ctx:Turn){const event=ctx.event;\n' + body + '\n}',
+    {
+      reportDiagnostics: true,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    },
+  )
   if (built.diagnostics?.length) throw Error('Charter syntax · ' + built.diagnostics[0].messageText)
+  return built.outputText
+}
+export async function pulse(body, ctx, method = 'live') {
+  const js = compile(body)
   const vm = await getQuickJS(),
     rt = vm.newRuntime()
   rt.setMemoryLimit(12 * 1024 * 1024)
@@ -89,16 +168,16 @@ export async function pulse(body, ctx) {
   const sandbox = rt.newContext()
   try {
     const packet = sandbox.evalCode(`"use strict"; Date = undefined; Math.random = undefined;
-      ${built.outputText}
+      ${js}
       const observation = ${JSON.stringify(ctx)}
       observation.play = plan => ({kind:"play",plan})
       observation.wait = () => ({kind:"wait"})
       observation.ask = (key,question,options,evidence) => ({kind:"ask",key,question,options,evidence})
       const initial=JSON.stringify(observation.state);
       (${inhabit.toString()})(observation)
-      observation.self.moves=moves
-      observation.self.moves(observation).then(
-        result=>globalThis.output=JSON.stringify({result,state:observation.state}),
+      observation.self[${JSON.stringify(method)}]=moves
+      observation.self[${JSON.stringify(method)}](observation).then(
+        result=>globalThis.output=JSON.stringify({result,state:observation.state,timers:observation.timers,effects:observation.effects}),
         e=>globalThis.output=JSON.stringify(e?.resume ? {result:e,state:JSON.parse(initial)} : {error:String(e)})
       )
     `)
@@ -117,11 +196,13 @@ export async function pulse(body, ctx) {
     }
     const raw = unwrap(sandbox.evalCode('globalThis.output'))
     if (typeof raw !== 'string' || raw.length > 65536) throw Error('Return a compact array of moves.')
-    const { result, state, error } = JSON.parse(raw)
+    const { result, state, error, effects, timers } = JSON.parse(raw)
     if (error) throw Error(error)
-    if (Array.isArray(result)) return { kind: 'offer', list: result, state }
-    if (result?.kind === 'play') return { kind: 'play', list: [result.plan], state }
-    if (result?.kind === 'wait') return { kind: 'wait', state }
+    if (ctx.workshop && result?.kind !== 'ask') return { kind: 'effects', state, effects }
+    if (method !== 'live' && result === undefined) return { kind: 'wait', state, timers }
+    if (Array.isArray(result)) return { kind: 'offer', list: result, state, timers }
+    if (result?.kind === 'play') return { kind: 'play', list: [result.plan], state, timers }
+    if (result?.kind === 'wait') return { kind: 'wait', state, timers }
     if (
       result?.kind === 'ask' &&
       typeof result.key === 'string' &&

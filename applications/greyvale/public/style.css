@@ -1132,3 +1132,49 @@ dialog {
     left: 16%;
   }
 }
+
+.shop {
+  margin: 14px 0;
+  padding: 12px 16px;
+  background: #a47b3612;
+  border: 1px solid #97774966;
+  border-radius: 6px;
+}
+.shop h3 {
+  margin-top: 0;
+}
+.Mist .wisp {
+  width: 85%;
+  height: 65%;
+  background: radial-gradient(ellipse, #ecfaffad, transparent 71%);
+}
+.Rain .air:after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    110deg,
+    transparent 0 23px,
+    #e6fbff80 24px,
+    transparent 25px 49px
+  );
+  mask-image: repeating-linear-gradient(176deg, transparent 0 23px, #000 29px, transparent 39px 78px);
+  animation: rainfall 0.64s linear infinite;
+}
+.Rain {
+  --light: #a0b7c8;
+}
+.Rain.Night {
+  --light: #465577;
+}
+@keyframes rainfall {
+  to {
+    background-position: -52px 0;
+    mask-position: 0 78px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .Rain .air:after {
+    animation: none;
+  }
+}

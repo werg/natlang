@@ -105,3 +105,37 @@ replays the method on a fresh observation, starting with the original private st
 scene again before acting. An order cancels unfinished work. Actions are proposals checked at
 commit. The guest has no direct access to other minds or to the host. The game uses structured
 observations for the text-only LFM3 profile. The contest resolves through presence and resolve.
+
+## Event methods and workshops
+
+Open **Garrison → Workshops & charters** to inspect local buildings, commission one or
+revise its methods. The **Commission a bakery** button prepares a message to Mira. Review
+her draft before sealing. New workshops cost three crowns and start with eight grain.
+Grinding consumes one grain per ration. Mills process more during rain. Village markets
+deliver grain each dawn. Rain wets exposed people at different rates and mist limits sight.
+Entering a building provides shelter and limits contact. Leave the room to take a road.
+
+Try asking Mira to teach a person the following.
+
+> When someone gives you food, remember their name and set a reminder for two beats later.
+> When the reminder arrives, thank them quietly if they're still here. If you're uncertain
+> whether to trust a message addressed to you, consider it privately while you keep working.
+
+Each person's book shows their named methods. Hearing, being addressed, receiving a letter,
+getting hungry and entering a room are separate events. A timer uses `await this.remind(2, text)`
+and wakes `onTimer` with `event.text`. Methods returning no plan can update private state.
+The first available physical response gets the action. Other physical responses retry on a
+fresh scene. Every semantic call, including one in a workshop, spends Vigil. An unanswered
+question preserves its event and answers in the save. Changing a workshop charter cancels its
+old decisions, and leaving ends its access to the visitor.
+
+Use `await this.surroundings()` to list references and `await ref.methods()` to discover current
+signatures. The declaration file describes the full vocabulary. Check `ref.grants` before using
+an operation. A distant object exposes its description. A local building may allow entry, and
+its interior exposes additional information. Owned letters can be opened or passed to someone
+present. Memories are dated observations. Every proposed operation is checked on the current
+scene. Mira can change event programs within the available physical operations.
+
+The guest runs actual async JavaScript on each beat. Long decisions resume by replay with
+saved answers. The scheduler persists event records, timers and state, never a JavaScript stack.
+Weather and the road network are scenario rules. Rooms have a single interior each.

@@ -104,6 +104,8 @@ test('six bells end a contest, ties award nothing', async () => {
     b = named(s, 'oak'),
     r = named(s, 'thorn')
   b.at = r.at = 'bridge'
+  // Isolate scoring from the scout's new choice to rest when tired.
+  delete b.methods.onExhaustion
   b.tactics = r.tactics = 'return ctx.play({title:"Contest",act:"claim"})'
   await watch(s)
   assert.deepEqual(s.bells, [0, 0])
@@ -312,4 +314,212 @@ test('nonverbal events have a local level without disclosing identities', async 
   assert(sound.db > terrain('keep').noise)
   assert.deepEqual(Object.keys(sound).sort(), ['db', 'kind', 'watch'])
   assert.equal(scene(s, named(s, 'fox')).sounds.length, 0)
+})
+
+import { queue, invoke } from './life.mjs'
+import { minds } from './vigil.mjs'
+test('scoped interfaces follow distance, entry, exit and memory without retaining access', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    b = named(s, 'lark')
+  b.at = 'watch'
+  s.t = 2
+  const body = `const friend=ctx.visible.find(p=>p.id==="lark")
+ const methods=await friend.methods()
+ ctx.state.outer=[typeof friend.tell,Object.keys(methods),await friend.describe()]
+ const door=(await this.surroundings()).find(o=>o.kind==="granary")
+ return ctx.play(await door.enter())`
+  a.tactics = body
+  await watch(s)
+  assert.equal(a.inside, 'keep-granary')
+  assert.equal(a.state.outer[0], 'undefined')
+  assert.deepEqual(a.state.outer[1], ['describe', 'methods'])
+  const v = scene(s, a)
+  assert.equal(v.visible.length, 1)
+  assert.equal(v.objects.length, 1)
+  assert(v.objects[0].grants.leave)
+  assert(!v.objects[0].grants.enter)
+  assert.deepEqual(v.steps, ['keep'])
+  assert(v.memories.some((o) => o.id === b.id && !o.grants))
+  assert(!view(s).local.some((p) => p.id === a.id))
+  await assert.rejects(
+    plans(v, 'return [{title:"Forge",interact:{id:"keep-yard",method:"enter",version:1}}]'),
+    /Refresh/,
+  )
+  a.tactics = 'return ctx.play(await ctx.objects[0].leave())'
+  await tick(s)
+  assert(!a.inside)
+})
+test('a semantic reaction persists through a save while another event and a journey finish', async () => {
+  let s = yard(),
+    a = named(s, 'ash')
+  a.methods.onHear = 'ctx.state.decision=await this.decide("news","Credit this?",["yes","no"],event.voice)'
+  a.methods.onNoise = 'ctx.state.noises=(ctx.state.noises??0)+1'
+  queue(s, a, 'onHear', { voice: { text: 'News' } })
+  queue(s, a, 'onNoise', { sound: { kind: 'bell' } })
+  a.tactics = 'return ctx.play(await this.travelTo("mill"))'
+  await tick(s)
+  assert.equal(a.at, 'mill')
+  assert.equal(a.state.noises, 1)
+  const job = minds(s).find((t) => t.pending)
+  assert(admit(s, new Map()).includes(job.id))
+  s = JSON.parse(JSON.stringify(s))
+  a = named(s, 'ash')
+  await tick(s, new Map([[job.pending.key, 'yes']]))
+  assert.equal(a.state.decision, 'yes')
+  assert.equal(a.state.lastArrival, 'mill')
+  assert.equal(a.events.length, 0)
+})
+test('a local letter changes ownership exactly once and stale references expire', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    b = named(s, 'nell')
+  a.letters.push({ from: 'Mira', text: 'Birch' })
+  a.tactics = `const note=ctx.possessions[0]
+ ctx.state.read=await note.open()
+ return ctx.play(await note.pass(ctx.visible.find(p=>p.id==="nell")))`
+  await tick(s)
+  assert.equal(a.state.read, 'Birch')
+  assert.equal(a.letters.length, 0)
+  assert.equal(b.letters[0].text, 'Birch')
+  assert(!JSON.stringify(scene(s, named(s, 'pip'))).includes('Birch'))
+  await assert.rejects(
+    plans(
+      scene(s, a),
+      'return [{title:"Pass",interact:{id:' +
+        JSON.stringify(b.letters[0].id) +
+        ',method:"pass",version:1,to:"nell"}}]',
+    ),
+    /Refresh/,
+  )
+})
+test('two physical reactions compete for one action while a third method updates state', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.methods.onWatch = 'return ctx.play(await this.say(event.text))'
+  a.methods.onNoise = 'ctx.state.bell=true'
+  queue(s, a, 'onWatch', { text: 'First' })
+  queue(s, a, 'onWatch', { text: 'Second' })
+  queue(s, a, 'onNoise')
+  await watch(s)
+  assert(a.state.bell)
+  assert.deepEqual(
+    s.voices.map((v) => v.text),
+    ['First'],
+  )
+  await tick(s)
+  assert.deepEqual(
+    s.voices.map((v) => v.text),
+    ['First', 'Second'],
+  )
+})
+test('Mira can charter a workshop, welcome a visitor and consume finite grain', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  await chat(s, 'Make a bakery', async () => ({
+    reply: 'Ready',
+    proposal: 'workshop',
+    name: 'Sunloaf',
+    pupil: '',
+    handlers: [
+      { name: 'onWatch', body: 'await this.grind(5)' },
+      { name: 'onEnter', body: 'await this.post("Hello "+event.visitor)' },
+    ],
+  }))
+  seal(s)
+  const o = s.fixtures.at(-1)
+  assert.equal(s.gold, 21)
+  a.tactics = 'return ctx.play(await ctx.objects.find(o=>o.name==="Sunloaf").enter())'
+  await watch(s)
+  assert.equal(o.notice, 'Hello Captain Alden')
+  assert.equal(a.wetness, 0)
+  assert.equal(named(s, 'lark').wetness, 1)
+  assert.equal(named(s, 'nell').wetness, 3)
+  assert.equal(s.stores.keep, 35)
+  await watch(s)
+  assert.equal(o.grain, 0)
+  assert.equal(s.stores.keep, 40)
+  assert.equal(s.stores.mill, 24)
+  const old = structuredClone(o)
+  o.methods.onWatch = 'await this.grind(-2)'
+  await assert.rejects(invoke(s, o, 'onWatch'), /whole grain/)
+  assert.deepEqual(o.state, old.state)
+})
+test('a charter can give a new named method a personal NatLang decision', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  await chat(s, 'Teach Alden', async () => ({
+    proposal: 'revise',
+    pupil: a.id,
+    reply: 'Ready',
+    name: a.name,
+    oath: a.oath,
+    advice: a.advice,
+    device: a.device,
+    tactics: idle,
+    handlers: [
+      {
+        name: 'onGift',
+        question: 'How to thank them?',
+        options: ['sing', 'smile'],
+        body: 'ctx.state.thanks=event.choice',
+      },
+    ],
+  }))
+  seal(s)
+  assert(view(s).books.ash.files['onGift.ts'].includes('this.decide'))
+  queue(s, a, 'onGift', { food: 1, from: 'Mira' })
+  await tick(s)
+  const pending = a.events[0].pending
+  assert.equal(pending.input.inquiry.evidence.from, 'Mira')
+  await tick(s, new Map([[pending.key, 'smile']]))
+  assert.equal(a.state.thanks, 'smile')
+})
+test('a workshop decision uses the army queue and loses access on exit or revision', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    o = s.fixtures.find((o) => o.id === 'keep-yard')
+  o.methods.onEnter =
+    'const greeting=await this.decide("welcome","How to greet?",["hello","hail"],event); await this.post(greeting)'
+  a.tactics = 'return ctx.play(await ctx.objects.find(o=>o.kind==="yard").enter())'
+  await tick(s)
+  const job = minds(s).find((t) => t.pending)
+  assert(admit(s, new Map()).includes(job.id))
+  const answer = new Map([[job.pending.key, 'hail']])
+  const revised = structuredClone(s)
+  revised.fixtures.find((x) => x.id === o.id).version++
+  await tick(revised, answer)
+  assert.equal(revised.fixtures.find((x) => x.id === o.id).notice, '')
+  const left = structuredClone(s)
+  delete named(left, 'ash').inside
+  await tick(left, answer)
+  assert.equal(left.fixtures.find((x) => x.id === o.id).notice, '')
+  await tick(s, answer)
+  assert.equal(o.notice, 'hail')
+  assert.equal(o.events.length, 0)
+})
+test('a reminder survives a save and wakes independently during a live decision', async () => {
+  let s = yard(),
+    a = named(s, 'ash')
+  a.tactics =
+    'if(!ctx.state.set){await this.remind(2,"market");ctx.state.set=true;return ctx.wait()}return this.decide("errand","Which?",["A","B"],ctx.food)'
+  await tick(s)
+  await tick(s)
+  assert.equal(a.state.reminder, undefined)
+  s = JSON.parse(JSON.stringify(s))
+  await tick(s)
+  assert.equal(named(s, 'ash').state.reminder, 'market')
+  assert(named(s, 'ash').pending)
+})
+test('a tired scout can rest before resuming the recurring method', async () => {
+  const s = yard(),
+    a = named(s, 'oak')
+  a.fatigue = 9
+  a.tactics = 'return ctx.play(await this.travelTo("keep"))'
+  queue(s, a, 'onExhaustion')
+  await watch(s)
+  assert.equal(a.at, 'west')
+  assert.equal(a.fatigue, 3) // Rest removes four fatigue and the elm bower removes two more.
+  await tick(s)
+  assert.equal(a.at, 'keep')
 })

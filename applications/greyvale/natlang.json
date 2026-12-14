@@ -17,7 +17,7 @@
       "arguments": [
         {
           "name": "message",
-          "type": "{ message:string; manual:string; loopManual:string; rev:number; beat:number; t:number; time:string; day:number; sounds:{kind:string;db:number;watch:number}[]; voices:{watch:number; speaker:string; side:string; text:string; db:number; volume:string; understood:boolean; direct:boolean; overheard:boolean}[]; landscape:unknown; sightings:unknown[]; gold:number; levy:number; food:number; travel:unknown[]; bells:number[]; end:string; local:unknown[]; draft:unknown; objective:string; atlas:unknown; intel:unknown; history:unknown[]; events:unknown[]; syntax:string; pupils:unknown[]; terms:string }"
+          "type": "{ message:string; weather:string; workshops:unknown[]; manual:string; loopManual:string; rev:number; beat:number; t:number; time:string; day:number; sounds:{kind:string;db:number;watch:number}[]; voices:{watch:number; speaker:string; side:string; text:string; db:number; volume:string; understood:boolean; direct:boolean; overheard:boolean}[]; landscape:unknown; sightings:unknown[]; gold:number; levy:number; food:number; travel:unknown[]; bells:number[]; end:string; local:unknown[]; draft:unknown; objective:string; atlas:unknown; intel:unknown; history:unknown[]; events:unknown[]; syntax:string; pupils:unknown[]; terms:string }"
         }
       ]
     }

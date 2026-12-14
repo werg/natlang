@@ -20,10 +20,23 @@ export function setRate(bank, n, now = Date.now()) {
   spend(bank, 0, now)
   bank.rate = n
 }
+export function minds(s) {
+  const buildings = (s.fixtures ?? [])
+    .filter((o) => o.events?.length)
+    .map((o) => ({
+      ...o,
+      side: o.at === 'red' ? 'red' : 'blue',
+      oath: 'Serve the visitors of ' + o.name + '.',
+    }))
+  return [...s.units, ...buildings].flatMap((a) => [
+    a,
+    ...(a.events ?? []).filter((t) => t.pending).map((t) => ({ ...a, id: t.id, pending: t.pending })),
+  ])
+}
 export function admit(s, started, now = Date.now()) {
   const accepted = []
   for (const side of ['blue', 'red']) {
-    const queue = s.units.filter((a) => a.side === side && a.pending && !started.has(a.pending.key))
+    const queue = minds(s).filter((a) => a.side === side && a.pending && !started.has(a.pending.key))
     queue.sort((a, b) => a.pending.since - b.pending.since)
     for (const a of queue) {
       if (!spend(s.vigil[side], a.rank === 'General' ? 2 : 1, now)) break

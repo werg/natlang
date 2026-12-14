@@ -14,6 +14,12 @@ export const devices = ['tower', 'stag', 'moon', 'sun', 'pine', 'raven', 'star',
 export const syntax = `Each hook is ONE TypeScript expression returning a quoted string. Use literals, parentheses, comparisons (< <= > >= === !==), && || and ternaries. Only fields food, morale, people, fatigue, skill, watch, foes (numbers), here (location id string). Example advice: food < 3 ? "Seek bread" : "Trust the abbey". Example device: foes > 0 ? "moon" : "sun". Device must return one of ${devices.join(',')}. Return expressions as source strings, without declarations.`
 export const program = (a) => ({
   'question.nl': source('question.nl'),
+  ...Object.fromEntries(
+    Object.entries(a.methods ?? {}).map(([name, body]) => [
+      name + '.ts',
+      'export async function ' + name + '(this:Actor,ctx:Turn){\nconst event=ctx.event\n' + body + '\n}',
+    ]),
+  ),
   'turn.d.ts': contract,
   'moves.ts': 'export async function moves(this:Actor,ctx:Turn){\n' + a.tactics + '\n}',
   [a.rank === 'General' ? 'watch.nl' : 'choose.nl']:

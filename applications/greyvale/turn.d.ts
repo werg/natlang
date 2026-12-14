@@ -8,6 +8,7 @@ interface Plan {
   command?: string
   to?: string
   approach?: string
+  interact?: { id: string; method: string; version: number; to?: string }
   volume?: Volume
   transfers?: { to: string; food: number; text: string; dispatch?: boolean }[]
   state?: Record<string, unknown>
@@ -25,7 +26,7 @@ interface Voice {
   direct: boolean
   overheard: boolean
 }
-interface Person {
+interface Person extends Reference {
   id: string
   name: string
   at: string
@@ -51,11 +52,19 @@ interface Details {
   score?: number
   practice?: number
 }
-interface Fixture extends Details {
+interface Fixture extends Details, Reference {
+  version: number
+  enter(): Promise<Plan>
+  leave(): Promise<Plan>
+  visit(): Promise<Plan>
+  notice?: string
+  grain?: number
   inspect(): Promise<Details>
   use(): Promise<Plan>
 }
 interface Actor extends Person {
+  remind(beats: number, text: string): Promise<void>
+  surroundings(): Promise<Reference[]>
   look(): Promise<Person[]>
   listen(): Promise<Voice[]>
   say(text: string, volume?: Volume): Promise<Plan>
@@ -64,6 +73,12 @@ interface Actor extends Person {
 }
 interface Turn {
   self: Actor
+  event: EventData
+  weather: string
+  wetness: number
+  inside: string | null
+  possessions: Letter[]
+  memories: { name: string; id: string; at: string; watch: number }[]
   objects: Fixture[]
   visible: Person[]
   sounds: { kind: string; db: number; watch: number }[]
@@ -105,4 +120,43 @@ interface Turn {
   play(plan: Plan): { kind: 'play'; plan: Plan }
   wait(): { kind: 'wait' }
   ask(key: string, question: string, options: string[], evidence: unknown): unknown
+}
+interface Reference {
+  id: string
+  name: string
+  at: string
+  scope: 'local' | 'distant' | 'owned' | 'inside'
+  /** Only operations named here exist in this observation. */
+  grants: Record<string, string>
+  describe(): Promise<string>
+  methods(): Promise<Record<string, string>>
+}
+interface Letter extends Reference {
+  open(): Promise<string>
+  pass(to: Person): Promise<Plan>
+}
+interface EventData {
+  name: string
+  choice?: string
+  watch: number
+  voice?: Voice
+  sound?: { kind: string; db: number }
+  from?: string
+  food?: number
+  text?: string
+  weather?: string
+  at?: string
+  visitor?: string
+  [key: string]: unknown
+}
+interface Workshop {
+  decide: Actor['decide']
+  id: string
+  name: string
+  state: Record<string, any>
+  grain: number
+  weather: string
+  grind(amount: number): Promise<void>
+  post(text: string): Promise<void>
+  dry(): Promise<void>
 }

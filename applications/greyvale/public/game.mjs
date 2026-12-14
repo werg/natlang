@@ -120,7 +120,7 @@ function header() {
     '<button data-act="economy">' + icon(k) + '<span><b>' + n + '</b><small>' + t + '</small></span></button>'
   return `<header><div class="brand">${crest}<div><h1>Greyvale</h1><small>The River Compact</small></div></div>
  <div class="res">${supply('coins', s.gold, 'Crowns')}${supply('wheat', s.food, 'Rations')}${supply('users', s.levy, 'Recruits')}<button data-act="vigil" class="flame">${icon('flame')}<span><b id="votive">${flames()}/6</b><small>Vigil</small></span></button></div>
- <div class="controls"><div class="clock">${icon({ Dawn: 'sunrise', Noon: 'sun', Dusk: 'sunset', Night: 'moon' }[s.time])}<div>Day ${s.day} · ${s.time}<small>Watch ${Math.min(16, s.t)} · ${s.beat + 1}/4</small></div></div>
+ <div class="controls"><div class="clock">${icon({ Dawn: 'sunrise', Noon: 'sun', Dusk: 'sunset', Night: 'moon' }[s.time])}<div>Day ${s.day} · ${s.time}<small>${s.weather} · W${Math.min(16, s.t)} · ${s.beat + 1}/4</small></div></div>
  ${btn('audio', sound ? 'volume-2' : 'volume-x', 'Toggle sound')}${btn('help', 'circle-help', 'Field guide')}${btn('settings', 'settings', 'Campaign settings')}</div></header>`
 }
 function board() {
@@ -142,7 +142,7 @@ function board() {
   }
   const side = (n, t) =>
     `<div class="${n ? 'enemy' : ''}">${t} · ${s.bells[n]}<div class="pips">${Array.from({ length: 6 }, (_, i) => '<em class="' + (s.bells[n] > i ? 'on' : '') + '"></em>').join('')}</div></div>`
-  return `<section class="map"><div class="land ${s.time} ${zoom ? 'zoom' : ''}" style="--focus:${s.atlas[focus][1]}% ${s.atlas[focus][2]}%">
+  return `<section class="map"><div class="land ${s.time} ${s.weather} ${zoom ? 'zoom' : ''}" style="--focus:${s.atlas[focus][1]}% ${s.atlas[focus][2]}%">
  ${relief ? survey : weather}<div class="wisp" style="top:8%;left:30%"></div><div class="wisp" style="bottom:2%;left:36%;animation-delay:-13s"></div>
  ${Object.entries(s.atlas).map(pin).join('')}</div>
  <button class="trophy" data-act="help"><div class="flex tag">${icon('flag')} Campaign objective</div><p>Ring the bridge bell six times</p></button>
@@ -155,8 +155,9 @@ function board() {
 function draft() {
   const d = s.draft
   if (!d) return ''
-  return `<div class="draft">${tag(d.proposal + ' · ' + (d.proposal === 'order' ? 'spoken here' : d.proposal === 'revise' ? '3 crowns' : '8 crowns · 1 recruit · 4 food'))}
+  return `<div class="draft">${tag(d.proposal + ' · ' + (d.proposal === 'order' ? 'spoken here' : ['revise', 'workshop'].includes(d.proposal) ? '3 crowns' : '8 crowns · 1 recruit · 4 food'))}
  <h3>${esc(d.name || s.books[d.pupil]?.name)}</h3>${p(d.words || d.oath)}
+ ${source(Object.fromEntries(Object.entries(d.methods ?? {}).map(([k, v]) => [k + '.ts', v])))}
  ${d.oath ? source({ 'hooks.ts': d.advice + '\n' + d.device, 'moves.ts': d.tactics }) + opt('footprints', 'Rehearse draft', 'trial:draft') : ''}
  <div class="row"><button class="seal" data-act="seal">${icon('stamp')}Seal ${d.proposal}</button><button class="minor" data-act="discard">Discard</button></div></div>`
 }
@@ -206,6 +207,7 @@ function pane() {
       ? council()
       : tab === 'Garrison'
         ? `<div class="scroll"><h2>Training yard</h2>${p('Inspect a charter, its code and who reports to whom. Ask Mira to train a soldier. Revisions take one watch in the yard.')}
+ ${opt('warehouse', 'Workshops & charters', 'workshops')}
  ${tag('Roll of service')}${Object.values(s.books).map(soldier).join('')}
  ${opt('users', 'Commission soldier', 'ask:Hire a new soldier whose task is to ')}${opt('coins', 'Market & stores', 'economy')}</div>`
         : `<div class="scroll"><h2>Field journal</h2>${p('Only words heard at home, returning dispatches and the sound of the bell reach this book.')}
@@ -266,7 +268,7 @@ function site(x) {
         .filter((a) => a.at === x)
         .map((a) => p('In sight · ' + a.name))
         .join('') +
-      (local ? soundscape() : '') +
+      (local ? opt('warehouse', 'Workshops & charters', 'workshops') + soundscape() : '') +
       p(
         local
           ? 'You and Mira are here.'
@@ -314,6 +316,10 @@ function book(id) {
       tag('Charter ' + a.version + ' · watch ' + a.seen) +
       p(a.oath) +
       (u?.order ? p('Order · ' + u.order) : '') +
+      (u
+        ? tag(u.wetness + ' / 10 wetness · ' + u.activities.length + ' reactions') +
+          u.activities.map((e) => p(e.name + (e.thinking ? ' · considering' : ' · queued'))).join('')
+        : '') +
       source(a.files) +
       opt('footprints', 'Rehearse this charter', 'trial:' + id) +
       (u && !u.training
@@ -551,6 +557,34 @@ function dispatch(action) {
   if (k === 'trial') trial(...rest)
   if (k === 'vigil') chapel()
   if (k === 'rate') play('rate', v)
+  if (k === 'workshops')
+    show(
+      'Greykeep workshops',
+      p(
+        'A charter costs three crowns. Each new workshop starts with eight grain. Its methods run as time passes or a visitor enters.',
+      ) +
+        s.workshops
+          .map(
+            (o) =>
+              '<section class="shop"><h3>' +
+              esc(o.name) +
+              '</h3>' +
+              tag(o.kind + ' · charter ' + o.version + ' · ' + o.grain + ' grain') +
+              (o.notice ? p(o.notice) : '') +
+              (o.fault ? p(o.fault) : '') +
+              (o.waiting ? tag(o.waiting + ' awaiting judgment') : '') +
+              source(Object.fromEntries(Object.entries(o.methods).map(([k, v]) => [k + '.ts', v]))) +
+              opt('feather', 'Revise charter', 'ask:Revise the ' + o.name + ' workshop so that ') +
+              '</section>',
+          )
+          .join('') +
+        opt(
+          'wheat',
+          'Commission a bakery',
+          'ask:Commission a bakery called Sunloaf. Grind one grain per watch and welcome each visitor by name on entry.',
+        ) +
+        opt('plus', 'Design a workshop', 'ask:Commission a workshop that '),
+    )
   if (k === 'site') site(v)
   if (k === 'book') book(v)
   if (k === 'relief') {
@@ -598,7 +632,7 @@ function dispatch(action) {
           'The keep receives two rations each watch. Each person eats one from its pack. Loading takes a watch. A person can carry ten. Hungry soldiers lose three resolve.',
         ) +
         p(
-          'Each new dawn brings ten crowns, four volunteers and ten food to each village. Pay one crown per person. Debt costs the garrison two resolve. A visitor to a village can recruit one volunteer for three local rations.',
+          'Each new dawn brings ten crowns, four volunteers and ten grain to each village mill. Pay one crown per person. Debt costs the garrison two resolve. A visitor to a village can recruit one volunteer for three local rations.',
         ) +
         p(
           'At home, hire or copy for eight crowns, one volunteer and four rations. Revising costs three crowns. The yard takes one watch.',

@@ -60,9 +60,12 @@ export function path(a, b) {
   }
   return { distance, ridge }
 }
-export function sight(a, b, t) {
+export function sight(a, b, t, weather) {
   const { distance, ridge } = path(a, b)
-  return !ridge && distance <= [125, 205, 100, 26][(t - 1) % 4]
+  return (
+    !ridge &&
+    distance <= [125, 205, 100, 26][(t - 1) % 4] * (weather === 'Mist' ? 0.35 : weather === 'Rain' ? 0.8 : 1)
+  )
 }
 export const levels = { whisper: 34, speak: 62, shout: 88 }
 function received(source, listener, level) {
@@ -73,14 +76,14 @@ export function sound(source, listener, kind, watch) {
   const db = received(source, listener, { footsteps: 53, practice: 64, loading: 58, bell: 115 }[kind])
   if (db >= terrain(listener.at).noise) return { kind, db, watch }
 }
-export function listen(speaker, listener, d, t, noise = 0) {
+export function listen(speaker, listener, d, t, noise = 0, weather) {
   if (speaker === listener || !(d.speech || d.command)) return
   const volume = d.volume ?? 'speak'
-  const db = received(speaker, listener, levels[volume])
+  const db = received(speaker, listener, levels[volume]) - (speaker.inside === listener.inside ? 0 : 20)
   const margin = db - Math.max(terrain(listener.at).noise, noise)
   if (margin < 0) return
   const understood = margin >= 9
-  const known = sight(listener, speaker, t)
+  const known = speaker.inside === listener.inside && sight(listener, speaker, t, weather)
   const direct = d.to === listener.id || (!d.to && !!d.command && listener.superior === speaker.id)
   return {
     watch: t,

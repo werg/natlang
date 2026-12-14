@@ -1,4 +1,5 @@
-import { admit, balance, spend, setRate } from './vigil.mjs'
+import { initialize } from './life.mjs'
+import { minds, admit, balance, spend, setRate } from './vigil.mjs'
 import { createServer } from 'node:http'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join, extname } from 'node:path'
@@ -16,6 +17,7 @@ const counsel = brain()
 const troops = await ranks()
 const jobs = new Map()
 let state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fresh()
+initialize(state)
 let busy = false,
   consulting = false,
   epoch = 0
@@ -42,14 +44,14 @@ function saveState(next, bump = true) {
 }
 function schedule(accepted) {
   const live = new Set()
-  for (const a of state.units) {
+  for (const a of minds(state)) {
     if (!a.pending || state.end) continue
     const { key, input } = a.pending
     live.add(key)
     if (jobs.has(key) || !accepted.includes(a.id)) continue
     const job = {}
     jobs.set(key, job)
-    const run = a.rank === 'General' ? counsel : troops.think
+    const run = a.rank === 'General' && !input.inquiry ? counsel : troops.think
     run(a, input).then(
       (answer) => {
         job.answer = answer

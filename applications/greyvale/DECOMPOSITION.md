@@ -58,3 +58,9 @@ Redhaven including its marshal. No captain owns the state of a follower.
 4. The Node host uses TypeScript's checker to enumerate a declared interface's callable members,
    including inherited signatures, restricted to names granted by the application. This is purely
    declaration plumbing. The application still enforces access when committing an operation.
+
+Workshop methods can also call question.nl. A visitor-bound decision expires when the visitor
+leaves the relevant room. A new charter invalidates the previous version. The host checks a
+whole batch of proposed effects before changing a workshop's grain, notice or visitor wetness.
+Personal reminders become dated events. A guest receives signatures for its currently granted
+methods from the Node host and executes them on isolated copies of the observation.
