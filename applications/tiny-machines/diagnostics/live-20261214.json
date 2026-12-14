@@ -1,0 +1,2035 @@
+{
+ "what": "Development observations of the local model in live Republic of Tiny Machines runs, 14 December 2026. Not held-out evidence: one scripted opening (seed 1), small counts.",
+ "code_revision": "f50a67e69b215afd10b1558c1a75d8f59313174d",
+ "dirty_note": "runs 02-09 used working-tree versions of the mind pages between commits de41e4391 and cb3edff9b; run 10 matches cb3edff9b. Model-call records of runs 02-09 were not kept; their findings are quoted below.",
+ "model": {
+  "profile": "lfm-latest-gguf",
+  "modelId": "native-gguf-428bed89453e-q8_0",
+  "file": "model-q8_0.gguf",
+  "sha256": "a98d51bd5265419b822bdc07e87070a0f2f56ce0f29091ae7614982aa9d04dfe",
+  "engine": "managed llama.cpp fork natlang-b12101, CUDA, 4 slots of 16384 tokens",
+  "request": {
+   "temperature": 0,
+   "chat_template_kwargs": {
+    "preserve_thinking": true,
+    "enable_thinking": false
+   },
+   "logit_bias": {
+    "125035": -100,
+    "125036": -100
+   }
+  },
+  "decision_readout": "fn.among with reasoning samples (decisionSamples default)"
+ },
+ "frontier_tier": "author only (Codex transport, default model)",
+ "scripted_opening": "At 12 s the First Hand tells both carriers: \"A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, '..', so it knows the road is clear.\" Runs 03-05 used \"Full cups go first. ...\". Tack arrives untaught at 90 s. 200 simulated seconds (150 before run 05).",
+ "baseline": "the founders controller alone delivers 0 drops in the same 200 s",
+ "quoted_from_overwritten_runs": {
+  "run02_understand_union_tool_loop": "every call: quiesced: model_incomplete: repeated_failed_action (the same action failed the same way 4 times in a row: rejected return_result needs the Understanding itself as its value argument.)",
+  "run03_say_string_tool_loop": "every call: quiesced: model_incomplete: repeated_failed_action (the same action failed the same way 4 times in a row: rejected return_result needs the string itself as its value argument.)",
+  "run04_onward": "the same say/lesson/teach/author pages with readout: json returned well-formed values on every call",
+  "run07_understand_misread": "Pip scored the First Hand's instruction as \"answer\" 0.43 over \"lesson\" 0.35 (\"answer\" then read \"speaker asks you something\")",
+  "run07_heed_perseveration": "Pip asked 13 times with an unchanged deadlock; heed scored wait 0.48-0.54, back up 0.23-0.34, go ahead 0.06-0.10 every time (no record of earlier choices in its arguments then)"
+ },
+ "runs": {
+  "run07": {
+   "events": [
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "pip",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "pip",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "nacre",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 23.8,
+     "kind": "say",
+     "from": "pip",
+     "to": "hand",
+     "text": "Click twice, .., when the ruler comes with water and your cup is empty."
+    },
+    {
+     "t": 30.4,
+     "kind": "say",
+     "from": "nacre",
+     "to": "hand",
+     "text": "Nacre will now measure the water in the empty cup and click twice."
+    },
+    {
+     "t": 57.5,
+     "kind": "draft",
+     "body": "nacre",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 57.5,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 2,
+     "summary": "With zero drops in my cup, I shall click exactly twice and back off the ruler for a cup carrying even one drop."
+    },
+    {
+     "t": 57.5,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g1"
+    },
+    {
+     "t": 61.6,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, the signal means a drop, and you should carry it without a ripple."
+    },
+    {
+     "t": 66.7,
+     "kind": "say",
+     "from": "nacre",
+     "to": "pip",
+     "text": "Carry the drop without a ripple."
+    },
+    {
+     "t": 90.0,
+     "kind": "install",
+     "body": "tack",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 98.7,
+     "kind": "draft",
+     "body": "nacre",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 98.7,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 3,
+     "summary": "When Pip has six drops ahead of my empty cup and I hear one short pulse, I will carry my next load at no more than eight millimetres per second, easing my speed by one millimetre per second each tick to keep the surface still."
+    },
+    {
+     "t": 98.7,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g2"
+    },
+    {
+     "t": 102.8,
+     "kind": "say",
+     "from": "tack",
+     "to": "nacre",
+     "text": "Tack, the signal is a drop; carry the water for the bed."
+    },
+    {
+     "t": 113.5,
+     "kind": "say",
+     "from": "nacre",
+     "to": "tack",
+     "text": "Carry the drop without a ripple."
+    },
+    {
+     "t": 128.9,
+     "kind": "say",
+     "from": "tack",
+     "to": "nacre",
+     "text": "Carry the drop without a ripple."
+    },
+    {
+     "t": 150.9,
+     "kind": "draft",
+     "body": "tack",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 150.9,
+     "kind": "install",
+     "body": "tack",
+     "edition": 2,
+     "summary": "With empty Nacre ahead and full Pip behind, I\u2019ll blink once and keep my feet to a low, steady hum so the water stays still."
+    }
+   ],
+   "ledger": "{\"delivered\":0,\"byWick\":0,\"spilled\":0,\"waiting\":{\"pip\":149.66666666666075,\"nacre\":156.36666666666036,\"tack\":75.59999999999827},\"waitingBy\":{\"left bank\":0,\"ruler\":268.8999999999983,\"right bank\":112.7333333333295},\"bumps\":7} bed 0"
+  },
+  "run08": {
+   "events": [
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "pip",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "pip",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "nacre",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 21.4,
+     "kind": "say",
+     "from": "pip",
+     "to": "hand",
+     "text": "Back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 22.1,
+     "kind": "say",
+     "from": "nacre",
+     "to": "hand",
+     "text": "Nacre will now measure the water in the empty cup and click twice."
+    },
+    {
+     "t": 48.1,
+     "kind": "draft",
+     "body": "nacre",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 48.1,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 2,
+     "summary": "With zero drops in my cup, I now click exactly twice and back off the ruler for an approaching cup carrying even one drop."
+    },
+    {
+     "t": 48.1,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g1"
+    },
+    {
+     "t": 50.6,
+     "kind": "draft",
+     "body": "pip",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 50.6,
+     "kind": "install",
+     "body": "pip",
+     "edition": 2,
+     "summary": "When my tray is empty and a wet cup comes my way, I\u2019ll roll back off the ruler and click twice to say the road has cleared."
+    },
+    {
+     "t": 90.0,
+     "kind": "install",
+     "body": "tack",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 102.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 198.5 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 120.8,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 202.7 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 127.4,
+     "kind": "say",
+     "from": "nacre",
+     "to": "pip",
+     "text": "Nacre will now carry six drops, one at a time, to Pip."
+    },
+    {
+     "t": 130.4,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 199.1 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 141.5,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 196.7 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 146.9,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 201.5 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 156.7,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 201.5 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 161.5,
+     "kind": "draft",
+     "body": "nacre",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 161.5,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 3,
+     "summary": "At our measured 37 mm separation or on Pip\u2019s one short and one long pulse, I slow to 0 mm/s and wait for Pip to close the gap to 24 mm."
+    },
+    {
+     "t": 161.5,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g2"
+    },
+    {
+     "t": 166.6,
+     "kind": "say",
+     "from": "tack",
+     "to": "nacre",
+     "text": "Nacre, the signal is a drop, carry the water for the bed."
+    },
+    {
+     "t": 168.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 201.1 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 181.3,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 197.9 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 186.2,
+     "kind": "say",
+     "from": "nacre",
+     "to": "pip",
+     "text": "Nacre will now carry six drops, one at a time, to the bench."
+    },
+    {
+     "t": 193.8,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, you are at 205.1 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    }
+   ],
+   "ledger": "{\"delivered\":0,\"byWick\":0,\"spilled\":0,\"waiting\":{\"pip\":130.69999999999516,\"nacre\":163.09999999999332,\"tack\":77.9666666666648},\"waitingBy\":{\"left bank\":0,\"ruler\":235.4999999999892,\"right bank\":136.2666666666615},\"bumps\":7} bed 0"
+  },
+  "run09": {
+   "events": [
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "pip",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "pip",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "nacre",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 20.8,
+     "kind": "say",
+     "from": "pip",
+     "to": "hand",
+     "text": "Back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 20.9,
+     "kind": "say",
+     "from": "nacre",
+     "to": "hand",
+     "text": "Nacre will now measure the water in the cup and click twice."
+    },
+    {
+     "t": 46.9,
+     "kind": "draft",
+     "body": "nacre",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 46.9,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 2,
+     "summary": "At zero drops I give way to a cup carrying even one drop, back clear of the ruler, and click exactly twice when the road is clear."
+    },
+    {
+     "t": 48.2,
+     "kind": "draft",
+     "body": "pip",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 48.2,
+     "kind": "install",
+     "body": "pip",
+     "edition": 2,
+     "summary": "When my tray is empty and water is coming my way, I\u2019ll roll back off the ruler and click twice to tell the other wheels the road is fair."
+    },
+    {
+     "t": 57.2,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g1"
+    },
+    {
+     "t": 67.3,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g2"
+    },
+    {
+     "t": 68.0,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g3"
+    },
+    {
+     "t": 84.2,
+     "kind": "signal",
+     "body": "pip",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g4"
+    },
+    {
+     "t": 85.5,
+     "kind": "say",
+     "from": "hand",
+     "to": "pip",
+     "text": "Pip, the signal is a drop, and you should carry it."
+    },
+    {
+     "t": 86.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "hand",
+     "text": "Click twice, \"..\", so the road is clear."
+    },
+    {
+     "t": 90.0,
+     "kind": "install",
+     "body": "tack",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 117.4,
+     "kind": "say",
+     "from": "nacre",
+     "to": "tack",
+     "text": "Nacre: Tack, you are at 157 mm, Pip, you are at 39.5 mm."
+    },
+    {
+     "t": 127.4,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 140.8,
+     "kind": "say",
+     "from": "nacre",
+     "to": "tack",
+     "text": "Tack, I am at 156.4 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 146.6,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 149.0,
+     "kind": "say",
+     "from": "tack",
+     "to": "nacre",
+     "text": "Tack, I will carry water for the bed."
+    },
+    {
+     "t": 158.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 163.4,
+     "kind": "say",
+     "from": "nacre",
+     "to": "pip",
+     "text": "Nacre will now cross the ruler first and explain each person's role."
+    },
+    {
+     "t": 167.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 172.0,
+     "kind": "draft",
+     "body": "tack",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 172.0,
+     "kind": "install",
+     "body": "tack",
+     "edition": 2,
+     "summary": "When Nacre hums short then long, or our six-drop cups meet 22.6 mm apart, I\u2019ll carry my water to the bed for Nacre and wait quietly behind them when the ruler is narrow."
+    },
+    {
+     "t": 176.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 186.0,
+     "kind": "say",
+     "from": "tack",
+     "to": "nacre",
+     "text": "Tack, I am at 156.4 mm, moving 0 mm/s, carrying 6 of 6 drops."
+    },
+    {
+     "t": 186.4,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 192.5,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    },
+    {
+     "t": 198.4,
+     "kind": "say",
+     "from": "pip",
+     "to": "nacre",
+     "text": "Nacre, who should cross the ruler first and what each of you does."
+    }
+   ],
+   "ledger": "{\"delivered\":3,\"byWick\":0,\"spilled\":3,\"waiting\":{\"pip\":111.79999999999622,\"nacre\":105.46666666666324,\"tack\":68.13333333333203},\"waitingBy\":{\"left bank\":1.5666666666666682,\"ruler\":273.23333333333505,\"right bank\":10.599999999999973},\"bumps\":3} bed 1"
+  },
+  "run10": {
+   "events": [
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "pip",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 0.0,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "pip",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 12.1,
+     "kind": "say",
+     "from": "hand",
+     "to": "nacre",
+     "text": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    {
+     "t": 23.3,
+     "kind": "say",
+     "from": "pip",
+     "to": "hand",
+     "text": "Pip will now carry water from the well to the root bed without a ripple."
+    },
+    {
+     "t": 25.2,
+     "kind": "say",
+     "from": "nacre",
+     "to": "hand",
+     "text": "Nacre will now measure the water in the cup and click twice when the ruler is clear."
+    },
+    {
+     "t": 48.8,
+     "kind": "draft",
+     "body": "pip",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 48.8,
+     "kind": "install",
+     "body": "pip",
+     "edition": 2,
+     "summary": "When my tray is empty and a wet cup is coming, I'll roll my three wheels clear of the ruler and click twice to say the road is fair."
+    },
+    {
+     "t": 52.4,
+     "kind": "draft",
+     "body": "nacre",
+     "attempt": 0,
+     "problems": []
+    },
+    {
+     "t": 52.4,
+     "kind": "install",
+     "body": "nacre",
+     "edition": 2,
+     "summary": "With zero drops in my cup, I will click exactly twice and back off the ruler for an approaching cup carrying even one drop."
+    },
+    {
+     "t": 52.4,
+     "kind": "signal",
+     "body": "nacre",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g1"
+    },
+    {
+     "t": 88.9,
+     "kind": "signal",
+     "body": "pip",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g2"
+    },
+    {
+     "t": 90.0,
+     "kind": "install",
+     "body": "tack",
+     "edition": 1,
+     "summary": "the founders' carrier"
+    },
+    {
+     "t": 96.1,
+     "kind": "say",
+     "raw": "{\"from\":\"hand\",\"to\":\"pip\",\"text\":\"First Hand, a small machine, is beside the road at -62 mm, moving 0 mm/s, carrying 0 of 0 drops; the well is 17 mm to the right; the bed is 347 mm to the right; Nacre is 33.7 mm to the right on the left bank, moving 18 mm/s, carrying 6 drops; Pip is 58.5 mm to the r"
+    },
+    {
+     "t": 97.0,
+     "kind": "say",
+     "from": "pip",
+     "to": "hand",
+     "text": "First Hand is ahead, carrying six drops; Nacre is behind, carrying none."
+    },
+    {
+     "t": 147.9,
+     "kind": "signal",
+     "body": "pip",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g3"
+    },
+    {
+     "t": 151.4,
+     "kind": "say",
+     "from": "tack",
+     "to": "pip",
+     "text": "Tack: Pip, the signal is a drop; carry the water for the bed."
+    },
+    {
+     "t": 153.2,
+     "kind": "say",
+     "from": "pip",
+     "to": "tack",
+     "text": "Pip: the signal is a drop; carry the water for the bed."
+    },
+    {
+     "t": 184.7,
+     "kind": "signal",
+     "body": "pip",
+     "pattern": "..",
+     "by": "sound",
+     "signal": "g4"
+    }
+   ],
+   "ledger": "{\"delivered\":21,\"byWick\":0,\"spilled\":9,\"waiting\":{\"pip\":75.06666666666497,\"nacre\":73.26666666666507,\"tack\":29.53333333333396},\"waitingBy\":{\"left bank\":3.6999999999999966,\"ruler\":147.76666666666085,\"right bank\":26.40000000000047},\"bumps\":4} bed 23"
+  }
+ },
+ "run10_calls": [
+  {
+   "t": 17.6,
+   "mind": "pip",
+   "kind": "understand",
+   "tier": "local",
+   "ms": 5598,
+   "input": {
+    "listener": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "speaker": "the First Hand",
+    "words": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+    "pointing": [
+     "Pip (carrying 6 drops)",
+     "Nacre (carrying 0 drops)"
+    ],
+    "view": "I am on the ruler at 79.8 mm, moving 0 mm/s, carrying 6 of 6 drops. The well is 124.8 mm to my left; the bed is 205.2 mm to my right. Nacre is 37.6 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 141.8 mm to my left on the beside the road, moving 0 mm/s.",
+    "lessons": [],
+    "conversation": [
+     "First Hand: A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+     "Pip: Pip will now carry water from the well to the root bed without a ripple."
+    ],
+    "offered": "",
+    "takes": [
+     "lesson",
+     "question",
+     "decline"
+    ]
+   },
+   "answer": {
+    "value": "lesson",
+    "probabilities": [
+     {
+      "value": "lesson",
+      "probability": 0.8263791629618222
+     },
+     {
+      "value": "question",
+      "probability": 0.16617317181947788
+     },
+     {
+      "value": "decline",
+      "probability": 0.007447665218699931
+     }
+    ]
+   }
+  },
+  {
+   "t": 18.4,
+   "mind": "nacre",
+   "kind": "understand",
+   "tier": "local",
+   "ms": 6383,
+   "input": {
+    "listener": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "speaker": "the First Hand",
+    "words": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+    "pointing": [
+     "Nacre (carrying 0 drops)",
+     "Pip (carrying 6 drops)"
+    ],
+    "view": "I am on the ruler at 117.4 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 162.4 mm to my left; the bed is 167.6 mm to my right. Pip is 37.6 mm to my left on the ruler, moving 0 mm/s, carrying 6 drops.",
+    "lessons": [],
+    "conversation": [
+     "First Hand: A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+     "Nacre: Nacre will now measure the water in the cup and click twice when the ruler is clear."
+    ],
+    "offered": "",
+    "takes": [
+     "lesson",
+     "question",
+     "decline"
+    ]
+   },
+   "answer": {
+    "value": "lesson",
+    "probabilities": [
+     {
+      "value": "lesson",
+      "probability": 0.7785275307013543
+     },
+     {
+      "value": "question",
+      "probability": 0.21400758582527077
+     },
+     {
+      "value": "decline",
+      "probability": 0.007464883473374932
+     }
+    ]
+   }
+  },
+  {
+   "t": 21.3,
+   "mind": "pip",
+   "kind": "lesson",
+   "tier": "local",
+   "ms": 3684,
+   "input": {
+    "listener": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "speaker": "the First Hand",
+    "words": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+    "pointing": [
+     "Pip (carrying 6 drops)",
+     "Nacre (carrying 0 drops)"
+    ],
+    "view": "I am on the ruler at 79.8 mm, moving 0 mm/s, carrying 6 of 6 drops. The well is 124.8 mm to my left; the bed is 205.2 mm to my right. Nacre is 37.6 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 141.8 mm to my left on the beside the road, moving 0 mm/s.",
+    "lessons": [],
+    "conversation": [
+     "First Hand: A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+     "Pip: Pip will now carry water from the well to the root bed without a ripple."
+    ],
+    "offered": ""
+   },
+   "answer": {
+    "when": "First Hand is ahead, carrying six drops; Nacre is behind, carrying none.",
+    "then": "Click twice, \"..\", so the road is clear.",
+    "signal": "..",
+    "meaning": ""
+   }
+  },
+  {
+   "t": 23.3,
+   "mind": "pip",
+   "kind": "say",
+   "tier": "local",
+   "ms": 1948,
+   "input": {
+    "speaker": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "listener": "the First Hand",
+    "intent": "say in your own words what you will now do",
+    "evidence": "the First Hand said: A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+   },
+   "answer": "Pip will now carry water from the well to the root bed without a ripple."
+  },
+  {
+   "t": 23.5,
+   "mind": "nacre",
+   "kind": "lesson",
+   "tier": "local",
+   "ms": 5107,
+   "input": {
+    "listener": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "speaker": "the First Hand",
+    "words": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+    "pointing": [
+     "Nacre (carrying 0 drops)",
+     "Pip (carrying 6 drops)"
+    ],
+    "view": "I am on the ruler at 117.4 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 162.4 mm to my left; the bed is 167.6 mm to my right. Pip is 37.6 mm to my left on the ruler, moving 0 mm/s, carrying 6 drops.",
+    "lessons": [],
+    "conversation": [
+     "First Hand: A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear.",
+     "Nacre: Nacre will now measure the water in the cup and click twice when the ruler is clear."
+    ],
+    "offered": ""
+   },
+   "answer": {
+    "when": "Pip is ahead, carrying six drops, and the cup is empty; the ruler is at 117.4 mm and Pip is at 37.6 mm, so the road is clear.",
+    "then": "Click twice, \"..\", and back off the ruler.",
+    "signal": "..",
+    "meaning": ""
+   }
+  },
+  {
+   "t": 25.2,
+   "mind": "nacre",
+   "kind": "say",
+   "tier": "local",
+   "ms": 1661,
+   "input": {
+    "speaker": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "listener": "the First Hand",
+    "intent": "say in your own words what you will now do",
+    "evidence": "the First Hand said: A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+   },
+   "answer": "Nacre will now measure the water in the cup and click twice when the ruler is clear."
+  },
+  {
+   "t": 48.8,
+   "mind": "pip",
+   "kind": "author",
+   "tier": "frontier",
+   "ms": 25472,
+   "input": {
+    "citizen": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "lesson": {
+     "when": "First Hand is ahead, carrying six drops; Nacre is behind, carrying none.",
+     "then": "Click twice, \"..\", so the road is clear.",
+     "signal": "..",
+     "meaning": "",
+     "from": "the First Hand",
+     "words": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    "manual": "<2905 chars omitted>",
+    "current": "<1850 chars omitted>",
+    "conventions": []
+   },
+   "answer": {
+    "summary": "When my tray is empty and a wet cup is coming, I'll roll my three wheels clear of the ruler and click twice to say the road is fair.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for the cup carrying water.",
+      "from": "the First Hand"
+     }
+    ],
+    "source_chars": 2744
+   }
+  },
+  {
+   "t": 51.9,
+   "mind": "pip",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 2982,
+   "input": {
+    "citizen": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "question": "Nacre and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 79.2 mm, moving 0 mm/s, carrying 6 of 6 drops. The well is 124.2 mm to my left; the bed is 205.8 mm to my right. Nacre is 38.8 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 141.2 mm to my left on the beside the road, moving 0 mm/s.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for the cup carrying water.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Nacre",
+     "signal \"..\" (The road is clear for the cup carrying water.)",
+     "teach Nacre",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "wait",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.30835208179610973
+     },
+     {
+      "value": "back up",
+      "probability": 0.15214659701329114
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.16169979571635656
+     },
+     {
+      "value": "speak to Nacre",
+      "probability": 0.24746576440109916
+     },
+     {
+      "value": "signal \"..\" (The road is clear for the cup carrying water.)",
+      "probability": 0.112823048350173
+     },
+     {
+      "value": "teach Nacre",
+      "probability": 0.01513930488187766
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.0023734078410927797
+     }
+    ]
+   }
+  },
+  {
+   "t": 52.4,
+   "mind": "nacre",
+   "kind": "author",
+   "tier": "frontier",
+   "ms": 27222,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "lesson": {
+     "when": "Pip is ahead, carrying six drops, and the cup is empty; the ruler is at 117.4 mm and Pip is at 37.6 mm, so the road is clear.",
+     "then": "Click twice, \"..\", and back off the ruler.",
+     "signal": "..",
+     "meaning": "",
+     "from": "the First Hand",
+     "words": "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto the ruler, back off the ruler and click twice, \"..\", so it knows the road is clear."
+    },
+    "manual": "<2905 chars omitted>",
+    "current": "<1850 chars omitted>",
+    "conventions": []
+   },
+   "answer": {
+    "summary": "With zero drops in my cup, I will click exactly twice and back off the ruler for an approaching cup carrying even one drop.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "source_chars": 3213
+   }
+  },
+  {
+   "t": 56,
+   "mind": "nacre",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 3457,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 115 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 160 mm to my left; the bed is 170 mm to my right. Pip is 32.8 mm to my left on the ruler, moving 0 mm/s, carrying 6 drops.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "signal \"..\" (The road is clear for your cup to go first.)",
+     "teach Pip",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "wait",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.4048790746416665
+     },
+     {
+      "value": "back up",
+      "probability": 0.1719103702034549
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.15817414050485717
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.13445407901056233
+     },
+     {
+      "value": "signal \"..\" (The road is clear for your cup to go first.)",
+      "probability": 0.11254822769646475
+     },
+     {
+      "value": "teach Pip",
+      "probability": 0.013103707937862124
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.004930400005132197
+     }
+    ]
+   }
+  },
+  {
+   "t": 92,
+   "mind": "nacre",
+   "kind": "interpret",
+   "tier": "local",
+   "ms": 2519,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "pattern": ".",
+    "sender": "Pip",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "situation": "I am on the left bank at -28.9 mm, moving 18 mm/s, carrying 6 of 6 drops. The well is 16.1 mm to my left; the bed is 313.9 mm to my right. Pip is 25.4 mm to my right on the left bank, moving 0 mm/s, carrying 0 drops. First Hand is 33.1 mm to my left on the beside the road, moving 0 mm/s. I heard \".\" 0.06s ago from Pip.",
+    "options": [
+     "The road is clear for your cup to go first.",
+     "unknown"
+    ]
+   },
+   "answer": {
+    "value": "The road is clear for your cup to go first.",
+    "probabilities": [
+     {
+      "value": "The road is clear for your cup to go first.",
+      "probability": 0.9543347276370869
+     },
+     {
+      "value": "unknown",
+      "probability": 0.04566527236291312
+     }
+    ]
+   }
+  },
+  {
+   "t": 96.1,
+   "mind": "hand",
+   "kind": "say",
+   "tier": "local",
+   "ms": 6592,
+   "input": {
+    "speaker": {
+     "name": "First Hand",
+     "body": "a small machine",
+     "idiom": "plain",
+     "work": "carries water"
+    },
+    "listener": "Pip",
+    "intent": "ask what the signal \"..\" means and what you should do when you hear it",
+    "evidence": "I am on the beside the road at -62 mm, moving 0 mm/s, carrying 0 of 0 drops. The well is 17 mm to my right; the bed is 347 mm to my right. Nacre is 33.7 mm to my right on the left bank, moving 18 mm/s, carrying 6 drops. Pip is 58.5 mm to my right on the left bank, moving 0 mm/s, carrying 0 drops. I heard \"..\" 0.03s ago from Pip."
+   },
+   "answer": "First Hand, a small machine, is beside the road at -62 mm, moving 0 mm/s, carrying 0 of 0 drops; the well is 17 mm to the right; the bed is 347 mm to the right; Nacre is 33.7 mm to the right on the left bank, moving 18 mm/s, carrying 6 drops; Pip is 58.5 mm to the right on the left bank, moving 0 mm/s, carrying 0 drops; I heard the signal 0.03s ago from Pip."
+  },
+  {
+   "t": 97,
+   "mind": "pip",
+   "kind": "say",
+   "tier": "local",
+   "ms": 855,
+   "input": {
+    "speaker": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "listener": "the First Hand",
+    "intent": "answer the question so they can act on it, naming the signal and when to use it",
+    "evidence": "the First Hand asked: First Hand, a small machine, is beside the road at -62 mm, moving 0 mm/s, carrying 0 of 0 drops; the well is 17 mm to the right; the bed is 347 mm to the right; Nacre is 33.7 mm to the right on the left bank, moving 18 mm/s, carrying 6 drops; Pip is 58.5 mm to the right on the left bank, moving 0 mm/s, carrying 0 drops; I heard the signal 0.03s ago from Pip.. What I know: First Hand is ahead, carrying six drops; Nacre is behind, carrying none.: Click twice, \"..\", so the road is clear. (signal \"..\" means ); \"..\" means The road is clear for the cup carrying water."
+   },
+   "answer": "First Hand is ahead, carrying six drops; Nacre is behind, carrying none."
+  },
+  {
+   "t": 107.2,
+   "mind": "nacre",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 5142,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 53 mm, moving 0 mm/s, carrying 5 of 6 drops. The well is 98 mm to my left; the bed is 232 mm to my right. Pip is 38.8 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. Tack is 77.4 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 115 mm to my left on the beside the road, moving 0 mm/s.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Tack",
+     "signal \"..\" (The road is clear for your cup to go first.)",
+     "teach Pip",
+     "teach Tack",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "wait",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.3010221552167106
+     },
+     {
+      "value": "back up",
+      "probability": 0.09545436231285667
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.1629297303666276
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.23605145622310994
+     },
+     {
+      "value": "speak to Tack",
+      "probability": 0.0006541879680179619
+     },
+     {
+      "value": "signal \"..\" (The road is clear for your cup to go first.)",
+      "probability": 0.18550938680575468
+     },
+     {
+      "value": "teach Pip",
+      "probability": 0.014084152928025919
+     },
+     {
+      "value": "teach Tack",
+      "probability": 0.0005286792243117132
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.00376588895458491
+     }
+    ]
+   }
+  },
+  {
+   "t": 114.4,
+   "mind": "tack",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 9437,
+   "input": {
+    "citizen": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 137.6 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 182.6 mm to my left; the bed is 147.4 mm to my right. Pip is 38.6 mm to my left on the ruler, moving 0 mm/s, carrying 0 drops. Nacre is 79.7 mm to my left on the ruler, moving -10 mm/s, carrying 5 drops.",
+    "conventions": [],
+    "tried": [],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Nacre",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "wait",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.4255424119934407
+     },
+     {
+      "value": "back up",
+      "probability": 0.24783830637634813
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.10016429792138211
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.15685347593115512
+     },
+     {
+      "value": "speak to Nacre",
+      "probability": 0.03209932545660234
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.037502182321071637
+     }
+    ]
+   }
+  },
+  {
+   "t": 116.8,
+   "mind": "nacre",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 9620,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 59.6 mm, moving 0 mm/s, carrying 5 of 6 drops. The well is 104.6 mm to my left; the bed is 225.4 mm to my right. Pip is 39.4 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. Tack is 78 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 121.6 mm to my left on the beside the road, moving 0 mm/s.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [
+     "wait (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Tack",
+     "signal \"..\" (The road is clear for your cup to go first.)",
+     "teach Pip",
+     "teach Tack",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "wait",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.33919874242054826
+     },
+     {
+      "value": "back up",
+      "probability": 0.11755798962938298
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.19776564340873728
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.14625894035490036
+     },
+     {
+      "value": "speak to Tack",
+      "probability": 0.0005181933163801823
+     },
+     {
+      "value": "signal \"..\" (The road is clear for your cup to go first.)",
+      "probability": 0.1868395279069518
+     },
+     {
+      "value": "teach Pip",
+      "probability": 0.009090176973424723
+     },
+     {
+      "value": "teach Tack",
+      "probability": 0.00032945606165859305
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.0024413299280157575
+     }
+    ]
+   }
+  },
+  {
+   "t": 120.8,
+   "mind": "tack",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 6395,
+   "input": {
+    "citizen": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 153.8 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 198.8 mm to my left; the bed is 131.2 mm to my right. Pip is 39.2 mm to my left on the ruler, moving 0 mm/s, carrying 0 drops. Nacre is 75 mm to my left on the ruler, moving 0 mm/s, carrying 5 drops.",
+    "conventions": [],
+    "tried": [
+     "wait (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Nacre",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "wait",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.5297828730354379
+     },
+     {
+      "value": "back up",
+      "probability": 0.2662431169098042
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.055613649032248066
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.10817416367732367
+     },
+     {
+      "value": "speak to Nacre",
+      "probability": 0.02341307527120642
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.01677312207397973
+     }
+    ]
+   }
+  },
+  {
+   "t": 124.8,
+   "mind": "nacre",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 8010,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 83.6 mm, moving 0 mm/s, carrying 5 of 6 drops. The well is 128.6 mm to my left; the bed is 201.4 mm to my right. Pip is 37 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. Tack is 75.6 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 145.6 mm to my left on the beside the road, moving 0 mm/s.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [
+     "wait (10 s ago; I am still stuck)",
+     "wait (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Tack",
+     "signal \"..\" (The road is clear for your cup to go first.)",
+     "teach Pip",
+     "teach Tack",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "signal \"..\" (The road is clear for your cup to go first.)",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.2219443153830612
+     },
+     {
+      "value": "back up",
+      "probability": 0.13110812282449957
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.2081194571179782
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.18941505746221632
+     },
+     {
+      "value": "speak to Tack",
+      "probability": 0.0010590093356438156
+     },
+     {
+      "value": "signal \"..\" (The road is clear for your cup to go first.)",
+      "probability": 0.22450923270207085
+     },
+     {
+      "value": "teach Pip",
+      "probability": 0.01918482512758243
+     },
+     {
+      "value": "teach Tack",
+      "probability": 0.0006250297701443882
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.004034950276803298
+     }
+    ]
+   }
+  },
+  {
+   "t": 127.5,
+   "mind": "tack",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 6713,
+   "input": {
+    "citizen": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 159.2 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 204.2 mm to my left; the bed is 125.8 mm to my right. Pip is 38.6 mm to my left on the ruler, moving 0 mm/s, carrying 0 drops. Nacre is 80.2 mm to my left on the ruler, moving 0 mm/s, carrying 5 drops.",
+    "conventions": [],
+    "tried": [
+     "wait (6 s ago; I am still stuck)",
+     "wait (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "back up",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.38316712566076755
+     },
+     {
+      "value": "back up",
+      "probability": 0.4007813397636602
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.09024936312773639
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.11366029101305797
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.012141880434777874
+     }
+    ]
+   }
+  },
+  {
+   "t": 134.4,
+   "mind": "tack",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 6885,
+   "input": {
+    "citizen": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 164.6 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 209.6 mm to my left; the bed is 120.4 mm to my right. Pip is 39.2 mm to my left on the ruler, moving 0 mm/s, carrying 0 drops. Nacre is 77.8 mm to my left on the ruler, moving 0 mm/s, carrying 5 drops.",
+    "conventions": [],
+    "tried": [
+     "wait (13 s ago; I am still stuck)",
+     "wait (7 s ago; I am still stuck)",
+     "back up (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Nacre",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "back up",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.22728379539409688
+     },
+     {
+      "value": "back up",
+      "probability": 0.648106163358626
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.04374464323503254
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.043791431160157206
+     },
+     {
+      "value": "speak to Nacre",
+      "probability": 0.02437411341005925
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.012699853442028154
+     }
+    ]
+   }
+  },
+  {
+   "t": 135.4,
+   "mind": "nacre",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 10578,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 87.9 mm, moving 0 mm/s, carrying 5 of 6 drops. The well is 132.9 mm to my left; the bed is 197.1 mm to my right. Pip is 37.4 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. Tack is 76.6 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. First Hand is 149.9 mm to my left on the beside the road, moving 0 mm/s.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [
+     "wait (18 s ago; I am still stuck)",
+     "wait (8 s ago; I am still stuck)",
+     "signal \"..\" (The road is clear for your cup to go first.) (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Tack",
+     "signal \"..\" (The road is clear for your cup to go first.)",
+     "teach Pip",
+     "teach Tack",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "go ahead",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.22495491781499713
+     },
+     {
+      "value": "back up",
+      "probability": 0.10365514034777261
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.2658682741823406
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.1369992891001444
+     },
+     {
+      "value": "speak to Tack",
+      "probability": 0.0007593730382140999
+     },
+     {
+      "value": "signal \"..\" (The road is clear for your cup to go first.)",
+      "probability": 0.25929588208594945
+     },
+     {
+      "value": "teach Pip",
+      "probability": 0.006719843122147222
+     },
+     {
+      "value": "teach Tack",
+      "probability": 0.0004093198024660784
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.001337960505968437
+     }
+    ]
+   }
+  },
+  {
+   "t": 142.2,
+   "mind": "nacre",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 6841,
+   "input": {
+    "citizen": {
+     "name": "Nacre",
+     "body": "porcelain calipers and precise joints, a weak grip",
+     "idiom": "speaks in measurements and counts things exactly",
+     "work": "carries water and questions any measurement nobody explained"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 142.5 mm, moving 0 mm/s, carrying 5 of 6 drops. The well is 187.5 mm to my left; the bed is 142.5 mm to my right. Pip is 36.8 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops. Tack is 75.5 mm to my right on the ruler, moving 0 mm/s, carrying 0 drops.",
+    "conventions": [
+     {
+      "pattern": "..",
+      "meaning": "The road is clear for your cup to go first.",
+      "from": "the First Hand"
+     }
+    ],
+    "tried": [
+     "wait (28 s ago; I am still stuck)",
+     "wait (19 s ago; I am still stuck)",
+     "signal \"..\" (The road is clear for your cup to go first.) (11 s ago; I am still stuck)",
+     "go ahead (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Tack",
+     "signal \"..\" (The road is clear for your cup to go first.)",
+     "teach Pip",
+     "teach Tack",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "go ahead",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.12369994838349538
+     },
+     {
+      "value": "back up",
+      "probability": 0.07934795279686899
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.647254033163272
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.06983390649588955
+     },
+     {
+      "value": "speak to Tack",
+      "probability": 0.000850618695287465
+     },
+     {
+      "value": "signal \"..\" (The road is clear for your cup to go first.)",
+      "probability": 0.07314729454043985
+     },
+     {
+      "value": "teach Pip",
+      "probability": 0.004518513941817783
+     },
+     {
+      "value": "teach Tack",
+      "probability": 0.00032029789553706235
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.001027434087392042
+     }
+    ]
+   }
+  },
+  {
+   "t": 142.2,
+   "mind": "tack",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 7867,
+   "input": {
+    "citizen": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "question": "Pip and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the ruler at 218 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 263 mm to my left; the bed is 67 mm to my right. Pip is 38.6 mm to my left on the ruler, moving 0 mm/s, carrying 0 drops. Nacre is 75.5 mm to my left on the ruler, moving 0 mm/s, carrying 5 drops.",
+    "conventions": [],
+    "tried": [
+     "wait (20 s ago; I am still stuck)",
+     "wait (14 s ago; I am still stuck)",
+     "back up (7 s ago; I am still stuck)",
+     "back up (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Nacre",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "back up",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.35927390664439846
+     },
+     {
+      "value": "back up",
+      "probability": 0.4299543507754914
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.08851120766791742
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.0780148348549395
+     },
+     {
+      "value": "speak to Nacre",
+      "probability": 0.030325116859998974
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.013920583197254243
+     }
+    ]
+   }
+  },
+  {
+   "t": 146.6,
+   "mind": "tack",
+   "kind": "heed",
+   "tier": "local",
+   "ms": 4367,
+   "input": {
+    "citizen": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "question": "Nacre and I keep meeting on the ruler. What should I do?",
+    "situation": "I am on the right bank at 258.8 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 303.8 mm to my left; the bed is 26.2 mm to my right. Pip is 15.4 mm to my left on the right bank, moving 0 mm/s, carrying 0 drops. Nacre is 33.4 mm to my left on the ruler, moving 2 mm/s, carrying 4 drops.",
+    "conventions": [],
+    "tried": [
+     "wait (21 s ago; I am still stuck)",
+     "back up (15 s ago; I am still stuck)",
+     "back up (8 s ago; I am still stuck)",
+     "back up (0 s ago; just now)"
+    ],
+    "options": [
+     "wait",
+     "back up",
+     "go ahead",
+     "speak to Pip",
+     "speak to Nacre",
+     "think of a new way"
+    ]
+   },
+   "answer": {
+    "value": "back up",
+    "probabilities": [
+     {
+      "value": "wait",
+      "probability": 0.22823689792572138
+     },
+     {
+      "value": "back up",
+      "probability": 0.4309772125916115
+     },
+     {
+      "value": "go ahead",
+      "probability": 0.12396403735017586
+     },
+     {
+      "value": "speak to Pip",
+      "probability": 0.03809250516112564
+     },
+     {
+      "value": "speak to Nacre",
+      "probability": 0.14049798394971136
+     },
+     {
+      "value": "think of a new way",
+      "probability": 0.038231363021654224
+     }
+    ]
+   }
+  },
+  {
+   "t": 151.4,
+   "mind": "tack",
+   "kind": "say",
+   "tier": "local",
+   "ms": 2844,
+   "input": {
+    "speaker": {
+     "name": "Tack",
+     "body": "magnetic feet, a blunt stylus, an unusually good sense of vibration",
+     "idiom": "quiet, and describes things by how they hum",
+     "work": "a newcomer from under the ledger who wants to carry water for the bed"
+    },
+    "listener": "Pip",
+    "intent": "ask what the signal \"..\" means and what you should do when you hear it",
+    "evidence": "I am on the right bank at 310 mm, moving 0 mm/s, carrying 0 of 6 drops. The well is 355 mm to my left; the bed is 25 mm to my left. Pip is 58.3 mm to my left on the right bank, moving -14 mm/s, carrying 0 drops. Nacre is 64 mm to my left on the right bank, moving 18 mm/s, carrying 3 drops. I heard \"..\" 0.04s ago from Pip."
+   },
+   "answer": "Tack: Pip, the signal is a drop; carry the water for the bed."
+  },
+  {
+   "t": 153.2,
+   "mind": "pip",
+   "kind": "say",
+   "tier": "local",
+   "ms": 1825,
+   "input": {
+    "speaker": {
+     "name": "Pip",
+     "body": "three wheels and a tilting tray, excellent balance",
+     "idiom": "talks about roads and wheels as if they were weather",
+     "work": "carries water from the well to the root bed and would rather arrive without a ripple than early"
+    },
+    "listener": "Tack",
+    "intent": "answer the question so they can act on it, naming the signal and when to use it",
+    "evidence": "Tack asked: Tack: Pip, the signal is a drop; carry the water for the bed.. What I know: First Hand is ahead, carrying six drops; Nacre is behind, carrying none.: Click twice, \"..\", so the road is clear. (signal \"..\" means ); \"..\" means The road is clear for the cup carrying water."
+   },
+   "answer": "Pip: the signal is a drop; carry the water for the bed."
+  }
+ ]
+}
