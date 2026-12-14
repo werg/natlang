@@ -445,6 +445,7 @@ class CompiledSiteService:
         writer=None,
         load_experience_writer: bool = True,
         writer_snapshot: str | Path | None = None,
+        immutable_basis: bool = False,
         scoped_kb=None,
         seed_kb=None,
         native_query_projector=None,
@@ -495,7 +496,9 @@ class CompiledSiteService:
             basis_module.load_state_dict(saved['basis'])
             basis_id, adapter_id = basis_module.save_artifact(engine)
             basis_module.basis_id, basis_module.adapter_id = basis_id, adapter_id
-            basis_module = basis_module.to(target_device)
+            # Serving cores are predicted by the head; the frozen basis is already
+            # published and exported to SGLang. No second GPU basis allocation.
+            basis_module = basis_module.to('cpu' if immutable_basis else target_device)
         else:
             adapter_id = create_compiler_adapter(engine, config.targets, config.rank)
         head = CompiledSiteHead(config).to(target_device)
@@ -552,6 +555,7 @@ class CompiledSiteService:
             engine, head, adapter_id=adapter_id, release_root=release_root,
             writer=writer, scoped_kb=scoped_kb, seed_kb=seed_kb, basis_module=basis_module,
             native_query_projector=native_query_projector,
+            immutable_basis=immutable_basis,
             max_cache_entries=int(max_cache_entries),
             max_header_cache_entries=int(max_header_cache_entries),
             cleanup_evicted_releases=bool(cleanup_evicted_releases),
