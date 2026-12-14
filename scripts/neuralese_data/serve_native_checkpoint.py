@@ -145,6 +145,10 @@ def build_parser():
                              'POST /v1/natlang/compile-site and GET /v1/natlang/compile-site/health sharing engine.store')
     parser.add_argument('--t3-kb', type=Path, default=None,
                         help='optional ScopedExperienceKB SQLite DB for co-hosted T3 HKB retrieval')
+    parser.add_argument('--t3-kb-index', choices=('ivf', 'exact', 'hnsw'), default='exact',
+                        help='scoped experience KB index (large immutable deployments use ivf)')
+    parser.add_argument('--t3-writer-snapshot', type=Path, default=None,
+                        help='exact local PPLX writer model snapshot for offline serving')
     parser.add_argument('--t3-kb-admission-rows', type=Path, default=None,
                         help='pool rows JSONL for fail-closed HeldAdmission when --t3-kb is set')
     parser.add_argument('--t3-seed-kb', type=Path, default=None,
@@ -356,6 +360,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         key_dim=cfg_meta.key_dim,
         value_dim=cfg_meta.value_dim,
         device=t3_device,
+        index=getattr(args, 't3_kb_index', 'exact'),
     )
     seed_kb = load_t3_seed_kb(
         getattr(args, 't3_seed_kb', None),
@@ -378,6 +383,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         scoped_kb=scoped_kb,
         seed_kb=seed_kb,
         native_query_projector=nqp,
+        writer_snapshot=getattr(args, 't3_writer_snapshot', None),
     )
     if (args.engine == 'sglang'
             and not getattr(args, 'sglang_shared_basis', None)
