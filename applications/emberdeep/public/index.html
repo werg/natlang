@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Emberdeep</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="importmap">
+      { "imports": { "three": "/three/build/three.module.js", "three/addons/": "/three/examples/jsm/" } }
+    </script>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="labels"></div>
+    <div class="vignette"></div>
+
+    <header id="top">
+      <div class="brand">Emberdeep</div>
+      <div class="clock"><span id="sky" class="sky"></span><span id="when">Day 1 · 06:00</span></div>
+      <div class="wealth">
+        <div class="wealth-label"><span>Wealth</span><b id="wealth">0</b><span id="goal">/ 500 by day 12</span></div>
+        <div class="bar"><i id="wealth-bar"></i></div>
+      </div>
+      <div id="stock" class="stock"></div>
+      <div class="controls">
+        <button id="pause" title="Pause (space)">❚❚</button>
+        <button data-speed="1" class="on">1×</button>
+        <button data-speed="2">2×</button>
+        <button data-speed="4">4×</button>
+      </div>
+    </header>
+
+    <div id="plan" class="plan"></div>
+
+    <aside id="roster" class="panel roster"></aside>
+
+    <aside id="inspector" class="panel inspector hidden">
+      <button class="close" id="close-inspector">×</button>
+      <div id="inspect"></div>
+    </aside>
+
+    <div id="chronicle" class="chronicle"></div>
+
+    <footer id="command">
+      <div class="tools" id="tools">
+        <button data-tool="look" class="on" title="Look and select (Q)"><span>◎</span>Look</button>
+        <button data-tool="dig" title="Drag to mark rock for digging (G). Shift-drag to unmark."><span>⛏</span>Dig</button>
+        <button data-tool="bed" title="Place a bed site (1 wood)"><span>▭</span>Bed</button>
+        <button data-tool="kitchen" title="Place a kitchen site (2 stone, 1 wood)"><span>♨</span>Kitchen</button>
+        <button data-tool="forge" title="Place a forge site (3 stone)"><span>⚒</span>Forge</button>
+        <button data-tool="mason" title="Place a mason's bench site (2 stone)"><span>◈</span>Mason</button>
+      </div>
+      <form id="speak" autocomplete="off">
+        <input id="words" placeholder="Speak to the hold… “Kesh, keep three meals in stock” · “dig a room east of the great hall” · “Bodil, what are you doing?”" />
+        <button type="submit">Speak</button>
+      </form>
+      <div id="heard" class="heard"></div>
+    </footer>
+
+    <div id="end" class="end hidden"><div><h1 id="end-title"></h1><p id="end-text"></p><button id="again">Found a new hold</button></div></div>
+    <div id="loading" class="loading"><div>Emberdeep<small>the mountain wakes…</small></div></div>
+
+    <script type="module" src="/main.mjs"></script>
+  </body>
+</html>
