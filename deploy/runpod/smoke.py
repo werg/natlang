@@ -23,7 +23,13 @@ def main():
     if not a.state_id:
         info = call(a.writer, "/v1/neuralese/info")
         assert info["native_state"]["enabled"]
-        written = call(a.writer, "/v1/neuralese/native-states/write-text", {"text": "The example ticket belongs to billing."})
+        placeholder = call(a.writer, "/v1/neuralese/native-states/write-text", {"text": "placeholder"})
+        # Ordinary text writes can intentionally read inline under current policy.
+        # Contextual body initialization creates a spliceable state.
+        written = call(a.writer, "/v1/neuralese/native-states/init-body", {
+            "messages": [{"role": "system", "content": [{"type": "native_state", "id": placeholder["id"]}]},
+                         {"role": "user", "content": "Which team handles an invoice?"}],
+            "placeholder": placeholder["id"], "text": "The example ticket belongs to billing."})
         ident = written["id"]
         print("written", ident, flush=True)
     else:
@@ -35,7 +41,7 @@ def main():
                        {"type": "native_state", "id": ident}]}],
         "max_tokens": 64, "temperature": 0})
     receipts = response["native_state"]["imports"]
-    if not any(r["id"] == ident and r["mode"] == "exact-native-state" for r in receipts):
+    if not any(r["id"] == ident and r["mode"] == "exact-native-state" and r.get("observed_native_state_id", ident) == ident for r in receipts):
         raise SystemExit("FAIL: reader did not import the exact native state")
     print("PASS: exact native-state import", ident)
 
