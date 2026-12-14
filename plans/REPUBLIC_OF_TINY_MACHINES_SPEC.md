@@ -10,21 +10,21 @@ You hold down the talk key and say something to one of them.
 
 **What could you teach just one machine that would still work when a hundred strangers use this bridge?**
 
-That is the first puzzle, the premise of the game, and a question the republic will spend its history answering.
+That is one way into the game. The larger question is what happens when the things you teach become part of a culture you no longer control.
 
 ---
 
-**Reading guide** · [Play the opening](#2-first-playable-story--the-right-of-way) · [Speak machine](#3-robotic-natural-language-is-the-main-instrument) · [Open a citizen's program](#6-each-citizen-is-a-natlang-codebase) · [Build the simulation](#10-simulation-and-natlang-architecture) · [Test inheritance](#the-inheritance-experiment) · [Plan the first release](#13-build-order-and-acceptance-gates)
+**Reading guide** · [Play the opening](#2-first-playable-story--the-right-of-way) · [Speak machine](#3-robotic-natural-language-is-the-main-instrument) · [Open a citizen's program](#6-each-citizen-is-a-natlang-codebase) · [Build the simulation](#10-simulation-and-natlang-architecture) · [Test inheritance](#the-inheritance-experiment) · [Grow a world](#13-a-republic-without-a-script) · [Automate playtests](#14-an-automated-playtest-studio) · [Measure engagement](#15-find-out-whether-people-care) · [Refine the game](#16-turn-playtests-into-better-builds) · [Plan the first release](#17-build-order-and-acceptance-gates)
 
 ## 1. The game in one evening
 
 A real-time, single-player adventure and engineering sandbox set on a watchmaker's immense workbench. You inhabit a small, repairable machine called the **First Hand**. You have a voice, a swivelling lamp, two interchangeable tools and one vote. You can physically build the first version of almost anything. For the town to flourish, somebody else must be able to understand it, operate it, mend it and improve it while you are away.
 
-The watchmaker has gone. A pea plant climbs the window. Its flowers are closing. When the last seedpod opens, the little machines intend to send a travelling workshop across the gap to the next bench, where they can raise a garden of their own.
+In the suggested first history, the watchmaker has gone. A pea plant climbs the window. Its flowers are closing. When the last seedpod opens, the little machines intend to send a travelling workshop across the gap to the next bench, where they can raise a garden of their own.
 
 You decide what sort of republic gets there. A guild of patient artisans might make one exquisite travelling box. A noisy federation of little workshops might lay a road and carry the whole town across. A gardener might train a vine over the gap and teach the next generation to travel on it.
 
-**The campaign ends with an act of independence.** You stay on the old bench. Across the gap, machines you helped raise must establish a working settlement, diagnose an unfamiliar fault and bring the first seedling up without a fresh instruction from you. You can intervene to rescue them. They can try the independence trial again.
+**One ambition is an act of independence.** You stay on the old bench. Across the gap, machines you helped raise must establish a working settlement, diagnose an unfamiliar fault and bring the first seedling up without a fresh instruction from you. You can intervene to rescue them. They can try the independence trial again.
 
 ### What the player does
 
@@ -415,7 +415,7 @@ Start with six citizens and one active construction project. Aim for 24 independ
 
 ### The campaign clock
 
-A garden cycle is the natural chapter. Every dawn the plant reveals the effects of water, light and damage. At dusk people gather if they have arranged to. A player can slow time, pause to inspect, or advance to an agreed event. Fast-forward honors outstanding physical and semantic dependencies.
+For a garden town, a growing cycle is the natural chapter. Elsewhere time might turn on a festival, a migration or a public promise. Every dawn the plant reveals the effects of water, light and damage. At dusk people gather if they have arranged to. A player can slow time, pause to inspect, or advance to an agreed event. Fast-forward honors outstanding physical and semantic dependencies.
 
 | Chapter | New question | A lasting consequence |
 | --- | --- | --- |
@@ -428,13 +428,13 @@ A garden cycle is the natural chapter. Every dawn the plant reveals the effects 
 
 The chapters describe pressures and milestones, with no prescribed quest order. The player can discover the far bench on the first day. Reaching it and establishing an independent community are different achievements.
 
-### A concrete ending
+### An optional trial for garden towns
 
 Before departure, choose who to invite and how to use the available carrying capacity. A skilled teacher takes space that could carry a lathe. A printed design might be useless if its only compatible motor stays behind. The travellers decide whether to join.
 
-As the last connection to the old bench is withdrawn, switch to a spectator view with a local observer's sensory feed. Give the expedition a physically different problem drawn from an authored set of material and layout changes. Examples include a reversed shaft, an unfamiliar paper size or a cloudy window. The same change must be diagnosable through available instruments.
+As the last connection to the old bench is withdrawn, switch to a spectator view with a local observer's sensory feed. Give the expedition a physically different problem arising from the destination’s materials, inhabitants and layout. Examples include a reversed shaft, an unfamiliar paper size or a cloudy window. The same change must be diagnosable through available instruments.
 
-For the initial campaign, success requires all four outcomes over a complete local day.
+For the garden trial, success requires all four outcomes over a complete local day.
 
 1. Establish a renewable or replenishable energy path and end the day with enough charge to restart the next morning.
 2. Keep the seed bed in its viable moisture band through a light and dark period and observe new growth.
@@ -490,13 +490,187 @@ Invite first-time players to sit down without a designer beside them. Watch for 
 
 Ask what they believe each character knew and why a plan failed. If the answer is always “the AI decided,” the game has hidden too much. If the answer is always “the quest required it,” the simulation has given them too little freedom.
 
-## 13. Build order and acceptance gates
+## 13. A republic without a script
+
+**Let me spend a whole evening making a musical instrument. Let the next evening be about who owns the tune.**
+
+Start a new history at the familiar ruler, arrive as a stranger in an established town, or lay out a bare bench and invite founders. In all three cases the player can walk away from the first invitation. Nothing waits for the bridge to be solved. A community that never grows a pea should be able to sustain a whole campaign.
+
+### The world makes invitations
+
+Every citizen has work it values, people it cares about, opinions about beauty and a limited view of what is possible. Let each keep unfinished ideas with the observation that inspired them. An apprentice who enjoys making shadows may ask to borrow a lens even when every battery is full.
+
+1. **Notice.** On a changed observation or a promised review, a citizen compares its experience with its hopes, obligations and previous attempts. Include pleasures worth repeating. A humming axle can sound lovely.
+2. **Imagine.** The citizen can sketch a possible future in words, points, sounds, a demonstration or a small executable experiment. It can act privately, ask someone to join or pin an invitation to a physical board. A second citizen can disagree about what would count as success.
+3. **Choose.** Approach a demonstration, ask who's affected, offer a different experiment, join in, ignore it or propose your own. Saying “Could the whole town sing back to the rain?” and tapping the gutter should be enough to begin. A project can exist with no formal record.
+4. **Try.** Agree on a sign of progress where helpful. Bind “every street can hear” to listeners who will answer from those streets. Subjects of taste get actual auditions and individual opinions. Record the difference between an instrument reading, a promise and a judgment.
+5. **Leave a trace.** Participants can keep, repair, publish, fork, abandon or dismantle the work. Save the materials, memories, debts, jokes, examples and new techniques that actually survive. Those change what people notice next.
+
+The First Hand can fold a scrap of paper over any sight or sound to keep a **wish**. Hum into it, add a sketch, pin a sample, invite a collaborator or put it away. Open it later for a before-and-after view and the last known whereabouts of contributors. Citizens only annotate copies they can reach. No compulsory journal, completion percentage or universal town score.
+
+When a player asks “what's happening?”, a neighbour can offer a witnessed change, an introduction or an invitation to watch. Show where the information came from and how old it is. Merge repeated notices about the same cause. After a refusal, wait for a material change or an invitation to ask again. Leave quiet stretches for absorbed building. Never spawn a crisis because someone is looking at the view.
+
+### One possible history, including its surprising middle
+
+A player gives the clock a Sunday off. “On the morning after six dawns, keep the time to yourself.” The clock's apprentice writes a method that keeps the escapement running and lifts the striker. A workshop that counts public chimes misses a delivery. A deaf potter whose floor vibrates with each strike has the best morning of her life.
+
+The potter proposes a street of silent workshops. A tinkerer stretches thread between two winding keys to share the beat privately. Children pluck it. Someone learns to encode names in the rhythm. Another district starts ordering pottery over the thread. Now the clockmaker would like to charge rent on a public clock whose most valuable output is silence.
+
+Follow any thread. Found a postal cooperative, compose a piece for thirty shutters, contest a bill, make a vibration alphabet or leave on a spool boat. A player who physically removes the bell before anyone learns to count it should see a different history. No Sunday event, postal technology unlock or rent dispute lives in the engine.
+
+### Generate starting conditions and let history do the rest
+
+Build an expanding house of connected work surfaces. A room can contain many benches. A stairwell, clothesline, dumbwaiter or patch of shared sunlight can connect communities before anyone travels between them. Generate the next room's boundary conditions and prior inhabitants before the first signal can cross. Persist them on discovery. Travel, correspondence and remote work obey section 10. Simulate distant promises to their next dependency and wake the relevant people when it arrives. Slow the simulation visibly if the host falls behind.
+
+| Vary independently | Examples of what varies | Consequences worth discovering |
+| --- | --- | --- |
+| Geometry and motion | Tilting tray, moving strips of paper, stacked shelves, floating islands | Who can see, touch, travel together or leave a permanent mark |
+| Material and renewal | Wax that takes impressions, resonant wire, daily scraps, one irreplaceable pane | Which designs are reproducible, worth repairing or precious as originals |
+| Time and weather | Long still light, irregular draughts, condensation, vibrations through a wall | Which promises need a clock, forecast, witness or reserve |
+| Bodies and perception | Shared chassis, incompatible grips, narrow hearing bands, no common sense channel | Whether a third party, written sample or constructed transducer helps |
+| Society and history | One family of makers, itinerant choir, divided archive, abandoned factory | What a newcomer inherits, who can explain it, whose consent matters |
+| Taste and ambition | Delight in symmetry, solitude, hospitality, speed, preservation, surprise | Why two towns with the same supplies choose different futures |
+
+These axes describe a space to build toward. Add a material only with working contact, sensing, transformation and persistence rules. Each new primitive must combine with two existing systems and survive an unanticipated use. A conductive ribbon might carry a signal, drive a wheel and be woven into a flag. Keep the intended use out of the object type.
+
+**World generation contract**
+
+- A versioned recipe specifies spatial constraints, supplies and sources, body distributions, initial relationships, sensory channels, environmental processes, historical duration and independent random streams. Record parent recipes, imported inventions and the complete generated snapshot. Allow players to draw a coastline, choose founders, or carry one family heirloom into a fresh history.
+- A Natlang world builder proposes coherent combinations and a reason these people live here. Exact services lay out solids, check contacts, account for stock and verify reachable controls. Run founders through ordinary play for the requested prehistory. A prior agreement needs actual participants and a record. A ruin should once have worked.
+- For ordinary starts require a witnessed way to obtain power, recover mobility and affect another citizen, directly or through a medium. Verify on a disposable branch with legal actions. Check that the player can discover relevant evidence through the chosen access mode. Keep witnesses private. Mark unsolved generations separately from proven impossibilities and report rejected starts by reason. Allow deliberately stranded starts in the editor.
+- Preserve a variety of **consequences**. Index histories by dependency structure, who taught whom, topology of communication, kinds of work, how decisions were made and what survived a founder. Mutate a parent along one axis or transplant a working invention into unfamiliar circumstances. Keep both productive and strange failures. A new paint colour earns no extra coverage of a mechanism.
+- Let a player retire the First Hand, leave a letter and take up another body by invitation. The new arrival inherits its own senses, relationships and access. The human remembers the old town. Rediscover what it became through visits and surviving records. Continue after any trial, split a save into rival histories or close the album on a chosen day.
+
+## 14. An automated playtest studio
+
+Build this alongside the first two citizens. It should answer **what can happen, what keeps happening, what could a player have noticed, and where would a different decision have mattered?** Human play supplies the evidence about enjoyment.
+
+### Give the player bot exactly one seat
+
+Use the shipping simulation, permissions, observation projection and live Natlang roles. A headless player receives the First Hand's accessible sights, sounds, controls, notebook and public information. It can point, speak, move, use tools, open instruments, wait, save, return or leave. Feed back only effects it could perceive. Give a separate browser player pixels, sound or captions and ordinary input events to uncover camera, timing, focus, legibility and control problems hidden by structured observations. Record the input mode. Keep the evaluator, generator recipe, solution witnesses, scoring function and hidden citizen state out of both seats.
+
+The studio runs its own proposed Natlang functions separately from the citizens' programs.
+
+| Function | Inputs → result | Boundary |
+| --- | --- | --- |
+| `world/compose.nl` | Coverage gaps and development recipes → candidate founding conditions | Cannot write outcomes or install special quest logic |
+| `player/explore.nl` | Perceived scene, private history and temperament → purpose, attempted input or decision to leave | Can change its mind and invent a project |
+| `review/readPlay.nl` | Player-visible timeline → likely expectation, evidence, uncertainty and next discriminating test | First pass stays blind to implementation and variant |
+| `review/explain.nl` | First pass, receipts and branch outcomes → competing causes with supporting spans | Distinguishes a missing clue from a missed clue |
+| `design/experiment.nl` | Reproductions, successful exceptions and constraints → proposed change, prediction and disproof | No write access to live worlds, scorers or confirmation cases |
+
+Exact services own generation checks, input delivery, recording, forks, conservation, comparison and rendering. Use the existing [Natlang rehearsal and investigation tools](../docs/ADAPTATION.md) for detached case reduction, chronological checks and metered experiments. Keep the simulation authoritative for physics and history. A chronological script is useful for reproducing a fault. Free exploration chooses the next action after seeing the last result.
+
+### Test several different games inside this game
+
+| Lane | How it plays | What would send us back to work |
+| --- | --- | --- |
+| Mechanical properties | Generate legal assemblies and sequences of grip, transfer, cut, copy, promise, sleep, save and reload. Vary simultaneous claims and arrival times. | Created stock, duplicated effects, leaked knowledge, lost obligations, a remote process that runs faster out of view |
+| Perception and teaching | Run section 12 pairs plus interruptions, poor visibility, different bodies and incompatible dialects. Remove the teacher after a lesson. | A learner follows a hidden fact, forgets a correction or succeeds through the teacher doing the work |
+| Free play | Start with no quest text. Vary curiosity, dexterity, memory, patience, social initiative and willingness to read. Let the player abandon a plan. | Every path requires one tutorial action, repeated unexplained stalls, or apparent freedom that always funnels into one job |
+| Deliberate pressure | Try to prosper without talking, without building, through delegation, by hoarding, by teaching one rule everywhere or by doing nothing. Compare a competent manual player. | A single cheap tactic wins across conflicting purposes, all problems solve themselves, or every success demands constant intervention |
+| Presentation | Play the delivered build with keyboard, pointer, captions, reduced motion, muted sound and different display sizes. Replay fast gestures, overlaps and long thoughts. | A cue is mechanically present but invisible, masked, too late, inaccessible or attributed to the wrong citizen |
+| Generations | Leave a community alone, change seasons, migrate, split a tradition, retire a founder, reconnect and load an old save. | Runaway work queues, cultural collapse for mechanical reasons, frozen settlements, unbounded duplication or erased differences |
+
+Keep fast exact checks independent of model availability. Mark live lanes unavailable if a required role cannot run. A recorded trace can verify playback only. Exercise a service outage separately and verify a clean pause and recovery.
+
+### Record enough to explain a quiet minute
+
+For each development run keep a manifest with the build and dirty state, world and lineage hashes, initial save, program editions, model and tokenizer identities, role configuration, sampling, random streams, input profile, time and spend allowances, scoring version and parent branch. Record a terminal reason even for missing output, a crash or a budget stop.
+
+For each consequential interval retain simulation tick, elapsed real time, player-visible observation references, actor, attempted input, acknowledgment, effect receipt or refusal, first perceivable consequence, affected objects, dependencies and next action. Link delayed effects back to their causes. Keep rendering stalls, inference waits, deliberate time skips, menus and ordinary world time distinct. Store privileged facts in a separate evaluator stream. Detailed recording here applies to synthetic runs. Human sessions follow section 15.
+
+Detect candidate moments from events, then inspect the view before assigning a cause.
+
+- **Lost intent.** Three similar attempts with no changed evidence, or an acknowledgment followed by no perceivable result. Check whether the player was deliberately repeating a measurement.
+- **Chores.** Repeated equivalent inputs for an unchanged purpose. Fork at the second repetition and offer a teachable routine. Does it free attention for a different choice or remove the pleasure of operating the tool?
+- **Spectatorship.** A long pause while the world changes. Look for camera tracking, inspection, a prediction or a later response. Keep “unknown” available. A silent minute watching a first flight may be the best minute in the game.
+- **Agency.** At a decision, compare feasible alternatives including walking away. Trace differences in physical results, relationships, knowledge, beauty or later available actions. Record whether the player could perceive the difference. Count repeated paths to the same result together.
+- **Discovery and reuse.** Identify a new method, its author, independent adoption, modification and later effect. Remove the suspected contribution in a fork. A program that was copied but never used has a different story.
+- **Dominance and drift.** Group successful histories by the mechanisms they actually depended on. Track concentration within each purpose and across generations. Inspect rare successes as carefully as common failures.
+
+### Find the smallest world that still has the problem
+
+Replay identical inputs and recorded model results to the last matching snapshot. Verify receipts and state hashes on the reference build. For a changed decision, fork before the cause, invalidate dependent observations and run the affected policies live again. Keep unrelated exogenous events paired where possible. Record divergence. Repeating recorded downstream decisions after their premises change would erase the effect under study.
+
+Remove unrelated citizens, shorten prehistory, simplify geometry and delete actions while preserving the symptom and evidence available to the player. Keep both the small reproduction and the original full history. Repeat stochastic failures and report how often they occur. Search neighbouring worlds for the same failure and for a close success. Save a playable before-and-after clip and a proposed regression check.
+
+Start with pairwise coverage across world axes. Add targeted triples when two changes interact, then search underrepresented histories, near misses, surprising successes and boring stretches. Reserve a random sample of ordinary starts for prevalence estimates. Search results tell us what is possible. Only the ordinary sample estimates how often a player will meet it.
+
+## 15. Find out whether people care
+
+The question after a good session is **“What do you want to try next, and why here?”** Give people an honest opportunity to find out. Track attachment, understanding, creative freedom and frustration separately. A short, satisfying ending is a good outcome.
+
+### Three kinds of evidence
+
+1. **Watch first encounters.** Begin with twelve unfamiliar players across different levels of building-game experience, including people using alternative controls. Rotate the ruler, a busy inherited town and an unstructured workshop. Give only the controls and a way to leave. Observe quietly. Afterwards replay one hesitation and one apparent success with permission. Ask “What did you think would happen?”, “What told you that?” and “Was there anything you wanted to do but couldn't?” Treat this as discovery work.
+2. **Offer one more experiment.** In a separate comparison, give everyone the same paid introduction period, initially 15 minutes. Make saving and leaving easy throughout. At the end offer equally prominent choices to finish or keep playing for up to ten minutes, with pay unchanged. Remove the moderator, suggested objectives, rewards and reminders. A player can keep watching a chosen process. Ask afterwards what they were trying to see or change.
+3. **Let a town become familiar.** Offer a take-home build for seven days with persistent saves and equal access. Keep the world paused while closed. No reminders, daily rewards or losses for being away. Record voluntary returns separately from scheduled research visits. At the end ask people to draw or describe a favourite machine, what changed since their first visit and what they would miss if this particular town vanished.
+
+### A scorecard with denominators
+
+| Question | Proposed measure | Interpretation check |
+| --- | --- | --- |
+| Did I get a foothold? | Time from gaining control to first intended effect the player recognized. Show the fraction reaching it by minute five among all starts. | Separate missed feedback from failed actions. Include people who leave early. |
+| Did I choose a direction? | Fraction of assigned players who pursue a self-chosen experiment during the optional period | Primary comparison. Include changing a design, pursuing a social question or deliberately observing a prediction. Exclude waiting for a stuck request. |
+| Did I understand my influence? | Fraction of sampled decisions where the player's prediction and explanation agree with visible causes | Inspect confident mistakes and surprises people enjoyed separately. |
+| Did I care about these residents? | Unaided recall of a specific citizen and an event, voluntary visits or repairs, and the player's explanation | Separate affection, obligation, curiosity and annoyance. |
+| Did I want to come back? | Players opening the same history on a later day by day seven over those granted access with the full observation window | Also show how many resumed an old idea, began a new one or simply looked around. |
+| Did it respect my time? | Player ratings of control, delight, frustration and desire to continue, each on a five-point scale, plus an optional reason | Show distributions, early exits, crashes, waits and missing responses by input mode. |
+
+Define an experiment before comparison. The player chooses a question or intention, takes a relevant step and checks for a consequence. A failed invention qualifies. Finishing a directed task, clicking continue or idling alone does not. Use two independent reviewers blind to version on a consented sample. Compare decisions, report disagreement, adjudicate ambiguous cases and keep unsupported judgments unknown. Preserve “satisfied and finished” as a separate exit reason.
+
+Randomize by person, keeping returning players in their original arm. Balance starting family, prior experience and access mode. Compare the same session conditions. Predeclare the primary measure, meaningful improvement, sample plan, end date and tolerable harms before collecting comparison data. Include early departures in assigned counts. Report unavailable builds, incomplete observation windows and missing data explicitly with best and worst case bounds. Never infer a return from a scheduled appointment.
+
+For planning, at a 50% experiment rate with 400 independent players per arm the approximate 95% margin on a difference is seven percentage points before accounting for shared worlds. Size a study for the decision it needs to support. Report raw counts, absolute differences and intervals accounting for repeated people and shared founding histories. A small panel can uncover a problem and inspire a fix. Leave the effect on engagement unresolved when the interval is too wide.
+
+### Teach the studio where it is wrong
+
+Sample both flagged and unflagged moments. Ask consenting players to identify exploration, absorption, confusion, waiting, routine work or something else. Test automatic labels on unseen players and unrelated world families. Report precision, missed examples, abstentions and errors by play style and access mode. A detector that confuses careful reading with boredom goes back to review. Recheck after changes to pacing or interface. Even a well-calibrated detector only prioritizes clips for investigation.
+
+Offer the full game without analytics. Use separate, revocable consent for research, recordings and any reuse. By default collect no raw speech, transcripts, program text, screenshots or save contents from people. Use local event summaries with study-specific identifiers, show the data before export and offer deletion. Set a retention deadline for each study. Treat sharing a postcard as permission to share that postcard alone.
+
+## 16. Turn playtests into better builds
+
+### The comparison loop
+
+1. **Freeze the question.** Choose one observed friction or one delight worth spreading. Write the expected change, a competing explanation, an outcome that would disprove it and something precious to preserve. Split whole founding families, related inventions, transcripts and descendants before searching. Keep discovery, tuning and sealed confirmation separate.
+2. **Make alternatives.** Let the Natlang designer propose changes to an affordance, feedback, physical parameter, citizen lesson, founding distribution or interface. Include the unchanged build. Generate versioned candidate patches in disposable copies. Check scope, compile, verify saves and run mechanical properties. A candidate cannot edit its own tests or the release build.
+3. **Screen cheaply.** Replay the small fault, neighbouring successes, accessible controls and a fixed sample of unrelated working histories. Reject broken invariants immediately. Compare dependency traces to locate the change. Route a genuine model misunderstanding through the detached adaptation workflow. A hidden acknowledgment belongs in presentation.
+4. **Play forward.** Pair starting snapshots and external conditions across versions. Let choices diverge. For a changed generator, pair the founding requests and report differences in rejection rates and resulting worlds. Run both ordinary and searching players. Repeat with independent sampling. Compare paired changes by founding family with clustered 95% intervals. Publish failures and cost alongside successes.
+5. **Choose what to show people.** Keep candidates that improve an intended outcome without a clear loss elsewhere. Show tradeoffs in agency, legibility, variety, access, wait time and cost. Include outlier stories and the strongest case against the proposed change. Human designers decide which changes deserve a player comparison.
+6. **Confirm once.** Freeze the candidate and scorer. Run untouched families and a fresh player comparison for an engagement claim. A leaked or inspected family becomes development material. Block release on lost saves, hidden knowledge, invalid accounting or an inaccessible essential action. Reject a claimed engagement win if the predeclared benefit or harm criteria are unmet. Preserve the last working build, migrations and rollback copies. Never tune a running player's world behind their back.
+
+### A proposed operating schedule
+
+| When | Work | Output |
+| --- | --- | --- |
+| Every relevant change | Fast invariants, saved reproductions, observation checks, a live changed-path smoke and a browser control check | First divergence, availability and a short playable reproduction |
+| Nightly during tuning | 24 development families × six player styles × two builds = 288 live histories per comparison, plus one unattended control per family per build, 336 total | Paired scorecard, coverage gaps, waits and spend, best surprise, worst regression and an ordinary uncurated session |
+| Weekly | Multi-generation histories, migrations, crowded workshops, rare combinations, presentation review and a rotating human play session | A map of strategies that survived, disappeared or became compulsory, plus disputed interpretations |
+| Release candidate | Sealed families, compatibility and recovery drills, access checks and the planned human comparison | Decision record with evidence, uncertainty, remaining risks and rollback procedure |
+
+Use a curious novice, careful maker, social organizer, impatient optimizer, wandering artist and returning maintainer. Give the maintainer a matched prior history. Rotate input modes independently. Run a small pilot to price real calls before scheduling the matrix. Declare wall time, simulated time, call spend and concurrency per comparison. If only a subset fits, draw complete balanced pairs in advance and report planned, started and finished counts. Keep timeouts and unavailable roles visible. The numbers here are starting proposals, with no measured throughput or player results implied.
+
+### Worked design review — The concert nobody heard
+
+A town builds a rain organ. In the first storm the instruments play beautifully. The player keeps tightening the same wire. A delivery-based score would mark the project complete. The studio flags repetition and retrieves the player's view. The camera is under a shelf, the melody is masked by nearby machinery and the player cannot tell whether the distant shutters answered.
+
+Fork before the storm. In one version make the whole organ louder. In another let the player attach a strip of tissue to a chosen resonator. It dances when that part vibrates. A citizen might also volunteer to stand in the street and tap back what it hears. Keep an unchanged branch. Check that the strip moves only with actual vibration and that the listener can make mistakes.
+
+Test quiet and crowded towns, hearing and captioned play, and a player who deliberately wants to tune by ear. Measure whether players can identify the responding street, change one note and predict the result. Check whether louder music drowns out speech and whether the strip becomes mandatory busywork. Then let people leave. If they stay to teach a neighbour a harmony, ask what gave them the idea. If they finish happily after one song, keep that ending.
+
+The most useful result might be a reusable physical way to make remote effects visible. Try the same strip on a loom and a waterwheel before adding a special concert interface.
+
+## 17. Build order and acceptance gates
 
 ### A. One crossing, two minds, one minute worth sharing
 
 Ship the ruler, two banks, one well of water, a root bed, two carriers, the First Hand and a visitor. Include free driving, gripping, a lamp, text plus pointing, one acoustic channel, a learnable signal, a private program for each citizen, a physical lesson medium and a forkable crossing.
 
 **Exit when** a player can teach a novel convention in ordinary words, see a machine author and run a method, change the relevant fact and observe a different response. A third machine must be able to acquire the convention through play. Demonstrate two independent physical solutions using the same supplies. Show a failed decode and its repair. Record the whole run with model calls and actions.
+
+From the first build, generate alternative layouts, record the player’s view and run the same citizens on a flat table with no crossing or garden. Demonstrate a self-chosen use of their signals there. Reproduce a failed lesson from its save and fork it before the mistake.
 
 **First tuning sheet.** These numbers define an initial headless fixture and can change after the first playtest. Keep one version pinned for comparisons.
 
@@ -517,11 +691,15 @@ Add interchangeable limbs, shafts, belts, generators, a working jig, material cu
 
 **Exit when** a resident designs a useful mechanism from parts, tries it, revises it after a measured failure and teaches another resident. The pupil must demonstrate the result with a different payload. Removing a necessary part must break the mechanism in an intelligible way.
 
+Run the free-play and browser lanes on unfamiliar workshop layouts. Observe first-time players under section 15. Complete one full comparison from a witnessed frustration to a revised build and a fresh play session.
+
 ### C. The first republic
 
 Connect the clock, garden, drawer and water districts. Introduce winter light, assembly meetings, tool access, competing conventions, trade and an apprentice cohort. Include the family album, private recall and saved obligations.
 
 **Exit when** an agreement devised in play has a measurable effect on a shared resource, can be contested and can be superseded without a special-purpose world rule. Save during a dispute, reload, and confirm the same ownership and outstanding commitments.
+
+Show two founding histories diverging under the same supplies. Let a player ignore all invitations, invent a project and leave evidence another citizen can use. Run the generations lane and review both a dominant strategy and an unusual success.
 
 ### D. The far bench
 
@@ -529,10 +707,12 @@ Build independent settlement, migration, durable cultural lineages, public postc
 
 **Exit when** a fresh settlement can pass the independence trial with no direct player instruction, a recorded failure can be reproduced, and a friend can open a postcard and pursue a different working solution.
 
+Confirm that a player can continue after the trial, return to a changed community or spend the whole study in a town without a garden. Publish the evidence from section 16 with explicit limits on any engagement claims.
+
 ### What to protect when scope gets tight
 
 Protect the crossing, a genuine learned language, physically working inventions, private perspectives and the joy of teaching a pupil who later surprises you. Reduce districts, population, material varieties, voice options and campaign length first. Defer network multiplayer, unrestricted imports, general fluid simulation and any universal simulation platform until a second application proves a shared need.
 
-**The first public demo should end on the stranger.** Let the person playing teach Pip a signal. Let Pip teach it to somebody else. Then take the player's hands off the controls. A stranger approaches the ruler with a cup full of water.
+**End the guided introduction on the stranger, then leave the bench open.** Let the person playing teach Pip a signal. Let Pip teach it to somebody else. Then take the player's hands off the controls. A stranger approaches the ruler with a cup full of water.
 
 Does anyone say “after you”?
