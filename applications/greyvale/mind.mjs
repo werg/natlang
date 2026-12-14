@@ -1,3 +1,4 @@
+import { decisionSource } from './books.mjs'
 import { contract } from './charter.mjs'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -14,9 +15,10 @@ export const devices = ['tower', 'stag', 'moon', 'sun', 'pine', 'raven', 'star',
 export const syntax = `Each hook is ONE TypeScript expression returning a quoted string. Use literals, parentheses, comparisons (< <= > >= === !==), && || and ternaries. Only fields food, morale, people, fatigue, skill, watch, foes (numbers), here (location id string). Example advice: food < 3 ? "Seek bread" : "Trust the abbey". Example device: foes > 0 ? "moon" : "sun". Device must return one of ${devices.join(',')}. Return expressions as source strings, without declarations.`
 export const program = (a) => ({
   'question.nl': source('question.nl'),
+  ...Object.fromEntries(Object.entries(a.judgments ?? {}).map(([name, page]) => [name + '.nl', page])),
   ...Object.fromEntries(
     Object.values(a.learned ?? {}).flatMap((book) => [
-      ['library/' + book.id + '/moves.ts', book.body],
+      ['library/' + book.id + '/' + (book.hook ?? 'moves') + '.ts', book.body],
       ['library/' + book.id + '/verse.nl', book.verse],
     ]),
   ),
@@ -29,8 +31,8 @@ export const program = (a) => ({
   ),
   'turn.d.ts': contract,
   'moves.ts': 'export async function moves(this:Actor,ctx:Turn){\n' + a.tactics + '\n}',
-  [a.rank === 'General' ? 'watch.nl' : 'choose.nl']:
-    (a.rank === 'General' ? watch : source('choose.nl')) +
+  [a.frontier ? 'watch.nl' : 'choose.nl']:
+    (a.frontier ? watch : source('choose.nl')) +
     '\nPersonal oath:\n' +
     a.oath +
     '\nLessons:\n' +
@@ -164,6 +166,12 @@ export function brain(transport = astra) {
   })
   const counsel = loadVirtualNatlang({ 'answer.nl': source('answer.nl') }, 'answer.nl')
   return (a, input) => {
+    if (a && input.inquiry) {
+      const fn = loadVirtualNatlang({ 'decision.nl': decisionSource(input) }, 'decision.nl')
+      return runtime.run(
+        async () => (await fn(JSON.parse(JSON.stringify({ ...input, oath: a.oath })))).choice,
+      )
+    }
     const fn = a ? loadVirtualNatlang({ 'watch.nl': program(a)['watch.nl'] }, 'watch.nl') : counsel
     return runtime.run(() => fn(JSON.parse(JSON.stringify(input))))
   }

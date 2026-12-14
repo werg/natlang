@@ -1,5 +1,7 @@
 import { move, travel, start, walk, active } from './motion.mjs'
-import { bindBook, hand } from './books.mjs'
+import { actorEvents, residents as people, cost } from './actors.mjs'
+import { contents, transfer, nearbyItems } from './possessions.mjs'
+import { bindBook } from './books.mjs'
 import { centers, point, gap, landmarks, lights } from './public/paths.mjs'
 import { sight, levels } from './public/valley.mjs'
 import { hear } from './world.mjs'
@@ -7,7 +9,6 @@ import { queue, interact } from './life.mjs'
 import { pulse } from './charter.mjs'
 import { spend } from './vigil.mjs'
 
-const people = (s) => [...s.units, s.mira]
 const check = (v, m) => {
   if (!v) throw Error(m)
 }
@@ -28,7 +29,7 @@ const record = (a) => ({
   at: a.at,
   ...point(a),
   inside: a.inside,
-  carrying: !!a.books?.length,
+  carrying: !!a.pack?.some((b) => b.kind === 'book'),
   heading: a.heading ?? 0,
 })
 function visible(s, a) {
@@ -71,6 +72,7 @@ export function field(s) {
   return {
     rev: s.rev,
     structures: landmarks(s.fixtures),
+    nearbyItems: nearbyItems(s, a),
     t: s.t,
     beat: s.beat,
     weather: s.weather,
@@ -81,8 +83,7 @@ export function field(s) {
       food: a.food,
       fatigue: a.fatigue,
       wetness: a.wetness,
-      letters: a.letters,
-      books: a.books,
+      pack: a.pack,
       knowledge: a.lessons,
     },
     people: near,
@@ -99,7 +100,7 @@ export function field(s) {
     sounds: a.sounds.slice(-5),
   }
 }
-const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. follow asks nearby Mira to come along, stay releases her. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?}. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). hand gives a carried book to a nearby guard or courier {op:"hand",book:bookId,id:personId,delivery?:{site:siteId,reader:personName}}. Use "latest" for the newest book. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
+const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. Use say to invite a nearby person to follow you or ask them to wait. They choose whether to agree. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?,hook?}. For an event method specify hook from ${actorEvents.join(', ')}. It receives ctx.event and may use await this.resumeIn(beats,progress) to revisit it with ctx.event.progress. Without hook it teaches a daily method. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). hand gives a carried item from ctx.world.player.pack to a nearby person {op:"hand",item:itemId,id:personId,delivery?:{site:siteId,reader:personName}}. Use "latest" for the newest book. Inside a room use {op:"put",item:itemId} to leave a possession or {op:"take",item:itemId} for an item in ctx.world.nearbyItems. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
 export async function envision(s, words, think) {
   const { code: previous, structures, ...observed } = field(s)
   const world = { ...observed, sites: centers }
@@ -115,8 +116,9 @@ export async function envision(s, words, think) {
           'give',
           'bind',
           'hand',
-          'follow',
-          'stay',
+          'take',
+          'put',
+
           'rest',
           'wait',
           'recall',
@@ -170,14 +172,26 @@ export async function act(s, p) {
     j = s.journey
   const target = people(s).find((b) => b.id === p.id)
   if (p.op === 'bind') {
-    const book = bindBook(s, p)
+    const book = bindBook(s, a, p)
     note(s, 'The Scriptorium', 'Bound ' + book.title + ' in thread of dawn.')
     return
   }
-  if (p.op === 'hand') {
-    check(target && s.units.includes(target) && close(a, target), 'Stand beside the reader.')
-    const book = hand(s, a, target, p.book, p.delivery)
-    note(s, target.name, 'Received ' + book.title + '. Run the clock to let the reader decide.')
+  if (['hand', 'take', 'put'].includes(p.op)) {
+    const list = p.op === 'take' ? nearbyItems(s, a) : a.pack
+    const item =
+      p.item === 'latest' && p.op !== 'take' ? contents(a, 'book').at(-1) : list.find((o) => o.id === p.item)
+    check(item, 'Choose a current item in your pack or room.')
+    const moved = transfer(s, a, {
+      method: p.op === 'hand' ? 'pass' : p.op,
+      id: item.id,
+      version: p.version ?? item.version,
+      to: p.id,
+      delivery: p.delivery,
+    })
+    check(moved, 'Bring the current item within reach of its recipient or room.')
+    if (p.op === 'hand')
+      note(s, target.name, 'Received ' + item.title + '. Run the clock to let the bearer decide.')
+    else note(s, 'Pack', (p.op === 'take' ? 'Took ' : 'Left ') + item.title + '.')
     return
   }
   if (p.op === 'say') {
@@ -196,12 +210,13 @@ export async function act(s, p) {
       note(s, 'Valley', 'No clear answer.')
       return
     }
-    if (!spend(s.vigil[target.side], target === s.mira ? 2 : 1)) {
+    if (!spend(s.vigil[target.side], cost(target))) {
       note(s, 'Valley', target.name + ' is preoccupied.')
       return
     }
     return {
       id: target.id,
+      frontier: target.frontier,
       volume,
       input: {
         name: target.name,
@@ -211,20 +226,14 @@ export async function act(s, p) {
         memory: target.memory,
         lessons: target.lessons,
         weather: s.weather,
-        letters: target.letters,
+        letters: contents(target, 'letter'),
         surroundings: visible(s, target),
       },
     }
   }
-  if (['follow', 'stay'].includes(p.op)) {
-    check(close(a, s.mira, 6), 'Speak to Mira nearby.')
-    start(s.mira, p.op === 'follow' ? { person: a.id, distance: 2.6, lost: 'last' } : null)
-    note(s, 'Mira', s.mira.motion ? 'I’ll walk with you.' : 'I’ll wait here.')
-    return
-  }
   if (p.op === 'recall') {
     check(j.lights.length === lights.length && !a.inside, 'Awaken all three lights and stand outside first.')
-    const party = s.mira.motion?.person === a.id && close(a, s.mira, 5) ? [a, s.mira] : [a]
+    const party = [a, ...people(s).filter((b) => b.motion?.person === a.id && close(a, b, 5))]
     for (const b of party) {
       b.previous = b.at
       b.at = 'keep'
@@ -274,9 +283,9 @@ export async function act(s, p) {
     a.food += n
     note(s, o.name, 'Collected ' + n + ' rations.')
   } else {
-    const books = a.books.length
     await interact(s, a, { id: o.id, method: p.op })
-    if (a.books.length > books) return
+    if (p.op === 'enter' && nearbyItems(s, a).length)
+      return note(s, o.name, 'Open the journal to inspect items here.')
     note(
       s,
       o.name,

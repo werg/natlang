@@ -19,7 +19,7 @@ export function delivery(s, b, d) {
   const seed = Array.from(b.id).reduce((n, c) => n * 31 + c.charCodeAt(0), 0)
   return {
     id: (s.voiceNumber = (s.voiceNumber ?? 0) + 1),
-    preset: b === s.mira ? 'Serena' : presets[seed % presets.length],
+    preset: b.voice ?? presets[seed % presets.length],
     tone: d.tone,
     emphasis: d.emphasis,
   }

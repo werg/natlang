@@ -1,3 +1,4 @@
+import { cast } from './actors.mjs'
 import { centers, point, gap, landmarks, route, clear, ground } from './public/paths.mjs'
 import { sight } from './public/valley.mjs'
 import { queue } from './life.mjs'
@@ -62,7 +63,7 @@ export function active(a) {
 }
 export function walk(s, seconds) {
   if (!seconds) return
-  const people = [...s.units, s.mira, s.player]
+  const people = cast(s)
   const buildings = landmarks(s.fixtures)
   const before = new Map(people.map((a) => [a.id, { ...a }]))
   for (const a of people) {

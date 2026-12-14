@@ -1,31 +1,12 @@
-import { reader } from './books.mjs'
+import { cast, actorEvents } from './actors.mjs'
+import { transfer, checkAddress } from './possessions.mjs'
+import { learn, reader } from './books.mjs'
 import { reference, compile, pulse } from './charter.mjs'
 import { sites, objects, sight } from './public/valley.mjs'
 
-export const actorEvents = [
-  'onTimer',
-  'onArrive',
-  'onLostContact',
-  'onBlocked',
-  'onBook',
-  'onHear',
-  'onAddressed',
-  'onNoise',
-  'onArrival',
-  'onWeatherChanged',
-  'onHungry',
-  'onExhaustion',
-  'onGift',
-  'onLetter',
-  'onWatch',
-  'onDream',
-  'onEnter',
-  'onLeave',
-  'onRecognize',
-]
 export const buildingEvents = ['onWatch', 'onWeatherChanged', 'onEnter', 'onLeave', 'onVisit']
 export const starter = {
-  onBook: reader,
+  onReceive: reader,
   onHear: 'if(event.voice.understood) ctx.state.lastVoice=event.voice.speaker',
   onAddressed: 'ctx.state.addressed=event.voice.text',
   onGift: 'ctx.state.benefactor=event.from',
@@ -63,7 +44,7 @@ export function installations() {
         methods,
         state: {},
         notice: '',
-        volume:
+        pack: [
           o.kind === 'mill'
             ? {
                 id: 'wheel-' + o.id,
@@ -79,6 +60,9 @@ export function installations() {
                     'An Animus is born when a scribe binds a thought into lantern glass. Ask it to bind a book with a title and a lesson. A living script changes your daily habits. Read every page before accepting. A courier needs both a name and a destination.',
                 }
               : undefined,
+        ]
+          .filter(Boolean)
+          .map((book) => ({ ...book, kind: 'book', version: 1 })),
         grain: o.kind === 'mill' ? 16 : 0,
         building: ['hall', 'mill', 'granary', 'yard'].includes(o.kind),
       }
@@ -88,18 +72,11 @@ export function installations() {
 export function initialize(s) {
   s.fixtures ??= installations()
   s.weather ??= 'Clear'
-  for (const a of [...s.units, s.player, s.mira].filter(Boolean)) {
+  for (const a of cast(s)) {
     a.methods ??= { ...starter }
     a.events ??= []
-    a.books ??= []
+    a.pack ??= []
     a.memories ??= {}
-    a.wetness ??= 0
-    for (const letter of a.letters)
-      if (!letter.id) {
-        s.serial = (s.serial ?? 0) + 1
-        letter.id = 'letter-' + s.serial
-        letter.version = 1
-      }
   }
 }
 export function queue(s, a, name, data = {}) {
@@ -110,19 +87,23 @@ export function queue(s, a, name, data = {}) {
 export function nearby(a, o) {
   return a.at === o.at && (a.inside ?? null) === (o.inside ?? null)
 }
-export function reminders(s, a, turn) {
+export function reminders(s, a, turn, event) {
   const timers = turn.timers ?? []
   if (
     !Array.isArray(timers) ||
-    !timers.every((t) => Number.isSafeInteger(t.beats) && t.beats > 0 && typeof t.text === 'string')
+    !timers.every(
+      (t) =>
+        Number.isSafeInteger(t.beats) &&
+        t.beats > 0 &&
+        (t.resume === true ? !!event : typeof t.text === 'string'),
+    )
   )
     throw Error('Use a positive whole number of beats and reminder text.')
-  for (const t of timers) queue(s, a, 'onTimer', { due: s.t * 4 + s.beat + t.beats, text: t.text })
-}
-export function inventory(a) {
-  return a.letters.map((o) =>
-    reference('Letter', { ...o, at: a.at, name: 'Letter from ' + o.from }, 'owned', ['open', 'pass']),
-  )
+  for (const t of timers) {
+    const due = s.t * 4 + s.beat + t.beats
+    if (t.resume) queue(s, a, event.name, { ...event, due, progress: t.progress })
+    else queue(s, a, 'onTimer', { due, text: t.text })
+  }
 }
 export function survey(s, a, acts = []) {
   const result = []
@@ -151,12 +132,12 @@ export function survey(s, a, acts = []) {
 export function checkInteraction(v, p) {
   const i = p.interact
   if (!i) return
-  const ref = [...v.objects, ...v.possessions].find((o) => o.id === i.id)
+  const ref = [...v.objects, ...v.possessions, ...v.nearbyItems].find((o) => o.id === i.id)
   if (
     !ref ||
     ref.version !== i.version ||
     !Object.hasOwn(ref.grants, i.method) ||
-    !['enter', 'leave', 'visit', 'use', 'pass'].includes(i.method)
+    !['enter', 'leave', 'visit', 'use', 'pass', 'study', 'put', 'take'].includes(i.method)
   )
     throw Error('Refresh the object and choose an available operation.')
   if (
@@ -165,8 +146,11 @@ export function checkInteraction(v, p) {
     (p.act ?? 'rest') !== (i.method === 'use' ? ref.act : 'rest')
   )
     throw Error('Allow one physical interaction per watch.')
-  if (i.method === 'pass' && !v.visible.some((b) => b.id === i.to && b.id !== v.id && b.scope === 'local'))
-    throw Error('Pass a letter to a person present.')
+  if (i.method === 'pass') {
+    checkAddress(i.delivery)
+    if (!v.visible.some((b) => b.id === i.to && b.id !== v.id && b.distance <= 4))
+      throw Error('Stand within reach of the recipient.')
+  }
 }
 export function resume(task, answers) {
   if (!task.pending) return true
@@ -187,7 +171,10 @@ export function suspend(s, task, owner, turn) {
     key: task.id + '-' + s.t + '-' + s.beat,
     since: s.t * 4 + s.beat,
     input: {
-      verse: key.startsWith('verse/') ? owner.learned?.[key.slice(6)]?.verse : owner.verse,
+      rule: Object.hasOwn(owner.judgments ?? {}, key) ? owner.judgments[key] : undefined,
+      verse: key.startsWith('verse/')
+        ? owner.learned?.[key.slice(6)]?.verse
+        : (owner.methodVerses?.[task.event.name] ?? owner.verse),
       inquiry: { key, question, options, evidence, resume: true },
       here: owner.at,
       watch: s.t,
@@ -202,9 +189,7 @@ export async function resumeFixtures(s, answers) {
     o.events = []
     for (const task of prior) {
       if (task.version !== o.version) continue
-      const visitor = task.visitor
-        ? [...s.units, s.player, s.mira].find((a) => a.id === task.visitor)
-        : undefined
+      const visitor = task.visitor ? cast(s).find((a) => a.id === task.visitor) : undefined
       if (task.visitor && (!visitor || visitor.at !== o.at || (visitor.inside ?? null) !== task.room))
         continue
       if (!resume(task, answers)) {
@@ -267,33 +252,16 @@ export async function invoke(s, o, name, a, task) {
   if (dry) a.wetness = 0
 }
 export async function interact(s, a, i) {
-  if (i.method === 'pass') {
-    const b = [...s.units, s.player, s.mira].find((b) => b.id === i.to)
-    const [letter] = a.letters.splice(
-      a.letters.findIndex((o) => o.id === i.id),
-      1,
-    )
-    letter.version++
-    b.letters.push(letter)
-    queue(s, b, 'onLetter', { from: a.name, text: letter.text })
-    return
+  if (['pass', 'put', 'take'].includes(i.method)) return transfer(s, a, i)
+  if (i.method === 'study') {
+    const book = a.pack.find((b) => b.id === i.id && b.version === i.version && b.kind === 'book')
+    if (!book) throw Error('Choose a book still in your pack.')
+    return learn(a, book)
   }
   const o = s.fixtures.find((o) => o.id === i.id)
   const name = { enter: 'onEnter', leave: 'onLeave', visit: 'onVisit' }[i.method]
   if (!name) return
-  if (i.method === 'enter') {
-    a.inside = o.id
-    if (o.volume) {
-      a.books.push(o.volume)
-      if (a === s.player)
-        s.journey.journal.push({
-          who: 'Found a book',
-          text: o.volume.title + ' · Open the journal to read it.',
-        })
-      else queue(s, a, 'onBook', { book: o.volume.id, from: o.name })
-      delete o.volume
-    }
-  }
+  if (i.method === 'enter') a.inside = o.id
   if (i.method === 'leave') delete a.inside
   await safelyInvoke(s, o, name, a)
   queue(s, a, name, { at: o.id })
@@ -306,9 +274,12 @@ export async function calendar(s) {
     if (changed) await safelyInvoke(s, o, 'onWeatherChanged')
     await safelyInvoke(s, o, 'onWatch')
   }
-  for (const a of [...s.units, s.player, s.mira].filter(Boolean)) {
+  for (const a of cast(s)) {
     const wet = weather === 'Rain' && !a.inside
-    a.wetness = Math.max(0, Math.min(10, a.wetness + (wet ? (a.coat ? 1 : 3) : -2)))
+    a.wetness = Math.max(
+      0,
+      Math.min(10, a.wetness + (wet ? (a.pack.some((o) => o.kind === 'coat') ? 1 : 3) : -2)),
+    )
     if (a.wetness >= 5) a.fatigue = Math.min(10, a.fatigue + 1)
     if (changed) queue(s, a, 'onWeatherChanged', { weather })
     if (a.food < 3) queue(s, a, 'onHungry', { food: a.food })

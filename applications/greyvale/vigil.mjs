@@ -1,3 +1,4 @@
+import { residents, cost } from './actors.mjs'
 // One flame buys one invocation of a private decision, two buy a council.
 // Wall time (including a pause) replenishes both independent reserves.
 export function vigil(now = Date.now()) {
@@ -28,7 +29,7 @@ export function minds(s) {
       side: o.at === 'red' ? 'red' : 'blue',
       oath: 'Serve the visitors of ' + o.name + '.',
     }))
-  return [...s.units, ...buildings].flatMap((a) => [
+  return [...residents(s), ...buildings].flatMap((a) => [
     a,
     ...(a.events ?? []).filter((t) => t.pending).map((t) => ({ ...a, id: t.id, pending: t.pending })),
   ])
@@ -39,7 +40,7 @@ export function admit(s, started, now = Date.now()) {
     const queue = minds(s).filter((a) => a.side === side && a.pending && !started.has(a.pending.key))
     queue.sort((a, b) => a.pending.since - b.pending.since)
     for (const a of queue) {
-      if (!spend(s.vigil[side], a.rank === 'General' ? 2 : 1, now)) break
+      if (!spend(s.vigil[side], cost(a), now)) break
       accepted.push(a.id)
     }
   }

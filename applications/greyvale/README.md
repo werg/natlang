@@ -20,12 +20,12 @@ Read the resulting routine in the journal. Movement or Escape interrupts it. **S
 addresses the room or a person whose name you select. Nearby listeners can overhear.
 The **Mira** tab speaks directly to your lieutenant within earshot. Invite her to walk with
 you or let her wait behind. Find the lights at Greykeep, the Elms and Amber Mill to unlock
-a journey home for you and a nearby accompanying Mira.
+a journey home for you and nearby companions who are following you.
 
 ## The living bindings
 
 Open **Journal** to read the pages and inspect their code. Enter a training yard or mill to
-find more. A field guide adds knowledge. A living script teaches both a recurring method
+find more. Open **Journal** inside to take or leave a copy. A field guide adds knowledge. A living script teaches both a recurring method
 and a natural-language rule for its decisions. Try asking the Animus for either.
 
 > Bind a field guide called Quiet Company about whispering and staying close to a friend.
@@ -39,8 +39,17 @@ or keep the book closed. The courier must reach the reader. A reader who has mov
 miss the delivery. There is one physical copy. Knowledge stays with its reader when it
 changes hands. Look closely at *A Little Book of Quiet* before trusting its cover.
 
-The three [behavior folders](behaviors) each pair a typed Natlang judgement with a TypeScript
-method. A character can learn several living scripts. The latest becomes the daily routine.
+Any nearby person can carry a letter, a book or a coat. A bearer can decline, wait for
+a missing recipient or abandon the trip. The same pack rules apply to Mira. Her invitation
+button speaks aloud and she decides whether to come along.
+
+*The Borrowed Road* teaches the receipt method. You can also ask for a custom event book.
+
+> Bind a book called Second Thoughts. Teach an onGift method that remembers the giver
+> and waits two beats before thanking them if they are still here.
+
+The [behavior folders](behaviors) each pair a typed Natlang judgement with a TypeScript
+method. A character can learn several living scripts. An event book changes only its named method. A daily book replaces the recurring routine.
 Another method can call a learned routine with `return ctx.practice("company")`. Check
 `ctx.learned` for the available volumes. Each character has private progress. A curse has
 the same physical and perceptual limits as any other routine. Walking toward a visible
@@ -122,7 +131,7 @@ observations through separate ephemeral Codex sessions. Keep private information
 The game assumes a trusted local player. The save contains both armies. Only the server reads it.
 The browser receives your commander's projection.
 
-See [the program design](DECOMPOSITION.md) and [the actor interface](charter.mjs).
+See [the generality review](GENERALITY.md), [program design](DECOMPOSITION.md) and [actor interface](turn.d.ts).
 The painted map and portrait are generated for Greyvale. Fonts and icons are served locally from
 the locked Fontsource and Lucide packages.
 
@@ -193,3 +202,18 @@ scene. Mira can change event programs within the available physical operations.
 The guest runs actual async JavaScript on each beat. Long decisions resume by replay with
 saved answers. The scheduler persists event records, timers and state, never a JavaScript stack.
 Weather and the road network are scenario rules. Rooms have a single interior each.
+
+
+## Writing a character who carries things
+
+The [receipt method](behaviors/bearer/receive.ts) is editable through training. It finds
+the received item in `ctx.possessions` by identity and version. Inspect `item.grants` and
+call `await item.pass(person, {site, reader})` to ask another person for help. Omitting the
+address hands it over directly. Inside a room use `await item.put()` to leave something
+or `await ctx.nearbyItems[0].take()` when an item is available. Return the resulting plan
+through `ctx.play`. A stale copy must be observed again before a transfer can succeed.
+
+Any character can use `await this.bind(title, verse, body, hook)` to propose a new volume.
+Omit the hook for a daily script or both body and hook for a guide. An event method can
+call `await this.resumeIn(2, data)` to run again after two beats with `event.progress`.
+The engine saves the event and its data. Each invocation gets a fresh view of the world.

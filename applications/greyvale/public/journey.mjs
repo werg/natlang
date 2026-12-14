@@ -92,23 +92,35 @@ function listen() {
   }
 }
 function shelf() {
-  const readers = s.people.filter((p) => p.id !== 'mira' && gap(s.player, p) <= 4)
+  const readers = s.people.filter((p) => gap(s.player, p) <= 4)
   return (
     '<h3>✧ The living bindings</h3><p>Your lantern houses an Animus, the last of the ink spirits. Ask it to bind a lesson or a living routine. A reader keeps what they learn. A borrowed cover can hide a curse.</p>' +
     btn('write', 'Dictate a book') +
-    s.player.books
+    (s.nearbyItems.length
+      ? '<h3>In this room</h3>' +
+        s.nearbyItems.map((o) => btn('take:' + o.id + ':' + o.version, 'Take ' + o.title)).join('')
+      : '') +
+    '<h3>Your pack</h3>' +
+    s.player.pack
       .map(
         (b, i) =>
           '<details class="folio"><summary>' +
           esc(b.title) +
           '</summary><small>' +
-          (b.body ? 'LIVING SCRIPT' : 'FIELD GUIDE') +
+          (b.kind === 'book'
+            ? b.hook
+              ? 'EVENT · ' + esc(b.hook)
+              : b.body
+                ? 'LIVING SCRIPT'
+                : 'FIELD GUIDE'
+            : b.kind.toUpperCase()) +
           '</small><p>' +
-          esc(b.verse) +
+          esc(b.verse ?? b.text ?? 'Protection from rain.') +
           '</p>' +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
+          (s.player.inside ? btn('put:' + b.id + ':' + b.version, 'Leave here') : '') +
           (readers.length
-            ? '<p>Pass to a reader or address it for delivery. Each bearer can refuse.</p><input id="reader' +
+            ? '<p>Hand it over or address it for delivery. Each bearer can refuse.</p><input id="reader' +
               i +
               '" placeholder="Optional recipient’s name" aria-label="Final reader"><select id="site' +
               i +
@@ -117,9 +129,11 @@ function shelf() {
                 .map((o) => '<option value="' + o.id + '">' + esc(o.name) + '</option>')
                 .join('') +
               '</select><div>' +
-              readers.map((p) => btn('hand:' + i + ':' + p.id, 'Give to ' + p.name)).join('') +
+              readers
+                .map((p) => btn('hand:' + i + ':' + p.id + ':' + b.id + ':' + b.version, 'Give to ' + p.name))
+                .join('') +
               '</div>'
-            : '<p>Stand beside a member of the garrison to pass this volume.</p>') +
+            : '<p>Stand beside someone to hand this over.</p>') +
           '</details>',
       )
       .join('')
@@ -142,8 +156,6 @@ function journal() {
         : '') +
       btn('sound', muted ? 'Enable voices' : 'Mute voices') +
       shelf() +
-      '<h3>Letters</h3>' +
-      s.player.letters.map((l) => story({ who: l.from, text: l.text })).join('') +
       '<h3>Within earshot</h3>' +
       s.voices
         .map((v) => story({ who: v.speaker + ' · ' + v.db + ' dB', text: v.text || 'Indistinct' }))
@@ -233,11 +245,22 @@ function run(k) {
     input.value = 'Bind a book called '
     return input.focus()
   }
+  if (k.startsWith('take:') || k.startsWith('put:')) {
+    const [op, item, version] = k.split(':')
+    enqueue({ op, item, version: Number(version) })
+    return
+  }
   if (k.startsWith('hand:')) {
-    const [, i, id] = k.split(':'),
+    const [, i, id, item, version] = k.split(':'),
       reader = $('#reader' + i).value.trim(),
       site = $('#site' + i).value
-    enqueue({ op: 'hand', id, book: s.player.books[i].id, delivery: reader ? { reader, site } : undefined })
+    enqueue({
+      op: 'hand',
+      id,
+      item,
+      version: Number(version),
+      delivery: reader ? { reader, site } : undefined,
+    })
     return
   }
   if (k === 'cancel') queue.push({ cancel: true })
@@ -283,8 +306,12 @@ function render() {
   const mira = s.people.find((p) => p.id === 'mira')
   if (mira && gap(a, mira) < 6)
     commands.push({
-      label: s.following ? 'Mira · Wait here' : 'Mira · Follow me',
-      action: { op: s.following ? 'stay' : 'follow' },
+      label: s.following ? 'Mira · Wait here' : 'Ask Mira to follow',
+      action: {
+        op: 'say',
+        id: mira.id,
+        text: s.following ? 'Will you wait here?' : 'Will you walk with me?',
+      },
     })
   const person = s.people.filter((p) => gap(a, p) < 4).sort((x, y) => gap(x, a) - gap(y, a))[0]
   if (person && a.food && commands.length < 3)

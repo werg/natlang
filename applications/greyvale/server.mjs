@@ -57,7 +57,7 @@ function schedule(accepted) {
     if (jobs.has(key) || !accepted.includes(a.id)) continue
     const job = {}
     jobs.set(key, job)
-    const run = a.rank === 'General' && !input.inquiry ? counsel : troops.think
+    const run = a.frontier ? counsel : troops.think
     run(a, input).then(
       (answer) => {
         job.answer = answer
@@ -127,7 +127,7 @@ function dispatch() {
   const item = {}
   work = item
   const run = pending.job
-    ? pending.job.id === 'mira'
+    ? pending.job.frontier
       ? spirit(pending.job.input)
       : troops.reply(pending.job.input)
     : envision(state, pending.words, spirit)

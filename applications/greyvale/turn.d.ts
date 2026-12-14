@@ -5,11 +5,13 @@ interface Book {
   id: string
   title: string
   verse: string
+  hook?: string
   body?: string
 }
 interface Plan {
+  bind?: { title: string; verse: string; body?: string; hook?: string }
   motion?: Motion | null
-  book?: { id: string; choice: 'pass' | 'learn' | 'decline' | 'carry'; to?: string }
+
   title: string
   step?: string
   act?: Act
@@ -17,7 +19,7 @@ interface Plan {
   command?: string
   to?: string
   approach?: string
-  interact?: { id: string; method: string; version: number; to?: string }
+  interact?: { id: string; method: string; version: number; to?: string; delivery?: Address }
   volume?: Volume
   transfers?: { to: string; food: number; text: string; dispatch?: boolean }[]
   state?: Record<string, unknown>
@@ -72,6 +74,8 @@ interface Fixture extends Details, Reference {
   use(): Promise<Plan>
 }
 interface Actor extends Person {
+  bind(title: string, verse: string, body?: string, hook?: string): Promise<Plan>
+  resumeIn(beats: number, progress: unknown): Promise<void>
   remind(beats: number, text: string): Promise<void>
   surroundings(): Promise<Reference[]>
   look(): Promise<Person[]>
@@ -81,11 +85,10 @@ interface Actor extends Person {
   decide<T extends string>(key: string, question: string, options: T[], evidence: unknown): Promise<T>
 }
 interface Turn {
-  books: Book[]
   learned?: Record<string, Book>
   practice(id: string): Promise<ReturnType<Turn['play']> | ReturnType<Turn['wait']> | Plan[]>
   lessons: string[]
-  delivery?: { book: string; site: string; reader: string }
+
   motion: Motion | null
   follow(person: Person, distance?: number, lost?: 'last' | 'stop'): Plan
   circuit(sites: string[]): Plan
@@ -95,7 +98,8 @@ interface Turn {
   weather: string
   wetness: number
   inside: string | null
-  possessions: Letter[]
+  possessions: Possession[]
+  nearbyItems: Possession[]
   memories: { name: string; id: string; at: string; watch: number }[]
   objects: Fixture[]
   visible: Person[]
@@ -149,13 +153,25 @@ interface Reference {
   describe(): Promise<string>
   methods(): Promise<Record<string, string>>
 }
-interface Letter extends Reference {
-  open(): Promise<string>
-  pass(to: Person): Promise<Plan>
+interface Address {
+  site: string
+  reader: string
+}
+interface Possession extends Reference {
+  kind: 'book' | 'letter' | 'coat'
+  version: number
+  title: string
+  open?(): Promise<string>
+  study?(): Promise<Plan>
+  put?(): Promise<Plan>
+  take?(): Promise<Plan>
+  pass?(to: Person, delivery?: Address): Promise<Plan>
 }
 interface EventData {
-  book?: string
-  delivery?: { site: string; reader: string }
+  item?: string
+  version?: number
+  delivery?: Address
+  progress?: unknown
   person?: string
   name: string
   choice?: string

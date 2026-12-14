@@ -46,8 +46,8 @@ test('ranks have no remote hearing and no shared memory', async () => {
   assert.equal(p.order, '')
   assert.equal(named(s, 'lark').order, '')
   assert.equal(named(s, 'lark').heard[0].text, 'Listen. Report to mill')
-  assert.equal(n.letters.length, 1)
-  assert.equal(p.letters.length, 0)
+  assert.equal(n.pack.length, 0)
+  assert.equal(p.pack.length, 0)
 })
 test('a slow model blocks only its caller and resumes on fresh state', async () => {
   const s = fresh(),
@@ -78,7 +78,7 @@ test('a single program divides bread, writes private letters, remembers and trav
   await tick(s)
   assert.equal(a.at, 'west')
   assert.equal(a.state.trips, 1)
-  assert.equal(b.letters[0].from, 'Captain Alden')
+  assert.equal(b.pack.find((o) => o.kind === 'letter').from, 'Captain Alden')
   assert.equal(b.food, 4)
   assert.equal(a.food, 5)
   assert(!JSON.stringify(view(s).intel).includes('Rations from the baggage train'))
@@ -374,20 +374,20 @@ test('a local letter changes ownership exactly once and stale references expire'
   const s = yard(),
     a = named(s, 'ash'),
     b = named(s, 'nell')
-  a.letters.push({ from: 'Mira', text: 'Birch' })
+  a.pack.push({ kind: 'letter', title: 'Letter', id: 'birch', version: 1, from: 'Mira', text: 'Birch' })
   a.tactics = `const note=ctx.possessions[0]
  ctx.state.read=await note.open()
  return ctx.play(await note.pass(ctx.visible.find(p=>p.id==="nell")))`
   await tick(s)
   assert.equal(a.state.read, 'Birch')
-  assert.equal(a.letters.length, 0)
-  assert.equal(b.letters[0].text, 'Birch')
+  assert.equal(a.pack.length, 0)
+  assert.equal(b.pack[0].text, 'Birch')
   assert(!JSON.stringify(scene(s, named(s, 'pip'))).includes('Birch'))
   await assert.rejects(
     plans(
       scene(s, a),
       'return [{title:"Pass",interact:{id:' +
-        JSON.stringify(b.letters[0].id) +
+        JSON.stringify(b.pack[0].id) +
         ',method:"pass",version:1,to:"nell"}}]',
     ),
     /Refresh/,
@@ -560,7 +560,7 @@ test('direct speech is heard separately and a reply cannot follow a departed lis
   assert.equal(s.player.heard.length, 0)
   assert.equal(s.mira.memory, 'Remember the visit')
   assert(!JSON.stringify(field(s)).includes('A secret'))
-  await assert.rejects(act(s, { op: 'follow' }), /nearby/)
+  await assert.rejects(act(s, { op: 'say', id: 'mira', text: 'Follow?' }), /sight/)
 })
 test('the commander is a scoped recipient, can enter a room and reclaim movement', async () => {
   const s = yard()
@@ -581,10 +581,18 @@ test('the commander is a scoped recipient, can enter a room and reclaim movement
 })
 test('Mira follows physically, can wait, and has no access to private instructions', async () => {
   const s = yard()
-  await act(s, { op: 'follow' })
+  respond(s, await act(s, { op: 'say', id: 'mira', text: 'Walk with me?' }), {
+    words: 'Yes.',
+    memory: 'Walk',
+    company: 'follow',
+  })
   for (let i = 0; i < 12; i++) await advance(s, { dz: 1, seconds: 0.22 })
   assert(gap(point(s.player), point(s.mira)) < 4)
-  await act(s, { op: 'stay' })
+  respond(s, await act(s, { op: 'say', id: 'mira', text: 'Wait here?' }), {
+    words: 'Yes.',
+    memory: 'Wait',
+    company: 'stay',
+  })
   const p = point(s.mira)
   await advance(s, { dx: 1, seconds: 0.2 })
   assert.deepEqual(point(s.mira), p)
@@ -592,7 +600,10 @@ test('Mira follows physically, can wait, and has no access to private instructio
     envision(s, 'test', async () => ({ code: 'return [{op:"teleport"}]' })),
     /unknown action/,
   )
-  assert(!s.mira.heard.length)
+  assert.deepEqual(
+    s.mira.heard.map((v) => v.text),
+    ['Walk with me?', 'Wait here?'],
+  )
 })
 test('the lantern recalls only an awakened party together in the open', async () => {
   const s = yard()
@@ -600,7 +611,11 @@ test('the lantern recalls only an awakened party together in the open', async ()
   s.journey.lights = lights.map((o) => o.id)
   s.player.at = s.mira.at = 'mill'
   s.player.place = s.mira.place = { x: 16, y: 76 }
-  await act(s, { op: 'follow' })
+  respond(s, await act(s, { op: 'say', id: 'mira', text: 'Walk with me?' }), {
+    words: 'Yes.',
+    memory: 'Walk',
+    company: 'follow',
+  })
   await act(s, { op: 'recall' })
   assert(council(s))
 })
@@ -618,27 +633,27 @@ test('a volume travels in one pack, then teaches a distant reader a live method'
     b = named(s, 'oak')
   a.place = { ...s.player.place }
   const delivery = { site: 'west', reader: b.name }
-  await act(s, { op: 'hand', id: a.id, book: 'company', delivery })
-  assert(!s.player.books.some((o) => o.id === 'company'))
-  await assert.rejects(act(s, { op: 'hand', id: a.id, book: 'company' }), /volume/)
+  await act(s, { op: 'hand', id: a.id, item: 'company', delivery })
+  assert(!s.player.pack.some((o) => o.id === 'company'))
+  await assert.rejects(act(s, { op: 'hand', id: a.id, item: 'company' }), /pack/)
   await tick(s)
-  const task = a.events.find((t) => t.event.name === 'onBook')
-  assert(task.pending.input.inquiry.evidence.book.body.includes('ctx.follow'))
+  const task = a.events.find((t) => t.event.name === 'onReceive')
+  assert(task.pending.input.inquiry.evidence.object.body.includes('ctx.follow'))
   await tick(s, new Map([[task.pending.key, 'carry']]))
-  assert.equal(a.delivery.site, 'west')
+  assert.equal(a.events.find((t) => t.event.progress).event.delivery.site, 'west')
   await tick(s)
   await tick(s)
   await watch(s)
   assert.equal(a.at, 'west')
-  assert.equal(b.books.length, 0)
+  assert.equal(b.pack.length, 0)
   await tick(s)
-  assert.equal(a.books.length, 0)
-  assert.equal(b.books[0].id, 'company')
+  assert.equal(a.pack.filter((o) => o.kind === 'book').length, 0)
+  assert.equal(b.pack[0].id, 'company')
   await tick(s)
-  const read = b.events.find((t) => t.event.name === 'onBook')
+  const read = b.events.find((t) => t.event.name === 'onReceive')
   await tick(s, new Map([[read.pending.key, 'learn']]))
-  assert.equal(b.tactics, b.books[0].body)
-  assert.equal(b.verse, b.books[0].verse)
+  assert.equal(b.tactics, b.pack[0].body)
+  assert.equal(b.verse, b.pack[0].verse)
   assert.equal(b.state.echo, undefined)
 })
 function pointToPlace(p) {
@@ -652,9 +667,9 @@ test('a deceptive cover can be declined and knowledge alone leaves the daily rou
     ['echo', 'decline'],
     ['guide', 'learn'],
   ]) {
-    await act(s, { op: 'hand', id: a.id, book })
+    await act(s, { op: 'hand', id: a.id, item: book })
     await tick(s)
-    const task = a.events.find((t) => t.event.name === 'onBook')
+    const task = a.events.find((t) => t.event.name === 'onReceive')
     await tick(s, new Map([[task.pending.key, answer]]))
     await tick(s)
     await tick(s)
@@ -662,7 +677,7 @@ test('a deceptive cover can be declined and knowledge alone leaves the daily rou
   }
   assert.equal(a.lessons.length, 1)
   assert.match(a.lessons[0], /Amber Mill/)
-  assert.equal(a.books.length, 2)
+  assert.equal(a.pack.filter((o) => o.kind === 'book').length, 2)
 })
 test('newly bound books can teach an individual a semantic loop', async () => {
   const s = yard(),
@@ -674,7 +689,7 @@ test('newly bound books can teach an individual a semantic loop', async () => {
     verse: 'Sing at dawn.',
     body: 'return ctx.play(await this.say(await this.decide("verse","What now?",["sing","rest"],ctx.watch)))',
   })
-  await act(s, { op: 'hand', id: a.id, book: 'latest' })
+  await act(s, { op: 'hand', id: a.id, item: 'latest' })
   await tick(s)
   await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
   await tick(s)
@@ -713,15 +728,15 @@ test('a learned routine still works after the volume leaves and another program 
   const s = yard(),
     a = named(s, 'ash')
   a.place = { ...s.player.place }
-  await act(s, { op: 'hand', id: a.id, book: 'company' })
+  await act(s, { op: 'hand', id: a.id, item: 'company' })
   await tick(s)
   await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
   await tick(s)
   await tick(s)
-  a.tactics = 'return ctx.play({title:"Return",book:{choice:"pass",id:"company",to:"commander"}})'
+  a.tactics = 'return ctx.play(await ctx.possessions[0].pass(ctx.visible.find(b=>b.id==="commander")))'
   await watch(s)
-  assert(s.player.books.some((b) => b.id === 'company'))
-  assert.equal(a.books.length, 0)
+  assert(s.player.pack.some((b) => b.id === 'company'))
+  assert.equal(a.pack.filter((o) => o.kind === 'book').length, 0)
   a.tactics = 'return ctx.practice("company")'
   a.verse = 'A different lesson'
   await tick(s)
@@ -735,7 +750,127 @@ test('knowledge found in a room has only one physical copy', async () => {
   s.player.place = pointToPlace(o)
   for (let i = 0; i < 2; i++) {
     await act(s, { op: 'enter', id: o.id })
+    assert.equal(field(s).nearbyItems.length, 1 - i)
+    if (i === 0) await act(s, { op: 'take', item: 'ink-' + o.id })
     await act(s, { op: 'leave', id: o.id })
   }
-  assert.equal(s.player.books.filter((b) => b.id === 'ink-' + o.id).length, 1)
+  assert.equal(s.player.pack.filter((b) => b.id === 'ink-' + o.id).length, 1)
+})
+
+test('a coat changes hands twice through ordinary people, including Mira, and changes rain exposure', async () => {
+  const s = yard(),
+    owner = named(s, 'lark'),
+    b = named(s, 'nell')
+  for (const a of [s.mira, owner, b]) a.place = { ...s.player.place }
+  owner.rank = 'Farmer'
+  b.rank = 'Courier'
+  owner.tactics =
+    'return ctx.play(await ctx.possessions[0].pass(ctx.visible.find(p=>p.id==="mira"),{site:"keep",reader:"Nell"}))'
+  await tick(s)
+  owner.tactics = idle
+  assert.equal(s.mira.pack[0].kind, 'coat')
+  assert.equal(owner.pack.length, 0)
+  await tick(s)
+  const job = minds(s).find((t) => t.pending)
+  assert(job.frontier)
+  assert.deepEqual(job.pending.input.inquiry.options.sort(), ['carry', 'decline'])
+  assert(job.pending.input.rule.includes('Inspect'))
+  await tick(s, new Map([[job.pending.key, 'carry']]))
+  await tick(s)
+  assert.equal(owner.wetness, 3)
+  assert.equal(s.mira.wetness, 1)
+  assert.equal(b.wetness, 3)
+  await tick(s)
+  assert.equal(b.pack[0].id, 'coat-lark')
+  assert.equal(b.pack[0].version, 3)
+  assert.equal(s.mira.pack.length, 0)
+})
+test('receipt is an editable event and pending judgement leaves the normal program running', async () => {
+  const s = yard(),
+    a = named(s, 'pip')
+  a.place = { ...s.player.place }
+  a.tactics = 'ctx.state.count=(ctx.state.count??0)+1;return ctx.wait()'
+  await act(s, { op: 'hand', item: 'guide', id: a.id, delivery: { reader: 'Rowan', site: 'west' } })
+  await tick(s)
+  assert.equal(a.state.count, 1)
+  await tick(s)
+  assert.equal(a.state.count, 2)
+  const job = a.events.find((t) => t.pending)
+  await tick(s, new Map([[job.pending.key, 'carry']]))
+  assert.equal(a.tactics.includes('count'), true)
+  a.methods.onReceive = 'ctx.state.changed=event.item'
+  await tick(s)
+  assert.equal(a.state.changed, 'guide')
+  await watch(s)
+  assert.equal(a.at, 'keep')
+  assert.equal(a.pack[0].id, 'guide')
+})
+test('a guard authors a guide and leaves it for another reader, with private pages and one winner', async () => {
+  const s = yard(),
+    a = named(s, 'nell'),
+    b = named(s, 'ash'),
+    c = named(s, 'pip')
+  a.inside = 'keep-granary'
+  a.tactics = 'return ctx.play(await this.bind("Almanac","Count the stars."))'
+  await watch(s)
+  assert.equal(a.pack[0].title, 'Almanac')
+  a.tactics = 'return ctx.play(await ctx.possessions[0].put())'
+  await watch(s)
+  a.tactics = idle
+  assert(!a.pack.length)
+  assert.deepEqual(scene(s, b).nearbyItems, [])
+  for (const person of [b, c]) {
+    person.inside = a.inside
+    person.tactics = 'return ctx.play(await ctx.nearbyItems[0].take())'
+    const item = scene(s, person).nearbyItems[0]
+    assert(item.grants.take && !item.grants.pass && !item.verse)
+  }
+  await tick(s)
+  assert.equal(b.pack.length + c.pack.length, 1)
+  assert.equal([...b.pack, ...c.pack][0].verse, 'Count the stars.')
+  assert(!scene(s, a).nearbyItems.length)
+})
+test('a player leaves a book and a stale handoff cannot take it back', async () => {
+  const s = yard()
+  const o = landmarks(s.fixtures).find((o) => o.kind === 'granary')
+  s.player.place = pointToPlace(o)
+  await act(s, { op: 'enter', id: o.id })
+  await act(s, { op: 'put', item: 'echo', version: 1 })
+  await assert.rejects(act(s, { op: 'take', item: 'echo', version: 1 }), /current item/)
+  await act(s, { op: 'take', item: 'echo', version: 2 })
+  assert.equal(s.player.pack.find((o) => o.id === 'echo').version, 3)
+  await act(s, { op: 'leave', id: o.id })
+  await assert.rejects(act(s, { op: 'put', item: 'echo' }), /reach/)
+})
+
+test('a volume teaches a resumable event without replacing the daily routine or its private state', async () => {
+  const s = yard(),
+    a = named(s, 'pip')
+  a.place = { ...s.player.place }
+  a.state.other = 'Kept'
+  await act(s, {
+    op: 'bind',
+    title: 'Return thanks',
+    hook: 'onGift',
+    verse: 'Remember your benefactor.',
+    body: `
+ if(!event.progress){await this.resumeIn(1,event.from);return ctx.wait()}
+ ctx.state.thanks=event.progress`,
+  })
+  await act(s, { op: 'hand', id: a.id, item: 'latest' })
+  await tick(s)
+  await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
+  assert.equal(a.tactics, idle)
+  assert.equal(a.state.other, 'Kept')
+  assert.equal(a.methodVerses.onGift, 'Remember your benefactor.')
+  await act(s, { op: 'give', id: a.id, amount: 1 })
+  await tick(s)
+  assert.equal(a.state.thanks, undefined)
+  const copy = JSON.parse(JSON.stringify(s))
+  await tick(copy)
+  assert.equal(named(copy, 'pip').state.thanks, 'Commander')
+  await assert.rejects(
+    act(s, { op: 'bind', title: 'Errata', verse: 'Try again', hook: 'unlisted', body: idle }),
+    /listed event/,
+  )
 })

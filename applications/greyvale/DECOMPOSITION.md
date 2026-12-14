@@ -88,3 +88,14 @@ methods from the Node host and executes them on isolated copies of the observati
 ## The living bindings
 
 A book pairs a natural-language rule of judgement with an executable recurring method. A reader considers the actual pages and the offered errand in a separate Natlang decision. Acceptance copies the pages into personal training. Passing a volume transfers its single physical copy. The title and the assertion of authorship carry no authority. The Animus writes new volumes on request. Ownership, proximity, compilation and version changes are mechanical. Couriers use the same roads and local observations as everyone else.
+
+## Possessions and unfinished work
+
+1. A single physical pack holds books, letters and clothing. An item exposes operations by kind and ownership. Transfer checks the exact copy, current version, proximity and room. Only deliberate writing creates letters. Rations remain a divisible stock with capacity and conservation rules.
+2. The editable receipt handler uses a typed Natlang judgement over the offered thing, optional destination, duties and sender. Accepting an errand schedules another invocation of that same method. The method walks, looks, waits, passes the thing or reconsiders. The engine knows how to resume any event with private data. It has no courier loop.
+3. Autonomous people including Mira share event processing, action validation, pack operations, motion and the watch clock. The player supplies manual actions. Scenario setup assigns starting methods, equipment, voice and model explicitly. Titles are descriptive. The council, three lights and win conditions remain authored scenario rules.
+
+Rooms have packs too. A visitor sees a cover and must take the copy before opening it.
+Books can teach a named event independently of the daily method. The Borrowed Road
+contains the same receipt method as the starting characters. A change of method cancels
+suspended calls to that method. Other methods keep their state and pending questions.

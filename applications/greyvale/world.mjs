@@ -8,13 +8,11 @@ import {
   initialize,
   queue,
   nearby,
-  inventory,
   survey,
   checkInteraction,
   interact,
   calendar,
   bodies,
-  actorEvents,
   buildingEvents,
   invoke,
 } from './life.mjs'
@@ -36,9 +34,11 @@ import {
   levels,
   objectiveSite,
 } from './public/valley.mjs'
-import { library, learn, hand, errand } from './books.mjs'
+import { actorEvents, residents, cast as allPeople } from './actors.mjs'
+import { contents, write, inventory, nearbyItems } from './possessions.mjs'
+import { library, bindBook, validateBook, judgments } from './books.mjs'
 import { start, walk } from './motion.mjs'
-import { point, gap } from './public/paths.mjs'
+
 export { atlas }
 export function embody(s) {
   s.player ??= {
@@ -54,6 +54,7 @@ export function embody(s) {
     ),
     place: { x: 18, y: 50.5 },
     methods: {},
+    pack: library(),
     tactics: 'return ctx.wait()',
     food: 6,
   }
@@ -69,10 +70,11 @@ export function embody(s) {
       'commander',
     ),
     place: { x: 18.55, y: 50 },
-    methods: {},
+    frontier: true,
+    voice: 'Serena',
     tactics: 'return ctx.wait()',
   }
-  s.player.books ??= library()
+
   s.journey ??= { lights: [], journal: [], plan: [] }
 }
 
@@ -89,7 +91,6 @@ export function hear(s, b, a, d) {
     a.answer = null
     a.replies = []
     a.state.briefed = false
-    a.letters.push({ from: b.name, text: d.command })
   }
   return v
 }
@@ -102,17 +103,9 @@ const check = (v, m) => {
 }
 const today = (t) => ['Dawn', 'Noon', 'Dusk', 'Night'][(t - 1) % 4]
 const bound = (n, m = 10) => Math.max(0, Math.min(m, n))
-function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior = 'ash') {
-  const tactics =
-    rank === 'General'
-      ? 'return []'
-      : rank === 'Courier'
-        ? carrier
-        : rank === 'Captain'
-          ? captain
-          : rank === 'Scout'
-            ? march
-            : retainer
+const provisions = { tactics: carrier, skill: 2, coat: true }
+const scout = { tactics: march, skill: 2, destination: objectiveSite }
+function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior = 'ash', setup = {}) {
   return {
     id,
     name,
@@ -121,20 +114,21 @@ function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior
     rank,
     superior,
     oath,
-    tactics,
+    tactics: setup.tactics ?? retainer,
+    frontier: !!setup.frontier,
     methods: { ...starter },
+    judgments: { ...judgments },
     events: [],
     memories: {},
     wetness: 0,
-    coat: rank === 'Courier',
-    letters: [],
-    state: rank === 'Scout' ? { lastOrder: '', destination: objectiveSite } : {},
+    pack: setup.coat ? [{ id: 'coat-' + id, version: 1, kind: 'coat', title: 'Waxed traveling coat' }] : [],
+    state: setup.destination ? { lastOrder: '', destination: setup.destination } : {},
     device: JSON.stringify(glyph),
     advice: 'food < 3 ? "Find a store or carrier" : "Keep your oath"',
     food: 7,
     morale: 8,
     fatigue: 0,
-    skill: rank === 'Guard' ? 1 : 2,
+    skill: setup.skill ?? 1,
     lessons: [],
     version: 1,
     order: '',
@@ -175,6 +169,7 @@ export function fresh() {
         'blue',
         'Captain',
         'commander',
+        { tactics: captain, skill: 2 },
       ),
       unit(
         'lark',
@@ -185,6 +180,7 @@ export function fresh() {
         'blue',
         'Courier',
         'commander',
+        provisions,
       ),
       unit(
         'oak',
@@ -194,6 +190,8 @@ export function fresh() {
         'stag',
         'blue',
         'Scout',
+        'ash',
+        scout,
       ),
       unit(
         'regent',
@@ -204,6 +202,7 @@ export function fresh() {
         'red',
         'General',
         null,
+        { frontier: true, tactics: 'return []', skill: 2 },
       ),
       unit(
         'thorn',
@@ -214,6 +213,7 @@ export function fresh() {
         'red',
         'Captain',
         'regent',
+        { skill: 2, tactics: 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + captain },
       ),
       unit(
         'rose',
@@ -224,6 +224,7 @@ export function fresh() {
         'red',
         'Courier',
         'regent',
+        provisions,
       ),
       unit('nell', 'Nell', 'keep', 'Keep faith with Captain Alden. Be wary of rumors.', 'moon'),
       unit('pip', 'Pip', 'keep', 'Obey Captain Alden. Remember who shares food.', 'sun'),
@@ -257,14 +258,11 @@ export function fresh() {
           'red',
           'Scout',
           'thorn',
+          scout,
         ),
         state: { lastOrder: '', destination: objectiveSite, call: 'Fresh relief is just around the bend!' },
       },
     ],
-  }
-  for (const a of s.units) {
-    if (a.rank === 'Captain' && s.units.some((b) => b.id === a.superior && b.rank === 'General'))
-      a.tactics = 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + a.tactics
   }
   embody(s)
   initialize(s)
@@ -405,7 +403,7 @@ export async function chat(s, message, think) {
   const input = {
     manual:
       manual +
-      ' Guard calls using ref.grants. To set a timer, await this.remind(beats,text) and handle onTimer via event.text.' +
+      ' On receipt inspect ctx.possessions by event.item. Share any object with await object.pass(person,address), where address is an optional {site,reader}. Inside a room use object.put() and ctx.nearbyItems. A method can call await this.resumeIn(beats,progress) to run again with event.progress. Guard calls using ref.grants. To set a timer, await this.remind(beats,text) and handle onTimer via event.text.' +
       '\nActor events: ' +
       actorEvents.join(', ') +
       '. Use event, this and ctx. Return nothing after updating ctx.state, or ctx.play(plan). Workshop events: ' +
@@ -530,6 +528,8 @@ export function seal(s) {
       )
       if (a) {
         u.methods = { ...a.methods }
+        u.judgments = { ...a.judgments }
+        u.methodVerses = { ...a.methodVerses }
         u.rank = a.rank
         u.superior = a.superior
         u.lessons = [...a.lessons]
@@ -542,12 +542,13 @@ export function seal(s) {
       s.stores.keep -= 4
       s.units.push(a)
     } else a.version++
+    for (const name of Object.keys(p.methods)) delete a.methodVerses?.[name]
     Object.assign(a, {
       tactics: p.tactics,
       verse: undefined,
       motion: null,
       walk: undefined,
-      delivery: undefined,
+
       methods: { ...a.methods, ...p.methods },
       events: [],
       name: p.name,
@@ -569,7 +570,7 @@ export function seal(s) {
 }
 export function scene(s, a) {
   const local = (b) => nearby(a, b) && path(a, b).distance <= 8
-  const cast = [...s.units, s.player, s.mira]
+  const cast = allPeople(s)
   const crew = cast.filter(local),
     friends = crew.filter((b) => b !== a && b.side === a.side)
   const steps = a.training || a.inside ? [a.at] : [a.at, ...atlas[a.at][4].split(' ')]
@@ -598,11 +599,11 @@ export function scene(s, a) {
     ...terrain(a.at),
     learned: a.learned,
     motion: a.motion ?? null,
-    books: a.books ?? [],
-    delivery: a.delivery,
+
     lessons: a.lessons,
     objects: survey(s, a, acts),
     possessions: inventory(a),
+    nearbyItems: nearbyItems(s, a),
     inside: a.inside ?? null,
     weather: s.weather,
     wetness: a.wetness ?? 0,
@@ -625,7 +626,7 @@ export function scene(s, a) {
     steps,
     acts,
     receivers: friends.filter((b) => b.food < 10).map((b) => b.id),
-    letters: a.letters,
+    letters: contents(a, 'letter'),
     state: a.state,
     receipts: Object.values(a.papers),
     sealed: a.order,
@@ -642,7 +643,17 @@ export function scene(s, a) {
         },
         local(b) ? 'local' : 'distant',
         a === b
-          ? ['look', 'listen', 'say', 'travelTo', 'decide', 'surroundings', 'remind']
+          ? [
+              'look',
+              'listen',
+              'say',
+              'travelTo',
+              'decide',
+              'surroundings',
+              'bind',
+              'remind',
+              ...(a.methods && Object.keys(a.methods).length ? ['resumeIn'] : []),
+            ]
           : local(b)
             ? ['approach', 'tell']
             : [],
@@ -711,15 +722,18 @@ function checkPlans(v, list) {
           (p.act ?? 'rest') === 'rest',
         'Approach a person here as your action.',
       )
-    if (p.motion !== undefined || p.book) {
+    if (p.bind !== undefined) {
+      check(p.bind && p.motion === undefined, 'Choose a single physical action.')
+      validateBook(p.bind)
+    }
+    if (p.motion !== undefined || p.bind !== undefined) {
       check(
         !v.training &&
           (p.step ?? v.here) === v.here &&
           !p.interact &&
           !p.approach &&
-          (p.act ?? 'rest') === 'rest' &&
-          !(p.book && p.motion !== undefined),
-        'Use one available movement or book action.',
+          (p.act ?? 'rest') === 'rest',
+        'Use one available action.',
       )
     }
     if (p.motion !== undefined && p.motion !== null) {
@@ -736,20 +750,6 @@ function checkPlans(v, list) {
               m.sites.every((id) => typeof id === 'string' && Object.hasOwn(atlas, id))),
         'Follow someone visible at least one pace away or choose mapped sites.',
       )
-    }
-    if (p.book) {
-      const { id, choice, to } = p.book
-      check(
-        v.books.some((b) => b.id === id) && ['carry', 'learn', 'decline', 'pass'].includes(choice),
-        'Choose a book in your pack.',
-      )
-      if (choice === 'carry')
-        check(v.event.book === id && v.event.delivery && !v.delivery, 'Choose a new addressed volume.')
-      if (choice === 'pass')
-        check(
-          v.visible.some((b) => b.id === to && to !== v.id && to !== 'mira' && b.distance <= 4),
-          'Stand beside the reader.',
-        )
     }
     checkInteraction(v, p)
     const seen = new Set()
@@ -799,7 +799,8 @@ function immediate(a, p) {
     volume: p.volume,
     to: p.to,
     motion: p.motion,
-    book: p.book,
+    bind: p.bind,
+
     approach: p.approach,
     interact: p.interact,
     advice: a.advice,
@@ -844,7 +845,7 @@ async function runActor(s, a, answers) {
   }
   let turn
   try {
-    turn = await pulse(a.delivery ? errand : a.tactics, { ...v, replies: a.replies })
+    turn = await pulse(a.tactics, { ...v, replies: a.replies })
     if (!turn.resume) a.replies = []
     a.answer = null
     if (!turn.state || typeof turn.state !== 'object' || Array.isArray(turn.state))
@@ -866,6 +867,7 @@ async function runActor(s, a, answers) {
     const { key, question, options, evidence } = turn
     if (a.at === 'keep' && !a.inside) log(s, a.name + ' paused to consider.')
     issue(s, a, {
+      rule: Object.hasOwn(a.judgments ?? {}, key) ? a.judgments[key] : undefined,
       verse: key.startsWith('verse/') ? a.learned?.[key.slice(6)]?.verse : a.verse,
       inquiry: { key, question, options, evidence, resume: turn.resume },
       here: a.at,
@@ -891,7 +893,7 @@ async function react(s, a, answers) {
     a.memories[b.id] = { id: b.id, name: b.name, at: b.at, watch: s.t }
   }
   for (const task of incoming) {
-    if (task.event.name === 'onTimer' && task.event.due > s.t * 4 + s.beat) {
+    if (task.event.due > s.t * 4 + s.beat) {
       keep.push(task)
       continue
     }
@@ -922,10 +924,9 @@ async function react(s, a, answers) {
         }
         checkPlans(v, turn.list)
       }
-      reminders(s, a, turn)
+      reminders(s, a, turn, event)
       if (turn.kind === 'play') {
         action = turn.list[0]
-        if (action.book?.choice === 'carry') action.book.delivery = event.delivery
       }
       a.state = turn.kind === 'play' && action.state ? action.state : turn.state
     } catch (e) {
@@ -943,12 +944,10 @@ export async function tick(s, answers = new Map(), seconds = 5.5) {
   walk(s, seconds)
   await resumeFixtures(s, answers)
   s.travel = []
-  for (const a of [s.player, s.mira]) await react(s, a, answers)
+  await react(s, s.player, answers)
   const ready = new Map()
-  for (const a of s.units) {
-    const reaction = await react(s, a, answers)
-    const reading = a.events.some((t) => t.event.name === 'onBook' && t.pending)
-    const d = reaction ?? (reading ? null : await runActor(s, a, answers))
+  for (const a of residents(s)) {
+    const d = (await react(s, a, answers)) ?? (await runActor(s, a, answers))
     if (d) {
       validate(s, a, d)
       ready.set(a, d)
@@ -968,14 +967,13 @@ async function settle(s, by) {
     if (d.approach || d.interact || d.step !== a.at) start(a)
     if (d.state !== undefined) a.state = d.state
     for (const t of d.transfers ?? []) {
-      const b = [...s.units, s.player, s.mira].find((b) => b.id === t.to)
+      const b = allPeople(s).find((b) => b.id === t.to)
       const n = Math.min(t.food, 10 - b.food)
       a.food -= n
       b.food += n
       if (n) queue(s, b, 'onGift', { from: a.name, food: n })
       if (t.text) {
-        b.letters.push({ from: a.name, text: t.text })
-        queue(s, b, 'onLetter', { from: a.name, text: t.text })
+        write(s, a, b, t.text)
       }
       if (t.dispatch) merge(b.papers, structuredClone(a.papers))
       if (a.at === 'keep' && !a.inside)
@@ -989,7 +987,7 @@ async function settle(s, by) {
   s.voices = (s.voices ?? []).filter(recent)
   for (const a of [...s.units, s]) a.sounds = (a.sounds ?? []).filter(recent)
   function emit(source, kind) {
-    for (const listener of [...s.units, s.mira, commander]) {
+    for (const listener of allPeople(s)) {
       if (listener === source) continue
       const event = sound(source, listener, kind, s.t)
       if (event) {
@@ -998,23 +996,22 @@ async function settle(s, by) {
       }
     }
   }
-  for (const a of [...s.units, s.player, s.mira]) a.heard = a.heard.filter(recent)
+  for (const a of allPeople(s)) a.heard = a.heard.filter(recent)
   for (const [b, d] of by) {
     if (d.step !== b.at || d.approach) emit(b, 'footsteps')
     else if (d.act === 'drill' || b.training) emit(b, 'practice')
     else if (d.act === 'load') emit(b, 'loading')
-    for (const a of s.units) hear(s, b, a, d)
-    hear(s, b, s.mira, d)
+    for (const a of residents(s)) hear(s, b, a, d)
     const voice = hear(s, b, commander, d)
     if (voice) {
-      if (d.book && voice.understood) s.journey.journal.push({ who: voice.speaker, text: voice.text })
+      if (voice.understood) s.journey.journal.push({ who: voice.speaker, text: voice.text })
       s.voices.push(voice)
       log(s, voice.speaker + ' · ' + voice.db + ' dB · ' + (voice.text || 'Indistinct voice'))
     }
   }
   const news = Object.fromEntries(Object.keys(atlas).map((x) => [x, []]))
   for (const [x, events] of Object.entries(news)) {
-    const locals = here(s, x)
+    const locals = residents(s).filter((a) => a.at === x)
     for (const a of locals) {
       const d = by.get(a)
       if (!d) continue
@@ -1033,24 +1030,8 @@ async function settle(s, by) {
         events.push(a.name + ' completed training.')
         continue
       }
-      if (d.book) {
-        const { id, choice, to, delivery } = d.book
-        const book = a.books.find((b) => b.id === id)
-        if (choice === 'decline' && a.delivery?.book === id) delete a.delivery
-        if (choice === 'learn') learn(a, book)
-        if (choice === 'carry') {
-          a.delivery = { ...delivery, book: id }
-          start(a)
-          a.pending = null
-        }
-        if (choice === 'pass') {
-          const recipient = [...s.units, s.player].find((b) => b.id === to)
-          if (recipient && recipient.inside === a.inside && gap(point(a), point(recipient)) <= 4) {
-            hand(s, a, recipient, id)
-            start(a)
-          }
-        }
-        events.push(a.name + ' · ' + d.report)
+      if (d.bind) {
+        bindBook(s, a, d.bind)
         continue
       }
       if (d.motion !== undefined) continue
@@ -1067,7 +1048,7 @@ async function settle(s, by) {
         if (d.interact.method !== 'use') continue
       }
       if (d.approach) {
-        places.set(a, position([...locals, s.player, s.mira].find((b) => b.id === d.approach)))
+        places.set(a, position([...locals, s.player].find((b) => b.id === d.approach)))
         continue
       }
       if (d.act === 'rest') {
@@ -1105,7 +1086,7 @@ async function settle(s, by) {
         if (!a.inside) events.push(a.name + ' enrolled ' + recruit.name + '.')
       }
       if (d.act === 'give') {
-        const b = [...locals, s.player, s.mira].find((b) => b.id === d.recipient)
+        const b = [...locals, s.player].find((b) => b.id === d.recipient)
         const n = Math.min(4, 10 - b.food, a.food - 1)
         b.food += n
         a.food -= n
@@ -1189,16 +1170,14 @@ async function settle(s, by) {
     }
   s.beat = (s.beat + 1) % 4
   if (!closing) return
-  for (const a of s.units) {
+  for (const a of residents(s)) {
     a.acted = false
     a.claim = false
   }
   s.t++
   await calendar(s)
-  for (const a of [s.player, s.mira]) {
-    if (a.food > 0) a.food--
-    else a.fatigue = bound(a.fatigue + 1)
-  }
+  if (s.player.food > 0) s.player.food--
+  else s.player.fatigue = bound(s.player.fatigue + 1)
   if (s.t <= 16 && s.t % 4 === 1) {
     for (const o of s.fixtures) if (o.market) o.grain += o.market
     s.levy += 4

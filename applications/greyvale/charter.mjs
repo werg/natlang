@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 export const contract = readFileSync(new URL('turn.d.ts', import.meta.url), 'utf8')
 const describe = Object.fromEntries(
-  ['Person', 'Fixture', 'Actor', 'Letter'].map((name) => [name, interfaceMethods(contract, name)]),
+  ['Person', 'Fixture', 'Actor', 'Possession'].map((name) => [name, interfaceMethods(contract, name)]),
 )
 export function reference(type, fields, scope, names) {
   return { ...fields, scope, grants: describe[type](['describe', 'methods', ...names]) }
@@ -48,19 +48,29 @@ function inhabit(ctx) {
       },
     }),
   )
-  ctx.possessions = (ctx.possessions ?? []).map((o) =>
+  const portable = (o) =>
     bind(o, {
       async open() {
-        return o.text
+        return o.text ?? [o.verse, o.hook, o.body].filter(Boolean).join('\n')
       },
-      async pass(person) {
+      async put() {
+        return { title: 'Leave ' + o.title, interact: { id: o.id, method: 'put', version: o.version } }
+      },
+      async take() {
+        return { title: 'Take ' + o.title, interact: { id: o.id, method: 'take', version: o.version } }
+      },
+      async study() {
+        return { title: 'Study ' + o.title, interact: { id: o.id, method: 'study', version: o.version } }
+      },
+      async pass(person, delivery) {
         return {
-          title: 'Pass letter',
-          interact: { id: o.id, method: 'pass', version: o.version, to: person.id },
+          title: 'Pass ' + o.title,
+          interact: { id: o.id, method: 'pass', version: o.version, to: person.id, delivery },
         }
       },
-    }),
-  )
+    })
+  ctx.possessions = (ctx.possessions ?? []).map(portable)
+  ctx.nearbyItems = (ctx.nearbyItems ?? []).map(portable)
   ctx.objects = (ctx.objects ?? []).map((o) => {
     const action = (method) => ({ title: o.name, interact: { id: o.id, method, version: o.version } })
     return bind(o, {
@@ -88,11 +98,23 @@ function inhabit(ctx) {
     name: ctx.name,
     at: ctx.here,
     side: ctx.side,
+    async bind(title, verse, body, hook) {
+      return { title: 'Bind ' + title, bind: { title, verse, body, hook } }
+    },
+    async resumeIn(beats, progress) {
+      if (!ctx.event || ctx.event.name === 'live') throw Error('Use resumeIn inside an event method.')
+      ctx.timers.push({ beats, progress, resume: true })
+    },
     async remind(beats, text) {
       ctx.timers.push({ beats, text })
     },
     async surroundings() {
-      return [...ctx.visible.filter((p) => p.id !== ctx.id), ...ctx.objects, ...ctx.possessions]
+      return [
+        ...ctx.visible.filter((p) => p.id !== ctx.id),
+        ...ctx.objects,
+        ...ctx.nearbyItems,
+        ...ctx.possessions,
+      ]
     },
     async look() {
       return ctx.visible

@@ -3984,3 +3984,9 @@ typed turn. The reader sees the pages and delivery request as evidence before de
 A learned verse runs in the reader's own decision queue. Conversation includes the listener's
 lessons and optional delivery cues. Speech synthesis receives only understood words. The
 private Animus can bind new lessons and scripts and give a nearby person a physical copy.
+
+Greyvale now exposes versioned items and their available methods, room contents, book
+authorship and resumable event methods. The ordinary receipt method asks a typed decision
+from the bearer's program. Equipment and model assignment are independent of titles.
+Spoken orders stay in hearing and order memory. They no longer create letters. Mira can
+receive and study possessions. Requests for company go through local speech and a reply.
