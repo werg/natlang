@@ -209,7 +209,7 @@ def load_vision_bridge_for_args(args, *, expected_policy_sha256: str | None = No
     )
 
 
-def main() -> None:
+def main(*, store_factory=None) -> None:
     bound_host_heap()
     parser = build_parser()
     args = parser.parse_args()
@@ -277,7 +277,7 @@ def main() -> None:
         args.store_dir = Path(tempfile.mkdtemp(prefix='sglang-actor-store-'))
     if args.store_dir is not None:
         from natlang_neuralese.serve.store import TensorStore
-        engine.store = TensorStore(args.store_dir)
+        engine.store = (store_factory or TensorStore)(args.store_dir)
     compile_site_service = build_t3_compile_site_service(engine, args, checkpoint)
     if args.engine == 'sglang':
         # The native model is loaded again only when a turn SGLang cannot serve arrives (serve/sglang_actor.py); it is
