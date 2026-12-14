@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+# Pass a trusted, digest-pinned CUDA 13 development base with Ubuntu 24.04.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv python3-dev git build-essential cargo rustc pkg-config zstd ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir uv
+ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONPATH=/opt/natlang/training/neuralese
+WORKDIR /opt/natlang
+COPY training/neuralese/sglang-fork.json training/neuralese/sglang-fork.json
+COPY training/neuralese/docker/requirements.txt /tmp/natlang-requirements.txt
+# Separate, private checkout provided by --build-context sglang=...
+COPY --from=sglang / /opt/sglang/
+RUN python -c "import json,subprocess; p=json.load(open('training/neuralese/sglang-fork.json')); assert subprocess.check_output(['git','-C','/opt/sglang','rev-parse','HEAD'],text=True).strip()==p['commit']; open('/tmp/pins.txt','w').write(''.join(f'{k}=={v}\\n' for k,v in p['dependency_pins'].items() if k != 'changed_2026_10_31'))" \
+ && uv pip install --python /opt/venv/bin/python --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match -c /tmp/pins.txt -r /tmp/natlang-requirements.txt -e /opt/sglang/python \
+ && uv pip check --python /opt/venv/bin/python \
+ && /opt/venv/bin/pip freeze > /opt/dependencies.txt
+COPY training/neuralese/ training/neuralese/
+COPY scripts/neuralese_data/ scripts/neuralese_data/
+COPY deploy/runpod/ deploy/runpod/
+ENV PORT=8000 PORT_HEALTH=8000 NATLANG_SGLANG_PYTHONPATH=/opt/sglang/python
+EXPOSE 8000
+ENTRYPOINT ["python","/opt/natlang/deploy/runpod/service.py"]
