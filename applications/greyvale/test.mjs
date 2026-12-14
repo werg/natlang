@@ -1199,15 +1199,14 @@ test('resident dialogue runs the compiled evaluation entry with the actor’s ow
   const { speak, program } = await residentSpeech()
   assert.ok(program)
   const line = { words: 'I baked the loaf.', tone: 'warm', response: 'conversation', trust: 'unchanged' }
-  const { words, ...intent } = line
-  const replies = [words, intent]
+  const replies = [line]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
     model: {
       driver: chatCompletionModelTurn(async (body) => {
         assert.match(JSON.stringify(body.messages), /missing rye/)
-        if (replies.length === 2) assert.match(JSON.stringify(body.messages), /Speak as I/)
+        if (replies.length === 1) assert.match(JSON.stringify(body.messages), /Speak as I/)
         return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] }
       }),
     },
@@ -1232,8 +1231,7 @@ test('resident dialogue runs the compiled evaluation entry with the actor’s ow
 test('a stray invitation label cannot move a resident who only spoke of bread', async () => {
   const { speak, program } = await residentSpeech()
   const line = { words: 'I baked the loaf.', tone: 'warm', response: 'accept invitation', trust: 'unchanged' }
-  const { words, ...intent } = line
-  const replies = [words, intent, { agreement: 'conversation' }]
+  const replies = [line, { agreement: 'conversation' }]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
@@ -1267,8 +1265,7 @@ test('a spoken agreement to travel survives the second reading', async () => {
     response: 'accept invitation',
     trust: 'unchanged',
   }
-  const { words, ...intent } = line
-  const replies = [words, intent, { agreement: 'accept invitation' }]
+  const replies = [line, { agreement: 'accept invitation' }]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
@@ -1312,5 +1309,48 @@ test('the installed knowledge service and portable edition agree on every public
     await assert.rejects(knowledgeFor('private oath'), /Unknown knowledge subject/)
   } finally {
     closeKnowledge()
+  }
+})
+
+test('words given persist for the speaker and the listener who actually heard them', async () => {
+  const s = yard()
+  const invitation = await act(s, { op: 'say', id: 'mira', text: 'Will you walk with me?' })
+  respond(s, invitation, { words: 'I shall walk beside you.', memory: '', company: 'follow' })
+  const promises = field(s).promises
+  assert.equal(promises.length, 1)
+  assert.match(promises[0].text, /beside you/)
+  const later = await act(s, { op: 'say', id: 'mira', text: 'What did we agree?' })
+  assert(later.input.recollections.some((r) => r.source === 'promise' && r.text.includes('beside you')))
+  s.player.place = { x: 82, y: 74 }
+  s.player.at = 'ford'
+  respond(s, later, { words: 'I shall stay here.', memory: '', company: 'stay' })
+  assert.equal(field(s).promises.length, 1)
+  assert.equal(readerFor(s, s.mira)({ source: 'promise' }).length, 2)
+  assert.equal(readerFor(s, named(s, 'ash'))({ source: 'promise' }).length, 0)
+})
+
+test('the rehearsal oracle labels variations and keeps both held groups out of teaching', async () => {
+  const { cases, oracle, perturb, project } = await import('./voice-lessons.mjs')
+  const groups = new Map()
+  for (const c of cases) {
+    assert.equal(oracle.group(c.input), c.group)
+    assert.equal(groups.get(c.group) ?? c.split, c.split)
+    groups.set(c.group, c.split)
+    if (c.split !== 'train') {
+      await assert.rejects(oracle.expected(c.input))
+      assert.deepEqual(perturb(c), [])
+      continue
+    }
+    assert.deepEqual(await oracle.expected(c.input), c.expected)
+    for (const spec of perturb(c)) {
+      assert.equal(oracle.group(spec.input), c.group)
+      const expected = await oracle.expected(spec.input)
+      const result = {
+        outcome: { value: { words: 'Aye.', response: expected.response } },
+        gates: { grounded: true },
+      }
+      assert(spec.invariant({}, result))
+      assert.equal(project(result), expected.response)
+    }
   }
 })

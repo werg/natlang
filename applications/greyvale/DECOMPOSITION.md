@@ -208,3 +208,13 @@ complete a dialogue as the resident. Then interpret the exchange and the
 resident's private evidence for tone, trust and commitment. Check a proposed
 movement against the public exchange alone. This costs a second small call
 on ordinary speech and a third on movement.
+
+## Giving one's word
+
+A resident decides what to say and what they intend in one natural-language turn, grounded
+in their own oath and memories. Another reading of the words identifies what the visitor
+could reasonably take as a promise. Only a matching promise can change company. The host
+maps those typed commitments to the same in-world actions during evaluation and play.
+A rehearsal suite changes who asks whom, when the promise applies, and the resident's
+obligations. Its authored scenarios determine the expected actions. Comparison, grouping,
+binding a selected edition and switching the local release are mechanical.

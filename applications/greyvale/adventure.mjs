@@ -142,6 +142,7 @@ export function field(s) {
     goal,
     route: j.plan.map(({ op, id }) => ({ op, id })),
     code: j.code,
+    promises: readerFor(s, a)({ source: 'promise', limit: 6 }),
     journal: j.journal.slice(-30),
     voices: a.heard.slice(-8),
     sounds: a.sounds.slice(-5),
@@ -193,10 +194,15 @@ export async function envision(s, words, think) {
 }
 function broadcast(s, a, d) {
   wake(s, a, d)
+  let received
   for (const b of [...people(s), s.player]) {
     const v = hear(s, a, b, d)
-    if (v && b === s.player) note(s, v.speaker, v.text || 'An indistinct voice')
+    if (v && b === s.player) {
+      received = v
+      note(s, v.speaker, v.text || 'An indistinct voice')
+    }
   }
+  return received
 }
 export function respond(s, job, answer) {
   const person = people(s).find((b) => b.id === job.id)
@@ -215,13 +221,23 @@ export function respond(s, job, answer) {
     !person.training
   )
     start(person, { person: s.player.id, distance: 2.6, lost: 'last' })
-  broadcast(s, person, {
+  const received = broadcast(s, person, {
     tone: answer.tone,
     emphasis: answer.emphasis,
     speech: answer.words,
     to: 'commander',
     volume: job.volume,
   })
+  if ((answer.company === 'stay' || answer.company === 'follow') && job.input?.voice) {
+    const { speaker, text } = job.input.voice
+    rememberFact(s, person, 'promise', speaker + ' asked “' + text + '” I said “' + answer.words + '”', {
+      person: speaker,
+    })
+    if (received?.understood)
+      rememberFact(s, s.player, 'promise', '“' + text + '” — “' + received.text + '”', {
+        person: received.speaker,
+      })
+  }
 }
 export async function act(s, p) {
   wake(s)
@@ -318,6 +334,7 @@ export async function act(s, p) {
         voice,
         memory: target.memory,
         recollections: [
+          ...prior({ source: 'promise', person: voice.speaker, limit: 1 }),
           ...prior({ source: 'voice', person: voice.speaker, limit: 1 }),
           ...prior({ source: 'note', limit: 1 }),
           ...prior({ source: 'report', limit: 1 }),

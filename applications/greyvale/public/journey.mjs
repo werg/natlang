@@ -172,6 +172,17 @@ function journal() {
             (p.superior === s.player.id ? btn('order:' + p.id, 'Order ' + p.name) : ''),
         )
         .join('') +
+      (s.promises?.length
+        ? '<h3>Words given</h3>' +
+          s.promises
+            .map((p) =>
+              story({
+                who: p.person + ' · ' + (centers[p.at]?.name ?? p.at) + ' · watch ' + p.watch,
+                text: p.text,
+              }),
+            )
+            .join('')
+        : '') +
       '<h3>Lantern inscriptions</h3>' +
       s.player.marks.map((m) => '<p>' + esc(m) + '</p>').join('') +
       '<p>The stones at Greykeep, the Elms and Amber Mill remember the winter toll. Light all three to call your companions home.</p>' +

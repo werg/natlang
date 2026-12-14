@@ -1,38 +1,85 @@
 import { loadEvaluationSuite } from '@natlang/node/evaluation'
-import { optimize } from '@natlang/node/optimize'
+import { adapt, listSkillBundles } from '@natlang/node/optimize'
 import { natlangRuntime, chatCompletionModelTurn } from '@natlang/node'
+import { bindAdaptation } from '@natlang/node/adaptation'
 import { astra, model } from './mind.mjs'
 import { join } from 'node:path'
-import { localEnvironment } from './language.mjs'
+import { localEnvironment, residentSpeech } from './language.mjs'
+import { perturb, project } from './voice-lessons.mjs'
 
 const root = import.meta.dirname
-// The suite loader resolves its model from the process environment.
 localEnvironment(process.env)
 const suite = await loadEvaluationSuite(join(root, 'voice-suite.mjs'))
+const game = await residentSpeech()
+if (game.program.buildHash !== suite.program.buildHash)
+  throw Error('Rebuild the same voice edition for rehearsal and play.')
 const engine = await natlangRuntime({
   profile: suite.suite.models.executor,
   weights: false,
   escalate: false,
   runtime: { calls: false },
 })
-const readout = chatCompletionModelTurn(astra)
-async function teacher(request, ...rest) {
-  if (!request.tools?.length) return readout(request, ...rest)
-  const reply = await astra(request)
-  return JSON.parse(reply.choices[0].message.content)
-}
+const library = join(root, '.save', 'voice-library')
+const strategist = chatCompletionModelTurn(astra)
+const identity = { id: model, configuration: { effort: 'low' } }
 try {
-  const result = await optimize(suite, {
-    executor: engine.driver,
-    reflection: teacher,
-    judge: readout,
-    judgeIdentity: { id: model, configuration: { effort: 'low' } },
-    reflectionIdentity: { id: model, configuration: { effort: 'low' } },
-    strategy: 'reflection',
+  const campaign = adapt(suite, {
+    student: engine.driver,
+    strategist,
+    strategistIdentity: identity,
+    judge: strategist,
+    judgeIdentity: identity,
+    perturb,
+    project,
+    probeReplicates: 1,
+    skillBundles: listSkillBundles(library).filter((b) => b.payload.instruction),
+    skillQuery: { tags: ['greyvale', 'giving-word'] },
     out: join(root, '.save/language-runs', String(Date.now())),
-    progress: (e) => console.error(JSON.stringify(e)),
   })
-  console.log(JSON.stringify({ directory: result.directory, report: result.report }))
+  try {
+    console.log(campaign.directory)
+    const probe = await campaign.probe()
+    console.log(JSON.stringify({ practice: campaign.pareto(), probe, usage: campaign.usage() }))
+    if (process.argv.includes('--practice')) {
+      if (campaign.exercises().length) await campaign.curriculum(campaign.exercises().map((_, i) => i))
+      const result = await campaign.experiment({ kind: 'practice', steps: 1 })
+      console.log(JSON.stringify({ result, review: campaign.review(), usage: campaign.usage() }))
+    } else if (!process.argv.includes('--probe')) {
+      const result = await campaign.run()
+      const report = result.confirmed ?? (await campaign.confirm())
+      console.log(JSON.stringify({ moves: result.history.map((h) => h.decision), report }))
+      if (report.passed) {
+        const artifact = await campaign.publish()
+        bindAdaptation(artifact, game.program, suite.suite.executorIdentity)
+        for (const c of artifact.components) {
+          const d = game.program.components.find((x) => x.key === c.key)
+          if (
+            c.value.kind !== 'lambda.instructions' ||
+            JSON.stringify(d.baseline.template.segments) === JSON.stringify(c.value.template.segments)
+          )
+            continue
+          campaign.exportSkillBundle({
+            id: artifact.digest + '-' + d.source.path,
+            name: 'Greyvale · ' + d.source.path,
+            component: c.key,
+            indexDir: library,
+            contract: {
+              inputShape: JSON.stringify(d.contract.parameters),
+              outputShape: JSON.stringify(d.contract.returns),
+              tags: ['greyvale', 'giving-word'],
+              componentKinds: [c.value.kind],
+            },
+          })
+        }
+        console.log(
+          'Confirmed voice edition for GREYVALE_VOICE_ADAPTATION=' +
+            join(campaign.directory, 'selected.json'),
+        )
+      }
+    }
+  } finally {
+    await campaign.close()
+  }
 } finally {
   await engine.close()
 }

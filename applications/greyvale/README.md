@@ -326,14 +326,40 @@ and persistence for these lookups. The local model still receives the actor's
 own evidence. The local text edition works independently. Personal recollections remain in the campaign's SQLite
 database.
 
-Run `node adapt-voice.mjs` to have Astra propose instruction changes and
-the local model play six invented encounters, split by speaker and trade.
-This uses real inference. Results stay under `.save/language-runs`. The
-checks cover a requested detail, agreed travel, a simple vocabulary screen
-and a typed return. A separate Astra call checks who did what to whom and
-whether the reply fits the speaker. This is a small regression suite. The
-same model proposes and judges changes, so review the actual conversations.
-Review the selected run and its held-out results before setting
-`GREYVALE_VOICE_ADAPTATION` to the artifact path and restarting. Natlang
-checks the program and executor on binding. Unset the variable to return to
-the authored dialogue. Other actor decisions always use their own programs.
+### Words given
+
+Ask a resident to walk with you or wait where they are. Ask them later what
+you agreed. A resident speaks and chooses an intention together. A second
+reading sees the words alone and must agree before the answer changes company.
+A resident remembers what they said. Your journal records the exchange under
+**Words given** only when you understood the answer. A promise records a
+conversation at a place and time. It gives no access to a traveller’s current
+whereabouts.
+
+### Rehearsing local dialogue
+
+These are offline development commands. They use fictional meetings authored
+for the suite. Player conversations and private saves stay out of rehearsal.
+
+* `node adapt-voice.mjs --probe` runs four local encounters and six variations.
+  The probe compares commitments across differently phrased invitations,
+  reversed speakers and changes in time. No Astra access is needed.
+* `node adapt-voice.mjs --practice` also admits the failed variations through
+  the scenario oracle and asks Astra for one teaching step. The final groups
+  remain sealed.
+* `node adapt-voice.mjs` runs the full strategy loop including causal tests,
+  curriculum selection, typed skill reuse and instruction changes. It measures
+  validation on four encounters and opens five final cases for the baseline and
+  winner only if a candidate qualifies. An independent Astra call checks the
+  meaning of the words against the meeting and the decision on both held splits.
+  The strategist and judge use the same model. Treat this as a small regression
+  suite and use fresh final groups for new claims.
+
+Results stay under `.save/language-runs`. On approval the script checks the
+artifact against the actual game program. Confirmed edits are also stored in
+`.save/voice-library` for fresh screening on later runs. Keep this local library
+private because instruction templates may contain demonstrations. To play a
+confirmed edition set `GREYVALE_VOICE_ADAPTATION` to its `selected.json` path
+and restart. Unset the variable to use the authored dialogue. An older edition
+with a different signature needs new evaluation. Other actor decisions always
+use their own programs.
