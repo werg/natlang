@@ -6,7 +6,7 @@ import shlex
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
-from artifacts import client, stage
+from artifacts import client, stage, relative
 
 def endpoint(value):
     parsed = urlsplit(value)
@@ -49,6 +49,7 @@ def main():
     p.add_argument("--compiler", help="separate T3 endpoint")
     p.add_argument("--serverless", action="store_true")
     p.add_argument("--model", default="native-lfm3")
+    p.add_argument("--program-weights", help="relative path within the published programs directory")
     p.add_argument("--cache", type=Path, required=True)
     p.add_argument("--config-dir", type=Path, required=True)
     a = p.parse_args()
@@ -59,11 +60,18 @@ def main():
     if manifest.get("require_full") and not a.compiler:
         p.error("full release requires a compiler endpoint")
     conf = write_config(a.config_dir, {"defaultProfile": "runpod", "profiles": {"runpod": profile(a.endpoint, a.serverless, a.model)}})
-    settings = {"NATLANG_CONFIG_HOME": str(conf), "NATLANG_PROFILE": "runpod"}
+    settings = {"NATLANG_CONFIG_HOME": str(conf), "NATLANG_PROFILE": "runpod", "NATLANG_PREPUBLISHED_WEIGHTS": "1"}
     if a.compiler:
         settings["NATLANG_COMPILE_SITE_URL"] = endpoint(a.compiler)
     if "prompt_states" in parts:
         settings["NATLANG_NEURALESE_PROMPT_STATES"] = str(root / parts["prompt_states"])
+    if a.program_weights:
+        if "programs" not in parts:
+            p.error("release has no program weights")
+        path = root / parts["programs"] / relative(a.program_weights)
+        if not path.exists():
+            p.error("unknown program release")
+        settings["NATLANG_PROGRAM_WEIGHTS"] = str(path)
     # No secret values printed. Set compiler credentials independently.
     for name, value in settings.items():
         print(f"export {name}={shlex.quote(value)}")
