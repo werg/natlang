@@ -1319,6 +1319,7 @@ def partition_tasks_by_rubric(
     authoring_tasks: Sequence[dict[str, Any]] = (),
     delegation_tasks: Sequence[dict[str, Any]] = (),
     librarian_tasks: Sequence[dict[str, Any]] = (),
+    cognitive_tasks: Sequence[dict[str, Any]] = (),
     rubric_mix: Mapping[str, float] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Partition ``base_tasks`` into canonical rubric buckets, prepending any explicit rubric-specific pools."""
@@ -1329,6 +1330,8 @@ def partition_tasks_by_rubric(
         'delegation_steering': list(delegation_tasks),
         'counterfactual_lift': list(librarian_tasks),
     }
+    if cognitive_tasks:
+        buckets['cognitive_contrasts'] = list(cognitive_tasks)
     seen_ids: dict[str, set[str]] = {
         k: {str(r.get('id') or r.get('task_id') or '') for r in v}
         for k, v in buckets.items()
@@ -1354,7 +1357,12 @@ def partition_tasks_by_rubric(
 
 
 class RubricBatchScheduler:
-    """Deterministic weighted scheduler picking ``(rubric_kind, task_row)`` batches for each RL step."""
+    """Deterministic weighted scheduler picking ``(rubric_kind, task_row)`` batches for each RL step.
+
+    Co-schedules both sides of any cognitive contrast pair inside the same step batch as separate
+    per-prompt GSPO groups (never mixing advantages across different prompts) and persists pending
+    partners in ``state_dict()`` / ``load_state_dict()`` for exact resume parity.
+    """
 
     def __init__(
         self,
@@ -1362,10 +1370,40 @@ class RubricBatchScheduler:
         rubric_mix: Mapping[str, float] | None,
         *,
         seed: int = 101,
+        cognitive_contrast_share: float = 0.15,
     ) -> None:
+        from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
+
         self.rng = random.Random(int(seed))
         self.buckets: dict[str, list[dict[str, Any]]] = {k: list(v) for k, v in buckets.items()}
         self.cursors: dict[str, int] = {k: 0 for k in self.buckets}
+        self.cognitive_contrast_share = max(0.0, min(1.0, float(cognitive_contrast_share)))
+        self.pending_contrast_partners: list[tuple[str, str]] = []  # [(rubric_kind, partner_task_id)]
+
+        # Index all tasks and contrast partners across buckets.
+        self._row_by_id: dict[str, dict[str, Any]] = {}
+        contrast_groups: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for bkind, rows in self.buckets.items():
+            eff_kind = 'natlang_grpo' if bkind == 'cognitive_contrasts' else bkind
+            for row in rows:
+                rid = str(row.get('id') or '')
+                if rid:
+                    self._row_by_id[rid] = row
+                cmeta = extract_contrast_meta(row)
+                if cmeta is not None:
+                    contrast_groups.setdefault(cmeta['contrast_id'], []).append((cmeta['branch'], eff_kind, row))
+        self.contrast_partner_of: dict[str, tuple[str, str]] = {}
+        self.contrast_pairs: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = []
+        for cid, items in sorted(contrast_groups.items()):
+            by_branch: dict[str, tuple[str, dict[str, Any]]] = {}
+            for br, eff_kind, row in items:
+                by_branch.setdefault(br, (eff_kind, row))
+            if len(by_branch) >= 2:
+                ordered = [by_branch[b] for b in sorted(by_branch)]
+                self.contrast_pairs.append((cid, ordered))
+                for idx_b, (_ek, row) in enumerate(ordered):
+                    partner_kind, partner_row = ordered[(idx_b + 1) % len(ordered)]
+                    self.contrast_partner_of[str(row['id'])] = (partner_kind, str(partner_row['id']))
 
         mix = dict(rubric_mix or {})
         if not mix:
@@ -1385,13 +1423,48 @@ class RubricBatchScheduler:
     def next_batch(self, count: int) -> list[tuple[str, dict[str, Any]]]:
         kinds = sorted(self.active_mix.keys())
         weights = [self.active_mix[k] for k in kinds]
+        cog_pool = self.buckets.get('cognitive_contrasts') or []
         batch: list[tuple[str, dict[str, Any]]] = []
-        for _ in range(int(count)):
+        while len(batch) < int(count):
+            if self.pending_contrast_partners:
+                pkind, pid = self.pending_contrast_partners.pop(0)
+                prow = self._row_by_id.get(pid)
+                if prow is not None:
+                    batch.append((pkind, prow))
+                    continue
             kind = kinds[0] if len(kinds) == 1 else self.rng.choices(kinds, weights=weights, k=1)[0]
-            pool = self.buckets[kind]
-            idx = self.cursors[kind] % len(pool)
-            self.cursors[kind] = (idx + 1) % len(pool)
-            batch.append((kind, pool[idx]))
+            if (
+                kind == 'natlang_grpo'
+                and cog_pool
+                and self.cognitive_contrast_share > 0.0
+                and self.rng.random() < self.cognitive_contrast_share
+            ):
+                if self.contrast_pairs:
+                    p_idx = self.cursors['cognitive_contrasts'] % len(self.contrast_pairs)
+                    self.cursors['cognitive_contrasts'] = (p_idx + 1) % len(self.contrast_pairs)
+                    _cid, pair_sides = self.contrast_pairs[p_idx]
+                    eff_kind, chosen = pair_sides[0]
+                    if len(pair_sides) >= 2:
+                        partner = (pair_sides[1][0], str(pair_sides[1][1]['id']))
+                        if partner not in self.pending_contrast_partners:
+                            self.pending_contrast_partners.append(partner)
+                    batch.append((eff_kind, chosen))
+                    continue
+                idx = self.cursors['cognitive_contrasts'] % len(cog_pool)
+                self.cursors['cognitive_contrasts'] = (idx + 1) % len(cog_pool)
+                chosen = cog_pool[idx]
+                eff_kind = 'natlang_grpo'
+            else:
+                pool = self.buckets[kind]
+                idx = self.cursors[kind] % len(pool)
+                self.cursors[kind] = (idx + 1) % len(pool)
+                chosen = pool[idx]
+                eff_kind = kind
+            batch.append((eff_kind, chosen))
+            if self.cognitive_contrast_share > 0.0:
+                partner = self.contrast_partner_of.get(str(chosen.get('id') or ''))
+                if partner is not None and partner not in self.pending_contrast_partners:
+                    self.pending_contrast_partners.append(partner)
         return batch
 
     def advance(self, count: int) -> None:
@@ -1407,6 +1480,7 @@ class RubricBatchScheduler:
             'step': int(step),
             'cursors': {k: int(v) for k, v in self.cursors.items()},
             'active_mix': dict(self.active_mix),
+            'pending_contrast_partners': [[k, pid] for k, pid in self.pending_contrast_partners],
             'rng_state': [int(ver), [int(x) for x in internal], gauss],
         }
 
@@ -1418,6 +1492,13 @@ class RubricBatchScheduler:
         for k in self.cursors:
             if k in saved_cursors and self.buckets.get(k):
                 self.cursors[k] = int(saved_cursors[k]) % len(self.buckets[k])
+        saved_partners = state.get('pending_contrast_partners')
+        if isinstance(saved_partners, list):
+            self.pending_contrast_partners = [
+                (str(item[0]), str(item[1]))
+                for item in saved_partners
+                if isinstance(item, (list, tuple)) and len(item) == 2 and str(item[1]) in self._row_by_id
+            ]
         rs = state.get('rng_state')
         if isinstance(rs, (list, tuple)) and len(rs) == 3:
             self.rng.setstate((int(rs[0]), tuple(int(x) for x in rs[1]), rs[2]))
@@ -2485,6 +2566,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Optional JSONL/ZST task file(s) for Inkling->LFM3 delegation_steering rubric')
     p.add_argument('--librarian-tasks', nargs='+', default=None,
                    help='Optional JSONL/ZST task file(s) for Librarian/memetic counterfactual_lift rubric')
+    p.add_argument('--cognitive-tasks', nargs='+', default=None,
+                   help='Optional JSONL/ZST paired cognitive-contrast task file(s) co-scheduled as separate per-prompt groups')
+    p.add_argument('--cognitive-contrast-share', type=float, default=0.15,
+                   help='Share of natlang_grpo draws sourced from --cognitive-tasks when provided (default 0.15; 0.0 opts out)')
     p.add_argument('--include-memetic-tasks', action='store_true', default=False,
                    help='Include default registry memetic counterfactual tasks when counterfactual_lift is active')
     p.add_argument('--native-state-endpoint', default=None,
@@ -2663,6 +2748,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     auth_extra = load_extra_rubric_tasks(args.authoring_tasks, excluded=excluded, rubric_kind='program_authoring', seed=int(args.seed) + 2)
     deleg_extra = load_extra_rubric_tasks(args.delegation_tasks, excluded=excluded, rubric_kind='delegation_steering', seed=int(args.seed) + 3)
     lib_extra = load_extra_rubric_tasks(args.librarian_tasks, excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 4)
+    cog_extra = load_extra_rubric_tasks(args.cognitive_tasks, excluded=excluded, rubric_kind='natlang_grpo', seed=int(args.seed) + 6)
 
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
         import grpo as grpo_mod
@@ -2679,9 +2765,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         authoring_tasks=auth_extra,
         delegation_tasks=deleg_extra,
         librarian_tasks=lib_extra,
+        cognitive_tasks=cog_extra,
         rubric_mix=rubric_mix,
     )
-    scheduler = RubricBatchScheduler(buckets, rubric_mix, seed=int(args.seed))
+    scheduler = RubricBatchScheduler(
+        buckets,
+        rubric_mix,
+        seed=int(args.seed),
+        cognitive_contrast_share=float(getattr(args, 'cognitive_contrast_share', 0.15)),
+    )
     explicit_sched = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else None
     step_sched_path = work / f'scheduler-state-{int(args.start_step):06d}.json'
     latest_sched_path = work / 'scheduler-state.json'

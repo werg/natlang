@@ -944,6 +944,7 @@ def _row_to_label_chain(
     *,
     rng: random.Random | None = None,
     permute: bool = True,
+    perm: Sequence[int] | None = None,
     teacher_distill_alpha: float = 0.5,
     include_teacher_hidden: bool = True,
     utility_temperature: float = 0.15,
@@ -963,10 +964,13 @@ def _row_to_label_chain(
 
     options = list(row['options'])
     k = len(options)
-    perm = list(range(k))
-    if permute and rng is not None:
-        rng.shuffle(perm)
-    messages, _used_codes, perm = render_label_decision_prompt(row['messages'], options, alphabet, perm=perm)
+    if perm is not None:
+        chosen_perm = [int(i) for i in perm]
+    else:
+        chosen_perm = list(range(k))
+        if permute and rng is not None:
+            rng.shuffle(chosen_perm)
+    messages, _used_codes, perm = render_label_decision_prompt(row['messages'], options, alphabet, perm=chosen_perm)
     if hasattr(tokenizer, 'apply_chat_template'):
         try:
             prompt_text = tokenizer.apply_chat_template(
@@ -1068,33 +1072,115 @@ def _row_to_label_chain(
     }
 
 
+def build_paired_order_chains(
+    batch_rows: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    alphabet: Sequence[tuple[str, int]],
+    *,
+    rng: random.Random | None = None,
+    permute: bool = True,
+    paired_reverse_order: bool = True,
+    teacher_distill_alpha: float = 0.5,
+    include_teacher_hidden: bool = True,
+    utility_temperature: float = 0.15,
+    hard_labels_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Build decision-head training chains for a batch, optionally pairing every row with its reversed
+    option ordering in the SAME gradient step so positional/order bias cancels directly."""
+    chains: list[dict[str, Any]] = []
+    for row in batch_rows:
+        k = len(row['options'])
+        perm = list(range(k))
+        if permute and rng is not None:
+            rng.shuffle(perm)
+        chains.append(
+            _row_to_label_chain(
+                row,
+                tokenizer,
+                alphabet,
+                rng=None,
+                permute=False,
+                perm=perm,
+                teacher_distill_alpha=teacher_distill_alpha,
+                include_teacher_hidden=include_teacher_hidden,
+                utility_temperature=utility_temperature,
+                hard_labels_only=hard_labels_only,
+            )
+        )
+        if paired_reverse_order and k >= 2:
+            rev_perm = list(reversed(perm))
+            chains.append(
+                _row_to_label_chain(
+                    row,
+                    tokenizer,
+                    alphabet,
+                    rng=None,
+                    permute=False,
+                    perm=rev_perm,
+                    teacher_distill_alpha=teacher_distill_alpha,
+                    include_teacher_hidden=include_teacher_hidden,
+                    utility_temperature=utility_temperature,
+                    hard_labels_only=hard_labels_only,
+                )
+            )
+    return chains
+
+
 def _evaluate_calibration_logits(
     model: Any,
     forward: Any,
     rows: Sequence[dict[str, Any]],
     tokenizer: Any,
     alphabet: Sequence[tuple[str, int]],
+    *,
+    order_symmetric: bool = False,
 ) -> tuple[list[torch.Tensor], list[int]]:
-    """Single-pass forward scoring over calibration rows (no option permutation, ground-truth labels)."""
+    """Forward scoring over calibration rows (canonical option order).
+
+    When ``order_symmetric=True``, averages forward and inverse-remapped reversed logits
+    ``0.5 * (fwd + rev)`` so temperature and split-conformal thresholds match 2-pass symmetric serving.
+    """
     device = model.lm_head.weight.device
     logits_list: list[torch.Tensor] = []
     targets_list: list[int] = []
     is_fast = getattr(model, '_lfm3_fast', None) is not None
     with torch.no_grad():
         for row in rows:
-            chain = _row_to_label_chain(
-                row, tokenizer, alphabet, permute=False,
+            k = len(row['options'])
+            chain_fwd = _row_to_label_chain(
+                row, tokenizer, alphabet, permute=False, perm=list(range(k)),
                 teacher_distill_alpha=0.0, include_teacher_hidden=False,
                 hard_labels_only=True,
             )
-            prompt_len = chain['segs'][0][0]
-            prompt_ids = torch.from_numpy(chain['ids'][:prompt_len]).to(device)
+            prompt_len = chain_fwd['segs'][0][0]
+            prompt_ids = torch.from_numpy(chain_fwd['ids'][:prompt_len]).to(device)
             h = forward(model, prompt_ids, [prompt_len]) if is_fast else forward(model, prompt_ids)
             last_h = h[prompt_len - 1:prompt_len]
             row_logits = (last_h.float() @ model.lm_head.weight.float().T)[0]
-            opt_ids = torch.tensor([ids[0] for ids in chain['decision']['options']], dtype=torch.long, device=device)
-            logits_list.append(row_logits[opt_ids].cpu())
-            targets_list.append(int(chain['decision']['label']))
+            opt_ids = torch.tensor([ids[0] for ids in chain_fwd['decision']['options']], dtype=torch.long, device=device)
+            fwd_vec = row_logits[opt_ids].cpu()
+            if order_symmetric and k >= 2:
+                rev_perm = list(reversed(range(k)))
+                chain_rev = _row_to_label_chain(
+                    row, tokenizer, alphabet, permute=False, perm=rev_perm,
+                    teacher_distill_alpha=0.0, include_teacher_hidden=False,
+                    hard_labels_only=True,
+                )
+                r_len = chain_rev['segs'][0][0]
+                r_ids = torch.from_numpy(chain_rev['ids'][:r_len]).to(device)
+                rh = forward(model, r_ids, [r_len]) if is_fast else forward(model, r_ids)
+                r_last = rh[r_len - 1:r_len]
+                r_logits = (r_last.float() @ model.lm_head.weight.float().T)[0]
+                r_opt_ids = torch.tensor([ids[0] for ids in chain_rev['decision']['options']], dtype=torch.long, device=device)
+                # Inverse-remap reversed display order back to canonical option order.
+                rev_disp = r_logits[r_opt_ids].cpu()
+                rev_canon = torch.empty_like(rev_disp)
+                for disp_idx, canon_idx in enumerate(rev_perm):
+                    rev_canon[canon_idx] = rev_disp[disp_idx]
+                logits_list.append(0.5 * (fwd_vec + rev_canon))
+            else:
+                logits_list.append(fwd_vec)
+            targets_list.append(int(chain_fwd['decision']['label']))
     return logits_list, targets_list
 
 
@@ -1141,6 +1227,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Opt-in final-layer hidden-state distillation weight when row carries teacher_hidden[_b64] (default 0.0)')
     p.add_argument('--permute-options', action=argparse.BooleanOptionalAction, default=True,
                    help='Randomly permute option order on every training example (default: True)')
+    p.add_argument('--paired-reverse-order', action=argparse.BooleanOptionalAction, default=True,
+                   help='Pair every multi-option training row with its reversed option order in the same optimizer step '
+                        'to directly suppress position/order bias (default: True; --no-paired-reverse-order opts out)')
     p.add_argument('--alpha', type=float, default=0.02, help='Split-conformal fast-path error bound (default 0.02)')
     p.add_argument('--fast-threshold', type=float, default=0.85, help='Minimum calibrated top-1 probability (default 0.85)')
     p.add_argument('--order-symmetric', action='store_true', help='Enable orderSymmetric in exported decision_head.json')
@@ -1482,16 +1571,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         rng.shuffle(order)
         for start in range(0, len(order), args.batch_size):
             batch_rows = [train_rows[i] for i in order[start:start + args.batch_size]]
-            chains = [
-                _row_to_label_chain(
-                    row, tokenizer, alphabet, rng=rng, permute=args.permute_options,
-                    teacher_distill_alpha=args.teacher_distill_alpha,
-                    include_teacher_hidden=(args.hidden_distill_weight > 0.0),
-                    utility_temperature=args.utility_temperature,
-                    hard_labels_only=args.hard_labels_only,
-                )
-                for row in batch_rows
-            ]
+            chains = build_paired_order_chains(
+                batch_rows,
+                tokenizer,
+                alphabet,
+                rng=rng,
+                permute=args.permute_options,
+                paired_reverse_order=bool(getattr(args, 'paired_reverse_order', True)),
+                teacher_distill_alpha=args.teacher_distill_alpha,
+                include_teacher_hidden=(args.hidden_distill_weight > 0.0),
+                utility_temperature=args.utility_temperature,
+                hard_labels_only=args.hard_labels_only,
+            )
             soft_utility_rows = sum(1 for c in chains if c['decision'].get('soft_utility_target'))
             cur_lr = _lr_for_step(step)
             for pg in optimizer.param_groups:
@@ -1534,7 +1625,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             break
 
     model.eval()
-    cal_logits, cal_targets = _evaluate_calibration_logits(model, forward, cal_rows, tokenizer, alphabet)
+    cal_logits, cal_targets = _evaluate_calibration_logits(
+        model, forward, cal_rows, tokenizer, alphabet, order_symmetric=bool(args.order_symmetric)
+    )
     temperatures, temp_report = fit_bucketed_temperatures_report(cal_logits, cal_targets)
     cal_probs = [
         F.softmax(logits / temperatures[option_bucket(logits.numel())], dim=0)

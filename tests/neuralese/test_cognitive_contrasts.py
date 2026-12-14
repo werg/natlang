@@ -473,3 +473,71 @@ def test_independent_eval_rare_error_bounds_and_fail_closed_comparator():
         compare_cognitive_eval_reports(rep_base, {**rep_cand, "scorer_digest": "sc2"})
     with pytest.raises(ContrastManifestError, match="Task/trial set mismatch"):
         compare_cognitive_eval_reports(rep_base, {**rep_cand, "task_keys": rep_cand["task_keys"][:-1]})
+
+
+def test_decision_head_paired_reverse_order_chains_and_opt_out():
+    import random
+    import train_decision_head as tdh
+
+    class _ToyTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [10 + (ord(ch) % 50) for ch in text[:16]] or [11]
+
+    tok = _ToyTok()
+    alphabet = [("A", 101), ("B", 102), ("C", 103)]
+    row = {
+        "id": "dec-1",
+        "messages": [{"role": "user", "content": "Pick one."}],
+        "options": ["act", "hold", "ask"],
+        "label": 0,
+    }
+    paired = tdh.build_paired_order_chains(
+        [row], tok, alphabet, rng=random.Random(7), permute=True, paired_reverse_order=True
+    )
+    assert len(paired) == 2
+    # The two chains have opposite target positions (reversed option order in the same batch!).
+    assert paired[0]["decision"]["label"] + paired[1]["decision"]["label"] == 2
+
+    single = tdh.build_paired_order_chains(
+        [row], tok, alphabet, rng=random.Random(7), permute=True, paired_reverse_order=False
+    )
+    assert len(single) == 1
+
+
+def test_tinker_scheduler_coschedules_contrast_partners_and_persists_state():
+    import tinker_rl_loop as trl
+
+    def _crow(tid: str, cid: str, branch: str) -> dict:
+        return {
+            "id": tid,
+            "family": "cognitive_fact_sensitivity",
+            "curriculum": {
+                "cognitive_contrast": {
+                    "contrast_id": cid,
+                    "branch": branch,
+                    "capability": "fact_sensitivity",
+                    "source_component": f"comp:{cid}",
+                    "visible_evidence_sufficient": True,
+                }
+            },
+        }
+
+    cog = [_crow("k1:A", "k1", "A"), _crow("k1:B", "k1", "B"), _crow("k2:A", "k2", "A"), _crow("k2:B", "k2", "B")]
+    base = [{"id": "base-1", "family": "ordinary"}]
+    buckets = trl.partition_tasks_by_rubric(base, cognitive_tasks=cog, rubric_mix={"natlang_grpo": 1.0})
+    sched = trl.RubricBatchScheduler(buckets, {"natlang_grpo": 1.0}, seed=11, cognitive_contrast_share=1.0)
+
+    batch = sched.next_batch(2)
+    assert [row["id"] for _, row in batch] == ["k1:A", "k1:B"]
+    assert all(kind == "natlang_grpo" for kind, _ in batch)
+
+    # Mid-pair batch (count=1) queues partner k2:B and restores it identically on resume.
+    half = sched.next_batch(1)
+    assert half[0][1]["id"] == "k2:A"
+    state = sched.state_dict(step=5)
+    assert state["pending_contrast_partners"] == [["natlang_grpo", "k2:B"]]
+
+    restored = trl.RubricBatchScheduler(buckets, {"natlang_grpo": 1.0}, seed=999, cognitive_contrast_share=1.0)
+    assert restored.load_state_dict(state) == 5
+    nxt = restored.next_batch(1)
+    assert nxt[0][1]["id"] == "k2:B"
