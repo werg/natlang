@@ -579,21 +579,29 @@ def _reference_matches_learner(learner: Lfm3Learner, ref_bundles: tuple, ref_row
     """Return True iff the frozen reference policy is bit-identical to the current learner policy.
 
     Before optimizer step 1 (all LoRA B factors identically zero and trainable rows unchanged),
-    ``logp_ref == logp_policy`` identically, so both ``k2`` and ``k3`` KL values and their
-    derivatives w.r.t. ``logp_policy`` are identically zero. Skipping the reference forward pass
-    in that exact case saves an entire forward pass over all chains with bit-identical gradients.
+    ``snapshot_reference()`` returns ``ref_bundles = ()`` (bare base). In that case—or whenever
+    ``ref_bundles`` matches ``learner.bundles`` tensor-for-tensor—``logp_ref == logp_policy``
+    identically, so both ``k2`` and ``k3`` KL values and their derivatives w.r.t. ``logp_policy``
+    are identically zero. Skipping the reference forward pass saves an entire forward pass over
+    all chains with bit-identical gradients.
     """
     cur_bundles = learner.bundles
-    if len(cur_bundles) != len(ref_bundles):
-        return False
-    for cur_b, ref_b in zip(cur_bundles, ref_bundles):
-        cur_leaves = list(cur_b.iter_leaves()) if hasattr(cur_b, 'iter_leaves') else []
-        ref_leaves = list(ref_b.iter_leaves()) if hasattr(ref_b, 'iter_leaves') else []
-        if len(cur_leaves) != len(ref_leaves):
+    if not ref_bundles:
+        for cur_b in cur_bundles:
+            for _, cl in cur_b.iter_leaves():
+                if not bool((cl.b.detach() == 0).all().item()):
+                    return False
+    else:
+        if len(cur_bundles) != len(ref_bundles):
             return False
-        for (ck, cl), (rk, rl) in zip(cur_leaves, ref_leaves):
-            if ck != rk or not (torch.equal(cl.a, rl.a) and torch.equal(cl.b, rl.b)):
+        for cur_b, ref_b in zip(cur_bundles, ref_bundles):
+            cur_leaves = list(cur_b.iter_leaves())
+            ref_leaves = list(ref_b.iter_leaves())
+            if len(cur_leaves) != len(ref_leaves):
                 return False
+            for (ck, cl), (rk, rl) in zip(cur_leaves, ref_leaves):
+                if ck != rk or not (torch.equal(cl.a, rl.a) and torch.equal(cl.b, rl.b)):
+                    return False
     cur_rows = learner.trainable_rows
     if cur_rows is None and ref_rows is None:
         return True
@@ -678,7 +686,7 @@ def execute_disaggregated_rl_step(
         # KL and dKL/dlogp are identically zero, so we skip the redundant forward pass.
         t_ref = time.time()
         n_batches = len(batches)
-        ref_identical = reference_active and bool(ref_bundles) and _reference_matches_learner(learner, ref_bundles, ref_rows)
+        ref_identical = reference_active and _reference_matches_learner(learner, ref_bundles, ref_rows)
         if ref_identical and device.type == 'tpu':
             print(json.dumps({
                 'event': 'tpu_rl_phase',
