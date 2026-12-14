@@ -444,6 +444,7 @@ class CompiledSiteService:
         dtype: str | None = 'bfloat16',
         writer=None,
         load_experience_writer: bool = True,
+        writer_snapshot: str | Path | None = None,
         scoped_kb=None,
         seed_kb=None,
         native_query_projector=None,
@@ -526,6 +527,8 @@ class CompiledSiteService:
                     writer = PplxWarmstartWriter.from_warmstart(
                         revision=str(pplx_rev),
                         warmstart_dir=None,
+                        **({'model_id': str(writer_snapshot)} if writer_snapshot is not None else {}),
+                        device=target_device,
                         value_dim=config.value_dim,
                         key_dim=config.key_dim,
                         num_heads=config.num_heads,
@@ -1147,6 +1150,7 @@ def load_t3_kb_and_projector(
     key_dim: int = 128,
     value_dim: int = 256,
     device: str = 'cpu',
+    index: str = 'exact',
 ):
     """Load optional fail-closed ``ScopedExperienceKB`` and ``NativeQueryProjector`` for T3 serving."""
     scoped_kb = None
@@ -1157,7 +1161,7 @@ def load_t3_kb_and_projector(
             raise ValueError('--scoped-kb / --t3-kb requires admission rows for fail-closed HeldAdmission')
         admission = HeldAdmission.from_rows(kb_admission_rows)
         scoped_kb = ScopedExperienceKB(
-            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True,
+            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True, index=index,
         )
     if native_query_projector_path is not None:
         from .native_query import NativeQueryProjector
