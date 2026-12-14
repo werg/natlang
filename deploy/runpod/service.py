@@ -94,9 +94,10 @@ def authorized(request):
 async def proxy(request):
     if not authorized(request):
         return web.json_response({"error": "unauthorized"}, status=401)
-    if request.method not in ("GET", "POST", "PUT") or not request.path.startswith("/v1/"):
+    if request.method not in ("GET", "POST", "PUT") or not request.path.startswith("/v1/") or request.path.rstrip("/") in {
+            "/v1/neuralese/rebind-policy", "/v1/neuralese/sentinel"}:
         return web.Response(status=404)
-    # No generic management/weight-update endpoint is exposed; /v1 is the existing native protocol.
+    # Serving releases are immutable; weight replacement and training-controller sentinel stay private.
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() != "content-length"}
     # The native HTTP server expects a known Content-Length. Bound buffering at the gateway.
     body = await request.read() if request.can_read_body else None
