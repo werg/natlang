@@ -1,12 +1,16 @@
 # Install this workflow in a PRIVATE deployment repository, not public NatLang:
 # the private SGLang source must not appear in public build logs or caches.
-name: Build private NatLang inference image
+name: Build private NatLang service image
 on:
   workflow_dispatch:
     inputs:
       natlang_ref:
         description: Immutable NatLang commit SHA
         required: true
+      role:
+        type: choice
+        options: [inference, compiler]
+        default: inference
       push:
         description: Push to the configured private registry
         type: boolean
@@ -27,13 +31,23 @@ jobs:
       - name: Read exact fork pin
         id: pin
         run: |
+          echo "hindsight=$(python3 -c 'import json; print(json.load(open("natlang/deploy/runpod/hindsight-pin.json"))["commit"])')" >> "$GITHUB_OUTPUT"
           echo "commit=$(python3 -c 'import json; print(json.load(open("natlang/training/neuralese/sglang-fork.json"))["commit"])')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: inputs.role == 'inference'
         with:
           repository: werg/sglang-natlang
           ref: ${{ steps.pin.outputs.commit }}
           token: ${{ secrets.SGLANG_READ_TOKEN }}
           path: sglang
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.role == 'compiler'
+        with:
+          repository: werg/hindsight-kb
+          ref: ${{ steps.pin.outputs.hindsight }}
+          token: ${{ secrets.HINDSIGHT_READ_TOKEN }}
+          path: hindsight
           persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -44,8 +58,11 @@ jobs:
           password: ${{ secrets.PRIVATE_REGISTRY_TOKEN }}
       - name: Build exact image
         env:
+          NATLANG_BUILD_ROLE: ${{ inputs.role }}
+          NATLANG_CPU_BASE: ${{ vars.NATLANG_CPU_BASE }}
+          NATLANG_HINDSIGHT_CHECKOUT: ${{ github.workspace }}/hindsight
           NATLANG_CUDA_BASE: ${{ vars.NATLANG_CUDA_BASE }}
-          NATLANG_IMAGE: ${{ vars.PRIVATE_REGISTRY_IMAGE }}:${{ inputs.natlang_ref }}
+          NATLANG_IMAGE: ${{ vars.PRIVATE_REGISTRY_IMAGE }}-${{ inputs.role }}:${{ inputs.natlang_ref }}
           NATLANG_SGLANG_CHECKOUT: ${{ github.workspace }}/sglang
           PUSH: ${{ inputs.push }}
         run: |
