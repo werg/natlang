@@ -201,7 +201,7 @@ class CompiledSiteService:
             )
             skb = self.compiler.seed_kb
             seed_spec = (
-                (skb.path, skb.scopes, skb.key_dim, skb.value_dim, skb.kb.index_kind)
+                (skb.path, skb.scopes, skb.key_dim, skb.value_dim, skb.kb.index_kind, bool(getattr(skb.kb, 'immutable', False)))
                 if skb is not None else None
             )
             q: queue.Queue = queue.Queue()
@@ -225,9 +225,9 @@ class CompiledSiteService:
                         worker_stamp = _sqlite_file_stamp(Path(path))
                         worker_dv = _sqlite_data_version(thread_kb)
                     if seed_spec is not None:
-                        s_path, s_scopes, s_kd, s_vd, s_idx = seed_spec
+                        s_path, s_scopes, s_kd, s_vd, s_idx, s_immutable = seed_spec
                         thread_seed_kb = SeedKnowledgeBase(
-                            s_path, scopes=s_scopes, key_dim=s_kd, value_dim=s_vd, index=s_idx,
+                            s_path, scopes=s_scopes, key_dim=s_kd, value_dim=s_vd, index=s_idx, immutable=s_immutable,
                         )
                 except BaseException as exc:
                     if thread_kb is not None:
@@ -1151,6 +1151,7 @@ def load_t3_kb_and_projector(
     value_dim: int = 256,
     device: str = 'cpu',
     index: str = 'exact',
+    immutable: bool = False,
 ):
     """Load optional fail-closed ``ScopedExperienceKB`` and ``NativeQueryProjector`` for T3 serving."""
     scoped_kb = None
@@ -1161,7 +1162,7 @@ def load_t3_kb_and_projector(
             raise ValueError('--scoped-kb / --t3-kb requires admission rows for fail-closed HeldAdmission')
         admission = HeldAdmission.from_rows(kb_admission_rows)
         scoped_kb = ScopedExperienceKB(
-            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True, index=index,
+            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True, index=index, immutable=immutable,
         )
     if native_query_projector_path is not None:
         from .native_query import NativeQueryProjector
@@ -1186,6 +1187,7 @@ def load_t3_seed_kb(
     key_dim: int = 128,
     value_dim: int = 256,
     index: str = 'ivf',
+    immutable: bool = False,
 ):
     """Load an optional pre-embedded read-only ``000000002`` ``SeedKnowledgeBase`` for T3 serving."""
     if seed_kb_path is None:
@@ -1196,7 +1198,7 @@ def load_t3_seed_kb(
         scopes=tuple(str(s) for s in (scopes or ('agentic',))),
         key_dim=int(key_dim),
         value_dim=int(value_dim),
-        index=str(index or 'ivf'),
+        index=str(index or 'ivf'), immutable=immutable,
     )
 
 
