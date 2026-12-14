@@ -300,11 +300,14 @@ carries the session's access token; --open also opens it in a browser.`,
   natlang packages [--store DIR] [--json]`,
   setup: RUNTIME,
   runtime: RUNTIME,
-  serve: `Keep a native model server running:
+  serve: `Keep a model server running:
   natlang serve [--profile NAME]
 
-Starts the profile's native server (natlang setup --native SOURCE writes such a profile) and
-holds it until Ctrl+C, so other natlang commands use it at once instead of starting their own.`,
+Starts the profile's server and holds it until Ctrl+C, so other natlang commands use it at once
+instead of starting their own: the native server of a native profile (natlang setup --native SOURCE
+writes one), or the machine's shared llama.cpp server for a local model. Run it as a service to
+keep one server for every program; NATLANG_SHARED_SERVER=attach makes the other programs use only
+that server and fail when it is not running.`,
   models: `List hosted model providers and models:
   natlang models [PROVIDER] [--json] [--refresh]
 

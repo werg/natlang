@@ -309,11 +309,12 @@ async function setupNative(parsed: Parsed, source: string): Promise<number> {
   return 0;
 }
 
-/** `natlang serve`: start the profile's native server and hold it until interrupted. */
+/** `natlang serve`: start the profile's native server, or its shared managed llama.cpp server, and hold it until interrupted. */
 async function serveCommand(parsed: Parsed): Promise<number> {
   const { name, choice } = modelSelection(parsed);
+  if (choice.kind === 'managed-local') return serveShared(name, choice);
   if (choice.kind !== 'external' || !choice.managedNative)
-    throw new Error(`profile ${name} has no native model to serve; run natlang setup --native SOURCE`);
+    throw new Error(`profile ${name} has neither a local model nor a native model to serve; give it a local model, or run natlang setup --native SOURCE`);
   await ensureNativeServer(choice.managedNative);
   if (!ownsNativeServer(choice.endpoint)) { output(`already serving ${choice.managedNative.sha256.slice(0, 12)} at ${choice.endpoint}`, false); return 0; }
   output(`serving profile ${name} at ${choice.endpoint}; other natlang commands use it until you press Ctrl-C`, false);
@@ -340,6 +341,37 @@ async function serveCommand(parsed: Parsed): Promise<number> {
   });
   if (failed) process.stderr.write(`natlang: the native server at ${choice.endpoint} is gone (no longer listening)\n`);
   await stopNativeServer(choice.endpoint);
+  return failed ? 1 : 0;
+}
+
+/** `natlang serve` for a managed llama.cpp profile: start (or join) the machine's shared server for its model and hold a
+ * lease on it, so it stays loaded for other natlang processes until the command stops; it then stops after its idle
+ * time like any shared server (llama/shared.ts). Ends with status 1 when the server goes away underneath it. */
+async function serveShared(name: string, choice: Parameters<typeof createResolvedModelSession>[0]): Promise<number> {
+  const session = createResolvedModelSession(choice, process.env, process.stderr);
+  const status = await session.prepare();
+  if (!status.shared || !status.endpoint) {
+    await session.close();
+    throw new Error(`profile ${name}'s server cannot be shared (NATLANG_SHARED_SERVER=off, or tuned adapters or native states), so serving it would help no other command`);
+  }
+  const endpoint = status.endpoint;
+  output(`serving profile ${name} at ${endpoint}; other natlang commands use it until you press Ctrl-C`, false);
+  const failed = await new Promise<boolean>(resolveStop => {
+    let checking = false;
+    const check = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        if (await nativeListening(endpoint)) return;
+        clearInterval(health); resolveStop(true);
+      } finally { checking = false; }
+    };
+    const health = setInterval(() => void check(), 30_000);
+    const stop = () => { clearInterval(health); resolveStop(false); };
+    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  });
+  if (failed) process.stderr.write(`natlang: the shared model server at ${endpoint} is gone (no longer listening)\n`);
+  await session.close();
   return failed ? 1 : 0;
 }
 

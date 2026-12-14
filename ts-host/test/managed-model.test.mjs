@@ -26,6 +26,7 @@ test('managed model startup can be prepared eagerly and its child is closed with
   writeFileSync(model, 'fixture'); writeFileSync(template, 'fixture');
   writeFileSync(executable, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
+if (process.argv.includes('--list-devices')) { console.log('Available devices:\\n  CUDA0: fake GPU'); process.exit(0); }
 const http = require('node:http'), fs = require('node:fs');
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
 fs.appendFileSync(${JSON.stringify(marker)}, 'started\\n');
@@ -68,6 +69,7 @@ test('a host can grant managed runtime installation at the first semantic turn',
   writeFileSync(model, 'fixture'); writeFileSync(template, 'fixture');
   writeFileSync(executable, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('version: ${LLAMA_RUNTIME_RELEASE.version} (build ${LLAMA_RUNTIME_RELEASE.build}, commit ${LLAMA_RUNTIME_RELEASE.commit})'); process.exit(0); }
+if (process.argv.includes('--list-devices')) { console.log('Available devices:\\n  CUDA0: fake GPU'); process.exit(0); }
 const http = require('node:http'), fs = require('node:fs');
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
 fs.appendFileSync(${JSON.stringify(marker)}, 'started\\n');
@@ -105,6 +107,7 @@ test('tuned soft states load as native state spans and requests carry them as na
     writeFileSync(model, 'fixture'); writeFileSync(template, 'fixture');
     writeFileSync(executable, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
+if (process.argv.includes('--list-devices')) { console.log('Available devices:\\n  CUDA0: fake GPU'); process.exit(0); }
 if (process.argv.includes('--help')) { console.log(${JSON.stringify(supports ? '--lora-per-sequence\n--native-state FNAME' : '--lora')}); process.exit(0); }
 const http = require('node:http'), fs = require('node:fs');
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
@@ -145,6 +148,7 @@ test('managed sessions share one server per model: started once, kept while leas
   writeFileSync(model, 'fixture weights'); writeFileSync(template, 'fixture');
   writeFileSync(executable, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
+if (process.argv.includes('--list-devices')) { console.log('Available devices:\\n  CUDA0: fake GPU'); process.exit(0); }
 if (process.argv.includes('--help')) { console.log('--lora-per-sequence --native-state'); process.exit(0); }
 if (process.env.FAKE_FAIL) { console.error('cannot load the model file'); process.exit(3); }
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
@@ -182,6 +186,17 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
   await second.close(); await third.close();
   // Unused for the idle time: the supervisor stops it and withdraws its record.
   await until(() => listSharedServers(environment).length === 0, 'the unused server to stop');
+  // attach: a session uses only a running server and never starts one (a server started inside a service unit stops with it).
+  const attached = { ...environment, NATLANG_SHARED_SERVER: 'attach' };
+  const refused = createManagedModelSession({}, attached, quiet);
+  await assert.rejects(refused.prepare(), /NATLANG_SHARED_SERVER=attach starts none/);
+  await refused.close();
+  assert.equal(readFileSync(starts, 'utf8').trim().split('\n').length, 1, 'attach started no server');
+  const holder = createManagedModelSession({}, environment, quiet), joined = createManagedModelSession({}, attached, quiet);
+  const held = await holder.prepare();
+  assert.equal((await joined.prepare()).endpoint, held.endpoint);
+  await joined.close(); await holder.close();
+  await until(() => listSharedServers(environment).length === 0, 'the held server to stop');
   // Runs with the same tuned adapters share a server and agree on the adapter order; other adapters are another server.
   const adapterA = join(root, 'a.gguf'), adapterB = join(root, 'b.gguf');
   writeFileSync(adapterA, 'adapter a'); writeFileSync(adapterB, 'adapter b');
@@ -194,7 +209,7 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
   const tunedServer = listSharedServers(environment).find(server => server.endpoint === t1.endpoint);
   assert.deepEqual(tunedServer.adapters, ['a'.repeat(8), 'b'.repeat(8)]);
   assert.equal(tunedServer.idleSeconds, 1);
-  assert.equal(readFileSync(starts, 'utf8').trim().split('\n').length, 3);
+  assert.equal(readFileSync(starts, 'utf8').trim().split('\n').length, 4);
   await Promise.all([tunedOne.close(), tunedTwo.close(), tunedOther.close()]);
   await until(() => listSharedServers(environment).length === 0, 'the tuned servers to stop');
   // Server-side scoring uses its template defaults: profiles with different defaults must not share a process.
@@ -217,6 +232,56 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
   await failing.close();
 });
 
+test('natlang serve holds the shared server of a local profile; attach-only sessions use it and need it', async () => {
+  const { spawn } = await import('node:child_process');
+  const root = mkdtempSync(join(tmpdir(), 'natlang-serve-shared-'));
+  const executable = join(root, 'fake-llama-server'), model = join(root, 'model.gguf'), template = join(root, 'template.jinja');
+  writeFileSync(model, 'fixture weights'); writeFileSync(template, 'fixture');
+  writeFileSync(executable, `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
+if (process.argv.includes('--list-devices')) { console.log('Available devices:\\n  CUDA0: fake GPU'); process.exit(0); }
+if (process.argv.includes('--help')) { console.log('--lora-per-sequence --native-state'); process.exit(0); }
+const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
+const s = require('node:http').createServer((q, r) => { r.setHeader('content-type', 'application/json');
+  if (q.url === '/health') return r.end('{"status":"ok"}');
+  if (q.url === '/slots') return r.end('[{"is_processing":false}]');
+  r.end('{}'); });
+s.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => s.close(() => process.exit(0)));
+`);
+  chmodSync(executable, 0o755);
+  const environment = { ...process.env, NATLANG_LLAMA_SERVER: executable, NATLANG_MODEL_PATH: model, NATLANG_TEMPLATE: template, NATLANG_MODEL_CONTEXT_TOKENS: '8192',
+    NATLANG_STATE_HOME: join(root, 'state'), NATLANG_CACHE_HOME: join(root, 'cache'), NATLANG_CONFIG_HOME: join(root, 'config'),
+    NATLANG_MODEL_START_TIMEOUT_MS: '5000', NATLANG_SHARED_SERVER_IDLE_S: '1', NATLANG_WARM_PREFIXES: 'off' };
+  for (const name of ['NATLANG_PROFILE', 'NATLANG_SERVER', 'NATLANG_PROVIDER', 'NATLANG_MODEL', 'NATLANG_SHARED_SERVER']) delete environment[name];
+  const quiet = { write: () => true }, attached = { ...environment, NATLANG_SHARED_SERVER: 'attach' };
+  const serve = spawn(process.execPath, [new URL('../bin/natlang.mjs', import.meta.url).pathname, 'serve'], { env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  serve.stdout.on('data', chunk => out += chunk); serve.stderr.on('data', chunk => err += chunk);
+  const exited = new Promise(resolve => serve.on('exit', code => resolve(code)));
+  try {
+    for (let waited = 0; !/serving profile/.test(out); waited += 100) {
+      if (waited > 20000 || serve.exitCode !== null) assert.fail(`natlang serve did not start: ${out}${err}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const endpoint = out.match(/at (http:\/\/\S+);/)[1];
+    // The held server outlives its idle time with no other session, and an attach-only session uses it.
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    const joined = createManagedModelSession({}, attached, quiet);
+    assert.equal((await joined.prepare()).endpoint, endpoint);
+    await joined.close();
+  } finally { serve.kill('SIGTERM'); }
+  assert.equal(await exited, 0, err);
+  // Once serve has stopped and the server idles out, attach-only sessions fail and say how to start one.
+  for (let waited = 0; ; waited += 200) {
+    const late = createManagedModelSession({}, attached, quiet);
+    try { await late.prepare(); } catch (error) { assert.match(error.message, /natlang serve --profile/); break; } finally { await late.close(); }
+    if (waited > 15000) assert.fail('the served server did not stop after natlang serve ended');
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
 test('a profile request refines the stock model request field by field', async () => {
   const { resolveModelChoice } = await import('../dist/model/config.js');
   const choice = resolveModelChoice({ local: { stock: 'lfm3-1.7b-q4_k_m' },
@@ -234,6 +299,7 @@ test('a custom GGUF defaults to automatic decision framing; a profile can select
   writeFileSync(model, 'fixture'); writeFileSync(template, 'fixture');
   writeFileSync(executable, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('version: 0.8.0 (build 12081, commit cb03daee7)'); process.exit(0); }
+if (process.argv.includes('--list-devices')) { console.log('Available devices:\\n  CUDA0: fake GPU'); process.exit(0); }
 const http = require('node:http'), fs = require('node:fs');
 const args = process.argv.slice(2), port = Number(args[args.indexOf('--port') + 1]);
 fs.writeFileSync(${JSON.stringify(serverArgs)}, JSON.stringify(args));

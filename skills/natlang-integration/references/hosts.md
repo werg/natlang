@@ -25,7 +25,10 @@ A native server holds its model (LFM2.5-350M: about 2.4 GiB host memory with the
 (`native.prefixCacheGb`, default 2) and, for tuned programs, each adapter stack's effective weights (about 1 GiB per
 stack for LFM2.5; `NATLANG_ADAPTER_CACHE_GB`, default 4). On a shared machine, launch it through the profile's
 `native.launcher` (a memory ledger unit) and keep one server per checkpoint: every process finds it on the profile's
-port, and `natlang serve` keeps it loaded between commands.
+port, and `natlang serve` keeps it loaded between commands. A managed local profile's llama.cpp server is shared the
+same way (one per model file and settings); a server belongs to the service unit of the run that started it, so on such
+a machine run `natlang serve --profile NAME` as its own unit and set `NATLANG_SHARED_SERVER=attach` in the programs:
+they use only that server and fail with an error naming `natlang serve` when it is not running.
 
 To wire the model yourself, build the runtime directly:
 

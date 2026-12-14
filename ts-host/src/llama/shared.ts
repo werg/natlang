@@ -4,7 +4,9 @@
  * started it, so it outlives that process: every session that uses it holds a lease (a file named by its pid), and the
  * supervisor stops the server once no live lease has remained for the idle time (NATLANG_SHARED_SERVER_IDLE_S, default
  * 300 s) and its slots are idle. The first process to need a server takes the start lock and starts the supervisor; the
- * others wait for its record. NATLANG_SHARED_SERVER=off gives a session a private server that stops with it.
+ * others wait for its record. NATLANG_SHARED_SERVER=off gives a session a private server that stops with it;
+ * NATLANG_SHARED_SERVER=attach lets it use only a running shared server (one `natlang serve` holds) and never start one,
+ * because a server started inside a service manager's unit stops with that unit.
  *
  * Files under `<state>/model-servers/`: `<key>.json` the published server, `<key>.lock` the start lock (its starter's
  * pid), `<key>.failed` why the last start failed, `<key>.log` the server's output, `<key>.leases/<pid>-<n>` the leases.
@@ -32,6 +34,8 @@ export type SupervisedServer = { command: string; args: readonly string[]; endpo
 
 export const sharedServersDirectory = (host: LlamaHost) => join(host.directories.state, 'model-servers');
 export const sharingEnabled = (environment: NodeJS.ProcessEnv) => environment.NATLANG_SHARED_SERVER !== 'off';
+/** NATLANG_SHARED_SERVER=attach: use a running shared server, never start one. */
+export const attachOnly = (environment: NodeJS.ProcessEnv) => environment.NATLANG_SHARED_SERVER === 'attach';
 export const sharedIdleSeconds = (environment: NodeJS.ProcessEnv) => {
   const value = Number(environment.NATLANG_SHARED_SERVER_IDLE_S);
   return Number.isFinite(value) && value >= 0 && environment.NATLANG_SHARED_SERVER_IDLE_S !== '' ? value : 300;
@@ -112,6 +116,12 @@ function takeLease(directory: string, key: string): () => void {
 }
 
 /** The start lock: created exclusively, holding its taker's pid; a dead taker's lock is broken. */
+/** Whether a live process holds the start lock (it is starting the server). */
+function lockHeld(path: string): boolean {
+  try { const holder = Number(readFileSync(path, 'utf8').trim()); return Number.isSafeInteger(holder) && holder > 0 && alive(holder); }
+  catch { return false; }
+}
+
 function tryLock(path: string): boolean {
   for (let attempt = 0; attempt < 2; attempt++) {
     try { const fd = openSync(path, 'wx'); writeSync(fd, String(process.pid)); closeSync(fd); return true; }
@@ -147,8 +157,12 @@ export async function acquireSharedServer(host: LlamaHost, key: string, spec: ()
       if (found?.ready) return { server: found.server, started: supervisor !== undefined, release };
       if (found) { /* alive but not answering: wait for it */ }
       else if (supervisor === undefined) {
-        if (!host.supervise) { release(); return null; }
-        if (tryLock(paths.lock)) {
+        // attach: wait for a server another process is starting (it holds the start lock), but never start one.
+        if (attachOnly(host.environment)) {
+          if (!lockHeld(paths.lock))
+            throw new Error('no shared model server for this model is running, and NATLANG_SHARED_SERVER=attach starts none: start one with natlang serve --profile NAME (with the same settings), or unset NATLANG_SHARED_SERVER');
+        } else if (!host.supervise) { release(); return null; }
+        else if (tryLock(paths.lock)) {
           locked = true;
           rmSync(paths.failed, { force: true });
           supervisor = host.supervise(await spec());

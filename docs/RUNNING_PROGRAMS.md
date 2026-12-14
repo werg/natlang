@@ -220,7 +220,11 @@ server's log). The dashboard's **Loaded models** lists the servers and how many 
 holds a lease from the dashboard, and **Stop now** stops a server. Runs with tuned LoRA adapters or native states
 (a release's exports, loaded at server start) share a server with runs of the same adapters and states, compared by
 artifact ID and file; such a server stops at most 30 s after its last run, since the next release brings new ones.
-`NATLANG_SHARED_SERVER=off` gives a run its own server that stops with it. Sharing never
+`NATLANG_SHARED_SERVER=off` gives a run its own server that stops with it. `natlang serve --profile NAME` holds a
+lease from a terminal or a service, so the server stays loaded until the command stops. Under a service manager (systemd
+units, a memory ledger) a server belongs to the unit of the run that started it and stops with that unit: run
+`natlang serve` as its own service and give the programs `NATLANG_SHARED_SERVER=attach`, which uses only a running
+shared server and fails, naming `natlang serve`, when none runs. Sharing never
 changes what a run computes, only its wall time, since runs on one server share its slots.
 
 ## llama.cpp
