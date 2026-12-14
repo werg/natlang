@@ -10,7 +10,7 @@ acting on the owner's recorded answer, moves an entry to "Done" with the date an
 | 2026-12-14 | [Cognitive training proposal](neuralese/COGNITIVE_TRAINING_SPEC.md) and [game exercises](../applications/greyvale/DECOMPOSITION.md#public-cognitive-diagnostics) | Paired decisions, source separation and first-cycle training criteria | Public diagnostics implemented. Training proposal only |
 | 2026-12-14 | [Sample-efficient adaptation campaigns](../plans/ADAPTATION_CAMPAIGN_DECOMPOSITION.md) | Bidirectional causal attribution, zero-teacher local probes, unified silo methods, Pareto ledger, `adapt()` strategist, typed skill bundles, and `natlang-adaptation` skill | Implementing on main per owner go-ahead |
 | 2026-12-14 | [Teaching local executors](../applications/program-improver/DECOMPOSITION.md) | Controller choices, replay and publication boundaries | Available through the SDK and CLI |
-| 2026-12-13 | [Greyvale](../applications/greyvale/DECOMPOSITION.md) | Individual actor programs, local command and the shared Vigil | Playable local campaign |
+| 2026-12-14 | [Greyvale](../applications/greyvale/DECOMPOSITION.md) | One person model, scored judgments via `fn.among`, one priority scheduler with an elastic beat (Vigil removed), villager allegiance from witnessed regard, Mira as a staged council program, typed Animus steps and suggestions | Rebuilt and playable on main; live smoke passed |
 | 2026-11-17 | plans/VIBESTUDIO_FIXTURE_IR_DECOMPOSITION.md; ~/vibestudio/docs/natlang-teacher-coverage.md | Portable original-program/fixture IR, actual entry binding, generated decision replies on the student surface, and explicit scope of the 18 skill suites | Implemented; three live Luna families qualified, 39 training chains built. Review after the fact; no learner exposure. |
 | 2026-10-12 | applications/ops-retention/DECOMPOSITION.md (review rec. 7) | Storage-retention classification as a pluggable: crisp `crisp_verdict` (default) and `classifyRetention.nl` over the same `retention_facts`; shadow log of disagreements; exact bound refuses an nl delete of protected files | Implemented on main 65bf7108; review after the fact. One-week shadow run (`--classifier shadow`) per the DECOMPOSITION |
 
@@ -69,5 +69,5 @@ Separate independent integrated review requested before production adoption.
 - 2026-12-14 · [Executable guides and rehearsal](../docs/DESIGNING_WITH_NATLANG.md).
   See applications/program-improver/DECOMPOSITION.md and the Greyvale workshop.
 - 2026-12-14 · [Reusable judgment, intervention and transfer evidence](../docs/ADAPTATION.md#find-the-decision-that-changes-the-outcome)
-  and [the book bonds and school](../applications/greyvale/README.md#the-book-bonds).
+  and [the book bonds and school](../applications/greyvale/DEVELOPING.md#the-book-bonds).
   Decompositions live beside the program improver and Greyvale.
