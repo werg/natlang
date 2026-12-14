@@ -1,40 +1,65 @@
 // A dwarf's routine: the helpers installed in the sandbox, the founders' starting routine, the manual given
 // to the model that writes routines, and the exact check of a draft (type check plus rehearsal).
 import { readFileSync } from 'node:fs'
-import { run, rehearse } from '../routines/sandbox.mjs'
+import { createActor } from '../routines/sandbox.mjs'
 import { typecheck } from '../routines/typecheck.mjs'
-import { fresh, observe, VERBS, hash } from './world.mjs'
+import { fresh, observe, VERBS } from './world.mjs'
 
 export const contract = readFileSync(new URL('./dwarf.d.ts', import.meta.url), 'utf8')
 
-// Installed inside the sandbox. Every helper returns plain data; nothing reaches the host.
-export function install(ctx) {
-  let line = null
-  const job = (o) => {
-    const j = { ...o }
-    if (line) ((j.say = line), (line = null))
-    return j
+// Installed inside the dwarf's program: ctx is a live view of the hold (every read sees the present) and its
+// job methods start a job at once, resolving with { ok, reason } when the job ends.
+export function view(me) {
+  let seen = null,
+    cache = null
+  const now = () => {
+    const v = me.__tick()
+    if (v !== seen) ((cache = me.__scene()), (seen = v))
+    return cache
   }
+  me.state = me.__state() ?? {}
+  const ctx = {}
+  for (const k of Object.keys(now())) if (k !== 'state') Object.defineProperty(ctx, k, { get: () => now()[k], enumerable: true })
+  Object.defineProperty(ctx, 'state', { get: () => me.state, set: (v) => (me.state = v), enumerable: true })
   const pick = (x, verb, list) => {
     if (x && typeof x === 'object' && typeof x.id === 'string') return x.id
     throw Error(`ctx.${verb} needs one entry of ctx.${list}, such as ctx.${list}[0]. Check that ctx.${list}.length > 0 first.`)
   }
-  ctx.dig = (spot) => job({ do: 'dig', id: pick(spot, 'dig', 'digs') })
-  ctx.haul = (it) => job({ do: 'haul', id: pick(it, 'haul', 'loose') })
-  ctx.harvest = (spot) => job({ do: 'harvest', id: pick(spot, 'harvest', 'mushrooms') })
-  ctx.chop = (tree) => job({ do: 'chop', id: pick(tree, 'chop', 'trees') })
-  ctx.build = (site) => job({ do: 'build', id: pick(site, 'build', 'sites') })
-  ctx.craft = (station, recipe) => job({ do: 'craft', id: pick(station, 'craft', 'stations'), ...(recipe ? { recipe } : {}) })
-  ctx.eat = () => job({ do: 'eat' })
-  ctx.sleep = (bed) => job({ do: 'sleep', ...(bed ? { id: pick(bed, 'sleep', 'beds') } : {}) })
-  ctx.fight = (threat) => job({ do: 'fight', id: pick(threat, 'fight', 'threats') })
-  ctx.flee = () => job({ do: 'flee' })
-  ctx.wander = () => job({ do: 'wander' })
-  ctx.idle = (ticks = 8) => job({ do: 'idle', ticks })
+  ctx.dig = (spot) => me.job({ do: 'dig', id: pick(spot, 'dig', 'digs') })
+  ctx.haul = (it) => me.job({ do: 'haul', id: pick(it, 'haul', 'loose') })
+  ctx.harvest = (spot) => me.job({ do: 'harvest', id: pick(spot, 'harvest', 'mushrooms') })
+  ctx.chop = (tree) => me.job({ do: 'chop', id: pick(tree, 'chop', 'trees') })
+  ctx.build = (site) => me.job({ do: 'build', id: pick(site, 'build', 'sites') })
+  ctx.craft = (station, recipe) => me.job({ do: 'craft', id: pick(station, 'craft', 'stations'), ...(recipe ? { recipe } : {}) })
+  ctx.eat = () => me.job({ do: 'eat' })
+  ctx.sleep = (bed) => me.job({ do: 'sleep', ...(bed ? { id: pick(bed, 'sleep', 'beds') } : {}) })
+  ctx.fight = (threat) => me.job({ do: 'fight', id: pick(threat, 'fight', 'threats') })
+  ctx.flee = () => me.job({ do: 'flee' })
+  ctx.wander = () => me.job({ do: 'wander' })
+  ctx.idle = (ticks = 8) => me.job({ do: 'idle', ticks })
   ctx.say = (text) => {
-    line = String(text).slice(0, 80)
+    me.say(String(text).slice(0, 80))
   }
+  ctx.decide = (key, question, options, evidence) => {
+    if (typeof key !== 'string' || typeof question !== 'string')
+      throw Error('Call ctx.decide(key, question, options, evidence) with a string key and question.')
+    if (!Array.isArray(options) || options.length < 2 || !options.every((o) => typeof o === 'string' && o.trim()))
+      throw Error('Give ctx.decide at least two options, each a non-empty string.')
+    return me.decide(key, question, options, evidence ?? null)
+  }
+  return ctx
 }
+
+/** A dwarf's whole program: the live view, and the routine as the listener for being free. */
+export const program = (code) => `const __view = ${view.toString()};
+const dwarf = __view(me);
+async function __routine(ctx) {
+${code}
+}
+me.on('free', () => __routine(dwarf).then(() => me.__done(true, me.state), (e) => { me.__done(false, me.state); throw e }))`
+
+/** Host methods of a dwarf's program; job and decide resolve later. */
+export const METHODS = { __scene: 'sync', __tick: 'sync', __state: 'sync', __done: 'sync', say: 'sync', job: 'async', decide: 'async' }
 
 export const founders = `if (ctx.threats.length && ctx.threats[0].distance <= 6) {
   if (ctx.health > 4) { ctx.say('To me!'); return ctx.fight(ctx.threats[0]) }
@@ -61,12 +86,15 @@ return ctx.wander()`
 /** A dwarf's whole routine: their own habits run first, in their own block, then the founders' routine. */
 export const compose = (habits) => (habits?.trim() ? `{\n// ${'habits'}\n${habits.trim()}\n}\n// the founders' routine\n` : '') + founders
 
-export const manual = `A dwarf's routine is TypeScript that runs each time the dwarf is free and returns one job.
+export const manual = `A dwarf's routine is TypeScript that runs each time the dwarf is free and starts a job.
+A job method such as ctx.dig(spot) starts the job at once and resolves with { ok, reason } when the job ends;
+the routine runs again once it has returned and the dwarf is free. ctx always shows the hold as it is now.
 It is the dwarf's HABITS followed by the founders' routine below. Habits are a few statements that run first:
 rules of the form if (condition) return ctx.job(...). When no habit returns, the founders' routine decides.
+A habit may also await one job and then start another: await ctx.haul(ctx.loose[0]); return ctx.eat().
 Check that a list is not empty before taking an entry, and use only the fields and methods of the contract.
 Keep private notes in ctx.state. Use await ctx.decide(key, question, options) only for a choice that needs judgment.
-Call ctx.say(line) right before returning a job when it is worth saying, in at most six words.
+Call ctx.say(line) to say a line aloud when it is worth saying, in at most six words.
 A dwarf whose hunger reaches 10 starves.
 
 Habits of other dwarves, to show the form:
@@ -87,11 +115,6 @@ ${founders}
 
 The contract:
 ${contract}`
-
-/** Run a dwarf's routine on an observation. */
-export function runRoutine(code, observation, { replies = [], seed = 0 } = {}) {
-  return run(code, observation, { install, replies, seed })
-}
 
 // Rehearsal scenes are invented holds built from a fresh world, changed to test one situation each.
 function scenes() {
@@ -119,7 +142,7 @@ function scenes() {
 export function acceptJob(job, scene) {
   const o = scene.observation
   if (!job || typeof job !== 'object' || typeof job.do !== 'string')
-    return 'the routine returned no job. Return a job made by a ctx method from every path, such as return ctx.idle().'
+    return 'the routine ended without starting a job. Start one on every path, such as return ctx.idle().'
   if (!VERBS.includes(job.do)) return `the routine returned "${job.do}", which is not a job.`
   const lists = { dig: o.digs, haul: o.loose, harvest: o.mushrooms, chop: o.trees, build: o.sites, craft: o.stations, fight: o.threats, sleep: o.beds }
   if (job.id !== undefined && lists[job.do] && !lists[job.do].some((x) => x.id === job.id))
@@ -141,9 +164,58 @@ export async function check(habits, { before = '', change = false } = {}) {
     return [before?.trim() ? 'The habits are unchanged. Change them so they carry out the request.' : 'The habits are empty. Write at least one rule.']
   if (/^\s*(async\s+)?function\b/.test(habits)) return ['Write habits as statements only, with no function header.']
   const code = compose(habits)
-  const typed = typecheck(code, contract, { result: 'Job' })
+  const typed = typecheck(code, contract, { result: 'Done | void' })
   if (typed.length) return typed
-  return rehearse(code, scenes(), { install, accept: acceptJob })
+  return rehearse(code)
 }
 
-export const seedOf = (s, d) => (s.t * 31 + Math.floor(hash(d.id.charCodeAt(1)) * 1e6)) | 0
+/**
+ * Run a routine once in each rehearsal scene as a real program and return the problems found, one sentence
+ * each. Questions are answered with their first option; the first job the routine starts is judged.
+ */
+export async function rehearse(code, list = scenes()) {
+  const problems = []
+  for (const scene of list) {
+    let id = 0,
+      job = null,
+      ended = false,
+      failure = null
+    const asked = []
+    let actor
+    try {
+      actor = await createActor(program(code), {
+        methods: METHODS,
+        name: 'dwarf',
+        seed: 7,
+        onError: (message) => (failure ??= message),
+        call(method, args) {
+          if (method === '__scene') return scene.observation
+          if (method === '__tick') return 0
+          if (method === '__state') return {}
+          if (method === '__done') return void (ended = true)
+          if (method === 'say') return null
+          id++
+          if (method === 'job') job ??= args[0]
+          if (method === 'decide') asked.push({ id, options: args[2] })
+          return id
+        },
+      })
+      actor.emit('free', {})
+      for (let n = 0; !job && !ended && !failure && asked.length && n < 4; n++) {
+        const q = asked.shift()
+        actor.settle(q.id, q.options[0])
+      }
+      if (failure) problems.push(`In "${scene.label}" the routine failed: ${failure}`)
+      else if (!job && !ended) problems.push(`In "${scene.label}" the routine kept asking questions. Start a job after at most four.`)
+      else {
+        const problem = acceptJob(job, scene)
+        if (problem) problems.push(`In "${scene.label}" ${problem}`)
+      }
+    } catch (error) {
+      problems.push(`In "${scene.label}" the routine failed: ${error.message}`)
+    } finally {
+      actor?.dispose()
+    }
+  }
+  return problems
+}

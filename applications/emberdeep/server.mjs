@@ -6,6 +6,7 @@ import { extname, join } from 'node:path'
 import { fresh, tick, wealth, stockOf, dayOf, hourOf, isNight, markRect, placeSite, chronicle, GOAL, W, H, NEEDS, VALUE, RECIPES, MIGRANTS, SURFACE } from './world.mjs'
 import { createMind, live, hear, awaken, sentences } from './hold.mjs'
 import { founders } from './routine.mjs'
+import { lifeOf } from './dwarves.mjs'
 
 const root = import.meta.dirname
 const saveDir = join(root, '.save')
@@ -206,6 +207,7 @@ createServer(async (req, res) => {
       }
       if (url.pathname === '/api/new') {
         await mind.scheduler.close()
+        lifeOf(s)?.close()
         s = fresh(Number(input.seed) || Math.floor(Math.random() * 1e6))
         mind = createMind()
         awaken(s, mind)

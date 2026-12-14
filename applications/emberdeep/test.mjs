@@ -1,12 +1,19 @@
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { fresh, tick, observe, assign, markRect, placeSite, stockOf, wealth, idx, field, DAY, W } from './world.mjs'
-import { founders, check, runRoutine } from './routine.mjs'
+import { founders, check } from './routine.mjs'
+import { lifeOf } from './dwarves.mjs'
 import { createMind, live, resolvePlace, sentences, troubled, stewardRule, hear, kinds } from './hold.mjs'
 import { createScheduler } from '../routines/scheduler.mjs'
 import { chatCompletionModelTurn, createNatlangRuntime } from '@natlang/node'
 
 process.env.EMBERDEEP_MODEL = 'off'
+// Every hold a test brings to life has its programs stopped after it.
+const holds = []
+afterEach(() => {
+  for (const s of holds.splice(0)) lifeOf(s)?.close()
+})
+const alive = (s) => (holds.push(s), s)
 const days = async (s, mind, n) => {
   for (let k = 0; k < n * DAY; k++) {
     tick(s)
@@ -89,8 +96,8 @@ test('eating lowers hunger and hauling fills the stockpile', () => {
   assert.equal(stockOf(s).stone, pile + 1)
 })
 
-test('a question in a routine suspends until judged, then replays with the answer', async () => {
-  const s = fresh(2)
+test('a question in a routine waits for the judgment, and the routine goes on with the answer', async () => {
+  const s = alive(fresh(2))
   const d = s.dwarves[0]
   d.routine = { code: "const a = await ctx.decide('mood', 'Rest or work?', ['rest', 'work'])\nreturn a === 'rest' ? ctx.idle(5) : ctx.wander()", since: 0 }
   const asked = []
@@ -102,15 +109,19 @@ test('a question in a routine suspends until judged, then replays with the answe
   for (const o of s.dwarves.slice(1)) o.dead = true
   await live(s, mind)
   assert.equal(d.pondering.question, 'Rest or work?')
+  assert.equal(d.job, null, 'the dwarf stands while thinking')
   await new Promise((r) => setImmediate(r))
   await live(s, mind)
   assert.equal(asked.length, 1)
   assert.equal(d.job.do, 'idle')
   assert.equal(d.thoughts[0].value, 'rest')
+  // The routine resolves when its job ends, and runs again once the dwarf is free.
+  for (let k = 0; k < 6; k++) (tick(s), await live(s, mind))
+  assert.equal(d.pondering.question, 'Rest or work?')
 })
 
 test('a broken routine is reported and the dwarf recovers', async () => {
-  const s = fresh(2)
+  const s = alive(fresh(2))
   const d = s.dwarves[0]
   d.routine = { code: 'return ctx.dig(ctx.digs[0])', since: 0 }
   const mind = createMind()
@@ -122,7 +133,7 @@ test('a broken routine is reported and the dwarf recovers', async () => {
 })
 
 test('without a model the founders keep the hold alive for three days', async () => {
-  const s = fresh(7)
+  const s = alive(fresh(7))
   const mind = createMind()
   markRect(s, 22, 20, 34, 23)
   placeSite(s, 'kitchen', 33, 28)
@@ -180,11 +191,27 @@ test('distance fields never cut corners', () => {
   void W
 })
 
-test('routines run deterministically for the same tick', async () => {
-  const s = fresh(2)
-  const o = observe(s, s.dwarves[0])
-  const body = 'return ctx.idle(Math.floor(Math.random() * 20) + 1)'
-  const a = await runRoutine(body, o, { seed: 11 })
-  const b = await runRoutine(body, o, { seed: 11 })
-  assert.deepEqual(a.value, b.value)
+test('a hold runs the same way twice from the same start', async () => {
+  const run = async () => {
+    const s = alive(fresh(2))
+    s.dwarves[0].routine = { code: 'return ctx.idle(Math.floor(Math.random() * 20) + 1)', since: 0 }
+    const mind = createMind()
+    for (let k = 0; k < 40; k++) (tick(s), await live(s, mind))
+    return s.dwarves.map((d) => [d.x, d.y, d.job?.do, d.job?.ticks])
+  }
+  assert.deepEqual(await run(), await run())
+})
+
+test('a routine can await one job and start another, and learns why a job was refused', async () => {
+  const s = alive(fresh(2))
+  const d = s.dwarves[0]
+  for (const o of s.dwarves.slice(1)) o.dead = true
+  d.routine = {
+    code: "if (ctx.state.refused) return ctx.idle(30)\nconst first = await ctx.idle(2)\nctx.state.first = first.ok\nconst bad = await ctx.craft({ id: 'nowhere' })\nctx.state.refused = bad.reason\nreturn ctx.idle(3)",
+    since: 0,
+  }
+  const mind = createMind()
+  for (let k = 0; k < 12; k++) (tick(s), await live(s, mind))
+  assert.equal(d.state.first, true)
+  assert.match(d.state.refused, /Pass a station/)
 })

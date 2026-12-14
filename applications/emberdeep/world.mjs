@@ -444,7 +444,9 @@ export function speak(s, d, text) {
       if (o.heard.length > 8) o.heard.shift()
     }
 }
-function release(s, d) {
+// A job ends: claims and reservations go, anything carried is set down, and the dwarf's program learns how it ended.
+function release(s, d, reason = null) {
+  if (d.job) d.ended = reason ? { ok: false, reason } : { ok: true }
   for (const [k, v] of Object.entries(s.claims)) if (v === d.id) delete s.claims[k]
   for (const it of s.items) if (it.reserved === d.id) it.reserved = null
   if (d.carrying) {
@@ -455,8 +457,8 @@ function release(s, d) {
   }
   d.job = null
 }
-export function cancel(s, d) {
-  release(s, d)
+export function cancel(s, d, reason = 'The job was called off.') {
+  release(s, d, reason)
 }
 function finish(s, d, verb) {
   d.report.done[verb] = (d.report.done[verb] ?? 0) + 1
@@ -476,7 +478,7 @@ function advanceJob(s, d) {
     const next = job.path[0]
     if (!walkable(s, next)) {
       d.report.rejected.push('The way was blocked.')
-      return release(s, d)
+      return release(s, d, 'The way was blocked.')
     }
     job.path.shift()
     d.fx = d.x
@@ -535,13 +537,13 @@ function advanceJob(s, d) {
     }
     case 'haul': {
       const it = s.items.find((x) => x.id === job.id)
-      if (!it) return release(s, d)
+      if (!it) return release(s, d, 'The item is gone.')
       if (job.leg === 'fetch') {
         it.holder = d.id
         d.carrying = it
         const f = field(s, d.x, d.y)
         const pile = pileTile(s, f)
-        if (pile < 0) return release(s, d)
+        if (pile < 0) return release(s, d, 'The stockpile cannot be reached from here.')
         job.leg = 'deliver'
         job.path = pathTo(f, pile)
         return
@@ -598,7 +600,7 @@ function advanceJob(s, d) {
       if (!c) return finish(s, d, 'fight')
       if (Math.max(Math.abs(c.x - d.x), Math.abs(c.y - d.y)) > 1) {
         const f = field(s, d.x, d.y)
-        if (f.dist[idx(c.x, c.y)] < 0) return release(s, d)
+        if (f.dist[idx(c.x, c.y)] < 0) return release(s, d, 'The crawler is out of reach.')
         job.path = pathTo(f, idx(c.x, c.y)).slice(0, -1)
         if (!job.path.length) job.path = pathTo(f, idx(c.x, c.y))
         return
@@ -711,12 +713,12 @@ export function tick(s) {
     for (const c of s.crawlers)
       if (Math.abs(c.x - d.x) + Math.abs(c.y - d.y) <= 4 && !d.seenThreats.includes(c.id)) {
         d.seenThreats.push(c.id)
-        if (d.job && !['fight', 'flee'].includes(d.job.do)) release(s, d)
-        d.pondering = null
+        if (d.job && !['fight', 'flee'].includes(d.job.do)) release(s, d, 'A crawler came close.')
+        d.startled = s.t
       }
     if (d.health <= 0) {
       d.dead = true
-      release(s, d)
+      release(s, d, 'Fallen.')
       chronicle(s, `${d.name} has fallen.`, 'death')
     }
     if (d.said && s.t - d.said.t > 48) d.said = null

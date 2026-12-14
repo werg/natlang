@@ -1,5 +1,6 @@
-/** What a dwarf knows when choosing their next job. Every list holds only things the dwarf can reach and
- * nobody else has claimed, sorted nearest first. An empty list means there is none. */
+/** What a dwarf knows and can do. Every read sees the hold as it is now. Every list holds only things the dwarf
+ * can reach and nobody else has claimed, sorted nearest first. An empty list means there is none. A job method
+ * starts the job at once and resolves when the job ends: return ctx.dig(spot) ends the routine with that job. */
 interface Ctx {
   /** Day number, from 1. */
   day: number
@@ -52,24 +53,24 @@ interface Ctx {
   /** Short lines spoken near this dwarf lately, newest last. */
   heard: string[]
 
-  dig(spot: Spot): Job
-  haul(item: Loose): Job
-  harvest(spot: Spot): Job
-  chop(tree: Spot): Job
-  build(site: Site): Job
+  dig(spot: Spot): Promise<Done>
+  haul(item: Loose): Promise<Done>
+  harvest(spot: Spot): Promise<Done>
+  chop(tree: Spot): Promise<Done>
+  build(site: Site): Promise<Done>
   /** Work a station. Without a recipe the first of station.canMake is made. */
-  craft(station: Station, recipe?: Recipe): Job
+  craft(station: Station, recipe?: Recipe): Promise<Done>
   /** Eat a meal from the stockpile, or a mushroom when there is no meal. */
-  eat(): Job
+  eat(): Promise<Done>
   /** Sleep in the bed, or on the floor without one. Sleep lasts until rested. */
-  sleep(bed?: Spot): Job
-  fight(threat: Threat): Job
+  sleep(bed?: Spot): Promise<Done>
+  fight(threat: Threat): Promise<Done>
   /** Run to the great hall, away from crawlers. */
-  flee(): Job
-  wander(): Job
+  flee(): Promise<Done>
+  wander(): Promise<Done>
   /** Stand still for some ticks (default 8; four ticks are one second). */
-  idle(ticks?: number): Job
-  /** Say a short line aloud along with the next job you return. */
+  idle(ticks?: number): Promise<Done>
+  /** Say a short line aloud now. */
   say(line: string): void
   /** Ask your own judgment to choose one of options. Use a fixed key for each kind of question. */
   decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
@@ -120,6 +121,8 @@ interface Station extends Spot {
 interface Threat extends Spot {
   health: number
 }
-interface Job {
-  do: string
+/** How a job ended: ok, or why it could not be done or was cut short. */
+interface Done {
+  ok: boolean
+  reason?: string
 }

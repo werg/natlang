@@ -12,9 +12,12 @@ The local model is small. It is not asked to emote or hold a conversation. It do
    against a small contract (`dwarf.d.ts`). Habits are a few `if (…) return ctx.job(…)` rules that run first,
    in their own block. The model writes and rewrites only the habits. A first live run showed that a small
    model asked to rewrite a whole routine copied it unchanged; a short, focused piece of code is something it
-   does write. The routine runs with no model in the loop and returns one job each time the dwarf is free.
-2. **Choose from a list.** A routine may ask `ctx.decide(key, question, options, evidence)`. The host scores
-   exactly those options with the dwarf's judgment page and replays the routine with the answer.
+   does write. Each dwarf's routine runs as one long-lived program (the shared actor sandbox, the same
+   mechanism as Greyvale and Tiny Machines). It runs whenever the dwarf is free; `return ctx.dig(spot)` starts
+   the job and the routine ends when the job does, so a habit can also await one job and start another.
+2. **Choose from a list.** A routine may `await ctx.decide(key, question, options, evidence)`. The host scores
+   exactly those options with the dwarf's judgment page, and the routine goes on with the answer. Nothing is
+   replayed.
 3. **Read the player's words into typed values.** These cover a kind of request, an addressee, a place
    relative to a named landmark, or a standing order to fold into someone's code.
 
@@ -42,16 +45,19 @@ One tick is a quarter of a second. One day is 360 ticks (90 seconds). The world 
 2. Every dwarf with a job advances it one step: walk one tile along a path or work one unit. A finished job
    applies its effect exactly (a tile becomes floor and drops an item; inputs become outputs; a meal lowers
    hunger).
-3. Every free dwarf runs their routine in the sandbox on a fresh observation. The result is one of four:
-   - a job, which is validated and committed with its claims. A rejected job gives its reason to the report,
-     then the dwarf idles briefly.
-   - a question. The dwarf ponders, and the routine is replayed with the answer when it arrives.
-   - an error. It goes to the report, and the dwarf is confused for a moment.
-   - nothing, which means a short idle.
+3. Every free dwarf's program runs its routine, which reads `ctx` as the hold is now. What it can do:
+   - start a job, which is validated and committed with its claims, and resolves with `{ ok, reason }` when it
+     ends (done, blocked, cut short by a crawler). A refused job resolves at the next tick with its reason,
+     which also goes to the report.
+   - ask a question. The dwarf ponders while the hold goes on, and the routine continues with the answer. A
+     crawler close by drops the thought and starts the routine over.
+   - fail. The error goes to the report, and the dwarf is confused for a moment.
+   - end without a job, which is reported and means a short idle.
+   A new routine (an order, a review, an arrival) replaces the program; its private notes start afresh.
 4. Crawlers move toward the nearest dwarf and strike. Health at zero ends a dwarf or a crawler.
 5. At dawn the host collects every day report and asks the models for the morning's work (below).
 
-Routines run only when a dwarf is free, so the sandbox runs a handful of times a second, not every tick.
+Routines run only when a dwarf is free, so the programs wake a handful of times a second, not every tick.
 Model calls never hold the clock. A pondering dwarf stands still while the world goes on around them.
 
 ## Natural-language functions (`hold/`)
@@ -133,7 +139,7 @@ live in one place:
 | Piece | Improvement over Greyvale's copy |
 | --- | --- |
 | `sandbox.mjs` run | transpiled code is cached by body. `Math.random` is seeded per call instead of undefined, and `Date.now()` reads the game clock, so ordinary idioms work and stay deterministic. Interrupt and memory errors teach the fix in one sentence. |
-| `sandbox.mjs` ask and replay | generic named suspension (`ctx.decide`) with replies by key. Not tied to one game's plan shape. |
+| `sandbox.mjs` createActor | one long-lived program per agent with listeners, sync and async host methods and a seeded `Math.random`. Greyvale's people, Emberdeep's dwarves and Tiny Machines all run on it. |
 | `typecheck.mjs` | a real TypeScript check against the contract, with lib files cached across checks. Greyvale only transpiled for syntax. Errors give a line number in the body. |
 | `rehearse` | runs a body on fictional scenes and returns problems as strings, the shape `semanticRepair` expects |
 | `scheduler.mjs` | Greyvale's priority scheduler with request kinds injected, so each game supplies its own |

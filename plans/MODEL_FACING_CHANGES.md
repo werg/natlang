@@ -3,6 +3,36 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Emberdeep: each dwarf's routine is a long-lived program
+
+The model that writes a dwarf's habits sees a changed [manual](../applications/emberdeep/routine.mjs) and
+[contract](../applications/emberdeep/dwarf.d.ts). The routine now runs as one long-lived program on the shared actor
+sandbox instead of being replayed for each question.
+
+- Job methods start the job at once and return `Promise<Done>` (`{ ok, reason }`) when it ends. `return ctx.dig(spot)`
+  is still the form of a habit. A habit may also await one job and then start another.
+- `ctx.say` speaks at once rather than with the next job.
+- A routine that ends without starting a job is reported in the dwarf's day report with how to fix it.
+
+Rehearsal runs each draft as a real program. Tests cover the change; the habit writer has not been measured on it.
+
+### 2026-12-14 — Greyvale: actors in continuous time replace watches and holds
+
+The owner asked to drop the watch and hold system and use actors for everything. Each person and workshop now runs
+one long-lived program in the shared actor sandbox. What programs and pages see changes as follows.
+
+- The [contract](../applications/greyvale/life.d.ts) replaces `turn.d.ts`. Actions are awaited and resolve with
+  `{ ok, reason }` when done. `ctx.wait()`, steps, beats, `ctx.event` and `ctx.watch` are gone. Each retired name
+  throws an error that names its replacement.
+- The scene gains `doing`, `hour`, `daypart` and `untilBell` and loses `intentions`.
+- Judgment, memory and belief records carry `hour` instead of `watch`. The yard's charter terms and the workshop
+  manual describe hours and awaits.
+- People in sight but out of earshot now grant `approach`, so a carrier can walk up to a reader across the yard.
+- A call to a method a reference does not grant fails with an explanation (grants change with distance and entry)
+  instead of a bare "not a function".
+
+Tests cover the effects; live play with the model has not been measured yet.
+
 ### 2026-12-14 — Tiny Machines becomes a terrarium: four pages replace six
 
 The owner redirected the game: no rules from the player, only the game's explanation of its mechanics. The machines

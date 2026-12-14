@@ -6,9 +6,10 @@ import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { createScheduler, URGENT, NEAR, STORY, IDLE } from '../routines/scheduler.mjs'
 import { decided, frontierTier as sharedFrontierTier, localEnvironment as sharedLocalEnvironment, localTier as sharedLocalTier } from '../routines/tiers.mjs'
-import { founders, manual, check, compose, runRoutine, seedOf } from './routine.mjs'
+import { founders, manual, check, compose } from './routine.mjs'
+import { livesOf } from './dwarves.mjs'
 import {
-  assign, observe, speak, chronicle, landmarks, markRect, markTunnel, placeSite, stockOf, wealth,
+  speak, chronicle, landmarks, markRect, markTunnel, placeSite, stockOf, wealth,
   dayOf, hourOf, isNight, GOAL, W, H, SURFACE,
 } from './world.mjs'
 
@@ -128,48 +129,21 @@ const unique = (list, item, cap = 3) => {
 }
 
 // --- living ---------------------------------------------------------------------------------------------
-/** Apply answers that arrived, run the routines of free dwarves, and start the morning when it is due. */
+/** Apply answers that arrived, start the morning when it is due, and let every dwarf's program run. */
 export async function live(s, mind) {
   const { scheduler } = mind
+  const lives = livesOf(s, {
+    ask(d, { question, options, evidence }) {
+      const key = `ask:${d.id}:${s.t}:${(s.asked = (s.asked ?? 0) + 1)}`
+      d.pondering.key = key
+      scheduler.request(key, 'judgment', { dwarf: card(d), question, options, situation: situation(s, d), evidence }, { priority: NEAR, since: s.t })
+    },
+  })
   for (const [key, outcome] of scheduler.take()) settle(s, key, outcome, mind)
   if (s.dawn) morning(s, mind)
   for (const id of s.arrivals ?? []) rewrite(s, s.dwarves.find((d) => d.id === id), mind, STORY, 'arrival')
   s.arrivals = []
-  for (const d of s.dwarves) {
-    if (d.dead || d.job || (d.pondering && !d.pondering.ready)) continue
-    await think(s, d, mind)
-  }
-}
-
-export async function think(s, d, mind) {
-  const replies = d.pondering?.replies ?? []
-  const code = d.routine?.code ?? founders
-  let out
-  try {
-    out = await runRoutine(code, observe(s, d), { replies, seed: seedOf(s, d) })
-  } catch (error) {
-    unique(d.report.errors, error.message)
-    d.pondering = null
-    d.lastError = { text: error.message, t: s.t }
-    assign(s, d, { do: 'idle', ticks: 12 })
-    d.job.confused = true
-    return
-  }
-  if (out.kind === 'ask') {
-    const key = `ask:${d.id}:${s.t}`
-    d.pondering = { key, routineKey: out.key, question: out.question, options: out.options, replies, since: s.t, ready: false }
-    d.report.asked++
-    mind.scheduler.request(key, 'judgment', { dwarf: card(d), question: out.question, options: out.options, situation: situation(s, d), evidence: out.evidence }, { priority: NEAR, since: s.t })
-    return
-  }
-  d.state = out.state ?? {}
-  d.pondering = null
-  const problem = assign(s, d, out.value)
-  if (problem) {
-    unique(d.report.rejected, problem)
-    d.lastError = { text: problem, t: s.t }
-    assign(s, d, { do: 'idle', ticks: 6 })
-  }
+  await lives.step()
 }
 
 function settle(s, key, outcome, mind) {
@@ -177,12 +151,7 @@ function settle(s, key, outcome, mind) {
   const d = s.dwarves.find((x) => x.id === id)
   if (kind === 'ask') {
     if (!d || d.pondering?.key !== key) return
-    const p = d.pondering
-    const value = outcome.answer?.value ?? p.options[0]
-    p.replies = [...p.replies, { key: p.routineKey, value }]
-    p.answer = { value, probabilities: outcome.answer?.probabilities ?? null }
-    p.ready = true
-    d.thoughts = [...(d.thoughts ?? []), { t: s.t, question: p.question, options: p.options, value, probabilities: p.answer.probabilities }].slice(-6)
+    livesOf(s).answer(d, outcome.answer?.value ?? d.pondering.options[0], outcome.answer?.probabilities ?? null)
     return
   }
   if (kind === 'steward') {
