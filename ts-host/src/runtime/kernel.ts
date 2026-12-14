@@ -14,7 +14,7 @@ import { NativeToolAgent, pureDecisionValues } from '../native/agent.js';
 import { decisionDomain } from '../native/decision.js';
 import { NativeRuntime, inferValueType } from '../native/runtime.js';
 import { Folder, FolderHandle, FileHandle, type FolderTransaction } from '../native/scoped-fs.js';
-import { DEFAULT_DIALECT, formatType, TypeEnv, containsRefinement, parseAliases, parseTypeCached, type DialectBinding, type Type } from '../native/types.js';
+import { DEFAULT_DIALECT, formatType, TypeEnv, containsRefinement, fitsType, parseAliases, parseTypeCached, type DialectBinding, type Type } from '../native/types.js';
 import { NeuraleseDialectError, NeuraleseUnsupportedError, dialectBinding, readerDialect } from '../native/neuralese.js';
 import { CRISP, representationType, type GenericResult, type Representation } from '../native/representation.js';
 import { containsUntrusted, scopedUntrusted } from '../native/untrusted.js';
@@ -121,7 +121,9 @@ export type CallableDefinition = {
 };
 
 /** The representation a call asks for: from the compiler's annotation of its call site, or a host's `invokeAt`. */
-export type Instantiation = { representation: Representation; /** The call site, for messages. */ site?: string };
+export type Instantiation = { representation: Representation; /** The call site, for messages. */ site?: string;
+  /** `fn.among(values)`: this call's result is one of these values, a finite narrowing of the declared result. */
+  among?: readonly (string | number | boolean)[] };
 
 export type InvokeOptions = {
   captures?: Record<string, CaptureCell>;
@@ -147,6 +149,29 @@ export type InvokeOptions = {
  * runtime with a reader dialect. A definition without a generic result runs only at the representation it declares.
  */
 export function instantiateDefinition(frame: Frame, definition: CallableDefinition, at: Instantiation): CallableDefinition {
+  const instance = instantiateRepresentation(frame, definition, at);
+  return at.among ? narrowedDefinition(instance, at.among, at.site) : instance;
+}
+
+/** The literal union of `values` as result type text: each value JSON-quoted, in the caller's order. */
+export const amongReturns = (values: readonly (string | number | boolean)[]): string =>
+  values.map(value => JSON.stringify(value)).join(' | ');
+
+/**
+ * `fn.among(values)` (callable.ts): the definition with its result narrowed to the literal union of `values`, which must
+ * fit the declared result. The narrowed result is finite, so a decision readout scores exactly these values and the
+ * result check refuses any other.
+ */
+export function narrowedDefinition(definition: CallableDefinition, values: readonly (string | number | boolean)[], site?: string): CallableDefinition {
+  const returns = amongReturns(values);
+  const env = new TypeEnv(parseAliases(definition.types));
+  if (!fitsType(parseTypeCached(returns), parseTypeCached(definition.returns), env))
+    throw new TypeError(`${definition.name}${site ? ` at ${site}` : ''} returns ${definition.returns}, so among(${returns}) ` +
+      'cannot narrow it: choose values of the declared result type, or declare `returns: string` for a choice the caller names.');
+  return { ...definition, returns };
+}
+
+function instantiateRepresentation(frame: Frame, definition: CallableDefinition, at: Instantiation): CallableDefinition {
   const { representation, site } = at;
   const where = site ? ` at ${site}` : '';
   const generic = definition.generic;

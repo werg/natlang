@@ -16,7 +16,7 @@ export const ITERATE_ON_SIGNATURE = '<T, A extends unknown[]>(step: (state: T, .
 export const RESERVED_CALLABLE_PROPERTIES: ReadonlySet<string> = new Set([
   'call', 'apply', 'bind', 'name', 'length', 'prototype', 'constructor', '__proto__', 'caller', 'arguments',
   'toString', 'toLocaleString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
-  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__', 'then', 'iterateOn', 'in', 'with', 'on', 'partial',
+  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__', 'then', 'iterateOn', 'in', 'with', 'on', 'partial', 'among',
 ]);
 
 /** The camelCase identifier a file or function name with separators stands for: `read-limits` is `readLimits`. */
@@ -179,6 +179,8 @@ interface NatlangCallableMethods<A extends unknown[], R> {
   in(context: NatlangContext): NatlangFunction<A, R>;
   /** The same function with its first parameters bound to these values (as \`bind\` binds them, checked now); a new function of the rest. */
   partial<B extends Partial<A>>(...bound: B): NatlangFunction<NatlangDropBound<A, B>, R>;
+  /** The same function with its result narrowed to one of these values, known only when the choice is made; a new function. */
+  among<V extends R & (string | number | boolean)>(values: readonly V[]): NatlangFunction<A, V>;
 }
 
 /** A compiled natural-language function: asynchronous, typed, and monitored. */
@@ -200,6 +202,7 @@ type NatlangUntypedFunction = ((...args: any[]) => Promise<any>) & {
   on(options: { model: string }): NatlangUntypedFunction;
   in(context: NatlangContext): NatlangUntypedFunction;
   partial(...bound: any[]): NatlangUntypedFunction;
+  among(values: readonly (string | number | boolean)[]): NatlangUntypedFunction;
 };
 type NlResult<F> = [F] extends [NlUnspecified] ? NatlangUntypedFunction :
   [F] extends [(...args: infer A) => infer R] ? InlineNatlangFunction<A, Awaited<R>> : InlineNatlangFunction<any[], F>;

@@ -179,7 +179,15 @@ role:
 
 `meets.partial(requirement)` is `meets` with its first parameter bound, as `bind` binds it: a natlang function of the
 remaining parameters, here `(application) => boolean`, with `on`, `in` and `iterateOn` kept. The bound values are
-checked against their parameter types at once. `fitFor` is a `.nl` function whose result is a function:
+checked against their parameter types at once.
+
+When the options of a choice are known only when it is made (the roads leading on from here, the people in the room),
+declare `returns: string` with `readout: decision` (or `instant`) and narrow each call: `await road.among(exits)(scene)`.
+`fn.among(values)` is `fn` with its result narrowed to the literal union of `values`, which must fit the declared
+result; the readout scores exactly those values and `runtime.decide(fn.among(values), ...)` gives their probabilities.
+Calling such a function without `among` fails with `decision-domain-required`: name the options with `fn.among(values)`.
+
+`fitFor` is a `.nl` function whose result is a function:
 
 <!-- from: examples/screening/fit_for.nl -->
 ```yaml

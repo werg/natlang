@@ -452,8 +452,11 @@ function parseUsesFrontmatter(path: string, value: unknown, text: string): { use
       frontmatterLine(text, 'protect'));
   if (meta.readout === 'decision' || meta.readout === 'instant') {
     const env = new TypeEnv(parseAliases(types));
-    if ((decisionDomain(parseTypeCached(returns), env)?.size ?? 0) < 2)
-      throw new NatlangSourceError(path, `readout: ${meta.readout} needs a finite returns type with at least two values, such as "yes" | "no" or a record whose fields are all finite`,
+    const declared = env.resolve(parseTypeCached(returns));
+    // An open string or number result is a choice among values each caller names with fn.among(values).
+    const named = declared.kind === 'prim' && (declared.name === 'string' || declared.name === 'number');
+    if (!named && (decisionDomain(declared, env)?.size ?? 0) < 2)
+      throw new NatlangSourceError(path, `readout: ${meta.readout} needs a finite returns type with at least two values, such as "yes" | "no" or a record whose fields are all finite, or returns: string for options each caller names with fn.among(values)`,
         frontmatterLine(text, 'returns'));
   }
   const params = Object.keys(args).map(raw => raw.replace(/\?$/, ''));

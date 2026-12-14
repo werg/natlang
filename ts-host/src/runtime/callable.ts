@@ -8,8 +8,8 @@ import {invokeNativeEntry} from './native-entry.js';
 import { RESERVED_CALLABLE_PROPERTIES, reservedNameMessage } from '../compiler/intrinsics.js';
 import { APPLY_TO_FOLDER, Folder, FolderHandle } from '../native/scoped-fs.js';
 import { NatlangContextError, currentFrame, runInFrame, startedCalls, type Frame } from './context.js';
-import { invokeDefinition, type CallableDefinition, type CaptureCell, type Instantiation } from './kernel.js';
-import { checkRepresentation, type Representation } from '../native/representation.js';
+import { invokeDefinition, narrowedDefinition, type CallableDefinition, type CaptureCell, type Instantiation } from './kernel.js';
+import { checkRepresentation, CRISP, type Representation } from '../native/representation.js';
 import { parseNatlang, PATH_ONLY, type ItemRecord, type ModuleRecord, type NatlangRecord } from './loader.js';
 import { moduleInstance, moduleInstanceAsync, moduleRealmUsesAsync } from './modules.js';
 import { resolveBoundFrame, resolveFrame } from './runtime.js';
@@ -136,6 +136,25 @@ function onModel(meta: CallableMeta, options: { model: string }): NatlangCallabl
 }
 
 /**
+ * `fn.among(values)`: the same function with its result narrowed to one of `values` (two or more distinct strings,
+ * numbers or booleans that fit the declared result), for a choice whose options are known only when it is made. A
+ * decision readout scores exactly these values. A new callable; `fn` keeps its declared result.
+ */
+function amongValues(meta: CallableMeta, values: unknown): NatlangCallable {
+  const list = Array.isArray(values) ? [...values] : [];
+  if (list.length < 2 || !list.every(value => ['string', 'number', 'boolean'].includes(typeof value)) ||
+      new Set(list.map(value => JSON.stringify(value))).size !== list.length)
+    throw new TypeError('among takes an array of two or more distinct strings, numbers or booleans: the values the result may take');
+  const among = list as (string | number | boolean)[];
+  const definition = narrowedDefinition(meta.definition, among);
+  const rebind = meta.rebindInline, inContext = meta.inContext;
+  return makeCallable({ ...meta, definition,
+    invoke: (args, frame, at, folder) => meta.invoke(args, frame, { ...(at ?? { representation: CRISP }), among }, folder),
+    ...(rebind ? { rebindInline: (...args: Parameters<typeof rebind>) => amongValues(callableMeta(rebind(...args))!, among) } : {}),
+    ...(inContext ? { inContext: (context: unknown) => amongValues(callableMeta(inContext(context))!, among) } : {}) });
+}
+
+/**
  * `fn.partial(a, b)`: the same function with its first parameters bound to `a` and `b`, as `fn.bind(null, a, b)` binds
  * them, checked against their types now. The new function takes the remaining parameters; it keeps `iterateOn`, `on`,
  * `in` and `with`, and carries the narrowed signature.
@@ -195,6 +214,7 @@ export function makeCallable(meta: CallableMeta): NatlangCallable {
   if (meta.rebindInline) Object.defineProperty(fn, 'with', { value: (captures: Record<string, unknown>) =>
     meta.rebindInline!(captures) });
   Object.defineProperty(fn, 'on', { value: (options: { model: string }) => onModel(meta, options) });
+  Object.defineProperty(fn, 'among', { value: (values: unknown) => amongValues(meta, values) });
   Object.defineProperty(fn, 'in', { value: (context: unknown) => {
     if (meta.inContext) return meta.inContext(context);
     const rebinder = (globalThis as Record<symbol, unknown>)[Symbol.for('natlang.rebinder')] as Rebinder | undefined;
