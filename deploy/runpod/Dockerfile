@@ -15,7 +15,8 @@ COPY --from=sglang / /opt/sglang/
 RUN python -c "import json,subprocess; p=json.load(open('training/neuralese/sglang-fork.json')); assert subprocess.check_output(['git','-C','/opt/sglang','rev-parse','HEAD'],text=True).strip()==p['commit']; open('/tmp/pins.txt','w').write(''.join(f'{k}=={v}\\n' for k,v in p['dependency_pins'].items() if k != 'changed_2026_10_31'))" \
  && uv pip install --python /opt/venv/bin/python --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match -c /tmp/pins.txt -r /tmp/natlang-requirements.txt -e /opt/sglang/python \
  && uv pip check --python /opt/venv/bin/python \
- && /opt/venv/bin/pip freeze > /opt/dependencies.txt
+ && /opt/venv/bin/pip freeze > /opt/dependencies.txt \
+ && python -c "import torch, sglang, boto3, aiohttp; assert torch.version.cuda.startswith('13.')"
 COPY training/neuralese/ training/neuralese/
 COPY scripts/neuralese_data/ scripts/neuralese_data/
 COPY deploy/runpod/ deploy/runpod/
