@@ -95,3 +95,24 @@ test('the in-page engine is the managed runtime fork commit compiled to WebAssem
   for (const [path, sha256] of Object.entries(provenance.sha256))
     assert.equal(createHash('sha256').update(readFileSync(new URL(`../vendor/${path}`, import.meta.url))).digest('hex'), sha256, path);
 });
+
+test('the CUDA compiler is found off PATH and a GPU-less server is named on a GPU machine', async () => {
+  const { cudaCompiler, cpuOnlyNotice, hasNvidiaGpu } = await import('../dist/llama/runtime.js');
+  const { nodeLlamaHost } = await import('../dist/llama/node.js');
+  const root = mkdtempSync(join(tmpdir(), 'natlang-llama-cuda-'));
+  mkdirSync(join(root, 'cuda', 'bin'), { recursive: true });
+  writeFileSync(join(root, 'cuda', 'bin', 'nvcc'), '');
+  assert.equal(cudaCompiler({ PATH: join(root, 'empty'), CUDA_HOME: join(root, 'cuda') }), join(root, 'cuda', 'bin', 'nvcc'));
+  const devices = (name, listed) => {
+    const path = join(root, name);
+    writeFileSync(path, `#!${process.execPath}\nconsole.log(${JSON.stringify(listed)});\n`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+  const host = nodeLlamaHost(process.env);
+  const cpu = devices('cpu-server', 'Available devices:\n  (none)');
+  const gpu = devices('gpu-server', 'Available devices:\n  CUDA0: NVIDIA GB10 (122000 MiB, 100000 MiB free)');
+  assert.equal(cpuOnlyNotice(host, gpu), null);
+  if (hasNvidiaGpu()) assert.match(cpuOnlyNotice(host, cpu), /runs on the CPU.*natlang runtime build/s);
+  else assert.equal(cpuOnlyNotice(host, cpu), null);
+});

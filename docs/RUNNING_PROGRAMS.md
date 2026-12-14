@@ -237,8 +237,11 @@ configured `decisionModel`. Missing scoring is an error. CPU decision checkpoint
 `/v1/systemone` use an endpoint profile with `decisionProtocol: 'systemone'` (see [configuration](../NATIVE_PACKAGES.md#a-separate-decision-model)). Its `natlang-runtime` workflow publishes a release and
 `node scripts/update_llama_runtime.mjs --fork natlang-bNNNN` pins it. For a GPU, or a fork commit newer than the
 release, `natlang runtime build` compiles the commit this natlang pins (`ts-host/src/llama/fork-source.ts`; it needs
-git, cmake and a C++ compiler, and uses CUDA when `nvcc` is on PATH) into the runtime directory, and managed sessions
-prefer that build from then on; the System page has the same button and says which build runs. `NATLANG_LLAMA_SERVER`
+git, cmake and a C++ compiler, and uses CUDA when it finds `nvcc` on PATH, under `CUDA_HOME` or `CUDA_PATH`, or in
+`/usr/local/cuda`; `--cuda` requires it) into the runtime directory, and managed sessions prefer that build from then on;
+the System page has the same button and says which build runs. On a Linux machine with an NVIDIA GPU, starting or
+installing a server that lists no GPU device prints a notice naming the binary: the model is running on the CPU. Run
+`natlang runtime build` (with the CUDA toolkit installed) or point `NATLANG_LLAMA_SERVER` at a CUDA build. `NATLANG_LLAMA_SERVER`
 (or a profile's `local.server`) still selects any other binary.
 
 ## The dashboard

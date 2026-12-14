@@ -169,6 +169,32 @@ export interface GlueMsgNativeStateRes {
     req_id: number;
     meta_json: string;
 }
+export interface GlueMsgNeuraleseInfoReq {
+    _name: "ninf_req";
+}
+export interface GlueMsgNeuraleseInfoRes {
+    _name: "ninf_res";
+    success: boolean;
+    data_json: string;
+}
+export interface GlueMsgNativeStateWriteTextReq {
+    _name: "nswt_req";
+    data_json: string;
+}
+export interface GlueMsgNativeStateWriteTextRes {
+    _name: "nswt_res";
+    success: boolean;
+    req_id: number;
+}
+export interface GlueMsgNativeStateCaptureReq {
+    _name: "nscp_req";
+    data_json: string;
+}
+export interface GlueMsgNativeStateCaptureRes {
+    _name: "nscp_res";
+    success: boolean;
+    req_id: number;
+}
 export interface GlueMsgApplyTemplateReq {
     _name: "tmpl_req";
     data_json: string;
@@ -206,4 +232,4 @@ export interface GlueMsgTestBackendOpsRes {
     retcode: number;
     success: boolean;
 }
-export type GlueMsg = GlueMsgError | GlueMsgLoadReq | GlueMsgLoadRes | GlueMsgCompletionReq | GlueMsgCompletionRes | GlueMsgEmbeddingReq | GlueMsgEmbeddingRes | GlueMsgRerankReq | GlueMsgRerankRes | GlueMsgSystemoneReq | GlueMsgSystemoneRes | GlueMsgScoreReq | GlueMsgScoreRes | GlueMsgSlotsReq | GlueMsgSlotsRes | GlueMsgNativeStateReq | GlueMsgNativeStateRes | GlueMsgApplyTemplateReq | GlueMsgApplyTemplateRes | GlueMsgGetResultReq | GlueMsgGetResultRes | GlueMsgCancelReq | GlueMsgCancelRes | GlueMsgTestBackendOpsReq | GlueMsgTestBackendOpsRes;
+export type GlueMsg = GlueMsgError | GlueMsgLoadReq | GlueMsgLoadRes | GlueMsgCompletionReq | GlueMsgCompletionRes | GlueMsgEmbeddingReq | GlueMsgEmbeddingRes | GlueMsgRerankReq | GlueMsgRerankRes | GlueMsgSystemoneReq | GlueMsgSystemoneRes | GlueMsgScoreReq | GlueMsgScoreRes | GlueMsgSlotsReq | GlueMsgSlotsRes | GlueMsgNativeStateReq | GlueMsgNativeStateRes | GlueMsgNeuraleseInfoReq | GlueMsgNeuraleseInfoRes | GlueMsgNativeStateWriteTextReq | GlueMsgNativeStateWriteTextRes | GlueMsgNativeStateCaptureReq | GlueMsgNativeStateCaptureRes | GlueMsgApplyTemplateReq | GlueMsgApplyTemplateRes | GlueMsgGetResultReq | GlueMsgGetResultRes | GlueMsgCancelReq | GlueMsgCancelRes | GlueMsgTestBackendOpsReq | GlueMsgTestBackendOpsRes;

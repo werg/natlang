@@ -28,7 +28,6 @@ export function residentSpeech() {
 
 export function localEnvironment(environment = { ...process.env }) {
   const path = join(import.meta.dirname, '.save/config')
-  environment.NATLANG_SHARED_SERVER = 'off'
   if (!environment.GREYVALE_PROFILE && existsSync(join(path, 'config.json')))
     environment.NATLANG_CONFIG_HOME = path
   for (const key of [

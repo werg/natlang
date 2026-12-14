@@ -139,16 +139,69 @@ export interface WllamaCompat {
     };
     wasm: string;
 }
+export interface NeuraleseInfo {
+    dialects: string[];
+    width: number;
+    context: number;
+    stream: boolean;
+    grad: boolean;
+    server: string;
+    native_state: {
+        enabled: boolean;
+        format?: string;
+        consumption_modes?: string[];
+        architecture?: string;
+        checkpoint_sha256?: string;
+        tokenizer_fingerprint?: string;
+        embedding_weight_sha256?: string;
+        production?: boolean;
+        role_marker_ids?: number[];
+    };
+    capabilities: string[];
+    [key: string]: unknown;
+}
+export interface NativeStateWriteTextRequest {
+    text: string;
+    type?: string;
+    messages?: unknown[];
+    tools?: unknown[];
+    prompt_token_ids?: number[];
+    prompt_segments?: unknown[];
+    reply_token_ids?: number[];
+    chat_template_kwargs?: Record<string, unknown>;
+}
+export interface NativeStateCaptureRequest {
+    prompt_token_ids?: number[];
+    prompt_segments?: unknown[];
+    reply_token_ids?: number[];
+    messages?: unknown[];
+    tools?: unknown[];
+    text?: string;
+    reasoning?: string;
+    chat_template_kwargs?: Record<string, unknown>;
+    select?: string;
+    type?: string;
+}
+export interface NativeStateWriteResult {
+    id: string;
+    state: Uint8Array;
+    meta: Record<string, unknown>;
+    source_text: string;
+    source_text_sha256: string;
+    source_capture: Record<string, unknown>;
+}
 export declare class Wllama {
     cacheManager: CacheManager;
     modelManager: ModelManager;
-    /** Feature detection: `loraBlobs` means `lora_adapters` accepts GGUF blobs, `nativeStates` means `native_states` loads natlang native state spans, `natlangScore` means `createNatlangScore` is available, `slotState` means `saveSlot` / `restoreSlot` / `eraseSlot` / `applyTemplate` are available and completions accept `id_slot`, `nativeStateStore` means `putNativeState` / `getNativeState` are available. */
+    /** Feature detection: `loraBlobs` means `lora_adapters` accepts GGUF blobs, `nativeStates` means `native_states` loads natlang native state spans, `natlangScore` means `createNatlangScore` is available, `slotState` means `saveSlot` / `restoreSlot` / `eraseSlot` / `applyTemplate` are available and completions accept `id_slot`, `nativeStateStore` means `putNativeState` / `getNativeState` are available, `nativeStateWrite` means `writeTextNativeState` / `captureNativeState` are available, `neuraleseInfo` means `getNeuraleseInfo` is available. */
     readonly capabilities: {
         readonly loraBlobs: true;
         readonly nativeStates: true;
         readonly natlangScore: true;
         readonly slotState: true;
         readonly nativeStateStore: true;
+        readonly nativeStateWrite: true;
+        readonly neuraleseInfo: true;
     };
     private slotFileId;
     private compat;
@@ -404,6 +457,20 @@ export declare class Wllama {
         state: Uint8Array;
         meta: Record<string, unknown>;
     }>;
+    /**
+     * Read this engine's `/v1/neuralese/info` metadata (native_state identity, role_marker_ids, capabilities).
+     */
+    getNeuraleseInfo(): Promise<NeuraleseInfo>;
+    /**
+     * Force supplied text through the model's native producer adapter (as POST /v1/neuralese/native-states/write-text)
+     * and return the stored state's ID, safetensors bytes, metadata and source capture receipt.
+     */
+    writeTextNativeState(req: NativeStateWriteTextRequest): Promise<NativeStateWriteResult>;
+    /**
+     * Capture a sampled reply span (or selected substring) in its own context (as POST /v1/neuralese/native-states/capture)
+     * and return the stored state's ID, safetensors bytes, metadata and source capture receipt.
+     */
+    captureNativeState(req: NativeStateCaptureRequest): Promise<NativeStateWriteResult>;
     /**
      * Make chat completion for a given chat messages.
      * @param options OAI-compatible chat completion options

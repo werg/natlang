@@ -2,21 +2,21 @@
  "schema": "natlang.wllama-vendor/2",
  "llama_cpp": {
   "repository": "werg/llama.cpp-neuralese",
-  "release": "natlang-b12096",
-  "commit": "e8552cc50"
+  "release": "natlang-b12101",
+  "commit": "20ea0aacb"
  },
  "wllama": {
   "repository": "werg/wllama",
-  "commit": "05e08ad39b3ce7b5d1de5363f0beed94deb5900e",
+  "commit": "5a022ba0dff0451a7882b882c7b9e075943829ea",
   "dirty": false
  },
  "build": "werg/llama.cpp-neuralese .github/workflows/natlang-runtime.yml job wllama (werg/wllama scripts/build_wasm.sh; npm run build)",
  "sha256": {
-  "wllama/esm/index.js": "ba75994444268a5e0200b1b21a9ee06bcff1c5786a433e09caee635c88a55999",
-  "wllama/esm/wasm/wllama.wasm": "5bd1f050c199d3a02a715efdf4de01db8f47550e0eff9a8d28e73ca951eced66",
+  "wllama/esm/index.js": "39cfcaf89e0799c882316b9d966c4fa694a7be8fb458042530f8442d01686514",
+  "wllama/esm/wasm/wllama.wasm": "3c266c3e6617f6b8d4269c24e72b4b1f967b1bc65f6ff84ca6bfd9c21bd9bd36",
   "wllama-compat/index.js": "230a2796112eae62a3b75b46ff7e34218ce206ead88fd584ae68868102a8d244",
-  "wllama-compat/wasm/wllama.js": "b729509e26fccfc77332e5cd2c406b78c69c8a69a5a9c4990ef84b871731d40c",
-  "wllama-compat/wasm/wllama.wasm": "e52bb418e2b1e5eba09f7429606364af3dd794c1f8691fcfd03ad02a551bf7a1"
+  "wllama-compat/wasm/wllama.js": "d622256b2fdcba93d7ec8bd89b6968800182d2461017db91c5dae0232d9092ca",
+  "wllama-compat/wasm/wllama.wasm": "18fec64eb242e6b3725e3d85821ccc63df9190feeb676e94c99b3b07e7ca88b4"
  },
  "verify": "node scripts/wllama_smoke.mjs --model <LFM3 gguf> --server <this release's llama-server> (docs/ENGINE_PARITY.md)"
 }

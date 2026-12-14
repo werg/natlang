@@ -17,7 +17,7 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import type { ModelTurnRequest } from '../protocol/model.js';
 import type { WarmPrefix } from '../package/warm.js';
 import type { LlamaHost, LlamaProcess } from './host.js';
-import { describeLlamaRuntime, type LlamaRuntimeDiscovery, type LlamaServerInspection } from './runtime.js';
+import { cpuOnlyNotice, describeLlamaRuntime, type LlamaRuntimeDiscovery, type LlamaServerInspection } from './runtime.js';
 import { ensureModel, localModelPrerequisites, stockModelDownload, localModelContextTokens, localSlotPlan, managedModelSha256, runtimeLabel, templatePath, warmTag } from './models.js';
 import { acquireSharedServer, sharedIdleSeconds, sharedServerKey, sharedServersDirectory, sharingEnabled, type SupervisedServer } from './shared.js';
 import { createHash } from 'node:crypto';
@@ -308,6 +308,8 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
         const modelPath = await modelFile(), port = await host.processes.freePort();
         const slotPlan = localSlotPlan(host, options.local, modelPath, release);
         if (warmAllowed) mkdirSync(host.directories.warmPrefixes, { recursive: true });
+        const cpuOnly = cpuOnlyNotice(host, executable);
+        if (cpuOnly) log.write(cpuOnly);
         log.write(`natlang: starting managed model ${basename(modelPath)}${tuned ? ` with ${adapters.length} adapter${adapters.length === 1 ? '' : 's'} and ${states.length} native state${states.length === 1 ? '' : 's'}` : ''}, ${slotPlan.slots} slot${slotPlan.slots === 1 ? '' : 's'} (${slotPlan.contextPerSlot} tokens each), shared by natlang runs on this machine\n`);
         return { command: executable, args: command(modelPath, port, slotPlan), endpoint: `http://127.0.0.1:${port}`,
           directory: sharedServersDirectory(host), key, startTimeoutMs,
@@ -342,6 +344,8 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
     if (warming) mkdirSync(host.directories.warmPrefixes, { recursive: true });
     const args = command(modelPath, port, plan);
     loaded();
+    const cpuOnly = cpuOnlyNotice(host, executable);
+    if (cpuOnly) log.write(cpuOnly);
     log.write(`natlang: starting managed model ${basename(modelPath)} with ${plan.slots} slot${plan.slots === 1 ? '' : 's'} (${plan.contextPerSlot} tokens each; ${plan.budgetSource === 'configured-parallel' ? 'local.parallel' : `${plan.budgetSource === 'default' ? 'default' : plan.budgetSource} KV budget ${Math.round((plan.budgetBytes ?? 0) / 2 ** 20)} MiB`})\n`);
     stopping.signal.throwIfAborted();
     const startedAt = Date.now();

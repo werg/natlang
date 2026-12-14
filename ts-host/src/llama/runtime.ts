@@ -28,6 +28,30 @@ export type LlamaRuntimeDiscovery = { selected: LlamaServerInspection | null;
 export { LLAMA_RUNTIME_RELEASE } from './runtime-release.js';
 export { LLAMA_FORK_SOURCE } from './fork-source.js';
 
+/** The CUDA compiler: on PATH, else under CUDA_HOME or CUDA_PATH, else the toolkit's standard Linux location. */
+export function cudaCompiler(environment: NodeJS.ProcessEnv): string | null {
+  const found = commandPath('nvcc', environment);
+  if (found) return found;
+  for (const home of [environment.CUDA_HOME, environment.CUDA_PATH, process.platform === 'linux' ? '/usr/local/cuda' : undefined])
+    if (home && existsSync(join(home, 'bin', 'nvcc'))) return join(home, 'bin', 'nvcc');
+  return null;
+}
+/** Whether this machine has an NVIDIA GPU with its driver loaded. */
+export const hasNvidiaGpu = () => process.platform === 'linux' && (existsSync('/proc/driver/nvidia/version') || existsSync('/dev/nvidia0'));
+const deviceLists = new Map<string, string>();
+/** A notice when a llama-server lists no GPU device on a machine that has an NVIDIA GPU, else null. */
+export function cpuOnlyNotice(host: LlamaHost, executable: string): string | null {
+  if (!hasNvidiaGpu()) return null;
+  let listed = deviceLists.get(executable);
+  if (listed === undefined) {
+    const result = host.processes.run(executable, ['--list-devices'], { env: host.environment, timeoutMs: 20000 });
+    deviceLists.set(executable, listed = `${result.stdout}${result.stderr}`);
+  }
+  if (/^\s*(CUDA|Vulkan|ROCm|SYCL)\d+:/m.test(listed)) return null;
+  return `natlang: ${executable} has no GPU backend, so the model runs on the CPU although this machine has an NVIDIA GPU. ` +
+    'Run `natlang runtime build` to compile natlang\'s llama.cpp fork with CUDA, or set NATLANG_LLAMA_SERVER to a CUDA build.\n';
+}
+
 function semver(value: string): [number, number, number] | null {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(value);
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
@@ -114,10 +138,17 @@ export async function buildForkLlamaRuntime(host: LlamaHost, options: { cuda?: b
   const { environment, log } = host;
   const root = host.directories.runtime, destination = forkDirectory(root);
   for (const tool of ['git', 'cmake']) if (!commandPath(tool, environment)) throw new Error(`natlang runtime build needs ${tool} on PATH`);
-  const cuda = options.cuda ?? Boolean(commandPath('nvcc', environment));
+  const nvcc = cudaCompiler(environment);
+  const cuda = options.cuda ?? Boolean(nvcc);
+  if (cuda && !nvcc) throw new Error('natlang runtime build --cuda needs the CUDA compiler (nvcc): install the CUDA toolkit or set CUDA_HOME');
+  if (!cuda && hasNvidiaGpu())
+    log.write('natlang: building for the CPU although this machine has an NVIDIA GPU; install the CUDA toolkit or set CUDA_HOME, then run natlang runtime build again\n');
+  // CMake finds nvcc through CUDACXX even when the toolkit is off PATH (its standard Linux location).
+  const env = cuda && nvcc ? { ...environment, CUDACXX: environment.CUDACXX ?? nvcc,
+    PATH: [dirname(nvcc), environment.PATH].filter(Boolean).join(delimiter) } : environment;
   const run = (command: string, args: string[], cwd: string) => {
     log.write(`natlang: ${command} ${args.join(' ')}\n`);
-    const result = host.processes.run(command, args, { cwd, env: environment, output: 'host' });
+    const result = host.processes.run(command, args, { cwd, env, output: 'host' });
     if (result.status !== 0) throw new Error(`${command} ${args[0]} failed (${result.error?.message ?? `exit ${result.status}`})`);
   };
   mkdirSync(root, { recursive: true });
@@ -240,6 +271,8 @@ export async function installManagedLlamaRuntime(host: LlamaHost, options: { rel
     if (!installed) throw new Error('managed llama.cpp runtime was not installed correctly');
     const inspected = inspectLlamaServer(host, installed, 'managed', release);
     if (!inspected.compatible) throw new Error(`installed llama-server is incompatible: ${inspected.reason}`);
+    const notice = cpuOnlyNotice(host, installed);
+    if (notice) host.log.write(notice);
     return inspected;
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }
