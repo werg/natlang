@@ -1,0 +1,141 @@
+"""The complete release contract is testable without GPU, secrets or paid infrastructure."""
+import argparse
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from artifacts import stage
+from release import COMPONENTS, FULL_REQUIRED, validate, source_identity
+from service import actor_command
+from deploy import plan
+from kb_snapshot import snapshot
+from client import profile, write_config
+
+class Body(io.BytesIO):
+    def iter_chunks(self, chunk_size):
+        while chunk := self.read(chunk_size):
+            yield chunk
+
+class Objects:
+    def __init__(self, objects):
+        self.objects = objects
+        self.reads = []
+    def get_object(self, *, Bucket, Key):
+        self.reads.append(Key)
+        return {"Body": Body(self.objects[Key])}
+
+def bundle():
+    components = {name: COMPONENTS[name][0] for name in FULL_REQUIRED | {"vision_bridge","vision_base","programs","adapter_release"}}
+    payload = {"model.pt": b"model", "base/config.json": b"base"}
+    markers = {"prompt_states": "result.json", "decision_head":"decision_head.json",
+               "adapter_release": "result.json", "programs": "test/result.json", "vision_base":"config.json"}
+    for name, dest in components.items():
+        path = dest if COMPONENTS[name][1] == "file" else dest + "/" + markers[name]
+        payload[path] = name.encode()
+    h = lambda b: hashlib.sha256(b).hexdigest()
+    manifest = {"schema": "natlang.runpod.release/2", "checkpoint": "model.pt", "base": "base",
+                "source": {"natlang":"a"*40, "sglang":"b"*40, "hindsight":"c"*40},
+                "components": components, "require_full": True,
+                "files": [{"path":path,"key":path,"sha256":h(data)} for path,data in payload.items()]}
+    payload["manifest"] = json.dumps(manifest).encode()
+    return manifest, payload, h(payload["manifest"])
+
+class Tests(unittest.TestCase):
+    def test_selective_materialization_and_shared_blob_cache(self):
+        manifest, payload, sha = bundle()
+        with tempfile.TemporaryDirectory() as tmp:
+            s3 = Objects(payload)
+            root, _, _ = stage(s3, "test", "manifest", sha, tmp, role="inference")
+            self.assertTrue((root/"decision/decision_head.json").exists())
+            self.assertFalse((root/"knowledge/scoped.sqlite").exists())
+            self.assertFalse((root/"client/prompt-states/result.json").exists())
+            self.assertFalse((root/"compiler/state.pt").exists())
+            s3.reads.clear()
+            stage(s3, "test", "manifest", sha, tmp, role="compiler")
+            self.assertTrue((root/"knowledge/scoped.sqlite").exists())
+            self.assertNotIn("model.pt", s3.reads)
+            s3.reads.clear()
+            stage(s3, "test", "manifest", sha, tmp, role="client")
+            self.assertIn("client/prompt-states/result.json", s3.reads)
+            self.assertNotIn("model.pt", s3.reads)
+
+    def test_manifest_feature_and_provenance_gates(self):
+        manifest, payload, _ = bundle()
+        source_identity(manifest, manifest["source"])
+        with self.assertRaises(ValueError):
+            source_identity(manifest, {**manifest["source"], "natlang":"d"*40})
+        del manifest["components"]["admission"]
+        with self.assertRaises(ValueError):
+            validate(manifest, payload)
+
+    def test_role_commands_preserve_native_capabilities(self):
+        manifest, _, _ = bundle()
+        root = Path("/release")
+        gpu = actor_command(root, manifest, "a"*64, "/local", "inference", {})
+        self.assertIn("--sglang-shared-basis", gpu)
+        self.assertIn("--decision-head", gpu)
+        self.assertIn("--adapter-release", gpu)
+        self.assertNotIn("--t3-kb", gpu)
+        cpu = actor_command(root, manifest, "a"*64, "/local", "compiler", {})
+        self.assertIn("--t3-kb", cpu)
+        self.assertIn("--t3-native-query-projector", cpu)
+        self.assertIn("--t3-immutable-kb", cpu)
+        self.assertNotIn("--sglang-python", cpu)
+        vision = actor_command(root, manifest, "a"*64, "/local", "vision", {})
+        self.assertIn("--vision-bridge-strict-sha", vision)
+        self.assertEqual(vision[vision.index("--engine")+1], "native")
+        del manifest["components"]["vision_bridge"]
+        with self.assertRaises(ValueError):
+            actor_command(root, manifest, "a"*64, "/local", "vision", {})
+
+    def test_parallel_cpu_deployment(self):
+        a = argparse.Namespace(image="example.invalid/private@sha256:" + "f"*64, registry="private",
+            name="compiler", disk=100, mode="serverless", cloud="COMMUNITY", gpu="NVIDIA L4",
+            pool="ADA_24", min_workers=2, max_workers=12, requests_per_worker=1,
+            idle_timeout=60, init_timeout=600, cpu_flavor="cpu5c", vcpus=8)
+        result = plan(a, {"NATLANG_SERVICE_ROLE":"compiler"})
+        self.assertNotIn("gpu", result)
+        self.assertEqual(result["cpu"], [{"id":"cpu5c","vcpuCount":8}])
+        self.assertEqual(result["workers"]["max"],12)
+        a.mode = "pod"
+        self.assertEqual(plan(a, {"NATLANG_SERVICE_ROLE":"compiler"})["cloud"],"SECURE")
+
+    def test_sqlite_snapshot_includes_committed_wal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp)/"source.sqlite", Path(tmp)/"snapshot.sqlite"
+            conn = sqlite3.connect(src)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("CREATE TABLE records (id INTEGER)")
+                conn.execute("INSERT INTO records VALUES (1)")
+                conn.commit()
+                snapshot(src, dst)
+                conn.execute("INSERT INTO records VALUES (2)")
+                conn.commit()
+                with sqlite3.connect(dst.as_uri()+"?mode=ro&immutable=1", uri=True) as db:
+                    self.assertEqual(db.execute("SELECT id FROM records").fetchall(),[(1,)])
+                with self.assertRaises(ValueError):
+                    snapshot(src, dst)
+            finally:
+                conn.close()
+
+    def test_private_profile(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"NATLANG_SERVICE_TOKEN":"x"*40}):
+            p = profile("https://example.invalid/v1",True,"native-lfm3")
+            self.assertTrue(p["neuraleseServer"])
+            self.assertEqual(p["apiKeyEnv"],"RUNPOD_INFERENCE_KEY")
+            self.assertEqual(p["headers"]["x-natlang-token"],"x"*40)
+            directory = write_config(tmp, {"profiles":{"runpod":p}})
+            self.assertEqual((directory/"config.json").stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(ValueError):
+                write_config(tmp, {})
+            with self.assertRaises(ValueError):
+                profile("https://username:secret@example.invalid",False,"m")
+
+if __name__ == "__main__":
+    unittest.main()
