@@ -116,10 +116,11 @@ def place_header(messages, header, state_id):
     return placed_messages
 
 
-def init_header_state(engine, messages, tools, header):
+def init_header_state(engine, messages, tools, header, *, base_only=False):
     """The header's text-initialized state written in its real rendered call (the soft-state init path)."""
-    placeholder = engine.native_write_text(header)['id']
-    written = engine.native_init_body(place_header(messages, header, placeholder), tools, placeholder, header)
+    adapter_args = {'adapters': []} if base_only else {}
+    placeholder = engine.native_write_text(header, **adapter_args)['id']
+    written = engine.native_init_body(place_header(messages, header, placeholder), tools, placeholder, header, **adapter_args)
     return written['id']
 
 
