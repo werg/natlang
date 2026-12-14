@@ -58,6 +58,7 @@ jobs:
           GPU: ${{ vars.RUNPOD_POD_GPU }}
           POOL: ${{ vars.RUNPOD_SERVERLESS_POOL }}
           RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          NATLANG_COLOCATE_COMPILER: ${{ vars.NATLANG_COLOCATE_COMPILER }}
           NATLANG_R2_ENDPOINT: ${{ vars.NATLANG_R2_ENDPOINT }}
           NATLANG_R2_BUCKET: ${{ vars.NATLANG_R2_BUCKET }}
           NATLANG_R2_STATE_PREFIX: ${{ vars.NATLANG_R2_STATE_PREFIX }}
