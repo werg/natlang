@@ -10,6 +10,11 @@ catch (error) { process.stderr.write(`natlang: ${error instanceof Error ? error.
 // Packages and program state stay in the checkout; the model cache and llama.cpp runtimes are content-addressed and shared
 // with an installed natlang (~/.cache/natlang and the platform's data directory), so the model is downloaded once.
 process.env.NATLANG_HOME ??= join(root, '.natlang', 'packages');
+// Shared model servers are the machine's, not the checkout's: their records stay where every natlang process looks.
+if (!process.env.NATLANG_SHARED_SERVER_STATE && !process.env.NATLANG_STATE_HOME) {
+  const { defaultNatlangStateDirectory } = await import(pathToFileURL(join(root, 'ts-host', 'dist', 'package', 'directories.js')).href);
+  process.env.NATLANG_SHARED_SERVER_STATE = defaultNatlangStateDirectory(process.env);
+}
 process.env.NATLANG_STATE_HOME ??= join(root, '.natlang', 'state');
 const { main } = await import(pathToFileURL(entry).href);
 process.exitCode = await main(process.argv.slice(2));

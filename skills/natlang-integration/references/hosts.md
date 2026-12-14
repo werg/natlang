@@ -28,7 +28,9 @@ stack for LFM2.5; `NATLANG_ADAPTER_CACHE_GB`, default 4). On a shared machine, l
 port, and `natlang serve` keeps it loaded between commands. A managed local profile's llama.cpp server is shared the
 same way (one per model file and settings); a server belongs to the service unit of the run that started it, so on such
 a machine run `natlang serve --profile NAME` as its own unit and set `NATLANG_SHARED_SERVER=attach` in the programs:
-they use only that server and fail with an error naming `natlang serve` when it is not running.
+they use only that server and fail with an error naming `natlang serve` when it is not running. The records of shared
+servers live in the state directory; a process that moves its state (`NATLANG_STATE_HOME`) sets
+`NATLANG_SHARED_SERVER_STATE` to the machine's, or it loads its own copy of the model.
 
 To wire the model yourself, build the runtime directly:
 

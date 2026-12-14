@@ -41,7 +41,8 @@ export type LlamaDirectories = {
   modelHashes: string;
   /** Saved slot states of warm prompt openings (the server's `--slot-save-path`). */
   warmPrefixes: string;
-  /** Records of a server kept loaded for other processes (shared-server record). */
+  /** Holds `model-servers/`, the records of the servers shared by every natlang process on the machine
+   * (llama/shared.ts). It must be one directory machine-wide, or two processes load the same model twice. */
   state: string;
   /** A working checkout's own models directory, searched first for a stock GGUF (null: none). */
   checkoutModels: string | null;
@@ -54,7 +55,7 @@ export type LlamaLog = { write(text: string): unknown; isTTY?: boolean };
 export type LlamaHost = {
   /**
    * The settings the package reads (`NATLANG_MODEL_PATH`, `NATLANG_TEMPLATE`, `NATLANG_LLAMA_SERVER`,
-   * `NATLANG_WARM_PREFIXES`, `NATLANG_SHARED_SERVER`, `NATLANG_SHARED_SERVER_IDLE_S`, `NATLANG_MODEL_START_TIMEOUT_MS`, `NATLANG_MODEL`,
+   * `NATLANG_WARM_PREFIXES`, `NATLANG_SHARED_SERVER`, `NATLANG_SHARED_SERVER_IDLE_S`, `NATLANG_SHARED_SERVER_STATE`, `NATLANG_MODEL_START_TIMEOUT_MS`, `NATLANG_MODEL`,
    * `NATLANG_MODEL_CONTEXT_TOKENS`, `NATLANG_MODEL_KV_BYTES_PER_TOKEN`, `NATLANG_MODEL_MEMORY_BUDGET_MIB`) and the environment child processes run in
    * (`PATH`, `PATHEXT`).
    */

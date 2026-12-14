@@ -270,6 +270,18 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
     const joined = createManagedModelSession({}, attached, quiet);
     assert.equal((await joined.prepare()).endpoint, endpoint);
     await joined.close();
+    // A server that goes away (stopped, or its starter's service unit ended) is replaced: serve starts the next one.
+    const { listSharedServers, stopSharedServer } = await import('../dist/model/shared-server.js');
+    stopSharedServer(listSharedServers(environment).find(server => server.endpoint === endpoint));
+    for (let waited = 0; !/natlang: serving profile/.test(err); waited += 200) {
+      if (waited > 45000 || serve.exitCode !== null) assert.fail(`natlang serve did not replace the server: ${out}${err}`);
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    const next = err.match(/natlang: serving profile \S+ at (http:\/\/\S+)/)[1];
+    assert.notEqual(next, endpoint);
+    const rejoined = createManagedModelSession({}, attached, quiet);
+    assert.equal((await rejoined.prepare()).endpoint, next);
+    await rejoined.close();
   } finally { serve.kill('SIGTERM'); }
   assert.equal(await exited, 0, err);
   // Once serve has stopped and the server idles out, attach-only sessions fail and say how to start one.
@@ -280,6 +292,12 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
     await new Promise(resolve => setTimeout(resolve, 200));
   }
   rmSync(root, { recursive: true, force: true });
+});
+
+test('shared-server records follow NATLANG_SHARED_SERVER_STATE, so a run with its own state still finds the machine\'s servers', async () => {
+  const { nodeLlamaDirectories } = await import('../dist/llama/node.js');
+  assert.equal(nodeLlamaDirectories({ NATLANG_STATE_HOME: '/checkout/state' }).state, '/checkout/state');
+  assert.equal(nodeLlamaDirectories({ NATLANG_STATE_HOME: '/checkout/state', NATLANG_SHARED_SERVER_STATE: '/machine/state' }).state, '/machine/state');
 });
 
 test('a profile request refines the stock model request field by field', async () => {

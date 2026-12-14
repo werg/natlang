@@ -51,7 +51,10 @@ export const nodeLlamaProcesses: LlamaProcesses = {
 export function nodeLlamaDirectories(environment: NodeJS.ProcessEnv = process.env): LlamaDirectories {
   const cache = defaultNatlangCacheDirectory(environment);
   return { runtime: defaultNatlangRuntimeDirectory(environment), models: resolve(cache, 'models'), modelHashes: resolve(cache, 'model-hashes'),
-    warmPrefixes: resolve(cache, 'warm-prefixes'), state: defaultNatlangStateDirectory(environment),
+    // Shared servers are a machine's: NATLANG_SHARED_SERVER_STATE keeps their records in one place when a run moves its
+    // own state elsewhere (a checkout's development CLI keeps program state in the checkout).
+    warmPrefixes: resolve(cache, 'warm-prefixes'),
+    state: environment.NATLANG_SHARED_SERVER_STATE ? resolve(environment.NATLANG_SHARED_SERVER_STATE) : defaultNatlangStateDirectory(environment),
     checkoutModels: resolve('models'),
     // A checkout's templates (the working directory's, then the repository's) and the package's own copies.
     templates: [resolve('models', 'templates'), fileURLToPath(new URL('../../../models/templates', import.meta.url)),

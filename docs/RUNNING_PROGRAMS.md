@@ -216,7 +216,9 @@ no load time, its warm slots and one copy of the model in memory, and runs warm 
 are idle. Each run holds a lease while it uses the server; the supervisor stops the server after
 `NATLANG_SHARED_SERVER_IDLE_S` seconds (default 300) with no lease and idle slots. The slot count is the first run's
 unless the profile fixes it (`local.parallel`). The records are under the state directory (`model-servers/`, with each
-server's log). The dashboard's **Loaded models** lists the servers and how many processes use each; **Keep loaded**
+server's log), or under `NATLANG_SHARED_SERVER_STATE` when it is set: a run that moves its state elsewhere sets it to
+the machine's state directory (a checkout's development CLI does), since processes that read different records load the
+model twice. The dashboard's **Loaded models** lists the servers and how many processes use each; **Keep loaded**
 holds a lease from the dashboard, and **Stop now** stops a server. Runs with tuned LoRA adapters or native states
 (a release's exports, loaded at server start) share a server with runs of the same adapters and states, compared by
 artifact ID and file; such a server stops at most 30 s after its last run, since the next release brings new ones.
