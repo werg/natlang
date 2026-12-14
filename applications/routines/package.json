@@ -1,0 +1,13 @@
+{
+  "name": "natlang-routines",
+  "private": true,
+  "type": "module",
+  "description": "Shared machinery for games whose agents write their own routines: sandbox, type check, rehearsal and model scheduler.",
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "quickjs-emscripten": "^0.32.0",
+    "typescript": "^5.9.3"
+  }
+}

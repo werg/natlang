@@ -1,0 +1,142 @@
+# Emberdeep · decomposition
+
+A small hold of dwarves under a mountain. Each dwarf lives by a short TypeScript routine that a model
+wrote for them and rewrites when their days go badly. The world is exact code. Every semantic decision is a
+typed Natlang function. The dwarves do things. They talk little and plainly.
+
+## What the models are asked to do
+
+The local model is small. It is not asked to emote or hold a conversation. It does three kinds of work:
+
+1. **Write code.** A dwarf's routine is their own *habits* followed by the founders' routine, TypeScript
+   against a small contract (`dwarf.d.ts`). Habits are a few `if (…) return ctx.job(…)` rules that run first,
+   in their own block. The model writes and rewrites only the habits. A first live run showed that a small
+   model asked to rewrite a whole routine copied it unchanged; a short, focused piece of code is something it
+   does write. The routine runs with no model in the loop and returns one job each time the dwarf is free.
+2. **Choose from a list.** A routine may ask `ctx.decide(key, question, options, evidence)`. The host scores
+   exactly those options with the dwarf's judgment page and replays the routine with the answer.
+3. **Read the player's words into typed values.** These cover a kind of request, an addressee, a place
+   relative to a named landmark, or a standing order to fold into someone's code.
+
+## Building blocks
+
+| Block | What it is | Form |
+| --- | --- | --- |
+| Map | a 56×40 grid of rock, ore, gem, moss, water, grass, trees, a crack and dug floor; fog until breached | crisp (world.mjs) |
+| Item | one physical thing on a tile or in a dwarf's hands (stone, ore, gem, wood, mushroom, meal, ingot, block, jewel) | crisp |
+| Station | bed, kitchen, forge, mason's bench, built from materials at a site | crisp |
+| Job | one verb with a target (dig, haul, harvest, chop, build, craft, eat, sleep, fight, flee, wander, idle) | crisp record; chosen by the routine |
+| Needs | hunger, rest, mood, health from 0 to 10 | crisp |
+| Routine | the dwarf's habits plus the founders' routine, its private `state` and its revision history | habits written by `charter.nl`, run in the shared sandbox |
+| Day report | what happened to one dwarf today: jobs done, idle beats, hunger, errors, rejected jobs, threats | crisp, derived from the event log |
+| Orders | the player's standing words, kept per dwarf or for everyone | text; folded into code by `charter.nl` |
+| Plan | the steward's priorities for the day, an ordered list of job kinds | `steward.nl` |
+
+Nothing else is social state. A dwarf's "personality" is their trait line plus the code that trait produced.
+
+## The beat
+
+One tick is a quarter of a second. One day is 360 ticks (90 seconds). The world advances by `tick(state)`:
+
+1. Needs change. Mushrooms ripen on moss. Felled trees regrow. Crawlers spawn from the crack at night.
+2. Every dwarf with a job advances it one step: walk one tile along a path or work one unit. A finished job
+   applies its effect exactly (a tile becomes floor and drops an item; inputs become outputs; a meal lowers
+   hunger).
+3. Every free dwarf runs their routine in the sandbox on a fresh observation. The result is one of four:
+   - a job, which is validated and committed with its claims. A rejected job gives its reason to the report,
+     then the dwarf idles briefly.
+   - a question. The dwarf ponders, and the routine is replayed with the answer when it arrives.
+   - an error. It goes to the report, and the dwarf is confused for a moment.
+   - nothing, which means a short idle.
+4. Crawlers move toward the nearest dwarf and strike. Health at zero ends a dwarf or a crawler.
+5. At dawn the host collects every day report and asks the models for the morning's work (below).
+
+Routines run only when a dwarf is free, so the sandbox runs a handful of times a second, not every tick.
+Model calls never hold the clock. A pondering dwarf stands still while the world goes on around them.
+
+## Natural-language functions (`hold/`)
+
+| Function | Form | Input | Output | Why it is its own function |
+| --- | --- | --- | --- | --- |
+| `judgment.nl` | decision, `.among(options)` | dwarf, question, evidence | one of the options | the routine names the options; the host scores exactly those |
+| `hear.nl` | decision | the player's words, the dwarf names | `dig`, `build`, `order`, `question` | a finite choice that routes the rest |
+| `whom.nl` | decision, `.among(names + everyone)` | the words | an addressee | the set of names changes as migrants arrive |
+| `mark.nl` | json | the words, the landmark names | `{ landmark, direction, distance, width, height, structure }` | maps words to referents; code computes tiles |
+| `charter.nl` | json | dwarf, manual, request, current habits, orders, report, problems | `{ habits, note }` | writing code is the main thing the model does |
+| `review.nl` | decision | dwarf, trait, report, orders | `keep` or `revise` | a cheap gate before the expensive rewrite |
+| `steward.nl` | json | stock, stations, population, goal, last night | `{ priorities, note }` | one plan for the hold that every routine can read |
+| `answer.nl` | text | dwarf, current job, routine, report, question | a short line | the only conversational function, and it is asked to be terse |
+
+`charter.nl` runs inside `semanticRepair` from the standard library. The check is exact:
+
+1. A rewrite must change the habits (a newcomer's must not be empty). `request` says what the rewrite is for:
+   a trait, the newest order, or yesterday's trouble.
+2. Type-check habits plus founders' routine against `dwarf.d.ts`. Problems carry line numbers.
+3. Rehearse on five invented holds: starving with food in stock, a crawler two steps away at night, nothing
+   to do, a working day, and exhausted with no bed. Each must return a valid job (a starving dwarf must eat,
+   fight or flee) within the sandbox limits; questions are answered with their first option.
+
+The fix is the same function given the draft and the problems. After two fixes the old routine stays, and
+the report says so. The dwarf's `note` (at most ten words) is said aloud when the new routine takes over.
+
+## Morning
+
+At dawn, in this order and all on the scheduler:
+
+1. `steward.nl` posts the day's priorities.
+2. For each dwarf whose report has a problem (starved, idle a third of the day, errors, rejected jobs,
+   wounded, an order not yet folded in), `review.nl` decides whether to keep or revise their routine.
+   A crisp filter skips untroubled dwarves. Nobody revises code that is working.
+3. `charter.nl` rewrites each routine marked for revision.
+
+A migrant arrives when wealth passes a threshold. Their trait comes from a fixed table, and `charter.nl`
+writes their first routine from the trait alone.
+
+## The player's words
+
+The player speaks to the hold from the command bar. Hear picks the route:
+
+- **dig** or **build**: `mark.nl` reads the place. Code resolves the landmark to a tile, steps the direction
+  and distance, and marks the rectangle. A dig also marks a one-tile tunnel from the nearest floor. A build
+  places a site on the nearest floor tile.
+- **order**: `whom.nl` picks the addressee. The words join that dwarf's orders (or everyone's), and
+  `charter.nl` rewrites the affected routines at once with the order in hand. The note is their reply.
+- **question**: `whom.nl` picks the addressee and `answer.nl` replies in a few words.
+
+Mouse tools do the same exact things without a model: drag to dig, click to place a site, and click a dwarf
+to read their code and its history.
+
+## Scheduler and tiers
+
+One scheduler (the shared `routines/scheduler.mjs`) holds every model request with a priority:
+1. the player's words and the rewrites they cause;
+2. questions asked by routines (a dwarf is standing still);
+3. the morning's steward, reviews and rewrites;
+4. migrants' first routines.
+
+All functions run on the local profile by default. Inference uses natlang's shared server for the profile's
+model file, so Emberdeep, Greyvale and any other run on the machine load one copy of the model. `EMBERDEEP_CODER=frontier` sends only `charter.nl` to
+the frontier transport. `EMBERDEEP_MODEL=off` runs with no model: routines keep their written code, a
+question takes its first option and words go unheard. This mode serves the mechanics tests and a demo.
+
+## Shared machinery (`applications/routines/`)
+
+Greyvale and Emberdeep both run agent-written code, schedule model work and check drafts. These pieces
+live in one place:
+
+| Piece | Improvement over Greyvale's copy |
+| --- | --- |
+| `sandbox.mjs` run | transpiled code is cached by body. `Math.random` is seeded per call instead of undefined, and `Date.now()` reads the game clock, so ordinary idioms work and stay deterministic. Interrupt and memory errors teach the fix in one sentence. |
+| `sandbox.mjs` ask and replay | generic named suspension (`ctx.decide`) with replies by key. Not tied to one game's plan shape. |
+| `typecheck.mjs` | a real TypeScript check against the contract, with lib files cached across checks. Greyvale only transpiled for syntax. Errors give a line number in the body. |
+| `rehearse` | runs a body on fictional scenes and returns problems as strings, the shape `semanticRepair` expects |
+| `scheduler.mjs` | Greyvale's priority scheduler with request kinds injected, so each game supplies its own |
+
+## Rendering (`public/`)
+
+A three.js cutaway of the hold, seen from above at an angle. Rock is instanced bevelled blocks with stone
+textures generated on a canvas. Ore and gems glint through bloom, and mushrooms glow on the moss. Water
+shimmers in the lake. Each dwarf carries a lantern light. The forge and kitchen flicker. Dust rises from
+digging and sparks fly from the forge. Fog hides unbreached rock. Dwarves are small figures with beards
+and hats that walk, swing picks and carry what they hold. A glyph above a dwarf shows thought, and a short
+line shows speech. The client polls the server, interpolates motion and never decides anything.
