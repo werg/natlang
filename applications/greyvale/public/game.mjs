@@ -1,3 +1,66 @@
+import { height, sites } from './valley.mjs'
+let relief = false
+// Interpolate the crossings of each three-metre contour on the simulation mesh.
+function contours() {
+  const path = []
+  const point = (x, y) => [x, y, height(x, y)]
+  for (let x = 0; x < 100; x++)
+    for (let y = 0; y < 100; y++) {
+      const ring = [point(x, y), point(x + 1, y), point(x + 1, y + 1), point(x, y + 1)]
+      for (let z = 3; z < 48; z += 3) {
+        const hits = []
+        ring.forEach(([a, b, h], i) => {
+          const [c, d, k] = ring[(i + 1) % 4]
+          if (h < z === k < z) return
+          const t = (z - h) / (k - h)
+          hits.push(((a + (c - a) * t) * 10).toFixed(1) + ' ' + ((b + (d - b) * t) * 8).toFixed(1))
+        })
+        if (hits.length) path.push('M' + hits.join('L'))
+      }
+    }
+  return path.join('')
+}
+const roads = Object.entries(sites)
+  .flatMap(([id, [, x, y, , links]]) =>
+    links
+      .split(' ')
+      .filter((k) => id < k)
+      .map((k) => {
+        const [, a, b] = sites[k]
+        return `M${x * 10} ${y * 8}Q${(a + x) * 5 + 16} ${(b + y) * 4 + 20} ${a * 10} ${b * 8}`
+      }),
+  )
+  .join('')
+const survey = `<svg class="survey" viewBox="0 0 1000 800" preserveAspectRatio="none" fill="none" aria-hidden="true">
+<path stroke="#f6dfa2" opacity=".45" d="${contours()}"/>
+<path stroke="#132636" stroke-width="6" d="${roads}"/>
+<path stroke="#f9de96" stroke-width="2.5" stroke-dasharray="7 6" d="${roads}"/></svg>`
+const glints = Array.from({ length: 34 }, (_, i) => {
+  const [x, y] = [
+    [54, 23],
+    [50, 38],
+    [56, 60],
+    [52, 73],
+    [57, 87],
+    [60, 96],
+  ][i % 6]
+  return `<i style="left:${x + (((i * 7) % 11) - 5) * 0.51}%;top:${y + (((i * 13) % 9) - 4)}%;animation-delay:-${i * 0.37}s"></i>`
+}).join('')
+const lanterns = [
+  [16, 44],
+  [22, 44],
+  [84, 24],
+  [89, 24],
+  [14, 75],
+  [19, 74],
+  [78, 72],
+  [86, 69],
+  [46, 46],
+  [58, 46],
+]
+  .map(([x, y]) => `<b style="left:${x}%;top:${y}%"></b>`)
+  .join('')
+const weather = `<div class="air" aria-hidden="true">${glints}${lanterns}</div>`
 const $ = (q) => document.querySelector(q),
   root = $('#game'),
   modal = $('#sheet')
@@ -63,21 +126,28 @@ function header() {
 function board() {
   const pin = ([k, [name, x, y, g]]) => {
     const note = s.intel[k],
-      units = (note?.units || []).filter(
-        (a) => !Object.values(s.intel).some((r) => r.t > note.t && r.units.some((b) => b.id === a.id)),
-      )
-    return `<div class="pin ${['red', 'east', 'ford'].includes(k) ? 'red' : k === 'bridge' ? 'neutral' : ''}" style="--x:${x}%;--y:${y + (k === 'west' ? 4 : 6)}%">
-    <button class="place" data-act="site:${k}">${glyph(g)}${name}</button>
+      units = [
+        ...s.sightings.filter((a) => a.at === k),
+        ...(note?.units || [])
+          .filter((a) => !s.sightings.some((b) => b.id === a.id))
+          .filter(
+            (a) => !Object.values(s.intel).some((r) => r.t > note.t && r.units.some((b) => b.id === a.id)),
+          ),
+      ]
+    return `<div data-site="${k}" class="pin ${['red', 'east', 'ford'].includes(k) ? 'red' : k === 'bridge' ? 'neutral' : ''}" style="--x:${x}%;--y:${y + (k === 'west' ? 4 : 6)}%">
+    <button class="place" data-act="site:${k}">${glyph(g)}${name}${relief ? '<small>' + s.landscape[k].elevation + ' m</small>' : ''}</button>
+    ${relief ? '<span class="surveyNote">' + (s.landscape[k].visible ? 'In view' : 'Out of view') + '</span>' : ''}
     ${k === 'keep' ? '<span class="mark">YOU ARE HERE</span>' : ''}
     <button class="tokens" data-act="site:${k}" title="Last sighting" tabindex="-1">${units.slice(0, 4).map(medal).join('') + (units.length > 4 ? '<span class="medal">+' + (units.length - 4) + '</span>' : '')}</button></div>`
   }
   const side = (n, t) =>
     `<div class="${n ? 'enemy' : ''}">${t} · ${s.bells[n]}<div class="pips">${Array.from({ length: 6 }, (_, i) => '<em class="' + (s.bells[n] > i ? 'on' : '') + '"></em>').join('')}</div></div>`
   return `<section class="map"><div class="land ${s.time} ${zoom ? 'zoom' : ''}" style="--focus:${s.atlas[focus][1]}% ${s.atlas[focus][2]}%">
- <div class="wisp" style="top:8%;left:30%"></div><div class="wisp" style="bottom:2%;left:36%;animation-delay:-13s"></div>
+ ${relief ? survey : weather}<div class="wisp" style="top:8%;left:30%"></div><div class="wisp" style="bottom:2%;left:36%;animation-delay:-13s"></div>
  ${Object.entries(s.atlas).map(pin).join('')}</div>
  <button class="trophy" data-act="help"><div class="flex tag">${icon('flag')} Campaign objective</div><p>Ring the bridge bell six times</p></button>
  ${compass}
+ <button class="layers" aria-pressed="${relief}" data-act="relief">${icon('layers')}${relief ? 'Painting' : 'Relief'}</button>
  <div class="dock"><div class="tools">${btn('zoom', zoom ? 'zoom-out' : 'zoom-in', 'Zoom atlas')}${btn('guide', 'map', 'Roads & reports')}</div>
  <button class="score" data-act="help">${side(0, 'Greykeep')}${icon('bell')}${side(1, 'Redhaven')}</button>
  <div class="flex tempo">${s.end ? '' : btn('tick', 'step-forward', 'Advance one beat')}<button class="primary" data-act="${s.end ? 'end' : 'clock'}">${s.end ? 'Outcome' : playLabel()}</button></div></div></section>`
@@ -158,19 +228,52 @@ function show(title, html) {
   modal.showModal()
   modal.scrollTop = 0
 }
+function profile(x) {
+  const info = s.landscape[x]
+  const columns = Array.from({ length: 101 }, (_, i) => [i * 4, 68 - height(i, sites[x][2]) * 1.44])
+  const [cx, cy] = columns[sites[x][1]]
+  return `<div class="sectionView">
+ <div>${info.elevation} m · ${info.noise} dB ambient · ${info.visible ? 'In view from Greykeep' : 'Beyond sight'}</div>
+ <svg viewBox="0 0 400 72" aria-label="West to east elevation at ${sites[x][0]}">
+ <path fill="#527768" stroke="#e1c287" d="M0 74 L${columns.join(' ')} V74 Z"/>
+ <path stroke="#ffe0a2" stroke-dasharray="2 2" d="M${cx} 1V${cy}"/>
+ <circle cx="${cx}" cy="${cy}" r="4" fill="#ffdb83"/></svg>
+ <div>${info.objects.join('  ·  ')}</div></div>`
+}
+function soundscape() {
+  return (
+    '<h3>Within earshot</h3>' +
+    s.sounds.map((v) => tag(v.kind + ' · ' + v.db + ' dB · Watch ' + v.watch)).join('') +
+    (s.voices
+      .slice()
+      .reverse()
+      .map(
+        (v) =>
+          tag(v.volume + ' · ' + v.db + ' dB' + (v.overheard ? ' · overheard' : '')) +
+          p(v.speaker + ' · ' + (v.understood ? v.text : 'Words indistinct')),
+      )
+      .join('') || p('No voices in the last two watches.'))
+  )
+}
 function site(x) {
   const r = s.intel[x],
     local = x === 'keep'
   focus = x
   show(
     s.atlas[x][0],
-    p(
-      local
-        ? 'You and Mira are here.'
-        : r
-          ? 'Last report · Watch ' + r.t + '. The soldier may have moved.'
-          : 'No dispatch has arrived. Send someone to visit and return.',
-    ) +
+    profile(x) +
+      s.sightings
+        .filter((a) => a.at === x)
+        .map((a) => p('In sight · ' + a.name))
+        .join('') +
+      (local ? soundscape() : '') +
+      p(
+        local
+          ? 'You and Mira are here.'
+          : r
+            ? 'Last report · Watch ' + r.t + '. The soldier may have moved.'
+            : 'No dispatch has arrived. Send someone to visit and return.',
+      ) +
       (r?.stock !== undefined ? tag('Stores · ' + r.stock + ' food') : '') +
       (local
         ? s.local.map(soldier).join('')
@@ -450,6 +553,10 @@ function dispatch(action) {
   if (k === 'rate') play('rate', v)
   if (k === 'site') site(v)
   if (k === 'book') book(v)
+  if (k === 'relief') {
+    relief = !relief
+    render()
+  }
   if (k === 'zoom') {
     zoom = !zoom
     render()
@@ -475,7 +582,7 @@ function dispatch(action) {
     show(
       'Atlas & dispatches',
       p(
-        'Company badges outside Greykeep mark sightings, never live positions. Select a place to read the last dispatch and follow its roads.',
+        'Badges show people in sight and the last reports about everyone else. Relief shows the roads and heights. Open Greykeep to hear nearby voices.',
       ) +
         Object.entries(s.atlas)
           .map(([x, [name]]) =>
@@ -510,7 +617,7 @@ function dispatch(action) {
         ) +
         '<h3>Trust travels on foot</h3>' +
         p(
-          'Moving takes a full watch. Speech happens before departure. Only those present hear a leader’s command. A returning witness or a hand-carried letter brings news. An enemy can bluff. Send a rider back for fresh reports. Both keeps hear the bell.',
+          'Moving takes a full watch. Speech happens before departure. Shouts can carry across the valley. Only direct reports who understand an order adopt it. A returning witness or a hand-carried letter brings news. An enemy can bluff. Send a rider back for fresh reports. Both keeps hear the bell.',
         ) +
         '<h3>The contest</h3>' +
         p(

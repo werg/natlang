@@ -1,7 +1,7 @@
 ---
 description: Live command watch in the valley.
 args:
-  scene: string
+  scene: '{ id:string; at:string; name:string; side:string; rank:string; superior:string|null; here:string; home:string; objectiveSite:string; elevation:number; noise:number; objects:unknown[]; visible:unknown[]; sounds:{kind:string;db:number;watch:number}[]; voices:{watch:number; speaker:string; side:string; text:string; db:number; volume:string; understood:boolean; direct:boolean; overheard:boolean}[]; beat:number; watch:number; stock:number; food:number; fatigue:number; morale:number; foes:number; skill:number; people:number; training:boolean; memory:string; sealed:string; letters:unknown[]; roads:unknown; next:unknown; state:unknown; answer:unknown; bells:number[]; adviceNow:string; charterError?:string; steps:string[]; acts:string[]; receivers:string[]; receipts:unknown[]; syntax:string; device:string; advice:string; objective:string; rules:string; plans:unknown[] }'
 returns: '{ command: string; plan: number; step: string; act: "rest" | "claim" | "load" | "give" | "recruit" | "drill"; recipient: string; speech: string; memory: string; report: string; advice: string; device: string; lesson: string }'
 readout: json
 ---

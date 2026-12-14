@@ -1,3 +1,4 @@
+import { contract } from './charter.mjs'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -13,9 +14,10 @@ export const devices = ['tower', 'stag', 'moon', 'sun', 'pine', 'raven', 'star',
 export const syntax = `Each hook is ONE TypeScript expression returning a quoted string. Use literals, parentheses, comparisons (< <= > >= === !==), && || and ternaries. Only fields food, morale, people, fatigue, skill, watch, foes (numbers), here (location id string). Example advice: food < 3 ? "Seek bread" : "Trust the abbey". Example device: foes > 0 ? "moon" : "sun". Device must return one of ${devices.join(',')}. Return expressions as source strings, without declarations.`
 export const program = (a) => ({
   'question.nl': source('question.nl'),
-  'moves.ts': 'export function moves(ctx:any){\n' + a.tactics + '\n}',
-  [a.id === 'regent' ? 'watch.nl' : 'choose.nl']:
-    (a.id === 'regent' ? watch : source('choose.nl')) +
+  'turn.d.ts': contract,
+  'moves.ts': 'export async function moves(this:Actor,ctx:Turn){\n' + a.tactics + '\n}',
+  [a.rank === 'General' ? 'watch.nl' : 'choose.nl']:
+    (a.rank === 'General' ? watch : source('choose.nl')) +
     '\nPersonal oath:\n' +
     a.oath +
     '\nLessons:\n' +
@@ -150,6 +152,6 @@ export function brain(transport = astra) {
   const counsel = loadVirtualNatlang({ 'answer.nl': source('answer.nl') }, 'answer.nl')
   return (a, input) => {
     const fn = a ? loadVirtualNatlang({ 'watch.nl': program(a)['watch.nl'] }, 'watch.nl') : counsel
-    return runtime.run(() => fn(JSON.stringify(input)))
+    return runtime.run(() => fn(JSON.parse(JSON.stringify(input))))
   }
 }

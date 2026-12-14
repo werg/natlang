@@ -39,7 +39,7 @@ export async function ranks() {
           )
         : localSource(a, options)
     const fn = loadVirtualNatlang({ 'choose.nl': source }, 'choose.nl')
-    return runtime.run(() => fn(JSON.stringify(scene)))
+    return runtime.run(() => fn(JSON.parse(JSON.stringify(scene))))
   }
   return {
     label: profile,

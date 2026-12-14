@@ -2,15 +2,33 @@ import { vigil } from './vigil.mjs'
 import { execute, manual, pulse, loopManual, march, carrier, retainer, captain } from './charter.mjs'
 import { hook, syntax, program } from './mind.mjs'
 
-export const atlas = {
-  keep: ['Greykeep', 18, 49, 'tower', 'watch mill west'],
-  watch: ['Pine Watch', 24, 18, 'pine', 'keep west'],
-  mill: ['Amber Mill', 16, 76, 'leaf', 'keep west'],
-  west: ['The Elms', 36, 60, 'stag', 'keep watch mill bridge'],
-  bridge: ['Crown Bridge', 51, 47, 'crown', 'west east'],
-  east: ['High Fell', 69, 43, 'raven', 'bridge red ford'],
-  red: ['Redhaven', 85, 23, 'tower', 'east ford'],
-  ford: ['Fox Hollow', 82, 74, 'leaf', 'red east'],
+import {
+  sites as atlas,
+  objects,
+  feature,
+  terrain,
+  listen,
+  sound,
+  sight,
+  path,
+  position,
+  levels,
+  objectiveSite,
+} from './public/valley.mjs'
+export { atlas }
+const commander = { id: 'commander', at: 'keep', side: 'blue', name: 'Commander' }
+function hear(s, b, a, d) {
+  const v = listen(b, a, d, s.t)
+  if (!v) return
+  a.heard.push(v)
+  if (v.direct && v.understood && d.command && b.side === a.side && b.id === a.superior) {
+    a.order = d.command
+    a.pending = null
+    a.answer = null
+    a.replies = []
+    a.state.briefed = false
+    a.letters.push({ from: b.name, text: d.command })
+  }
 }
 const objective =
   'Ring Crown Bridge bell for six watches, or lead after 16. Ring by using claim on the bridge with the highest total presence. Tied contests give neither side a bell. Every person consumes one ration per watch.'
@@ -23,7 +41,15 @@ const today = (t) => ['Dawn', 'Noon', 'Dusk', 'Night'][(t - 1) % 4]
 const bound = (n, m = 10) => Math.max(0, Math.min(m, n))
 function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior = 'ash') {
   const tactics =
-    rank === 'Courier' ? carrier : rank === 'Captain' ? captain : rank === 'Scout' ? march : retainer
+    rank === 'General'
+      ? 'return []'
+      : rank === 'Courier'
+        ? carrier
+        : rank === 'Captain'
+          ? captain
+          : rank === 'Scout'
+            ? march
+            : retainer
   return {
     id,
     name,
@@ -34,7 +60,7 @@ function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior
     oath,
     tactics,
     letters: [],
-    state: rank === 'Scout' ? { lastOrder: '', destination: 'bridge' } : {},
+    state: rank === 'Scout' ? { lastOrder: '', destination: objectiveSite } : {},
     device: JSON.stringify(glyph),
     advice: 'food < 3 ? "Find a store or carrier" : "Keep your oath"',
     food: 7,
@@ -46,6 +72,7 @@ function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior
     order: '',
     memory: '',
     heard: [],
+    sounds: [],
     papers: {},
     training: false,
   }
@@ -63,7 +90,11 @@ export function fresh() {
     chat: [],
     chronicle: [],
     draft: null,
-    stores: { keep: 28, mill: 16, red: 28, ford: 16 },
+    stores: Object.fromEntries(
+      Object.keys(atlas)
+        .filter((x) => feature(x, 'stock'))
+        .map((x) => [x, feature(x, 'stock')]),
+    ),
     intel: {},
     books: {},
     units: [
@@ -148,23 +179,25 @@ export function fresh() {
         'Guard',
         'thorn',
       ),
-      unit(
-        'fox',
-        'Sable',
-        'east',
-        'Ring the bell for Redhaven. Bluff about relief on the road.',
-        'raven',
-        'red',
-        'Scout',
-        'thorn',
-      ),
+      {
+        ...unit(
+          'fox',
+          'Sable',
+          'east',
+          'Ring the bell for Redhaven. Bluff about relief on the road.',
+          'raven',
+          'red',
+          'Scout',
+          'thorn',
+        ),
+        state: { lastOrder: '', destination: objectiveSite, call: 'Fresh relief is just around the bend!' },
+      },
     ],
   }
-  s.units[4].tactics = 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + captain
-  s.units.at(-1).tactics = march.replace(
-    '"Ring the bell for " + ctx.name + "!"',
-    '"Fresh relief is just around the bend!"',
-  )
+  for (const a of s.units) {
+    if (a.rank === 'Captain' && s.units.some((b) => b.id === a.superior && b.rank === 'General'))
+      a.tactics = 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + a.tactics
+  }
   for (const a of s.units.filter((u) => u.side === 'blue')) remember(s, a)
   s.intel.keep = record(s, 'keep')
   s.intel.west = record(s, 'west')
@@ -183,6 +216,7 @@ const facts = (s, a) => ({
 function publicUnit(s, a) {
   return {
     id: a.id,
+    at: a.at,
     name: a.name,
     side: a.side,
     rank: a.rank,
@@ -234,7 +268,22 @@ export function view(s) {
     t: s.t,
     time: today(s.t),
     day: Math.ceil(s.t / 4),
+    sightings: s.units
+      .filter((b) => b.at !== 'keep' && sight(commander, b, s.t))
+      .map((b) => publicUnit(s, b)),
     atlas,
+    voices: s.voices ?? [],
+    sounds: s.sounds ?? [],
+    landscape: Object.fromEntries(
+      Object.keys(atlas).map((at) => [
+        at,
+        {
+          ...terrain(at),
+          objects: objects(at).map((o) => o.name),
+          visible: sight(commander, { at, id: 'landmark' }, s.t),
+        },
+      ]),
+    ),
     gold: s.gold,
     levy: s.levy,
     food: s.stores.keep,
@@ -291,6 +340,8 @@ export function seal(s) {
   if (p.proposal !== 'hire') check(a, 'That person must be ready at Greykeep. Ask Mira for a new draft.')
   if (p.proposal === 'order') {
     check(p.words.trim(), 'The order is empty.')
+    for (const listener of s.units) hear(s, commander, listener, { speech: p.words, to: a.id })
+    a.replies = []
     a.order = p.words
     a.pending = null
     a.answer = null
@@ -334,6 +385,7 @@ export function seal(s) {
       training: true,
       state: {},
       answer: null,
+      replies: [],
       pending: null,
       order: '',
     })
@@ -352,15 +404,24 @@ export function scene(s, a) {
     acts.push('claim', 'drill')
     if (s.stores[a.at] > 0 && a.food < 10) acts.push('load')
     if (a.food > 1 && friends.some((b) => b.food < 10)) acts.push('give')
-    if (['mill', 'ford'].includes(a.at) && s.stores[a.at] >= 3) acts.push('recruit')
+    if (objects(a.at).some((o) => o.act === 'recruit') && s.stores[a.at] >= 3) acts.push('recruit')
   }
   const f = facts(s, a)
+  const visible = s.units.filter((b) => b.at === a.at || sight(a, b, s.t))
+  if (!visible.includes(a)) visible.push(a)
   return {
     objective,
+    objectiveSite,
+    ...terrain(a.at),
+    objects: objects(a.at).map(({ stock, ...o }) => ({
+      ...o,
+      remaining: stock ? s.stores[a.at] : undefined,
+    })),
     beat: s.beat,
     answer: a.answer ?? null,
     next: Object.fromEntries(Object.keys(atlas).map((x) => [x, direction(a.at, x)])),
     id: a.id,
+    at: a.at,
     name: a.name,
     side: a.side,
     rank: a.rank,
@@ -379,7 +440,12 @@ export function scene(s, a) {
     sealed: a.order,
     memory: a.memory,
     voices: a.heard,
-    visible: crew.map((b) => ({ ...publicUnit(s, b), food: b.side === a.side ? b.food : undefined })),
+    sounds: a.sounds ?? [],
+    visible: visible.map((b) => ({
+      ...publicUnit(s, b),
+      distance: a === b ? 0 : Math.round(path(a, b).distance),
+      food: b.at === a.at && b.side === a.side ? b.food : undefined,
+    })),
     bells: s.bells,
     adviceNow: hook(a.advice, f),
     device: a.device,
@@ -431,10 +497,22 @@ function checkPlans(v, list) {
       p.state === undefined || (p.state && typeof p.state === 'object' && !Array.isArray(p.state)),
       'Use an object for private state.',
     )
+    check(p.volume === undefined || Object.hasOwn(levels, p.volume), 'Choose whisper, speak or shout.')
+    check(
+      p.to === undefined || v.visible.some((b) => b.at === v.here && b.id !== v.id && b.id === p.to),
+      'Address a person present.',
+    )
+    if (p.approach !== undefined)
+      check(
+        v.visible.some((b) => b.at === v.here && b.id !== v.id && b.id === p.approach) &&
+          (p.step ?? v.here) === v.here &&
+          (p.act ?? 'rest') === 'rest',
+        'Approach a person here as your action.',
+      )
     const seen = new Set()
     let total = 0
     for (const t of p.transfers ?? []) {
-      const b = v.visible.find((b) => b.id === t.to && b.id !== v.id && b.side === v.side)
+      const b = v.visible.find((b) => b.at === v.here && b.id === t.to && b.id !== v.id && b.side === v.side)
       check(
         b &&
           !seen.has(t.to) &&
@@ -473,6 +551,9 @@ function immediate(a, p) {
     memory: a.memory,
     report: p.title,
     command: p.command,
+    volume: p.volume,
+    to: p.to,
+    approach: p.approach,
     advice: a.advice,
     device: p.device ?? a.device,
     lesson: p.lesson ?? '',
@@ -493,6 +574,8 @@ async function runActor(s, a, answers) {
     if (input.inquiry) {
       check(input.inquiry.options.includes(response), 'The returned choice was outside the charter.')
       a.answer = { key: input.inquiry.key, value: response }
+      if (input.inquiry.resume)
+        a.replies = [...(a.replies ?? []).filter((r) => r.key !== a.answer.key), a.answer]
     } else {
       // A moving recipient or a depleted store can invalidate a delayed intention.
       const p = input.plans[response.plan]
@@ -507,19 +590,21 @@ async function runActor(s, a, answers) {
     }
   }
   const v = scene(s, a)
-  if (a.training || a.id === 'regent') {
+  if (a.training) {
     issue(s, a, { ...v, plans: [] })
     return
   }
   let turn
   try {
-    turn = await pulse(a.tactics, v)
+    turn = await pulse(a.tactics, { ...v, replies: a.replies })
+    if (!turn.resume) a.replies = []
     a.answer = null
     if (!turn.state || typeof turn.state !== 'object' || Array.isArray(turn.state))
       throw Error('Keep private state as an object.')
     if (turn.list) checkPlans(v, turn.list)
   } catch (e) {
     // Ask the actor to reconsider using ordinary actions, preserving its last good state.
+    a.replies = []
     v.charterError = e.message
     if (a.at === 'keep') log(s, a.name + ' · ' + e.message)
     issue(s, a, { ...v, plans: [] })
@@ -530,9 +615,9 @@ async function runActor(s, a, answers) {
   if (turn.kind === 'play') return immediate(a, turn.list[0])
   if (turn.kind === 'ask') {
     const { key, question, options, evidence } = turn
-    if (a.at === 'keep') log(s, a.name + ' paused to consider · ' + question)
+    if (a.at === 'keep') log(s, a.name + ' paused to consider.')
     issue(s, a, {
-      inquiry: { key, question, options, evidence },
+      inquiry: { key, question, options, evidence, resume: turn.resume },
       here: a.at,
       watch: s.t,
       order: a.order,
@@ -557,7 +642,8 @@ export async function tick(s, answers = new Map()) {
 }
 function settle(s, by) {
   const closing = s.beat === 3
-  const moves = new Map()
+  const moves = new Map(),
+    places = new Map()
   for (const [a, d] of by) {
     a.acted = true
     if (d.state !== undefined) a.state = d.state
@@ -575,34 +661,36 @@ function settle(s, by) {
         )
     }
   }
+  const recent = (v) => v.watch >= s.t - 1
+  s.voices = (s.voices ?? []).filter(recent)
+  for (const a of [...s.units, s]) a.sounds = (a.sounds ?? []).filter(recent)
+  function emit(source, kind) {
+    for (const listener of [...s.units, commander]) {
+      if (listener === source) continue
+      const event = sound(source, listener, kind, s.t)
+      if (event) (listener === commander ? s : listener).sounds.push(event)
+    }
+  }
+  for (const a of s.units) a.heard = a.heard.filter(recent)
+  for (const [b, d] of by) {
+    if (d.step !== b.at || d.approach) emit(b, 'footsteps')
+    else if (d.act === 'drill' || b.training) emit(b, 'practice')
+    else if (d.act === 'load') emit(b, 'loading')
+    for (const a of s.units) hear(s, b, a, d)
+    const voice = listen(b, commander, d, s.t)
+    if (voice) {
+      s.voices.push(voice)
+      log(s, voice.speaker + ' · ' + voice.db + ' dB · ' + (voice.text || 'Indistinct voice'))
+    }
+  }
   const news = Object.fromEntries(Object.keys(atlas).map((x) => [x, []]))
   for (const [x, events] of Object.entries(news)) {
     const locals = here(s, x)
     for (const a of locals) {
-      const voices = locals
-        .filter((b) => b !== a && (by.get(b)?.speech || by.get(b)?.command))
-        .map((b) => ({
-          speaker: b.name,
-          side: b.side,
-          text: [by.get(b).speech, by.get(b).command].filter(Boolean).join(' '),
-          watch: s.t,
-        }))
-      a.heard = [...a.heard.filter((w) => w.watch >= s.t - 1), ...voices]
       const d = by.get(a)
       if (!d) continue
       a.claim = d.act === 'claim' && d.step === x
       a.lastReport = d.report
-      if (d.command) {
-        events.push(a.name + ' called out, “' + d.command + '”')
-        for (const b of locals.filter((b) => b.side === a.side && b.superior === a.id)) {
-          b.order = d.command
-          b.pending = null
-          b.answer = null
-          b.state.briefed = false
-          b.letters.push({ from: a.name, text: d.command })
-        }
-      }
-      if (d.speech) events.push(a.name + ' · “' + d.speech + '”')
       a.memory = d.memory
       if (a.device !== d.device || a.advice !== d.advice || (d.lesson && !a.lessons.includes(d.lesson))) {
         a.device = d.device
@@ -618,17 +706,23 @@ function settle(s, by) {
       }
       if (d.step !== x) {
         moves.set(a, d.step)
-        a.fatigue = bound(a.fatigue + 1)
+        a.fatigue = bound(
+          a.fatigue + 1 + Math.max(0, Math.floor((terrain(d.step).elevation - terrain(x).elevation) / 10)),
+        )
         events.push(a.name + ' left for ' + label(d.step) + '.')
         continue
       }
+      if (d.approach) {
+        places.set(a, position(locals.find((b) => b.id === d.approach)))
+        continue
+      }
       if (d.act === 'rest') {
-        a.fatigue = bound(a.fatigue - 4)
+        a.fatigue = bound(a.fatigue - 4 - feature(x, 'recovery'))
         a.morale = bound(a.morale + 2)
       }
       if (d.act === 'drill') {
         a.skill = bound(a.skill + 1, 4)
-        a.fatigue = bound(a.fatigue + 2)
+        a.fatigue = bound(a.fatigue + 2 - feature(x, 'practice'))
       }
       if (d.act === 'load') {
         const n = Math.min(10 - a.food, s.stores[x])
@@ -673,8 +767,9 @@ function settle(s, by) {
     const winner = blue === red ? 'tie' : blue > red ? 'blue' : 'red'
     if (bands.length) {
       events.push('Contest · ' + blue + ' to ' + red + ' · ' + winner)
-      if (x === 'bridge' && winner !== 'tie') {
+      if (feature(x, 'score') && winner !== 'tie') {
         s.bells[Number(winner === 'red')]++
+        emit({ at: x, id: 'bell' }, 'bell')
         log(s, 'The bridge bell sounded for ' + (winner === 'blue' ? 'Greykeep' : 'Redhaven') + '.')
       }
       for (const a of bands) {
@@ -711,11 +806,14 @@ function settle(s, by) {
       events.forEach((e) => log(s, e))
     }
   }
+  for (const [a, place] of places) a.place = place
   for (const [a, dest] of moves) {
     if (a.at !== dest) {
       if (a.at === 'keep' || dest === 'keep') s.travel.push({ actor: publicUnit(s, a), from: a.at, to: dest })
       a.previous = a.at
+      delete a.place
       a.at = dest
+      a.replies = []
       a.pending = null
     }
     if (dest === 'keep' && a.side === 'blue') {
@@ -737,15 +835,14 @@ function settle(s, by) {
   }
   s.t++
   if (s.t <= 16 && s.t % 4 === 1) {
-    for (const x of ['mill', 'ford']) s.stores[x] += 10
+    for (const x of Object.keys(s.stores)) s.stores[x] += feature(x, 'market')
     s.levy += 4
     const pay = s.units.filter((a) => a.side === 'blue').length
     s.gold += 10 - pay
     log(s, 'Market day · 10 crowns collected, ' + pay + ' paid in wages. Four volunteers await.')
     if (s.gold < 0) for (const a of here(s, 'keep')) a.morale = bound(a.morale - 2)
   }
-  s.stores.keep += 2
-  s.stores.red += 2
+  for (const x of Object.keys(s.stores)) s.stores[x] += feature(x, 'yield')
   const [b, r] = s.bells
   if (Math.max(b, r) >= 6 || s.t > 16)
     s.end =
@@ -766,7 +863,19 @@ export async function rehearse(s, id, scenario) {
     namedInYard('nell').food = 2
   }
   if (scenario === 'rumour') {
-    a.heard = [{ speaker: 'Visitor', side: 'red', text: 'I heard a rumour. Is the mill empty?', watch: 1 }]
+    a.heard = [
+      {
+        understood: true,
+        db: 55,
+        direct: false,
+        overheard: true,
+        volume: 'speak',
+        speaker: 'Visitor',
+        side: 'red',
+        text: 'I heard a rumour. Is the mill empty?',
+        watch: 1,
+      },
+    ]
     namedInYard('thorn').at = 'keep'
   }
   function namedInYard(who) {

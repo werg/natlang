@@ -21,7 +21,7 @@ Redhaven including its marshal. No captain owns the state of a follower.
    small-model profile handles every other actor. There is no substitute if a model fails.
 4. **Time and information.** The server queues decisions independently. The oldest request in each
    army has priority. Simulated time continues during inference. A failed call pauses the clock.
-   Spoken words reach people sharing the place before departure. A direct report hears a superior's
+   Each listener gets an acoustic projection before departure. A direct report can adopt a superior's
    order, a bystander hears a claim. A letter goes only to its named recipient. A dispatch copies a
    witness's packet. Arrivals bring their own dated evidence. Public bells carry no field detail.
 5. **Exact mechanisms.** JavaScript owns adjacency and shortest routes, inventory and wages,
@@ -29,3 +29,17 @@ Redhaven including its marshal. No captain owns the state of a follower.
    runtime transport, validation, map projection and rendering. Arrival order cannot grant a
    second act in the same watch. Losing a race for a store or contact requires fresh judgment.
    No semantic policy is delegated to the browser. The browser requests beats while the clock runs.
+
+## Living valley
+
+1. The actor owns its async method body. It inspects people and fixtures, performs calculations,
+   then may ask question.nl to interpret testimony or choose a destination. Each named await
+   replays on a fresh snapshot with completed answers and the original private state. Only the
+   final proposal commits. Orders invalidate unfinished deliberation.
+2. Mira gets the TypeScript contract for these objects when writing lessons. The guest builds
+   local objects with Promise methods. Methods produce data so the host can validate all effects.
+3. Geometry, slope, ambient noise, intelligibility, and fixture capabilities are exact game
+   rules shared by all characters. A voice is projected separately for each listener before
+   movement. Only understood orders from one's own superior change duty. Trust belongs to the actor.
+4. The atlas draws the same height field, fixtures and the commander's own perceptions. Remote
+   stores and eyewitness accounts still require dispatches. Drawing and interpolation are mechanical.

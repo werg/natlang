@@ -997,3 +997,138 @@ dialog {
 .medal {
   font: 12px Inter;
 }
+
+.air,
+.survey {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.air {
+  background: linear-gradient(
+    116deg,
+    transparent 12%,
+    #fff5b124 19%,
+    transparent 24%,
+    #fff8df13 30%,
+    transparent 37%
+  );
+  mix-blend-mode: screen;
+}
+.air i,
+.air b {
+  position: absolute;
+  background: #fffbd5;
+  width: 7px;
+  height: 2px;
+  border-radius: 100%;
+  box-shadow: 0 0 6px white;
+  animation: ripple 3.8s infinite ease-in-out;
+}
+.air b {
+  width: 4px;
+  height: 4px;
+  box-shadow:
+    0 0 6px 3px #ffd676,
+    0 0 20px 10px #ff8e27;
+  opacity: 0;
+  animation: none;
+  transition: opacity 1s;
+}
+.Night .air b,
+.Dusk .air b {
+  opacity: 1;
+}
+.Night {
+  --light: #536394;
+}
+@keyframes ripple {
+  0%,
+  52%,
+  100% {
+    opacity: 0;
+    transform: scaleX(0.4);
+  }
+  76% {
+    opacity: 0.95;
+    transform: scaleX(1.4) translateY(3px);
+  }
+}
+.survey {
+  background: #102e36ad;
+}
+.surveyNote {
+  font: 11px var(--sans, sans-serif);
+  color: #fff3d4;
+  background: #102633e8;
+  padding: 4px 8px;
+  border-radius: 0 0 5px 5px;
+}
+.place small {
+  color: #ffdc8d;
+}
+.layers {
+  position: absolute;
+  right: 24px;
+  top: 130px;
+  z-index: 2;
+  color: #fff4d6;
+  background: #102633ea;
+  border: 1px solid #d6b678;
+  padding: 7px 10px;
+  gap: 6px;
+  border-radius: 4px;
+  font: 13px var(--serif);
+}
+.layers[aria-pressed='true'] {
+  color: #102633;
+  background: #ffe4ae;
+}
+.sectionView {
+  background: linear-gradient(#142b37, #2a4d54);
+  color: #ffe5af;
+  border-radius: 5px;
+  text-align: center;
+  padding: 12px 0;
+  font: 14px var(--serif);
+}
+.sectionView svg {
+  width: 100%;
+  display: block;
+  margin: 4px 0 10px;
+}
+@media (max-width: 850px) {
+  .layers {
+    right: 10px;
+    top: 10px;
+    font-size: 11px;
+  }
+  .place small {
+    font-size: 9px;
+  }
+  .surveyNote {
+    font-size: 9px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .air i,
+  .wisp {
+    animation: none;
+    opacity: 0;
+  }
+}
+@media (max-width: 540px) {
+  .pin[data-site='west'] {
+    top: 71%;
+    left: 39%;
+  }
+  .pin[data-site='east'] {
+    top: 44%;
+    left: 79%;
+  }
+  .pin[data-site='keep'] {
+    left: 16%;
+  }
+}

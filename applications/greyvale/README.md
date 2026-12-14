@@ -71,3 +71,37 @@ The browser receives your commander's projection.
 See [the program design](DECOMPOSITION.md) and [the actor interface](charter.mjs).
 The painted map and portrait are generated for Greyvale. Fonts and icons are served locally from
 the locked Fontsource and Lucide packages.
+
+## The living atlas
+
+Switch to **Relief** to see roads, contours and which landmarks are visible from Greykeep.
+Select any place to see a west-to-east elevation profile and its fixtures. Greykeep also lists
+the voices you heard. The valley uses a fictional height field with sampled sight lines, a shorter
+view after dark, uphill fatigue and extra height at watch platforms. Positions within each site
+persist until someone approaches a neighbor or takes a road. Roads still take one action.
+
+Whisper, speak and shout use 34, 62 and 88 game dB at one metre. Distance and intervening
+terrain soften the sound. Mills and rapids raise the background. A voice at the background
+level is audible. Nine more dB makes words clear. The intended listener gets no special hearing.
+A named letter travels privately. A named conversation can be overheard.
+
+Open a person's charter to inspect [the TypeScript interfaces](turn.d.ts). Mira can teach a
+method like this in the yard. The example uses a real semantic choice only for a new message.
+
+```ts
+const friend = (await this.look()).find(p => p.at === ctx.here && p.id === "nell")
+if (!friend || friend.id === this.id) return ctx.wait()
+if (friend.distance > 1) return ctx.play(await friend.approach())
+const news = (await this.listen()).find(v => v.understood && v.overheard)
+if (!news || ctx.state.last === news.text) return ctx.wait()
+const reply = await this.decide("news", "How should I treat this report?",
+  ["Confirm it first", "Tell Mira"], news)
+ctx.state.last = news.text
+return ctx.play(await friend.tell(reply, "whisper"))
+```
+
+A semantic await stores its answer by key. Give separate questions separate keys. The server
+replays the method on a fresh observation, starting with the original private state. Inspect the
+scene again before acting. An order cancels unfinished work. Actions are proposals checked at
+commit. The guest has no direct access to other minds or to the host. The game uses structured
+observations for the text-only LFM3 profile. The contest resolves through presence and resolve.

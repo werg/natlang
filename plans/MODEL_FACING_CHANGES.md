@@ -3955,3 +3955,10 @@ Forensic audit of `grpo-v15/run1` showed three model-facing failure modes in the
 - `GUIDANCE_HEADER` (`ts-host/src/native/training-guidance.ts`, `rl/privileged_context.py`, `model/learned_operators.py`) previously read `'Guidance for this call (training only):'`, putting both `'guidance'` and `'training only'` directly into the consumer's system turn and priming the model to echo words rejected by `jolt.GUIDANCE_NAMES`. Changed to `'Approach for this call:'` across all three definitions.
 - `applications/guidance-writer/writeGuidance.nl` had no `budget: { maxTurns }` cap and received `eval`/`read_code`/`read_page`/`compact_history` tools, causing the 1.7B writer to try executing consumer task functions (`inspect_hop_1`, `inspect_doc`) for 26–40 turns and exhaust the consumer's call budget. `writeGuidance.nl` now declares `budget: { maxTurns: 3 }`, `NativeToolAgent` enforces `session.lam.budget` even on shared collector agents, offers only `return_result` to `writeGuidance` calls (withholding `eval`/`read_code`/`read_page`/`compact_history` with one-sentence teaching errors), and tags + exempts all guidance-policy turns (including `view` operator turns and `writeNeuraleseText` materializations) from `task.modelBudget` and the collector's `maxModelRequests`.
 - Does not change unguided student prompts or held evaluation series. Covered by `ts-host/test/training-guidance.test.mjs`, `tests/neuralese/test_grpo_jolt.py`, `tests/neuralese/test_jolt_guidance_answers.py`, `tests/neuralese/test_rl_jolt.py`, and `tests/neuralese/test_guidance_operator.py`.
+
+### Greyvale · 2026-12-14
+
+The four game calls now take typed records. Stringifying entire scenes previously hid the shape
+of arguments. Mira receives the guest's async TypeScript declarations. People see only their own
+perceptions, including voice clarity and addressee status. Unintelligible speech has empty text.
+Named decisions replay with fresh observations. The change is local to Greyvale.

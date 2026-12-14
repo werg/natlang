@@ -26,7 +26,7 @@ export function admit(s, started, now = Date.now()) {
     const queue = s.units.filter((a) => a.side === side && a.pending && !started.has(a.pending.key))
     queue.sort((a, b) => a.pending.since - b.pending.since)
     for (const a of queue) {
-      if (!spend(s.vigil[side], a.id === 'regent' ? 2 : 1, now)) break
+      if (!spend(s.vigil[side], a.rank === 'General' ? 2 : 1, now)) break
       accepted.push(a.id)
     }
   }

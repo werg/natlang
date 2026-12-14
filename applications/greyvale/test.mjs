@@ -207,3 +207,109 @@ test('a courier can ask about rumor without spending inference on a clear road',
   assert.equal(a.lastReport, 'verify')
   assert.equal(a.device, '"star"')
 })
+
+import { listen, sight, terrain } from './public/valley.mjs'
+test('a voice can carry without words, and a quiet conversation can be overheard', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    n = named(s, 'nell'),
+    p = named(s, 'pip')
+  a.place = n.place = { x: 18, y: 49 }
+  p.place = { x: 18.6, y: 49 }
+  a.tactics = `const friend=(await ctx.self.look()).find(b=>b.id==='nell')
+ return ctx.play({...await friend.tell("Pear cider","whisper"),command:"Stay"})`
+  await tick(s)
+  assert.equal(n.order, 'Stay')
+  assert.equal(n.heard[0].direct, true)
+  assert.equal(p.order, '')
+  assert.equal(p.heard[0].understood, false)
+  assert.equal(p.heard[0].text, '')
+  assert(!JSON.stringify(p.papers).includes('Pear cider'))
+  const other = listen(a, { ...p, place: a.place }, { to: n.id, volume: 'whisper', speech: 'hello' }, 1)
+  assert.equal(other.overheard, true)
+  assert.equal(other.text, 'hello')
+  assert.equal(
+    listen({ ...a, at: 'mill' }, { ...n, at: 'mill' }, { volume: 'whisper', speech: 'hello' }, 1),
+    undefined,
+  )
+})
+test('standing together, using fixtures and moving away', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    b = named(s, 'lark')
+  a.tactics = 'return ctx.play(await ctx.visible.find(b=>b.id==="lark").approach())'
+  await watch(s)
+  assert.equal(scene(s, a).visible.find((p) => p.id === b.id).distance, 1)
+  a.tactics =
+    'const o=ctx.objects.find(o=>o.kind==="granary");ctx.state.stock=(await o.inspect()).remaining;return ctx.play(await o.use())'
+  await watch(s)
+  assert.equal(a.food, 9)
+  assert.equal(a.state.stock, 30)
+  a.tactics = 'return ctx.play(await ctx.self.travelTo("mill"))'
+  await tick(s)
+  assert(!a.place)
+  assert.equal(a.at, 'mill')
+})
+test('a persistent scene replays two semantic awaits once each and commits one delivery', async () => {
+  let s = yard(),
+    a = named(s, 'ash')
+  a.tactics = `ctx.state.count=(ctx.state.count??0)+1
+ const first=await ctx.self.decide("a","What?",["bread","apple"],ctx.stock)
+ const second=await ctx.self.decide("b","Which?",["lark","pip"],first)
+ return ctx.play({title:first,transfers:[{to:second,food:1,text:first}]})`
+  await tick(s)
+  assert.equal(a.state.count, undefined)
+  await tick(s, new Map([[a.pending.key, 'bread']]))
+  assert.equal(a.pending.input.inquiry.key, 'b')
+  s = JSON.parse(JSON.stringify(s))
+  a = named(s, 'ash')
+  await tick(s, new Map([[a.pending.key, 'lark']]))
+  assert.equal(a.state.count, 1)
+  assert.equal(named(s, 'lark').food, 8)
+  assert.equal(a.food, 6)
+  assert.equal(a.pending, null)
+})
+test('daylight observations never grant remote handoffs or inventory', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    b = named(s, 'lark')
+  b.at = 'watch'
+  assert(terrain('watch').elevation > terrain('keep').elevation)
+  assert(sight(a, b, 2))
+  assert(!sight(a, b, 4))
+  s.t = 2
+  const v = scene(s, a)
+  assert.equal(v.visible.find((p) => p.id === b.id).food, undefined)
+  await assert.rejects(
+    plans(v, 'return [{title:"Pass",transfers:[{to:"lark",food:1,text:""}]}]'),
+    /present ally/,
+  )
+  await assert.rejects(plans(v, 'return [{title:"Say",to:"lark",speech:"hi"}]'), /person present/)
+})
+test('a new order supersedes an unfinished method and old answers cannot commit', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.tactics = `if(ctx.sealed)return ctx.play(await this.say(ctx.sealed))
+ const choice=await this.decide("a","Where?",["mill","west"],ctx.food)
+ return ctx.play(await this.travelTo(choice))`
+  await tick(s)
+  const key = a.pending.key
+  s.draft = { proposal: 'order', words: 'Stay', pupil: 'ash' }
+  seal(s)
+  await tick(s, new Map([[key, 'mill']]))
+  assert.equal(a.at, 'keep')
+  assert.equal(a.acted, true)
+  assert.equal(a.pending, null)
+  assert.equal(s.voices.at(-1).text, 'Stay')
+})
+test('nonverbal events have a local level without disclosing identities', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.tactics = 'return ctx.play(await this.travelTo("mill"))'
+  await tick(s)
+  const [sound] = view(s).sounds
+  assert.equal(sound.kind, 'footsteps')
+  assert(sound.db > terrain('keep').noise)
+  assert.deepEqual(Object.keys(sound).sort(), ['db', 'kind', 'watch'])
+  assert.equal(scene(s, named(s, 'fox')).sounds.length, 0)
+})

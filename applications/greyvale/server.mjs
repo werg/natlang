@@ -49,7 +49,7 @@ function schedule(accepted) {
     if (jobs.has(key) || !accepted.includes(a.id)) continue
     const job = {}
     jobs.set(key, job)
-    const run = a.id === 'regent' ? counsel : troops.think
+    const run = a.rank === 'General' ? counsel : troops.think
     run(a, input).then(
       (answer) => {
         job.answer = answer
@@ -75,6 +75,7 @@ function answers() {
 const assets = {
   '/': 'index.html',
   '/game.mjs': 'game.mjs',
+  '/valley.mjs': 'valley.mjs',
   '/style.css': 'style.css',
   '/vale.png': 'vale.png',
   '/mira.png': 'mira.png',
