@@ -6,12 +6,12 @@ import re
 import urllib.error
 import urllib.request
 
-API = "https://api.runpod.io/v2"
+API = "https://v2-rest.runpod.io/v2"
 REQUIRED = ("NATLANG_R2_ENDPOINT", "NATLANG_R2_BUCKET", "NATLANG_R2_STATE_PREFIX",
             "NATLANG_DEPLOY_MANIFEST_KEY", "NATLANG_DEPLOY_MANIFEST_SHA256",
             "NATLANG_SERVICE_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
 OPTIONAL = ("AWS_SESSION_TOKEN", "NATLANG_CONTEXT", "NATLANG_KV_GB", "NATLANG_MAX_RUNNING",
-            "NATLANG_ADAPTER_SLOTS", "NATLANG_CACHE_DIR")
+            "NATLANG_ADAPTER_SLOTS", "NATLANG_CACHE_DIR", "NATLANG_HTTP_CONCURRENCY")
 
 def plan(args, env):
     if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", args.image):
@@ -21,12 +21,14 @@ def plan(args, env):
     if args.mode == "pod":
         body.update(cloud=args.cloud, gpu={"id": args.gpu, "count": 1, "minRamPerGpu": 32, "minCudaVersion": "13.0"})
     else:
-        if not 0 <= args.min_workers <= args.max_workers <= 2 or args.max_workers == 0:
-            raise ValueError("initial deployment allows one or two workers")
+        if not 0 <= args.min_workers <= args.max_workers or args.max_workers == 0:
+            raise ValueError("invalid worker bounds")
+        if args.requests_per_worker < 1:
+            raise ValueError("requests per worker must be positive")
         body.update(type="LOAD_BALANCER",
                     gpu={"pools": [args.pool], "count": 1, "minCudaVersion": "13.0"},
-                    workers={"min": args.min_workers, "max": args.max_workers, "idleTimeout": 60},
-                    scaling={"type": "REQUEST_COUNT", "requestCount": 1})
+                    workers={"min": args.min_workers, "max": args.max_workers, "idleTimeout": args.idle_timeout, "initTimeout": args.init_timeout},
+                    scaling={"type": "REQUEST_COUNT", "requestCount": args.requests_per_worker})
     return body
 
 def request(method, path, body=None):
@@ -53,7 +55,10 @@ def main():
     parser.add_argument("--gpu", default="NVIDIA L4")
     parser.add_argument("--pool", default="ADA_24")
     parser.add_argument("--min-workers", type=int, default=0)
-    parser.add_argument("--max-workers", type=int, default=1)
+    parser.add_argument("--max-workers", type=int, default=2)
+    parser.add_argument("--requests-per-worker", type=int, default=4)
+    parser.add_argument("--idle-timeout", type=int, default=60)
+    parser.add_argument("--init-timeout", type=int, default=600)
     parser.add_argument("--apply", action="store_true", help="explicitly authorize paid resource creation")
     args = parser.parse_args()
     env = {key: os.environ[key] for key in (*REQUIRED, *OPTIONAL) if os.environ.get(key)}
