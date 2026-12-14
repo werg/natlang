@@ -1,5 +1,6 @@
 """Create a coherent SQLite snapshot while an authoring database remains live."""
 import argparse
+from contextlib import closing
 import os
 import sqlite3
 import tempfile
@@ -15,8 +16,8 @@ def snapshot(source, destination):
     os.close(fd)
     try:
         # SQLite's backup API includes committed WAL data and all index tables.
-        with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as reader:
-            with sqlite3.connect(scratch) as writer:
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+            with closing(sqlite3.connect(scratch)) as writer:
                 reader.backup(writer, pages=4096, sleep=.05)
                 writer.execute("PRAGMA journal_mode=DELETE")
                 if writer.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
