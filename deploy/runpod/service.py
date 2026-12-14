@@ -1,0 +1,135 @@
+"""One authenticated streaming HTTP service for Pods and load-balanced Serverless."""
+import asyncio
+import contextlib
+import hmac
+import os
+import signal
+import sys
+import tempfile
+from pathlib import Path
+
+from aiohttp import ClientSession, ClientTimeout, web
+from artifacts import client, stage
+
+ROOT = Path(__file__).resolve().parents[2]
+UPSTREAM = "http://127.0.0.1:18097"
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "x-natlang-token"}
+
+def actor():
+    # The reference launcher remains responsible for model identity and engine attestation.
+    import serve_native_checkpoint
+    from r2_store import R2Store
+    serve_native_checkpoint.main(store_factory=R2Store)
+
+def prepare():
+    cache = Path(os.environ.get("NATLANG_CACHE_DIR", "/workspace/natlang-cache"))
+    root, manifest, sha = stage(client(), os.environ["NATLANG_R2_BUCKET"],
+                                os.environ["NATLANG_DEPLOY_MANIFEST_KEY"],
+                                os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"], cache)
+    # Never share the SQLite directory across replicas, including on network volumes.
+    local_store = tempfile.mkdtemp(prefix="natlang-state-")
+    return [sys.executable, __file__, "--actor", "--engine", "sglang",
+            "--checkpoint", str(root / manifest["checkpoint"]), "--checkpoint-sha256", sha,
+            "--base", str(root / manifest["base"]), "--host", "127.0.0.1", "--port", "18097",
+            "--sglang-python", sys.executable, "--store-dir", local_store,
+            "--hf-export-dir", str(Path(local_store) / "hf-export"),
+            "--sglang-context", os.environ.get("NATLANG_CONTEXT", "8192"),
+            "--sglang-max-running", os.environ.get("NATLANG_MAX_RUNNING", "4"),
+            "--sglang-kv-gb", os.environ.get("NATLANG_KV_GB", "2"),
+            "--sglang-adapter-slots", os.environ.get("NATLANG_ADAPTER_SLOTS", "0")]
+
+async def supervise(app):
+    try:
+        command = await asyncio.to_thread(prepare)
+        app["child"] = await asyncio.create_subprocess_exec(*command, start_new_session=True)
+        code = await app["child"].wait()
+        app["failed"] = True
+        print(f"native actor exited: {code}", flush=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        app["failed"] = True
+        print(f"native actor startup failed: {type(error).__name__}", flush=True)
+
+async def lifecycle(app):
+    app["http"] = ClientSession(timeout=ClientTimeout(total=None, connect=5), auto_decompress=False)
+    app["child"] = None
+    app["failed"] = False
+    task = asyncio.create_task(supervise(app))
+    yield
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    child = app["child"]
+    if child is not None and child.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(child.wait(), 20)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            await child.wait()
+    await app["http"].close()
+
+async def ping(request):
+    if request.app["failed"]:
+        return web.Response(status=503)
+    try:
+        async with request.app["http"].get(UPSTREAM + "/v1/neuralese/info", timeout=ClientTimeout(total=3)) as res:
+            info = await res.json()
+            if res.status == 200 and info.get("native_state", {}).get("enabled"):
+                return web.Response(status=200, text="ready")
+    except (OSError, ValueError, asyncio.TimeoutError):
+        pass
+    return web.Response(status=204)
+
+def authorized(request):
+    supplied = request.headers.get("X-Natlang-Token", "")
+    if not supplied:
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
+    return hmac.compare_digest(supplied.encode(), request.app["token"].encode())
+
+async def proxy(request):
+    if not authorized(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if request.method not in ("GET", "POST", "PUT") or not request.path.startswith("/v1/"):
+        return web.Response(status=404)
+    # No generic management/weight-update endpoint is exposed; /v1 is the existing native protocol.
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() != "content-length"}
+    # The native HTTP server expects a known Content-Length. Bound buffering at the gateway.
+    body = await request.read() if request.can_read_body else None
+    try:
+        async with request.app["http"].request(request.method, UPSTREAM + request.raw_path,
+                                               data=body, headers=headers, allow_redirects=False) as upstream:
+            response = web.StreamResponse(status=upstream.status,
+                headers={k: v for k, v in upstream.headers.items() if k.lower() not in HOP})
+            await response.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await response.write(chunk)
+            await response.write_eof()
+            return response
+    except (OSError, asyncio.TimeoutError):
+        return web.json_response({"error": "native actor unavailable"}, status=503)
+
+def main():
+    token = os.environ.get("NATLANG_SERVICE_TOKEN", "")
+    if len(token) < 32:
+        raise SystemExit("NATLANG_SERVICE_TOKEN must be a high-entropy secret of at least 32 characters")
+    port = int(os.environ.get("PORT", "8000"))
+    if int(os.environ.get("PORT_HEALTH", str(port))) != port:
+        raise SystemExit("PORT and PORT_HEALTH must match")
+    app = web.Application(client_max_size=30 * 1024 * 1024)
+    app["token"] = token
+    app.cleanup_ctx.append(lifecycle)
+    app.router.add_get("/ping", ping)
+    app.router.add_route("*", "/{path:.*}", proxy)
+    web.run_app(app, host="0.0.0.0", port=port, handler_cancellation=True, access_log=None)
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--actor":
+        del sys.argv[1]
+        sys.path.insert(0, str(ROOT / "scripts/neuralese_data"))
+        actor()
+    else:
+        main()
