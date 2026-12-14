@@ -1,56 +1,58 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Republic of Tiny Machines</title>
-<link rel="stylesheet" href="style.css">
-<script type="module" src="app.js"></script>
-</head>
-<body>
-<main id="stage">
-  <canvas id="table" aria-label="The garden table, seen from above"></canvas>
-  <div id="bubbles" aria-hidden="true"></div>
-
-  <header id="top">
-    <div class="brand">Republic of Tiny Machines</div>
-    <div class="purse" title="Flowers give seeds. A pot costs one seed, a well two.">
-      <span class="seed-icon" aria-hidden="true"></span><b id="seeds">0</b> seeds
-      <span class="sep">·</span>
-      <span id="flowers">0</span> flowers
-      <span class="sep">·</span>
-      <span id="machines">0</span> machines
-    </div>
-    <div class="time" role="group" aria-label="Time">
-      <button id="pause" title="Pause (Space)" aria-label="Pause"></button>
-      <button data-speed="1">1×</button><button data-speed="2">2×</button><button data-speed="4">4×</button>
-    </div>
-  </header>
-
-  <div id="notices" aria-live="polite"></div>
-
-  <nav id="tools" aria-label="Build">
-    <button data-tool="look" class="on" title="Look (1): click a machine to see its mind"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M15.5 15.5 20 20"/></svg><span>Look</span></button>
-    <button data-tool="track" title="Track (2): drag across squares; over a crack it is a one-lane bridge"><svg viewBox="0 0 24 24"><path d="M4 9h16M4 15h16M7 6v12M12 6v12M17 6v12"/></svg><span>Track</span></button>
-    <button data-tool="pot" title="Pot (3): one seed"><svg viewBox="0 0 24 24"><path d="M6 10h12l-1.6 9H7.6z"/><path d="M12 10V6M12 7c-2-2-4-1.5-4-1.5S9.5 8 12 7zm0 0c2-2 4-1.5 4-1.5S14.5 8 12 7z"/></svg><span>Pot</span></button>
-    <button data-tool="well" title="Well (4): two seeds"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="7" ry="7"/><path d="M8 13c1.3-1 2.7-1 4 0s2.7 1 4 0"/></svg><span>Well</span></button>
-    <button data-tool="remove" title="Remove (5): click a piece of track, a pot or a well"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg><span>Remove</span></button>
-  </nav>
-
-  <form id="say" autocomplete="off">
-    <span id="say-to">To everyone</span>
-    <input id="words" maxlength="400" placeholder="Say something. The machines can hear you.">
-  </form>
-
-  <aside id="panel" hidden aria-label="A machine"></aside>
-
-  <section id="welcome" class="card">
-    <h1>A terrarium of tiny machines</h1>
-    <p>Little machines live on this table. They carry water from wells to seedling pots, and each lives by a small program it can rewrite for itself.</p>
-    <p>You are the Gardener. Lay track, bridge the cracks, plant pots and dig wells. Flowers give you seeds. Say things if you like. The machines hear you and make of it what they will.</p>
-    <p class="small">Click a machine to look into its mind: what it remembers, what it is thinking, and every version of its program.</p>
-    <button id="begin">Watch them</button>
-  </section>
-</main>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cloudlift · Tiny Machines</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>
+        <svg viewBox="0 0 74 50" aria-hidden="true">
+          <path
+            d="M4 13h63L45 42H30L26 35h15l4-5H22l-5-6h23l4-5H10Z"
+            fill="#ffb835"
+            stroke="#17385a"
+            stroke-width="4"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M39 32a9 9 0 0 1 4-17 13 13 0 0 1 25 3 8 8 0 0 1-3 15Z"
+            fill="white"
+            stroke="#17385a"
+            stroke-width="4"
+          /></svg
+        >Cloudlift
+      </h1>
+      <div id="mission"></div>
+      <div class="buttons">
+        <button id="sound" aria-label="Sound" title="Sound" aria-pressed="false">♫</button
+        ><button id="restart" title="Restart mission" aria-label="Restart mission">↻</button
+        ><button id="help" aria-label="How to play">?</button>
+      </div>
+    </header>
+    <main>
+      <section id="map" aria-label="Rescue map">
+        <canvas></canvas>
+        <div id="markers"></div>
+      </section>
+      <aside>
+        <div id="progress"></div>
+        <div id="radio">
+          <h2><span class="live"></span>Crew radio <small id="round"></small></h2>
+          <div id="crew" aria-live="polite"></div>
+          <p id="tip"></p>
+          <button id="shield"></button>
+          <button id="launch"></button>
+        </div>
+      </aside>
+    </main>
+    <dialog>
+      <h2></h2>
+      <p></p>
+      <div></div>
+    </dialog>
+    <script type="module" src="/app.js"></script>
+  </body>
 </html>

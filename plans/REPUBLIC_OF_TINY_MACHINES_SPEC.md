@@ -1,5 +1,7 @@
 # Republic of Tiny Machines
 
+**Historical design.** Cloudlift supersedes this game. See the [current design](../applications/tiny-machines/DECOMPOSITION.md).
+
 **Proposed game and implementation specification · 14 December 2026**
 
 *Teach a machine to say “after you.” Come back and see what it built.*

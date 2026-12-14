@@ -1,8 +1,8 @@
 {
   "schema": "natlang.package/v2",
-  "name": "tiny-machines",
+  "name": "cloudlift",
   "version": "0.1.0",
-  "description": "Republic of Tiny Machines: a terrarium of little machines that live by programs they rewrite themselves.",
+  "description": "Cloudlift sky rescue.",
   "include": [
     "mind/*.nl",
     "mind/*.ts",
@@ -10,7 +10,7 @@
   ],
   "targets": {
     "main": {
-      "entry": "mind/choose.nl"
+      "entry": "mind/dispatch.nl"
     }
   }
 }

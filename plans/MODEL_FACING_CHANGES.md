@@ -4203,3 +4203,9 @@ before interpreting scores. Practice checks do not certify dialogue fidelity.
 The same Natlang consent judgment serves local and frontier residents. School practice presents
 the same imagined scene twice, with the new page visible only to the second reading. The choices
 affect personal state only after reach, time, edition and consent checks.
+
+### 2026-12-14 · Cloudlift replaces the Tiny Machines garden
+
+Each pilot chooses a pickup from a typed list of islands, with remaining passengers after the
+partner’s reservation, available seats after wind and launches before the storm. The radio renders
+that commitment directly. This replaces the garden’s open-ended conversation and program rewriting.

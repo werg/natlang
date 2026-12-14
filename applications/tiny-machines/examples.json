@@ -1,0 +1,15 @@
+[
+  {
+    "name": "Closing island needs both seats",
+    "function": "mind/dispatch.nl",
+    "inputs": {
+      "pilot": "Roo",
+      "radio": "You have first pick.",
+      "sites": [
+        { "name": "Pine Peak", "free": 2, "load": 2, "flights": 1 },
+        { "name": "Honey Hill", "free": 2, "load": 2, "flights": 3 }
+      ]
+    },
+    "expected": "Pine Peak"
+  }
+]

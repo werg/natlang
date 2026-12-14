@@ -1,9 +1,11 @@
 {
-  "name": "tiny-machines",
+  "name": "cloudlift",
   "private": true,
   "type": "module",
-  "scripts": {
-    "start": "node server.mjs",
-    "test": "node --test test.mjs"
+  "scripts": { "start": "node server.mjs", "test": "node --test test.mjs" },
+  "dependencies": {
+    "@fontsource-variable/nunito": "5.3.1",
+    "@fontsource-variable/fredoka": "5.2.8",
+    "three": "0.180.0"
   }
 }
