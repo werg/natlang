@@ -220,6 +220,13 @@ does not turn them into generation. A capture path that cannot represent scored 
 score-aware collection path rather than treating scoring as a generated demonstration. An executor identity override cannot accompany an adaptation candidate: evaluate the
 candidate on its bound executor. Ordinary evaluation keeps its existing behavior and omits `modelTurns`.
 
+Live site compilation honors the same scope, task exclusions, query and support
+settings for discovered and explicitly selected endpoints. Set
+`NATLANG_JIT_SUPPORT_PERSIST=0` to keep support records out of durable storage,
+`NATLANG_COMPILE_SITE_STATIC_QUERY=1` to omit the live argument query and
+`NATLANG_COMPILE_SITE_SUPPORT_TRACES=0` to omit support examples. Authored
+instructions and partially bound arguments are still visible to the compiler.
+
 When adapting a subdirectory, ambient declarations inherited from a parent package
 contribute to the program fingerprint. Source export leaves those declarations in place.
 Rebuild and revalidate the adaptation after changing an inherited declaration.

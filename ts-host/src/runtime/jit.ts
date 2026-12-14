@@ -1683,30 +1683,19 @@ export async function resolveHttpJitConfigFromEnv(
   overrides: HttpJitConfigOptions & { endpoint?: string; fallbackEndpoint?: string } = {},
 ): Promise<JitCompilerConfig | undefined> {
   if (isCompileSiteOptedOut(env)) return undefined;
-  const fromEnv = parseCompileSiteEnv(env);
-  const ctxEnv = parseCompileSiteContextEnv(env);
-  const explicitEndpoint = overrides.endpoint?.trim() || fromEnv?.endpoint;
-  const { endpoint: _ignored, fallbackEndpoint, ...rest } = overrides;
-  const shared = {
-    ...(fromEnv?.scopes ? { scopes: fromEnv.scopes } : {}),
-    ...(fromEnv?.excludeTasks ? { excludeTasks: fromEnv.excludeTasks } : {}),
-    ...(fromEnv?.timeoutMs !== undefined ? { timeoutMs: fromEnv.timeoutMs } : {}),
-    ...(fromEnv?.sampleVariational !== undefined ? { sampleVariational: fromEnv.sampleVariational } : {}),
-    ...(fromEnv?.sampleRetrieval !== undefined ? { sampleRetrieval: fromEnv.sampleRetrieval } : {}),
-    ...(fromEnv?.retrievalTemperature !== undefined ? { retrievalTemperature: fromEnv.retrievalTemperature } : {}),
-    ...(fromEnv?.sampleSeed !== undefined ? { sampleSeed: fromEnv.sampleSeed } : {}),
-    ...(ctxEnv.includeCallContext !== undefined ? { includeCallContext: ctxEnv.includeCallContext } : {}),
-    ...(ctxEnv.includeSupportTraces !== undefined ? { includeSupportTraces: ctxEnv.includeSupportTraces } : {}),
-    ...(ctxEnv.supportTracePolicy !== undefined ? { supportTracePolicy: ctxEnv.supportTracePolicy } : {}),
-    ...(fromEnv?.supportStore !== undefined ? { supportStore: fromEnv.supportStore } : {}),
-    ...(fromEnv?.supportPersist !== undefined ? { supportPersist: fromEnv.supportPersist } : {}),
-    ...rest,
-  };
+  const { endpoint, fallbackEndpoint, ...rest } = overrides;
+  const explicitEndpoint = endpoint?.trim() || env.NATLANG_COMPILE_SITE_URL?.trim();
+  const candidate = explicitEndpoint || fallbackEndpoint?.trim();
+  if (!candidate) return undefined;
+  // Scope, exclusions and support persistence apply equally to discovered and
+  // explicit services. Keep discovery distinct so an absent service is optional.
+  const parsed = parseCompileSiteEnv({ ...env, NATLANG_COMPILE_SITE_URL: candidate });
+  if (!parsed) return undefined;
+  const { endpoint: _ignored, ...settings } = parsed;
+  const shared = { ...settings, ...rest };
   if (explicitEndpoint) {
     return createHttpJitConfig(normalizeServerBaseUrl(explicitEndpoint), shared);
   }
-  const candidate = fallbackEndpoint?.trim();
-  if (!candidate) return undefined;
   const baseUrl = normalizeServerBaseUrl(candidate);
   const doFetch = shared.fetchImpl ?? globalThis.fetch;
   const probeTimeoutMs = Math.min(shared.timeoutMs ?? 1_500, 3_000);
