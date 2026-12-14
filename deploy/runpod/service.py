@@ -88,11 +88,15 @@ def prepare():
             if revision.is_dir():
                 (snapshots / revision.name).symlink_to(revision.resolve(), target_is_directory=True)
         child_env["HF_HUB_CACHE"] = str(Path(local_store) / "hf-hub")
-    return actor_command(root, manifest, sha, local_store, service_role, os.environ), child_env
+    return actor_command(root, manifest, sha, local_store, service_role, os.environ), child_env, {
+        "role": service_role, "manifest_sha256": os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"],
+        "source": manifest.get("source", {}), "components": sorted(manifest.get("components", {})),
+        "require_full": bool(manifest.get("require_full")), "checkpoint_sha256": sha}
 
 async def supervise(app):
     try:
-        command, child_env = await asyncio.to_thread(prepare)
+        command, child_env, release_info = await asyncio.to_thread(prepare)
+        app["release_info"] = release_info
         app["child"] = await asyncio.create_subprocess_exec(*command, start_new_session=True, env=child_env)
         code = await app["child"].wait()
         app["failed"] = True
@@ -108,6 +112,7 @@ async def lifecycle(app):
                                 connector=TCPConnector(limit=int(os.environ.get("NATLANG_HTTP_CONCURRENCY", "128"))))
     app["child"] = None
     app["failed"] = False
+    app["release_info"] = None
     task = asyncio.create_task(supervise(app))
     yield
     task.cancel()
@@ -132,15 +137,41 @@ async def ping(request):
         async with request.app["http"].get(UPSTREAM + "/v1/neuralese/info", timeout=ClientTimeout(total=3)) as res:
             info = await res.json()
             if res.status == 200 and info.get("native_state", {}).get("enabled"):
-                if role() == "compiler":
-                    async with request.app["http"].get(UPSTREAM + "/v1/natlang/compile-site/health",
-                                                        timeout=ClientTimeout(total=3)) as health:
-                        if health.status != 200 or not (await health.json()).get("compilerSha"):
-                            return web.Response(status=204)
+                release = request.app["release_info"]
+                if not release or not ready_for_release(info, release):
+                    return web.Response(status=204)
                 return web.Response(status=200, text="ready")
     except (ClientError, OSError, ValueError, asyncio.TimeoutError):
         pass
     return web.Response(status=204)
+
+def ready_for_release(info, release):
+    if info.get("native_state", {}).get("checkpoint_sha256") != release["checkpoint_sha256"]:
+        return False
+    capabilities = set(info.get("capabilities") or ())
+    parts = set(release["components"])
+    service_role = release["role"]
+    if service_role in ("inference", "vision", "native") and "decision_head" in parts and "decision.head" not in capabilities:
+        return False
+    if service_role == "vision" and "native.images" not in capabilities:
+        return False
+    if service_role == "inference" and "shared_basis" in parts:
+        engine = info.get("rl_policy_binding", {}).get("serving_engine", {})
+        if not engine.get("shared_basis_slots"):
+            return False
+    if service_role == "compiler":
+        health = info.get("compile_site") or {}
+        if "compiler.compile-site" not in capabilities or not health.get("compilerSha"):
+            return False
+        if health.get("policySha") != release["checkpoint_sha256"]:
+            return False
+        for component, field in (("scoped_kb", "hasScopedKb"), ("seed_kb", "hasSeedKb"),
+                                 ("writer_snapshot", "hasWriter")):
+            if component in parts and not health.get(field):
+                return False
+        if release["require_full"] and not (health.get("hasBasis") and health.get("hasWriter")):
+            return False
+    return True
 
 def authorized(request):
     supplied = request.headers.get("X-Natlang-Token", "")
@@ -154,6 +185,9 @@ async def proxy(request):
     if request.method not in ("GET", "POST", "PUT") or not request.path.startswith("/v1/") or request.path.rstrip("/") in {
             "/v1/neuralese/rebind-policy", "/v1/neuralese/sentinel"}:
         return web.Response(status=404)
+    if request.path == "/v1/natlang/deployment-info":
+        release = request.app["release_info"]
+        return web.json_response(release if release else {"error": "initializing"}, status=200 if release else 503)
     if role() == "compiler" and not (request.path.startswith("/v1/natlang/compile-site") or
             request.path == "/v1/compiler/support/query" or request.path == "/v1/neuralese/info"):
         return web.Response(status=404)
