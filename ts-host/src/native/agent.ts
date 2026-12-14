@@ -2148,7 +2148,7 @@ export class NativeToolAgent {
     });
     const usageTrace = () => decisionUsageTrace(aggregateDecisionUsage(scoringWork));
     if (!domain) {
-      if (explicit) throw new Error('decision-domain-required: a decision readout needs a finite result type.');
+      if (explicit) throw new Error('decision-domain-required: a decision readout needs a finite result type; for a result declared string or number, call fn.among(values) with the options this choice has.');
       return false;
     }
     const requireScored = !!(this.options.requireScoredDecision || lam.requireScoredDecision);

@@ -7470,6 +7470,13 @@ def train(args):
             if not getattr(args, 'export_factors_dir', None):
                 for old_fe in sorted(factors_root.glob('step-*'))[:-2]:
                     discard(old_fe)
+            if not args.keep_rollouts and args.block_gc_grace >= 0:
+                t_gc = time.time()
+                with collector.lock:
+                    oldest = min([info['created'] for info in collector.groups.values()], default=time.time())
+                files, freed = collect_blocks(collector.states.directory, oldest - args.block_gc_grace)
+                record.update(blocks_removed=files, blocks_freed_mb=round(freed / 2**20, 1),
+                              block_gc_s=round(time.time() - t_gc, 2))
             record.update(
                 disaggregated=True,
                 effective_policy_sha256=remote_res.effective_policy_sha256,
@@ -7478,6 +7485,16 @@ def train(args):
                 phase_s={k: round(v, 1) for k, v in phase.items()},
             )
             log_line(log, record)
+            if teacher_demos is not None:
+                teacher_demos.save()
+            if args.sd_weight > 0:
+                sd_buffer_save(sd_buffer_path, sd_buffer)
+            if reasoning_rl is not None:
+                reasoning_rl.save(rrl_ready_path)
+            if save_native and held_due:
+                sync.wait()
+                held(step, args.held_samples)
+                last_held = time.time()
             if args.max_steps and step >= args.max_steps:
                 break
             continue

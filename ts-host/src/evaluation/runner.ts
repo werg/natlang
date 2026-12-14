@@ -39,6 +39,7 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
     throw new Error('executorIdentity override cannot be combined with an adaptation candidate');
   const cases = prepared.cases.filter(testCase => options.caseIds ? options.caseIds.includes(testCase.id) : testCase.split === (options.split ?? 'validation'));
   if (!cases.length || options.caseIds?.some(id => !cases.some(testCase => testCase.id === id))) throw new Error('requested evaluation cases are missing');
+  if ((options.trainingTurn || options.componentRouting) && cases.some(c => c.split !== 'train')) throw new Error('interventions require training cases');
   const candidate = options.candidate;
   const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
@@ -47,15 +48,16 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
   for (const testCase of cases.sort((a, b) => a.id.localeCompare(b.id))) {
     const seed = parseInt(fingerprint({ seed: options.seed ?? 0, case: testCase.id, replicate: options.replicate ?? 0 }).slice(0, 8), 16) >>> 0;
     const id = fingerprint({ decisionInputs: DECISION_INPUT_RENDERING, suite: prepared.suiteHash, case: testCase.id, candidate: candidate ?? null, seed, replicate: options.replicate ?? 0, policy: prepared.suite.policy ?? null,
+      ...(options.weights ? { release: options.weights.manifest.digest } : {}),
       ...(options.executorIdentity ? { executorIdentity: options.executorIdentity } : {}),
       ...(decisionSettings ? { decisionModel: decisionSettings } : {}) });
     let attempt = 0;
     while (true) {
       gateway.reserve('rollouts', 1, options.signal);
       try { results.push(await runWorker({ moduleURL: prepared.moduleURL, compiledEntry: prepared.compiledEntry, program: prepared.program, programRoot: prepared.programRoot,
-        testCase, artifact, ...(options.calls === false ? { calls: false as const } : {}), ...(options.fixtureEntry ? { fixtureEntry: options.fixtureEntry } : {}), seed, replicate: options.replicate ?? 0, id,
-        ...(options.capture ? { capture: true } : {}), ...(options.executorIdentity ? { executorIdentity: options.executorIdentity } : {}) },
-      options.driver, gateway, options.signal, options.timeoutMs, options.judge, decision)); break; }
+        testCase, artifact, captureBoundaries: !!options.componentRouting && testCase.split === 'train', weights: options.weights, ...(options.calls === false ? { calls: false as const } : {}), ...(options.fixtureEntry ? { fixtureEntry: options.fixtureEntry } : {}), seed, replicate: options.replicate ?? 0, id,
+        ...(options.capture ? { capture: options.capture } : {}), executorIdentity: options.executorIdentity ?? prepared.suite.executorIdentity },
+      options.driver, gateway, options.signal, options.timeoutMs, options.judge, decision, options.trainingTurn, options.componentRouting, options.routingHasDecisions)); break; }
       catch (error) {
         if (error instanceof BudgetExhausted || options.signal?.aborted) throw error;
         if (attempt++ < (options.retries ?? 0)) continue;

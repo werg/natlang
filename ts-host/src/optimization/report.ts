@@ -1,3 +1,4 @@
+import { fingerprint } from '../adaptation/identity.js';
 import type { Candidate, ExecutorIdentity } from '../adaptation/types.js';
 import type { EvaluationBatch } from '../evaluation/types.js';
 import type { BudgetLedger } from '../evaluation/usage.js';
@@ -22,6 +23,22 @@ export function optimizationMarkdown(report: Report): string {
     '| Evaluation | Quality | Cases | Gates |\n| --- | ---: | ---: | --- |\n';
   for (const [label, batch] of [['Baseline validation', report.baseline], ['Selected validation', report.selectedValidation], ['Locked test', report.lockedTest]] as const)
     text += '| ' + label + ' | ' + cell(batch?.quality) + ' | ' + cell(batch?.results.length) + ' | ' + (batch ? batch.gatesPassed ? 'pass' : 'fail' : 'not completed') + ' |\n';
+  const unchanged = fingerprint(report.instructions.baseline) === fingerprint(report.instructions.selected);
+  text += unchanged ? '\nThe original instructions remained selected.\n' : '\nThe search selected revised instructions.\n';
+  for (const [label, batch] of [['Selected validation', report.selectedValidation], ['Locked test', report.lockedTest]] as const) {
+    if (!batch || batch.gatesPassed) continue;
+    const counts = new Map<string, number>();
+    for (const row of batch.results) for (const [key, passed] of Object.entries(row.gates))
+      if (!passed) counts.set(key, (counts.get(key) ?? 0) + 1);
+    for (const [key, count] of counts) text += '\n' + label + ' failed ' + cell(key) + ' in ' + count + ' of ' + batch.results.length + ' cases.\n';
+  }
+  for (const event of report.history) {
+    if (event.type !== 'rejected' || !Array.isArray(event.measurements)) continue;
+    const measured = event.measurements.filter(row => row.id === event.candidate);
+    const stages = measured.map(row => row.split === 'mini' ? 'initial comparison' : row.split);
+    text += '\nProposal at iteration ' + cell(event.iteration) + ' was rejected. ' +
+      (stages.length ? 'Measured on ' + stages.map(cell).join(', ') + '.' : 'No candidate scores recorded.') + '\n';
+  }
   text += '\nValidation selects the incumbent. Locked test results do not feed proposals or selection.\n\n' +
     '## Paired validation changes\n\n| Case | Baseline | Selected | Change | Outcome |\n| --- | ---: | ---: | ---: | --- |\n';
   for (const row of pairedChanges(report.baseline, report.selectedValidation)) text += '| ' +

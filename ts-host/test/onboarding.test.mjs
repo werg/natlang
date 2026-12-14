@@ -22,17 +22,28 @@ function run(args, cwd, env) {
   });
 }
 
+function scoringFixture(answer, onCall) {
+  return createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.url.endsWith('/models')) return response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+    let text = '';
+    for await (const chunk of request) text += chunk;
+    onCall(request.url, text);
+    const value = JSON.stringify(answer());
+    if (request.url.endsWith('/score')) {
+      const results = JSON.parse(text).items.map(({ continuations }) => ({
+        log_probs: continuations.map(option => option === value ? -0.01 : -8),
+      }));
+      return response.end(JSON.stringify({ results }));
+    }
+    response.end(JSON.stringify({ choices: [{ message: { content: value, tool_calls: [] }, finish_reason: 'stop' }], usage: { completion_tokens: 1 } }));
+  });
+}
+
 test('a newly scaffolded program checks, runs, and checks saved expected results', async () => {
   const root = mkdtempSync(join(tmpdir(), 'natlang-authoring-')), program = join(root, 'my-program');
   let answer = 'billing', requests = 0;
-  const server = createServer((request, response) => {
-    request.resume(); request.on('end', () => {
-      response.setHeader('content-type', 'application/json');
-      if (request.url.endsWith('/models')) return response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
-      requests++;
-      response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer), tool_calls: [] }, finish_reason: 'stop' }], usage: { completion_tokens: 1 } }));
-    });
-  });
+  const server = scoringFixture(() => answer, () => requests++);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const env = { ...process.env, NATLANG_SERVER: `http://127.0.0.1:${server.address().port}`, NATLANG_MODEL: 'fixture',
     NATLANG_CALL_STORE: 'off', NATLANG_HASH_CACHE: join(root, 'hashes.jsonl'), NATLANG_CONFIG_HOME: root, NATLANG_STATE_HOME: join(root, 'state') };
@@ -84,14 +95,7 @@ test('a newly scaffolded program checks, runs, and checks saved expected results
 test('natlang init writes the inbox planner: it checks without a model, decides over the messages, and tests route.nl', async () => {
   const root = mkdtempSync(join(tmpdir(), 'natlang-inbox-')), program = join(root, 'inbox');
   let requests = 0;
-  const server = createServer((request, response) => {
-    request.resume(); request.on('end', () => {
-      response.setHeader('content-type', 'application/json');
-      if (request.url.endsWith('/models')) return response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
-      requests++;
-      response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify('ignore'), tool_calls: [] }, finish_reason: 'stop' }], usage: { completion_tokens: 1 } }));
-    });
-  });
+  const server = scoringFixture(() => 'ignore', () => requests++);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const env = { ...process.env, NATLANG_SERVER: `http://127.0.0.1:${server.address().port}`, NATLANG_MODEL: 'fixture',
     NATLANG_CALL_STORE: 'off', NATLANG_HASH_CACHE: join(root, 'hashes.jsonl'), NATLANG_CONFIG_HOME: root, NATLANG_STATE_HOME: join(root, 'state') };
@@ -189,8 +193,9 @@ test('skills install copies the agent skills whole into a chosen folder', async 
   try {
     const installed = await run(['skills', 'install', '--dir', join(root, 'skills'), '--json'], root, process.env);
     assert.equal(installed.code, 0, installed.err);
-    assert.equal(JSON.parse(installed.out).installed.length, 2);
+    assert.equal(JSON.parse(installed.out).installed.length, 3);
     assert.ok(existsSync(join(root, 'skills', 'natlang-authoring', 'SKILL.md')));
+    assert.ok(existsSync(join(root, 'skills', 'natlang-adaptation', 'SKILL.md')));
     writeFileSync(join(root, 'skills', 'natlang-authoring', 'stale.md'), 'old');
     assert.equal((await run(['skills', 'install', '--dir', join(root, 'skills')], root, process.env)).code, 0);
     assert.ok(!existsSync(join(root, 'skills', 'natlang-authoring', 'stale.md')), 'a reinstall replaces the folder');
@@ -214,4 +219,28 @@ test('dev reruns input changes and stops cleanly without reacting to build outpu
     assert.equal((out.match(/first/g) ?? []).length, 1);
     assert.equal((out.match(/second/g) ?? []).length, 1);
   } finally { if (child.exitCode === null) { child.kill('SIGKILL'); await new Promise(resolve => child.once('close', resolve)); } rmSync(root, { recursive: true, force: true }); }
+});
+
+test('guide reads offline and applies only an explicit brief through the configured model', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-guide-'));
+  const calls = [];
+  const advice = { goal: 'return', example: 'book', success: 'checked in', changedExample: 'late',
+    changedOutcome: 'reminder', limits: 'private', question: '' };
+  const server = scoringFixture(() => advice, (url, body) => calls.push({url,body}));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const env = { ...process.env, NATLANG_SERVER: `http://127.0.0.1:${server.address().port}`, NATLANG_MODEL: 'fixture',
+    NATLANG_CALL_STORE: 'off', NATLANG_CONFIG_HOME: root, NATLANG_STATE_HOME: join(root, 'state') };
+  try {
+    const offline = await run(['guide', 'author', '--json'], root, env);
+    assert.match(JSON.parse(offline.out).instructions, /defineRehearsal/);
+    const file = join(root, 'brief.json');
+    writeFileSync(file, '{}');
+    assert.equal((await run(['guide', '--inputs', file], root, env)).code, 2);
+    assert.equal(calls.length, 0);
+    writeFileSync(file, JSON.stringify({ goal: 'library returns' }));
+    const live = await run(['guide', 'user', '--inputs', file, '--json'], root, env);
+    assert.equal(live.code, 0, live.err);
+    assert.deepEqual(JSON.parse(live.out), advice);
+    assert.equal(calls.filter(c => c.body.includes('library returns')).length, 1, JSON.stringify(calls.map(c => c.url)));
+  } finally { await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); }
 });

@@ -27,6 +27,7 @@ function help(): string {
 
 ${tables([
     ['Start', [
+      ['guide [user|author|developer]', 'Read a guide or apply it to a brief.'],
       ['init [DIRECTORY]', 'Create a program with a sample input and examples.'],
       ['check [PROJECT]', 'Type-check a program without calling a model.'],
       ['call FUNCTION.nl [ARG...]', 'Call a natural-language function.'],
@@ -62,6 +63,7 @@ const ADVANCED: [string, string][] = [
   ['specialize [--loop]', 'Compile recorded calls into guarded crisp cases.'],
   ['adapt inspect|export-source ...', 'Inspect trainable authored components.'],
   ['eval SUITE', 'Evaluate independent fixtures.'],
+  ['teach SUITE', 'Teach a local executor and examine it on unseen cases.'],
   ['optimize SUITE', 'Optimize instructions through the runtime.'],
   ['improve DIR|CASE.json ...', 'Improve a program from its own recorded runs (or check a change set you give it), or run a CASE.json job.'],
   ['packages', 'List installed distribution packages.'],
@@ -168,6 +170,7 @@ const ADAPTATION = `Authored-component adaptation (docs/ADAPTATION.md):
   natlang adapt export-source ARTIFACT [--project DIR] [--out FILE]
   natlang adapt revalidate ARTIFACT --suite SUITE [--mapping FILE] [--out FILE] [--dry-run|--preflight]
   natlang eval SUITE [--baseline | --artifact FILE] [--split train|validation|test] [--dry-run|--preflight] [--json]
+  natlang teach SUITE [--objective TEXT] [--out DIR] [--export-training] [--dry-run]
   natlang optimize SUITE [--strategy gepa|reflection] [--out DIR] [--seed N] [--dry-run|--preflight] [--json]
   natlang optimize resume RUN --suite SUITE
 
@@ -188,7 +191,7 @@ nl<Reply>. examples.json holds route.nl cases, messages.json the sample input, n
 target, and AGENTS.md the guide for coding agents. cd into it: natlang check, natlang run, natlang test.
 --template classifier writes the one-function program: answer.nl, a three-label classifier.`,
   skills: `Agent skills for writing natlang programs:
-  natlang skills [list] [--json]              Where the natlang-authoring and natlang-integration skills are.
+  natlang skills [list] [--json]              Where the natlang-authoring, natlang-integration and natlang-adaptation skills are.
   natlang skills install [--claude] [--codex] [--dir DIR] [--json]
 
 install copies both skill folders, replacing earlier copies, into ~/.claude/skills
@@ -315,6 +318,11 @@ holds it until Ctrl+C, so other natlang commands use it at once instead of start
 login signs in with a provider subscription in the browser (providers that offer one).
 API-key providers read their documented environment variable, such as ANTHROPIC_API_KEY.
 natlang dashboard → Models connects providers (subscription sign-in or API key) from the browser.`,
+  guide: `natlang guide [user|author|developer] [--json]
+natlang guide [user|author|developer] --inputs FILE [--profile NAME | --provider ID --model ID] [--json]
+Read the installed instructions offline. With --inputs, send the supplied JSON
+{"goal":"...","evidence":...} to the selected model for a structured recommendation.
+Evidence is optional. Supply only shareable development observations. The default is author.`,
   doctor: `Check the natlang installation and model configuration:
   natlang doctor [--profile NAME] [--provider ID] [--model ID] [--program DIR] [--store DIR] [--json]
 Prints the model, the runtime, whether the model is reachable, where the cache and runtime live, and
@@ -349,6 +357,7 @@ runs natlang check and natlang test on the fixed program, and installs it only w
 protected item (types.ts, protect: lists) changed; it prints the rollback command.`,
   adapt: ADAPTATION,
   eval: ADAPTATION,
+  teach: ADAPTATION,
   optimize: ADAPTATION,
 };
 HELP_TOPICS.package = HELP_TOPICS.packages!;
@@ -365,6 +374,7 @@ const SEPARATE: Record<string, (argv: string[]) => Promise<number>> = {
   improve: async argv => (await import('./improvement.js')).improvementCommand(argv.slice(1)),
   adapt: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
   eval: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
+  teach: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
   optimize: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
   tune: async argv => (await import('./tune.js')).tuneCommand(argv.slice(1)),
   traces: async argv => (await import('./calls.js')).tracesCommand(argv.slice(1)),

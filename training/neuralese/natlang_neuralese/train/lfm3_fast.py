@@ -301,7 +301,17 @@ def _dense_attend(q, k, v, mask, scale):
 
 _TILED_ATTN_Q_BLOCK = 2048
 _TILED_ATTN_K_BLOCK = 2048
+_TILED_ATTN_Q_BLOCK_LONG = 1024
+_TILED_ATTN_Q_BLOCK_XL = 512
+_TILED_ATTN_K_BLOCK_XL = 1024
+_TILED_ATTN_LONG_LEN = 32768
+_TILED_ATTN_XL_LEN = 65536
 _TILED_ATTN_MIN_LEN = 4096
+_SW_CHUNK_TOKENS = 8192
+_SW_CHUNK_LONG_TOKENS = 4096
+_SW_CHUNK_MIN_LEN = 16384
+_CONV_CHUNK_TOKENS = 8192
+_CONV_CHUNK_MIN_LEN = 16384
 
 
 def _sliding_window_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, doc: torch.Tensor,
@@ -345,6 +355,98 @@ def _sliding_window_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, do
     return out.transpose(1, 2).reshape(total, h_q, head_dim)
 
 
+class _ChunkedSlidingWindowAttention(torch.autograd.Function):
+    """Exact token-chunked sliding-window attention for long TPU training sequences (> 16K tokens).
+
+    Splits ``T`` tokens into ``16384``-token chunks with a 1-block (``256``/``512``-token) left halo
+    so backward recomputes one chunk at a time (~0.6 GiB) instead of materializing all ``T/256``
+    blocks' attention score tensors simultaneously (~2.5 GiB at T=65536).
+    """
+
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, doc: torch.Tensor,
+                window: int, scale: float, chunk_size: int):
+        total = int(q.shape[0])
+        sw_blk = 256 if window < 256 else 512
+        out_chunks: list[torch.Tensor] = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                halo = sw_blk if s > 0 else 0
+                s0 = s - halo
+                yc = _sliding_window_attend(q[s0:e], k[s0:e], v[s0:e], doc[s0:e], window, scale)
+                out_chunks.append(yc[halo:] if halo > 0 else yc)
+        ctx.save_for_backward(q, k, v, doc)
+        ctx.meta = (int(window), float(scale), int(chunk_size), int(sw_blk))
+        return torch.cat(out_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, doc = ctx.saved_tensors
+        window, scale, chunk_size, sw_blk = ctx.meta
+        need_q, need_k, need_v = ctx.needs_input_grad[:3]
+        total = int(q.shape[0])
+        dq_chunks: list[torch.Tensor] | None = [] if need_q else None
+        dk_chunks: list[torch.Tensor] | None = [] if need_k else None
+        dv_chunks: list[torch.Tensor] | None = [] if need_v else None
+
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                halo = sw_blk if s > 0 else 0
+                s0 = s - halo
+                qc = q[s0:e].detach().requires_grad_(need_q)
+                kc = k[s0:e].detach().requires_grad_(need_k)
+                vc = v[s0:e].detach().requires_grad_(need_v)
+                yc = _sliding_window_attend(qc, kc, vc, doc[s0:e], window, scale)
+                yc_own = yc[halo:] if halo > 0 else yc
+                req = []
+                if need_q:
+                    req.append(qc)
+                if need_k:
+                    req.append(kc)
+                if need_v:
+                    req.append(vc)
+                if not req:
+                    continue
+                grads = torch.autograd.grad(yc_own, req, grad_out[s:e], allow_unused=True)
+                gi = 0
+                if need_q:
+                    g = grads[gi]
+                    gi += 1
+                    dq_chunks.append(g[halo:] if halo > 0 else g)
+                if need_k:
+                    g = grads[gi]
+                    gi += 1
+                    if halo > 0:
+                        prev = dk_chunks[-1]
+                        dk_chunks[-1] = torch.cat([prev[:-halo], prev[-halo:] + g[:halo]], dim=0)
+                        dk_chunks.append(g[halo:])
+                    else:
+                        dk_chunks.append(g)
+                if need_v:
+                    g = grads[gi]
+                    gi += 1
+                    if halo > 0:
+                        prev = dv_chunks[-1]
+                        dv_chunks[-1] = torch.cat([prev[:-halo], prev[-halo:] + g[:halo]], dim=0)
+                        dv_chunks.append(g[halo:])
+                    else:
+                        dv_chunks.append(g)
+
+        dq = torch.cat(dq_chunks, dim=0) if dq_chunks is not None else None
+        dk = torch.cat(dk_chunks, dim=0) if dk_chunks is not None else None
+        dv = torch.cat(dv_chunks, dim=0) if dv_chunks is not None else None
+        return dq, dk, dv, None, None, None, None
+
+
+@torch._dynamo.disable
+def _chunked_sliding_window_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, doc: torch.Tensor,
+                                   window: int, scale: float, *,
+                                   chunk_size: int = _SW_CHUNK_TOKENS) -> torch.Tensor:
+    return _ChunkedSlidingWindowAttention.apply(q, k, v, doc, int(window), float(scale), int(chunk_size))
+
+
 class _TiledCausalAttention(torch.autograd.Function):
     """Exact O(T) HBM online-softmax tiled causal/sliding-window packed-document attention.
 
@@ -362,12 +464,10 @@ class _TiledCausalAttention(torch.autograd.Function):
         groups = h_q // h_kv
         device = q.device
 
-        # Transpose once to (H, T, D) and pre-expand GQA KV heads once outside the tile loop.
+        # Transpose once to (H, T, D); expand GQA KV heads per tile to avoid holding (Hq, T, D) K/V copies in HBM.
         qt = q.transpose(0, 1).contiguous()
         kt_kv = k.transpose(0, 1).contiguous()
         vt_kv = v.transpose(0, 1).contiguous()
-        kt = kt_kv if groups == 1 else kt_kv.repeat_interleave(groups, dim=0)
-        vt = vt_kv if groups == 1 else vt_kv.repeat_interleave(groups, dim=0)
         all_idx = torch.arange(total, device=device)
 
         out_chunks: list[torch.Tensor] = []
@@ -387,8 +487,11 @@ class _TiledCausalAttention(torch.autograd.Function):
             k_start = 0 if window < 0 else (max(0, q0 - window) // k_block) * k_block
             for k0 in range(k_start, q1, k_block):
                 k1 = min(total, k0 + k_block)
-                k_blk = kt[:, k0:k1, :]
-                v_blk = vt[:, k0:k1, :]
+                k_blk = kt_kv[:, k0:k1, :]
+                v_blk = vt_kv[:, k0:k1, :]
+                if groups != 1:
+                    k_blk = k_blk.repeat_interleave(groups, dim=0)
+                    v_blk = v_blk.repeat_interleave(groups, dim=0)
 
                 k_doc = doc[k0:k1]
                 k_idx = all_idx[k0:k1]
@@ -429,8 +532,6 @@ class _TiledCausalAttention(torch.autograd.Function):
         groups = h_q // h_kv
         device = qt.device
 
-        kt = kt_kv if groups == 1 else kt_kv.repeat_interleave(groups, dim=0)
-        vt = vt_kv if groups == 1 else vt_kv.repeat_interleave(groups, dim=0)
         all_idx = torch.arange(total, device=device)
 
         go_t = grad_out.transpose(0, 1).contiguous()                   # (Hq, T, D)
@@ -462,8 +563,11 @@ class _TiledCausalAttention(torch.autograd.Function):
                     break
                 k1 = min(total, k0 + k_block)
                 bk = k1 - k0
-                k_blk = kt[:, k0:k1, :]
-                v_blk = vt[:, k0:k1, :]
+                k_blk = kt_kv[:, k0:k1, :]
+                v_blk = vt_kv[:, k0:k1, :]
+                if groups != 1:
+                    k_blk = k_blk.repeat_interleave(groups, dim=0)
+                    v_blk = v_blk.repeat_interleave(groups, dim=0)
 
                 k_doc = doc[k0:k1]
                 k_idx = all_idx[k0:k1]
@@ -519,11 +623,21 @@ def _attend(q, k, v, docs, window, tree_mask=None):
         from torch.nn.attention.varlen import varlen_attn
         return varlen_attn(q, k, v, cu, cu, max_len, max_len, scale=scale, window_size=(window, 0), **_GQA)
     if q.device.type == 'tpu' and q.shape[0] > _TILED_ATTN_MIN_LEN:
+        grad_on = torch.is_grad_enabled()
         if 0 <= window < 512:
             sw_blk = 256 if window < 256 else 512
             if q.shape[0] % sw_blk == 0:
+                if q.shape[0] > _SW_CHUNK_MIN_LEN and grad_on:
+                    sw_chunk = _SW_CHUNK_LONG_TOKENS if q.shape[0] > _TILED_ATTN_LONG_LEN else _SW_CHUNK_TOKENS
+                    return _chunked_sliding_window_attend(q, k, v, doc, window, scale, chunk_size=sw_chunk)
                 return _sliding_window_attend(q, k, v, doc, window, scale)
-        return _tiled_attend(q, k, v, doc, window, scale)
+        if q.shape[0] > _TILED_ATTN_XL_LEN and grad_on:
+            q_blk, k_blk = _TILED_ATTN_Q_BLOCK_XL, _TILED_ATTN_K_BLOCK_XL
+        elif q.shape[0] > _TILED_ATTN_LONG_LEN and grad_on:
+            q_blk, k_blk = _TILED_ATTN_Q_BLOCK_LONG, _TILED_ATTN_K_BLOCK
+        else:
+            q_blk, k_blk = _TILED_ATTN_Q_BLOCK, _TILED_ATTN_K_BLOCK
+        return _tiled_attend(q, k, v, doc, window, scale, q_block=q_blk, k_block=k_blk)
     # reference path (CPU tests and short TPU sequences <= 2048): the same key sets as an explicit mask
     i = torch.arange(q.shape[0], device=q.device)
     mask = (doc[:, None] == doc[None, :]) & (i[None, :] <= i[:, None])
@@ -651,19 +765,212 @@ def _chunked_ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
     )
 
 
+def _long_tpu_chunk_size(total: int, default_chunk: int) -> int:
+    if total > _TILED_ATTN_XL_LEN:
+        return 2048
+    if total > _TILED_ATTN_LONG_LEN:
+        return 4096
+    return default_chunk
+
+
 def _ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
          w1_a=None, w1_b=None, w1_s: float = 1.0,
          w3_a=None, w3_b=None, w3_s: float = 1.0,
          w2_a=None, w2_b=None, w2_s: float = 1.0,
          fp8_base='bf16'):
     if x.device.type == 'tpu' and x.shape[0] > _FFN_CHUNK_MIN_LEN and torch.is_grad_enabled():
+        chunk_sz = _long_tpu_chunk_size(int(x.shape[0]), _FFN_CHUNK_TOKENS)
         return _chunked_ffn(
             x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
             w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
+            chunk_size=chunk_sz,
         )
     return _ffn_core(
         x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
         w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
+    )
+
+
+def _conv_in_core(x, operator_norm, in_proj, eps: float, in_a, in_b, in_s: float, fp8_base: str):
+    h = _rms(x, operator_norm, eps)
+    b, c, xx = factored_linear(h, in_proj, in_a, in_b, in_s, fp8_base=fp8_base).chunk(3, dim=-1)
+    return b * xx, c
+
+
+class _ChunkedConvIn(torch.autograd.Function):
+    """Exact token-chunked input projection (``rms -> in_proj -> (b*xx, c)``) for long TPU sequences.
+
+    Avoids materializing full-sequence ``(T, 3*D)`` bf16 forward/backward intermediates (~1.5 GiB at T=65536).
+    Works identically with and without ``pass_gather`` / ``import_rows`` applied to ``bx`` afterwards.
+    """
+
+    @staticmethod
+    def forward(ctx, x, operator_norm, in_proj, in_a, in_b, eps: float, in_s: float, fp8_base: str, chunk_size: int):
+        total = int(x.shape[0])
+        bx_chunks, c_chunks = [], []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                bxc, cc = _conv_in_core(x[s:e], operator_norm, in_proj, eps, in_a, in_b, in_s, fp8_base)
+                bx_chunks.append(bxc)
+                c_chunks.append(cc)
+        ctx.save_for_backward(x, operator_norm, in_proj, in_a, in_b)
+        ctx.meta = (float(eps), float(in_s), str(fp8_base), int(chunk_size))
+        return torch.cat(bx_chunks, dim=0), torch.cat(c_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_bx, grad_c):
+        saved = ctx.saved_tensors
+        x, operator_norm, in_proj, in_a, in_b = saved
+        eps, in_s, fp8_base, chunk_size = ctx.meta
+        need = ctx.needs_input_grad[:5]
+        total = int(x.shape[0])
+        param_slots = [i for i in range(1, 5) if need[i] and saved[i] is not None]
+        param_grads: dict[int, torch.Tensor] = {}
+        dx_chunks: list[torch.Tensor] | None = [] if need[0] else None
+
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                xc = x[s:e].detach().requires_grad_(need[0])
+                p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
+                slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
+                args = [slot_map.get(i, saved[i]) for i in range(1, 5)]
+                bxc, cc = _conv_in_core(xc, args[0], args[1], eps, args[2], args[3], in_s, fp8_base)
+                req = ([xc] if need[0] else []) + p_list
+                if not req:
+                    continue
+                grads = torch.autograd.grad((bxc, cc), req, (grad_bx[s:e], grad_c[s:e]), allow_unused=True)
+                off = 0
+                if need[0]:
+                    dx_chunks.append(grads[0])
+                    off = 1
+                for slot, g in zip(param_slots, grads[off:]):
+                    if g is None:
+                        continue
+                    param_grads[slot] = g if slot not in param_grads else (param_grads[slot] + g)
+
+        dx = torch.cat(dx_chunks, dim=0) if dx_chunks is not None else None
+        out_grads = [dx] + [param_grads.get(i) for i in range(1, 5)]
+        return tuple(out_grads) + (None, None, None, None)
+
+
+def _conv_tap_out_core(bx_sub, c_own, pos_own, conv_weight, out_proj, post_operator_norm,
+                       eps: float, out_a, out_b, out_s: float, fp8_base: str, halo: int):
+    taps = conv_weight.shape[-1]
+    n = int(c_own.shape[0])
+    weight = conv_weight.reshape(conv_weight.shape[0], taps).float()
+    left_pad = (taps - 1) - halo
+    padded = F.pad(bx_sub.float(), (0, 0, left_pad, 0)) if left_pad > 0 else bx_sub.float()
+    acc = padded[taps - 1:taps - 1 + n] * weight[:, taps - 1]
+    for back in range(1, taps):
+        k = taps - 1 - back
+        acc = acc + (padded[k:k + n] * weight[:, k]) * (pos_own >= back)[:, None]
+    y = factored_linear(c_own * acc.to(bx_sub.dtype), out_proj, out_a, out_b, out_s, fp8_base=fp8_base)
+    if post_operator_norm is not None:
+        y = _rms(y, post_operator_norm, eps)
+    return y
+
+
+class _ChunkedConvTapOut(torch.autograd.Function):
+    """Exact token-chunked FP32 depthwise conv + output projection for long TPU sequences.
+
+    Computes ``8192``-token chunks with a ``(taps - 1)``-token left halo on ``bx`` so backward never
+    materializes full-sequence FP32 ``padded``/``acc``/``grad_acc`` buffers (~2.6 GiB at T=65536).
+    """
+
+    @staticmethod
+    def forward(ctx, bx, c, pos, conv_weight, out_proj, post_operator_norm,
+                out_a, out_b, eps: float, out_s: float, fp8_base: str, chunk_size: int):
+        total = int(bx.shape[0])
+        taps = int(conv_weight.shape[-1])
+        y_chunks = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                halo = min(s, taps - 1)
+                s0 = s - halo
+                y_chunks.append(_conv_tap_out_core(
+                    bx[s0:e], c[s:e], pos[s:e], conv_weight, out_proj, post_operator_norm,
+                    eps, out_a, out_b, out_s, fp8_base, halo,
+                ))
+        ctx.save_for_backward(bx, c, pos, conv_weight, out_proj, post_operator_norm, out_a, out_b)
+        ctx.meta = (float(eps), float(out_s), str(fp8_base), int(chunk_size), taps)
+        return torch.cat(y_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        saved = ctx.saved_tensors
+        bx, c, pos, conv_weight, out_proj, post_operator_norm, out_a, out_b = saved
+        eps, out_s, fp8_base, chunk_size, taps = ctx.meta
+        need = ctx.needs_input_grad[:8]
+        total = int(bx.shape[0])
+        # Indices 3..7 are shared parameter tensors (conv_weight, out_proj, post_operator_norm, out_a, out_b).
+        param_slots = [i for i in range(3, 8) if need[i] and saved[i] is not None]
+        param_grads: dict[int, torch.Tensor] = {}
+        dbx_chunks: list[torch.Tensor] | None = [] if need[0] else None
+        dc_chunks: list[torch.Tensor] | None = [] if need[1] else None
+
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                halo = min(s, taps - 1)
+                s0 = s - halo
+                bxc = bx[s0:e].detach().requires_grad_(need[0])
+                cc = c[s:e].detach().requires_grad_(need[1])
+                p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
+                slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
+                args = [slot_map.get(i, saved[i]) for i in range(3, 8)]
+                yc = _conv_tap_out_core(
+                    bxc, cc, pos[s:e], args[0], args[1], args[2],
+                    eps, args[3], args[4], out_s, fp8_base, halo,
+                )
+                req = []
+                if need[0]:
+                    req.append(bxc)
+                if need[1]:
+                    req.append(cc)
+                req.extend(p_list)
+                if not req:
+                    continue
+                grads = torch.autograd.grad(yc, req, grad_y[s:e], allow_unused=True)
+                off = 0
+                if need[0]:
+                    gbx = grads[off]
+                    off += 1
+                    if halo > 0:
+                        prev = dbx_chunks[-1]
+                        dbx_chunks[-1] = torch.cat([prev[:-halo], prev[-halo:] + gbx[:halo]], dim=0)
+                        dbx_chunks.append(gbx[halo:])
+                    else:
+                        dbx_chunks.append(gbx)
+                if need[1]:
+                    dc_chunks.append(grads[off])
+                    off += 1
+                for slot, g in zip(param_slots, grads[off:]):
+                    if g is None:
+                        continue
+                    param_grads[slot] = g if slot not in param_grads else (param_grads[slot] + g)
+
+        dbx = torch.cat(dbx_chunks, dim=0) if dbx_chunks is not None else None
+        dc = torch.cat(dc_chunks, dim=0) if dc_chunks is not None else None
+        out_grads = [dbx, dc, None] + [param_grads.get(i) for i in range(3, 8)]
+        return tuple(out_grads) + (None, None, None, None)
+
+
+@torch._dynamo.disable
+def _chunked_conv_in(x, operator_norm, in_proj, eps: float, in_a, in_b, in_s: float, fp8_base: str,
+                     *, chunk_size: int = _CONV_CHUNK_TOKENS):
+    return _ChunkedConvIn.apply(x, operator_norm, in_proj, in_a, in_b, float(eps), float(in_s), str(fp8_base), int(chunk_size))
+
+
+@torch._dynamo.disable
+def _chunked_conv_tap_out(bx, c, pos, conv_weight, out_proj, post_operator_norm,
+                          eps: float, out_a, out_b, out_s: float, fp8_base: str,
+                          *, chunk_size: int = _CONV_CHUNK_TOKENS):
+    return _ChunkedConvTapOut.apply(
+        bx, c, pos, conv_weight, out_proj, post_operator_norm, out_a, out_b,
+        float(eps), float(out_s), str(fp8_base), int(chunk_size),
     )
 
 
@@ -681,30 +988,41 @@ def conv_layer(x, pos, operator_norm, in_proj, conv_weight, out_proj, post_opera
     """`Lfm3DecoderLayer` with `Lfm3ShortConv` on (T, D): depthwise width-7 causal conv with adapter-aware projections."""
     length = x.shape[0]
     taps = conv_weight.shape[-1]
-    h = _rms(x, operator_norm, eps)
-    b, c, xx = factored_linear(h, in_proj, in_a, in_b, in_s, fp8_base=fp8_base).chunk(3, dim=-1)
-    bx = b * xx
+    use_chunked = x.device.type == 'tpu' and length > _CONV_CHUNK_MIN_LEN and torch.is_grad_enabled() and pred is None
+    if use_chunked:
+        conv_chunk = _long_tpu_chunk_size(int(length), _CONV_CHUNK_TOKENS)
+        bx, c = _chunked_conv_in(x, operator_norm, in_proj, eps, in_a, in_b, in_s, fp8_base, chunk_size=conv_chunk)
+    else:
+        h = _rms(x, operator_norm, eps)
+        b, c, xx = factored_linear(h, in_proj, in_a, in_b, in_s, fp8_base=fp8_base).chunk(3, dim=-1)
+        bx = b * xx
     if import_rows is not None:
         bx = bx.index_put((import_rows,), import_bx)
     if pass_gather is not None:
         bx = _apply_pass_gather(bx, pass_gather, pass_frozen_full)
     elif pass_rows is not None:
         bx = bx.index_put((pass_rows,), _passed(bx, pass_source, pass_frozen))
-    weight = conv_weight.reshape(conv_weight.shape[0], taps).float()
-    if pred is None:
-        padded = F.pad(bx.float(), (0, 0, taps - 1, 0))
-        acc = padded[taps - 1:taps - 1 + length] * weight[:, taps - 1]
-        for back in range(1, taps):                     # the tap ``back`` positions before the token
-            k = taps - 1 - back
-            acc = acc + (padded[k:k + length] * weight[:, k]) * (pos >= back)[:, None]
+    if use_chunked:
+        y = _chunked_conv_tap_out(
+            bx, c, pos, conv_weight, out_proj, post_operator_norm,
+            eps, out_a, out_b, out_s, fp8_base, chunk_size=conv_chunk,
+        )
     else:
-        padded = F.pad(bx.float(), (0, 0, 0, 1))       # row T: zero (before the path's start)
-        acc = padded[:length] * weight[:, taps - 1]
-        for back in range(1, taps):                     # the same multiply-adds in the same order
-            acc = acc + padded[pred[back - 1]] * weight[:, taps - 1 - back]
-    y = factored_linear(c * acc.to(bx.dtype), out_proj, out_a, out_b, out_s, fp8_base=fp8_base)
-    if post_operator_norm is not None:
-        y = _rms(y, post_operator_norm, eps)
+        weight = conv_weight.reshape(conv_weight.shape[0], taps).float()
+        if pred is None:
+            padded = F.pad(bx.float(), (0, 0, taps - 1, 0))
+            acc = padded[taps - 1:taps - 1 + length] * weight[:, taps - 1]
+            for back in range(1, taps):                     # the tap ``back`` positions before the token
+                k = taps - 1 - back
+                acc = acc + (padded[k:k + length] * weight[:, k]) * (pos >= back)[:, None]
+        else:
+            padded = F.pad(bx.float(), (0, 0, 0, 1))       # row T: zero (before the path's start)
+            acc = padded[:length] * weight[:, taps - 1]
+            for back in range(1, taps):                     # the same multiply-adds in the same order
+                acc = acc + padded[pred[back - 1]] * weight[:, taps - 1 - back]
+        y = factored_linear(c * acc.to(bx.dtype), out_proj, out_a, out_b, out_s, fp8_base=fp8_base)
+        if post_operator_norm is not None:
+            y = _rms(y, post_operator_norm, eps)
     return _ffn(x + y, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
                 w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base)
 

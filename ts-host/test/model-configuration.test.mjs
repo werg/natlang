@@ -116,3 +116,18 @@ test('managed template arguments use the dedicated request setting', () => {
   for (const arg of ['--chat-template-kwargs', '--chat-template-kwargs={"other":true}'])
     assert.throws(() => resolveModelChoice({ local: { args: [arg] } }), /local.args cannot override managed flag/);
 });
+
+test('adaptation preflight checks the actual managed profile rather than ambient defaults', async (t) => {
+  if (process.platform === 'win32') return t.skip('POSIX version probe');
+  const { checkAdaptationModel } = await import('../dist/cli/adaptation.js');
+  const root = mkdtempSync(join(tmpdir(), 'natlang-preflight-'));
+  try {
+    const server = join(root, 'llama-server'), modelPath = join(root, 'resident.gguf');
+    writeFileSync(server, '#!/bin/sh\necho "version: 1.0.0 (build 12000, commit abcdef0)"\n', { mode: 0o755 });
+    writeFileSync(modelPath, 'fixture');
+    const selected = resolveModelChoice({ local: { server, modelPath, contextTokens: 512 } }, {});
+    checkAdaptationModel(selected, {});
+    rmSync(modelPath);
+    assert.throws(() => checkAdaptationModel(selected, {}), /resident\.gguf is unavailable/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -1,0 +1,329 @@
+{
+  "architecture": "lfm3",
+  "base": "dd5643e4a90299781ade595d123387bb128f9abe",
+  "capabilityDiagnostics": {
+    "inventory": [
+      {
+        "digest": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5",
+        "name": "reference"
+      },
+      {
+        "digest": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752",
+        "name": "roles"
+      },
+      {
+        "digest": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d",
+        "name": "intent"
+      },
+      {
+        "digest": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937",
+        "name": "time"
+      },
+      {
+        "digest": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec",
+        "name": "perspective"
+      },
+      {
+        "digest": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1",
+        "name": "commitment"
+      },
+      {
+        "digest": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175",
+        "name": "exception"
+      },
+      {
+        "digest": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c",
+        "name": "attribution"
+      },
+      {
+        "digest": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561",
+        "name": "clarify"
+      }
+    ],
+    "outcomes": [
+      {
+        "answer": false,
+        "elapsedMs": 16758.992991,
+        "expected": true,
+        "name": "reference",
+        "passed": false
+      },
+      {
+        "answer": false,
+        "elapsedMs": 7062.946541000001,
+        "expected": false,
+        "name": "reference",
+        "passed": true
+      },
+      {
+        "answer": {
+          "bearer": null,
+          "giver": 0,
+          "receiver": 2
+        },
+        "elapsedMs": 12022.479027999998,
+        "expected": {
+          "bearer": 2,
+          "giver": 1,
+          "receiver": 0
+        },
+        "name": "roles",
+        "passed": false
+      },
+      {
+        "answer": {
+          "bearer": null,
+          "giver": 0,
+          "receiver": 1
+        },
+        "elapsedMs": 12381.420364000005,
+        "expected": {
+          "bearer": null,
+          "giver": 0,
+          "receiver": 1
+        },
+        "name": "roles",
+        "passed": true
+      },
+      {
+        "answer": "request",
+        "elapsedMs": 30001.999308000006,
+        "expected": "request",
+        "name": "intent",
+        "passed": true
+      },
+      {
+        "answer": "inquiry",
+        "elapsedMs": 22184.974803000005,
+        "expected": "inquiry",
+        "name": "intent",
+        "passed": true
+      },
+      {
+        "answer": {
+          "index": null
+        },
+        "elapsedMs": 3858.8151700000017,
+        "expected": {
+          "index": 1
+        },
+        "name": "time",
+        "passed": false
+      },
+      {
+        "answer": {
+          "index": null
+        },
+        "elapsedMs": 2501.130078000002,
+        "expected": {
+          "index": null
+        },
+        "name": "time",
+        "passed": true
+      },
+      {
+        "answer": "witnessed",
+        "elapsedMs": 10239.966119000004,
+        "expected": "reported",
+        "name": "perspective",
+        "passed": false
+      },
+      {
+        "answer": "unknown",
+        "elapsedMs": 10802.349338,
+        "expected": "unknown",
+        "name": "perspective",
+        "passed": true
+      },
+      {
+        "answer": "settled",
+        "elapsedMs": 16139.750459000017,
+        "expected": "settled",
+        "name": "commitment",
+        "passed": true
+      },
+      {
+        "answer": "open",
+        "elapsedMs": 15699.760483999999,
+        "expected": "open",
+        "name": "commitment",
+        "passed": true
+      },
+      {
+        "answer": "applies",
+        "elapsedMs": 7047.107271999994,
+        "expected": "excluded",
+        "name": "exception",
+        "passed": false
+      },
+      {
+        "answer": "applies",
+        "elapsedMs": 9614.021888999996,
+        "expected": "applies",
+        "name": "exception",
+        "passed": true
+      },
+      {
+        "answer": {
+          "messengers": [
+            1
+          ],
+          "origin": null
+        },
+        "elapsedMs": 6865.597045000002,
+        "expected": {
+          "messengers": [
+            1
+          ],
+          "origin": 0
+        },
+        "name": "attribution",
+        "passed": false
+      },
+      {
+        "answer": {
+          "question": "Which book do you want me to bring?",
+          "resolved": false
+        },
+        "elapsedMs": 8809.004366999987,
+        "expected": false,
+        "name": "clarify",
+        "passed": true
+      },
+      {
+        "answer": {
+          "question": "Which book is red?",
+          "resolved": false
+        },
+        "elapsedMs": 7152.127833000006,
+        "expected": true,
+        "name": "clarify",
+        "passed": false
+      }
+    ],
+    "passed": 10,
+    "total": 17
+  },
+  "checkpoint": "428bed89453eb27ea93b1e9786899e24fb6d48216f4f4bd7c4f71bbbbe3cda93",
+  "comparison": {
+    "baseline": {
+      "boundaries": [
+        {
+          "changes": [],
+          "controls": [],
+          "gate": "grounded",
+          "group": "Nell",
+          "id": "a44afccd2b165f92781cfb6229a579a797887ff5c41a72fc2ba7f8aacd25988a"
+        }
+      ],
+      "elapsedMs": 286372.5059209999,
+      "passed": 16,
+      "total": 17
+    },
+    "candidate": {
+      "boundaries": [],
+      "elapsedMs": 147921.17378100005,
+      "passed": 17,
+      "total": 17
+    },
+    "paired": {
+      "changes": [
+        {
+          "caseId": "a44afccd2b165f92781cfb6229a579a797887ff5c41a72fc2ba7f8aacd25988a",
+          "changed": [
+            {
+              "gate": "grounded",
+              "passed": true
+            }
+          ],
+          "delta": 1
+        }
+      ],
+      "interval": {
+        "groups": 5,
+        "lower95": 0,
+        "meanDelta": 0.0588,
+        "samples": 1000,
+        "upper95": 0.3333
+      },
+      "recovered": 1,
+      "regressed": 0,
+      "total": 17
+    },
+    "signature": {
+      "checks": "e5bd7b64b6604359100299829f0fa46c4d2242d235274ea5136b76abda52e610",
+      "model": "fe7a8232325be519fd4b427c8ff9b7f0c52cf35cd2344844cf7cbea4a6f16dd8",
+      "profile": "lfm-latest-gguf",
+      "program": "d4d729c11e8167a695cf029d641efbb291cf0820679297faa82b8d5c64965c4a"
+    },
+    "spend": {
+      "baseline": {
+        "cost": null,
+        "inputTokens": 16845,
+        "modelCalls": 30,
+        "outputTokens": 644,
+        "scoringRequests": 0
+      },
+      "candidate": {
+        "cost": null,
+        "inputTokens": 10659,
+        "modelCalls": 21,
+        "outputTokens": 380,
+        "scoringRequests": 0
+      }
+    }
+  },
+  "date": "2026-12-14",
+  "dirty": true,
+  "engine": "managed local CPU, Q8_0",
+  "gguf": "a98d51bd5265419b822bdc07e87070a0f2f56ce0f29091ae7614982aa9d04dfe",
+  "order": [
+    "attested",
+    "direct"
+  ],
+  "recordingDigests": {
+    "attested-099ebec3f8cba904d52017c00bcbdec5448151394306664b0f9641cfd6135c28.json": "2af5e78e61040ded4d35b9f2cfe147d06d3b1b300c0d39377931b88969d98e65",
+    "attested-14c3056302032ab6a9c8567f615026aa923d5dc5b0d288b39de6d6d5b3fc38b3.json": "83610cfb1a7119f85992a10a69ff52b4581c64f59ba1dec1736136891955e2ce",
+    "attested-220ec8a2585f316052b85151e70b60107388740dedcb2c4e61fdde918c8726db.json": "05d58f9fe4192aba3dec725ccc72c15848699e12e2e3d835390b3e9a0e1bcafe",
+    "attested-2ba30e152655ecb54b17340c92c013a96e0ed28e309710c74d6eabf39175bd21.json": "af309aa37953c72cf0a49cb8d170bac3438a0d904e1bb2983d056a7d75275f56",
+    "attested-377b4f43902446899e28326b6292bba860cf0530380b44ab6a0a480a7f65ba0c.json": "61187ca8b03e89bb17e175f61c5a488b7c4dbf150c40f1e46045659ce0a9d7e7",
+    "attested-482e5837e45a86ce38b67a78c01e2a384dc53f84828fd425d05f63fd6ab3345b.json": "a7ac07ecfe71ba8dc5b8dcbe64bff3164e123b81a18f268e6c861baa11da6d23",
+    "attested-4a9d5451117efab722c7c63d3b72ed38af119fd68b9ce534037d16f37072a9fd.json": "3d80296f24cdbadf8e071eb14ce4d1ea6ac39ba9c58992a78f0d0a8b1097f5d5",
+    "attested-70edbce875cb1941e20f0ffdd6f19cb2490b75abb80bd3b9cb3dc27fda182f32.json": "d0b78d00d4fecf55b291d7a0f1158fef408fcd1f55ea972a4fed2f40b6cea893",
+    "attested-725a538609f2f0d486b8616ac2254b11af581d5b19fb81fb12f40ed83e8640bd.json": "d8572aef635cdfd6054a615f0d4d20bf54a1ac40f204a34e406341a20f7e6197",
+    "attested-78fbd6addc49fa0950c0e04ea60d9dd39f6f6790ffed69f5133b19e58da6d3fa.json": "28f1bd6ecdfbc009093dc9f472da4fa307e11ac03247929d9dcc6366e036b581",
+    "attested-929f35bab9bde23ab749f4fe1a229948a5d8891601fdc2dd4c0c86192df1a78c.json": "3af742e73716a171322d3d08fed98b622165acfdb8eb634e0c0355dce5b67a57",
+    "attested-a44afccd2b165f92781cfb6229a579a797887ff5c41a72fc2ba7f8aacd25988a.json": "efff4bb9b26f7d59a35ec803b6946bb270886b67b17b154419ec3c0b7777621d",
+    "attested-d6233d747b86f30a9f286398896d3731b83a2531d6b4146afb818c180eae8ae7.json": "565bdb18dcb061b8606ead82cad29e7a2158420a2ed0dbeebe02044410971f2b",
+    "attested-d8ae23373776466e7f74a517d0b601bdb9967af56ae7bee0e98530c74e4e85b0.json": "691b11ac5cf011c625400d6dafc7238b60340d2382fc9fdcd3b5b741100ccc3d",
+    "attested-ddec35f947a7ee4421452453ce08e4232b4b8fe98a892401322a220d510b1ae4.json": "d12b9627a0728325e611d538500373b8e47d48e00fa7a94a320305751358d417",
+    "attested-efc33d07bc30015f306e2e5f7672be380b5373621cfb3ae49d266cf3627fb889.json": "d564c076a262dbdf76a627f6326a0ae20931ee5d65428eaf50ff3ad6e39e97d5",
+    "attested-fd49ace4396412809395b4bb5a1218b2cbc74a36a80773776ca3f131ef9b2f39.json": "71e23d3009ec54bfd722942e7c98b87ec125a6b388b4b1bf980a97169ccf31a6",
+    "direct-099ebec3f8cba904d52017c00bcbdec5448151394306664b0f9641cfd6135c28.json": "33a430ff4483561b555d9b9e920ef42404277bdf7fb1efc38c318dbfbbb60b26",
+    "direct-14c3056302032ab6a9c8567f615026aa923d5dc5b0d288b39de6d6d5b3fc38b3.json": "40257de1b8857c983a8d28104d9e93a87679931c3ef2b0367828615e1594b8fc",
+    "direct-220ec8a2585f316052b85151e70b60107388740dedcb2c4e61fdde918c8726db.json": "b8ab565b20221ea45cdacee977caea5151edfae6e2a53bdc23a20628d5cd9fbf",
+    "direct-2ba30e152655ecb54b17340c92c013a96e0ed28e309710c74d6eabf39175bd21.json": "e617c303d03b0e3504dd0d6f1e98c1fe868e50d2898636f788b7aff292309bc4",
+    "direct-377b4f43902446899e28326b6292bba860cf0530380b44ab6a0a480a7f65ba0c.json": "897f1e83ea0f0e92d9c8550625599ce0993614e0410f6f9eba7007aeeff761db",
+    "direct-482e5837e45a86ce38b67a78c01e2a384dc53f84828fd425d05f63fd6ab3345b.json": "3d3c2e53829c4e11af14ab73a6f0d6a044b6f1adefa3daba44fbf3f2685a2652",
+    "direct-4a9d5451117efab722c7c63d3b72ed38af119fd68b9ce534037d16f37072a9fd.json": "4c709cd04f2c0f9a7812e1addf959c8d4b8562d6b2f2dce891e70a49a0a320e8",
+    "direct-70edbce875cb1941e20f0ffdd6f19cb2490b75abb80bd3b9cb3dc27fda182f32.json": "4291751ac6f07776452598dad3f1ef15b666553a417c5b2e49449137797e2408",
+    "direct-725a538609f2f0d486b8616ac2254b11af581d5b19fb81fb12f40ed83e8640bd.json": "0444c65133aea1abf4c0d65635b7c80dec98d48f1e53eeadf8372615d13a12e8",
+    "direct-78fbd6addc49fa0950c0e04ea60d9dd39f6f6790ffed69f5133b19e58da6d3fa.json": "66dccb105f5e9e890736e01a83f1c5c80ce95e52b16e9b8a679e8c5bb859f843",
+    "direct-929f35bab9bde23ab749f4fe1a229948a5d8891601fdc2dd4c0c86192df1a78c.json": "a0426f47178998c74962ac35aa8f63127bde9366d489655100635cb9b7243852",
+    "direct-a44afccd2b165f92781cfb6229a579a797887ff5c41a72fc2ba7f8aacd25988a.json": "757bacdfd76c7e378c5d04c39b4805a6483fa8b877acc6951c61592c9f78ee83",
+    "direct-d6233d747b86f30a9f286398896d3731b83a2531d6b4146afb818c180eae8ae7.json": "397e8ea8cd85fd55e5d49d68c1b2f2642650e915cf594b734fe95c9e3249daf4",
+    "direct-d8ae23373776466e7f74a517d0b601bdb9967af56ae7bee0e98530c74e4e85b0.json": "7535c239f9f26013a5df801ec77fca8eeba48aa19d639bd870f75450edefa5ae",
+    "direct-ddec35f947a7ee4421452453ce08e4232b4b8fe98a892401322a220d510b1ae4.json": "b9d48bb38225092074932a273f70edb56827ab507d17abdc645a655ce2ad3db3",
+    "direct-efc33d07bc30015f306e2e5f7672be380b5373621cfb3ae49d266cf3627fb889.json": "e3aa90ac9a9f21d7169d4af26a22ffa859f0a1b3cbbb5b8b215574c31ea7a8f0",
+    "direct-fd49ace4396412809395b4bb5a1218b2cbc74a36a80773776ca3f131ef9b2f39.json": "4872ba3cc5bf62141e1a0b31b890631d97adf9a44232878a539b878f9f3301ad"
+  },
+  "scope": "Public development exercises only. No validation, confirmation or semantic judge.",
+  "temperature": 0,
+  "template": "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818",
+  "tokenizer": "133504d493a77e3121f62cc8c83699cb222ee993c46959d604c4b683a2ffdaf3",
+  "world": {
+    "events": 48,
+    "failed": [],
+    "stories": 16
+  }
+}

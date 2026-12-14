@@ -295,7 +295,7 @@ function isNlStoppingPredicate(expression: ts.Expression, checker?: ts.TypeCheck
         ts.isTypeAssertionExpression(current) || ts.isNonNullExpression(current) || ts.isSatisfiesExpression(current))
       current = current.expression;
     if (ts.isCallExpression(current) && ts.isPropertyAccessExpression(current.expression) &&
-        ['with', 'in', 'on', 'partial'].includes(current.expression.name.text)) {
+        ['with', 'in', 'on', 'partial', 'among'].includes(current.expression.name.text)) {
       current = current.expression.expression;
       continue;
     }

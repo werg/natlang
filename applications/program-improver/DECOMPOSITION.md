@@ -394,3 +394,57 @@ improvements per experiment, rejections by reason, and tokens per experiment.
    or only after shadow data?
 4. The 200-record page size and the clip lengths in `brief` are fixed constants. Settings with their reasons, or
    leave until a problem shows up?
+
+## Teaching a local executor
+
+One typed function, teachStep, owns the next teaching decision. It reads a goal,
+training observations, editable components and the history of interventions.
+It chooses an exercise from memory or invents one, a turn to demonstrate, examples to install, a rewrite,
+a registered training method, or an end to practice. The teacher can inspect the
+effect on the next turn. Semantic diagnosis and editing belong together here.
+
+The SDK owns exact boundaries. It validates source groups before consulting the
+suite oracle, reproduces the prefix of a failed execution, checks the complete
+outcome, and compiles edits against the original contracts. The existing evaluator
+measures candidates and enforces the declared selection rule. Only training data
+enters the lesson. Freezing, one final examination, binding and writing evidence
+are state transitions with mechanical preconditions. Hosts supply external model
+drivers, optional fitting services and the independent scoring fixture.
+
+## From a user's goal to a reproducible experiment
+
+Three typed guides own the interpretation of a brief. The user guide elicits observable success and ambiguity,
+the author guide chooses reusable semantic operations and contrasts, and the developer guide locates the next
+discriminating experiment from evidence. Each body doubles as offline instructions. The host selects an explicit
+audience, loads the same bundled source for execution or reading, and accepts only supplied context.
+The rehearsal host clones finite snapshots, replays named changes, projects a participant's observation, and
+indexes independent expected outcomes by observation. Only the application knows the lawful transition,
+perspective and scoring rule. The host checks collisions and split membership, counts actually scored contrasts
+and finds inclusion-minimal failures among observed subsets. The existing campaign chooses what to teach.
+
+### Review evidence
+
+During a development probe the host can retain an explicitly selected JSON excerpt from each
+failed training outcome. The application chooses the shareable fields. Only the developer review
+receives these excerpts. Case grading, curriculum admission and action selection remain independent.
+
+## Investigating reusable abilities
+
+1. A typed Natlang capability interprets a request, binds participants, resolves a reference,
+   reads an exception, identifies a source, assesses access, orders events, tracks a commitment
+   or asks for missing evidence. The host provides only visible rows, binds references by checked
+   position and retains original objects. Each function has independent examples and identity.
+2. A typed strategist selects a discriminating experiment from a supplied inventory. It receives
+   training evidence, aggregate costs and prior findings. A program cannot authorize itself to
+   see protected cases, promote an edition or execute generated source.
+3. The host replays a finite JSON input through an instrumented async entry. Named outputs are
+   checked against their declared contracts. Exact matching calls can reuse the recorded prefix.
+   Changing a value reexecutes the dependent suffix and preserves the original sample.
+4. A finite world script applies production transitions on a cloned snapshot and checks separate
+   observer projections at each checkpoint. Contrast families grow by legal changes. Minimize
+   measured failures per check and distinguish missing evidence from measured passes.
+5. The compiler builds explicitly supplied source alternatives. Pair observations within each
+   source family, reject regressions, report uncertainty and retain the quality/cost frontier.
+   The existing adaptation gateway meters calls. Training, human effort and operating costs
+   stay distinct. A local content-addressed notebook retains audit evidence and an aggregate
+   capability index for future campaigns. Only independent confirmation supports transfer claims.

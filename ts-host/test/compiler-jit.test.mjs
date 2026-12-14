@@ -427,12 +427,23 @@ test('createHttpJitConfig auto-discovers SHAs from /v1/natlang/compile-site/heal
   assert.equal(parseCompileSiteEnv({}), undefined);
   assert.equal(await resolveHttpJitConfigFromEnv({}), undefined);
   assert.equal(parseCompileSiteEnv({ NATLANG_COMPILE_SITE_URL: 'http://127.0.0.1:8097', NATLANG_COMPILE_SITE: '0' }), undefined);
-  const autoDiscovered = await resolveHttpJitConfigFromEnv({}, {
+  const discoveredQueries = [];
+  const autoDiscovered = await resolveHttpJitConfigFromEnv({
+    NATLANG_JIT_SUPPORT_PERSIST: '0',
+    NATLANG_COMPILE_SITE_STATIC_QUERY: '1',
+    NATLANG_COMPILE_SITE_EXCLUDE_TASKS: 'held-out',
+  }, {
     fallbackEndpoint: 'http://127.0.0.1:8097/v1',
-    fetchImpl: async url => url === 'http://127.0.0.1:8097/v1/natlang/compile-site/health'
-      ? { ok: true, status: 200, json: async () => ({ ok: true, compilerSha: 'auto-c', policySha: 'auto-p' }) }
-      : { ok: false, status: 404 },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/health')) return Response.json({ ok: true, compilerSha: 'auto-c', policySha: 'auto-p' });
+      discoveredQueries.push(JSON.parse(init.body));
+      return Response.json({ adapterId: 'nnt1_auto' });
+    },
   });
+  assert.equal(autoDiscovered?.supportPersist, false);
+  assert.equal(autoDiscovered?.includeCallContext, false);
+  await autoDiscovered.compile({siteId: 'auto', resolvedHeaderText: 'Ask a question.'});
+  assert.deepEqual(discoveredQueries[0].exclude_tasks, ['held-out']);
   assert.equal(autoDiscovered?.compilerSha, 'auto-c');
   assert.equal(autoDiscovered?.policySha, 'auto-p');
   assert.equal(await resolveHttpJitConfigFromEnv({ NATLANG_COMPILE_SITE: '0' }, {

@@ -1,3 +1,15 @@
 export * from './types.js';
 export { optimize, resumeOptimization } from './optimize.js';
 export { exportAdaptationPatch, loadAdaptation, revalidateAdaptation } from './export-patch.js';
+export * from './causal.js';
+export * from './pareto.js';
+export * from './teaching.js';
+export * from './methods.js';
+export * from './skill-bundles.js';
+export * from './campaign.js';
+export * from './guide.js';
+export * from './rehearsal.js';
+export * from './cognition.js';
+export * from './interventions.js';
+export * from './investigation.js';
+export * from './economics.js';

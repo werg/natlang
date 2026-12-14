@@ -1,107 +1,104 @@
 # Greyvale · The River Compact
 
 A single-player, live NatLang campaign in a fictional alpine valley in 1372. You command Greykeep.
-Mira Vale is your lieutenant. Your rival Marshal Vey has to make his people listen, too.
+Mira Vale is your lieutenant. Marshal Vey of Redhaven wants the same bridge. Everyone in the
+valley lives by their own program and thinks for themselves: a small local model for the
+villagers and the soldiers, a frontier model for Mira, Vey, Serein and the scribe in your lantern.
 
-![Greyvale at dawn](preview.jpg)
+![The commander and Mira at Greykeep](adventure.jpg)
 
-## First evening
+## The price of a loaf
 
-Open the game at [Greykeep](http://127.0.0.1:4173). The clock starts paused. Try this in Council.
+Crown Bridge decides who can afford to eat. Every watch ends with a contest at its bell. Six bells
+win the right to set the bread toll; otherwise whoever leads after sixteen watches wins, and a tie
+leaves the river under truce. Soldiers stand at the bell for their household. Villagers stand for
+whichever household has earned it: who gave them bread, who kept a loan and who broke one. They
+only change their minds when they witness something new.
+
+## First steps
+
+Open [Greyvale](http://127.0.0.1:4173). The quest panel walks you through the first five steps.
+
+- **Walk** by tapping the ground, using WASD, the arrows or the touch pad. Drag to turn the camera and scroll to zoom.
+- **E** takes the first offered action or stops a walk. **Tab** opens the journal, **M** the field map.
+- **Speak** to the room or to one person. Others nearby can overhear.
+- **The Animus** in your lantern is a scribe bound in glass. Tell it privately what to do and it
+  moves your body for you: *Walk to the first light, kindle it, then whisper to Mira that the
+  valley is awakening.* Moving or pressing Escape interrupts it.
+- **Mira** answers in council when she is beside you at Greykeep. She gives advice, carries your
+  orders, recruits and trains people, and founds workshops. Nothing she drafts happens until you
+  seal it.
+- **Suggestions** above the input are the Animus's own ideas for what to try next. Click one to
+  fill it in and click again to send.
+
+The clock runs on its own: a beat is about five and a half seconds, four beats make a watch.
+While someone in sight is still thinking the beat waits for them, at most two more beats. The
+watch line says so. People who are thinking show a small cloud. Fresh words float above the
+speaker. Press **Why?** beside a person to see what they weighed and how sure they were.
+
+## Leave the road
+
+![A book at the Listening Arch](listening-arch.jpg)
+
+Open **M** and choose a violet diamond. The three wayside libraries each start with
+one book. The Listening Arch teaches a reader to distinguish firsthand accounts from
+hearsay. Hearth of Gold teaches them to answer a gift of bread. A reader of the Ink
+Well's volume can decide when to write an account of a place they enter.
+
+Try telling the Animus *Walk to the Listening Arch and take the book if there is one.*
+It can look again when you arrive. Open your journal to read what you found, lend the
+volume to a traveller or leave it under another arch. The next reader decides whether
+to learn the lesson.
+
+Tap open country on the field map to preview a walk, then follow the lantern trail.
+Use **Mark here** outdoors to name your location. Your map is private. Anything
+you leave on the ground is available to other people within two metres. You might
+return to an empty clearing.
+
+## A promise at the Elms
+
+![Serein at the Elms](elms.jpg)
+
+Ask Pella the baker what she paid last winter. At Amber Mill compare Orsa's story with Tam's.
+The lantern stones at Greykeep, the Elms and Amber Mill remember fragments of the winter toll;
+kindle all three and the lantern can fold the road home. Speak to Serein about what you would do
+when both banks are hungry.
+
+The Silver Leaf is a book. Its bearer adds twelve to their household at the bell. Anyone can carry
+it. You can ask Serein in person, or write a letter and send someone else. The bearer can decline,
+Serein can refuse, and you can win without ever speaking to her.
+
+## Letters, books and loans
+
+Press **M**, select a place, write a request and hand the letter to someone nearby. If they agree,
+they walk there and bring back a dated report. A later visitor can bring newer news.
+
+Books teach. A field guide adds knowledge; a living script teaches a routine and a rule for its
+decisions. Ask the Animus to bind one: *Bind a living script called Wayfarer. Walk a circuit
+between Greykeep and the Elms and decide from the weather whether to repeat it.* Give it to a
+reader; they decide whether to learn it. There is one physical copy of every book.
+
+Offer a book on a four-watch loan to someone beside you. Witnesses remember whether it came home
+on time, and villagers remember it at the bell. At the parade yard, the School of the Lantern lets
+a reader try a lesson on an imagined scene before taking it.
+
+![The field map and a request for news](field-map.jpg)
+
+## Council at Greykeep
+
+![A conversation with Mira](counsel.jpg)
+
+Stand beside Mira at Greykeep and choose **Counsel with Mira**. Try this.
 
 > Recruit Elin under Captain Alden. Write her own loop. Carry reports from the bridge, share spare
 > bread with hungry friends and ask for a second opinion only when she hears a doubtful rumor.
-> Wear a moon when hungry and a star otherwise.
 
-Read the draft. Rehearse it with two hungry friends, then a rumor. A rehearsal executes real charter
-code and stops at the next action or question. Seal to pay for training. You can also revise or
-copy a person who is present. A copy inherits program text and lessons and starts with its own
-food, thoughts and relationships. Click Garrison to read a person's files and reporting line.
+Read the charter, rehearse it at the parade yard, and seal it to pay for a watch of training.
+Orders reach only people who can hear them; if someone has left, send a messenger.
 
-Run the clock or step a beat. You can keep chatting. Four beats make a watch, four watches make a
-day. Each person can take one physical action per watch. The cost of thought is real time. If
-someone leaves before you seal an order, send a messenger. Click a map label to inspect the last
-report and roads. Outside Greykeep the badges show sightings. Witnesses may be mistaken or lie.
+## Running it
 
-A successful claim rings the bell. Six bells win, or lead after sixteen watches. A tie means a truce.
-Only claimants contribute. Each contributes three times skill plus resolve less fatigue, plus three
-if fed, with a minimum of one. Losing costs resolve. Exhausted losers lose skill and withdraw.
-A ration feeds one person for a watch. Drill, rest, load, recruitment and travel all consume an
-action. The resource bar opens the accounts.
-
-**Vigil** is the attention of each army. Its six flames replenish at 3, 6 or 12 per real minute
-including while paused. Choose rates separately by clicking the flame. One private NatLang decision
-costs one flame. Mira and Vey each cost their own side two per consultation. Each new decision
-is charged at dispatch. Older questions wait first. Scripts can keep working for free.
-This bounds the rate of admitted decisions, not generated tokens or provider charges. Real model
-requests can incur costs. Pause to stop new beats. In-flight calls finish in the background.
-
-## Start in this checkout
-
-Use the repository's built Node workspace with Node 24, a signed-in Codex CLI with access to
-gpt-6.3-astra and a configured NatLang model profile for a compatible fine-tune.
-From this directory on a development machine run the following.
-
-```sh
-npm ci
-natlang check --json
-npm test
-npm start
-```
-
-The default rank-and-file profile is the local LFM3 fine-tune named `lfm-latest-gguf`.
-Set `GREYVALE_PROFILE` to an existing named Inkling2 Mini or LFM3 fine-tune to change it.
-There is no model download, embedded credential, escalation or scripted play mode.
-See [native model setup](../../docs/NATIVE_MODELS.md). A game-specific profile can live under
-`.save/config/config.json`. With that private GGUF configuration only, run `node prepare.mjs`
-to disable the long thinking prelude for fast field actions and bind an explicitly selected
-llama-server. Supplying GREYVALE_PROFILE uses the ordinary NatLang configuration instead.
-
-On shared training or serving hosts use [the repository memory ledger](../../AGENTS.md) for all
-commands including the server. Keep the server running for the duration of play. It listens on
-loopback only. The optional PORT setting changes the port. Use one browser tab to drive the clock.
-The game persists one local campaign in `.save/river.json`. Refreshing pauses the clock.
-Changing campaigns replaces this save. Pending decisions can be dispatched again after a restart.
-
-Astra receives Council messages, the command-room projection and the enemy marshal's own isolated
-observations through separate ephemeral Codex sessions. Keep private information out of game messages.
-The game assumes a trusted local player. The save contains both armies. Only the server reads it.
-The browser receives your commander's projection.
-
-See [the program design](DECOMPOSITION.md) and [the actor interface](charter.mjs).
-The painted map and portrait are generated for Greyvale. Fonts and icons are served locally from
-the locked Fontsource and Lucide packages.
-
-## The living atlas
-
-Switch to **Relief** to see roads, contours and which landmarks are visible from Greykeep.
-Select any place to see a west-to-east elevation profile and its fixtures. Greykeep also lists
-the voices you heard. The valley uses a fictional height field with sampled sight lines, a shorter
-view after dark, uphill fatigue and extra height at watch platforms. Positions within each site
-persist until someone approaches a neighbor or takes a road. Roads still take one action.
-
-Whisper, speak and shout use 34, 62 and 88 game dB at one metre. Distance and intervening
-terrain soften the sound. Mills and rapids raise the background. A voice at the background
-level is audible. Nine more dB makes words clear. The intended listener gets no special hearing.
-A named letter travels privately. A named conversation can be overheard.
-
-Open a person's charter to inspect [the TypeScript interfaces](turn.d.ts). Mira can teach a
-method like this in the yard. The example uses a real semantic choice only for a new message.
-
-```ts
-const friend = (await this.look()).find(p => p.at === ctx.here && p.id === "nell")
-if (!friend || friend.id === this.id) return ctx.wait()
-if (friend.distance > 1) return ctx.play(await friend.approach())
-const news = (await this.listen()).find(v => v.understood && v.overheard)
-if (!news || ctx.state.last === news.text) return ctx.wait()
-const reply = await this.decide("news", "How should I treat this report?",
-  ["Confirm it first", "Tell Mira"], news)
-ctx.state.last = news.text
-return ctx.play(await friend.tell(reply, "whisper"))
-```
-
-A semantic await stores its answer by key. Give separate questions separate keys. The server
-replays the method on a fresh observation, starting with the original private state. Inspect the
-scene again before acting. An order cancels unfinished work. Actions are proposals checked at
-commit. The guest has no direct access to other minds or to the host. The game uses structured
-observations for the text-only LFM3 profile. The contest resolves through presence and resolve.
+Run `npm ci`, then `npm start` in this directory, with a signed-in Codex CLI for the frontier model
+and a local NatLang model profile. See [DEVELOPING.md](DEVELOPING.md) for setup, the program
+design and the developer workshop. Mira's portrait was generated for Greyvale. Fonts and icons
+are served locally from the locked Fontsource and Lucide packages.

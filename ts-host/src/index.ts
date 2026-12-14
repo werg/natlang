@@ -72,6 +72,7 @@ export { loadProgramWeights, programWeightsPath, type LoadProgramWeightsOptions 
 export { natlangRuntime, selectModel, bindTunedModel, configuredDecisionModel, type NatlangRuntimeConfiguration,
   type ConfiguredNatlangRuntime } from './configured-runtime.js';
 export { sessionDriver } from './model/driver.js';
+export { codexCliTransport, type CodexCliOptions } from './model/codex-cli.js';
 export { systemOneDecisionScorer, type SystemOneDecisionOptions } from './model/system-one.js';
 export { storeRelease, readRelease, readActive, activateRelease, rollbackRelease, currentManifest, currentRelease, tuneStatus, activeWeights,
   tuneDirectory, tuneJobLock, ACTIVE_SCHEMA, type ActiveRecord, type TuneStatus } from './adaptation/weights/release.js';
@@ -182,3 +183,4 @@ export type {
   FormatSubagentTraceOptions,
   ChunkyMegachunkBridgeOptions,
 } from './model/index.js';
+export { interfaceMethods } from './native/external.js';

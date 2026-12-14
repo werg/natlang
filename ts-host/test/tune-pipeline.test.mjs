@@ -396,3 +396,34 @@ test('native tune operations bind the driver store before executing and propagat
       arm: 'invalid', release: null, partition: 'train' }), /consumer state missing for provenance/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('a campaign fit leaves activation alone and carries actual per-call weights across the evaluator worker', async () => {
+  const root = project(), seen = [];
+  try {
+    const { loadEvaluationSuite, evaluate } = await import('../dist/evaluation/index.js');
+    const { createNativeTuneMethod } = await import('../dist/optimization/index.js');
+    writeFileSync(join(root, 'main.ts'), 'import outer from "./outer.nl"; export default outer;');
+    writeFileSync(join(root, 'suite.mjs'), `export default {
+      id:'test-weights', program:{root:'.',id:'weighted',entry:'main.ts'}, components:'lambda-only',
+      executorIdentity:{id:'local',configuration:{}}, budget:{maxRollouts:3,maxProposals:1,maxModelCalls:20},
+      cases:[{id:'one',group:'one',split:'train',input:'sample'}],
+      fixture:{async create(c,ctx){const app=await ctx.loadFreshProgram(); return {execute:()=>ctx.runtime.run(()=>app.default(c.input))}}},
+      score(c,obs){return {quality:Number(obs.result==='SAMPLE')}}
+    }`);
+    const suite = await loadEvaluationSuite(join(root,'suite.mjs'));
+    const tuneOptions = {root, program:suite.program, settings, student:student(root),
+      teacher:scriptedModel(respond).driver, teacherId:'teacher:test', serve:serve(seen)};
+    const fit = await createNativeTuneMethod({tuneOptions}).fit({});
+    try {
+      assert.equal(fit.meta.activated,false);
+      assert.ok(!host.readActive(root));
+      seen.length=0;
+      const result=await evaluate(suite,{split:'train',driver:fit.driver, weights:fit.weights, executorIdentity:fit.identity});
+      assert.equal(result.quality,1);
+      assert.ok(seen.length>=2);
+      assert(seen.every(stack=>stack.length===1));
+      assert.equal(new Set(seen.flat()).size,2);
+      assert.deepEqual(activeNativeAdapters(),[]);
+    } finally { await fit.close(); }
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});

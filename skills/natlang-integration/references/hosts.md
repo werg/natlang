@@ -169,6 +169,12 @@ window; a reported 2,048-token window therefore yields a 1,024-token prompt budg
 Use an explicit `contextTokens` setting when the service reports no reliable capacity. A context error still means
 the actual prompt and reply must fit: shorten the input, decompose the work, or configure the service's real limit.
 
+To run calls on the user's own Codex subscription through the Codex CLI, use
+`chatCompletionModelTurn(codexCliTransport({ model, effort }))` from `@natlang/node`: each request is one ephemeral,
+read-only `codex exec` session, and the CLI keeps its own sign-in fresh. It cannot score decisions; finite calls
+generate their value unless the runtime has a separate decision model. `codex-cli-failed` means the CLI gave no
+answer: run `codex login` and check access to the model.
+
 A driver receives `{ messages, tools, temperature, seed, max_tokens }` and returns ordered tool calls plus optional text and usage:
 
 ```ts
@@ -180,6 +186,8 @@ A driver is an ordinary function, so it composes: wrap one to limit requests in 
 
 A custom managed GGUF needs `local.contextTokens` or `NATLANG_MODEL_CONTEXT_TOKENS` before startup; both are
 positive whole-number per-slot limits. On `model-context-required`, set the actual capacity supported by that file.
+Adaptation preflight checks each local executor, reflection and judge profile with its own resolved model, template, server and release. For an unavailable managed model check the named profile's file paths and server before retrying. Use setup for missing stock assets.
+
 Stock model capacities and request defaults apply only to the selected stock model. Environment file, template,
 server and context overrides resolve before defaults and identity. `resolveModelChoice(profile)` is pure with
 respect to environment selection; use its optional second environment argument, or
@@ -217,6 +225,22 @@ collection records actual generated turns only. Finite decision readouts still r
 does not turn them into generation. A capture path that cannot represent scored decisions fails explicitly; use a
 score-aware collection path rather than treating scoring as a generated demonstration. An executor identity override cannot accompany an adaptation candidate: evaluate the
 candidate on its bound executor. Ordinary evaluation keeps its existing behavior and omits `modelTurns`.
+
+Live site compilation honors the same scope, task exclusions, query and support
+settings for discovered and explicitly selected endpoints. Set
+`NATLANG_JIT_SUPPORT_PERSIST=0` to keep support records out of durable storage,
+`NATLANG_COMPILE_SITE_STATIC_QUERY=1` to omit the live argument query and
+`NATLANG_COMPILE_SITE_SUPPORT_TRACES=0` to omit support examples. Authored
+instructions and partially bound arguments are still visible to the compiler.
+
+An optimization report distinguishes unchanged instructions from a selected edit.
+For a rejected proposal, inspect its recorded measurements to see which stages
+ran. A rejection during the initial comparison provides no validation score for
+that edit. A high average can still fail an individual required gate.
+
+When adapting a subdirectory, ambient declarations inherited from a parent package
+contribute to the program fingerprint. Source export leaves those declarations in place.
+Rebuild and revalidate the adaptation after changing an inherited declaration.
 
 Evaluation fixtures read source assets relative to `context.programRoot`, the absolute authored program directory
 also available as `PreparedSuite.programRoot`. Preflight, normal evaluation and source optimization pass the same
@@ -277,3 +301,38 @@ no scorer is available. Graph budgets meter decision requests instead of disabli
 Refinement verdict keys bind the canonical value, relational context, untrusted provenance, normalized predicate,
 judge system prompt, and declared model identity/revision/configuration. Anonymous runtime scorers reuse verdicts only
 for the same scorer within one task.
+
+### Discover methods on scoped Node objects
+
+Use `interfaceMethods(declarations, "Box")` from `@natlang/node` once with a self-contained
+TypeScript declaration string. Call the returned function with an array of granted method names
+to obtain a serializable name-to-signature map including documentation and overloads. Include
+this map in an observation to let a model discover currently available operations. Check grants
+again at invocation. Descriptions alone grant no access. Fix declaration syntax errors in the
+supplied string, declare the requested top-level interface, and grant only callable members
+declared there or on its local bases. External imports and library files are not loaded.
+
+## Teacher-guided local adaptation
+
+Use `teach` from `@natlang/node/optimize` with a prepared evaluation suite, student and teacher drivers, objective, teacher identity and any judge driver and identity. Run `practice`, inspect `review()`, then `examine` once. Only call `publish` on a passing report. Always close in a finally block. See docs/ADAPTATION.md for the full lifecycle.
+
+* Supply a stable identity for every model, memory, oracle and fitter. Bind each fitted release to a distinct identity and retain its weights separately.
+* If an exercise is refused, check that the oracle reproduces declared groups, handles the input and excludes protected siblings. A reusable bank needs an intact digest and a destination oracle.
+* Interventions require training cases. Select a recorded generation from a failed case. A divergent prefix needs a reproducible fixture. Scored decisions still participate in evaluation, but a case using one cannot supply a generated replay.
+* Finish pending operations before the next step. For a closed, exhausted or examined session start a fresh run directory. Keep the final groups sealed when developing further changes.
+
+### Rehearsal and guide integration
+
+Import `guide` and `defineRehearsal` from `@natlang/node/optimize`. Read `guide('author').instructions`
+offline, or use `runtime.run(() => guide('author').advise({goal,evidence}))` with a nonempty goal
+and shareable data. Choose user, author or developer. Inside a campaign call `probe()` before
+`advise(lab)` to use the same strategist budget. Use cloneable snapshots disconnected from live
+services, derive inputs with observe and expected values independently with expected. Keep each
+source family in a unique group. If observations collide, remove duplicates or model uncertainty.
+Use a training ID from preview() for replay. Reserve full effect checks for the suite.
+
+### Replay and investigation hosts
+
+Use `experiment`, `playScenario`, `compileAlternatives` and `investigate` from `@natlang/node/optimize`. Bind explicit program, model, scoring and configuration identities. Use trusted sources and a detached JSON snapshot. Keep live effects outside replay. Supply exactly one original observation per registered training case. When replay rejects an edit, restore the receipt or record the new branch. Handle missing and ambiguous references before resolving object privileges. Use `evidenceAt` on an authorized event stream with finite observation times. Use complete quoted words for `bindQuotation` and visible indices for `bindRoles`.
+
+Register the baseline and every runner, pass the supplied metered driver, budget each next experiment and retain its receipt in a single-writer private directory. Unknown selections require a registered experiment name. Rebuild under a new identity for changed source or checks. Recover a damaged receipt from its original copy. Query curriculum only for a completed experiment. Cross-study summaries are hints. Confirmation is separate. Report finite nonnegative external cost, human minutes and training seconds only when measured. Use the approved target report to verify transferred bundles.

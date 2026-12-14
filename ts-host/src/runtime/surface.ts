@@ -40,6 +40,8 @@ export interface NatlangCallableMethods<A extends unknown[], R> {
   in(context: Context): NatlangFunction<A, R>;
   /** The same function with its first parameters bound to these values (as `bind` binds them, checked now); a new function of the rest. */
   partial<B extends Partial<A>>(...bound: B): NatlangFunction<NatlangDropBound<A, B>, R>;
+  /** The same function with its result narrowed to one of these values, known only when the choice is made; a new function. */
+  among<V extends R & (string | number | boolean)>(values: readonly V[]): NatlangFunction<A, V>;
 }
 /** A compiled natural-language function: asynchronous, typed, and monitored. */
 export type NatlangFunction<A extends unknown[] = any[], R = any> = ((...args: A) => Promise<R>) & NatlangCallableMethods<A, R>;
@@ -201,3 +203,5 @@ export function assume(value: unknown, predicate?: string | readonly string[]): 
 /** Host and application helper: one entry point over a crisp and a natural-language implementation (see ./pluggable.ts). */
 export { pluggable } from "./pluggable.js";
 export type { PluggableMode, PluggableImplementations, PluggableOptions } from "./pluggable.js";
+
+export {selectReference,bindRoles,bindQuotation,evidenceAt,type ReferenceResult} from './references.js';

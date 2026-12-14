@@ -147,6 +147,10 @@ export default defineEvaluationSuite({ id: 'installed-cli', program: { root: '.'
       const artifactPath = join(directory, 'uppercase.json');
       writeFileSync(artifactPath, JSON.stringify(adapted));
 
+      const preflight = await cli(['teach', suitePath, '--objective', 'Copy the input', '--dry-run'], directory, env);
+      assert.equal(preflight.status, 0, preflight.stderr);
+      assert.equal(JSON.parse(preflight.stdout).fixtures.cases, 3);
+      assert.equal(seen.length, 0);
       const baseline = await cli(['eval', suitePath, '--split', 'validation', '--baseline', '--json'], directory, env);
       assert.equal(baseline.status, 0, baseline.stderr);
       assert.equal(JSON.parse(baseline.stdout).quality, 1);

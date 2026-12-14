@@ -1,0 +1,4 @@
+interface:
+  display_name: "Natlang Adaptation"
+  short_description: "Adapt Natlang programs for small local models with causal attribution, probes, and Pareto compression"
+  default_prompt: "Use $natlang-adaptation to diagnose and adapt this Natlang program for a small local model."

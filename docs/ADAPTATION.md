@@ -104,3 +104,135 @@ Preflight checks compilation, inventory, split/budget/profile configuration and 
 A package target may declare `adaptation: "artifacts/best.json"`. The artifact must be included in the package archive. The target context also has optional `program`, `adaptation`, and `executorIdentity` fields for hosts that validate and supply those values. Merely declaring the path does not configure an unrelated runtime constructed by application code; the application must pass the binding into the runtime it uses.
 
 Bundled terminal applications and the triage target use `context.runtime`, so launcher selection reaches their calls. SDK applications creating another runtime must pass the context program, binding and executor identity explicitly. Browser apps import portable binding APIs from `@natlang/browser`, load artifact JSON through their asset pipeline, and supply embedded build metadata and a matching configured driver. Browser inference contains no evaluation workers or optimizer.
+
+## Teach a local executor
+
+Use a compiled evaluation suite with distinct train, validation and test groups. Select a single named function through the existing component list or select several authored components together. Set the local student in `models.executor` and the controller in `models.reflection`. Supply a separate judge when the fixture uses one. Use an independent executable check for commitments, state changes or other critical outcomes.
+
+```sh
+natlang teach suite.mjs --objective "Preserve who promised what to whom" --dry-run
+natlang teach suite.mjs --objective "Preserve who promised what to whom" --out lesson
+```
+
+Preflight creates and disposes fixtures without inference. A normal run writes a report and, on approval, a standard adaptation in `selected.json`. Exit 3 means no publication. Read the disposition, gate counts, coverage and paired scores. A change must preserve fully solved practice cases, beat the original under the suite's validation selection rule, and satisfy the final gates and resource limits without any drop in individual validation or test scores. Whole-program guidance requires validation coverage of every authored function. A new lesson needs a fresh directory. Publication leaves the active program unchanged.
+
+For interactive use, pass the same prepared suite and actual model drivers.
+
+```js
+import { loadEvaluationSuite } from '@natlang/node/evaluation'
+import { teach } from '@natlang/node/optimize'
+
+const suite = await loadEvaluationSuite('suite.mjs')
+const lesson = teach(suite, { student, teacher, teacherIdentity, objective })
+try {
+  await lesson.practice(1)
+  console.log(lesson.review())
+  await lesson.practice()
+  const report = await lesson.examine()
+  if (report.passed) await lesson.publish()
+} finally {
+  await lesson.close()
+}
+```
+
+Each practice step spends one proposal. The controller can request a minimal contrast, retrieve an exercise, replace a failed generation turn, install examples, rewrite instruction segments, invoke a registered fitter or stop. Reserve enough suite rollouts for the baseline, each training run and replay, missing exercises on earlier candidates, validation of all eligible candidates and two final test runs. A request reservation can protect capacity until examination. Budget exhaustion ends the lesson without publication.
+
+The optional suite field `teaching` accepts a default objective and these hooks.
+
+* `oracle` has a stable identity, a synchronous `group(input)` reproducing every declared group and an asynchronous `expected(input)` that rejects invalid inputs. Use `await lesson.demonstrate(inputs)` before practice to add examples. Each input spends a proposal. Duplicates and protected siblings are filtered before labeling.
+* `memory` supplies an identity and `retrieveInput(query, signal)` to read a prior exercise from an authorized store. The destination oracle checks the group and recreates the label. Return undefined for a miss.
+* `demonstration(row)` projects the expected answer when the scorer uses a rubric. Return undefined to allow only outputs verified by executing the task. The default treats expected values as answers.
+
+The SDK accepts host-authorized `methods` keyed by name. Each has a pinned identity and `fit` receives the objective, training cases, verified corrections, current instructions and cancellation signal. Return a driver and a fresh executor identity including a durable release digest, optionally with an asynchronous close method. The host owns fitting costs and storage. The selected artifact binds to that exact executor. No fitting service runs by default.
+
+Practice sends training inputs, labels, feedback and generated replies to the configured teacher. Keep protected or private material out of these projections. Review is in memory. Use `--export-training` or `exportTraining: true` only with permission to retain practice data. The exam then writes a private review file and an input-only exercise bank. A later lesson can call `await lesson.reuse(path)` on the bank with its own oracle. The digest checks integrity. Establish trust in the source separately. The review file has no automatic admission to model training.
+
+## Running a campaign
+
+`adapt(prepared, { student, strategist, strategistIdentity, ... })` from
+`@natlang/node/optimize` runs the authored campaign strategist. Model
+drivers, the scoring fixture and any fitting methods come from the host.
+See the [Greyvale dialogue campaign](../applications/greyvale/adapt-voice.mjs)
+for a working example.
+
+1. Supply a training oracle that recognizes source groups and a perturbation
+   function that varies one relevant fact. Project generated replies onto a
+   meaningful observable effect with `project(result)`. Use a local training
+   scorer to keep this step free of remote calls. `campaign.probe()` measures
+   these variations. `campaign.usage()` includes the initial student pass.
+2. Let `campaign.run()` choose exercises or call `campaign.curriculum(indices)`
+   with indices from the current `campaign.exercises()`. The session rechecks
+   source eligibility, asks the independent oracle for labels and only runs
+   the added cases for an unchanged candidate.
+3. `campaign.diagnose()` compares student failures with the teacher. Treat
+   failures shared by both as prompts for investigation. A typed boundary
+   example needs matching serializable arguments and successful returns from
+   both runs. The teacher can select specific calls for function-local examples.
+   Local traces, corrections and exercise banks require explicit training
+   export. Embedded examples become part of the published instruction text.
+4. Strategy calls, interventions, transfer screens, practice and the exam
+   share the suite allowance. External retrieval and training jobs need
+   separate accounting. A native fit uses its configured tuning dataset,
+   stages the release and evaluates with strict per-call bindings. Publishing
+   a teaching artifact leaves the active native release untouched.
+5. Call `confirm()` only if the strategist has yet to confirm. A single
+   independent group supplies a paired difference but no uncertainty interval.
+   The live table shows practice results. Use the paired validation and final
+   comparisons for release decisions.
+6. After `publish()`, pass a changed lambda key as the `component` field
+   of `exportSkillBundle`. Only one selected destination may match the
+   compiler contract. The transfer screen recompiles the template and the
+   destination can deploy the resulting artifact on its original executor.
+   Free-text guidance uses a driver wrapper and needs that same wrapper at
+   deployment. The source campaign score measures the complete selected
+   program. Confirm each transfer again at its destination.
+
+### Generate the cases from behavior
+
+The [design walkthrough](DESIGNING_WITH_NATLANG.md) shows how to generate related cases from
+snapshots with `defineRehearsal`, replay the simpler subsets of one failure and run the executable
+developer guide within the strategist's allowance. The guides are also available with `natlang guide`.
+
+## Find the decision that changes the outcome
+
+Use the Node optimization package for a development investigation. Keep execution on a detached snapshot. Only the application knows which parts of its state an observer may see. Record those inputs before invoking the model. Never pass a database connection, unfiltered world state, a live payment operation or an evaluator into a replay.
+
+```js
+import { experiment, summarizeTrials, compareTrials } from '@natlang/node/optimize'
+
+const lab = experiment({
+  identity: buildAndModelDigest,
+  contracts: { item: { type: 'integer', minimum: -1 } },
+  async execute({ words, visible }, stage) {
+    const titles = visible.map(x => x.title)
+    const i = await stage('item', { words, titles }, () => resolveItem(words, titles))
+    if (i >= visible.length) throw Error('Choose a visible item.')
+    return i < 0 ? null : visible[i].id
+  },
+  check: (c, actual) => ({ identified: actual === c.expected }),
+})
+const cases = rehearsal.training()
+const samples = []
+for (const c of cases) samples.push(await lab.record(c))
+const evidence = summarizeTrials(cases, samples)
+const debug = lab.inspect(cases[0], samples[0])
+await debug.replay()
+const alternative = await debug.replace(0, -1)
+```
+
+A stage takes a name, its complete JSON input and a function that computes its output. Supply contracts in the runtime's JSON Schema subset. Group parallel work into one stage. Check application-specific invariants such as ownership and index ranges at the consuming boundary. A replay verifies the case, contract, inputs, path, final output and checks. A replacement keeps the exact prefix and runs the rest again. Use `resume(i)` to sample afresh from step i. For a known successful recording of the same experiment use `diagnose(reference)` to swap matching steps in both directions. A changed input downstream makes that step ineligible for a direct swap. Rerunning stochastic work can change the outcome on its own. Repeat the unchanged suffix before attributing an effect.
+
+Use `audit(async (input, output) => ...)` to apply an independent judge to the replayed output. The judge sees neither the expected answer nor the intermediate claims. If a form says unknown and the spoken reply invents a person, the form check can pass and the speech check can fail. Record both. The audit digest points to the original recording. A digest detects mismatches, it does not authenticate a source.
+
+Use `playScenario(seed, script, { apply, observe, check })` for a chronological script of actions with integer watches. It clones the seed, runs each transition and checks a detached view at every step. Draw related scripts from one source family. Changes observable only to the evaluator must stay out of an actor's input. Label insufficient evidence as such.
+
+### Search representations
+
+1. Inspect `cognition().inventory` and `capabilitySource(name)`. Each capability is a typed Natlang function. Run `assessCapabilities()` inside the runtime for public diagnostic exercises. Record unavailable calls separately from wrong answers. The inventory covers references, roles, intent, time, perspective, commitment, exceptions, attribution and clarification. These examples are public development material.
+2. Build named patches with `compileAlternatives(files, patches)`. Each patch maps relative paths to complete replacement source. An empty patch compiles the baseline. Use the resulting source digest and `load('entry.ts')`. Only execute trusted developer sources. An in-memory compiler provides no isolation for hostile JavaScript.
+3. Register runners in `investigate({directory, application, goal, identity, cases, baseline, experiments, student, strategist, budget})`. Supply only training cases with group and changes from the rehearsal. Include program, exact model and tokenizer, sampling, scorer and runner configuration in identity. Each runner receives the metered driver and one case. Pass only the input to the program. Return an original recorded trial. Use a single writer per notebook. Each `next()` grants one experiment its declared allowance. The baseline runs first. The Natlang investigator chooses a remaining name, predicts an outcome and specifies a disproof. A completed study returns null. A failed invocation can consume provider resources even if no complete receipt was written.
+4. `inventory()` shows completed work and the remaining alternatives. Other studies contribute aggregate counts and spend. The current frontier excludes any previously passing check that regressed, then compares cases passed, local calls and strategist calls. `curriculum(name)` returns minimal failing changes per check and simpler passing controls. Let the suite oracle verify any new exercise before calling `campaign.demonstrate`. Keep source siblings together. Store trusted receipts in a private directory. Protect raw recordings separately.
+5. For a manual comparison use `compareTrials(cases, before.rows, after.rows)`. It pairs by case, counts fixes and losses, lists individual changed checks and resamples whole source groups. An interval needs at least two groups. A tiny group count warrants caution. A practice win can justify an experiment in the existing teaching ladder. It grants no promotion.
+6. After one sealed confirmation, `campaign.verifyTransfer(bundle.id)` reports screening, selection and positive confirmed target lift separately. Only the selected bundle digest receives credit. Repeated reads reuse the existing report. Use a fresh target application and source families to claim cross-application transfer.
+
+The confirmation report includes fit wall time, per-case serving calls, physical scoring requests where available, latency, role usage, raw lift and its paired interval. Supply `additionalSpend` with humanMinutes, trainingSeconds and externalCost when known. External cost covers expenses outside the metered model requests. Supply zero only for a known zero. Credited lift requires approval. Lift per thousand reflection tokens excludes judge tokens. Total cost needs provider prices and external cost. Incomplete denominators stay null. Report costs for failed attempts and prior studies alongside the final campaign.

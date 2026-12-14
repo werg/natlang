@@ -1,11 +1,12 @@
 # Natlang skills
 
-This repository includes two standalone skills for coding agents (Claude Code, Codex):
+This repository includes three standalone skills for coding agents (Claude Code, Codex):
 
 | Skill | Use |
 |---|---|
 | [natlang-authoring](natlang-authoring/SKILL.md) | Write, check, run, test and debug natlang programs; tune or optimize them |
 | [natlang-integration](natlang-integration/SKILL.md) | Build Node and browser applications on the natlang runtime |
+| [natlang-adaptation](natlang-adaptation/SKILL.md) | Run sample-efficient local-model adaptation campaigns (causal attribution, local probes, Solve-Absorb-Compress ladder) |
 
 ## Install
 

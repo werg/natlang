@@ -97,3 +97,4 @@ export type {
   ChunkyMegachunkHook,
   ChunkyMegachunkTelemetry,
 } from './chunky-hook.js';
+export { selectReference, bindRoles, bindQuotation, evidenceAt, type ReferenceResult } from './references.js';

@@ -121,7 +121,10 @@ export function decisionModelConfig(value: DecisionModel, options: { requireIden
 }
 
 /** One natlang invocation's trace, delivered to the runtime's trace sink when the invocation ends. */
-export type InvocationTrace = { callId: string; parentCallId: string | null; taskId: string;
+export type InvocationTrace = {
+  /** Opt-in training diagnosis. Only detached JSON values cross this boundary. */
+  boundary?: { inputs: Record<string, unknown>; output: unknown; signature: string };
+  callId: string; parentCallId: string | null; taskId: string;
   adaptation?: Record<string, unknown>; definitionId: string; name: string; outcome: string; detail: string; events: Record<string, unknown>[] };
 /** Receives each invocation's complete trace when it ends. A sink with `stream` also sees the trace as it grows (`events`
  * is the whole list so far), so a process that is stopped mid-call still leaves the calls it had in flight. */
@@ -185,7 +188,7 @@ export type NatlangRuntimeOptions = {
   executorIdentity?: ExecutorIdentity;
   isolateModules?: boolean;
   signal?: AbortSignal;
-  evaluation?: { id: string; caseId: string; replicate: number };
+  evaluation?: { id: string; caseId: string; replicate: number; captureBoundaries?: boolean };
   codeEdits?: 'allow' | 'deny';
   model?: ModelDriver | ModelConfig;
   /** Optional independent scorer for finite decisions and refinement probabilities. */

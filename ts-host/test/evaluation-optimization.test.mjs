@@ -720,3 +720,16 @@ test('the plan of an experiment is journaled before the edit and a resumed run r
   assert.equal(resumed.state.ledger.proposals, whole.state.ledger.proposals, 'the proposal was charged once');
   assert.deepEqual(resumed.state.selector, whole.state.selector);
 });
+
+test('rejected proposals report the measured comparison separately from selected validation', async () => {
+  const fixture = fixtureSuite(), suite = await loadEvaluationSuite(fixture.path);
+  const model = scriptedModel(() => 'return value');
+  const result = await optimize(suite, { executor: model.driver,
+    reflection: rewriteComponents(() => 'Return all of value.'), finalTest: false,
+    budget: { ...suite.suite.budget, maxProposals: 1 }, out: join(fixture.root, 'comparison') });
+  const event = result.state.history.find(item => item.type === 'rejected');
+  assert.deepEqual(event.measurements.map(row => [row.split, row.cases, row.quality]), [['mini', 1, 0], ['mini', 1, 0]]);
+  const text = readFileSync(join(result.directory, 'report.md'), 'utf8');
+  assert.match(text, /original instructions remained selected/);
+  assert.match(text, /rejected. Measured on initial comparison\./);
+});

@@ -1,3 +1,4 @@
+import { teach, checkTeaching } from '../optimization/teaching.js';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { buildProject } from '../compiler/node-project.js';
@@ -10,10 +11,18 @@ import { loadAdaptation, exportAdaptationPatch, revalidateAdaptation } from '../
 import { optimize, resumeOptimization } from '../optimization/optimize.js';
 import { configuredDecisionModel } from '../configured-runtime.js';
 import { loadModelConfiguration, createResolvedModelSession, executorIdentityForChoice, localModelPrerequisites, sessionDriver } from '../model/index.js';
+import { profileEnvironment, type ResolvedModelChoice } from '../model/config.js';
+
+export function checkAdaptationModel(choice: ResolvedModelChoice, environment: NodeJS.ProcessEnv = process.env): void {
+  if (choice.kind !== 'managed-local') return;
+  const local = localModelPrerequisites(profileEnvironment(choice, environment), choice.release);
+  if (!local.available) throw new Error('managed model ' + local.model + ' is unavailable; check the selected profile’s model, template and server or run natlang setup for a stock model');
+}
+
 export async function adaptationCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv; const words: string[] = [], flags = new Map<string, string | true>();
-  const boolean = new Set(['--json', '--baseline', '--dry-run', '--preflight']);
-  const valued = new Set(['--project', '--out', '--suite', '--artifact', '--split', '--strategy', '--seed', '--mapping', '--decision-model']);
+  const boolean = new Set(['--export-training', '--json', '--baseline', '--dry-run', '--preflight']);
+  const valued = new Set(['--objective', '--project', '--out', '--suite', '--artifact', '--split', '--strategy', '--seed', '--mapping', '--decision-model']);
   try {
   for (let at = 0; at < args.length; at++) {
     const value = args[at]!;
@@ -30,11 +39,12 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     inspect: ['--json', '--project'], 'export-source': ['--json', '--project', '--out'],
     revalidate: ['--json', '--suite', '--mapping', '--out', '--dry-run', '--preflight', '--decision-model'],
     eval: ['--json', '--baseline', '--artifact', '--split', '--dry-run', '--preflight', '--decision-model'],
+    teach: ['--objective', '--export-training', '--json', '--out', '--seed', '--dry-run', '--preflight', '--decision-model'],
     optimize: ['--json', '--strategy', '--out', '--seed', '--suite', '--dry-run', '--preflight', '--decision-model'],
   };
-  if (!action || !allowed[action] || !['adapt', 'eval', 'optimize'].includes(command!)) throw new Error('unknown adaptation command');
+  if (!action || !allowed[action] || !['adapt', 'eval', 'optimize', 'teach'].includes(command!)) throw new Error('unknown adaptation command');
   for (const flag of flags.keys()) if (!allowed[action]!.includes(flag)) throw new Error('option is unsupported for ' + action + ': ' + flag);
-  if (command === 'adapt' && action !== 'inspect' && words.length !== 2 || command === 'eval' && words.length !== 1 ||
+  if (command === 'adapt' && action !== 'inspect' && words.length !== 2 || (command === 'eval' || command === 'teach') && words.length !== 1 ||
     command === 'optimize' && words.length !== (words[0] === 'resume' ? 2 : 1) || command === 'adapt' && action === 'inspect' && words.length > 2)
     throw new Error('supply the expected suite, artifact, or run path for ' + action);
     if (command === 'adapt' && words[0] === 'inspect') {
@@ -67,6 +77,10 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     const suitePath = command === 'adapt' ? option('--suite') : resume ? option('--suite') : words[0];
     if (!suitePath) throw new Error('supply an evaluation suite module; resume requires --suite');
     const prepared = await loadEvaluationSuite(suitePath);
+    if (command === 'teach') {
+      checkTeaching(prepared, option('--objective'));
+      if (!prepared.suite.models?.reflection) throw new Error('Declare the teaching model in suite.models.reflection.');
+    }
     const executorConfig = loadModelConfiguration(prepared.suite.models?.executor);
     const executorIdentity = executorIdentityForChoice(executorConfig.choice);
     const decisionSelection = option('--decision-model') ?? prepared.suite.models?.decision;
@@ -74,7 +88,7 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     if (flags.has('--dry-run') || flags.has('--preflight')) {
       const models = [executorConfig, ...(prepared.suite.models?.reflection ? [loadModelConfiguration(prepared.suite.models.reflection)] : []),
         ...(prepared.suite.models?.judge ? [loadModelConfiguration(prepared.suite.models.judge)] : [])];
-      if (models.some(model => model.choice.kind === 'managed-local') && !localModelPrerequisites().available) throw new Error('managed model is unavailable; run natlang setup --yes');
+      for (const model of models) checkAdaptationModel(model.choice);
       const decision = await configuredDecisionModel(executorConfig, { decisionModel: decisionSelection });
       try {
         const fixtures = await preflightEvaluation(prepared);
@@ -109,7 +123,7 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
           { signal: abort.signal, judge: judgeDriver, decisionModel: decision?.model });
         const out = resolve(option('--out') ?? 'revalidated.json'); mkdirSync(dirname(out), { recursive: true }); writeFileSync(out, canonical(artifact)); output({ artifact: out, digest: artifact.digest }); return 0;
       }
-      if (command !== 'optimize') throw new Error('unknown adaptation command');
+      if (command !== 'optimize' && command !== 'teach') throw new Error('unknown adaptation command');
       const reflectionConfig = loadModelConfiguration(prepared.suite.models?.reflection);
       reflection = createResolvedModelSession(reflectionConfig.choice, process.env, process.stderr);
       const strategy = option('--strategy') ?? 'gepa'; if (strategy !== 'gepa' && strategy !== 'reflection') throw new Error('unknown optimization strategy');
@@ -118,6 +132,17 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
         judge: judgeDriver, decisionModel: decision?.model,
         out: option('--out'), seed: Number(option('--seed') ?? 0), signal: abort.signal,
         progress: (event: Record<string, unknown>) => process.stderr.write(JSON.stringify(event) + '\n') } as const;
+      if (command === 'teach') {
+        const lesson = teach(prepared, { ...options, student: driver, teacher: options.reflection, teacherIdentity: options.reflectionIdentity,
+          objective: option('--objective'), exportTraining: flags.has('--export-training') });
+        try {
+          await lesson.practice();
+          const report = await lesson.examine();
+          const artifact = report.passed ? await lesson.publish() : null;
+          output({ directory: lesson.directory, artifact: artifact?.digest ?? null, report });
+          return artifact ? 0 : 3;
+        } finally { await lesson.close(); }
+      }
       const result = resume ? await resumeOptimization(prepared, words[1]!, options) : await optimize(prepared, options);
       output({ directory: result.directory, artifact: result.artifact.digest, report: result.report }); return abort.signal.aborted ? 130 : 0;
     } finally { process.removeListener('SIGINT', interrupt); await decision?.close(); await judge?.close(); await reflection?.close(); await executor.close(); }

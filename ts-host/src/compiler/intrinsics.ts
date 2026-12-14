@@ -16,7 +16,7 @@ export const ITERATE_ON_SIGNATURE = '<T, A extends unknown[]>(step: (state: T, .
 export const RESERVED_CALLABLE_PROPERTIES: ReadonlySet<string> = new Set([
   'call', 'apply', 'bind', 'name', 'length', 'prototype', 'constructor', '__proto__', 'caller', 'arguments',
   'toString', 'toLocaleString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
-  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__', 'then', 'iterateOn', 'in', 'with', 'on', 'partial',
+  '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__', 'then', 'iterateOn', 'in', 'with', 'on', 'partial', 'among',
 ]);
 
 /** The camelCase identifier a file or function name with separators stands for: `read-limits` is `readLimits`. */
@@ -179,6 +179,8 @@ interface NatlangCallableMethods<A extends unknown[], R> {
   in(context: NatlangContext): NatlangFunction<A, R>;
   /** The same function with its first parameters bound to these values (as \`bind\` binds them, checked now); a new function of the rest. */
   partial<B extends Partial<A>>(...bound: B): NatlangFunction<NatlangDropBound<A, B>, R>;
+  /** The same function with its result narrowed to one of these values, known only when the choice is made; a new function. */
+  among<V extends R & (string | number | boolean)>(values: readonly V[]): NatlangFunction<A, V>;
 }
 
 /** A compiled natural-language function: asynchronous, typed, and monitored. */
@@ -200,6 +202,7 @@ type NatlangUntypedFunction = ((...args: any[]) => Promise<any>) & {
   on(options: { model: string }): NatlangUntypedFunction;
   in(context: NatlangContext): NatlangUntypedFunction;
   partial(...bound: any[]): NatlangUntypedFunction;
+  among(values: readonly (string | number | boolean)[]): NatlangUntypedFunction;
 };
 type NlResult<F> = [F] extends [NlUnspecified] ? NatlangUntypedFunction :
   [F] extends [(...args: infer A) => infer R] ? InlineNatlangFunction<A, Awaited<R>> : InlineNatlangFunction<any[], F>;
@@ -349,6 +352,10 @@ export const INTRINSICS_GLOBAL_DTS = `${DECLARATIONS}\n${FUNCTIONS.replace(/\n(f
 
 /** Host and application helper `pluggable` (runtime/pluggable.ts): for imports of the package, not for what an eval is shown. */
 const PLUGGABLE_MODULE_DTS = `
+export declare function selectReference<T,V>(candidates: readonly T[],view:(candidate:T)=>V,matches:(value:V,index:number)=>Promise<boolean>):Promise<{kind:"selected";index:number;value:T}|{kind:"missing"|"ambiguous";indices:number[]}>;
+export declare function bindRoles<T,K extends string>(visible:readonly T[],roles:Record<K,number|null>):Record<K,T|null>;
+export declare function bindQuotation(source:string,excerpt:string):{words:string[];start:number}|null;
+export declare function evidenceAt<T,K>(rows:readonly T[],asOf:number,describe:(row:T)=>{key:K;observed:number;source?:string}):{history:T[];latest:Map<K,T>;sources:Map<K,Set<string>>};
 export type PluggableMode = 'crisp' | 'nl' | 'shadow';
 export type PluggableImplementations<A extends unknown[], R> = { crisp: (...args: A) => R | Promise<R>; nl: (...args: A) => R | Promise<R> };
 export type PluggableOptions<R> = { default?: PluggableMode; name?: string; serve?: 'crisp' | 'nl'; same?: (crisp: R, nl: R) => boolean };

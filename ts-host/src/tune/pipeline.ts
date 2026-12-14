@@ -39,6 +39,8 @@ export type TuneReport = {
 };
 
 export type TuneOptions = {
+  /** A campaign validates candidates before deciding whether to publish a release. */
+  activate?: boolean;
   root: string; program: ProgramDescriptor; settings: TuneSettings; student: StudentSettings & { name: string };
   /** The authorized teacher's driver and identity. */
   teacher: ModelDriver; teacherId: string;
@@ -452,6 +454,7 @@ export async function tuneProgram(options: TuneOptions, select?: ReleaseSelector
       saveArm(root, validation.tuned); saveArm(root, validation.base);
       const exercised = validation.tuned.roots.flatMap(item => item.stacks).find(stack => stack.effective > 0 && stack.status === 'ready');
       if (!exercised) throw new Error('no validation call ran with the tuned stack; the release was not activated');
+      if (options.activate === false) return report;
       // 6. Activate atomically against the pointer read at the start.
       await timed(timings, 'activate', log, () => {
         activateRelease(root, manifest.digest, { backend: { kind: options.settings.backend, loaded: [...served.loaded], identity: student.base },

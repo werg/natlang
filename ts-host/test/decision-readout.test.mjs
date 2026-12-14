@@ -129,7 +129,7 @@ test('without a scorer ordinary calls fall back to generated JSON; decide() requ
   assert.equal(await createNatlangRuntime({ model: { driver, decisionReadout: 'finite-returns', decisionSamples: 0 }, seed: { mode: 'backend' } })
     .run(() => open('q')), true);
   assert.equal(generated, 1);
-  assert.throws(() => loadVirtualNatlang({ 'bad.nl': '---\nargs: {}\nreturns: string\nreadout: instant\n---\nx\n' }, 'bad.nl'),
+  assert.throws(() => loadVirtualNatlang({ 'bad.nl': '---\nargs: {}\nreturns: string[]\nreadout: instant\n---\nx\n' }, 'bad.nl'),
     /readout: instant needs a finite returns type/);
 });
 
@@ -357,4 +357,27 @@ test('decisionGeneration: tool-loop restores the tool-loop fallback when no scor
   }, decisionGeneration: 'tool-loop' }, calls: false });
   assert.equal(await runtime.run(() => fn('x')), 'knave');
   assert.ok(seen[0].tools.length > 0, 'tool-loop fallback offers tools');
+});
+
+const CHOOSE = '---\nargs: { situation: string }\nreturns: string\nreadout: instant\n---\nChoose what to do.\n';
+
+test('among narrows a string result to call-time options, scored as a decision and checked as a literal union', async () => {
+  const requests = [];
+  const driver = Object.assign(async () => { throw new Error('the tool loop must not run'); }, {
+    decide: async request => { requests.push(request); return { log_probs: request.options.map((_, i) => Math.log(i + 1)), tokens: request.options.map(() => 2) }; } });
+  const runtime = createNatlangRuntime({ model: { driver }, seed: { mode: 'backend' } });
+  const fn = loadVirtualNatlang({ 'choose.nl': CHOOSE }, 'choose.nl');
+  const narrowed = fn.among(['lend', 'keep']);
+  assert.equal(await runtime.run(() => narrowed('A stranger asks for the leaf.')), 'keep');
+  assert.deepEqual(requests[0].options, ['"lend"', '"keep"']);
+  const scored = await runtime.decide(fn.among(['north', 'south', 'home']), 'Rain is coming.');
+  assert.equal(scored.value, 'home');
+  assert.deepEqual(requests[1].options, ['"north"', '"south"', '"home"']);
+  assert.equal(fn.among(['a', 'b']).partial('x').name, fn.name);
+  assert.throws(() => fn.among(['only']), /two or more distinct/);
+  assert.throws(() => fn.among(['a', 'a']), /two or more distinct/);
+  const verdict = loadVirtualNatlang({ 'verdict.nl': VERDICT }, 'verdict.nl');
+  assert.throws(() => verdict.among(['knight', 'squire']), /cannot narrow it/);
+  assert.equal(await runtime.run(() => verdict.among(['knave', 'knight'])('I always lie.')), 'knight');
+  await assert.rejects(runtime.run(() => fn('Nothing is offered.')), /fn\.among\(values\)/);
 });

@@ -174,3 +174,46 @@ and new provenance. Component mappings must be explicit and one-to-one.
 produces a reviewable, compiled patch without overwriting source. Review and test it
 before adoption, then revalidate: adopting source changes its fingerprint. Guidance
 export includes separate text and explicit build integration instructions.
+
+## Teaching sessions
+
+Use `natlang teach SUITE --objective TEXT --dry-run` to check a local student's suite before practice. Set the teacher through `models.reflection`. Supply distinct training, validation and test inputs grouped by source. If expected values are rubrics, project an answer with `teaching.demonstration` or return undefined to require a verified execution. Keep training feedback safe for the teacher to see.
+
+Run again without the dry run in a fresh output directory. If no edit qualifies, inspect the report for lost practice cases, uncovered functions, missing gains, resource limits or failed final gates. Improve the training exercises with an independent oracle. Use fresh confirmation groups after examining results. See docs/ADAPTATION.md for optional memory, fitting and export.
+
+## Adaptation campaigns, causal attribution and unified methods
+
+For full local-model adaptation campaigns, install and follow the companion [`natlang-adaptation`](../../natlang-adaptation/SKILL.md) skill. `@natlang/node/optimize` exports the composable campaign stack:
+
+- `diagnoseCausal(prepared, options)` runs bidirectional function-level attribution (teacher-down ablation + student-up rescue + automatic pair fallback for joint failures) and extracts typed per-function boundary unit cases. Error `"Causal diagnosis requires training cases."`: pass only `train` split case IDs; validation and test cases cannot receive teacher interventions.
+- `probeLocalWeaknesses(prepared, options)` runs zero-teacher-cost local invariance perturbations and multi-sample self-consistency checks. Error `"Local weakness probing requires at least one training case."`: include at least one `train` case.
+- `createBuiltInTeachingMethods({ memoryProbe, structuralRefactor, nativeTune, decisionCompile, crispPromote })` bridges scoped experience memory, structural refactors, native tuning (`natlang tune`), calibrated single-pass decision compilation, and 0-FP guarded crisp promotion directly into `teach()` and `adapt()`.
+  - Error `"Decision compilation requires a student driver that supports scored decisions (.decide)."`: supply a scoring-capable student driver or decision backend before compiling a finite decision.
+  - Error `"Crisp fast-path rejected by 0-FP verifier: ..."`: tighten the crisp fast-path guard so false positives and errors are zero on both dev and confirmation partitions and coverage meets `minCoverage`.
+- `adapt(prepared, options)` wraps `teach()`, causal attribution, local probing, cross-application typed skill bundles (`packageSkillBundle`, `matchSkillBundles`, `screenSkillTransfer`), two-tier screening, and a live 3-axis Pareto frontier ledger (`quality`, `servingCostMultiplier`, `frontierCallsSpent`, paired 95% group-clustered bootstrap CI) behind the Natlang strategist `adaptCampaign.nl`. Error `"Adaptation method <name> is not registered."`: register the requested method in `options.methods` or via `createBuiltInTeachingMethods`.
+
+### Generate related cases
+
+Use `defineRehearsal({identity,families,observe,expected,target,project})` from `@natlang/node/optimize`.
+A family has a unique group, split, cloneable snapshot and optional axes of named edits, for example
+`axes: {time: {returned: s => { s.returned = true }}}`. Apply edits synchronously to their private fork.
+If a base is illegal, supply a lawful snapshot. If two observations collide, merge equivalent cases
+or allow uncertainty when the observer cannot tell. Pass the returned cases and oracle into the suite,
+and perturb and project into adapt. Inspect preview() for training IDs. replay(id, execute, observe)
+calls the async entry on each simpler view and compares its projection to target(expected). For an
+unregistered observation, regenerate it from the family. For a missing review, run campaign.probe()
+before campaign.advise(lab) and start a fresh campaign after confirmation.
+
+For a developer review that needs specific evidence, call
+`campaign.probe({describeFailure: (c, value) => ({expected:c.expected, observed:value})})`
+only with shareable training data. Return undefined to omit a case. Return finite JSON to keep a
+selected excerpt in the report and send it to the strategist on `campaign.advise(lab)`. Omit the
+callback for a review based on coverage and failed checks alone.
+
+### Investigate a wrong result
+
+Use `cognition().inventory` and `capabilitySource(name)` from `@natlang/node/optimize` for typed, reusable judgments. Choose a registered name. Run public diagnostics with `runtime.run(() => assessCapabilities())`. Measure task effects independently.
+
+Import `selectReference`, `bindRoles`, `bindQuotation` and `evidenceAt` from the runtime. Pass only visible candidates, a safe projection and an async boolean predicate. Handle selected, missing and ambiguous separately. Bind role indices to the same snapshot, using null when unknown. An invalid index means the caller must supply a visible reference or abstain. A quotation returns normalized whole tokens and their start position or null. Use local event times and a finite cutoff. Supply newest-first order for ties. Count unique original sources, even when several messengers repeat a report. A role index or a matching quote alone never establishes authority.
+
+For behavior over time, `playScenario` requires a nonempty chronological script. Validate every actor view and effect. Use `experiment` for finite staged interventions. Put concurrent calls inside one stage, name all outputs and check their contracts. If replay diverges, record the missing effect or recapture the case under the current identity. Use original observed rows for comparison. Check words separately with an independent audit.

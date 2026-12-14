@@ -14,6 +14,16 @@ effects and application state boundaries; the runtime checks function results ag
 `natlang check` and the installed declarations are the authority. If this skill disagrees with them, trust the tool
 and say so.
 
+## Start from a consequence
+
+Run `natlang guide author` offline when designing a workflow. Apply it to a shareable JSON brief
+with `natlang guide author --inputs brief.json --json` if a separate model perspective would help.
+The brief has a nonempty `goal` and optional `evidence`. Run `natlang guide user` to clarify the brief.
+Before editing, name one observable effect, the participant's available evidence, one alternative
+wording that should preserve the effect and one changed fact that should reverse it. Give a recurring
+capability a reusable operation and a rehearsal. Use `natlang guide developer` and
+[adaptation](references/adaptation.md) when a case fails.
+
 ## Choose the owner of composition
 
 For an open-ended goal, give the responsible semantic function the relevant domain operations and reusable semantic
@@ -207,6 +217,7 @@ captured `let` is written back only after a successful eval. Every call is recor
 | `readout must be decision (reason, then score the values), instant (score them without reasoning), json or template` | Write `readout: decision`, `readout: instant` (skip reasoning on hot paths), or `readout: json` (compact tool-free structured JSON extraction). |
 | `json-readout-invalid` | A `readout: json` call did not return valid JSON matching `returns` (or its `Is<T, P>` / `ensures:` checks) after its repair turn: tighten field doc comments/types or split complex multi-step extraction into smaller functions. |
 | `readout: decision needs a finite returns type` (or `readout: instant ...`) | Declare a finite `returns` (a literal union, `boolean`, or a record whose fields are all finite), or drop `readout:` and let the call run its tool loop. |
+| `decision-domain-required` | The function declares `returns: string` (or `number`) with a decision readout: call it as `fn.among(options)(...)` with the values this choice has. |
 | `idiom-code-in-prose` (warning) | Move the step the instructions describe as code into a TypeScript helper in the function's companion folder, and let the instructions call it by name. |
 | `idiom-fixed-cursor-iterate` (warning) | Map the step over the list (`await Promise.all(items.map(item => judge(item)))`) and keep `iterateOn` for steps that read the previous state. |
 | `nl-word-capture` (warning) | An ordinary word in an `nl` literal's instructions ("could not be played") names a variable (`played`), so the call also receives it: quote the name in backticks if the call needs it, otherwise reword the instructions or list the captures with `nl.with({ … })`. |

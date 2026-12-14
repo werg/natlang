@@ -1,3 +1,4 @@
+import { cloneData } from '../adaptation/identity.js';
 import { NativeEffectOwner } from '../native/effects.js';
 import { unrecordedServices } from '../native/effects.js';
 import {openCrispTrace} from './crisp-trace.js';
@@ -13,7 +14,7 @@ import { NativeToolAgent, pureDecisionValues } from '../native/agent.js';
 import { decisionDomain } from '../native/decision.js';
 import { NativeRuntime, inferValueType } from '../native/runtime.js';
 import { Folder, FolderHandle, FileHandle, type FolderTransaction } from '../native/scoped-fs.js';
-import { DEFAULT_DIALECT, formatType, TypeEnv, containsRefinement, parseAliases, parseTypeCached, type DialectBinding, type Type } from '../native/types.js';
+import { DEFAULT_DIALECT, formatType, TypeEnv, containsRefinement, fitsType, parseAliases, parseTypeCached, type DialectBinding, type Type } from '../native/types.js';
 import { NeuraleseDialectError, NeuraleseUnsupportedError, dialectBinding, readerDialect } from '../native/neuralese.js';
 import { CRISP, representationType, type GenericResult, type Representation } from '../native/representation.js';
 import { containsUntrusted, scopedUntrusted } from '../native/untrusted.js';
@@ -120,7 +121,9 @@ export type CallableDefinition = {
 };
 
 /** The representation a call asks for: from the compiler's annotation of its call site, or a host's `invokeAt`. */
-export type Instantiation = { representation: Representation; /** The call site, for messages. */ site?: string };
+export type Instantiation = { representation: Representation; /** The call site, for messages. */ site?: string;
+  /** `fn.among(values)`: this call's result is one of these values, a finite narrowing of the declared result. */
+  among?: readonly (string | number | boolean)[] };
 
 export type InvokeOptions = {
   captures?: Record<string, CaptureCell>;
@@ -146,6 +149,29 @@ export type InvokeOptions = {
  * runtime with a reader dialect. A definition without a generic result runs only at the representation it declares.
  */
 export function instantiateDefinition(frame: Frame, definition: CallableDefinition, at: Instantiation): CallableDefinition {
+  const instance = instantiateRepresentation(frame, definition, at);
+  return at.among ? narrowedDefinition(instance, at.among, at.site) : instance;
+}
+
+/** The literal union of `values` as result type text: each value JSON-quoted, in the caller's order. */
+export const amongReturns = (values: readonly (string | number | boolean)[]): string =>
+  values.map(value => JSON.stringify(value)).join(' | ');
+
+/**
+ * `fn.among(values)` (callable.ts): the definition with its result narrowed to the literal union of `values`, which must
+ * fit the declared result. The narrowed result is finite, so a decision readout scores exactly these values and the
+ * result check refuses any other.
+ */
+export function narrowedDefinition(definition: CallableDefinition, values: readonly (string | number | boolean)[], site?: string): CallableDefinition {
+  const returns = amongReturns(values);
+  const env = new TypeEnv(parseAliases(definition.types));
+  if (!fitsType(parseTypeCached(returns), parseTypeCached(definition.returns), env))
+    throw new TypeError(`${definition.name}${site ? ` at ${site}` : ''} returns ${definition.returns}, so among(${returns}) ` +
+      'cannot narrow it: choose values of the declared result type, or declare `returns: string` for a choice the caller names.');
+  return { ...definition, returns };
+}
+
+function instantiateRepresentation(frame: Frame, definition: CallableDefinition, at: Instantiation): CallableDefinition {
   const { representation, site } = at;
   const where = site ? ` at ${site}` : '';
   const generic = definition.generic;
@@ -794,7 +820,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   // A file-backed call owns the files from its own companion folder. Inline calls inherit their
   // caller's bound skill set unless one is explicitly supplied for that inline definition.
   const invocationSkillFiles = options.manifest?.inline ? (options.skillFiles ?? frame.skillFiles) : options.skillFiles;
-  const childFrame: Frame = { nativeEffects, task, chain: [...frame.chain, callIdentity], serviceChain: [...(frame.serviceChain ?? frame.chain), definition.id], parentCallId: callId, adHocDepth, adHocQuestions, programOwner: owner,
+  const componentKey = descriptor?.key ?? (typeof adaptationProvenance?.component === 'string' ? adaptationProvenance.component : undefined);
+  const childFrame: Frame = { nativeEffects, task, chain: [...frame.chain, callIdentity], serviceChain: [...(frame.serviceChain ?? frame.chain), definition.id], parentCallId: callId, ...(componentKey ? { componentKey } : {}), adHocDepth, adHocQuestions, programOwner: owner,
     ...(nlActive ? { nlActive } : {}),
     typeAliases: definition.types,
     ...(frame.services ? { services: frame.services } : {}),
@@ -986,6 +1013,13 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
         realized_instruction: options.instructions ?? definition.body } } : {}) } });
   let outcome = 'failed', detail = '';
   let hostValue: unknown, hasValue = false;
+  let boundaryInputs: Record<string, unknown> | undefined;
+  if (task.runtime.options.evaluation?.captureBoundaries && adaptationProvenance?.component) {
+    try {
+      if (pureDecisionValues(inputs)) boundaryInputs = cloneData(Object.fromEntries(
+        definition.params.map((p, i) => [p.name, inputs[i]]).filter(([, value]) => value !== undefined)));
+    } catch { /* Live and non-JSON arguments cannot supply a portable example. */ }
+  }
   let jitInstructions = '';
   let jitLiveArgs: Array<{ name: string; value: unknown }> = [];
   let jitQueryText = '';
@@ -1309,7 +1343,14 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     }
     releaseTrace(callId);
     if (liveCall) task.live!({ type: 'call_end', ...liveCall, outcome, detail });
-    task.record({ callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,
+    let boundary;
+    if (boundaryInputs && hasValue && outcome === 'done') {
+      try {
+        if (pureDecisionValues([hostValue])) boundary = { inputs: boundaryInputs, output: cloneData(hostValue),
+          signature: '(' + definition.params.map(p => p.name + ': ' + p.type).join(', ') + ') => ' + definition.returns };
+      } catch { /* A nonportable output remains available only to its caller. */ }
+    }
+    task.record({ ...(boundary ? { boundary } : {}), callId, parentCallId: frame.parentCallId ?? null, taskId: task.id, definitionId: definition.id,
       name: definition.name, outcome, detail, adaptation: adaptationProvenance, events: runtime.trace.events as Record<string, unknown>[] });
     if (!compilerOpts?.jit && resolveJitContextFlags({}).includeCallContext) {
       if (outcome === 'done') jitContextStorePeek(task.runtime)?.clearError(definition.id);

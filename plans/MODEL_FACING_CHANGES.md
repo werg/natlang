@@ -3,6 +3,90 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Greyvale exploration
+
+The [Animus](../applications/greyvale/animus/plan.nl) receives a typed private view. Its
+speech and report fields now agree with the body's actions. An errand can ask for a
+[new observation on arrival](../applications/greyvale/animus/arrive.nl). The arrival
+function picks from ordinary actions and the original request. A named place conveys
+no knowledge of current contents. [Public tests](../applications/greyvale/exploration.test.mjs)
+exercise the typed calls, cancellation, stale custody, and the actual effects of three
+lessons. These are development checks.
+
+### 2026-12-14 — Greyvale diagnostic controls
+
+The [public exercises](../applications/greyvale/cognitive-cases.mjs) compare returning names with
+returning positions, visible history with unsorted records, and two placements of the same testimony.
+Decision scoring uses both label orders with sampled reasoning disabled. The alternate interfaces
+are confined to development. The game and the shared functions keep their existing contracts.
+
+### 2026-12-14 — Campaign evidence and Greyvale promises
+
+The strategist sees the remaining allowance, outcomes and eligible probe exercises.
+A lesson can select actual teacher calls by function and preserve their argument
+names when compiling a demonstration. Pair rescues measure residual failures.
+Greyvale combines what the resident says and intends in one turn and checks
+assent separately before changing company. The speaker and an understanding
+listener recall the exchange separately. Rehearsal compares decisions rather
+than surface forms. Training probes are development evidence only.
+
+### 2026-12-14 — Teacher-guided practice
+
+The program improver has a typed lesson decision over the objective, training outcomes, generated turns, available demonstrations and previous interventions. The controller can request an independently labeled contrast, retrieve a prior exercise, demonstrate a single failed turn, teach by example, rewrite instruction segments, select an authorized fitter or stop. Only training data enters the decision. A perfect practice set calls for probing an uncovered distinction or stopping. The compiler checks edits before execution. The evaluator preserves solved exercises and separates validation selection from the frozen final comparison.
+
+A local Greyvale practice smoke with Astra saw two of two passing before an edit and one of two afterward. This motivated the solved-case check. It supplies no held-out evidence of quality. See [the trainer proposal](neuralese/TEACHING_LOCAL_MODELS.md) for confirmation design.
+
+### 2026-12-14 — Greyvale shared guidance and dialogue roles
+
+The managed local model consumes explicit text from the scoped Hindsight store.
+A portable edition carries the same public guidance. A speaker now first completes
+a line in character, then interprets the exchange. A proposed change of company
+must also agree with a separate reading of the words heard publicly. This adds
+one model call per ordinary dialogue. The two development conversations remain
+diagnostic only. The tanner identified the buyer, but the guide offered to guard
+a gate instead of honoring his promise. Both replies had the required types.
+
+In the earlier adaptation run the two proposed edits were rejected in the
+initial comparison. The validation and locked scores below are for the original
+instructions. Updated optimizer reports include the stages measured per proposal.
+
+### 2026-12-14 — Compiled Greyvale dialogue and learned judgements
+
+A live small-model answer about the winter toll also selected an invitation to
+travel. A second typed reading of the spoken request and reply now confirms any
+change of company. In a repeat conversation Pella described the loaf and stayed
+in place. This is a smoke check. The dialogue suite uses separate invented speakers
+for development, validation and final checks. Local moves and the marshal now
+receive oaths and lessons as arguments. Edition-specific instruction text can
+query the Greyvale knowledge scope without a live call context or support traces.
+
+The first local dialogue run tried two instruction changes and selected neither.
+The original instructions met six of eight mechanical checks across two validation
+cases and seven of eight across two locked cases. One validation answer swapped
+the buyer and seller while retaining the expected name. The second version adds
+a separate typed judge for fidelity, so these first scores are not its baseline.
+The runner blocks unfinished candidates. No adaptation from this trial was installed.
+
+### 2026-12-14 — Greyvale household judgements
+
+Residents now receive their own current beliefs and evidence when considering a choice.
+Ordinary conversation uses a short spoken line grounded in the person's occupation and
+the visitor's exact words. A first live bakery conversation produced repetitive speech
+and attributed setting details to the visitor. The smaller model now sees those inputs
+separately. Serein and Mira use the longer dialogue form, which can include a private
+belief revision. A recipient can decide to entrust a real object to a present visitor.
+Letter judgements distinguish the witness from the bearer. Smoke tests check integration
+and give examples of speech. They do not measure conversational quality.
+
+### 2026-12-14 — Greyvale personal evidence
+
+A reader deciding whether to accept a journey receives their own memories of the destination.
+Conversation includes the last understood words from the speaker, most recent note and most
+recent received report, each dated and labelled by source. Actor programs can select additional
+evidence for a judgement. The Animus can write a request or copy one known report. This keeps
+remote knowledge tied to witnesses. Coverage includes isolation, interrupted saves, delayed
+delivery and resuming a journey. A live acceptance and return checks integration only.
+
 ### 2026-12-13 — Greyvale individual programs
 
 Astra receives dated local evidence in separate council and marshal calls. Each other person
@@ -3962,3 +4046,71 @@ The four game calls now take typed records. Stringifying entire scenes previousl
 of arguments. Mira receives the guest's async TypeScript declarations. People see only their own
 perceptions, including voice clarity and addressee status. Unintelligible speech has empty text.
 Named decisions replay with fresh observations. The change is local to Greyvale.
+
+### Greyvale object discovery · 2026-12-14
+
+The Node host now offers explicit, grant-filtered method signatures and documentation for a
+declared interface. This is additive. Existing host services keep their existing declarations.
+Greyvale passes scoped references, owned letters, remembered sightings, weather and room state
+to its decision functions. Mira can write named actor and workshop events. Each private question
+uses the existing typed question readout with only that event's evidence and personal context.
+
+### Greyvale adventure · 2026-12-14
+
+The private Animus receives observed field data, mapped sites and action signatures. Its new
+typed function writes a guest routine. A separate conversation function receives a single
+listener's understood voice, oath, local observations and memories. Astra voices Mira and the
+configured small model voices residents. The player and Mira now appear in residents' scoped
+observations. The private instruction channel is excluded from resident and lieutenant inputs.
+
+Greyvale now exposes carried books, learned routines and local movement on the character's
+typed turn. The reader sees the pages and delivery request as evidence before deciding.
+A learned verse runs in the reader's own decision queue. Conversation includes the listener's
+lessons and optional delivery cues. Speech synthesis receives only understood words. The
+private Animus can bind new lessons and scripts and give a nearby person a physical copy.
+
+Greyvale now exposes versioned items and their available methods, room contents, book
+authorship and resumable event methods. The ordinary receipt method asks a typed decision
+from the bearer's program. Equipment and model assignment are independent of titles.
+Spoken orders stay in hearing and order memory. They no longer create letters. Mira can
+receive and study possessions. Requests for company go through local speech and a reply.
+
+### 2026-12-14 · Executable guides and rehearsal
+
+The same Natlang instructions now serve starter projects, offline readers and model-backed reviews.
+Campaign strategists receive measured changes and failed checks. Failed executions are excluded from
+semantic disagreement. Greyvale exposes local loan events and asks speakers to distinguish an active
+borrower, a settled debt, missing evidence and unrelated subjects. Review the spoken answer separately.
+
+A follow-up replay showed that requiring a debt field on every response elicited silent replies
+even on waiting requests. The ordinary voice contract is restored. Only speakers holding personal
+loan records read them through a separate chronological account. A developer review can now receive
+explicitly selected failed training excerpts through describeFailure. Greyvale uses invented cases.
+
+Loan rehearsal then exposed a second loss of information. Reconstructing roles from prose failed
+eight of nine loan checks in a development run. Each participant now records lender, borrower and
+settlement at handover. The local model resolves the question against remembered titles. The host
+projects the latest witnessed fact for the chosen item. A passing lookup cannot establish that the
+speaker put the fact into words faithfully.
+
+### 2026-12-14 · Replaying judgments and grounding testimony
+
+Author, developer and user guides now ask for a change in an observable outcome, a nearby
+control and an independent look at spoken or external effects. A Natlang investigator chooses
+among registered experiments from training summaries. Nine typed judgments have public exercises.
+The virtual compiler and callable folders expose the same reference and evidence helpers as Node.
+
+Greyvale's direct edition picked the only remembered loan even though its title described a
+different object. Removing the loan fixed the structured result, but the resident invented a merchant.
+The new default asks a Natlang function for the topic and quoted subject. For loan inquiries the
+host binds whole words to witnessed titles and voices the recorded parties and settlement, or
+asks for clarification. The first attempt confused a person and an object on four role contrasts.
+Checking for a complete named title in the original speech recovers these cases. A separate
+intention stage caused three wrong commitments in one practice family, so it remains experimental.
+A past-tense question also exposed a spoken claim unsupported by memory. The independent judge
+now requires evidence for such claims. This changes the voice suite version. Remeasure both sides
+before interpreting scores. Practice checks do not certify dialogue fidelity.
+
+The same Natlang consent judgment serves local and frontier residents. School practice presents
+the same imagined scene twice, with the new page visible only to the second reading. The choices
+affect personal state only after reach, time, edition and consent checks.
