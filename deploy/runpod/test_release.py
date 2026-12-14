@@ -64,6 +64,30 @@ class Tests(unittest.TestCase):
             self.assertIn("client/prompt-states/result.json", s3.reads)
             self.assertNotIn("model.pt", s3.reads)
 
+    def test_integrated_role_stages_remote_descriptors_not_database_bytes(self):
+        manifest, payload, _ = bundle()
+        path = manifest["components"]["seed_kb"]
+        for entry in manifest["files"]:
+            if entry["path"] == path:
+                entry["sqlite_ranges"] = {"schema":"hindsight.sqlite-ranges/1", "key":entry["key"],
+                    "size":len(payload[path]), "chunk_bytes":4096,
+                    "sha256_chunks":[entry["sha256"]]}
+        payload["manifest"] = json.dumps(manifest).encode()
+        sha = hashlib.sha256(payload["manifest"]).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            s3 = Objects(payload)
+            root, staged, checkpoint = stage(s3, "test", "manifest", sha, tmp, role="integrated")
+            self.assertNotIn(path, s3.reads)
+            self.assertTrue((root/"compiler/state.pt").exists())
+            self.assertTrue((root/"decision/decision_head.json").exists())
+            descriptor = root/staged["components"]["seed_kb"]
+            self.assertTrue(descriptor.name.endswith(".r2.json"))
+            self.assertEqual(json.loads(descriptor.read_text())["key"], path)
+            s3.reads.clear()
+            root, author, _ = stage(s3, "test", "manifest", sha, tmp, role="author")
+            self.assertIn(path, s3.reads)
+            self.assertEqual(author["components"]["seed_kb"], path)
+
     def test_manifest_feature_and_provenance_gates(self):
         manifest, payload, _ = bundle()
         source_identity(manifest, manifest["source"])
@@ -80,7 +104,10 @@ class Tests(unittest.TestCase):
         self.assertIn("--sglang-shared-basis", gpu)
         self.assertIn("--decision-head", gpu)
         self.assertIn("--adapter-release", gpu)
-        self.assertNotIn("--t3-kb", gpu)
+        self.assertIn("--t3-kb", gpu)
+        self.assertIn("--t3-share-sglang-engine", gpu)
+        split = actor_command(root, manifest, "a"*64, "/local", "inference", {"NATLANG_COLOCATE_COMPILER":"0"})
+        self.assertNotIn("--t3-kb", split)
         cpu = actor_command(root, manifest, "a"*64, "/local", "compiler", {})
         self.assertIn("--t3-kb", cpu)
         self.assertIn("--t3-native-query-projector", cpu)
