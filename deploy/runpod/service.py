@@ -79,13 +79,21 @@ def prepare():
         source_identity(manifest, json.loads((ROOT / "deploy/runpod/image-source.json").read_text()))
     # R2 owns artifacts. Each process owns only its disposable state and release scratch.
     local_store = tempfile.mkdtemp(prefix="natlang-state-")
-    return actor_command(root, manifest, sha, local_store, service_role, os.environ)
+    child_env = {**os.environ, "NATLANG_T3_SUPPORT_WRITE": "0", "HF_HUB_OFFLINE": "1"}
+    writer = manifest.get("components", {}).get("writer_snapshot")
+    if service_role == "compiler" and writer:
+        snapshots = Path(local_store) / "hf-hub" / "models--perplexity-ai--pplx-embed-v2-late-0.6b" / "snapshots"
+        snapshots.mkdir(parents=True)
+        for revision in (root / writer).iterdir():
+            if revision.is_dir():
+                (snapshots / revision.name).symlink_to(revision.resolve(), target_is_directory=True)
+        child_env["HF_HUB_CACHE"] = str(Path(local_store) / "hf-hub")
+    return actor_command(root, manifest, sha, local_store, service_role, os.environ), child_env
 
 async def supervise(app):
     try:
-        command = await asyncio.to_thread(prepare)
-        app["child"] = await asyncio.create_subprocess_exec(*command, start_new_session=True,
-            env={**os.environ, "NATLANG_T3_SUPPORT_WRITE": "0", "HF_HUB_OFFLINE": "1"})
+        command, child_env = await asyncio.to_thread(prepare)
+        app["child"] = await asyncio.create_subprocess_exec(*command, start_new_session=True, env=child_env)
         code = await app["child"].wait()
         app["failed"] = True
         print(f"native actor exited: {code}", flush=True)
