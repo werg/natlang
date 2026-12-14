@@ -1,6 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Separate CPU dependency stack: Hindsight's declared Torch 2.10 constraint
-# cannot be resolved in the GPU image's Torch 2.14 SGLang environment.
+# Optional CPU-only deployment; same Torch release as the integrated GPU image.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,12 +12,12 @@ COPY --from=hindsight / /opt/hindsight-kb/
 COPY training/neuralese/docker/requirements.txt /tmp/natlang-requirements.txt
 COPY deploy/runpod/hindsight-pin.json /tmp/hindsight-pin.json
 RUN python -c "import json,subprocess; assert subprocess.check_output(['git','-C','/opt/hindsight-kb','rev-parse','HEAD'],text=True).strip()==json.load(open('/tmp/hindsight-pin.json'))['commit']" \
- && uv pip install --python /opt/venv/bin/python torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu \
+ && uv pip install --python /opt/venv/bin/python torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu \
  && uv pip install --python /opt/venv/bin/python -r /tmp/natlang-requirements.txt \
-      'torch==2.10.0' 'transformers==5.19.0' einops aiohttp -e /opt/hindsight-kb \
+      'torch==2.14.1' 'transformers==5.19.0' einops aiohttp -e '/opt/hindsight-kb[remote]' \
  && uv pip check --python /opt/venv/bin/python \
  && /opt/venv/bin/pip freeze > /opt/dependencies.txt \
- && python -c "import torch, hindsight_kb; assert torch.version.cuda is None"
+ && python -c "import torch, hindsight_kb, apsw; assert torch.version.cuda is None"
 COPY training/neuralese/ training/neuralese/
 COPY scripts/neuralese_data/ scripts/neuralese_data/
 COPY deploy/runpod/ deploy/runpod/
