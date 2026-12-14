@@ -83,13 +83,21 @@ interface Cue {
   watch?: number
 }
 interface Episode {
-  source: 'sight' | 'report' | 'letter' | 'voice' | 'note' | 'lesson'
+  source: 'sight' | 'report' | 'letter' | 'voice' | 'note' | 'lesson' | 'belief'
   watch: number
   person?: string | null
   text: string
   at?: string
 }
+interface Belief {
+  topic: string
+  claim: string
+  confidence: 'doubtful' | 'likely' | 'certain'
+  reason: string
+  watch: number
+}
 interface Actor extends Person {
+  believe(topic: string, claim: string, confidence: Belief['confidence'], reason: string): Promise<void>
   intend(goal: string, cue: Cue, progress: unknown): Promise<void>
   remember(text: string): Promise<void>
   recall(query?: {
@@ -112,6 +120,8 @@ interface Actor extends Person {
   decide<T extends string>(key: string, question: string, options: T[], evidence: unknown): Promise<T>
 }
 interface Turn {
+  beliefs: Belief[]
+  places: Record<string, string>
   learned?: Record<string, Book>
   practice(id: string): Promise<ReturnType<Turn['play']> | ReturnType<Turn['wait']> | Plan[]>
   lessons: string[]
@@ -188,6 +198,7 @@ interface Address {
 }
 interface Possession extends Reference {
   kind: 'book' | 'letter' | 'coat'
+  presence?: number
   version: number
   title: string
   open?(): Promise<string>

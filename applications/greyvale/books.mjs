@@ -85,7 +85,7 @@ export function learn(a, book) {
   a.version++
 }
 export const reader = method('bearer/receive.ts')
-export const judgments = { 'bearer/read': page('bearer/read.nl') }
+export const judgments = { 'bearer/read': page('bearer/read.nl'), 'bearer/weigh': page('bearer/weigh.nl') }
 export function judgment(input) {
   const key = input.inquiry.key
   if (input.rule) return input.rule

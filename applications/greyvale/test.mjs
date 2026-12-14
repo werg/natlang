@@ -65,7 +65,7 @@ test('a slow model blocks only its caller and resumes on fresh state', async () 
   named(s, 'pip').at = 'watch'
   await tick(s, new Map([[key, 'bridge']]))
   assert.equal(a.motion.sites[0], 'west')
-  assert(named(s, 'nell').order.includes('bridge'))
+  assert(named(s, 'nell').order.includes('Crown Bridge'))
   assert(!named(s, 'pip').order)
   assert.equal(a.pending, null)
 })
@@ -1006,4 +1006,137 @@ test('a traveler accelerates gradually and reaches the settlement on foot', () =
   walk(s, 60)
   assert.equal(a.at, 'mill')
   assert.equal(a.motion, null)
+})
+
+import { atYard, authorize } from './adventure.mjs'
+import { wake } from './world.mjs'
+import { residents } from './actors.mjs'
+
+const stand = (a, at, p = centers[at]) => {
+  a.at = at
+  a.place = { x: p.x / 5, y: p.z / 4 }
+}
+test('a remote household sleeps with its own code, beliefs and memories and wakes on contact', async () => {
+  const s = yard()
+  const there = () => residents(s).find((a) => a.id === 'orsa')
+  assert(!there())
+  stand(s.player, 'mill')
+  wake(s)
+  const miller = there()
+  assert(miller)
+  miller.tactics =
+    'ctx.state.visits=(ctx.state.visits??0)+1;await this.believe("flour","The carts will come","likely","Saw the drover");return ctx.wait()'
+  await tick(s)
+  assert.equal(miller.state.visits, 1)
+  stand(s.player, 'keep')
+  await tick(s)
+  assert(!there())
+  assert.equal(miller.state.visits, 1)
+  stand(s.player, 'mill')
+  wake(s)
+  assert.equal(there(), miller)
+  const job = await act(s, { op: 'say', text: 'When will the carts come?', id: miller.id })
+  assert.equal(job.input.beliefs[0].topic, 'flour')
+  respond(s, job, {
+    words: 'No carts today.',
+    memory: 'I should find Vell.',
+    belief: {
+      topic: 'Flour',
+      claim: 'No carts today',
+      confidence: 'certain',
+      reason: 'The driver broke his word.',
+    },
+  })
+  assert.equal(miller.beliefs.length, 1)
+  assert.equal(readerFor(s, miller)({ source: 'belief' }).length, 2)
+  assert(!JSON.stringify(field(s)).includes('The driver broke his word.'))
+  assert.equal(readerFor(s, s.mira)({ source: 'belief' }).length, 0)
+})
+test('a loan requires reach at handover and the original object changes a close contest only when pledged', async () => {
+  const s = yard()
+  stand(s.player, 'west')
+  const speak = () => act(s, { op: 'say', id: 'serein', text: 'Bread shall pass free.' })
+  const first = await speak()
+  assert.equal(first.input.offered, 'The Silver Leaf')
+  const grant = { words: 'I trust you.', memory: 'Watch the western road.', lend: true }
+  stand(s.player, 'keep')
+  respond(s, first, grant)
+  assert(!s.player.pack.some((o) => o.presence))
+  stand(s.player, 'west')
+  respond(s, await speak(), grant)
+  assert(!s.locals.serein.pack.some((o) => o.presence))
+  assert.equal(s.player.pack.filter((o) => o.presence).length, 1)
+  stand(
+    s.player,
+    'bridge',
+    landmarks(s.fixtures).find((o) => o.id === 'bridge-bell'),
+  )
+  const rival = named(s, 'thorn')
+  stand(rival, 'bridge')
+  rival.tactics = 'return ctx.play({title:"Pledge",act:"claim"})'
+  await watch(s)
+  assert.deepEqual(s.bells, [0, 1])
+  await act(s, { op: 'claim', id: 'bridge-bell' })
+  await watch(s)
+  assert.deepEqual(s.bells, [1, 1])
+})
+test('a bearer can petition by letter and receive the leaf through an ordinary transfer', async () => {
+  const s = yard(),
+    a = named(s, 'nell')
+  a.place = { ...s.player.place }
+  await act(s, { op: 'write', text: 'I pledge free passage to both banks.' })
+  await act(s, { op: 'hand', id: a.id, item: 'latest', delivery: { reader: 'Serein', site: 'west' } })
+  await tick(s)
+  const first = a.events.find((e) => e.pending).pending
+  await tick(s, new Map([[first.key, 'carry']]))
+  const elf = s.locals.serein
+  for (let i = 0; i < 20 && !elf.events.some((e) => e.pending); i++) await tick(s)
+  const petition = elf.events.find((e) => e.pending)?.pending
+  assert.equal(petition?.input.inquiry.key, 'entrust')
+  await tick(s, new Map([[petition.key, 'lend']]))
+  assert(a.pack.some((o) => o.presence))
+  assert(!s.player.pack.some((o) => o.presence))
+  assert(!elf.pack.some((o) => o.presence))
+  await tick(s)
+  const witness = a.events.find((e) => e.pending?.input.inquiry.key === 'witness').pending
+  await tick(s, new Map([[witness.key, 'pledge']]))
+  for (let i = 0; i < 24 && !s.bells[0]; i++) await tick(s)
+  assert.equal(a.at, 'bridge')
+  assert.equal(s.bells[0], 1)
+})
+test('yard, spoken orders and training use the same body in the valley', async () => {
+  const s = yard()
+  s.draft = { proposal: 'hire' }
+  assert.throws(() => authorize(s, 'seal'), /yard/)
+  assert.throws(() => authorize(s, 'rehearse'), /Mira|yard/)
+  stand(
+    s.player,
+    'keep',
+    landmarks(s.fixtures).find((o) => o.id === 'keep-yard'),
+  )
+  assert(atYard(s))
+  authorize(s, 'seal')
+  authorize(s, 'rehearse')
+  const captain = named(s, 'ash')
+  await act(s, { op: 'order', id: captain.id, text: 'Take the road.', volume: 'whisper' })
+  assert(!captain.order)
+  await act(s, { op: 'order', id: captain.id, text: 'Take the road.', volume: 'shout' })
+  assert.equal(captain.order, 'Take the road.')
+  assert.equal(named(s, 'nell').order, '')
+  stand(s.player, 'mill')
+  assert(!field(s).petition)
+  assert.throws(() => authorize(s, 'chat'), /Greykeep/)
+})
+test('a witness judgement from a written account revises a private belief after the model returns', async () => {
+  const s = yard(),
+    a = named(s, 'nell')
+  a.place = { ...s.player.place }
+  await act(s, { op: 'write', id: a.id, text: 'The granary was full at dawn.', site: 'keep' })
+  await tick(s)
+  const task = a.events.find((e) => e.pending?.input.inquiry.key === 'bearer/weigh')
+  assert(task)
+  assert.equal(a.beliefs, undefined)
+  await tick(s, new Map([[task.pending.key, 'doubtful']]))
+  assert.equal(a.beliefs[0].confidence, 'doubtful')
+  assert.equal(readerFor(s, a)({ source: 'belief' }).length, 1)
 })

@@ -1,5 +1,5 @@
 import { rememberFact } from './memory.mjs'
-import { validateCue } from './cognition.mjs'
+import { validateCue, conviction, revise } from './cognition.mjs'
 import { landmarks, reachable } from './public/paths.mjs'
 import { cast, actorEvents } from './actors.mjs'
 import { transfer, checkAddress } from './possessions.mjs'
@@ -96,16 +96,22 @@ export function reminders(s, a, turn, event) {
     !Array.isArray(timers) ||
     timers.some((t) => !t || typeof t !== 'object') ||
     !timers.every((t) =>
-      'note' in t
-        ? typeof t.note === 'string' && !!t.note.trim()
-        : Number.isSafeInteger(t.beats) &&
-          t.beats > 0 &&
-          (t.resume === true ? !!event : typeof t.text === 'string'),
+      'belief' in t
+        ? !!conviction(t.belief)
+        : 'note' in t
+          ? typeof t.note === 'string' && !!t.note.trim()
+          : Number.isSafeInteger(t.beats) &&
+            t.beats > 0 &&
+            (t.resume === true ? !!event : typeof t.text === 'string'),
     )
   )
     throw Error('Use a positive whole number of beats and reminder text.')
   for (const t of timers) if (t.goal !== undefined || t.cue !== undefined) validateCue(t.goal, t.cue, sites)
   for (const t of timers) {
+    if (t.belief) {
+      revise(s, a, t.belief)
+      continue
+    }
     if (t.note) {
       rememberFact(s, a, 'note', t.note)
       continue
@@ -195,6 +201,7 @@ export function suspend(s, task, owner, turn) {
       watch: s.t,
       order: owner.order ?? '',
       lessons: owner.lessons ?? [],
+      beliefs: owner.beliefs ?? [],
     },
   }
 }

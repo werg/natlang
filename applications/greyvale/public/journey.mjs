@@ -1,3 +1,4 @@
+import { papers } from './papers.mjs'
 import { chart } from './chart.mjs'
 import { paint } from './scenery.mjs'
 import { centers, gap } from './paths.mjs'
@@ -34,12 +35,14 @@ function notify(text) {
 }
 function report() {
   $('#reports').innerHTML =
-    (status && Date.now() < expiry ? story({ who: 'Greyvale', text: status }) : '') +
-    s.journal.slice(-1).map(story).join('') +
+    (status && Date.now() < expiry
+      ? story({ who: 'Greyvale', text: status })
+      : s.journal.slice(-1).map(story).join('')) +
     (s.thinking ? story({ who: s.thinking, text: 'Considering…' }) : '')
 }
 function show(html) {
   $('article').innerHTML = html
+  modal.scrollTop = 0
   modal.showModal()
   keys.clear()
 }
@@ -108,13 +111,15 @@ function shelf() {
           '<details class="folio"><summary>' +
           esc(b.title) +
           '</summary><small>' +
-          (b.kind === 'book'
-            ? b.hook
-              ? 'EVENT · ' + esc(b.hook)
-              : b.body
-                ? 'LIVING SCRIPT'
-                : 'FIELD GUIDE'
-            : b.kind.toUpperCase()) +
+          (b.presence
+            ? 'WITNESS · +' + b.presence + ' AT THE BELL'
+            : b.kind === 'book'
+              ? b.hook
+                ? 'EVENT · ' + esc(b.hook)
+                : b.body
+                  ? 'LIVING SCRIPT'
+                  : 'FIELD GUIDE'
+              : b.kind.toUpperCase()) +
           '</small><p>' +
           esc(b.verse ?? b.text ?? 'Protection from rain.') +
           '</p>' +
@@ -156,6 +161,20 @@ function journal() {
       ' / 10 wetness · ' +
       s.player.food +
       ' rations</p>' +
+      '<h3>The river compact</h3><p>Six bells win the crossing. Otherwise lead after sixteen watches. Pledge at the bell and stay until the watch closes. A stronger, rested household carries more weight. A bearer of the Silver Leaf adds twelve. Ask Serein of the Elms what she wants in return.</p>' +
+      (s.council ? btn('petition', 'Ask Mira for a charter') : '') +
+      (s.yard ? btn('roll', 'Read muster roll') : '') +
+      '<h3>Within sight</h3>' +
+      s.people
+        .map(
+          (p) =>
+            btn('talk:' + p.id, p.name + ' · ' + Math.ceil(gap(s.player, p)) + ' m') +
+            (p.superior === s.player.id ? btn('order:' + p.id, 'Order ' + p.name) : ''),
+        )
+        .join('') +
+      '<h3>Lantern inscriptions</h3>' +
+      s.player.marks.map((m) => '<p>' + esc(m) + '</p>').join('') +
+      '<p>The stones at Greykeep, the Elms and Amber Mill remember the winter toll. Light all three to call your companions home.</p>' +
       '<h3>Animus</h3>' +
       (s.goal ? btn('pilgrim', 'Guide me to the next light') : btn('recall', 'Recall to Greykeep')) +
       btn('rest', 'Rest · 1 ration') +
@@ -170,14 +189,16 @@ function journal() {
         .join('') +
       s.sounds.map((o) => esc(o.kind) + ' · ' + o.db + ' dB ').join('') +
       '<h3>Journey</h3>' +
-      s.journal.slice().reverse().map(story).join(''),
+      s.journal.slice().reverse().map(story).join('') +
+      (s.council || s.end ? btn('restart', 'Begin another spring') : ''),
   )
 }
 $('#book').onclick = journal
 $('#help').onclick = () =>
-  show(`<h2>The Three Lights</h2>
-<p>Find three floating crystals at Greykeep, the Elms and Amber Mill. Walk close and kindle each one. They will enchant your lantern.</p>
-<p>Move with WASD or the arrow keys. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass points to the next light. A direction or Escape takes control back from the Animus.</p>
+  show(`<h2>The river compact</h2>
+<p>Four days. Two hungry banks. Whoever keeps Crown Bridge sets the toll. Ring six bells for Greykeep or lead after sixteen watches. A tie leaves the river under truce.</p>
+<p>Open your journal to order Captain Alden to the bell. Ask Mira to train a recruit and meet her outside the parade yard to seal the charter. Read the roll there. Carry bread yourself or send it with a friend. Press M to send for a witness. Run the clock to let others act.</p>
+<p>Move with WASD or the arrow keys. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass points to Crown Bridge. A direction or Escape takes control back from the Animus.</p>
 <p><strong>Animus</strong> is a private conversation. Try “Walk to the first light, kindle it, then whisper to Mira.”</p>
 <p><strong>Speak</strong> broadcasts to anyone in earshot. Select a person’s name for a direct conversation. Others can overhear. Mira can wait or follow. Open the field map with M to send a request. Return together to Greykeep for council, training and workshops.</p>
 <p>Walking and actions work while the campaign clock is paused. Start time to let the residents go about their business. Decisions use the shared Vigil.</p>`)
@@ -191,7 +212,9 @@ function setMode(m, id = '') {
     mode === 'animus'
       ? 'Ask your Animus to act…'
       : recipient
-        ? 'Speak to ' + (s.people.find((p) => p.id === recipient)?.name ?? 'Mira') + '…'
+        ? (mode === 'order' ? 'Give an order to ' : 'Speak to ') +
+          (s.people.find((p) => p.id === recipient)?.name ?? 'Mira') +
+          '…'
         : 'Speak aloud to those nearby…'
 }
 for (const el of document.querySelectorAll('[data-mode]'))
@@ -221,13 +244,51 @@ $('form').onsubmit = (e) => {
     return
   }
   if (mode === 'animus') queue.push({ words: text })
-  else enqueue({ op: 'say', text, volume: volume.value, id: recipient })
+  else enqueue({ op: mode === 'order' ? 'order' : 'say', text, volume: volume.value, id: recipient })
   input.value = ''
   input.blur()
+  if (mode === 'order') setMode('say', recipient)
 }
 function run(k) {
   if (k.startsWith('pin:')) return fieldMap(k.slice(4))
+  if (k === 'petition') return show(papers(s, esc, btn).petition())
+  if (k === 'roll')
+    return fetch('/roll')
+      .then((r) => r.json())
+      .then((r) => show(r.error ? esc(r.error) : papers(s, esc, btn).roll(r)))
+      .catch((e) => notify(e.message))
+  if (k === 'restart')
+    return show(
+      '<h2>Leave this spring behind?</h2><p>This replaces the current campaign.</p>' +
+        btn('new', 'Begin again'),
+    )
+  if (k === 'ask') {
+    const petition = $('#petition').value.trim()
+    if (!petition || s.thinking) return
+    queue.push({ petition })
+    modal.close()
+    return
+  }
   modal.close()
+  if (k.startsWith('order:')) {
+    setMode('order', k.slice(6))
+    input.value = ''
+    return input.focus()
+  }
+  if (k === 'letter')
+    return enqueue({
+      op: 'write',
+      id: $('#bearer').value || undefined,
+      text: $('#instructions').value.trim(),
+    })
+  if (k.startsWith('try:') || k.startsWith('rate:') || ['seal', 'discard', 'new'].includes(k)) {
+    const [action, ...rest] = k.split(':')
+    queue.push({
+      control: action === 'try' ? 'rehearse' : action,
+      argument: action === 'rate' ? 'blue:' + rest[0] : rest.join(':'),
+    })
+    return
+  }
   if (k.startsWith('commission:') || k.startsWith('report:')) {
     const [op, site] = k.split(':')
     enqueue({
@@ -306,9 +367,12 @@ function render() {
   $('#where').textContent =
     centers[a.at].name + ' · ' + s.weather + ' · ' + ['Dawn', 'Noon', 'Dusk', 'Night'][(s.t - 1) % 4]
   $('#gems').textContent = '◆'.repeat(s.lights.length) + '◇'.repeat(3 - s.lights.length)
-  $('#goal').textContent = s.goal
-    ? s.goal.name + ' · ' + Math.ceil(gap(s.goal, a)) + ' m'
-    : 'Your lantern is enchanted'
+  $('#goal').textContent =
+    s.end ||
+    (s.claim ? 'Pledged · stay for the bell' : Math.ceil(gap(a, centers.bridge)) + ' m · Six bells to win')
+  $('#watch').textContent = s.end
+    ? ''
+    : '●'.repeat(s.beat + 1) + '○'.repeat(3 - s.beat) + '　' + (running ? 'Watch ' + s.t : 'Time paused')
   $('#bag').innerHTML = [
     ['wheat', a.food],
     ['footprints', 10 - a.fatigue],
@@ -321,7 +385,7 @@ function render() {
     o.verbs.map((op) => ({ label: labels[op] + ' ' + o.name, action: { op, id: o.id } })),
   )
   const mira = s.people.find((p) => p.id === 'mira')
-  if (mira && gap(a, mira) < 6)
+  if (mira && gap(a, mira) < 6 && !s.yard)
     commands.push({
       label: s.following ? 'Mira · Wait here' : 'Ask Mira to follow',
       action: {
@@ -331,7 +395,7 @@ function render() {
       },
     })
   const person = s.people.filter((p) => gap(a, p) < 4).sort((x, y) => gap(x, a) - gap(y, a))[0]
-  if (person && a.food && commands.length < 3)
+  if (person && a.food && commands.length < 3 && !s.yard && !s.council)
     commands.push({
       label: 'Give bread · ' + person.name.split(' ')[0],
       action: { op: 'give', id: person.id },
@@ -344,15 +408,24 @@ function render() {
           .slice(0, 3)
           .map((cmd, i) => btn(i, (i === 0 ? 'E   ·   ' : '') + cmd.label))
           .join('')
-  if ($('#context').innerHTML !== context) $('#context').innerHTML = context
+  const subordinate = s.people.find((p) => p.superior === a.id && gap(a, p) <= 14)
+  const papers = s.end
+    ? btn('restart', 'Another spring')
+    : (subordinate && !s.yard && !s.route.length
+        ? btn('order:' + subordinate.id, 'Order ' + subordinate.name)
+        : '') +
+      (s.council ? btn('petition', s.petition.draft ? 'Read charter' : 'Counsel with Mira') : '') +
+      (s.yard ? btn('roll', 'Muster roll') : '')
+  const buttons = context + papers
+  if ($('#context').innerHTML !== buttons) $('#context').innerHTML = buttons
   report()
 }
 const marks = new Map()
 function markers() {
-  const target = s.goal ?? centers.keep
+  const target = centers.bridge
   $('#arrow').style.transform =
     'rotate(' + (Math.atan2(target.x - s.player.x, s.player.z - target.z) + scene.heading()) + 'rad)'
-  const candidates = [...s.people, ...s.objects.filter((o) => o.id === s.goal?.id || o.building)]
+  const candidates = [...s.people, ...s.objects.filter((o) => o.kind === 'light' || o.building)]
   const shown = new Set(),
     boxes = []
   for (const o of candidates.sort((a, b) => gap(a, s.player) - gap(b, s.player))) {
@@ -390,7 +463,7 @@ function markers() {
       marks.set(o.id, el)
       $('#marks').append(el)
     }
-    el.classList.toggle('active', o.id === recipient || o.id === 'mira')
+    el.classList.toggle('active', o.id === recipient || o.id === 'mira' || o.appearance?.elf)
     el.style.left = p.x + '%'
     el.style.top = p.y + '%'
     shown.add(o.id)
@@ -477,12 +550,17 @@ async function sync(now) {
   }
   last = now
   waiting = true
-  if (tick) lastTick = now
+  if (tick && !cmd.control && !cmd.petition) lastTick = now
   try {
     const res = await fetch('/play', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rev: s.rev, action: 'journey', setting, message: cmd.words }),
+      body: JSON.stringify({
+        rev: s.rev,
+        action: cmd.control ?? 'journey',
+        setting: cmd.control ? cmd.argument : setting,
+        message: cmd.words,
+      }),
     })
     const v = await res.json()
     if (!res.ok) {
@@ -490,7 +568,23 @@ async function sync(now) {
       else s = await fetch('/field').then((r) => r.json())
       throw Error(v.error)
     }
+    if (cmd.control === 'rehearse') {
+      show(
+        '<h2>At the practice rail</h2><p>This is a rehearsal. No stores have changed hands.</p><pre>' +
+          esc(JSON.stringify(v, null, 2)) +
+          '</pre>' +
+          btn('roll', 'Muster roll'),
+      )
+      return
+    }
     s = v
+    if (cmd.control === 'new') {
+      running = false
+      queue = []
+      setMode('animus')
+    }
+    if (cmd.control === 'seal') notify('Sealed at Greykeep.')
+    if (cmd.control === 'rate') notify('Vigil changed to ' + cmd.argument.split(':')[1] + ' flames a minute.')
     render()
   } catch (e) {
     running = false

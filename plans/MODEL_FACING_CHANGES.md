@@ -3,6 +3,17 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Greyvale household judgements
+
+Residents now receive their own current beliefs and evidence when considering a choice.
+Ordinary conversation uses a short spoken line grounded in the person's occupation and
+the visitor's exact words. A first live bakery conversation produced repetitive speech
+and attributed setting details to the visitor. The smaller model now sees those inputs
+separately. Serein and Mira use the longer dialogue form, which can include a private
+belief revision. A recipient can decide to entrust a real object to a present visitor.
+Letter judgements distinguish the witness from the bearer. Smoke tests check integration
+and give examples of speech. They do not measure conversational quality.
+
 ### 2026-12-14 — Greyvale personal evidence
 
 A reader deciding whether to accept a journey receives their own memories of the destination.

@@ -606,7 +606,7 @@ dialog:has(.chart) {
     font-size: 10px;
   }
   #reports {
-    top: 153px;
+    top: 183px;
   }
   dialog:has(.chart) {
     padding: 14px;
@@ -619,5 +619,73 @@ dialog:has(.chart) {
   }
   .chart .tally {
     font-size: 13px;
+  }
+}
+#watch {
+  font: 12px Inter;
+  color: var(--teal);
+  margin-top: 5px;
+}
+.papers img {
+  float: left;
+  border-radius: 48% 48% 8px 8px;
+  width: 86px;
+  height: 110px;
+  object-fit: cover;
+  object-position: 50% 25%;
+  border: var(--line);
+  margin: 0 16px 10px 0;
+}
+.papers h2 {
+  margin: 8px 0;
+}
+.purse {
+  font: 13px Inter;
+  color: var(--accent);
+}
+.papers textarea {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  font:
+    15px Lora,
+    serif;
+  background: #0b1c22;
+  color: inherit;
+  line-height: 1.55;
+  border: var(--line);
+  border-radius: 6px;
+  resize: vertical;
+}
+.parchment {
+  clear: both;
+  border-block: var(--line);
+  padding: 16px 0;
+  margin-top: 18px;
+}
+.papers summary {
+  cursor: pointer;
+  padding: 7px 0;
+  color: var(--teal);
+  overflow-wrap: anywhere;
+}
+.papers button[data-op='ask'],
+.papers button[data-op='seal'] {
+  color: #10232a;
+  background: var(--accent);
+}
+#context button[data-op='petition'] {
+  border-color: #e4bb75;
+}
+@media (max-width: 600px) {
+  #watch {
+    font-size: 10px;
+  }
+  #quest {
+    max-width: 62vw;
+  }
+  .papers img {
+    width: 63px;
+    height: 86px;
   }
 }

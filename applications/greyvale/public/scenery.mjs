@@ -37,8 +37,10 @@ function body(scene, a) {
     torso = group(root, 0, 0.84)
   const hero = a.id === 'commander',
     mira = a.id === 'mira'
-  const cloak = hero ? 0x285379 : mira ? 0x9a4335 : a.side === 'red' ? 0x85353a : 0x287067
-  const hair = mira ? 0x81321c : 0x392937,
+  const elf = a.appearance?.elf
+  const cloak =
+    a.appearance?.cloak ?? (hero ? 0x285379 : mira ? 0x9a4335 : a.side === 'red' ? 0x85353a : 0x287067)
+  const hair = elf ? 0xe0d5af : mira ? 0x81321c : 0x392937,
     skin = 0xd99462,
     boot = 0x39262a,
     gold = 0xf5bd59
@@ -63,7 +65,7 @@ function body(scene, a) {
   part(torso, 'round', skin, 0, 0.92, 0, 0.265, 0.32, 0.267)
   for (const x of [-0.094, 0.094]) part(torso, 'round', 0x271c29, x, 0.93, 0.248, 0.021, 0.036, 0.023)
   part(torso, 'round', hair, 0, 1.055, -0.05, 0.293, 0.255, 0.29)
-  part(torso, 'round', hair, 0, 0.923, -0.164, 0.286, mira ? 0.45 : 0.211, 0.18)
+  part(torso, 'round', hair, 0, 0.923, -0.164, 0.286, mira || elf ? 0.45 : 0.211, 0.18)
   part(torso, 'taper', hero ? 0x173557 : cloak, 0, 0.29, -0.19, 0.394, 0.69, 0.223)
   const cape = part(torso, 'taper', cloak, 0, -0.118, -0.277, 0.441, 0.91, 0.16)
   cape.rotation.x = 0.21
@@ -88,6 +90,27 @@ function body(scene, a) {
     part(arms[0], 'pole', boot, 0, 0, 0.13, 0.033, 1.78)
     part(arms[0], 'gem', 0x9bfff2, 0, 0.96, 0.13, 0.122, 0.215, 0.122, true)
     part(arms[0], 'ring', gold, 0, 0.95, 0.13, 0.197, 0.26, 0.197)
+  } else if (elf) {
+    root.scale.y = 1.09
+    for (const sign of [-1, 1]) {
+      part(torso, 'cone', skin, sign * 0.314, 0.97, 0, 0.082, 0.29).rotation.z = -sign * 1.04
+      part(torso, 'gem', gold, sign * 0.27, 0.86, 0.025, 0.025, 0.09, 0.03)
+      for (let i = 0; i < 4; i++)
+        part(
+          torso,
+          'gem',
+          i % 2 ? 0x99dabc : gold,
+          sign * (0.056 + i * 0.055),
+          1.2 - i * 0.016,
+          0.23 - i * 0.023,
+          0.038,
+          0.115,
+          0.026,
+        ).rotation.z = -sign * (i + 1) * 0.23
+      part(torso, 'taper', hair, sign * 0.215, 0.727, 0.14, 0.074, 0.57, 0.062)
+    }
+    part(torso, 'gem', 0xb7ffe0, 0, 0.61, 0.318, 0.074, 0.13, 0.05, true)
+    part(torso, 'gem', 0xb7ffe0, 0, 1.17, 0.26, 0.039, 0.079, 0.03, true)
   } else if (mira) {
     for (let i = 0; i < 5; i++)
       part(torso, 'stone', hair, 0.054 * (i % 2), 0.73 - i * 0.13, -0.376, 0.134 - i * 0.013, 0.136, 0.105)

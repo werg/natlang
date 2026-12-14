@@ -53,16 +53,16 @@ export function chart(s, id, esc, btn) {
  <p>Win six bells or lead at the end of watch 16. Stand by the Crown bell and pledge your presence before the watch ends.</p>
  <div class="leaves"><div>${map(s, id)}
  <small>▲ You　 ● Report on file　 ○ Unknown</small>
- <p>${s.council ? '<a href="/atlas">Enter Mira’s council ↗</a>' : 'Meet Mira at Greykeep to train and recruit.'}</p>
+ <p>${s.council ? btn('petition', 'Speak with Mira') : 'Meet Mira at Greykeep to commission a charter.'}</p>
  </div><div class="dispatch">
  <h3>${spot.name}</h3>
  ${r ? `<small>${esc(r.witness)} · Watch ${r.t}, beat ${r.beat + 1}</small><p>${units || 'No one recorded'}${r.stock !== undefined ? ' · ' + r.stock + ' rations' : ''}</p><p>${esc(r.news.at(-1) ?? '')}</p>` : '<p>No eyewitness account yet.</p>'}
  ${btn('way:' + id, 'Walk there · ' + Math.ceil(gap(s.player, spot)) + ' m')}
- <h4>Ask for a report</h4>
+ <h4>Send a letter</h4>
  <textarea id="instructions" rows="3" aria-label="Message">Visit ${spot.name} and bring me a written account of what you find.</textarea>
  <select id="bearer" aria-label="Give letter to"><option value="">Keep letter in my pack</option>${nearby.map((o) => `<option value="${esc(o.id)}">Give to ${esc(o.name)}</option>`).join('')}</select>
- ${btn('commission:' + id, 'Seal request')}
+ ${btn('commission:' + id, 'Request report')} ${btn('letter', 'Plain letter')}
  ${r ? btn('report:' + id, 'Copy report') : ''}
- <p>Only people within reach can take a letter. They may refuse. Run the clock to hear their answer.</p>
+ <p>Only people within reach can take a letter. They may refuse. Request a report to ask for a round trip. A plain letter can travel to anyone. Run the clock to hear their answer.</p>
  </div></div></section>`
 }

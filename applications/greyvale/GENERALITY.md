@@ -34,6 +34,20 @@ inspired the distinction between seeing and hearing about an event.
 [Feedback control](https://homes.cs.washington.edu/~todorov/papers/TodorovNatNeurosci02.pdf)
 inspired the tolerance for small changes in following distance. These are game mechanics.
 
+## Who wakes up
+
+Sixteen residents have homes, trades and personal accounts. The game creates their full
+actor state on first contact. The player brings people within 36 metres into play.
+An active traveler can meet a resident within 10 metres. A voice can reach farther
+according to terrain and loudness. Pending decisions, current travel and due events
+keep working. A dormant resident keeps possessions, beliefs and learned methods.
+There is no background simulation of missed conversations, meals or weather for sleepers.
+
+The [households](households.mjs) specify the fiction. The [receipt method](behaviors/bearer/receive.ts)
+and [conversation](behaviors/company/reply.nl) handle the Silver Leaf by its properties.
+Serein has no private travel or transfer mechanism. A reader can learn from the book,
+but copying its words confers no political weight.
+
 ## Remaining boundaries
 
 1. **Knowledge has no automatic truth ranking.** A character can compare evidence or

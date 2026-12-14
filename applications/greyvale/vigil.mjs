@@ -3,7 +3,7 @@ import { residents, cost } from './actors.mjs'
 // Wall time (including a pause) replenishes both independent reserves.
 export function vigil(now = Date.now()) {
   const bank = () => ({ at: now, flames: 6, rate: 6, spent: 0 })
-  return { blue: bank(), red: bank() }
+  return { blue: bank(), red: bank(), vale: bank() }
 }
 export function balance(bank, now = Date.now()) {
   return Math.min(6, bank.flames + (Math.max(0, now - bank.at) * bank.rate) / 60000)
@@ -36,7 +36,7 @@ export function minds(s) {
 }
 export function admit(s, started, now = Date.now()) {
   const accepted = []
-  for (const side of ['blue', 'red']) {
+  for (const side of ['blue', 'red', 'vale']) {
     const queue = minds(s).filter((a) => a.side === side && a.pending && !started.has(a.pending.key))
     queue.sort((a, b) => a.pending.since - b.pending.since)
     for (const a of queue) {

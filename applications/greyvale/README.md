@@ -5,6 +5,17 @@ Mira Vale is your lieutenant. Your rival Marshal Vey has to make his people list
 
 ![The commander and Mira at Greykeep](adventure.jpg)
 
+## The price of a loaf
+
+Crown Bridge decides who can afford to eat. Every watch ends with the two households
+trying to ring its bell. Six bells win the right to set the toll. Otherwise whoever
+leads after sixteen watches wins. A tie leaves the river under truce.
+
+Try **Order Captain Alden** while he is within earshot. Tell him to bring his people
+to the bridge and stand at the bell. Run the clock. You can follow them, take bread
+to a tired claimant, find another witness, or stay home and teach the next recruit.
+The compass points at Crown Bridge. Each dot is a beat of the watch.
+
 ## A first walk
 
 Open [Greyvale](http://127.0.0.1:4173). Drag to turn the camera, scroll to zoom, and use
@@ -21,6 +32,21 @@ addresses the room or a person whose name you select. Nearby listeners can overh
 The **Mira** tab speaks directly to your lieutenant within earshot. Invite her to walk with
 you or let her wait behind. Find the lights at Greykeep, the Elms and Amber Mill to unlock
 a journey home for you and nearby companions who are following you.
+
+## A promise at the Elms
+
+![Serein at the Elms](elms.jpg)
+
+Ask Pella the baker what she paid last winter. At Amber Mill compare Orsa’s story with
+Tam’s. The lantern stones remember fragments of the winter toll. Speak to Serein
+about what you would do when both banks are hungry. Who will make good a missing loaf?
+
+The Silver Leaf is a book. Its bearer adds twelve to their household's presence only
+when pledged at the bell. Anyone can carry it. To make a case from home, press **M**,
+write a **Plain letter**, keep it, then use the journal to address it to Serein at
+the Elms and hand it to someone nearby. The bearer can decline, the keeper can refuse
+and a successful bearer can still choose what to do with the leaf. You can win
+without ever speaking to her.
 
 ## Send someone for news
 
@@ -52,6 +78,15 @@ Inside an event method, `await this.intend('Thank Pip', { person: 'pip' }, { rea
 revisits that event with `ctx.event.progress.ready` when Pip is visible. Check progress
 before scheduling again. A cue can also require a place, a watch or idle movement.
 See [the carrier's program](behaviors/bearer/receive.ts) for a round trip.
+
+## Convictions
+
+Actors can inspect their current beliefs in `ctx.beliefs`. A program can call
+`await this.believe('Orsa', 'Orsa keeps a fair tally', 'likely', 'Her count matched mine')`.
+A later entry for that topic replaces the current opinion. Earlier versions remain in
+`await this.recall({ source: 'belief' })`. Confidence is doubtful, likely or certain.
+The writer and the reader can disagree. A letter with a report lets a reader weigh
+the witness against earlier accounts before committing a judgement.
 
 ## The living bindings
 
@@ -99,20 +134,20 @@ The Animus stays silent. Without the voice files the journal still records speec
 
 ## Council at Greykeep
 
-![The campaign atlas](preview.jpg)
+![A conversation with Mira](counsel.jpg)
 
-Return to the keep outside with Mira nearby and open **Atlas**. Try this in Council.
+Stand beside Mira at Greykeep and choose **Counsel with Mira**. Try this request.
 
 > Recruit Elin under Captain Alden. Write her own loop. Carry reports from the bridge, share spare
 > bread with hungry friends and ask for a second opinion only when she hears a doubtful rumor.
 > Wear a moon when hungry and a star otherwise.
 
-Read the draft. Rehearse it with two hungry friends, then a rumor. A rehearsal executes real charter
+Choose **Read charter**. Walk to the parade yard with Mira nearby. Stay outside. Rehearse it with two hungry friends, then a rumor. A rehearsal executes real charter
 code and stops at the next action or question. Seal to pay for training. You can also revise or
 copy a person who is present. A copy inherits program text and lessons and starts with its own
-food, thoughts and relationships. Click Garrison to read a person's files and reporting line.
+food, thoughts and relationships. Use **Muster roll** at the yard to read a person's files and reporting line.
 
-Run the clock or step a beat. You can keep chatting. Four beats make a watch, four watches make a
+Run the clock. You can keep chatting. Four beats make a watch, four watches make a
 day. Each person can take one physical action per watch. The cost of thought is real time. If
 someone leaves before you seal an order, send a messenger. Click a map label to inspect the last
 report and roads. Outside Greykeep the badges show sightings. Witnesses may be mistaken or lie.
@@ -121,10 +156,10 @@ A successful claim rings the bell. Six bells win, or lead after sixteen watches.
 Only claimants contribute. Each contributes three times skill plus resolve less fatigue, plus three
 if fed, with a minimum of one. Losing costs resolve. Exhausted losers lose skill and withdraw.
 A ration feeds one person for a watch. Drill, rest, load, recruitment and travel all consume an
-action. The resource bar opens the accounts.
+action. Read the keep’s accounts on the muster roll.
 
 **Vigil** is the attention of each army. Its six flames replenish at 3, 6 or 12 per real minute
-including while paused. Choose rates separately by clicking the flame. One private NatLang decision
+including while paused. Set Greykeep’s rate with Mira. Villagers have a separate reserve. One private NatLang decision
 costs one flame. Mira and Vey each cost their own side two per consultation. Each new decision
 is charged at dispatch. Older questions wait first. Scripts can keep working for free.
 This bounds the rate of admitted decisions, not generated tokens or provider charges. Real model
@@ -159,20 +194,19 @@ The game saves the world in `.save/river.json` and personal memories in
 together. Refreshing pauses the clock.
 Changing campaigns replaces this save. Pending decisions can be dispatched again after a restart.
 
-Astra receives private instructions with your observations, direct conversations with Mira, Council messages, the command-room projection and the enemy marshal's own isolated
+Astra receives private instructions with your observations, direct conversations with Serein and Mira, council messages, the command-room projection and the enemy marshal's own isolated
 observations through separate ephemeral Codex sessions. Keep private information out of game messages.
 The game assumes a trusted local player. The save contains both armies. Only the server reads it.
 The browser receives your commander's projection.
 
 See [the generality review](GENERALITY.md), [program design](DECOMPOSITION.md) and [actor interface](turn.d.ts).
-The painted map and portrait are generated for Greyvale. Fonts and icons are served locally from
+Mira’s portrait was generated for Greyvale. Fonts and icons are served locally from
 the locked Fontsource and Lucide packages.
 
-## The living atlas
+## Ground and voices
 
-Switch to **Relief** to see roads, contours and which landmarks are visible from Greykeep.
-Select any place to see a west-to-east elevation profile and its fixtures. Greykeep also lists
-the voices you heard. The valley uses a fictional height field with sampled sight lines, a shorter
+The field map shows roads and carried reports. Your journal records voices within earshot.
+The valley uses a fictional height field with sampled sight lines, a shorter
 view after dark, uphill fatigue and extra height at watch platforms. Positions within each site
 persist until someone approaches a neighbor or takes a road. People walk the distance between settlements over multiple beats.
 
@@ -204,8 +238,8 @@ observations for the text-only LFM3 profile. The contest resolves through presen
 
 ## Event methods and workshops
 
-Open **Garrison → Workshops & charters** to inspect local buildings, commission one or
-revise its methods. The **Commission a bakery** button prepares a message to Mira. Review
+Open the **Muster roll** at the parade yard to inspect local buildings. Ask Mira to
+commission a bakery or revise its methods through **Counsel with Mira**. Review
 her draft before sealing. New workshops cost three crowns and start with eight grain.
 Grinding consumes one grain per ration. Mills process more during rain. Village markets
 deliver grain each dawn. Rain wets exposed people at different rates and mist limits sight.

@@ -109,6 +109,9 @@ function inhabit(ctx) {
       if (!ctx.event || ctx.event.name === 'live') throw Error('Use intend inside an event method.')
       ctx.timers.push({ beats: 1, resume: true, goal, cue, progress })
     },
+    async believe(topic, claim, confidence, reason) {
+      ctx.timers.push({ belief: { topic, claim, confidence, reason } })
+    },
     async remember(text) {
       ctx.timers.push({ note: text })
     },
@@ -301,6 +304,7 @@ const voices=(await ctx.self.listen()).filter(v=>v.understood)
 if(ctx.foes && voices.length && !ctx.state.heard){
  ctx.state.heard=true
  const response=await ctx.self.decide("rumour","Do these voices warrant caution?",["hold","press"],voices)
+ await this.believe("Road voices",response==="hold"?"I should wait for another witness.":"The road still calls.","likely",voices.at(-1).speaker+" said "+voices.at(-1).text)
  if(response==="hold")return ctx.play(await ctx.self.say("I want another witness."))
 }
 if(ctx.food<3&&ctx.stock){
@@ -310,7 +314,7 @@ if(ctx.food<3&&ctx.stock){
 if (ctx.food < 3 && ctx.acts.includes("load")) return ctx.play({title:"Replenish", act:"load"})
 if (ctx.food < 2 && ctx.here!==ctx.home) return ctx.play({title:"Return for bread",step:ctx.next[ctx.home],speech:"We are low on bread."})
 if(ctx.here!==ctx.state.destination)return ctx.play({
- ...await ctx.self.travelTo(ctx.state.destination),speech:"On to "+ctx.state.destination+"."
+ ...await ctx.self.travelTo(ctx.state.destination),speech:"On to "+ctx.places[ctx.state.destination]+"."
 })
 const bell=ctx.objects.find(o=>o.kind==="bell")
 if(bell?.at===ctx.here&&bell.approach)return ctx.play(await bell.approach())
@@ -322,7 +326,7 @@ export const captain =
   route(`const present=(await ctx.self.look()).filter(b=>b.scope==="local" && b.superior===ctx.id)
 if(present.length && !ctx.state.briefed){
  ctx.state.briefed=true
- return ctx.play({...await ctx.self.travelTo(ctx.state.destination),command:ctx.sealed||"Meet me at "+ctx.state.destination,speech:"My watch, attend!"})
+ return ctx.play({...await ctx.self.travelTo(ctx.state.destination),command:ctx.sealed||"Meet me at "+ctx.places[ctx.state.destination],speech:"My watch, attend!"})
 }`)
 export const carrier =
   `if(ctx.motion)return ctx.wait()

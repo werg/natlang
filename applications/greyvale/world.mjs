@@ -1,3 +1,4 @@
+import { awaken } from './households.mjs'
 import { recallService, readerFor, rememberFact } from './memory.mjs'
 import { ready as cueReady } from './cognition.mjs'
 import { delivery } from './speech.mjs'
@@ -48,7 +49,7 @@ export function embody(s) {
       'commander',
       'Commander',
       'keep',
-      'Find the three lights of Greyvale.',
+      'Keep Crown Bridge for Greykeep.',
       'crown',
       'blue',
       'Commander',
@@ -65,7 +66,7 @@ export function embody(s) {
       'mira',
       'Mira Vale',
       'keep',
-      'You are the commander’s lieutenant and teacher. The Animus is a private spirit. Three lights sleep at Greykeep, the Elms and Amber Mill.',
+      'You are Mira Vale, the commander’s lieutenant and teacher. Speak plainly, a little wryly. You grew up carrying flour. Crown Bridge names its keeper in four days. Ask Serein of the Elms for the Silver Leaf. Old words sleep in the lantern stones of Greykeep, the Elms and Amber Mill.',
       'moon',
       'blue',
       'Lieutenant',
@@ -77,9 +78,23 @@ export function embody(s) {
     tactics: 'return ctx.wait()',
   }
 
-  s.journey ??= { lights: [], journal: [], plan: [] }
+  s.journey ??= {
+    lights: [],
+    journal: [
+      {
+        who: 'Mira',
+        text: 'Four days to name the keeper of Crown Bridge. Shall we send Alden ahead? The folk at the Elms may yet lend us their voice.',
+      },
+    ],
+    plan: [],
+  }
+  s.vigil.vale ??= vigil().vale
+  wake(s)
 }
 
+export function wake(s, source, words) {
+  awaken(s, unit, source, words)
+}
 export function hear(s, b, a, d) {
   const v = listen(b, a, d, s.t, 0, s.weather)
   if (!v) return
@@ -98,7 +113,7 @@ export function hear(s, b, a, d) {
   return v
 }
 const objective =
-  'Ring Crown Bridge bell for six watches, or lead after 16. Ring by using claim on the bridge with the highest total presence. Tied contests give neither side a bell. Every person consumes one ration per watch.'
+  'The household that keeps Crown Bridge sets the bread toll. Ring its bell for six watches, or lead after 16. Ring by using claim on the bridge with the highest total presence. Tied contests give neither side a bell. A claimant carrying the Silver Leaf adds twelve. People on duty consume one ration per watch.'
 const here = (s, x) => s.units.filter((a) => present(a, x))
 const label = (x) => atlas[x][0]
 const check = (v, m) => {
@@ -303,8 +318,9 @@ function record(s, x, news = [], witness) {
     t: s.t,
     beat: s.beat,
     witness: witness?.name ?? 'Council',
-    units: here(s, x)
-      .filter((a) => !a.inside && (!witness || sight(witness, a, s.t, s.weather)))
+    units: residents(s)
+      .filter((a) => present(a, x))
+      .filter((a) => !a.inside && a !== witness && (!witness || sight(witness, a, s.t, s.weather)))
       .map((a) => publicUnit(s, a)),
     stock: s.stores[x],
     news,
@@ -516,7 +532,13 @@ export function seal(s) {
   if (p.proposal !== 'hire') check(a, 'That person must be ready at Greykeep. Ask Mira for a new draft.')
   if (p.proposal === 'order') {
     check(p.words.trim(), 'The order is empty.')
-    for (const listener of s.units) hear(s, s.player, listener, { speech: p.words, to: a.id })
+    const order = { speech: p.words, to: a.id }
+    check(
+      listen(s.player, a, order, s.t, 0, s.weather)?.understood,
+      'Step closer so they can hear the words.',
+    )
+    wake(s, s.player, order)
+    for (const listener of residents(s)) hear(s, s.player, listener, order)
     a.replies = []
     a.order = p.words
     a.pending = null
@@ -597,7 +619,7 @@ export function scene(s, a) {
       s.fixtures.some((o, i) => o.at === a.at && o.act === act && reachable(a, doors[i]))
     if (s.stores[a.at] > 0 && a.food < 10 && canUse('load')) acts.push('load')
     if (a.food > 1 && friends.some((b) => b.food < 10)) acts.push('give')
-    if (canUse('recruit') && s.stores[a.at] >= 3) acts.push('recruit')
+    if (a.side !== 'vale' && canUse('recruit') && s.stores[a.at] >= 3) acts.push('recruit')
   }
   const f = facts(s, a)
   const visible = cast.filter((b) => local(b) || (!a.inside && !b.inside && sight(a, b, s.t, s.weather)))
@@ -607,6 +629,8 @@ export function scene(s, a) {
     objectiveSite,
     ...terrain(a.at),
     learned: a.learned,
+    beliefs: a.beliefs ?? [],
+    places: Object.fromEntries(Object.keys(atlas).map((x) => [x, label(x)])),
     [recallService]: readerFor(s, a),
     intentions: a.events.filter((t) => t.event.goal).map(({ event: { goal, cue } }) => ({ goal, cue })),
     motion: a.motion ?? null,
@@ -631,7 +655,7 @@ export function scene(s, a) {
     rank: a.rank,
     superior: a.superior,
     training: a.training,
-    home: a.side === 'blue' ? 'keep' : 'red',
+    home: a.home ?? (a.side === 'blue' ? 'keep' : 'red'),
     roads: Object.fromEntries(Object.entries(atlas).map(([k, v]) => [k, v[4]])),
     ...f,
     stock: present(a) ? (s.stores[a.at] ?? 0) : 0,
@@ -666,6 +690,7 @@ export function scene(s, a) {
               'remind',
               'remember',
               'recall',
+              'believe',
               'write',
               ...(a.methods && Object.keys(a.methods).length ? ['resumeIn', 'intend'] : []),
             ]
@@ -865,6 +890,7 @@ async function runActor(s, a, answers) {
       }
     }
   }
+  if (!a.tactics && !a.training) return
   const v = scene(s, a)
   if (a.training) {
     issue(s, a, { ...v, plans: [] })
@@ -900,6 +926,7 @@ async function runActor(s, a, answers) {
       here: a.at,
       watch: s.t,
       order: a.order,
+      beliefs: a.beliefs ?? [],
       lessons: a.lessons,
     })
   } else issue(s, a, { ...v, plans: turn.list })
@@ -970,7 +997,9 @@ async function react(s, a, answers) {
 export async function tick(s, answers = new Map(), seconds = 5.5) {
   check(!s.end, 'This campaign is over.')
   initialize(s)
+  wake(s)
   walk(s, seconds)
+  wake(s)
   for (const a of allPeople(s)) observe(s, a)
   await resumeFixtures(s, answers)
   s.travel = []
@@ -1014,7 +1043,7 @@ async function settle(s, by) {
   }
   const recent = (v) => v.watch >= s.t - 1
   s.voices = (s.voices ?? []).filter(recent)
-  for (const a of [...s.units, s]) a.sounds = (a.sounds ?? []).filter(recent)
+  for (const a of [...residents(s), s]) a.sounds = (a.sounds ?? []).filter(recent)
   function emit(source, kind) {
     for (const listener of allPeople(s)) {
       if (listener === source) continue
@@ -1030,6 +1059,7 @@ async function settle(s, by) {
     if (d.step !== b.at || d.approach) emit(b, 'footsteps')
     else if (d.act === 'drill' || b.training) emit(b, 'practice')
     else if (d.act === 'load') emit(b, 'loading')
+    if (d.speech || d.command) wake(s, b, d)
     for (const a of residents(s)) hear(s, b, a, d)
     const voice = hear(s, b, commander, d)
     if (voice) {
@@ -1134,12 +1164,34 @@ async function settle(s, by) {
     const power = (side) =>
       bands
         .filter((a) => a.side === side)
-        .reduce((p, a) => p + Math.max(1, 3 * a.skill + a.morale - a.fatigue + (a.food ? 3 : 0)), 0)
+        .reduce(
+          (p, a) =>
+            p +
+            a.pack.reduce((n, item) => n + (item.presence ?? 0), 0) +
+            Math.max(1, 3 * a.skill + a.morale - a.fatigue + (a.food ? 3 : 0)),
+          0,
+        )
     const blue = power('blue'),
       red = power('red')
     const winner = blue === red ? 'tie' : blue > red ? 'blue' : 'red'
     if (bands.length) {
       events.push('Contest · ' + blue + ' to ' + red + ' · ' + winner)
+      if (feature(x, 'score') && present(commander, x) && !commander.inside) {
+        s.journey.journal.push({
+          who: 'Crown Bridge',
+          text:
+            'Greykeep ' +
+            blue +
+            ' · Redhaven ' +
+            red +
+            ' · ' +
+            (winner === 'tie'
+              ? 'The rope hangs still.'
+              : winner === 'blue'
+                ? 'A bell for Greykeep.'
+                : 'A bell for Redhaven.'),
+        })
+      }
       if (feature(x, 'score') && winner !== 'tie') {
         s.bells[Number(winner === 'red')]++
         emit({ at: x, id: 'bell' }, 'bell')
@@ -1158,9 +1210,10 @@ async function settle(s, by) {
     }
     if (closing)
       for (const a of locals) {
+        if (a.side === 'vale' && a.at === a.home && present(a)) continue
         a.food ? a.food-- : (a.morale = bound(a.morale - 3))
         if (a.morale === 0) {
-          const home = a.side === 'blue' ? 'keep' : 'red'
+          const home = a.home ?? (a.side === 'blue' ? 'keep' : 'red')
           moves.set(a, a.at === home ? home : a.previous || atlas[x][4].split(' ')[0])
           a.morale = 3
           a.fatigue = 4
@@ -1195,7 +1248,7 @@ async function settle(s, by) {
   observe(s, s.player)
   s.beat = (s.beat + 1) % 4
   if (!closing) return
-  for (const a of residents(s)) {
+  for (const a of [...s.units, s.mira, ...Object.values(s.locals ?? {})]) {
     a.acted = false
     a.claim = false
   }

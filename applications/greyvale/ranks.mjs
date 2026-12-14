@@ -31,11 +31,13 @@ export async function ranks() {
     })
     const { runtime } = await engine
     const source =
-      purpose === 'reply'
-        ? readFileSync(join(root, 'behaviors/company/reply.nl'), 'utf8')
-        : purpose === 'ask'
-          ? decisionSource(scene)
-          : localSource(a, options)
+      purpose === 'voice'
+        ? readFileSync(join(root, 'behaviors/company/voice.nl'), 'utf8')
+        : purpose === 'reply'
+          ? readFileSync(join(root, 'behaviors/company/reply.nl'), 'utf8')
+          : purpose === 'ask'
+            ? decisionSource(scene)
+            : localSource(a, options)
     const fn = loadVirtualNatlang({ 'choose.nl': source }, 'choose.nl')
     return runtime.run(() => fn(JSON.parse(JSON.stringify(scene))))
   }
@@ -44,7 +46,43 @@ export async function ranks() {
     async close() {
       if (engine) await (await engine).close()
     },
-    reply: (input) => decide(null, input, [], 'reply'),
+    async reply(input) {
+      if (input.offered) return decide(null, input, [], 'reply')
+      const { name, trade, oath, here, memory, beliefs, recollections, letters, lessons, marks, voice } =
+        input
+      const line = await decide(
+        null,
+        {
+          speaker: name,
+          trade,
+          character: oath,
+          place: here,
+          memory,
+          beliefs,
+          evidence: [...recollections, ...letters, ...lessons, ...marks],
+          visitor: voice.speaker,
+          question: voice.text,
+        },
+        [],
+        'voice',
+      )
+      const company =
+        line.response === 'accept invitation'
+          ? 'follow'
+          : line.response === 'accept request to wait'
+            ? 'stay'
+            : 'unchanged'
+      const belief =
+        line.trust !== 'unchanged'
+          ? {
+              topic: voice.speaker,
+              claim: voice.speaker + ' is a reliable witness.',
+              reason: here + ' · ' + voice.text,
+              confidence: line.trust,
+            }
+          : undefined
+      return { words: line.words, tone: line.tone, company, memory, belief }
+    },
     async think(a, scene) {
       try {
         if (scene.inquiry)

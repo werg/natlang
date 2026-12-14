@@ -2,6 +2,69 @@ export async function receive(this: Actor, ctx: Turn) {
   const { item, version, from, delivery, progress } = ctx.event
   const object = ctx.possessions.find((o) => o.id === item && o.version === version)
   if (!object) return ctx.wait()
+  const pledge = ctx.possessions.find((o) => o.presence)
+  if (pledge?.pass && object.kind === 'letter' && !delivery && !object.request) {
+    const bearer = ctx.visible.find((p) => p.name === from && p.distance <= 4)
+    if (!bearer) return ctx.wait()
+    const grant = await this.decide(
+      'entrust',
+      'Does this letter justify lending my pledge to this bearer under my oath?',
+      ['lend', 'keep'],
+      { letter: await object.open?.(), bearer: from, pledge: pledge.title, beliefs: ctx.beliefs },
+    )
+    await this.believe(
+      'Bearer ' + from,
+      grant === 'lend' ? 'I trust them with the pledge.' : 'I shall keep my own counsel.',
+      'likely',
+      'A letter from ' + object.from,
+    )
+    if (grant === 'lend')
+      return ctx.play({
+        ...(await pledge.pass(bearer)),
+        speech: 'Carry it to the bell. Let the hungry pass.',
+      })
+    return ctx.play(await this.say('Ink is cheap. Who will feed the far bank?'))
+  }
+  if (object.presence) {
+    if (progress) {
+      if (ctx.here === ctx.objectiveSite && ctx.inTown && ctx.acts.includes('claim'))
+        return ctx.play({ title: 'Stand witness', act: 'claim' })
+      await this.intend('Stand witness', { idle: true }, progress)
+      return ctx.play(ctx.circuit([ctx.objectiveSite]))
+    }
+    const duty = await this.decide(
+      'witness',
+      'Will I carry this pledge to the bell and stand there for my household?',
+      ['pledge', 'keep'],
+      { from, object, beliefs: ctx.beliefs },
+    )
+    if (duty === 'keep') return ctx.wait()
+    await this.intend('Stand witness', { idle: true }, { witness: true })
+    return ctx.play({ ...ctx.circuit([ctx.objectiveSite]), speech: 'I shall stand witness.' })
+  }
+  if (object.report && !delivery && !object.request) {
+    const place = object.report.at
+    const witness = object.report.witness
+    const confidence = await this.decide(
+      'bearer/weigh',
+      'Can I take this witness at their word?',
+      ['doubtful', 'likely', 'certain'],
+      {
+        report: object.report,
+        letter: await object.open?.(),
+        observations: await this.recall({ at: place }),
+        correspondence: await this.recall({ person: witness }),
+        beliefs: ctx.beliefs,
+      },
+    )
+    await this.believe(
+      'Witness ' + witness,
+      witness + ' speaks truly about ' + ctx.places[place],
+      confidence,
+      'Account from watch ' + object.report.t + ' carried by ' + from,
+    )
+    return ctx.wait()
+  }
   // The promise belongs to this copy and this person. A new owner decides afresh.
   if (object.request && !delivery) {
     const { site, returnTo, author } = object.request
@@ -11,7 +74,7 @@ export async function receive(this: Actor, ctx: Turn) {
         'bearer/read',
         'Will I go there and bring back my own report?',
         ['accept', 'decline'],
-        { object, from, history },
+        { object, from, history, beliefs: ctx.beliefs },
       )
       if (answer === 'decline') return ctx.play(await this.say('I cannot promise that journey.'))
       await this.remember('Promised ' + object.from + ' news from ' + site)

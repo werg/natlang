@@ -1,12 +1,12 @@
 import { openMemory } from './memory.mjs'
 import { synthesize, closeSpeech } from './speech.mjs'
-import { advance, field, council, envision, respond } from './adventure.mjs'
+import { advance, field, council, atYard, authorize, envision, respond } from './adventure.mjs'
 import { initialize } from './life.mjs'
 import { minds, admit, balance, spend, setRate } from './vigil.mjs'
 import { createServer } from 'node:http'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join, extname } from 'node:path'
-import { adventureMind, brain, model } from './mind.mjs'
+import { adventureMind, brain } from './mind.mjs'
 import { embody, fresh, view, chat, tick, seal, rehearse } from './world.mjs'
 import { ranks } from './ranks.mjs'
 
@@ -27,24 +27,7 @@ initialize(state)
 const spirit = adventureMind()
 let work = null,
   lastWalk = 0
-let busy = false,
-  consulting = false,
-  epoch = 0
-function display() {
-  const result = view(state)
-  const { blue, red } = state.vigil
-  for (const a of result.local) {
-    const person = state.units.find((u) => u.id === a.id)
-    a.waiting = a.thinking && !jobs.has(person.pending.key)
-  }
-  return {
-    ...result,
-    busy,
-    model,
-    ranks: troops.label,
-    vigil: { flames: balance(blue), blue: blue.rate, red: red.rate, spent: blue.spent },
-  }
-}
+let busy = false
 function saveState(next, bump = true) {
   next.rev = state.rev + Number(bump)
   state = memories.publish(next, (snapshot) => {
@@ -86,16 +69,15 @@ function answers() {
 }
 const assets = {
   '/': 'adventure.html',
-  '/atlas': 'index.html',
+  '/papers.mjs': 'papers.mjs',
   '/adventure.css': 'adventure.css',
   '/chart.mjs': 'chart.mjs',
   '/journey.mjs': 'journey.mjs',
   '/scenery.mjs': 'scenery.mjs',
   '/paths.mjs': 'paths.mjs',
-  '/game.mjs': 'game.mjs',
+
   '/valley.mjs': 'valley.mjs',
-  '/style.css': 'style.css',
-  '/vale.png': 'vale.png',
+
   '/mira.png': 'mira.png',
 }
 const mime = {
@@ -131,11 +113,17 @@ function dispatch() {
   if (!pending || work) return
   const item = {}
   work = item
-  const run = pending.job
-    ? pending.job.frontier
-      ? spirit(pending.job.input)
-      : troops.reply(pending.job.input)
-    : envision(state, pending.words, spirit)
+  const run = pending.petition
+    ? (async () => {
+        const draft = memories.attach(structuredClone(state))
+        await chat(draft, pending.petition, counsel)
+        return { chat: draft.chat, draft: draft.draft }
+      })()
+    : pending.job
+      ? pending.job.frontier
+        ? spirit(pending.job.input)
+        : troops.reply(pending.job.input)
+      : envision(state, pending.words, spirit)
   run.then(
     (v) => {
       item.answer = v
@@ -154,14 +142,25 @@ async function journey(input, words) {
     delete j.pending
     if (work.error)
       j.journal.push({ who: pending.label, text: 'The thought failed. ' + work.error.message.slice(0, 160) })
-    else if (pending.job) respond(next, pending.job, work.answer)
+    else if (pending.petition) {
+      next.chat = work.answer.chat
+      next.draft = work.answer.draft
+      if (council(next)) j.journal.push({ who: 'Mira', text: next.chat.at(-1).text })
+    } else if (pending.job) respond(next, pending.job, work.answer)
     else if (j.generation === pending.generation) {
       const { plan, code, reply } = work.answer
       Object.assign(j, { plan, code })
       j.journal.push({ who: 'Animus', text: reply })
     }
   }
-  if (words) {
+  if (input.petition) {
+    authorize(next, 'chat')
+    if (j.pending) throw Error('Let the current thought finish first.')
+    if (!spend(next.vigil.blue, 2)) throw Error('Let two flames return to the Vigil.')
+    j.pending = { label: 'Mira', petition: input.petition }
+    j.plan = []
+    delete next.player.walk
+  } else if (words) {
     if (j.pending) throw Error('Let the current thought finish first.')
     if (!spend(next.vigil.blue, 2)) throw Error('The Animus needs two Vigil flames.')
     const generation = (j.generation = (j.generation ?? 0) + 1)
@@ -186,7 +185,7 @@ async function journey(input, words) {
       if (job) j.pending = { label: job.input.name, job }
     }
   }
-  if (input.tick && !next.end) {
+  if (input.tick && !input.petition && !next.end) {
     await tick(next, answers(), Math.max(0, 5.5 - (j.walked ?? 0)))
     j.walked = 0
   }
@@ -217,14 +216,11 @@ const server = createServer(async (req, res) => {
       return res.end(audio)
     }
     if (req.url === '/field') return send(outside())
-    if ((req.url === '/atlas' || req.url === '/world') && !council(state)) {
-      if (req.url === '/atlas') {
-        res.writeHead(302, { Location: '/' })
-        return res.end()
-      }
-      return send({ error: 'Return to Mira at Greykeep.' }, 403)
+    if (req.url === '/roll') {
+      if (!atYard(state)) return send({ error: 'Read the roll at the parade yard.' }, 403)
+      const { local, books, workshops, chronicle, gold, food, levy } = view(state)
+      return send({ local, books, workshops, chronicle, gold, food, levy, rate: state.vigil.blue.rate })
     }
-    if (req.url === '/world') return send(display())
     const path = asset(req.url)
     if (!path || !existsSync(path)) return send({}, 404)
     res.setHeader('Content-Type', mime[extname(path)])
@@ -243,43 +239,24 @@ const server = createServer(async (req, res) => {
     for await (const part of req) raw += part
     const { rev, action, message, setting } = JSON.parse(raw)
     if (action === 'journey') {
-      if (busy || consulting || rev !== state.rev)
-        return send({ error: 'Refresh the scene.', world: outside() }, 409)
+      if (busy || rev !== state.rev) return send({ error: 'Refresh the scene.', world: outside() }, 409)
       busy = locked = true
       return send(await journey(setting ?? {}, message))
     }
-    if (!council(state)) return send({ error: 'Return to Mira at Greykeep.' }, 403)
+    authorize(state, action)
+    if (busy || rev !== state.rev)
+      return send({ error: 'Look again. The watch has changed.', world: outside() }, 409)
     if (action === 'rehearse') {
       const [id, scenario] = setting.split(':')
       return send(await rehearse(state, id, scenario))
     }
-    if (busy || rev !== state.rev)
-      return send({ world: display(), error: 'The campaign changed. Refresh the atlas.' }, 409)
+    if (state.journey.pending && action !== 'new') throw Error('Let the ink dry first.')
+    busy = locked = true
     let next = memories.attach(structuredClone(state))
-    if (next.end && action !== 'new') throw Error('The crossing has been decided.')
-    if (action === 'chat') {
-      if (consulting) return send({ error: 'Mira is still writing.' }, 409)
-      if (!spend(next.vigil.blue, 2))
-        throw Error('Mira needs two flames. Let the Vigil replenish, then send again.')
-      saveState({ ...state, vigil: next.vigil }, false)
-      consulting = true
-      const generation = epoch
-      try {
-        await chat(next, message, counsel)
-        if (epoch !== generation || state.end) throw Error('This campaign ended.')
-        // A conversation never replaces newer simulation state. Recheck presence on seal.
-        saveState({ ...state, chat: next.chat, draft: next.draft })
-        return send(display())
-      } finally {
-        consulting = false
-      }
-    }
-    busy = true
-    locked = true
     switch (action) {
       case 'rate': {
         const [side, n] = setting.split(':')
-        if (!['blue', 'red'].includes(side)) throw Error('Select one of the keeps.')
+        if (side !== 'blue') throw Error('Select one of the keeps.')
         setRate(next.vigil[side], Number(n))
         break
       }
@@ -289,17 +266,9 @@ const server = createServer(async (req, res) => {
       case 'discard':
         next.draft = null
         break
-      case 'tick': {
-        await tick(next, answers())
-        if (next.rev !== state.rev) {
-          next.chat = state.chat
-          next.draft = state.draft
-        }
-        break
-      }
       case 'new':
         next = fresh()
-        epoch++
+
         work = null
         jobs.clear()
         break
@@ -309,12 +278,12 @@ const server = createServer(async (req, res) => {
     const accepted = next.end ? [] : admit(next, jobs)
     saveState(next)
     schedule(accepted)
-    send({ ...display(), busy: false })
+    send(outside())
   } catch (e) {
     console.error(e.message)
     send(
       {
-        world: council(state) ? display() : outside(),
+        world: outside(),
         error: e.message.includes('Astra')
           ? 'Astra is unavailable. Check your Codex connection.'
           : e.message.slice(0, 240),

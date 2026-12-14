@@ -41,7 +41,7 @@ Redhaven including its marshal. No captain owns the state of a follower.
 3. Geometry, slope, ambient noise, intelligibility, and fixture capabilities are exact game
    rules shared by all characters. A voice is projected separately for each listener before
    movement. Only understood orders from one's own superior change duty. Trust belongs to the actor.
-4. The atlas draws the same height field, fixtures and the commander's own perceptions. Remote
+4. The walkable scene draws the same height field, fixtures and the commander's own perceptions. Remote
    stores and eyewitness accounts still require dispatches. Drawing and interpolation are mechanical.
 
 ## Event programs and references
@@ -74,10 +74,10 @@ methods from the Node host and executes them on isolated copies of the observati
    The isolated guest computes a list of intentions. The server checks each action when reached,
    pauses on lost access, and gives manual motion priority. Instructions never become speech.
 3. reply.nl interprets addressed, intelligible words from one person's local perspective.
-   The small model voices residents. Astra voices Mira, who can stay, travel or accompany the
+   The small model uses voice.nl for ordinary conversation. Astra voices Serein and Mira, who can stay, travel or accompany the
    player. Her existing council and training programs remain tied to the keep.
-4. An optional pilgrimage uses physical visits and a carried magical light. Rendering, input,
-   path traversal, proximity checks and the quest's inventory transitions are exact mechanisms.
+4. Inscribed stones record local evidence on a portable lantern. Rendering, input,
+   path traversal, proximity checks and inventory transitions are exact mechanisms.
 
 ## Shared character programs and audible speech
 
@@ -122,3 +122,34 @@ prefix of saved evidence plus its observation's uncommitted records. Only a succ
 save publishes additions. The JSON snapshot holds a sequence number. If publication stops
 between the SQLite commit and the snapshot rename, records past that number are discarded
 on recovery. Movement and current goals stay in the simulation.
+
+## The bread oath
+
+The four-day contest decides who keeps the crossing and sets the price of passage.
+A household can win by presence alone. The older compact gives a second source of
+influence to the holder of a physical witness seal. Its weight only counts with a
+pledge at the bell. Exploring, listening and carrying things change who can win.
+
+1. Conversation is a typed Natlang judgement over one speaker's character, eyewitness
+   marks, recent evidence and prior convictions. The character chooses what to say,
+   which conviction to revise, how strongly to hold it and whether to part with
+   an offered object. Their words can conceal their private conclusions.
+2. An actor program can also revise a conviction from a semantic decision or exact
+   observation. The engine validates the form, records the previous history through
+   SQLite and carries current convictions into future decisions. Testimony is fallible.
+3. Residents have authored lives and ordinary charters. A proximity check admits them
+   to the existing scheduler. An audible voice, a journey, a due event or an outstanding
+   judgement can keep someone involved. Away from contact idle households live off
+   their own stores, preserving the last state without running background minds.
+4. The engine checks custody, distance, the authority of a holder
+   to offer a possession and physical presence at the close of a watch. The journal and
+   map disclose learned verses and public rules. The elf's motives stay private.
+
+## One walkable campaign
+
+Mira takes petitions at Greykeep within speaking distance. A conversation at the yard
+can propose a charter. The commander reviews it, tries it and seals it in the same scene.
+Field orders must be audible. Only nearby people can receive them. The journal holds
+letters, traveling books and local notes. The field map never opens a second game.
+The seal is transferable like a book. An inscription is one way of persuading a holder.
+A letter carried by a trusted friend may work just as well.
