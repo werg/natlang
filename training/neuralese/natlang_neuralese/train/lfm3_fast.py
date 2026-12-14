@@ -302,9 +302,13 @@ def _dense_attend(q, k, v, mask, scale):
 _TILED_ATTN_Q_BLOCK = 2048
 _TILED_ATTN_K_BLOCK = 2048
 _TILED_ATTN_Q_BLOCK_LONG = 1024
+_TILED_ATTN_Q_BLOCK_XL = 512
+_TILED_ATTN_K_BLOCK_XL = 1024
 _TILED_ATTN_LONG_LEN = 32768
+_TILED_ATTN_XL_LEN = 65536
 _TILED_ATTN_MIN_LEN = 4096
-_SW_CHUNK_TOKENS = 16384
+_SW_CHUNK_TOKENS = 8192
+_SW_CHUNK_LONG_TOKENS = 4096
 _SW_CHUNK_MIN_LEN = 16384
 _CONV_CHUNK_TOKENS = 8192
 _CONV_CHUNK_MIN_LEN = 16384
@@ -619,14 +623,21 @@ def _attend(q, k, v, docs, window, tree_mask=None):
         from torch.nn.attention.varlen import varlen_attn
         return varlen_attn(q, k, v, cu, cu, max_len, max_len, scale=scale, window_size=(window, 0), **_GQA)
     if q.device.type == 'tpu' and q.shape[0] > _TILED_ATTN_MIN_LEN:
+        grad_on = torch.is_grad_enabled()
         if 0 <= window < 512:
             sw_blk = 256 if window < 256 else 512
             if q.shape[0] % sw_blk == 0:
-                if q.shape[0] > _SW_CHUNK_MIN_LEN and torch.is_grad_enabled() and q.shape[0] % _SW_CHUNK_TOKENS == 0:
-                    return _chunked_sliding_window_attend(q, k, v, doc, window, scale)
+                if q.shape[0] > _SW_CHUNK_MIN_LEN and grad_on:
+                    sw_chunk = _SW_CHUNK_LONG_TOKENS if q.shape[0] > _TILED_ATTN_LONG_LEN else _SW_CHUNK_TOKENS
+                    return _chunked_sliding_window_attend(q, k, v, doc, window, scale, chunk_size=sw_chunk)
                 return _sliding_window_attend(q, k, v, doc, window, scale)
-        q_blk = _TILED_ATTN_Q_BLOCK_LONG if (q.shape[0] > _TILED_ATTN_LONG_LEN and torch.is_grad_enabled()) else _TILED_ATTN_Q_BLOCK
-        return _tiled_attend(q, k, v, doc, window, scale, q_block=q_blk, k_block=_TILED_ATTN_K_BLOCK)
+        if q.shape[0] > _TILED_ATTN_XL_LEN and grad_on:
+            q_blk, k_blk = _TILED_ATTN_Q_BLOCK_XL, _TILED_ATTN_K_BLOCK_XL
+        elif q.shape[0] > _TILED_ATTN_LONG_LEN and grad_on:
+            q_blk, k_blk = _TILED_ATTN_Q_BLOCK_LONG, _TILED_ATTN_K_BLOCK
+        else:
+            q_blk, k_blk = _TILED_ATTN_Q_BLOCK, _TILED_ATTN_K_BLOCK
+        return _tiled_attend(q, k, v, doc, window, scale, q_block=q_blk, k_block=k_blk)
     # reference path (CPU tests and short TPU sequences <= 2048): the same key sets as an explicit mask
     i = torch.arange(q.shape[0], device=q.device)
     mask = (doc[:, None] == doc[None, :]) & (i[None, :] <= i[:, None])
@@ -754,13 +765,21 @@ def _chunked_ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
     )
 
 
+def _long_tpu_chunk_size(total: int, default_chunk: int) -> int:
+    if total > _TILED_ATTN_XL_LEN:
+        return 2048
+    if total > _TILED_ATTN_LONG_LEN:
+        return 4096
+    return default_chunk
+
+
 def _ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
          w1_a=None, w1_b=None, w1_s: float = 1.0,
          w3_a=None, w3_b=None, w3_s: float = 1.0,
          w2_a=None, w2_b=None, w2_s: float = 1.0,
          fp8_base='bf16'):
     if x.device.type == 'tpu' and x.shape[0] > _FFN_CHUNK_MIN_LEN and torch.is_grad_enabled():
-        chunk_sz = 4096 if x.shape[0] > _TILED_ATTN_LONG_LEN else _FFN_CHUNK_TOKENS
+        chunk_sz = _long_tpu_chunk_size(int(x.shape[0]), _FFN_CHUNK_TOKENS)
         return _chunked_ffn(
             x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
             w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
@@ -971,7 +990,7 @@ def conv_layer(x, pos, operator_norm, in_proj, conv_weight, out_proj, post_opera
     taps = conv_weight.shape[-1]
     use_chunked = x.device.type == 'tpu' and length > _CONV_CHUNK_MIN_LEN and torch.is_grad_enabled() and pred is None
     if use_chunked:
-        conv_chunk = 4096 if length > _TILED_ATTN_LONG_LEN else _CONV_CHUNK_TOKENS
+        conv_chunk = _long_tpu_chunk_size(int(length), _CONV_CHUNK_TOKENS)
         bx, c = _chunked_conv_in(x, operator_norm, in_proj, eps, in_a, in_b, in_s, fp8_base, chunk_size=conv_chunk)
     else:
         h = _rms(x, operator_norm, eps)

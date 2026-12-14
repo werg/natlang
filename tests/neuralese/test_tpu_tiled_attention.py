@@ -189,6 +189,36 @@ def test_chunked_sliding_window_matches_sliding_window_forward_and_backward(wind
     assert torch.allclose(vc.grad, vr.grad, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.parametrize('window,seq_len,chunk_size', [(255, 1536, 1024), (300, 1536, 1024), (255, 1792, 512)])
+def test_chunked_sliding_window_handles_non_chunk_multiple_lengths(window, seq_len, chunk_size):
+    """Buckets like 24576, 40960, 49152, and 90112 are multiples of sw_blk (256/512) even when total % chunk_size != 0."""
+    torch.manual_seed(901 + window + seq_len)
+    h_q, h_kv, head_dim = 8, 2, 16
+    scale = head_dim ** -0.5
+    doc = torch.zeros(seq_len, dtype=torch.long)
+    doc[300:900] = 1
+    doc[900:1300] = 2
+    doc[1300:] = 3
+
+    q0 = torch.randn(seq_len, h_q, head_dim, dtype=torch.float32) * 0.4
+    k0 = torch.randn(seq_len, h_kv, head_dim, dtype=torch.float32) * 0.4
+    v0 = torch.randn(seq_len, h_kv, head_dim, dtype=torch.float32) * 0.4
+    go = torch.randn(seq_len, h_q, head_dim, dtype=torch.float32)
+
+    qr, kr, vr = (t.clone().requires_grad_(True) for t in (q0, k0, v0))
+    out_r = _sliding_window_attend(qr, kr, vr, doc, window, scale)
+    out_r.backward(go)
+
+    qc, kc, vc = (t.clone().requires_grad_(True) for t in (q0, k0, v0))
+    out_c = _chunked_sliding_window_attend(qc, kc, vc, doc, window, scale, chunk_size=chunk_size)
+    out_c.backward(go)
+
+    assert torch.allclose(out_c, out_r, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(qc.grad, qr.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(kc.grad, kr.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(vc.grad, vr.grad, atol=1e-4, rtol=1e-4)
+
+
 @pytest.mark.parametrize('use_pass_gather', [False, True])
 def test_chunked_conv_matches_conv_layer_forward_and_backward(use_pass_gather):
     torch.manual_seed(314 + int(use_pass_gather))
