@@ -679,13 +679,14 @@ def execute_disaggregated_rl_step(
                     counts = [m[1] for m in meta]
                     for (idx, _cnt, _alp, _w), part in zip(meta, logp_ref.split(counts)):
                         refs[idx] = part.detach()
-                    if device.type == 'tpu' and (bi == 1 or bi % 50 == 0 or bi == n_batches):
+                    if device.type == 'tpu' and (bi <= 10 or (bi <= 50 and bi % 10 == 0) or bi % 50 == 0 or bi == n_batches):
                         print(json.dumps({
                             'event': 'tpu_rl_phase',
                             'step': int(packet.step),
                             'phase': 'reference',
                             'done': bi,
                             'total': n_batches,
+                            'bucket': int(ids_t.shape[0]),
                             'elapsed_s': round(time.time() - t_ref, 1),
                         }), flush=True)
         synchronize_device(device)
@@ -894,13 +895,14 @@ def execute_disaggregated_rl_step(
                 loss.backward()
             if device.type == 'tpu':
                 synchronize_device(device)
-                if bi == 1 or bi % 50 == 0 or bi == n_batches:
+                if bi <= 10 or (bi <= 50 and bi % 10 == 0) or bi % 50 == 0 or bi == n_batches:
                     print(json.dumps({
                         'event': 'tpu_rl_phase',
                         'step': int(packet.step),
                         'phase': 'policy',
                         'done': bi,
                         'total': n_batches,
+                        'bucket': int(ids_t.shape[0]),
                         'elapsed_s': round(time.time() - t_pol, 1),
                     }), flush=True)
             forward_tokens += int(ids_t.shape[0])

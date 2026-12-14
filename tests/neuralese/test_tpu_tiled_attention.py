@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from natlang_neuralese.train.lfm3_fast import _dense_attend, _tiled_attend
+from natlang_neuralese.train.lfm3_fast import _dense_attend, _sliding_window_attend, _tiled_attend
 
 
 @pytest.mark.parametrize('window', [-1, 0, 19, 64])
@@ -74,3 +74,37 @@ def test_tiled_attend_bf16_matches_dense():
     assert (q_t.grad.float() - q_r.grad.float()).abs().max().item() < 5e-2
     assert (k_t.grad.float() - k_r.grad.float()).abs().max().item() < 5e-2
     assert (v_t.grad.float() - v_r.grad.float()).abs().max().item() < 5e-2
+
+
+@pytest.mark.parametrize('window,seq_len', [(0, 512), (255, 768), (300, 1024)])
+@pytest.mark.parametrize('h_q,h_kv', [(4, 4), (8, 2)])
+def test_sliding_window_attend_matches_dense_forward_and_backward(window, seq_len, h_q, h_kv):
+    torch.manual_seed(777 + window + seq_len + h_q)
+    head_dim = 16
+    scale = head_dim ** -0.5
+    cuts = [seq_len // 4, seq_len // 2 + 13, seq_len]
+    doc = torch.zeros(seq_len, dtype=torch.long)
+    start = 0
+    for d_id, stop in enumerate(cuts):
+        doc[start:stop] = d_id
+        start = stop
+
+    q0 = torch.randn(seq_len, h_q, head_dim, dtype=torch.float32)
+    k0 = torch.randn(seq_len, h_kv, head_dim, dtype=torch.float32)
+    v0 = torch.randn(seq_len, h_kv, head_dim, dtype=torch.float32)
+    go = torch.randn(seq_len, h_q, head_dim, dtype=torch.float32)
+
+    qr, kr, vr = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True), v0.clone().requires_grad_(True)
+    idx = torch.arange(seq_len)
+    mask = (doc[:, None] == doc[None, :]) & (idx[None, :] <= idx[:, None]) & ((idx[:, None] - idx[None, :]) <= window)
+    out_r = _dense_attend(qr, kr, vr, mask, scale)
+    out_r.backward(go)
+
+    qs, ks, vs = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True), v0.clone().requires_grad_(True)
+    out_s = _sliding_window_attend(qs, ks, vs, doc, window, scale)
+    out_s.backward(go)
+
+    assert torch.allclose(out_s, out_r, atol=1e-5, rtol=1e-5), f'fwd max diff {(out_s - out_r).abs().max()}'
+    assert torch.allclose(qs.grad, qr.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(ks.grad, kr.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(vs.grad, vr.grad, atol=1e-4, rtol=1e-4)

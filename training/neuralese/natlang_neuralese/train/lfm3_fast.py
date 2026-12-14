@@ -299,9 +299,50 @@ def _dense_attend(q, k, v, mask, scale):
     return out[0].transpose(0, 1)
 
 
-_TILED_ATTN_Q_BLOCK = 2048
-_TILED_ATTN_K_BLOCK = 2048
+_TILED_ATTN_Q_BLOCK = 4096
+_TILED_ATTN_K_BLOCK = 4096
 _TILED_ATTN_MIN_LEN = 4096
+
+
+def _sliding_window_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, doc: torch.Tensor,
+                           window: int, scale: float) -> torch.Tensor:
+    """Exact O(T * W) 1-op vectorized block-sliding-window causal packed-document attention.
+
+    Partitions ``T`` tokens into ``N = T // B`` blocks (with ``B = 256`` when ``window < 256`` else
+    ``512``) so each query block attends only to ``[prev_block, cur_block]`` in a single batched
+    ``scaled_dot_product_attention`` call with zero Python loops — 100% ``torch.compile``-able and
+    O(T) HBM on TPU/CPU for all ``sliding_window`` layers.
+    """
+    total, h_q, head_dim = q.shape
+    h_kv = k.shape[1]
+    groups = h_q // h_kv
+    device = q.device
+    block = 256 if window < 256 else 512
+    n_blocks = total // block
+
+    q_b = q.view(n_blocks, block, h_q, head_dim).transpose(1, 2)               # (N, Hq, B, D)
+    k_b = k.view(n_blocks, block, h_kv, head_dim)
+    v_b = v.view(n_blocks, block, h_kv, head_dim)
+    if groups != 1:
+        k_b = k_b.repeat_interleave(groups, dim=2)
+        v_b = v_b.repeat_interleave(groups, dim=2)
+    k_prev = torch.cat([torch.zeros_like(k_b[:1]), k_b[:-1]], dim=0)
+    v_prev = torch.cat([torch.zeros_like(v_b[:1]), v_b[:-1]], dim=0)
+    k_win = torch.cat([k_prev, k_b], dim=1).transpose(1, 2)                    # (N, Hq, 2B, D)
+    v_win = torch.cat([v_prev, v_b], dim=1).transpose(1, 2)                    # (N, Hq, 2B, D)
+
+    doc_b = doc.view(n_blocks, block)
+    doc_prev = torch.cat([torch.full_like(doc_b[:1], -1), doc_b[:-1]], dim=0)
+    doc_win = torch.cat([doc_prev, doc_b], dim=1)                              # (N, 2B)
+
+    q_off = block + torch.arange(block, device=device)[:, None]
+    k_off = torch.arange(2 * block, device=device)[None, :]
+    rel = q_off - k_off
+    pos_ok = (rel >= 0) & (rel <= window)                                      # (B, 2B)
+    mask = pos_ok[None, :, :] & (doc_b[:, :, None] == doc_win[:, None, :])     # (N, B, 2B)
+
+    out = F.scaled_dot_product_attention(q_b, k_win, v_win, attn_mask=mask[:, None, :, :], scale=scale)
+    return out.transpose(1, 2).reshape(total, h_q, head_dim)
 
 
 class _TiledCausalAttention(torch.autograd.Function):
@@ -321,10 +362,13 @@ class _TiledCausalAttention(torch.autograd.Function):
         groups = h_q // h_kv
         device = q.device
 
-        # Transpose once to (H, T, D) so tile slices along sequence dim are simple contiguous views.
+        # Transpose once to (H, T, D) and pre-expand GQA KV heads once outside the tile loop.
         qt = q.transpose(0, 1).contiguous()
-        kt = k.transpose(0, 1).contiguous()
-        vt = v.transpose(0, 1).contiguous()
+        kt_kv = k.transpose(0, 1).contiguous()
+        vt_kv = v.transpose(0, 1).contiguous()
+        kt = kt_kv if groups == 1 else kt_kv.repeat_interleave(groups, dim=0)
+        vt = vt_kv if groups == 1 else vt_kv.repeat_interleave(groups, dim=0)
+        all_idx = torch.arange(total, device=device)
 
         out_chunks: list[torch.Tensor] = []
         lse_chunks: list[torch.Tensor] = []
@@ -334,7 +378,7 @@ class _TiledCausalAttention(torch.autograd.Function):
             bq = q1 - q0
             q_blk = qt[:, q0:q1, :]                                   # (Hq, Bq, D)
             q_doc = doc[q0:q1]                                         # (Bq,)
-            q_idx = torch.arange(q0, q1, device=device)
+            q_idx = all_idx[q0:q1]
 
             m = torch.full((h_q, bq, 1), -1e30, dtype=torch.float32, device=device)
             l = torch.zeros((h_q, bq, 1), dtype=torch.float32, device=device)
@@ -343,13 +387,11 @@ class _TiledCausalAttention(torch.autograd.Function):
             k_start = 0 if window < 0 else (max(0, q0 - window) // k_block) * k_block
             for k0 in range(k_start, q1, k_block):
                 k1 = min(total, k0 + k_block)
-                k_blk_kv = kt[:, k0:k1, :]
-                v_blk_kv = vt[:, k0:k1, :]
-                k_blk = k_blk_kv if groups == 1 else k_blk_kv.repeat_interleave(groups, dim=0)
-                v_blk = v_blk_kv if groups == 1 else v_blk_kv.repeat_interleave(groups, dim=0)
+                k_blk = kt[:, k0:k1, :]
+                v_blk = vt[:, k0:k1, :]
 
                 k_doc = doc[k0:k1]
-                k_idx = torch.arange(k0, k1, device=device)
+                k_idx = all_idx[k0:k1]
                 mask = (q_doc[:, None] == k_doc[None, :]) & (k_idx[None, :] <= q_idx[:, None])
                 if window >= 0:
                     mask = mask & ((q_idx[:, None] - k_idx[None, :]) <= window)
@@ -371,7 +413,7 @@ class _TiledCausalAttention(torch.autograd.Function):
         out_t = torch.cat(out_chunks, dim=1)                           # (Hq, T, D)
         lse = torch.cat(lse_chunks, dim=1)                             # (Hq, T, 1)
         out = out_t.transpose(0, 1).contiguous()                       # (T, Hq, D)
-        ctx.save_for_backward(qt, kt, vt, out_t, lse, doc)
+        ctx.save_for_backward(qt, kt_kv, vt_kv, out_t, lse, doc)
         ctx.window = int(window)
         ctx.scale = float(scale)
         ctx.q_block = int(q_block)
@@ -380,12 +422,16 @@ class _TiledCausalAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        qt, kt, vt, out_t, lse, doc = ctx.saved_tensors
+        qt, kt_kv, vt_kv, out_t, lse, doc = ctx.saved_tensors
         window, scale, q_block, k_block = ctx.window, ctx.scale, ctx.q_block, ctx.k_block
         h_q, total, head_dim = qt.shape
-        h_kv = kt.shape[0]
+        h_kv = kt_kv.shape[0]
         groups = h_q // h_kv
         device = qt.device
+
+        kt = kt_kv if groups == 1 else kt_kv.repeat_interleave(groups, dim=0)
+        vt = vt_kv if groups == 1 else vt_kv.repeat_interleave(groups, dim=0)
+        all_idx = torch.arange(total, device=device)
 
         go_t = grad_out.transpose(0, 1).contiguous()                   # (Hq, T, D)
         delta_all = (go_t.float() * out_t.float()).sum(dim=-1, keepdim=True)  # (Hq, T, 1)
@@ -405,7 +451,7 @@ class _TiledCausalAttention(torch.autograd.Function):
             lse_blk = lse[:, q0:q1, :]
             delta_blk = delta_all[:, q0:q1, :]
             q_doc = doc[q0:q1]
-            q_idx = torch.arange(q0, q1, device=device)
+            q_idx = all_idx[q0:q1]
 
             dq_blk = torch.zeros((h_q, bq, head_dim), dtype=torch.float32, device=device)
             k_first_idx = 0 if window < 0 else (max(0, q0 - window) // k_block)
@@ -416,13 +462,11 @@ class _TiledCausalAttention(torch.autograd.Function):
                     break
                 k1 = min(total, k0 + k_block)
                 bk = k1 - k0
-                k_blk_kv = kt[:, k0:k1, :]
-                v_blk_kv = vt[:, k0:k1, :]
-                k_blk = k_blk_kv if groups == 1 else k_blk_kv.repeat_interleave(groups, dim=0)
-                v_blk = v_blk_kv if groups == 1 else v_blk_kv.repeat_interleave(groups, dim=0)
+                k_blk = kt[:, k0:k1, :]
+                v_blk = vt[:, k0:k1, :]
 
                 k_doc = doc[k0:k1]
-                k_idx = torch.arange(k0, k1, device=device)
+                k_idx = all_idx[k0:k1]
                 mask = (q_doc[:, None] == k_doc[None, :]) & (k_idx[None, :] <= q_idx[:, None])
                 if window >= 0:
                     mask = mask & ((q_idx[:, None] - k_idx[None, :]) <= window)
@@ -446,8 +490,8 @@ class _TiledCausalAttention(torch.autograd.Function):
             dq_chunks.append(dq_blk.to(qt.dtype))
 
         dq = torch.cat(dq_chunks, dim=1).transpose(0, 1).contiguous()
-        dk = torch.cat(dk_chunks, dim=1).to(kt.dtype).transpose(0, 1).contiguous()
-        dv = torch.cat(dv_chunks, dim=1).to(vt.dtype).transpose(0, 1).contiguous()
+        dk = torch.cat(dk_chunks, dim=1).to(kt_kv.dtype).transpose(0, 1).contiguous()
+        dv = torch.cat(dv_chunks, dim=1).to(vt_kv.dtype).transpose(0, 1).contiguous()
         return dq, dk, dv, None, None, None, None, None
 
 
@@ -475,6 +519,10 @@ def _attend(q, k, v, docs, window, tree_mask=None):
         from torch.nn.attention.varlen import varlen_attn
         return varlen_attn(q, k, v, cu, cu, max_len, max_len, scale=scale, window_size=(window, 0), **_GQA)
     if q.device.type == 'tpu' and q.shape[0] > _TILED_ATTN_MIN_LEN:
+        if 0 <= window < 512:
+            sw_blk = 256 if window < 256 else 512
+            if q.shape[0] % sw_blk == 0:
+                return _sliding_window_attend(q, k, v, doc, window, scale)
         return _tiled_attend(q, k, v, doc, window, scale)
     # reference path (CPU tests and short TPU sequences <= 2048): the same key sets as an explicit mask
     i = torch.arange(q.shape[0], device=q.device)
