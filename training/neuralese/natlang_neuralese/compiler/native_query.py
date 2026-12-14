@@ -21,6 +21,9 @@ def call_query_block(engine, text):
     ids = tokenize_ids(engine.tokenizer, text, split_special_tokens=True)
     if not ids:
         raise ValueError('empty native retrieval query')
+    capture = getattr(engine, 'compiler_query_block', None)
+    if callable(capture) and getattr(engine, 'sglang_url', None):
+        return capture(ids[:engine.context])
 
     def encode():
         tokens = torch.tensor([ids[:engine.context]], device=engine.device)
