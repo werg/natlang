@@ -1202,7 +1202,6 @@ test('resident dialogue runs the compiled evaluation entry with the actor’s ow
     words: 'I baked the loaf.',
     tone: 'warm',
     response: 'conversation',
-    debtor: '',
     trust: 'unchanged',
   }
   const replies = [line]
@@ -1240,7 +1239,6 @@ test('a stray invitation label cannot move a resident who only spoke of bread', 
     words: 'I baked the loaf.',
     tone: 'warm',
     response: 'accept invitation',
-    debtor: '',
     trust: 'unchanged',
   }
   const replies = [line, { agreement: 'conversation' }]
@@ -1275,7 +1273,6 @@ test('a spoken agreement to travel survives the second reading', async () => {
     words: 'I’ll walk with you.',
     tone: 'warm',
     response: 'accept invitation',
-    debtor: '',
     trust: 'unchanged',
   }
   const replies = [line, { agreement: 'accept invitation' }]
@@ -1412,4 +1409,48 @@ test('a rehearsal checks the direction of an exchange even when both names appea
       },
     ),
   )
+})
+test('only remembered loan events reach the private chronological account before speech', async () => {
+  const { speak, program } = await residentSpeech()
+  const line = { response: 'conversation', words: 'Dena brought it back.', tone: 'warm', trust: 'unchanged' }
+  const replies = [{ debtor: 'none', recollection: 'A paid debt.' }, line]
+  const runtime = createNatlangRuntime({
+    program,
+    calls: false,
+    model: {
+      driver: chatCompletionModelTurn(async (body) => {
+        const rendered = JSON.stringify(body.messages)
+        if (replies.length === 2) {
+          assert(
+            rendered.indexOf('lent the cask') >= 0 &&
+              rendered.indexOf('lent the cask') < rendered.indexOf('returned the cask'),
+          )
+          assert(!rendered.includes('a private worry'))
+        } else assert(rendered.includes('A paid debt.'))
+        return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] }
+      }),
+    },
+  })
+  try {
+    const reply = await runtime.run(() =>
+      speak({
+        speaker: 'Oswin',
+        trade: 'cooper',
+        place: 'Mill',
+        memory: 'a private worry',
+        character: 'Honest',
+        beliefs: [],
+        visitor: 'Commander',
+        question: 'Who owes the cask?',
+        evidence: [
+          { source: 'loan', text: 'Dena returned the cask.' },
+          { source: 'loan', text: 'Oswin lent the cask to Dena.' },
+        ],
+      }),
+    )
+    assert.deepEqual(reply, { ...line, debtor: 'none' })
+    assert.equal(replies.length, 0)
+  } finally {
+    await runtime.close()
+  }
 })

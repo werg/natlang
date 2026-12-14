@@ -4064,3 +4064,8 @@ The same Natlang instructions now serve starter projects, offline readers and mo
 Campaign strategists receive measured changes and failed checks. Failed executions are excluded from
 semantic disagreement. Greyvale exposes local loan events and asks speakers to distinguish an active
 borrower, a settled debt, missing evidence and unrelated subjects. Review the spoken answer separately.
+
+A follow-up replay showed that requiring a debt field on every response elicited silent replies
+even on waiting requests. The ordinary voice contract is restored. Only speakers holding personal
+loan records read them through a separate chronological account. A developer review can now receive
+explicitly selected failed training excerpts through describeFailure. Greyvale uses invented cases.

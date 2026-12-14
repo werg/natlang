@@ -227,3 +227,12 @@ A resident interprets requests and speaks from their recollections in voice.nl. 
 lets rehearsal check direction independently of phrasing. An outside reader checks held dialogue.
 The workshop builds independent snapshots and supplies public rehearsal evidence to the upstream developer
 guide. The workshop has no connection to the player's save. Guide advice has no authority to publish changes.
+
+### Separate recollection from speech
+
+A live replay exposed empty speech when every dialogue had to produce an account of a loan.
+Select personal loan records by their existing source and give them in chronological order
+to account.nl. That function decides relevance, borrower and settlement from the records.
+Pass its finding to voice.nl as private recollection. Ordinary speakers retain the original
+dialogue contract. A stranger with only an unrelated transaction must distinguish missing
+evidence from repayment. A fresh reversal uses a known lender and a named borrower.

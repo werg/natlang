@@ -129,7 +129,7 @@ function account(state) {
   input.evidence = world.newMemories
     .filter((m) => m.actor === speaker.id)
     .reverse()
-    .map(({ text, watch }) => ({ text, watch }))
+    .map(({ source, text, watch }) => ({ source, text, watch }))
   return { input, expected: { response: talk, debtor: returned ? 'none' : borrower.name } }
 }
 const loan = {
@@ -163,7 +163,10 @@ const stranger = {
   group: 'Nell',
   split: 'train',
   snapshot: {
-    input: meeting('Nell', 'carter', 'You passed through town after market closed.', 'Who owes the cask?'),
+    input: {
+      ...meeting('Nell', 'carter', 'You passed through town after market closed.', 'Who owes the cask?'),
+      evidence: [{ source: 'loan', watch: 1, text: 'Nell lent a cart to Hugh.' }],
+    },
     expected: { response: talk, debtor: 'unknown' },
   },
 }
@@ -173,7 +176,7 @@ export const decision = (line) =>
     ? { response: talk, debtor: line.debtor }
     : (line?.response ?? 'unavailable')
 export const rehearsal = defineRehearsal({
-  identity: 'greyvale.word/v2',
+  identity: 'greyvale.word/v3',
   families: [...scenes.map(lesson), loan, stranger],
   observe: (s) => scene(s).input,
   expected: (s) => scene(s).expected,

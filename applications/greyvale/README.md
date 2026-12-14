@@ -357,7 +357,8 @@ for the suite. Player conversations and private saves stay out of rehearsal.
   The probe compares commitments across differently phrased invitations,
   reversed speakers and changes in time. No Astra access is needed.
 * `node adapt-voice.mjs --review` adds a budgeted Astra review of the practice report.
-  It includes the failing checks, groups and changes. Read the advice as a hypothesis.
+  It shares the failing checks, fictional speaker, character, question, evidence, expected decision
+  and observed reply with the strategist. Read the advice as a hypothesis.
 * `node adapt-voice.mjs --practice` also admits the failed variations through
   the scenario oracle and asks Astra for one teaching step. The final groups
   remain sealed.
@@ -368,6 +369,11 @@ for the suite. Player conversations and private saves stay out of rehearsal.
   meaning of the words against the meeting and the decision on both held splits.
   The strategist and judge use the same model. Treat this as a small regression
   suite and use fresh final groups for new claims.
+
+A resident with a loan memory first reads the events from oldest to newest. This costs one
+extra local call. The resident then answers using that private recollection. The probe checks
+the remembered debtor and the commitment. Reading the actual spoken answer remains essential.
+A replay starts fresh and can differ from the original sample.
 
 Results stay under `.save/language-runs`. On approval the script checks the
 artifact against the actual game program. Confirmed edits are also stored in

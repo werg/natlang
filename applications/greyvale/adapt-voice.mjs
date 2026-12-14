@@ -57,10 +57,24 @@ try {
     })
     try {
       console.log(campaign.directory)
-      const probe = await campaign.probe()
+      const review = process.argv.includes('--review')
+      const probe = await campaign.probe(
+        review
+          ? {
+              describeFailure: ({ input, expected }, reply) => ({
+                speaker: input.speaker,
+                character: input.character,
+                question: input.question,
+                evidence: input.evidence,
+                expected,
+                reply,
+              }),
+            }
+          : {},
+      )
       const findings = rehearsal.report(probe)
       console.log(JSON.stringify({ practice: campaign.pareto(), findings, probe, usage: campaign.usage() }))
-      if (process.argv.includes('--review')) {
+      if (review) {
         const advice = await campaign.advise(rehearsal)
         console.log(JSON.stringify({ advice, usage: campaign.usage() }))
       } else if (process.argv.includes('--practice')) {
