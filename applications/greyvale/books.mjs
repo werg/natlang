@@ -2,6 +2,7 @@ import { actorEvents } from './actors.mjs'
 import { readFileSync } from 'node:fs'
 import { compile } from './charter.mjs'
 import { start } from './motion.mjs'
+import { lifeOf } from './lives.mjs'
 
 const page = (file) => readFileSync(new URL('./behaviors/' + file, import.meta.url), 'utf8')
 export function method(file) {
@@ -57,25 +58,22 @@ export function bindBook(s, a, { title, verse, body, hook }) {
   a.pack.push(book)
   return book
 }
-export function learn(a, book) {
+// Learning a living script changes the person's program: a hooked script becomes the method for its event,
+// any other becomes the routine. The running program restarts with the new one.
+export function learn(a, book, s) {
   a.lessons.push(book.title + ' · ' + book.verse)
   if (book.body) {
+    if (s) lifeOf(s)?.release(a)
     a.learned ??= {}
     a.learned[book.id] = structuredClone(book)
     if (book.hook) {
       a.methods[book.hook] = book.body
       a.methodVerses ??= {}
       a.methodVerses[book.hook] = book.verse
-      a.events = a.events.filter(
-        (task) => task.event.name !== book.hook || (!task.pending && !task.event.progress),
-      )
     } else {
       a.routine = book.body
       a.verse = book.verse
       a.state = {}
-      a.pending = null
-      a.answer = null
-      a.replies = []
       start(a)
     }
   }

@@ -11,6 +11,8 @@ import { centers, point, gap, landmarks, lights, shrines } from './public/paths.
 import { sight, levels } from './public/valley.mjs'
 import { hear, observe } from './world.mjs'
 import { interact } from './life.mjs'
+import { HOUR, untilBell } from './deeds.mjs'
+import { lifeOf } from './lives.mjs'
 
 const check = (v, m) => {
   if (!v) throw Error(m)
@@ -115,7 +117,9 @@ export function field(s) {
     readings: j.readings ?? [],
     nearbyItems: nearbyItems(s, a),
     t: s.t,
-    beat: s.beat,
+    clock: s.clock,
+    untilBell: untilBell(s),
+    hourLength: HOUR,
     weather: s.weather,
     end: s.end,
     bells: s.bells,
@@ -155,7 +159,7 @@ export function field(s) {
   }
 }
 // How a book's living script is written, for the Animus when it binds one.
-const scripts = `A living script body is TypeScript for a recurring async method over ctx and this. With hook, it runs on that event (${actorEvents.join(', ')}) and reads ctx.event; await this.resumeIn(beats, progress) revisits it with ctx.event.progress. It can use ctx.visible, ctx.superior, ctx.motion, ctx.steps, ctx.beliefs, ctx.state, ctx.voices, await this.recall({source:'voice'}), await this.believe(topic, claim, 'likely', reason), await this.say(words), await this.decide('verse', question, options, evidence) for a judgment guided by the book's verse. Return ctx.wait() or ctx.play(plan), e.g. ctx.play(ctx.follow(person)) or ctx.play(ctx.circuit(siteIds)).`
+const scripts = `A living script body is the TypeScript body of an async method: async function (this: Me, event: EventData), with ctx, the reader's present scene, in scope. Without hook it becomes the reader's routine, which runs again whenever they are free; with hook it runs on that event (${actorEvents.join(', ')}) and reads event. It acts by awaiting actions, each of which resolves when finished: await this.follow(person), await this.circuit(siteIds), await this.travelTo(siteId), await this.say(words), await this.wait(seconds). It can use ctx.visible, ctx.superior, ctx.motion, ctx.roads, ctx.beliefs, ctx.state, ctx.voices, await this.recall({source:'voice'}), await this.believe(topic, claim, 'likely', reason), and await this.decide('verse', question, options, evidence) for a judgment guided by the book's verse. Return when there is nothing more to do.`
 const verbs = new Set([
   'go',
   'mark',
@@ -258,15 +262,15 @@ function conclude(s, job, person, answer) {
       book,
       listeners.filter((id) => job.listeners?.includes(id)),
     )
-    note(s, 'The book bond', person.name + ' owes you ' + book.title + ' by watch ' + t.due + '.')
+    note(s, 'The book bond', person.name + ' owes you ' + book.title + ' by hour ' + t.due + '.')
   } else {
     const book = a.pack.find((b) => b.id === t.page.id)
     if (!answer.before?.trim() || !answer.practice?.trim() || !answer.revision?.trim())
       return note(s, 'School', 'The page awaits a complete reading.')
-    learn(person, book)
+    learn(person, book, s)
     const reading = {
       reader: person.name,
-      watch: s.t,
+      hour: s.t,
       title: book.title,
       scene: t.scene,
       before: answer.before,
@@ -290,6 +294,8 @@ export function respond(s, job, answer) {
     answer.lend && job.offer && transfer(s, person, { method: 'lend', ...job.offer, to: s.player.id })
   if (lent) note(s, person.name, 'Placed ' + lent.title + ' in your hands.')
   else if (answer.lend && job.offer) note(s, 'Journal', 'The handover failed. Meet again within reach.')
+  if (answer.company === 'stay' || answer.company === 'follow')
+    lifeOf(s)?.interrupt(person, 'I agreed to ' + (answer.company === 'stay' ? 'stay' : 'come along') + '.')
   if (answer.company === 'stay') start(person)
   if (
     answer.company === 'follow' &&
@@ -327,7 +333,7 @@ export async function act(s, p) {
   if (['pledge', 'release', 'seminar'].includes(p.op)) {
     const terms = proposal(s, p, target)
     const speech = {
-      pledge: 'Will you take ' + terms.page?.title + ' and return it by watch ' + terms.due + '?',
+      pledge: 'Will you take ' + terms.page?.title + ' and return it by hour ' + terms.due + '?',
       release: 'Will you return ' + terms.title + ' to me?',
       seminar: 'Try this lesson with me. Imagine this. ' + p.text,
     }[p.op]
@@ -491,9 +497,9 @@ export async function act(s, p) {
   const o = targets(s).find((o) => o.id === p.id)
   check(o && gap(point(a), o) < 3.6 && o.verbs.includes(p.op), 'Move closer to an available interaction.')
   if (p.op === 'claim') {
-    check(!s.end && !a.claim, 'Stand by until the next watch.')
+    check(!s.end && !a.claim, 'Stand by until the next hour.')
     a.claim = true
-    note(s, o.name, 'You have pledged your presence. Stay on the bridge until the watch closes.')
+    note(s, o.name, 'You have pledged your presence. Stay on the bridge until the hour’s bell.')
     return
   }
   if (p.op === 'kindle') {
@@ -551,8 +557,8 @@ export async function advance(s, input) {
     for (let i = 0; i < n; i++) move(s, a, ((dx / len) * budget) / n, ((dz / len) * budget) / n, buildings)
   }
   observe(s, a)
-  walk(s, seconds, input.running === false)
-  if (input.running !== false) j.walked = (j.walked ?? 0) + seconds
+  // While the clock runs the valley walks everyone; while it is paused only your companions keep up.
+  if (!input.running) walk(s, seconds, true)
   const p = j.plan[0]
   if (!p) return
   try {
@@ -572,8 +578,8 @@ export async function advance(s, input) {
       j.plan.shift()
       return { phase: 'arrive', words: p.words }
     } else if (p.op === 'wait') {
-      p.until ??= s.t * 4 + s.beat + 1
-      if (s.t * 4 + s.beat < p.until) return
+      p.until ??= s.clock + 6
+      if (s.clock < p.until) return
     } else {
       const result = await act(s, p)
       j.plan.shift()

@@ -3,7 +3,7 @@
 Follow the repository AGENTS.md. Use natlang check --json here for the typed templates.
 Run node --test test.mjs for the mechanics and NatLang driver contract. For live play use
 node server.mjs with the authenticated Codex harness. Keep every semantic decision in NatLang.
-Preserve private observations and the all-or-nothing watch commit. See DECOMPOSITION.md.
+Preserve private observations and all-or-nothing actions: each action a program takes is applied whole or refused with a reason. See DECOMPOSITION.md.
 
 For each new capability, run `natlang guide author` and identify a reusable operation and the
 private evidence available at the time. Reuse the production transition on a fictional snapshot.

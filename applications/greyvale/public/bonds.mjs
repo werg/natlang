@@ -17,7 +17,7 @@ export function bonds(s, readers, btn, esc) {
     '</article>'
   const reading = (r, i) =>
     '<article><small>WATCH ' +
-    r.watch +
+    r.hour +
     ' · ' +
     esc(r.reader) +
     '</small><strong>' +
@@ -36,7 +36,7 @@ export function bonds(s, readers, btn, esc) {
     btn('revision:' + i, 'Bind as a new field guide') +
     '</article>'
   return (
-    '<section class="bonds"><small>✦ &nbsp; THE BOOK BONDS</small><p>A lent book is due back within four watches. Ask its bearer for it when you meet them; anyone may carry it home.</p>' +
+    '<section class="bonds"><small>✦ &nbsp; THE BOOK BONDS</small><p>A lent book is due back within four hours. Ask its bearer for it when you meet them; anyone may carry it home.</p>' +
     claims.map(loan).join('') +
     '<small>✧ &nbsp; SCHOOL OF THE LANTERN</small><p>Bring a reader to the yard. Their answer to an imagined scene can become your next book.</p>' +
     readings.map(reading).reverse().join('') +

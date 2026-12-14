@@ -1,9 +1,8 @@
 // A villager keeps to their home and trade, and goes to stand at the bell for a household that has
 // earned it. They reconsider only when they have witnessed something new: bread given, a loan kept
 // or broken, a promise made to them.
-export async function routine(this: Actor, ctx: Turn) {
-  if (ctx.motion) return ctx.wait()
-  // The question depends only on what was witnessed, so a replay after the answer asks it again.
+export async function routine(this: Me, event: EventData) {
+  if (ctx.motion) return
   if (ctx.state.weighed !== ctx.regard.digest) {
     if (ctx.regard.witnessed)
       ctx.state.standing = await this.decide(
@@ -16,12 +15,14 @@ export async function routine(this: Actor, ctx: Turn) {
   }
   const house = ctx.households.find((h) => h.name === ctx.state.standing)
   if (house && ctx.food >= 2) {
-    if (ctx.here !== ctx.objectiveSite) return ctx.play(await this.travelTo(ctx.objectiveSite))
+    if (ctx.here !== ctx.objectiveSite) {
+      await this.travelTo(ctx.objectiveSite)
+      return
+    }
     const bell = ctx.objects.find((o) => o.kind === 'bell')
-    if (bell?.use) return ctx.play({ ...(await bell.use()), for: house.id })
-    if (bell?.approach) return ctx.play(await bell.approach())
-    return ctx.wait()
+    if (bell && !bell.use && bell.approach) await bell.approach()
+    if (ctx.acts.includes('claim')) await this.claim(house.id)
+    return
   }
-  if (ctx.here !== ctx.home) return ctx.play(await this.travelTo(ctx.home))
-  return ctx.wait()
+  if (ctx.here !== ctx.home) await this.travelTo(ctx.home)
 }

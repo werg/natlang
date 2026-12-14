@@ -16,7 +16,7 @@ export function waymark(s, step) {
   )
     throw Error('That name is already on your map.')
   j.nextPin = (j.nextPin ?? 0) + 1
-  pins.push({ id: 'pin-' + j.nextPin, name, ...point(s.player), watch: s.t })
+  pins.push({ id: 'pin-' + j.nextPin, name, ...point(s.player), hour: s.t })
   return 'Marked ' + name + ' on your map.'
 }
 

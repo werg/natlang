@@ -1,23 +1,22 @@
 import { rememberFact } from './memory.mjs'
-import { validateCue, conviction, revise } from './cognition.mjs'
 import { landmarks, reachable } from './public/paths.mjs'
 import { cast, actorEvents, queue } from './actors.mjs'
-import { transfer, checkAddress } from './possessions.mjs'
+import { transfer } from './possessions.mjs'
 import { learn, reader } from './books.mjs'
-import { reference, compile, pulse } from './charter.mjs'
+import { reference, compile } from './charter.mjs'
 import { sites, objects, sight } from './public/valley.mjs'
 
-export const buildingEvents = ['onWatch', 'onWeatherChanged', 'onEnter', 'onLeave', 'onVisit']
+export const buildingEvents = ['onHour', 'onWeatherChanged', 'onEnter', 'onLeave', 'onVisit']
 export const starter = {
   onReceive: reader,
-  onHear: 'if(event.voice.understood) ctx.state.lastVoice=event.voice.speaker',
-  onAddressed: 'ctx.state.addressed=event.voice.text',
-  onGift: 'ctx.state.benefactor=event.from',
-  onExhaustion: 'if(ctx.fatigue>=8)return ctx.play({title:"Recover",act:"rest"})',
-  onHungry: 'if(ctx.food<3&&ctx.acts.includes("load"))return ctx.play({title:"Fill pack",act:"load"})',
-  onTimer: 'ctx.state.reminder=event.text',
-  onArrival: 'ctx.state.lastArrival=event.at',
-  onWeatherChanged: 'ctx.state.rain=event.weather==="Rain"',
+  onHear: 'if (event.voice.understood) ctx.state.lastVoice = event.voice.speaker',
+  onAddressed: 'ctx.state.addressed = event.voice.text',
+  onGift: 'ctx.state.benefactor = event.from',
+  onExhaustion: 'if (ctx.fatigue >= 8 && ctx.acts.includes("rest")) await this.rest()',
+  onHungry: 'if (ctx.food < 3 && ctx.acts.includes("load")) await this.load()',
+  onTimer: 'ctx.state.reminder = event.text',
+  onArrival: 'ctx.state.lastArrival = event.at',
+  onWeatherChanged: 'ctx.state.rain = event.weather === "Rain"',
 }
 export function bodies(methods = {}, building = false) {
   const result = {}
@@ -35,8 +34,8 @@ export function installations() {
     return objects(at).map((o) => {
       const methods = {}
       if (o.kind === 'mill') {
-        methods.onWatch = 'await this.grind(this.weather==="Rain"?4:2)'
-        methods.onEnter = 'await this.post("Welcome, "+event.visitor+". The wheel is turning.")'
+        methods.onHour = 'await this.grind(this.weather === "Rain" ? 4 : 2)'
+        methods.onEnter = 'await this.post("Welcome, " + event.visitor + ". The wheel is turning.")'
       }
       if (o.kind === 'granary') methods.onVisit = 'await this.post("Stores checked by "+event.visitor)'
       if (o.kind === 'hall' || o.kind === 'yard') methods.onVisit = 'await this.dry()'
@@ -53,7 +52,7 @@ export function installations() {
                 id: 'wheel-' + o.id,
                 title: 'A Voice in the Wheel',
                 verse:
-                  'When rain falls, the wheel can grind four grain in a watch. In fair weather it can manage two. Markets bring grain at dawn. Load food before the store runs dry.',
+                  'When rain falls, the wheel can grind four grain in an hour. In fair weather it can manage two. Markets bring grain at dawn. Load food before the store runs dry.',
               }
             : o.kind === 'yard'
               ? {
@@ -85,37 +84,6 @@ export function initialize(s) {
 export function nearby(a, o) {
   return a.at === o.at && (a.inside ?? null) === (o.inside ?? null)
 }
-export function reminders(s, a, turn, event) {
-  const timers = turn.timers ?? []
-  if (
-    !Array.isArray(timers) ||
-    timers.some((t) => !t || typeof t !== 'object') ||
-    !timers.every((t) =>
-      'belief' in t
-        ? !!conviction(t.belief)
-        : 'note' in t
-          ? typeof t.note === 'string' && !!t.note.trim()
-          : Number.isSafeInteger(t.beats) &&
-            t.beats > 0 &&
-            (t.resume === true ? !!event : typeof t.text === 'string'),
-    )
-  )
-    throw Error('Use a positive whole number of beats and reminder text.')
-  for (const t of timers) if (t.goal !== undefined || t.cue !== undefined) validateCue(t.goal, t.cue, sites)
-  for (const t of timers) {
-    if (t.belief) {
-      revise(s, a, t.belief)
-      continue
-    }
-    if (t.note) {
-      rememberFact(s, a, 'note', t.note)
-      continue
-    }
-    const due = s.t * 4 + s.beat + t.beats
-    if (t.resume) queue(s, a, event.name, { ...event, due, progress: t.progress, goal: t.goal, cue: t.cue })
-    else queue(s, a, 'onTimer', { due, text: t.text })
-  }
-}
 export function survey(s, a, acts = []) {
   const result = []
   const doors = landmarks(s.fixtures)
@@ -145,29 +113,6 @@ export function survey(s, a, acts = []) {
   }
   return result
 }
-export function checkInteraction(v, p) {
-  const i = p.interact
-  if (!i) return
-  const ref = [...v.objects, ...v.possessions, ...v.nearbyItems].find((o) => o.id === i.id)
-  if (
-    !ref ||
-    ref.version !== i.version ||
-    !Object.hasOwn(ref.grants, i.method) ||
-    !['enter', 'leave', 'visit', 'use', 'pass', 'lend', 'study', 'put', 'take', 'approach'].includes(i.method)
-  )
-    throw Error('Refresh the object and choose an available operation.')
-  if (
-    p.approach ||
-    (p.step ?? v.here) !== v.here ||
-    (p.act ?? 'rest') !== (i.method === 'use' ? ref.act : 'rest')
-  )
-    throw Error('Allow one physical interaction per watch.')
-  if (i.method === 'pass' || i.method === 'lend') {
-    checkAddress(i.delivery)
-    if (!v.visible.some((b) => b.id === i.to && b.id !== v.id && b.distance <= 4))
-      throw Error('Stand within reach of the recipient.')
-  }
-}
 // One request for a private judgment, whoever asks: a routine, an event method or a workshop.
 // The key names the page: a page the person carries, a learned book's verse, or the general page.
 export function inquiry(s, owner, turn, event) {
@@ -196,7 +141,7 @@ export function inquiry(s, owner, turn, event) {
       lessons: owner.lessons ?? [],
       order: owner.order ?? '',
       here: owner.at,
-      watch: s.t,
+      hour: s.t,
       beliefs: owner.beliefs ?? [],
     },
   }
@@ -208,7 +153,7 @@ export function answered(s, owner, input, answer) {
   owner.thoughts = [
     ...(owner.thoughts ?? []),
     {
-      watch: s.t,
+      hour: s.t,
       question: input.question,
       chosen: value,
       options: input.options.map((o) => ({
@@ -219,89 +164,25 @@ export function answered(s, owner, input, answer) {
   ].slice(-8)
   return value
 }
-export function resume(s, owner, task, answers) {
-  if (!task.pending) return true
-  const { key, input } = task.pending
-  if (!answers.has(key)) return false
-  const value = answered(s, owner, input, answers.get(key))
-  task.replies = [...(task.replies ?? []).filter((r) => r.key !== input.key), { key: input.key, value }]
-  delete task.pending
-  return true
+// A workshop perceives only itself and the weather.
+export function workshopScene(s, o) {
+  return { id: o.id, name: o.name, grain: o.grain, weather: s.weather, hour: s.t }
 }
-export function suspend(s, task, owner, turn) {
-  task.pending = {
-    key: task.id + '-' + s.t + '-' + s.beat,
-    since: s.t * 4 + s.beat,
-    input: inquiry(s, owner, turn, task.event),
+// A workshop's powers: grind grain into the store, post a notice, dry a visitor standing inside.
+export function workshopDeed(s, o, method, value) {
+  if (method === 'grind') {
+    if (!Number.isSafeInteger(value) || value < 0) throw Error('Grind a whole number of grain.')
+    const used = Math.min(o.grain, value)
+    o.grain -= used
+    if (used) s.stores[o.at] = (s.stores[o.at] ?? 0) + used
+  } else if (method === 'post') {
+    if (typeof value !== 'string') throw Error('Post a notice in words.')
+    o.notice = value
+  } else if (method === '__dry') {
+    const a = cast(s).find((b) => b.id === value)
+    if (!a || (a.inside ?? null) !== o.id) throw Error('Dry a visitor who is inside.')
+    a.wetness = 0
   }
-}
-export async function resumeFixtures(s, answers) {
-  for (const o of s.fixtures) {
-    const prior = o.events ?? []
-    o.events = []
-    for (const task of prior) {
-      if (task.version !== o.version) continue
-      const visitor = task.visitor ? cast(s).find((a) => a.id === task.visitor) : undefined
-      if (task.visitor && (!visitor || visitor.at !== o.at || (visitor.inside ?? null) !== task.room))
-        continue
-      if (!resume(s, o, task, answers)) {
-        o.events.push(task)
-        continue
-      }
-      await safelyInvoke(s, o, task.event.name, visitor, task)
-    }
-  }
-}
-export async function safelyInvoke(s, o, ...args) {
-  try {
-    await invoke(s, o, ...args)
-    delete o.fault
-  } catch (e) {
-    o.fault = e.message
-  }
-}
-export async function invoke(s, o, name, a, task) {
-  const code = o.methods[name]
-  if (!code) return
-  const event = task?.event ?? { name, watch: s.t, visitor: a?.name, weather: s.weather }
-  const { id, grain } = o
-  const turn = await pulse(
-    code,
-    {
-      replies: task?.replies,
-      workshop: { id, name: o.name, grain },
-      weather: s.weather,
-      event,
-      state: o.state,
-    },
-    name,
-  )
-  if (turn.kind === 'ask') {
-    if (!task) {
-      s.serial = (s.serial ?? 0) + 1
-      task = { id: o.id + '#' + s.serial, event, version: o.version, visitor: a?.id, room: a?.inside ?? null }
-    }
-    suspend(s, task, o, turn)
-    ;(o.events ??= []).push(task)
-    return
-  }
-  if (!turn.state || typeof turn.state !== 'object' || Array.isArray(turn.state))
-    throw Error('Keep fixture state in an object.')
-  let used = 0,
-    notice = o.notice,
-    dry = false
-  for (const e of turn.effects) {
-    if (e.kind === 'grind' && Number.isSafeInteger(e.amount) && e.amount >= 0)
-      used += Math.min(grain - used, e.amount)
-    else if (e.kind === 'post' && typeof e.text === 'string') notice = e.text
-    else if (e.kind === 'dry' && a) dry = true
-    else throw Error('Use whole grain, text notices or dry a present visitor.')
-  }
-  o.state = turn.state
-  o.notice = notice
-  o.grain -= used
-  if (used) s.stores[o.at] = (s.stores[o.at] ?? 0) + used
-  if (dry) a.wetness = 0
 }
 export async function interact(s, a, i) {
   if (['pass', 'lend', 'put', 'take'].includes(i.method)) return transfer(s, a, i)
@@ -309,23 +190,23 @@ export async function interact(s, a, i) {
     const book = a.pack.find((b) => b.id === i.id && b.version === i.version && b.kind === 'book')
     if (!book) throw Error('Choose a book still in your pack.')
     rememberFact(s, a, 'lesson', book.title + ' · ' + book.verse)
-    return learn(a, book)
+    return learn(a, book, s)
   }
   const o = s.fixtures.find((o) => o.id === i.id)
   const name = { enter: 'onEnter', leave: 'onLeave', visit: 'onVisit' }[i.method]
   if (!name) return
   if (i.method === 'enter') a.inside = o.id
   if (i.method === 'leave') delete a.inside
-  await safelyInvoke(s, o, name, a)
+  queue(s, o, name, { visitor: a.name, visitorId: a.id, weather: s.weather })
   queue(s, a, name, { at: o.id })
 }
-export async function calendar(s) {
+export function calendar(s) {
   const weather = ['Clear', 'Rain', 'Rain', 'Mist', 'Clear', 'Clear', 'Rain', 'Mist'][(s.t - 1) % 8]
   const changed = s.weather !== weather
   s.weather = weather
   for (const o of s.fixtures) {
-    if (changed) await safelyInvoke(s, o, 'onWeatherChanged')
-    await safelyInvoke(s, o, 'onWatch')
+    if (changed) queue(s, o, 'onWeatherChanged', { weather })
+    queue(s, o, 'onHour', { weather })
   }
   for (const a of cast(s)) {
     const wet = weather === 'Rain' && !a.inside
@@ -338,6 +219,6 @@ export async function calendar(s) {
     if (a.food < 3) queue(s, a, 'onHungry', { food: a.food })
     if (a.fatigue >= 7) queue(s, a, 'onExhaustion', { fatigue: a.fatigue })
     if (s.t % 4 === 0) queue(s, a, 'onDream')
-    queue(s, a, 'onWatch')
+    queue(s, a, 'onHour')
   }
 }

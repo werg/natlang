@@ -6,22 +6,25 @@ code, is [DECOMPOSITION.md](DECOMPOSITION.md).
 
 ## Rules of the contest
 
-Each watch closes with a contest at the bell. Claimants contribute three times skill plus resolve
-less fatigue, plus three if fed, with a minimum of one; the Silver Leaf adds twelve. A villager
-counts for the household they chose to claim for. Losing costs resolve; exhausted losers lose
-skill and withdraw. A ration feeds one person for a watch. Drill, rest, load, recruitment and
-travel all take the person's one physical action of the watch.
+Time runs continuously. A day has four hours of 22 seconds, and each hour closes with a contest at
+the bell for whoever is claiming there. Claimants contribute three times skill plus resolve less
+fatigue, plus three if fed, with a minimum of one; the Silver Leaf adds twelve. A villager counts
+for the household they chose to claim for. Losing costs resolve; exhausted losers lose skill and
+withdraw. A ration feeds one person for an hour. Actions take the time they take: speaking and
+handing over are instant, walking takes the distance, and rest, drill, load, recruitment, writing
+and binding keep a person busy for a set number of seconds.
 
 ## Attention and inference
 
-Every person runs their own TypeScript routine on every beat, whether anyone watches or not.
-A private judgment suspends only its caller until an answer comes back. All model requests go
+Every person and workshop runs one long-lived TypeScript program, whether anyone watches or not.
+The routine runs whenever its person is free, and event methods listen for what happens to them.
+A private judgment is a real await: it suspends only the method that asked, while the person
+keeps walking and their routine goes on. All model requests go
 through one scheduler ([minds.mjs](minds.mjs)) with a slot count per tier: the local profile
 for residents, the frontier model for Mira, Vey, Serein, the Animus and the suggestions. The
 commander's own conversations go first, then people in sight or earshot, then suggestions,
 then the story's people elsewhere, then everyone else, who never take a tier's last free slot.
-While someone in sight is thinking the beat waits, at most two more beats. Each answer keeps
-its probabilities: open **Why?** beside a person to see what they weighed.
+Nobody waits for anyone else's thought. Each answer keeps its probabilities: open **Why?** beside a person to see what they weighed.
 
 ## Setup
 
@@ -57,7 +60,7 @@ observations through separate ephemeral Codex sessions. Keep private information
 The game assumes a trusted local player. The save contains both armies. Only the server reads it.
 The browser receives your commander's projection.
 
-See [the generality review](GENERALITY.md), [program design](DECOMPOSITION.md) and [actor interface](turn.d.ts).
+See [the generality review](GENERALITY.md), [program design](DECOMPOSITION.md) and [actor interface](life.d.ts).
 Mira’s portrait was generated for Greyvale. Fonts and icons are served locally from
 the locked Fontsource and Lucide packages.
 ## Ground and sound
@@ -65,32 +68,32 @@ the locked Fontsource and Lucide packages.
 The field map shows roads and carried reports. Your journal records voices within earshot.
 The valley uses a fictional height field with sampled sight lines, a shorter
 view after dark, uphill fatigue and extra height at watch platforms. Positions within each site
-persist until someone approaches a neighbor or takes a road. People walk the distance between settlements over multiple beats.
+persist until someone approaches a neighbor or takes a road. People walk the distance between settlements in real time.
 
 Whisper, speak and shout use 34, 62 and 88 game dB at one metre. Distance and intervening
 terrain soften the sound. Mills and rapids raise the background. A voice at the background
 level is audible. Nine more dB makes words clear. The intended listener gets no special hearing.
 A named letter travels privately. A named conversation can be overheard.
 
-Open a person's charter to inspect [the TypeScript interfaces](turn.d.ts). Mira can teach a
+Open a person's charter to inspect [the TypeScript interfaces](life.d.ts). Mira can teach a
 method like this in the yard. The example uses a real semantic choice only for a new message.
 
 ```ts
 const friend = (await this.look()).find(p => p.at === ctx.here && p.id === "nell")
-if (!friend || friend.id === this.id) return ctx.wait()
-if (friend.distance > 1) return ctx.play(await friend.approach())
+if (!friend || friend.id === ctx.id) return
 const news = (await this.listen()).find(v => v.understood && v.overheard)
-if (!news || ctx.state.last === news.text) return ctx.wait()
+if (!news || ctx.state.last === news.text) return
+ctx.state.last = news.text
 const reply = await this.decide("news", "How should I treat this report?",
   ["Confirm it first", "Tell Mira"], news)
-ctx.state.last = news.text
-return ctx.play(await friend.tell(reply, "whisper"))
+if (friend.distance > 1) await friend.approach()
+await friend.tell(reply, "whisper")
 ```
 
-A semantic await stores its answer by key. Give separate questions separate keys. The server
-replays the method on a fresh observation, starting with the original private state. Inspect the
-scene again before acting. An order cancels unfinished work. Actions are proposals checked at
-commit. The guest has no direct access to other minds or to the host. The game uses structured
+The method really waits for the answer, and nothing runs twice. The world moves on meanwhile, so
+`ctx` always shows the present: check it again after an await. A new order from one's superior
+restarts the program, so no unfinished thought about the old plan acts. Every action is checked
+against the world as it stands and resolves with `{ ok, reason }` when it is done. The guest has no direct access to other minds or to the host. The game uses structured
 observations for the text-only LFM3 profile. The contest resolves through presence and resolve.
 ## Personal memory
 
@@ -102,16 +105,14 @@ const seen = await this.recall({ source: 'sight', at: 'mill', limit: 1 })
 const heard = await this.recall({ source: 'report', person: 'Mira Vale', at: 'mill' })
 ```
 
-Results come newest addition first. Check the watch on the evidence, since a letter
+Results come newest addition first. Check the hour on the evidence, since a letter
 can arrive late. Sight identifies people by id. Voices, letters and reports use the
 speaker, author or witness name. Other filters include `contains` for text and `since`
-for the earliest watch. Notes written with `await this.remember(text)` become available
-on commit. A memory gives no access to the live person or object.
+for the earliest hour. Notes written with `await this.remember(text)` are kept at once. A memory gives no access to the live person or object.
 
-Inside an event method, `await this.intend('Thank Pip', { person: 'pip' }, { ready: true })`
-revisits that event with `ctx.event.progress.ready` when Pip is visible. Check progress
-before scheduling again. A cue can also require a place, a watch or idle movement.
-See [the carrier's program](behaviors/bearer/receive.ts) for a round trip.
+An event method can carry a whole errand in straight-line awaits: travel, write, travel back,
+approach the reader and hand over. `await this.remind(seconds, text)` raises an `onTimer` event
+later. See [the carrier's program](behaviors/bearer/receive.ts) for a round trip.
 
 ## Convictions
 
@@ -146,20 +147,16 @@ button speaks aloud and she decides whether to come along.
 *The Borrowed Road* teaches the receipt method. You can also ask for a custom event book.
 
 > Bind a book called Second Thoughts. Teach an onGift method that remembers the giver
-> and waits two beats before thanking them if they are still here.
+> and waits a few seconds before thanking them if they are still here.
 
 The [behavior folders](behaviors) each pair a typed Natlang judgement with a TypeScript
 method. A character can learn several living scripts. An event book changes only its named method. A daily book replaces the recurring routine.
-Another method can call a learned routine with `return ctx.practice("company")`. Check
+Another method can run a learned routine with `await this.practice("company")`. Check
 `ctx.learned` for the available volumes. Each character has private progress. A curse has
 the same physical and perceptual limits as any other routine. Walking toward a visible
 person can continue while another decision is pending. Lost contact can end the journey
 immediately or after visiting the last known point. Characters can handle arrival, losing
 contact and blocked paths in their own methods.
-
-
-
-
 
 ## Event methods and workshops
 
@@ -172,17 +169,18 @@ Entering a building provides shelter and limits contact. Leave the room to take 
 
 Try asking Mira to teach a person the following.
 
-> When someone gives you food, remember their name and set a reminder for two beats later.
+> When someone gives you food, remember their name and set a reminder for a few seconds later.
 > When the reminder arrives, thank them quietly if they're still here. If you're uncertain
 > whether to trust a message addressed to you, consider it privately while you keep working.
 
 Each person's book shows their named methods. Hearing, being addressed, receiving a letter,
 getting hungry and entering a room are separate events. A timer uses `await this.remind(2, text)`
-and wakes `onTimer` with `event.text`. Methods returning no plan can update private state.
-The first available physical response gets the action. Other physical responses retry on a
-fresh scene. Every semantic call, including one in a workshop, waits in the shared model
-queue. An unanswered question preserves its event and answers in the save. Changing a workshop charter cancels its
-old decisions, and leaving ends its access to the visitor.
+and wakes `onTimer` with `event.text`. A method that takes no action can still update private state.
+An action from an event method takes over from whatever the person was doing; while it lasts the
+routine's own actions are refused with "I am busy". Every semantic call, including one in a
+workshop, waits in the shared model queue. An event whose method had not finished is saved and
+delivered again after a restart. Changing a workshop charter restarts its program, and leaving
+ends its access to the visitor.
 
 Use `await this.surroundings()` to list references and `await ref.methods()` to discover current
 signatures. The declaration file describes the full vocabulary. Check `ref.grants` before using
@@ -191,8 +189,8 @@ its interior exposes additional information. Owned letters can be opened or pass
 present. Memories are dated observations. Every proposed operation is checked on the current
 scene. Mira can change event programs within the available physical operations.
 
-The guest runs actual async JavaScript on each beat. Long decisions resume by replay with
-saved answers. The scheduler persists event records, timers and state, never a JavaScript stack.
+Each program is one long-lived async JavaScript actor. A save keeps its private state, its
+mailbox, unfinished events and timers, never a JavaScript stack.
 Weather and the road network are scenario rules. Rooms have a single interior each.
 
 
@@ -202,13 +200,12 @@ The [receipt method](behaviors/bearer/receive.ts) is editable through training. 
 the received item in `ctx.possessions` by identity and version. Inspect `item.grants` and
 call `await item.pass(person, {site, reader})` to ask another person for help. Omitting the
 address hands it over directly. Inside a room use `await item.put()` to leave something
-or `await ctx.nearbyItems[0].take()` when an item is available. Return the resulting plan
-through `ctx.play`. A stale copy must be observed again before a transfer can succeed.
+or `await ctx.nearbyItems[0].take()` when an item is available. Each call resolves with
+`{ ok, reason }`. A stale copy must be observed again before a transfer can succeed.
 
 Any character can use `await this.bind(title, verse, body, hook)` to propose a new volume.
 Omit the hook for a daily script or both body and hook for a guide. An event method can
-call `await this.resumeIn(2, data)` to run again after two beats with `event.progress`.
-The engine saves the event and its data. Each invocation gets a fresh view of the world.
+simply go on awaiting: `ctx` shows the present world after every await.
 
 ## Local language and shared knowledge
 

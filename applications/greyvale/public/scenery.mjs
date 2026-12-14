@@ -244,7 +244,7 @@ function body(scene, a) {
   }
 }
 
-// The day follows the watch: Dawn, Noon, Dusk and Night, sampled at the middle of each beat.
+// The day follows the hour: Dawn, Noon, Dusk and Night, moving smoothly through each.
 // Each row: position in the day (0..4), sky, hemisphere sky, hemisphere ground, hemisphere
 // intensity, sun colour, sun intensity, darkness (0 day, 1 night).
 const day = [
@@ -954,8 +954,8 @@ export function paint(canvas, initial, onGround) {
       camera.aspect = width / height
       camera.updateProjectionMatrix()
     }
-    const watch = ((((s.t ?? 1) - 1) % 4) + 4) % 4,
-      target = watch + (Math.min(3, Math.max(0, s.beat ?? 0)) + 0.5) / 4
+    const hour = ((((s.t ?? 1) - 1) % 4) + 4) % 4,
+      target = hour + Math.min(1, Math.max(0, 1 - (s.untilBell ?? 11) / (s.hourLength ?? 22)))
     if (clock === null) {
       clock = target
       wet = Number(s.weather === 'Rain')

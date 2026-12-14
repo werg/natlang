@@ -1,6 +1,6 @@
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { fresh, scene, tick, embody, observe } from './world.mjs'
+import { fresh, scene, embody, observe } from './world.mjs'
 import { act, advance, envision, field } from './adventure.mjs'
 import { transfer } from './possessions.mjs'
 import { frontierTier, kinds } from './minds.mjs'
@@ -9,6 +9,24 @@ import { absorb } from './replies.mjs'
 import { learn, validateBook } from './books.mjs'
 import { queue } from './actors.mjs'
 import { readerFor } from './memory.mjs'
+import { createLife } from './living.mjs'
+
+// Valleys brought to life by a test, each stopped after it; questions wait for the test's answer.
+const lives = []
+afterEach(async () => {
+  for (const life of lives.splice(0)) await life.close()
+})
+function alive(s) {
+  const asked = []
+  const think = (owner, input) => new Promise((resolve) => asked.push({ owner, input, answer: (value) => resolve({ value }) }))
+  const life = createLife(s, { think, log: () => {} })
+  lives.push(life)
+  const ask = (rule) => {
+    const i = asked.findIndex((q) => q.input.rule === rule)
+    return i < 0 ? undefined : asked.splice(i, 1)[0]
+  }
+  return { life, asked, ask }
+}
 
 test('a trail goes over the bridge, with short unobstructed legs and no diagonal shortcuts through houses', () => {
   const buildings = landmarks(fresh().fixtures)
@@ -148,36 +166,38 @@ test('a reader of The Second Tongue chooses how to record testimony from their o
   const s = fresh(),
     actor = s.units[0],
     book = s.caches[0].pack[0]
-  learn(actor, book)
-  actor.routine = 'return ctx.wait()'
+  for (const a of [...s.units, ...Object.values(s.locals)]) a.routine = ''
+  learn(actor, book, s)
+  const { life, ask } = alive(s)
   const voice = { direct: true, understood: true, speaker: 'Pip', text: 'I heard that the mill ran dry.' }
   queue(s, actor, 'onHear', { voice: { ...voice, understood: false, text: '' } })
-  await tick(s)
-  assert(!actor.events.some((e) => e.pending?.input.rule === book.verse))
+  await life.advance(1)
+  assert.equal(ask(book.verse), undefined)
   queue(s, actor, 'onHear', { voice })
-  await tick(s)
-  const task = actor.events.find((e) => e.pending?.input.rule === book.verse)
-  assert.deepEqual(task.pending.input.evidence, voice)
-  await tick(s, new Map([[task.pending.key, 'hearsay']]))
-  assert(!actor.fault)
+  await life.advance(1)
+  const q = ask(book.verse)
+  assert.deepEqual(q.input.evidence, voice)
+  q.answer('hearsay')
+  await life.advance(1)
+  assert(!actor.fault, actor.fault)
   assert(readerFor(s, actor)({ source: 'note' }).some((row) => row.text === 'Pip · hearsay · ' + voice.text))
 })
 test('a volume at a shrine can teach an arrival dispatch or a spoken thanks on a gift', async () => {
   for (const id of ['dispatch', 'grace']) {
     const s = fresh(),
       actor = s.units.find((a) => a.id === 'pip')
-    for (const a of s.units) a.routine = 'return ctx.wait()'
+    for (const a of [...s.units, ...Object.values(s.locals)]) a.routine = ''
     actor.place = { ...s.player.place }
     observe(s, actor)
     const book = s.caches.flatMap((o) => o.pack).find((b) => b.id === 'shrine-' + id)
-    learn(actor, book)
+    learn(actor, book, s)
+    const { life, ask } = alive(s)
     queue(s, actor, book.hook, id === 'dispatch' ? { at: actor.at } : { from: s.player.name, food: 1 })
-    await tick(s)
-    const pending = actor.events.find((e) => e.pending?.input.rule === book.verse)?.pending
-    assert(pending, actor.fault ?? id)
-    await tick(s, new Map([[pending.key, id === 'dispatch' ? 'write' : 'thank']]))
-    await tick(s)
-    await tick(s)
+    await life.advance(1)
+    const q = ask(book.verse)
+    assert(q, actor.fault ?? id)
+    q.answer(id === 'dispatch' ? 'write' : 'thank')
+    await life.advance(8)
     if (id === 'dispatch')
       assert(
         actor.pack.some((b) => b.report?.at === 'keep'),

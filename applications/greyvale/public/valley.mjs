@@ -72,9 +72,9 @@ function received(source, listener, level) {
   const { distance, ridge } = path(source, listener)
   return Math.round(level - 20 * Math.log10(distance) - Math.min(24, ridge * 2))
 }
-export function sound(source, listener, kind, watch) {
+export function sound(source, listener, kind, hour) {
   const db = received(source, listener, { footsteps: 53, practice: 64, loading: 58, bell: 115 }[kind])
-  if (db >= terrain(listener.at).noise) return { kind, db, watch }
+  if (db >= terrain(listener.at).noise) return { kind, db, hour }
 }
 export function listen(speaker, listener, d, t, noise = 0, weather) {
   if (speaker === listener || !(d.speech || d.command)) return
@@ -86,7 +86,7 @@ export function listen(speaker, listener, d, t, noise = 0, weather) {
   const known = speaker.inside === listener.inside && sight(listener, speaker, t, weather)
   const direct = d.to === listener.id || (!d.to && !!d.command && listener.superior === speaker.id)
   return {
-    watch: t,
+    hour: t,
     volume,
     db,
     understood,

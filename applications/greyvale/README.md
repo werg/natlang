@@ -9,8 +9,8 @@ villagers and the soldiers, a frontier model for Mira, Vey, Serein and the scrib
 
 ## The price of a loaf
 
-Crown Bridge decides who can afford to eat. Every watch ends with a contest at its bell. Six bells
-win the right to set the bread toll; otherwise whoever leads after sixteen watches wins, and a tie
+Crown Bridge decides who can afford to eat. Every hour ends with a contest at its bell. Six bells
+win the right to set the bread toll; otherwise whoever leads after sixteen hours wins, and a tie
 leaves the river under truce. Soldiers stand at the bell for their household. Villagers stand for
 whichever household has earned it: who gave them bread, who kept a loan and who broke one. They
 only change their minds when they witness something new.
@@ -31,9 +31,10 @@ Open [Greyvale](http://127.0.0.1:4173). The quest panel walks you through the fi
 - **Suggestions** above the input are the Animus's own ideas for what to try next. Click one to
   fill it in and click again to send.
 
-The clock runs on its own: a beat is about five and a half seconds, four beats make a watch.
-While someone in sight is still thinking the beat waits for them, at most two more beats. The
-watch line says so. People who are thinking show a small cloud. Fresh words float above the
+Time runs continuously while the clock runs. A day has four hours (dawn, noon, dusk and night) of
+22 seconds each; when an hour ends the bell at Crown Bridge is contested and everyone on duty eats.
+Nobody waits for anyone: each person runs their own program and keeps going while they think.
+People who are thinking show a small cloud. Fresh words float above the
 speaker. Press **Why?** beside a person to see what they weighed and how sure they were.
 
 ## Leave the road
@@ -78,7 +79,7 @@ decisions. Ask the Animus to bind one: *Bind a living script called Wayfarer. Wa
 between Greykeep and the Elms and decide from the weather whether to repeat it.* Give it to a
 reader; they decide whether to learn it. There is one physical copy of every book.
 
-Offer a book on a four-watch loan to someone beside you. Witnesses remember whether it came home
+Offer a book on a four-hour loan to someone beside you. Witnesses remember whether it came home
 on time, and villagers remember it at the bell. At the parade yard, the School of the Lantern lets
 a reader try a lesson on an imagined scene before taking it.
 
@@ -93,7 +94,7 @@ Stand beside Mira at Greykeep and choose **Counsel with Mira**. Try this.
 > Recruit Elin under Captain Alden. Write her own loop. Carry reports from the bridge, share spare
 > bread with hungry friends and ask for a second opinion only when she hears a doubtful rumor.
 
-Read the charter, rehearse it at the parade yard, and seal it to pay for a watch of training.
+Read the charter, rehearse it at the parade yard, and seal it to pay for training until the hour ends.
 Orders reach only people who can hear them; if someone has left, send a messenger.
 
 ## Running it

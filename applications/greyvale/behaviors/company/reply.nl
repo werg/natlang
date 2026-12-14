@@ -1,7 +1,7 @@
 ---
 description: A resident of Greyvale answers a voice and weighs the speaker's word.
 args:
-  encounter: '{ name:string; trade:string; oath:string; here:string; voice:{speaker:string;text:string}; memory:string; beliefs:{topic:string;claim:string;confidence:string;reason:string;watch:number}[]; offered?:string; marks:string[]; recollections:{id?:string; title?:string; lender?:string; borrower?:string; settled?:boolean; source:string; watch:number; person?:string|null; at?:string; text:string}[]; lessons:string[]; weather:string; letters:unknown[]; surroundings:unknown[] }'
+  encounter: '{ name:string; trade:string; oath:string; here:string; voice:{speaker:string;text:string}; memory:string; beliefs:{topic:string;claim:string;confidence:string;reason:string;hour:number}[]; offered?:string; marks:string[]; recollections:{id?:string; title?:string; lender?:string; borrower?:string; settled?:boolean; source:string; hour:number; person?:string|null; at?:string; text:string}[]; lessons:string[]; weather:string; letters:unknown[]; surroundings:unknown[] }'
 returns: '{ words:string; memory:string; belief?:{topic:string;claim:string;confidence:"doubtful"|"likely"|"certain";reason:string}; lend?:boolean; tone?:"warm"|"urgent"|"solemn"|"plain"; emphasis?:string; company?:"follow"|"stay"|"unchanged" }'
 readout: json
 ---

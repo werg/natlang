@@ -8,7 +8,7 @@ can change. Hand the item to someone else and the earlier bearer loses access.
 
 | Previous shortcut | Current rule | Where to change the behavior |
 | --- | --- | --- |
-| Accepting an errand replaced the daily loop | A receipt event can schedule its own next step. A pending question leaves other work running. Physical actions still compete for the same watch. | [Receipt method](behaviors/bearer/receive.ts) and [judgement](behaviors/bearer/read.nl) |
+| Accepting an errand replaced the daily loop | A receipt method carries the whole errand in awaits. A pending question leaves other work running. A listener's action takes precedence over the routine's. | [Receipt method](behaviors/bearer/receive.ts) and [judgement](behaviors/bearer/read.nl) |
 | The courier title granted rain protection | A waxed coat protects its current holder. Starting equipment and training are explicit scenario choices. | [Starting population](world.mjs) and [weather](life.mjs) |
 | Books and letters had separate rules for passing them | Each physical copy has one holder and a version. Any person can move an item within reach. The same check applies to a human and an agent. | [Possessions](possessions.mjs) |
 | Entering a room claimed its book | Rooms hold objects. A visitor sees their titles, can take one or leave another. Only the holder can inspect the contents. | [Room interactions](life.mjs) |

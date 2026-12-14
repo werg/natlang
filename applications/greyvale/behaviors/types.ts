@@ -1,4 +1,4 @@
-export type Belief = { topic: string; claim: string; confidence: string; reason: string; watch: number }
+export type Belief = { topic: string; claim: string; confidence: string; reason: string; hour: number }
 /** The person making a decision, as they know themselves. */
 export type Person = {
   name: string
@@ -6,6 +6,6 @@ export type Person = {
   lessons: string[]
   order: string
   here: string
-  watch: number
+  hour: number
   beliefs: Belief[]
 }

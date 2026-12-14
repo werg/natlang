@@ -1,36 +1,82 @@
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { fresh, tick, scene, view, chat, seal, plans } from './world.mjs'
-import { execute, provision } from './charter.mjs'
+import { fresh, scene, view, chat, seal } from './world.mjs'
+import { carrier } from './charter.mjs'
+import { createLife } from './living.mjs'
+import { lifeOf } from './lives.mjs'
+import { begin, HOUR } from './deeds.mjs'
 
 const named = (s, id) => s.units.find((a) => a.id === id)
-const idle = 'return ctx.wait()'
+const idle = ''
 function yard() {
   const s = fresh()
   s.units = s.units.filter((a) => a.id !== 'regent')
   for (const a of [...s.units, ...Object.values(s.locals)]) a.routine = idle
   return s
 }
-async function watch(s) {
-  for (let i = 0; i < 4; i++) await tick(s)
+// Every valley a test brings to life is stopped after it.
+const lives = []
+afterEach(async () => {
+  for (const life of lives.splice(0)) await life.close()
+})
+function live(s, think = null) {
+  const life = createLife(s, { think, log: () => {} })
+  lives.push(life)
+  return life
 }
+// A mind the test answers by hand: each question waits until the test answers it.
+function mind() {
+  const asked = []
+  return {
+    asked,
+    think: (owner, input) =>
+      new Promise((resolve) => {
+        const q = {
+          owner,
+          input,
+          answer(value, probabilities) {
+            asked.splice(asked.indexOf(q), 1)
+            resolve({ value, probabilities })
+          },
+        }
+        asked.push(q)
+      }),
+    of: (owner) => asked.find((q) => q.owner === owner),
+  }
+}
+// Let valley time pass (bringing the valley to life first if needed), then copy every program's state into the save.
+async function pass(s, seconds, think) {
+  const life = lifeOf(s) ?? live(s, think)
+  await life.advance(seconds)
+  life.save()
+  return life
+}
+async function until(s, done, limit = 120) {
+  for (let t = 0; t < limit && !done(); t += 0.5) await pass(s, 0.5)
+  assert(done(), 'the valley did not get there in ' + limit + ' seconds')
+}
+const answer = async (s, q, value, probabilities) => {
+  assert(q, 'nobody is asking')
+  q.answer(value, probabilities)
+  await pass(s, 0.3)
+}
+
 test('a witness must travel home before a remote observation reaches the atlas', async () => {
   const s = yard(),
     a = named(s, 'oak')
   a.memory = 'private'
   const before = view(s)
-  a.routine = 'return ctx.play({title:"Observe",step:"bridge"})'
-  await watch(s)
-  assert.equal(a.at, 'bridge')
+  a.routine = 'if (ctx.here !== "bridge") await this.travelTo("bridge")'
+  await until(s, () => a.at === 'bridge' && !a.motion)
   assert.deepEqual(view(s).intel.west, before.intel.west)
   assert(!JSON.stringify(view(s)).includes('"private"'))
   assert(!JSON.stringify(scene(s, s.units[0])).includes('"private"'))
-  a.routine = 'return ctx.play({title:"Return",step:ctx.next[ctx.home]})'
-  await watch(s)
+  a.routine = 'await this.travelTo("keep")'
+  await pass(s, 3)
   assert(!view(s).intel.bridge)
-  await watch(s)
-  for (let i = 0; i < 5 && !view(s).intel.bridge; i++) await tick(s)
-  assert.equal(view(s).intel.bridge.t, 2)
+  await until(s, () => view(s).intel.bridge, 200)
+  assert.equal(view(s).intel.bridge.witness, 'Rowan')
+  assert.equal(a.at, 'keep')
 })
 test('ranks have no remote hearing and no shared memory', async () => {
   const s = yard(),
@@ -38,81 +84,93 @@ test('ranks have no remote hearing and no shared memory', async () => {
     n = named(s, 'nell'),
     p = named(s, 'pip')
   p.at = 'mill'
-  a.routine = 'return ctx.play({title:"Brief",command:"Report to mill",speech:"Listen.",step:"west"})'
-  await tick(s)
+  a.routine = `if (ctx.state.done) return
+ctx.state.done = true
+await this.say("Listen.")
+await this.command("Report to mill")
+await this.travelTo("west")`
+  await pass(s, 1)
   assert.equal(a.at, 'keep')
   assert.equal(a.motion.sites[0], 'west')
   assert.equal(n.order, 'Report to mill')
   assert.equal(p.order, '')
   assert.equal(named(s, 'lark').order, '')
-  assert.equal(named(s, 'lark').heard[0].text, 'Listen. Report to mill')
+  assert.deepEqual(
+    named(s, 'lark').heard.map((v) => v.text),
+    ['Listen.', 'Report to mill'],
+  )
   assert.equal(n.pack.length, 0)
   assert.equal(p.pack.length, 0)
 })
-test('a slow model blocks only its caller and resumes on fresh state', async () => {
+test('a slow model holds up only the one who is thinking', async () => {
   const s = fresh(),
     a = named(s, 'ash'),
-    scout = named(s, 'oak')
-  await tick(s)
-  assert.equal(scout.motion.sites[0], 'bridge')
+    scout = named(s, 'oak'),
+    m = mind()
+  live(s, m.think)
+  await pass(s, 1)
+  assert.equal(scout.motion.sites.at(-1), 'bridge')
   assert.equal(a.at, 'keep')
-  assert.equal(a.pending.input.key, 'duty')
-  const key = a.pending.key
-  await tick(s)
-  assert.equal(a.pending.key, key)
+  const q = m.of(a)
+  assert.equal(q.input.key, 'duty')
+  assert(a.thinking)
+  await pass(s, 5)
+  assert.equal(m.of(a), q, 'asked once')
   named(s, 'pip').at = 'watch'
-  await tick(s, new Map([[key, 'bridge']]))
-  assert.equal(a.motion.sites[0], 'west')
+  await answer(s, q, 'bridge')
+  assert.equal(a.motion.sites.at(-1), 'bridge')
   assert(named(s, 'nell').order.includes('Crown Bridge'))
   assert(!named(s, 'pip').order)
-  assert.equal(a.pending, null)
+  assert(!a.thinking)
 })
 test('a single program divides bread, writes private letters, remembers and travels', async () => {
   const s = yard(),
     a = s.units[0],
     b = s.units[1]
   b.food = 2
-  a.routine = provision.replace('return ctx.play({', 'return ctx.play({ step:"west",')
-  await tick(s)
-  assert.equal(a.motion.sites[0], 'west')
+  a.routine = carrier
+  await pass(s, 1)
+  assert.equal(a.motion.sites.at(-1), 'bridge')
   assert.equal(a.state.trips, 1)
   assert.equal(b.pack.find((o) => o.kind === 'letter').from, 'Captain Alden')
   assert.equal(b.food, 4)
   assert.equal(a.food, 5)
   assert(!JSON.stringify(view(s).intel).includes('Rations from the baggage train'))
 })
-test('guest receives only data, invalid actions and dormant hooks rejected', async () => {
-  const s = fresh(),
-    v = scene(s, s.units[0])
-  const [probe] = await execute(
-    'return ctx.play({title:[typeof process,typeof fetch,typeof require].join()})',
-    { play: 1 },
-  )
-  assert.equal(probe.title, 'undefined,undefined,undefined')
-  await assert.rejects(execute('for(;;){}', {}), /interrupted/)
-  await assert.rejects(plans(v, 'return ctx.play({title:"x",step:"red"})'), /available road/)
-  await assert.rejects(
-    plans(v, 'return ctx.play({title:"x",transfers:[{to:"thorn",food:1,text:"x"}]})'),
-    /present ally/,
-  )
-  await assert.rejects(plans(v, 'return [ctx.wait()]'), /one move/)
+test('a program sees only data, and impossible actions come back with a reason', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.routine = `if (ctx.state.done) return
+ctx.state.done = true
+ctx.state.probe = [typeof process, typeof fetch, typeof require].join()
+ctx.state.road = await this.travelTo("nowhere")
+ctx.state.give = await this.give({ id: "thorn" }, 1, "x")`
+  named(s, 'pip').routine = 'for (;;) {}'
+  named(s, 'nell').routine = 'return ctx.play({ title: "x" })'
+  await pass(s, 2)
+  assert.equal(a.state.probe, 'undefined,undefined,undefined')
+  assert.match(a.state.road.reason, /mapped place/)
+  assert.match(a.state.give.reason, /ally beside you/)
+  assert.match(named(s, 'pip').fault, /ran too long/)
+  assert.match(named(s, 'nell').fault, /ctx\.play is gone\. Act directly/)
 })
 test('six bells end a contest, ties award nothing', async () => {
   const s = yard(),
     b = named(s, 'oak'),
     r = named(s, 'thorn')
   b.at = r.at = 'bridge'
-  // Isolate scoring from the scout's new choice to rest when tired.
+  // Isolate scoring from the scout's choice to rest when tired.
   delete b.methods.onExhaustion
-  b.routine = r.routine = 'return ctx.play({title:"Contest",act:"claim"})'
-  await watch(s)
+  b.routine = r.routine = 'if (ctx.acts.includes("claim")) await this.claim()'
+  await pass(s, HOUR + 0.5)
   assert.deepEqual(s.bells, [0, 0])
   r.at = 'red'
   r.routine = idle
-  for (let i = 0; i < 6; i++) await watch(s)
+  await until(s, () => s.end, HOUR * 7)
   assert.match(s.end, /Greykeep/)
+  assert.deepEqual(s.bells, [6, 0])
 })
-test('Mira’s council drafts a copy, the world checks it, and a sealed copy trains for one watch', async () => {
+test('Mira’s council drafts a copy, the world checks it, and a sealed copy trains until the hour ends', async () => {
   const s = yard()
   const rooms = []
   const counsel = async (room) => {
@@ -125,25 +183,26 @@ test('Mira’s council drafts a copy, the world checks it, and a sealed copy tra
       name: 'Birch',
       oath: 'Carry reports.',
       superior: 'commander',
-      routine: room.retry ? 'return ctx.wait()' : 'return ctx.play({title:"x",step:"red"})',
+      routine: room.retry ? 'await this.wait(5)' : 'return ctx.play({ title: "x", step: "red" })',
       handlers: [],
     }
   }
   await chat(s, 'Make a copy', counsel)
   assert.equal(rooms.length, 2)
   assert.equal(rooms[1].retry.kind, 'copy')
-  assert.match(rooms[1].retry.problem, /available road/)
+  assert.match(rooms[1].retry.problem, /ctx\.play is gone/)
   assert(!JSON.stringify(rooms[0]).includes('Marshal Vey'))
   seal(s)
   const b = s.units.at(-1)
   assert.equal(b.training, true)
   assert.equal(b.parent, 'ash')
   assert.deepEqual([s.gold, s.levy, s.stores.keep], [16, 11, 24])
-  assert.deepEqual(scene(s, b).steps, ['keep'])
-  await watch(s)
+  assert.deepEqual(scene(s, b).acts, ['rest'])
+  await pass(s, HOUR + 2)
   assert(!b.training)
   assert.equal(b.skill, 2)
-  assert(!b.pending)
+  assert(!b.fault)
+  assert.equal(lifeOf(s).status(b.id).running, true)
 })
 test('an order cannot reach someone who departed while the ink dried', () => {
   const s = fresh()
@@ -152,7 +211,7 @@ test('an order cannot reach someone who departed while the ink dried', () => {
   assert.equal(named(s, 'oak').order, '')
 })
 
-import { createMinds, frontierTier, attend, PLAYER, NEAR, STORY, IDLE } from './minds.mjs'
+import { createMinds, frontierTier, priorityOf, PLAYER, NEAR, STORY, IDLE } from './minds.mjs'
 const flush = () => new Promise((r) => setImmediate(r))
 test('the scheduler serves the commander first and leaves the last slot free of idle thinkers', async () => {
   const started = []
@@ -164,58 +223,67 @@ test('the scheduler serves the commander first and leaves the last slot free of 
     started.push(input)
     return new Promise((resolve) => gates.push(() => resolve(input)))
   }
-  minds.request('idle-1', 'wait', 'idle-1', { priority: IDLE })
-  minds.request('idle-2', 'wait', 'idle-2', { priority: IDLE })
+  const local = (input, priority, owner) => minds.run('wait', input, { tier: 'local', priority, owner })
+  const first = local('idle-1', IDLE, 'i1')
+  local('idle-2', IDLE, 'i2')
   await flush()
   assert.deepEqual(started, ['idle-1'])
-  minds.request('story', 'wait', 'story', { priority: STORY })
+  local('story', STORY)
   await flush()
   assert.deepEqual(started, ['idle-1', 'story'])
-  minds.request('near', 'wait', 'near', { priority: NEAR, since: 5 })
-  const mine = minds.run('wait', 'mine', { tier: 'local', priority: PLAYER })
+  local('near', IDLE, 'n')
+  // The commander comes near someone who is still waiting to think: attention raises them.
+  minds.rank((owner) => (owner === 'n' ? NEAR : IDLE))
+  const mine = local('mine', PLAYER)
   assert(minds.busy(NEAR))
   gates.shift()()
   await flush()
   assert.deepEqual(started, ['idle-1', 'story', 'mine'])
+  assert.equal(await first, 'idle-1')
   gates.shift()()
   await flush()
-  assert.equal(minds.take().get('idle-1').answer, 'idle-1')
   assert.deepEqual(started.slice(3), ['near'])
   gates.shift()()
   assert.equal(await mine, 'mine')
   delete kinds.wait
 })
-test('everyone lives without a model: routines march and speak, and judgments wait in order of attention', async () => {
+test('everyone lives without a model: routines march and speak, and thoughts wait in order of attention', async () => {
   const s = fresh()
-  await tick(s)
-  assert.equal(named(s, 'oak').motion.sites[0], 'bridge')
-  assert.equal(named(s, 'lark').motion.sites[0], 'west')
-  assert.equal(named(s, 'ash').at, 'keep')
-  assert.equal(named(s, 'ash').pending.input.key, 'duty')
   const asked = []
-  attend(s, { request: (key, kind, input, o) => asked.push([key, o.tier, o.priority]), retain() {} })
-  const by = (id) => asked.find(([key]) => key.startsWith(id + '-'))
-  assert.deepEqual(by('ash').slice(1), ['local', NEAR])
-  assert.deepEqual(by('regent').slice(1), ['frontier', STORY])
+  live(s, (owner) => {
+    asked.push(owner.id)
+    return new Promise(() => {})
+  })
+  await pass(s, 1)
+  assert.equal(named(s, 'oak').motion.sites.at(-1), 'bridge')
+  assert.equal(named(s, 'lark').motion.sites.at(-1), 'bridge')
+  assert.equal(named(s, 'ash').at, 'keep')
+  assert.match(named(s, 'ash').thinking.question, /destination/)
+  assert(asked.includes('ash') && asked.includes('regent'))
+  assert.equal(priorityOf(s, named(s, 'ash')), NEAR)
+  assert.equal(priorityOf(s, named(s, 'regent')), STORY)
 })
-
-test('a courier can ask about rumor without spending inference on a clear road', async () => {
+test('a courier can ask about rumour without spending inference on a clear road', async () => {
   const s = yard(),
-    a = s.units[1]
-  a.routine = `const asked=ctx.voices.filter(v=>v.text.includes('?'))
- if(asked.length) return ctx.play({title:await this.decide("word","Believe this?",["verify","accept"],asked),act:'rest'})
- return ctx.play({title:"Travel",step:ctx.next.bridge})`
-  await tick(s)
+    a = s.units[1],
+    m = mind()
+  a.routine = `const asked = ctx.voices.filter((v) => v.text.includes("?"))
+if (asked.length && !ctx.state.weighed) {
+  ctx.state.weighed = await this.decide("word", "Believe this?", ["verify", "accept"], asked)
+  return
+}
+if (ctx.here !== "west") await this.travelTo("west")`
+  live(s, m.think)
+  await pass(s, 1)
   assert.equal(a.motion.sites[0], 'west')
-  assert(!a.pending)
-  await tick(s)
-  await tick(s)
-  await tick(s)
-  a.heard = [{ text: 'Is it true?', watch: 2 }]
-  await tick(s)
-  assert.equal(a.pending.input.evidence[0].text, 'Is it true?')
-  await tick(s, new Map([[a.pending.key, { value: 'verify', probabilities: [{ value: 'verify', probability: 0.8 }] }]]))
-  assert.equal(a.lastReport, 'verify')
+  await until(s, () => a.at === 'west' && !a.motion)
+  assert(!m.of(a))
+  a.heard = [{ text: 'Is it true?', hour: s.t }]
+  await pass(s, 4)
+  const q = m.of(a)
+  assert.equal(q.input.evidence[0].text, 'Is it true?')
+  await answer(s, q, 'verify', [{ value: 'verify', probability: 0.8 }])
+  assert.equal(a.state.weighed, 'verify')
   assert.deepEqual(a.thoughts.at(-1).options, [
     { value: 'verify', p: 0.8 },
     { value: 'accept', p: null },
@@ -230,9 +298,12 @@ test('a voice can carry without words, and a quiet conversation can be overheard
     p = named(s, 'pip')
   a.place = n.place = { x: 18, y: 49 }
   p.place = { x: 18.6, y: 49 }
-  a.routine = `const friend=(await ctx.self.look()).find(b=>b.id==='nell')
- return ctx.play({...await friend.tell("Pear cider","whisper"),command:"Stay"})`
-  await tick(s)
+  a.routine = `if (ctx.state.done) return
+ctx.state.done = true
+const friend = (await this.look()).find((b) => b.id === "nell")
+await friend.tell("Pear cider", "whisper")
+await this.command("Stay", "whisper")`
+  await pass(s, 1)
   assert.equal(n.order, 'Stay')
   assert.equal(n.heard[0].direct, true)
   assert.equal(p.order, '')
@@ -251,45 +322,54 @@ test('standing together, using fixtures and moving away', async () => {
   const s = yard(),
     a = named(s, 'ash'),
     b = named(s, 'lark')
-  a.routine = 'return ctx.play(await ctx.visible.find(b=>b.id==="lark").approach())'
-  await watch(s)
+  a.routine = 'if (!ctx.state.near) { ctx.state.near = true; await ctx.visible.find((b) => b.id === "lark").approach() }'
+  await pass(s, 8)
   assert(gap(point(a), point(b)) <= 1.03)
   const door = landmarks(s.fixtures).find((o) => o.id === 'keep-granary')
   assert(!scene(s, a).acts.includes('load'))
-  a.routine = 'return ctx.play(await ctx.objects.find(o=>o.kind==="granary").approach())'
-  await watch(s)
+  a.routine = 'if (!ctx.state.door) { ctx.state.door = true; await ctx.objects.find((o) => o.kind === "granary").approach() }'
+  await pass(s, 8)
   assert(gap(point(a), door) < 1)
-  a.routine =
-    'const o=ctx.objects.find(o=>o.kind==="granary");ctx.state.stock=(await o.inspect()).remaining;return ctx.play(await o.use())'
-  await watch(s)
-  assert.equal(a.food, 9)
-  assert.equal(a.state.stock, 32)
-  a.routine = 'return ctx.play(await ctx.self.travelTo("mill"))'
-  await tick(s)
+  a.routine = `if (ctx.state.used) return
+ctx.state.used = true
+const o = ctx.objects.find((o) => o.kind === "granary")
+ctx.state.stock = (await o.inspect()).remaining
+ctx.state.load = await o.use()`
+  await pass(s, 5)
+  assert.equal(a.state.stock, s.stores.keep + 3)
+  assert.deepEqual(a.state.load, { ok: true, food: 3 })
+  assert.equal(a.food, 10)
+  a.routine = 'await this.travelTo("mill")'
+  await pass(s, 1)
   assert(a.place)
   assert.equal(a.motion.sites[0], 'mill')
-  a.routine = idle
-  for (let i = 0; i < 9 && a.motion; i++) await tick(s)
-  assert.equal(a.at, 'mill')
+  await until(s, () => a.at === 'mill' && !a.motion)
 })
-test('a persistent scene replays two semantic awaits once each and commits one delivery', async () => {
+test('a program awaits two thoughts in turn, starts over after a restart and hands over once', async () => {
   let s = yard(),
     a = named(s, 'ash')
-  a.routine = `ctx.state.count=(ctx.state.count??0)+1
- const first=await ctx.self.decide("a","What?",["bread","apple"],ctx.stock)
- const second=await ctx.self.decide("b","Which?",["lark","pip"],first)
- return ctx.play({title:first,transfers:[{to:second,food:1,text:first}]})`
-  await tick(s)
-  assert.equal(a.state.count, undefined)
-  await tick(s, new Map([[a.pending.key, 'bread']]))
-  assert.equal(a.pending.input.key, 'b')
+  const m = mind()
+  a.routine = `if (ctx.state.count) return
+const first = await this.decide("a", "What?", ["bread", "apple"], ctx.stock)
+const second = await this.decide("b", "Which?", ["lark", "pip"], first)
+ctx.state.count = 1
+await this.give(ctx.visible.find((p) => p.id === second), 1, first)`
+  live(s, m.think)
+  await pass(s, 1)
+  await answer(s, m.of(a), 'bread')
+  assert.equal(m.of(a).input.key, 'b')
   s = JSON.parse(JSON.stringify(s))
   a = named(s, 'ash')
-  await tick(s, new Map([[a.pending.key, 'lark']]))
+  const again = mind()
+  live(s, again.think)
+  await pass(s, 1)
+  assert.equal(again.of(a).input.key, 'a')
+  await answer(s, again.of(a), 'bread')
+  await answer(s, again.of(a), 'lark')
   assert.equal(a.state.count, 1)
   assert.equal(named(s, 'lark').food, 8)
   assert.equal(a.food, 6)
-  assert.equal(a.pending, null)
+  assert(!again.of(a))
 })
 test('daylight observations never grant remote handoffs or inventory', async () => {
   const s = yard(),
@@ -302,140 +382,140 @@ test('daylight observations never grant remote handoffs or inventory', async () 
   s.t = 2
   const v = scene(s, a)
   assert.equal(v.visible.find((p) => p.id === b.id).food, undefined)
-  await assert.rejects(
-    plans(v, 'return ctx.play({title:"Pass",transfers:[{to:"lark",food:1,text:""}]})'),
-    /present ally/,
-  )
-  await assert.rejects(plans(v, 'return ctx.play({title:"Say",to:"lark",speech:"hi"})'), /person present/)
+  assert.match((await begin(s, a, 'give', [{ id: 'lark' }, 1, ''])).reason, /ally beside you/)
+  assert.match((await begin(s, a, 'tell', [{ id: 'lark' }, 'hi'])).reason, /someone here/)
 })
-test('a new order supersedes an unfinished method and old answers cannot commit', async () => {
+test('a new order restarts the hearer, so an unfinished thought about the old plan never acts', async () => {
   const s = yard(),
-    a = named(s, 'ash')
-  a.routine = `if(ctx.sealed)return ctx.play(await this.say(ctx.sealed))
- const choice=await this.decide("a","Where?",["mill","west"],ctx.food)
- return ctx.play(await this.travelTo(choice))`
-  await tick(s)
-  const key = a.pending.key
+    a = named(s, 'ash'),
+    m = mind()
+  a.routine = `if (ctx.sealed) {
+  if (ctx.state.said !== ctx.sealed) await this.say(ctx.sealed)
+  ctx.state.said = ctx.sealed
+  return
+}
+const choice = await this.decide("a", "Where?", ["mill", "west"], ctx.food)
+await this.travelTo(choice)`
+  live(s, m.think)
+  await pass(s, 1)
+  const q = m.of(a)
   s.draft = { proposal: 'order', words: 'Stay', pupil: 'ash' }
   seal(s)
-  await tick(s, new Map([[key, 'mill']]))
+  await pass(s, 2)
+  q.answer('mill')
+  await pass(s, 2)
   assert.equal(a.at, 'keep')
-  assert.equal(a.acted, true)
-  assert.equal(a.pending, null)
+  assert.equal(a.motion, null)
   assert.equal(s.voices.at(-1).text, 'Stay')
 })
 test('nonverbal events have a local level without disclosing identities', async () => {
   const s = yard(),
     a = named(s, 'ash')
-  a.routine = 'return ctx.play(await this.travelTo("mill"))'
-  await tick(s)
+  a.routine = 'await this.travelTo("mill")'
+  await pass(s, 1)
   const [sound] = view(s).sounds
   assert.equal(sound.kind, 'footsteps')
   assert(sound.db > terrain('keep').noise)
-  assert.deepEqual(Object.keys(sound).sort(), ['db', 'kind', 'watch'])
+  assert.deepEqual(Object.keys(sound).sort(), ['db', 'hour', 'kind'])
   assert.equal(scene(s, named(s, 'fox')).sounds.length, 0)
 })
 
 import { queue } from './actors.mjs'
-import { invoke } from './life.mjs'
-import { inquiries } from './minds.mjs'
 test('scoped interfaces follow distance, entry, exit and memory without retaining access', async () => {
   const s = yard(),
     a = named(s, 'ash'),
     b = named(s, 'lark')
   b.at = 'watch'
   s.t = 2
+  s.clock = HOUR
   a.place = pointToPlace(landmarks(s.fixtures).find((o) => o.id === 'keep-granary'))
-  const body = `const friend=ctx.visible.find(p=>p.id==="lark")
- const methods=await friend.methods()
- ctx.state.outer=[typeof friend.tell,Object.keys(methods),await friend.describe()]
- const door=(await this.surroundings()).find(o=>o.kind==="granary")
- return ctx.play(await door.enter())`
-  a.routine = body
-  await watch(s)
+  a.routine = `if (ctx.inside || ctx.state.outer) return
+const friend = ctx.visible.find((p) => p.id === "lark")
+const methods = await friend.methods()
+ctx.state.outer = [typeof friend.tell, Object.keys(methods), await friend.describe()]
+const door = (await this.surroundings()).find((o) => o.kind === "granary")
+await door.enter()`
+  await pass(s, 3)
   assert.equal(a.inside, 'keep-granary')
   assert.equal(a.state.outer[0], 'undefined')
-  assert.deepEqual(a.state.outer[1], ['describe', 'methods'])
+  assert.deepEqual(a.state.outer[1].sort(), ['approach', 'describe', 'methods'])
   const v = scene(s, a)
   assert.equal(v.visible.length, 1)
   assert.equal(v.objects.length, 1)
   assert(v.objects[0].grants.leave)
   assert(!v.objects[0].grants.enter)
-  assert.deepEqual(v.steps, ['keep'])
   assert(v.memories.some((o) => o.id === b.id && !o.grants))
   assert(!view(s).local.some((p) => p.id === a.id))
-  await assert.rejects(
-    plans(v, 'return ctx.play({title:"Forge",interact:{id:"keep-yard",method:"enter",version:1}})'),
-    /Refresh/,
-  )
-  a.routine = 'return ctx.play(await ctx.objects[0].leave())'
-  await tick(s)
+  assert.match((await begin(s, a, 'fixture', ['keep-yard', 'enter'])).reason, /Refresh/)
+  a.routine = 'if (ctx.inside) await ctx.objects[0].leave()'
+  await pass(s, 2)
   assert(!a.inside)
 })
-test('a semantic reaction persists through a save while another event and a journey finish', async () => {
+test('a person keeps walking while an event method thinks, and the thought survives a save', async () => {
   let s = yard(),
     a = named(s, 'ash')
-  a.methods.onHear = 'ctx.state.decision=await this.decide("news","Credit this?",["yes","no"],event.voice)'
-  a.methods.onNoise = 'ctx.state.noises=(ctx.state.noises??0)+1'
+  const m = mind()
+  a.methods.onHear = 'ctx.state.decision = await this.decide("news", "Credit this?", ["yes", "no"], event.voice)'
+  a.methods.onNoise = 'ctx.state.noises = (ctx.state.noises ?? 0) + 1'
   queue(s, a, 'onHear', { voice: { text: 'News' } })
   queue(s, a, 'onNoise', { sound: { kind: 'bell' } })
-  a.routine = 'return ctx.play(await this.travelTo("mill"))'
-  await tick(s)
+  a.routine = 'if (ctx.here !== "mill") await this.travelTo("mill")'
+  live(s, m.think)
+  await pass(s, 1)
   assert.equal(a.motion.sites[0], 'mill')
   assert.equal(a.state.noises, 1)
-  const job = inquiries(s).find(({ owner }) => owner === a)
-  assert.equal(job.pending.input.key, 'news')
+  assert.equal(m.of(a).input.key, 'news')
+  // Saved while thinking: after the restart the event is handled again from the start.
   s = JSON.parse(JSON.stringify(s))
   a = named(s, 'ash')
-  await tick(s, new Map([[job.pending.key, 'yes']]))
+  const again = mind()
+  live(s, again.think)
+  await pass(s, 1)
+  await answer(s, again.of(a), 'yes')
   assert.equal(a.state.decision, 'yes')
-  a.routine = idle
-  for (let i = 0; i < 10 && a.motion; i++) await tick(s)
+  await until(s, () => a.at === 'mill' && !a.motion)
+  await pass(s, 1)
   assert.equal(a.state.lastArrival, 'mill')
-  assert.equal(a.events.length, 0)
+  assert.deepEqual(a.inflight, [])
 })
 test('a local letter changes ownership exactly once and stale references expire', async () => {
   const s = yard(),
     a = named(s, 'ash'),
     b = named(s, 'nell')
   a.pack.push({ kind: 'letter', title: 'Letter', id: 'birch', version: 1, from: 'Mira', text: 'Birch' })
-  a.routine = `const note=ctx.possessions[0]
- ctx.state.read=await note.open()
- return ctx.play(await note.pass(ctx.visible.find(p=>p.id==="nell")))`
-  await tick(s)
+  a.routine = `if (ctx.state.read) return
+const note = ctx.possessions[0]
+ctx.state.read = await note.open()
+await note.pass(ctx.visible.find((p) => p.id === "nell"))`
+  await pass(s, 1)
   assert.equal(a.state.read, 'Birch')
   assert.equal(a.pack.length, 0)
   assert.equal(b.pack[0].text, 'Birch')
   assert(!JSON.stringify(scene(s, named(s, 'pip'))).includes('Birch'))
-  await assert.rejects(
-    plans(
-      scene(s, a),
-      'return ctx.play({title:"Pass",interact:{id:' +
-        JSON.stringify(b.pack[0].id) +
-        ',method:"pass",version:1,to:"nell"}})',
-    ),
-    /Refresh/,
-  )
+  assert.match((await begin(s, a, 'item', ['pass', b.pack[0].id, 1, { id: 'nell' }])).reason, /Refresh/)
 })
-test('two physical reactions compete for one action while a third method updates state', async () => {
+test('a new action interrupts the one under way, while a quick method only updates state', async () => {
   const s = yard(),
     a = named(s, 'ash')
-  a.methods.onWatch = 'return ctx.play(await this.say(event.text))'
-  a.methods.onNoise = 'ctx.state.bell=true'
-  queue(s, a, 'onWatch', { text: 'First' })
-  queue(s, a, 'onWatch', { text: 'Second' })
+  a.methods.onTimer = 'ctx.state.heard = (ctx.state.heard ?? 0) + 1\nctx.state[event.text] = await this.wait(4)'
+  a.methods.onNoise = 'ctx.state.bell = true'
+  queue(s, a, 'onTimer', { text: 'first' })
+  await pass(s, 1)
+  queue(s, a, 'onTimer', { text: 'second' })
   queue(s, a, 'onNoise')
-  await watch(s)
+  await pass(s, 5)
   assert(a.state.bell)
-  assert.deepEqual(
-    s.voices.map((v) => v.text),
-    ['First'],
-  )
-  await tick(s)
-  assert.deepEqual(
-    s.voices.map((v) => v.text),
-    ['First', 'Second'],
-  )
+  assert.equal(a.state.heard, 2)
+  // Waiting is not a bodily action: both waits run out side by side.
+  assert.deepEqual([a.state.first, a.state.second], [{ ok: true }, { ok: true }])
+  a.methods.onTimer = 'ctx.state[event.text] = await this.rest()'
+  await pass(s, 1.5)
+  queue(s, a, 'onTimer', { text: 'long' })
+  await pass(s, 1)
+  queue(s, a, 'onTimer', { text: 'short' })
+  await pass(s, 10)
+  assert.deepEqual(a.state.long, { ok: false, reason: 'interrupted' })
+  assert.deepEqual(a.state.short, { ok: true })
 })
 test('Mira can charter a workshop, welcome a visitor and consume finite grain', async () => {
   const s = yard(),
@@ -446,105 +526,106 @@ test('Mira can charter a workshop, welcome a visitor and consume finite grain', 
     name: 'Sunloaf',
     workshop: '',
     handlers: [
-      { event: 'onWatch', body: 'await this.grind(5)' },
-      { event: 'onEnter', body: 'await this.post("Hello "+event.visitor)' },
+      { event: 'onHour', body: 'await this.grind(5)' },
+      { event: 'onEnter', body: 'await this.post("Hello " + event.visitor)' },
     ],
   }))
   seal(s)
   const o = s.fixtures.at(-1)
   assert.equal(s.gold, 21)
   a.place = pointToPlace(landmarks(s.fixtures).find((d) => d.id === o.id))
-  a.routine = 'return ctx.play(await ctx.objects.find(o=>o.name==="Sunloaf").enter())'
-  await watch(s)
+  a.routine = 'if (!ctx.inside) await ctx.objects.find((o) => o.name === "Sunloaf").enter()'
+  await pass(s, HOUR + 1)
   assert.equal(o.notice, 'Hello Captain Alden')
   assert.equal(a.wetness, 0)
   assert.equal(named(s, 'lark').wetness, 1)
   assert.equal(named(s, 'nell').wetness, 3)
   assert.equal(s.stores.keep, 35)
-  await watch(s)
+  await pass(s, HOUR)
   assert.equal(o.grain, 0)
   assert.equal(s.stores.keep, 40)
   assert.equal(s.stores.mill, 24)
-  const old = structuredClone(o)
-  o.methods.onWatch = 'await this.grind(-2)'
-  await assert.rejects(invoke(s, o, 'onWatch'), /whole grain/)
-  assert.deepEqual(o.state, old.state)
+  o.methods.onHour = 'await this.grind(-2)'
+  await pass(s, HOUR)
+  assert.match(o.fault, /whole number of grain/)
 })
 test('a charter can give a new named method a personal NatLang decision', async () => {
   const s = yard(),
-    a = named(s, 'ash')
+    a = named(s, 'ash'),
+    m = mind()
   await chat(s, 'Teach Alden', async () => ({
     kind: 'revise',
     pupil: a.id,
     reply: 'Ready',
     name: a.name,
     oath: a.oath,
-    routine: idle,
+    routine: 'await this.wait(5)',
     handlers: [
       {
         event: 'onGift',
         question: 'How to thank them?',
         options: ['sing', 'smile'],
-        body: 'ctx.state.thanks=event.choice',
+        body: 'ctx.state.thanks = event.choice',
       },
     ],
   }))
   seal(s)
   assert(view(s).books.ash.files['onGift.ts'].includes('this.decide'))
+  live(s, m.think)
+  await pass(s, HOUR + 1)
   queue(s, a, 'onGift', { food: 1, from: 'Mira' })
-  await tick(s)
-  const pending = a.events[0].pending
-  assert.equal(pending.input.evidence.from, 'Mira')
-  await tick(s, new Map([[pending.key, 'smile']]))
+  await pass(s, 1)
+  assert.equal(m.of(a).input.evidence.from, 'Mira')
+  await answer(s, m.of(a), 'smile')
   assert.equal(a.state.thanks, 'smile')
 })
-test('a workshop decision waits in the same queue and loses access on exit or revision', async () => {
+test('a workshop thinks in the same queue, and its decision acts on the building as it stands', async () => {
   const s = yard(),
     a = named(s, 'ash'),
-    o = s.fixtures.find((o) => o.id === 'keep-yard')
+    o = s.fixtures.find((o) => o.id === 'keep-yard'),
+    m = mind()
   a.place = pointToPlace(landmarks(s.fixtures).find((d) => d.id === o.id))
   o.methods.onEnter =
-    'const greeting=await this.decide("welcome","How to greet?",["hello","hail"],event); await this.post(greeting)'
-  a.routine = 'return ctx.play(await ctx.objects.find(o=>o.kind==="yard").enter())'
-  await tick(s)
-  const job = inquiries(s).find(({ owner }) => owner === o)
-  assert.equal(job.pending.input.page, 'judgment')
-  const answer = new Map([[job.pending.key, 'hail']])
-  const revised = structuredClone(s)
-  revised.fixtures.find((x) => x.id === o.id).version++
-  await tick(revised, answer)
-  assert.equal(revised.fixtures.find((x) => x.id === o.id).notice, '')
-  const left = structuredClone(s)
-  delete named(left, 'ash').inside
-  await tick(left, answer)
-  assert.equal(left.fixtures.find((x) => x.id === o.id).notice, '')
-  await tick(s, answer)
+    'const greeting = await this.decide("welcome", "How to greet?", ["hello", "hail"], event)\nawait this.post(greeting)'
+  a.routine = 'if (!ctx.inside && !ctx.state.in) { ctx.state.in = true; await ctx.objects.find((o) => o.kind === "yard").enter() }'
+  live(s, m.think)
+  await pass(s, 2)
+  const q = m.of(o)
+  assert.equal(q.input.page, 'judgment')
+  assert.equal(q.input.evidence.visitor, 'Captain Alden')
+  await answer(s, q, 'hail')
   assert.equal(o.notice, 'hail')
-  assert.equal(o.events.length, 0)
+  assert.deepEqual(o.events, [])
 })
-test('a reminder survives a save and wakes independently during a live decision', async () => {
-  let s = yard(),
-    a = named(s, 'ash')
-  a.routine =
-    'if(!ctx.state.set){await this.remind(2,"market");ctx.state.set=true;return ctx.wait()}return this.decide("errand","Which?",["A","B"],ctx.food)'
-  await tick(s)
-  await tick(s)
+test('a reminder rings on time while a decision is still waiting', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    m = mind()
+  a.routine = `if (!ctx.state.set) {
+  ctx.state.set = true
+  await this.remind(8, "market")
+}
+ctx.state.errand = await this.decide("errand", "Which?", ["A", "B"], ctx.food)`
+  live(s, m.think)
+  await pass(s, 4)
+  assert(m.of(a))
   assert.equal(a.state.reminder, undefined)
-  s = JSON.parse(JSON.stringify(s))
-  await tick(s)
-  assert.equal(named(s, 'ash').state.reminder, 'market')
-  assert(named(s, 'ash').pending)
+  await pass(s, 6)
+  assert.equal(a.state.reminder, 'market')
+  assert(m.of(a))
 })
-test('a tired scout can rest before resuming the recurring method', async () => {
+test('a tired scout rests before going on with the routine', async () => {
   const s = yard(),
     a = named(s, 'oak')
   a.fatigue = 9
-  a.routine = 'return ctx.play(await this.travelTo("keep"))'
+  a.routine = 'if (ctx.here !== "keep") await this.travelTo("keep")'
   queue(s, a, 'onExhaustion')
-  await watch(s)
+  await pass(s, 4)
   assert.equal(a.at, 'west')
+  assert.equal(a.doing.kind, 'rest')
+  await pass(s, 6)
   assert.equal(a.fatigue, 3) // Rest removes four fatigue and the elm bower removes two more.
-  await tick(s)
+  await pass(s, 1)
   assert.equal(a.motion.sites[0], 'keep')
 })
 
@@ -665,28 +746,23 @@ test('the river is crossed at the bridge and routes skirt closed building walls'
 test('a volume travels in one pack, then teaches a distant reader a live method', async () => {
   const s = yard(),
     a = named(s, 'lark'),
-    b = named(s, 'oak')
+    b = named(s, 'oak'),
+    m = mind()
   a.place = { ...s.player.place }
   const delivery = { site: 'west', reader: b.name }
   await act(s, { op: 'hand', id: a.id, item: 'company', delivery })
   assert(!s.player.pack.some((o) => o.id === 'company'))
   await assert.rejects(act(s, { op: 'hand', id: a.id, item: 'company' }), /pack/)
-  await tick(s)
-  const task = a.events.find((t) => t.event.name === 'onReceive')
-  assert(task.pending.input.evidence.object.body.includes('ctx.follow'))
-  await tick(s, new Map([[task.pending.key, 'carry']]))
-  assert.equal(a.events.find((t) => t.event.progress).event.delivery.site, 'west')
-  await tick(s)
-  await tick(s)
-  await watch(s)
+  live(s, m.think)
+  await pass(s, 1)
+  const q = m.of(a)
+  assert(q.input.evidence.object.body.includes('this.follow'))
+  await answer(s, q, 'carry')
+  await until(s, () => b.pack.some((o) => o.id === 'company'), 200)
   assert.equal(a.at, 'west')
-  assert.equal(b.pack.length, 0)
-  await tick(s)
   assert.equal(a.pack.filter((o) => o.kind === 'book').length, 0)
-  assert.equal(b.pack[0].id, 'company')
-  await tick(s)
-  const read = b.events.find((t) => t.event.name === 'onReceive')
-  await tick(s, new Map([[read.pending.key, 'learn']]))
+  await pass(s, 1)
+  await answer(s, m.of(b), 'learn')
   assert.equal(b.routine, b.pack[0].body)
   assert.equal(b.verse, b.pack[0].verse)
   assert.equal(b.state.echo, undefined)
@@ -696,18 +772,18 @@ function pointToPlace(p) {
 }
 test('a deceptive cover can be declined and knowledge alone leaves the daily routine intact', async () => {
   const s = yard(),
-    a = named(s, 'ash')
+    a = named(s, 'ash'),
+    m = mind()
   a.place = { ...s.player.place }
-  for (const [book, answer] of [
+  live(s, m.think)
+  for (const [book, choice] of [
     ['echo', 'decline'],
     ['guide', 'learn'],
   ]) {
     await act(s, { op: 'hand', id: a.id, item: book })
-    await tick(s)
-    const task = a.events.find((t) => t.event.name === 'onReceive')
-    await tick(s, new Map([[task.pending.key, answer]]))
-    await tick(s)
-    await tick(s)
+    await pass(s, 1)
+    await answer(s, m.of(a), choice)
+    await pass(s, 1)
     assert.equal(a.routine, idle)
   }
   assert.equal(a.lessons.length, 1)
@@ -716,67 +792,76 @@ test('a deceptive cover can be declined and knowledge alone leaves the daily rou
 })
 test('newly bound books can teach an individual a semantic loop', async () => {
   const s = yard(),
-    a = named(s, 'ash')
+    a = named(s, 'ash'),
+    m = mind()
   a.place = { ...s.player.place }
   await act(s, {
     op: 'bind',
     title: 'Spring',
     verse: 'Sing at dawn.',
-    body: 'return ctx.play(await this.say(await this.decide("verse","What now?",["sing","rest"],ctx.watch)))',
+    body: 'await this.say(await this.decide("verse", "What now?", ["sing", "rest"], ctx.hour))\nawait this.wait(20)',
   })
   await act(s, { op: 'hand', id: a.id, item: 'latest' })
-  await tick(s)
-  await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
-  await tick(s)
-  await tick(s)
-  await tick(s)
-  assert.equal(a.pending.input.rule, 'Sing at dawn.')
-  await tick(s, new Map([[a.pending.key, 'sing']]))
+  live(s, m.think)
+  await pass(s, 1)
+  await answer(s, m.of(a), 'learn')
+  await pass(s, 2)
+  assert.equal(m.of(a).input.rule, 'Sing at dawn.')
+  await answer(s, m.of(a), 'sing')
   assert.equal(s.player.heard.at(-1).text, 'sing')
   assert(s.player.heard.at(-1).audio)
 })
-test('an arbitrary follower keeps walking while thinking and loses sight without tracking a hidden person', async () => {
+test('a follower keeps walking while thinking and loses sight without tracking a hidden person', async () => {
   const s = yard(),
     a = named(s, 'ash'),
-    b = named(s, 'lark')
+    b = named(s, 'lark'),
+    m = mind()
   a.place = { x: 18, y: 50.5 }
   b.place = { x: 20, y: 50.5 }
-  a.routine = 'return ctx.play(ctx.follow(ctx.visible.find(b=>b.id==="lark"),2,"last"))'
-  a.methods.onLostContact = 'ctx.state.lost=true'
-  await tick(s)
+  a.routine = `if (ctx.state.followed) return
+ctx.state.followed = true
+ctx.state.lost = await this.follow(ctx.visible.find((b) => b.id === "lark"), 2, "last")`
+  a.methods.onHear = 'ctx.state.heard = await this.decide("news", "Credit this?", ["yes", "no"], event.voice)'
+  live(s, m.think)
+  await pass(s, 0.5)
   assert.equal(a.motion.person, b.id)
-  a.pending = { key: 'waiting', input: {} }
-  const initial = gap(point(a), point(b))
-  await advance(s, { seconds: 0.25 })
-  assert(gap(point(a), point(b)) < initial)
+  queue(s, a, 'onHear', { voice: { text: 'Psst' } })
+  await pass(s, 0.3)
+  assert(m.of(a))
+  const from = point(a)
+  b.place = { x: 24, y: 50.5 }
+  await pass(s, 0.5)
+  assert(gap(point(a), from) > 0, 'walks on while thinking')
   const last = point(b)
   b.place = { x: 90, y: 80 }
-  for (let i = 0; i < 15; i++) await advance(s, { seconds: 0.25 })
+  await pass(s, 8)
   assert.equal(a.motion, null)
   assert(gap(point(a), last) < 0.7)
-  assert.equal(a.pending.key, 'waiting')
-  await tick(s)
-  assert(a.state.lost)
-  await assert.rejects(plans(scene(s, a), 'return ctx.play(ctx.follow({id:"lark"}))'), /visible/)
+  assert(m.of(a), 'still thinking')
+  assert.deepEqual(a.state.lost, { ok: false, reason: 'I lost sight of them.' })
+  assert.match((await begin(s, a, 'follow', [{ id: 'lark' }])).reason, /someone you can see/)
 })
 test('a learned routine still works after the volume leaves and another program becomes active', async () => {
   const s = yard(),
-    a = named(s, 'ash')
+    a = named(s, 'ash'),
+    m = mind()
   a.place = { ...s.player.place }
   await act(s, { op: 'hand', id: a.id, item: 'company' })
-  await tick(s)
-  await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
-  await tick(s)
-  await tick(s)
-  a.routine = 'return ctx.play(await ctx.possessions[0].pass(ctx.visible.find(b=>b.id==="commander")))'
-  await watch(s)
+  live(s, m.think)
+  await pass(s, 1)
+  await answer(s, m.of(a), 'learn')
+  a.routine = `if (!ctx.possessions.length) return
+await ctx.possessions[0].pass(ctx.visible.find((b) => b.id === "commander"))`
+  await pass(s, 3)
+  for (const q of [...m.asked]) q.answer('wait')
+  await pass(s, 1)
   assert(s.player.pack.some((b) => b.id === 'company'))
   assert.equal(a.pack.filter((o) => o.kind === 'book').length, 0)
-  a.routine = 'return ctx.practice("company")'
+  a.routine = 'await this.practice("company")'
   a.verse = 'A different lesson'
-  await tick(s)
-  assert.equal(a.pending.input.rule, a.learned.company.verse)
-  await tick(s, new Map([[a.pending.key, 'follow']]))
+  await pass(s, 2)
+  assert.equal(m.of(a).input.rule, a.learned.company.verse)
+  await answer(s, m.of(a), 'follow')
   assert.equal(a.motion.person, 'commander')
 })
 test('knowledge found in a room has only one physical copy', async () => {
@@ -792,51 +877,57 @@ test('knowledge found in a room has only one physical copy', async () => {
   assert.equal(s.player.pack.filter((b) => b.id === 'ink-' + o.id).length, 1)
 })
 
+
 test('a coat changes hands twice through ordinary people, including Mira, and changes rain exposure', async () => {
   const s = yard(),
     owner = named(s, 'lark'),
-    b = named(s, 'nell')
+    b = named(s, 'nell'),
+    m = mind()
   for (const a of [s.mira, owner, b]) a.place = { ...s.player.place }
   owner.rank = 'Farmer'
   b.rank = 'Courier'
-  owner.routine =
-    'return ctx.play(await ctx.possessions[0].pass(ctx.visible.find(p=>p.id==="mira"),{site:"keep",reader:"Nell"}))'
-  await tick(s)
-  owner.routine = idle
+  owner.routine = `if (ctx.state.done || !ctx.possessions.length) return
+ctx.state.done = true
+await ctx.possessions[0].pass(ctx.visible.find((p) => p.id === "mira"), { site: "keep", reader: "Nell" })`
+  live(s, m.think)
+  await pass(s, 1)
   assert.equal(s.mira.pack[0].kind, 'coat')
   assert.equal(owner.pack.length, 0)
-  await tick(s)
-  const job = inquiries(s).find(({ owner }) => owner === s.mira)
-  assert(job.owner.frontier)
-  assert.deepEqual(job.pending.input.options.sort(), ['carry', 'decline'])
-  assert.equal(job.pending.input.page, 'bearer/read')
-  await tick(s, new Map([[job.pending.key, 'carry']]))
-  await tick(s)
-  assert.equal(owner.wetness, 3)
-  assert.equal(s.mira.wetness, 1)
-  assert.equal(b.wetness, 3)
-  await tick(s)
+  const q = m.of(s.mira)
+  assert(q.owner.frontier)
+  assert.deepEqual(q.input.options.sort(), ['carry', 'decline'])
+  assert.equal(q.input.page, 'bearer/read')
+  await answer(s, q, 'carry')
+  await pass(s, 1)
   assert.equal(b.pack[0].id, 'coat-lark')
   assert.equal(b.pack[0].version, 3)
   assert.equal(s.mira.pack.length, 0)
+  await until(s, () => s.t === 2)
+  // The coat keeps its wearer drier through the hour's weather.
+  assert(b.wetness < owner.wetness)
+  assert.equal(s.mira.wetness, owner.wetness)
 })
-test('receipt is an editable event and pending judgement leaves the normal program running', async () => {
+test('receipt is an editable event and a pending judgement leaves the routine running', async () => {
   const s = yard(),
-    a = named(s, 'pip')
+    a = named(s, 'pip'),
+    m = mind()
   a.place = { ...s.player.place }
-  a.routine = 'ctx.state.count=(ctx.state.count??0)+1;return ctx.wait()'
+  a.routine = 'ctx.state.count = (ctx.state.count ?? 0) + 1\nawait this.wait(1)'
   await act(s, { op: 'hand', item: 'guide', id: a.id, delivery: { reader: 'Rowan', site: 'west' } })
-  await tick(s)
-  assert.equal(a.state.count, 1)
-  await tick(s)
-  assert.equal(a.state.count, 2)
-  const job = a.events.find((t) => t.pending)
-  await tick(s, new Map([[job.pending.key, 'carry']]))
-  assert.equal(a.routine.includes('count'), true)
-  a.methods.onReceive = 'ctx.state.changed=event.item'
-  await tick(s)
-  assert.equal(a.state.changed, 'guide')
-  await watch(s)
+  live(s, m.think)
+  await pass(s, 4)
+  assert(m.of(a))
+  assert(a.state.count >= 2, 'the routine runs while the bearer thinks')
+  await answer(s, m.of(a), 'carry')
+  await pass(s, 1)
+  assert.equal(a.motion.sites.at(-1), 'west')
+  a.methods.onReceive = 'ctx.state.changed = event.item'
+  await pass(s, 1.5)
+  assert.equal(a.motion, null, 'a replaced program stops what it was doing')
+  s.player.place = { ...a.place }
+  await act(s, { op: 'hand', item: 'echo', id: a.id })
+  await pass(s, 1)
+  assert.equal(a.state.changed, 'echo')
   assert.equal(a.at, 'keep')
   assert.equal(a.pack[0].id, 'guide')
 })
@@ -846,21 +937,21 @@ test('a guard authors a guide and leaves it for another reader, with private pag
     b = named(s, 'ash'),
     c = named(s, 'pip')
   a.inside = 'keep-granary'
-  a.routine = 'return ctx.play(await this.bind("Almanac","Count the stars."))'
-  await watch(s)
+  a.routine = 'if (!ctx.state.bound) { ctx.state.bound = true; await this.bind("Almanac", "Count the stars.") }'
+  await pass(s, 8)
   assert.equal(a.pack[0].title, 'Almanac')
-  a.routine = 'return ctx.play(await ctx.possessions[0].put())'
-  await watch(s)
+  a.routine = 'if (ctx.possessions.length) await ctx.possessions[0].put()'
+  await pass(s, 2)
   a.routine = idle
   assert(!a.pack.length)
   assert.deepEqual(scene(s, b).nearbyItems, [])
   for (const person of [b, c]) {
     person.inside = a.inside
-    person.routine = 'return ctx.play(await ctx.nearbyItems[0].take())'
+    person.routine = 'if (ctx.nearbyItems.length) await ctx.nearbyItems[0].take()'
     const item = scene(s, person).nearbyItems[0]
     assert(item.grants.take && !item.grants.pass && !item.verse)
   }
-  await tick(s)
+  await pass(s, 2)
   assert.equal(b.pack.length + c.pack.length, 1)
   assert.equal([...b.pack, ...c.pack][0].verse, 'Count the stars.')
   assert(!scene(s, a).nearbyItems.length)
@@ -879,9 +970,10 @@ test('a player leaves a book and a stale handoff cannot take it back', async () 
   assert.equal(field(s).nearbyItems.find(o => o.id === 'echo').version, 4)
 })
 
-test('a volume teaches a resumable event without replacing the daily routine or its private state', async () => {
-  const s = yard(),
+test('a volume teaches an event method without replacing the daily routine or its private state', async () => {
+  let s = yard(),
     a = named(s, 'pip')
+  const m = mind()
   a.place = { ...s.player.place }
   a.state.other = 'Kept'
   await act(s, {
@@ -889,24 +981,25 @@ test('a volume teaches a resumable event without replacing the daily routine or 
     title: 'Return thanks',
     hook: 'onGift',
     verse: 'Remember your benefactor.',
-    body: `
- if(!event.progress){await this.resumeIn(1,event.from);return ctx.wait()}
- ctx.state.thanks=event.progress`,
+    body: 'await this.wait(3)\nctx.state.thanks = event.from',
   })
   await act(s, { op: 'hand', id: a.id, item: 'latest' })
-  await tick(s)
-  await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
+  live(s, m.think)
+  await pass(s, 1)
+  await answer(s, m.of(a), 'learn')
+  await pass(s, 1)
   assert.equal(a.routine, idle)
   assert.equal(a.state.other, 'Kept')
   assert.equal(a.methodVerses.onGift, 'Remember your benefactor.')
   await act(s, { op: 'give', id: a.id, amount: 1 })
-  await tick(s)
+  await pass(s, 1)
   assert.equal(a.state.thanks, undefined)
-  const copy = JSON.parse(JSON.stringify(s))
-  await tick(copy)
-  assert.equal(named(copy, 'pip').state.thanks, 'Commander')
+  // Saved halfway through: the gift is handled again after the restart.
+  s = JSON.parse(JSON.stringify(s))
+  await pass(s, 4)
+  assert.equal(named(s, 'pip').state.thanks, 'Commander')
   await assert.rejects(
-    act(s, { op: 'bind', title: 'Errata', verse: 'Try again', hook: 'unlisted', body: idle }),
+    act(s, { op: 'bind', title: 'Errata', verse: 'Try again', hook: 'unlisted', body: 'return' }),
     /listed event/,
   )
 })
@@ -943,11 +1036,11 @@ test('private SQL recall survives restart, rejects a different actor and ignores
     const prior = readerFor(s, author)
     rememberFact(s, author, 'voice', 'Bridge at dawn', { person: 'Mira', at: 'bridge' })
     assert.equal(prior({}).length, 1)
-    author.routine = `ctx.id='pip';ctx.state.result=await this.recall({contains:'BRIDGE',limit:1})
-    ctx.state.all=await this.recall()
-    await this.remember("A promise")
-    return ctx.wait()`
-    await tick(s)
+    author.routine = `if (ctx.state.result) return
+    ctx.state.result = await this.recall({ contains: 'BRIDGE', limit: 1 })
+    ctx.state.all = await this.recall()
+    await this.remember("A promise")`
+    await pass(s, 1)
     assert.equal(author.state.result[0].person, 'Mira')
     assert(!JSON.stringify(author.state.all).includes('Private'))
     assert(!JSON.stringify(author.state.all).includes('Unpublished'))
@@ -962,43 +1055,53 @@ test('private SQL recall survives restart, rejects a different actor and ignores
     rmSync(folder, { recursive: true, force: true })
   }
 })
-test('a suspended intention wakes on personal sight and recall does not grant access', async () => {
+test('a method can wait to see someone, and recall does not grant access', async () => {
   const s = yard(),
     a = named(s, 'ash'),
     b = named(s, 'pip')
   b.at = 'red'
-  a.methods.onGift =
-    'if(!event.progress){await this.intend("Thank Pip",{person:"pip"},{name:"Pip"});return ctx.wait()}ctx.state.thanks=event.progress.name'
+  a.methods.onGift = `const look = async (tries) => {
+  if (ctx.visible.some((p) => p.id === "pip")) {
+    ctx.state.thanks = "Pip"
+    return
+  }
+  if (!tries) return
+  await this.wait(2)
+  return look(tries - 1)
+}
+await look(20)`
   queue(s, a, 'onGift', { food: 1 })
-  await tick(s)
-  assert.equal(scene(s, a).intentions[0].goal, 'Thank Pip')
-  await tick(s)
+  await pass(s, 5)
   assert(!a.state.thanks)
   b.at = 'keep'
-  await tick(s)
+  await pass(s, 3)
   assert.equal(a.state.thanks, 'Pip')
   assert(!readerFor(s, a)({ person: 'pip' })[0].grants)
 })
-test('a written request survives an interruption, returns with one dated report and never reveals remote changes', async () => {
+test('a written request is taken up again after a restart and returns with one dated report', async () => {
   let s = yard()
-  const a = named(s, 'nell')
+  let a = named(s, 'nell')
+  const m = mind()
   a.place = { ...s.player.place }
   await act(s, { op: 'write', text: 'Please report on the mill.', request: 'mill' })
   await act(s, { op: 'hand', id: a.id, item: 'latest' })
-  await tick(s)
-  const job = a.events.find((t) => t.pending)
-  assert(job.pending.input.options.includes('accept'))
-  await tick(s, new Map([[job.pending.key, 'accept']]))
-  for (let i = 0; i < 4; i++) await tick(s)
+  live(s, m.think)
+  await pass(s, 1)
+  assert(m.of(a).input.options.includes('accept'))
+  await answer(s, m.of(a), 'accept')
+  await pass(s, 8)
   assert(!field(s).reports.mill)
   assert(a.motion)
-  start(a)
   s = JSON.parse(JSON.stringify(s))
-  for (let i = 0; i < 32 && !s.player.pack.some((o) => o.report?.at === 'mill'); i++) await tick(s)
+  a = named(s, 'nell')
+  const again = mind()
+  live(s, again.think)
+  await pass(s, 1)
+  await answer(s, again.of(a), 'accept')
+  await until(s, () => s.player.pack.some((o) => o.report?.at === 'mill'), 300)
   const letter = s.player.pack.find((o) => o.report?.at === 'mill')
-  assert(letter)
   assert.equal(letter.report.witness, 'Nell')
-  assert(letter.report.t < s.t)
+  assert(letter.report.t <= s.t)
   const stock = letter.report.stock,
     latest = field(s).reports.mill.stock
   s.stores.mill += 80
@@ -1034,11 +1137,12 @@ test('a remote household lives with its own code, beliefs and memories whether o
   const s = yard()
   const miller = residents(s).find((a) => a.id === 'orsa')
   assert(miller)
-  miller.routine =
-    'ctx.state.visits=(ctx.state.visits??0)+1;await this.believe("flour","The carts will come","likely","Saw the drover");return ctx.wait()'
-  await tick(s)
+  miller.routine = `ctx.state.visits = (ctx.state.visits ?? 0) + 1
+await this.believe("flour", "The carts will come", "likely", "Saw the drover")
+await this.wait(5)`
+  await pass(s, 1)
   assert.equal(miller.state.visits, 1)
-  await tick(s)
+  await pass(s, 5)
   assert.equal(miller.state.visits, 2)
   stand(s.player, 'mill')
   const job = await act(s, { op: 'say', text: 'When will the carts come?', id: miller.id })
@@ -1054,7 +1158,7 @@ test('a remote household lives with its own code, beliefs and memories whether o
     },
   })
   assert.equal(miller.beliefs.length, 1)
-  // Two beliefs from the routine's two beats, one from the conversation.
+  // Two beliefs from the routine's two runs, one from the conversation.
   assert.equal(readerFor(s, miller)({ source: 'belief' }).length, 3)
   assert(!JSON.stringify(field(s)).includes('The driver broke his word.'))
   assert.equal(readerFor(s, s.mira)({ source: 'belief' }).length, 0)
@@ -1080,36 +1184,36 @@ test('a loan requires reach at handover and the original object changes a close 
   )
   const rival = named(s, 'thorn')
   stand(rival, 'bridge')
-  rival.routine = 'return ctx.play({title:"Pledge",act:"claim"})'
-  await watch(s)
+  rival.routine = 'if (ctx.acts.includes("claim")) await this.claim()'
+  await pass(s, HOUR + 0.5)
   assert.deepEqual(s.bells, [0, 1])
   await act(s, { op: 'claim', id: 'bridge-bell' })
-  await watch(s)
+  await pass(s, HOUR)
   assert.deepEqual(s.bells, [1, 1])
 })
 test('a bearer can petition by letter and receive the leaf through an ordinary transfer', async () => {
   const s = yard(),
-    a = named(s, 'nell')
+    a = named(s, 'nell'),
+    elf = s.locals.serein,
+    m = mind()
   a.place = { ...s.player.place }
   await act(s, { op: 'write', text: 'I pledge free passage to both banks.' })
   await act(s, { op: 'hand', id: a.id, item: 'latest', delivery: { reader: 'Serein', site: 'west' } })
-  await tick(s)
-  const first = a.events.find((e) => e.pending).pending
-  await tick(s, new Map([[first.key, 'carry']]))
-  const elf = s.locals.serein
-  for (let i = 0; i < 20 && !elf.events.some((e) => e.pending); i++) await tick(s)
-  const petition = elf.events.find((e) => e.pending)?.pending
-  assert.equal(petition?.input.key, 'entrust')
-  await tick(s, new Map([[petition.key, 'lend']]))
+  live(s, m.think)
+  await pass(s, 1)
+  await answer(s, m.of(a), 'carry')
+  await until(s, () => m.of(elf), 200)
+  assert.equal(m.of(elf).input.key, 'entrust')
+  await answer(s, m.of(elf), 'lend')
+  await pass(s, 1)
   assert(a.pack.some((o) => o.presence))
   assert(!s.player.pack.some((o) => o.presence))
   assert(!elf.pack.some((o) => o.presence))
-  await tick(s)
-  const witness = a.events.find((e) => e.pending?.input.key === 'witness').pending
-  await tick(s, new Map([[witness.key, 'pledge']]))
-  for (let i = 0; i < 24 && !s.bells[0]; i++) await tick(s)
+  await until(s, () => m.of(a))
+  assert.equal(m.of(a).input.key, 'witness')
+  await answer(s, m.of(a), 'pledge')
+  await until(s, () => s.bells[0] >= 1, 300)
   assert.equal(a.at, 'bridge')
-  assert.equal(s.bells[0], 1)
 })
 test('yard, spoken orders and training use the same body in the valley', async () => {
   const s = yard()
@@ -1136,14 +1240,16 @@ test('yard, spoken orders and training use the same body in the valley', async (
 })
 test('a witness judgement from a written account revises a private belief after the model returns', async () => {
   const s = yard(),
-    a = named(s, 'nell')
+    a = named(s, 'nell'),
+    m = mind()
   a.place = { ...s.player.place }
   await act(s, { op: 'write', id: a.id, text: 'The granary was full at dawn.', site: 'keep' })
-  await tick(s)
-  const task = a.events.find((e) => e.pending?.input.key === 'bearer/weigh')
-  assert(task)
+  live(s, m.think)
+  await pass(s, 1)
+  const q = m.of(a)
+  assert.equal(q.input.key, 'bearer/weigh')
   assert.equal(a.beliefs, undefined)
-  await tick(s, new Map([[task.pending.key, 'doubtful']]))
+  await answer(s, q, 'doubtful')
   assert.equal(a.beliefs[0].confidence, 'doubtful')
   assert.equal(readerFor(s, a)({ source: 'belief' }).length, 1)
 })
@@ -1165,7 +1271,7 @@ test('a learned verse is an argument of one shared judgment page and the knowled
       lessons: [],
       order: 'private order',
       here: 'Elms',
-      watch: 2,
+      hour: 2,
       beliefs: [],
     },
   }
@@ -1563,28 +1669,31 @@ test('a loan needs consent, changes custody, lapses and returns late', async () 
   assert.ok(s.player.pack.includes(book))
 })
 test('a villager stands at the bell for the household whose bread they remember, and only then', async () => {
-  const s = yard()
-  const v = s.locals.ashby
+  const s = yard(),
+    v = s.locals.ashby,
+    m = mind()
   v.routine = villager
   stand(v, 'keep')
   v.home = 'keep'
-  await tick(s)
-  assert(!v.pending, 'nothing witnessed, nothing to weigh')
+  live(s, m.think)
+  await pass(s, 2)
+  assert(!m.of(v), 'nothing witnessed, nothing to weigh')
   stand(s.player, 'keep', point(v))
   s.player.place = { ...v.place }
   await act(s, { op: 'give', id: v.id, amount: 2 })
   const seen = regard(s, v)
   assert.equal(seen.Greykeep.bread, 2)
   assert.equal(seen.Redhaven.bread, 0)
-  for (let i = 0; i < 4 && !v.pending; i++) await tick(s)
-  assert.equal(v.pending.input.key, 'allegiance')
-  assert.deepEqual(v.pending.input.options, ['Greykeep', 'Redhaven', 'nobody'])
-  assert.equal(v.pending.input.evidence.Greykeep.bread, 2)
-  await tick(s, new Map([[v.pending.key, 'Greykeep']]))
-  for (let i = 0; i < 40 && !v.claim; i++) await tick(s)
+  await pass(s, 4)
+  const q = m.of(v)
+  assert.equal(q.input.key, 'allegiance')
+  assert.deepEqual(q.input.options, ['Greykeep', 'Redhaven', 'nobody'])
+  assert.equal(q.input.evidence.Greykeep.bread, 2)
+  await answer(s, q, 'Greykeep')
+  await until(s, () => v.doing?.kind === 'claim', 200)
   assert.equal(v.at, 'bridge')
-  assert.equal(v.claimFor, 'blue')
-  assert(!v.pending, 'the decision is not asked again until something new is witnessed')
+  assert.equal(v.doing.for, 'blue')
+  assert(!m.of(v), 'the decision is not asked again until something new is witnessed')
 })
 test('school lessons need local consent and the very same edition', async () => {
   const { s, person, offer, book } = meetingAt('keep')
@@ -1687,7 +1796,7 @@ test('pack renders a safe revision and sends the selected physical edition', asy
       reader: '<reader>',
       scene: '<i>',
       title: 'Ash',
-      watch: 1,
+      hour: 1,
       practice: 'stay',
       before: 'go',
       revision: '<new>',

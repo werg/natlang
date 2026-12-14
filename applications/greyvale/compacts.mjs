@@ -26,7 +26,7 @@ export function localStanding(s, a) {
   const rows = readerFor(
     s,
     a,
-  )({ source: 'compact' }).map((row) => ({ observed: row.watch, data: JSON.parse(row.text) }))
+  )({ source: 'compact' }).map((row) => ({ observed: row.hour, data: JSON.parse(row.text) }))
   return [
     ...evidenceAt(rows, s.t, (row) => ({ key: row.data.id, observed: row.observed })).latest.values(),
   ].map((row) => row.data)
@@ -97,7 +97,7 @@ export function terms(s, target, p, { yard }) {
   const held = target.pack.find((x) => x.id === compact?.item && x.loan?.owner === a.id)
   const common = {
     act: p.op,
-    watch: s.t,
+    hour: s.t,
     person: target.id,
     version: target.version,
     room: a.inside ?? null,

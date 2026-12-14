@@ -128,7 +128,7 @@ function shelf() {
           '</p>' +
           (b.report
             ? story({
-                who: b.report.witness + ' · watch ' + b.report.t,
+                who: b.report.witness + ' · hour ' + b.report.t,
                 text:
                   b.report.units.map((u) => u.name).join(', ') + ' · ' + (b.report.stock ?? 0) + ' rations',
               })
@@ -138,8 +138,8 @@ function shelf() {
               esc(b.loan.lender) +
               ' to ' +
               esc(b.loan.borrower) +
-              ' · watch ' +
-              b.loan.watch +
+              ' · hour ' +
+              b.loan.hour +
               '</p>'
             : '') +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
@@ -183,7 +183,7 @@ function journal() {
       ' / 10 wetness · ' +
       s.player.food +
       ' rations</p>' +
-      '<h3>The river compact</h3><p>Six bells win the crossing. Otherwise lead after sixteen watches. Pledge at the bell and stay until the watch closes. A stronger, rested household carries more weight. A bearer of the Silver Leaf adds twelve. Ask Serein of the Elms what she wants in return.</p>' +
+      '<h3>The river compact</h3><p>Six bells win the crossing. Otherwise lead after sixteen hours. Pledge at the bell and stay until the hour’s bell. A stronger, rested household carries more weight. A bearer of the Silver Leaf adds twelve. Ask Serein of the Elms what she wants in return.</p>' +
       (s.council ? btn('petition', 'Ask Mira for a charter') : '') +
       (s.yard ? btn('roll', 'Read muster roll') : '') +
       '<h3>Within sight</h3><div class="roster">' +
@@ -211,14 +211,14 @@ function journal() {
       '</div>' +
       (s.loans?.length
         ? '<h3>Borrowed and returned</h3>' +
-          s.loans.map((l) => story({ who: 'Watch ' + l.watch, text: l.text })).join('')
+          s.loans.map((l) => story({ who: 'Hour ' + l.hour, text: l.text })).join('')
         : '') +
       (s.promises?.length
         ? '<h3>Words given</h3>' +
           s.promises
             .map((p) =>
               story({
-                who: p.person + ' · ' + (centers[p.at]?.name ?? p.at) + ' · watch ' + p.watch,
+                who: p.person + ' · ' + (centers[p.at]?.name ?? p.at) + ' · hour ' + p.hour,
                 text: p.text,
               }),
             )
@@ -248,7 +248,7 @@ function journal() {
 $('#book').onclick = journal
 $('#help').onclick = () =>
   show(`<h2>The river compact</h2>
-<p>Four days. Two hungry banks. Whoever keeps Crown Bridge sets the toll. Ring six bells for Greykeep or lead after sixteen watches. A tie leaves the river under truce.</p>
+<p>Four days. Two hungry banks. Whoever keeps Crown Bridge sets the toll. Ring six bells for Greykeep or lead after sixteen hours. A tie leaves the river under truce.</p>
 <p>Open your journal to order Captain Alden to the bell. Ask Mira to train a recruit and meet her outside the parade yard to seal the charter. Read the roll there. Carry bread yourself or send it with a friend. Press M to send for a witness. Run the clock to let others act.</p>
 <p>Tap open ground to walk there, or move with WASD or the arrow keys. Mark a place on the field map and ask your Animus to return to it later. Anyone who comes close can take a book you leave outdoors. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass follows your trail, then points to Crown Bridge. A direction or Escape takes control back from the Animus.</p>
 <p><strong>Animus</strong> is a private conversation. Try “Walk to the first light, kindle it, then whisper to Mira.”</p>
@@ -491,11 +491,10 @@ function render() {
   $('#watch').innerHTML = s.end
     ? ''
     : '<span class="beats">' +
-      '●'.repeat(s.beat + 1) +
-      '○'.repeat(3 - s.beat) +
+      '●'.repeat(Math.min(4, 1 + Math.floor(((s.hourLength - s.untilBell) / s.hourLength) * 4))) +
+      '○'.repeat(Math.max(0, 3 - Math.floor(((s.hourLength - s.untilBell) / s.hourLength) * 4))) +
       '</span>　' +
-      (running ? 'Watch ' + s.t : 'Time paused') +
-      (s.held && running ? '<span class="held"> · someone is thinking…</span>' : '')
+      (running ? 'Hour ' + s.t + ' · bell in ' + Math.max(0, Math.ceil(s.untilBell)) + ' s' : 'Time paused')
   const guide = s.guide?.text
     ? '<small>First steps' +
       (s.guide.total ? ' · ' + s.guide.step + ' / ' + s.guide.total : '') +
@@ -628,8 +627,8 @@ input.oninput = () => {
   }
 }
 const thought = (h) =>
-  '<article><small>Watch ' +
-  esc(h.watch) +
+  '<article><small>Hour ' +
+  esc(h.hour) +
   '</small><p>' +
   esc(h.question) +
   '</p><ul>' +
@@ -669,7 +668,7 @@ async function why(id) {
           : 'Their thoughts are closed to you.',
       )
     const w = await r.json()
-    const list = (w.thoughts ?? []).slice().sort((x, y) => (y.watch ?? 0) - (x.watch ?? 0))
+    const list = (w.thoughts ?? []).slice().sort((x, y) => (y.hour ?? 0) - (x.hour ?? 0))
     show(
       '<section class="why"><small>What they weighed</small><h2>' +
         esc(w.name ?? name) +
@@ -698,7 +697,7 @@ function speakers(now) {
   for (const p of s.people) {
     const w = p.said
     if (!w?.text) continue
-    const key = w.beat + '|' + w.text
+    const key = w.clock + '|' + w.text
     if (spoken.get(p.id)?.key !== key)
       spoken.set(p.id, {
         key,
@@ -860,7 +859,7 @@ async function sync(now) {
     Number(keys.has('KeyS') || keys.has('ArrowDown')) -
     Number(keys.has('KeyW') || keys.has('ArrowUp')) +
     joy[1]
-  const tick = running && !s.end && now - lastTick >= 5500
+  const tick = running && !s.end && now - lastTick >= 1000
   const follow = running ? s.moving : s.companionMoving
   const pending = s.thinking || s.asking?.length || s.suggesting
   const walking = s.route.length && (s.route[0].op !== 'wait' || tick)
@@ -940,7 +939,7 @@ setMode('animus')
 render()
 if (!localStorage.getItem('greyvale.welcomed')) {
   show(`<section class="welcome"><small>Greyvale · 1372</small><h2>Welcome, Commander</h2>
-<p>Crown Bridge decides who can afford bread. Ring its bell six times for Greykeep, or lead when sixteen watches have passed.</p>
+<p>Crown Bridge decides who can afford bread. Ring its bell six times for Greykeep, or lead when sixteen hours have passed.</p>
 <dl>
 <dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>Walk or tap the ground. Drag to look around, scroll to zoom.</dd>
 <dt><kbd>E</kbd></dt><dd>Do the first thing offered above your words.</dd>

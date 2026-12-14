@@ -52,7 +52,7 @@ export function receive(s, a, item, from, delivery) {
           ...r.units.map((b) => b.name),
           ...r.news,
         ].join(' · '),
-        { person: r.witness, watch: r.t, at: r.at },
+        { person: r.witness, hour: r.t, at: r.at },
       )
     }
     queue(s, a, 'onLetter', { from, text: item.text })
@@ -61,7 +61,7 @@ export function receive(s, a, item, from, delivery) {
 export function reports(a) {
   const known = { ...a.papers }
   for (const { report: r } of a.pack) {
-    if (r && (!known[r.at] || known[r.at].t * 4 + known[r.at].beat < r.t * 4 + r.beat)) known[r.at] = r
+    if (r && (!known[r.at] || (known[r.at].clock ?? 0) < (r.clock ?? 0))) known[r.at] = r
   }
   return known
 }
@@ -79,7 +79,7 @@ export function write(s, a, b, text, site, request) {
     kind: 'letter',
     title: request ? 'Commission for ' + centers[request].name : 'Letter from ' + a.name,
     from: a.name,
-    watch: s.t,
+    hour: s.t,
     text,
     report: structuredClone(report),
     request: request ? { site: request, returnTo: a.at, author: a.id } : undefined,

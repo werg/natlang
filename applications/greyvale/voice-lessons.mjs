@@ -171,7 +171,7 @@ const stranger = {
           lender: 'Nell',
           borrower: 'Hugh',
           settled: false,
-          watch: 1,
+          hour: 1,
           text: 'Nell lent a cart to Hugh.',
         },
       ],

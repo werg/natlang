@@ -91,7 +91,7 @@ export function chart(s, id, esc, btn) {
  <small>WATCH ${Math.min(16, s.t)} OF 16　 ·　 ${esc(s.weather)}</small>
  <h2>The river compact</h2>
  <div class="tally"><span>Greykeep　${s.bells[0]}</span><span>${s.bells[1]}　Redhaven</span></div>
- <p>Win six bells or lead at the end of watch 16. Stand by the Crown bell and pledge your presence before the watch ends.</p>
+ <p>Win six bells or lead at the end of hour 16. Stand by the Crown bell and pledge your presence before the hour ends.</p>
  <div class="leaves"><div>${map(s, id, esc, path)}
  <small>▲ You　 ● Report on file　 ⚑ Waymark　 ◇ Shrine</small>
  <p>Choose a seal for news or tap open country to plot a walk.</p>
@@ -105,7 +105,7 @@ export function chart(s, id, esc, btn) {
  <p>${s.council ? btn('petition', 'Speak with Mira') : 'Meet Mira at Greykeep to commission a charter.'}</p>
  </div><div class="dispatch">
  <h3>${spot.name}</h3>
- ${r ? `<small>${esc(r.witness)} · Watch ${r.t}, beat ${r.beat + 1}</small><p>${units || 'No one recorded'}${r.stock !== undefined ? ' · ' + r.stock + ' rations' : ''}</p><p>${esc(r.news.at(-1) ?? '')}</p>` : '<p>No eyewitness account yet.</p>'}
+ ${r ? `<small>${esc(r.witness)} · Hour ${r.t}</small><p>${units || 'No one recorded'}${r.stock !== undefined ? ' · ' + r.stock + ' rations' : ''}</p><p>${esc(r.news.at(-1) ?? '')}</p>` : '<p>No eyewitness account yet.</p>'}
  ${s.player.inside ? 'Step outside to walk.' : btn('way:' + id, 'Walk there · ' + Math.ceil(distanceAlong(s.player, path)) + ' m')}
  <div id="plotted" aria-live="polite"></div>
  <h4>Send a letter</h4>

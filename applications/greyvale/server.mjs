@@ -7,8 +7,9 @@ import { initialize } from './life.mjs'
 import { createServer } from 'node:http'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join, extname } from 'node:path'
-import { embody, fresh, view, chat, tick, seal, rehearse } from './world.mjs'
-import { createMinds, frontierTier, localTier, attend, thinkingInSight, PLAYER, SUGGEST } from './minds.mjs'
+import { embody, fresh, view, chat, seal, rehearse } from './world.mjs'
+import { createLife } from './living.mjs'
+import { createMinds, frontierTier, localTier, attend, priorityOf, PLAYER, SUGGEST } from './minds.mjs'
 import { residents } from './actors.mjs'
 import { sight } from './public/valley.mjs'
 
@@ -32,9 +33,37 @@ const thoughts = new Map()
 let lastWalk = 0,
   busy = false,
   suggesting = null
-function saveState(next, bump = true) {
-  next.rev = state.rev + Number(bump)
-  state = memories.publish(next, (snapshot) => {
+// Everyone in the valley lives in one live state: their programs run while the clock runs.
+const live = (s) =>
+  createLife(s, {
+    think: (o, input) =>
+      minds.run('judgment', input, { tier: o.frontier ? 'frontier' : 'local', priority: priorityOf(s, o), owner: o.id }),
+    log: console.error,
+  })
+let life = live(state)
+// The clock runs while a page that wants it running has been heard from recently.
+const clock = { running: false, seen: 0, last: performance.now(), stepping: false }
+const ticking = setInterval(async () => {
+  const now = performance.now(),
+    seconds = Math.min(0.5, (now - clock.last) / 1000)
+  clock.last = now
+  if (clock.stopped || clock.stepping || state.end || !clock.running || now - clock.seen > 8000) return
+  clock.stepping = true
+  try {
+    await life.advance(seconds)
+    attend(state, minds)
+    suggest()
+  } catch (error) {
+    console.error('Greyvale · clock · ' + error.message)
+  } finally {
+    clock.stepping = false
+  }
+}, 100)
+const saving = setInterval(() => saveState(), 5000)
+function saveState() {
+  life.save()
+  state.rev = (state.rev ?? 0) + 1
+  memories.publish(state, (snapshot) => {
     writeFileSync(file + '.tmp', JSON.stringify(snapshot), { mode: 0o600 })
     renameSync(file + '.tmp', file)
   })
@@ -114,11 +143,10 @@ function outside() {
     const line = a && p.heard.filter((v) => v.speaker === a.name && v.understood).at(-1)
     return {
       ...b,
-      thinking: !!(a?.pending || a?.events?.some((t) => t.pending) || thoughts.has(b.id)),
-      said: line
-        ? { text: line.text, tone: line.tone ?? 'plain', beat: line.watch * 4 + (line.beat ?? 0) }
-        : null,
-      claiming: a?.claim ? a.claimFor : null,
+      thinking: !!(a?.thinking || thoughts.has(b.id)),
+      doing: a?.doing?.kind ?? null,
+      said: line ? { text: line.text, tone: line.tone ?? 'plain', clock: line.clock ?? 0 } : null,
+      claiming: a?.doing?.kind === 'claim' ? a.doing.for : null,
     }
   })
   const own = [...thoughts].find(([, t]) => !t.job)
@@ -128,7 +156,6 @@ function outside() {
     thinking: own?.[1].label,
     asking: [...thoughts].filter(([, t]) => t.job).map(([who]) => who),
     suggesting: !!suggesting,
-    held: !!s.journey.held,
     suggestions:
       s.journey.suggestedFor === sceneKey(s)
         ? (s.journey.suggestions ?? []).filter((c) =>
@@ -156,7 +183,7 @@ function guide(s) {
         'Ask your Animus to fetch a book at the Listening Arch.',
       ],
       [() => j.lights.length, 'Find a lantern stone and kindle it.'],
-      [() => s.t > 2 || s.player.claim, 'At the bridge, claim the bell before the watch ends.'],
+      [() => s.t > 2 || s.player.claim, 'At the bridge, claim the bell before the hour ends.'],
     ]
   const step = steps.findIndex(([done]) => !done())
   if (step < 0) return null
@@ -178,10 +205,11 @@ function askAnimus(next, words, phase) {
   )
 }
 async function journey(input, words) {
-  // A quiet poll collects suggestions without advancing a paused world or rewriting the save.
+  clock.running = !!input.running && !state.end
+  clock.seen = performance.now()
+  // A quiet poll collects the scene without acting.
   if (
     input.poll &&
-    !input.tick &&
     !input.dx &&
     !input.dz &&
     !input.cancel &&
@@ -193,7 +221,7 @@ async function journey(input, words) {
     ![...thoughts.values()].some((t) => 'answer' in t || t.error)
   )
     return outside()
-  const next = memories.attach(structuredClone(state)),
+  const next = state,
     j = next.journey
   const replies = absorb(next, thoughts)
   if (input.petition) {
@@ -242,19 +270,6 @@ async function journey(input, words) {
       )
     }
   }
-  // The beat waits up to two more beats for someone in sight who is still thinking.
-  if (input.tick && !next.end) {
-    if (thinkingInSight(minds) && (j.held ?? 0) < 2) j.held = (j.held ?? 0) + 1
-    else {
-      j.held = 0
-      const answers = new Map(
-        [...minds.take()].filter(([, o]) => 'answer' in o).map(([k, o]) => [k, o.answer]),
-      )
-      await tick(next, answers, Math.max(0, 5.5 - (j.walked ?? 0)))
-      j.walked = 0
-    }
-  }
-  saveState(next)
   replies.published()
   attend(state, minds)
   suggest()
@@ -314,37 +329,36 @@ const server = createServer(async (req, res) => {
     for await (const part of req) raw += part
     const { rev, action, message, setting } = JSON.parse(raw)
     if (action === 'journey') {
-      if (busy || rev !== state.rev) return send({ error: 'Refresh the scene.', world: outside() }, 409)
+      if (busy) return send({ error: 'Refresh the scene.', world: outside() }, 409)
       busy = locked = true
       return send(await journey(setting ?? {}, message))
     }
     authorize(state, action)
-    if (busy || rev !== state.rev)
-      return send({ error: 'Look again. The watch has changed.', world: outside() }, 409)
+    if (busy) return send({ error: 'Look again in a moment.', world: outside() }, 409)
     if (action === 'rehearse') {
       const [id, scenario] = setting.split(':')
       return send(await rehearse(state, id, scenario))
     }
     if (thoughts.has('mira') && action !== 'new') throw Error('Let the ink dry first.')
     busy = locked = true
-    let next = memories.attach(structuredClone(state))
     switch (action) {
       case 'seal':
-        seal(next)
+        seal(state)
         break
       case 'discard':
-        next.draft = null
+        state.draft = null
         break
       case 'new':
-        next = fresh()
+        await life.close()
+        state = memories.attach(fresh())
+        life = live(state)
         suggesting = null
         thoughts.clear()
-        minds.clear()
         break
       default:
         throw Error('Unknown action')
     }
-    saveState(next)
+    saveState()
     attend(state, minds)
     send(outside())
   } catch (e) {
@@ -367,11 +381,18 @@ let stopping
 async function stop() {
   if (stopping) return
   stopping = true
+  clock.stopped = true
+  clearInterval(ticking)
+  clearInterval(saving)
   server.close()
-  minds.clear()
+  // Let a clock step under way finish before anything it uses is closed.
+  for (let n = 0; clock.stepping && n < 100; n++) await new Promise((resolve) => setTimeout(resolve, 20))
+  saveState()
+  await life.close()
   closeSpeech()
   closeKnowledge()
   await minds.close()
   memories.close()
+  process.exit(0)
 }
 for (const event of ['SIGINT', 'SIGTERM']) process.once(event, stop)

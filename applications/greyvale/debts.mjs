@@ -14,7 +14,7 @@ function witness(s, actor, other, item, settled, text) {
 }
 export function accounts(read, asOf = Number.MAX_SAFE_INTEGER) {
   const rows = read({ source: 'loan' }).map((row) => ({ ...row, ...JSON.parse(row.text) }))
-  return [...evidenceAt(rows, asOf, (row) => ({ key: row.id, observed: row.watch })).latest.values()]
+  return [...evidenceAt(rows, asOf, (row) => ({ key: row.id, observed: row.hour })).latest.values()]
 }
 export function recover(s, actor, item) {
   witness(s, actor, null, item, true, 'I recovered ' + item.title + '. The debt is paid.')
@@ -23,7 +23,7 @@ export function recover(s, actor, item) {
 export function handover(s, from, to, item, lend = false) {
   const settled = item.loan?.owner === to.id
   if (!settled && (!lend || item.loan)) return
-  if (!settled) item.loan = { owner: from.id, lender: from.name, borrower: to.name, watch: s.t }
+  if (!settled) item.loan = { owner: from.id, lender: from.name, borrower: to.name, hour: s.t }
   const text = settled
     ? from.name + ' returned ' + item.title + ' to ' + to.name + '. The debt is paid.'
     : from.name + ' lent ' + item.title + ' to ' + to.name + '.'

@@ -190,47 +190,24 @@ export function createMinds({ tiers, slots = { local: 3, frontier: 3 }, log = co
   }
   let serial = 0
   return {
-    // Ask once per key; a later request for the same key only raises its priority.
-    request(key, kind, input, { tier = 'local', priority = STORY, since = 0 } = {}) {
-      const job = jobs.get(key)
-      if (job) {
-        if (job.state === 'queued') job.priority = Math.min(job.priority, priority)
-      } else jobs.set(key, { key, kind, input, tier, priority, since, state: 'queued' })
-      pump()
-    },
-    // A request someone awaits directly: the player's own conversations.
-    run(kind, input, { tier = 'frontier', priority = PLAYER } = {}) {
+    // A request someone awaits: a person's judgment, a conversation, the commander's own counsel.
+    // `owner` names whose thought it is, so attention can re-rank it while it waits.
+    run(kind, input, { tier = 'frontier', priority = PLAYER, owner = null } = {}) {
       return new Promise((resolve, reject) => {
         const key = 'run-' + ++serial
         jobs.set(key, {
-          key, kind, input, tier, priority, since: -1, state: 'queued',
+          key, kind, input, tier, priority, owner, since: serial, state: 'queued',
           settle: (o) => (o.error ? reject(o.error) : resolve(o.answer)),
         })
         pump()
       })
     },
-    // Finished outcomes, removed from the scheduler.
-    take(filter = () => true) {
-      const out = new Map()
-      for (const [key, job] of jobs)
-        if (!job.settle && (job.state === 'done' || job.state === 'failed') && filter(key)) {
-          out.set(key, job.state === 'done' ? { answer: job.answer } : { error: job.error })
-          jobs.delete(key)
-        }
-      return out
+    /** Re-rank every queued thought that has an owner by `priority(owner)`. */
+    rank(priority) {
+      for (const job of jobs.values()) if (job.owner && job.state === 'queued') job.priority = priority(job.owner)
+      pump()
     },
-    state: (key) => jobs.get(key)?.state,
-    busy: (priority = NEAR) =>
-      [...jobs.values()].some(
-        (j) => !j.settle && j.priority <= priority && (j.state === 'queued' || j.state === 'running'),
-      ),
-    // Drop queued requests nobody waits for. A running request finishes and is dropped on take.
-    retain(keys) {
-      for (const [key, job] of jobs) if (!job.settle && !keys.has(key) && job.state === 'queued') jobs.delete(key)
-    },
-    clear() {
-      for (const [key, job] of jobs) if (!job.settle && job.state !== 'running') jobs.delete(key)
-    },
+    busy: (priority = NEAR) => [...jobs.values()].some((j) => j.priority <= priority && j.state !== 'done'),
     queued: () => [...jobs.values()].filter((j) => j.state === 'queued').length,
     async close() {
       for (const t of Object.values(resolved)) await (await t)?.close?.()
@@ -239,31 +216,15 @@ export function createMinds({ tiers, slots = { local: 3, frontier: 3 }, log = co
   }
 }
 
-// Every private judgment waiting in the valley: routines, event methods and workshops.
-export function inquiries(s) {
-  const buildings = (s.fixtures ?? []).filter((o) => o.events?.length)
-  return [...residents(s), ...buildings].flatMap((a) => [
-    ...(a.pending ? [{ owner: a, pending: a.pending }] : []),
-    ...(a.events ?? []).filter((t) => t.pending).map((t) => ({ owner: a, pending: t.pending })),
-  ])
-}
 // Attention sets priority, never whether someone lives. Those the commander can see or hear come
 // first, then the people the story follows; everyone else thinks only with a spare slot.
-export function attend(s, minds) {
-  const live = new Set()
-  if (s.end) return minds.retain(live)
+export function priorityOf(s, a) {
   const p = s.player
-  const story = new Set([...s.units, s.mira])
-  for (const { owner: a, pending } of inquiries(s)) {
-    live.add(pending.key)
-    const near = a.at === p.at && (!a.place || sight(p, a, s.t, s.weather) || a.inside === p.inside)
-    minds.request(pending.key, 'judgment', pending.input, {
-      tier: a.frontier ? 'frontier' : 'local',
-      priority: near ? NEAR : story.has(a) || a.building ? STORY : IDLE,
-      since: pending.since,
-    })
-  }
-  minds.retain(live)
+  if (!a || s.end) return IDLE
+  const near = a.at === p.at && (!a.place || sight(p, a, s.t, s.weather) || a.inside === p.inside)
+  return near ? NEAR : [...s.units, s.mira].includes(a) || a.building ? STORY : IDLE
 }
-// Whether someone the commander can see is still thinking: the beat may wait for them.
-export const thinkingInSight = (minds) => minds.busy(NEAR)
+export function attend(s, minds) {
+  const owners = new Map([...residents(s), ...(s.fixtures ?? [])].map((a) => [a.id, a]))
+  minds.rank((id) => priorityOf(s, owners.get(id)))
+}

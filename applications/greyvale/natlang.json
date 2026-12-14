@@ -10,7 +10,7 @@
     "council/*.ts",
     "animus/*.nl",
     "animus/*.ts",
-    "turn.d.ts",
+    "life.d.ts",
     "package.json",
     "README.md"
   ],

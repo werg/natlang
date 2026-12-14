@@ -53,14 +53,14 @@ export function papers(s, esc, btn) {
           : '') +
         '<h3>Ask for a charter</h3><textarea aria-label="Petition" id="petition" rows="3" placeholder="Recruit a bread carrier under Alden. Have her take flour to the bridge and bring back news."></textarea>' +
         btn('ask', 'Ask Mira') +
-        '<p>Ask for a recruit, a lesson, a copy of someone’s training or a workshop. Training takes a watch. You can give orders directly by selecting a person in your journal.</p>' +
+        '<p>Ask for a recruit, a lesson, a copy of someone’s training or a workshop. Training lasts until the hour ends. You can give orders directly by selecting a person in your journal.</p>' +
         (s.yard ? btn('roll', 'Read muster roll') : btn('way:keep-yard', 'Walk to the parade yard')) +
         '</section>'
       )
     },
     roll(r) {
       return (
-        '<section class="papers"><small>Parade yard　/　 Watch ' +
+        '<section class="papers"><small>Parade yard　/　 Hour ' +
         s.t +
         '</small><h2>Muster roll</h2>' +
         balance(r) +
@@ -81,7 +81,7 @@ export function papers(s, esc, btn) {
                   : a.thinking
                     ? 'weighing words'
                     : 'present'
-                : 'last here · watch ' + b.seen) +
+                : 'last here · hour ' + b.seen) +
               '</summary><p>' +
               esc(b.oath) +
               '</p><p>Answers to ' +
@@ -117,7 +117,7 @@ export function papers(s, esc, btn) {
               '</details>',
           )
           .join('') +
-        '<h3>Watch book</h3>' +
+        '<h3>Duty book</h3>' +
         r.chronicle.map((e) => '<p>' + e.t + ' · ' + esc(e.text) + '</p>').join('') +
         '</section>'
       )

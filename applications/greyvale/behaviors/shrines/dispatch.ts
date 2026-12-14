@@ -1,8 +1,8 @@
-export async function dispatch(this: Actor, ctx: Turn) {
-  const site = ctx.event.at
-  if (!site || site !== ctx.here || !ctx.inTown || ctx.inside) return ctx.wait()
+export async function dispatch(this: Me, event: EventData) {
+  const site = event.at
+  if (!site || site !== ctx.here || !ctx.inTown || ctx.inside) return
   ctx.state.lastArrival = site
-  if (!ctx.receipts.some((r) => (typeof r === 'object' && r && 'at' in r && r.at) === site)) return ctx.wait()
+  if (!ctx.receipts.some((r) => (typeof r === 'object' && r && 'at' in r && r.at) === site)) return
   const verdict = await this.decide(
     'verse',
     'Is there news enough to spend a sheet of vellum?',
@@ -14,7 +14,5 @@ export async function dispatch(this: Actor, ctx: Turn) {
       people: ctx.visible.map((p) => p.name),
     },
   )
-  if (verdict === 'write')
-    return ctx.play(await this.write('From ' + ctx.places[site] + ', under my own seal.', site))
-  return ctx.wait()
+  if (verdict === 'write') await this.write('From ' + ctx.places[site] + ', under my own seal.', site)
 }

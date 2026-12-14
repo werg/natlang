@@ -4,8 +4,8 @@ import { randomUUID } from 'node:crypto'
 export const recallService = Symbol('privateRecall')
 const stores = new WeakMap()
 let transient
-export function rememberFact(s, a, source, text, { at = a.at, person = null, watch = s.t } = {}) {
-  ;(s.newMemories ??= []).push({ actor: a.id, source, text, at, person, watch })
+export function rememberFact(s, a, source, text, { at = a.at, person = null, hour = s.t } = {}) {
+  ;(s.newMemories ??= []).push({ actor: a.id, source, text, at, person, hour })
 }
 export function readerFor(s, a) {
   const store = stores.get(s) ?? (transient ??= openMemory(':memory:'))
@@ -46,13 +46,14 @@ export function openMemory(file) {
     publish(state, persist) {
       const campaign = state.campaign ?? randomUUID(),
         base = state.memorySeq ?? 0
-      const rows = state.newMemories ?? []
+      state.newMemories ??= []
+      const rows = state.newMemories.slice()
       if (rows.length) {
         db.exec('BEGIN IMMEDIATE')
         try {
           trim.run(campaign, base)
-          rows.forEach(({ actor, source, text, at, person, watch }, i) =>
-            insert.run(campaign, base + i + 1, actor, source, watch, at, person, text),
+          rows.forEach(({ actor, source, text, at, person, hour }, i) =>
+            insert.run(campaign, base + i + 1, actor, source, hour, at, person, text),
           )
           db.exec('COMMIT')
         } catch (e) {
@@ -60,9 +61,10 @@ export function openMemory(file) {
           throw e
         }
       }
-      const snapshot = { ...state, campaign, memorySeq: base + rows.length, newMemories: [] }
-      persist(snapshot)
-      return api.attach(snapshot)
+      // The live state keeps going: the published rows leave it and the save records how many there are.
+      Object.assign(state, { campaign, memorySeq: base + rows.length, newMemories: state.newMemories.slice(rows.length) })
+      persist(state)
+      return api.attach(state)
     },
     search(campaign, seq, actor, pending, query = {}) {
       if (!query || typeof query !== 'object' || Array.isArray(query))
@@ -71,7 +73,7 @@ export function openMemory(file) {
         args = []
       for (const [key, value] of Object.entries(query)) {
         if (key === 'limit' && Number.isSafeInteger(value) && value > 0) continue
-        if (key === 'since' && Number.isSafeInteger(value)) where.push('watch>=?')
+        if (key === 'since' && Number.isSafeInteger(value)) where.push('hour>=?')
         else if (key === 'contains' && typeof value === 'string') where.push('instr(lower(text),lower(?))>0')
         else if (['source', 'at', 'person'].includes(key) && typeof value === 'string') where.push(key + '=?')
         else throw Error('Filter memories by source, at, person, contains, since or a positive limit.')
@@ -80,10 +82,10 @@ export function openMemory(file) {
       const filter = where.length ? 'WHERE ' + where.join(' AND ') : ''
       return db
         .prepare(
-          `SELECT source,watch,at,person,text FROM (
-       SELECT seq,source,watch,at,person,text FROM memories WHERE campaign=? AND actor=? AND seq<=?
+          `SELECT source,hour,at,person,text FROM (
+       SELECT seq,source,watch AS hour,at,person,text FROM memories WHERE campaign=? AND actor=? AND seq<=?
        UNION ALL
-       SELECT ?+key+1,value->>'source',value->>'watch',value->>'at',value->>'person',value->>'text'
+       SELECT ?+key+1,value->>'source',value->>'hour',value->>'at',value->>'person',value->>'text'
        FROM json_each(?)
      ) ${filter} ORDER BY seq DESC LIMIT ?`,
         )

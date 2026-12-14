@@ -63,7 +63,7 @@ const homes = [
     'Candlemaker',
     -4,
     -3,
-    'You count the watches in candle stubs. Dawn brings the markets. You trust Ada with your children.',
+    'You count the hours in candle stubs. Dawn brings the markets. You trust Ada with your children.',
   ],
   [
     'kitt',
@@ -144,7 +144,7 @@ const homes = [
     'Bell founder',
     0,
     2,
-    'You cast the bell. Six rings name the keeper. A sworn bearer who stays for the closing beat can speak for the Elms with the silver leaf.',
+    'You cast the bell. Six rings name the keeper. A sworn bearer who stands at the bell when the hour ends can speak for the Elms with the silver leaf.',
   ],
 ].map(([id, name, at, rank, dx, dz, oath], index) => ({
   id,
@@ -156,7 +156,7 @@ const homes = [
   appearance: { cloak: [0x306653, 0x8e5934, 0x765276, 0x467785, 0x966933][index % 5], elf: id === 'serein' },
 }))
 
-// Every household lives from the first beat and runs its own routine. Attention only decides
+// Every household lives from the start and runs its own routine. Attention only decides
 // how soon their judgments reach a model (minds.mjs), never whether they live.
 export function neighbours(unit, routine) {
   return Object.fromEntries(
@@ -184,7 +184,7 @@ export function neighbours(unit, routine) {
             claim: 'A western oath lasts until the next hard winter.',
             confidence: 'likely',
             reason: 'Linn died at the ford.',
-            watch: 1,
+            hour: 1,
           },
         ]
       }

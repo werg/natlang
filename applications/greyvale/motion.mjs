@@ -57,6 +57,7 @@ export function travel(s, a, goal, budget, buildings) {
 }
 export function start(a, m = null) {
   delete a.walk
+  delete a.ended
   a.motion = m?.fixture
     ? { fixture: m.fixture }
     : m?.person
@@ -90,6 +91,7 @@ function stride(s, seconds, people, buildings, companionsOnly) {
         : anchor(a, m.sites[m.index], buildings)
     function end(name) {
       start(a)
+      a.ended = { name }
       queue(s, a, name, { person: m.person, at: a.at })
     }
     if (!goal || (m.person && !seen && m.lost === 'stop')) {

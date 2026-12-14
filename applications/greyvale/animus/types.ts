@@ -32,7 +32,7 @@ export type Item = { id: string; version: number; kind: string; title: string }
 export type Outlook = {
   player: Place & { at: string; inside?: string | null; food: number; fatigue: number; pack: Item[] }
   sites: Place[]
-  waymarks: (Place & { watch: number })[]
+  waymarks: (Place & { hour: number })[]
   people: (Place & { rank: string; side: string; superior?: string | null })[]
   objects: (Place & { verbs: string[]; kind: string })[]
   nearbyItems: Item[]

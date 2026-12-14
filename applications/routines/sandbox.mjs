@@ -2,7 +2,10 @@
 // QuickJS context with no access to the host. The body returns plain data; the host validates it and
 // commits. A named question (ctx.decide) suspends the run; the host answers it and replays the body
 // on the same observation with the answer.
-import { getQuickJS } from 'quickjs-emscripten'
+import { getQuickJS, newQuickJSWASMModule, DEBUG_SYNC } from 'quickjs-emscripten'
+// QUICKJS_DEBUG=1 uses the debug build, which names leaked objects when a runtime is freed.
+let debugModule
+const quickjs = () => (process.env.QUICKJS_DEBUG ? (debugModule ??= newQuickJSWASMModule(DEBUG_SYNC)) : getQuickJS())
 import ts from 'typescript'
 
 const transpiled = new Map()
@@ -55,7 +58,7 @@ function guestPrelude(observation, replies, seed) {
  */
 export async function run(body, observation, { install, replies = [], seed = 0, name = 'routine', prefix = '', steps = 400, memoryMB = 12 } = {}) {
   const js = compile(body, { name, prefix })
-  const vm = await getQuickJS()
+  const vm = await quickjs()
   const rt = vm.newRuntime()
   rt.setMemoryLimit(memoryMB * 1024 * 1024)
   let ticks = 0
@@ -89,8 +92,12 @@ export async function run(body, observation, { install, replies = [], seed = 0, 
     for (let n = 0; rt.hasPendingJob(); n++) {
       if (n >= 256) throw Error('The routine awaited too many times. Return one job per call.')
       const r = rt.executePendingJobs(1)
-      if (r.error) unwrap(r)
-      else r.value?.dispose?.()
+      try {
+        if (r.error) unwrap(r)
+        else r.value?.dispose?.()
+      } finally {
+        strays(rt, sandbox)
+      }
     }
     const raw = unwrap(sandbox.evalCode('globalThis.output'))
     if (typeof raw !== 'string') throw Error('The routine never finished. Return a job from every path.')
@@ -142,17 +149,27 @@ export async function rehearse(body, scenes, { install, accept, prefix } = {}) {
 const RUNAWAY = 'The program ran too long without waiting for anything. Await an action or an event instead of looping.'
 
 /**
+ * When the WebAssembly memory grows during a job, quickjs-emscripten's executePendingJobs reads the job's context
+ * through a detached view, gets undefined and silently creates a new context in the runtime. Nothing frees it, and
+ * freeing the runtime later aborts the whole module ("list_empty(&rt->gc_obj_list)"). Call this after the job
+ * result's handles are disposed.
+ */
+function strays(rt, cx) {
+  for (const c of [...rt.contextMap.values()]) if (c !== cx && c.alive) c.dispose()
+}
+
+/**
  * A long-lived actor: an agent-written TypeScript body run once in its own QuickJS context, where it registers
  * listeners with `me.on(event, handler)` and acts through `me`. It stays alive between events. Values cross the
  * boundary as JSON. `methods` names the host methods of `me`: 'sync' ones return a value at once; 'async' ones
  * return a promise the host settles later with `actor.settle(id, value)`. `call(method, args)` runs on the host:
  * for a sync method it returns the value, for an async one it returns an id. `onError(message, event)` hears an
  * error thrown by the body or a handler. Each drain of the job queue has a step budget, so a runaway loop is stopped
- * with an error that says so.
+ * with an error that says so. A `seed` makes Math.random repeatable.
  */
-export async function createActor(body, { methods, call, onError = () => {}, name = 'life', prefix = 'const me = ctx;', steps = 200000, memoryMB = 16 }) {
+export async function createActor(body, { methods, call, onError = () => {}, name = 'life', prefix = 'const me = ctx;', steps = 200000, memoryMB = 16, seed = null }) {
   const js = compile(body, { name, prefix })
-  const vm = await getQuickJS()
+  const vm = await quickjs()
   const rt = vm.newRuntime()
   rt.setMemoryLimit(memoryMB * 1024 * 1024)
   let ticks = 0
@@ -178,6 +195,7 @@ export async function createActor(body, { methods, call, onError = () => {}, nam
   cx.setProp(cx.global, '__host', host)
   host.dispose()
   const prelude = `"use strict";
+    ${seed === null ? '' : `{ let a = ${Number(seed) >>> 0}; Math.random = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }`}
     const __pending = new Map();
     const __handlers = {};
     const __fail = (e, event) => __host('__error', JSON.stringify({ message: e instanceof Error ? e.message : String(e), event }));
@@ -212,6 +230,7 @@ export async function createActor(body, { methods, call, onError = () => {}, nam
         onError(ticks > steps ? RUNAWAY : explain(e, false), null)
         if (ticks > steps) return
       } else if (r.value?.alive) r.value.dispose()
+      strays(rt, cx)
       if (n > 10000) return onError('The program kept itself busy without waiting for anything. Await an action or an event.', null)
     }
   }
@@ -252,6 +271,8 @@ export async function createActor(body, { methods, call, onError = () => {}, nam
     /** Settle a pending async method call. */
     settle: (id, value) => evaluate(`__settle(${JSON.stringify(id)}, ${JSON.stringify(JSON.stringify(value ?? null))})`),
     listening: () => evaluate('__listening()'),
+    /** Read a JSON value from inside the actor, e.g. its private state for a save. */
+    read: (expression) => evaluate(`JSON.parse(JSON.stringify(${expression}))`),
     dispose() {
       if (disposed || doomed) return
       doomed = true

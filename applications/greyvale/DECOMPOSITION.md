@@ -2,7 +2,7 @@
 
 Greyvale is a valley of people who each run their own program. Every decision that interprets
 words, weighs evidence or writes something is a typed Natlang function. Crisp code owns bodies,
-space, sound, possessions, stocks, memory storage, scheduling and the all-or-nothing commit of a beat.
+space, sound, possessions, stocks, memory storage, scheduling and the all-or-nothing commit of each action.
 
 See [exploration and arrival decisions](EXPLORATION_DECOMPOSITION.md) for private waymarks, outdoor custody, shrine books and the Animus.
 
@@ -22,45 +22,65 @@ See [exploration and arrival decisions](EXPLORATION_DECOMPOSITION.md) for privat
 Nothing else is social state. A court, a guild or a reputation score would be a second copy of
 what witnesses remember.
 
+## Time
+
+The valley runs continuously. There are no turns, no beats and no limit on how much a person does: things
+take the time they take. Speaking and handing something over are instant. Walking takes the distance.
+Resting, drilling, loading, recruiting, writing and binding each keep a person busy for a set number of
+seconds (`DURATION` in deeds.mjs). Nothing waits for a model: a person whose listener is thinking keeps
+walking and keeps their routine, and everyone else carries on.
+
+The day still has four hours (dawn, noon, dusk, night), 22 seconds each, and the campaign lasts sixteen of
+them. The hour is a calendar, not a turn. At the end of each hour the bell contest at the bridge is decided
+for whoever is claiming there, everyone on duty eats a ration, weather turns, promises fall due, and every
+fourth hour is market day. (crisp: these are the scenario's timed rules)
+
 ## People
 
-Everyone who acts is a person with the same parts: a recurring routine, named event methods,
-judgment pages, an oath, lessons, a pack and private memory. Residents, soldiers, Mira, Marshal
-Vey and the villagers differ only in their programs, their starting things and their model tier.
+Everyone who acts is a person with the same parts: a routine, named event methods, judgment pages, an
+oath, lessons, a pack and private memory. Residents, soldiers, Mira, Marshal Vey and the villagers differ
+only in their programs, their starting things and their model tier. Workshops are actors of the same kind
+with a smaller set of powers.
 
-1. **Routine and events** are TypeScript methods run in an isolated interpreter on a copy of the
-   person's own scene. They return one proposed action, wait, or ask a judgment. Each named await
-   replays on a fresh scene with its answer. Effects are data checked at commit. (crisp mechanism,
-   program text is data)
-2. **Judgments** are `.nl` pages with one signature: the person, the guiding rule, the question and
+| Part | Form | Why |
+| --- | --- | --- |
+| Actor | each person's program runs in its own long-lived sandbox (routines/sandbox.mjs `createActor`, the same mechanism as Tiny Machines) | one implementation of agent-written actors across the apps |
+| Program | the routine and the event methods, stored as method bodies; compiled into one program whose methods become listeners | Mira, books and the yard keep writing the same pieces |
+| Mailbox | events wait in the person's saved mailbox until their listener takes them: hear, addressed, gift, receive, arrival, timer, hour, weather and others | an event is never lost across a save |
+| Routine | runs whenever the person is free: no action under way and the routine not already running; after a run that did nothing it rests three seconds | replaces "called each beat until it acts" |
+| Who acts | every call is tagged with its caller, the routine or one listener; while a listener's action is under way the routine's bodily actions are refused with "I am busy", and a listener's action interrupts whatever is under way | a thought about an event outranks the daily round, and neither blocks the other |
+| Orders | a new order from one's superior (spoken or sealed) restarts the hearer's program: its unfinished awaits about the old plan never act | an order changes the plan, so no stale thought may act on it |
+| Actions | `await me.travelTo(...)`, `me.say(...)`, `bell.use()`, `book.lend(person)` and the rest change the world at once, checked against the current state, and resolve with `{ ok, reason }` when done | the world applies one action at a time, all or nothing per action |
+| Thinking | `await me.decide(key, question, options, evidence)` waits for the model while everyone else carries on; nothing re-runs | real awaits instead of replay |
+| Scene | `ctx` is a live view: every read sees the present (where I am, what I carry, who I can see) | no stale snapshot after an await |
+| Recovery | a failing listener is reported in the yard; a saved valley restarts each program with its private state and mailbox, and redelivers the events whose listeners had not finished | in-flight awaits are not saved; their events are; a replaced program (new code, a learned book, training) drops them and stops moving |
+
+1. **Judgments** are `.nl` pages with one signature: the person, the guiding rule, the question and
    the evidence, `returns: string` with `readout: decision`. The program names the options and the
    host calls `page.among(options)`, so the local model scores exactly those options. A book's verse
    is the rule for its own decisions. The probabilities are kept as the person's recent thoughts.
    (function)
-3. **Speech** in reply to a voice is the resident speech program (`behaviors/company/language`):
+2. **Speech** in reply to a voice is the resident speech program (`behaviors/company/language`):
    resolve a remembered object, speak, then read the words for any agreement. (function folder)
-4. **Tier** is scenario data. The local profile serves residents; the frontier model serves Mira,
+3. **Tier** is scenario data. The local profile serves residents; the frontier model serves Mira,
    Vey, Serein, the Animus and suggestions through the runtime's Codex CLI transport
    (`codexCliTransport`), one ephemeral read-only session per request.
 
-A routine replays from the top after an answer, so the condition that asks a question must hold
-again on the replay: key it on stable state (what was witnessed, the current order), not on the
-beat. The villager routine asks its allegiance question whenever its regard has changed.
+A new order interrupts what its hearer is doing, so their routine runs again with the order in hand.
+A sealed charter, a recruit or a learned routine starts after an hour of training in the yard.
 
 ## Attention and inference
 
-All people exist from the first beat and run their code every beat; nobody is frozen. One
-scheduler (minds.mjs) holds every model request with a priority:
+All people exist from the start and live all the time; nobody is frozen. One scheduler (minds.mjs)
+holds every model request with a priority, re-ranked as the commander moves:
 
 1. the player's own exchange (a reply, Mira, the Animus);
 2. people the player can see or hear;
 3. suggestions for the player;
-4. people elsewhere who are awake to the story (travelling, carrying something, due an event);
+4. people elsewhere who are awake to the story (soldiers, Mira, workshops);
 5. everyone else, admitted only when a tier has a free slot and nothing more urgent waits.
 
-A beat lasts five and a half seconds. While a person within sight of the player is still
-thinking, the beat may hold for up to two more beats so their answer lands in the moment it
-belongs to. Far-away thinking never holds the clock. Thinking is drawn above the person.
+Thinking is drawn above the person. The clock never waits for it.
 (crisp policy: it is a scheduling mechanism, not a decision about the story)
 
 ## The bell and allegiance
