@@ -875,12 +875,16 @@ export function paint(canvas, initial) {
       eye.y = Math.min(eye.y, center.y + radius * 2.7)
     }
     camera.lookAt(center)
+    // Thought clouds keep a readable size from afar; names rise above them smoothly.
     for (const m of actorMap.values()) {
-      const c = m.cloud
+      const c = m.cloud,
+        k = Math.max(1, camera.position.distanceTo(m.root.position) / 14)
+      m.rise = (m.rise ?? 0.3) + ((m.thinking ? 0.3 + 0.36 * k : 0.3) - (m.rise ?? 0.3)) * (1 - Math.exp(-dt * 8))
       c.g.visible = m.root.visible && m.thinking
       if (!c.g.visible) continue
       c.g.position.copy(m.root.position)
-      c.g.position.y += m.top + 0.25
+      c.g.position.y += m.top + 0.2 * k
+      c.g.scale.setScalar(k)
       c.g.quaternion.copy(camera.quaternion)
       c.pulse(t)
     }
@@ -901,10 +905,10 @@ export function paint(canvas, initial) {
       return view(spot.set(x, ground(x, z) + h, z))
     },
     // Screen position just above a rendered person's head, following their animated body.
-    over(id, rise = 0.3) {
+    over(id) {
       const m = actorMap.get(id)
       if (!m?.root.visible) return null
-      return view(spot.copy(m.root.position).setY(m.root.position.y + m.top + rise))
+      return view(spot.copy(m.root.position).setY(m.root.position.y + m.top + (m.rise ?? 0.3)))
     },
   }
 }

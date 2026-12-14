@@ -1046,3 +1046,41 @@ form:focus-within {
   border-color: #9cf4df88;
   box-shadow: 0 0 0 3px #9cf4df1c;
 }
+dialog h3 {
+  margin: 24px 0 8px;
+  color: var(--accent);
+}
+.roster > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 0;
+  border-bottom: 1px solid #e8c1791f;
+}
+.roster > div > span {
+  flex: 1;
+  min-width: 0;
+}
+.roster b {
+  display: block;
+  font-weight: normal;
+}
+.roster small {
+  color: #b9c6c0;
+  letter-spacing: 1px;
+}
+.roster button {
+  margin: 0;
+  padding: 5px 11px;
+  font-size: 13px;
+}
+.roster button[data-op^='why'] {
+  color: var(--teal);
+  border-style: dashed;
+}
+.pondering {
+  font-style: normal;
+  color: #ffd98a;
+  letter-spacing: 1px;
+  animation: breathe 1.4s ease-in-out infinite;
+}

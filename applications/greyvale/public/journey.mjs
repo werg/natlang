@@ -186,15 +186,29 @@ function journal() {
       '<h3>The river compact</h3><p>Six bells win the crossing. Otherwise lead after sixteen watches. Pledge at the bell and stay until the watch closes. A stronger, rested household carries more weight. A bearer of the Silver Leaf adds twelve. Ask Serein of the Elms what she wants in return.</p>' +
       (s.council ? btn('petition', 'Ask Mira for a charter') : '') +
       (s.yard ? btn('roll', 'Read muster roll') : '') +
-      '<h3>Within sight</h3>' +
+      '<h3>Within sight</h3><div class="roster">' +
       s.people
+        .slice()
+        .sort((x, y) => gap(s.player, x) - gap(s.player, y))
         .map(
           (p) =>
-            btn('talk:' + p.id, p.name + ' · ' + Math.ceil(gap(s.player, p)) + ' m') +
+            '<div><span><b>' +
+            esc(p.name) +
+            (p.thinking ? ' <i class="pondering" title="Thinking">•••</i>' : '') +
+            '</b><small>' +
+            esc(p.rank ?? '') +
+            ' · ' +
+            Math.ceil(gap(s.player, p)) +
+            ' m' +
+            (p.claiming ? ' · at the bell for ' + (p.claiming === 'red' ? 'Redhaven' : 'Greykeep') : '') +
+            '</small></span>' +
+            btn('talk:' + p.id, 'Speak') +
+            (p.superior === s.player.id ? btn('order:' + p.id, 'Order') : '') +
             btn('why:' + p.id, 'Why?') +
-            (p.superior === s.player.id ? btn('order:' + p.id, 'Order ' + p.name) : ''),
+            '</div>',
         )
         .join('') +
+      '</div>' +
       (s.loans?.length
         ? '<h3>Borrowed and returned</h3>' +
           s.loans.map((l) => story({ who: 'Watch ' + l.watch, text: l.text })).join('')
@@ -611,8 +625,7 @@ function speakers(now) {
   }
   return talking
 }
-const marks = new Map(),
-  lifts = new Map()
+const marks = new Map()
 function markers(talking, now) {
   const target = centers.bridge
   $('#arrow').style.transform =
@@ -633,12 +646,8 @@ function markers(talking, now) {
       speaking = person && talking.has(o.id)
     if (dist > (speaking ? 26 : o.kind === 'light' ? 40 : o.building ? 14 : 11)) continue
     let p
-    if (person) {
-      const want = o.thinking ? 0.6 : 0.3,
-        rise = (lifts.get(o.id) ?? want) + (want - (lifts.get(o.id) ?? want)) * 0.12
-      lifts.set(o.id, rise)
-      p = scene.over(o.id, rise)
-    } else p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
+    if (person) p = scene.over(o.id)
+    else p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
     if (!p || !p.show || p.x < 6 || p.x > 94 || p.y < 13 || p.y > 77) continue
     const words = speaking ? spoken.get(o.id) : null
     // A speech bubble may narrow or slide sideways (its tail still points at the speaker).
