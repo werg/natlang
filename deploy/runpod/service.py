@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from artifacts import client, stage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,9 +34,9 @@ def prepare():
             "--sglang-python", sys.executable, "--store-dir", local_store,
             "--hf-export-dir", str(Path(local_store) / "hf-export"),
             "--sglang-context", os.environ.get("NATLANG_CONTEXT", "8192"),
-            "--sglang-max-running", os.environ.get("NATLANG_MAX_RUNNING", "4"),
+            "--sglang-max-running", os.environ.get("NATLANG_MAX_RUNNING", "8"),
             "--sglang-kv-gb", os.environ.get("NATLANG_KV_GB", "2"),
-            "--sglang-adapter-slots", os.environ.get("NATLANG_ADAPTER_SLOTS", "0")]
+            "--sglang-adapter-slots", os.environ.get("NATLANG_ADAPTER_SLOTS", "4")]
 
 async def supervise(app):
     try:
@@ -52,7 +52,8 @@ async def supervise(app):
         print(f"native actor startup failed: {type(error).__name__}", flush=True)
 
 async def lifecycle(app):
-    app["http"] = ClientSession(timeout=ClientTimeout(total=None, connect=5), auto_decompress=False)
+    app["http"] = ClientSession(timeout=ClientTimeout(total=None, connect=5), auto_decompress=False,
+                                connector=TCPConnector(limit=int(os.environ.get("NATLANG_HTTP_CONCURRENCY", "128"))))
     app["child"] = None
     app["failed"] = False
     task = asyncio.create_task(supervise(app))
@@ -80,7 +81,7 @@ async def ping(request):
             info = await res.json()
             if res.status == 200 and info.get("native_state", {}).get("enabled"):
                 return web.Response(status=200, text="ready")
-    except (OSError, ValueError, asyncio.TimeoutError):
+    except (ClientError, OSError, ValueError, asyncio.TimeoutError):
         pass
     return web.Response(status=204)
 
@@ -99,6 +100,7 @@ async def proxy(request):
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() != "content-length"}
     # The native HTTP server expects a known Content-Length. Bound buffering at the gateway.
     body = await request.read() if request.can_read_body else None
+    response = None
     try:
         async with request.app["http"].request(request.method, UPSTREAM + request.raw_path,
                                                data=body, headers=headers, allow_redirects=False) as upstream:
@@ -109,7 +111,13 @@ async def proxy(request):
                 await response.write(chunk)
             await response.write_eof()
             return response
-    except (OSError, asyncio.TimeoutError):
+    except (ClientError, OSError, asyncio.TimeoutError):
+        if response is not None and response.prepared:
+            # Headers are already sent; signal a broken stream rather than emit
+            # a second status line or pretend the generation completed.
+            if request.transport is not None:
+                request.transport.close()
+            return response
         return web.json_response({"error": "native actor unavailable"}, status=503)
 
 def main():
