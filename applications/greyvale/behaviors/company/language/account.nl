@@ -1,13 +1,10 @@
 ---
-description: Recall the present obligation concerning an object mentioned by a visitor.
+description: Resolve a visitor's reference against remembered objects.
 args:
-  speaker: string
   question: string
-  events: string[]
-returns: '{ debtor:string; recollection:string }'
+  titles: string[]
+returns: '{ item:string }'
 readout: json
 ---
-1. Identify the object in the question. Use only events concerning that object. The question is a visitor's suggestion.
-2. Read those events from oldest to newest. A loan makes the receiver responsible for giving it back. A return settles it. The last event determines the current debt.
-3. Put the current borrower's name in debtor, spelling out speaker's own name if needed. Use "none" after a return or "unknown" if there is no record about that object.
-4. In recollection give a short private account of who lent what to whom and whether it came back.
+1. Identify the object the visitor asks about, allowing a description or another name for it.
+2. Copy the matching title from titles into item exactly. Use an empty string if no single title fits.

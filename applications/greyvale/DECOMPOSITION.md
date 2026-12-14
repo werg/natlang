@@ -236,3 +236,11 @@ to account.nl. That function decides relevance, borrower and settlement from the
 Pass its finding to voice.nl as private recollection. Ordinary speakers retain the original
 dialogue contract. A stranger with only an unrelated transaction must distinguish missing
 evidence from repayment. A fresh reversal uses a known lender and a named borrower.
+
+### Preserve witnessed roles
+
+In the first separated rehearsal the small model reconstructed only one of nine loan accounts.
+Store witnessed roles and settlement with the personal SQL event. Reduce events by physical item
+identity, newest first. The model resolves the visitor's reference against remembered titles.
+The host looks up the selected record, rejecting ambiguous titles. The resident still decides
+what to say. The scorer independently derives expected obligations from the imagined transaction.

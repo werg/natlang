@@ -21,7 +21,7 @@ import { executorIdentityForChoice, loadModelConfiguration } from '@natlang/node
 const profile = process.env.GREYVALE_PROFILE || 'lfm-latest-gguf'
 import { cases, oracle } from './voice-lessons.mjs'
 export default defineEvaluationSuite({
-  id: 'greyvale-word-v3',
+  id: 'greyvale-word-v4',
   program: { root: 'behaviors/company/language', id: 'greyvale-voice', entry: 'speak.ts' },
   components: 'lambda-only',
   models: { executor: profile },

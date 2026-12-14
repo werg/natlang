@@ -1,3 +1,4 @@
+import { accounts } from './debts.mjs'
 import { revise } from './cognition.mjs'
 import { readerFor, rememberFact } from './memory.mjs'
 import { move, travel, start, walk, active } from './motion.mjs'
@@ -142,7 +143,7 @@ export function field(s) {
     goal,
     route: j.plan.map(({ op, id }) => ({ op, id })),
     code: j.code,
-    loans: readerFor(s, a)({ source: 'loan', limit: 6 }),
+    loans: accounts(readerFor(s, a)),
     promises: readerFor(s, a)({ source: 'promise', limit: 6 }),
     journal: j.journal.slice(-30),
     voices: a.heard.slice(-8),
@@ -336,7 +337,7 @@ export async function act(s, p) {
         voice,
         memory: target.memory,
         recollections: [
-          ...prior({ source: 'loan', limit: 3 }),
+          ...accounts(prior),
           ...prior({ source: 'promise', person: voice.speaker, limit: 1 }),
           ...prior({ source: 'voice', person: voice.speaker, limit: 1 }),
           ...prior({ source: 'note', limit: 1 }),

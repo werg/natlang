@@ -1385,7 +1385,10 @@ test('a loan can travel through a bearer and settle only in the original hands',
   assert.equal(readerFor(s, bearer)({ source: 'loan' }).length, 0)
   assert.equal(move(bearer, a), item)
   assert.equal(item.loan, undefined)
-  assert.equal(field(s).loans.length, 2)
+  assert.equal(field(s).loans.length, 1)
+  assert.equal(field(s).loans[0].settled, true)
+  const { accounts } = await import('./debts.mjs')
+  assert.equal(accounts(readerFor(s, b))[0].settled, false)
   assert.equal(readerFor(s, b)({ source: 'loan' }).length, 1)
 })
 test('a rehearsal checks the direction of an exchange even when both names appear', async () => {
@@ -1410,10 +1413,10 @@ test('a rehearsal checks the direction of an exchange even when both names appea
     ),
   )
 })
-test('only remembered loan events reach the private chronological account before speech', async () => {
+test('only object titles reach the reference resolver before private recall and speech', async () => {
   const { speak, program } = await residentSpeech()
   const line = { response: 'conversation', words: 'Dena brought it back.', tone: 'warm', trust: 'unchanged' }
-  const replies = [{ debtor: 'none', recollection: 'A paid debt.' }, line]
+  const replies = [{ item: 'the cask' }, line]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
@@ -1421,12 +1424,10 @@ test('only remembered loan events reach the private chronological account before
       driver: chatCompletionModelTurn(async (body) => {
         const rendered = JSON.stringify(body.messages)
         if (replies.length === 2) {
-          assert(
-            rendered.indexOf('lent the cask') >= 0 &&
-              rendered.indexOf('lent the cask') < rendered.indexOf('returned the cask'),
-          )
+          assert(rendered.includes('the cask'))
+          assert(!rendered.includes('Dena'))
           assert(!rendered.includes('a private worry'))
-        } else assert(rendered.includes('A paid debt.'))
+        } else assert(rendered.includes('The debt is paid.'))
         return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] }
       }),
     },
@@ -1442,15 +1443,45 @@ test('only remembered loan events reach the private chronological account before
         beliefs: [],
         visitor: 'Commander',
         question: 'Who owes the cask?',
-        evidence: [
-          { source: 'loan', text: 'Dena returned the cask.' },
-          { source: 'loan', text: 'Oswin lent the cask to Dena.' },
-        ],
+        evidence: [{ source: 'loan', title: 'the cask', lender: 'Oswin', borrower: 'Dena', settled: true }],
       }),
     )
     assert.deepEqual(reply, { ...line, debtor: 'none' })
     assert.equal(replies.length, 0)
   } finally {
     await runtime.close()
+  }
+})
+test('private loan accounts persist by physical identity across a save and a second loan', async () => {
+  const { handover, accounts } = await import('./debts.mjs')
+  const s = yard(),
+    store = openMemory(':memory:')
+  try {
+    const a = s.player,
+      b = s.mira
+    const one = { id: 'one', title: 'Ledger' },
+      two = { id: 'two', title: 'Ledger' }
+    handover(s, a, b, one, true)
+    handover(s, a, b, two, true)
+    handover(s, b, a, one)
+    let saved
+    store.publish(s, (state) => {
+      saved = structuredClone(state)
+    })
+    const restored = store.restore(saved)
+    const remembered = () => accounts(readerFor(restored, restored.player))
+    assert.deepEqual(
+      remembered().map((r) => [r.id, r.settled]),
+      [
+        ['one', true],
+        ['two', false],
+      ],
+    )
+    handover(restored, restored.mira, restored.player, one, true)
+    assert.equal(remembered().length, 2)
+    assert.equal(remembered()[0].borrower, restored.player.name)
+    assert.equal(remembered()[0].settled, false)
+  } finally {
+    store.close()
   }
 })

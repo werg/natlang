@@ -1,7 +1,8 @@
 // Each family shares one speaker, including reversals and changes of time.
 // The register is private to the rehearsal host. Only the meeting reaches the actor.
 import { defineRehearsal } from '@natlang/node/optimize'
-import { handover } from './debts.mjs'
+import { readerFor } from './memory.mjs'
+import { accounts, handover } from './debts.mjs'
 const yes = 'accept invitation',
   wait = 'accept request to wait',
   talk = 'conversation'
@@ -126,10 +127,7 @@ function account(state) {
     handover(world, borrower, owner, item)
   }
   const input = meeting(speaker.name, 'cooper', 'You speak honestly of your dealings.', question)
-  input.evidence = world.newMemories
-    .filter((m) => m.actor === speaker.id)
-    .reverse()
-    .map(({ source, text, watch }) => ({ source, text, watch }))
+  input.evidence = accounts(readerFor(world, speaker))
   return { input, expected: { response: talk, debtor: returned ? 'none' : borrower.name } }
 }
 const loan = {
@@ -138,7 +136,7 @@ const loan = {
   snapshot: {
     speaker: { name: 'Oswin', id: 'o' },
     other: { name: 'Dena', id: 'd' },
-    item: { title: 'the cask' },
+    item: { id: 'cask', title: 'the cask' },
     question: 'Who must give back the cask?',
   },
   axes: {
@@ -165,7 +163,18 @@ const stranger = {
   snapshot: {
     input: {
       ...meeting('Nell', 'carter', 'You passed through town after market closed.', 'Who owes the cask?'),
-      evidence: [{ source: 'loan', watch: 1, text: 'Nell lent a cart to Hugh.' }],
+      evidence: [
+        {
+          source: 'loan',
+          id: 'cart',
+          title: 'a cart',
+          lender: 'Nell',
+          borrower: 'Hugh',
+          settled: false,
+          watch: 1,
+          text: 'Nell lent a cart to Hugh.',
+        },
+      ],
     },
     expected: { response: talk, debtor: 'unknown' },
   },
@@ -176,7 +185,7 @@ export const decision = (line) =>
     ? { response: talk, debtor: line.debtor }
     : (line?.response ?? 'unavailable')
 export const rehearsal = defineRehearsal({
-  identity: 'greyvale.word/v3',
+  identity: 'greyvale.word/v4',
   families: [...scenes.map(lesson), loan, stranger],
   observe: (s) => scene(s).input,
   expected: (s) => scene(s).expected,

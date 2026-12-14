@@ -1,4 +1,4 @@
-import { handover } from './debts.mjs'
+import { handover, recover } from './debts.mjs'
 import { rememberFact } from './memory.mjs'
 import { reference } from './charter.mjs'
 import { centers, point, gap } from './public/paths.mjs'
@@ -101,8 +101,7 @@ export function transfer(s, a, { method, id, version, to, delivery }) {
   if (!item || (lend && item.loan)) return
   if (method === 'pass') handover(s, source, destination, item, lend)
   if (method === 'take' && item.loan?.owner === destination.id) {
-    rememberFact(s, destination, 'loan', 'I recovered ' + item.title + '. The debt is paid.')
-    delete item.loan
+    recover(s, destination, item)
   }
   source.pack.splice(source.pack.indexOf(item), 1)
   item.version++

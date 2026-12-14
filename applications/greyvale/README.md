@@ -370,9 +370,10 @@ for the suite. Player conversations and private saves stay out of rehearsal.
   The strategist and judge use the same model. Treat this as a small regression
   suite and use fresh final groups for new claims.
 
-A resident with a loan memory first reads the events from oldest to newest. This costs one
-extra local call. The resident then answers using that private recollection. The probe checks
-the remembered debtor and the commitment. Reading the actual spoken answer remains essential.
+A resident with a loan memory uses one extra local call to match the question to a remembered
+title. Only the most recent event that person witnessed for the matching object establishes
+who still owes its return. A missing or ambiguous match leaves the debt unknown. The probe checks
+the result of this lookup and the commitment. Reading the actual spoken answer remains essential.
 A replay starts fresh and can differ from the original sample.
 
 Results stay under `.save/language-runs`. On approval the script checks the

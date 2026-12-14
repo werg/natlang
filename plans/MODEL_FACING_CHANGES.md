@@ -4069,3 +4069,9 @@ A follow-up replay showed that requiring a debt field on every response elicited
 even on waiting requests. The ordinary voice contract is restored. Only speakers holding personal
 loan records read them through a separate chronological account. A developer review can now receive
 explicitly selected failed training excerpts through describeFailure. Greyvale uses invented cases.
+
+Loan rehearsal then exposed a second loss of information. Reconstructing roles from prose failed
+eight of nine loan checks in a development run. Each participant now records lender, borrower and
+settlement at handover. The local model resolves the question against remembered titles. The host
+projects the latest witnessed fact for the chosen item. A passing lookup cannot establish that the
+speaker put the fact into words faithfully.
