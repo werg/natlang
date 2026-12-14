@@ -62,7 +62,7 @@ def actor_command(root, manifest, sha, local_store, service_role, env):
         attach("seed_kb", "--t3-seed-kb")
         attach("query_projector", "--t3-native-query-projector")
         attach("writer_snapshot", "--t3-writer-snapshot")
-        cmd += ["--t3-device", "cpu", "--t3-kb-index", "ivf", "--t3-seed-kb-index", "ivf"]
+        cmd += ["--t3-device", "cpu", "--t3-kb-index", "ivf", "--t3-seed-kb-index", "ivf", "--t3-immutable-kb"]
     if service_role == "vision":
         attach("vision_bridge", "--vision-bridge", True)
         attach("vision_base", "--vl-base", True)
