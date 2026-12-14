@@ -16,6 +16,75 @@ That is one way into the game. The larger question is what happens when the thin
 
 **Reading guide** · [Play the opening](#2-first-playable-story--the-right-of-way) · [Speak machine](#3-robotic-natural-language-is-the-main-instrument) · [Open a citizen's program](#6-each-citizen-is-a-natlang-codebase) · [Build the simulation](#10-simulation-and-natlang-architecture) · [Test inheritance](#the-inheritance-experiment) · [Grow a world](#13-a-republic-without-a-script) · [Automate playtests](#14-an-automated-playtest-studio) · [Measure engagement](#15-find-out-whether-people-care) · [Refine the game](#16-turn-playtests-into-better-builds) · [Plan the first release](#17-build-order-and-acceptance-gates)
 
+## 0. Review and revisions — 14 December 2026
+
+The fiction, the refusal of solution flags, private perspectives, the service ledger and the inheritance experiment
+are right and stay. The review found six problems. Where this section and a later one disagree, this section wins;
+the passages it overrides are corrected in place.
+
+**1. Gate A carried the whole engine.** Constrained 3D rigid bodies at 120 Hz, voice, demonstration capture and gesture
+streams are not needed to test the game's central claim: a convention taught in words survives being passed to a
+stranger. The crossing is a contention problem on a one-dimensional road. Gate A is therefore a **side view of the
+bench at axle height**: bodies move along surfaces (the ruler, the banks, the cup ramp) with exact kinematics at a fixed
+30 Hz step. Water is counted in drops: a drop is a tracked parcel, and a cup holds a whole number of drops. A tilt
+past the limit spills the top drop where it lands. 3D, general rigid bodies and fluid flow move to Gate B or later.
+They are adopted when a playtest shows that a missing degree of freedom blocks a solution people try. Text plus
+pointing is the Gate A instrument; voice is a later input service.
+
+**2. One citizen, two kinds of code, no replayed turns.** §6.1 promised independent state loops. §6.2 also said each
+durable await "closes a turn" and resumes on a new snapshot. That is the snapshot-and-replay design whose replays lost
+answers in Greyvale. The revision:
+
+- A **controller** is the citizen's own fast code: a pure method, run at every control sample, from the body's
+  current senses and its private memory to one motor command. It runs in the shared routines sandbox: QuickJS, no
+  host access, a step bound, a seeded random stream and a game clock. A controller that meets something it cannot
+  classify returns a safe command (brake, hold the tray level) together with a question. It never waits on a model
+  inside a control tick.
+- A **mind** is the citizen as an actor on the host. It has a mailbox (heard sounds, words addressed to it, its
+  controllers' questions, timers) and handles one message at a time. A handler really awaits its natlang functions,
+  while the controllers keep the body safe in the meantime. A mind changes the world only by installing a controller
+  edition, emitting a signal or speaking. Each of these is a message to the world.
+- The **world** is the one authority. At each physics step it applies the commands it received, checks them against
+  bodies, custody and the road, and records an event for each accepted or refused effect. A stale command (aimed at a
+  revision the body has left) is refused with its reason; it is not silently re-targeted.
+- **Recovery** is the only replay. Saving stores the world, each mind's mailbox and memory, each installed controller
+  edition, and the answers of completed model calls. A mind that was mid-thought re-runs that handler with its recorded
+  answers. A model answer is bound to its request and edition. An answer that arrives after its question is obsolete
+  becomes a memory, not an action.
+
+**3. The §6.2 example mixed the two.** `approach()` awaited motion inside control code. In the revision the crossing
+policy is a controller, `(sense, memory) => command`. The judgment page is called by the mind when the controller asks.
+The example in §6.2 is corrected accordingly.
+
+**4. Too many functions at once.** Gate A needs six natlang functions, each one job a small model can finish:
+
+| Function | Readout | Job |
+| --- | --- | --- |
+| `mind/heed.nl` | decision among the mind's open options | what to do with the next message: think, ask, teach, try, ignore |
+| `lesson/understand.nl` | typed result | words, pointing and the listener's view → a lesson in the listener's own terms, or one clarifying question |
+| `workshop/author.nl` | typed result (TypeScript source) | lesson, body manual and the installed controller → a new controller edition; it must type-check against the body contract and pass rehearsal on invented crossings before installation |
+| `signal/interpret.nl` | decision among the sender's possible meanings, plus "unknown" | a recognized pulse pattern, who sent it and the private conventions → its meaning to this listener |
+| `lesson/teach.nl` | typed result | the teacher's lesson, controller and the pupil's body → what to pass on: words, a demonstration, a copy of the method or nothing |
+| `talk/say.nl` | text | the speaker's evidence, intent, obligations and idiom → one short line in its voice |
+
+The other §10 folders (invent, translate, negotiate, review, deliberate) arrive with the gates that need them.
+
+**5. Signals need an exact physical layer.** A Gate A emission is a sequence of pulses: a click, a whistle or a lamp
+flash, each with a duration. Sound reaches a listener after a delay set by distance, and is lost below a threshold that
+rises with the noise at the listener (a running cart, a lathe). Light needs a line of sight. Each listener's
+recognizer turns arriving pulses into a pattern (short and long pulses separated by gaps). That pattern, never the
+emitter's intent, is what reaches the mind. The Listening Glass shows the four strips from these exact records.
+
+**6. Thinking time is part of the fiction, measured honestly.** On the reference machine a small local model answers a
+scored judgment in 1–3 s on its GPU. A controller's safe default holds the body during that time. The citizen shows its
+**winding key** turning, the spec's visible winding cycle, from the moment of the question to the answer. A slow model
+therefore shows up as more waiting at the ruler, not as a frozen world. As §10 says, live play requires a working
+natlang harness. Only the mechanical test lanes run without one, and they are labelled as such.
+
+**Measurement (§12, §14–§16)** stays the direction. Gate A builds only what its exit needs: a run manifest, an event
+journal that reproduces a run from its recorded model answers, and the service and transfer ledgers. The playtest
+studio follows Gate A, built on the same journal.
+
 ## 1. The game in one evening
 
 A real-time, single-player adventure and engineering sandbox set on a watchmaker's immense workbench. You inhabit a small, repairable machine called the **First Hand**. You have a voice, a swivelling lamp, two interchangeable tools and one vote. You can physically build the first version of almost anything. For the town to flourish, somebody else must be able to understand it, operate it, mend it and improve it while you are away.
@@ -250,26 +319,29 @@ readout: decision
 4. Choose the next communicative act. Ask when a misunderstood sign would matter.
 ```
 
-A student might write the following control method to use that judgment. The body and workshop methods below illustrate proposed game APIs. They are application objects, outside the Natlang language specification.
+A student might write the following controller to use that judgment. It runs at every control sample, in the
+routines sandbox, and returns one command. It never waits for the model: when it meets conduct it has no convention
+for, it holds the brake and asks its mind.
 
 ```ts
-async function approach(this: Traveller, crossing: Passage) {
-  const view = await crossing.lookFrom(this.lens)
-  if (view.clear && this.permit.matches(view)) return this.rollTo(view.exit)
-
-  await this.wheels.hold()
-  const known = this.lessons.matchSignal(view.pattern, view.sender)
-  const act = known ?? await interpret(view, this.customs, this.promise)
-
-  const now = await crossing.lookFrom(this.lens)
-  if (!view.sameEncounter(now)) return this.observeAgain()
-  return this.perform(act, now)
-}
+// ctx.sense: what this body perceives now; ctx.memory: its private notes; returns one Command
+const ahead = ctx.sense.ahead            // the nearest body on the road ahead, if seen
+if (!ahead || ahead.distance > 60) return { drive: 24 }
+const known = ctx.memory.conventions.find((c) => c.pattern === ahead.lastSignal)
+if (known?.meaning === 'after you') return { drive: 24 }
+if (ctx.sense.load.fragile && !ahead.loaded) return { drive: 24, signal: '..' }   // the pupil's own convention
+return { brake: true, ask: { about: ahead.id, pattern: ahead.lastSignal ?? null } }
 ```
 
-The proposed `interpret.nl` is the page above. The pupil owns `matchSignal`, `sameEncounter` and `perform`. A pupil could implement recognition with pulse durations, a sender-specific dictionary or a learned classifier. The host checks real brakes, reachable positions and physical signal delivery. It supplies no privileged concept of permission to cross. A bad convention can still cause a traffic jam.
+`interpret.nl` is the page above. The mind calls it when a controller's question arrives. The answer becomes a note in
+memory, and the next control sample reads it there. The pupil owns everything in the controller. A pupil could
+recognize signals by pulse durations, by a sender-specific table or by counting. The host checks real brakes, reachable
+positions and physical signal delivery. It supplies no privileged concept of permission to cross. A bad convention can
+still cause a traffic jam.
 
-In the actual implementation, each durable await closes a turn with an effect proposal or a suspended request. Resume on a new private snapshot. Carry durable local variables and operation identities forward. Replaying a continuation must never emit a second whistle, spend a second part or count a second vote.
+Installing an edition and every effect are messages to the world, applied once at a physics step. Recovery after a
+restart re-runs an interrupted mind handler with its recorded model answers. That replay must never emit a second
+whistle, spend a second part or count a second vote, so effects carry operation identities.
 
 ### 6.3 Invention is an open goal
 
