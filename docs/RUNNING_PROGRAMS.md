@@ -213,7 +213,8 @@ the default 4 GiB budget holds 8 slots of 32,768 tokens). Every natlang process 
 model file, llama.cpp build, chat template and configured server settings: the first run that needs it starts it under a
 small detached supervisor, later runs (dev reruns, `natlang test`, other terminals, evals, the dashboard) use it with
 no load time, its warm slots and one copy of the model in memory, and runs warm openings on it only while all its slots
-are idle. Each run holds a lease while it uses the server; the supervisor stops the server after
+are idle. A run whose server goes away (stopped, or ended with the service unit of the process that started it) joins or
+starts the next one at its next turn. Each run holds a lease while it uses the server; the supervisor stops the server after
 `NATLANG_SHARED_SERVER_IDLE_S` seconds (default 300) with no lease and idle slots. The slot count is the first run's
 unless the profile fixes it (`local.parallel`). The records are under the state directory (`model-servers/`, with each
 server's log), or under `NATLANG_SHARED_SERVER_STATE` when it is set: a run that moves its state elsewhere sets it to

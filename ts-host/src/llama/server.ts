@@ -19,7 +19,7 @@ import type { WarmPrefix } from '../package/warm.js';
 import type { LlamaHost, LlamaProcess } from './host.js';
 import { cpuOnlyNotice, describeLlamaRuntime, type LlamaRuntimeDiscovery, type LlamaServerInspection } from './runtime.js';
 import { ensureModel, localModelPrerequisites, stockModelDownload, localModelContextTokens, localSlotPlan, managedModelSha256, runtimeLabel, templatePath, warmTag } from './models.js';
-import { acquireSharedServer, sharedIdleSeconds, sharedServerKey, sharedServersDirectory, sharingEnabled, type SupervisedServer } from './shared.js';
+import { acquireSharedServer, readSharedServerAt, sharedIdleSeconds, sharedPaths, sharedServerKey, sharedServersDirectory, sharingEnabled, type SupervisedServer } from './shared.js';
 import { createHash } from 'node:crypto';
 import { configuredContextTokens, type LocalServerSettings, type SlotPlan } from './slots.js';
 import { openingOf, pruneWarmStates, warmOpening } from './warm.js';
@@ -171,6 +171,8 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
   const release = options.release ?? DEFAULT_LOCAL_MODEL, headers = options.headers;
   let prerequisites = localModelPrerequisites(host, release);
   let lease: (() => void) | null = null;
+  /** The record of the shared server this session joined (null: none). */
+  let sharedRecord: string | null = null;
   let launched: LlamaLaunched | null = null, endpoint: string | null = null, starting: Promise<string> | null = null;
   const stopping = new AbortController();
   let closed = false, plan: SlotPlan | null = null;
@@ -322,6 +324,7 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
       if (leased) {
         if (closed) { leased.release(); throw new Error('model session is closed'); }
         lease = leased.release;
+        sharedRecord = sharedPaths(sharedServersDirectory(host), key).record;
         const shared = leased.server;
         plan = { budgetSource: 'configured-parallel', slots: shared.slots, contextPerSlot: shared.contextPerSlot,
           totalContext: shared.slots * shared.contextPerSlot, source: 'configured', budgetBytes: null, modelBytes: 0, kvBytesPerToken: 0,
@@ -356,6 +359,11 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
 
   const start = async (): Promise<string> => {
     if (closed) throw new Error('model session is closed');
+    // A shared server this session joined can go away (stopped, crashed, or ended with the service unit of the process
+    // that started it); its record then names no server or another one, and the session joins or starts the next.
+    if (endpoint && sharedRecord && readSharedServerAt(sharedRecord)?.endpoint !== endpoint) {
+      lease?.(); lease = null; sharedRecord = null; sharedServer = false; endpoint = null; warmed.length = 0; openings.clear();
+    }
     if (endpoint) return endpoint;
     if (starting) return starting;
     starting = startServer();
@@ -383,7 +391,7 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
       stopping.abort();
       if (starting) await starting.catch(() => undefined);
       await launched?.stop();
-      lease?.(); lease = null;
+      lease?.(); lease = null; sharedRecord = null;
       launched = null; endpoint = null;
     },
   };

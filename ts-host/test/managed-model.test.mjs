@@ -142,7 +142,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 });
 
 test('managed sessions share one server per model: started once, kept while leased, stopped when unused', async () => {
-  const { listSharedServers } = await import('../dist/model/shared-server.js');
+  const { listSharedServers, stopSharedServer } = await import('../dist/model/shared-server.js');
   const root = mkdtempSync(join(tmpdir(), 'natlang-shared-model-'));
   const executable = join(root, 'fake-llama-server'), model = join(root, 'model.gguf'), template = join(root, 'template.jinja'), starts = join(root, 'starts');
   writeFileSync(model, 'fixture weights'); writeFileSync(template, 'fixture');
@@ -195,6 +195,15 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
   const holder = createManagedModelSession({}, environment, quiet), joined = createManagedModelSession({}, attached, quiet);
   const held = await holder.prepare();
   assert.equal((await joined.prepare()).endpoint, held.endpoint);
+  // The server goes away (here stopped; in practice also when the service unit of its starter ends): the sessions'
+  // next turns join or start the next one instead of failing against the old endpoint.
+  stopSharedServer(listSharedServers(environment).find(server => server.endpoint === held.endpoint));
+  await until(() => listSharedServers(environment).length === 0, 'the stopped server to withdraw its record');
+  assert.equal((await holder.turn({ messages: [], tools: [], temperature: 0, seed: 1, max_tokens: 4 })).text, 'shared');
+  assert.equal((await joined.turn({ messages: [], tools: [], temperature: 0, seed: 1, max_tokens: 4 })).text, 'shared');
+  const [replacement] = listSharedServers(environment);
+  assert.notEqual(replacement.endpoint, held.endpoint);
+  assert.equal(holder.status().endpoint, replacement.endpoint); assert.equal(joined.status().endpoint, replacement.endpoint);
   await joined.close(); await holder.close();
   await until(() => listSharedServers(environment).length === 0, 'the held server to stop');
   // Runs with the same tuned adapters share a server and agree on the adapter order; other adapters are another server.
@@ -209,7 +218,7 @@ process.on('SIGTERM', () => s.close(() => process.exit(0)));
   const tunedServer = listSharedServers(environment).find(server => server.endpoint === t1.endpoint);
   assert.deepEqual(tunedServer.adapters, ['a'.repeat(8), 'b'.repeat(8)]);
   assert.equal(tunedServer.idleSeconds, 1);
-  assert.equal(readFileSync(starts, 'utf8').trim().split('\n').length, 4);
+  assert.equal(readFileSync(starts, 'utf8').trim().split('\n').length, 5);
   await Promise.all([tunedOne.close(), tunedTwo.close(), tunedOther.close()]);
   await until(() => listSharedServers(environment).length === 0, 'the tuned servers to stop');
   // Server-side scoring uses its template defaults: profiles with different defaults must not share a process.
