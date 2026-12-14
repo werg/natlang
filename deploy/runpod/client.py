@@ -57,13 +57,12 @@ def main():
         os.environ["NATLANG_DEPLOY_MANIFEST_KEY"], os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"],
         a.cache, role="client")
     parts = manifest.get("components", {})
-    if manifest.get("require_full") and not a.compiler:
-        p.error("full release requires a compiler endpoint")
+    # Full releases default to the integrated endpoint; split pools are optional.
     conf = write_config(a.config_dir, {"defaultProfile": "runpod", "profiles": {"runpod": profile(a.endpoint, a.serverless, a.model)}})
     settings = {"NATLANG_CONFIG_HOME": str(conf), "NATLANG_PROFILE": "runpod", "NATLANG_PREPUBLISHED_WEIGHTS": "1",
                 "NATLANG_EXPECTED_RELEASE_SHA256": os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"]}
-    if a.compiler:
-        settings["NATLANG_COMPILE_SITE_URL"] = endpoint(a.compiler)
+    if a.compiler or manifest.get("require_full"):
+        settings["NATLANG_COMPILE_SITE_URL"] = endpoint(a.compiler or a.endpoint)
     if "prompt_states" in parts:
         settings["NATLANG_NEURALESE_PROMPT_STATES"] = str(root / parts["prompt_states"])
     if a.program_weights:
