@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 from artifacts import client, digest, relative
 
@@ -22,14 +23,28 @@ def main():
     manifest = {"schema": "natlang.runpod.release/1", "checkpoint": "checkpoint.pt", "base": "base", "files": []}
     s3 = client() if args.apply else None
     bucket = os.environ.get("NATLANG_R2_BUCKET")
-    for name, f in files:
+    def publish(item):
+        name, f = item
         relative(name)
         sha = digest(f)
         key = f"{prefix}/blobs/{sha}"
-        manifest["files"].append({"path": name, "key": key, "sha256": sha})
         if s3:
-            # Multipart upload for full training checkpoints; content hash verified at boot.
-            s3.upload_file(str(f), bucket, key)
+            # Each immutable key is the SHA of these exact bytes. Independent
+            # files can upload simultaneously with bounded multipart concurrency.
+            from boto3.s3.transfer import TransferConfig
+            from botocore.exceptions import ClientError
+            try:
+                head = s3.head_object(Bucket=bucket, Key=key)
+            except ClientError as error:
+                if error.response["Error"]["Code"] not in ("404", "NotFound", "NoSuchKey"):
+                    raise
+                head = {}
+            if head.get("Metadata", {}).get("sha256") != sha or head.get("ContentLength") != f.stat().st_size:
+                s3.upload_file(str(f), bucket, key, ExtraArgs={"Metadata": {"sha256": sha}},
+                               Config=TransferConfig(max_concurrency=2))
+        return {"path": name, "key": key, "sha256": sha}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        manifest["files"] = list(pool.map(publish, files))
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "manifest.json"
         path.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
