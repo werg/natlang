@@ -523,11 +523,16 @@ class CompiledSiteService:
             elif w_backend == 'pplx':
                 pplx_rev = saved.get('pplx_revision')
                 if pplx_rev:
+                    if writer_snapshot is not None:
+                        # Keep Hindsight's canonical HF repo ID: its dense
+                        # projection is loaded with hf_hub_download, not AutoModel.
+                        snapshot = Path(writer_snapshot) / str(pplx_rev)
+                        if not snapshot.is_dir():
+                            raise ValueError('published PPLX writer snapshot differs from compiler revision')
                     from .live_kb_writer import PplxWarmstartWriter
                     writer = PplxWarmstartWriter.from_warmstart(
                         revision=str(pplx_rev),
                         warmstart_dir=None,
-                        **({'model_id': str(writer_snapshot)} if writer_snapshot is not None else {}),
                         device=target_device,
                         value_dim=config.value_dim,
                         key_dim=config.key_dim,
