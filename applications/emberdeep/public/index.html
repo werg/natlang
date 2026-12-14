@@ -11,54 +11,92 @@
   </head>
   <body>
     <canvas id="view"></canvas>
+    <div id="vignette"></div>
     <div id="labels"></div>
-    <div class="vignette"></div>
 
-    <header id="top">
-      <div class="brand">Emberdeep</div>
-      <div class="clock"><span id="sky" class="sky"></span><span id="when">Day 1 · 06:00</span></div>
-      <div class="wealth">
-        <div class="wealth-label"><span>Wealth</span><b id="wealth">0</b><span id="goal">/ 500 by day 12</span></div>
-        <div class="bar"><i id="wealth-bar"></i></div>
+    <!-- the HUD: clock, goal, goods, time controls -->
+    <header id="hud" class="hidden">
+      <div id="clock" class="plate">
+        <div id="dial"></div>
+        <div>
+          <div id="day"><span id="day-n">Day 1</span><span id="day-of">of 12</span></div>
+          <div id="hour">06:00</div>
+        </div>
       </div>
-      <div id="stock" class="stock"></div>
-      <div class="controls">
-        <button id="pause" title="Pause (space)">❚❚</button>
-        <button data-speed="1" class="on">1×</button>
-        <button data-speed="2">2×</button>
-        <button data-speed="4">4×</button>
+      <div id="goal" class="plate">
+        <div id="goal-row">
+          <span id="goal-label">Wealth</span>
+          <span id="wealth">0</span><span id="goal-of">/ 400</span>
+          <span id="pace"></span>
+        </div>
+        <div id="goal-bar"><i id="goal-fill"></i><i id="goal-pace"></i></div>
+        <div id="goods"></div>
+      </div>
+      <div id="time" class="plate">
+        <button id="pause" class="icon-btn" title="Pause or resume (Space)"></button>
+        <button data-speed="1" title="Normal speed (1)">1×</button>
+        <button data-speed="2" title="Double speed (2)">2×</button>
+        <button data-speed="4" title="Fast (3)">4×</button>
+        <span class="sep"></span>
+        <button id="open-orders" class="icon-btn" title="The hold's plan and standing orders (O)"></button>
+        <button id="open-chronicle" class="icon-btn" title="Chronicle (L)"></button>
+        <button id="open-help" class="icon-btn" title="Controls (?)"></button>
       </div>
     </header>
+    <div id="paused-tag" class="hidden">Paused <small>Space to resume</small></div>
+    <button id="tale" class="plate hidden">The tale is told · <b>Found a new hold</b></button>
 
-    <div id="plan" class="plan"></div>
+    <div id="toasts"></div>
+    <div id="hint" class="hidden"><div id="hint-text"></div><button id="hint-skip" title="Hide tips">Hide tips</button></div>
 
-    <aside id="roster" class="panel roster"></aside>
-
-    <aside id="inspector" class="panel inspector hidden">
-      <button class="close" id="close-inspector">×</button>
-      <div id="inspect"></div>
-    </aside>
-
-    <div id="chronicle" class="chronicle"></div>
-
-    <footer id="command">
-      <div class="tools" id="tools">
-        <button data-tool="look" class="on" title="Look and select (Q)"><span>◎</span>Look</button>
-        <button data-tool="dig" title="Drag to mark rock for digging (G). Shift-drag to unmark."><span>⛏</span>Dig</button>
-        <button data-tool="bed" title="Place a bed site (1 wood)"><span>▭</span>Bed</button>
-        <button data-tool="kitchen" title="Place a kitchen site (2 stone, 1 wood)"><span>♨</span>Kitchen</button>
-        <button data-tool="forge" title="Place a forge site (3 stone)"><span>⚒</span>Forge</button>
-        <button data-tool="mason" title="Place a mason's bench site (2 stone)"><span>◈</span>Mason</button>
-      </div>
-      <form id="speak" autocomplete="off">
-        <input id="words" placeholder="Speak to the hold… “Kesh, keep three meals in stock” · “dig a room east of the great hall” · “Bodil, what are you doing?”" />
-        <button type="submit">Speak</button>
-      </form>
-      <div id="heard" class="heard"></div>
+    <!-- bottom: the clan, the tools, the voice -->
+    <footer id="dock" class="hidden">
+      <div id="party"></div>
+      <div id="tools" class="plate"></div>
+      <button id="speak-btn" class="plate"><span class="ic-wrap"></span><span>Speak</span><kbd>Enter</kbd></button>
     </footer>
+    <div id="tool-tip" class="hidden"></div>
+    <div id="drag-count" class="hidden"></div>
 
-    <div id="end" class="end hidden"><div><h1 id="end-title"></h1><p id="end-text"></p><button id="again">Found a new hold</button></div></div>
-    <div id="loading" class="loading"><div>Emberdeep<small>the mountain wakes…</small></div></div>
+    <!-- speaking -->
+    <form id="speak" class="panel hidden" autocomplete="off">
+      <div id="speak-to"></div>
+      <div id="speak-row">
+        <input id="words" maxlength="400" spellcheck="false" />
+        <button type="submit" id="say">Say</button>
+      </div>
+      <div id="speak-hint"></div>
+      <div id="speak-reply" class="hidden"></div>
+    </form>
+
+    <!-- a dwarf: the card, then the notebook -->
+    <aside id="card" class="panel hidden"></aside>
+    <aside id="notebook" class="panel hidden"></aside>
+
+    <!-- on demand -->
+    <aside id="chronicle" class="panel drawer hidden"><h2>Chronicle</h2><button class="x" data-close="chronicle"></button><div id="chronicle-list"></div></aside>
+    <aside id="orders" class="panel drawer hidden"></aside>
+    <aside id="help" class="panel hidden"></aside>
+
+    <!-- moments: a callout that pauses the hold -->
+    <div id="moment" class="hidden"><div class="panel"><div id="moment-body"></div><div id="moment-actions"></div></div></div>
+    <div id="dawn" class="hidden"></div>
+
+    <!-- title and end -->
+    <section id="title" class="screen">
+      <div class="screen-inner">
+        <div class="crest">Emberdeep</div>
+        <p class="lede">A hold under the mountain. Four dwarves. Twelve days.</p>
+        <div class="goal-card">
+          <div class="big"><span>400</span> wealth by the end of day 12</div>
+          <p>Mark rock to dig, raise workshops, and turn ore and gems into ingots and jewels.</p>
+          <p>Every dwarf lives by <b>habits they wrote themselves</b>, a few lines of code. <b>Speak</b> to them and they rewrite those habits to follow your word.</p>
+        </div>
+        <div id="title-note"></div>
+        <div id="title-actions"><div class="loading">Lighting the lanterns…</div></div>
+      </div>
+    </section>
+    <section id="end" class="screen hidden"><div class="screen-inner" id="end-inner"></div></section>
 
     <script type="module" src="/main.mjs"></script>
   </body>

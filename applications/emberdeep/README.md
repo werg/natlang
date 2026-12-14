@@ -19,16 +19,23 @@ node server.mjs            # http://127.0.0.1:4174
 `EMBERDEEP_PROFILE` names another natlang profile, and `EMBERDEEP_CODER=frontier` sends only the code
 writing to the frontier transport. On a shared machine, start it through the memory ledger.
 
-- **Speak** in the bar at the bottom. "Dig a room east of the great hall", "build a kitchen by the stockpile",
-  "Ylva, always keep three meals in stock", "Kesh, what are you doing?"
-- **Tools.** Drag with **Dig** (G) to mark rock. Shift-drag unmarks. Click to place bed, kitchen, forge or
-  mason sites. In **Look** (Q), click a tile to mark a spot that words can call "the marked spot".
-- **Read a dwarf.** Click a dwarf or their card to see their habits, the judgments their code asked for
-  (with the model's probabilities), their standing orders and every revision with its note.
-- **Camera.** Left-drag pans, right-drag turns, the wheel zooms, and WASD or the arrow keys pan.
-  Space pauses, and 1×/2×/4× set the speed.
+The hold opens paused on a title card. A few first-time hints walk through digging, building and speaking.
 
-The clan needs 500 wealth by the end of day 12. Ore becomes ingots at a forge. Gems become jewels and stone
+- **Speak** (Enter, or Talk on a dwarf's card) to one dwarf or the whole hold. "Dig a room east of the great
+  hall", "build a kitchen by the stockpile", "Ylva, always keep three meals in stock", "Kesh, what are you
+  doing?" The reply and any rewritten habits appear in the panel.
+- **Tools.** Drag with **Dig** (G) to mark rock; shift-drag unmarks. Mason (M), Forge (F), Kitchen (K) and
+  Bed (B) show their cost and a placement preview; shift-click places several. In **Select** (Q), click a
+  dwarf, or a tile to mark a spot that words can call "the marked spot".
+- **Read a dwarf.** Click a dwarf or their portrait (Tab for the next) to follow them and open their card.
+  The **Notebook** (N) shows their habits, the choices their code asked for (with the model's
+  probabilities), and every rewrite with its reason.
+- **Plan** (O) shows the day's priorities and standing orders; **Chronicle** (L) the hold's log; **?** the
+  controls.
+- **Camera.** Left-drag pans, right-drag turns, the wheel zooms, and WASD or the arrow keys pan. Space
+  pauses, and 1/2/3 set the speed. The hold pauses itself when nobody is watching.
+
+The clan needs 400 wealth by the end of day 12, and only worked goods and built workshops count: raw stone, ore and gems are worth nothing until a dwarf works them. Ore becomes ingots at a forge. Gems become jewels and stone
 becomes blocks at a mason's bench. Food comes from the moss: mushrooms, or meals from a kitchen with wood.
 Crawlers come out of the crack in the north at night, once a tunnel reaches it.
 

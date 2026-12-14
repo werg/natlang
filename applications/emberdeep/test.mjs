@@ -131,8 +131,17 @@ test('without a model the founders keep the hold alive for three days', async ()
   assert.ok(s.dwarves.every((d) => !d.dead), 'nobody died')
   assert.ok(s.dwarves.every((d) => d.hunger < 10))
   assert.ok(s.marks.reduce((a, b) => a + b, 0) < 20, 'most marked rock was dug')
-  assert.ok(wealth(s) > 30)
+  assert.ok(stockOf(s).stone + stockOf(s).ore + stockOf(s).gem > 0, 'digging brought up raw goods')
   assert.ok(s.log.some((l) => l.kind === 'dawn'))
+})
+
+test('only worked goods and built workshops are wealth', () => {
+  const s = fresh(3)
+  const before = wealth(s)
+  s.items.push({ id: 'i-raw', kind: 'stone', x: 1, y: 1 }, { id: 'i-ore', kind: 'ore', x: 1, y: 1 }, { id: 'i-gem', kind: 'gem', x: 1, y: 1 })
+  assert.equal(wealth(s), before, 'raw stone, ore and gems are worth nothing yet')
+  s.items.push({ id: 'i-jewel', kind: 'jewel', x: 1, y: 1 })
+  assert.equal(wealth(s), before + 30)
 })
 
 test('the crisp steward puts food first when stocks are low', () => {

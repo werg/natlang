@@ -92,6 +92,25 @@ function flagstoneTexture() {
       }
   })
 }
+function hatchTexture() {
+  const c = document.createElement('canvas')
+  c.width = c.height = 64
+  const g = c.getContext('2d')
+  g.strokeStyle = 'rgba(255,255,255,0.9)'
+  g.lineWidth = 4
+  g.strokeRect(3, 3, 58, 58)
+  g.lineWidth = 3
+  g.globalAlpha = 0.45
+  for (let k = -64; k < 128; k += 16) {
+    g.beginPath()
+    g.moveTo(k, 64)
+    g.lineTo(k + 64, 0)
+    g.stroke()
+  }
+  const t = new THREE.CanvasTexture(c)
+  t.anisotropy = 4
+  return t
+}
 function softDot() {
   const c = document.createElement('canvas')
   c.width = c.height = 64
@@ -193,7 +212,8 @@ function makeCrawler() {
   g.userData = { segs }
   return g
 }
-const blueprint = new THREE.LineBasicMaterial({ color: glow('#7fd8ff', 1.6), toneMapped: false, transparent: true, opacity: 0.85 })
+const planned = new THREE.MeshBasicMaterial({ color: glow('#7fd8ff', 0.9), toneMapped: false, transparent: true, opacity: 0.32, depthWrite: false })
+const plannedFoot = new THREE.MeshBasicMaterial({ color: glow('#7fd8ff', 1.1), toneMapped: false, transparent: true, opacity: 0.5, depthWrite: false })
 function makeStation(st) {
   const g = new THREE.Group()
   const wood = mat('#7a5232'),
@@ -228,13 +248,10 @@ function makeStation(st) {
     add(new THREE.BoxGeometry(0.26, 0.22, 0.26), mat('#b9b2a6'), 0.1, 0.57, 0)
   }
   if (!st.built) {
-    const box = new THREE.Box3().setFromObject(g)
-    const size = box.getSize(new THREE.Vector3())
-    const center = box.getCenter(new THREE.Vector3())
-    g.clear()
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(Math.max(size.x, 0.6), Math.max(size.y, 0.3), Math.max(size.z, 0.6))), blueprint)
-    edges.position.copy(center)
-    g.add(edges)
+    g.traverse((o) => o.isMesh && (o.material = planned))
+    const foot = new THREE.Mesh(new THREE.PlaneGeometry(0.94, 0.94).rotateX(-Math.PI / 2), plannedFoot)
+    foot.position.y = 0.02
+    g.add(foot)
   }
   return g
 }
@@ -264,14 +281,14 @@ export function createScene(canvas) {
   scene.background = new THREE.Color('#060506')
   scene.fog = new THREE.FogExp2('#070607', 0.011)
   const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 400)
-  camera.position.set(28, 21, 47)
+  camera.position.set(25.5, 23, 43)
   const controls = new OrbitControls(camera, canvas)
-  controls.target.set(28, 0, 27)
+  controls.target.set(25.5, 0, 24.5)
   controls.enableDamping = true
   controls.dampingFactor = 0.08
   controls.maxPolarAngle = 1.2
   controls.minDistance = 8
-  controls.maxDistance = 95
+  controls.maxDistance = 80
   controls.screenSpacePanning = false
   controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE }
 
@@ -303,13 +320,15 @@ export function createScene(canvas) {
   const rocks = new THREE.InstancedMesh(new RoundedBoxGeometry(1, WALL, 1, 2, 0.09), new THREE.MeshStandardMaterial({ map: rockTex, bumpMap: rockTex, bumpScale: 2.5, roughness: 0.92 }), cap)
   const ground = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.1, 1), new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.85 }), cap)
   const sparkles = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.07), new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false }), cap * 3)
-  const markMat = new THREE.MeshBasicMaterial({ color: glow('#ffa030', 1.4), toneMapped: false, transparent: true, opacity: 0.55, depthWrite: false })
+  const hatch = hatchTexture()
+  const markMat = new THREE.MeshBasicMaterial({ color: glow('#ffa030', 1.15), map: hatch, toneMapped: false, transparent: true, opacity: 0.7, depthWrite: false })
   const marks = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.86, 0.86).rotateX(-Math.PI / 2), markMat, cap)
+  const dragMarks = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.92, 0.92).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: glow('#ffc060', 1.3), map: hatch, toneMapped: false, transparent: true, opacity: 0.95, depthWrite: false }), cap)
   const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.08, 0.12, 0.5, 6), mat('#4a3020'), 400)
   const crown = new THREE.InstancedMesh(new THREE.ConeGeometry(0.5, 1.3, 7), mat('#1f4a2c', { roughness: 0.9 }), 400)
   const stem = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.03, 0.04, 0.2, 6), mat('#cfe8d8'), cap)
   const capMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.12, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false }), cap)
-  for (const m of [rocks, ground, sparkles, marks, trunk, crown, stem, capMesh]) {
+  for (const m of [rocks, ground, sparkles, marks, dragMarks, trunk, crown, stem, capMesh]) {
     m.count = 0
     m.frustumCulled = false
     scene.add(m)
@@ -367,6 +386,21 @@ export function createScene(canvas) {
   const pile = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: '#e8d8b0', transparent: true, opacity: 0.07, depthWrite: false }))
   const pileEdge = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2)), new THREE.LineBasicMaterial({ color: '#e8d8b0', transparent: true, opacity: 0.35 }))
   scene.add(hover, drag, cursor, pile, pileEdge)
+  // A ghost of the station under the pointer while a build tool is held.
+  const ghosts = {}
+  const ghostMat = { ok: glow('#7fd8ff', 1.8), short: glow('#ffb347', 1.6), bad: glow('#ff4a3a', 1.6) }
+  const ghostMaterial = new THREE.MeshBasicMaterial({ color: ghostMat.ok, toneMapped: false, transparent: true, opacity: 0.35, depthWrite: false })
+  const ghostRing = new THREE.Mesh(new THREE.RingGeometry(0.46, 0.54, 4, 1).rotateX(-Math.PI / 2).rotateY(Math.PI / 4), new THREE.MeshBasicMaterial({ color: ghostMat.ok, toneMapped: false, transparent: true, opacity: 0.9, side: THREE.DoubleSide }))
+  ghostRing.visible = false
+  scene.add(ghostRing)
+  function ghost(kind) {
+    if (ghosts[kind]) return ghosts[kind]
+    const g = makeStation({ kind, built: true, x: 0, y: 0 })
+    g.traverse((o) => o.isMesh && (o.material = ghostMaterial))
+    g.visible = false
+    scene.add(g)
+    return (ghosts[kind] = g)
+  }
 
   const items = {}
   for (const [kind, [geo, m]] of Object.entries(ITEM)) {
@@ -379,6 +413,12 @@ export function createScene(canvas) {
     crawlers = new Map(),
     stations = new Map()
   let tileOfRock = []
+  let top = new Float32Array(56 * 40)
+  let lastTiles = null,
+    reached = null,
+    cutoff = 0
+  let following = null
+  let focusGoal = null
   let state = null
   let version = -1
   let selected = null
@@ -405,6 +445,30 @@ export function createScene(canvas) {
       cr = 0,
       mk = 0
     tileOfRock = []
+    lastTiles = s.map
+    top = new Float32Array(W * H)
+    // Which marked rock a dwarf can reach: open floor joined to the hall, then marked rock touching it, and so on.
+    const reach = (reached = new Uint8Array(W * H))
+    const open = (t) => ['floor', 'moss', 'grass', 'stump', 'crack'].includes(t)
+    const queue = [26 * W + 28]
+    reach[queue[0]] = 1
+    for (let q = 0; q < queue.length; q++) {
+      const i = queue[q],
+        cx = i % W,
+        cy = (i / W) | 0
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = cx + dx,
+          ny = cy + dy
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue
+        const n = ny * W + nx
+        if (reach[n]) continue
+        if (open(tiles[n]) || (marked[n] && open(tiles[i])) || (marked[n] && marked[i])) {
+          reach[n] = 1
+          queue.push(n)
+        }
+      }
+    }
+    cutoff = 0
     const solid = (x, y) => x < 0 || y < 0 || x >= W || y >= H || ['rock', 'copper', 'iron', 'gem', 'bedrock'].includes(tiles[y * W + x]) || !seen[y * W + x]
     const waterTiles = []
     for (let y = 0; y < H; y++)
@@ -413,9 +477,13 @@ export function createScene(canvas) {
         const t = tiles[i]
         const h = hash(i)
         if (!seen[i] || ['rock', 'copper', 'iron', 'gem', 'bedrock'].includes(t)) {
-          const relief = seen[i] ? 1 + (h - 0.5) * 0.08 : 1 + ridge(x, y) * Math.min(1, Math.max(0, (34 - y) / 8))
+          const relief = seen[i] ? 1 + (h - 0.5) * 0.08 : 1 + ridge(x, y) * Math.min(1, Math.max(0, (34 - y) / 8)) * 0.6
           place(rocks, r, x, (WALL * relief) / 2, y, 1, 0, relief)
-          if (!seen[i]) col.setHSL(0.62, 0.1, 0.07 + ridge(x, y) * 0.05 + h * 0.025)
+          top[i] = WALL * relief
+          const vein = ['copper', 'iron', 'gem'].includes(t)
+          // Veins show faintly through the unexplored rock, so the overseer knows where digging pays.
+          if (!seen[i] && vein) col.setHSL(t === 'copper' ? 0.07 : t === 'iron' ? 0.6 : 0.8, 0.5, 0.15 + h * 0.04)
+          else if (!seen[i]) col.setHSL(0.62, 0.08, 0.09 + ridge(x, y) * 0.04 + h * 0.025)
           else if (t === 'copper') col.setHSL(0.06, 0.45, 0.3 + h * 0.06)
           else if (t === 'iron') col.setHSL(0.6, 0.12, 0.3 + h * 0.06)
           else if (t === 'gem') col.setHSL(0.78, 0.3, 0.25 + h * 0.05)
@@ -423,7 +491,12 @@ export function createScene(canvas) {
           else col.setHSL(0.08, 0.1, 0.32 + h * 0.1)
           rocks.setColorAt(r, col)
           tileOfRock[r++] = i
-          if (seen[i] && ['copper', 'iron', 'gem'].includes(t)) {
+          if (!seen[i] && vein)
+            for (let k = 0; k < 2; k++) {
+              place(sparkles, sp, x + (hash(i * 3 + k) - 0.5) * 0.7, WALL * relief + 0.02, y + (hash(i * 5 + k) - 0.5) * 0.7, 0.45 + hash(i + k) * 0.35, h * 6)
+              sparkles.setColorAt(sp++, t === 'copper' ? glow('#ff9a40', 0.9) : t === 'iron' ? glow('#b8d4ff', 0.75) : glow('#e070ff', 1.1))
+            }
+          if (seen[i] && vein) {
             const c = t === 'copper' ? glow('#ff9a40', 2.4) : t === 'iron' ? glow('#b8d4ff', 2) : glow('#e070ff', 3.2)
             for (let k = 0; k < 3; k++) {
               const side = Math.floor(hash(i * 3 + k) * 5)
@@ -434,7 +507,11 @@ export function createScene(canvas) {
               sparkles.setColorAt(sp++, c)
             }
           }
-          if (marked[i] && seen[i]) place(marks, mk++, x, WALL + 0.06, y)
+          if (marked[i]) {
+            place(marks, mk, x, WALL * relief + 0.04, y)
+            marks.setColorAt(mk++, reach[i] ? col.setRGB(1, 1, 1) : col.setRGB(0.25, 0.3, 0.4))
+            if (!reach[i]) cutoff++
+          }
           continue
         }
         if (t === 'water') {
@@ -626,7 +703,7 @@ export function createScene(canvas) {
   function animate(dt) {
     time += dt
     waterMat.uniforms.time.value = time
-    markMat.opacity = 0.35 + 0.25 * Math.sin(time * 3)
+    markMat.opacity = 0.6 + 0.2 * Math.sin(time * 3)
     const speed = state?.speed ?? 1
     for (const g of dwarves.values()) {
       const ud = g.userData,
@@ -702,6 +779,28 @@ export function createScene(canvas) {
       for (const [key, g] of stations) if (key.endsWith(':b') && g.children.some((c) => c.geometry?.type === 'PlaneGeometry') && Math.random() < dt * 3) emit(g.position.x, 0.9, g.position.z, '#ffa040', 1, { speed: 0.3, up: 1.2, grav: 0.4, life: 1.4 })
     }
     if (Math.random() < dt * 4) emit(20 + Math.random() * 16, 0.4 + Math.random() * 2, 34 + Math.random() * 6, '#fff0c8', 1, { speed: 0.1, up: 0.05, grav: -0.02, life: 4 })
+    if (following) {
+      const g = dwarves.get(following)
+      if (g) focusGoal = g.position.clone().setY(0)
+      else following = null
+    }
+    if (focusGoal) {
+      const delta = v.copy(focusGoal).sub(controls.target).setY(0)
+      const k = Math.min(1, dt * (following ? 3 : 6))
+      if (delta.lengthSq() < 0.0004 && !following) focusGoal = null
+      delta.multiplyScalar(k)
+      controls.target.add(delta)
+      camera.position.add(delta)
+    }
+    // Keep the view over the mountain rather than the void beyond the map.
+    const cx = Math.max(4, Math.min(W - 4, controls.target.x)),
+      cz = Math.max(3, Math.min(H - 9, controls.target.z))
+    if (cx !== controls.target.x || cz !== controls.target.z) {
+      const d = v.set(cx - controls.target.x, 0, cz - controls.target.z)
+      controls.target.add(d)
+      camera.position.add(d)
+    }
+    ghostRing.rotation.y = time * 0.8
     lights()
     controls.update()
     composer.render()
@@ -712,8 +811,8 @@ export function createScene(canvas) {
     const day = Math.max(0, Math.sin(((hour - 5) / 15) * Math.PI))
     sun.intensity = 2.2 * day
     sun.color.setHSL(0.09, 0.6, 0.55 + day * 0.3)
-    hemi.intensity = 0.35 + day * 0.35
-    moon.intensity = 0.25 + (1 - day) * 0.15
+    hemi.intensity = 0.55 + day * 0.25
+    moon.intensity = 0.4 + (1 - day) * 0.2
     crown.material.emissive = crown.material.emissive ?? new THREE.Color()
     crown.material.emissive.setHSL(0.3, 0.5, 0.02 + day * 0.05)
   }
@@ -753,12 +852,21 @@ export function createScene(canvas) {
     select(id) {
       selected = id
     },
+    /** Glide the camera to a tile. */
     focus(x, y) {
-      const delta = new THREE.Vector3(x, 0, y).sub(controls.target)
-      controls.target.add(delta)
-      camera.position.add(delta)
+      following = null
+      focusGoal = new THREE.Vector3(x, 0, y)
+    },
+    /** Keep the camera on a dwarf until the overseer pans away. */
+    follow(id) {
+      following = id
+    },
+    get following() {
+      return following
     },
     pan(dx, dz) {
+      following = null
+      focusGoal = null
       const forward = new THREE.Vector3().subVectors(controls.target, camera.position).setY(0).normalize()
       const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0))
       const delta = right.multiplyScalar(dx).add(forward.multiplyScalar(dz))
@@ -767,6 +875,31 @@ export function createScene(canvas) {
     },
     setTool(tool) {
       controls.mouseButtons.LEFT = tool === 'look' ? THREE.MOUSE.PAN : null
+      hover.material.color.copy(tool === 'dig' ? glow('#ffa030', 1.6) : glow('#ffe0a0', 1.5))
+      if (!['bed', 'kitchen', 'forge', 'mason'].includes(tool)) this.preview(null)
+    },
+    /** Show the station a build tool would place at a tile: ok, short of materials, or bad (no floor). */
+    preview(kind, x, y, look = 'ok') {
+      for (const g of Object.values(ghosts)) g.visible = false
+      ghostRing.visible = false
+      if (!kind || x == null) return
+      const g = ghost(kind)
+      g.visible = look !== 'bad'
+      g.position.set(x, 0, y)
+      ghostMaterial.color.copy(ghostMat[look])
+      ghostRing.material.color.copy(ghostMat[look])
+      ghostRing.position.set(x, 0.05, y)
+      ghostRing.visible = true
+    },
+    /** A burst of light where something was placed or happened. */
+    burst(x, y, color = '#ffd27a', n = 40) {
+      emit(x, 0.4, y, color, n, { speed: 2.2, up: 1.6, grav: 3, life: 1.1, spread: 0.8 })
+    },
+    /** Screen position of a world point (tile x, height, tile y), or null when behind the camera. */
+    project(x, h, y) {
+      const p = new THREE.Vector3(x, h, y).project(camera)
+      if (p.z > 1) return null
+      return { x: ((p.x + 1) / 2) * innerWidth, y: ((1 - p.y) / 2) * innerHeight, far: camera.position.distanceTo(new THREE.Vector3(x, 0, y)) }
     },
     /** The tile and dwarf under a pointer event. */
     pick(event) {
@@ -785,20 +918,35 @@ export function createScene(canvas) {
       }
       return { dwarf, tile, x: tile == null ? null : tile % W, y: tile == null ? null : Math.floor(tile / W) }
     },
-    hover(tile) {
-      hover.visible = tile != null
-      if (tile != null) hover.position.set(tile % W, WALL / 2, Math.floor(tile / W))
+    hover(tile, show = true) {
+      hover.visible = tile != null && show
+      if (tile != null) {
+        const h = top[tile] || 0.12
+        hover.scale.set(1, h / (WALL + 0.04), 1)
+        hover.position.set(tile % W, h / 2, Math.floor(tile / W))
+      }
     },
     drag(rect) {
-      drag.visible = !!rect
-      if (!rect) return
-      const x0 = Math.min(rect.x0, rect.x1),
-        x1 = Math.max(rect.x0, rect.x1),
-        y0 = Math.min(rect.y0, rect.y1),
-        y1 = Math.max(rect.y0, rect.y1)
-      drag.position.set((x0 + x1) / 2, WALL + 0.1, (y0 + y1) / 2)
-      drag.scale.set(x1 - x0 + 1, 1, y1 - y0 + 1)
-      drag.material.color.copy(rect.off ? glow('#7fd8ff', 1.2) : glow('#ffa030', 1.2))
+      dragMarks.count = 0
+      if (!rect || !lastTiles) return
+      let n = 0
+      for (let y = Math.min(rect.y0, rect.y1); y <= Math.max(rect.y0, rect.y1); y++)
+        for (let x = Math.min(rect.x0, rect.x1); x <= Math.max(rect.x0, rect.x1); x++) {
+          const i = y * W + x
+          if (!['rock', 'copper', 'iron', 'gem'].includes(lastTiles.tiles[i])) continue
+          place(dragMarks, n++, x, top[i] + 0.07, y)
+        }
+      dragMarks.count = n
+      dragMarks.instanceMatrix.needsUpdate = true
+      dragMarks.material.color.copy(rect.off ? glow('#7fd8ff', 1.3) : glow('#ffa030', 1.3))
+    },
+    /** Whether a dwarf can reach a tile (open floor joined to the hall, or marked rock leading from it). */
+    reached(i) {
+      return !!reached?.[i]
+    },
+    /** How many marked tiles no dwarf can reach yet. */
+    get cutoff() {
+      return cutoff
     },
     cursor(at) {
       cursor.visible = !!at

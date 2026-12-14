@@ -112,7 +112,8 @@ export const troubled = (report, d) =>
 function census(s) {
   const stations = {}
   for (const st of s.stations) if (st.built) stations[st.kind] = (stations[st.kind] ?? 0) + 1
-  const news = s.log.filter((l) => l.t > s.t - 360 && l.kind !== 'dawn').map((l) => l.text).slice(-6)
+  // Milestone lines are the interface's (server.mjs notices them); the steward reads only what happened.
+  const news = s.log.filter((l) => l.t > s.t - 360 && l.kind !== 'dawn' && l.kind !== 'milestone').map((l) => l.text).slice(-6)
   return {
     day: dayOf(s.t), lastDay: GOAL.days, wealth: wealth(s), goal: GOAL.wealth,
     dwarves: s.dwarves.filter((d) => !d.dead).length, stock: stockOf(s), stations,

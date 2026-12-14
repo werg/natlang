@@ -6,9 +6,11 @@ export const W = 56,
   DAY = 360,
   HOUR = DAY / 24,
   SURFACE = 34
-export const GOAL = { wealth: 500, days: 12 }
+export const GOAL = { wealth: 400, days: 12 }
 export const MIGRANTS = [150, 300]
-export const VALUE = { stone: 1, ore: 3, gem: 8, wood: 1, mushroom: 1, meal: 2, ingot: 12, block: 4, jewel: 30 }
+// Wealth is worked goods and built workshops. Raw stone, ore, gems, wood and mushrooms count for nothing until a
+// dwarf works them: digging alone cannot win, only a hold that crafts.
+export const VALUE = { stone: 0, ore: 0, gem: 0, wood: 0, mushroom: 0, meal: 2, ingot: 12, block: 4, jewel: 30 }
 export const STATION_VALUE = { bed: 3, kitchen: 10, forge: 15, mason: 10 }
 export const NEEDS = { bed: { wood: 1 }, kitchen: { stone: 2, wood: 1 }, forge: { stone: 3 }, mason: { stone: 2 } }
 export const RECIPES = {

@@ -89,12 +89,18 @@ At dawn, in this order and all on the scheduler:
    A crisp filter skips untroubled dwarves. Nobody revises code that is working.
 3. `charter.nl` rewrites each routine marked for revision.
 
+Wealth counts only worked goods (meals, blocks, ingots, jewels) and built workshops; raw stone, ore and gems are
+worth nothing until a dwarf works them. Under the old rule, a hold left with only founders' routines and plenty of
+marked rock won on day 6 without crafting anything. With worked goods only, a simulated player who never gives an order
+reaches 120–215 by day 12 against a goal of 400. The goal needs live play to tune.
+
 A migrant arrives when wealth passes a threshold. Their trait comes from a fixed table, and `charter.nl`
 writes their first routine from the trait alone.
 
 ## The player's words
 
-The player speaks to the hold from the command bar. Hear picks the route:
+The player speaks from the Speak panel, to one dwarf (the panel's addressee chips; the server prefixes the name when
+the words do not already name someone) or to the whole hold. Hear picks the route:
 
 - **dig** or **build**: `mark.nl` reads the place. Code resolves the landmark to a tile, steps the direction
   and distance, and marks the rectangle. A dig also marks a one-tile tunnel from the nearest floor. A build
@@ -140,3 +146,18 @@ shimmers in the lake. Each dwarf carries a lantern light. The forge and kitchen 
 digging and sparks fly from the forge. Fog hides unbreached rock. Dwarves are small figures with beards
 and hats that walk, swing picks and carry what they hold. A glyph above a dwarf shows thought, and a short
 line shows speech. The client polls the server, interpolates motion and never decides anything.
+
+The interface is a game's, not a dashboard's. The hold is full-bleed. The permanent HUD is the clock and day
+against the deadline, wealth against the goal with a pace marker and the stock that matters, and pause and speed.
+A row of portraits shows each dwarf's most urgent need and current activity. Clicking a dwarf follows them and
+opens a card in plain words with Talk; the card opens a notebook of their habits, their choices with the model's
+probabilities, and their rewrites with reasons. The plan, the chronicle and the controls are drawers opened on
+demand. Tools show their cost, preview placement and say why a placement fails. Unreachable digs are tinted, and
+a drag that nobody can reach also marks a tunnel to it from the nearest reached floor.
+
+The game has an arc: a title card with the goal, a hold that opens paused and pauses itself when unwatched, a
+few first-time hints that vanish once done, callouts that pause the hold for the first rewritten habits, a
+death, a newcomer and the first crawlers of a night, dawn banners and a late-game urgency, and an end card with
+the verdict and the hold's story. The server notices milestones (the first ore, block, ingot, jewel and meal,
+wealth thresholds, every marked rock dug out) and writes them into the chronicle as presentation; the steward's
+morning news leaves them out, so what the models read is unchanged.

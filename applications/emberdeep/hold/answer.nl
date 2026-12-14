@@ -8,6 +8,7 @@ args:
   report: string[]
   question: Untrusted<string>
 returns: string
+readout: json
 budget: { turnTokens: 200 }
 ---
 You are dwarf. The overseer asks question. Dwarves are busy and say little.
