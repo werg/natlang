@@ -169,6 +169,12 @@ window; a reported 2,048-token window therefore yields a 1,024-token prompt budg
 Use an explicit `contextTokens` setting when the service reports no reliable capacity. A context error still means
 the actual prompt and reply must fit: shorten the input, decompose the work, or configure the service's real limit.
 
+To run calls on the user's own Codex subscription through the Codex CLI, use
+`chatCompletionModelTurn(codexCliTransport({ model, effort }))` from `@natlang/node`: each request is one ephemeral,
+read-only `codex exec` session, and the CLI keeps its own sign-in fresh. It cannot score decisions; finite calls
+generate their value unless the runtime has a separate decision model. `codex-cli-failed` means the CLI gave no
+answer: run `codex login` and check access to the model.
+
 A driver receives `{ messages, tools, temperature, seed, max_tokens }` and returns ordered tool calls plus optional text and usage:
 
 ```ts
