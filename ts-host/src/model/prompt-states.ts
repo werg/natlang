@@ -47,13 +47,21 @@ export function promptStateIds(softStates: readonly PromptSoftState[], pieces: r
 }
 
 /** Load a build's prompt-piece soft states into `store` (their wires as stored) and return them as a bank. */
-export async function loadPromptStates(directory: string, store: NeuraleseStore): Promise<SystemPromptBank> {
+export async function loadPromptStates(directory: string, store: NeuraleseStore, options: { publishedOnly?: boolean } = {}): Promise<SystemPromptBank> {
   const { existsSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const result = JSON.parse(readFileSync(join(directory, 'result.json'), 'utf8')) as {
     softStates?: PromptSoftState[]; softStateFiles?: Record<string, string> };
   const ids = promptStateIds(result.softStates ?? []);
   if (!Object.keys(ids).length) throw new Error(`system-prompt-states-empty: ${directory} holds no prompt-piece soft states`);
+  if (options.publishedOnly) {
+    // The deployment publisher admitted the dependency closure directly into the
+    // remote store. Do not fetch or upload large tensor bytes through HTTP.
+    for (const id of new Set(Object.values(ids))) {
+      if (!(await store.hasNativeState(id))) throw new Error(`neuralese-unpublished-prompt-state: ${id}`);
+    }
+    return systemPromptBank(Object.fromEntries(Object.entries(ids).map(([id, state]) => [id, neuraleseRef(SYSTEM_PROMPT_TYPE, state)])));
+  }
   if (!store.putNativeStateWire) throw new Error('neuralese-native-archive-unavailable: prompt states need a native-capable store');
   const resolveStatePath = (id: string): string => {
     const file = result.softStateFiles?.[id] ?? `states/${id}.nzs`;
