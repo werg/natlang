@@ -33,6 +33,10 @@ def component_files(name, source):
         return [(dest, source)]
     if not source.is_dir():
         raise ValueError(f"{name} requires a directory")
+    if name == "writer_snapshot":
+        if not re.fullmatch(r"[a-f0-9]{40}", source.name):
+            raise ValueError("PPLX writer snapshot must be named by its exact HF commit")
+        dest += "/" + source.name
     files = [(str(Path(dest)/p.relative_to(source)), p) for p in sorted(source.rglob("*"))
              if p.is_file() and ".git" not in p.relative_to(source).parts]
     if not files:
@@ -68,6 +72,15 @@ def validate(manifest, seen):
                          ("adapter_release", "result.json")):
         if name in parts and parts[name] + "/" + marker not in seen:
             raise ValueError(f"{name} missing {marker}")
+    if "writer_snapshot" in parts:
+        prefix = parts["writer_snapshot"] + "/"
+        revisions = {p[len(prefix):].split("/")[0] for p in seen if p.startswith(prefix)}
+        if len(revisions) != 1 or not re.fullmatch(r"[a-f0-9]{40}", next(iter(revisions))):
+            raise ValueError("writer snapshot needs exactly one pinned revision")
+        revision = next(iter(revisions))
+        for path in ("config.json", "1_Dense/config.json", "1_Dense/model.safetensors"):
+            if prefix + revision + "/" + path not in seen:
+                raise ValueError("writer snapshot is missing " + path)
     identity = manifest.get("source", {})
     if not isinstance(identity, dict) or set(identity) != {"natlang", "sglang", "hindsight"}:
         raise ValueError("release requires all three source pins")
