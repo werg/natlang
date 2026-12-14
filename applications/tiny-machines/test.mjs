@@ -4,7 +4,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { fresh, step, sense, build, DT } from './bench.mjs'
-import { createRepublic, verify, founders } from './republic.mjs'
+import { createRepublic, verify, founders, chapter, newStory, DRY_LIMIT, meetsItself, MEETS_ITSELF } from './republic.mjs'
 import { createMinds } from './minds.mjs'
 
 const yielding = readFileSync(new URL('./controllers/yielding.tsbody', import.meta.url), 'utf8')
@@ -186,10 +186,10 @@ test('a copied method is installed with its lineage and the teacher conventions'
 
 test('a question a machine asks is answered from its lessons, and the Hand never thinks', async () => {
   const r = createRepublic({ seed: 4 })
-  const seen = []
+  const seen = [], heardBack = []
   createMinds(r, {
     scheduler: stubScheduler({
-      understand: () => assert.fail('a marked question needs no judging'),
+      understand: (i) => (i.listener.name === 'Pip' ? (heardBack.push(i.words), { value: 'decline', probabilities: null }) : assert.fail('a marked question needs no judging')),
       say: (i) => (seen.push(i), 'Two clicks: the road is clear for your cup.'),
     }),
   })
@@ -201,10 +201,43 @@ test('a question a machine asks is answered from its lessons, and the Hand never
   const answer = seen.find((i) => i.speaker.name === 'Nacre')
   assert.match(answer.evidence, /"\.\." means the road is clear/)
   assert.ok(seen.every((i) => i.speaker.name !== 'First Hand'), 'the player\'s Hand has no mind')
+  assert.deepEqual(heardBack, ['Two clicks: the road is clear for your cup.'], 'the answer reached the asker\'s mind once')
+})
+
+test('a convention must resolve a meeting between two carriers that both follow it', async () => {
+  assert.equal(await meetsItself(yielding), true, 'full cups first, with the empty one backing off, lets water through')
+  assert.equal(await meetsItself(founders), false, 'the founders meet themselves and stay stuck')
+  assert.deepEqual(await verify(founders), [], 'the founders still pass the ordinary rehearsal')
+  assert.deepEqual(await verify(founders, { together: true }), [MEETS_ITSELF])
 })
 
 test('the step is fixed at 30 Hz and time advances exactly', () => {
   const s = fresh(1)
   for (let i = 0; i < 90; i++) step(s)
   assert.equal(+s.t.toFixed(6), +(90 * DT).toFixed(6))
+})
+
+test('the chapter counts poured drops per carrier, wins at the goal and is lost when the bed stays dry', () => {
+  const s = fresh(5)
+  let story = newStory(2)
+  s.events.push({ n: ++s.serial, t: 1, kind: 'pour', body: 'pip' })
+  s.ledger.delivered = 1
+  story = chapter(s, story)
+  assert.deepEqual(story.carried, { pip: 1 })
+  assert.equal(story.outcome, null)
+  story = chapter(s, story)
+  assert.deepEqual(story.carried, { pip: 1 }, 'an event is counted once')
+  s.ledger.delivered = 2
+  assert.equal(chapter(s, story).outcome, 'won')
+  const dry = fresh(5)
+  dry.bed.moisture = 0
+  let d = chapter(dry, newStory())
+  assert.equal(d.dryFrom, 0)
+  dry.t = DRY_LIMIT - 1
+  assert.equal(chapter(dry, d).outcome, null)
+  dry.t = DRY_LIMIT
+  d = chapter(dry, d)
+  assert.equal(d.outcome, 'lost')
+  dry.bed.moisture = 3
+  assert.equal(chapter(dry, d).outcome, 'lost', 'an outcome is decided once')
 })

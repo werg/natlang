@@ -8,137 +8,101 @@
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<a class="skip" href="#controls">Skip to the controls</a>
-<header id="top">
-  <div class="brand">
-    <h1>Republic of Tiny Machines</h1>
-    <span id="lane" class="lane" hidden>No model: machines run their code but cannot think</span>
-    <span id="link" class="link" role="status"></span>
-  </div>
-  <div class="clock" aria-label="Town clock">
-    <span id="clock" class="time">0:00.0</span>
-    <button id="pause" aria-pressed="false" title="Pause (P)">Pause</button>
-    <label class="speed">Speed
-      <select id="speed" title="Speed (+ / -)">
-        <option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option>
-      </select>
-    </label>
-    <label class="seed">Seed <input id="seed" type="number" value="1" min="1" step="1"></label>
-    <button id="restart" title="Restart the bench with this seed">Restart</button>
-  </div>
-  <div class="ribbons">
-    <section class="ribbon" aria-labelledby="svc-h">
-      <h2 id="svc-h">Service</h2>
-      <div id="service" class="ribbon-body"></div>
-    </section>
-    <section class="ribbon" aria-labelledby="tr-h">
-      <h2 id="tr-h">Transfer</h2>
-      <div id="transfer" class="ribbon-body"></div>
-    </section>
-  </div>
-  <div class="toggles">
-    <button id="hc" aria-pressed="false" title="High contrast (H)">High contrast</button>
-    <button id="rm" aria-pressed="false" title="Reduced motion (M)">Reduced motion</button>
-    <button id="help-btn" aria-expanded="false" aria-controls="help" title="Keys (?)">Keys</button>
-  </div>
-</header>
+<main id="stage" aria-label="The workbench, seen from the side">
+  <canvas id="bench" tabindex="0" aria-describedby="bench-desc"></canvas>
+  <p id="bench-desc" class="sr">A wooden ruler bridges a crack between two halves of a workbench. The well is on the left,
+    the seedling in its pot on the right. Little machines carry water across the ruler, which has room for one.
+    Click a machine to talk to it. Click the bench to move your Hand. Press question mark for the keys.</p>
 
-<main>
-  <section id="stage" aria-label="The bench, seen from the side at axle height">
-    <canvas id="bench" tabindex="0" aria-describedby="bench-desc"></canvas>
-    <p id="bench-desc" class="sr">A wooden ruler bridges the drawer crack between two banks. The well is on the left bank,
-      the root bed on the right. Machines are listed under Machines below; the journal tells what happens.</p>
-    <div id="bubbles" aria-hidden="true"></div>
-    <div id="captions" class="captions" aria-live="polite"></div>
-    <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <div id="build-menu" class="popover" hidden role="dialog" aria-label="Build">
-      <p>Build with what the Hand holds:</p>
-      <button data-build="notch">Notch <kbd>N</kbd> <small>three wood scraps, on the ruler</small></button>
-      <button data-build="wick">Wick <kbd>W</kbd> <small>spool of thread</small></button>
-      <button data-close>Cancel <kbd>Esc</kbd></button>
-    </div>
-    <form id="speak" class="speak" hidden aria-label="Speak">
-      <div class="speak-row">
-        <label>To <select id="speak-to"></select></label>
-        <input id="speak-words" type="text" maxlength="400" autocomplete="off"
-               placeholder="Say something. Click things on the bench to point at them." aria-label="Words">
-        <button type="submit">Speak <kbd>Enter</kbd></button>
-        <button type="button" id="speak-cancel">Cancel <kbd>Esc</kbd></button>
-      </div>
-      <div class="speak-row">
-        <span class="muted">Pointing at:</span>
-        <span id="chips" class="chips"></span>
-        <label class="point-add">Point at <select id="point-add"><option value="">choose…</option></select></label>
-      </div>
-    </form>
+  <!-- the world's own overlays: speech, hints, notes, beats -->
+  <div id="bubbles" class="layer" aria-hidden="true"></div>
+  <div id="notes" class="layer" aria-live="polite"></div>
+  <div id="hint" class="hint" hidden role="note"><span class="hint-text"></span><svg class="hint-arrow" aria-hidden="true"><path/></svg></div>
+  <div id="beat" class="beat" role="status" aria-live="polite"></div>
+
+  <!-- 1. the objective: a paper tag -->
+  <section id="goal" class="tag" aria-label="Objective">
+    <span class="tag-hole" aria-hidden="true"></span>
+    <p id="goal-text">Get water to the seedling</p>
+    <div id="tally" class="tally" role="img" aria-label="Drops delivered"></div>
   </section>
 
-  <section id="controls" aria-label="The First Hand">
-    <div class="group" role="group" aria-label="Drive">
-      <span class="group-h">Hand</span>
-      <button id="left" title="Drive left (← or A; Shift slow)">◀ Left</button>
-      <button id="right" title="Drive right (→ or D; Shift slow)">Right ▶</button>
-      <button id="take" title="Take the nearest thing in reach (E)">Take <kbd>E</kbd></button>
-      <button id="put" title="Put down (Q)">Put down <kbd>Q</kbd></button>
-      <button id="tie" title="Tie the held silk or ring to the selected machine (T)">Tie <kbd>T</kbd></button>
-      <button id="build" title="Build (B)" aria-expanded="false" aria-controls="build-menu">Build <kbd>B</kbd></button>
-      <span id="holding" class="muted"></span>
+  <!-- 2. the clock: a brass plaque -->
+  <nav id="clock" class="plaque" aria-label="Clock">
+    <button id="pause" class="knob" aria-pressed="true" title="Start or stop the clock (P)"><span class="glyph"></span><span class="sr">Start the clock</span></button>
+    <div class="speeds" role="group" aria-label="Speed">
+      <button data-speed="1" title="Normal speed (−)">1×</button>
+      <button data-speed="2" title="Twice as fast (+)">2×</button>
+      <button data-speed="4" title="Four times as fast (+)">4×</button>
     </div>
-    <div class="group" role="group" aria-label="Talk">
-      <span class="group-h">Talk</span>
-      <button id="speak-btn" title="Speak to the selected machine (Enter)">Speak <kbd>Enter</kbd></button>
-    </div>
-    <div class="group tapper" role="group" aria-label="Signal tapper">
-      <span class="group-h">Signal</span>
-      <button id="pad" class="pad" title="Hold to tap: short is a dot, long is a dash (hold Space)">Tap <kbd>Space</kbd></button>
-      <button id="dot" title="Add a short pulse">·</button>
-      <button id="dash" title="Add a long pulse">–</button>
-      <output id="pattern" class="pattern" aria-label="Pattern to send">&nbsp;</output>
-      <button id="clear" title="Remove the last pulse (Backspace)">⌫</button>
+    <button id="menu-btn" class="knob small" aria-expanded="false" aria-controls="menu" title="Settings"><span aria-hidden="true">≡</span><span class="sr">Settings</span></button>
+  </nav>
+  <div id="menu" class="card menu" hidden role="dialog" aria-label="Settings">
+    <button id="hc" role="switch" aria-checked="false">High contrast <kbd>H</kbd></button>
+    <button id="rm" role="switch" aria-checked="false">Reduced motion <kbd>M</kbd></button>
+    <button id="keys-btn">Keys <kbd>?</kbd></button>
+    <label class="seed">Bench no. <input id="seed" type="number" value="1" min="1" step="1"></label>
+    <button id="restart">Restart the chapter</button>
+    <p id="lane" class="lane" hidden>The machines' minds are asleep (no model is running): they follow their code but cannot think or answer.</p>
+  </div>
+
+  <!-- the Hand's contextual actions -->
+  <div id="ring" class="ring" hidden role="toolbar" aria-label="The Hand"></div>
+  <div id="tapper" class="card tapper" hidden role="dialog" aria-label="Tap a signal">
+    <button id="pad" class="pad" title="Hold to tap: a short press is a dot, a long one a dash (or hold Space)">tap</button>
+    <output id="pattern" class="pattern" aria-label="Pattern to send"></output>
+    <div class="tapper-row">
+      <button id="undo" title="Remove the last pulse (Backspace)" aria-label="Remove the last pulse">⌫</button>
       <button id="by" aria-pressed="false" title="Sound or lamp (L)">by sound</button>
-      <button id="send" title="Send the pattern (G)">Send <kbd>G</kbd></button>
+      <button id="send" class="primary" title="Send (G)">Send</button>
     </div>
+  </div>
+
+  <!-- talk: a paper slip anchored at the listener -->
+  <form id="talk" class="card talk" hidden aria-label="Talk">
+    <div class="talk-head">
+      <span id="talk-to" class="talk-to"></span>
+      <button type="button" id="talk-inspect" class="icon" title="Look inside (I)" aria-label="Look inside"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M12 12l5.5 5.5"/></svg></button>
+      <button type="button" id="talk-close" class="icon" title="Close (Esc)" aria-label="Close">×</button>
+    </div>
+    <input id="talk-words" type="text" maxlength="400" autocomplete="off" aria-label="Words">
+    <div class="talk-foot"><span id="chips" class="chips"></span><span class="talk-help">click things to point · Enter</span></div>
+  </form>
+
+  <!-- the inspect notebook -->
+  <aside id="book" class="book" hidden aria-label="Notebook"></aside>
+
+  <!-- title and end cards -->
+  <section id="title" class="curtain" aria-label="Republic of Tiny Machines">
+    <div class="title-card">
+      <p class="kicker">Chapter one · The Right of Way</p>
+      <h1>Republic of Tiny&nbsp;Machines</h1>
+      <p class="line">Two little machines carry water to a seedling across a ruler with room for one.</p>
+      <button id="begin" class="primary big">Begin</button>
+      <p id="title-lane" class="lane" hidden>The machines' minds are asleep in this build: they follow their code but cannot think or answer.</p>
+    </div>
+  </section>
+  <section id="end" class="curtain" hidden aria-label="Chapter end" aria-live="polite">
+    <div class="end-card card"></div>
   </section>
 
-  <section id="instruments" aria-label="Instruments">
-    <nav id="cast" aria-label="Machines"></nav>
-    <div class="grid">
-      <section class="panel" id="why" aria-labelledby="why-h">
-        <h2 id="why-h">Why did you do that?</h2>
-        <div id="why-body"></div>
-      </section>
-      <section class="panel" id="glass" aria-labelledby="glass-h">
-        <h2 id="glass-h">Listening Glass</h2>
-        <div id="glass-body"></div>
-      </section>
-      <section class="panel" id="book" aria-labelledby="book-h">
-        <h2 id="book-h">Pattern book</h2>
-        <div id="book-body"></div>
-      </section>
-      <section class="panel" id="journal" aria-labelledby="journal-h">
-        <h2 id="journal-h">Journal</h2>
-        <label class="muted small"><input type="checkbox" id="journal-mine"> only the selected machine</label>
-        <ol id="journal-body" class="journal" reversed></ol>
-      </section>
-    </div>
-  </section>
+  <aside id="help" class="card help" hidden aria-label="Keys">
+    <h2>Keys</h2>
+    <dl>
+      <dt>click a machine</dt><dd>talk to it; while you type, click things to point at them</dd>
+      <dt>double-click</dt><dd>look inside a machine</dd>
+      <dt>click the bench, ← →</dt><dd>move your Hand (Shift to creep)</dd>
+      <dt>1 2 3, Enter</dt><dd>talk to Pip, Nacre, Tack</dd>
+      <dt>I</dt><dd>look inside the machine you last spoke to</dd>
+      <dt>E Q T B</dt><dd>take, put down, tie on, build</dd>
+      <dt>Space</dt><dd>hold to tap a signal; G sends, L sound or lamp</dd>
+      <dt>P, + −</dt><dd>start or stop the clock, speed</dd>
+      <dt>H M</dt><dd>high contrast, reduced motion</dd>
+      <dt>Esc</dt><dd>close</dd>
+    </dl>
+    <button id="help-close">Close</button>
+  </aside>
+  <div id="sr-speech" class="sr" aria-live="polite"></div>
 </main>
-
-<aside id="help" class="help" hidden aria-label="Keys">
-  <h2>Keys</h2>
-  <dl>
-    <dt>← → or A D</dt><dd>drive the First Hand (hold Shift to creep)</dd>
-    <dt>E / Q</dt><dd>take the nearest thing in reach / put it down</dd>
-    <dt>T</dt><dd>tie the held silk or ring to the selected machine</dd>
-    <dt>B</dt><dd>build: N notch, W wick</dd>
-    <dt>1 2 3</dt><dd>select a machine (or click it)</dd>
-    <dt>Enter</dt><dd>speak; while the box is open, click things to point at them</dd>
-    <dt>Space</dt><dd>hold to tap a pulse (short = dot, long = dash); Backspace removes one; G sends; L sound or lamp</dd>
-    <dt>P, + / −</dt><dd>pause, speed</dd>
-    <dt>H / M</dt><dd>high contrast / reduced motion</dd>
-    <dt>Esc</dt><dd>close</dd>
-  </dl>
-  <button id="help-close">Close</button>
-</aside>
 </body>
 </html>

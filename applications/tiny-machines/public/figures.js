@@ -138,6 +138,7 @@ export function key(ctx, x, y, o) {
   const s = Math.cos(a)
   ctx.save()
   ctx.translate(x, y)
+  if (o.keyScale) ctx.scale(o.keyScale, o.keyScale) // a thinking machine's key is drawn larger, so its turning reads
   ctx.fillStyle = o.hc ? '#ffd21a' : '#c69c48'
   ctx.fillRect(-2.2, -0.35, 2.2, 0.7)
   const bow = (dir) => {

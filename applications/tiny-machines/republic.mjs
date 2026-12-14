@@ -61,15 +61,29 @@ export function scenes() {
   ]
 }
 
-/** Problems with a draft controller: the type check, then rehearsal on invented crossings. */
-export async function verify(source) {
+/** Problems with a draft controller: the type check, then rehearsal on invented crossings. With `together`, also
+ *  the convention test: two carriers that both run the draft, one full and one empty, meet head-on on the ruler. */
+export async function verify(source, { together = false } = {}) {
   const typed = typecheck(source, contract, { result: 'Command', name: 'controller' })
   if (typed.length) return typed
   const list = scenes()
-  return rehearse(source, list, {
+  const problems = await rehearse(source, list, {
     name: 'controller',
     accept: (value, scene) => commandProblems(value)[0] ?? list.find((x) => x.label === scene.label).accept(value),
   })
+  if (problems.length || !together) return problems
+  return (await meetsItself(source)) ? [] : [MEETS_ITSELF]
+}
+
+export const MEETS_ITSELF = 'If every carrier ran this code, a carrier with water and an empty one that meet on the ruler would still be stuck after 40 s: both waited or both gave way. Make sure that in each meeting exactly one of them goes.'
+
+/** Two carriers running the same controller, the opening's crossing: does a drop reach the bed within 40 s? */
+export async function meetsItself(source, seconds = 40) {
+  const r = createRepublic({ seed: 3 })
+  r.state.arrivals = []
+  for (const id of ['pip', 'nacre']) r.install(id, { source, summary: 'rehearsal' })
+  for (let i = 0; i < seconds * 10 && !r.state.ledger.delivered; i++) await r.advance(3)
+  return r.state.ledger.delivered > 0
 }
 
 export function createRepublic({ seed = 1, log = () => {} } = {}) {
@@ -168,6 +182,40 @@ export function createRepublic({ seed = 1, log = () => {} } = {}) {
     speak,
     zone: (id) => zone(s, s.bodies[id]),
   }
+}
+
+// --- the opening chapter: one objective, a win and a gentle loss, measured on the exact ledger -------------
+// No solution flag: any way of getting water into the bed counts (carried, or by a wick the player built).
+export const GOAL = 12
+export const DRY_LIMIT = 60 // seconds the bed may stay at moisture 0 before the seedling is lost: room for a slow mind to rewrite its code
+
+export const newStory = (goal = GOAL) => ({ goal, started: false, outcome: null, at: null, dryFrom: null, seen: 0, carried: {} })
+
+/** The chapter after the world's latest steps: counts drops each body poured and decides the outcome once. */
+export function chapter(s, story) {
+  const next = { ...story, carried: { ...story.carried } }
+  for (const e of s.events) {
+    if (e.n <= story.seen) continue
+    if (e.kind === 'pour') next.carried[e.body] = (next.carried[e.body] ?? 0) + 1
+    next.seen = e.n
+  }
+  if (story.outcome) return next
+  next.dryFrom = s.bed.moisture <= 0 ? (story.dryFrom ?? +s.t.toFixed(2)) : null
+  if (s.ledger.delivered >= story.goal) Object.assign(next, { outcome: 'won', at: +s.t.toFixed(2) })
+  else if (next.dryFrom != null && s.t - next.dryFrom >= DRY_LIMIT) Object.assign(next, { outcome: 'lost', at: +s.t.toFixed(2) })
+  return next
+}
+
+/** What the founders' code alone delivers by each whole second (no minds, nobody teaching), for comparison. */
+export async function baseline(seed, seconds = 400, { yieldEvery = 5 } = {}) {
+  const r = createRepublic({ seed })
+  const curve = [0]
+  for (let i = 1; i <= seconds; i++) {
+    await r.advance(30)
+    curve.push(r.state.ledger.delivered)
+    if (i % yieldEvery === 0) await new Promise((done) => setImmediate(done))
+  }
+  return curve
 }
 
 function merge(old, added) {

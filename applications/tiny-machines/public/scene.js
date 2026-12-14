@@ -9,6 +9,8 @@ const SOUND_SPEED = 400
 const HEARING = 350
 const SIGHT = 150
 const TAU = Math.PI * 2
+const FIG = 1.28 // drawn size of a carrier relative to its body
+const POT = 1.45 // the seedling's pot and plant, drawn large: it is the reason for everything
 
 function seeded(seed) {
   let s = seed >>> 0 || 1
@@ -21,6 +23,7 @@ export function createScene(canvas, store) {
   let W = 0, H = 0, dpr = 1, k = 1, M = 16, roadY = 0
   let layer = null, overlay = null, builtFor = ''
   const disp = {}
+  const screens = {}, tags = {} // last drawn positions, kept across polls
   let hits = []
   const P = (id) => disp[id]?.x ?? store.state?.bodies.find((b) => b.id === id)?.x ?? 0
   let last = performance.now()
@@ -42,19 +45,24 @@ export function createScene(canvas, store) {
     rail: roadY + 9.5 * k,
     things: roadY + 2 * k,
     back: roadY - 7 * k,
-    floor: H - 7 * k,
+    floor: roadY + 10 * k,
+    drawer: roadY + 12 * k,
+    horizon: Math.min(roadY - 60 * k, H * 0.42),
   })
 
+  // Full bleed: the whole road spans the width; the road sits low so the bench recedes behind it and a
+  // drawer front closes the frame below, leaving the crack under the ruler a dark sliver.
   function resize() {
-    const rect = canvas.getBoundingClientRect()
-    W = Math.max(480, rect.width)
-    H = Math.round(Math.max(300, Math.min(560, W * 0.34)))
+    W = Math.max(480, window.innerWidth)
+    H = Math.max(360, window.innerHeight)
+    canvas.style.width = W + 'px'
     canvas.style.height = H + 'px'
     dpr = Math.min(2, window.devicePixelRatio || 1)
     canvas.width = Math.round(W * dpr)
     canvas.height = Math.round(H * dpr)
+    M = Math.max(12, W * 0.01)
     k = (W - 2 * M) / (ROAD.to - ROAD.from)
-    roadY = Math.round(H * 0.64)
+    roadY = Math.round(Math.min(H * 0.76, H - 30 * k))
     builtFor = ''
   }
 
@@ -87,82 +95,176 @@ export function createScene(canvas, store) {
       return
     }
     // The wall and the window light: late afternoon from the right.
-    const wall = c.createRadialGradient(W * 0.92, -H * 0.1, 10, W * 0.8, H * 0.1, W * 0.95)
-    wall.addColorStop(0, '#ffe2a6')
-    wall.addColorStop(0.22, '#e7a95c')
-    wall.addColorStop(0.55, '#7a4a26')
+    const hz = g.horizon
+    const wall = c.createRadialGradient(W * 0.9, -H * 0.05, 10, W * 0.78, H * 0.12, W * 0.95)
+    wall.addColorStop(0, '#ffe6b0')
+    wall.addColorStop(0.2, '#e9ac62')
+    wall.addColorStop(0.55, '#7d4b27')
     wall.addColorStop(1, '#2a1810')
     c.fillStyle = wall
-    c.fillRect(0, 0, W, g.bankTop + 4)
-    // Out-of-focus things at the back of the bench.
+    c.fillRect(0, 0, W, hz + 4)
     c.save()
-    c.filter = `blur(${Math.max(4, 2.2 * k)}px)`
-    // a pea vine climbing the window frame on the right
-    c.strokeStyle = 'rgba(70,110,40,.75)'
+    c.filter = `blur(${Math.max(6, 3 * k)}px)`
+    // the window: a bright pane with mullions, far out of focus
+    const wx0 = W * 0.74, wy1 = hz * 0.86
+    c.fillStyle = 'rgba(255,246,214,.75)'
+    c.fillRect(wx0, -20, W * 0.3, wy1 + 20)
+    c.fillStyle = 'rgba(120,72,36,.55)'
+    c.fillRect(wx0 + W * 0.115, -20, W * 0.012, wy1 + 20)
+    c.fillRect(wx0, wy1 * 0.48, W * 0.3, W * 0.01)
+    c.fillStyle = 'rgba(90,52,26,.7)'
+    c.fillRect(wx0 - W * 0.02, wy1, W * 0.32, W * 0.018)
+    // the pea vine climbing the window
+    c.strokeStyle = 'rgba(70,110,40,.8)'
     c.lineWidth = 2.4 * k
     c.beginPath()
-    c.moveTo(W * 0.96, g.bankTop)
-    c.bezierCurveTo(W * 0.9, H * 0.4, W * 0.99, H * 0.2, W * 0.93, -10)
+    c.moveTo(W * 0.95, wy1)
+    c.bezierCurveTo(W * 0.88, hz * 0.6, W * 0.99, hz * 0.3, W * 0.9, -10)
     c.stroke()
-    c.fillStyle = 'rgba(95,140,55,.7)'
-    for (let i = 0; i < 9; i++) {
+    c.fillStyle = 'rgba(95,140,55,.75)'
+    for (let i = 0; i < 12; i++) {
       c.beginPath()
-      c.ellipse(W * (0.9 + r() * 0.09), H * (0.05 + r() * 0.42), 5 * k, 3 * k, r() * 3, 0, TAU)
+      c.ellipse(W * (0.86 + r() * 0.13), hz * (0.04 + r() * 0.8), 5 * k, 3 * k, r() * 3, 0, TAU)
       c.fill()
     }
-    // a big gear and a jar of screws at the back
-    c.fillStyle = 'rgba(40,24,12,.65)'
+    // a shelf of jars and tools in the dim left of the room
+    c.fillStyle = 'rgba(30,16,8,.55)'
+    c.fillRect(0, hz * 0.34, W * 0.42, 3 * k)
+    for (const [fx, w, h] of [[0.04, 16, 24], [0.11, 11, 30], [0.2, 20, 18], [0.3, 12, 26]]) {
+      c.fillStyle = `rgba(${90 + fx * 200},${60 + fx * 90},30,.3)`
+      c.beginPath()
+      c.roundRect(W * fx, hz * 0.34 - h * k, w * k, h * k, [w * k * 0.3, w * k * 0.3, 2, 2])
+      c.fill()
+    }
+    c.restore()
+    // The far bench recedes out of focus toward the wall.
+    const far = c.createLinearGradient(0, hz, 0, g.bankTop)
+    far.addColorStop(0, '#5a361b')
+    far.addColorStop(0.35, '#8a5a30')
+    far.addColorStop(1, '#c08a50')
+    c.fillStyle = far
+    c.fillRect(0, hz, W, g.bankTop - hz + 2)
+    c.save()
+    c.filter = `blur(${Math.max(2, 1 * k)}px)`
+    grain(c, 0, hz, W, g.bankTop - hz, r, 'rgba(90,50,20,.25)', 30)
+    c.restore()
+    // the far edge of the bench melts into the wall's shadow
+    const seam = c.createLinearGradient(0, hz - 30 * k, 0, hz + 24 * k)
+    seam.addColorStop(0, 'rgba(60,34,16,0)')
+    seam.addColorStop(0.55, 'rgba(70,40,18,.75)')
+    seam.addColorStop(1, 'rgba(90,56,28,0)')
+    c.fillStyle = seam
+    c.fillRect(0, hz - 30 * k, W, 54 * k)
+    // things standing on the far bench, blurred by distance: a thimble, a big gear, a jar of screws,
+    // a pocket watch, a pencil in a cup
+    c.save()
+    c.filter = `blur(${Math.max(4, 1.8 * k)}px)`
+    const bt = hz + (g.bankTop - hz) * 0.42
+    const thing = (x, w, h, col) => { c.fillStyle = col; c.fillRect(x - (w * k) / 2, bt - h * k, w * k, h * k) }
+    // thimble
+    c.fillStyle = 'rgba(190,170,140,.7)'
     c.beginPath()
-    c.arc(W * 0.16, g.bankTop - 34 * k, 30 * k, 0, TAU)
+    c.moveTo(W * 0.035, bt)
+    c.lineTo(W * 0.04, bt - 16 * k)
+    c.quadraticCurveTo(W * 0.035 + 9 * k, bt - 22 * k, W * 0.035 + 18 * k, bt - 16 * k)
+    c.lineTo(W * 0.035 + 19 * k, bt)
+    c.fill()
+    // a big gear, leaning
+    c.fillStyle = 'rgba(50,30,14,.7)'
+    const gx = W * 0.2, gy = bt - 30 * k
+    c.beginPath()
+    c.arc(gx, gy, 30 * k, 0, TAU)
     c.fill()
     for (let i = 0; i < 14; i++) {
-      const a = (i / 14) * TAU
+      const aa = (i / 14) * TAU
       c.save()
-      c.translate(W * 0.16 + Math.cos(a) * 31 * k, g.bankTop - 34 * k + Math.sin(a) * 31 * k)
-      c.rotate(a)
+      c.translate(gx + Math.cos(aa) * 31 * k, gy + Math.sin(aa) * 31 * k)
+      c.rotate(aa)
       c.fillRect(-2 * k, -3 * k, 6 * k, 6 * k)
       c.restore()
     }
-    c.fillStyle = 'rgba(255,220,160,.18)'
-    c.fillRect(W * 0.52, g.bankTop - 58 * k, 34 * k, 52 * k)
-    c.fillStyle = 'rgba(30,18,10,.5)'
-    c.fillRect(W * 0.36, g.bankTop - 90 * k, 5 * k, 86 * k) // a pencil standing in a cup, a fallen-tree scale
+    c.fillStyle = 'rgba(200,150,80,.25)'
+    c.beginPath()
+    c.arc(gx, gy, 9 * k, 0, TAU)
+    c.fill()
+    // jar of screws
+    for (let i = 0; i < 18; i++) {
+      c.fillStyle = `rgba(${150 + r() * 60},${110 + r() * 50},60,.5)`
+      c.fillRect(W * 0.44 - 12 * k + r() * 22 * k, bt - r() * 16 * k - 2 * k, 3 * k, 1.2 * k)
+    }
+    // pocket watch on its side
+    c.fillStyle = 'rgba(214,176,96,.55)'
+    c.beginPath()
+    c.ellipse(W * 0.6, bt - 3 * k, 22 * k, 5 * k, 0, 0, TAU)
+    c.fill()
+    c.fillStyle = 'rgba(250,240,220,.35)'
+    c.beginPath()
+    c.ellipse(W * 0.6, bt - 4 * k, 17 * k, 3.6 * k, 0, 0, TAU)
+    c.fill()
+    // pencil in a cup
+    thing(W * 0.7, 14, 22, 'rgba(60,40,24,.6)')
+    c.save()
+    c.translate(W * 0.7, bt - 20 * k)
+    c.rotate(-0.12)
+    c.fillStyle = 'rgba(40,70,140,.55)'
+    c.fillRect(-1.6 * k, -50 * k, 3.2 * k, 50 * k)
+    c.restore()
     // bokeh: dust and brass catching the sun
-    for (let i = 0; i < 26; i++) {
-      const x = W * (0.45 + r() * 0.55), y = r() * (g.bankTop - 10)
+    for (let i = 0; i < 30; i++) {
+      const x = W * (0.42 + r() * 0.58), y = r() * (bt - 10)
       const rad = (3 + r() * 9) * k * 0.6
-      c.fillStyle = `rgba(255,${200 + Math.floor(r() * 40)},${130 + Math.floor(r() * 60)},${0.12 + r() * 0.22})`
+      c.fillStyle = `rgba(255,${200 + Math.floor(r() * 40)},${130 + Math.floor(r() * 60)},${0.1 + r() * 0.22})`
       c.beginPath()
       c.arc(x, y, rad, 0, TAU)
       c.fill()
     }
     c.restore()
-    // The far bench surface fades into focus toward the road.
-    const far = c.createLinearGradient(0, g.bankTop - 18 * k, 0, g.bankTop)
-    far.addColorStop(0, 'rgba(120,78,40,0)')
-    far.addColorStop(1, 'rgba(150,100,55,.9)')
-    c.fillStyle = far
-    c.fillRect(0, g.bankTop - 18 * k, W, 18 * k)
-    // The drawer crack under the ruler.
-    const gap = c.createLinearGradient(0, g.bankTop, 0, H)
+    // The near bench surface sharpens toward the road.
+    const near = c.createLinearGradient(0, g.bankTop - 14 * k, 0, g.bankTop)
+    near.addColorStop(0, 'rgba(160,105,55,0)')
+    near.addColorStop(1, 'rgba(170,115,62,.9)')
+    c.fillStyle = near
+    c.fillRect(0, g.bankTop - 14 * k, W, 14 * k)
+    // The drawer crack under the ruler: a dark sliver, then the drawer front below it.
+    const gap = c.createLinearGradient(0, g.bankTop, 0, g.drawer)
     gap.addColorStop(0, '#1a0f08')
-    gap.addColorStop(0.6, '#0b0604')
-    gap.addColorStop(1, '#1c120a')
+    gap.addColorStop(1, '#0b0604')
     c.fillStyle = gap
-    c.fillRect(sx(0), g.bankTop, sx(240) - sx(0), H - g.bankTop)
+    c.fillRect(sx(0), g.bankTop, sx(240) - sx(0), g.drawer - g.bankTop)
     // the far lip of the crack, just behind the ruler, in shade
     const lip = c.createLinearGradient(0, g.bankTop, 0, g.rulerTop)
     lip.addColorStop(0, '#7a4f2a')
     lip.addColorStop(1, '#2a180c')
     c.fillStyle = lip
     c.fillRect(sx(0), g.bankTop, sx(240) - sx(0), g.rulerTop - g.bankTop)
-    // the drawer bottom far below, catching a little light
-    const fl = c.createLinearGradient(0, g.floor - 4 * k, 0, H)
+    // the drawer's floor, deep in the crack, catching a little light
+    const fl = c.createLinearGradient(0, g.floor - 3 * k, 0, g.drawer)
     fl.addColorStop(0, 'rgba(90,60,35,0)')
-    fl.addColorStop(0.4, 'rgba(90,60,35,.55)')
-    fl.addColorStop(1, 'rgba(60,38,20,.8)')
+    fl.addColorStop(1, 'rgba(110,74,42,.7)')
     c.fillStyle = fl
-    c.fillRect(sx(0), g.floor - 4 * k, sx(240) - sx(0), H - g.floor + 4 * k)
+    c.fillRect(sx(0), g.floor - 3 * k, sx(240) - sx(0), g.drawer - g.floor + 3 * k)
+    // the drawer front: darker maple, slightly out of focus, with a brass pull
+    c.save()
+    const df = c.createLinearGradient(0, g.drawer, 0, H)
+    df.addColorStop(0, '#6e4322')
+    df.addColorStop(0.06, '#8a5a30')
+    df.addColorStop(1, '#3c2312')
+    c.fillStyle = df
+    c.fillRect(sx(0), g.drawer, sx(240) - sx(0), H - g.drawer)
+    c.fillStyle = 'rgba(255,225,170,.35)'
+    c.fillRect(sx(0), g.drawer, sx(240) - sx(0), 1.2)
+    grain(c, sx(0), g.drawer + 2, sx(240) - sx(0), H - g.drawer, r, 'rgba(50,25,10,.22)', 14)
+    c.filter = `blur(${Math.max(1.5, 0.6 * k)}px)`
+    const px = sx(120), py = g.drawer + Math.min(10 * k, (H - g.drawer) * 0.45)
+    const pull = c.createLinearGradient(0, py - 2 * k, 0, py + 2 * k)
+    pull.addColorStop(0, '#fff0b8')
+    pull.addColorStop(0.5, '#b98d3e')
+    pull.addColorStop(1, '#4a3410')
+    c.fillStyle = pull
+    c.beginPath()
+    c.roundRect(px - 16 * k, py - 1.8 * k, 32 * k, 3.6 * k, 1.8 * k)
+    c.fill()
+    c.restore()
     // The two banks: maple, grain along the top, end grain on the front face.
     for (const [a, b] of [[ROAD.from - M / k, RULER.from], [RULER.to, ROAD.to + M / k]]) {
       const x0 = sx(a), x1 = sx(b)
@@ -309,6 +411,7 @@ export function createScene(canvas, store) {
     ctx.drawImage(layer, 0, 0)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     hits = []
+    placedTags.length = 0
     if (!st) {
       drawText('Waiting for the bench…', W / 2, H / 2, 16, '#f4ead8', 'center')
       return
@@ -325,7 +428,7 @@ export function createScene(canvas, store) {
       const acc = store.accel[b.id] ?? 0
       const target = Math.max(-0.14, Math.min(0.14, -acc * (b.face || 1) * 0.003))
       d.tilt += (target - d.tilt) * Math.min(1, dt * 6)
-      if (b.thinking) d.turn += dt * 5
+      if (b.thinking) d.turn += dt * (b.thinking.kind === 'author' ? 9 : 5)
     }
     for (const id of Object.keys(disp)) if (!st.bodies.some((b) => b.id === id)) delete disp[id]
 
@@ -335,6 +438,7 @@ export function createScene(canvas, store) {
     if (st.notch) notch(g, st.notch, hc)
     if (st.wick) wick(g, st, t, hc, motion)
     hits.push({ kind: 'place', id: 'ruler', label: 'the ruler', x0: sx(0), x1: sx(240), y0: g.rulerTop, y1: g.rulerFace })
+    hits.push({ kind: 'bench', id: 'bench', label: '', x0: 0, x1: W, y0: g.bankTop - 12 * k, y1: Math.min(H, g.drawer + 18 * k) })
     beads(g, st, t, hc, motion)
 
     // Objects lying about.
@@ -354,10 +458,11 @@ export function createScene(canvas, store) {
     for (const b of order) {
       const x = sx(P(b.id))
       const ground = b.kind === 'hand' ? g.rail - 0.6 * k : b.pulled ? g.rulerTop - 2 * k : g.lane
-      const scale = b.kind === 'hand' ? 1.15 : b.pulled ? 0.86 : 1
+      // Figures are drawn a little larger than their bodies so their silhouettes read; positions stay exact.
+      const scale = b.kind === 'hand' ? 1.4 : b.pulled ? 1.1 : FIG
       const kk = k * scale
       if (!hc) shadow(x, ground, kk, b.kind === 'hand' ? 0.7 : 1)
-      if (store.selected === b.id) spotlight(x, ground, kk, b, hc)
+      if (store.focus === b.id) spotlight(x, ground, kk, b, hc)
       const face = b.face || 1
       const d = disp[b.id]
       ctx.save()
@@ -367,7 +472,7 @@ export function createScene(canvas, store) {
       const holding = b.holding
       drawBody(ctx, b, {
         lit: face, hc, motion, time: t, v: b.v, tilt: motion ? d.tilt : 0, crazing,
-        thinking: !!b.thinking, keyTurn: d.turn,
+        thinking: !!b.thinking, keyTurn: d.turn, keyScale: b.thinking ? 1.8 : 1,
         turn: (r) => (face * P(b.id)) / r,
       }, holding)
       ctx.restore()
@@ -379,39 +484,51 @@ export function createScene(canvas, store) {
         ctx.restore()
       }
       const top = ground - height(b) * kk
-      b._screen = { x, top, ground }
+      b._screen = screens[b.id] = { x, top, ground }
       hits.push({ kind: 'body', id: b.id, label: b.name, x0: x - (b.width / 2 + 4) * kk, x1: x + (b.width / 2 + 4) * kk, y0: top - 3 * k, y1: ground + 2 * k })
     }
     signals(g, st, t, hc, motion)
-    // Labels after everything so they stay legible.
+    effects(g, st, t, hc, motion)
+    // Name tags after everything so they stay legible; a speaking machine's bubble carries its name instead.
     for (const b of st.bodies) {
-      const s = b._screen
-      if (!s) continue
-      const sel = store.selected === b.id
-      const name = b.kind === 'hand' ? 'First Hand' : b.name
-      if (b.kind === 'hand') drawText(name, s.x, s.ground + 4.2 * k, Math.max(10, 2.6 * k), hc ? '#ffd21a' : 'rgba(255,240,205,.85)', 'center', true)
-      else {
-        drawText(name + (b.capacity ? `  ${b.drops}/${b.capacity}` : ''), s.x, s.top - 3.2 * k, Math.max(11, 3 * k), sel ? (hc ? '#ffd21a' : '#ffe9b0') : hc ? '#fff' : 'rgba(255,240,210,.9)', 'center', true, sel)
-        if (b.thinking) {
-          const secs = Math.max(0, t - b.thinking.since).toFixed(1)
-          drawText(`thinking · ${b.thinking.kind} · ${secs} s`, s.x, s.top - 7.2 * k, Math.max(10, 2.5 * k), hc ? '#ffd21a' : '#ffd38a', 'center', true, false, true)
-        }
-      }
+      const sc = b._screen
+      if (!sc || store.speakingNow?.has(b.id) || store.titled) continue
+      if (b.kind === 'hand') { if (store.youTag) chip('you', sc.x, sc.top - 3 * k, Math.max(12, Math.min(15, 3.4 * k)), hc).draw() }
+      else nameTag(b, sc, t, hc)
     }
     filament(g, st, t, hc, motion)
-    marksForPointing(st, hc)
+    threads(g, st, t, hc, motion)
     if (motion) dust(dt, g)
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.drawImage(overlay, 0, 0)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    if (store.hover) {
+    if (store.hover && store.hover.kind !== 'bench') {
       const h = store.hover
-      ctx.strokeStyle = hc ? '#ffd21a' : 'rgba(255,230,160,.9)'
-      ctx.setLineDash([4, 3])
-      ctx.lineWidth = 1.2
-      ctx.strokeRect(h.x0, h.y0, h.x1 - h.x0, h.y1 - h.y0)
+      const cx = (h.x0 + h.x1) / 2, cy = (h.y0 + h.y1) / 2
+      ctx.strokeStyle = hc ? '#ffd21a' : store.speaking ? 'rgba(150,225,255,.9)' : 'rgba(255,236,190,.75)'
+      ctx.lineWidth = 1.4
+      ctx.setLineDash([3, 4])
+      ctx.beginPath()
+      ctx.ellipse(cx, cy, (h.x1 - h.x0) / 2 + 5, (h.y1 - h.y0) / 2 + 5, 0, 0, TAU)
+      ctx.stroke()
       ctx.setLineDash([])
-      drawText(h.label, (h.x0 + h.x1) / 2, h.y1 + 13, 12, hc ? '#ffd21a' : '#fff3d6', 'center', true)
+      if (h.kind !== 'body') paperLabel(h.label, cx, h.y0 - 14, hc)
+    }
+    if (store.hover?.kind === 'bench' && !store.speaking) {
+      // where the Hand would go
+      const x = store.hover.px
+      ctx.fillStyle = hc ? '#ffd21a' : 'rgba(255,236,190,.55)'
+      ctx.beginPath()
+      ctx.ellipse(x, g.rail, 4 * k * 0.6, 1.2 * k * 0.6, 0, 0, TAU)
+      ctx.fill()
+    }
+    if (st.handTarget != null) {
+      const x = sx(st.handTarget)
+      ctx.strokeStyle = hc ? '#ffd21a' : 'rgba(255,236,190,.8)'
+      ctx.lineWidth = 1.2
+      ctx.beginPath()
+      ctx.ellipse(x, g.rail, 3.2 * k, 1 * k, 0, 0, TAU)
+      ctx.stroke()
     }
   }
 
@@ -558,12 +675,12 @@ export function createScene(canvas, store) {
     ctx.restore()
     ctx.fillStyle = hc ? '#ffd21a' : '#b08a3e'
     ctx.fillRect(x - wd / 2 - 0.6 * k, base - ht - 1.2 * k, wd + 1.2 * k, 1.2 * k)
-    drawText(`well · ${w.drops}`, x, base - ht - 4.5 * k, Math.max(10, 2.6 * k), hc ? '#fff' : 'rgba(255,240,205,.85)', 'center', true)
     hits.push({ kind: 'place', id: 'well', label: 'the well', x0: x - wd / 2, x1: x + wd / 2, y0: py - 3 * k, y1: base })
   }
 
   function bed(g, st, hc) {
     const bd = st.bed
+    { const k = kq() // the pot is drawn at its own, larger scale
     const x = sx(bd.x), base = g.back, ht = 19 * k, top = base - ht
     const m = bd.moisture, [lo, hi] = bd.band
     const wet = Math.max(0, Math.min(1, m / (hi + 4)))
@@ -600,11 +717,15 @@ export function createScene(canvas, store) {
       ctx.fill()
     }
     // the pea seedling: wilts below the band, stands in it, yellows above it
-    const droop = m < lo ? (lo - m) / lo : 0
+    const perkP = store.perk ? Math.max(0, 1 - (performance.now() - store.perk) / 1100) : 0
+    const droop = Math.max(0, (m < lo ? (lo - m) / lo : 0) - perkP * 0.25)
     const sick = m > hi ? Math.min(1, (m - hi) / 6) : 0
     const stem = hc ? '#5fd35f' : `rgb(${Math.round(80 + 90 * sick)},${Math.round(130 + 20 * sick)},${Math.round(50 - 10 * sick)})`
     const sy = top - 3.4 * k
-    const tipX = x + (2 + 16 * droop) * k, tipY = sy - (38 - 26 * droop) * k
+    const bounce = store.reduced ? 0 : perkP * Math.sin(perkP * 14) * 2.2 * k
+    const story = st.story ?? {}
+    const grow = 0.72 + 0.42 * Math.min(1, (story.delivered ?? 0) / (story.goal || 12))
+    const tipX = x + (2 + 16 * droop) * k, tipY = sy - (38 * grow - 26 * droop) * k - bounce
     ctx.strokeStyle = stem
     ctx.lineWidth = Math.max(1.5, 0.9 * k)
     ctx.beginPath()
@@ -624,6 +745,22 @@ export function createScene(canvas, store) {
     leaf(x - 2 * k, sy - 14 * k, -0.4, 1)
     leaf(x - 2 * k, sy - 15 * k, 0.4, -1)
     leaf(tipX, tipY, -0.2, 1)
+    if (grow > 0.9) leaf(x - 2.5 * k, sy - 26 * grow * k, -0.6, 1), leaf(x - 2.5 * k, sy - 27 * grow * k, 0.5, -1)
+    // at the goal a pea flower opens at the tip
+    if ((story.delivered ?? 0) >= (story.goal || 12)) {
+      ctx.save()
+      ctx.translate(tipX + 1.5 * k, tipY - 1 * k)
+      for (const [a, c] of [[-0.5, hc ? '#fff' : '#f7e9f2'], [0.6, hc ? '#fff' : '#efd3e6'], [0, hc ? '#ff66cc' : '#d98bb8']]) {
+        ctx.save()
+        ctx.rotate(a)
+        ctx.beginPath()
+        ctx.ellipse(0, -2.2 * k, 1.9 * k, 2.6 * k, 0, 0, TAU)
+        ctx.fillStyle = c
+        ctx.fill()
+        ctx.restore()
+      }
+      ctx.restore()
+    }
     // tendril
     ctx.lineWidth = Math.max(1, 0.35 * k)
     ctx.beginPath()
@@ -658,9 +795,10 @@ export function createScene(canvas, store) {
     ctx.strokeStyle = m < lo || m > hi ? (hc ? '#ff3030' : '#b3261e') : hc ? '#fff' : '#2b1a0c'
     ctx.lineWidth = Math.max(1, 0.35 * k)
     ctx.stroke()
-    drawText(`bed · ${m} (${lo}–${hi})`, x, base - ht * 0.45, Math.max(10, 2.6 * k), hc ? '#fff' : 'rgba(255,240,205,.85)', 'center', true)
-    hits.push({ kind: 'place', id: 'bed', label: 'the root bed', x0: x - 16 * k, x1: x + 16 * k, y0: tipY - 6 * k, y1: base })
+    hits.push({ kind: 'place', id: 'bed', label: 'the seedling', x0: x - 16 * k, x1: x + 16 * k, y0: tipY - 6 * k, y1: base })
+      }
   }
+  const kq = () => k * POT
 
   function notch(g, n, hc) {
     const x0 = sx(n.from), x1 = sx(n.to), y = g.rulerTop
@@ -676,7 +814,6 @@ export function createScene(canvas, store) {
     ctx.fillStyle = hc ? '#ffd21a' : '#c69c48'
     for (const x of [x0, x1]) ctx.fillRect(x - 1, g.rulerFront, 2, g.rulerFace - g.rulerFront + 2 * k)
     ctx.fillRect(x0, g.rulerFace + 1.6 * k, x1 - x0, 0.5 * k)
-    drawText('notch', (x0 + x1) / 2, g.rulerFace + 10 * k, Math.max(10, 2.4 * k), hc ? '#fff' : 'rgba(255,240,205,.8)', 'center', true)
     hits.push({ kind: 'place', id: 'notch', label: 'the notch', x0, x1, y0: y - 5 * k, y1: y })
   }
 
@@ -787,8 +924,8 @@ export function createScene(canvas, store) {
           ctx.fill()
         }
       }
-      // Reduced motion: a still glyph of the pattern above the emitter while it plays.
-      if (!motion && t <= s.until + 1) drawText((s.kind === 'light' ? '☼ ' : '♪ ') + s.pattern.replaceAll('.', '·').replaceAll('-', '–'), ex, ey - 22 * k, 14, hc ? '#ff0' : '#ffe9b0', 'center', true, true)
+      // The pattern itself, pencilled on a slip above the emitter while it plays.
+      if (t <= s.until + 1.2) chip((s.kind === 'light' ? '☼ ' : '♪ ') + s.pattern.replaceAll('.', '·').replaceAll('-', '–'), ex, ey - (from?.kind === 'hand' ? 26 : 16) * k, 15, hc, { italic: false }).draw()
       // What arrives at each listener: a bright ring if heard, a grey cross if lost.
       for (const [id, l] of Object.entries(s.listeners ?? {})) {
         const lb = st.bodies.find((b) => b.id === id)
@@ -842,19 +979,174 @@ export function createScene(canvas, store) {
     }
   }
 
-  function marksForPointing(st, hc) {
+  // While the player talks, a fine thread runs from the Hand's lamp to each thing it points at.
+  function threads(g, st, t, hc, motion) {
     if (!store.speaking) return
+    const hand = st.bodies.find((b) => b.kind === 'hand')
+    if (!hand?._screen) return
+    const a = { x: hand._screen.x + (hand.face || 1) * 1.5 * k, y: hand._screen.top - 0.5 * k }
     for (const id of store.pointing) {
-      const h = hits.find((x) => x.id === id && x.kind !== 'signal')
+      const h = hits.find((x) => x.id === id && x.kind !== 'signal' && x.kind !== 'bench')
       if (!h) continue
-      const cx = (h.x0 + h.x1) / 2, cy = (h.y0 + h.y1) / 2
-      ctx.strokeStyle = hc ? '#0ff' : 'rgba(150,230,255,.95)'
-      ctx.lineWidth = 2
+      const b = { x: (h.x0 + h.x1) / 2, y: (h.y0 + h.y1) / 2 }
+      const mx = (a.x + b.x) / 2, my = Math.min(a.y, b.y) - 18 * k
+      ctx.strokeStyle = hc ? '#0ff' : 'rgba(170,232,255,.85)'
+      ctx.lineWidth = hc ? 2 : 1
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.quadraticCurveTo(mx, my, b.x, b.y)
+      ctx.stroke()
       ctx.setLineDash([3, 3])
       ctx.beginPath()
-      ctx.ellipse(cx, cy, (h.x1 - h.x0) / 2 + 4, (h.y1 - h.y0) / 2 + 4, 0, 0, TAU)
+      ctx.ellipse(b.x, b.y, (h.x1 - h.x0) / 2 + 4, (h.y1 - h.y0) / 2 + 4, 0, 0, TAU)
       ctx.stroke()
       ctx.setLineDash([])
+      if (motion) {
+        const f = (t * 0.8 + id.length * 0.13) % 1
+        ctx.beginPath()
+        ctx.arc((1 - f) ** 2 * a.x + 2 * (1 - f) * f * mx + f * f * b.x, (1 - f) ** 2 * a.y + 2 * (1 - f) * f * my + f * f * b.y, 1.6, 0, TAU)
+        ctx.fillStyle = 'rgba(230,250,255,.95)'
+        ctx.fill()
+      }
+    }
+  }
+
+  const SERIF = '"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif'
+  function chip(text, x, y, size, hc, { italic = true, ink = '#3a2a18', paper = 'rgba(247,238,218,.94)', extra = 0 } = {}) {
+    ctx.font = `${italic ? 'italic ' : ''}${Math.round(size)}px ${SERIF}`
+    const w = ctx.measureText(text).width + 12 + extra, h = size + 7
+    const x0 = Math.max(4, Math.min(W - w - 4, x - w / 2))
+    return { x0, y0: y - h, w, h, draw() {
+      ctx.save()
+      if (!hc) { ctx.shadowColor = 'rgba(30,15,5,.35)'; ctx.shadowBlur = 4; ctx.shadowOffsetY = 1 }
+      ctx.fillStyle = hc ? '#000' : paper
+      ctx.beginPath()
+      ctx.roundRect(this.x0, this.y0, w, h, 3)
+      ctx.fill()
+      ctx.restore()
+      if (hc) { ctx.strokeStyle = '#ffd21a'; ctx.lineWidth = 1; ctx.strokeRect(this.x0 + 0.5, this.y0 + 0.5, w - 1, h - 1) }
+      ctx.font = `${italic ? 'italic ' : ''}${Math.round(size)}px ${SERIF}`
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillStyle = hc ? '#fff' : ink
+      ctx.fillText(text, this.x0 + 6 + extra, this.y0 + h / 2 + 0.5)
+    } }
+  }
+  function paperLabel(text, x, y, hc) {
+    chip(text, x, y, 13, hc).draw()
+  }
+
+  // A small paper tag above each machine: its name; three dots while it thinks; a turning gear while it
+  // rewrites its own code. Tags that would touch are staggered.
+  const placedTags = []
+  function nameTag(b, sc, t, hc) {
+    const size = Math.max(12, Math.min(15, 3.4 * k))
+    const author = b.thinking?.kind === 'author'
+    const c = chip(b.name + (b.thinking ? '      ' : ''), sc.x, sc.top - 5 * k, size, hc, { extra: author ? size : 0 })
+    for (const p of placedTags) if (c.x0 < p.x0 + p.w + 3 && p.x0 < c.x0 + c.w + 3 && c.y0 < p.y0 + p.h && p.y0 < c.y0 + c.h) c.y0 = p.y0 - c.h - 3
+    placedTags.push(c)
+    // a thread from the tag down to the machine
+    ctx.strokeStyle = hc ? '#ffd21a' : 'rgba(250,240,220,.45)'
+    ctx.lineWidth = 0.8
+    ctx.beginPath()
+    ctx.moveTo(sc.x, c.y0 + c.h)
+    ctx.lineTo(sc.x, sc.top - 1.5 * k)
+    ctx.stroke()
+    c.draw()
+    if (b.thinking) {
+      ctx.font = `italic ${Math.round(size)}px ${SERIF}`
+      const nameW = ctx.measureText(b.name).width
+      const x = c.x0 + 6 + (author ? size : 0) + nameW + 7
+      for (let i = 0; i < 3; i++) {
+        const a = store.reduced ? 0.8 : 0.3 + 0.7 * Math.max(0, Math.sin(t * 4 - i * 0.9))
+        ctx.fillStyle = hc ? `rgba(255,210,26,${a})` : `rgba(120,80,30,${a})`
+        ctx.beginPath()
+        ctx.arc(x + i * 5, c.y0 + c.h / 2 + 2, 1.5, 0, TAU)
+        ctx.fill()
+      }
+    }
+    if (author) gear(c.x0 + 4 + size * 0.45, c.y0 + c.h / 2, size * 0.42, store.reduced ? 0 : t * 2.4, hc, 1)
+    tags[b.id] = c
+  }
+
+  function gear(x, y, r, a, hc, alpha) {
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.rotate(a)
+    ctx.globalAlpha = alpha
+    ctx.fillStyle = hc ? '#ffd21a' : '#b8913f'
+    ctx.beginPath()
+    const teeth = 8
+    for (let i = 0; i < teeth * 2; i++) {
+      const rr = i % 2 ? r * 0.72 : r
+      const a0 = (i / (teeth * 2)) * TAU
+      ctx.lineTo(Math.cos(a0) * rr, Math.sin(a0) * rr)
+    }
+    ctx.closePath()
+    ctx.fill()
+    ctx.strokeStyle = hc ? '#000' : 'rgba(60,40,12,.8)'
+    ctx.lineWidth = 0.8
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(0, 0, r * 0.3, 0, TAU)
+    ctx.fillStyle = hc ? '#000' : '#5e4416'
+    ctx.fill()
+    ctx.restore()
+  }
+
+  // Payoff beats drawn in the world: a glow when a machine learns, a gear that spins up when it rewrites its
+  // code, a splash and a perk of the seedling when a drop arrives.
+  function effects(g, st, t, hc, motion) {
+    const now = performance.now()
+    store.fx = (store.fx ?? []).filter((f) => now - f.t0 < f.dur)
+    for (const f of store.fx) {
+      const p = (now - f.t0) / f.dur
+      const fade = p < 0.15 ? p / 0.15 : 1 - Math.max(0, (p - 0.6) / 0.4)
+      if (f.kind === 'glow' || f.kind === 'gear') {
+        const b = st.bodies.find((x) => x.id === f.id)
+        const sc = b?._screen
+        if (!sc) continue
+        const cx = sc.x, cy = (sc.top + sc.ground) / 2
+        const R = 26 * k * (motion ? 0.9 + 0.1 * Math.sin(p * 9) : 1)
+        const gr = ctx.createRadialGradient(cx, cy, 2, cx, cy, R)
+        gr.addColorStop(0, hc ? `rgba(255,230,0,${0.5 * fade})` : `rgba(255,226,150,${0.55 * fade})`)
+        gr.addColorStop(1, 'rgba(255,226,150,0)')
+        ctx.fillStyle = gr
+        ctx.beginPath()
+        ctx.arc(cx, cy, R, 0, TAU)
+        ctx.fill()
+        if (f.kind === 'gear') {
+          // two brass gears spin up out of the machine's back, where its winding key is
+          const face = b.face || 1
+          const gx = cx - face * 13 * k, y = cy - 4 * k - (motion ? p * 4 * k : 0)
+          gear(gx, y, 5.5 * k * (0.6 + 0.4 * Math.min(1, p * 3)), motion ? p * 9 : 0, hc, fade)
+          gear(gx - face * 7.5 * k, y + 4 * k, 3.4 * k * (0.6 + 0.4 * Math.min(1, p * 3)), motion ? -p * 15 + 0.3 : 0, hc, fade)
+          const cx2 = gx
+          if (motion) for (let i = 0; i < 8; i++) {
+            const a = (i / 8) * TAU + p
+            const d = 9 * k + p * 10 * k
+            ctx.fillStyle = `rgba(255,240,190,${fade * 0.9})`
+            ctx.beginPath()
+            ctx.arc(cx2 + Math.cos(a) * d, y + Math.sin(a) * d * 0.6, 1.4, 0, TAU)
+            ctx.fill()
+          }
+        }
+      } else if (f.kind === 'splash') {
+        const x = sx(st.bed.x), y = g.back - 21.5 * k * POT
+        if (motion) for (let i = 0; i < 6; i++) {
+          const a = Math.PI * (1.15 + (i / 5) * 0.7)
+          const d = p * 7 * k
+          ctx.fillStyle = hc ? '#33d6ff' : `rgba(170,225,240,${1 - p})`
+          ctx.beginPath()
+          ctx.arc(x + Math.cos(a) * d, y + Math.sin(a) * d + p * p * 8 * k, 1.1 * k * (1 - p * 0.5), 0, TAU)
+          ctx.fill()
+        }
+        ctx.strokeStyle = hc ? '#33d6ff' : `rgba(200,240,255,${0.8 * (1 - p)})`
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.ellipse(x, y + 0.5 * k, (3 + p * 10) * k, (0.8 + p * 2) * k, 0, 0, TAU)
+        ctx.stroke()
+      }
     }
   }
 
@@ -880,7 +1172,7 @@ export function createScene(canvas, store) {
   /** The topmost thing under a point in CSS pixels. */
   function hit(px, py) {
     const inside = hits.filter((h) => px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1)
-    const rank = { body: 0, object: 1, place: 2, signal: 3 }
+    const rank = { body: 0, object: 1, place: 2, signal: 3, bench: 4 }
     inside.sort((a, b) => rank[a.kind] - rank[b.kind])
     return inside[0] ?? null
   }
@@ -888,8 +1180,14 @@ export function createScene(canvas, store) {
   /** Screen position above a body for speech bubbles. */
   const anchor = (id) => {
     const b = store.state?.bodies.find((x) => x.id === id)
-    return b?._screen ? { x: b._screen.x, y: b._screen.top - (b.thinking ? 11 : 7) * k } : null
+    const sc = b && screens[id]
+    return sc ? { x: sc.x, y: sc.top - 4 * k, top: sc.top, ground: sc.ground, half: (b.width / 2) * k, tag: tags[id] } : null
+  }
+  /** Where a thing is on screen (CSS pixels), for hints and cards. */
+  const where = (id) => {
+    const h = hits.find((x) => x.id === id && x.kind !== 'signal')
+    return h ? { x: (h.x0 + h.x1) / 2, y: h.y0, x0: h.x0, x1: h.x1, y0: h.y0, y1: h.y1 } : null
   }
 
-  return { frame, resize, hit, anchor, toWorld: wx, get k() { return k } }
+  return { frame, resize, hit, anchor, where, toWorld: wx, toScreen: sx, get k() { return k }, get W() { return W }, get H() { return H } }
 }

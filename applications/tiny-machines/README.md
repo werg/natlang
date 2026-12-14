@@ -14,11 +14,23 @@ this is its Gate A: one crossing, two minds, one minute. The design, part by par
 node server.mjs            # http://127.0.0.1:4175
 ```
 
-- ← → drive the First Hand along the bench. E takes what is in reach, Q puts it down, T ties it to the selected machine.
-- Click a machine to talk to it. While you type, click things to point at them.
-- Tap a signal with the "." and "-" buttons. The Listening Glass shows what each listener actually heard.
-- Build a notch (needs the three wood scraps) or a wick (needs the spool of thread).
-- Open a machine's pattern book to read the controller it runs: the TypeScript it wrote itself.
+`TINY_PUBLIC=dir` serves the page from another directory, for working on a copy while someone plays.
+
+The chapter opens on a title card and a stopped clock. The objective is on the paper tag at the top left: get 12
+drops to the seedling. The seedling's posture and the hygrometer in its pot are its health; it grows with each drop.
+If its soil stays dry for a minute the chapter is lost. The founders' starting code alone delivers nothing: they
+meet on the ruler and back up forever.
+
+- Click a machine to talk to it. A paper slip opens above it; while you type, click things to point at them (a
+  thread runs from your Hand to each). Its replies appear as speech bubbles.
+- Double-click a machine (or the loupe on the slip, or I) to open its notebook: what it is doing and what it
+  decided, with the model's odds; its own code, every version, with the changes marked; what it learned and from
+  whom; the Listening Glass for the signals it sent and heard; its diary.
+- Click the bench, or drag your Hand, to move it (← → work too). Actions appear beside the Hand when they apply:
+  take, put down, tie onto a machine, build a passing notch (the wood scraps, on the ruler) or a wick (the thread).
+  Click the Hand to tap a signal (or hold Space).
+- The brass plaque at the top right starts and stops the clock, sets the speed, and holds the settings (high
+  contrast, reduced motion, keys, bench number, restart). Press ? for all keys.
 
 Each machine's mind thinks on the local model (natlang's shared server, on the GPU when the machine has one). A
 machine writes new controller code on the frontier tier (`TINY_AUTHOR=local` keeps it local). `TINY_MODEL=off` runs

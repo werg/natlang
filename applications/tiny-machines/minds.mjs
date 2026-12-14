@@ -95,7 +95,7 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
     let input = { citizen: card(id), lesson, manual: contract, current, conventions: memory(id).conventions ?? [] }
     for (let attempt = 0; attempt < 2; attempt++) {
       const draft = await call(id, 'author', input, { tier: authorTier(), priority: STORY })
-      const problems = await verify(draft.source)
+      const problems = await verify(draft.source, { together: true })
       s.events.push({ n: ++s.serial, t: +s.t.toFixed(3), kind: 'draft', body: id, attempt, problems })
       if (!problems.length) return republic.install(id, { source: draft.source, summary: draft.summary, conventions: draft.conventions, lesson, from: lesson.from })
       // One retry, with the exact problems: the error teaches the fix.
@@ -185,7 +185,8 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
         const known = [...(memory(id).lessons ?? []).map((l) => `${l.when}: ${l.then}${l.signal ? ` (signal "${l.signal}" means ${l.meaning})` : ''}`),
           ...(memory(id).conventions ?? []).map((c) => `"${c.pattern}" means ${c.meaning}`)]
         const line = await call(id, 'say', { speaker: card(id), listener: speaker, intent: 'answer the question so they can act on it, naming the signal and when to use it', evidence: `${speaker} asked: ${m.words}. What I know: ${known.join('; ') || 'nothing yet'}` }, { priority })
-        return republic.speak(id, m.from, line, { answer: false })
+        // The answer reaches the asker's mind: it may learn from it. Its acknowledgement ends the exchange.
+        return republic.speak(id, m.from, line, { depth })
       }
       const note = await call(id, 'lesson', input, { priority })
       const lesson = { ...note, from: speaker, words: m.words }
@@ -193,7 +194,7 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       const understood = await call(id, 'say', { speaker: card(id), listener: speaker, intent: 'tell them what you will now do, in your own words', evidence: `${speaker} said: ${m.words} I wrote down: when ${note.when}, ${note.then}.` }, { priority })
       republic.speak(id, m.from, understood, { answer: false })
       if (m.offered) {
-        const problems = await verify(m.offered)
+        const problems = await verify(m.offered, { together: true })
         if (!problems.length) {
           republic.install(id, { source: m.offered, summary: `a copy of ${speaker}'s method`, conventions: m.conventions ?? [], lesson, from: speaker, copied: true })
           return
@@ -216,7 +217,10 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
     if (!box) boxes.set(id, (box = { queue: [], busy: false }))
     // A newer question about the road replaces an older unanswered one: only the latest situation matters.
     if (message.kind === 'ask') box.queue = box.queue.filter((q) => q.kind !== 'ask')
+    // Words come first (someone is waiting for an answer), then signals heard, then the controller's own question.
     box.queue.push(message)
+    const rank = { words: 0, heard: 1, ask: 2 }
+    box.queue.sort((a, b) => (rank[a.kind] ?? 1) - (rank[b.kind] ?? 1))
     pump(id)
   }
   async function pump(id) {

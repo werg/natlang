@@ -54,11 +54,19 @@ again.
 | Tier construction and scored decisions | crisp: `../routines/tiers.mjs` | shared helper; Emberdeep and Greyvale each have an older copy |
 | Journal, save and replay | crisp | exact durability (§10.6) |
 | Rendering, the Listening Glass strips, pointing | crisp (`public/`) | presentation of exact records; a gloss appears only when a mind has recorded one |
+| The chapter: objective (12 drops to the bed), win, loss (bed dry for 60 s), drops per carrier | crisp (`chapter()` in `republic.mjs`) | an exact measure on the ledger; any way of getting water there counts, so it is no solution flag |
+| What the founders' code alone would have delivered | crisp (`baseline()`: the same seed, no minds) | a measured comparison for the end card, not a claim |
+| Hints, story captions and payoff notes | crisp (`public/app.js`) | presentation keyed to recorded events (a lesson, an installed edition, an arrival); they quote only what a machine actually wrote or said |
 
 A first version had one `understand.nl` return a union (lesson, question or refusal, with a nested lesson). The
 1.7B local model could not shape that result and failed four times in a row. The split above is what runs. The
 generating pages (`lesson`, `say`, `teach`, `author`) use `readout: json`: they are pure, need no tools, and the small
 model answers them in one compact turn.
+
+A newly written or copied controller must also pass the convention test (`meetsItself`). Two carriers both run it
+in the opening's crossing, one full and one empty, and a drop must reach the bed within 40 s. This test is exact and
+crisp: it is the verifier of what the authoring stage produces. It catches a lesson written down from the wrong side,
+where both carriers give way or both go.
 
 Only citizens have minds; the First Hand is the player, so nothing it hears is routed to a mind.
 

@@ -3,6 +3,37 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Emberdeep: hearing standing orders as orders
+
+[Hear](../applications/emberdeep/hold/hear.nl) sorted the overseer's words into dig, build, order or question, and
+with the local model it sent almost every standing order to "dig". "Bodil, always cut gems into jewels at the mason's
+bench before any other work" marked rock instead of rewriting Bodil's habits. On 13 fixed phrasings (six orders, three
+digs, two builds, two questions), the old text routed 7 correctly and 1 of the 6 orders. The new text lists order
+first, says what a rule covers (stock, which work comes first, what to do with gems, ore or stone, when to eat,
+sleep, fight or flee) and that a rule is an order even when it mentions digging, gems or a workshop. Dig and build
+now name "one place the words name". It routes all 13. An intermediate text with the same wording but dig listed
+first routed 8, so the order of the options matters to this model. These are development phrasings, not a held-out
+set. [Answer](../applications/emberdeep/hold/answer.nl), the dwarf's one-line reply to a question, ran in the full
+tool loop and in a live game failed four times in a row to hand back its string, so the player saw no answer. It is a
+tool-free extraction of one sentence, so it now uses the JSON readout; three probe questions each came back in about
+seven seconds. Separately, the steward's morning news no longer includes the milestone lines the interface writes into the
+chronicle, so what the steward reads is unchanged by the new interface.
+
+### 2026-12-14 — Tiny Machines: the taught words govern the code, and a convention must resolve itself
+
+The small model wrote down "full cups go first" from the wrong side: Pip, carrying water, noted "when Nacre … carrying
+an empty cup, back off". The frontier code writer implemented the note faithfully, both carriers gave way, and in three
+of the designer's live games no drop crossed. [The authoring page](../applications/tiny-machines/mind/author.nl) now
+follows lesson.words wherever the citizen's notes disagree or are narrower. "You" in the words means the citizen.
+Turn-taking rules are written with both sides: give way in one role, go in the other. [The lesson
+page](../applications/tiny-machines/mind/lesson.nl) asks for a general rule without positions. Verification of new or
+copied code now includes an exact convention test: two carriers that both run the draft meet head-on, and the draft is
+rejected if no drop reaches the bed within 40 s. The rejection teaches the fix ("make sure that in each meeting exactly
+one of them goes"). In four live openings afterwards, every edition passed on the first draft with both sides written,
+and 10–20 drops were delivered by 260 s. The founders deliver 0. Answers to a machine's question now reach the asker's
+mind, so Tack learned the convention from Nacre or Pip and rewrote its own code. Words are handled ahead of the
+controller's repeated question in each mind's inbox.
+
 ### 2026-12-14 — Tiny Machines: views in relations, lines from the facts they need
 
 A [Tiny Machines](../applications/tiny-machines/minds.mjs) mind no longer sees its surroundings in millimetres and
