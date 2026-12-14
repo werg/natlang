@@ -59,6 +59,7 @@ class PerCallNeuralHKBCompiler:
     def __init__(self, engine, head: CompiledSiteHead, *, adapter_id: str, release_root: str | Path,
                  writer=None, scoped_kb=None, seed_kb=None, basis_module: LearnedBankBasis | None = None,
                  native_query_projector=None,
+                 immutable_basis: bool = False,
                  max_cache_entries: int = 256,
                  max_header_cache_entries: int = 128,
                  cleanup_evicted_releases: bool = True):
@@ -74,6 +75,7 @@ class PerCallNeuralHKBCompiler:
         self.scoped_kb = scoped_kb
         self.seed_kb = seed_kb
         self.basis_module = basis_module
+        self.immutable_basis = bool(immutable_basis)
         self.max_cache_entries = int(max_cache_entries)
         self.max_header_cache_entries = int(max_header_cache_entries)
         self.cleanup_evicted_releases = bool(cleanup_evicted_releases)
@@ -150,7 +152,7 @@ class PerCallNeuralHKBCompiler:
             self._header_cache_hits += 1
             return cached
         self._header_cache_misses += 1
-        state_id = init_header_state(self.engine, messages, tools, header)
+        state_id = init_header_state(self.engine, messages, tools, header, base_only=True) if self.immutable_basis else init_header_state(self.engine, messages, tools, header)
         init_block = self.engine.store.get_native_state(state_id).block
         if self.max_header_cache_entries >= 0:
             self._header_state_cache[static_key] = (state_id, init_block)
@@ -392,17 +394,18 @@ class PerCallNeuralHKBCompiler:
             scope_cores = []
             for text in req.scope_headers:
                 try:
-                    sid = init_header_state(self.engine, req.messages, req.tools, text)
+                    sid = (init_header_state(self.engine, req.messages, req.tools, text, base_only=True)
+                           if self.immutable_basis else init_header_state(self.engine, req.messages, req.tools, text))
                     scope_writes.append('in-call')
                 except ValueError:
-                    sid = self.engine.native_write_text(text)['id']
+                    sid = self.engine.native_write_text(text, **({'adapters': []} if self.immutable_basis else {}))['id']
                     scope_writes.append('alone')
                 block = self.engine.store.get_native_state(sid).block
                 scope_cores.append(self.head(init_block_values(block), kv=False, apply_dropout=False).cores)
             extra_cores = compose_site_cores(*scope_cores)
         out_dir = self.release_root / (f'{key[:16]}-sample' if stochastic else key[:16])
         result = compile_release(
-            self.engine, self.head, adapter_id=self.adapter_id, init_block=init_block, basis_module=self.basis_module,
+            self.engine, self.head, adapter_id=self.adapter_id, init_block=init_block, basis_module=None if self.immutable_basis else self.basis_module,
             z_support=z_support, w_support=w_support, support_valid=support_valid,
             z_kb=z_kb, k_kb=k_kb, w_kb=w_kb, kb_valid=kb_valid, log_sigma_kb=log_sigma_kb,
             extra_cores=extra_cores, out=out_dir,
