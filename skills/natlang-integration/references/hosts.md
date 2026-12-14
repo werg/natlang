@@ -180,6 +180,8 @@ A driver is an ordinary function, so it composes: wrap one to limit requests in 
 
 A custom managed GGUF needs `local.contextTokens` or `NATLANG_MODEL_CONTEXT_TOKENS` before startup; both are
 positive whole-number per-slot limits. On `model-context-required`, set the actual capacity supported by that file.
+Adaptation preflight checks each local executor, reflection and judge profile with its own resolved model, template, server and release. For an unavailable managed model check the named profile's file paths and server before retrying. Use setup for missing stock assets.
+
 Stock model capacities and request defaults apply only to the selected stock model. Environment file, template,
 server and context overrides resolve before defaults and identity. `resolveModelChoice(profile)` is pure with
 respect to environment selection; use its optional second environment argument, or

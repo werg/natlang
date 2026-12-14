@@ -10,6 +10,14 @@ import { loadAdaptation, exportAdaptationPatch, revalidateAdaptation } from '../
 import { optimize, resumeOptimization } from '../optimization/optimize.js';
 import { configuredDecisionModel } from '../configured-runtime.js';
 import { loadModelConfiguration, createResolvedModelSession, executorIdentityForChoice, localModelPrerequisites, sessionDriver } from '../model/index.js';
+import { profileEnvironment, type ResolvedModelChoice } from '../model/config.js';
+
+export function checkAdaptationModel(choice: ResolvedModelChoice, environment: NodeJS.ProcessEnv = process.env): void {
+  if (choice.kind !== 'managed-local') return;
+  const local = localModelPrerequisites(profileEnvironment(choice, environment), choice.release);
+  if (!local.available) throw new Error('managed model ' + local.model + ' is unavailable; check the selected profile’s model, template and server or run natlang setup for a stock model');
+}
+
 export async function adaptationCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv; const words: string[] = [], flags = new Map<string, string | true>();
   const boolean = new Set(['--json', '--baseline', '--dry-run', '--preflight']);
@@ -74,7 +82,7 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     if (flags.has('--dry-run') || flags.has('--preflight')) {
       const models = [executorConfig, ...(prepared.suite.models?.reflection ? [loadModelConfiguration(prepared.suite.models.reflection)] : []),
         ...(prepared.suite.models?.judge ? [loadModelConfiguration(prepared.suite.models.judge)] : [])];
-      if (models.some(model => model.choice.kind === 'managed-local') && !localModelPrerequisites().available) throw new Error('managed model is unavailable; run natlang setup --yes');
+      for (const model of models) checkAdaptationModel(model.choice);
       const decision = await configuredDecisionModel(executorConfig, { decisionModel: decisionSelection });
       try {
         const fixtures = await preflightEvaluation(prepared);
