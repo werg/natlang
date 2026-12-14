@@ -33,6 +33,10 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO / 'scripts' / 'neurale
         sys.path.insert(0, _p)
 
 import train_decision_head as tdh  # noqa: E402
+from natlang_neuralese.rl.cognitive_contrasts import (  # noqa: E402
+    evaluate_decision_order_and_contrasts,
+    validate_decision_scores,
+)
 
 
 def _load_jsonl(path: str | Path) -> list[dict[str, Any]]:
@@ -190,6 +194,11 @@ def _compute_metrics(
 
         for i in indices:
             vec = logits_or_probs[i].float()
+            validate_decision_scores(
+                vec.detach().cpu().tolist(),
+                expected_k=len(rows[i].get('options') or ()) or None,
+                row_id=str(rows[i].get('id') or f'row-{i}'),
+            )
             y = int(targets[i])
             k = vec.numel()
             if is_probs:
@@ -431,6 +440,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             temperatures_by_options=temps,
             margin_threshold=margin_tau,
             fast_threshold=fast_tau,
+        )
+        m_sym['order_and_contrasts'] = evaluate_decision_order_and_contrasts(
+            rows,
+            [t.detach().cpu().tolist() for t in fwd_logits],
+            targets[name],
+            rev_scores=[t.detach().cpu().tolist() for t in rev_logits],
         )
         m_sym['sec'] = round(time.time() - ts_rev, 2)
         report['splits'][name]['decision_lora_sym'] = m_sym

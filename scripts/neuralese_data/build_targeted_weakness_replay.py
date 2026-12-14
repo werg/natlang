@@ -54,6 +54,11 @@ import lower_rollout_turns  # noqa: E402
 import sft_sources  # noqa: E402
 from natlang_neuralese.common.hashing import sha256_file_hex  # noqa: E402
 from natlang_neuralese.common.jsonio import utc_now_iso, write_json_durable  # noqa: E402
+from natlang_neuralese.rl.cognitive_contrasts import (  # noqa: E402
+    COGNITIVE_CAPABILITIES,
+    extract_contrast_meta,
+    is_pure_echo,
+)
 
 SCHEMA_CHAINS = "natlang.sft-chains/1"
 SCHEMA_MANIFEST = "natlang.targeted-weakness-replay/1"
@@ -61,9 +66,13 @@ SCHEMA_MANIFEST = "natlang.targeted-weakness-replay/1"
 BUCKET_A = "bucket_a_blocked_failed"
 BUCKET_B = "bucket_b_concise_codebase_js"
 BUCKET_C = "bucket_c_clean_multistage_handoff"
-ALL_BUCKETS = (BUCKET_A, BUCKET_B, BUCKET_C)
+BUCKET_D = "bucket_d_cognitive_contrasts"
+ALL_BUCKETS = (BUCKET_A, BUCKET_B, BUCKET_C, BUCKET_D)
 # Priority order when a single task_id qualifies for multiple buckets (rarest/highest-signal first).
-BUCKET_PRIORITY = (BUCKET_A, BUCKET_C, BUCKET_B)
+# Bucket D only claims complete verified contrast pairs (both sides clean & verified).
+BUCKET_PRIORITY = (BUCKET_D, BUCKET_A, BUCKET_C, BUCKET_B)
+
+DEFAULT_COGNITIVE_CONTRAST_REPLAY_SHARE = 0.25  # 2 of 8 replay units; 0.0 opts out.
 
 DEFAULT_GAP_THRESHOLD = 20
 
@@ -366,6 +375,51 @@ def analyze_episode(
         and not has_backend_workaround
     )
 
+    # Bucket D: Verified cognitive contrast side (paired-side completeness enforced during selection).
+    contrast_meta = extract_contrast_meta(ep)
+    cognitive_reject_reasons: list[str] = []
+    pure_echo = False
+    bucket_d = False
+    if contrast_meta is not None:
+        if not contrast_meta.get("visible_evidence_sufficient", True):
+            cognitive_reject_reasons.append("invisible_evidence")
+        if rr_errors > 0:
+            cognitive_reject_reasons.append("return_result_error")
+        if has_backend_workaround:
+            cognitive_reject_reasons.append("backend_workaround")
+        if teacher_text_pollution > 0:
+            cognitive_reject_reasons.append("teacher_text_pollution")
+        if stringified_json_returns > 0:
+            cognitive_reject_reasons.append("stringified_json_return")
+
+        # Reject episodes whose verification metadata flags broken intermediate/entity/source grounding.
+        verif = ep.get("verification") if isinstance(ep.get("verification"), Mapping) else {}
+        if verif.get("intermediate_claims_ok") is False:
+            cognitive_reject_reasons.append("incorrect_intermediate_claims")
+        if verif.get("recipient_binding_ok") is False or verif.get("wrong_recipient") is True:
+            cognitive_reject_reasons.append("wrong_recipient")
+        if verif.get("source_attribution_ok") is False or verif.get("switched_sources") is True:
+            cognitive_reject_reasons.append("switched_sources")
+
+        # Catch verbatim prompt echoing on string terminal returns.
+        if return_results_root and turns:
+            last_idx = return_results_root[-1][0]
+            last_turn = turns[last_idx]
+            last_target = last_turn.get("target") if isinstance(last_turn.get("target"), Mapping) else {}
+            prompt_blob = " ".join(
+                str(m.get("content") or "")
+                for m in (last_turn.get("messages") or ())
+                if isinstance(m, Mapping) and m.get("role") == "user"
+            )
+            for name, args in extract_tool_calls(last_target):
+                if name == "return_result" and isinstance(args.get("value"), str):
+                    if is_pure_echo(args["value"], prompt_blob):
+                        pure_echo = True
+                        cognitive_reject_reasons.append("pure_prompt_echo")
+                        break
+
+        bucket_d = len(cognitive_reject_reasons) == 0
+
     buckets: list[str] = []
     if bucket_a:
         buckets.append(BUCKET_A)
@@ -373,6 +427,8 @@ def analyze_episode(
         buckets.append(BUCKET_B)
     if bucket_c:
         buckets.append(BUCKET_C)
+    if bucket_d:
+        buckets.append(BUCKET_D)
 
     return {
         "task_id": task_id,
@@ -386,6 +442,10 @@ def analyze_episode(
         "bucket_a_status": bucket_a_status,
         "bucket_b": bucket_b,
         "bucket_c": bucket_c,
+        "bucket_d": bucket_d,
+        "contrast_meta": contrast_meta,
+        "pure_echo": pure_echo,
+        "cognitive_reject_reasons": cognitive_reject_reasons,
         "is_codebase": is_codebase,
         "is_native_blind_parent": is_native_blind_parent,
         "prog_js_evals": prog_js_evals,
@@ -436,14 +496,140 @@ def select_balanced_candidates(
     max_per_bucket: int = 120,
     max_per_family: int = 25,
     seed: int = 20261208,
+    enable_cognitive_contrasts: bool = True,
+    cognitive_contrast_replay_share: float = DEFAULT_COGNITIVE_CONTRAST_REPLAY_SHARE,
 ) -> tuple[dict[str, list[CandidateEpisode]], dict[str, Any]]:
-    """Deduplicate per ``task_id`` across buckets (priority A > C > B) and balance across families."""
+    """Deduplicate per ``task_id`` across buckets (priority D > A > C > B) and balance across families.
+
+    For ``BUCKET_D`` (cognitive contrasts), admission is strictly pair-complete: a ``contrast_id``
+    is admitted ONLY when >= 2 distinct branches are verified clean passes, duplicate passes for
+    one ``(contrast_id, branch)`` collapse to a single best trajectory, and both sides of every
+    selected contrast are always retained together under caps.
+    """
     claimed_tasks: set[str] = set()
     selected: dict[str, list[CandidateEpisode]] = {b: [] for b in ALL_BUCKETS}
     selection_stats: dict[str, Any] = {}
 
     for bucket in BUCKET_PRIORITY:
         raw = list(candidates_by_bucket.get(bucket) or ())
+        if bucket == BUCKET_D:
+            if not enable_cognitive_contrasts or float(cognitive_contrast_replay_share) <= 0.0:
+                selected[bucket] = []
+                selection_stats[bucket] = {
+                    "enabled": False,
+                    "raw_matches": len(raw),
+                    "complete_pairs": 0,
+                    "incomplete_contrasts": [],
+                    "selected_pairs": 0,
+                    "selected_tasks": 0,
+                    "unique_eligible_tasks": 0,
+                    "dedup_within_bucket": 0,
+                    "selected_by_capability": {},
+                    "selected_by_family": {},
+                }
+                continue
+
+            # 1. Deduplicate per (contrast_id, branch) keeping the best clean trajectory.
+            by_pair_branch: dict[tuple[str, str], CandidateEpisode] = {}
+            dup_within = 0
+            for cand in raw:
+                meta = cand.analysis.get("contrast_meta")
+                if not isinstance(meta, Mapping):
+                    continue
+                key = (str(meta["contrast_id"]), str(meta["branch"]))
+                prev = by_pair_branch.get(key)
+                if prev is None:
+                    by_pair_branch[key] = cand
+                else:
+                    dup_within += 1
+                    if _candidate_rank_key(cand, seed) < _candidate_rank_key(prev, seed):
+                        by_pair_branch[key] = cand
+
+            # 2. Group by contrast_id and keep ONLY complete pairs (>= 2 distinct branches, distinct task_ids).
+            grouped: dict[str, dict[str, CandidateEpisode]] = collections.defaultdict(dict)
+            for (cid, branch), cand in by_pair_branch.items():
+                grouped[cid][branch] = cand
+
+            complete_pairs: list[tuple[str, str, str, list[CandidateEpisode]]] = []
+            incomplete_contrasts: list[dict[str, Any]] = []
+            for cid, branches in sorted(grouped.items()):
+                unique_tids = {c.task_id for c in branches.values()}
+                if len(branches) < 2 or len(unique_tids) < 2:
+                    sample = next(iter(branches.values()))
+                    cmeta = sample.analysis.get("contrast_meta") or {}
+                    incomplete_contrasts.append({
+                        "contrast_id": cid,
+                        "capability": str(cmeta.get("capability") or "unknown"),
+                        "present_branches": sorted(branches.keys()),
+                    })
+                    continue
+                ordered_sides = [branches[b] for b in sorted(branches.keys())[:2]]
+                cmeta = ordered_sides[0].analysis.get("contrast_meta") or {}
+                cap = str(cmeta.get("capability") or "unknown")
+                fam = ordered_sides[0].family
+                complete_pairs.append((cid, cap, fam, ordered_sides))
+
+            # 3. Balance complete pairs across capabilities (rarest first) respecting pair-level caps.
+            by_cap: dict[str, list[tuple[str, str, str, list[CandidateEpisode]]]] = collections.defaultdict(list)
+            for item in complete_pairs:
+                by_cap[item[1]].append(item)
+            pair_cap_total = (max_per_bucket // 2) if max_per_bucket > 0 else 0
+            pair_cap_per_fam = max(1, max_per_family // 2) if max_per_family > 0 else 0
+            cap_queues: list[tuple[str, list[tuple[str, str, str, list[CandidateEpisode]]]]] = []
+            for cap, items in sorted(by_cap.items(), key=lambda kv: (len(kv[1]), kv[0])):
+                items.sort(key=lambda it: (
+                    _candidate_rank_key(it[3][0], seed),
+                    _candidate_rank_key(it[3][1], seed),
+                ))
+                cap_queues.append((cap, items))
+
+            chosen_pairs: list[tuple[str, str, str, list[CandidateEpisode]]] = []
+            fam_pair_counts: collections.Counter[str] = collections.Counter()
+            over_family_cap = 0
+            idx = 0
+            while True:
+                progressed = False
+                for _cap, items in cap_queues:
+                    if idx < len(items):
+                        item = items[idx]
+                        fam = item[2]
+                        if pair_cap_per_fam > 0 and fam_pair_counts[fam] >= pair_cap_per_fam:
+                            over_family_cap += 1
+                            continue
+                        if pair_cap_total <= 0 or len(chosen_pairs) < pair_cap_total:
+                            chosen_pairs.append(item)
+                            fam_pair_counts[fam] += 1
+                            progressed = True
+                if not progressed or (pair_cap_total > 0 and len(chosen_pairs) >= pair_cap_total):
+                    break
+                idx += 1
+
+            chosen: list[CandidateEpisode] = []
+            for _cid, _cap, _fam, sides in chosen_pairs:
+                for cand in sides:
+                    chosen.append(cand)
+                    claimed_tasks.add(cand.task_id)
+            selected[bucket] = chosen
+            selection_stats[bucket] = {
+                "enabled": True,
+                "replay_share": float(cognitive_contrast_replay_share),
+                "raw_matches": len(raw),
+                "unique_eligible_tasks": sum(len(it[3]) for it in complete_pairs),
+                "complete_pairs": len(complete_pairs),
+                "incomplete_contrasts": incomplete_contrasts,
+                "dedup_within_bucket": dup_within,
+                "dropped_by_family_cap": over_family_cap * 2,
+                "selected_pairs": len(chosen_pairs),
+                "selected_tasks": len(chosen),
+                "selected_by_capability": dict(
+                    sorted(collections.Counter(it[1] for it in chosen_pairs).items())
+                ),
+                "selected_by_family": dict(
+                    sorted(collections.Counter(c.family for c in chosen).items(), key=lambda kv: (-kv[1], kv[0]))
+                ),
+            }
+            continue
+
         # 1. Deduplicate per task_id within bucket (keeping highest-ranked clean episode).
         best_by_task: dict[str, CandidateEpisode] = {}
         dup_within = 0
@@ -752,6 +938,33 @@ def _compute_gaps(
         for cand in candidates_by_bucket.get(bucket) or ():
             seen.setdefault(cand.task_id, cand)
         unique_by_bucket[bucket] = seen
+        if bucket == BUCKET_D:
+            # Report cognitive contrast gaps when cognitive contrast inputs are present or requested.
+            d_stats = selection_stats.get(BUCKET_D) or {}
+            incomplete = d_stats.get("incomplete_contrasts") or []
+            if incomplete:
+                gaps.append(
+                    {
+                        "scope": "cognitive_incomplete_contrasts",
+                        "name": BUCKET_D,
+                        "incomplete_count": len(incomplete),
+                        "contrasts": incomplete[:20],
+                    }
+                )
+            if d_stats.get("enabled") and (d_stats.get("raw_matches", 0) > 0 or incomplete):
+                by_cap = d_stats.get("selected_by_capability") or {}
+                for cap in COGNITIVE_CAPABILITIES:
+                    if int(by_cap.get(cap, 0)) < max(1, gap_threshold // 4):
+                        gaps.append(
+                            {
+                                "scope": "cognitive_capability",
+                                "name": f"{BUCKET_D}:{cap}",
+                                "bucket": BUCKET_D,
+                                "complete_pairs": int(by_cap.get(cap, 0)),
+                                "threshold": max(1, gap_threshold // 4),
+                            }
+                        )
+            continue
         if len(seen) < gap_threshold:
             gaps.append(
                 {
@@ -808,6 +1021,8 @@ def build_targeted_weakness_replay(
     seed: int = 20261208,
     include_registry_held: bool = True,
     gap_threshold: int = DEFAULT_GAP_THRESHOLD,
+    enable_cognitive_contrasts: bool = True,
+    cognitive_contrast_replay_share: float = DEFAULT_COGNITIVE_CONTRAST_REPLAY_SHARE,
     dry_run: bool = False,
     renderer: Any = None,
 ) -> dict[str, Any]:
@@ -885,6 +1100,8 @@ def build_targeted_weakness_replay(
         max_per_bucket=max_per_bucket,
         max_per_family=max_per_family,
         seed=seed,
+        enable_cognitive_contrasts=enable_cognitive_contrasts,
+        cognitive_contrast_replay_share=cognitive_contrast_replay_share,
     )
     gaps = _compute_gaps(candidates_by_bucket, selection_stats, gap_threshold=gap_threshold)
 
@@ -973,6 +1190,8 @@ def build_targeted_weakness_replay(
             "seed": int(seed),
             "gap_threshold": int(gap_threshold),
             "include_registry_held": bool(include_registry_held),
+            "enable_cognitive_contrasts": bool(enable_cognitive_contrasts),
+            "cognitive_contrast_replay_share": float(cognitive_contrast_replay_share),
             "teacher_think_policy": "context (weight=0.0, never trained as target)",
         },
         "held_custody": {
@@ -1086,6 +1305,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-seq-len", type=int, default=16384, help="Max sequence length when chaining turns.")
     p.add_argument("--no-decision-objective", action="store_true", help="Disable decision readout lowering.")
     p.add_argument("--no-registry-held", action="store_true", help="Skip registry training_exclusion_ids lookup.")
+    p.add_argument("--no-cognitive-contrasts", action="store_true", help="Opt out of Bucket D cognitive contrast pairs.")
+    p.add_argument(
+        "--cognitive-contrast-replay-share",
+        type=float,
+        default=DEFAULT_COGNITIVE_CONTRAST_REPLAY_SHARE,
+        help="Target share of replay units reserved for paired cognitive contrasts (default 0.25 = 2/8; 0.0 opts out).",
+    )
     p.add_argument("--gap-threshold", type=int, default=DEFAULT_GAP_THRESHOLD, help="Gap alert threshold.")
     p.add_argument("--seed", type=int, default=20261208, help="Deterministic tie-breaking seed.")
     p.add_argument("--dry-run", action="store_true", help="Audit and report manifest without writing chains.pkl.")
@@ -1121,6 +1347,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         include_registry_held=not args.no_registry_held,
         gap_threshold=args.gap_threshold,
+        enable_cognitive_contrasts=not args.no_cognitive_contrasts,
+        cognitive_contrast_replay_share=args.cognitive_contrast_replay_share,
         dry_run=args.dry_run,
     )
     print(json.dumps(manifest, indent=2, sort_keys=True))

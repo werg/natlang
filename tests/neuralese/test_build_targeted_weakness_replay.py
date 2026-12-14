@@ -462,6 +462,41 @@ def test_end_to_end_held_filter_balancing_lowering_and_grpo_replay_corpus(tmp_pa
                 ),
             ],
         ),
+        # Eligible Bucket D (complete cognitive contrast pair: both A and B verified)
+        {
+            **_episode(
+                "train:bucket_d:pair1:A",
+                "cognitive_fact_sensitivity",
+                [_turn(tool_calls=[_tool_call("return_result", {"status": "success", "value": "dispatch_now"})])],
+                source_groups=["train-cog-comp-1"],
+            ),
+            "curriculum": {
+                "cognitive_contrast": {
+                    "contrast_id": "cog-pair-1",
+                    "branch": "A",
+                    "capability": "fact_sensitivity",
+                    "source_component": "train-cog-comp-1",
+                    "visible_evidence_sufficient": True,
+                }
+            },
+        },
+        {
+            **_episode(
+                "train:bucket_d:pair1:B",
+                "cognitive_fact_sensitivity",
+                [_turn(tool_calls=[_tool_call("return_result", {"status": "success", "value": "hold_shipment"})])],
+                source_groups=["train-cog-comp-1"],
+            ),
+            "curriculum": {
+                "cognitive_contrast": {
+                    "contrast_id": "cog-pair-1",
+                    "branch": "B",
+                    "capability": "fact_sensitivity",
+                    "source_component": "train-cog-comp-1",
+                    "visible_evidence_sufficient": True,
+                }
+            },
+        },
     ]
     episodes_path = tmp_path / "episodes.jsonl"
     episodes_path.write_text("".join(json.dumps(r) + "\n" for r in ep_rows), encoding="utf-8")
@@ -537,8 +572,10 @@ def test_end_to_end_held_filter_balancing_lowering_and_grpo_replay_corpus(tmp_pa
     assert manifest["buckets"][curator.BUCKET_B]["selected_tasks"] == 3
     assert manifest["buckets"][curator.BUCKET_B]["dropped_by_family_cap"] == 1
     assert manifest["buckets"][curator.BUCKET_B]["selected_by_family"]["auth_micro_codebase_repairs"] == 1
-    # Bucket C has both teacher episode + captured student rollout
+    # Bucket C has both teacher episode + captured student rollout; Bucket D has 1 complete pair (2 tasks)
     assert manifest["buckets"][curator.BUCKET_C]["selected_tasks"] == 2
+    assert manifest["buckets"][curator.BUCKET_D]["complete_pairs"] == 1
+    assert manifest["buckets"][curator.BUCKET_D]["selected_tasks"] == 2
     assert len(manifest["gaps"]) >= 3
 
     # Verify chains.pkl structure and sampled flags
@@ -551,11 +588,11 @@ def test_end_to_end_held_filter_balancing_lowering_and_grpo_replay_corpus(tmp_pa
     assert by_task["train:bucket_a:1"]["sampled"] is False
     assert by_task["train:bucket_c:bp:1"]["sampled"] is True
 
-    # Verify grpo.ReplayCorpus loads cleanly with held_dropped == 0 and stratifies across all 3 buckets!
+    # Verify grpo.ReplayCorpus loads cleanly with held_dropped == 0 and stratifies across all 4 buckets!
     logs = []
     held_ids = {"held-task-id-1", "held-case-2", "held-case-3"}
     corpus = grpo.ReplayCorpus(
-        f"weakness={chains_path},weight=0.05,units=3",
+        f"weakness={chains_path},weight=0.05,units=4",
         held_ids,
         seed=42,
         log=logs.append,
@@ -564,9 +601,9 @@ def test_end_to_end_held_filter_balancing_lowering_and_grpo_replay_corpus(tmp_pa
     assert logs and logs[0]["held_dropped"] == 0
     assert corpus.stratify == "operator"
     assert set(corpus.operator_buckets.keys()) == set(curator.ALL_BUCKETS)
-    # One step of 3 units visits 1 unit from each of the 3 buckets!
+    # One step of 4 units visits 1 unit from each of the 4 buckets!
     step0 = corpus.take(0)
-    assert len(step0) == 3
+    assert len(step0) == 4
     step0_buckets = {unit[0]["operator"] for _, unit in step0}
     assert step0_buckets == set(curator.ALL_BUCKETS)
 

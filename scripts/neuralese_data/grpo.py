@@ -700,6 +700,30 @@ class Collector:
             self.priority_by_family.setdefault(fam, []).append(row)
         self.priority_families = list(self.priority_by_family)
         self.priority_family_cursors = {fam: 0 for fam in self.priority_families}
+        # Index paired cognitive contrasts present in priority_tasks so both sides of a contrast are
+        # co-scheduled in the same collection window while ALWAYS remaining separate per-prompt GRPO groups.
+        from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
+        contrast_groups = collections.defaultdict(list)
+        for row in self.priority_tasks:
+            cmeta = extract_contrast_meta(row)
+            if cmeta is not None:
+                contrast_groups[cmeta['contrast_id']].append((cmeta['branch'], row))
+        self.contrast_pairs = []
+        self.contrast_partner_of = {}
+        for cid, items in sorted(contrast_groups.items()):
+            by_branch = {}
+            for br, r in items:
+                by_branch.setdefault(br, r)
+            if len(by_branch) >= 2:
+                ordered = [by_branch[b] for b in sorted(by_branch)]
+                self.contrast_pairs.append((cid, ordered))
+                for idx_b, r in enumerate(ordered):
+                    self.contrast_partner_of[r['id']] = ordered[(idx_b + 1) % len(ordered)]
+        self.cognitive_contrast_share = resolve_cognitive_contrast_share(
+            args, has_contrasts=bool(self.contrast_pairs)
+        )
+        self.contrast_cursor = 0
+        self.pending_contrast_partners = collections.deque()
         self.priority_tracker = PriorityFamilyTracker(**resolve_priority_adaptive_config(args))
         if isinstance(priority_family_state, dict):
             self.priority_tracker.load_dict(priority_family_state.get('stats'))
@@ -708,6 +732,13 @@ class Collector:
                 for fam, pos in saved_cursors.items():
                     if fam in self.priority_family_cursors:
                         self.priority_family_cursors[fam] = int(pos)
+            if 'contrast_cursor' in priority_family_state:
+                self.contrast_cursor = int(priority_family_state['contrast_cursor'])
+            saved_partners = priority_family_state.get('pending_contrast_partners')
+            if isinstance(saved_partners, list):
+                for pid in saved_partners:
+                    if isinstance(pid, str) and pid in self.by_id:
+                        self.pending_contrast_partners.append(pid)
         self.walk = ExploreWalk(tasks, getattr(args, 'explore_wrapper_share', 1.), getattr(args, 'explore_held_weight', 1.),
                                 getattr(args, 'explore_shape_cap', 0.))
         if work is not None:
@@ -1038,7 +1069,11 @@ class Collector:
                 if family in by_family:
                     distinct_rewards = {r.get('reward') for r in students if r.get('reward') is not None}
                     has_spread = (0 < successes < counted) or len(distinct_rewards) > 1
-                    event = tracker.record(family, successes, counted, has_spread, group_key=Path(directory).name)
+                    from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
+                    cmeta = extract_contrast_meta(self.by_id.get(task_id)) or extract_contrast_meta(students[0])
+                    branch = cmeta.get('branch') if isinstance(cmeta, dict) else None
+                    event = tracker.record(family, successes, counted, has_spread,
+                                           group_key=Path(directory).name, branch=branch)
                     if event is not None and not silent:
                         print(json.dumps(event), flush=True)
 
@@ -1098,12 +1133,50 @@ class Collector:
         return {
             'stats': tracker.to_dict(),
             'cursors': dict(getattr(self, 'priority_family_cursors', {})),
+            'contrast_cursor': int(getattr(self, 'contrast_cursor', 0)),
+            'pending_contrast_partners': list(getattr(self, 'pending_contrast_partners', ())),
         }
+
+    def _enqueue_contrast_partner(self, row):
+        """Queue the opposite side of ``row``'s contrast pair as its own separate next priority group."""
+        if float(getattr(self, 'cognitive_contrast_share', 0.0) or 0.0) <= 0.0:
+            return
+        partner_map = getattr(self, 'contrast_partner_of', None)
+        pending = getattr(self, 'pending_contrast_partners', None)
+        if not partner_map or pending is None:
+            return
+        partner = partner_map.get(row['id'])
+        if partner is not None and partner['id'] not in pending:
+            pending.append(partner['id'])
 
     def _pick_priority(self):
         """Next eligible task from ``self.priority_tasks`` (family-balanced round-robin with adaptive per-family
-        spread throttling once any priority family saturates or stalls at 0% / 0 spread), skipping measured
-        out-of-band tasks while any unmeasured or in-band priority task exists, cycling cleanly when exhausted."""
+        spread throttling once any priority family saturates or stalls at 0% / 0 spread), plus contrast-pair
+        co-scheduling (scheduling both sides in the same window as separate per-prompt groups)."""
+        contrast_share = float(getattr(self, 'cognitive_contrast_share', 0.0) or 0.0)
+        pending_partners = getattr(self, 'pending_contrast_partners', None)
+        if contrast_share > 0.0 and pending_partners:
+            while pending_partners:
+                pid = pending_partners.popleft()
+                partner_row = self.by_id.get(pid)
+                if partner_row is not None:
+                    self.priority_cursor += 1
+                    self.dynamic['priority_groups_picked'] += 1
+                    self.dynamic['contrast_partner_groups_picked'] += 1
+                    return partner_row
+        contrast_pairs = getattr(self, 'contrast_pairs', None)
+        if contrast_share > 0.0 and contrast_pairs and self.rng.random() < contrast_share:
+            _cid, pair_rows = contrast_pairs[self.contrast_cursor % len(contrast_pairs)]
+            self.contrast_cursor += 1
+            chosen = pair_rows[0]
+            if len(pair_rows) >= 2 and pending_partners is not None:
+                if pair_rows[1]['id'] not in pending_partners:
+                    pending_partners.append(pair_rows[1]['id'])
+            self.priority_cursor += 1
+            self.dynamic['priority_groups_picked'] += 1
+            self.dynamic['contrast_pairs_scheduled'] += 1
+            return chosen
+
         tracker = getattr(self, 'priority_tracker', None)
         by_family = getattr(self, 'priority_by_family', None)
         families = getattr(self, 'priority_families', None)
@@ -1139,6 +1212,7 @@ class Collector:
                 self.dynamic['priority_throttled_probes'] += 1
             else:
                 self.dynamic['priority_active_picks'] += 1
+            self._enqueue_contrast_partner(chosen)
             return chosen
         n = len(self.priority_tasks)
         start = self.priority_cursor
@@ -1147,11 +1221,13 @@ class Collector:
             self.priority_cursor += 1
             if self._priority_eligible(row['id']):
                 self.dynamic['priority_groups_picked'] += 1
+                self._enqueue_contrast_partner(row)
                 return row
         # All priority tasks are measured and outside the pass band: cycle cleanly without stalling.
         row = self.priority_tasks[start % n]
         self.priority_cursor = start + 1
         self.dynamic['priority_groups_picked'] += 1
+        self._enqueue_contrast_partner(row)
         return row
 
     def _pick(self):
@@ -5349,6 +5425,7 @@ RL_THINK_MULT_MAX = 8.0
 RL_THINK_WEIGHT_EXEMPT_ROLES = frozenset({'sd_teacher', 'teacher', RRL_ROLE})
 REPLAY_CORPUS_MIN_UNIT_FLOOR = 64.0
 PRIORITY_POOL_SHARE_DEFAULT = 0.25
+COGNITIVE_CONTRAST_SHARE_DEFAULT = 0.20   # 1/5 of priority pool (~7% of all groups at 35% priority share); 0.0 opts out.
 PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT = 2
 PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.80
 PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT = 0.1
@@ -5453,15 +5530,29 @@ def check_neuralese_pass_bonus(value):
 
 def resolve_priority_pool_share(args, *, has_priority=None):
     """Resolve and validate ``--priority-pool-share`` in ``[0.0, 1.0]`` (default ``0.25`` when any
-    ``--priority-pool`` is supplied, else ``0.0``; ``0.0`` opts out)."""
+    ``--priority-pool`` or ``--cognitive-contrast-pool`` is supplied, else ``0.0``; ``0.0`` opts out)."""
     if has_priority is None:
-        has_priority = bool(getattr(args, 'priority_pool', None))
+        has_priority = bool(getattr(args, 'priority_pool', None)) or bool(getattr(args, 'cognitive_contrast_pool', None))
     raw = getattr(args, 'priority_pool_share', None)
     if raw is None:
         return PRIORITY_POOL_SHARE_DEFAULT if has_priority else 0.0
     share = float(raw)
     if not math.isfinite(share) or not (0.0 <= share <= 1.0):
         raise ValueError(f'--priority-pool-share must be a finite float in [0.0, 1.0], got {raw!r}')
+    return share
+
+
+def resolve_cognitive_contrast_share(args, *, has_contrasts=False):
+    """Resolve and validate ``--cognitive-contrast-share`` in ``[0.0, 1.0]`` (default ``0.20`` of priority picks
+    when paired contrast tasks exist in the priority pool, else ``0.0``; ``0.0`` is the single opt-out)."""
+    raw = getattr(args, 'cognitive_contrast_share', None)
+    if raw is None:
+        return COGNITIVE_CONTRAST_SHARE_DEFAULT if has_contrasts else 0.0
+    if isinstance(raw, bool):
+        raise ValueError(f'--cognitive-contrast-share must be a finite float in [0.0, 1.0], got {raw!r}')
+    share = float(raw)
+    if not math.isfinite(share) or not (0.0 <= share <= 1.0):
+        raise ValueError(f'--cognitive-contrast-share must be a finite float in [0.0, 1.0], got {raw!r}')
     return share
 
 
@@ -5512,11 +5603,13 @@ class PriorityFamilyTracker:
         self.floor_weight = float(floor_weight)
         self.window = int(window)
         self.history = {}          # family -> deque[(group_key_or_none, successes, counted, has_spread)]
+        self.branch_history = {}   # family -> {branch -> deque[(group_key_or_none, successes, counted, has_spread)]}
         self._seen_groups = set()  # {(family, group_key)} for idempotent resume replay
         self._last_status = {}     # family -> last logged status
 
-    def record(self, family, successes, counted, has_spread, *, group_key=None):
-        """Record one completed student group for ``family``. Returns a transition log dict on status change."""
+    def record(self, family, successes, counted, has_spread, *, group_key=None, branch=None):
+        """Record one completed student group for ``family`` (and optional contrast ``branch``).
+        Returns a transition log dict on status change."""
         if not family or int(counted) <= 0:
             return None
         gkey = None if group_key is None else str(group_key)
@@ -5530,16 +5623,30 @@ class PriorityFamilyTracker:
             dq = collections.deque(maxlen=self.window)
             self.history[family] = dq
         dq.append((gkey, int(successes), int(counted), bool(has_spread)))
+        if branch is not None and str(branch).strip():
+            bkey = str(branch).strip()
+            bmap = self.branch_history.setdefault(family, {})
+            bdq = bmap.get(bkey)
+            if bdq is None:
+                bdq = collections.deque(maxlen=self.window)
+                bmap[bkey] = bdq
+            bdq.append((gkey, int(successes), int(counted), bool(has_spread)))
         info = self.family_info(family)
         prev = self._last_status.get(family)
         if info['status'] != prev:
             self._last_status[family] = info['status']
-            if self.enabled and (prev is not None or info['status'] in ('saturated', 'stuck_zero')):
+            if self.enabled and (prev is not None or info['status'] in ('saturated', 'stuck_zero', 'branch_imbalanced')):
                 return {'event': 'priority_family_adaptive_weight', 'family': family, **info}
         return None
 
     def family_info(self, family):
-        """Current rolling statistics, status ('warmup'|'active'|'saturated'|'stuck_zero') and sampling weight."""
+        """Current rolling statistics, status ('warmup'|'active'|'saturated'|'stuck_zero'|'branch_imbalanced')
+        and sampling weight.
+
+        Branch-level non-mastery guard: if a family has >= 2 observed contrast branches and one branch is
+        all-pass (or >= high_pass) while another branch is all-fail (0% pass / 0 spread), the family is
+        flagged ``branch_imbalanced`` rather than looking healthy at ~50% aggregate or saturated.
+        """
         dq = self.history.get(family)
         if not dq:
             return {'groups': 0, 'successes': 0, 'counted': 0, 'pass_rate': None,
@@ -5549,17 +5656,44 @@ class PriorityFamilyTracker:
         total_c = sum(item[2] for item in dq)
         spread_groups = sum(1 for item in dq if item[3])
         pass_rate = (total_s / total_c) if total_c > 0 else 0.0
+
+        bmap = self.branch_history.get(family) or {}
+        branches_info = {}
+        for bkey, bdq in sorted(bmap.items()):
+            bs = sum(item[1] for item in bdq)
+            bc = sum(item[2] for item in bdq)
+            bsp = sum(1 for item in bdq if item[3])
+            branches_info[bkey] = {
+                'groups': len(bdq),
+                'successes': bs,
+                'counted': bc,
+                'pass_rate': round(bs / bc, 4) if bc > 0 else 0.0,
+                'spread_groups': bsp,
+            }
+        branch_imbalanced = False
+        any_branch_unmastered = False
+        if len(branches_info) >= 2:
+            rates = [bi['pass_rate'] for bi in branches_info.values()]
+            has_all_pass_branch = any(bi['pass_rate'] >= self.high_pass for bi in branches_info.values())
+            has_stuck_zero_branch = any(bi['pass_rate'] == 0.0 and bi['spread_groups'] == 0 for bi in branches_info.values())
+            any_branch_unmastered = any(bi['pass_rate'] < self.high_pass for bi in branches_info.values())
+            if has_all_pass_branch and has_stuck_zero_branch:
+                branch_imbalanced = True
+
         if not self.enabled:
             status, weight = 'active', 1.0
         elif n_groups < self.min_groups:
             status, weight = 'warmup', 1.0
-        elif pass_rate >= self.high_pass:
+        elif branch_imbalanced:
+            # Never throttle or call mastered when one contrast branch is all-pass and its opposite is all-fail.
+            status, weight = 'branch_imbalanced', 1.0
+        elif pass_rate >= self.high_pass and not any_branch_unmastered:
             status, weight = 'saturated', self.floor_weight
         elif pass_rate == 0.0 and spread_groups == 0:
             status, weight = 'stuck_zero', self.floor_weight
         else:
             status, weight = 'active', 1.0
-        return {
+        out = {
             'groups': n_groups,
             'successes': total_s,
             'counted': total_c,
@@ -5568,6 +5702,10 @@ class PriorityFamilyTracker:
             'weight': round(float(weight), 4),
             'status': status,
         }
+        if branches_info:
+            out['branches'] = branches_info
+            out['branch_imbalanced'] = branch_imbalanced
+        return out
 
     def weight(self, family):
         return float(self.family_info(family)['weight'])
@@ -5596,28 +5734,52 @@ class PriorityFamilyTracker:
         }
 
     def to_dict(self):
-        return {
+        out = {
             'version': 1,
             'history': {
                 fam: [[gkey, s, c, bool(sp)] for gkey, s, c, sp in dq]
                 for fam, dq in sorted(self.history.items())
             },
         }
+        if self.branch_history:
+            out['branch_history'] = {
+                fam: {
+                    br: [[gkey, s, c, bool(sp)] for gkey, s, c, sp in bdq]
+                    for br, bdq in sorted(bmap.items())
+                }
+                for fam, bmap in sorted(self.branch_history.items())
+            }
+        return out
 
     def load_dict(self, data):
         if not isinstance(data, dict):
             return
         raw_hist = data.get('history')
-        if not isinstance(raw_hist, dict):
-            return
-        for fam, items in raw_hist.items():
-            if not isinstance(fam, str) or not isinstance(items, list):
-                continue
-            for entry in items[-self.window:]:
-                if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+        if isinstance(raw_hist, dict):
+            for fam, items in raw_hist.items():
+                if not isinstance(fam, str) or not isinstance(items, list):
                     continue
-                gkey, s, c, sp = entry
-                self.record(fam, int(s), int(c), bool(sp), group_key=gkey)
+                for entry in items[-self.window:]:
+                    if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                        continue
+                    gkey, s, c, sp = entry
+                    self.record(fam, int(s), int(c), bool(sp), group_key=gkey)
+        raw_bhist = data.get('branch_history')
+        if isinstance(raw_bhist, dict):
+            for fam, bmap in raw_bhist.items():
+                if not isinstance(fam, str) or not isinstance(bmap, dict):
+                    continue
+                dst_bmap = self.branch_history.setdefault(fam, {})
+                for br, items in bmap.items():
+                    if not isinstance(br, str) or not isinstance(items, list):
+                        continue
+                    bdq = dst_bmap.setdefault(br, collections.deque(maxlen=self.window))
+                    bdq.clear()
+                    for entry in items[-self.window:]:
+                        if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                            continue
+                        gkey, s, c, sp = entry
+                        bdq.append((None if gkey is None else str(gkey), int(s), int(c), bool(sp)))
             self._last_status[fam] = self.family_info(fam)['status']
 
 
@@ -6029,7 +6191,9 @@ def load_tasks(args, work=None):
     from natlang_neuralese.common.hashing import sha256_file_hex_cached
     from natlang_neuralese.common.jsonio import read_jsonl
     from natlang_neuralese.rl.held_eval import training_exclusion_ids
-    priority_paths = list(getattr(args, 'priority_pool', None) or ())
+    priority_paths = list(getattr(args, 'priority_pool', None) or ()) + list(
+        getattr(args, 'cognitive_contrast_pool', None) or ()
+    )
     rows_by_id, row_order, all_raw_rows = {}, [], []
     for path in args.pool:
         for row in read_jsonl(path):
@@ -6117,7 +6281,9 @@ def load_priority_tasks(args, eligible_tasks):
     eligible row so updated fields (e.g. raised ``semantics.episode_model_calls``) are never clobbered by stale
     ``--pool`` duplicates.
     """
-    priority_paths = list(getattr(args, 'priority_pool', None) or ())
+    priority_paths = list(getattr(args, 'priority_pool', None) or ()) + list(
+        getattr(args, 'cognitive_contrast_pool', None) or ()
+    )
     if not priority_paths:
         return []
     from natlang_neuralese.common.jsonio import read_jsonl
@@ -8148,6 +8314,12 @@ def build_parser():
     t.add_argument('--priority-pool', action='append', default=[],
                    help='priority task pool cases.jsonl (repeatable; sampled at --priority-pool-share in family-balanced '
                         'round-robin order through the exact same held-exclusion and qualification filters as --pool)')
+    t.add_argument('--cognitive-contrast-pool', action='append', default=[],
+                   help='paired cognitive-contrast task pool cases.jsonl (repeatable; passes exact held-exclusion and '
+                        'qualification filters, and co-schedules contrast partners in the same window as separate groups)')
+    t.add_argument('--cognitive-contrast-share', type=float, default=None,
+                   help='share of priority-pool draws reserved for paired cognitive contrasts (default 0.20 when '
+                        'contrast pairs exist, ~7%% of all groups at 35%% priority share; 0.0 opts out)')
     t.add_argument('--priority-pool-share', type=float, default=None,
                    help='share of non-memetic groups drawn from --priority-pool (default 0.25 when any --priority-pool '
                         'is supplied, 0.0 opts out; validated in [0.0, 1.0])')

@@ -118,3 +118,15 @@ test('a record result sent as JS-literal text is one return_result call in the h
   const fn = loadVirtualNatlang({ 'root.nl': '---\nargs: { name: string }\nreturns: { action: string, customer: string, pence: number }\n---\nRead the order.\n' }, 'root.nl');
   assert.deepEqual(await runtime.run(() => fn('Ada')), { action: 'order', customer: 'Wen', pence: 280 });
 });
+
+test('return_result with status success and reason instead of value teaches the value argument in one sentence', async () => {
+  let turns = 0;
+  let feedback = '';
+  const runtime = createNatlangRuntime({ seed: { mode: 'backend' }, model: async request => {
+    if (turns++ === 0) return { calls: [['return_result', { status: 'success', reason: 'Hello Ada' }]] };
+    feedback = String(request.messages.at(-1)?.content ?? '');
+    return { calls: [['return_result', { status: 'success', value: 'Hello Ada' }]] };
+  } });
+  assert.equal(await runtime.run(() => greet()('Ada')), 'Hello Ada');
+  assert.match(feedback, /needs the string in "value", not "reason"/);
+});

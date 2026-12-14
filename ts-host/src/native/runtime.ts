@@ -2488,7 +2488,12 @@ export class NativeSession {
       let value: Value;
       const wording = returnErrorText(this.runtime.options.returnErrorText);
       if (!Object.hasOwn(args, 'value')) {
-        // A result sent under another argument name (e.g. { status, verdict: {...} }) or none at all, nothing staged.
+        // A result sent under another argument name (e.g. { status, verdict: {...} } or { status: "success", reason: "..." })
+        // or none at all, nothing staged.
+        if (this.lam.return === MISSING && Object.hasOwn(args, 'reason') && args.reason !== undefined && String(args.reason).trim()) {
+          throw new Reject([{ path: 'value', code: 'bad-action',
+            text: `return_result with status "success" needs the ${formatType(this.lam.type.returns)} in "value", not "reason".` }]);
+        }
         const misplaced = Object.keys(args).filter(key => !['status', 'value', 'reason'].includes(key));
         if (this.lam.return === MISSING) throw new Reject([returnValueRejection(wording,
           misplaced.length ? { kind: 'misplaced', fields: misplaced } : { kind: 'missing' }, formatType(this.lam.type.returns))]);
