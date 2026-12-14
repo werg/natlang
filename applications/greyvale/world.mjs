@@ -9,7 +9,6 @@ import {
   resumeFixtures,
   starter,
   initialize,
-  queue,
   nearby,
   survey,
   checkInteraction,
@@ -36,7 +35,7 @@ import {
   levels,
   objectiveSite,
 } from './public/valley.mjs'
-import { actorEvents, residents, cast as allPeople } from './actors.mjs'
+import { queue, actorEvents, residents, cast as allPeople } from './actors.mjs'
 import { reports, contents, write, inventory, nearbyItems } from './possessions.mjs'
 import { library, bindBook, validateBook, judgments } from './books.mjs'
 import { start, walk } from './motion.mjs'

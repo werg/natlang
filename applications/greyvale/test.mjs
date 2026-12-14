@@ -326,7 +326,8 @@ test('nonverbal events have a local level without disclosing identities', async 
   assert.equal(scene(s, named(s, 'fox')).sounds.length, 0)
 })
 
-import { queue, invoke } from './life.mjs'
+import { queue } from './actors.mjs'
+import { invoke } from './life.mjs'
 import { minds } from './vigil.mjs'
 test('scoped interfaces follow distance, entry, exit and memory without retaining access', async () => {
   const s = yard(),
@@ -1139,4 +1140,155 @@ test('a witness judgement from a written account revises a private belief after 
   await tick(s, new Map([[task.pending.key, 'doubtful']]))
   assert.equal(a.beliefs[0].confidence, 'doubtful')
   assert.equal(readerFor(s, a)({ source: 'belief' }).length, 1)
+})
+
+import { residentSpeech, customJudgements, localLanguageOptions } from './language.mjs'
+import { createNatlangRuntime, chatCompletionModelTurn, resolveHttpJitConfigFromEnv } from '@natlang/node'
+import { decisionSource } from './books.mjs'
+test('a learned judgement compiles once per edition and the shared knowledge query omits private evidence', async () => {
+  const compile = customJudgements()
+  const input = {
+    inquiry: { key: 'trust', options: ['accept', 'verify'], question: 'Private question' },
+    here: 'Elms',
+    watch: 2,
+    order: 'private order',
+    lessons: [],
+    oath: 'private oath',
+  }
+  const source = decisionSource(input)
+  const fn = await compile('ask', source)
+  assert.equal(fn, await compile('ask', source))
+  const revised = await compile('ask', source + '\nPrefer testimony.')
+  assert.notEqual(fn, revised)
+  const settings = localLanguageOptions({ NATLANG_COMPILE_SITE_URL: 'http://localhost:9000' })
+  const posted = []
+  const jit = await resolveHttpJitConfigFromEnv(settings.environment, {
+    scopes: settings.compileSiteScopes,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/health'))
+        return Response.json({ ok: true, compilerSha: 'compiler', policySha: 'model' })
+      posted.push(JSON.parse(init.body))
+      return Response.json({ adapterId: 'nnt1_game' })
+    },
+  })
+  const runtime = createNatlangRuntime({
+    compiler: { jit },
+    calls: false,
+    model: {
+      driver: chatCompletionModelTurn(async (body) => {
+        assert.match(JSON.stringify(body.messages), /private oath/)
+        return {
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ choice: 'verify' }) } }],
+        }
+      }),
+    },
+  })
+  assert.equal((await runtime.run(() => fn(input))).choice, 'verify')
+  assert.equal((await runtime.run(() => fn({ ...input, order: 'private amendment' }))).choice, 'verify')
+  assert.equal((await runtime.run(() => revised(input))).choice, 'verify')
+  assert.equal(posted.length, 2)
+  assert.notEqual(posted[0].site_id, posted[1].site_id)
+  assert.deepEqual(posted[0].scopes, ['group:greyvale'])
+  assert.doesNotMatch(
+    JSON.stringify(posted),
+    /private (question|order|oath|amendment)|support_traces|query_text/i,
+  )
+})
+test('resident dialogue runs the compiled evaluation entry with the actor’s own evidence', async () => {
+  const { speak, program } = await residentSpeech()
+  assert.ok(program)
+  const line = { words: 'I baked the loaf.', tone: 'warm', response: 'conversation', trust: 'unchanged' }
+  const runtime = createNatlangRuntime({
+    program,
+    calls: false,
+    model: {
+      driver: chatCompletionModelTurn(async (body) => {
+        assert.match(JSON.stringify(body.messages), /missing rye/)
+        return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(line) } }] }
+      }),
+    },
+  })
+  assert.deepEqual(
+    await runtime.run(() =>
+      speak({
+        speaker: 'Ada',
+        trade: 'baker',
+        character: 'Cautious',
+        place: 'Mill',
+        memory: 'missing rye',
+        beliefs: [],
+        evidence: [],
+        visitor: 'Commander',
+        question: 'Who baked it?',
+      }),
+    ),
+    line,
+  )
+})
+test('a stray invitation label cannot move a resident who only spoke of bread', async () => {
+  const { speak, program } = await residentSpeech()
+  const line = { words: 'I baked the loaf.', tone: 'warm', response: 'accept invitation', trust: 'unchanged' }
+  const replies = [line, { agreement: 'conversation' }]
+  const runtime = createNatlangRuntime({
+    program,
+    calls: false,
+    model: {
+      driver: chatCompletionModelTurn(async () => ({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }],
+      })),
+    },
+  })
+  const result = await runtime.run(() =>
+    speak({
+      speaker: 'Ada',
+      trade: 'baker',
+      character: 'Cautious',
+      place: 'Mill',
+      memory: '',
+      beliefs: [],
+      evidence: [],
+      visitor: 'Commander',
+      question: 'Who baked it?',
+    }),
+  )
+  assert.deepEqual(result, { ...line, response: 'conversation' })
+  assert.equal(replies.length, 0)
+})
+test('a spoken agreement to travel survives the second reading', async () => {
+  const { speak, program } = await residentSpeech()
+  const line = {
+    words: 'I’ll walk with you.',
+    tone: 'warm',
+    response: 'accept invitation',
+    trust: 'unchanged',
+  }
+  const replies = [line, { agreement: 'accept invitation' }]
+  const runtime = createNatlangRuntime({
+    program,
+    calls: false,
+    model: {
+      driver: chatCompletionModelTurn(async (body) => {
+        if (replies.length === 1) {
+          assert.match(JSON.stringify(body.messages), /walk with you/)
+          assert.doesNotMatch(JSON.stringify(body.messages), /missing rye/)
+        }
+        return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] }
+      }),
+    },
+  })
+  const result = await runtime.run(() =>
+    speak({
+      speaker: 'Ada',
+      trade: 'baker',
+      character: 'Cautious',
+      place: 'Mill',
+      memory: 'missing rye',
+      beliefs: [],
+      evidence: [],
+      visitor: 'Commander',
+      question: 'Walk with me?',
+    }),
+  )
+  assert.deepEqual(result, line)
+  assert.equal(replies.length, 0)
 })

@@ -153,3 +153,30 @@ Field orders must be audible. Only nearby people can receive them. The journal h
 letters, traveling books and local notes. The field map never opens a second game.
 The seal is transferable like a book. An inscription is one way of persuading a holder.
 A letter carried by a trusted friend may work just as well.
+
+## Local language and shared experience
+
+Build the resident voice as a named Natlang program once. One compiled definition
+can accept many different meetings. Bind an instruction adaptation only to the same
+program and executor it was evaluated on. The local language suite uses invented
+speakers and facts, with separate sources for development, validation and final checks.
+Score observable obligations (answer spans, company, register) mechanically. The
+speaker chooses the words and judgement. No line of actual campaign dialogue is a
+training case. The live site compiler can retrieve Greyvale guidance by scope when
+configured. Player text and private evidence stay out of shared support records.
+
+A proposed change of company gets a second, small reading of the exchange. A
+typed function identifies what both people agreed to do. The entry applies only
+a matching change. Ordinary talk needs one call. This keeps a stray movement
+label on a reminiscence from silently sending a villager away.
+
+One background worker runs the Natlang frontend for new book editions, keeping
+type checking off the clock and the web server. The game binds the resulting
+module to its own host. Concurrent readers share a pending build, never a result
+of an actor's judgement. Compilation failures allow a new attempt.
+
+A word match accepted a reversal of buyer and seller. In the second speech
+suite a separate Natlang judge reads the speaker's situation, the request and
+the reply. It checks meaning and perspective. The fixture keeps the expected
+answer and judgement out of the resident's call. A missing verdict fails the
+case. The earlier word-only scores belong to the first suite.

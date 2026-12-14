@@ -24,3 +24,8 @@ export const actorEvents = [
   'onLeave',
   'onRecognize',
 ]
+export function queue(s, a, name, data = {}) {
+  if (!a.methods?.[name]) return
+  s.serial = (s.serial ?? 0) + 1
+  a.events.push({ id: a.id + '#' + s.serial, event: { ...data, name, watch: s.t } })
+}

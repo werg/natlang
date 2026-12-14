@@ -1,7 +1,7 @@
 import { rememberFact } from './memory.mjs'
 import { validateCue, conviction, revise } from './cognition.mjs'
 import { landmarks, reachable } from './public/paths.mjs'
-import { cast, actorEvents } from './actors.mjs'
+import { cast, actorEvents, queue } from './actors.mjs'
 import { transfer, checkAddress } from './possessions.mjs'
 import { learn, reader } from './books.mjs'
 import { reference, compile, pulse } from './charter.mjs'
@@ -81,11 +81,6 @@ export function initialize(s) {
     a.pack ??= []
     a.memories ??= {}
   }
-}
-export function queue(s, a, name, data = {}) {
-  if (!a.methods?.[name]) return
-  s.serial = (s.serial ?? 0) + 1
-  a.events.push({ id: a.id + '#' + s.serial, event: { ...data, name, watch: s.t } })
 }
 export function nearby(a, o) {
   return a.at === o.at && (a.inside ?? null) === (o.inside ?? null)

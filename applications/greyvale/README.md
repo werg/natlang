@@ -284,3 +284,34 @@ Any character can use `await this.bind(title, verse, body, hook)` to propose a n
 Omit the hook for a daily script or both body and hook for a guide. An event method can
 call `await this.resumeIn(2, data)` to run again after two beats with `event.progress`.
 The engine saves the event and its data. Each invocation gets a fresh view of the world.
+
+## Local language and shared knowledge
+
+Each new edition of a learned judgement compiles on a worker. Readers can reuse
+the program when the source, role and choices match. They supply their own
+observations, oath and memories on every call. Ordinary residents use the same
+compiled dialogue entry in the game and in evaluation. When a reply would change
+who walks with you, a second reading checks the spoken exchange for agreement.
+
+A compatible Natlang site compiler can retrieve shared experience in the
+`group:greyvale` scope. Set `NATLANG_COMPILE_SITE_URL` to a trusted compiler
+for the selected model, or use a profile that advertises the service. Set
+`NATLANG_COMPILE_SITE=0` to disable discovery. The compiler receives the
+instruction text, which can include a player-authored verse. It gets no live
+argument query or conversation history. The game disables support trace sharing
+and persistence for these lookups. The local model still receives the actor's
+own evidence. A plain local model installation runs the compiled programs
+without shared retrieval. Personal recollections remain in the campaign's SQLite
+database.
+
+Run `node adapt-voice.mjs` to have Astra propose instruction changes and
+the local model play six invented encounters, split by speaker and trade.
+This uses real inference. Results stay under `.save/language-runs`. The
+checks cover a requested detail, agreed travel, a simple vocabulary screen
+and a typed return. A separate Astra call checks who did what to whom and
+whether the reply fits the speaker. This is a small regression suite. The
+same model proposes and judges changes, so review the actual conversations.
+Review the selected run and its held-out results before setting
+`GREYVALE_VOICE_ADAPTATION` to the artifact path and restarting. Natlang
+checks the program and executor on binding. Unset the variable to return to
+the authored dialogue. Other actor decisions always use their own programs.

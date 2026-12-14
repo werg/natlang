@@ -1,7 +1,6 @@
-import { cast } from './actors.mjs'
+import { cast, queue } from './actors.mjs'
 import { centers, anchor, present, point, gap, landmarks, route, clear, ground } from './public/paths.mjs'
 import { sight } from './public/valley.mjs'
-import { queue } from './life.mjs'
 const check = (v, m) => {
   if (!v) throw Error(m)
 }

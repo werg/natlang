@@ -3,6 +3,23 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Compiled Greyvale dialogue and learned judgements
+
+A live small-model answer about the winter toll also selected an invitation to
+travel. A second typed reading of the spoken request and reply now confirms any
+change of company. In a repeat conversation Pella described the loaf and stayed
+in place. This is a smoke check. The dialogue suite uses separate invented speakers
+for development, validation and final checks. Local moves and the marshal now
+receive oaths and lessons as arguments. Edition-specific instruction text can
+query the Greyvale knowledge scope without a live call context or support traces.
+
+The first local dialogue run tried two instruction changes and selected neither.
+The original instructions met six of eight mechanical checks across two validation
+cases and seven of eight across two locked cases. One validation answer swapped
+the buyer and seller while retaining the expected name. The second version adds
+a separate typed judge for fidelity, so these first scores are not its baseline.
+The runner blocks unfinished candidates. No adaptation from this trial was installed.
+
 ### 2026-12-14 — Greyvale household judgements
 
 Residents now receive their own current beliefs and evidence when considering a choice.

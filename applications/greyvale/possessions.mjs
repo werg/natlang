@@ -1,8 +1,7 @@
 import { rememberFact } from './memory.mjs'
 import { reference } from './charter.mjs'
 import { centers, point, gap } from './public/paths.mjs'
-import { queue } from './life.mjs'
-import { cast } from './actors.mjs'
+import { cast, queue } from './actors.mjs'
 
 const operations = { book: ['open', 'study'], letter: ['open'], coat: [] }
 export const contents = (a, kind) => a.pack.filter((o) => o.kind === kind)

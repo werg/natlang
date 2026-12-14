@@ -1,3 +1,4 @@
+import { customJudgements } from './language.mjs'
 import { decisionSource } from './books.mjs'
 import { contract } from './charter.mjs'
 import { readFileSync } from 'node:fs'
@@ -31,12 +32,7 @@ export const program = (a) => ({
   ),
   'turn.d.ts': contract,
   'moves.ts': 'export async function moves(this:Actor,ctx:Turn){\n' + a.tactics + '\n}',
-  [a.frontier ? 'watch.nl' : 'choose.nl']:
-    (a.frontier ? watch : source('choose.nl')) +
-    '\nPersonal oath:\n' +
-    a.oath +
-    '\nLessons:\n' +
-    a.lessons.join('\n'),
+  [a.frontier ? 'watch.nl' : 'choose.nl']: a.frontier ? watch : source('choose.nl'),
   'hooks.ts': `export function hooks(food:number, morale:number, people:number, fatigue:number, skill:number, watch:number, foes:number, here:string) {
   const advice = (${a.advice})
   const device = (${a.device})
@@ -100,7 +96,7 @@ export function hook(code, env, heraldry = false) {
   return read(tree.statements[0].expression, true)
 }
 
-async function astra(body) {
+export async function astra(body) {
   const cwd = await mkdtemp(join(tmpdir(), 'greyvale-'))
   try {
     const content = await new Promise((resolve, reject) => {
@@ -150,7 +146,11 @@ async function astra(body) {
         } else resolve(out.trim())
       })
       child.stdin.end(
-        'Execute this NatLang JSON readout for a fictional board game. Use only the supplied messages. Reply with raw JSON.\n' +
+        (body.tools?.length
+          ? 'Act as the Natlang model. Write a complete experiment as one self-contained eval with all local variables declared in it. The host executes your tool calls and supplies results on the next turn. Respond with raw JSON {"calls":[["eval",{"code":"..."}]]} using the appropriate listed tools and arguments. Tools: ' +
+            JSON.stringify(body.tools) +
+            '\n'
+          : 'Execute this NatLang JSON readout for a fictional board game. Use only the supplied messages. Reply with raw JSON.\n') +
           JSON.stringify(body.messages),
       )
     })
@@ -164,16 +164,19 @@ export function brain(transport = astra) {
     model: { driver: chatCompletionModelTurn(transport) },
     calls: false,
   })
+  const custom = customJudgements()
   const counsel = loadVirtualNatlang({ 'answer.nl': source('answer.nl') }, 'answer.nl')
-  return (a, input) => {
+  return async (a, input) => {
     if (a && input.inquiry) {
-      const fn = loadVirtualNatlang({ 'decision.nl': decisionSource(input) }, 'decision.nl')
+      const fn = await custom('decision', decisionSource(input))
       return runtime.run(
         async () => (await fn(JSON.parse(JSON.stringify({ ...input, oath: a.oath })))).choice,
       )
     }
-    const fn = a ? loadVirtualNatlang({ 'watch.nl': program(a)['watch.nl'] }, 'watch.nl') : counsel
-    return runtime.run(() => fn(JSON.parse(JSON.stringify(input))))
+    const fn = a ? await custom('marshal', watch) : counsel
+    return runtime.run(() =>
+      fn(JSON.parse(JSON.stringify(a ? { ...input, oath: a.oath, lessons: a.lessons } : input))),
+    )
   }
 }
 

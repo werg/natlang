@@ -2,20 +2,14 @@ import { readFileSync } from 'node:fs'
 import { devices } from './mind.mjs'
 const base = readFileSync(new URL('choose.nl', import.meta.url), 'utf8')
 const union = (opts) => opts.map((k) => JSON.stringify(k)).join(' | ')
-export function localSource(a, options) {
+export function localSource(options) {
   const signature =
     '{ move: ' +
     union(options) +
     '; speech: string; remember: string; lesson: string; emblem: ' +
     union(['keep', ...devices]) +
     ' }'
-  return (
-    base.replace(/^returns:.*$/m, () => 'returns: ' + JSON.stringify(signature)) +
-    '\nYour oath: ' +
-    a.oath +
-    '\nLessons: ' +
-    a.lessons.join('\n')
-  )
+  return base.replace(/^returns:.*$/m, () => 'returns: ' + JSON.stringify(signature))
 }
 export async function choices(a, v, decide) {
   const opts = {}
@@ -29,7 +23,13 @@ export async function choices(a, v, decide) {
     })
   } else opts['train'] = { act: 'rest' }
   const { syntax, device, advice, receipts, plans, acts, steps, receivers, rules, objective, ...obs } = v
-  const input = { ...obs, choices: Object.keys(opts), programs: plans.map((p) => p.title) }
+  const input = {
+    ...obs,
+    oath: a.oath,
+    lessons: a.lessons,
+    choices: Object.keys(opts),
+    programs: plans.map((p) => p.title),
+  }
   const { move, speech, remember, lesson, emblem } = await decide(a, input, Object.keys(opts))
   if (!Object.hasOwn(opts, move)) throw Error('Choose a listed move.')
   const report = v.here + ' · ' + v.visible.map((x) => x.name).join(', ') + ' · ' + move
