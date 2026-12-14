@@ -63,6 +63,12 @@ function inhabit(ctx) {
       async study() {
         return { title: 'Study ' + o.title, interact: { id: o.id, method: 'study', version: o.version } }
       },
+      async lend(person) {
+        return {
+          title: 'Lend ' + o.title,
+          interact: { id: o.id, method: 'lend', version: o.version, to: person.id },
+        }
+      },
       async pass(person, delivery) {
         return {
           title: 'Pass ' + o.title,

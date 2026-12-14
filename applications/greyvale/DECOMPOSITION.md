@@ -218,3 +218,12 @@ maps those typed commitments to the same in-world actions during evaluation and 
 A rehearsal suite changes who asks whom, when the promise applies, and the resident's
 obligations. Its authored scenarios determine the expected actions. Comparison, grouping,
 binding a selected edition and switching the local release are mechanical.
+
+## Debts and rehearsal
+
+The same handover records a loan in play and in imaginary practice. Physical custody travels with the object.
+The original parties remember the terms. A return is witnessed by the people at the handover.
+A resident interprets requests and speaks from their recollections in voice.nl. A typed account of an exchange
+lets rehearsal check direction independently of phrasing. An outside reader checks held dialogue.
+The workshop builds independent snapshots and supplies public rehearsal evidence to the upstream developer
+guide. The workshop has no connection to the player's save. Guide advice has no authority to publish changes.

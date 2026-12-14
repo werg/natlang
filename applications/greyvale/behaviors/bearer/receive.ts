@@ -3,7 +3,7 @@ export async function receive(this: Actor, ctx: Turn) {
   const object = ctx.possessions.find((o) => o.id === item && o.version === version)
   if (!object) return ctx.wait()
   const pledge = ctx.possessions.find((o) => o.presence)
-  if (pledge?.pass && object.kind === 'letter' && !delivery && !object.request) {
+  if (pledge?.lend && object.kind === 'letter' && !delivery && !object.request) {
     const bearer = ctx.visible.find((p) => p.name === from && p.distance <= 4)
     if (!bearer) return ctx.wait()
     const grant = await this.decide(
@@ -20,7 +20,7 @@ export async function receive(this: Actor, ctx: Turn) {
     )
     if (grant === 'lend')
       return ctx.play({
-        ...(await pledge.pass(bearer)),
+        ...(await pledge.lend(bearer)),
         speech: 'Carry it to the bell. Let the hungry pass.',
       })
     return ctx.play(await this.say('Ink is cheap. Who will feed the far bank?'))

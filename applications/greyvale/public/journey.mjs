@@ -130,6 +130,15 @@ function shelf() {
                   b.report.units.map((u) => u.name).join(', ') + ' · ' + (b.report.stock ?? 0) + ' rations',
               })
             : '') +
+          (b.loan
+            ? '<p>On loan from ' +
+              esc(b.loan.lender) +
+              ' to ' +
+              esc(b.loan.borrower) +
+              ' · watch ' +
+              b.loan.watch +
+              '</p>'
+            : '') +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
           (s.player.inside ? btn('put:' + b.id + ':' + b.version, 'Leave here') : '') +
           (readers.length
@@ -143,7 +152,16 @@ function shelf() {
                 .join('') +
               '</select><div>' +
               readers
-                .map((p) => btn('hand:' + i + ':' + p.id + ':' + b.id + ':' + b.version, 'Give to ' + p.name))
+                .map(
+                  (p) =>
+                    btn(
+                      'hand:' + i + ':' + p.id + ':' + b.id + ':' + b.version,
+                      (b.loan?.owner === p.id ? 'Return to ' : 'Give to ') + p.name,
+                    ) +
+                    (b.loan
+                      ? ''
+                      : btn('lend:' + i + ':' + p.id + ':' + b.id + ':' + b.version, 'Lend to ' + p.name)),
+                )
                 .join('') +
               '</div>'
             : '<p>Stand beside someone to hand this over.</p>') +
@@ -172,6 +190,10 @@ function journal() {
             (p.superior === s.player.id ? btn('order:' + p.id, 'Order ' + p.name) : ''),
         )
         .join('') +
+      (s.loans?.length
+        ? '<h3>Borrowed and returned</h3>' +
+          s.loans.map((l) => story({ who: 'Watch ' + l.watch, text: l.text })).join('')
+        : '') +
       (s.promises?.length
         ? '<h3>Words given</h3>' +
           s.promises
@@ -336,12 +358,12 @@ function run(k) {
     enqueue({ op, item, version: Number(version) })
     return
   }
-  if (k.startsWith('hand:')) {
+  if (k.startsWith('hand:') || k.startsWith('lend:')) {
     const [, i, id, item, version] = k.split(':'),
       reader = $('#reader' + i).value.trim(),
       site = $('#site' + i).value
     enqueue({
-      op: 'hand',
+      op: k.startsWith('lend:') ? 'lend' : 'hand',
       id,
       item,
       version: Number(version),

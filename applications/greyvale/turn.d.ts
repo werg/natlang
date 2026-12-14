@@ -208,6 +208,8 @@ interface Possession extends Reference {
   study?(): Promise<Plan>
   put?(): Promise<Plan>
   take?(): Promise<Plan>
+  loan?: { owner: string; lender: string; borrower: string; watch: number }
+  lend?(to: Person): Promise<Plan>
   pass?(to: Person, delivery?: Address): Promise<Plan>
 }
 interface EventData {

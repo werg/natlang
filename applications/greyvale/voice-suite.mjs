@@ -21,7 +21,7 @@ import { executorIdentityForChoice, loadModelConfiguration } from '@natlang/node
 const profile = process.env.GREYVALE_PROFILE || 'lfm-latest-gguf'
 import { cases, oracle } from './voice-lessons.mjs'
 export default defineEvaluationSuite({
-  id: 'greyvale-word-v1',
+  id: 'greyvale-word-v2',
   program: { root: 'behaviors/company/language', id: 'greyvale-voice', entry: 'speak.ts' },
   components: 'lambda-only',
   models: { executor: profile },
@@ -58,7 +58,9 @@ export default defineEvaluationSuite({
       words = line?.words ?? ''
     const gates = {
       returned: outcome.kind === 'returned',
-      grounded: !c.expected.word || words.toLowerCase().includes(c.expected.word.toLowerCase()),
+      grounded: c.expected.debtor
+        ? line?.debtor === c.expected.debtor
+        : !c.expected.word || words.toLowerCase().includes(c.expected.word.toLowerCase()),
       company: line?.response === c.expected.response,
       register:
         words.trim().length > 0 &&

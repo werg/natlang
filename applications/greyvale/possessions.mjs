@@ -1,3 +1,4 @@
+import { handover } from './debts.mjs'
 import { rememberFact } from './memory.mjs'
 import { reference } from './charter.mjs'
 import { centers, point, gap } from './public/paths.mjs'
@@ -9,6 +10,7 @@ export function inventory(a) {
   return a.pack.map((o) =>
     reference('Possession', { ...o, at: a.at, name: o.title }, 'owned', [
       'pass',
+      ...(o.loan ? [] : ['lend']),
       ...(a.inside ? ['put'] : []),
       ...operations[o.kind],
     ]),
@@ -85,6 +87,8 @@ export function checkAddress(address) {
     throw Error('Address the item to a person at a mapped site.')
 }
 export function transfer(s, a, { method, id, version, to, delivery }) {
+  const lend = method === 'lend'
+  if (lend) method = 'pass'
   const room = a.inside && s.fixtures.find((o) => o.id === a.inside)
   const source = method === 'take' ? room : a
   const destination = method === 'put' ? room : method === 'take' ? a : cast(s).find((b) => b.id === to)
@@ -94,7 +98,12 @@ export function transfer(s, a, { method, id, version, to, delivery }) {
     checkAddress(delivery)
   }
   const item = source.pack?.find((o) => o.id === id && o.version === version)
-  if (!item) return
+  if (!item || (lend && item.loan)) return
+  if (method === 'pass') handover(s, source, destination, item, lend)
+  if (method === 'take' && item.loan?.owner === destination.id) {
+    rememberFact(s, destination, 'loan', 'I recovered ' + item.title + '. The debt is paid.')
+    delete item.loan
+  }
   source.pack.splice(source.pack.indexOf(item), 1)
   item.version++
   if (destination === room) (room.pack ??= []).push(item)

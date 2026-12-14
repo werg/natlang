@@ -142,13 +142,14 @@ export function field(s) {
     goal,
     route: j.plan.map(({ op, id }) => ({ op, id })),
     code: j.code,
+    loans: readerFor(s, a)({ source: 'loan', limit: 6 }),
     promises: readerFor(s, a)({ source: 'promise', limit: 6 }),
     journal: j.journal.slice(-30),
     voices: a.heard.slice(-8),
     sounds: a.sounds.slice(-5),
   }
 }
-const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. order speaks text to a visible direct report by id and volume, subject to hearing. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. Use say to invite a nearby person to follow you or ask them to wait. They choose whether to agree. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?,hook?}. For an event method specify hook from ${actorEvents.join(', ')}. It receives ctx.event and may use await this.resumeIn(beats,progress) to revisit it with ctx.event.progress. Without hook it teaches a daily method. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.beliefs, await this.recall({source:'voice'}), await this.believe(topic,claim,'likely',reason), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). hand gives a carried item from ctx.world.player.pack to a nearby person {op:"hand",item:itemId,id:personId,delivery?:{site:siteId,reader:personName}}. write creates a physical letter {op:"write",text,site?,request?}. site attaches one known report. request asks the reader to visit that site id and bring back news. Use "latest" for the newest item. claim at the bell pledges presence for this watch. Inside a room use {op:"put",item:itemId} to leave a possession or {op:"take",item:itemId} for an item in ctx.world.nearbyItems. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
+const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. order speaks text to a visible direct report by id and volume, subject to hearing. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. Use say to invite a nearby person to follow you or ask them to wait. They choose whether to agree. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?,hook?}. For an event method specify hook from ${actorEvents.join(', ')}. It receives ctx.event and may use await this.resumeIn(beats,progress) to revisit it with ctx.event.progress. Without hook it teaches a daily method. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.beliefs, await this.recall({source:'voice'}), await this.believe(topic,claim,'likely',reason), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). lend uses the same item and person as hand and marks the item for return to you. hand gives a carried item from ctx.world.player.pack to a nearby person {op:"hand",item:itemId,id:personId,delivery?:{site:siteId,reader:personName}}. write creates a physical letter {op:"write",text,site?,request?}. site attaches one known report. request asks the reader to visit that site id and bring back news. Use "latest" for the newest item. claim at the bell pledges presence for this watch. Inside a room use {op:"put",item:itemId} to leave a possession or {op:"take",item:itemId} for an item in ctx.world.nearbyItems. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
 export async function envision(s, words, think) {
   const { code: previous, structures, ...observed } = field(s)
   const world = { ...observed, sites: centers }
@@ -165,6 +166,7 @@ export async function envision(s, words, think) {
           'give',
           'bind',
           'hand',
+          'lend',
           'write',
           'claim',
           'take',
@@ -210,7 +212,7 @@ export function respond(s, job, answer) {
   if (answer.belief) revise(s, person, answer.belief)
   person.memory = answer.memory
   const lent =
-    answer.lend && job.offer && transfer(s, person, { method: 'pass', ...job.offer, to: s.player.id })
+    answer.lend && job.offer && transfer(s, person, { method: 'lend', ...job.offer, to: s.player.id })
   if (lent) note(s, person.name, 'Placed ' + lent.title + ' in your hands.')
   else if (answer.lend && job.offer) note(s, 'Journal', 'The handover failed. Meet again within reach.')
   if (answer.company === 'stay') start(person)
@@ -261,7 +263,7 @@ export async function act(s, p) {
     note(s, 'The Scriptorium', 'Bound ' + book.title + ' in thread of dawn.')
     return
   }
-  if (['hand', 'take', 'put'].includes(p.op)) {
+  if (['hand', 'lend', 'take', 'put'].includes(p.op)) {
     const list = p.op === 'take' ? nearbyItems(s, a) : a.pack
     const item = p.item === 'latest' && p.op !== 'take' ? a.pack.at(-1) : list.find((o) => o.id === p.item)
     check(item, 'Choose a current item in your pack or room.')
@@ -273,7 +275,7 @@ export async function act(s, p) {
       delivery: p.delivery,
     })
     check(moved, 'Bring the current item within reach of its recipient or room.')
-    if (p.op === 'hand')
+    if (p.op === 'hand' || p.op === 'lend')
       note(s, target.name, 'Received ' + item.title + '. Run the clock to let the bearer decide.')
     else note(s, 'Pack', (p.op === 'take' ? 'Took ' : 'Left ') + item.title + '.')
     return
@@ -317,7 +319,7 @@ export async function act(s, p) {
       note(s, 'Valley', target.name + ' is preoccupied.')
       return
     }
-    const offering = close(a, target) && target.pack.find((o) => o.presence)
+    const offering = close(a, target) && target.pack.find((o) => o.presence && !o.loan)
     return {
       offer: offering ? { id: offering.id, version: offering.version } : undefined,
       id: target.id,
@@ -334,6 +336,7 @@ export async function act(s, p) {
         voice,
         memory: target.memory,
         recollections: [
+          ...prior({ source: 'loan', limit: 3 }),
           ...prior({ source: 'promise', person: voice.speaker, limit: 1 }),
           ...prior({ source: 'voice', person: voice.speaker, limit: 1 }),
           ...prior({ source: 'note', limit: 1 }),

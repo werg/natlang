@@ -336,14 +336,28 @@ A resident remembers what they said. Your journal records the exchange under
 conversation at a place and time. It gives no access to a traveller’s current
 whereabouts.
 
+### A book can come home by another hand
+
+Open your pack beside someone and choose **Lend**. The item bears the names of lender and borrower.
+Either can recall the loan. A bearer can bring it back, leave it in a room or pass it on.
+When the lender recovers it the mark clears. The people there remember what happened.
+A borrower across the valley will still need the news. **Borrowed and returned** in the journal
+shows your own memories. These are also available to the Animus.
+
 ### Rehearsing local dialogue
 
 These are offline development commands. They use fictional meetings authored
 for the suite. Player conversations and private saves stay out of rehearsal.
 
-* `node adapt-voice.mjs --probe` runs four local encounters and six variations.
+* `node adapt-voice.mjs --preview` lists the five practice meetings and twelve variations without inference.
+* `node adapt-voice.mjs --replay ID` runs one practice decision and its simpler variants through
+  the compiled speech function. It prints each view, full reply and the projected decision.
+  Use an ID from preview. A mismatch exits with status 1. This checks the decision before movement.
+* `node adapt-voice.mjs --probe` runs the full local practice set.
   The probe compares commitments across differently phrased invitations,
   reversed speakers and changes in time. No Astra access is needed.
+* `node adapt-voice.mjs --review` adds a budgeted Astra review of the practice report.
+  It includes the failing checks, groups and changes. Read the advice as a hypothesis.
 * `node adapt-voice.mjs --practice` also admits the failed variations through
   the scenario oracle and asks Astra for one teaching step. The final groups
   remain sealed.

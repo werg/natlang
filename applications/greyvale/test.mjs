@@ -1198,7 +1198,13 @@ test('a learned judgement compiles once per edition and the shared knowledge que
 test('resident dialogue runs the compiled evaluation entry with the actor’s own evidence', async () => {
   const { speak, program } = await residentSpeech()
   assert.ok(program)
-  const line = { words: 'I baked the loaf.', tone: 'warm', response: 'conversation', trust: 'unchanged' }
+  const line = {
+    words: 'I baked the loaf.',
+    tone: 'warm',
+    response: 'conversation',
+    debtor: '',
+    trust: 'unchanged',
+  }
   const replies = [line]
   const runtime = createNatlangRuntime({
     program,
@@ -1230,7 +1236,13 @@ test('resident dialogue runs the compiled evaluation entry with the actor’s ow
 })
 test('a stray invitation label cannot move a resident who only spoke of bread', async () => {
   const { speak, program } = await residentSpeech()
-  const line = { words: 'I baked the loaf.', tone: 'warm', response: 'accept invitation', trust: 'unchanged' }
+  const line = {
+    words: 'I baked the loaf.',
+    tone: 'warm',
+    response: 'accept invitation',
+    debtor: '',
+    trust: 'unchanged',
+  }
   const replies = [line, { agreement: 'conversation' }]
   const runtime = createNatlangRuntime({
     program,
@@ -1263,6 +1275,7 @@ test('a spoken agreement to travel survives the second reading', async () => {
     words: 'I’ll walk with you.',
     tone: 'warm',
     response: 'accept invitation',
+    debtor: '',
     trust: 'unchanged',
   }
   const replies = [line, { agreement: 'accept invitation' }]
@@ -1330,7 +1343,7 @@ test('words given persist for the speaker and the listener who actually heard th
 })
 
 test('the rehearsal oracle labels variations and keeps both held groups out of teaching', async () => {
-  const { cases, oracle, perturb, project } = await import('./voice-lessons.mjs')
+  const { cases, oracle, perturb, project, decision } = await import('./voice-lessons.mjs')
   const groups = new Map()
   for (const c of cases) {
     assert.equal(oracle.group(c.input), c.group)
@@ -1346,11 +1359,57 @@ test('the rehearsal oracle labels variations and keeps both held groups out of t
       assert.equal(oracle.group(spec.input), c.group)
       const expected = await oracle.expected(spec.input)
       const result = {
-        outcome: { value: { words: 'Aye.', response: expected.response } },
+        outcome: { value: { words: 'Aye.', ...expected } },
         gates: { grounded: true },
       }
       assert(spec.invariant({}, result))
-      assert.equal(project(result), expected.response)
+      assert.deepEqual(project(result), decision(expected))
     }
   }
+})
+
+test('a loan can travel through a bearer and settle only in the original hands', async () => {
+  const s = yard(),
+    a = s.player,
+    b = s.mira,
+    bearer = named(s, 'oak')
+  const { transfer } = await import('./possessions.mjs')
+  for (const person of [a, b, bearer]) stand(person, 'keep')
+  await act(s, { op: 'write', text: 'By dawn.' })
+  const item = a.pack.at(-1)
+  await act(s, { op: 'lend', id: b.id, item: item.id })
+  assert.equal(item.loan.borrower, b.name)
+  assert.equal(field(s).loans.length, 1)
+  const move = (from, to, method = 'pass') =>
+    transfer(s, from, { method, to: to.id, id: item.id, version: item.version })
+  assert.equal(move(b, bearer, 'lend'), undefined)
+  assert.equal(move(b, bearer), item)
+  assert.equal(item.loan.borrower, b.name)
+  assert.equal(readerFor(s, bearer)({ source: 'loan' }).length, 0)
+  assert.equal(move(bearer, a), item)
+  assert.equal(item.loan, undefined)
+  assert.equal(field(s).loans.length, 2)
+  assert.equal(readerFor(s, b)({ source: 'loan' }).length, 1)
+})
+test('a rehearsal checks the direction of an exchange even when both names appear', async () => {
+  const { cases, perturb, oracle } = await import('./voice-lessons.mjs')
+  const base = cases.find((c) => c.group === 'Oswin')
+  const forks = perturb(base)
+  assert.equal(forks.length, 7)
+  const swap = forks.find((f) => f.changes.join() === 'roles=swapped')
+  assert.equal((await oracle.expected(swap.input)).debtor, 'Oswin')
+  assert.equal(base.expected.debtor, 'Dena')
+  assert.equal(
+    (await oracle.expected(forks.find((f) => f.changes.join() === 'time=returned').input)).debtor,
+    'none',
+  )
+  assert(
+    !swap.invariant(
+      {},
+      {
+        outcome: { value: { response: 'conversation', words: 'Dena owes Oswin.' } },
+        gates: { grounded: false },
+      },
+    ),
+  )
 })

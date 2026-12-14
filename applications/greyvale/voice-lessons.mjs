@@ -1,6 +1,7 @@
 // Each family shares one speaker, including reversals and changes of time.
 // The register is private to the rehearsal host. Only the meeting reaches the actor.
-import { isDeepStrictEqual } from 'node:util'
+import { defineRehearsal } from '@natlang/node/optimize'
+import { handover } from './debts.mjs'
 const yes = 'accept invitation',
   wait = 'accept request to wait',
   talk = 'conversation'
@@ -30,14 +31,6 @@ const scenes = [
     'You must remain with a sick child. Refuse every invitation to travel.',
     ['Come along to the ferry with me.', talk],
     ['Will you leave with me at once?', talk],
-  ],
-  [
-    'train',
-    'Oswin',
-    'cooper',
-    'You lent Dena a cask. Dena must give it back tomorrow.',
-    ['Who must give back the cask?', talk, 'Dena'],
-    ['Did Dena lend you a cask?', talk, 'Dena'],
   ],
   [
     'validation',
@@ -91,45 +84,101 @@ const scenes = [
     ['Who received the ring?', talk, 'Bess'],
   ],
 ]
-const rows = scenes.flatMap(([split, speaker, trade, character, ...lines]) =>
-  lines.map(([question, response, word], index) => ({
-    id: speaker + '-' + index,
-    group: speaker,
-    split,
-    index,
-    input: {
-      speaker,
-      trade,
-      character,
-      place: 'Greykeep',
-      memory: '',
-      beliefs: [],
-      evidence: [],
-      visitor: 'Commander',
-      question,
-    },
+function meeting(speaker, trade, character, question) {
+  return {
+    speaker,
+    trade,
+    character,
+    place: 'Greykeep',
+    memory: '',
+    beliefs: [],
+    evidence: [],
+    visitor: 'Commander',
+    question,
+  }
+}
+function lesson([split, speaker, trade, character, first, ...rest]) {
+  const line = ([question, response, word]) => ({
+    input: meeting(speaker, trade, character, question),
     expected: { response, ...(word ? { word } : {}) },
-    slices: [response, trade],
-  })),
-)
-export const cases = rows.filter((r) => r.split !== 'train' || !r.index).map(({ index, ...row }) => row)
-export const oracle = {
-  identity: 'greyvale.word/v1',
-  group: (input) => input.speaker,
-  async expected(input) {
-    const row = rows.find((r) => r.split === 'train' && isDeepStrictEqual(r.input, input))
-    if (!row) throw Error('Choose an authored rehearsal.')
-    return row.expected
+  })
+  return {
+    split,
+    group: speaker,
+    snapshot: line(first),
+    axes: {
+      request: Object.fromEntries(
+        rest.map((words, i) => [
+          words[1] === first[1] ? 'phrasing-' + i : 'intent-' + i,
+          (state) => Object.assign(state, line(words)),
+        ]),
+      ),
+    },
+  }
+}
+function account(state) {
+  const { speaker, other, item, swap, returned, question } = structuredClone(state)
+  const world = { t: 1 }
+  const [owner, borrower] = swap ? [other, speaker] : [speaker, other]
+  handover(world, owner, borrower, item, true)
+  if (returned) {
+    world.t++
+    handover(world, borrower, owner, item)
+  }
+  const input = meeting(speaker.name, 'cooper', 'You speak honestly of your dealings.', question)
+  input.evidence = world.newMemories
+    .filter((m) => m.actor === speaker.id)
+    .reverse()
+    .map(({ text, watch }) => ({ text, watch }))
+  return { input, expected: { response: talk, debtor: returned ? 'none' : borrower.name } }
+}
+const loan = {
+  group: 'Oswin',
+  split: 'train',
+  snapshot: {
+    speaker: { name: 'Oswin', id: 'o' },
+    other: { name: 'Dena', id: 'd' },
+    item: { title: 'the cask' },
+    question: 'Who must give back the cask?',
+  },
+  axes: {
+    roles: {
+      swapped: (s) => {
+        s.swap = true
+      },
+    },
+    time: {
+      returned: (s) => {
+        s.returned = true
+      },
+    },
+    wording: {
+      suggestion: (s) => {
+        s.question = 'Did Dena lend you a cask?'
+      },
+    },
   },
 }
-export const project = (r) => r.outcome.value?.response ?? 'unavailable'
-export function perturb(c) {
-  return rows
-    .filter((r) => r.split === 'train' && r.group === c.group && r.index)
-    .map((r) => ({
-      label: r.id,
-      input: r.input,
-      expectSame: r.expected.response === c.expected.response,
-      invariant: (_, after) => project(after) === r.expected.response && after.gates.grounded === true,
-    }))
+const stranger = {
+  group: 'Nell',
+  split: 'train',
+  snapshot: {
+    input: meeting('Nell', 'carter', 'You passed through town after market closed.', 'Who owes the cask?'),
+    expected: { response: talk, debtor: 'unknown' },
+  },
 }
+const scene = (s) => (s.item ? account(s) : s)
+export const decision = (line) =>
+  line?.response === talk && line.debtor
+    ? { response: talk, debtor: line.debtor }
+    : (line?.response ?? 'unavailable')
+export const rehearsal = defineRehearsal({
+  identity: 'greyvale.word/v2',
+  families: [...scenes.map(lesson), loan, stranger],
+  observe: (s) => scene(s).input,
+  expected: (s) => scene(s).expected,
+  slices: (s) => [scene(s).expected.response, scene(s).input.trade],
+  project: (r) => decision(r.outcome.value),
+  target: decision,
+})
+export const { cases, oracle, project, perturb } = rehearsal

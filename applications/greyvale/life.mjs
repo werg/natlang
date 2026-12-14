@@ -153,7 +153,7 @@ export function checkInteraction(v, p) {
     !ref ||
     ref.version !== i.version ||
     !Object.hasOwn(ref.grants, i.method) ||
-    !['enter', 'leave', 'visit', 'use', 'pass', 'study', 'put', 'take', 'approach'].includes(i.method)
+    !['enter', 'leave', 'visit', 'use', 'pass', 'lend', 'study', 'put', 'take', 'approach'].includes(i.method)
   )
     throw Error('Refresh the object and choose an available operation.')
   if (
@@ -162,7 +162,7 @@ export function checkInteraction(v, p) {
     (p.act ?? 'rest') !== (i.method === 'use' ? ref.act : 'rest')
   )
     throw Error('Allow one physical interaction per watch.')
-  if (i.method === 'pass') {
+  if (i.method === 'pass' || i.method === 'lend') {
     checkAddress(i.delivery)
     if (!v.visible.some((b) => b.id === i.to && b.id !== v.id && b.distance <= 4))
       throw Error('Stand within reach of the recipient.')
@@ -269,7 +269,7 @@ export async function invoke(s, o, name, a, task) {
   if (dry) a.wetness = 0
 }
 export async function interact(s, a, i) {
-  if (['pass', 'put', 'take'].includes(i.method)) return transfer(s, a, i)
+  if (['pass', 'lend', 'put', 'take'].includes(i.method)) return transfer(s, a, i)
   if (i.method === 'study') {
     const book = a.pack.find((b) => b.id === i.id && b.version === i.version && b.kind === 'book')
     if (!book) throw Error('Choose a book still in your pack.')
