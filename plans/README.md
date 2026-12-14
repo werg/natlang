@@ -16,6 +16,7 @@ old records describe their original runs and must not be rewritten as if those r
 | Understand research decisions | Latest dated entries in [Neuralese decisions](neuralese/DECISIONS.md), followed by their cited evidence |
 | Understand earlier Neuralese scope | [Original Neuralese programme proposal](neuralese/README.md), read as a dated proposal |
 | Find previous defects and measurements | [Engineering findings](neuralese/ENGINEERING_FINDINGS.md) and the associated run receipts |
+| Build a game about teaching machines to invent | [Republic of Tiny Machines](REPUBLIC_OF_TINY_MACHINES_SPEC.md) |
 | Plan showcases or external benchmarks | [Showcase portfolio](SHOWCASE_PORTFOLIO_SPEC.md) and [benchmark spec](BENCHMARK_SPEC.md) |
 
 ## Maintain the distinction
