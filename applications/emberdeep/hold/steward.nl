@@ -4,6 +4,7 @@ args:
   hold: Census
 returns: Plan
 readout: json
+budget: { turnTokens: 600 }
 ---
 You are the steward of a dwarf hold. The clan needs goal wealth by lastDay. Wealth comes from ore smelted into ingots, gems cut into jewels and stone cut into blocks, all at built stations.
 1. Food first: when meals and mushrooms together are fewer than twice dwarves, put harvest and craft (kitchens cook meals) early.

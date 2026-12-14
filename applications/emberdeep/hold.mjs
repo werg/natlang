@@ -1,10 +1,11 @@
 // The hold's mind: every model request goes through one scheduler, and every answer is applied between
 // ticks. Routines run here when a dwarf is free; their questions, the morning's plan, reviews and
 // rewrites, and the overseer's words are typed Natlang functions in hold/.
-import { existsSync, readFileSync } from 'node:fs'
-import { createNatlangRuntime, chatCompletionModelTurn, codexCliTransport, loadVirtualNatlang, natlangRuntime } from '@natlang/node'
+import { readFileSync } from 'node:fs'
+import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { createScheduler, URGENT, NEAR, STORY, IDLE } from '../routines/scheduler.mjs'
+import { decided, frontierTier as sharedFrontierTier, localEnvironment as sharedLocalEnvironment, localTier as sharedLocalTier } from '../routines/tiers.mjs'
 import { founders, manual, check, compose, runRoutine, seedOf } from './routine.mjs'
 import {
   assign, observe, speak, chronicle, landmarks, markRect, markTunnel, placeSite, stockOf, wealth,
@@ -22,42 +23,12 @@ const card = (d) => ({ name: d.name, trait: d.trait })
 
 // --- tiers ----------------------------------------------------------------------------------------------
 export const mode = () => process.env.EMBERDEEP_MODEL ?? 'local'
-// The local profile comes from .save/config when present (a machine's own model files), else the user's config.
-// Inference reuses natlang's shared server for that model file: one loaded copy for every game and run on the
-// machine. To use a running endpoint instead, name a natlang profile with an endpoint in EMBERDEEP_PROFILE.
-export function localEnvironment(environment = { ...process.env }) {
-  const path = new URL('./.save/config', import.meta.url).pathname
-  if (!environment.EMBERDEEP_PROFILE && existsSync(path + '/config.json')) environment.NATLANG_CONFIG_HOME = path
-  for (const key of ['NATLANG_MODEL', 'NATLANG_PROFILE', 'NATLANG_SERVER', 'NATLANG_PROVIDER', 'NATLANG_MODEL_PATH', 'NATLANG_DECISION_MODEL', 'NATLANG_SHARED_SERVER']) delete environment[key]
-  return environment
-}
-export async function localTier() {
-  const { runtime, close } = await natlangRuntime({
-    profile: process.env.EMBERDEEP_PROFILE || 'lfm-latest-gguf',
-    escalate: false,
-    weights: false,
-    environment: localEnvironment(),
-    runtime: { calls: false },
-  })
-  return { name: 'local', runtime, scored: true, close }
-}
-export function frontierTier() {
-  const transport = codexCliTransport({ model: process.env.EMBERDEEP_FRONTIER || 'gpt-6.3-astra', effort: 'low' })
-  return { name: 'frontier', runtime: createNatlangRuntime({ model: { driver: chatCompletionModelTurn(transport) }, calls: false }), scored: false }
-}
-
-// A scored tier returns the whole distribution; an unscored one generates the value.
-async function decided(tier, fn, args) {
-  if (tier.scored)
-    try {
-      const d = await tier.runtime.run(() => tier.runtime.decide(fn, ...args))
-      return { value: d.value, probabilities: d.probabilities }
-    } catch (error) {
-      if (!String(error?.message).startsWith('decision-model-required')) throw error
-      tier.scored = false
-    }
-  return { value: await tier.runtime.run(() => fn(...args)), probabilities: null }
-}
+// The local tier reuses natlang's shared server for its model file (one loaded copy for every game on the
+// machine), with the profile from .save/config when present. EMBERDEEP_PROFILE names another profile.
+const configDir = new URL('./.save/config', import.meta.url).pathname
+export const localEnvironment = () => sharedLocalEnvironment(configDir, process.env.EMBERDEEP_PROFILE)
+export const localTier = () => sharedLocalTier({ configDir, profile: process.env.EMBERDEEP_PROFILE })
+export const frontierTier = () => sharedFrontierTier({ model: process.env.EMBERDEEP_FRONTIER || undefined })
 
 // --- request kinds --------------------------------------------------------------------------------------
 export const kinds = {
@@ -76,7 +47,15 @@ export const kinds = {
   // Write a dwarf's habits and check them exactly; a failed check goes back to the writer with its problems.
   charter: (tier, { dwarf, request, habits, orders, report }) =>
     tier.runtime.run(async () => {
-      const write = (draft, problems) => fns.charter(dwarf, manual, request, draft, orders, report, problems)
+      // A draft that runs past its budget (a small model repeating itself) counts as no change.
+      const write = async (draft, problems) => {
+        try {
+          return await fns.charter(dwarf, manual, request, draft, orders, report, problems)
+        } catch (error) {
+          if (error?.reason !== 'budget-exhausted') throw error
+          return { habits: draft, note: '' }
+        }
+      }
       const first = await write(habits, [])
       return semanticRepair(first, {
         check: (value) => check(value?.habits, { before: habits, change: true }),

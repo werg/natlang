@@ -36,14 +36,12 @@ export function install(ctx) {
   }
 }
 
-export const founders = `const me = ctx.me
-const threat = ctx.threats[0]
-if (threat && threat.distance <= 6) {
-  if (me.health > 4) { ctx.say('To me!'); return ctx.fight(threat) }
+export const founders = `if (ctx.threats.length && ctx.threats[0].distance <= 6) {
+  if (ctx.health > 4) { ctx.say('To me!'); return ctx.fight(ctx.threats[0]) }
   return ctx.flee()
 }
-if (me.hunger >= 7 && ctx.stock.meal + ctx.stock.mushroom > 0) return ctx.eat()
-if (me.rest >= 8) return ctx.sleep(ctx.beds[0])
+if (ctx.hunger >= 7 && ctx.stock.meal + ctx.stock.mushroom > 0) return ctx.eat()
+if (ctx.rest >= 8) return ctx.sleep(ctx.beds[0])
 for (const work of ctx.priorities) {
   if (work === 'dig' && ctx.digs.length) return ctx.dig(ctx.digs[0])
   if (work === 'haul' && ctx.loose.length) return ctx.haul(ctx.loose[0])
@@ -73,7 +71,7 @@ A dwarf whose hunger reaches 10 starves.
 
 Habits of other dwarves, to show the form:
 // a dwarf who fears the dark
-if (ctx.night && ctx.me.rest >= 4) return ctx.sleep(ctx.beds[0])
+if (ctx.night && ctx.rest >= 4) return ctx.sleep(ctx.beds[0])
 // a dwarf who hoards wood
 if (ctx.stock.wood < 3 && ctx.trees.length) { ctx.say('Need timber.'); return ctx.chop(ctx.trees[0]) }
 // a dwarf who keeps count of the gems they find
@@ -84,7 +82,7 @@ if (ctx.threats.length && ctx.threats[0].distance <= 8) {
   return choice === 'fight' ? ctx.fight(ctx.threats[0]) : ctx.flee()
 }
 
-The founders' routine:
+The founders' routine, which runs after the habits (habits hold only what this dwarf does differently):
 ${founders}
 
 The contract:
@@ -109,11 +107,11 @@ function scenes() {
     stations: [{ ...spot('s92', 33, 25, 6), kind: 'kitchen', canMake: ['meal'] }],
   }
   return [
-    { label: 'a starving dwarf with meals in stock', observation: { ...base, me: { ...base.me, hunger: 9.6 }, stock: { ...base.stock, meal: 3 } }, starving: true },
+    { label: 'a starving dwarf with meals in stock', observation: { ...base, hunger: 9.6, stock: { ...base.stock, meal: 3 } }, starving: true },
     { label: 'a crawler two steps away at night', observation: { ...work, night: true, hour: 23, threats: [{ ...spot('c93', 28, 27, 2), health: 6 }] } },
     { label: 'a quiet day with nothing marked', observation: { ...base, digs: [], loose: [], mushrooms: [], trees: [], sites: [], stations: [], beds: [] } },
     { label: 'a working day', observation: work },
-    { label: 'an exhausted dwarf with no bed', observation: { ...work, me: { ...work.me, rest: 9.5 }, beds: [] } },
+    { label: 'an exhausted dwarf with no bed', observation: { ...work, rest: 9.5, beds: [] } },
   ]
 }
 
@@ -129,7 +127,7 @@ export function acceptJob(job, scene) {
   if (job.do === 'build' && !o.sites.find((x) => x.id === job.id)?.ready) return 'the routine tried to build a site whose materials are not in stock. Check site.ready.'
   if (job.do === 'craft' && !o.stations.find((x) => x.id === job.id)?.canMake.length) return 'the routine tried to craft at a station that can make nothing. Check station.canMake.'
   if (scene.starving && !['eat', 'fight', 'flee'].includes(job.do))
-    return `me.hunger is 9.6 and the stockpile holds meals, but the routine chose "${job.do}". Eat before hunger reaches 10.`
+    return `hunger is 9.6 and the stockpile holds meals, but the routine chose "${job.do}". Eat before hunger reaches 10.`
   return null
 }
 

@@ -5,6 +5,7 @@ args:
   landmarks: string[]
 returns: Place
 readout: json
+budget: { turnTokens: 400 }
 ---
 The overseer of a dwarf hold said words about digging or building somewhere. North is up, toward the crack; the surface is south.
 1. Choose landmark from landmarks: the one the words name or the nearest fit. Use "the great hall" when none is named.

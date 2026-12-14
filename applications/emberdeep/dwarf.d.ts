@@ -7,7 +7,23 @@ interface Ctx {
   hour: number
   /** True from hour 20 to hour 5. Crawlers come out of the crack at night. */
   night: boolean
-  me: Me
+  /** This dwarf's name. */
+  name: string
+  trait: string
+  x: number
+  y: number
+  /** 0 is full, 10 is starving. */
+  hunger: number
+  /** 0 is fresh, 10 is exhausted. */
+  rest: number
+  /** 0 is miserable, 10 is content. */
+  mood: number
+  /** 10 is whole, 0 is dead. */
+  health: number
+  /** The kind of item in hand, or null. */
+  carrying: string | null
+  /** 0 to 10. Higher works faster. */
+  skills: Record<Skill, number>
   /** Private notes kept between calls. Set fields on it to remember things. */
   state: Record<string, any>
   others: Other[]
@@ -61,23 +77,6 @@ interface Ctx {
 type Work = 'dig' | 'haul' | 'harvest' | 'chop' | 'build' | 'craft'
 type Recipe = 'meal' | 'ingot' | 'block' | 'jewel'
 type Skill = 'mining' | 'hauling' | 'farming' | 'building' | 'cooking' | 'smithing' | 'masonry' | 'fighting'
-interface Me {
-  name: string
-  trait: string
-  x: number
-  y: number
-  /** 0 is full, 10 is starving. */
-  hunger: number
-  /** 0 is fresh, 10 is exhausted. */
-  rest: number
-  /** 0 is miserable, 10 is content. */
-  mood: number
-  /** 10 is whole, 0 is dead. */
-  health: number
-  carrying: string | null
-  /** 0 to 10. Higher works faster. */
-  skills: Record<Skill, number>
-}
 interface Other {
   name: string
   x: number

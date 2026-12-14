@@ -17,10 +17,10 @@ const days = async (s, mind, n) => {
 test('the founders routine passes its own checks, and habits must change when asked to', async () => {
   assert.deepEqual(await check(''), [])
   assert.deepEqual(await check('', { change: true }), ['The habits are empty. Write at least one rule.'])
-  const owl = '// a night owl\nif (ctx.hour < 11 && ctx.me.rest > 2) return ctx.sleep(ctx.beds[0])'
+  const owl = '// a night owl\nif (ctx.hour < 11 && ctx.rest > 2) return ctx.sleep(ctx.beds[0])'
   assert.deepEqual(await check(owl, { change: true }), [])
   assert.match((await check(owl, { before: owl, change: true }))[0], /unchanged/)
-  assert.match((await check('if (ctx.me.hungry) return ctx.eat()'))[0], /Line \d+: Property 'hungry' does not exist/)
+  assert.match((await check('if (ctx.hungry) return ctx.eat()'))[0], /Line \d+: Property 'hungry' does not exist/)
   void founders
 })
 

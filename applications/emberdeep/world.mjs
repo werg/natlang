@@ -308,7 +308,7 @@ export function observe(s, d, f = field(s, d.x, d.y)) {
   const orders = [...s.orders, ...d.orders].sort((a, b) => a.t - b.t).map((o) => o.text)
   return {
     now: s.t, day: dayOf(s.t), hour: hourOf(s.t), night: isNight(s.t),
-    me: { name: d.name, trait: d.trait, x: d.x, y: d.y, hunger: round(d.hunger), rest: round(d.rest), mood: round(d.mood), health: round(d.health), carrying: d.carrying?.kind ?? null, skills: Object.fromEntries(Object.entries(d.skills).map(([k, v]) => [k, round(v)])) },
+    name: d.name, trait: d.trait, x: d.x, y: d.y, hunger: round(d.hunger), rest: round(d.rest), mood: round(d.mood), health: round(d.health), carrying: d.carrying?.kind ?? null, skills: Object.fromEntries(Object.entries(d.skills).map(([k, v]) => [k, round(v)])),
     state: d.state, others, stock, priorities: s.plan.priorities, orders,
     digs: near(digs), loose: near(loose), mushrooms: near(mushrooms), trees: near(trees), sites: near(sites),
     stations: near(stations), beds: near(beds), threats: near(threats), heard: d.heard.map((h) => h.text).slice(-5),

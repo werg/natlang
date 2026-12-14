@@ -10,6 +10,7 @@ args:
   problems: string[]
 returns: Charter
 readout: json
+budget: { turnTokens: 1200 }
 ---
 You write the habits dwarf lives by. manual is the contract, the form of habits and the founders' routine that runs after them.
 1. request says what this rewrite is for. Do exactly that.
