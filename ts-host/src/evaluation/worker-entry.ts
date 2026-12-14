@@ -28,24 +28,30 @@ async function run(): Promise<void> {
   const traces: EvaluationResult['traces'][number][] = [];
   const modelTurns: NonNullable<EvaluationResult['modelTurns']>[number][] = [];
   const counters = new Map<string, number>();
+  let generatedOnly = true;
   let captureError: Error | undefined;
   let fixtureEntryCalls = 0;
   const requestModel = async (role: 'executor' | 'judge' | 'decision', call: DriverCall): Promise<unknown> => {
     if (input.capture && (role === 'decision' || role === 'executor' && call.kind !== 'turn')) {
-      captureError = new Error('teacher capture needs generated executor turns; scored or separate decision-model calls are not executor generation');
-      abort.abort(captureError);
-      throw captureError;
+      generatedOnly = false;
+      if (input.capture === true) {
+        captureError = new Error('teacher capture needs generated executor turns; scored or separate decision-model calls are not executor generation');
+        abort.abort(captureError);
+        throw captureError;
+      }
     }
     const frame = currentFrame(), invocation = frame?.parentCallId ?? null;
-    const capture = input.capture && role === 'executor';
+    const capture = input.capture && generatedOnly && role === 'executor';
     const request = capture ? structuredClone(call.request) as ModelTurnRequest : undefined;
     const turn = (counters.get(invocation ?? '') ?? 0) + 1;
     if (capture) counters.set(invocation ?? '', turn);
+    const slot = modelTurns.length;
+    if (capture) modelTurns.length++; // Preserve request order when concurrent replies finish out of order.
     const reply = await new Promise<unknown>((resolve, reject) => {
       const id = ++sequence; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, role, call });
     });
-    if (capture) modelTurns.push({ invocation_id: invocation, parent_call_id: null, turn,
-      request: request!, reply: structuredClone(reply) as ModelTurn });
+    if (capture) modelTurns[slot] = { invocation_id: invocation, parent_call_id: null, turn,
+      request: request!, reply: structuredClone(reply) as ModelTurn };
     return reply;
   };
   const executorIdentity = input.executorIdentity ?? suite.executorIdentity;
@@ -55,7 +61,7 @@ async function run(): Promise<void> {
     return { ...settings, driver: Object.assign(remoteDriver(call => requestModel('decision', call), scoresReplies, continuesReplies),
       images ? { images: true as const } : {}) };
   })();
-  const runtime = createNatlangRuntime({ program: input.program, adaptation: input.artifact ? bindAdaptation(input.artifact, input.program, suite.executorIdentity) : null,
+  const runtime = createNatlangRuntime({ program: input.program, adaptation: input.artifact ? bindAdaptation(input.artifact, input.program, executorIdentity) : null,
     ...(input.calls === false ? { calls: false } : {}), limits: suite.policy?.limits, systemPrompt: suite.systemPrompt,
     evaluation: { id: input.id, caseId: input.testCase.id, replicate: input.replicate },
     executorIdentity, ...(decisionModel ? { decisionModel } : {}), serviceDeclarations: suite.services?.declarations,
@@ -108,14 +114,14 @@ async function run(): Promise<void> {
     try { portableOutcome = cloneData(outcome); }
     catch { portableOutcome = { kind: outcome.kind, ...(outcome.error ? { error: outcome.error } : {}) }; }
     const coverage = [...new Set(traces.flatMap(trace => [trace.adaptation?.component, trace.adaptation?.guidanceComponent]).filter((key): key is string => typeof key === 'string'))].sort();
-    if (input.capture) for (const turn of modelTurns)
+    if (input.capture && generatedOnly) for (const turn of modelTurns)
       turn.parent_call_id = traces.find(trace => trace.callId === turn.invocation_id)?.parentCallId ?? null;
     parentPort!.postMessage({ type: 'result', result: { id: input.id, caseId: input.testCase.id, split: input.testCase.split,
       status: 'scored', quality: metric.quality, gates: { ...(metric.gates ?? {}), ...(metric.judge ? { judge: metric.judge === 'accepted' } : {}) },
       metrics: metric.metrics ?? {}, feedback: metric.feedback ?? '', outcome: portableOutcome, observation: captured,
       observations: observations.snapshot(), coverage, latencyMs: Date.now() - start, traces,
       ...(input.fixtureEntry ? { fixtureEntry: { calls: fixtureEntryCalls, inputs: input.fixtureEntry.inputs, service_inputs: input.fixtureEntry.service_inputs } } : {}),
-      ...(input.capture ? { modelTurns } : {}) } });
+      ...(input.capture && generatedOnly ? { modelTurns: JSON.parse(JSON.stringify(modelTurns)) } : {}) } });
   } finally { await fixture?.dispose?.(); runtime.close(); }
 }
 run().then(() => parentPort!.postMessage({ type: 'disposed' }), error => parentPort!.postMessage({ type: 'error', error: error instanceof Error ? error.message : String(error), cancelled: abort.signal.aborted }));

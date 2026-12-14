@@ -394,3 +394,19 @@ improvements per experiment, rejections by reason, and tokens per experiment.
    or only after shadow data?
 4. The 200-record page size and the clip lengths in `brief` are fixed constants. Settings with their reasons, or
    leave until a problem shows up?
+
+## Teaching a local executor
+
+One typed function, teachStep, owns the next teaching decision. It reads a goal,
+training observations, editable components and the history of interventions.
+It chooses an exercise from memory or invents one, a turn to demonstrate, examples to install, a rewrite,
+a registered training method, or an end to practice. The teacher can inspect the
+effect on the next turn. Semantic diagnosis and editing belong together here.
+
+The SDK owns exact boundaries. It validates source groups before consulting the
+suite oracle, reproduces the prefix of a failed execution, checks the complete
+outcome, and compiles edits against the original contracts. The existing evaluator
+measures candidates and enforces the declared selection rule. Only training data
+enters the lesson. Freezing, one final examination, binding and writing evidence
+are state transitions with mechanical preconditions. Hosts supply external model
+drivers, optional fitting services and the independent scoring fixture.

@@ -10,7 +10,7 @@ import { decisionDeclined, decisionUsage } from '../native/decision.js';
 export type WorkerInput = { moduleURL: string; compiledEntry: string; testCase: EvaluationCase; program: ProgramDescriptor;
   artifact: AdaptationArtifact | null; seed: number; replicate: number; id: string; preflight?: boolean;
   programRoot?: string;
-  capture?: boolean; executorIdentity?: ExecutorIdentity;
+  capture?: 'generated-only' | boolean; executorIdentity?: ExecutorIdentity;
   fixtureEntry?: FixtureEntryBinding;
   calls?: false;
   /** Set by `runWorker`: the executor driver scores decision readouts, so the worker's driver does too (model/driver.ts `remoteDriver`). */
@@ -20,7 +20,8 @@ export type WorkerInput = { moduleURL: string; compiledEntry: string; testCase: 
   /** Serializable settings of the separate decision backend; its driver stays in the coordinator. */
   decisionModel?: Omit<ModelConfig, 'driver'> & { scoresReplies: boolean; continuesReplies: boolean; images: boolean } };
 export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: UsageGateway,
-  signal?: AbortSignal, timeoutMs = 120000, judge?: ModelDriver, decisionModel?: NatlangRuntimeOptions['decisionModel']): Promise<EvaluationResult> {
+  signal?: AbortSignal, timeoutMs = 120000, judge?: ModelDriver, decisionModel?: NatlangRuntimeOptions['decisionModel'],
+  trainingTurn?: import('./types.js').EvaluateOptions['trainingTurn']): Promise<EvaluationResult> {
   const decision = decisionModel === undefined ? undefined : decisionModelConfig(decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   return new Promise((resolve, reject) => {
@@ -42,8 +43,14 @@ export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: Usag
       if (message.type === 'request') {
         const call = message.call as DriverCall;
         try {
-          const role: ModelRole = message.role === 'judge' ? 'judge' : message.role === 'decision' ? 'decision' : 'executor';
-          const selectedDriver = role === 'judge' ? judge : role === 'decision' ? decision?.driver : driver;
+          const intervention = trainingTurn && input.testCase.split === 'train' && message.role === 'executor' && call.kind === 'turn'
+            ? trainingTurn(input.testCase.id, structuredClone(call.request)) : undefined;
+          if (intervention && 'replay' in intervention) {
+            worker.postMessage({ type: 'response', id: message.id, value: intervention.replay });
+            return;
+          }
+          const role: ModelRole = intervention ? 'reflection' : message.role === 'judge' ? 'judge' : message.role === 'decision' ? 'decision' : 'executor';
+          const selectedDriver = intervention ? intervention.teacher : role === 'judge' ? judge : role === 'decision' ? decision?.driver : driver;
           if (!selectedDriver) throw new Error('fixture requested ' + role + ' but no corresponding model is configured');
           const before = gateway.ledger.usage.modelCalls;
           const scorer = call.kind === 'decision' ? selectedDriver.decide : undefined;

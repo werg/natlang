@@ -62,6 +62,7 @@ const ADVANCED: [string, string][] = [
   ['specialize [--loop]', 'Compile recorded calls into guarded crisp cases.'],
   ['adapt inspect|export-source ...', 'Inspect trainable authored components.'],
   ['eval SUITE', 'Evaluate independent fixtures.'],
+  ['teach SUITE', 'Teach a local executor and examine it on unseen cases.'],
   ['optimize SUITE', 'Optimize instructions through the runtime.'],
   ['improve DIR|CASE.json ...', 'Improve a program from its own recorded runs (or check a change set you give it), or run a CASE.json job.'],
   ['packages', 'List installed distribution packages.'],
@@ -168,6 +169,7 @@ const ADAPTATION = `Authored-component adaptation (docs/ADAPTATION.md):
   natlang adapt export-source ARTIFACT [--project DIR] [--out FILE]
   natlang adapt revalidate ARTIFACT --suite SUITE [--mapping FILE] [--out FILE] [--dry-run|--preflight]
   natlang eval SUITE [--baseline | --artifact FILE] [--split train|validation|test] [--dry-run|--preflight] [--json]
+  natlang teach SUITE [--objective TEXT] [--out DIR] [--export-training] [--dry-run]
   natlang optimize SUITE [--strategy gepa|reflection] [--out DIR] [--seed N] [--dry-run|--preflight] [--json]
   natlang optimize resume RUN --suite SUITE
 
@@ -349,6 +351,7 @@ runs natlang check and natlang test on the fixed program, and installs it only w
 protected item (types.ts, protect: lists) changed; it prints the rollback command.`,
   adapt: ADAPTATION,
   eval: ADAPTATION,
+  teach: ADAPTATION,
   optimize: ADAPTATION,
 };
 HELP_TOPICS.package = HELP_TOPICS.packages!;
@@ -365,6 +368,7 @@ const SEPARATE: Record<string, (argv: string[]) => Promise<number>> = {
   improve: async argv => (await import('./improvement.js')).improvementCommand(argv.slice(1)),
   adapt: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
   eval: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
+  teach: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
   optimize: async argv => (await import('./adaptation.js')).adaptationCommand(argv),
   tune: async argv => (await import('./tune.js')).tuneCommand(argv.slice(1)),
   traces: async argv => (await import('./calls.js')).tracesCommand(argv.slice(1)),

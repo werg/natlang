@@ -3,6 +3,12 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Teacher-guided practice
+
+The program improver has a typed lesson decision over the objective, training outcomes, generated turns, available demonstrations and previous interventions. The controller can request an independently labeled contrast, retrieve a prior exercise, demonstrate a single failed turn, teach by example, rewrite instruction segments, select an authorized fitter or stop. Only training data enters the decision. A perfect practice set calls for probing an uncovered distinction or stopping. The compiler checks edits before execution. The evaluator preserves solved exercises and separates validation selection from the frozen final comparison.
+
+A local Greyvale practice smoke with Astra saw two of two passing before an edit and one of two afterward. This motivated the solved-case check. It supplies no held-out evidence of quality. See [the trainer proposal](neuralese/TEACHING_LOCAL_MODELS.md) for confirmation design.
+
 ### 2026-12-14 — Greyvale shared guidance and dialogue roles
 
 The managed local model consumes explicit text from the scoped Hindsight store.

@@ -38,6 +38,9 @@ export type EvaluationSuite<I = unknown, E = unknown> = {
   id: string; program: { root: string; id: string; entry: string; guidance?: string };
   components: readonly string[] | 'lambda-only' | 'guidance-only' | 'joint';
   cases: string | readonly EvaluationCase<I, E>[];
+  teaching?: { objective: string; demonstration?: (row: EvaluationCase<I,E>) => unknown;
+    memory?: { identity: string; retrieveInput(query: string, signal?: AbortSignal): Promise<unknown> };
+    oracle?: { identity: string; group(input: I): string; expected(input: I): Promise<E> } };
   models?: { executor: string; reflection?: string; judge?: string; decision?: string };
   executorIdentity: ExecutorIdentity; policy?: InferencePolicy; budget: BudgetLimits;
   services?: ProgramDescriptor['services'];
@@ -52,8 +55,10 @@ export type PreparedSuite = { suite: EvaluationSuite; moduleURL: string; cases: 
   program: ProgramDescriptor; readonly programRoot: string; suiteHash: string; components: readonly string[]; compiledEntry: string };
 export type EvaluateOptions = { split?: Split; caseIds?: readonly string[]; candidate?: Candidate; seed?: number; replicate?: number;
   driver: ModelDriver; signal?: AbortSignal; timeoutMs?: number; retries?: number; runId?: string;
+  /** Training only. Invoked before metering so replayed prefixes consume no provider calls. */
+  trainingTurn?: (caseId: string, request: ModelTurnRequest) => { replay: ModelTurn } | { teacher: ModelDriver } | undefined;
   /** Retain exact generated executor requests/replies for verified teacher collection. */
-  capture?: boolean;
+  capture?: boolean | 'generated-only';
   /** Actual executor of this measurement, e.g. a teacher running the student's authored program. */
   executorIdentity?: ExecutorIdentity;
   /** Canonical IR fixture entry binding: checked at the actual exported function call, before execution. */

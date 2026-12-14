@@ -104,3 +104,45 @@ Preflight checks compilation, inventory, split/budget/profile configuration and 
 A package target may declare `adaptation: "artifacts/best.json"`. The artifact must be included in the package archive. The target context also has optional `program`, `adaptation`, and `executorIdentity` fields for hosts that validate and supply those values. Merely declaring the path does not configure an unrelated runtime constructed by application code; the application must pass the binding into the runtime it uses.
 
 Bundled terminal applications and the triage target use `context.runtime`, so launcher selection reaches their calls. SDK applications creating another runtime must pass the context program, binding and executor identity explicitly. Browser apps import portable binding APIs from `@natlang/browser`, load artifact JSON through their asset pipeline, and supply embedded build metadata and a matching configured driver. Browser inference contains no evaluation workers or optimizer.
+
+## Teach a local executor
+
+Use a compiled evaluation suite with distinct train, validation and test groups. Select a single named function through the existing component list or select several authored components together. Set the local student in `models.executor` and the controller in `models.reflection`. Supply a separate judge when the fixture uses one. Use an independent executable check for commitments, state changes or other critical outcomes.
+
+```sh
+natlang teach suite.mjs --objective "Preserve who promised what to whom" --dry-run
+natlang teach suite.mjs --objective "Preserve who promised what to whom" --out lesson
+```
+
+Preflight creates and disposes fixtures without inference. A normal run writes a report and, on approval, a standard adaptation in `selected.json`. Exit 3 means no publication. Read the disposition, gate counts, coverage and paired scores. A change must preserve fully solved practice cases, beat the original under the suite's validation selection rule, and satisfy the final gates and resource limits without any drop in individual validation or test scores. Whole-program guidance requires validation coverage of every authored function. A new lesson needs a fresh directory. Publication leaves the active program unchanged.
+
+For interactive use, pass the same prepared suite and actual model drivers.
+
+```js
+import { loadEvaluationSuite } from '@natlang/node/evaluation'
+import { teach } from '@natlang/node/optimize'
+
+const suite = await loadEvaluationSuite('suite.mjs')
+const lesson = teach(suite, { student, teacher, teacherIdentity, objective })
+try {
+  await lesson.practice(1)
+  console.log(lesson.review())
+  await lesson.practice()
+  const report = await lesson.examine()
+  if (report.passed) await lesson.publish()
+} finally {
+  await lesson.close()
+}
+```
+
+Each practice step spends one proposal. The controller can request a minimal contrast, retrieve an exercise, replace a failed generation turn, install examples, rewrite instruction segments, invoke a registered fitter or stop. Reserve enough suite rollouts for the baseline, each training run and replay, missing exercises on earlier candidates, validation of all eligible candidates and two final test runs. A request reservation can protect capacity until examination. Budget exhaustion ends the lesson without publication.
+
+The optional suite field `teaching` accepts a default objective and these hooks.
+
+* `oracle` has a stable identity, a synchronous `group(input)` reproducing every declared group and an asynchronous `expected(input)` that rejects invalid inputs. Use `await lesson.demonstrate(inputs)` before practice to add examples. Each input spends a proposal. Duplicates and protected siblings are filtered before labeling.
+* `memory` supplies an identity and `retrieveInput(query, signal)` to read a prior exercise from an authorized store. The destination oracle checks the group and recreates the label. Return undefined for a miss.
+* `demonstration(row)` projects the expected answer when the scorer uses a rubric. Return undefined to allow only outputs verified by executing the task. The default treats expected values as answers.
+
+The SDK accepts host-authorized `methods` keyed by name. Each has a pinned identity and `fit` receives the objective, training cases, verified corrections, current instructions and cancellation signal. Return a driver and a fresh executor identity including a durable release digest, optionally with an asynchronous close method. The host owns fitting costs and storage. The selected artifact binds to that exact executor. No fitting service runs by default.
+
+Practice sends training inputs, labels, feedback and generated replies to the configured teacher. Keep protected or private material out of these projections. Review is in memory. Use `--export-training` or `exportTraining: true` only with permission to retain practice data. The exam then writes a private review file and an input-only exercise bank. A later lesson can call `await lesson.reuse(path)` on the bank with its own oracle. The digest checks integrity. Establish trust in the source separately. The review file has no automatic admission to model training.

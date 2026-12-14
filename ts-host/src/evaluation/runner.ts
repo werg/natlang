@@ -39,6 +39,7 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
     throw new Error('executorIdentity override cannot be combined with an adaptation candidate');
   const cases = prepared.cases.filter(testCase => options.caseIds ? options.caseIds.includes(testCase.id) : testCase.split === (options.split ?? 'validation'));
   if (!cases.length || options.caseIds?.some(id => !cases.some(testCase => testCase.id === id))) throw new Error('requested evaluation cases are missing');
+  if (options.trainingTurn && cases.some(c => c.split !== 'train')) throw new Error('interventions require training cases');
   const candidate = options.candidate;
   const decision = options.decisionModel === undefined ? undefined : decisionModelConfig(options.decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
@@ -54,8 +55,8 @@ export async function evaluate(prepared: PreparedSuite, options: EvaluateOptions
       gateway.reserve('rollouts', 1, options.signal);
       try { results.push(await runWorker({ moduleURL: prepared.moduleURL, compiledEntry: prepared.compiledEntry, program: prepared.program, programRoot: prepared.programRoot,
         testCase, artifact, ...(options.calls === false ? { calls: false as const } : {}), ...(options.fixtureEntry ? { fixtureEntry: options.fixtureEntry } : {}), seed, replicate: options.replicate ?? 0, id,
-        ...(options.capture ? { capture: true } : {}), ...(options.executorIdentity ? { executorIdentity: options.executorIdentity } : {}) },
-      options.driver, gateway, options.signal, options.timeoutMs, options.judge, decision)); break; }
+        ...(options.capture ? { capture: options.capture } : {}), executorIdentity: options.executorIdentity ?? prepared.suite.executorIdentity },
+      options.driver, gateway, options.signal, options.timeoutMs, options.judge, decision, options.trainingTurn)); break; }
       catch (error) {
         if (error instanceof BudgetExhausted || options.signal?.aborted) throw error;
         if (attempt++ < (options.retries ?? 0)) continue;

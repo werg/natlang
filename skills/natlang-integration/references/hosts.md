@@ -305,3 +305,12 @@ this map in an observation to let a model discover currently available operation
 again at invocation. Descriptions alone grant no access. Fix declaration syntax errors in the
 supplied string, declare the requested top-level interface, and grant only callable members
 declared there or on its local bases. External imports and library files are not loaded.
+
+## Teacher-guided local adaptation
+
+Use `teach` from `@natlang/node/optimize` with a prepared evaluation suite, student and teacher drivers, objective, teacher identity and any judge driver and identity. Run `practice`, inspect `review()`, then `examine` once. Only call `publish` on a passing report. Always close in a finally block. See docs/ADAPTATION.md for the full lifecycle.
+
+* Supply a stable identity for every model, memory, oracle and fitter. Bind each fitted release to a distinct identity and retain its weights separately.
+* If an exercise is refused, check that the oracle reproduces declared groups, handles the input and excludes protected siblings. A reusable bank needs an intact digest and a destination oracle.
+* Interventions require training cases. Select a recorded generation from a failed case. A divergent prefix needs a reproducible fixture. Scored decisions still participate in evaluation, but a case using one cannot supply a generated replay.
+* Finish pending operations before the next step. For a closed, exhausted or examined session start a fresh run directory. Keep the final groups sealed when developing further changes.

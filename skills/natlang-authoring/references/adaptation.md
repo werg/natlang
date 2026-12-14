@@ -174,3 +174,9 @@ and new provenance. Component mappings must be explicit and one-to-one.
 produces a reviewable, compiled patch without overwriting source. Review and test it
 before adoption, then revalidate: adopting source changes its fingerprint. Guidance
 export includes separate text and explicit build integration instructions.
+
+## Teaching sessions
+
+Use `natlang teach SUITE --objective TEXT --dry-run` to check a local student's suite before practice. Set the teacher through `models.reflection`. Supply distinct training, validation and test inputs grouped by source. If expected values are rubrics, project an answer with `teaching.demonstration` or return undefined to require a verified execution. Keep training feedback safe for the teacher to see.
+
+Run again without the dry run in a fresh output directory. If no edit qualifies, inspect the report for lost practice cases, uncovered functions, missing gains, resource limits or failed final gates. Improve the training exercises with an independent oracle. Use fresh confirmation groups after examining results. See docs/ADAPTATION.md for optional memory, fitting and export.
