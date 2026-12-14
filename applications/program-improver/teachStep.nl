@@ -1,6 +1,6 @@
 ---
 args:
-  classroom: '{ objective: string; oracle: boolean; memory: boolean; methods: string[]; demonstrationIds: string[]; instructions: unknown; history: unknown[]; cases: unknown[]; feedback: unknown[]; attempts: { id: string; outcome: unknown; turns: unknown[] }[] }'
+  classroom: '{ objective: string; oracle: boolean; memory: boolean; methods: string[]; demonstrationIds: string[]; instructions: unknown; history: unknown[]; cases: unknown[]; feedback: unknown[]; attempts: { id: string; outcome: unknown; turns: unknown[] }[]; causal?: unknown; pareto?: unknown[] }'
 returns: '{ action: "recall" | "contrast" | "repair" | "examples" | "edit" | "fit" | "stop"; reason: string; input?: unknown; query?: string; caseId?: string; turn?: number; key?: string; ids?: string[]; segments?: string[]; method?: string }'
 readout: json
 ---

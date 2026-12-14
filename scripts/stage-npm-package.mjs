@@ -57,7 +57,7 @@ if (kind === 'node') {
   // The coding-agent skills `natlang skills install` copies (src/cli/main.ts resolves ../../skills from dist/cli).
   const skills = join(root, 'npm-packages', 'node', 'skills');
   rmSync(skills, { recursive: true, force: true });
-  for (const name of ['natlang-authoring', 'natlang-integration']) cpSync(join(root, 'skills', name), join(skills, name), { recursive: true });
+  for (const name of ['natlang-authoring', 'natlang-integration', 'natlang-adaptation']) cpSync(join(root, 'skills', name), join(skills, name), { recursive: true });
   const modelAssets = join(root, 'npm-packages', 'node', 'model-assets');
   rmSync(modelAssets, { recursive: true, force: true }); mkdirSync(modelAssets, { recursive: true });
   for (const template of new Set(STOCK_MODELS.map(model => model.template)))

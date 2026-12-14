@@ -21,14 +21,16 @@ export type WorkerInput = { moduleURL: string; compiledEntry: string; testCase: 
   decisionModel?: Omit<ModelConfig, 'driver'> & { scoresReplies: boolean; continuesReplies: boolean; images: boolean } };
 export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: UsageGateway,
   signal?: AbortSignal, timeoutMs = 120000, judge?: ModelDriver, decisionModel?: NatlangRuntimeOptions['decisionModel'],
-  trainingTurn?: import('./types.js').EvaluateOptions['trainingTurn']): Promise<EvaluationResult> {
+  trainingTurn?: import('./types.js').EvaluateOptions['trainingTurn'],
+  componentRouting?: import('./types.js').EvaluateOptions['componentRouting'],
+  routingHasDecisions?: boolean): Promise<EvaluationResult> {
   const decision = decisionModel === undefined ? undefined : decisionModelConfig(decisionModel, { requireIdentity: true });
   const decisionSettings = decision && (({ driver: _driver, ...settings }) => settings)(decision);
   return new Promise((resolve, reject) => {
     const lifetime = new AbortController();
     const requestSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     const worker = new Worker(new URL('./worker-entry.js', import.meta.url), { workerData: { ...input, episodeCallStore: episodeCallStoreRoot(),
-      decisions: typeof driver.decide === 'function',
+      decisions: typeof driver.decide === 'function' || routingHasDecisions === true,
       continuesReplies: driver.continuesReplies === true,
       ...(decision ? { decisionModel: { ...decisionSettings, scoresReplies: typeof decision.driver.decide === 'function',
         continuesReplies: decision.driver.continuesReplies === true, images: decision.driver.images === true || decision.driver.supportsImages === true } } : {}) } });
@@ -42,15 +44,39 @@ export function runWorker(input: WorkerInput, driver: ModelDriver, gateway: Usag
     worker.on('message', async message => {
       if (message.type === 'request') {
         const call = message.call as DriverCall;
+        const routeMeta = {
+          caseId: input.testCase.id,
+          component: typeof message.component === 'string' ? message.component : null,
+          callId: typeof message.callId === 'string' ? message.callId : null,
+          kind: call.kind,
+        } as const;
         try {
           const intervention = trainingTurn && input.testCase.split === 'train' && message.role === 'executor' && call.kind === 'turn'
-            ? trainingTurn(input.testCase.id, structuredClone(call.request)) : undefined;
+            ? trainingTurn(input.testCase.id, structuredClone(call.request), routeMeta) : undefined;
           if (intervention && 'replay' in intervention) {
             worker.postMessage({ type: 'response', id: message.id, value: intervention.replay });
             return;
           }
-          const role: ModelRole = intervention ? 'reflection' : message.role === 'judge' ? 'judge' : message.role === 'decision' ? 'decision' : 'executor';
-          const selectedDriver = intervention ? intervention.teacher : role === 'judge' ? judge : role === 'decision' ? decision?.driver : driver;
+          const routed = !intervention && componentRouting && input.testCase.split === 'train' && message.role === 'executor'
+            ? componentRouting(routeMeta) : undefined;
+          const role: ModelRole = intervention
+            ? 'reflection'
+            : routed?.role
+              ? routed.role
+              : message.role === 'judge'
+                ? 'judge'
+                : message.role === 'decision'
+                  ? 'decision'
+                  : 'executor';
+          const selectedDriver = intervention
+            ? intervention.teacher
+            : routed
+              ? routed.driver
+              : role === 'judge'
+                ? judge
+                : role === 'decision'
+                  ? decision?.driver
+                  : driver;
           if (!selectedDriver) throw new Error('fixture requested ' + role + ' but no corresponding model is configured');
           const before = gateway.ledger.usage.modelCalls;
           const scorer = call.kind === 'decision' ? selectedDriver.decide : undefined;

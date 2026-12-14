@@ -1,0 +1,609 @@
+import { cloneData, canonical, fingerprint } from '../adaptation/identity.js';
+import type { Candidate, ExecutorIdentity } from '../adaptation/types.js';
+import { evaluate } from '../evaluation/runner.js';
+import type {
+  EvaluationBatch,
+  EvaluationCase,
+  EvaluationResult,
+  PreparedSuite,
+} from '../evaluation/types.js';
+import type { UsageGateway } from '../evaluation/usage.js';
+import type { InvocationTrace, ModelDriver, NatlangRuntimeOptions } from '../runtime/runtime.js';
+
+export type BoundaryUnitCase = {
+  caseId: string;
+  component: string;
+  callId: string;
+  inputs: unknown;
+  teacherOutput: unknown;
+  studentOutput: unknown;
+  brokeTask: boolean;
+};
+
+export type ComponentAttribution = {
+  component: string;
+  coveredFailedCases: number;
+  /** Teacher-down ablation: how many teacher-passing tasks broke when ONLY this component ran on the student. */
+  ablationBreaks: number;
+  /** Student-up rescue: how many student-failing tasks passed when ONLY this component ran on the teacher. */
+  studentUpRescues: number;
+  /** Combined leverage score favoring components that both break teacher runs and rescue student runs. */
+  leverageScore: number;
+  /** Exact typed function-boundary cases extracted from teacher-down ablation. */
+  boundaryCases: readonly BoundaryUnitCase[];
+};
+
+export type PairRescueAttribution = {
+  components: readonly [string, string];
+  tasksRescued: number;
+  rescuedCaseIds: readonly string[];
+};
+
+export type CausalDiagnosisReport = {
+  schema: 'natlang.causal-diagnosis/v1';
+  totalEvaluated: number;
+  studentPassed: number;
+  studentFailed: number;
+  /** Cases where the student failed AND the frontier teacher passed (true local-capability gap). */
+  teacherPassingFailedCases: readonly string[];
+  /** Cases where BOTH the student and frontier teacher failed (program design, missing info, or oracle issue). */
+  designOrOracleGaps: readonly string[];
+  /** Ranked per-component bidirectional attribution. */
+  components: readonly ComponentAttribution[];
+  /** Joint rescues for multi-component AND-gate failures where single-component swaps rescued fewer tasks. */
+  pairRescues: readonly PairRescueAttribution[];
+  /** Suggested top leverage targets in priority order. */
+  recommendedTargets: readonly string[];
+  /** Extracted typed per-function unit cases ready for isolated tuning, probing, or verification. */
+  boundaryUnitCases: readonly BoundaryUnitCase[];
+};
+
+export type DiagnoseCausalOptions = {
+  student: ModelDriver;
+  teacher: ModelDriver;
+  teacherIdentity?: ExecutorIdentity;
+  candidate?: Candidate;
+  /** Optional already-measured student batch on the training split to avoid redundant rollouts. */
+  studentBatch?: EvaluationBatch;
+  /** Optional subset of training case IDs to diagnose (defaults to all training cases). */
+  caseIds?: readonly string[];
+  /** Maximum number of culprit pairs to test when AND-gate failures are detected (default 3). */
+  maxPairChecks?: number;
+  seed?: number;
+  runId?: string;
+  signal?: AbortSignal;
+  judge?: ModelDriver;
+  decisionModel?: NatlangRuntimeOptions['decisionModel'];
+  gateway?: UsageGateway;
+};
+
+const isVerified = (r: EvaluationResult): boolean =>
+  r.status === 'scored' &&
+  r.outcome.kind === 'returned' &&
+  r.quality === 1 &&
+  Object.values(r.gates).every(Boolean);
+
+function extractTraceBoundary(trace: InvocationTrace): { inputs: unknown; output: unknown } {
+  let inputs: unknown = undefined;
+  let output: unknown = undefined;
+  for (const ev of trace.events) {
+    if (ev.kind === 'invocation' && ev.phase === 'start' && 'arguments' in ev) {
+      inputs = ev.arguments;
+    } else if (ev.kind === 'invocation' && (ev.phase === 'end' || ev.phase === 'finish')) {
+      if ('result' in ev) output = ev.result;
+      else if ('value' in ev) output = ev.value;
+    } else if (ev.kind === 'return_result' && 'value' in ev) {
+      output = ev.value;
+    } else if (ev.kind === 'decision_readout' && ev.phase === 'scored' && Array.isArray(ev.options)) {
+      const chosen = typeof ev.chosen === 'number' ? ev.chosen : 0;
+      output = ev.options[chosen];
+    }
+  }
+  return { inputs: cloneData(inputs ?? null), output: cloneData(output ?? null) };
+}
+
+function componentTraces(result: EvaluationResult, component: string): InvocationTrace[] {
+  return result.traces.filter((tr) => tr.adaptation?.component === component);
+}
+
+/**
+ * Function-level bidirectional causal attribution over the authored Natlang call graph.
+ *
+ * 1. Envelope check: separates cases where the teacher passes (`teacherPassingFailedCases`) from
+ *    cases where both student and teacher fail (`designOrOracleGaps`).
+ * 2. Teacher-down ablation: runs the teacher everywhere except one authored component on the
+ *    student, exposing every non-student-ready function even under multi-component AND-gates
+ *    and extracting typed per-function boundary unit cases.
+ * 3. Student-up rescue: runs the student everywhere except one culprit component on the teacher
+ *    (plus automatic minimal-pair fallback for AND-gates) to prove end-to-end rescue leverage.
+ */
+export async function diagnoseCausal(
+  prepared: PreparedSuite,
+  options: DiagnoseCausalOptions,
+): Promise<CausalDiagnosisReport> {
+  const trainCases = prepared.cases.filter((c) => c.split === 'train');
+  const requestedIds = options.caseIds ? [...options.caseIds] : trainCases.map((c) => c.id);
+  const trainSet = new Set(trainCases.map((c) => c.id));
+  if (!requestedIds.length || requestedIds.some((id) => !trainSet.has(id))) {
+    throw new Error('Causal diagnosis requires training cases.');
+  }
+
+  const common = {
+    seed: options.seed ?? 0,
+    runId: options.runId,
+    signal: options.signal,
+    judge: options.judge,
+    decisionModel: options.decisionModel,
+    gateway: options.gateway,
+    calls: false as const,
+  };
+  const routingHasDecisions =
+    typeof options.student.decide === 'function' || typeof options.teacher.decide === 'function';
+
+  // 1. Student baseline on requested training cases
+  const studentBatch =
+    options.studentBatch &&
+    requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
+      ? options.studentBatch
+      : await evaluate(prepared, {
+          ...common,
+          driver: options.student,
+          candidate: options.candidate,
+          caseIds: requestedIds,
+        });
+
+  const studentByCase = new Map(studentBatch.results.map((r) => [r.caseId, r]));
+  const failedIds = requestedIds.filter((id) => {
+    const row = studentByCase.get(id);
+    return row ? !isVerified(row) : false;
+  });
+
+  if (!failedIds.length) {
+    return {
+      schema: 'natlang.causal-diagnosis/v1',
+      totalEvaluated: requestedIds.length,
+      studentPassed: requestedIds.length,
+      studentFailed: 0,
+      teacherPassingFailedCases: [],
+      designOrOracleGaps: [],
+      components: [],
+      pairRescues: [],
+      recommendedTargets: [],
+      boundaryUnitCases: [],
+    };
+  }
+
+  // 2. Teacher envelope check on student-failing cases (routed via componentRouting as reflection)
+  const teacherBatch = await evaluate(prepared, {
+    ...common,
+    driver: options.student,
+    candidate: options.candidate,
+    caseIds: failedIds,
+    routingHasDecisions,
+    componentRouting: () => ({ driver: options.teacher, role: 'reflection' }),
+  });
+
+  const teacherByCase = new Map(teacherBatch.results.map((r) => [r.caseId, r]));
+  const teacherPassingFailedCases: string[] = [];
+  const designOrOracleGaps: string[] = [];
+  for (const id of failedIds) {
+    const tr = teacherByCase.get(id);
+    if (tr && isVerified(tr)) teacherPassingFailedCases.push(id);
+    else designOrOracleGaps.push(id);
+  }
+
+  if (!teacherPassingFailedCases.length) {
+    return {
+      schema: 'natlang.causal-diagnosis/v1',
+      totalEvaluated: requestedIds.length,
+      studentPassed: requestedIds.length - failedIds.length,
+      studentFailed: failedIds.length,
+      teacherPassingFailedCases: [],
+      designOrOracleGaps,
+      components: [],
+      pairRescues: [],
+      recommendedTargets: [],
+      boundaryUnitCases: [],
+    };
+  }
+
+  // Collect covered authored lambda components across teacher & student traces
+  const lambdaKeys = new Set(
+    prepared.program.components
+      .filter((c) => c.kind === 'lambda.instructions' && prepared.components.includes(c.key))
+      .map((c) => c.key),
+  );
+  const coveredSet = new Set<string>();
+  for (const id of teacherPassingFailedCases) {
+    for (const r of [teacherByCase.get(id), studentByCase.get(id)]) {
+      if (!r) continue;
+      for (const k of r.coverage) {
+        if (lambdaKeys.has(k)) coveredSet.add(k);
+      }
+    }
+  }
+  const coveredComponents = [...coveredSet].sort();
+
+  const attributions: ComponentAttribution[] = [];
+  const allBoundaryCases: BoundaryUnitCase[] = [];
+
+  for (const component of coveredComponents) {
+    const coveredFailed = teacherPassingFailedCases.filter((id) => {
+      const tr = teacherByCase.get(id);
+      const sr = studentByCase.get(id);
+      return Boolean(tr?.coverage.includes(component) || sr?.coverage.includes(component));
+    });
+    if (!coveredFailed.length) continue;
+
+    // 3a. Teacher-down ablation: teacher everywhere EXCEPT `component` uses student
+    const ablationBatch = await evaluate(prepared, {
+      ...common,
+      driver: options.student,
+      candidate: options.candidate,
+      caseIds: coveredFailed,
+      routingHasDecisions,
+      componentRouting: (meta) =>
+        meta.component === component
+          ? { driver: options.student, role: 'executor' }
+          : { driver: options.teacher, role: 'reflection' },
+    });
+
+    let ablationBreaks = 0;
+    const boundaryCases: BoundaryUnitCase[] = [];
+    for (const ablRow of ablationBatch.results) {
+      const brokeTask = !isVerified(ablRow);
+      if (brokeTask) ablationBreaks++;
+      const tRow = teacherByCase.get(ablRow.caseId);
+      const tTraces = tRow ? componentTraces(tRow, component) : [];
+      const sTraces = componentTraces(ablRow, component);
+      const count = Math.max(tTraces.length, sTraces.length);
+      for (let i = 0; i < count; i++) {
+        const tB = tTraces[i] ? extractTraceBoundary(tTraces[i]!) : { inputs: null, output: null };
+        const sB = sTraces[i] ? extractTraceBoundary(sTraces[i]!) : { inputs: null, output: null };
+        const unitCase: BoundaryUnitCase = {
+          caseId: ablRow.caseId,
+          component,
+          callId: sTraces[i]?.callId ?? tTraces[i]?.callId ?? `${ablRow.caseId}:${component}:${i}`,
+          inputs: tB.inputs !== null ? tB.inputs : sB.inputs,
+          teacherOutput: tB.output,
+          studentOutput: sB.output,
+          brokeTask,
+        };
+        if (brokeTask || canonical(tB.output) !== canonical(sB.output)) {
+          boundaryCases.push(unitCase);
+          allBoundaryCases.push(unitCase);
+        }
+      }
+    }
+
+    // 3b. Student-up rescue: student everywhere EXCEPT `component` uses teacher
+    const rescueBatch = await evaluate(prepared, {
+      ...common,
+      driver: options.student,
+      candidate: options.candidate,
+      caseIds: coveredFailed,
+      routingHasDecisions,
+      componentRouting: (meta) =>
+        meta.component === component
+          ? { driver: options.teacher, role: 'reflection' }
+          : { driver: options.student, role: 'executor' },
+    });
+
+    let studentUpRescues = 0;
+    for (const resRow of rescueBatch.results) {
+      if (isVerified(resRow)) studentUpRescues++;
+    }
+
+    // Weight teacher-down breaks and student-up rescues equally so AND-gate culprits stay high-ranked
+    const leverageScore = Number(
+      ((ablationBreaks + studentUpRescues) / Math.max(1, 2 * coveredFailed.length)).toFixed(4),
+    );
+    attributions.push({
+      component,
+      coveredFailedCases: coveredFailed.length,
+      ablationBreaks,
+      studentUpRescues,
+      leverageScore,
+      boundaryCases,
+    });
+  }
+
+  attributions.sort(
+    (a, b) =>
+      b.leverageScore - a.leverageScore ||
+      b.ablationBreaks - a.ablationBreaks ||
+      b.studentUpRescues - a.studentUpRescues ||
+      a.component.localeCompare(b.component),
+  );
+
+  // 4. Automatic AND-gate pair rescue when >= 2 components break teacher runs but single rescues miss tasks
+  const pairRescues: PairRescueAttribution[] = [];
+  const culprits = attributions.filter((a) => a.ablationBreaks > 0);
+  const maxSingleRescue = attributions.reduce((m, a) => Math.max(m, a.studentUpRescues), 0);
+  const maxPairChecks = options.maxPairChecks ?? 3;
+  if (culprits.length >= 2 && maxSingleRescue < teacherPassingFailedCases.length && maxPairChecks > 0) {
+    let checked = 0;
+    for (let i = 0; i < culprits.length && checked < maxPairChecks; i++) {
+      for (let j = i + 1; j < culprits.length && checked < maxPairChecks; j++) {
+        const pair: [string, string] = [culprits[i]!.component, culprits[j]!.component];
+        checked++;
+        const pairSet = new Set<string>(pair);
+        const pairBatch = await evaluate(prepared, {
+          ...common,
+          driver: options.student,
+          candidate: options.candidate,
+          caseIds: teacherPassingFailedCases,
+          routingHasDecisions,
+          componentRouting: (meta) =>
+            meta.component && pairSet.has(meta.component)
+              ? { driver: options.teacher, role: 'reflection' }
+              : { driver: options.student, role: 'executor' },
+        });
+        const rescuedCaseIds = pairBatch.results.filter(isVerified).map((r) => r.caseId);
+        if (rescuedCaseIds.length > Math.max(culprits[i]!.studentUpRescues, culprits[j]!.studentUpRescues)) {
+          pairRescues.push({
+            components: pair,
+            tasksRescued: rescuedCaseIds.length,
+            rescuedCaseIds,
+          });
+        }
+      }
+    }
+    pairRescues.sort((a, b) => b.tasksRescued - a.tasksRescued);
+  }
+
+  const recommendedTargets = attributions
+    .filter((a) => a.ablationBreaks > 0 || a.studentUpRescues > 0)
+    .map((a) => a.component);
+
+  return {
+    schema: 'natlang.causal-diagnosis/v1',
+    totalEvaluated: requestedIds.length,
+    studentPassed: requestedIds.length - failedIds.length,
+    studentFailed: failedIds.length,
+    teacherPassingFailedCases,
+    designOrOracleGaps,
+    components: attributions,
+    pairRescues,
+    recommendedTargets,
+    boundaryUnitCases: allBoundaryCases,
+  };
+}
+
+export type LocalPerturbation = {
+  label: string;
+  input: unknown;
+  /** Default true: expects the same output/observation as the unperturbed input. Set false for role-reversals where output MUST change. */
+  expectSame?: boolean;
+  /** Optional custom invariance predicate `(baseResult, perturbedResult) => boolean`. */
+  invariant?: (base: EvaluationResult, perturbed: EvaluationResult) => boolean;
+};
+
+export type InvarianceViolation = {
+  baseCaseId: string;
+  label: string;
+  perturbedInput: unknown;
+  expectSame: boolean;
+  baseOutput: unknown;
+  perturbedOutput: unknown;
+};
+
+export type SelfDisagreement = {
+  caseId: string;
+  input: unknown;
+  distinctOutputs: readonly unknown[];
+  agreementRate: number;
+};
+
+export type LocalProbeReport = {
+  schema: 'natlang.local-probe/v1';
+  frontierCallsSpent: 0;
+  studentRolloutsSpent: number;
+  invarianceViolations: readonly InvarianceViolation[];
+  selfDisagreements: readonly SelfDisagreement[];
+  /** Prioritized high-information inputs discovered at zero frontier cost. */
+  boundaryInputs: readonly { input: unknown; reason: string; baseCaseId: string }[];
+};
+
+export type ProbeLocalWeaknessesOptions = {
+  student: ModelDriver;
+  candidate?: Candidate;
+  /** Optional training subset to probe (defaults to all training cases). */
+  caseIds?: readonly string[];
+  /** Optional already-measured student baseline batch to reuse without re-running replicate 0. */
+  studentBatch?: EvaluationBatch;
+  /** Metamorphic / invariance perturbations generated locally from each training case. */
+  perturb?: (testCase: EvaluationCase) => readonly LocalPerturbation[];
+  /** Number of local replicates for sampled self-disagreement probing (default 2; set 1 to skip multi-sample). */
+  replicates?: number;
+  seed?: number;
+  runId?: string;
+  signal?: AbortSignal;
+  judge?: ModelDriver;
+  decisionModel?: NatlangRuntimeOptions['decisionModel'];
+  gateway?: UsageGateway;
+};
+
+/**
+ * Zero-teacher-cost local weakness discovery.
+ *
+ * Exploits cheap local student rollouts to find:
+ * 1. Metamorphic / invariance violations (e.g., role-swap failures, paraphrase flips, distractor sensitivity), and
+ * 2. Sampled self-disagreement across repeated local rollouts.
+ * Spends zero frontier teacher calls.
+ */
+export async function probeLocalWeaknesses(
+  prepared: PreparedSuite,
+  options: ProbeLocalWeaknessesOptions,
+): Promise<LocalProbeReport> {
+  const trainCases = prepared.cases.filter((c) => c.split === 'train');
+  const requestedIds = options.caseIds ? [...options.caseIds] : trainCases.map((c) => c.id);
+  const selectedCases = trainCases.filter((c) => requestedIds.includes(c.id));
+  if (!selectedCases.length) {
+    throw new Error('Local weakness probing requires at least one training case.');
+  }
+
+  const common = {
+    seed: options.seed ?? 0,
+    runId: options.runId,
+    signal: options.signal,
+    judge: options.judge,
+    decisionModel: options.decisionModel,
+    gateway: options.gateway,
+    calls: false as const,
+  };
+
+  let studentRolloutsSpent = 0;
+
+  // 1. Baseline replicate 0
+  const baseBatch =
+    options.studentBatch &&
+    requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
+      ? options.studentBatch
+      : await evaluate(prepared, {
+          ...common,
+          driver: options.student,
+          candidate: options.candidate,
+          caseIds: requestedIds,
+          replicate: 0,
+        });
+  if (baseBatch !== options.studentBatch) studentRolloutsSpent += baseBatch.results.length;
+  const baseById = new Map(baseBatch.results.map((r) => [r.caseId, r]));
+
+  // 2. Sampled self-consistency across additional local replicates
+  const replicates = Math.max(1, options.replicates ?? 2);
+  const outputsByCase = new Map<string, EvaluationResult[]>();
+  for (const id of requestedIds) {
+    const r0 = baseById.get(id);
+    if (r0) outputsByCase.set(id, [r0]);
+  }
+  for (let rep = 1; rep < replicates; rep++) {
+    const batch = await evaluate(prepared, {
+      ...common,
+      driver: options.student,
+      candidate: options.candidate,
+      caseIds: requestedIds,
+      replicate: rep,
+    });
+    studentRolloutsSpent += batch.results.length;
+    for (const r of batch.results) {
+      outputsByCase.get(r.caseId)?.push(r);
+    }
+  }
+
+  const selfDisagreements: SelfDisagreement[] = [];
+  for (const tc of selectedCases) {
+    const runs = outputsByCase.get(tc.id) ?? [];
+    if (runs.length < 2) continue;
+    const counts = new Map<string, { value: unknown; count: number }>();
+    for (const run of runs) {
+      const val = run.outcome.kind === 'returned' ? run.outcome.value : { threw: run.outcome.error?.message ?? 'error' };
+      const key = canonical(val ?? null);
+      const entry = counts.get(key);
+      if (entry) entry.count++;
+      else counts.set(key, { value: cloneData(val ?? null), count: 1 });
+    }
+    if (counts.size > 1) {
+      const top = Math.max(...[...counts.values()].map((c) => c.count));
+      selfDisagreements.push({
+        caseId: tc.id,
+        input: cloneData(tc.input),
+        distinctOutputs: [...counts.values()].map((c) => c.value),
+        agreementRate: Number((top / runs.length).toFixed(4)),
+      });
+    }
+  }
+  selfDisagreements.sort((a, b) => a.agreementRate - b.agreementRate || a.caseId.localeCompare(b.caseId));
+
+  // 3. Metamorphic / invariance perturbations (local student only!)
+  const invarianceViolations: InvarianceViolation[] = [];
+  if (options.perturb) {
+    const pertCases: EvaluationCase[] = [];
+    const pertMeta = new Map<string, { base: EvaluationCase; spec: LocalPerturbation }>();
+    for (const tc of selectedCases) {
+      const specs = options.perturb(tc);
+      for (let i = 0; i < specs.length; i++) {
+        const spec = specs[i]!;
+        const pid = `probe:${tc.id}:${i}:${fingerprint(spec.input).slice(0, 8)}`;
+        pertCases.push({
+          id: pid,
+          split: 'train',
+          group: tc.group,
+          input: cloneData(spec.input),
+          expected: tc.expected,
+        });
+        pertMeta.set(pid, { base: tc, spec });
+      }
+    }
+    if (pertCases.length) {
+      const probeSuite: PreparedSuite = {
+        ...prepared,
+        cases: [...prepared.cases, ...pertCases],
+        suiteHash: fingerprint({ base: prepared.suiteHash, probe: pertCases.map((c) => c.id) }),
+      };
+      const pertBatch = await evaluate(probeSuite, {
+        ...common,
+        driver: options.student,
+        candidate: options.candidate,
+        caseIds: pertCases.map((c) => c.id),
+      });
+      studentRolloutsSpent += pertBatch.results.length;
+      for (const pRow of pertBatch.results) {
+        const info = pertMeta.get(pRow.caseId);
+        if (!info) continue;
+        const bRow = baseById.get(info.base.id);
+        if (!bRow) continue;
+        const expectSame = info.spec.expectSame !== false;
+        const bOut = bRow.outcome.kind === 'returned' ? bRow.outcome.value : null;
+        const pOut = pRow.outcome.kind === 'returned' ? pRow.outcome.value : null;
+        const ok = info.spec.invariant
+          ? info.spec.invariant(bRow, pRow)
+          : expectSame
+            ? canonical(bOut ?? null) === canonical(pOut ?? null)
+            : canonical(bOut ?? null) !== canonical(pOut ?? null);
+        if (!ok) {
+          invarianceViolations.push({
+            baseCaseId: info.base.id,
+            label: info.spec.label,
+            perturbedInput: cloneData(info.spec.input),
+            expectSame,
+            baseOutput: cloneData(bOut ?? null),
+            perturbedOutput: cloneData(pOut ?? null),
+          });
+        }
+      }
+    }
+  }
+
+  const boundaryInputs: { input: unknown; reason: string; baseCaseId: string }[] = [];
+  const seenInputs = new Set<string>();
+  for (const v of invarianceViolations) {
+    const h = fingerprint(v.perturbedInput);
+    if (seenInputs.has(h)) continue;
+    seenInputs.add(h);
+    boundaryInputs.push({
+      input: v.perturbedInput,
+      reason: `invariance violation (${v.label}): expected ${v.expectSame ? 'same' : 'different'} answer`,
+      baseCaseId: v.baseCaseId,
+    });
+  }
+  for (const d of selfDisagreements) {
+    const h = fingerprint(d.input);
+    if (seenInputs.has(h)) continue;
+    seenInputs.add(h);
+    boundaryInputs.push({
+      input: d.input,
+      reason: `local self-disagreement (agreement ${d.agreementRate}, ${d.distinctOutputs.length} distinct outputs)`,
+      baseCaseId: d.caseId,
+    });
+  }
+
+  return {
+    schema: 'natlang.local-probe/v1',
+    frontierCallsSpent: 0,
+    studentRolloutsSpent,
+    invarianceViolations,
+    selfDisagreements,
+    boundaryInputs,
+  };
+}

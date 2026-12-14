@@ -53,10 +53,20 @@ export type EvaluationSuite<I = unknown, E = unknown> = {
 };
 export type PreparedSuite = { suite: EvaluationSuite; moduleURL: string; cases: readonly EvaluationCase[];
   program: ProgramDescriptor; readonly programRoot: string; suiteHash: string; components: readonly string[]; compiledEntry: string };
+export type ComponentRouteMeta = {
+  caseId: string;
+  component: string | null;
+  callId: string | null;
+  kind: 'turn' | 'decision';
+};
 export type EvaluateOptions = { split?: Split; caseIds?: readonly string[]; candidate?: Candidate; seed?: number; replicate?: number;
   driver: ModelDriver; signal?: AbortSignal; timeoutMs?: number; retries?: number; runId?: string;
   /** Training only. Invoked before metering so replayed prefixes consume no provider calls. */
-  trainingTurn?: (caseId: string, request: ModelTurnRequest) => { replay: ModelTurn } | { teacher: ModelDriver } | undefined;
+  trainingTurn?: (caseId: string, request: ModelTurnRequest, meta?: ComponentRouteMeta) => { replay: ModelTurn } | { teacher: ModelDriver } | undefined;
+  /** Training only. Routes individual authored Natlang components (both turns and finite decisions) to an alternate driver for causal attribution. */
+  componentRouting?: (meta: ComponentRouteMeta) => { driver: ModelDriver; role?: 'executor' | 'reflection' } | undefined;
+  /** Set when `componentRouting` may route a decision call to a driver that supports `.decide`. */
+  routingHasDecisions?: boolean;
   /** Retain exact generated executor requests/replies for verified teacher collection. */
   capture?: boolean | 'generated-only';
   /** Actual executor of this measurement, e.g. a teacher running the student's authored program. */

@@ -190,7 +190,7 @@ nl<Reply>. examples.json holds route.nl cases, messages.json the sample input, n
 target, and AGENTS.md the guide for coding agents. cd into it: natlang check, natlang run, natlang test.
 --template classifier writes the one-function program: answer.nl, a three-label classifier.`,
   skills: `Agent skills for writing natlang programs:
-  natlang skills [list] [--json]              Where the natlang-authoring and natlang-integration skills are.
+  natlang skills [list] [--json]              Where the natlang-authoring, natlang-integration and natlang-adaptation skills are.
   natlang skills install [--claude] [--codex] [--dir DIR] [--json]
 
 install copies both skill folders, replacing earlier copies, into ~/.claude/skills

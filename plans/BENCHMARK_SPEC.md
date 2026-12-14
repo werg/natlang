@@ -26,6 +26,7 @@ pairs. The next question may reuse the same judgments. Three experiments separat
 | Can a small model do more with a program around it? | OOLONG-Pairs, then OOLONG scaling | Same model, different ways to solve the same question |
 | Does NatLang help a frontier agent solve unfamiliar problems? | OfficeQA Pro V2, then DataAgentBench | Same agent with NatLang versus the same agent with a plain model API |
 | When does writing a reusable program pay for itself? | SemBench Movies, then AppWorld | Cumulative cost at comparable quality, including the cost of writing the program |
+| How much reliable local capability can NatLang install per unit of frontier intelligence spent? | Greyvale commitments + Frontier-Authored showcase suite (`catalog_clean`, `incident_triage`, `invoice_triage`, `policy_gate`) + Entity Matching | Matched frontier-call and training allowance: unaided local model vs prompt-only optimization vs full Solve-Absorb-Compress campaign (causal attribution, local perturbation probes, memory probes, structural refactors, weight fitting, decision/crisp compilation) measured on unseen source groups + serving cost multiplier |
 
 Start where both judgment and exact computation are necessary. General coding, open-web navigation and
 single reasoning puzzles remain outside the headline set. A result on one column of this table cannot

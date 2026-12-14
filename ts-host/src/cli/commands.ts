@@ -878,7 +878,7 @@ async function callWithArguments(parsed: Parsed, name: string, raw: string[]): P
 /** The coding-agent skills: `skills/` in the installed package, else at the root of this checkout (beside ts-host). */
 const SKILLS_ROOT = ['../../skills/', '../../../skills/'].map(path => fileURLToPath(new URL(path, import.meta.url)))
   .find(path => existsSync(join(path, 'natlang-authoring', 'SKILL.md'))) ?? fileURLToPath(new URL('../../../skills/', import.meta.url));
-const SKILL_NAMES = ['natlang-authoring', 'natlang-integration'];
+const SKILL_NAMES = ['natlang-authoring', 'natlang-integration', 'natlang-adaptation'];
 
 /** Whether two folders hold the same files with the same bytes. */
 function sameTree(left: string, right: string): boolean {

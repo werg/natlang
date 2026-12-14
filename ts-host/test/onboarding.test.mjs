@@ -189,8 +189,9 @@ test('skills install copies the agent skills whole into a chosen folder', async 
   try {
     const installed = await run(['skills', 'install', '--dir', join(root, 'skills'), '--json'], root, process.env);
     assert.equal(installed.code, 0, installed.err);
-    assert.equal(JSON.parse(installed.out).installed.length, 2);
+    assert.equal(JSON.parse(installed.out).installed.length, 3);
     assert.ok(existsSync(join(root, 'skills', 'natlang-authoring', 'SKILL.md')));
+    assert.ok(existsSync(join(root, 'skills', 'natlang-adaptation', 'SKILL.md')));
     writeFileSync(join(root, 'skills', 'natlang-authoring', 'stale.md'), 'old');
     assert.equal((await run(['skills', 'install', '--dir', join(root, 'skills')], root, process.env)).code, 0);
     assert.ok(!existsSync(join(root, 'skills', 'natlang-authoring', 'stale.md')), 'a reinstall replaces the folder');

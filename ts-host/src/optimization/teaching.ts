@@ -30,6 +30,19 @@ import type { ModelTurnRequest, ModelTurn } from '../protocol/model.js';
 import { RunStore } from './run-store.js';
 import { meanBetter, selectionEligible } from './strategies/gepa.js';
 import { exportAdaptationPatch } from './export-patch.js';
+import {
+  diagnoseCausal,
+  probeLocalWeaknesses,
+  type CausalDiagnosisReport,
+  type LocalProbeReport,
+  type ProbeLocalWeaknessesOptions,
+} from './causal.js';
+import {
+  ParetoLedger,
+  pairedBootstrapCI,
+  selectScreenCases,
+  type InterventionKind,
+} from './pareto.js';
 import type { OptimizationOptions, SearchCandidate } from './types.js';
 
 // Invocation ids are allocated afresh in each worker. Compare the rest of the wire request exactly.
@@ -37,7 +50,7 @@ function sameRequest(a: ModelTurnRequest, b: ModelTurnRequest) {
   const wire = ({ invocation_id: _, ...request }: ModelTurnRequest) => canonical(JSON.parse(JSON.stringify(request)));
   return wire(a) === wire(b);
 }
-type Correction = {
+export type TeachingCorrection = {
   caseId: string;
   group: string;
   turn: number;
@@ -46,16 +59,35 @@ type Correction = {
   before: string;
   after: string;
 };
-type Student = { driver: ModelDriver; identity: ExecutorIdentity; close?: () => Promise<void> };
+type Correction = TeachingCorrection;
+export type TeachingStudent = {
+  driver: ModelDriver;
+  identity: ExecutorIdentity;
+  close?: () => Promise<void>;
+  /** Optional diagnostic metadata (e.g., memory-probe solved/escalate verdict or compilation stats). */
+  meta?: Readonly<Record<string, unknown>>;
+};
+type Student = TeachingStudent;
 export type TeachingMethod = {
   identity: string;
+  /** Ladder rung reported on the Pareto frontier ledger (defaults to 'fit'). */
+  interventionKind?: InterventionKind;
   fit(data: {
     objective: string;
     cases: readonly EvaluationCase[];
     corrections: readonly Correction[];
     instructions: Candidate;
+    causal?: CausalDiagnosisReport | null;
     signal?: AbortSignal;
   }): Promise<Student>;
+};
+export type TeachingScreeningOptions = {
+  /** Enable two-tier screening (targeted failures + deterministic canary slice before full train). Default: true when train > minFullThreshold. */
+  enabled?: boolean;
+  /** Number of currently passing canary cases included in each screen (default: min(4, ceil(25%))). */
+  canaryCount?: number;
+  /** Suites with <= minFullThreshold training cases always run full train (default: 6). */
+  minFullThreshold?: number;
 };
 export type TeachingOptions = Pick<
   OptimizationOptions,
@@ -66,6 +98,7 @@ export type TeachingOptions = Pick<
   teacher: ModelDriver;
   teacherIdentity: ExecutorIdentity;
   methods?: Readonly<Record<string, TeachingMethod>>;
+  screening?: TeachingScreeningOptions;
   exportTraining?: boolean;
 };
 type Step = {
@@ -80,7 +113,16 @@ type Step = {
   segments?: string[];
   method?: string;
 };
-type Trial = { value: Candidate; student: Student; train: EvaluationBatch; id: string };
+type Trial = {
+  value: Candidate;
+  student: Student;
+  train: EvaluationBatch;
+  id: string;
+  label: string;
+  interventionKind: InterventionKind;
+  trainingMs: number;
+  meta?: Readonly<Record<string, unknown>>;
+};
 const source = AUTHORED_IMPROVER['teachStep.nl'];
 const verified = (r: EvaluationResult) =>
   r.status === 'scored' && r.outcome.kind === 'returned' && r.quality === 1 && Object.values(r.gates).every(Boolean);
@@ -165,7 +207,11 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     trials: Trial[] = [],
     fitted: Student[] = [],
     corrections: Correction[] = [];
-  let current: Trial | undefined, selected: AdaptationArtifact | undefined;
+  const pareto = new ParetoLedger();
+  let current: Trial | undefined,
+    selected: AdaptationArtifact | undefined,
+    lastCausal: CausalDiagnosisReport | null = null,
+    lastProbe: LocalProbeReport | null = null;
   const training = () => prepared.cases.filter((c) => c.split === 'train');
   const demonstrations = new Map<string, unknown>();
   function refreshDemonstrations() {
@@ -230,31 +276,144 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     prepared = { ...base, cases, suiteHash: fingerprint({ suite: base.suiteHash, oracle: oracle.identity, cases }) };
     return true;
   }
-  async function attempt(value: Candidate, student: Student) {
-    const train = await evaluate(target(student), {
-      ...common,
-      driver: student.driver,
-      candidate: value,
-      split: 'train',
-      capture: 'generated-only',
-    });
+  async function attempt(
+    value: Candidate,
+    student: Student,
+    meta: {
+      label?: string;
+      interventionKind?: InterventionKind;
+      trainingMs?: number;
+      focusIds?: readonly string[];
+      extraMeta?: Readonly<Record<string, unknown>>;
+    } = {},
+  ) {
+    const trainList = training();
+    const screenEnabled = options.screening?.enabled ?? true;
+    const minFull = options.screening?.minFullThreshold ?? 6;
+    const useScreen = screenEnabled && Boolean(current) && trainList.length > minFull;
+    let train: EvaluationBatch;
+    let screenRejected = false;
+    if (useScreen) {
+      const screen = selectScreenCases(trainList, current!.train, {
+        canaryCount: options.screening?.canaryCount,
+        focusIds: meta.focusIds,
+        minFullThreshold: minFull,
+      });
+      if (screen.isFullSplit) {
+        train = await evaluate(target(student), {
+          ...common,
+          driver: student.driver,
+          candidate: value,
+          split: 'train',
+          capture: 'generated-only',
+        });
+      } else {
+        const screenBatch = await evaluate(target(student), {
+          ...common,
+          driver: student.driver,
+          candidate: value,
+          caseIds: screen.caseIds,
+          capture: 'generated-only',
+        });
+        const baseById = new Map(current!.train.results.map((r) => [r.caseId, r]));
+        const canaryRegressed = screen.canaryIds.some((cid) => {
+          const b = baseById.get(cid);
+          const n = screenBatch.results.find((r) => r.caseId === cid);
+          return Boolean(b && verified(b) && (!n || !verified(n)));
+        });
+        const improvedFail =
+          screen.failingIds.length === 0 ||
+          screen.failingIds.some((fid) => {
+            const n = screenBatch.results.find((r) => r.caseId === fid);
+            return Boolean(n && verified(n));
+          });
+        const screenModelCalls = screenBatch.results.reduce((s, r) => s + r.usage.modelCalls, 0);
+        const baseScreenModelCalls = screen.caseIds.reduce(
+          (s, cid) => s + (baseById.get(cid)?.usage.modelCalls ?? 0),
+          0,
+        );
+        const cheaperServing = screenModelCalls < baseScreenModelCalls;
+        if (canaryRegressed || (!improvedFail && !cheaperServing)) {
+          screenRejected = true;
+          train = screenBatch;
+        } else {
+          const seenIds = new Set(screen.caseIds);
+          const restIds = trainList.map((c) => c.id).filter((id) => !seenIds.has(id));
+          const restBatch = restIds.length
+            ? await evaluate(target(student), {
+                ...common,
+                driver: student.driver,
+                candidate: value,
+                caseIds: restIds,
+                capture: 'generated-only',
+              })
+            : null;
+          train = restBatch ? summarize([...screenBatch.results, ...restBatch.results]) : screenBatch;
+        }
+      }
+    } else {
+      train = await evaluate(target(student), {
+        ...common,
+        driver: student.driver,
+        candidate: value,
+        split: 'train',
+        capture: 'generated-only',
+      });
+    }
     refreshDemonstrations();
     for (const result of train.results)
       if (verified(result) && result.outcome.value !== undefined)
         demonstrations.set(result.caseId, result.outcome.value);
     const id = fingerprint({ value, student: student.identity });
-    current = { id, train, value, student };
+    const kind: InterventionKind = meta.interventionKind ?? (trials.length === 0 ? 'baseline' : 'instruction');
+    const label = meta.label ?? (trials.length === 0 ? 'Baseline' : `${kind}#${trials.length}`);
+    const entryMeta = {
+      ...(student.meta ?? {}),
+      ...(meta.extraMeta ?? {}),
+      ...(screenRejected ? { screenRejected: true } : {}),
+    };
+    const trial: Trial = {
+      id,
+      train,
+      value,
+      student,
+      label,
+      interventionKind: kind,
+      trainingMs: meta.trainingMs ?? 0,
+      ...(Object.keys(entryMeta).length ? { meta: entryMeta } : {}),
+    };
+    if (!screenRejected || !current) current = trial;
     const previous = trials.find((t) => t.id === id);
-    if (!previous) trials.push(current);
-    else if (previous.train.results.length < train.results.length) {
+    if (!previous && !screenRejected) trials.push(trial);
+    else if (previous && !screenRejected && previous.train.results.length < train.results.length) {
       // Retain the first observation of each case even when the curriculum grows.
       previous.train = summarize([
         ...previous.train.results,
         ...train.results.filter((r) => !previous.train.results.some((old) => old.caseId === r.caseId)),
       ]);
     }
-    store.event({ id, train: train.digest, summary: evaluationSummary(train, prepared.cases) });
-    return evaluationSummary(train, prepared.cases);
+    pareto.record({
+      id: screenRejected ? `${id}:screened` : id,
+      label: screenRejected ? `${label} (screened out)` : label,
+      interventionKind: kind,
+      batch: train,
+      cases: prepared.cases,
+      examplesCount: trainList.length,
+      frontierCallsSpent: gateway.ledger.roles?.reflection?.modelCalls ?? 0,
+      trainingMs: meta.trainingMs ?? 0,
+      meta: Object.keys(entryMeta).length ? entryMeta : undefined,
+    });
+    store.event({
+      id,
+      train: train.digest,
+      screenRejected,
+      interventionKind: kind,
+      summary: evaluationSummary(train, prepared.cases),
+    });
+    return {
+      ...evaluationSummary(train, prepared.cases),
+      ...(screenRejected ? { screenRejected: true } : {}),
+    };
   }
   async function repair(trial: Trial, step: Step) {
     const row = trial.train.results.find((r) => r.caseId === step.caseId);
@@ -325,20 +484,28 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     if (step.action === 'fit') {
       const name = step.method ?? '';
       if (!Object.hasOwn(methods, name)) return 'Choose a registered fitting method.';
-      const student = await methods[name]!.fit({
+      const t0 = Date.now();
+      const method = methods[name]!;
+      const student = await method.fit({
         objective,
         cases: training(),
         corrections: structuredClone(corrections),
         instructions: cloneData(trial.value),
+        causal: lastCausal,
         signal,
       });
+      const trainingMs = Date.now() - t0;
       fitted.push(student);
       if (
         !student.identity?.id ||
         trials.some((t) => fingerprint(t.student.identity) === fingerprint(student.identity))
       )
         throw Error('Give each fitted executor a new identity including its release digest.');
-      return attempt(trial.value, student);
+      return attempt(trial.value, student, {
+        label: `fit:${name}`,
+        interventionKind: method.interventionKind ?? 'fit',
+        trainingMs,
+      });
     }
     const key = step.key ?? '',
       component = trial.value[key];
@@ -367,7 +534,10 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
     } catch (e) {
       return String(e);
     }
-    return attempt(value, trial.student);
+    return attempt(value, trial.student, {
+      label: step.action === 'examples' ? `examples:${key}` : `edit:${key}`,
+      interventionKind: step.action === 'examples' ? 'examples' : 'instruction',
+    });
   }
   function demonstrate(inputs: readonly unknown[]) {
     return exclusive('open', async () => {
@@ -414,6 +584,22 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
             outcome: r.outcome,
             turns: r.modelTurns?.map((t) => t.reply) ?? [],
           })),
+          ...(lastCausal
+            ? {
+                causal: {
+                  recommendedTargets: lastCausal.recommendedTargets,
+                  designOrOracleGaps: lastCausal.designOrOracleGaps,
+                  components: lastCausal.components.map((c) => ({
+                    component: c.component,
+                    ablationBreaks: c.ablationBreaks,
+                    studentUpRescues: c.studentUpRescues,
+                    leverageScore: c.leverageScore,
+                  })),
+                  pairRescues: lastCausal.pairRescues,
+                },
+              }
+            : {}),
+          pareto: pareto.snapshot(),
         };
         const step = (await runtime.run(() => decide(JSON.parse(JSON.stringify(view))))) as Step;
         const result = step.action === 'stop' ? null : await apply(step, trial);
@@ -512,6 +698,11 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
         comparisons,
         baselineTest: summary(before),
         test: summary(test),
+        testPairedCI95: before && test ? pairedBootstrapCI(before, test, prepared.cases) : null,
+        pareto: pareto.snapshot(),
+        paretoTable: pareto.formatTable(),
+        ...(lastCausal ? { causal: lastCausal } : {}),
+        ...(lastProbe ? { probe: lastProbe } : {}),
         ledger: gateway.snapshot(),
         manifest: fingerprint(manifest),
         steps: history.map((h) => h.step.action),
@@ -559,9 +750,89 @@ export function teach(base: PreparedSuite, options: TeachingOptions) {
       store.close();
     }
   }
+  function diagnose(opts?: { caseIds?: readonly string[]; maxPairChecks?: number }) {
+    return exclusive('open', async () => {
+      if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
+      const report = await diagnoseCausal(target(current!.student), {
+        student: current!.student.driver,
+        teacher,
+        teacherIdentity: options.teacherIdentity,
+        candidate: current!.value,
+        studentBatch: current!.train,
+        caseIds: opts?.caseIds,
+        maxPairChecks: opts?.maxPairChecks,
+        seed,
+        runId,
+        signal,
+        judge,
+        decisionModel: options.decisionModel,
+        gateway,
+      });
+      lastCausal = report;
+      store.write('causal-diagnosis.json', report);
+      return report;
+    });
+  }
+  function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates'>) {
+    return exclusive('open', async () => {
+      if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
+      const report = await probeLocalWeaknesses(target(current!.student), {
+        student: current!.student.driver,
+        candidate: current!.value,
+        studentBatch: current!.train,
+        caseIds: opts?.caseIds,
+        perturb: opts?.perturb,
+        replicates: opts?.replicates,
+        seed,
+        runId,
+        signal,
+        judge,
+        decisionModel: options.decisionModel,
+        gateway,
+      });
+      lastProbe = report;
+      store.write('local-probe.json', report);
+      return report;
+    });
+  }
+  function registerCandidate(spec: {
+    label: string;
+    interventionKind: InterventionKind;
+    candidate?: Candidate;
+    student?: Student;
+    trainingMs?: number;
+    meta?: Readonly<Record<string, unknown>>;
+  }) {
+    return exclusive('open', async () => {
+      if (!current && spec.interventionKind === 'baseline') {
+        const baseStudent = spec.student ?? original;
+        if (spec.student) fitted.push(spec.student);
+        return attempt(spec.candidate ?? baseline, baseStudent, {
+          label: spec.label,
+          interventionKind: 'baseline',
+          trainingMs: spec.trainingMs,
+          extraMeta: spec.meta,
+        });
+      }
+      if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
+      const nextStudent = spec.student ?? current!.student;
+      if (spec.student) fitted.push(spec.student);
+      return attempt(spec.candidate ?? current!.value, nextStudent, {
+        label: spec.label,
+        interventionKind: spec.interventionKind,
+        trainingMs: spec.trainingMs,
+        extraMeta: spec.meta,
+      });
+    });
+  }
   return {
     directory: store.directory,
     review: () => cloneData(history),
+    pareto: () => pareto.snapshot(),
+    paretoTable: () => pareto.formatTable(),
+    diagnose,
+    probe,
+    registerCandidate,
     demonstrate,
     reuse,
     practice,

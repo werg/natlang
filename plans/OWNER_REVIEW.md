@@ -7,6 +7,7 @@ acting on the owner's recorded answer, moves an entry to "Done" with the date an
 
 | Since | Item | What to review | Status meanwhile |
 | --- | --- | --- | --- |
+| 2026-12-14 | [Sample-efficient adaptation campaigns](../plans/ADAPTATION_CAMPAIGN_DECOMPOSITION.md) | Bidirectional causal attribution, zero-teacher local probes, unified silo methods, Pareto ledger, `adapt()` strategist, typed skill bundles, and `natlang-adaptation` skill | Implementing on main per owner go-ahead |
 | 2026-12-14 | [Teaching local executors](../applications/program-improver/DECOMPOSITION.md) | Controller choices, replay and publication boundaries | Available through the SDK and CLI |
 | 2026-12-13 | [Greyvale](../applications/greyvale/DECOMPOSITION.md) | Individual actor programs, local command and the shared Vigil | Playable local campaign |
 | 2026-11-17 | plans/VIBESTUDIO_FIXTURE_IR_DECOMPOSITION.md; ~/vibestudio/docs/natlang-teacher-coverage.md | Portable original-program/fixture IR, actual entry binding, generated decision replies on the student surface, and explicit scope of the 18 skill suites | Implemented; three live Luna families qualified, 39 training chains built. Review after the fact; no learner exposure. |

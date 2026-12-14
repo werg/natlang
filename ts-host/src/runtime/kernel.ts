@@ -794,7 +794,8 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   // A file-backed call owns the files from its own companion folder. Inline calls inherit their
   // caller's bound skill set unless one is explicitly supplied for that inline definition.
   const invocationSkillFiles = options.manifest?.inline ? (options.skillFiles ?? frame.skillFiles) : options.skillFiles;
-  const childFrame: Frame = { nativeEffects, task, chain: [...frame.chain, callIdentity], serviceChain: [...(frame.serviceChain ?? frame.chain), definition.id], parentCallId: callId, adHocDepth, adHocQuestions, programOwner: owner,
+  const componentKey = descriptor?.key ?? (typeof adaptationProvenance?.component === 'string' ? adaptationProvenance.component : undefined);
+  const childFrame: Frame = { nativeEffects, task, chain: [...frame.chain, callIdentity], serviceChain: [...(frame.serviceChain ?? frame.chain), definition.id], parentCallId: callId, ...(componentKey ? { componentKey } : {}), adHocDepth, adHocQuestions, programOwner: owner,
     ...(nlActive ? { nlActive } : {}),
     typeAliases: definition.types,
     ...(frame.services ? { services: frame.services } : {}),

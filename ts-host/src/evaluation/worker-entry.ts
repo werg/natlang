@@ -41,6 +41,7 @@ async function run(): Promise<void> {
       }
     }
     const frame = currentFrame(), invocation = frame?.parentCallId ?? null;
+    const component = frame?.componentKey ?? null;
     const capture = input.capture && generatedOnly && role === 'executor';
     const request = capture ? structuredClone(call.request) as ModelTurnRequest : undefined;
     const turn = (counters.get(invocation ?? '') ?? 0) + 1;
@@ -48,7 +49,7 @@ async function run(): Promise<void> {
     const slot = modelTurns.length;
     if (capture) modelTurns.length++; // Preserve request order when concurrent replies finish out of order.
     const reply = await new Promise<unknown>((resolve, reject) => {
-      const id = ++sequence; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, role, call });
+      const id = ++sequence; pending.set(id, { resolve, reject }); parentPort!.postMessage({ type: 'request', id, role, call, component, callId: invocation });
     });
     if (capture) modelTurns[slot] = { invocation_id: invocation, parent_call_id: null, turn,
       request: request!, reply: structuredClone(reply) as ModelTurn };
