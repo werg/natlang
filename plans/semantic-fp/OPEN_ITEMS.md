@@ -86,6 +86,16 @@ on nldb's SQLite engine) and ci-doctor (natural-language bisection stop, root-ca
   flagship. Owner: unassigned.
 - WS1 L5 (general generics beyond the representation generic) and L8 (`natlang check` Neuralese `view` hint) are not
   built. Owner: unassigned.
+- Code-writing JSON readouts on the local LFM GGUF (Emberdeep `hold/charter.nl`, 2026-12-14): at temperature 0 the model
+  repeats a comment-and-rule pair until its token limit (2,000-2,500 tokens observed, holding a shared-server slot for
+  minutes; one draft copied one rule three times inside a 1,200-token budget). Emberdeep bounds those functions with
+  `budget: { turnTokens }`. Investigate upstream: whether greedy JSON readouts of code need a repetition control on the
+  managed server (DRY or a repetition penalty, on every engine), and whether this belongs in training (code-in-string
+  readouts). Owner: unassigned.
+- Temperature-0 replies are not reproducible on the managed fork server (2026-12-14, fork b12101's predecessor,
+  4 slots): the same Emberdeep charter request gave different replies run alone twice (1,033 vs 444 characters) and run
+  concurrently; 2 of 4 prompts differed across 4 runs. Find whether batching, the prompt cache or slot restore changes
+  the numerics, and fix or record it in `docs/ENGINE_PARITY.md`. Owner: unassigned.
 - `npm run check:layering` fails on main: 7 directory cycles from `std/` (and `improvement -> calls`,
   `runtime -> evaluation`) that predate the review fixes and are not in `layering-baseline.json`. Owner: unassigned.
 
