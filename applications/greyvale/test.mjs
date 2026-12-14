@@ -1414,7 +1414,8 @@ test('a rehearsal checks the direction of an exchange even when both names appea
   )
 })
 test('only object titles reach the reference resolver before private recall and speech', async () => {
-  const { speak, program } = await residentSpeech()
+  const { perform, program } = await residentSpeech()
+  const speak = (input) => perform(input, (_name, _input, run) => run(), 'direct')
   const line = { response: 'conversation', words: 'Dena brought it back.', tone: 'warm', trust: 'unchanged' }
   const replies = [{ item: 'the cask' }, line]
   const runtime = createNatlangRuntime({
@@ -1487,7 +1488,8 @@ test('private loan accounts persist by physical identity across a save and a sec
 })
 
 test('checking an invitation preserves an independent loan lookup for both verdicts', async () => {
-  const { speak, program } = await residentSpeech()
+  const { perform, program } = await residentSpeech()
+  const speak = (input) => perform(input, (_name, _input, run) => run(), 'direct')
   const { cases, decision } = await import('./voice-lessons.mjs')
   const meeting = cases.find((c) => c.group === 'Oswin').input
   for (const agreement of ['conversation', 'accept invitation']) {
@@ -1513,4 +1515,158 @@ test('checking an invitation preserves an independent loan lookup for both verdi
       await runtime.close()
     }
   }
+})
+
+import { bindBook } from './books.mjs'
+import { deadlines, localStanding } from './compacts.mjs'
+const consent = {
+  assent: true,
+  before: 'I would go.',
+  words: 'You have my word.',
+  practice: 'I would wait here.',
+  revision: 'Wait by the landing.',
+}
+function meetingAt(site) {
+  const s = yard(),
+    person = named(s, 'oak')
+  for (const a of [s.player, person]) stand(a, site)
+  const book = bindBook(s, s.player, { title: 'Ash', verse: 'Remember the river.' })
+  return { s, person, book, offer: { op: 'pledge', item: book.id, version: book.version, id: person.id } }
+}
+test('a mill guarantee needs consent, changes custody, lapses and pays once at council', async () => {
+  const { s, person, offer, book } = meetingAt('mill')
+  const gold = s.gold
+  const job = await act(s, offer)
+  assert.ok(job)
+  respond(s, job, consent)
+  assert.equal(s.gold, gold - 1)
+  assert.ok(person.pack.includes(book))
+  const p = s.compacts[0]
+  s.t = p.due + 1
+  deadlines(s)
+  assert.equal(p.status, 'overdue')
+  assert.equal(localStanding(s, person)[0].status, 'open')
+  for (const a of [s.player, s.mira]) stand(a, 'keep')
+  const plea = { op: 'hearing', id: s.mira.id, compact: p.id, text: 'Five watches past.' }
+  respond(s, await act(s, plea), consent)
+  assert.equal(s.gold, gold + 1)
+  await assert.rejects(act(s, plea), /guarantee/)
+  stand(person, 'keep')
+  respond(s, await act(s, { op: 'release', id: person.id, compact: p.id }), consent)
+  assert.equal(p.status, 'late')
+  assert.ok(s.player.pack.includes(book))
+})
+test('school lessons need local consent and the very same edition', async () => {
+  const { s, person, offer, book } = meetingAt('keep')
+  const place = landmarks(s.fixtures).find((o) => o.id === 'keep-yard')
+  for (const a of [s.player, person]) stand(a, 'keep', place)
+  const req = { ...offer, op: 'seminar', text: 'A friend has missed the ferry.' }
+  const prior = person.lessons.length
+  respond(s, await act(s, req), { ...consent, assent: false })
+  assert.equal(person.lessons.length, prior)
+  const job = await act(s, req)
+  book.version++
+  respond(s, job, consent)
+  assert.equal(person.lessons.length, prior)
+  respond(s, await act(s, { ...req, version: book.version }), consent)
+  assert.equal(person.lessons.length, prior + 1)
+  assert.equal(field(s).readings[0].revision, consent.revision)
+})
+import { histories } from './histories.mjs'
+test('all fictional custody histories satisfy the independent witness and deadline checks', async () => {
+  const rows = await histories()
+  assert.equal(rows.length, 16)
+  assert.deepEqual(
+    rows.flatMap((r) => r.timeline.filter((t) => !t.passed).map((t) => t.checks)),
+    [],
+  )
+})
+import { convene } from './school.mjs'
+test('the first classroom attempt is blind to the page and a refusal spends no practice calls', async () => {
+  const input = {
+    name: 'Nella',
+    trade: 'scribe',
+    oath: 'Keep faith',
+    terms: { act: 'seminar', page: { title: 'Rain', verse: 'Wait.' }, scene: 'A storm' },
+    lessons: ['Travel.'],
+  }
+  const attempts = []
+  const read = async (...args) => {
+    attempts.push(args)
+    return { words: args.at(-1).at(-1) }
+  }
+  await convene(input, async () => ({ assent: false }), read)
+  assert.equal(attempts.length, 0)
+  const r = await convene(input, async () => ({ assent: true }), read)
+  assert.equal(r.before, 'Travel.')
+  assert.equal(r.practice, 'Rain · Wait.')
+  assert.doesNotMatch(JSON.stringify(attempts[0]), /Rain/)
+  assert.deepEqual(input.lessons, ['Travel.'])
+})
+
+test('testimony requires visible evidence even when a person is extracted in place of the object', async () => {
+  const { perform } = await residentSpeech()
+  const { training } = await import('./trials.mjs')
+  const ask = (c, subject) =>
+    perform(
+      c.input,
+      async (name) => {
+        assert.equal(name, 'testimony')
+        return { topic: 'account', subject }
+      },
+      'attested',
+    )
+  for (const c of training.filter((x) => x.expected.debtor)) {
+    const line = await ask(c, 'Dena')
+    assert.equal(line.debtor, c.expected.debtor)
+    if (line.debtor === 'unknown') assert.doesNotMatch(line.words, /Hugh|cart|merchant/)
+    else assert.match(line.words, /Dena/)
+  }
+  const twin = structuredClone(training.find((c) => c.group === 'Oswin'))
+  twin.input.evidence.push({ ...twin.input.evidence[0], id: 'other' })
+  assert.match((await ask(twin, 'cask')).words, /Which/)
+})
+test('a witness must hear both sides and an old bond cannot reclaim a new loan', async () => {
+  const { s, person, book, offer } = meetingAt('keep')
+  stand(s.mira, 'keep')
+  const job = await act(s, offer)
+  assert.ok(job.listeners.includes(s.mira.id))
+  respond(s, job, consent)
+  assert.equal(localStanding(s, s.mira)[0].status, 'open')
+  const request = { op: 'release', id: person.id, compact: s.compacts[0].id }
+  respond(s, await act(s, request), consent)
+  assert.equal(localStanding(s, s.mira)[0].status, 'kept')
+  const second = await act(s, { ...offer, version: book.version })
+  stand(s.mira, 'mill')
+  respond(s, second, consent)
+  assert.equal(localStanding(s, s.mira).length, 1)
+  await assert.rejects(act(s, request), /bearer/)
+})
+test('pack renders a safe revision and sends the selected physical edition', async () => {
+  const { bonds, invitations, meetingAction } = await import('./public/bonds.mjs')
+  const { s, book, person } = meetingAt('keep')
+  const sheet = field(s)
+  sheet.readings = [
+    {
+      reader: '<reader>',
+      scene: '<i>',
+      title: 'Ash',
+      watch: 1,
+      practice: 'stay',
+      before: 'go',
+      revision: '<new>',
+    },
+  ]
+  const esc = (x) => String(x).replaceAll('<', '&lt;')
+  const html = bonds(sheet, [], (k) => k, esc)
+  assert.doesNotMatch(html, /<new>|<reader>/)
+  assert.match(html, /BEFORE/)
+  assert.match(html, /AFTER/)
+  const i = sheet.player.pack.indexOf(book)
+  assert.match(
+    invitations(sheet, book, i, [person], (k) => k),
+    /pledge:/,
+  )
+  assert.equal(meetingAction(sheet, 'pledge:' + i + ':' + person.id).version, book.version)
+  assert.equal(meetingAction(sheet, 'revision:0', () => ({ value: 'Changed' })).verse, 'Changed')
 })

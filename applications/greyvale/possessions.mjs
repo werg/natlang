@@ -1,3 +1,4 @@
+import { returned } from './compacts.mjs'
 import { handover, recover } from './debts.mjs'
 import { rememberFact } from './memory.mjs'
 import { reference } from './charter.mjs'
@@ -107,5 +108,7 @@ export function transfer(s, a, { method, id, version, to, delivery }) {
   item.version++
   if (destination === room) (room.pack ??= []).push(item)
   else receive(s, destination, item, source.name, method === 'pass' ? delivery : undefined)
+  if (method === 'pass' || method === 'take')
+    returned(s, destination, item, method === 'pass' ? source : null)
   return item
 }

@@ -26,8 +26,8 @@ async function buildSpeech() {
     runtimeModule: { specifiers: ['@natlang/node'], url, types: fileURLToPath(new URL('./index.d.ts', url)) },
   })
   if (!result.ok) throw Error(host.formatDiagnostics(result.diagnostics))
-  const { speak } = await import(pathToFileURL(join(outDir, 'speak.js')).href)
-  return { speak, program: result.manifest.adaptation }
+  const { speak, perform } = await import(pathToFileURL(join(outDir, 'speak.js')).href)
+  return { speak, perform, program: result.manifest.adaptation }
 }
 
 // Every site has its own identity, including a new edition of a learned verse.

@@ -384,3 +384,48 @@ confirmed edition set `GREYVALE_VOICE_ADAPTATION` to its `selected.json` path
 and restart. Unset the variable to use the authored dialogue. An older edition
 with a different signature needs new evaluation. Other actor decisions always
 use their own programs.
+
+## The book bonds
+
+Open the journal beside another person and unfold a book in your pack. Offer a bond. They can refuse. If they accept they take the physical book for four watches. Asking for its return works only within reach of its present bearer. Anyone can carry it back, including someone who never read it. Witnesses must recognize and understand both sides of the exchange to remember the promise. Someone who missed a return can still believe a loan is open.
+
+At Amber Mill the guild charges one crown to guarantee a bond. A return on the last watch is on time. For a late or outstanding guaranteed loan, meet Mira at council, give your testimony and ask for two crowns. Mira weighs the record and your account. The court can pay once. A judgment leaves ownership unchanged.
+
+At the yard, choose a book, write an imaginary situation and invite a reader to the School of the Lantern. The reader sees what the binding would teach and decides whether to take the lesson. The two practice replies use the same scene. Only the second gets the new lesson. Compare the replies in the journal and edit the reader's proposed revision. Binding it makes a separate field guide. A living routine stays in its original edition. The practice replies describe imagined actions. They never execute those actions. A consenting reader can learn a living routine at the meeting.
+
+## The developer workshop
+
+Run from the application directory with the usual Natlang setup. Player saves, classroom exercises and player-written books are separate from trusted developer exercises. The local profile runs without escalation. Astra is required for the strategist and the separate spoken review.
+
+| Command after `node workshop.mjs` | What it does |
+| --- | --- |
+| `inventory` | List the registered training cases and reusable cognitive functions. |
+| `world` | Run sixteen fictional histories through real transfers, watch deadlines, private recollection and reports. Inspect one full timeline. |
+| `compile` | Build all speech editions in memory. |
+| `assess` | Run the seventeen public capability exercises on the local model. |
+| `record direct` and `record attested` | Save original practice trials and metered usage. Reruns verify existing trials. |
+| `compare attested` | Replay both editions offline, list changed checks and compare cost and paired outcomes by source family. |
+| `inspect attested ID` | Verify and print the question, expected outcome, stages and actual words. |
+| `resume direct ID 0` | Keep the prefix and resample from the first stage. |
+| `replace direct ID 0 -1` | On a loan lookup, substitute an unresolved reference and run the rest afresh. Values are JSON. |
+| `audit attested ID` | Ask Astra to review the recorded reply without the answer key. Omit the case ID for the entire recorded practice set. |
+| `next` | Run one budgeted, predicted experiment through the registered editions. Inspect the resulting comparisons and curriculum. Repeat to continue. |
+
+Use `deliberate` to try an extra commitment decision and `scoped` to score each possible title on the loan subset. The default `attested` edition narrows factual loan replies to supported statements. Free conversation remains generative. Compare the spoken words as well as action, lookup and register. A passing check for the decision to stay put says nothing about whether a speaker invented yesterday's events.
+
+The workshop keeps private recordings under `.save/trials` and aggregate investigation receipts under `.save/studies`. Set `GREYVALE_RECORDINGS` to a new private directory for a fresh repeat of both editions. A changed program or model requires matching new recordings. A rejected substitution needs a valid stage index and result contract. A changed branch needs a fresh recording. Workshop commands use practice inputs only. The adaptation campaign has a separate confirmation step.
+
+### What the first workshop found
+
+The [development receipt](practice-20261214.json) records the local LFM3 configuration, model and tokenizer fingerprints, paired measurements and public diagnostic outcomes. The run used the working tree while these changes were being developed.
+
+| Edition | Practice passes | Local calls | Input tokens | Output tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 16 / 17 | 30 | 16,845 | 644 |
+| Attested | 17 / 17 | 21 | 10,659 | 380 |
+
+Five source groups contributed seventeen cases. The paired change was 5.9 percentage points with a group bootstrap interval from zero to 33.3 points. One lookup recovered and no measured gate regressed. Neither path was charged a known dollar price. Timing includes shared-machine load. These scores cover the action label, debt lookup and basic register. In free conversation Alda still claimed a walk happened yesterday when only a promise was established. The independent spoken audit must check that separately.
+
+Earlier probes isolated two different failures. Replacing a wrong intention changed Fen's spoken invitation into a promise to wait. Removing a mismatched reference from Nell's input corrected the stored debtor but left an invented merchant in her answer. This is why factual loan replies now draw names and settlement directly from the selected account. The cost is narrower expression for loan testimony. An indirect nickname can still require clarification.
+
+The model answered ten of seventeen standalone cognitive exercises correctly. Failures covered a paraphrased reference, a three-person exchange, an event cutoff, hearsay, an exception, the origin of a report and unnecessary clarification. The public diagnostics and campaign cases have different scoring contracts. Neither establishes transfer to unseen families.

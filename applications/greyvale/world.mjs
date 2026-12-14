@@ -1,3 +1,4 @@
+import { deadlines } from './compacts.mjs'
 import { awaken } from './households.mjs'
 import { recallService, readerFor, rememberFact } from './memory.mjs'
 import { ready as cueReady } from './cognition.mjs'
@@ -1253,6 +1254,7 @@ async function settle(s, by) {
   }
   s.player.claim = false
   s.t++
+  deadlines(s)
   await calendar(s)
   if (s.player.food > 0) s.player.food--
   else s.player.fatigue = bound(s.player.fatigue + 1)

@@ -1,3 +1,4 @@
+import { convene } from './school.mjs'
 import { customJudgements } from './language.mjs'
 import { decisionSource } from './books.mjs'
 import { contract } from './charter.mjs'
@@ -189,5 +190,7 @@ export function adventureMind(transport = astra) {
   const guide = load('animus.nl'),
     answer = load('behaviors/company/reply.nl')
   return (input) =>
-    runtime.run(() => (input.words !== undefined ? guide : answer)(JSON.parse(JSON.stringify(input))))
+    runtime.run(() =>
+      (input.words !== undefined ? guide : input.terms ? convene : answer)(JSON.parse(JSON.stringify(input))),
+    )
 }

@@ -250,3 +250,16 @@ what to say. The scorer independently derives expected obligations from the imag
 Keep the loan lookup attached to the result across every agreement outcome. The agreement
 check can change only the proposed action. Replay projects the action and available lookup
 together, so a failed movement check cannot erase the evidence for the relationship check.
+
+## The College of Living Ink
+
+Speech, object resolution and agreement are separate observable decisions. Keep a direct speech
+edition and a decomposed one. A rehearsal intercepts these same decisions before effects, then
+replays a witnessed loan, changes of custody, settlement, delayed questions and false reports.
+The host checks local evidence, party identity and whether effects really happened.
+A resident can accept a conditional undertaking. Physical exchanges and witnessed fulfilment
+create personal records. Reports carry origin separately from bearer. A guild, school and court
+are local services of existing buildings and people. Lessons are ordinary books. A student
+chooses whether to study, practises from an invented scene and can bind a revised lesson.
+The local model owns speech, willingness, interpretation and writing. The game checks reach,
+cost, versions and consent at commit. Player books never enter trusted developer evidence.

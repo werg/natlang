@@ -1,3 +1,4 @@
+import { evidenceAt } from '@natlang/node'
 import { rememberFact } from './memory.mjs'
 
 // A mark inside the cover travels with the object. Only participants remember the exchange.
@@ -11,13 +12,9 @@ function witness(s, actor, other, item, settled, text) {
     { person: other?.name },
   )
 }
-export function accounts(read) {
-  const latest = new Map()
-  for (const row of read({ source: 'loan' })) {
-    const record = JSON.parse(row.text)
-    if (!latest.has(record.id)) latest.set(record.id, { ...row, ...record })
-  }
-  return [...latest.values()]
+export function accounts(read, asOf = Number.MAX_SAFE_INTEGER) {
+  const rows = read({ source: 'loan' }).map((row) => ({ ...row, ...JSON.parse(row.text) }))
+  return [...evidenceAt(rows, asOf, (row) => ({ key: row.id, observed: row.watch })).latest.values()]
 }
 export function recover(s, actor, item) {
   witness(s, actor, null, item, true, 'I recovered ' + item.title + '. The debt is paid.')

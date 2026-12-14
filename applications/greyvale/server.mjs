@@ -72,6 +72,7 @@ function answers() {
 const assets = {
   '/': 'adventure.html',
   '/papers.mjs': 'papers.mjs',
+  '/bonds.mjs': 'bonds.mjs',
   '/adventure.css': 'adventure.css',
   '/chart.mjs': 'chart.mjs',
   '/journey.mjs': 'journey.mjs',
@@ -172,7 +173,12 @@ async function journey(input, words) {
     j.pending = { label: 'Animus', words, generation }
   } else {
     const now = performance.now()
-    if (input.action?.op === 'say' && input.action.id && j.pending) throw Error('Wait for a reply first.')
+    if (
+      ['say', 'pledge', 'release', 'seminar', 'hearing'].includes(input.action?.op) &&
+      input.action.id &&
+      j.pending
+    )
+      throw Error('Wait for a reply first.')
     const manual = input.action || input.cancel || input.dx || input.dz
     if (!manual && !input.tick && !completed && j.pending && !field(next).moving) {
       dispatch()

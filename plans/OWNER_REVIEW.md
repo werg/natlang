@@ -67,3 +67,6 @@ Separate independent integrated review requested before production adoption.
 
 - 2026-12-14 · [Executable guides and rehearsal](../docs/DESIGNING_WITH_NATLANG.md).
   See applications/program-improver/DECOMPOSITION.md and the Greyvale workshop.
+- 2026-12-14 · [Reusable judgment, intervention and transfer evidence](../docs/ADAPTATION.md#find-the-decision-that-changes-the-outcome)
+  and [the book bonds and school](../applications/greyvale/README.md#the-book-bonds).
+  Decompositions live beside the program improver and Greyvale.

@@ -4075,3 +4075,25 @@ eight of nine loan checks in a development run. Each participant now records len
 settlement at handover. The local model resolves the question against remembered titles. The host
 projects the latest witnessed fact for the chosen item. A passing lookup cannot establish that the
 speaker put the fact into words faithfully.
+
+### 2026-12-14 · Replaying judgments and grounding testimony
+
+Author, developer and user guides now ask for a change in an observable outcome, a nearby
+control and an independent look at spoken or external effects. A Natlang investigator chooses
+among registered experiments from training summaries. Nine typed judgments have public exercises.
+The virtual compiler and callable folders expose the same reference and evidence helpers as Node.
+
+Greyvale's direct edition picked the only remembered loan even though its title described a
+different object. Removing the loan fixed the structured result, but the resident invented a merchant.
+The new default asks a Natlang function for the topic and quoted subject. For loan inquiries the
+host binds whole words to witnessed titles and voices the recorded parties and settlement, or
+asks for clarification. The first attempt confused a person and an object on four role contrasts.
+Checking for a complete named title in the original speech recovers these cases. A separate
+intention stage caused three wrong commitments in one practice family, so it remains experimental.
+A past-tense question also exposed a spoken claim unsupported by memory. The independent judge
+now requires evidence for such claims. This changes the voice suite version. Remeasure both sides
+before interpreting scores. Practice checks do not certify dialogue fidelity.
+
+The same Natlang consent judgment serves local and frontier residents. School practice presents
+the same imagined scene twice, with the new page visible only to the second reading. The choices
+affect personal state only after reach, time, edition and consent checks.

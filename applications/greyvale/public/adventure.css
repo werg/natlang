@@ -689,3 +689,38 @@ dialog:has(.chart) {
     height: 86px;
   }
 }
+
+.bonds {
+  margin: 1.2em 0;
+  padding: 1.25em;
+  border: 1px solid #d5b06a60;
+  background: radial-gradient(ellipse at top right, #ad732d22, transparent 70%), #13282570;
+  box-shadow:
+    inset 0 0 0 4px #18201d,
+    inset 0 0 0 5px #dfc38524;
+}
+.bonds small {
+  color: #e7c585;
+  letter-spacing: 0.16em;
+}
+.bonds article {
+  margin: 0.85em 0;
+  padding: 1em;
+  background: #06181880;
+  border-left: 2px solid #91bcac;
+}
+.bonds strong {
+  display: block;
+  font-size: 1.25em;
+  margin-top: 0.4em;
+}
+.bonds blockquote {
+  margin: 1em;
+  font-style: italic;
+  color: #bbe3d1;
+}
+.bonds input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 0.6em;
+}

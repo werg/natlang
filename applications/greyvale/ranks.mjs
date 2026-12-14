@@ -1,3 +1,4 @@
+import { convene } from './school.mjs'
 import { decisionSource } from './books.mjs'
 import { localEnvironment, residentSpeech, customJudgements, localLanguageOptions } from './language.mjs'
 import { natlangRuntime } from '@natlang/node'
@@ -23,16 +24,18 @@ export async function ranks() {
     })
     const { runtime } = await engine
     const fn =
-      purpose === 'voice'
-        ? speak
-        : await custom(
-            purpose ?? 'move',
-            purpose === 'reply'
-              ? readFileSync(join(root, 'behaviors/company/reply.nl'), 'utf8')
-              : purpose === 'ask'
-                ? decisionSource(scene)
-                : localSource(options),
-          )
+      purpose === 'compact'
+        ? convene
+        : purpose === 'voice'
+          ? speak
+          : await custom(
+              purpose ?? 'move',
+              purpose === 'reply'
+                ? readFileSync(join(root, 'behaviors/company/reply.nl'), 'utf8')
+                : purpose === 'ask'
+                  ? decisionSource(scene)
+                  : localSource(options),
+            )
     return runtime.run(
       () => fn(JSON.parse(JSON.stringify(scene))),
       purpose === 'voice' ? {} : { adaptation: null },
@@ -44,6 +47,7 @@ export async function ranks() {
       if (engine) await (await engine).close()
     },
     async reply(input) {
+      if (input.terms) return decide(null, input, [], 'compact')
       if (input.offered) return decide(null, input, [], 'reply')
       const { name, trade, oath, here, memory, beliefs, recollections, letters, lessons, marks, voice } =
         input

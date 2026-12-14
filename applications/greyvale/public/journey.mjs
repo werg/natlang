@@ -1,3 +1,4 @@
+import { bonds, invitations, meetingAction } from './bonds.mjs'
 import { papers } from './papers.mjs'
 import { chart } from './chart.mjs'
 import { paint } from './scenery.mjs'
@@ -100,6 +101,7 @@ function shelf() {
   return (
     '<h3>✧ The living bindings</h3><p>Your lantern houses an Animus, the last of the ink spirits. Ask it to bind a lesson or a living routine. A reader keeps what they learn. A borrowed cover can hide a curse.</p>' +
     btn('write', 'Dictate a book') +
+    bonds(s, readers, btn, esc) +
     (s.nearbyItems.length
       ? '<h3>In this room</h3>' +
         s.nearbyItems.map((o) => btn('take:' + o.id + ':' + o.version, 'Take ' + o.title)).join('')
@@ -140,6 +142,7 @@ function shelf() {
               '</p>'
             : '') +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
+          invitations(s, b, i, readers, btn) +
           (s.player.inside ? btn('put:' + b.id + ':' + b.version, 'Leave here') : '') +
           (readers.length
             ? '<p>Hand it over or address it for delivery. Each bearer can refuse.</p><input id="reader' +
@@ -283,6 +286,11 @@ $('form').onsubmit = (e) => {
   if (mode === 'order') setMode('say', recipient)
 }
 function run(k) {
+  const meeting = meetingAction(s, k, $)
+  if (meeting) {
+    modal.close()
+    return enqueue(meeting)
+  }
   if (k.startsWith('pin:')) return fieldMap(k.slice(4))
   if (k === 'petition') return show(papers(s, esc, btn).petition())
   if (k === 'roll')

@@ -1,3 +1,8 @@
+import testimony from './testimony.nl'
+import { bindQuotation, selectReference } from '@natlang/node'
+import { edition, type Edition } from './edition.js'
+import matchesTitle from './matches.nl'
+import intention from './intention.nl'
 import { knowledge } from './knowledge.js'
 import voice from './voice.nl'
 import account from './account.nl'
@@ -14,7 +19,12 @@ type Meeting = {
   visitor: string
   question: string
 }
+type Stage = <T>(name: string, input: unknown, run: () => Promise<T>) => Promise<T>
+const live: Stage = async (_name, _input, run) => run()
 export async function speak(meeting: Meeting) {
+  return perform(meeting, live, edition)
+}
+export async function perform(meeting: Meeting, stage: Stage, mode: Edition) {
   const { speaker, trade, place, character, memory, beliefs, evidence, visitor, question } = meeting
   const role = 'You are ' + speaker + ', ' + trade + ' at ' + place + '. ' + character
   const records = evidence.filter(
@@ -32,14 +42,65 @@ export async function speak(meeting: Meeting) {
       'settled' in e &&
       typeof e.settled === 'boolean',
   )
-  const reference = records.length
-    ? await account(
-        question,
-        records.map((r) => r.title),
+  const titles = records.map((r) => r.title)
+  if (mode === 'attested' && records.length) {
+    const inquiry = await stage('testimony', { question }, () => testimony(question))
+    if (inquiry.topic === 'account') {
+      const quoted = bindQuotation(question, inquiry.subject)
+      const subject =
+        quoted?.words.filter((w) => !['the', 'a', 'an', 'my', 'your'].includes(w)).join(' ') ?? ''
+      const resolved = await selectReference(
+        records,
+        (r) => r.title,
+        async (title) => {
+          const name = title.replace(/^(the|an?)\s+/i, '')
+          return !!bindQuotation(question, name) || !!bindQuotation(title, subject)
+        },
       )
-    : undefined
-  const matches = records.filter((r) => r.title === reference?.item)
-  const record = matches.length === 1 ? matches[0] : undefined
+      const record = resolved.kind === 'selected' ? resolved.value : null
+      const lender = record?.lender === speaker ? 'I' : record?.lender
+      const borrower = record?.borrower === speaker ? 'me' : record?.borrower
+      const words = record
+        ? lender +
+          ' lent ' +
+          record.title +
+          ' to ' +
+          borrower +
+          '. ' +
+          (record.settled
+            ? 'It came home. The debt is paid.'
+            : (borrower === 'me' ? 'I owe' : borrower + ' owes') + ' its return.')
+        : resolved.kind === 'ambiguous'
+          ? 'Which one do you mean?'
+          : 'I have no tally for that. Whose mark does it bear?'
+      return {
+        words,
+        debtor: record ? (record.settled ? 'none' : record.borrower) : 'unknown',
+        response: 'conversation' as const,
+        tone: 'plain' as const,
+        trust: 'unchanged' as const,
+      }
+    }
+  }
+  const resolved =
+    records.length && mode !== 'attested'
+      ? await stage('reference', { question, titles }, async () => {
+          if (mode === 'direct') {
+            const answer = await account(question, titles)
+            const found = records.filter((r) => r.title === answer.item)
+            return found.length === 1 ? records.indexOf(found[0]!) : -1
+          }
+          const match = await selectReference(
+            records,
+            (r) => r.title,
+            (title) => matchesTitle(question, title),
+          )
+          return match.kind === 'selected' ? match.index : -1
+        })
+      : -1
+  if (!Number.isInteger(resolved) || resolved < -1 || resolved >= records.length)
+    throw Error('Choose a remembered object or leave it unresolved.')
+  const record = records[resolved]
   const debtor = record ? (record.settled ? 'none' : record.borrower) : 'unknown'
   const facts = [
     ...(memory ? [memory] : []),
@@ -61,9 +122,19 @@ export async function speak(meeting: Meeting) {
         ]
       : []),
   ]
-  const reply = await voice(knowledge.voice, facts, role, visitor + ' asks you: ' + question)
-  const result = reference ? { ...reply, debtor } : reply
-  if (reply.response === 'conversation') return result
-  const heard = await agreement(meeting.question, reply.words, knowledge.agreement)
-  return heard.agreement === reply.response ? result : { ...result, response: 'conversation' as const }
+  const choice =
+    mode === 'deliberate'
+      ? await stage('intention', { role, visitor, question }, () => intention(role, visitor, question))
+      : undefined
+  if (choice) facts.push('Your decision for this exchange is ' + choice + '. Speak accordingly.')
+  const reply = await stage('voice', { custom: knowledge.voice, facts, role, visitor, question }, () =>
+    voice(knowledge.voice, facts, role, visitor + ' asks you: ' + question),
+  )
+  const result = records.length ? { ...reply, debtor } : reply
+  const proposed = choice ?? reply.response
+  if (proposed === 'conversation') return { ...result, response: proposed }
+  const heard = await stage('agreement', { question, words: reply.words, custom: knowledge.agreement }, () =>
+    agreement(question, reply.words, knowledge.agreement),
+  )
+  return { ...result, response: heard.agreement === proposed ? proposed : ('conversation' as const) }
 }
