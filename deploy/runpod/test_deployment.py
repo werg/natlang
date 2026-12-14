@@ -49,12 +49,14 @@ class Tests(unittest.TestCase):
     def test_plan(self):
         a = argparse.Namespace(image="example.invalid/private@sha256:" + "f"*64, registry="private",
             name="natlang", disk=80, mode="pod", cloud="COMMUNITY", gpu="NVIDIA RTX A5000",
-            pool="ADA_24", min_workers=0, max_workers=1)
+            pool="ADA_24", min_workers=0, max_workers=12, requests_per_worker=4, idle_timeout=60, init_timeout=600)
         self.assertEqual(plan(a, {})["cloud"], "COMMUNITY")
         a.mode = "serverless"
         result = plan(a, {})
         self.assertEqual(result["type"], "LOAD_BALANCER")
         self.assertEqual(result["workers"]["min"], 0)
+        self.assertEqual(result["workers"]["max"], 12)
+        self.assertEqual(result["scaling"]["requestCount"], 4)
         a.image = "latest"
         with self.assertRaises(ValueError):
             plan(a, {})
