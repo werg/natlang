@@ -3,6 +3,13 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Greyvale diagnostic controls
+
+The [public exercises](../applications/greyvale/cognitive-cases.mjs) compare returning names with
+returning positions, visible history with unsorted records, and two placements of the same testimony.
+Decision scoring uses both label orders with sampled reasoning disabled. The alternate interfaces
+are confined to development. The game and the shared functions keep their existing contracts.
+
 ### 2026-12-14 — Campaign evidence and Greyvale promises
 
 The strategist sees the remaining allowance, outcomes and eligible probe exercises.

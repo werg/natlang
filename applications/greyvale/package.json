@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test.mjs"
+    "test": "node --test test.mjs cognitive.test.mjs"
   },
   "type": "module",
   "dependencies": {

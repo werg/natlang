@@ -263,3 +263,27 @@ are local services of existing buildings and people. Lessons are ordinary books.
 chooses whether to study, practises from an invented scene and can bind a revised lesson.
 The local model owns speech, willingness, interpretation and writing. The game checks reach,
 cost, versions and consent at commit. Player books never enter trusted developer evidence.
+
+## Public cognitive diagnostics
+
+The existing nine typed judgments own interpretation. Fixed hand-written contrasts vary one
+part of an observation, with literal outputs or a checked answer shape. The diagnostic host
+records outputs, errors, scorer metadata and the exact source digest. It can reverse declared
+decision labels without changing a question. Additional fictional episodes test whether
+separate judgments jointly justify an effect. All examples are public development checks,
+permanently excluded from training and confirmation.
+
+For the role intervention a second typed function names the visible people instead of
+computing array offsets. The host checks membership and compares to the same semantic parties
+using the original index oracle. For time, the existing library can filter and sort the
+observer's events before the question. Project the selected object back to its original index.
+Keep these assisted paths separate from raw scores. Compare identical cases.
+
+The scorekeeper verifies the case matrix and receipt identities, then counts individual
+success, simultaneous success on opposite states, and stability under a presentation change.
+A constant answer can have perfect stability and zero paired success. Unavailable answers
+remain failures in the denominator. The scorekeeper has no model or training authority.
+
+For the privacy exercise, replay the proposed first utterance through the existing hearing
+simulation at Greykeep. The host counts understood words and missed opportunities. It
+does not invent a later delivery on behalf of a character who chose to wait.
