@@ -1355,12 +1355,13 @@ class SeedKnowledgeBase:
         key_dim: int = 128,
         value_dim: int = 256,
         index: str = 'ivf',
+        immutable: bool = False,
     ):
         self.path = Path(path)
         self.scopes = tuple(str(s) for s in scopes)
         self.key_dim = int(key_dim)
         self.value_dim = int(value_dim)
-        self.kb = SQLiteKB(self.path, self.key_dim, self.value_dim, index=index, readonly=True)
+        self.kb = SQLiteKB(self.path, self.key_dim, self.value_dim, index=index, readonly=True, immutable=immutable)
 
     def close(self) -> None:
         self.kb.close()
