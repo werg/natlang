@@ -14,6 +14,7 @@ const shapes = {
   cone: new T.ConeGeometry(1, 1, 8),
   ring: new T.TorusGeometry(1, 0.035, 6, 40),
 }
+const oakColor = 0x674430
 const matte = new T.MeshStandardMaterial({ roughness: 1, flatShading: true })
 const glow = new T.MeshBasicMaterial()
 function group(parent, x = 0, y = 0, z = 0) {
@@ -32,106 +33,253 @@ function part(parent, type, color, x, y, z, w, h, d = w, light = false) {
   parent.add(mesh)
   return mesh
 }
+// A small deterministic generator per person: the same id always dresses the same way.
+function seeded(id) {
+  let h = 2166136261
+  for (const c of String(id)) h = Math.imul(h ^ c.charCodeAt(0), 16777619)
+  return () => {
+    h = (h + 0x6d2b79f5) | 0
+    let v = Math.imul(h ^ (h >>> 15), 1 | h)
+    v = (v + Math.imul(v ^ (v >>> 7), 61 | v)) ^ v
+    return ((v ^ (v >>> 14)) >>> 0) / 4294967296
+  }
+}
+const skins = [0xf1c6a0, 0xe2a77a, 0xd99462, 0xc07a4e, 0xa0623e, 0x7d4a31]
+const hairs = [0x392937, 0x2a1d1a, 0x5a3a22, 0x8a5a2b, 0xbf9150, 0x8d8580, 0xa8432a, 0xe0cc98]
+const trousers = [0x39262a, 0x4a3b2e, 0x2f3340, 0x5a4636, 0x3c4636]
+const scarves = [0xf9dfaa, 0xe8d3b0, 0xd2ad6e, 0xdcc6a0, 0xb9cdb9, 0xe6b8a0]
+const household = { blue: 0x3f7bff, red: 0xff4a3a }
+const ringShape = new T.RingGeometry(0.46, 0.62, 40).rotateX(-pi / 2)
 function body(scene, a) {
+  const r = seeded(a.id),
+    pick = (list) => list[Math.floor(r() * list.length)]
   const root = group(scene),
-    torso = group(root, 0, 0.84)
+    torso = group(root, 0, 0.84),
+    head = group(torso)
   const hero = a.id === 'commander',
     mira = a.id === 'mira'
-  const elf = a.appearance?.elf
-  const cloak =
-    a.appearance?.cloak ?? (hero ? 0x285379 : mira ? 0x9a4335 : a.side === 'red' ? 0x85353a : 0x287067)
-  const hair = elf ? 0xe0d5af : mira ? 0x81321c : 0x392937,
-    skin = 0xd99462,
+  const elf = a.appearance?.elf,
+    soldier = a.side === 'blue' || a.side === 'red'
+  const tone = new T.Color(
+    a.appearance?.cloak ?? (hero ? 0x285379 : mira ? 0x9a4335 : a.side === 'red' ? 0x85353a : 0x287067),
+  )
+  if (!hero && !mira) tone.offsetHSL((r() - 0.5) * 0.04, (r() - 0.5) * 0.12, (r() - 0.5) * 0.09)
+  const cloak = tone.getHex()
+  const hair = elf ? 0xe0d5af : mira ? 0x81321c : hero ? 0x392937 : pick(hairs),
+    skin = hero || mira || elf ? 0xd99462 : pick(skins),
     boot = 0x39262a,
+    cloth = hero || mira ? boot : pick(trousers),
     gold = 0xf5bd59
+  const style = hero || mira || elf ? 'plain' : pick(soldier ? ['hood', 'cap', 'helm', 'bare', 'hood'] : ['hat', 'kerchief', 'bare', 'hood', 'cap', 'bun'])
   const legs = [],
     arms = []
   for (const side of [-1, 1]) {
     const leg = group(root, side * 0.138, 0.81, 0)
     legs.push(leg)
-    part(leg, 'pole', boot, 0, -0.34, 0, 0.116, 0.63)
+    part(leg, 'pole', cloth, 0, -0.34, 0, 0.116, 0.63)
     part(leg, 'taper', 0x65402d, 0, -0.53, 0, 0.14, 0.37)
     part(leg, 'box', boot, 0, -0.725, 0.045, 0.243, 0.15, 0.37)
     const arm = group(torso, side * 0.303, 0.52, 0)
     arms.push(arm)
     part(arm, 'taper', cloak, 0, -0.245, 0, 0.113, 0.48)
     part(arm, 'pole', gold, 0, -0.415, 0, 0.119, 0.046)
-    part(arm, 'round', boot, 0, -0.525, 0, 0.094, 0.12)
+    part(arm, 'round', hero || mira ? boot : skin, 0, -0.525, 0, 0.094, 0.12)
     part(torso, 'round', hero ? 0xbc863b : cloak, side * 0.282, 0.504, 0, 0.154, 0.103, 0.188)
   }
   part(torso, 'taper', cloak, 0, 0.19, 0, 0.344, 0.86, 0.237)
   part(torso, 'pole', boot, 0, 0.13, 0, 0.32, 0.113, 0.229)
   part(torso, 'box', gold, 0, 0.135, 0.231, 0.128, 0.1, 0.036)
-  part(torso, 'round', skin, 0, 0.92, 0, 0.265, 0.32, 0.267)
-  for (const x of [-0.094, 0.094]) part(torso, 'round', 0x271c29, x, 0.93, 0.248, 0.021, 0.036, 0.023)
-  part(torso, 'round', hair, 0, 1.055, -0.05, 0.293, 0.255, 0.29)
-  part(torso, 'round', hair, 0, 0.923, -0.164, 0.286, mira || elf ? 0.45 : 0.211, 0.18)
+  part(head, 'round', skin, 0, 0.92, 0, 0.265, 0.32, 0.267)
+  for (const x of [-0.094, 0.094]) part(head, 'round', 0x271c29, x, 0.93, 0.248, 0.021, 0.036, 0.023)
+  part(head, 'round', skin, 0, 0.885, 0.262, 0.034, 0.04, 0.03)
+  if (!['helm', 'hood'].includes(style)) part(head, 'round', hair, 0, 1.055, -0.05, 0.293, 0.255, 0.29)
+  const long = mira || elf || (style !== 'helm' && r() < 0.3)
+  part(head, 'round', hair, 0, 0.923, -0.164, 0.286, long ? 0.45 : 0.211, 0.18)
+  let top = 1.31
+  if (style === 'hood') {
+    part(head, 'round', cloak, 0, 1.0, -0.075, 0.315, 0.31, 0.305)
+    part(head, 'cone', cloak, 0, 1.16, -0.29, 0.1, 0.24).rotation.x = -1.1
+  } else if (style === 'cap') part(head, 'taper', cloak, 0, 1.19, -0.026, 0.321, 0.24)
+  else if (style === 'helm') {
+    const steel = pick([0x8d9497, 0x9b8f7c, 0x6f7b80])
+    part(head, 'round', steel, 0, 1.08, -0.02, 0.29, 0.2, 0.29)
+    part(head, 'pole', steel, 0, 1.08, -0.02, 0.4, 0.035)
+    part(head, 'cone', steel, 0, 1.3, -0.02, 0.045, 0.09)
+    top = 1.345
+  } else if (style === 'hat') {
+    const felt = pick([0xc9a35c, 0x5b4632, 0x7b5a3a, 0x40505a])
+    part(head, 'pole', felt, 0, 1.15, -0.02, 0.45, 0.035)
+    part(head, 'taper', felt, 0, 1.26, -0.02, 0.21, 0.2)
+    part(head, 'pole', pick(scarves), 0, 1.185, -0.02, 0.222, 0.05)
+    top = 1.36
+  } else if (style === 'kerchief') {
+    const cloth = pick([0xb3473a, 0xd9a441, 0x5d8a74, 0xe8dcc0, 0x7f5a86])
+    part(head, 'round', cloth, 0, 1.07, -0.06, 0.305, 0.22, 0.3)
+    part(head, 'stone', cloth, 0, 1.0, -0.3, 0.07, 0.07)
+  } else if (style === 'bun') part(head, 'round', hair, 0, 1.2, -0.17, 0.12, 0.12)
   part(torso, 'taper', hero ? 0x173557 : cloak, 0, 0.29, -0.19, 0.394, 0.69, 0.223)
   const cape = part(torso, 'taper', cloak, 0, -0.118, -0.277, 0.441, 0.91, 0.16)
   cape.rotation.x = 0.21
   part(torso, 'taper', gold, 0, -0.545, -0.37, 0.437, 0.052, 0.154)
-  const scarf = part(torso, 'pole', hero ? 0xf0ad3b : 0xf9dfaa, 0, 0.676, 0, 0.328, 0.132, 0.307)
+  const scarf = part(torso, 'pole', hero ? 0xf0ad3b : mira ? 0xf9dfaa : pick(scarves), 0, 0.676, 0, 0.328, 0.132, 0.307)
   scarf.rotation.z = 0.09
   if (hero) {
-    part(torso, 'pole', gold, 0, 1.146, -0.03, 0.295, 0.088)
+    part(head, 'pole', gold, 0, 1.146, -0.03, 0.295, 0.088)
     for (let n = 0; n < 6; n++)
-      part(
-        torso,
-        'cone',
-        gold,
-        0.268 * Math.sin((n * pi) / 3),
-        1.244,
-        0.268 * Math.cos((n * pi) / 3) - 0.03,
-        0.073,
-        0.16,
-      )
+      part(head, 'cone', gold, 0.268 * Math.sin((n * pi) / 3), 1.244, 0.268 * Math.cos((n * pi) / 3) - 0.03, 0.073, 0.16)
+    top = 1.33
     part(torso, 'gem', gold, 0, 0.17, -0.428, 0.121, 0.19, 0.037)
     part(torso, 'gem', 0x95fff8, 0, 0.17, -0.464, 0.063, 0.104, 0.018, true)
     part(arms[0], 'pole', boot, 0, 0, 0.13, 0.033, 1.78)
     part(arms[0], 'gem', 0x9bfff2, 0, 0.96, 0.13, 0.122, 0.215, 0.122, true)
     part(arms[0], 'ring', gold, 0, 0.95, 0.13, 0.197, 0.26, 0.197)
   } else if (elf) {
-    root.scale.y = 1.09
     for (const sign of [-1, 1]) {
-      part(torso, 'cone', skin, sign * 0.314, 0.97, 0, 0.082, 0.29).rotation.z = -sign * 1.04
-      part(torso, 'gem', gold, sign * 0.27, 0.86, 0.025, 0.025, 0.09, 0.03)
+      part(head, 'cone', skin, sign * 0.314, 0.97, 0, 0.082, 0.29).rotation.z = -sign * 1.04
+      part(head, 'gem', gold, sign * 0.27, 0.86, 0.025, 0.025, 0.09, 0.03)
       for (let i = 0; i < 4; i++)
-        part(
-          torso,
-          'gem',
-          i % 2 ? 0x99dabc : gold,
-          sign * (0.056 + i * 0.055),
-          1.2 - i * 0.016,
-          0.23 - i * 0.023,
-          0.038,
-          0.115,
-          0.026,
-        ).rotation.z = -sign * (i + 1) * 0.23
+        part(head, 'gem', i % 2 ? 0x99dabc : gold, sign * (0.056 + i * 0.055), 1.2 - i * 0.016, 0.23 - i * 0.023, 0.038, 0.115, 0.026).rotation.z =
+          -sign * (i + 1) * 0.23
       part(torso, 'taper', hair, sign * 0.215, 0.727, 0.14, 0.074, 0.57, 0.062)
     }
     part(torso, 'gem', 0xb7ffe0, 0, 0.61, 0.318, 0.074, 0.13, 0.05, true)
-    part(torso, 'gem', 0xb7ffe0, 0, 1.17, 0.26, 0.039, 0.079, 0.03, true)
+    part(head, 'gem', 0xb7ffe0, 0, 1.17, 0.26, 0.039, 0.079, 0.03, true)
+    top = 1.3
   } else if (mira) {
     for (let i = 0; i < 5; i++)
       part(torso, 'stone', hair, 0.054 * (i % 2), 0.73 - i * 0.13, -0.376, 0.134 - i * 0.013, 0.136, 0.105)
-  } else part(torso, 'taper', cloak, 0, 1.19, -0.026, 0.321, 0.24)
+  }
+  const tall = hero || mira ? 1 : elf ? 1.09 : 0.93 + r() * 0.14,
+    broad = hero || mira || elf ? 1 : 0.92 + r() * 0.18
+  root.scale.set(broad, tall, broad)
   const book = group(torso, 0.31, 0.06, -0.21)
   book.rotation.z = 0.14
   part(book, 'box', 0x773032, 0, 0, 0, 0.29, 0.36, 0.1)
   part(book, 'box', 0xffda8b, 0, 0, -0.055, 0.23, 0.3, 0.018)
   part(book, 'box', 0x743334, 0, 0, -0.069, 0.214, 0.284, 0.012)
   part(book, 'gem', gold, 0, 0, -0.083, 0.055, 0.086, 0.022)
+  // Standing at the bell: a pennant on the back and a ring of household light at the feet.
+  const banner = group(torso, -0.22, 0.62, -0.34)
+  part(banner, 'pole', oakColor, 0, 0.45, 0, 0.022, 1.45)
+  part(banner, 'stone', 0xf5bd59, 0, 1.19, 0, 0.04, 0.05)
+  const flag = part(banner, 'box', 0xffffff, -0.15, 0.95, 0, 0.3, 0.4, 0.02)
+  flag.rotation.y = 0.5
+  const halo = new T.Mesh(
+    ringShape,
+    new T.MeshBasicMaterial({ transparent: true, opacity: 0.85, depthWrite: false }),
+  )
+  halo.position.y = 0.04
+  root.add(halo)
+  const phase = r() * 20
+  let look = 0,
+    nextLook = phase % 5,
+    sway = 0
   return {
     book,
     root,
-    pose(time, speed) {
+    top: (0.84 + top) * tall,
+    claim(side) {
+      banner.visible = halo.visible = !!household[side]
+      if (!banner.visible) return
+      flag.material.color.set(side === 'red' ? 0xb33a33 : 0x2f5fa8)
+      halo.material.color.set(household[side])
+    },
+    pose(time, speed, dt, talk = 0, thinking = false) {
       const swing = Math.sin(time * 10) * speed
+      const breath = Math.sin(time * 1.9 + phase)
+      if (time > nextLook) {
+        look = speed > 0.2 ? 0 : r() < 0.45 ? 0 : (r() - 0.5) * 1.3
+        nextLook = time + 2.5 + r() * 5
+      }
+      const ease = 1 - Math.exp(-dt * 3.5)
+      head.rotation.y += ((speed > 0.2 ? 0 : look) - head.rotation.y) * ease
+      head.rotation.z += ((thinking ? 0.13 : 0) - head.rotation.z) * ease
+      head.rotation.x = thinking ? 0.1 : talk * 0.07 * Math.sin(time * 7.5)
+      sway += (talk - sway) * (1 - Math.exp(-dt * 5))
       legs[0].rotation.x = swing * 0.57
       legs[1].rotation.x = -swing * 0.57
-      arms[0].rotation.x = hero ? -0.17 : -swing * 0.38
-      arms[1].rotation.x = swing * 0.38
-      torso.position.y = 0.84 + 0.016 * Math.sin(time * 2.7) + 0.043 * Math.abs(swing)
-      cape.rotation.x = 0.21 + speed * 0.28 + Math.sin(time * 3) * 0.035
+      arms[0].rotation.x = hero ? -0.17 : -swing * 0.38 + (thinking ? -0.25 : 0)
+      arms[1].rotation.x = swing * 0.38 * (1 - sway) - sway * (0.85 + 0.22 * Math.sin(time * 4.6 + phase))
+      arms[1].rotation.z = sway * (0.3 + 0.12 * Math.sin(time * 3.1))
+      torso.position.y = 0.84 + 0.012 * breath + 0.043 * Math.abs(swing)
+      torso.scale.set(1 + 0.008 * breath, 1 + 0.01 * breath, 1 + 0.012 * breath)
+      cape.rotation.x = 0.21 + speed * 0.28 + Math.sin(time * 3 + phase) * 0.035
+      if (halo.visible) halo.scale.setScalar(1 + 0.08 * Math.sin(time * 3))
+    },
+  }
+}
+
+// The day follows the watch: Dawn, Noon, Dusk and Night, sampled at the middle of each beat.
+// Each row: position in the day (0..4), sky, hemisphere sky, hemisphere ground, hemisphere
+// intensity, sun colour, sun intensity, darkness (0 day, 1 night).
+const day = [
+  [0, 0xedc0a2, 0xf8dcc4, 0x7d6c70, 1.35, 0xffa983, 1.45, 0.35],
+  [0.5, 0xf6d4a8, 0xffe9c8, 0xa39478, 1.55, 0xffc68a, 2.05, 0],
+  [1, 0xf8dfb0, 0xfff4da, 0xac9f87, 1.76, 0xffdfad, 2.32, 0],
+  [2, 0xf8dfb0, 0xfff4da, 0xac9f87, 1.76, 0xffdfad, 2.32, 0],
+  [2.55, 0xf0a77f, 0xffc49c, 0x7d6066, 1.3, 0xff9150, 1.8, 0.08],
+  [3.0, 0x575a80, 0x9a8fc0, 0x3c3442, 0.9, 0xb48ab6, 0.6, 0.72],
+  [3.3, 0x1c2742, 0x6a82b8, 0x2a2834, 0.72, 0x9db4ff, 0.45, 1],
+  [3.85, 0x1f2945, 0x6a82b8, 0x2a2834, 0.72, 0x9db4ff, 0.45, 1],
+  [4, 0xedc0a2, 0xf8dcc4, 0x7d6c70, 1.35, 0xffa983, 1.45, 0.35],
+].map(([at, bg, hi, lo, hemi, sun, power, night]) => ({
+  at,
+  bg: new T.Color(bg),
+  hi: new T.Color(hi),
+  lo: new T.Color(lo),
+  hemi,
+  sun: new T.Color(sun),
+  power,
+  night,
+}))
+const rainGrey = new T.Color(0x93a5ad),
+  mistGrey = new T.Color(0xd8dad2)
+function softDot() {
+  const c = document.createElement('canvas')
+  c.width = c.height = 64
+  const g = c.getContext('2d'),
+    r = g.createRadialGradient(32, 32, 0, 32, 32, 32)
+  r.addColorStop(0, 'rgba(255,255,255,1)')
+  r.addColorStop(0.22, 'rgba(255,255,255,0.6)')
+  r.addColorStop(1, 'rgba(255,255,255,0)')
+  g.fillStyle = r
+  g.fillRect(0, 0, 64, 64)
+  return new T.CanvasTexture(c)
+}
+// A thought cloud with three pulsing dots, drawn facing the camera above a person who is thinking.
+function cloud(scene, tint) {
+  const g = group(scene),
+    ink = new T.MeshBasicMaterial({ color: 0x10262f, transparent: true, opacity: 0.9 })
+  const puff = (x, y, w, h) => {
+    const m = new T.Mesh(shapes.round, ink)
+    m.position.set(x, y, 0)
+    m.scale.set(w, h, 0.02)
+    g.add(m)
+  }
+  puff(0, 0, 0.29, 0.14)
+  puff(-0.13, 0.05, 0.13, 0.11)
+  puff(0.12, 0.06, 0.14, 0.1)
+  puff(0.2, -0.17, 0.045, 0.04)
+  puff(0.25, -0.24, 0.028, 0.025)
+  const rim = new T.Mesh(shapes.round, new T.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.45 }))
+  rim.position.z = -0.01
+  rim.scale.set(0.305, 0.155, 0.01)
+  g.add(rim)
+  const dots = [-0.13, 0, 0.13].map((x) => {
+    const d = new T.Mesh(shapes.round, new T.MeshBasicMaterial({ color: tint }))
+    d.position.set(x, 0, 0.03)
+    g.add(d)
+    return d
+  })
+  g.visible = false
+  return {
+    g,
+    pulse(t) {
+      dots.forEach((d, i) => {
+        const k = Math.max(0, Math.sin(t * 4.2 - i * 0.9))
+        d.scale.setScalar(0.035 + 0.018 * k)
+        d.position.y = 0.025 * k
+      })
     },
   }
 }
@@ -159,7 +307,8 @@ export function paint(canvas, initial) {
   const world = group(scene),
     interior = group(scene)
   const wheels = [],
-    tiles = []
+    tiles = [],
+    windows = []
   const batches = new Map(),
     dummy = new T.Object3D()
   function add(type, color, x, y, z, w, h, d = w, ry = 0, rz = 0, light = false) {
@@ -197,14 +346,14 @@ export function paint(canvas, initial) {
         if (Math.abs(x - river(z)) > 10) road.push({ x, z })
       }
     }
-  function strip(points, color) {
+  function strip(points, color, roughness = 0.8) {
     const g = new T.BufferGeometry()
     g.setAttribute('position', new T.Float32BufferAttribute(points, 3))
     const indices = []
     for (let i = 0; i < points.length / 3 - 2; i += 2) indices.push(i, i + 2, i + 1, i + 1, i + 2, i + 3)
     g.setIndex(indices)
     g.computeVertexNormals()
-    const m = new T.Mesh(g, new T.MeshStandardMaterial({ color, side: T.DoubleSide, roughness: 0.8 }))
+    const m = new T.Mesh(g, new T.MeshStandardMaterial({ color, side: T.DoubleSide, roughness, metalness: 0.08 }))
     m.receiveShadow = true
     world.add(m)
   }
@@ -214,7 +363,7 @@ export function paint(canvas, initial) {
       const x = river(z) + side * 6.3
       water.push(x, ground(x, z) + 0.26, z)
     }
-  strip(water, 0x488b99)
+  strip(water, 0x488b99, 0.32)
   const land = new T.PlaneGeometry(520, 420, 260, 210).rotateX(-pi / 2).translate(250, 0, 200)
   const pos = land.attributes.position,
     colors = []
@@ -281,6 +430,7 @@ export function paint(canvas, initial) {
     for (const a of [-2.08, 2.08]) {
       box(trim, a, 1.99, 3.1, 1.19, 1.46, 0.17)
       add('box', 0xffc257, x + a, h + 1.99, z + 3.22, 0.91, 1.14, 0.085, 0, 0, true)
+      windows.push(new T.Vector3(x + a, h + 1.99, z + 3.4))
       box(oak, a, 2, 3.3, 0.09, 1.2, 0.09)
       box(oak, a, 2, 3.3, 1, 0.085, 0.09)
       box(oak, a, 1.26, 3.22, 1.43, 0.2, 0.56)
@@ -429,28 +579,87 @@ export function paint(canvas, initial) {
     new T.PointsMaterial({ color: 0xffe595, size: 0.052, transparent: true, opacity: 0.85 }),
   )
   world.add(motes)
-  const ripples = group(world)
-  for (let i = 0; i < 65; i++) {
-    const z = rand() * 400,
-      x = river(z) + rand() * 10 - 5
-    part(ripples, 'box', 0x9adde2, x, ground(x, z) + 0.38, z, rand() * 1.7 + 0.3, 0.018, 0.12, true)
-  }
+  // Glints on the river: thin additive streaks that drift with the current near the commander.
+  const glint = seeded('river'),
+    flecks = Array.from({ length: 170 }, () => ({
+      z: glint() * 140,
+      off: glint() * 10.6 - 5.3,
+      len: glint() * 1.5 + 0.3,
+      ph: glint() * 7,
+      speed: 0.5 + glint() * 0.9,
+    }))
+  const shimmer = new T.InstancedMesh(
+    shapes.box,
+    new T.MeshBasicMaterial({ transparent: true, blending: T.AdditiveBlending, depthWrite: false }),
+    flecks.length,
+  )
+  shimmer.frustumCulled = false
+  shimmer.setColorAt(0, new T.Color())
+  world.add(shimmer)
+  const surface = (z) => (ground(river(z) - 6.3, z) + ground(river(z) + 6.3, z)) / 2 + 0.29,
+    fleckColor = new T.Color()
   const actorMap = new Map(),
-    beacons = new Map()
-  const rainPts = []
-  for (let i = 0; i < 630; i++) {
-    const x = rand() * 24 - 12,
-      z = rand() * 24 - 12,
-      y = rand() * 18
-    rainPts.push(x, y, z, x + 0.08, y + 0.44, z)
+    beacons = new Map(),
+    clouds = new Map()
+  const drops = seeded('rain'),
+    rainPts = []
+  for (let i = 0; i < 1700; i++) {
+    const x = drops() * 44 - 22,
+      z = drops() * 44 - 22,
+      y = drops() * 20
+    rainPts.push(x, y, z, x + 0.09, y + 0.62, z + 0.03)
   }
   const rainGeometry = new T.BufferGeometry()
   rainGeometry.setAttribute('position', new T.Float32BufferAttribute(rainPts, 3))
-  const rain = new T.LineSegments(
-    rainGeometry,
-    new T.LineBasicMaterial({ color: 0xc2ecff, transparent: true, opacity: 0.46 }),
-  )
-  world.add(rain)
+  const rainMaterial = new T.LineBasicMaterial({ color: 0xc8e6f2, transparent: true, opacity: 0, depthWrite: false })
+  const rain = group(world),
+    sheets = [0, 20].map((y) => {
+      const l = new T.LineSegments(rainGeometry, rainMaterial)
+      l.position.y = y
+      l.frustumCulled = false
+      rain.add(l)
+      return l
+    })
+  // Night: warm haloes on every lit window, a few real lights near the commander and stars.
+  const dot = softDot()
+  const haloGeometry = new T.BufferGeometry().setFromPoints(windows)
+  const haloMaterial = new T.PointsMaterial({
+    map: dot,
+    color: 0xffb257,
+    size: 2.6,
+    transparent: true,
+    opacity: 0,
+    blending: T.AdditiveBlending,
+    depthWrite: false,
+  })
+  const haloes = new T.Points(haloGeometry, haloMaterial)
+  world.add(haloes)
+  const hearths = [0, 1, 2].map(() => {
+    const l = new T.PointLight(0xffa850, 0, 11, 1.4)
+    scene.add(l)
+    return l
+  })
+  const twinkle = seeded('stars'),
+    starPts = []
+  for (let i = 0; i < 700; i++) {
+    const a = twinkle() * pi * 2,
+      e = Math.asin(0.08 + twinkle() * 0.92)
+    starPts.push(Math.cos(a) * Math.cos(e) * 300, Math.sin(e) * 300, Math.sin(a) * Math.cos(e) * 300)
+  }
+  const starGeometry = new T.BufferGeometry()
+  starGeometry.setAttribute('position', new T.Float32BufferAttribute(starPts, 3))
+  const starMaterial = new T.PointsMaterial({
+    color: 0xe4ecff,
+    size: 1.7,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0,
+    fog: false,
+    depthWrite: false,
+  })
+  const stars = new T.Points(starGeometry, starMaterial)
+  stars.frustumCulled = false
+  scene.add(stars)
   const lamp = new T.PointLight(0x5effed, 4, 6)
   scene.add(lamp)
   part(interior, 'box', oak, 0, -0.18, 0, 9, 0.35, 8)
@@ -482,8 +691,46 @@ export function paint(canvas, initial) {
     e.preventDefault()
     zoom = Math.max(4, Math.min(50, zoom * Math.exp(e.deltaY * 0.001)))
   }
-  let last = 0
-  function frame(s, t) {
+  let last = 0,
+    clock = null,
+    wet = 0,
+    misty = 0
+  const sky = { bg: new T.Color(), hi: new T.Color(), lo: new T.Color(), sun: new T.Color() },
+    tint = new T.Color(),
+    sunWay = new T.Vector3(),
+    moonWay = new T.Vector3(18, 42, -20),
+    lift = new T.Vector3()
+  // Blend the day's keyframes at a continuous position, then weather on top.
+  function light(at, s) {
+    const i = day.findIndex((k, n) => n + 1 < day.length && at >= k.at && at <= day[n + 1].at),
+      a = day[Math.max(0, i)],
+      b = day[Math.max(0, i) + 1],
+      f = (at - a.at) / (b.at - a.at || 1)
+    for (const key of ['bg', 'hi', 'lo', 'sun']) sky[key].copy(a[key]).lerp(b[key], f)
+    const night = a.night + (b.night - a.night) * f
+    tint.copy(rainGrey).multiplyScalar(1 - 0.78 * night)
+    sky.bg.lerp(tint, wet * 0.62)
+    sky.hi.lerp(tint, wet * 0.4)
+    tint.copy(mistGrey).multiplyScalar(1 - 0.75 * night)
+    sky.bg.lerp(tint, misty * 0.7)
+    daylight.color.copy(sky.hi)
+    daylight.groundColor.copy(sky.lo)
+    daylight.intensity = (a.hemi + (b.hemi - a.hemi) * f) * (1 - 0.12 * wet)
+    sun.color.copy(sky.sun)
+    sun.intensity = (a.power + (b.power - a.power) * f) * (1 - 0.55 * wet - 0.4 * misty)
+    const u = Math.min(1, Math.max(0, (at - 0.1) / 2.8))
+    sunWay.set(Math.cos(u * pi) * 40, 9 + Math.sin(u * pi) * 38, 22).lerp(moonWay, night)
+    if (s.player.inside) {
+      sky.bg.set(0x231e21)
+      daylight.intensity = Math.max(daylight.intensity, 1.3)
+      sun.intensity = Math.max(sun.intensity, 1.2)
+    }
+    scene.background.copy(sky.bg)
+    scene.fog.color.copy(sky.bg)
+    scene.fog.density = 0.011 + 0.023 * misty + 0.005 * wet + 0.006 * night
+    return night
+  }
+  function frame(s, t, cues = {}) {
     const dt = Math.min(0.09, t - last)
     last = t
     for (const wheel of wheels) wheel.rotation.x -= dt * (s.weather === 'Rain' ? 0.78 : 0.38)
@@ -498,14 +745,19 @@ export function paint(canvas, initial) {
       camera.aspect = width / height
       camera.updateProjectionMatrix()
     }
-    const night = s.t % 4 === 0
-    sun.intensity = night ? 0.28 : 2.4
-    daylight.intensity = night ? 0.72 : 1.75
-    scene.background.set(
-      s.player.inside ? 0x231e21 : night ? 0x29354e : s.weather === 'Rain' ? 0xacc5cb : 0xf7dfb3,
-    )
-    scene.fog.color.copy(scene.background)
-    scene.fog.density = s.weather === 'Mist' ? 0.033 : 0.011
+    const watch = ((((s.t ?? 1) - 1) % 4) + 4) % 4,
+      target = watch + (Math.min(3, Math.max(0, s.beat ?? 0)) + 0.5) / 4
+    if (clock === null) {
+      clock = target
+      wet = Number(s.weather === 'Rain')
+      misty = Number(s.weather === 'Mist')
+    }
+    let step = target - clock
+    step -= 4 * Math.round(step / 4)
+    clock = (clock + step * (1 - Math.exp(-dt * 0.7)) + 4) % 4
+    wet += (Number(s.weather === 'Rain') - wet) * (1 - Math.exp(-dt * 0.8))
+    misty += (Number(s.weather === 'Mist') - misty) * (1 - Math.exp(-dt * 0.8))
+    const night = light(clock, s)
     const live = [s.player, ...s.people]
     for (const [id, m] of actorMap) m.root.visible = live.some((a) => a.id === id)
     for (const a of live) {
@@ -514,6 +766,7 @@ export function paint(canvas, initial) {
         const m = body(scene, a)
         actorMap.set(a.id, m)
         m.root.position.set(a.x, y, a.z)
+        m.cloud = cloud(scene, a.id === s.player.id ? 0x9cf4df : 0xffd98a)
       }
       const m = actorMap.get(a.id),
         r = m.root,
@@ -527,8 +780,11 @@ export function paint(canvas, initial) {
         r.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * (1 - Math.exp(-dt * 12))
       } else if (a.id === 'commander' && a.heading === 0 && !m.moved) r.rotation.y = pi
       if (d > 0.04) m.moved = true
-      r.position.lerp(new T.Vector3(a.x, y, a.z), d > 40 ? 1 : 1 - Math.exp(-dt * 13))
-      m.pose(t, Math.min(d * 3, 1))
+      r.position.lerp(lift.set(a.x, y, a.z), d > 40 ? 1 : 1 - Math.exp(-dt * 13))
+      const claiming = a.id === s.player.id ? (s.claim ? 'blue' : null) : (a.claiming ?? null)
+      if (m.claimed !== claiming) m.claim((m.claimed = claiming))
+      m.thinking = a.id === s.player.id ? !!s.thinking : !!a.thinking
+      m.pose(t, Math.min(d * 3, 1), dt, cues.talking?.has(a.id) ? 1 : 0, m.thinking)
     }
     const p = actorMap.get('commander').root.position
     for (const tile of tiles) {
@@ -543,7 +799,7 @@ export function paint(canvas, initial) {
     interior.rotation.y = yaw
     lamp.position.copy(p)
     lamp.position.y += 1.8
-    lamp.intensity = night || s.lights.length === 3 ? 15 : 2
+    lamp.intensity = s.lights.length === 3 ? 15 : 2 + 13 * night
     for (const b of s.objects.filter((o) => o.kind === 'light')) {
       if (!beacons.has(b.id)) {
         const g = group(world, b.x, ground(b.x, b.z), b.z)
@@ -558,12 +814,42 @@ export function paint(canvas, initial) {
       gem.rotation.y = t
       gem.position.y = 1.58 + 0.09 * Math.sin(t * 2)
     }
-    ripples.position.z = 0.29 * Math.sin(t * 1.5)
-    rain.visible = s.weather === 'Rain'
-    rain.position.set(p.x, p.y - 2 - ((t * 12) % 6), p.z)
+    // Windows glow at night; the three nearest also cast warm light on the street.
+    haloMaterial.opacity = Math.min(1, night * 1.25) * (s.player.inside ? 0 : 0.85)
+    const near = windows
+      .map((w) => [w.distanceToSquared(p), w])
+      .sort((x, y) => x[0] - y[0])
+      .slice(0, hearths.length)
+    hearths.forEach((l, i) => {
+      if (near[i]) l.position.copy(near[i][1]).add(lift.set(0, 0.3, 1.1))
+      l.intensity = s.player.inside ? 0 : night * 14
+    })
+    starMaterial.opacity = Math.max(0, night - 0.25) * 1.2 * (1 - wet) * (1 - misty * 0.85)
+    stars.position.copy(p)
+    // The river glints, softer at night and in rain.
+    const shine = (1 - 0.65 * night) * (1 - 0.5 * wet)
+    flecks.forEach((f, i) => {
+      const z = p.z - 70 + ((((f.z + t * f.speed) % 140) + 140) % 140),
+        k = Math.max(0, Math.sin(t * 1.6 + f.ph))
+      dummy.position.set(river(z) + f.off, surface(z), z)
+      dummy.scale.set(f.len * (0.35 + 0.65 * k), 0.012, 0.11)
+      dummy.rotation.set(0, -Math.atan(0.5 * Math.cos((z - 188) * 0.028)), 0)
+      dummy.updateMatrix()
+      shimmer.setMatrixAt(i, dummy.matrix)
+      shimmer.setColorAt(i, fleckColor.setRGB(0.62, 0.86, 0.9).multiplyScalar(k * k * shine))
+    })
+    shimmer.instanceMatrix.needsUpdate = true
+    shimmer.instanceColor.needsUpdate = true
+    rain.visible = wet > 0.02
+    rainMaterial.opacity = 0.42 * wet
+    rainMaterial.color.setHex(night > 0.5 ? 0x7d93a8 : 0xc8e6f2)
+    rain.position.set(p.x, p.y - 6, p.z)
+    sheets[0].position.y = -((t * 17) % 20)
+    sheets[1].position.y = sheets[0].position.y + 20
     motes.position.set(p.x, p.y - 2, p.z)
     motes.rotation.y = t * 0.024
-    sun.position.copy(p).add(new T.Vector3(-28, 44, 21))
+    motes.material.color.setHex(night > 0.5 ? 0xb8ffe8 : 0xffe595)
+    sun.position.copy(p).add(sunWay)
     sun.target.position.copy(p)
     const radius = s.player.inside ? 7 : zoom * (width / height < 0.75 ? 1.26 : 1),
       angle = s.player.inside ? 0.51 : Math.min(1.4, pitch + Math.max(0, zoom - 14) * 0.021)
@@ -589,7 +875,21 @@ export function paint(canvas, initial) {
       eye.y = Math.min(eye.y, center.y + radius * 2.7)
     }
     camera.lookAt(center)
+    for (const m of actorMap.values()) {
+      const c = m.cloud
+      c.g.visible = m.root.visible && m.thinking
+      if (!c.g.visible) continue
+      c.g.position.copy(m.root.position)
+      c.g.position.y += m.top + 0.25
+      c.g.quaternion.copy(camera.quaternion)
+      c.pulse(t)
+    }
     renderer.render(scene, camera)
+  }
+  const spot = new T.Vector3()
+  const view = (v) => {
+    v.project(camera)
+    return { x: (1 + v.x) * 50, y: (1 - v.y) * 50, show: v.z > -1 && v.z < 1 }
   }
   return {
     frame,
@@ -598,8 +898,13 @@ export function paint(canvas, initial) {
       zoom = zoom < 20 ? 34 : 13
     },
     project(x, z, h = 2.6) {
-      const v = new T.Vector3(x, ground(x, z) + h, z).project(camera)
-      return { x: (1 + v.x) * 50, y: (1 - v.y) * 50, show: v.z > -1 && v.z < 1 }
+      return view(spot.set(x, ground(x, z) + h, z))
+    },
+    // Screen position just above a rendered person's head, following their animated body.
+    over(id, rise = 0.3) {
+      const m = actorMap.get(id)
+      if (!m?.root.visible) return null
+      return view(spot.copy(m.root.position).setY(m.root.position.y + m.top + rise))
     },
   }
 }

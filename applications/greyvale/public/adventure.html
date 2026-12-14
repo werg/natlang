@@ -18,15 +18,16 @@
       </div>
     </header>
     <nav>
-      <button id="clock"></button><button id="zoom" title="Camera scale" aria-label="Camera scale">⤢</button
+      <button id="clock" title="Run or pause the campaign clock"></button><button id="zoom" title="Camera scale" aria-label="Camera scale">⤢</button
       ><button id="book" title="Journal · Tab">Journal</button
       ><button id="help" aria-label="Controls">?</button>
     </nav>
     <section id="quest">
       <span id="arrow">↑</span><small>CROWN BRIDGE</small><span id="gems"></span>
       <div id="goal"></div>
-      <div id="watch"></div>
+      <div id="watch" aria-live="polite"></div>
       <button id="campaign" title="Field map · M"></button>
+      <div id="guide" aria-live="polite" hidden></div>
     </section>
     <div id="marks"></div>
     <div id="bag"></div>
@@ -37,8 +38,9 @@
       <div id="deck">
         <div class="tabs">
           <button data-mode="animus">✧ &nbsp; Animus</button><button data-mode="say">Speak</button
-          ><button data-mode="mira">Mira</button><button id="map">Field map</button>
+          ><button data-mode="mira" hidden>Mira</button><button id="map">Field map</button>
         </div>
+        <div id="chips" role="group" aria-label="Suggestions" hidden></div>
         <form>
           <select id="volume" aria-label="Voice">
             <option value="speak">Speak</option>
@@ -54,7 +56,7 @@
       </div>
       <div id="hint">
         W A S D &nbsp; Move &nbsp; · &nbsp; Drag &nbsp; Look &nbsp; · &nbsp; E &nbsp; Interact &nbsp; · &nbsp;
-        Enter &nbsp; Speak
+        Enter &nbsp; Speak &nbsp; · &nbsp; Tab &nbsp; Journal
       </div>
     </footer>
     <dialog>

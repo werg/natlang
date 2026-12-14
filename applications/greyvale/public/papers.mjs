@@ -52,12 +52,10 @@ export function papers(s, esc, btn) {
             '</div>'
           : '') +
         '<h3>Ask for a charter</h3><textarea aria-label="Petition" id="petition" rows="3" placeholder="Recruit a bread carrier under Alden. Have her take flour to the bridge and bring back news."></textarea>' +
-        btn('ask', 'Ask Mira · 2 flames') +
+        btn('ask', 'Ask Mira') +
         '<p>Ask for a recruit, a lesson, a copy of someone’s training or a workshop. Training takes a watch. You can give orders directly by selecting a person in your journal.</p>' +
         (s.yard ? btn('roll', 'Read muster roll') : btn('way:keep-yard', 'Walk to the parade yard')) +
-        '<details><summary>Keep the Vigil</summary><p>Flames for Greykeep each minute</p>' +
-        [3, 6, 12].map((n) => btn('rate:' + n, n + ' flames')).join('') +
-        '</details></section>'
+        '</section>'
       )
     },
     roll(r) {

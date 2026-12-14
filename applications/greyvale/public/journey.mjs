@@ -20,15 +20,16 @@ let s = await fetch('/field').then((r) => r.json()),
   mode = 'animus',
   recipient = '',
   scene,
-  running = false,
-  lastTick = 0,
+  running = !s.end && localStorage.getItem('greyvale.clock') !== 'paused',
+  lastTick = performance.now(),
   last = 0,
   waiting = false,
   joy = [0, 0],
   queue = [],
   commands = [],
   status = '',
-  expiry = 0
+  expiry = 0,
+  primed = ''
 function notify(text) {
   status = text
   expiry = Date.now() + 5000
@@ -190,6 +191,7 @@ function journal() {
         .map(
           (p) =>
             btn('talk:' + p.id, p.name + ' · ' + Math.ceil(gap(s.player, p)) + ' m') +
+            btn('why:' + p.id, 'Why?') +
             (p.superior === s.player.id ? btn('order:' + p.id, 'Order ' + p.name) : ''),
         )
         .join('') +
@@ -237,10 +239,12 @@ $('#help').onclick = () =>
 <p>Move with WASD or the arrow keys. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass points to Crown Bridge. A direction or Escape takes control back from the Animus.</p>
 <p><strong>Animus</strong> is a private conversation. Try “Walk to the first light, kindle it, then whisper to Mira.”</p>
 <p><strong>Speak</strong> broadcasts to anyone in earshot. Select a person’s name for a direct conversation. Others can overhear. Mira can wait or follow. Open the field map with M to send a request. Return together to Greykeep for council, training and workshops.</p>
-<p>Walking and actions work while the campaign clock is paused. Start time to let the residents go about their business. Decisions use the shared Vigil.</p>`)
+<p>The campaign clock runs on its own; pause it at the top right. Walking and actions work while it is paused. A cloud of dots above someone means they are still thinking. Stand near a person and choose <strong>Why?</strong> to read what they weighed.</p>
+<p>The chips above your words are suggestions. Click one to fill it in, click again or press Enter to send.</p>`)
 function setMode(m, id = '') {
   mode = m
   recipient = m === 'mira' ? 'mira' : id
+  primed = ''
   for (const el of document.querySelectorAll('[data-mode]'))
     el.classList.toggle('selected', el.dataset.mode === mode)
   volume.hidden = mode === 'animus'
@@ -264,6 +268,7 @@ function fieldMap(id = 'bridge') {
 $('#map').onclick = $('#campaign').onclick = () => fieldMap()
 $('#clock').onclick = () => {
   running = !running
+  localStorage.setItem('greyvale.clock', running ? 'running' : 'paused')
   lastTick = performance.now()
   render()
 }
@@ -292,6 +297,7 @@ function run(k) {
     return enqueue(meeting)
   }
   if (k.startsWith('pin:')) return fieldMap(k.slice(4))
+  if (k.startsWith('why:')) return why(k.slice(4))
   if (k === 'petition') return show(papers(s, esc, btn).petition())
   if (k === 'roll')
     return fetch('/roll')
@@ -322,12 +328,13 @@ function run(k) {
       id: $('#bearer').value || undefined,
       text: $('#instructions').value.trim(),
     })
-  if (k.startsWith('try:') || k.startsWith('rate:') || ['seal', 'discard', 'new'].includes(k)) {
+  if (k.startsWith('try:') || ['seal', 'discard', 'new'].includes(k)) {
     const [action, ...rest] = k.split(':')
-    queue.push({
-      control: action === 'try' ? 'rehearse' : action,
-      argument: action === 'rate' ? 'blue:' + rest[0] : rest.join(':'),
-    })
+    queue.push({ control: action === 'try' ? 'rehearse' : action, argument: rest.join(':') })
+    return
+  }
+  if (k === 'welcome') {
+    localStorage.setItem('greyvale.welcomed', '1')
     return
   }
   if (k.startsWith('commission:') || k.startsWith('report:')) {
@@ -399,10 +406,15 @@ const labels = {
   visit: 'Visit',
   inspect: 'Inspect',
 }
+const nearest = (range) =>
+  s.people.filter((p) => gap(s.player, p) < range).sort((x, y) => gap(x, s.player) - gap(y, s.player))[0]
+// The person the context row talks about: the one addressed, else the nearest.
+const focus = () => s.people.find((p) => p.id === recipient && p.id !== 'mira' && mode !== 'animus') ?? nearest(6)
 function render() {
   listen()
   const a = s.player
   $('#clock').textContent = s.end ? 'Ended' : running ? 'Ⅱ Pause' : '▶ Run'
+  $('#clock').setAttribute('aria-pressed', String(running))
   $('#campaign').textContent =
     'Field map　' + s.bells[0] + ' – ' + s.bells[1] + '　·　' + Math.min(16, s.t) + '/16'
   $('#where').textContent =
@@ -411,21 +423,40 @@ function render() {
   $('#goal').textContent =
     s.end ||
     (s.claim ? 'Pledged · stay for the bell' : Math.ceil(gap(a, centers.bridge)) + ' m · Six bells to win')
-  $('#watch').textContent = s.end
+  $('#watch').innerHTML = s.end
     ? ''
-    : '●'.repeat(s.beat + 1) + '○'.repeat(3 - s.beat) + '　' + (running ? 'Watch ' + s.t : 'Time paused')
+    : '<span class="beats">' +
+      '●'.repeat(s.beat + 1) +
+      '○'.repeat(3 - s.beat) +
+      '</span>　' +
+      (running ? 'Watch ' + s.t : 'Time paused') +
+      (s.held && running ? '<span class="held"> · someone is thinking…</span>' : '')
+  const guide = s.guide?.text
+    ? '<small>First steps' +
+      (s.guide.total ? ' · ' + s.guide.step + ' / ' + s.guide.total : '') +
+      '</small><p>' +
+      esc(s.guide.text) +
+      '</p>'
+    : ''
+  if ($('#guide').innerHTML !== guide) $('#guide').innerHTML = guide
+  $('#guide').hidden = !guide
   $('#bag').innerHTML = [
-    ['wheat', a.food],
-    ['footprints', 10 - a.fatigue],
-    ['flame', Math.floor(s.flames)],
+    ['wheat', a.food, 'rations'],
+    ['footprints', 10 - a.fatigue, 'stamina'],
   ]
-    .map(([k, v]) => '<span><i style="--icon:url(/icons/' + k + '.svg)"></i>' + v + '</span>')
+    .map(
+      ([k, v, what]) =>
+        '<span title="' + what + '" aria-label="' + v + ' ' + what + '"><i style="--icon:url(/icons/' + k + '.svg)"></i>' + v + '</span>',
+    )
     .join('')
+  const mira = s.people.find((p) => p.id === 'mira')
+  const miraTab = $('[data-mode="mira"]')
+  miraTab.hidden = !mira && !s.council
+  if (miraTab.hidden && mode === 'mira' && !input.value) setMode('animus')
   const nearby = s.objects.filter((o) => gap(a, o) < 3.6).sort((x, y) => gap(a, x) - gap(a, y))
   commands = nearby.flatMap((o) =>
     o.verbs.map((op) => ({ label: labels[op] + ' ' + o.name, action: { op, id: o.id } })),
   )
-  const mira = s.people.find((p) => p.id === 'mira')
   if (mira && gap(a, mira) < 6 && !s.yard)
     commands.push({
       label: s.following ? 'Mira · Wait here' : 'Ask Mira to follow',
@@ -435,19 +466,24 @@ function render() {
         text: s.following ? 'Will you wait here?' : 'Will you walk with me?',
       },
     })
-  const person = s.people.filter((p) => gap(a, p) < 4).sort((x, y) => gap(x, a) - gap(y, a))[0]
+  const person = nearest(4)
   if (person && a.food && commands.length < 3 && !s.yard && !s.council)
     commands.push({
       label: 'Give bread · ' + person.name.split(' ')[0],
       action: { op: 'give', id: person.id },
     })
+  const asked = focus()
   const context = s.end
     ? esc(s.end)
     : s.route.length
       ? btn('cancel', '✧ ' + s.route[0].op + ' ' + (s.route[0].id ?? '') + ' · Stop ×')
       : commands
           .slice(0, 3)
-          .map((cmd, i) => btn(i, (i === 0 ? 'E   ·   ' : '') + cmd.label))
+          .map((cmd, i) =>
+            i === 0
+              ? '<button data-op="0" class="primary"><kbd>E</kbd>' + esc(cmd.label) + '</button>'
+              : btn(i, cmd.label),
+          )
           .join('')
   const subordinate = s.people.find((p) => p.superior === a.id && gap(a, p) <= 14)
   const papers = s.end
@@ -456,43 +492,181 @@ function render() {
         ? btn('order:' + subordinate.id, 'Order ' + subordinate.name)
         : '') +
       (s.council ? btn('petition', s.petition.draft ? 'Read charter' : 'Counsel with Mira') : '') +
-      (s.yard ? btn('roll', 'Muster roll') : '')
+      (s.yard ? btn('roll', 'Muster roll') : '') +
+      (asked && !s.route.length
+        ? '<button data-op="why:' +
+          esc(asked.id) +
+          '" class="why" title="What has ' +
+          esc(asked.name) +
+          ' been weighing?">Why? · ' +
+          esc(asked.name.split(' ')[0]) +
+          '</button>'
+        : '')
   const buttons = context + papers
   if ($('#context').innerHTML !== buttons) $('#context').innerHTML = buttons
+  chips()
   report()
 }
-const marks = new Map()
-function markers() {
+const glyphs = { animus: '✧', say: '❝', mira: '✦', order: '⚑' }
+function chips() {
+  const list = (s.suggestions ?? []).filter((c) => c?.text).slice(0, 4)
+  const html = list
+    .map(
+      (c, i) =>
+        '<button type="button" data-chip="' +
+        i +
+        '" class="chip' +
+        (primed === c.text && input.value === c.text ? ' primed' : '') +
+        '" title="' +
+        esc(c.text) +
+        '"><b aria-hidden="true">' +
+        (glyphs[c.mode] ?? '✧') +
+        '</b>' +
+        esc(c.label || c.text) +
+        '</button>',
+    )
+    .join('')
+  const box = $('#chips')
+  if (box.innerHTML !== html) box.innerHTML = html
+  box.hidden = !list.length
+}
+$('#chips').onclick = (e) => {
+  const el = e.target.closest('[data-chip]'),
+    c = el && (s.suggestions ?? []).filter((c) => c?.text)[Number(el.dataset.chip)]
+  if (!c) return
+  if (primed === c.text && input.value === c.text) return $('form').requestSubmit()
+  setMode(['say', 'mira', 'animus', 'order'].includes(c.mode) ? c.mode : 'animus', c.to ?? '')
+  input.value = c.text
+  primed = c.text
+  input.focus()
+  chips()
+}
+input.oninput = () => {
+  if (primed && input.value !== primed) {
+    primed = ''
+    chips()
+  }
+}
+const thought = (h) =>
+  '<article><small>Watch ' +
+  esc(h.watch) +
+  '</small><p>' +
+  esc(h.question) +
+  '</p><ul>' +
+  (h.options ?? [])
+    .map(
+      (o) =>
+        '<li' +
+        (o.value === h.chosen ? ' class="chosen"' : '') +
+        '><span>' +
+        (o.value === h.chosen ? '✓ ' : '') +
+        esc(o.value) +
+        '</span>' +
+        (typeof o.p === 'number'
+          ? '<meter min="0" max="1" value="' +
+            o.p +
+            '" aria-label="Probability"></meter><em>' +
+            Math.round(o.p * 100) +
+            '%</em>'
+          : '') +
+        '</li>',
+    )
+    .join('') +
+  '</ul></article>'
+async function why(id) {
+  const name = s.people.find((p) => p.id === id)?.name ?? 'Them'
+  show('<section class="why"><small>What they weighed</small><h2>' + esc(name) + '</h2><p class="faint">Reading their thoughts…</p></section>')
+  try {
+    const r = await fetch('/why/' + encodeURIComponent(id))
+    if (!r.ok)
+      throw Error(r.status === 404 ? name + ' is out of sight. Stand where you can see them.' : 'Their thoughts are closed to you.')
+    const w = await r.json()
+    const list = (w.thoughts ?? []).slice().sort((x, y) => (y.watch ?? 0) - (x.watch ?? 0))
+    show(
+      '<section class="why"><small>What they weighed</small><h2>' +
+        esc(w.name ?? name) +
+        '</h2>' +
+        (list.length
+          ? '<p class="faint">Their recent decisions, newest first. Bars show how strongly each answer was favoured when the choice was scored.</p>' +
+            list.map(thought).join('')
+          : '<p>Nothing weighed yet. They have been following habit and their routine.</p>') +
+        btn('talk:' + id, 'Speak to ' + (w.name ?? name).split(' ')[0]) +
+        '</section>',
+    )
+  } catch (e) {
+    show('<section class="why"><small>What they weighed</small><h2>' + esc(name) + '</h2><p>' + esc(e.message) + '</p></section>')
+  }
+}
+// Fresh words float above the speaker for a few seconds; the journal keeps the history.
+const spoken = new Map()
+function speakers(now) {
+  const talking = new Set()
+  for (const p of s.people) {
+    const w = p.said
+    if (!w?.text) continue
+    const key = w.beat + '|' + w.text
+    if (spoken.get(p.id)?.key !== key)
+      spoken.set(p.id, { key, text: w.text, tone: w.tone, until: now + Math.min(11000, 4000 + w.text.length * 55) })
+    if (spoken.get(p.id).until > now) talking.add(p.id)
+  }
+  return talking
+}
+const marks = new Map(),
+  lifts = new Map()
+function markers(talking, now) {
   const target = centers.bridge
   $('#arrow').style.transform =
     'rotate(' + (Math.atan2(target.x - s.player.x, s.player.z - target.z) + scene.heading()) + 'rad)'
   const candidates = [...s.people, ...s.objects.filter((o) => o.kind === 'light' || o.building)]
   const shown = new Set(),
-    boxes = []
-  for (const o of candidates.sort((a, b) => gap(a, s.player) - gap(b, s.player))) {
-    const dist = gap(o, s.player)
-    if (dist > (o.kind === 'light' ? 40 : o.building ? 14 : 11)) continue
-    const p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
-    if (
-      (p.x * innerWidth < 32000 && p.y * innerHeight < 22000) ||
-      (p.x * innerWidth > (innerWidth - 310) * 100 && p.y * innerHeight < 11500) ||
-      !p.show ||
-      p.x < 6 ||
-      p.x > 94 ||
-      p.y < 13 ||
-      p.y > 77
-    )
-      continue
-    if (
-      boxes.some((b) => Math.abs(p.x - b.x) * innerWidth < 11000 && Math.abs(p.y - b.y) * innerHeight < 3900)
-    )
-      continue
-    boxes.push(p)
+    // Keep labels clear of the panels drawn over the valley.
+    boxes = ['#quest', '#reports', 'nav', 'header'].flatMap((q) => {
+      const r = $(q)?.getBoundingClientRect()
+      return r?.width ? [{ l: r.left, r: r.right, t: r.top, b: r.bottom }] : []
+    })
+  const W = innerWidth,
+    H = innerHeight
+  const rank = (o) => (talking.has(o.id) ? -1000 : 0) + gap(o, s.player)
+  for (const o of candidates.sort((a, b) => rank(a) - rank(b))) {
+    const dist = gap(o, s.player),
+      person = !!o.rank,
+      speaking = person && talking.has(o.id)
+    if (dist > (speaking ? 26 : o.kind === 'light' ? 40 : o.building ? 14 : 11)) continue
+    let p
+    if (person) {
+      const want = o.thinking ? 0.6 : 0.3,
+        rise = (lifts.get(o.id) ?? want) + (want - (lifts.get(o.id) ?? want)) * 0.12
+      lifts.set(o.id, rise)
+      p = scene.over(o.id, rise)
+    } else p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
+    if (!p || !p.show || p.x < 6 || p.x > 94 || p.y < 13 || p.y > 77) continue
+    const words = speaking ? spoken.get(o.id) : null
+    // A speech bubble may narrow or slide sideways (its tail still points at the speaker).
+    const x = (p.x * W) / 100,
+      y = (p.y * H) / 100
+    const widths = words ? [Math.min(270, 46 + words.text.length * 7.3), 190] : [18 + o.name.length * 8.6]
+    const fits = widths
+      .flatMap((w) =>
+        [0, 1, -1, 2, -2, 3, -3, 4, -4]
+          .map((k) => k * 30)
+          .filter((k) => Math.abs(k) <= w / 2 - 18)
+          .map((k) => ({ w, k, h: words ? 40 + Math.ceil((words.text.length * 7.3) / (w - 26)) * 20 : 30 })),
+      )
+      .find(({ w, k, h }) => {
+        const l = x + k - w / 2,
+          r = x + k + w / 2,
+          t = y - h - 6
+        return l > 4 && r < W - 4 && !boxes.some((q) => l < q.r + 4 && r > q.l - 4 && t < q.b + 4 && y > q.t - 4)
+      })
+    if (!fits) continue
+    const slide = fits.k
+    boxes.push({ l: x + slide - fits.w / 2, r: x + slide + fits.w / 2, t: y - fits.h - 6, b: y })
     let el = marks.get(o.id)
     if (!el) {
       el = document.createElement('button')
       el.className = 'mark'
-      el.textContent = o.name
+      el.innerHTML = '<span class="name"></span><span class="tone"></span><span class="said"></span>'
+      el.querySelector('.name').textContent = o.name
       el.onclick = () => {
         if (o.rank) run('talk:' + o.id)
         else {
@@ -505,8 +679,24 @@ function markers() {
       $('#marks').append(el)
     }
     el.classList.toggle('active', o.id === recipient || o.id === 'mira' || o.appearance?.elf)
-    el.style.left = p.x + '%'
+    el.classList.toggle('thinking', !!o.thinking)
+    el.classList.toggle('claim-blue', o.claiming === 'blue')
+    el.classList.toggle('claim-red', o.claiming === 'red')
+    el.classList.toggle('speaking', !!words)
+    el.classList.toggle('leaving', !!words && words.until - now < 700)
+    if (words && el.dataset.said !== words.key) {
+      el.dataset.said = words.key
+      el.querySelector('.said').textContent = words.text
+      el.querySelector('.tone').textContent = words.tone ? '· ' + words.tone : ''
+    }
+    el.setAttribute(
+      'aria-label',
+      o.name + (o.thinking ? ', thinking' : '') + (words ? ': ' + words.text : ''),
+    )
+    el.style.left = 'calc(' + p.x + '% + ' + slide + 'px)'
     el.style.top = p.y + '%'
+    el.style.setProperty('--slide', slide + 'px')
+    el.style.maxWidth = words ? fits.w + 'px' : ''
     shown.add(o.id)
   }
   for (const [id, el] of marks) el.hidden = !shown.has(id)
@@ -625,7 +815,6 @@ async function sync(now) {
       setMode('animus')
     }
     if (cmd.control === 'seal') notify('Sealed at Greykeep.')
-    if (cmd.control === 'rate') notify('Vigil changed to ' + cmd.argument.split(':')[1] + ' flames a minute.')
     render()
   } catch (e) {
     running = false
@@ -636,8 +825,10 @@ async function sync(now) {
   }
 }
 function frame(time) {
-  scene.frame(s, time / 1000)
-  markers()
+  const now = Date.now(),
+    talking = speakers(now)
+  scene.frame(s, time / 1000, { talking })
+  markers(talking, now)
   if (status && Date.now() > expiry) {
     status = ''
     report()
@@ -647,6 +838,21 @@ function frame(time) {
 }
 setMode('animus')
 render()
+if (!localStorage.getItem('greyvale.welcomed')) {
+  show(`<section class="welcome"><small>Greyvale · 1372</small><h2>Welcome, Commander</h2>
+<p>Crown Bridge decides who can afford bread. Ring its bell six times for Greykeep, or lead when sixteen watches have passed.</p>
+<dl>
+<dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>Walk. Drag to look around, scroll to zoom.</dd>
+<dt><kbd>E</kbd></dt><dd>Do the first thing offered above your words.</dd>
+<dt><kbd>Enter</kbd></dt><dd>Speak aloud. Click a name above someone to address them.</dd>
+<dt><kbd>Tab</kbd></dt><dd>Your journal: people in sight, your pack, what you heard.</dd>
+<dt><kbd>M</kbd></dt><dd>The field map, to send letters and read reports.</dd>
+</dl>
+<p>The <strong>Animus</strong> in your lantern acts on private requests. Time runs on its own; pause it at the top right. Dots above a head mean someone is thinking.</p>
+${btn('welcome', 'Into the valley')}</section>`)
+  modal.addEventListener('close', () => localStorage.setItem('greyvale.welcomed', '1'), { once: true })
+  $('[data-op="welcome"]').focus()
+}
 try {
   scene = paint($('canvas'), s)
   requestAnimationFrame(frame)
