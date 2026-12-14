@@ -1,5 +1,6 @@
 """Publish a trusted checkpoint and its exact base snapshot to a private R2 bucket."""
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ def main():
     p.add_argument("--component", action="append", default=[], metavar="NAME=PATH",
                    help="repeat for compiler, scoped_kb, admission, seed_kb, query_projector, shared_basis, decision_head, adapter_release, prompt_states, programs, vision_bridge, vision_base")
     p.add_argument("--require-full", action="store_true", help="refuse incomplete learned text-serving bundles")
+    p.add_argument("--kb-storage", choices=("r2", "local"), default="r2", help="range-backed SQLite or full local snapshot")
     p.add_argument("--apply", action="store_true")
     args = p.parse_args()
     prefix = args.prefix.strip("/")
@@ -63,7 +65,20 @@ def main():
             if head.get("Metadata", {}).get("sha256") != sha or head.get("ContentLength") != f.stat().st_size:
                 s3.upload_file(str(f), bucket, key, ExtraArgs={"Metadata": {"sha256": sha}},
                                Config=TransferConfig(max_concurrency=2))
-        return {"path": name, "key": key, "sha256": sha}
+        result = {"path": name, "key": key, "sha256": sha}
+        if args.kb_storage == "r2" and name in (COMPONENTS["scoped_kb"][0], COMPONENTS["seed_kb"][0]):
+            chunk_bytes = 256 * 1024
+            hashes = []
+            whole = hashlib.sha256()
+            with f.open("rb") as stream:
+                while chunk := stream.read(chunk_bytes):
+                    hashes.append(hashlib.sha256(chunk).hexdigest())
+                    whole.update(chunk)
+            if whole.hexdigest() != sha:
+                raise ValueError("SQLite snapshot changed during publication")
+            result["sqlite_ranges"] = {"schema": "hindsight.sqlite-ranges/1", "key": key,
+                "size": f.stat().st_size, "chunk_bytes": chunk_bytes, "sha256_chunks": hashes}
+        return result
     with ThreadPoolExecutor(max_workers=4) as pool:
         manifest["files"] = list(pool.map(publish, files))
     with tempfile.TemporaryDirectory() as directory:
