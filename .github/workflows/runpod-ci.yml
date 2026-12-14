@@ -6,15 +6,28 @@ on:
       - 'deploy/runpod/**'
       - 'training/neuralese/natlang_neuralese/serve/store.py'
       - 'scripts/neuralese_data/serve_native_checkpoint.py'
+      - 'training/neuralese/natlang_neuralese/compiler/**'
+      - 'ts-host/src/configured-runtime.ts'
+      - 'ts-host/src/model/**'
+      - 'ts-host/src/adaptation/weights/program-weights.ts'
+      - 'ts-host/test/endpoint-fetch.test.mjs'
       - '.github/workflows/runpod-ci.yml'
   pull_request:
     paths:
       - 'deploy/runpod/**'
       - 'training/neuralese/natlang_neuralese/serve/store.py'
       - 'scripts/neuralese_data/serve_native_checkpoint.py'
+      - 'training/neuralese/natlang_neuralese/compiler/**'
+      - 'ts-host/src/configured-runtime.ts'
+      - 'ts-host/src/model/**'
+      - 'ts-host/src/adaptation/weights/program-weights.ts'
+      - 'ts-host/test/endpoint-fetch.test.mjs'
       - '.github/workflows/runpod-ci.yml'
 permissions:
   contents: read
+concurrency:
+  group: runpod-ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   cpu-tests:
     runs-on: ubuntu-latest
@@ -34,5 +47,18 @@ jobs:
       - name: Validate deployment syntax and contracts
         run: |
           bash -n deploy/runpod/build.sh
-          python -m compileall -q deploy/runpod scripts/neuralese_data/serve_native_checkpoint.py
+          python -m compileall -q deploy/runpod scripts/neuralese_data/serve_native_checkpoint.py training/neuralese/natlang_neuralese/compiler
           python -m unittest discover -s deploy/runpod -p 'test_*.py'
+  client-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Build and verify remote runtime contracts
+        run: |
+          npm run build:node
+          node --test ts-host/test/endpoint-fetch.test.mjs ts-host/test/decision-head.test.mjs ts-host/test/compiler-jit.test.mjs ts-host/test/configured-runtime.test.mjs
