@@ -1,0 +1,22 @@
+# On a dedicated CPU/NVMe host: docker compose -f compose.compiler.yml up -d --scale compiler=4
+# Supply pinned private image digests, a host-local NVMe path, and a private env file.
+services:
+  compiler:
+    image: ${NATLANG_COMPILER_IMAGE:?set a private compiler image digest}
+    env_file: ${NATLANG_COMPILER_ENV_FILE:?set a protected environment file}
+    environment:
+      NATLANG_SERVICE_ROLE: compiler
+      NATLANG_CACHE_DIR: /workspace/natlang-cache
+      PORT: "8000"
+      PORT_HEALTH: "8000"
+    volumes:
+      - ${NATLANG_NVME_CACHE:?set a host-local NVMe directory}:/workspace/natlang-cache
+    restart: unless-stopped
+    expose: ["8000"]
+  gateway:
+    image: ${NATLANG_NGINX_IMAGE:?set a digest-pinned nginx 1.27.3 or newer image}
+    volumes:
+      - ./compiler.nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:${NATLANG_COMPILER_PORT:-8775}:8080"
+    restart: unless-stopped
