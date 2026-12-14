@@ -1,6 +1,15 @@
 type Volume = 'whisper' | 'speak' | 'shout'
 type Act = 'rest' | 'drill' | 'claim' | 'load' | 'recruit'
+type Motion = { person: string; distance: number; lost: 'last' | 'stop' } | { sites: string[] }
+interface Book {
+  id: string
+  title: string
+  verse: string
+  body?: string
+}
 interface Plan {
+  motion?: Motion | null
+  book?: { id: string; choice: 'pass' | 'learn' | 'decline' | 'carry'; to?: string }
   title: string
   step?: string
   act?: Act
@@ -72,6 +81,15 @@ interface Actor extends Person {
   decide<T extends string>(key: string, question: string, options: T[], evidence: unknown): Promise<T>
 }
 interface Turn {
+  books: Book[]
+  learned?: Record<string, Book>
+  practice(id: string): Promise<ReturnType<Turn['play']> | ReturnType<Turn['wait']> | Plan[]>
+  lessons: string[]
+  delivery?: { book: string; site: string; reader: string }
+  motion: Motion | null
+  follow(person: Person, distance?: number, lost?: 'last' | 'stop'): Plan
+  circuit(sites: string[]): Plan
+  stop(): Plan
   self: Actor
   event: EventData
   weather: string
@@ -136,6 +154,9 @@ interface Letter extends Reference {
   pass(to: Person): Promise<Plan>
 }
 interface EventData {
+  book?: string
+  delivery?: { site: string; reader: string }
+  person?: string
   name: string
   choice?: string
   watch: number

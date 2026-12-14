@@ -118,7 +118,7 @@ const flames = () =>
 function header() {
   const supply = (k, n, t) =>
     '<button data-act="economy">' + icon(k) + '<span><b>' + n + '</b><small>' + t + '</small></span></button>'
-  return `<header><div class="brand">${crest}<div><h1>Greyvale</h1><small>The River Compact</small></div></div>
+  return `<header><div class="brand">${crest}<div><h1><a style="color:inherit;text-decoration:none" href="/">← Greyvale</a></h1><small>The River Compact</small></div></div>
  <div class="res">${supply('coins', s.gold, 'Crowns')}${supply('wheat', s.food, 'Rations')}${supply('users', s.levy, 'Recruits')}<button data-act="vigil" class="flame">${icon('flame')}<span><b id="votive">${flames()}/6</b><small>Vigil</small></span></button></div>
  <div class="controls"><div class="clock">${icon({ Dawn: 'sunrise', Noon: 'sun', Dusk: 'sunset', Night: 'moon' }[s.time])}<div>Day ${s.day} · ${s.time}<small>${s.weather} · W${Math.min(16, s.t)} · ${s.beat + 1}/4</small></div></div>
  ${btn('audio', sound ? 'volume-2' : 'volume-x', 'Toggle sound')}${btn('help', 'circle-help', 'Field guide')}${btn('settings', 'settings', 'Campaign settings')}</div></header>`
@@ -271,7 +271,7 @@ function site(x) {
       (local ? opt('warehouse', 'Workshops & charters', 'workshops') + soundscape() : '') +
       p(
         local
-          ? 'You and Mira are here.'
+          ? 'You and Mira are here. Select Greyvale to return to the valley.'
           : r
             ? 'Last report · Watch ' + r.t + '. The soldier may have moved.'
             : 'No dispatch has arrived. Send someone to visit and return.',

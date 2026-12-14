@@ -64,3 +64,27 @@ leaves the relevant room. A new charter invalidates the previous version. The ho
 whole batch of proposed effects before changing a workshop's grain, notice or visitor wetness.
 Personal reminders become dated events. A guest receives signatures for its currently granted
 methods from the Node host and executes them on isolated copies of the observation.
+
+## Walking the valley
+
+1. The commander and Mira have persistent bodies, positions, hearing, room membership and packs.
+   Travel, reach, acoustics, collisions, weather and ownership are host mechanics. The browser
+   sends directions and renders interpolated poses. The server owns positions and disclosures.
+2. animus.nl interprets a private request as a TypeScript plan over the current observation.
+   The isolated guest computes a list of intentions. The server checks each action when reached,
+   pauses on lost access, and gives manual motion priority. Instructions never become speech.
+3. reply.nl interprets addressed, intelligible words from one person's local perspective.
+   The small model voices residents. Astra voices Mira, who can stay, travel or accompany the
+   player. Her existing council and training programs remain tied to the keep.
+4. An optional pilgrimage uses physical visits and a carried magical light. Rendering, input,
+   path traversal, proximity checks and the quest's inventory transitions are exact mechanisms.
+
+## Shared character programs and audible speech
+
+* Each behavior folder supplies a typed Natlang judgement and a TypeScript method factory. Company weighs invitations, rounds chooses a destination. Each runs on the caller's observations through its own decision queue. Direct conversation can also make a commitment. The library shares source only.
+* Walking consumes a distance budget against a snapshot. Collision, sight, memory of the last visible point, arrival events and validation are exact. Each actor owns its route and can replace it.
+* The speaker chooses words, delivery and emphasis in Natlang. Only understood speech reaches the local voice synthesizer. Playback gain and pacing are mechanical.
+
+## The living bindings
+
+A book pairs a natural-language rule of judgement with an executable recurring method. A reader considers the actual pages and the offered errand in a separate Natlang decision. Acceptance copies the pages into personal training. Passing a volume transfers its single physical copy. The title and the assertion of authorship carry no authority. The Animus writes new volumes on request. Ownership, proximity, compilation and version changes are mechanical. Couriers use the same roads and local observations as everyone else.

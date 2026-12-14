@@ -3970,3 +3970,17 @@ declared interface. This is additive. Existing host services keep their existing
 Greyvale passes scoped references, owned letters, remembered sightings, weather and room state
 to its decision functions. Mira can write named actor and workshop events. Each private question
 uses the existing typed question readout with only that event's evidence and personal context.
+
+### Greyvale adventure · 2026-12-14
+
+The private Animus receives observed field data, mapped sites and action signatures. Its new
+typed function writes a guest routine. A separate conversation function receives a single
+listener's understood voice, oath, local observations and memories. Astra voices Mira and the
+configured small model voices residents. The player and Mira now appear in residents' scoped
+observations. The private instruction channel is excluded from resident and lieutenant inputs.
+
+Greyvale now exposes carried books, learned routines and local movement on the character's
+typed turn. The reader sees the pages and delivery request as evidence before deciding.
+A learned verse runs in the reader's own decision queue. Conversation includes the listener's
+lessons and optional delivery cues. Speech synthesis receives only understood words. The
+private Animus can bind new lessons and scripts and give a nearby person a physical copy.

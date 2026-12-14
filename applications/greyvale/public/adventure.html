@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Greyvale · The Three Lights</title>
+    <link rel="icon" href="/icons/castle.svg" />
+    <link rel="stylesheet" href="/adventure.css" />
+  </head>
+  <body>
+    <canvas aria-label="Greyvale, a walkable valley"></canvas>
+    <div id="veil"></div>
+    <header>
+      <div class="seal">✧</div>
+      <div>
+        <h1>Greyvale</h1>
+        <small id="where">Entering the valley…</small>
+      </div>
+    </header>
+    <nav>
+      <button id="clock"></button><button id="zoom" title="Camera scale" aria-label="Camera scale">⤢</button
+      ><button id="book" title="Journal · Tab">Journal</button
+      ><button id="help" aria-label="Controls">?</button>
+    </nav>
+    <section id="quest">
+      <span id="arrow">↑</span><small>THE THREE LIGHTS</small><span id="gems"></span>
+      <div id="goal"></div>
+    </section>
+    <div id="marks"></div>
+    <div id="bag"></div>
+    <aside id="reports" aria-live="polite"></aside>
+    <div id="joy" aria-label="Movement pad">✥</div>
+    <footer>
+      <div id="context"></div>
+      <div id="deck">
+        <div class="tabs">
+          <button data-mode="animus">✧ &nbsp; Animus</button><button data-mode="say">Speak</button
+          ><button data-mode="mira">Mira</button><button id="map">Atlas ↗</button>
+        </div>
+        <form>
+          <select id="volume" aria-label="Voice">
+            <option value="speak">Speak</option>
+            <option value="whisper">Whisper</option>
+            <option value="shout">Shout</option></select
+          ><input id="words" autocomplete="off" maxlength="1600" aria-label="Your words" /><button
+            id="send"
+            title="Send"
+          >
+            ➤
+          </button>
+        </form>
+      </div>
+      <div id="hint">
+        W A S D &nbsp; Move &nbsp; · &nbsp; Drag &nbsp; Look &nbsp; · &nbsp; E &nbsp; Interact &nbsp; · &nbsp;
+        Enter &nbsp; Speak
+      </div>
+    </footer>
+    <dialog>
+      <button id="close" aria-label="Close">×</button>
+      <article></article>
+    </dialog>
+    <script type="module" src="/journey.mjs"></script>
+  </body>
+</html>

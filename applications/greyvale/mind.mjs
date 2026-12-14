@@ -15,6 +15,13 @@ export const syntax = `Each hook is ONE TypeScript expression returning a quoted
 export const program = (a) => ({
   'question.nl': source('question.nl'),
   ...Object.fromEntries(
+    Object.values(a.learned ?? {}).flatMap((book) => [
+      ['library/' + book.id + '/moves.ts', book.body],
+      ['library/' + book.id + '/verse.nl', book.verse],
+    ]),
+  ),
+  ...(a.verse ? { 'verse.nl': a.verse } : {}),
+  ...Object.fromEntries(
     Object.entries(a.methods ?? {}).map(([name, body]) => [
       name + '.ts',
       'export async function ' + name + '(this:Actor,ctx:Turn){\nconst event=ctx.event\n' + body + '\n}',
@@ -160,4 +167,16 @@ export function brain(transport = astra) {
     const fn = a ? loadVirtualNatlang({ 'watch.nl': program(a)['watch.nl'] }, 'watch.nl') : counsel
     return runtime.run(() => fn(JSON.parse(JSON.stringify(input))))
   }
+}
+
+export function adventureMind(transport = astra) {
+  const runtime = createNatlangRuntime({
+    model: { driver: chatCompletionModelTurn(transport) },
+    calls: false,
+  })
+  const load = (file) => loadVirtualNatlang({ [file]: source(file) }, file)
+  const guide = load('animus.nl'),
+    answer = load('behaviors/company/reply.nl')
+  return (input) =>
+    runtime.run(() => (input.words !== undefined ? guide : answer)(JSON.parse(JSON.stringify(input))))
 }

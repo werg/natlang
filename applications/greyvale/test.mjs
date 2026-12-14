@@ -523,3 +523,219 @@ test('a tired scout can rest before resuming the recurring method', async () => 
   await tick(s)
   assert.equal(a.at, 'keep')
 })
+
+import { act, advance, council, envision, field, respond } from './adventure.mjs'
+import { point, gap, centers, lights, route, landmarks } from './public/paths.mjs'
+test('private Animus computes over visible objects and travels through all three lights', async () => {
+  const s = yard()
+  const draft = await envision(s, 'Visit the lights', async (input) => {
+    assert(!JSON.stringify(input.world).includes('Marshal Vey'))
+    return {
+      reply: 'Ready',
+      code: 'return ctx.world.objects.filter(o=>o.kind==="light").flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])',
+    }
+  })
+  s.journey.plan = draft.plan
+  for (let i = 0; i < 600 && s.journey.plan.length; i++) await advance(s, { seconds: 0.25 })
+  assert.deepEqual(
+    s.journey.lights,
+    lights.map((o) => o.id),
+  )
+  assert.equal(s.player.at, 'mill')
+  assert(!field(s).goal)
+  assert(!council(s))
+  assert(s.units.every((a) => a.heard.length === 0))
+  assert(gap(point(s.mira), centers.keep) < 10)
+  await assert.rejects(act(s, { op: 'kindle', id: 'light-keep' }), /available/)
+})
+test('direct speech is heard separately and a reply cannot follow a departed listener', async () => {
+  const s = yard()
+  const job = await act(s, { op: 'say', text: 'Good morning', id: 'mira' })
+  assert.equal(job.input.voice.text, 'Good morning')
+  assert(named(s, 'ash').heard.at(-1).overheard)
+  assert(s.mira.heard.at(-1).direct)
+  s.player.place = { x: 82, y: 74 }
+  s.player.at = 'ford'
+  respond(s, job, { words: 'A secret', memory: 'Remember the visit' })
+  assert.equal(s.player.heard.length, 0)
+  assert.equal(s.mira.memory, 'Remember the visit')
+  assert(!JSON.stringify(field(s)).includes('A secret'))
+  await assert.rejects(act(s, { op: 'follow' }), /nearby/)
+})
+test('the commander is a scoped recipient, can enter a room and reclaim movement', async () => {
+  const s = yard()
+  assert(scene(s, named(s, 'ash')).visible.some((o) => o.id === 'commander'))
+  s.journey.plan = [
+    { op: 'go', id: 'keep-granary' },
+    { op: 'enter', id: 'keep-granary' },
+  ]
+  for (let i = 0; i < 20 && s.journey.plan.length; i++) await advance(s, { seconds: 0.24 })
+  assert.equal(s.player.inside, 'keep-granary')
+  assert(!scene(s, named(s, 'ash')).visible.some((o) => o.id === 'commander'))
+  await act(s, { op: 'load', id: 'keep-granary' })
+  assert.equal(s.player.food, 10)
+  await act(s, { op: 'leave', id: 'keep-granary' })
+  s.journey.plan = [{ op: 'go', id: 'mill' }]
+  await advance(s, { dx: 1, seconds: 0.1 })
+  assert.equal(s.journey.plan.length, 0)
+})
+test('Mira follows physically, can wait, and has no access to private instructions', async () => {
+  const s = yard()
+  await act(s, { op: 'follow' })
+  for (let i = 0; i < 12; i++) await advance(s, { dz: 1, seconds: 0.22 })
+  assert(gap(point(s.player), point(s.mira)) < 4)
+  await act(s, { op: 'stay' })
+  const p = point(s.mira)
+  await advance(s, { dx: 1, seconds: 0.2 })
+  assert.deepEqual(point(s.mira), p)
+  await assert.rejects(
+    envision(s, 'test', async () => ({ code: 'return [{op:"teleport"}]' })),
+    /unknown action/,
+  )
+  assert(!s.mira.heard.length)
+})
+test('the lantern recalls only an awakened party together in the open', async () => {
+  const s = yard()
+  await assert.rejects(act(s, { op: 'recall' }), /three lights/)
+  s.journey.lights = lights.map((o) => o.id)
+  s.player.at = s.mira.at = 'mill'
+  s.player.place = s.mira.place = { x: 16, y: 76 }
+  await act(s, { op: 'follow' })
+  await act(s, { op: 'recall' })
+  assert(council(s))
+})
+test('the river is crossed at the bridge and routes skirt closed building walls', () => {
+  const s = yard(),
+    buildings = landmarks(s.fixtures)
+  const path = route(centers.keep, centers.red, buildings)
+  assert(path.some((p) => Math.abs(p.x - 255) < 3 && Math.abs(p.z - 188) <= 3))
+  assert.throws(() => route(centers.keep, { x: 81, z: 190 }, buildings), /doorway/)
+})
+
+test('a volume travels in one pack, then teaches a distant reader a live method', async () => {
+  const s = yard(),
+    a = named(s, 'lark'),
+    b = named(s, 'oak')
+  a.place = { ...s.player.place }
+  const delivery = { site: 'west', reader: b.name }
+  await act(s, { op: 'hand', id: a.id, book: 'company', delivery })
+  assert(!s.player.books.some((o) => o.id === 'company'))
+  await assert.rejects(act(s, { op: 'hand', id: a.id, book: 'company' }), /volume/)
+  await tick(s)
+  const task = a.events.find((t) => t.event.name === 'onBook')
+  assert(task.pending.input.inquiry.evidence.book.body.includes('ctx.follow'))
+  await tick(s, new Map([[task.pending.key, 'carry']]))
+  assert.equal(a.delivery.site, 'west')
+  await tick(s)
+  await tick(s)
+  await watch(s)
+  assert.equal(a.at, 'west')
+  assert.equal(b.books.length, 0)
+  await tick(s)
+  assert.equal(a.books.length, 0)
+  assert.equal(b.books[0].id, 'company')
+  await tick(s)
+  const read = b.events.find((t) => t.event.name === 'onBook')
+  await tick(s, new Map([[read.pending.key, 'learn']]))
+  assert.equal(b.tactics, b.books[0].body)
+  assert.equal(b.verse, b.books[0].verse)
+  assert.equal(b.state.echo, undefined)
+})
+function pointToPlace(p) {
+  return { x: p.x / 5, y: p.z / 4 }
+}
+test('a deceptive cover can be declined and knowledge alone leaves the daily routine intact', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.place = { ...s.player.place }
+  for (const [book, answer] of [
+    ['echo', 'decline'],
+    ['guide', 'learn'],
+  ]) {
+    await act(s, { op: 'hand', id: a.id, book })
+    await tick(s)
+    const task = a.events.find((t) => t.event.name === 'onBook')
+    await tick(s, new Map([[task.pending.key, answer]]))
+    await tick(s)
+    await tick(s)
+    assert.equal(a.tactics, idle)
+  }
+  assert.equal(a.lessons.length, 1)
+  assert.match(a.lessons[0], /Amber Mill/)
+  assert.equal(a.books.length, 2)
+})
+test('newly bound books can teach an individual a semantic loop', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.place = { ...s.player.place }
+  await act(s, {
+    op: 'bind',
+    title: 'Spring',
+    verse: 'Sing at dawn.',
+    body: 'return ctx.play(await this.say(await this.decide("verse","What now?",["sing","rest"],ctx.watch)))',
+  })
+  await act(s, { op: 'hand', id: a.id, book: 'latest' })
+  await tick(s)
+  await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
+  await tick(s)
+  await tick(s)
+  await tick(s)
+  assert.equal(a.pending.input.verse, 'Sing at dawn.')
+  await tick(s, new Map([[a.pending.key, 'sing']]))
+  assert.equal(s.player.heard.at(-1).text, 'sing')
+  assert(s.player.heard.at(-1).audio)
+})
+test('an arbitrary follower keeps walking while thinking and loses sight without tracking a hidden person', async () => {
+  const s = yard(),
+    a = named(s, 'ash'),
+    b = named(s, 'lark')
+  a.place = { x: 18, y: 50.5 }
+  b.place = { x: 20, y: 50.5 }
+  a.tactics = 'return ctx.play(ctx.follow(ctx.visible.find(b=>b.id==="lark"),2,"last"))'
+  a.methods.onLostContact = 'ctx.state.lost=true'
+  await tick(s)
+  assert.equal(a.motion.person, b.id)
+  a.pending = { key: 'waiting', input: {} }
+  const initial = gap(point(a), point(b))
+  await advance(s, { seconds: 0.25 })
+  assert(gap(point(a), point(b)) < initial)
+  const last = point(b)
+  b.place = { x: 90, y: 80 }
+  for (let i = 0; i < 15; i++) await advance(s, { seconds: 0.25 })
+  assert.equal(a.motion, null)
+  assert(gap(point(a), last) < 0.7)
+  assert.equal(a.pending.key, 'waiting')
+  await tick(s)
+  assert(a.state.lost)
+  await assert.rejects(plans(scene(s, a), 'return [ctx.follow({id:"lark"})]'), /visible/)
+})
+test('a learned routine still works after the volume leaves and another program becomes active', async () => {
+  const s = yard(),
+    a = named(s, 'ash')
+  a.place = { ...s.player.place }
+  await act(s, { op: 'hand', id: a.id, book: 'company' })
+  await tick(s)
+  await tick(s, new Map([[a.events.find((t) => t.pending).pending.key, 'learn']]))
+  await tick(s)
+  await tick(s)
+  a.tactics = 'return ctx.play({title:"Return",book:{choice:"pass",id:"company",to:"commander"}})'
+  await watch(s)
+  assert(s.player.books.some((b) => b.id === 'company'))
+  assert.equal(a.books.length, 0)
+  a.tactics = 'return ctx.practice("company")'
+  a.verse = 'A different lesson'
+  await tick(s)
+  assert.equal(a.pending.input.verse, a.learned.company.verse)
+  await tick(s, new Map([[a.pending.key, 'follow']]))
+  assert.equal(a.motion.person, 'commander')
+})
+test('knowledge found in a room has only one physical copy', async () => {
+  const s = yard()
+  const o = landmarks(s.fixtures).find((o) => o.kind === 'yard')
+  s.player.place = pointToPlace(o)
+  for (let i = 0; i < 2; i++) {
+    await act(s, { op: 'enter', id: o.id })
+    await act(s, { op: 'leave', id: o.id })
+  }
+  assert.equal(s.player.books.filter((b) => b.id === 'ink-' + o.id).length, 1)
+})

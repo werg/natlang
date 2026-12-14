@@ -1,3 +1,4 @@
+import { judgment } from './books.mjs'
 import { natlangRuntime, loadVirtualNatlang } from '@natlang/node'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -30,14 +31,16 @@ export async function ranks() {
     })
     const { runtime } = await engine
     const source =
-      purpose === 'ask'
-        ? readFileSync(join(root, 'question.nl'), 'utf8').replace(
-            /^returns:.*$/m,
-            () =>
-              'returns: ' +
-              JSON.stringify('{ choice: ' + options.map((o) => JSON.stringify(o)).join(' | ') + ' }'),
-          )
-        : localSource(a, options)
+      purpose === 'reply'
+        ? readFileSync(join(root, 'behaviors/company/reply.nl'), 'utf8')
+        : purpose === 'ask'
+          ? judgment(scene).replace(
+              /^returns:.*$/m,
+              () =>
+                'returns: ' +
+                JSON.stringify('{ choice: ' + options.map((o) => JSON.stringify(o)).join(' | ') + ' }'),
+            )
+          : localSource(a, options)
     const fn = loadVirtualNatlang({ 'choose.nl': source }, 'choose.nl')
     return runtime.run(() => fn(JSON.parse(JSON.stringify(scene))))
   }
@@ -46,6 +49,7 @@ export async function ranks() {
     async close() {
       if (engine) await (await engine).close()
     },
+    reply: (input) => decide(null, input, [], 'reply'),
     async think(a, scene) {
       try {
         if (scene.inquiry)

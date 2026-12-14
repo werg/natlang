@@ -16,6 +16,12 @@ export const manual =
 
 // Installed inside the guest, without references to host objects.
 function inhabit(ctx) {
+  ctx.follow = (person, distance = 2.6, lost = 'last') => ({
+    title: 'Accompany ' + person.name,
+    motion: { person: person.id, distance, lost },
+  })
+  ctx.circuit = (sites) => ({ title: 'Walk the circuit', motion: { sites } })
+  ctx.stop = () => ({ title: 'Stop', motion: null })
   const speech = (speech, volume = 'speak') => ({ title: 'Speak', speech, volume })
   function bind(ref, operations) {
     const target = { ...ref }
@@ -128,7 +134,7 @@ function inhabit(ctx) {
   }
   return ctx
 }
-const parcels = `const peers = ctx.visible.filter(b => b.at === ctx.here && b.id !== ctx.id && b.side === ctx.side)
+const parcels = `const peers = ctx.visible.filter(b => b.scope === "local" && b.id !== ctx.id && b.side === ctx.side)
 const hungry = peers.filter(b => b.food < 4)
 const need = hungry.reduce((n, b) => n + 4 - b.food, 0)
 const spare = Math.max(0, ctx.food - 2)
@@ -160,6 +166,9 @@ export function compile(body) {
 }
 export async function pulse(body, ctx, method = 'live') {
   const js = compile(body)
+  const pages = Object.values(ctx.learned ?? {})
+    .map((book) => '[' + JSON.stringify(book.id) + ']:(()=>{' + compile(book.body) + ';return moves})()')
+    .join(',')
   const vm = await getQuickJS(),
     rt = vm.newRuntime()
   rt.setMemoryLimit(12 * 1024 * 1024)
@@ -175,6 +184,12 @@ export async function pulse(body, ctx, method = 'live') {
       observation.ask = (key,question,options,evidence) => ({kind:"ask",key,question,options,evidence})
       const initial=JSON.stringify(observation.state);
       (${inhabit.toString()})(observation)
+      const pages={${pages}}
+      observation.practice=async id=>{
+        if(!Object.hasOwn(pages,id))throw Error('Study this living script first.')
+        const self={...observation.self,decide:(key,...args)=>observation.self.decide(key==='verse'?'verse/'+id:id+'/'+key,...args)}
+        return pages[id].call(self,{...observation,self})
+      }
       observation.self[${JSON.stringify(method)}]=moves
       observation.self[${JSON.stringify(method)}](observation).then(
         result=>globalThis.output=JSON.stringify({result,state:observation.state,timers:observation.timers,effects:observation.effects}),
@@ -223,7 +238,8 @@ export async function pulse(body, ctx, method = 'live') {
 // sees a fresh observation and the answer even if the answer arrived after dusk.
 export const loopManual = `You write the individual’s recurring TypeScript BODY. It is called on each beat until it acts. Four beats per watch. ctx.beat is 0..3. ctx.next[destination] is the next adjacent id on a shortest path. Mutate ctx.state to retain private variables. For immediate action use return ctx.play({title:"Return",step:ctx.next[ctx.home]}). Use await person.approach() as a move to stand beside them for later whispers. For semantic decisions use await ctx.self.decide("trust","Believe this report?",["verify","accept"],ctx.voices). Each distinct key suspends until answered. Code replays on a fresh scene. Return ctx.wait() to listen. Return ctx.play(await person.tell("Meet at dusk","whisper")) for direct speech. A move may combine travel, speech and handoffs.`
 function route(brief = '') {
-  return `if(ctx.state.lastOrder!==ctx.sealed || !ctx.state.destination){
+  return `if(ctx.motion)return ctx.wait()
+if(ctx.state.lastOrder!==ctx.sealed || !ctx.state.destination){
  ctx.state.destination=await ctx.self.decide("duty","Which destination fulfills my order or duty?",
  Object.keys(ctx.roads),{order:ctx.sealed,letters:ctx.letters,bell:ctx.objectiveSite})
  ctx.state.lastOrder=ctx.sealed
@@ -246,13 +262,14 @@ return []`
 }
 export const march = route()
 export const captain =
-  route(`const present=(await ctx.self.look()).filter(b=>b.at===ctx.here && b.superior===ctx.id)
+  route(`const present=(await ctx.self.look()).filter(b=>b.scope==="local" && b.superior===ctx.id)
 if(present.length && !ctx.state.briefed){
  ctx.state.briefed=true
  return ctx.play({...await ctx.self.travelTo(ctx.state.destination),command:ctx.sealed||"Meet me at "+ctx.state.destination,speech:"My watch, attend!"})
 }`)
 export const carrier =
-  `if (ctx.sealed && ctx.state.lastOrder !== ctx.sealed) {
+  `if(ctx.motion)return ctx.wait()
+if (ctx.sealed && ctx.state.lastOrder !== ctx.sealed) {
   ctx.state.lastOrder = ctx.sealed
   return []
 }

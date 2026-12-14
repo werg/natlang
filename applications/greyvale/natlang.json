@@ -5,6 +5,10 @@
   "description": "The river compact, a live campaign.",
   "include": [
     "answer.nl",
+    "animus.nl",
+    "behaviors/**/*.nl",
+    "behaviors/**/*.ts",
+    "turn.d.ts",
     "watch.nl",
     "choose.nl",
     "question.nl",

@@ -3,11 +3,65 @@
 A single-player, live NatLang campaign in a fictional alpine valley in 1372. You command Greykeep.
 Mira Vale is your lieutenant. Your rival Marshal Vey has to make his people listen, too.
 
-![Greyvale at dawn](preview.jpg)
+![The commander and Mira at Greykeep](adventure.jpg)
 
-## First evening
+## A first walk
 
-Open the game at [Greykeep](http://127.0.0.1:4173). The clock starts paused. Try this in Council.
+Open [Greyvale](http://127.0.0.1:4173). Drag to turn the camera, scroll to zoom, and use
+WASD, arrows or the touch pad to walk. Press **E** for the first nearby action and **Tab**
+to open the journal. You can move with the campaign clock paused. Start **Run** to let
+residents think, train, read, and carry messages. Each beat takes about five and a half seconds.
+
+Your lantern houses an **Animus**, a scribe bound into glass. Try a private instruction.
+
+> Walk to the first light, kindle it, then whisper to Mira that the valley is awakening.
+
+Read the resulting routine in the journal. Movement or Escape interrupts it. **Speak**
+addresses the room or a person whose name you select. Nearby listeners can overhear.
+The **Mira** tab speaks directly to your lieutenant within earshot. Invite her to walk with
+you or let her wait behind. Find the lights at Greykeep, the Elms and Amber Mill to unlock
+a journey home for you and a nearby accompanying Mira.
+
+## The living bindings
+
+Open **Journal** to read the pages and inspect their code. Enter a training yard or mill to
+find more. A field guide adds knowledge. A living script teaches both a recurring method
+and a natural-language rule for its decisions. Try asking the Animus for either.
+
+> Bind a field guide called Quiet Company about whispering and staying close to a friend.
+
+> Bind a living script called Wayfarer. Walk a circuit between Greykeep and the Elms.
+> At the end, decide from the weather and my last order whether to repeat it or wait.
+
+Approach Iona and open a volume. Give it to her directly or enter **Rowan** and choose
+**The Elms** before giving it to her. A reader can accept an errand, learn the contents,
+or keep the book closed. The courier must reach the reader. A reader who has moved may
+miss the delivery. There is one physical copy. Knowledge stays with its reader when it
+changes hands. Look closely at *A Little Book of Quiet* before trusting its cover.
+
+The three [behavior folders](behaviors) each pair a typed Natlang judgement with a TypeScript
+method. A character can learn several living scripts. The latest becomes the daily routine.
+Another method can call a learned routine with `return ctx.practice("company")`. Check
+`ctx.learned` for the available volumes. Each character has private progress. A curse has
+the same physical and perceptual limits as any other routine. Walking toward a visible
+person can continue while another decision is pending. Lost contact can end the journey
+immediately or after visiting the last known point. Characters can handle arrival, losing
+contact and blocked paths in their own methods.
+
+## Character voices
+
+Run `bash prepare-voices.sh` during setup for local English speech. It installs an isolated
+Python environment and verifies the pinned [Kitten TTS 2 Mini](https://huggingface.co/KittenML/kitten-tts-2-mini)
+files. The game uses a small CPU graph and Misaki's eSpeak pronunciation path. Characters
+choose a delivery and a word to emphasize. Pacing and approximate loudness timing implement
+those cues. Only understood lines are voiced in the 3D view. Muting is in the journal.
+The Animus stays silent. Without the voice files the journal still records speech.
+
+## Council at Greykeep
+
+![The campaign atlas](preview.jpg)
+
+Return to the keep outside with Mira nearby and open **Atlas**. Try this in Council.
 
 > Recruit Elin under Captain Alden. Write her own loop. Carry reports from the bridge, share spare
 > bread with hungry friends and ask for a second opinion only when she hears a doubtful rumor.
@@ -51,7 +105,7 @@ npm start
 
 The default rank-and-file profile is the local LFM3 fine-tune named `lfm-latest-gguf`.
 Set `GREYVALE_PROFILE` to an existing named Inkling2 Mini or LFM3 fine-tune to change it.
-There is no model download, embedded credential, escalation or scripted play mode.
+Decision models must already be configured. The voice setup is separate.
 See [native model setup](../../docs/NATIVE_MODELS.md). A game-specific profile can live under
 `.save/config/config.json`. With that private GGUF configuration only, run `node prepare.mjs`
 to disable the long thinking prelude for fast field actions and bind an explicitly selected
@@ -63,7 +117,7 @@ loopback only. The optional PORT setting changes the port. Use one browser tab t
 The game persists one local campaign in `.save/river.json`. Refreshing pauses the clock.
 Changing campaigns replaces this save. Pending decisions can be dispatched again after a restart.
 
-Astra receives Council messages, the command-room projection and the enemy marshal's own isolated
+Astra receives private instructions with your observations, direct conversations with Mira, Council messages, the command-room projection and the enemy marshal's own isolated
 observations through separate ephemeral Codex sessions. Keep private information out of game messages.
 The game assumes a trusted local player. The save contains both armies. Only the server reads it.
 The browser receives your commander's projection.

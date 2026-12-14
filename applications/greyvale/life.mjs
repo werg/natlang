@@ -1,8 +1,13 @@
+import { reader } from './books.mjs'
 import { reference, compile, pulse } from './charter.mjs'
 import { sites, objects, sight } from './public/valley.mjs'
 
 export const actorEvents = [
   'onTimer',
+  'onArrive',
+  'onLostContact',
+  'onBlocked',
+  'onBook',
   'onHear',
   'onAddressed',
   'onNoise',
@@ -20,6 +25,7 @@ export const actorEvents = [
 ]
 export const buildingEvents = ['onWatch', 'onWeatherChanged', 'onEnter', 'onLeave', 'onVisit']
 export const starter = {
+  onBook: reader,
   onHear: 'if(event.voice.understood) ctx.state.lastVoice=event.voice.speaker',
   onAddressed: 'ctx.state.addressed=event.voice.text',
   onGift: 'ctx.state.benefactor=event.from',
@@ -57,6 +63,22 @@ export function installations() {
         methods,
         state: {},
         notice: '',
+        volume:
+          o.kind === 'mill'
+            ? {
+                id: 'wheel-' + o.id,
+                title: 'A Voice in the Wheel',
+                verse:
+                  'When rain falls, the wheel can grind four grain in a watch. In fair weather it can manage two. Markets bring grain at dawn. Load food before the store runs dry.',
+              }
+            : o.kind === 'yard'
+              ? {
+                  id: 'ink-' + o.id,
+                  title: 'The Lantern Keeper’s Primer',
+                  verse:
+                    'An Animus is born when a scribe binds a thought into lantern glass. Ask it to bind a book with a title and a lesson. A living script changes your daily habits. Read every page before accepting. A courier needs both a name and a destination.',
+                }
+              : undefined,
         grain: o.kind === 'mill' ? 16 : 0,
         building: ['hall', 'mill', 'granary', 'yard'].includes(o.kind),
       }
@@ -66,9 +88,10 @@ export function installations() {
 export function initialize(s) {
   s.fixtures ??= installations()
   s.weather ??= 'Clear'
-  for (const a of s.units) {
+  for (const a of [...s.units, s.player, s.mira].filter(Boolean)) {
     a.methods ??= { ...starter }
     a.events ??= []
+    a.books ??= []
     a.memories ??= {}
     a.wetness ??= 0
     for (const letter of a.letters)
@@ -164,6 +187,7 @@ export function suspend(s, task, owner, turn) {
     key: task.id + '-' + s.t + '-' + s.beat,
     since: s.t * 4 + s.beat,
     input: {
+      verse: key.startsWith('verse/') ? owner.learned?.[key.slice(6)]?.verse : owner.verse,
       inquiry: { key, question, options, evidence, resume: true },
       here: owner.at,
       watch: s.t,
@@ -178,7 +202,9 @@ export async function resumeFixtures(s, answers) {
     o.events = []
     for (const task of prior) {
       if (task.version !== o.version) continue
-      const visitor = task.visitor ? s.units.find((a) => a.id === task.visitor) : undefined
+      const visitor = task.visitor
+        ? [...s.units, s.player, s.mira].find((a) => a.id === task.visitor)
+        : undefined
       if (task.visitor && (!visitor || visitor.at !== o.at || (visitor.inside ?? null) !== task.room))
         continue
       if (!resume(task, answers)) {
@@ -242,7 +268,7 @@ export async function invoke(s, o, name, a, task) {
 }
 export async function interact(s, a, i) {
   if (i.method === 'pass') {
-    const b = s.units.find((b) => b.id === i.to)
+    const b = [...s.units, s.player, s.mira].find((b) => b.id === i.to)
     const [letter] = a.letters.splice(
       a.letters.findIndex((o) => o.id === i.id),
       1,
@@ -255,7 +281,19 @@ export async function interact(s, a, i) {
   const o = s.fixtures.find((o) => o.id === i.id)
   const name = { enter: 'onEnter', leave: 'onLeave', visit: 'onVisit' }[i.method]
   if (!name) return
-  if (i.method === 'enter') a.inside = o.id
+  if (i.method === 'enter') {
+    a.inside = o.id
+    if (o.volume) {
+      a.books.push(o.volume)
+      if (a === s.player)
+        s.journey.journal.push({
+          who: 'Found a book',
+          text: o.volume.title + ' · Open the journal to read it.',
+        })
+      else queue(s, a, 'onBook', { book: o.volume.id, from: o.name })
+      delete o.volume
+    }
+  }
   if (i.method === 'leave') delete a.inside
   await safelyInvoke(s, o, name, a)
   queue(s, a, name, { at: o.id })
@@ -268,7 +306,7 @@ export async function calendar(s) {
     if (changed) await safelyInvoke(s, o, 'onWeatherChanged')
     await safelyInvoke(s, o, 'onWatch')
   }
-  for (const a of s.units) {
+  for (const a of [...s.units, s.player, s.mira].filter(Boolean)) {
     const wet = weather === 'Rain' && !a.inside
     a.wetness = Math.max(0, Math.min(10, a.wetness + (wet ? (a.coat ? 1 : 3) : -2)))
     if (a.wetness >= 5) a.fatigue = Math.min(10, a.fatigue + 1)

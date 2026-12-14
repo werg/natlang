@@ -1,0 +1,336 @@
+import { move, travel, start, walk, active } from './motion.mjs'
+import { bindBook, hand } from './books.mjs'
+import { centers, point, gap, landmarks, lights } from './public/paths.mjs'
+import { sight, levels } from './public/valley.mjs'
+import { hear } from './world.mjs'
+import { queue, interact } from './life.mjs'
+import { pulse } from './charter.mjs'
+import { spend } from './vigil.mjs'
+
+const people = (s) => [...s.units, s.mira]
+const check = (v, m) => {
+  if (!v) throw Error(m)
+}
+const close = (a, b, r = 4) => a.inside === b.inside && gap(point(a), point(b)) <= r
+export const council = (s) =>
+  !s.player.inside &&
+  s.player.at === 'keep' &&
+  close(s.player, s.mira, 9) &&
+  gap(point(s.player), centers.keep) < 14
+function note(s, who, text) {
+  s.journey.journal.push({ who, text })
+}
+const record = (a) => ({
+  id: a.id,
+  name: a.name,
+  rank: a.rank,
+  side: a.side,
+  at: a.at,
+  ...point(a),
+  inside: a.inside,
+  carrying: !!a.books?.length,
+  heading: a.heading ?? 0,
+})
+function visible(s, a) {
+  return [...people(s), s.player]
+    .filter((b) => b !== a && a.inside === b.inside && sight(a, b, s.t, s.weather))
+    .map(record)
+}
+function targets(s) {
+  const a = s.player
+  if (a.inside) {
+    const o = s.fixtures.find((o) => o.id === a.inside)
+    return [
+      {
+        ...point(a),
+        id: o.id,
+        name: o.name,
+        kind: o.kind,
+        verbs: ['leave', ...(o.methods.onVisit ? ['visit'] : []), ...(o.act === 'load' ? ['load'] : [])],
+        notice: o.notice,
+      },
+    ]
+  }
+  return [
+    ...landmarks(s.fixtures).map((b) => {
+      const o = s.fixtures.find((o) => o.id === b.id)
+      return {
+        ...b,
+        verbs: [...(b.building ? ['enter'] : []), ...(o.act === 'load' ? ['load'] : []), 'inspect'],
+      }
+    }),
+    ...lights.map((o) => ({ ...o, verbs: s.journey.lights.includes(o.id) ? ['inspect'] : ['kindle'] })),
+  ]
+}
+export function field(s) {
+  const a = s.player,
+    j = s.journey
+  const objects = targets(s),
+    near = visible(s, a)
+  const goal = lights.find((o) => !j.lights.includes(o.id))
+  return {
+    rev: s.rev,
+    structures: landmarks(s.fixtures),
+    t: s.t,
+    beat: s.beat,
+    weather: s.weather,
+    end: s.end,
+    bells: s.bells,
+    player: {
+      ...record(a),
+      food: a.food,
+      fatigue: a.fatigue,
+      wetness: a.wetness,
+      letters: a.letters,
+      books: a.books,
+      knowledge: a.lessons,
+    },
+    people: near,
+    objects,
+    council: council(s),
+    following: s.mira.motion?.person === a.id && near.some((b) => b.id === s.mira.id),
+    moving: near.some((b) => active(people(s).find((a) => a.id === b.id))),
+    lights: j.lights,
+    goal,
+    route: j.plan.map(({ op, id }) => ({ op, id })),
+    code: j.code,
+    journal: j.journal.slice(-30),
+    voices: a.heard.slice(-8),
+    sounds: a.sounds.slice(-5),
+  }
+}
+const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. follow asks nearby Mira to come along, stay releases her. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?}. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). hand gives a carried book to a nearby guard or courier {op:"hand",book:bookId,id:personId,delivery?:{site:siteId,reader:personName}}. Use "latest" for the newest book. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
+export async function envision(s, words, think) {
+  const { code: previous, structures, ...observed } = field(s)
+  const world = { ...observed, sites: centers }
+  const result = await think({ words, world, skills })
+  const turn = await pulse(result.code, { world, state: {} })
+  check(turn.kind === 'offer', 'The Animus must return a sequence of actions.')
+  for (const p of turn.list) {
+    check(
+      p &&
+        [
+          'go',
+          'say',
+          'give',
+          'bind',
+          'hand',
+          'follow',
+          'stay',
+          'rest',
+          'wait',
+          'recall',
+          'kindle',
+          'inspect',
+          'load',
+          'enter',
+          'leave',
+          'visit',
+        ].includes(p.op),
+      'The Animus proposed an unknown action.',
+    )
+    check(!p.id || typeof p.id === 'string', 'Use a named destination.')
+    if (p.op === 'go')
+      check(
+        Object.hasOwn(centers, p.id) || [...world.people, ...world.objects].some((b) => b.id === p.id),
+        'Choose a known destination.',
+      )
+    if (p.op === 'say') check(typeof p.text === 'string' && p.text.trim(), 'Supply words for speech.')
+  }
+  return { ...result, plan: turn.list }
+}
+function broadcast(s, a, d) {
+  for (const b of [...people(s), s.player]) {
+    const v = hear(s, a, b, d)
+    if (v && b === s.player) note(s, v.speaker, v.text || 'An indistinct voice')
+  }
+}
+export function respond(s, job, answer) {
+  const person = people(s).find((b) => b.id === job.id)
+  if (!person) return
+  person.memory = answer.memory
+  if (answer.company === 'stay') start(person)
+  if (
+    answer.company === 'follow' &&
+    visible(s, person).some((b) => b.id === s.player.id) &&
+    !person.inside &&
+    !person.training
+  )
+    start(person, { person: s.player.id, distance: 2.6, lost: 'last' })
+  broadcast(s, person, {
+    tone: answer.tone,
+    emphasis: answer.emphasis,
+    speech: answer.words,
+    to: 'commander',
+    volume: job.volume,
+  })
+}
+export async function act(s, p) {
+  const a = s.player,
+    j = s.journey
+  const target = people(s).find((b) => b.id === p.id)
+  if (p.op === 'bind') {
+    const book = bindBook(s, p)
+    note(s, 'The Scriptorium', 'Bound ' + book.title + ' in thread of dawn.')
+    return
+  }
+  if (p.op === 'hand') {
+    check(target && s.units.includes(target) && close(a, target), 'Stand beside the reader.')
+    const book = hand(s, a, target, p.book, p.delivery)
+    note(s, target.name, 'Received ' + book.title + '. Run the clock to let the reader decide.')
+    return
+  }
+  if (p.op === 'say') {
+    const volume = p.volume ?? 'speak'
+    check(
+      typeof p.text === 'string' && p.text.trim() && Object.hasOwn(levels, volume),
+      'Choose words and a speaking volume.',
+    )
+    check(!p.id || (target && visible(s, a).some((b) => b.id === p.id)), 'That person has left your sight.')
+    const before = target?.heard.length
+    broadcast(s, a, { speech: p.text, volume, to: p.id })
+    note(s, 'You · ' + volume, p.text)
+    if (!target) return
+    const voice = target.heard.at(-1)
+    if (target.heard.length === before || !voice?.direct || !voice.understood || voice.text !== p.text) {
+      note(s, 'Valley', 'No clear answer.')
+      return
+    }
+    if (!spend(s.vigil[target.side], target === s.mira ? 2 : 1)) {
+      note(s, 'Valley', target.name + ' is preoccupied.')
+      return
+    }
+    return {
+      id: target.id,
+      volume,
+      input: {
+        name: target.name,
+        oath: target.oath,
+        here: target.at,
+        voice,
+        memory: target.memory,
+        lessons: target.lessons,
+        weather: s.weather,
+        letters: target.letters,
+        surroundings: visible(s, target),
+      },
+    }
+  }
+  if (['follow', 'stay'].includes(p.op)) {
+    check(close(a, s.mira, 6), 'Speak to Mira nearby.')
+    start(s.mira, p.op === 'follow' ? { person: a.id, distance: 2.6, lost: 'last' } : null)
+    note(s, 'Mira', s.mira.motion ? 'I’ll walk with you.' : 'I’ll wait here.')
+    return
+  }
+  if (p.op === 'recall') {
+    check(j.lights.length === lights.length && !a.inside, 'Awaken all three lights and stand outside first.')
+    const party = s.mira.motion?.person === a.id && close(a, s.mira, 5) ? [a, s.mira] : [a]
+    for (const b of party) {
+      b.previous = b.at
+      b.at = 'keep'
+      b.place = { x: b === a ? 18 : 18.55, y: b === a ? 50.5 : 50 }
+      delete b.walk
+      queue(s, b, 'onArrival', { at: b.at })
+    }
+
+    note(s, 'The Three Lights', 'The lantern folds the road back to Greykeep.')
+    return
+  }
+  if (p.op === 'rest') {
+    check(a.food > 0, 'Find a ration first.')
+    a.food--
+    a.fatigue = Math.max(0, a.fatigue - 5)
+    note(s, 'Rest', 'You share a moment of quiet.')
+    return
+  }
+  if (p.op === 'give') {
+    const n = p.amount ?? 1
+    check(
+      target && close(a, target) && Number.isInteger(n) && n > 0 && n <= a.food && n + target.food <= 10,
+      'Check the distance, rations and pack space.',
+    )
+    a.food -= n
+    target.food += n
+    queue(s, target, 'onGift', { food: n, from: a.name })
+    note(s, 'Gift', target.name + ' received ' + n + ' rations.')
+    return
+  }
+  const o = targets(s).find((o) => o.id === p.id)
+  check(o && gap(point(a), o) < 3.6 && o.verbs.includes(p.op), 'Move closer to an available interaction.')
+  if (p.op === 'kindle') {
+    j.lights.push(o.id)
+    note(
+      s,
+      'The Three Lights',
+      o.name +
+        ' awakened.' +
+        (j.lights.length === 3 ? ' Your lantern can carry you home. Open the journal to recall.' : ''),
+    )
+  } else if (p.op === 'inspect') note(s, o.name, o.notice || o.kind + ' · ' + centers[o.at].name)
+  else if (p.op === 'load') {
+    const n = Math.min(10 - a.food, s.stores[a.at] ?? 0)
+    check(n > 0, 'Your pack is full or the store is empty.')
+    s.stores[a.at] -= n
+    a.food += n
+    note(s, o.name, 'Collected ' + n + ' rations.')
+  } else {
+    const books = a.books.length
+    await interact(s, a, { id: o.id, method: p.op })
+    if (a.books.length > books) return
+    note(
+      s,
+      o.name,
+      p.op === 'leave'
+        ? 'Back outside.'
+        : s.fixtures.find((b) => b.id === o.id).notice || 'You enter the room.',
+    )
+  }
+}
+// Manual and delegated actions use the same physical checks.
+export async function advance(s, input) {
+  const a = s.player,
+    j = s.journey,
+    buildings = landmarks(s.fixtures)
+  const dx = input.dx ?? 0,
+    dz = input.dz ?? 0
+  check(Number.isFinite(dx) && Number.isFinite(dz), 'Choose a travel direction.')
+  const len = Math.hypot(dx, dz),
+    seconds = Math.max(0, Math.min(0.25, input.seconds || 0))
+  const budget = seconds * (a.fatigue >= 8 ? 3 : 6)
+  if (len || input.cancel || input.action) {
+    j.plan = []
+    delete a.walk
+    j.generation = (j.generation ?? 0) + 1
+  }
+  if (input.action) return act(s, input.action)
+  if (len && !a.inside) {
+    const n = Math.ceil(budget / 0.25)
+    for (let i = 0; i < n; i++) move(s, a, ((dx / len) * budget) / n, ((dz / len) * budget) / n, buildings)
+  }
+  walk(s, seconds)
+  j.walked = (j.walked ?? 0) + seconds
+  const p = j.plan[0]
+  if (!p) return
+  try {
+    if (p.op === 'go') {
+      const goal = Object.hasOwn(centers, p.id)
+        ? centers[p.id]
+        : [...targets(s), ...visible(s, a)].find((b) => b.id === p.id)
+      check(goal && !a.inside, 'The destination is no longer available.')
+      if (!budget || !travel(s, a, goal, budget, buildings)) return
+      delete a.walk
+    } else if (p.op === 'wait') {
+      p.until ??= s.t * 4 + s.beat + 1
+      if (s.t * 4 + s.beat < p.until) return
+    } else {
+      const result = await act(s, p)
+      j.plan.shift()
+      return result
+    }
+    j.plan.shift()
+  } catch (e) {
+    j.plan = []
+    delete a.walk
+    note(s, 'Animus', e.message)
+  }
+}
