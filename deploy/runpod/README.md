@@ -114,7 +114,10 @@ python deploy/runpod/deploy.py serverless --image "$IMAGE" --registry "$REGISTRY
   --pool ADA_24 --min-workers 0 --max-workers 2 --requests-per-worker 4
 ```
 
-Add `--apply` only when ready to incur charges. This uses Runpod's v2 REST
+Add `--apply` only when ready to incur charges. The optional
+`private-deploy.workflow.yml` can be installed in the same private deployment
+repository as the build workflow; it defaults to a plan and supports a protected
+GitHub environment for explicit creation of paid resources. This uses Runpod's v2 REST
 management API, not the queue-only v1 endpoint creation route. The endpoint
 is a load balancer with explicit port 8000 and /ping health checks; it does not
 require a Runpod SDK handler. The API output returns resource IDs and invoke
