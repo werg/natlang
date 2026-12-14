@@ -50,6 +50,7 @@ export async function runAuthoredSearch(context: {prepared:PreparedSuite;options
       if(!eligible.length)return {stopReason:'coverage-gap',incumbent:member().value};
       const find=(id:string)=>state.population.find(item=>item.id===id);
       if(plan?.iteration!==iteration){
+        evidence.clear();
         const journaled=state.plan?.iteration===iteration?state.plan:undefined;
         const parent0=journaled&&find(journaled.parent),partner0=journaled&&find(journaled.partner);
         if(journaled&&parent0&&partner0){
@@ -121,7 +122,14 @@ export async function runAuthoredSearch(context: {prepared:PreparedSuite;options
       selector.recordResult(plan.selected.key,input.accepted,iteration);state.selector=selector.snapshot();state.iteration++;delete state.plan;
       const done=gateway.ledger.proposals>=gateway.limits.maxProposals;
       const type=input.error?'invalid-proposal':input.candidate?(input.accepted?'accepted':'rejected'):'duplicate-proposal';
-      event({iteration,type,candidate:input.candidate??null,parent:plan.parent.id,keys:plan.keys,chose,...(input.error?{error:input.error}:{})});
+      // Report only measurements actually made during this experiment. A rejected
+      // proposal may never have reached validation. Keep examples out of the log.
+      const measurements = [...evidence.values()].map(({batch, id, split}) => ({
+        id, split, cases: batch.results.length, quality: batch.quality, gatesPassed: batch.gatesPassed,
+        failedGates: [...new Set(batch.results.flatMap(row =>
+          Object.keys(row.gates).filter(key => !row.gates[key])))].sort(),
+      }));
+      event({iteration,type,candidate:input.candidate??null,parent:plan.parent.id,keys:plan.keys,chose,measurements,...(input.error?{error:input.error}:{})});
       plan=undefined;
       return {state:{iteration:state.iteration,incumbent:state.incumbent,done,stopReason:done?'completed':''},candidate:member().value};
     }

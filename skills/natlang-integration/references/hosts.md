@@ -227,6 +227,11 @@ settings for discovered and explicitly selected endpoints. Set
 `NATLANG_COMPILE_SITE_SUPPORT_TRACES=0` to omit support examples. Authored
 instructions and partially bound arguments are still visible to the compiler.
 
+An optimization report distinguishes unchanged instructions from a selected edit.
+For a rejected proposal, inspect its recorded measurements to see which stages
+ran. A rejection during the initial comparison provides no validation score for
+that edit. A high average can still fail an individual required gate.
+
 When adapting a subdirectory, ambient declarations inherited from a parent package
 contribute to the program fingerprint. Source export leaves those declarations in place.
 Rebuild and revalidate the adaptation after changing an inherited declaration.
