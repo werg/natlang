@@ -28,7 +28,7 @@ def main():
         return
     root, manifest, sha = stage(client(), os.environ["NATLANG_R2_BUCKET"],
         os.environ["NATLANG_DEPLOY_MANIFEST_KEY"], os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"],
-        args.cache, role="compiler")
+        args.cache, role="author")
     source_identity(manifest, json.loads((Path(__file__).parent/"image-source.json").read_text()))
     parts = manifest["components"]
     for required in ("compiler", "scoped_kb", "admission"):
