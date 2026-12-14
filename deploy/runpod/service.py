@@ -25,7 +25,7 @@ def actor():
 
 def role():
     value = os.environ.get("NATLANG_SERVICE_ROLE", "inference")
-    if value not in ("inference", "compiler", "vision"):
+    if value not in ("inference", "compiler", "vision", "native"):
         raise ValueError("invalid serving role")
     return value
 
@@ -52,7 +52,7 @@ def actor_command(root, manifest, sha, local_store, service_role, env):
         if "shared_basis" in parts:
             attach("shared_basis", "--sglang-shared-basis")
             cmd += ["--sglang-shared-basis-slots", env.get("NATLANG_SHARED_BASIS_SLOTS", "8")]
-    if service_role in ("inference", "vision"):
+    if service_role in ("inference", "vision", "native"):
         attach("decision_head", "--decision-head")
         attach("adapter_release", "--adapter-release")
     if service_role == "compiler":
