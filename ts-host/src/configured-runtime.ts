@@ -338,6 +338,18 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   });
   const closers: (() => Promise<void>)[] = [() => session.close()];
   try {
+    const expectedRelease = environment.NATLANG_EXPECTED_RELEASE_SHA256;
+    if (expectedRelease) {
+      if (!/^[a-f0-9]{64}$/.test(expectedRelease) || !modelEndpoint || !compilerFetch)
+        throw new Error('an expected deployment release requires a valid manifest hash and explicit endpoint');
+      const checkRelease = async (endpoint: string, fetchImpl: typeof fetch) => {
+        const response = await fetchImpl(endpoint.replace(/\/+$/, '').replace(/\/v1$/i, '') + '/v1/natlang/deployment-info');
+        if (!response.ok || (await response.json() as { manifest_sha256?: string }).manifest_sha256 !== expectedRelease)
+          throw new Error('NatLang deployment release identity mismatch');
+      };
+      await checkRelease(modelEndpoint, endpointFetch(modelEndpoint, modelHeaders));
+      if (compilerEndpoint && compilerEndpoint !== modelEndpoint) await checkRelease(compilerEndpoint, compilerFetch);
+    }
     const driver = sessionDriver(session);
     const student = await runtimeModel(choice, driver);
     const publishedOnly = environment.NATLANG_PREPUBLISHED_WEIGHTS === '1';
@@ -393,6 +405,9 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       ...(compilerFetch ? { fetchImpl: compilerFetch } : {}),
     });
     if (resolvedJit) {
+      const reader = student.neuralese?.nativeStateConsumer;
+      if (environment.NATLANG_EXPECTED_RELEASE_SHA256 && (!reader || resolvedJit.policySha !== reader.checkpoint_sha256))
+        throw new Error('compiler policy differs from the native inference checkpoint');
       const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? modelEndpoint ?? '';
       log.write(`natlang: live JIT site compilation enabled (${jitUrl}, compiler=${resolvedJit.compilerSha.slice(0, 12)})\n`);
     }
