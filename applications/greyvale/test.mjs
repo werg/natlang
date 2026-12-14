@@ -1670,3 +1670,29 @@ test('pack renders a safe revision and sends the selected physical edition', asy
   assert.equal(meetingAction(sheet, 'pledge:' + i + ':' + person.id).version, book.version)
   assert.equal(meetingAction(sheet, 'revision:0', () => ({ value: 'Changed' })).verse, 'Changed')
 })
+
+test('the frontier harness routes school meetings through consent and two separate Natlang readings', async () => {
+  const { adventureMind } = await import('./mind.mjs')
+  const requests = []
+  const replies = [
+    { assent: true, words: 'I shall try.', revision: 'Remember the alder.' },
+    { words: 'I would go.' },
+    { words: 'I would wait.' },
+  ]
+  const spirit = adventureMind(async (body) => {
+    requests.push(JSON.stringify(body.messages))
+    return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] }
+  })
+  const { s, book } = meetingAt('keep')
+  const place = landmarks(s.fixtures).find((o) => o.id === 'keep-yard')
+  for (const a of [s.player, s.mira]) stand(a, 'keep', place)
+  book.verse = 'Wait beneath the alder.'
+  const job = await act(s, { op: 'seminar', text: 'A ferry is late.', item: book.id, version: 1, id: s.mira.id })
+  assert.ok(job.frontier)
+  respond(s, job, await spirit(job.input))
+  assert.equal(requests.length, 3)
+  assert.ok(!requests[1].includes(book.verse))
+  assert.ok(requests[2].includes(book.verse))
+  assert.equal(field(s).readings[0].practice, 'I would wait.')
+  assert.ok(s.mira.lessons.at(-1).includes(book.verse))
+})
