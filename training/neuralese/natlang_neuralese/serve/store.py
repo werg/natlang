@@ -795,23 +795,28 @@ class TensorStore:
                     record = overlay.get_native_state(ident) if kinds[ident] == 'state' else overlay.get_native_tensor_artifact(ident)
                     # The stage is on the same filesystem. Move the verified immutable
                     # payload into the store instead of serializing a second copy.
-                    with self._lock:
-                        if not self._known(ident):
-                            path = self._path(ident)
-                            path.parent.mkdir(exist_ok=True)
-                            os.replace(stage._path(ident), path)
-                            directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-                            try:
-                                os.fsync(directory_fd)
-                            finally:
-                                os.close(directory_fd)
-                            self._db.execute('INSERT INTO blocks (id, bytes) VALUES (?, ?)', (ident, self._size(record)))
-                            self._keep(record)
-                        if owner is not None:
-                            self._db.execute('INSERT OR IGNORE INTO holds (id, owner) VALUES (?, ?)', (ident, owner))
+                    self._publish_staged_record(stage._path(ident), record, owner)
                 return ids
             finally:
                 stage.close()
+
+    def _publish_staged_record(self, source, record, owner):
+        """Publish an already verified staged record; disk-backed deployments may specialize transport."""
+        ident = record.id
+        with self._lock:
+            if not self._known(ident):
+                path = self._path(ident)
+                path.parent.mkdir(exist_ok=True)
+                os.replace(source, path)
+                directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+                self._db.execute('INSERT INTO blocks (id, bytes) VALUES (?, ?)', (ident, self._size(record)))
+                self._keep(record)
+            if owner is not None:
+                self._db.execute('INSERT OR IGNORE INTO holds (id, owner) VALUES (?, ?)', (ident, owner))
 
     def _put_native_archive_payloads(self, payloads, owner):
         from ..model.native_artifact import decode_native_tensor_artifact
@@ -876,8 +881,8 @@ class TensorStore:
         for ident in states.keys() - parents: verify_state_derivation(overlay, states[ident].block)
         # Check collisions across the entire batch before publishing any record.
         for ident, record in records.items():
-            with store._lock:
-                existing = store._load(ident)
+            existing = (store.get_native_state(ident) if ident in states
+                        else store.get_native_tensor_artifact(ident))
             if existing is not None:
                 if type(existing) is not type(record):
                     raise ValueError('native archive content ID collision')
