@@ -11,14 +11,31 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError("redirect refused")
 
 
+def normalize_endpoint(base):
+    parsed = urlsplit(base)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("use HTTPS endpoints without embedded credentials or query parameters")
+    return base.rstrip("/").removesuffix("/v1")
+
+
+def resolve_compiler_credentials(inference, compiler, env):
+    token = env["NATLANG_SERVICE_TOKEN"]
+    gpu_key = env.get("RUNPOD_INFERENCE_KEY")
+    inf_base = normalize_endpoint(inference)
+    comp_base = normalize_endpoint(compiler or inference)
+    same = comp_base == inf_base
+    cpu_token = env.get("NATLANG_COMPILE_SITE_TOKEN") or (token if same else token)
+    cpu_key = env.get("NATLANG_COMPILE_SITE_API_KEY") if not same else (env.get("NATLANG_COMPILE_SITE_API_KEY") or gpu_key)
+    return inf_base, comp_base, token, gpu_key, cpu_token, cpu_key
+
+
 def call(base, path, token, key=None, payload=None):
-    if urlsplit(base).scheme != "https":
-        raise ValueError("use HTTPS endpoints")
+    base = normalize_endpoint(base)
     headers = {"Content-Type": "application/json", "X-Natlang-Token": token,
                "x-natlang-owner": "runpod-qualification"}
     if key:
         headers["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(base.rstrip("/") + path, headers=headers,
+    req = urllib.request.Request(base + path, headers=headers,
                                  data=json.dumps(payload).encode() if payload is not None else None)
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=310) as response:
         return json.load(response)
@@ -32,18 +49,15 @@ def require(condition, message):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--inference", required=True)
-    p.add_argument("--compiler", required=True)
+    p.add_argument("--compiler", default=None, help="optional separate T3 compiler endpoint (defaults to --inference)")
     p.add_argument("--model", default="native-lfm3")
     p.add_argument("--header", default="Classify this ticket as billing or technical.")
     a = p.parse_args()
-    token = os.environ["NATLANG_SERVICE_TOKEN"]
-    gpu_key = os.environ.get("RUNPOD_INFERENCE_KEY")
-    cpu_token = os.environ.get("NATLANG_COMPILE_SITE_TOKEN", token)
-    cpu_key = os.environ.get("NATLANG_COMPILE_SITE_API_KEY")
+    inf_base, comp_base, token, gpu_key, cpu_token, cpu_key = resolve_compiler_credentials(a.inference, a.compiler, os.environ)
     def gpu(path, payload=None):
-        return call(a.inference, path, token, gpu_key, payload)
+        return call(inf_base, path, token, gpu_key, payload)
     def cpu(path, payload=None):
-        return call(a.compiler, path, cpu_token, cpu_key, payload)
+        return call(comp_base, path, cpu_token, cpu_key, payload)
     i = gpu("/v1/natlang/deployment-info")
     c = cpu("/v1/natlang/deployment-info")
     require(i["manifest_sha256"] == c["manifest_sha256"], "release mismatch")
@@ -54,7 +68,7 @@ def main():
     require(info["native_state"]["checkpoint_sha256"] == ci["native_state"]["checkpoint_sha256"], "checkpoint mismatch")
     require("decision.head" in info.get("capabilities", []), "decision head unavailable")
     health = cpu("/v1/natlang/compile-site/health")
-    require(all(health.get(k) for k in ("hasBasis", "hasWriter", "hasScopedKb", "hasSeedKb")), "compiler incomplete")
+    require(all(health.get(k) for k in ("hasBasis", "hasWriter", "hasQueryProjector", "hasScopedKb", "hasSeedKb")), "compiler incomplete")
     compiled = cpu("/v1/natlang/compile-site", {"site_id": "qualification-site", "header": a.header,
         "messages": [{"role": "system", "content": "Answer the task."}, {"role": "user", "content": a.header}],
         "scopes": ["natlang:global"]})

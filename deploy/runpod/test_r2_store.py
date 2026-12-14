@@ -133,5 +133,26 @@ class ParallelTests(unittest.TestCase):
             self.reader.get_native_state(record.id)
         self.assertFalse(self.reader._path(record.id).exists())
 
+    def test_unknown_and_kind_mismatch_match_tensor_store_contract(self):
+        record = self.writer.put_native_state(block("valid"))
+        # Cached local artifact file is immutable/read-only.
+        self.assertEqual(self.writer._path(record.id).stat().st_mode & 0o222, 0)
+        self.assertFalse(self.reader.contains("not-a-valid-id"))
+        self.assertIsNone(self.reader.get_native_state("not-a-valid-id"))
+        self.assertIsNone(self.reader.get_native_tensor_artifact("not-a-valid-id"))
+        with self.assertRaises(ValueError):
+            self.reader.get_native_tensor_artifact(record.id)
+        with self.assertRaises(ValueError):
+            self.reader.get_native_state("nnt1_" + "a" * 52)
+        with self.assertRaises(KeyError):
+            self.reader.pin("not-a-valid-id", "owner-x")
+        # Unknown IDs in hold/collect are ignored just like TensorStore.
+        self.reader.hold("owner-x", [record.id, "not-a-valid-id", "nzs1_" + "a" * 52])
+        value, _ = self.reader._owner_read("owner-x")
+        self.assertEqual(value["holds"], [record.id])
+        self.reader.collect({"not-a-valid-id"}, "owner-x")
+        value, _ = self.reader._owner_read("owner-x")
+        self.assertEqual(value["holds"], [])
+
 if __name__ == "__main__":
     unittest.main()

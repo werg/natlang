@@ -114,10 +114,10 @@ separate writable DB and produce a new snapshot. Publish the new snapshot
 as a new manifest, qualify new replicas, and switch traffic. Live serving
 does not mutate published knowledge files.
 
-Live acceptance (after both endpoints are ready):
+Live acceptance (after the endpoint is ready; pass `--compiler "$COMPILER_URL"` for split deployments):
 
 ```bash
-python deploy/runpod/qualify.py --inference "$INFERENCE_URL" --compiler "$COMPILER_URL"
+python deploy/runpod/qualify.py --inference "$INFERENCE_URL"
 ```
 
 This checks matching releases and checkpoint, required learned capabilities,

@@ -9,12 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from artifacts import stage
+from artifacts import stage, validate_sqlite_ranges
 from release import COMPONENTS, FULL_REQUIRED, validate, source_identity
-from service import actor_command
+from service import actor_command, authorized, normalize_path, ready_for_release, sanitize_error, COMPILER_ROUTES
 from deploy import plan
 from kb_snapshot import snapshot
 from client import profile, write_config
+from qualify import resolve_compiler_credentials
 
 class Body(io.BytesIO):
     def iter_chunks(self, chunk_size):
@@ -67,11 +68,14 @@ class Tests(unittest.TestCase):
     def test_integrated_role_stages_remote_descriptors_not_database_bytes(self):
         manifest, payload, _ = bundle()
         path = manifest["components"]["seed_kb"]
+        payload[path] = b"SQLite format 3\x00" + b"x" * 1008
+        seed_sha = hashlib.sha256(payload[path]).hexdigest()
         for entry in manifest["files"]:
             if entry["path"] == path:
+                entry["sha256"] = seed_sha
                 entry["sqlite_ranges"] = {"schema":"hindsight.sqlite-ranges/1", "key":entry["key"],
                     "size":len(payload[path]), "chunk_bytes":4096,
-                    "sha256_chunks":[entry["sha256"]]}
+                    "sha256_chunks":[seed_sha]}
         payload["manifest"] = json.dumps(manifest).encode()
         sha = hashlib.sha256(payload["manifest"]).hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +91,12 @@ class Tests(unittest.TestCase):
             root, author, _ = stage(s3, "test", "manifest", sha, tmp, role="author")
             self.assertIn(path, s3.reads)
             self.assertEqual(author["components"]["seed_kb"], path)
+        with self.assertRaises(ValueError):
+            validate_sqlite_ranges({"schema": "hindsight.sqlite-ranges/1", "key": path,
+                                    "size": 100, "chunk_bytes": 4096, "sha256_chunks": [seed_sha]}, path)
+        with self.assertRaises(ValueError):
+            validate_sqlite_ranges({"schema": "hindsight.sqlite-ranges/1", "key": path,
+                                    "size": 8192, "chunk_bytes": 4096, "sha256_chunks": [seed_sha]}, path)
 
     def test_manifest_feature_and_provenance_gates(self):
         manifest, payload, _ = bundle()
@@ -163,6 +173,51 @@ class Tests(unittest.TestCase):
                 write_config(tmp, {})
             with self.assertRaises(ValueError):
                 profile("https://username:secret@example.invalid",False,"m")
+
+    def test_gateway_auth_routing_and_readiness_gates(self):
+        token = "s" * 40
+        req = lambda headers: argparse.Namespace(headers=headers, app={"token": token})
+        self.assertTrue(authorized(req({"X-Natlang-Token": token})))
+        self.assertTrue(authorized(req({"Authorization": "Bearer " + token})))
+        self.assertTrue(authorized(req({"Authorization": "bearer " + token})))
+        self.assertFalse(authorized(req({"Authorization": token})))
+        self.assertFalse(authorized(req({})))
+        self.assertEqual(normalize_path("/v1//compiler/support/record/"), "/v1/compiler/support/record")
+        self.assertTrue(normalize_path("/v1/compiler/support/record/").endswith(("/support/record", "/reload-kb")))
+        self.assertNotIn(normalize_path("/v1/natlang/compile-site-evil"), COMPILER_ROUTES)
+        with patch.dict(os.environ, {"NATLANG_SERVICE_TOKEN": token}):
+            sanitized = sanitize_error(RuntimeError(f"boom {token}"))
+            self.assertNotIn(token, sanitized)
+            self.assertIn("<redacted>", sanitized)
+        release_info = {
+            "role": "inference",
+            "compiler_colocated": True,
+            "checkpoint_sha256": "a" * 64,
+            "components": sorted(FULL_REQUIRED),
+            "require_full": True,
+        }
+        info = {
+            "native_state": {"enabled": True, "checkpoint_sha256": "a" * 64},
+            "capabilities": ["decision.head", "compiler.compile-site"],
+            "rl_policy_binding": {"serving_engine": {"shared_basis_slots": 8}},
+            "compile_site": {
+                "compilerSha": "b" * 64, "policySha": "a" * 64,
+                "hasBasis": True, "hasWriter": True, "hasQueryProjector": True,
+                "hasScopedKb": True, "hasSeedKb": True,
+            },
+        }
+        self.assertTrue(ready_for_release(info, release_info))
+        info["compile_site"]["hasQueryProjector"] = False
+        self.assertFalse(ready_for_release(info, release_info))
+        # Integrated qualification inherits RUNPOD_INFERENCE_KEY when compiler matches inference.
+        env = {"NATLANG_SERVICE_TOKEN": token, "RUNPOD_INFERENCE_KEY": "rp-key"}
+        inf, comp, t, gk, ct, ck = resolve_compiler_credentials(
+            "https://gpu.example.invalid/v1", None, env)
+        self.assertEqual(inf, comp)
+        self.assertEqual(ck, "rp-key")
+        _, _, _, _, _, split_ck = resolve_compiler_credentials(
+            "https://gpu.example.invalid/v1", "https://cpu.example.invalid/v1", env)
+        self.assertIsNone(split_ck)
 
 if __name__ == "__main__":
     unittest.main()

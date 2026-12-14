@@ -88,6 +88,8 @@ def main():
         parser.error("missing runtime settings: " + ", ".join(missing))
     if len(env["NATLANG_SERVICE_TOKEN"]) < 32 or not re.fullmatch(r"[a-f0-9]{64}", env["NATLANG_DEPLOY_MANIFEST_SHA256"]):
         parser.error("invalid token or manifest digest")
+    if not env["NATLANG_R2_ENDPOINT"].startswith("https://") or not env["NATLANG_R2_STATE_PREFIX"].strip("/"):
+        parser.error("NATLANG_R2_ENDPOINT must be HTTPS and NATLANG_R2_STATE_PREFIX must be non-empty")
     result = request("POST", path, body)
     # No automatic retry of resource creation: a lost response could otherwise create two paid instances.
     print(json.dumps({key: result[key] for key in ("id", "name", "status", "cost", "requestUrls") if key in result}, indent=2))

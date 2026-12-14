@@ -38,13 +38,18 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root, _, sha = stage(Objects(payload), "test", "manifest", h(payload["manifest"]), tmp)
             self.assertEqual(digest(root/"model.pt"), sha)
+            # Immutable cached blobs are read-only so accidental writes cannot poison shared blobs.
+            self.assertEqual((root/"model.pt").stat().st_mode & 0o222, 0)
+            # Replace the staged release file with corrupt bytes and verify staging heals it.
+            (root/"model.pt").unlink()
             (root/"model.pt").write_bytes(b"bad")
             stage(Objects(payload), "test", "manifest", h(payload["manifest"]), tmp)
             self.assertEqual(digest(root/"model.pt"), sha)
-            (root/"model.pt").unlink()
-            payload["checkpoint"] = b"bad"
-            with self.assertRaises(ValueError):
-                stage(Objects(payload), "test", "manifest", h(payload["manifest"]), tmp)
+            # Corrupt remote payload on a cold cache must fail SHA verification.
+            with tempfile.TemporaryDirectory() as cold:
+                bad_payload = {**payload, "checkpoint": b"bad"}
+                with self.assertRaises(ValueError):
+                    stage(Objects(bad_payload), "test", "manifest", h(payload["manifest"]), cold)
 
     def test_plan(self):
         a = argparse.Namespace(image="example.invalid/private@sha256:" + "f"*64, registry="private",

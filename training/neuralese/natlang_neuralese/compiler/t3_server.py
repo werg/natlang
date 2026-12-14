@@ -164,6 +164,8 @@ class CompiledSiteService:
         kb = self.compiler.scoped_kb
         if kb is None:
             return False
+        if not force and getattr(kb.kb, 'immutable', False):
+            return False
         path = Path(kb.kb.path)
         cur_stamp = _sqlite_file_stamp(path)
         cur_dv = _sqlite_data_version(kb)
@@ -290,13 +292,12 @@ class CompiledSiteService:
                                 with self._lock:
                                     if thread_kb is not None and kb_spec is not None:
                                         path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
-                                        cur_stamp = _sqlite_file_stamp(Path(path))
-                                        cur_dv = _sqlite_data_version(thread_kb)
-                                        if (
-                                            cur_stamp != worker_stamp
-                                            or cur_dv != worker_dv
-                                            or self._kb_reload_seq != worker_seq
-                                        ):
+                                        needs_reload = self._kb_reload_seq != worker_seq
+                                        if not immutable and not needs_reload:
+                                            cur_stamp = _sqlite_file_stamp(Path(path))
+                                            cur_dv = _sqlite_data_version(thread_kb)
+                                            needs_reload = cur_stamp != worker_stamp or cur_dv != worker_dv
+                                        if needs_reload:
                                             thread_kb.close()
                                             thread_kb = ScopedExperienceKB(
                                                 path, admission=admission, key_dim=key_dim, value_dim=value_dim,
@@ -321,13 +322,12 @@ class CompiledSiteService:
                             with self._lock:
                                 if thread_kb is not None and kb_spec is not None:
                                     path, admission, key_dim, value_dim, index_kind, immutable = kb_spec
-                                    cur_stamp = _sqlite_file_stamp(Path(path))
-                                    cur_dv = _sqlite_data_version(thread_kb)
-                                    if (
-                                        cur_stamp != worker_stamp
-                                        or cur_dv != worker_dv
-                                        or self._kb_reload_seq != worker_seq
-                                    ):
+                                    needs_reload = self._kb_reload_seq != worker_seq
+                                    if not immutable and not needs_reload:
+                                        cur_stamp = _sqlite_file_stamp(Path(path))
+                                        cur_dv = _sqlite_data_version(thread_kb)
+                                        needs_reload = cur_stamp != worker_stamp or cur_dv != worker_dv
+                                    if needs_reload:
                                         thread_kb.close()
                                         thread_kb = ScopedExperienceKB(
                                             path, admission=admission, key_dim=key_dim, value_dim=value_dim,
@@ -583,6 +583,7 @@ class CompiledSiteService:
             'policySha': self.policy_sha,
             'hasBasis': getattr(self.compiler, 'basis_module', None) is not None,
             'hasWriter': getattr(self.compiler, 'writer', None) is not None,
+            'hasQueryProjector': getattr(self.compiler, 'native_query_projector', None) is not None,
             'hasKb': (self.compiler.scoped_kb is not None or self.compiler.seed_kb is not None),
             'hasScopedKb': self.compiler.scoped_kb is not None,
             'hasSeedKb': self.compiler.seed_kb is not None,

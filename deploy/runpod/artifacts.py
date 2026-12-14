@@ -2,9 +2,12 @@
 import hashlib
 import fcntl
 import json
+import errno
 import os
 import re
+import shutil
 import tempfile
+import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from release import selected, validate
@@ -52,6 +55,22 @@ def download(s3, bucket, key, destination, expected=None):
     finally:
         Path(name).unlink(missing_ok=True)
 
+def validate_sqlite_ranges(ranges, expected_key):
+    """Validate a range-backed SQLite descriptor against hindsight.sqlite-ranges/1."""
+    if not isinstance(ranges, dict) or ranges.get("schema") != "hindsight.sqlite-ranges/1":
+        raise ValueError("unsupported remote SQLite descriptor schema")
+    if ranges.get("key") != expected_key:
+        raise ValueError("remote SQLite key differs from release inventory")
+    size = ranges.get("size")
+    chunk_bytes = ranges.get("chunk_bytes")
+    hashes = ranges.get("sha256_chunks")
+    if (type(size) is not int or size < 512 or type(chunk_bytes) is not int
+            or not 4096 <= chunk_bytes <= 8 * 1024 * 1024 or not isinstance(hashes, list)
+            or len(hashes) != (size + chunk_bytes - 1) // chunk_bytes
+            or any(not isinstance(h, str) or not SHA.fullmatch(h) for h in hashes)):
+        raise ValueError("malformed remote SQLite range inventory")
+    return ranges
+
 def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
     """Only trusted, hash-pinned manifests may select executable checkpoints."""
     store = Path(cache)
@@ -80,13 +99,13 @@ def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
     # The descriptor is generated from the hash-verified release manifest, not
     # from mutable S3 metadata. SQLite validates every fetched byte range.
     remote_paths = {}
+    remote_lock = threading.Lock()
     kb_names = {manifest.get("components", {}).get(n): n for n in ("scoped_kb", "seed_kb")}
     def fetch(entry):
         path = cache / relative(entry["path"])
         ranges = entry.get("sqlite_ranges")
-        if ranges and entry["path"] in kb_names and role not in ("all", "author"):
-            if ranges.get("key") != entry["key"]:
-                raise ValueError("remote SQLite key differs from release inventory")
+        if ranges is not None and entry["path"] in kb_names and role not in ("all", "author"):
+            validate_sqlite_ranges(ranges, entry["key"])
             descriptor = path.with_suffix(".r2.json")
             descriptor.parent.mkdir(parents=True, exist_ok=True)
             data = json.dumps(ranges, sort_keys=True, separators=(",", ":")).encode()
@@ -94,10 +113,14 @@ def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
             try:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.chmod(scratch, 0o444)
                 os.replace(scratch, descriptor)
             finally:
                 Path(scratch).unlink(missing_ok=True)
-            remote_paths[kb_names[entry["path"]]] = str(descriptor.relative_to(cache))
+            with remote_lock:
+                remote_paths[kb_names[entry["path"]]] = str(descriptor.relative_to(cache))
             return
         sha = entry["sha256"]
         if path.is_file() and digest(path) == sha:
@@ -110,12 +133,21 @@ def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not blob.is_file() or digest(blob) != sha:
                 download(s3, bucket, entry["key"], blob, sha)
+            # Keep immutable blobs read-only so hardlinked release files cannot
+            # mutate the shared content-addressed cache in place.
+            os.chmod(blob, 0o444)
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".link-")
             os.close(fd)
             try:
                 Path(scratch).unlink()
-                os.link(blob, scratch)
+                try:
+                    os.link(blob, scratch)
+                except OSError as error:
+                    if error.errno != errno.EXDEV:
+                        raise
+                    shutil.copyfile(blob, scratch)
+                    os.chmod(scratch, 0o444)
                 os.replace(scratch, path)
             finally:
                 Path(scratch).unlink(missing_ok=True)

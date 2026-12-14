@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import os
+import random
 import tempfile
 import threading
 import time
@@ -27,7 +28,7 @@ from natlang_neuralese.model.native_artifact import (
 from artifacts import ARTIFACT, artifact_key, client, digest, download
 
 MISSING = {"NoSuchKey", "404", "NotFound"}
-CONFLICT = {"PreconditionFailed", "412", "ConditionalRequestConflict"}
+CONFLICT = {"PreconditionFailed", "412", "ConditionalRequestConflict", "409", "Conflict"}
 
 def code(error):
     return error.response["Error"]["Code"]
@@ -100,6 +101,7 @@ class R2Store(TensorStore):
             return target
         self._publish(ident, source)
         target.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(source, 0o444)
         os.replace(source, target)
         return target
 
@@ -130,10 +132,13 @@ class R2Store(TensorStore):
             else:
                 self._verify_tensor(tmp, ident)
             target.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(tmp, 0o444)
             os.replace(tmp, target)
         return target
 
     def native_state_file(self, block_id):
+        if not isinstance(block_id, str) or not ARTIFACT.fullmatch(block_id):
+            return None
         if not block_id.startswith("nzs1_"):
             raise ValueError("not a native state")
         with self._id_lock(block_id):
@@ -159,6 +164,8 @@ class R2Store(TensorStore):
         return NativeStateRecord(state.id, state.load()) if state is not None else None
 
     def get_native_tensor_artifact(self, artifact_id):
+        if not isinstance(artifact_id, str) or not ARTIFACT.fullmatch(artifact_id):
+            return None
         if not artifact_id.startswith("nnt1_"):
             raise ValueError("not a native tensor artifact")
         with self._id_lock(artifact_id):
@@ -214,6 +221,8 @@ class R2Store(TensorStore):
             self.hold(owner, [record.id])
 
     def contains(self, block_id):
+        if not isinstance(block_id, str) or not ARTIFACT.fullmatch(block_id):
+            return False
         key = self._key(block_id)
         if self._path(block_id).is_file():
             return True
@@ -262,12 +271,19 @@ class R2Store(TensorStore):
             except ClientError as error:
                 if code(error) not in CONFLICT:
                     raise
-                time.sleep(min(.01 * 2 ** attempt, .25))
+                time.sleep(random.uniform(0.5, 1.0) * min(.01 * 2 ** attempt, .25))
         raise RuntimeError("owner metadata contention; retry request")
 
+    def _existing_ids(self, block_ids):
+        ids = sorted({ident for ident in block_ids if isinstance(ident, str) and ARTIFACT.fullmatch(ident)})
+        if not ids:
+            return set()
+        if len(ids) == 1:
+            return {ids[0]} if self.contains(ids[0]) else set()
+        return {ident for ident, present in zip(ids, self._io.map(self.contains, ids)) if present}
+
     def hold(self, owner, block_ids):
-        ids = sorted(set(block_ids))
-        existing = {ident for ident, present in zip(ids, self._io.map(self.contains, ids)) if present}
+        existing = self._existing_ids(block_ids)
         if not existing:
             return
         def mutate(value):
@@ -304,8 +320,7 @@ class R2Store(TensorStore):
         # Release holds atomically. Physical GC must be a separate coordinated
         # mark/sweep with an admission barrier; never delete from live workers.
         if owner is not None:
-            ids = sorted(set(referenced))
-            existing = {ident for ident, present in zip(ids, self._io.map(self.contains, ids)) if present}
+            existing = self._existing_ids(referenced)
             def mutate(value):
                 new = sorted(existing | set(value["pins"]))
                 if new == value["holds"]:
@@ -320,7 +335,12 @@ class R2Store(TensorStore):
         paginator = self.s3.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=self.bucket, Prefix=self.prefix + "/owners/"):
             for obj in page.get("Contents", []):
-                body = self.s3.get_object(Bucket=self.bucket, Key=obj["Key"])["Body"]
+                try:
+                    body = self.s3.get_object(Bucket=self.bucket, Key=obj["Key"])["Body"]
+                except ClientError as error:
+                    if code(error) in MISSING:
+                        continue
+                    raise
                 try:
                     value = json.loads(body.read())
                 finally:

@@ -3,21 +3,32 @@ import argparse
 import json
 import os
 import urllib.request
+from urllib.parse import urlsplit
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("redirect refused")
+
 
 def call(base, path, payload=None):
+    parsed = urlsplit(base)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("use an HTTPS endpoint without embedded credentials or query parameters")
     headers = {"Content-Type": "application/json", "X-Natlang-Token": os.environ["NATLANG_SERVICE_TOKEN"],
                "x-natlang-owner": "runpod-smoke"}
     if os.environ.get("RUNPOD_INFERENCE_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["RUNPOD_INFERENCE_KEY"]
-    request = urllib.request.Request(base.rstrip("/") + path,
+    request = urllib.request.Request(base.rstrip("/").removesuffix("/v1") + path,
             data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
-    with urllib.request.urlopen(request, timeout=310) as response:
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=310) as response:
         return json.load(response)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--writer", required=True)
     p.add_argument("--reader", required=True)
+    p.add_argument("--model", default="native-lfm3")
     p.add_argument("--state-id", help="reuse previously written ID after terminating writer")
     a = p.parse_args()
     if not a.state_id:
@@ -37,6 +48,7 @@ def main():
     info = call(a.reader, "/v1/neuralese/info")
     assert info["native_state"]["enabled"]
     response = call(a.reader, "/v1/chat/completions", {
+        "model": a.model,
         "messages": [{"role": "user", "content": [{"type": "text", "text": "Which department should receive this ticket? "},
                        {"type": "native_state", "id": ident}]}],
         "max_tokens": 64, "temperature": 0})

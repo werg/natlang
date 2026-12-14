@@ -9,12 +9,13 @@ RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir uv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONPATH=/opt/natlang/training/neuralese
 WORKDIR /opt/natlang
 COPY --from=hindsight / /opt/hindsight-kb/
+COPY training/neuralese/sglang-fork.json training/neuralese/sglang-fork.json
 COPY training/neuralese/docker/requirements.txt /tmp/natlang-requirements.txt
 COPY deploy/runpod/hindsight-pin.json /tmp/hindsight-pin.json
-RUN python -c "import json,subprocess; assert subprocess.check_output(['git','-C','/opt/hindsight-kb','rev-parse','HEAD'],text=True).strip()==json.load(open('/tmp/hindsight-pin.json'))['commit']" \
- && uv pip install --python /opt/venv/bin/python torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu \
- && uv pip install --python /opt/venv/bin/python -r /tmp/natlang-requirements.txt \
-      'torch==2.14.1' 'transformers==5.19.0' einops aiohttp -e '/opt/hindsight-kb[remote]' \
+RUN python -c "import json,subprocess; assert subprocess.check_output(['git','-C','/opt/hindsight-kb','rev-parse','HEAD'],text=True).strip()==json.load(open('/tmp/hindsight-pin.json'))['commit']; pins=json.load(open('training/neuralese/sglang-fork.json'))['dependency_pins']; open('/tmp/torch-pin.txt','w').write(f'torch=={pins[\"torch\"]}\n'); open('/tmp/cpu-pins.txt','w').write(f'torch=={pins[\"torch\"]}\ntransformers=={pins[\"transformers\"]}\n')" \
+ && uv pip install --python /opt/venv/bin/python --index-url https://download.pytorch.org/whl/cpu -r /tmp/torch-pin.txt \
+ && uv pip install --python /opt/venv/bin/python --no-upgrade -c /tmp/cpu-pins.txt -r /tmp/natlang-requirements.txt \
+      'transformers' einops aiohttp -e '/opt/hindsight-kb[remote]' \
  && uv pip check --python /opt/venv/bin/python \
  && /opt/venv/bin/pip freeze > /opt/dependencies.txt \
  && python -c "import torch, hindsight_kb, apsw; assert torch.version.cuda is None"

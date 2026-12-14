@@ -37,7 +37,7 @@ import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
 import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
-import { endpointFetch } from './model/endpoint-fetch.js';
+import { endpointFetch, normalizeEndpointBase } from './model/endpoint-fetch.js';
 import { loadPromptStates } from './model/prompt-states.js';
 import { loadProgramWeights, programWeightsPath } from './adaptation/weights/program-weights.js';
 import { createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
@@ -287,21 +287,29 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   const tuned = release ? await tunedServing(root!, program, choice, environment) : {};
   if (tuned.notice) log.write(tuned.notice + '\n');
   const modelEndpoint = choice.kind === 'external' ? choice.endpoint : undefined;
+  const modelEndpointBase = modelEndpoint ? normalizeEndpointBase(modelEndpoint) : undefined;
   const modelHeaders: Record<string, string> = choice.kind === 'external' ? {
     ...choice.headers,
     ...(storedApiKey(choice.apiKeyEnv, environment) ? { authorization: 'Bearer ' + storedApiKey(choice.apiKeyEnv, environment) } : {}),
   } : {};
+  const compileSiteOptedOut = ['0', 'off', 'false'].includes(environment.NATLANG_COMPILE_SITE?.trim().toLowerCase() ?? '');
   const decisionEndpoint = configuration.decisionHead?.trim() || environment.NATLANG_DECISION_HEAD_URL?.trim() || modelEndpoint;
-  const compilerEndpoint = configuration.compileSiteUrl?.trim() || environment.NATLANG_COMPILE_SITE_URL?.trim() || modelEndpoint;
-  const compilerHeaders = compilerEndpoint === modelEndpoint ? modelHeaders : {
+  const compilerEndpoint = compileSiteOptedOut ? undefined : (configuration.compileSiteUrl?.trim() || environment.NATLANG_COMPILE_SITE_URL?.trim() || modelEndpoint);
+  const compilerEndpointBase = compilerEndpoint && /^https?:\/\//i.test(compilerEndpoint) ? normalizeEndpointBase(compilerEndpoint) : undefined;
+  const compilerSharesModel = Boolean(compilerEndpointBase && modelEndpointBase && compilerEndpointBase === modelEndpointBase);
+  const compilerHeaders = compilerSharesModel ? modelHeaders : {
     ...(environment.NATLANG_COMPILE_SITE_API_KEY ? { authorization: 'Bearer ' + environment.NATLANG_COMPILE_SITE_API_KEY } : {}),
     ...(environment.NATLANG_COMPILE_SITE_TOKEN ? { 'x-natlang-token': environment.NATLANG_COMPILE_SITE_TOKEN } : {}),
   };
-  const compilerFetch = compilerEndpoint ? endpointFetch(compilerEndpoint, compilerHeaders) : undefined;
+  const compilerFetch = compilerEndpointBase ? endpointFetch(compilerEndpointBase, compilerHeaders) : undefined;
   // Do not forward the model's credentials to a separately configured decision origin.
-  const decisionFetch = decisionEndpoint && modelEndpoint &&
-    (decisionEndpoint === modelEndpoint || decisionEndpoint === modelEndpoint.replace(/\/$/, '') + '/v1/natlang/decision-head')
-    ? endpointFetch(modelEndpoint, modelHeaders) : undefined;
+  const decisionEndpointBase = decisionEndpoint && /^https?:\/\//i.test(decisionEndpoint) ? normalizeEndpointBase(decisionEndpoint) : undefined;
+  const decisionSharesModel = Boolean(modelEndpointBase && decisionEndpoint && (
+    decisionEndpointBase === modelEndpointBase
+    || decisionEndpoint.replace(/\/+$/, '') === `${modelEndpointBase}/v1/natlang/decision-head`
+  ));
+  const decisionFetch = decisionSharesModel && modelEndpointBase
+    ? endpointFetch(modelEndpointBase, modelHeaders) : undefined;
   let localDecisionHeadGguf: { id: string; path: string } | undefined;
   const loadLocalDecisionHead = (pathOrDir: string): unknown => {
     const abs = resolve(pathOrDir);
@@ -340,15 +348,18 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   try {
     const expectedRelease = environment.NATLANG_EXPECTED_RELEASE_SHA256;
     if (expectedRelease) {
-      if (!/^[a-f0-9]{64}$/.test(expectedRelease) || !modelEndpoint || !compilerFetch)
+      if (!/^[a-f0-9]{64}$/.test(expectedRelease) || !modelEndpointBase)
         throw new Error('an expected deployment release requires a valid manifest hash and explicit endpoint');
-      const checkRelease = async (endpoint: string, fetchImpl: typeof fetch) => {
-        const response = await fetchImpl(endpoint.replace(/\/+$/, '').replace(/\/v1$/i, '') + '/v1/natlang/deployment-info');
-        if (!response.ok || (await response.json() as { manifest_sha256?: string }).manifest_sha256 !== expectedRelease)
+      const checkRelease = async (endpointBase: string, fetchImpl: typeof fetch) => {
+        const response = await fetchImpl(endpointBase + '/v1/natlang/deployment-info');
+        if (!response.ok) throw new Error(`NatLang deployment release identity check failed (HTTP ${response.status})`);
+        let payload: { manifest_sha256?: string } | undefined;
+        try { payload = await response.json() as { manifest_sha256?: string }; } catch { payload = undefined; }
+        if (payload?.manifest_sha256 !== expectedRelease)
           throw new Error('NatLang deployment release identity mismatch');
       };
-      await checkRelease(modelEndpoint, endpointFetch(modelEndpoint, modelHeaders));
-      if (compilerEndpoint && compilerEndpoint !== modelEndpoint) await checkRelease(compilerEndpoint, compilerFetch);
+      await checkRelease(modelEndpointBase, endpointFetch(modelEndpointBase, modelHeaders));
+      if (compilerEndpointBase && compilerFetch && !compilerSharesModel) await checkRelease(compilerEndpointBase, compilerFetch);
     }
     const driver = sessionDriver(session);
     const student = await runtimeModel(choice, driver);

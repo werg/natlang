@@ -1,14 +1,17 @@
 name: Runpod deployment tests
 on:
   push:
-    branches: [deployment/runpod]
+    branches: [main]
     paths:
       - 'deploy/runpod/**'
       - 'training/neuralese/natlang_neuralese/serve/store.py'
+      - 'training/neuralese/natlang_neuralese/serve/sglang_actor.py'
       - 'scripts/neuralese_data/serve_native_checkpoint.py'
       - 'training/neuralese/natlang_neuralese/compiler/**'
       - 'ts-host/src/configured-runtime.ts'
       - 'ts-host/src/model/**'
+      - 'ts-host/src/runtime/jit.ts'
+      - 'ts-host/src/runtime/decision-head.ts'
       - 'ts-host/src/adaptation/weights/program-weights.ts'
       - 'ts-host/test/endpoint-fetch.test.mjs'
       - '.github/workflows/runpod-ci.yml'
@@ -16,10 +19,13 @@ on:
     paths:
       - 'deploy/runpod/**'
       - 'training/neuralese/natlang_neuralese/serve/store.py'
+      - 'training/neuralese/natlang_neuralese/serve/sglang_actor.py'
       - 'scripts/neuralese_data/serve_native_checkpoint.py'
       - 'training/neuralese/natlang_neuralese/compiler/**'
       - 'ts-host/src/configured-runtime.ts'
       - 'ts-host/src/model/**'
+      - 'ts-host/src/runtime/jit.ts'
+      - 'ts-host/src/runtime/decision-head.ts'
       - 'ts-host/src/adaptation/weights/program-weights.ts'
       - 'ts-host/test/endpoint-fetch.test.mjs'
       - '.github/workflows/runpod-ci.yml'
