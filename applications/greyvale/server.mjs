@@ -49,22 +49,23 @@ function think(who, label, run, extra = {}) {
 }
 // Suggestions are the frontier model's own idea of what to try next, regenerated when the scene
 // changes. They wait behind everything the commander or the people in sight are doing.
-const sceneKey = s => [s.player.at,s.player.inside,s.t,s.journey.journal.length,council(s)].join('|')
+const sceneKey = (s) => [s.player.at, s.player.inside, s.t, s.journey.journal.length, council(s)].join('|')
 function suggest() {
-  const s = state, seen = sceneKey(s)
+  const s = state,
+    seen = sceneKey(s)
   if (suggesting || s.end || s.journey.suggestedFor === seen) return
   const world = { ...outlook(s), council: council(s) }
   const recent = s.journey.journal.slice(-6).map((l) => l.who + ': ' + l.text)
   const request = minds.run('suggest', { world, recent }, { tier: 'frontier', priority: SUGGEST })
   suggesting = request
-  const finish = result => {
-    if(suggesting !== request) return
+  const finish = (result) => {
+    if (suggesting !== request) return
     suggesting = null
-    if(sceneKey(state)!==seen)return
-    state.journey.suggestions = (result?.suggestions ?? []).slice(0,4)
+    if (sceneKey(state) !== seen) return
+    state.journey.suggestions = (result?.suggestions ?? []).slice(0, 4)
     state.journey.suggestedFor = seen
   }
-  request.then(finish,()=>finish(null))
+  request.then(finish, () => finish(null))
 }
 const assets = {
   '/': 'adventure.html',
@@ -114,20 +115,30 @@ function outside() {
     return {
       ...b,
       thinking: !!(a?.pending || a?.events?.some((t) => t.pending) || thoughts.has(b.id)),
-      said: line ? { text: line.text, tone: line.tone ?? 'plain', beat: line.watch * 4 + (line.beat ?? 0) } : null,
+      said: line
+        ? { text: line.text, tone: line.tone ?? 'plain', beat: line.watch * 4 + (line.beat ?? 0) }
+        : null,
       claiming: a?.claim ? a.claimFor : null,
     }
   })
-  const own = [...thoughts].find(([,t]) => !t.job)
+  const own = [...thoughts].find(([, t]) => !t.job)
   return {
     ...f,
     people,
     thinking: own?.[1].label,
-    asking: [...thoughts].filter(([,t])=>t.job).map(([who])=>who),
+    asking: [...thoughts].filter(([, t]) => t.job).map(([who]) => who),
     suggesting: !!suggesting,
     held: !!s.journey.held,
-    suggestions: s.journey.suggestedFor === sceneKey(s) ? (s.journey.suggestions ?? []).filter(c=>
-      c.mode==='say'?f.people.some(b=>b.id===c.to):c.mode==='mira'?f.council:c.mode==='animus') : [],
+    suggestions:
+      s.journey.suggestedFor === sceneKey(s)
+        ? (s.journey.suggestions ?? []).filter((c) =>
+            c.mode === 'say'
+              ? f.people.some((b) => b.id === c.to)
+              : c.mode === 'mira'
+                ? f.council
+                : c.mode === 'animus',
+          )
+        : [],
     guide: guide(s),
   }
 }
@@ -135,9 +146,15 @@ function outside() {
 function guide(s) {
   const j = s.journey,
     steps = [
-      [() => j.walked || s.player.at !== 'keep' || j.journal.length > 1, 'Walk with WASD or click the ground. Mira is beside you.'],
-      [() => s.chat.length, 'Speak with Mira: ask her what Greykeep needs.'],
-      [() => j.journal.some((l) => l.who === 'Animus'), 'Tell the Animus what to do: it moves your body for you.'],
+      [
+        () => j.hasWalked || s.player.at !== 'keep',
+        'Walk with WASD or click the ground. Mira is beside you.',
+      ],
+      [() => s.chat.length, 'Choose Counsel with Mira at Greykeep to ask what the valley needs.'],
+      [
+        () => j.journal.some((l) => l.who === 'Animus'),
+        'Ask your Animus to fetch a book at the Listening Arch.',
+      ],
       [() => j.lights.length, 'Find a lantern stone and kindle it.'],
       [() => s.t > 2 || s.player.claim, 'At the bridge, claim the bell before the watch ends.'],
     ]
@@ -145,17 +162,49 @@ function guide(s) {
   if (step < 0) return null
   return { text: steps[step][1], step: step + 1, total: steps.length }
 }
+function askAnimus(next, words, phase) {
+  const snapshot = memories.attach(structuredClone(next))
+  think(
+    'animus',
+    'Animus',
+    () =>
+      envision(
+        snapshot,
+        words,
+        (input) => minds.run(phase, input, { tier: 'frontier', priority: PLAYER }),
+        phase,
+      ),
+    { generation: next.journey.generation },
+  )
+}
 async function journey(input, words) {
+  // A quiet poll collects suggestions without advancing a paused world or rewriting the save.
+  if (
+    input.poll &&
+    !input.tick &&
+    !input.dx &&
+    !input.dz &&
+    !input.cancel &&
+    !input.action &&
+    !input.destination &&
+    !words &&
+    !input.petition &&
+    !state.journey.plan.length &&
+    ![...thoughts.values()].some((t) => 'answer' in t || t.error)
+  )
+    return outside()
   const next = memories.attach(structuredClone(state)),
     j = next.journey
-  const replies=absorb(next,thoughts)
+  const replies = absorb(next, thoughts)
   if (input.petition) {
     authorize(next, 'chat')
     if (replies.waiting('mira')) throw Error('Mira is still thinking.')
     const petition = input.petition
     const draft = memories.attach(structuredClone(next))
     think('mira', 'Mira', async () => {
-      await chat(draft, petition, (room) => minds.run('counsel', room, { tier: 'frontier', priority: PLAYER }))
+      await chat(draft, petition, (room) =>
+        minds.run('counsel', room, { tier: 'frontier', priority: PLAYER }),
+      )
       return { chat: draft.chat, draft: draft.draft }
     })
   } else if (words) {
@@ -164,30 +213,31 @@ async function journey(input, words) {
     j.plan = []
     delete next.player.walk
     j.journal.push({ who: 'Private', text: words })
-    const snapshot = structuredClone(next)
-    think(
-      'animus',
-      'Animus',
-      () => envision(snapshot, words, (input) => minds.run('plan', input, { tier: 'frontier', priority: PLAYER })),
-      { generation: j.generation },
-    )
+    askAnimus(next, words, 'plan')
   } else {
     const now = performance.now()
     const manual = input.action || input.dx || input.dz || input.destination || input.cancel
     const action = manual ? input.action : j.plan[0]
-    const pending = ['say','pledge','release','seminar'].includes(action?.op) && replies.waiting(action.id)
-    if(pending && manual) throw Error('Wait for their reply first.')
-    const job = !pending && await advance(next, {
-      ...input,
-      seconds: Math.min((now - lastWalk) / 1000, Math.max(0, Number(input.seconds) || 0)),
-    })
+    const pending = ['say', 'pledge', 'release', 'seminar'].includes(action?.op) && replies.waiting(action.id)
+    if (pending && manual) throw Error('Wait for their reply first.')
+    const job =
+      !pending &&
+      (await advance(next, {
+        ...input,
+        seconds: Math.min((now - lastWalk) / 1000, Math.max(0, Number(input.seconds) || 0)),
+      }))
     lastWalk = now
-    if (job) {
+    if (job?.phase === 'arrive') askAnimus(next, job.words, job.phase)
+    else if (job) {
       const person = residents(next).find((a) => a.id === job.id)
       think(
         job.id,
         job.input.name,
-        () => minds.run('converse', job.input, { tier: person?.frontier ? 'frontier' : 'local', priority: PLAYER }),
+        () =>
+          minds.run('converse', job.input, {
+            tier: person?.frontier ? 'frontier' : 'local',
+            priority: PLAYER,
+          }),
         { job },
       )
     }
@@ -197,7 +247,9 @@ async function journey(input, words) {
     if (thinkingInSight(minds) && (j.held ?? 0) < 2) j.held = (j.held ?? 0) + 1
     else {
       j.held = 0
-      const answers = new Map([...minds.take()].filter(([, o]) => 'answer' in o).map(([k, o]) => [k, o.answer]))
+      const answers = new Map(
+        [...minds.take()].filter(([, o]) => 'answer' in o).map(([k, o]) => [k, o.answer]),
+      )
       await tick(next, answers, Math.max(0, 5.5 - (j.walked ?? 0)))
       j.walked = 0
     }

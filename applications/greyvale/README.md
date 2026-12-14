@@ -19,8 +19,8 @@ only change their minds when they witness something new.
 
 Open [Greyvale](http://127.0.0.1:4173). The quest panel walks you through the first five steps.
 
-- **Walk** with WASD, the arrows or the touch pad. Drag to turn the camera and scroll to zoom.
-- **E** takes the nearest action. **Tab** opens the journal, **M** the field map.
+- **Walk** by tapping the ground, using WASD, the arrows or the touch pad. Drag to turn the camera and scroll to zoom.
+- **E** takes the first offered action or stops a walk. **Tab** opens the journal, **M** the field map.
 - **Speak** to the room or to one person. Others nearby can overhear.
 - **The Animus** in your lantern is a scribe bound in glass. Tell it privately what to do and it
   moves your body for you: *Walk to the first light, kindle it, then whisper to Mira that the
@@ -35,6 +35,25 @@ The clock runs on its own: a beat is about five and a half seconds, four beats m
 While someone in sight is still thinking the beat waits for them, at most two more beats. The
 watch line says so. People who are thinking show a small cloud. Fresh words float above the
 speaker. Press **Why?** beside a person to see what they weighed and how sure they were.
+
+## Leave the road
+
+![A book at the Listening Arch](listening-arch.jpg)
+
+Open **M** and choose a violet diamond. The three wayside libraries each start with
+one book. The Listening Arch teaches a reader to distinguish firsthand accounts from
+hearsay. Hearth of Gold teaches them to answer a gift of bread. A reader of the Ink
+Well's volume can decide when to write an account of a place they enter.
+
+Try telling the Animus *Walk to the Listening Arch and take the book if there is one.*
+It can look again when you arrive. Open your journal to read what you found, lend the
+volume to a traveller or leave it under another arch. The next reader decides whether
+to learn the lesson.
+
+Tap open country on the field map to preview a walk, then follow the lantern trail.
+Use **Mark here** outdoors to name your location. Your map is private. Anything
+you leave on the ground is available to other people within two metres. You might
+return to an empty clearing.
 
 ## A promise at the Elms
 

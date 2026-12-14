@@ -43,3 +43,4 @@ export type Outlook = {
   journal: { who: string; text: string }[]
   scripts: string
 }
+export type Departure = Step | { op: 'explore'; id: string }

@@ -112,18 +112,13 @@ export const kinds = {
     return tier.runtime.run(() => counsel(input))
   },
   plan: (tier, input) => tier.runtime.run(() => animus.plan(input.words, input.world)),
+  arrive: (tier, input) => tier.runtime.run(() => animus.arrive(input.words, input.world)),
   suggest: (tier, input) => tier.runtime.run(() => animus.suggest(input.world, input.recent)),
 }
-const animus = {
-  plan: loadVirtualNatlang(
-    { 'types.ts': text('./animus/types.ts'), 'plan.nl': text('./animus/plan.nl') },
-    'plan.nl',
-  ),
-  suggest: loadVirtualNatlang(
-    { 'types.ts': text('./animus/types.ts'), 'suggest.nl': text('./animus/suggest.nl') },
-    'suggest.nl',
-  ),
-}
+const animus = Object.fromEntries(['plan','arrive','suggest'].map(name=>{
+  const file=name+'.nl'
+  return [name,loadVirtualNatlang({'types.ts':text('./animus/types.ts'), [file]:text('./animus/'+file)},file)]
+}))
 let built
 function council() {
   return (built ??= buildFolder('council', 'greyvale-council', 'council.js'))

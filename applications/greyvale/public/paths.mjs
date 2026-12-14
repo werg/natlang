@@ -35,64 +35,79 @@ export function clear(p, buildings) {
   return !buildings.some((b) => b.building && Math.abs(p.x - b.x) < 3.4 && Math.abs(p.z - b.z + 3.6) < 3.3)
 }
 // A straight leg is checked at the same quarter-metre resolution as manual movement.
-function openLeg(a,b,buildings) {
- const steps = Math.ceil(gap(a,b)*4)
- for(let i=1;i<=steps;i++){
-  const t=i/steps
-  if(!clear({x:a.x+(b.x-a.x)*t,z:a.z+(b.z-a.z)*t},buildings))return false
- }
- return true
+function openLeg(a, b, buildings) {
+  const steps = Math.ceil(gap(a, b) * 4)
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps
+    if (!clear({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t }, buildings)) return false
+  }
+  return true
 }
-export function distanceAlong(start,points){
- let length=0
- for(const p of points){length+=gap(start,p);start=p}
- return length
+export function distanceAlong(start, points) {
+  let length = 0
+  for (const p of points) {
+    length += gap(start, p)
+    start = p
+  }
+  return length
 }
 // A* on the walkable grid. Pull the path taut so a detour doesn't make the walker
 // alternate between two headings on every step. Keep the centre of the crossing.
-export function route(start,target,buildings) {
- if(!clear(target,buildings))throw Error('Choose open ground or a doorway.')
- if(openLeg(start,target,buildings))return [target]
- const key=p=>Math.round(p.z)*500+Math.round(p.x)
- const first={x:start.x,z:start.z,cost:0}
- const best=new Map([[key(first),first]])
- const frontier=[first]
- const directions=[[1,0],[0,1],[-1,0],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]
- while(frontier.length){
-  const p=frontier.pop()
-  if(best.get(key(p))!==p)continue
-  if(gap(p,target)<1.5&&openLeg(p,target,buildings)){
-   const raw=[target]
-   for(let q=p;q!==first;q=q.parent)raw.push({x:q.x,z:q.z})
-   const result=[]
-   let from=start
-   for(let i=raw.length-1;i>=0;){
-    let j=i
-    while(j>0&&Math.abs(raw[j].x-255)>0.5&&openLeg(from,raw[j-1],buildings))j--
-    from=raw[j]
-    result.push(from)
-    i=j-1
-   }
-   return result
+export function route(start, target, buildings) {
+  if (!clear(target, buildings)) throw Error('Choose open ground or a doorway.')
+  if (!Number.isFinite(start.x) || !Number.isFinite(start.z)) throw Error('Choose a valid starting point.')
+  if (openLeg(start, target, buildings)) return [target]
+  const key = (p) => Math.round(p.z) * 500 + Math.round(p.x)
+  const first = { x: start.x, z: start.z, cost: 0 }
+  const best = new Map([[key(first), first]])
+  const frontier = [first]
+  const directions = [
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+    [1, 1],
+    [1, -1],
+    [-1, 1],
+    [-1, -1],
+  ]
+  while (frontier.length) {
+    const p = frontier.pop()
+    if (best.get(key(p)) !== p) continue
+    if (gap(p, target) < 1.5 && openLeg(p, target, buildings)) {
+      const raw = [target]
+      for (let q = p; q !== first; q = q.parent) raw.push({ x: q.x, z: q.z })
+      const result = []
+      let from = start
+      for (let i = raw.length - 1; i >= 0;) {
+        let j = i
+        while (j > 0 && Math.abs(raw[j].x - 255) > 0.5 && openLeg(from, raw[j - 1], buildings)) j--
+        from = raw[j]
+        result.push(from)
+        i = j - 1
+      }
+      return result
+    }
+    for (const [x, z] of directions) {
+      const q = { x: Math.round(p.x) + x, z: Math.round(p.z) + z }
+      const cost = p.cost + gap(p, q)
+      if ((best.get(key(q))?.cost ?? Infinity) <= cost || !openLeg(p, q, buildings)) continue
+      const dx = Math.abs(q.x - target.x),
+        dz = Math.abs(q.z - target.z)
+      const priority = cost + Math.max(dx, dz) + (Math.SQRT2 - 1) * Math.min(dx, dz)
+      const node = { ...q, cost, priority, parent: p }
+      best.set(key(q), node)
+      let lo = 0,
+        hi = frontier.length
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (frontier[mid].priority > priority) lo = mid + 1
+        else hi = mid
+      }
+      frontier.splice(lo, 0, node)
+    }
   }
-  for(const [x,z] of directions){
-   const q={x:Math.round(p.x)+x,z:Math.round(p.z)+z}
-   const cost=p.cost+gap(p,q)
-   if((best.get(key(q))?.cost??Infinity)<=cost||!openLeg(p,q,buildings))continue
-   const dx=Math.abs(q.x-target.x),dz=Math.abs(q.z-target.z)
-   const priority=cost+Math.max(dx,dz)+(Math.SQRT2-1)*Math.min(dx,dz)
-   const node={...q,cost,priority,parent:p}
-   best.set(key(q),node)
-   let lo=0,hi=frontier.length
-   while(lo<hi){
-    const mid=(lo+hi)>>1
-    if(frontier[mid].priority>priority)lo=mid+1
-    else hi=mid
-   }
-   frontier.splice(lo,0,node)
-  }
- }
- throw Error('There is no open path to that spot.')
+  throw Error('There is no open path to that spot.')
 }
 
 // District membership and being in a settlement are separate observations.
@@ -105,7 +120,25 @@ export function anchor(a, at, buildings) {
 
 // The paths are public. A traveller must reach the stones to see what was left there.
 export const shrines = [
-  { id:'witness',name:'The Listening Arch',x:142,z:165,notice:'One tongue can set a hundred bells ringing. Count the tongues.' },
-  { id:'grace',name:'Hearth of Gold',x:158,z:300,notice:'Here a stranger broke the last loaf in two.' },
-  { id:'dispatch',name:'The Ink Well',x:323,z:105,notice:'A traveller spent her last winter carrying the valley home on paper.' },
-].map(o=>({...o, kind:'shrine',verbs:['inspect']}))
+  {
+    id: 'witness',
+    name: 'The Listening Arch',
+    x: 142,
+    z: 165,
+    notice: 'One tongue can set a hundred bells ringing. Count the tongues.',
+  },
+  {
+    id: 'grace',
+    name: 'Hearth of Gold',
+    x: 158,
+    z: 300,
+    notice: 'Here a stranger broke the last loaf in two.',
+  },
+  {
+    id: 'dispatch',
+    name: 'The Ink Well',
+    x: 323,
+    z: 105,
+    notice: 'A traveller spent her last winter carrying the valley home on paper.',
+  },
+].map((o) => ({ ...o, kind: 'shrine', verbs: ['inspect'] }))

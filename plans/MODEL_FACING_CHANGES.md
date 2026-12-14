@@ -3,6 +3,16 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Greyvale exploration
+
+The [Animus](../applications/greyvale/animus/plan.nl) receives a typed private view. Its
+speech and report fields now agree with the body's actions. An errand can ask for a
+[new observation on arrival](../applications/greyvale/animus/arrive.nl). The arrival
+function picks from ordinary actions and the original request. A named place conveys
+no knowledge of current contents. [Public tests](../applications/greyvale/exploration.test.mjs)
+exercise the typed calls, cancellation, stale custody, and the actual effects of three
+lessons. These are development checks.
+
 ### 2026-12-14 — Greyvale diagnostic controls
 
 The [public exercises](../applications/greyvale/cognitive-cases.mjs) compare returning names with

@@ -8,7 +8,8 @@ export function absorb(next, thoughts) {
   for (const [who, t] of thoughts) {
     if (!('answer' in t) && !t.error) continue
     ready.set(who, t)
-    if (t.error) j.journal.push({ who: t.label, text: 'The thought failed. ' + t.error.message.slice(0, 160) })
+    if (t.error)
+      j.journal.push({ who: t.label, text: 'The thought failed. ' + t.error.message.slice(0, 160) })
     else if (t.job) respond(next, t.job, t.answer)
     else if (who === 'mira') {
       next.chat = t.answer.chat
@@ -20,7 +21,7 @@ export function absorb(next, thoughts) {
     }
   }
   return {
-    waiting: who => thoughts.has(who) && !ready.has(who),
+    waiting: (who) => thoughts.has(who) && !ready.has(who),
     published() {
       for (const [who, t] of ready) if (thoughts.get(who) === t) thoughts.delete(who)
     },

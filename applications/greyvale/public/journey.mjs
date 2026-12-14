@@ -2,7 +2,7 @@ import { bonds, invitations, meetingAction } from './bonds.mjs'
 import { papers } from './papers.mjs'
 import { chart } from './chart.mjs'
 import { paint } from './scenery.mjs'
-import { centers, gap, route, distanceAlong,ground } from './paths.mjs'
+import { centers, gap, route, distanceAlong, ground, shrines } from './paths.mjs'
 const $ = (q) => document.querySelector(q),
   input = $('#words'),
   modal = $('dialog'),
@@ -104,7 +104,7 @@ function shelf() {
     btn('write', 'Dictate a book') +
     bonds(s, readers, btn, esc) +
     (s.nearbyItems.length
-      ? (s.player.inside?'<h3>In this room</h3>':'<h3>At your feet</h3>') +
+      ? (s.player.inside ? '<h3>In this room</h3>' : '<h3>At your feet</h3>') +
         s.nearbyItems.map((o) => btn('take:' + o.id + ':' + o.version, 'Take ' + o.title)).join('')
       : '') +
     '<h3>Your pack</h3>' +
@@ -144,7 +144,7 @@ function shelf() {
             : '') +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
           invitations(s, b, i, readers, btn) +
-          btn('put:' + b.id + ':' + b.version, s.player.inside?'Leave here':'Leave on ground') +
+          btn('put:' + b.id + ':' + b.version, s.player.inside ? 'Leave here' : 'Leave on ground') +
           (readers.length
             ? '<p>Hand it over or address it for delivery. Each bearer can refuse.</p><input id="reader' +
               i +
@@ -277,32 +277,43 @@ for (const el of document.querySelectorAll('[data-mode]'))
     input.focus()
   }
 function walkTo(destination) {
-  if(s.end || s.player.inside)return notify(s.end || 'Step outside to walk.')
-  queue=queue.filter(c=>!c.destination)
-  queue.push({destination})
+  if (s.end || s.player.inside) return notify(s.end || 'Step outside to walk.')
+  queue = queue.filter((c) => !c.destination)
+  queue.push({ destination })
 }
 function fieldMap(id = 'bridge') {
   show(chart(s, id, esc, btn))
-  const svg=$('.chart svg'),form=$('#pinform')
-  if(!form)return
-  form.onsubmit=e=>{
+  const svg = $('.chart svg'),
+    form = $('#pinform')
+  if (!form) return
+  form.onsubmit = (e) => {
     e.preventDefault()
-    const name=$('#pinname').value.trim()
-    if (!name)return
+    const name = $('#pinname').value.trim()
+    if (!name) return
     modal.close()
-    enqueue({op:'mark',name})
+    enqueue({ op: 'mark', name })
   }
-  svg.onclick=e=>{
-    if(e.target.closest('[data-op]'))return
-    const tap=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse())
-    const spot={x:tap.x,z:tap.y/.79}
-    const box=$('#plotted')
-    try{
-      const path=route(s.player,spot,s.structures)
-      $('.itinerary').setAttribute('points',[s.player,...path].map(q=>q.x+','+q.z*.79).join(' '))
-      box.innerHTML='<small>Open country · elevation '+Math.round(ground(spot.x,spot.z))+' m</small><button type="button">Walk to pin · '+Math.ceil(distanceAlong(s.player,path))+' m</button>'
-      box.querySelector('button').onclick=()=>{modal.close();walkTo(spot)}
-    }catch(error){box.textContent=error.message}
+  svg.onclick = (e) => {
+    if (e.target.closest('[data-op]')) return
+    const tap = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse())
+    const spot = { x: tap.x, z: tap.y / 0.79 }
+    const box = $('#plotted')
+    try {
+      const path = route(s.player, spot, s.structures)
+      $('.itinerary').setAttribute('points', [s.player, ...path].map((q) => q.x + ',' + q.z * 0.79).join(' '))
+      box.innerHTML =
+        '<small>Open country · elevation ' +
+        Math.round(ground(spot.x, spot.z)) +
+        ' m</small><button type="button">Walk to pin · ' +
+        Math.ceil(distanceAlong(s.player, path)) +
+        ' m</button>'
+      box.querySelector('button').onclick = () => {
+        modal.close()
+        walkTo(spot)
+      }
+    } catch (error) {
+      box.textContent = error.message
+    }
   }
 }
 $('#map').onclick = $('#campaign').onclick = () => fieldMap()
@@ -320,7 +331,7 @@ $('form').onsubmit = (e) => {
   e.preventDefault()
   const text = input.value.trim()
   if (!text) return
-  if (mode==='animus' ? s.thinking : recipient && s.asking?.includes(recipient)) {
+  if (mode === 'animus' ? s.thinking : recipient && s.asking?.includes(recipient)) {
     notify('Wait for the current thought to finish.')
     return
   }
@@ -388,8 +399,8 @@ function run(k) {
     })
     return
   }
-  if(k.startsWith('way:'))return walkTo({id:k.slice(4)})
-  if(k.startsWith('forget:'))return enqueue({op:'forget',id:k.slice(7)})
+  if (k.startsWith('way:')) return walkTo({ id: k.slice(4) })
+  if (k.startsWith('forget:')) return enqueue({ op: 'forget', id: k.slice(7) })
   if (k === 'pilgrim') {
     const id = s.goal?.id
     if (id) queue.push({ words: 'Walk to ' + id + ' and kindle it.' })
@@ -451,7 +462,8 @@ const labels = {
 const nearest = (range) =>
   s.people.filter((p) => gap(s.player, p) < range).sort((x, y) => gap(x, s.player) - gap(y, s.player))[0]
 // The person the context row talks about: the one addressed, else the nearest.
-const focus = () => s.people.find((p) => p.id === recipient && p.id !== 'mira' && mode !== 'animus') ?? nearest(6)
+const focus = () =>
+  s.people.find((p) => p.id === recipient && p.id !== 'mira' && mode !== 'animus') ?? nearest(6)
 function render() {
   listen()
   const a = s.player
@@ -460,13 +472,21 @@ function render() {
   $('#campaign').textContent =
     'Field map　' + s.bells[0] + ' – ' + s.bells[1] + '　·　' + Math.min(16, s.t) + '/16'
   $('#where').textContent =
-    centers[a.at].name + ' · ' + s.weather + ' · ' + ['Dawn', 'Noon', 'Dusk', 'Night'][(s.t - 1) % 4]
+    (shrines.find((o) => gap(a, o) < 9)?.name ??
+      (gap(a, centers[a.at]) > 14 ? 'Beyond ' + centers[a.at].name : centers[a.at].name)) +
+    ' · ' +
+    s.weather +
+    ' · ' +
+    ['Dawn', 'Noon', 'Dusk', 'Night'][(s.t - 1) % 4]
   $('#gems').textContent = '◆'.repeat(s.lights.length) + '◇'.repeat(3 - s.lights.length)
-  const destination=s.route[0]
-  const title=[...s.waymarks,...s.people,...s.objects,...Object.values(centers)].find(o=>o.id===destination?.id)?.name
-  $('#quest small').textContent=s.trail.length?(title??'Open country'):'Crown Bridge'
+  const destination = s.route[0]
+  const title = [...s.waymarks, ...s.people, ...s.objects, ...Object.values(centers)].find(
+    (o) => o.id === destination?.id,
+  )?.name
+  $('#quest small').textContent = s.trail.length ? (title ?? 'Open country') : 'Crown Bridge'
   $('#goal').textContent =
-    s.end || (s.trail.length ? Math.ceil(distanceAlong(a,s.trail))+' m · On foot' : '') ||
+    s.end ||
+    (s.trail.length ? Math.ceil(distanceAlong(a, s.trail)) + ' m · On foot' : '') ||
     (s.claim ? 'Pledged · stay for the bell' : Math.ceil(gap(a, centers.bridge)) + ' m · Six bells to win')
   $('#watch').innerHTML = s.end
     ? ''
@@ -491,7 +511,17 @@ function render() {
   ]
     .map(
       ([k, v, what]) =>
-        '<span title="' + what + '" aria-label="' + v + ' ' + what + '"><i style="--icon:url(/icons/' + k + '.svg)"></i>' + v + '</span>',
+        '<span title="' +
+        what +
+        '" aria-label="' +
+        v +
+        ' ' +
+        what +
+        '"><i style="--icon:url(/icons/' +
+        k +
+        '.svg)"></i>' +
+        v +
+        '</span>',
     )
     .join('')
   const mira = s.people.find((p) => p.id === 'mira')
@@ -517,12 +547,16 @@ function render() {
       label: 'Give bread · ' + person.name.split(' ')[0],
       action: { op: 'give', id: person.id },
     })
-  for(const item of s.nearbyItems)commands.unshift({label:'Take · '+item.title,action:{op:'take',item:item.id,version:item.version}})
+  for (const item of s.nearbyItems)
+    commands.unshift({
+      label: 'Take · ' + item.title,
+      action: { op: 'take', item: item.id, version: item.version },
+    })
   const asked = focus()
   const context = s.end
     ? esc(s.end)
     : s.route.length
-      ? btn('cancel', '✧ ' + (title ?? (destination.spot?'Open country':destination.op)) + ' · Stop ×')
+      ? btn('cancel', '✧ ' + (title ?? (destination.spot ? 'Open country' : destination.op)) + ' · Stop ×')
       : commands
           .slice(0, 3)
           .map((cmd, i) =>
@@ -621,11 +655,19 @@ const thought = (h) =>
   '</ul></article>'
 async function why(id) {
   const name = s.people.find((p) => p.id === id)?.name ?? 'Them'
-  show('<section class="why"><small>What they weighed</small><h2>' + esc(name) + '</h2><p class="faint">Reading their thoughts…</p></section>')
+  show(
+    '<section class="why"><small>What they weighed</small><h2>' +
+      esc(name) +
+      '</h2><p class="faint">Reading their thoughts…</p></section>',
+  )
   try {
     const r = await fetch('/why/' + encodeURIComponent(id))
     if (!r.ok)
-      throw Error(r.status === 404 ? name + ' is out of sight. Stand where you can see them.' : 'Their thoughts are closed to you.')
+      throw Error(
+        r.status === 404
+          ? name + ' is out of sight. Stand where you can see them.'
+          : 'Their thoughts are closed to you.',
+      )
     const w = await r.json()
     const list = (w.thoughts ?? []).slice().sort((x, y) => (y.watch ?? 0) - (x.watch ?? 0))
     show(
@@ -640,7 +682,13 @@ async function why(id) {
         '</section>',
     )
   } catch (e) {
-    show('<section class="why"><small>What they weighed</small><h2>' + esc(name) + '</h2><p>' + esc(e.message) + '</p></section>')
+    show(
+      '<section class="why"><small>What they weighed</small><h2>' +
+        esc(name) +
+        '</h2><p>' +
+        esc(e.message) +
+        '</p></section>',
+    )
   }
 }
 // Fresh words float above the speaker for a few seconds; the journal keeps the history.
@@ -652,7 +700,12 @@ function speakers(now) {
     if (!w?.text) continue
     const key = w.beat + '|' + w.text
     if (spoken.get(p.id)?.key !== key)
-      spoken.set(p.id, { key, text: w.text, tone: w.tone, until: now + Math.min(11000, 4000 + w.text.length * 55) })
+      spoken.set(p.id, {
+        key,
+        text: w.text,
+        tone: w.tone,
+        until: now + Math.min(11000, 4000 + w.text.length * 55),
+      })
     if (spoken.get(p.id).until > now) talking.add(p.id)
   }
   return talking
@@ -662,7 +715,10 @@ function markers(talking, now) {
   const target = s.trail[0] ?? centers.bridge
   $('#arrow').style.transform =
     'rotate(' + (Math.atan2(target.x - s.player.x, s.player.z - target.z) + scene.heading()) + 'rad)'
-  const candidates = [...s.people, ...s.objects.filter((o) => o.kind === 'light' || o.kind==='shrine' || o.building)]
+  const candidates = [
+    ...s.people,
+    ...s.objects.filter((o) => o.kind === 'light' || o.kind === 'shrine' || o.building),
+  ]
   const shown = new Set(),
     // Keep labels clear of the panels drawn over the valley.
     boxes = ['#quest', '#reports', 'nav', 'header'].flatMap((q) => {
@@ -676,7 +732,8 @@ function markers(talking, now) {
     const dist = gap(o, s.player),
       person = !!o.rank,
       speaking = person && talking.has(o.id)
-    if (dist > (speaking ? 26 : o.kind === 'light' || o.kind==='shrine' ? 40 : o.building ? 14 : 11)) continue
+    if (dist > (speaking ? 26 : o.kind === 'light' || o.kind === 'shrine' ? 40 : o.building ? 14 : 11))
+      continue
     let p
     if (person) p = scene.over(o.id)
     else p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
@@ -697,7 +754,9 @@ function markers(talking, now) {
         const l = x + k - w / 2,
           r = x + k + w / 2,
           t = y - h - 6
-        return l > 4 && r < W - 4 && !boxes.some((q) => l < q.r + 4 && r > q.l - 4 && t < q.b + 4 && y > q.t - 4)
+        return (
+          l > 4 && r < W - 4 && !boxes.some((q) => l < q.r + 4 && r > q.l - 4 && t < q.b + 4 && y > q.t - 4)
+        )
       })
     if (!fits) continue
     const slide = fits.k
@@ -745,7 +804,7 @@ function markers(talking, now) {
 }
 addEventListener('keydown', (e) => {
   if (modal.open) {
-    if (['Enter',' '].includes(e.key) && e.target.matches('g[data-op]')) {
+    if (['Enter', ' '].includes(e.key) && e.target.matches('g[data-op]')) {
       e.preventDefault()
       run(e.target.dataset.op)
     }
@@ -769,7 +828,8 @@ addEventListener('keydown', (e) => {
     journal()
     return
   }
-  if (e.code === 'KeyE' && !e.repeat && (s.route.length || commands.length)) run(s.route.length ? 'cancel' : '0')
+  if (e.code === 'KeyE' && !e.repeat && (s.route.length || commands.length))
+    run(s.route.length ? 'cancel' : '0')
   keys.add(e.code)
 })
 addEventListener('keyup', (e) => keys.delete(e.code))
@@ -803,22 +863,15 @@ async function sync(now) {
   const tick = running && !s.end && now - lastTick >= 5500
   const follow = running ? s.moving : s.companionMoving
   const pending = s.thinking || s.asking?.length || s.suggesting
-  const walking = s.route.length && (s.route[0].op!=='wait'||tick)
-  if (
-    !x &&
-    !z &&
-    !queue.length &&
-    !tick &&
-    !walking &&
-    !follow &&
-    (!pending || now - last < 450)
-  ) {
+  const walking = s.route.length && (s.route[0].op !== 'wait' || tick)
+  if (!x && !z && !queue.length && !tick && !walking && !follow && (!pending || now - last < 450)) {
     if (!pending) last = now - 80
     return
   }
   const cmd = queue.shift() ?? {},
     r = scene.heading()
   const setting = {
+    poll: !walking && !follow && !!pending,
     seconds: Math.min(0.24, (now - last) / 1000),
     dx: x * Math.cos(r) + z * Math.sin(r),
     dz: z * Math.cos(r) - x * Math.sin(r),
@@ -901,7 +954,7 @@ ${btn('welcome', 'Into the valley')}</section>`)
   $('[data-op="welcome"]').focus()
 }
 try {
-  scene = paint($('canvas'), s,walkTo)
+  scene = paint($('canvas'), s, walkTo)
   requestAnimationFrame(frame)
 } catch (e) {
   notify('The valley requires WebGL 2. ' + e.message)

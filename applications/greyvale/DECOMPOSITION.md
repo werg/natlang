@@ -4,6 +4,8 @@ Greyvale is a valley of people who each run their own program. Every decision th
 words, weighs evidence or writes something is a typed Natlang function. Crisp code owns bodies,
 space, sound, possessions, stocks, memory storage, scheduling and the all-or-nothing commit of a beat.
 
+See [exploration and arrival decisions](EXPLORATION_DECOMPOSITION.md) for private waymarks, outdoor custody, shrine books and the Animus.
+
 ## Building blocks
 
 | Block | What it is | Form |

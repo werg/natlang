@@ -157,8 +157,31 @@ export function field(s) {
 // How a book's living script is written, for the Animus when it binds one.
 const scripts = `A living script body is TypeScript for a recurring async method over ctx and this. With hook, it runs on that event (${actorEvents.join(', ')}) and reads ctx.event; await this.resumeIn(beats, progress) revisits it with ctx.event.progress. It can use ctx.visible, ctx.superior, ctx.motion, ctx.steps, ctx.beliefs, ctx.state, ctx.voices, await this.recall({source:'voice'}), await this.believe(topic, claim, 'likely', reason), await this.say(words), await this.decide('verse', question, options, evidence) for a judgment guided by the book's verse. Return ctx.wait() or ctx.play(plan), e.g. ctx.play(ctx.follow(person)) or ctx.play(ctx.circuit(siteIds)).`
 const verbs = new Set([
-  'go', 'mark', 'forget', 'say', 'pledge', 'release', 'seminar', 'order', 'give', 'bind', 'hand', 'lend', 'write', 'claim',
-  'take', 'put', 'rest', 'wait', 'recall', 'kindle', 'inspect', 'load', 'enter', 'leave', 'visit',
+  'go',
+  'mark',
+  'forget',
+  'say',
+  'pledge',
+  'release',
+  'seminar',
+  'order',
+  'give',
+  'bind',
+  'hand',
+  'lend',
+  'write',
+  'claim',
+  'take',
+  'put',
+  'rest',
+  'wait',
+  'recall',
+  'kindle',
+  'inspect',
+  'load',
+  'enter',
+  'leave',
+  'visit',
 ])
 // The world the Animus and the suggestions see: the bearer's own observation.
 export function outlook(s) {
@@ -166,20 +189,29 @@ export function outlook(s) {
   return { ...observed, sites: Object.values(centers), scripts }
 }
 // The Animus answers with typed steps. The body checks each when it takes it.
-export async function envision(s, words, think) {
+export async function envision(s, words, think, phase = 'plan') {
   const world = outlook(s)
   const result = await think({ words, world })
+  const plan = []
   for (const p of result.steps) {
-    check(p && verbs.has(p.op), 'The Animus proposed an unknown action.')
+    const explore = phase === 'plan' && p?.op === 'explore' && p === result.steps.at(-1)
+    check(p && (explore || verbs.has(p.op)), 'The Animus proposed an unknown action.')
     check(!p.id || typeof p.id === 'string', 'Use a named destination.')
-    if (p.op === 'go')
+    if (p.op === 'go' || explore)
       check(
-        Object.hasOwn(centers, p.id) || [...world.people, ...world.objects, ...world.waymarks].some((b) => b.id === p.id),
+        Object.hasOwn(centers, p.id) ||
+          [...world.people, ...world.objects, ...world.waymarks].some((b) => b.id === p.id),
         'Choose a known destination.',
       )
     if (p.op === 'say') check(typeof p.text === 'string' && p.text.trim(), 'Supply words for speech.')
+    if (explore) plan.push({ op: 'go', id: p.id }, { op: 'survey', words })
+    else if (p.op === 'take') {
+      const item = world.nearbyItems.find((o) => o.id === p.item)
+      check(item, 'Look around at the destination before choosing an item.')
+      plan.push({ ...p, version: item.version })
+    } else plan.push(p)
   }
-  return { reply: result.reply, plan: result.steps }
+  return { reply: result.reply, plan }
 }
 function broadcast(s, a, d, listeners) {
   let received
@@ -226,16 +258,7 @@ function conclude(s, job, person, answer) {
       book,
       listeners.filter((id) => job.listeners?.includes(id)),
     )
-    note(
-      s,
-      'The book bond',
-      person.name +
-        ' owes you ' +
-        book.title +
-        ' by watch ' +
-        t.due +
-        '.',
-    )
+    note(s, 'The book bond', person.name + ' owes you ' + book.title + ' by watch ' + t.due + '.')
   } else {
     const book = a.pack.find((b) => b.id === t.page.id)
     if (!answer.before?.trim() || !answer.practice?.trim() || !answer.revision?.trim())
@@ -297,7 +320,7 @@ export async function act(s, p) {
   const a = s.player,
     j = s.journey
   if (p.op === 'mark' || p.op === 'forget') {
-    note(s, 'Field map', waymark(s,p))
+    note(s, 'Field map', waymark(s, p))
     return
   }
   const target = people(s).find((b) => b.id === p.id)
@@ -512,9 +535,10 @@ export async function advance(s, input) {
   const len = Math.hypot(dx, dz),
     seconds = Math.max(0, Math.min(0.25, input.seconds || 0))
   const budget = seconds * (a.fatigue >= 8 ? 3 : 6)
-  const step = input.destination && !len && !input.cancel && !input.action
-    ? directWalk(s, input.destination, buildings, [...targets(s), ...visible(s,a), ...(j.waymarks ?? [])])
-    : null
+  const step =
+    input.destination && !len && !input.cancel && !input.action
+      ? directWalk(s, input.destination, buildings, [...targets(s), ...visible(s, a), ...(j.waymarks ?? [])])
+      : null
   if (step || len || input.cancel || input.action) {
     j.plan = []
     delete a.walk
@@ -533,15 +557,20 @@ export async function advance(s, input) {
   if (!p) return
   try {
     if (p.op === 'go') {
-      const goal = p.spot ?? (Object.hasOwn(centers, p.id)
-        ? centers[p.id]
-        : [...targets(s), ...visible(s, a), ...(j.waymarks ?? [])].find((b) => b.id === p.id))
+      const goal =
+        p.spot ??
+        (Object.hasOwn(centers, p.id)
+          ? centers[p.id]
+          : [...targets(s), ...visible(s, a), ...(j.waymarks ?? [])].find((b) => b.id === p.id))
       check(goal && !a.inside, 'The destination is no longer available.')
       if (!budget) return
-      const arrived = travel(s,a,goal,budget,buildings)
-      observe(s,a)
+      const arrived = travel(s, a, goal, budget, buildings)
+      observe(s, a)
       if (!arrived) return
       delete a.walk
+    } else if (p.op === 'survey') {
+      j.plan.shift()
+      return { phase: 'arrive', words: p.words }
     } else if (p.op === 'wait') {
       p.until ??= s.t * 4 + s.beat + 1
       if (s.t * 4 + s.beat < p.until) return

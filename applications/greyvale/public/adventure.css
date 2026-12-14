@@ -755,7 +755,9 @@ kbd {
   border-radius: 4px;
   background: #0a1a22;
   color: var(--accent);
-  font: 11px/1.5 Inter, sans-serif;
+  font:
+    11px/1.5 Inter,
+    sans-serif;
   text-align: center;
 }
 #context .primary kbd {
@@ -813,7 +815,9 @@ kbd {
   animation: bubble 0.32s ease-out;
 }
 .mark.speaking .name {
-  font: 11px Inter, sans-serif;
+  font:
+    11px Inter,
+    sans-serif;
   letter-spacing: 1.4px;
   text-transform: uppercase;
   color: var(--teal);
@@ -821,13 +825,17 @@ kbd {
 .mark.speaking .tone {
   display: inline;
   margin-left: 5px;
-  font: italic 12px Lora, serif;
+  font:
+    italic 12px Lora,
+    serif;
   color: #c9b98f;
 }
 .mark.speaking .said {
   display: block;
   margin-top: 3px;
-  font: 14px/1.42 Lora, serif;
+  font:
+    14px/1.42 Lora,
+    serif;
   color: #fff6e0;
 }
 .mark.speaking:after {
@@ -889,7 +897,9 @@ kbd {
   border: 1px solid #9cf4df47;
   background: #0b1f28d9;
   color: #d8eee7;
-  font: 13px Lora, serif;
+  font:
+    13px Lora,
+    serif;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -909,7 +919,9 @@ kbd {
 }
 .chip.primed:after {
   content: 'Send ↵';
-  font: 10px Inter, sans-serif;
+  font:
+    10px Inter,
+    sans-serif;
   letter-spacing: 1px;
   text-transform: uppercase;
   color: var(--teal);
@@ -960,7 +972,9 @@ kbd {
   color: var(--teal);
 }
 .why li em {
-  font: 12px Inter, sans-serif;
+  font:
+    12px Inter,
+    sans-serif;
   font-style: normal;
   text-align: right;
   color: var(--accent);
@@ -1010,7 +1024,9 @@ kbd {
   padding: 10px 22px;
   color: #10232a;
   background: var(--accent);
-  font: 15px Cinzel, serif;
+  font:
+    15px Cinzel,
+    serif;
 }
 @media (max-width: 720px) {
   #guide p {
@@ -1085,9 +1101,15 @@ dialog h3 {
   animation: breathe 1.4s ease-in-out infinite;
 }
 
-canvas { cursor: crosshair }
-canvas:active { cursor: grabbing }
-.chart svg { cursor: crosshair }
+canvas {
+  cursor: crosshair;
+}
+canvas:active {
+  cursor: grabbing;
+}
+.chart svg {
+  cursor: crosshair;
+}
 .chart .itinerary {
   stroke-dasharray: 3 6;
   stroke-linecap: round;
@@ -1095,18 +1117,69 @@ canvas:active { cursor: grabbing }
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .itinerary { animation: thread 1.4s linear infinite }
-  @keyframes thread { to { stroke-dashoffset: -18 } }
+  .itinerary {
+    animation: thread 1.4s linear infinite;
+  }
+  @keyframes thread {
+    to {
+      stroke-dashoffset: -18;
+    }
+  }
 }
-.pins { margin-bottom: 14px }
-.pins > div { display:flex; gap:6px; margin-top:6px }
-.pins > div button:first-child { flex:1; text-align:left; color:var(--accent); overflow-wrap:anywhere }
-#pinform { padding:4px; background:#0b2028aa; border:var(--line); border-radius:9px }
-#pinform input { min-width:0; flex:1; width:0; margin:0; border:none; background:none }
-#pinform button { margin:0; white-space:nowrap; color:var(--teal) }
-#plotted:not(:empty) { border-left:2px solid var(--accent); margin:12px 0; padding:6px 12px; background:#ffd27712 }
-#plotted small { display:block; margin-bottom:6px }
-#quest small {overflow-wrap:anywhere}
-.shrines { color:#ecd7ff; margin:12px 0 }
-.shrines summary { cursor:pointer; font:16px Cinzel }
-.shrines button { margin:2px 0 }
+.pins {
+  margin-bottom: 14px;
+}
+.pins > div {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.pins > div button:first-child {
+  flex: 1;
+  text-align: left;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+#pinform {
+  padding: 4px;
+  background: #0b2028aa;
+  border: var(--line);
+  border-radius: 9px;
+}
+#pinform input {
+  min-width: 0;
+  flex: 1;
+  width: 0;
+  margin: 0;
+  border: none;
+  background: none;
+}
+#pinform button {
+  margin: 0;
+  white-space: nowrap;
+  color: var(--teal);
+}
+#plotted:not(:empty) {
+  border-left: 2px solid var(--accent);
+  margin: 12px 0;
+  padding: 6px 12px;
+  background: #ffd27712;
+}
+#plotted small {
+  display: block;
+  margin-bottom: 6px;
+}
+#quest small {
+  overflow-wrap: anywhere;
+}
+.shrines {
+  color: #ecd7ff;
+  margin: 12px 0;
+}
+.shrines summary {
+  cursor: pointer;
+  font: 16px Cinzel;
+}
+.shrines button {
+  margin: 2px 0;
+}

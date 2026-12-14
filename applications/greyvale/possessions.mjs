@@ -18,14 +18,22 @@ export function inventory(a) {
   )
 }
 // A private pin remembers a place. A physical cache belongs to whoever can reach it.
-function containers(s,a) {
- if(a.inside)return s.fixtures.filter(o=>o.id===a.inside)
- const here=point(a)
- return (s.caches??[]).filter(o=>gap(o,here)<=2)
+function containers(s, a) {
+  if (a.inside) return s.fixtures.filter((o) => o.id === a.inside)
+  const here = point(a)
+  return (s.caches ?? []).filter((o) => gap(o, here) <= 2)
 }
-export function nearbyItems(s,a) {
- return containers(s,a).flatMap(room=>(room.pack??[]).map(({id,version,kind,title})=>
-  reference('Possession',{id,version,kind,title,at:a.at,name:title,...(a.inside?{}:{x:room.x,z:room.z})},a.inside?'inside':'local',['take'])))
+export function nearbyItems(s, a) {
+  return containers(s, a).flatMap((room) =>
+    (room.pack ?? []).map(({ id, version, kind, title }) =>
+      reference(
+        'Possession',
+        { id, version, kind, title, at: a.at, name: title, ...(a.inside ? {} : { x: room.x, z: room.z }) },
+        a.inside ? 'inside' : 'local',
+        ['take'],
+      ),
+    ),
+  )
 }
 export function receive(s, a, item, from, delivery) {
   a.pack.push(item)
@@ -94,9 +102,16 @@ export function checkAddress(address) {
 export function transfer(s, a, { method, id, version, to, delivery }) {
   const lend = method === 'lend'
   if (lend) method = 'pass'
-  const places=containers(s,a)
-  const room=method==='take'?places.find(o=>o.pack?.some(item=>item.id===id&&item.version===version)):
-   a.inside?places[0]:places.find(o=>gap(o,point(a))<0.05)??{...point(a),name:'A wayside cache',pack:[]}
+  const places = method === 'pass' ? [] : containers(s, a)
+  let room
+  if (method === 'take')
+    room = places.find((o) => o.pack?.some((item) => item.id === id && item.version === version))
+  else if (method === 'put') {
+    const here = point(a)
+    room = a.inside
+      ? places[0]
+      : (places.find((o) => gap(o, here) < 0.05) ?? { ...here, name: 'A wayside cache', pack: [] })
+  } else if (method !== 'pass') return
   const source = method === 'take' ? room : a
   const destination = method === 'put' ? room : method === 'take' ? a : cast(s).find((b) => b.id === to)
   if (!source || !destination || source === destination) return
@@ -113,11 +128,10 @@ export function transfer(s, a, { method, id, version, to, delivery }) {
   source.pack.splice(source.pack.indexOf(item), 1)
   item.version++
   if (destination === room) {
-    if(!a.inside&&!places.includes(room))(s.caches??=[]).push(room)
+    if (!a.inside && !places.includes(room)) (s.caches ??= []).push(room)
     ;(room.pack ??= []).push(item)
-  }
-  else receive(s, destination, item, source.name, method === 'pass' ? delivery : undefined)
-  if(method==='take'&&!a.inside&&!room.pack.length)s.caches.splice(s.caches.indexOf(room),1)
+  } else receive(s, destination, item, source.name, method === 'pass' ? delivery : undefined)
+  if (method === 'take' && !a.inside && !room.pack.length) s.caches.splice(s.caches.indexOf(room), 1)
   if (method === 'pass' || method === 'take')
     returned(s, destination, item, method === 'pass' ? source : null)
   return item

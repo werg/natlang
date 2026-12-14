@@ -29,3 +29,13 @@ load of a campaign that predates them. Each teaches a method. The witness choose
 credit a voice, a guest chooses whether to give thanks and a visitor chooses whether to
 write a dispatch. Those judgments are natural-language verses applied by the shared typed
 judgment page. Hooks only gather private evidence, check scope and enact the result.
+
+## Decisions deferred until arrival
+
+“Bring back the book if there is one” needs an observation at the destination.
+The planning function may finish with an exploration step. The host resolves it as a
+walk followed by a fresh observation. The arrival function sees the original request
+and the bearer's new view. It can choose ordinary steps or report a missing item.
+This last function has no exploration operation. A failed walk clears the continuation,
+and a movement or cancellation supersedes both phases through the existing generation.
+The body checks custody, location and the observed item version again at pickup.

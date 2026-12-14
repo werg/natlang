@@ -11,6 +11,7 @@ export function move(s, a, dx, dz, buildings) {
   if (clear({ ...q, z: p.z + dz }, buildings)) q.z += dz
   const dist = gap(p, q)
   if (dist < 0.0001) return false
+  if (a === s.player) s.journey.hasWalked = true
   if (a.visit === undefined && present(a)) a.visit = a.at
   a.place = { x: q.x / 5, y: q.z / 4 }
   a.heading = Math.atan2(q.x - p.x, q.z - p.z)

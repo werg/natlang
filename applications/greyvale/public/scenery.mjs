@@ -70,7 +70,14 @@ function body(scene, a) {
     boot = 0x39262a,
     cloth = hero || mira ? boot : pick(trousers),
     gold = 0xf5bd59
-  const style = hero || mira || elf ? 'plain' : pick(soldier ? ['hood', 'cap', 'helm', 'bare', 'hood'] : ['hat', 'kerchief', 'bare', 'hood', 'cap', 'bun'])
+  const style =
+    hero || mira || elf
+      ? 'plain'
+      : pick(
+          soldier
+            ? ['hood', 'cap', 'helm', 'bare', 'hood']
+            : ['hat', 'kerchief', 'bare', 'hood', 'cap', 'bun'],
+        )
   const legs = [],
     arms = []
   for (const side of [-1, 1]) {
@@ -121,12 +128,31 @@ function body(scene, a) {
   const cape = part(torso, 'taper', cloak, 0, -0.118, -0.277, 0.441, 0.91, 0.16)
   cape.rotation.x = 0.21
   part(torso, 'taper', gold, 0, -0.545, -0.37, 0.437, 0.052, 0.154)
-  const scarf = part(torso, 'pole', hero ? 0xf0ad3b : mira ? 0xf9dfaa : pick(scarves), 0, 0.676, 0, 0.328, 0.132, 0.307)
+  const scarf = part(
+    torso,
+    'pole',
+    hero ? 0xf0ad3b : mira ? 0xf9dfaa : pick(scarves),
+    0,
+    0.676,
+    0,
+    0.328,
+    0.132,
+    0.307,
+  )
   scarf.rotation.z = 0.09
   if (hero) {
     part(head, 'pole', gold, 0, 1.146, -0.03, 0.295, 0.088)
     for (let n = 0; n < 6; n++)
-      part(head, 'cone', gold, 0.268 * Math.sin((n * pi) / 3), 1.244, 0.268 * Math.cos((n * pi) / 3) - 0.03, 0.073, 0.16)
+      part(
+        head,
+        'cone',
+        gold,
+        0.268 * Math.sin((n * pi) / 3),
+        1.244,
+        0.268 * Math.cos((n * pi) / 3) - 0.03,
+        0.073,
+        0.16,
+      )
     top = 1.33
     part(torso, 'gem', gold, 0, 0.17, -0.428, 0.121, 0.19, 0.037)
     part(torso, 'gem', 0x95fff8, 0, 0.17, -0.464, 0.063, 0.104, 0.018, true)
@@ -138,8 +164,17 @@ function body(scene, a) {
       part(head, 'cone', skin, sign * 0.314, 0.97, 0, 0.082, 0.29).rotation.z = -sign * 1.04
       part(head, 'gem', gold, sign * 0.27, 0.86, 0.025, 0.025, 0.09, 0.03)
       for (let i = 0; i < 4; i++)
-        part(head, 'gem', i % 2 ? 0x99dabc : gold, sign * (0.056 + i * 0.055), 1.2 - i * 0.016, 0.23 - i * 0.023, 0.038, 0.115, 0.026).rotation.z =
-          -sign * (i + 1) * 0.23
+        part(
+          head,
+          'gem',
+          i % 2 ? 0x99dabc : gold,
+          sign * (0.056 + i * 0.055),
+          1.2 - i * 0.016,
+          0.23 - i * 0.023,
+          0.038,
+          0.115,
+          0.026,
+        ).rotation.z = -sign * (i + 1) * 0.23
       part(torso, 'taper', hair, sign * 0.215, 0.727, 0.14, 0.074, 0.57, 0.062)
     }
     part(torso, 'gem', 0xb7ffe0, 0, 0.61, 0.318, 0.074, 0.13, 0.05, true)
@@ -261,7 +296,10 @@ function cloud(scene, tint) {
   puff(0.12, 0.06, 0.14, 0.1)
   puff(0.2, -0.17, 0.045, 0.04)
   puff(0.25, -0.24, 0.028, 0.025)
-  const rim = new T.Mesh(shapes.round, new T.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.45 }))
+  const rim = new T.Mesh(
+    shapes.round,
+    new T.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.45 }),
+  )
   rim.position.z = -0.01
   rim.scale.set(0.305, 0.155, 0.01)
   g.add(rim)
@@ -322,11 +360,16 @@ export function paint(canvas, initial, onGround) {
   }
   // Soften only foreground scenery over the commander. Keep trees in the landscape,
   // keep their shadows, and leave the visibility simulation alone.
-  const sightline = {value:new T.Vector4()}
-  const scenery = [matte.clone(),glow.clone()]
-  for(const material of scenery)material.onBeforeCompile=shader=>{
-    shader.uniforms.sightline=sightline
-    shader.fragmentShader='uniform vec4 sightline;\n'+shader.fragmentShader.replace('#include <clipping_planes_fragment>',`
+  const sightline = { value: new T.Vector4() }
+  const scenery = [matte.clone(), glow.clone()]
+  for (const material of scenery)
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.sightline = sightline
+      shader.fragmentShader =
+        'uniform vec4 sightline;\n' +
+        shader.fragmentShader.replace(
+          '#include <clipping_planes_fragment>',
+          `
       #include <clipping_planes_fragment>
       if (1.0 / gl_FragCoord.w < sightline.w - 0.45) {
         vec2 delta = (gl_FragCoord.xy - sightline.xy) / sightline.z;
@@ -335,8 +378,9 @@ export function paint(canvas, initial, onGround) {
           float grain = fract(52.982 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711,0.00584))));
           if (grain > coverage) discard;
         }
-      }`)
-  }
+      }`,
+        )
+    }
   function flush() {
     for (const { type, light, list } of batches.values()) {
       const mesh = new T.InstancedMesh(shapes[type], scenery[Number(light)], list.length)
@@ -370,7 +414,10 @@ export function paint(canvas, initial, onGround) {
     for (let i = 0; i < points.length / 3 - 2; i += 2) indices.push(i, i + 2, i + 1, i + 1, i + 2, i + 3)
     g.setIndex(indices)
     g.computeVertexNormals()
-    const m = new T.Mesh(g, new T.MeshStandardMaterial({ color, side: T.DoubleSide, roughness, metalness: 0.08 }))
+    const m = new T.Mesh(
+      g,
+      new T.MeshStandardMaterial({ color, side: T.DoubleSide, roughness, metalness: 0.08 }),
+    )
     m.receiveShadow = true
     world.add(m)
   }
@@ -565,33 +612,79 @@ export function paint(canvas, initial, onGround) {
       for (const a of [-1, 1]) add('box', trim, x + a, y + 0.25, z, 0.21, 0.6, 0.51)
     }
   }
+  const dot = softDot()
   // The old wayside libraries, each built around one suspended piece of coloured glass.
-  const reliquaries=shrines.map(({x,z},index)=>{
-    const y=ground(x,z)
-    const color=[0x88ffee,0xffcb70,0xbda2ff][index]
-    const basalt=0x465059,stone=0x89857a
-    for(const side of [-1,1]){
-      const u=x+side*2.15
-      for(let i=0;i<5;i++)
-        add('box',i%2?stone:basalt,u,y+i*.85+.33,z-1.6,i===0?1.42:.93,1,.96)
-      for(const h of [1.32,3.98])add('box',brass,u,y+h,z-1.6,1.15,.12,1.08)
-      add('box',color,u,y+2.55,z-1.09,.075,1.8,.05,0,0,true)
-      add('stone',stone,u,y+.36,z+1.4,.74,.72,.72)
-      add('pole',brass,u,y+1,z+1.4,.31,.14)
-      add('gem',color,u,y+1.36,z+1.4,.17,.41,.17,0,0,true)
+  const reliquaries = shrines.map(({ x, z }, index) => {
+    const y = ground(x, z - 1.6)
+    const color = [0x88ffee, 0xffcb70, 0xbda2ff][index]
+    const basalt = 0x465059,
+      stone = 0x89857a
+    for (const side of [-1, 1]) {
+      const u = x + side * 2.15
+      for (let i = 0; i < 5; i++)
+        add('box', i % 2 ? stone : basalt, u, y + i * 0.85 + 0.33, z - 1.6, i === 0 ? 1.42 : 0.93, 1, 0.96)
+      for (const h of [1.32, 3.98]) add('box', brass, u, y + h, z - 1.6, 1.15, 0.12, 1.08)
+      add('box', color, u, y + 2.55, z - 1.09, 0.075, 1.8, 0.05, 0, 0, true)
+      const base = ground(u, z + 1.4)
+      add('box', basalt, u, y - 0.4, z - 1.6, 1.55, 1.1, 1.4)
+      add('stone', stone, u, base + 0.24, z + 1.4, 0.74, 0.72, 0.72)
+      add('pole', brass, u, base + 0.88, z + 1.4, 0.31, 0.14)
+      add('gem', color, u, base + 1.24, z + 1.4, 0.17, 0.41, 0.17, 0, 0, true)
     }
-    for(let i=0;i<=12;i++){
-      const a=i*pi/12
-      add('box',i===6?brass:basalt,x+2.15*Math.cos(a),y+4.4+2.15*Math.sin(a),z-1.6,.93,.58,1.02,0,a)
+    for (let i = 0; i <= 12; i++) {
+      const a = (i * pi) / 12
+      add(
+        'box',
+        i === 6 ? brass : basalt,
+        x + 2.15 * Math.cos(a),
+        y + 4.4 + 2.15 * Math.sin(a),
+        z - 1.6,
+        0.93,
+        0.58,
+        1.02,
+        0,
+        a,
+      )
     }
-    const root=group(world,x,y+3.9,z-1.6)
-    const ring=part(root,'ring',brass,0,0,0,1.23,1.23,1.23)
-    const jewel=part(root,'gem',color,0,0,0,.4,.92,.4,true)
-    for(let i=0;i<12;i++){
-      const a=i*pi/6
-      part(ring,'gem',color,Math.cos(a),Math.sin(a),0,.05,.1,.05,true)
+    const root = group(world, x, y + 3.9, z - 1.6)
+    const ring = part(root, 'ring', brass, 0, 0, 0, 1.23, 1.23, 1.23)
+    const jewel = part(root, 'gem', color, 0, 0, 0, 0.4, 0.92, 0.4, true)
+    for (let i = 0; i < 12; i++) {
+      const a = (i * pi) / 6
+      part(ring, 'gem', color, Math.cos(a), Math.sin(a), 0, 0.05, 0.1, 0.05, true)
     }
-    return {ring,jewel}
+    const aura = new T.Sprite(
+      new T.SpriteMaterial({
+        map: dot,
+        color,
+        transparent: true,
+        blending: T.AdditiveBlending,
+        depthWrite: false,
+      }),
+    )
+    aura.scale.setScalar(5)
+    root.add(aura)
+    const scatter = seeded('garden' + index)
+    for (let i = 0; i < 280; i++) {
+      const a = i * 2.39996,
+        r = 2 + scatter() * 10
+      const u = x + r * Math.cos(a),
+        v = z + r * Math.sin(a),
+        h = ground(u, v)
+      if (Math.abs(x - u) < 1.9 && v > z - 3) continue
+      const size = 0.1 + 0.33 * scatter()
+      add('cone', i % 2 ? 0x719348 : 0x91aa58, u, h + size * 0.34, v, size * 0.27, size)
+      if (i % 3 === 0)
+        add('stone', i % 2 ? color : 0xffe6af, u, h + size * 0.8, v, 0.068, 0.07, 0.07, 0, 0, true)
+    }
+    for (let i = 0; i < 42; i++) {
+      const a = (i * pi) / 21,
+        u = x + 3.45 * Math.cos(a),
+        v = z + 3.45 * Math.sin(a)
+      add('stone', i % 2 ? 0xa9a18b : 0xc2b59b, u, ground(u, v) - 0.04, v, 0.36, 0.19, 0.32, a)
+    }
+    for (let i = 0; i < 4; i++) tree(x + (i % 2 ? 1 : -1) * (4 + i), z - 6 - i, 7 + i, index !== 2)
+    return { ring, jewel, aura }
   })
   for (let i = 0; i < 1150; i++) {
     const c = towns[i % towns.length]
@@ -603,7 +696,7 @@ export function paint(canvas, initial, onGround) {
       road.some((p) => Math.abs(p.x - x) < 2.6 && Math.abs(p.z - z) < 2.6)
     )
       continue
-    if(!shrines.some(p=>Math.hypot(p.x-x,p.z-z)<9))tree(x, z, rand() * 8 + 4, rand() < 0.22)
+    if (!shrines.some((p) => Math.hypot(p.x - x, p.z - z) < 9)) tree(x, z, rand() * 8 + 4, rand() < 0.22)
   }
   for (let i = 0; i < 66; i++) {
     const angle = (i * 2 * pi) / 66
@@ -656,7 +749,12 @@ export function paint(canvas, initial, onGround) {
   }
   const rainGeometry = new T.BufferGeometry()
   rainGeometry.setAttribute('position', new T.Float32BufferAttribute(rainPts, 3))
-  const rainMaterial = new T.LineBasicMaterial({ color: 0xc8e6f2, transparent: true, opacity: 0, depthWrite: false })
+  const rainMaterial = new T.LineBasicMaterial({
+    color: 0xc8e6f2,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  })
   const rain = group(world),
     sheets = [0, 20].map((y) => {
       const l = new T.LineSegments(rainGeometry, rainMaterial)
@@ -666,7 +764,6 @@ export function paint(canvas, initial, onGround) {
       return l
     })
   // Night: warm haloes on every lit window, a few real lights near the commander and stars.
-  const dot = softDot()
   const haloGeometry = new T.BufferGeometry().setFromPoints(windows)
   const haloMaterial = new T.PointsMaterial({
     map: dot,
@@ -723,28 +820,37 @@ export function paint(canvas, initial, onGround) {
   const ray = new T.Raycaster()
   canvas.onpointerdown = (e) => {
     if (!e.isPrimary || e.button !== 0) return
-    drag = {x:e.clientX, y:e.clientY, moved:false}
+    drag = { x: e.clientX, y: e.clientY, moved: false }
     canvas.setPointerCapture(e.pointerId)
   }
   canvas.onpointermove = (e) => {
     if (!drag || !e.isPrimary) return
-    const dx=e.clientX-drag.x, dy=e.clientY-drag.y
-    if (!drag.moved && Math.hypot(dx,dy)<6) return
+    const dx = e.clientX - drag.x,
+      dy = e.clientY - drag.y
+    if (!drag.moved && Math.hypot(dx, dy) < 6) return
     yaw -= dx * 0.006
     pitch = Math.max(0.14, Math.min(1.31, pitch + dy * 0.005))
-    drag={x:e.clientX,y:e.clientY,moved:true}
+    drag = { x: e.clientX, y: e.clientY, moved: true }
   }
-  canvas.onpointerup = e => {
+  canvas.onpointerup = (e) => {
     if (!drag || !e.isPrimary) return
-    const tap = !drag.moved && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6
-    drag=null
-    if(!tap || !world.visible) return
-    const bounds=canvas.getBoundingClientRect()
-    ray.setFromCamera({x:2*(e.clientX-bounds.left)/bounds.width-1,y:1-2*(e.clientY-bounds.top)/bounds.height},camera)
-    const hit=ray.intersectObject(earth,false)[0]
-    if(hit)onGround?.({x:hit.point.x,z:hit.point.z})
+    const tap = !drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6
+    drag = null
+    if (!tap || !world.visible) return
+    const bounds = canvas.getBoundingClientRect()
+    ray.setFromCamera(
+      {
+        x: (2 * (e.clientX - bounds.left)) / bounds.width - 1,
+        y: 1 - (2 * (e.clientY - bounds.top)) / bounds.height,
+      },
+      camera,
+    )
+    const hit = ray.intersectObject(earth, false)[0]
+    if (hit) onGround?.({ x: hit.point.x, z: hit.point.z })
   }
-  canvas.onlostpointercapture=canvas.onpointercancel=e=>{if(e.isPrimary)drag=null}
+  canvas.onlostpointercapture = canvas.onpointercancel = (e) => {
+    if (e.isPrimary) drag = null
+  }
   canvas.onwheel = (e) => {
     e.preventDefault()
     zoom = Math.max(4, Math.min(50, zoom * Math.exp(e.deltaY * 0.001)))
@@ -789,45 +895,49 @@ export function paint(canvas, initial, onGround) {
     return night
   }
   // The lantern traces the body's actual turns across open ground.
-  const pathLight=new T.InstancedMesh(shapes.gem,new T.MeshBasicMaterial({color:0xbffff1}),96)
-  pathLight.frustumCulled=false
+  const pathLight = new T.InstancedMesh(shapes.gem, new T.MeshBasicMaterial({ color: 0xbffff1 }), 96)
+  pathLight.frustumCulled = false
   world.add(pathLight)
-  const star=group(world,0,0,0)
-  const wheel=part(star,'ring',0xffda84,0,0.12,0,.62,.62,.62,true)
-  wheel.rotation.x=pi/2
-  const shard=part(star,'gem',0xcaffef,0,.7,0,.17,.35,.17,true)
-  const cache=group(world,0,0,0)
-  part(cache,'box',0xbd7444,0,.18,0,.58,.34,.42)
-  part(cache,'box',0xfed48a,0,.19,0,.085,.36,.44,true)
-  part(cache,'box',0xfed48a,0,.19,0,.6,.36,.07,true)
-  function showTrail(s,t,p) {
-    const item=s.nearbyItems.find(o=>Number.isFinite(o.x))
-    cache.visible=!!item
-    if(item)cache.position.set(item.x,ground(item.x,item.z),item.z)
-    const path=s.trail??[],end=path.at(-1)
-    star.visible=!!end
-    pathLight.count=0
-    if(!end)return
-    const surfaceAt=(x,z)=>ground(x,z)+(Math.abs(x-river(z))<9&&Math.abs(z-188)<3.1?.6:.18)
-    star.position.set(end.x,surfaceAt(end.x,end.z),end.z)
-    shard.position.y=.78+.12*Math.sin(3*t)
-    shard.rotation.y=t
-    let a=p,step=.25+((t*1.35)%.95)
-    for(const b of path){
-      const length=gap(a,b)
-      for(;step<length && pathLight.count<96;step+=.95){
-        const x=a.x+(b.x-a.x)*step/length,z=a.z+(b.z-a.z)*step/length
-        dummy.position.set(x,surfaceAt(x,z),z)
-        dummy.rotation.set(0,t,0)
-        dummy.scale.setScalar(.078+.02*Math.sin(t*4-pathLight.count))
+  const star = group(world, 0, 0, 0)
+  const wheel = part(star, 'ring', 0xffda84, 0, 0.12, 0, 0.62, 0.62, 0.62, true)
+  wheel.rotation.x = pi / 2
+  const shard = part(star, 'gem', 0xcaffef, 0, 0.7, 0, 0.17, 0.35, 0.17, true)
+  const cache = group(world, 0, 0, 0)
+  part(cache, 'box', 0xbd7444, 0, 0.18, 0, 0.58, 0.34, 0.42)
+  part(cache, 'box', 0xfed48a, 0, 0.19, 0, 0.085, 0.36, 0.44, true)
+  part(cache, 'box', 0xfed48a, 0, 0.19, 0, 0.6, 0.36, 0.07, true)
+  function showTrail(s, t, p) {
+    const item = s.nearbyItems.find((o) => Number.isFinite(o.x))
+    cache.visible = !!item
+    if (item) cache.position.set(item.x, ground(item.x, item.z), item.z)
+    const path = s.trail ?? [],
+      end = path.at(-1)
+    star.visible = !!end
+    pathLight.count = 0
+    if (!end) return
+    const surfaceAt = (x, z) =>
+      ground(x, z) + (Math.abs(x - river(z)) < 9 && Math.abs(z - 188) < 3.1 ? 0.6 : 0.18)
+    star.position.set(end.x, surfaceAt(end.x, end.z), end.z)
+    shard.position.y = 0.78 + 0.12 * Math.sin(3 * t)
+    shard.rotation.y = t
+    let a = p,
+      step = 0.25 + ((t * 1.35) % 0.95)
+    for (const b of path) {
+      const length = gap(a, b)
+      for (; step < length && pathLight.count < 96; step += 0.95) {
+        const x = a.x + ((b.x - a.x) * step) / length,
+          z = a.z + ((b.z - a.z) * step) / length
+        dummy.position.set(x, surfaceAt(x, z), z)
+        dummy.rotation.set(0, t, 0)
+        dummy.scale.setScalar(0.078 + 0.02 * Math.sin(t * 4 - pathLight.count))
         dummy.updateMatrix()
-        pathLight.setMatrixAt(pathLight.count++,dummy.matrix)
+        pathLight.setMatrixAt(pathLight.count++, dummy.matrix)
       }
-      if(pathLight.count>=96)break
-      step-=length
-      a=b
+      if (pathLight.count >= 96) break
+      step -= length
+      a = b
     }
-    pathLight.instanceMatrix.needsUpdate=true
+    pathLight.instanceMatrix.needsUpdate = true
   }
   function frame(s, t, cues = {}) {
     const dt = Math.min(0.09, t - last)
@@ -886,11 +996,12 @@ export function paint(canvas, initial, onGround) {
       m.pose(t, Math.min(d * 3, 1), dt, cues.talking?.has(a.id) ? 1 : 0, m.thinking)
     }
     const p = actorMap.get('commander').root.position
-    showTrail(s,t,p)
-    for(const {ring,jewel} of reliquaries){
-      ring.rotation.z=t*.16
-      jewel.rotation.y=t
-      jewel.position.y=Math.sin(t*1.6)*.17
+    showTrail(s, t, p)
+    for (const { ring, jewel, aura } of reliquaries) {
+      aura.material.opacity = 0.42 + night * 0.33 + Math.sin(t * 2) * 0.08
+      ring.rotation.z = t * 0.16
+      jewel.rotation.y = t
+      jewel.position.y = Math.sin(t * 1.6) * 0.17
     }
     for (const tile of tiles) {
       const b = tile.boundingSphere,
@@ -913,7 +1024,12 @@ export function paint(canvas, initial, onGround) {
         const gem = part(g, 'gem', 0xa0fffb, 0, 1.55, 0, 0.23, 0.44, 0.23, true)
         part(g, 'ring', brass, 0, 1.56, 0, 0.43, 0.59, 0.43)
         gem.userData.halo = new T.Sprite(
-          new T.SpriteMaterial({ map: dot, transparent: true, blending: T.AdditiveBlending, depthWrite: false }),
+          new T.SpriteMaterial({
+            map: dot,
+            transparent: true,
+            blending: T.AdditiveBlending,
+            depthWrite: false,
+          }),
         )
         gem.userData.halo.position.y = 1.56
         gem.userData.halo.scale.setScalar(2.4)
@@ -990,12 +1106,18 @@ export function paint(canvas, initial, onGround) {
     }
     camera.lookAt(center)
     const range = camera.position.distanceTo(center)
-    sightline.value.set(canvas.width/2, canvas.height/2, canvas.height*camera.projectionMatrix.elements[5]*.99/range, range)
+    sightline.value.set(
+      canvas.width / 2,
+      canvas.height / 2,
+      (canvas.height * camera.projectionMatrix.elements[5] * 0.99) / range,
+      range,
+    )
     // Thought clouds keep a readable size from afar; names rise above them smoothly.
     for (const m of actorMap.values()) {
       const c = m.cloud,
         k = Math.max(1, camera.position.distanceTo(m.root.position) / 14)
-      m.rise = (m.rise ?? 0.3) + ((m.thinking ? 0.3 + 0.36 * k : 0.3) - (m.rise ?? 0.3)) * (1 - Math.exp(-dt * 8))
+      m.rise =
+        (m.rise ?? 0.3) + ((m.thinking ? 0.3 + 0.36 * k : 0.3) - (m.rise ?? 0.3)) * (1 - Math.exp(-dt * 8))
       c.g.visible = m.root.visible && m.thinking
       if (!c.g.visible) continue
       c.g.position.copy(m.root.position)
