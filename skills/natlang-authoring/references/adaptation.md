@@ -209,3 +209,11 @@ For a developer review that needs specific evidence, call
 only with shareable training data. Return undefined to omit a case. Return finite JSON to keep a
 selected excerpt in the report and send it to the strategist on `campaign.advise(lab)`. Omit the
 callback for a review based on coverage and failed checks alone.
+
+### Investigate a wrong result
+
+Use `cognition().inventory` and `capabilitySource(name)` from `@natlang/node/optimize` for typed, reusable judgments. Choose a registered name. Run public diagnostics with `runtime.run(() => assessCapabilities())`. Measure task effects independently.
+
+Import `selectReference`, `bindRoles`, `bindQuotation` and `evidenceAt` from the runtime. Pass only visible candidates, a safe projection and an async boolean predicate. Handle selected, missing and ambiguous separately. Bind role indices to the same snapshot, using null when unknown. An invalid index means the caller must supply a visible reference or abstain. A quotation returns normalized whole tokens and their start position or null. Use local event times and a finite cutoff. Supply newest-first order for ties. Count unique original sources, even when several messengers repeat a report. A role index or a matching quote alone never establishes authority.
+
+For behavior over time, `playScenario` requires a nonempty chronological script. Validate every actor view and effect. Use `experiment` for finite staged interventions. Put concurrent calls inside one stage, name all outputs and check their contracts. If replay diverges, record the missing effect or recapture the case under the current identity. Use original observed rows for comparison. Check words separately with an independent audit.

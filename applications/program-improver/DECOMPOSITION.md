@@ -427,3 +427,24 @@ and finds inclusion-minimal failures among observed subsets. The existing campai
 During a development probe the host can retain an explicitly selected JSON excerpt from each
 failed training outcome. The application chooses the shareable fields. Only the developer review
 receives these excerpts. Case grading, curriculum admission and action selection remain independent.
+
+## Investigating reusable abilities
+
+1. A typed Natlang capability interprets a request, binds participants, resolves a reference,
+   reads an exception, identifies a source, assesses access, orders events, tracks a commitment
+   or asks for missing evidence. The host provides only visible rows, binds references by checked
+   position and retains original objects. Each function has independent examples and identity.
+2. A typed strategist selects a discriminating experiment from a supplied inventory. It receives
+   training evidence, aggregate costs and prior findings. A program cannot authorize itself to
+   see protected cases, promote an edition or execute generated source.
+3. The host replays a finite JSON input through an instrumented async entry. Named outputs are
+   checked against their declared contracts. Exact matching calls can reuse the recorded prefix.
+   Changing a value reexecutes the dependent suffix and preserves the original sample.
+4. A finite world script applies production transitions on a cloned snapshot and checks separate
+   observer projections at each checkpoint. Contrast families grow by legal changes. Minimize
+   measured failures per check and distinguish missing evidence from measured passes.
+5. The compiler builds explicitly supplied source alternatives. Pair observations within each
+   source family, reject regressions, report uncertainty and retain the quality/cost frontier.
+   The existing adaptation gateway meters calls. Training, human effort and operating costs
+   stay distinct. A local content-addressed notebook retains audit evidence and an aggregate
+   capability index for future campaigns. Only independent confirmation supports transfer claims.

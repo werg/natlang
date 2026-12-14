@@ -192,3 +192,47 @@ for a working example.
 The [design walkthrough](DESIGNING_WITH_NATLANG.md) shows how to generate related cases from
 snapshots with `defineRehearsal`, replay the simpler subsets of one failure and run the executable
 developer guide within the strategist's allowance. The guides are also available with `natlang guide`.
+
+## Find the decision that changes the outcome
+
+Use the Node optimization package for a development investigation. Keep execution on a detached snapshot. Only the application knows which parts of its state an observer may see. Record those inputs before invoking the model. Never pass a database connection, unfiltered world state, a live payment operation or an evaluator into a replay.
+
+```js
+import { experiment, summarizeTrials, compareTrials } from '@natlang/node/optimize'
+
+const lab = experiment({
+  identity: buildAndModelDigest,
+  contracts: { item: { type: 'integer', minimum: -1 } },
+  async execute({ words, visible }, stage) {
+    const titles = visible.map(x => x.title)
+    const i = await stage('item', { words, titles }, () => resolveItem(words, titles))
+    if (i >= visible.length) throw Error('Choose a visible item.')
+    return i < 0 ? null : visible[i].id
+  },
+  check: (c, actual) => ({ identified: actual === c.expected }),
+})
+const cases = rehearsal.training()
+const samples = []
+for (const c of cases) samples.push(await lab.record(c))
+const evidence = summarizeTrials(cases, samples)
+const debug = lab.inspect(cases[0], samples[0])
+await debug.replay()
+const alternative = await debug.replace(0, -1)
+```
+
+A stage takes a name, its complete JSON input and a function that computes its output. Supply contracts in the runtime's JSON Schema subset. Group parallel work into one stage. Check application-specific invariants such as ownership and index ranges at the consuming boundary. A replay verifies the case, contract, inputs, path, final output and checks. A replacement keeps the exact prefix and runs the rest again. Use `resume(i)` to sample afresh from step i. For a known successful recording of the same experiment use `diagnose(reference)` to swap matching steps in both directions. A changed input downstream makes that step ineligible for a direct swap. Rerunning stochastic work can change the outcome on its own. Repeat the unchanged suffix before attributing an effect.
+
+Use `audit(async (input, output) => ...)` to apply an independent judge to the replayed output. The judge sees neither the expected answer nor the intermediate claims. If a form says unknown and the spoken reply invents a person, the form check can pass and the speech check can fail. Record both. The audit digest points to the original recording. A digest detects mismatches, it does not authenticate a source.
+
+Use `playScenario(seed, script, { apply, observe, check })` for a chronological script of actions with integer watches. It clones the seed, runs each transition and checks a detached view at every step. Draw related scripts from one source family. Changes observable only to the evaluator must stay out of an actor's input. Label insufficient evidence as such.
+
+### Search representations
+
+1. Inspect `cognition().inventory` and `capabilitySource(name)`. Each capability is a typed Natlang function. Run `assessCapabilities()` inside the runtime for public diagnostic exercises. Record unavailable calls separately from wrong answers. The inventory covers references, roles, intent, time, perspective, commitment, exceptions, attribution and clarification. These examples are public development material.
+2. Build named patches with `compileAlternatives(files, patches)`. Each patch maps relative paths to complete replacement source. An empty patch compiles the baseline. Use the resulting source digest and `load('entry.ts')`. Only execute trusted developer sources. An in-memory compiler provides no isolation for hostile JavaScript.
+3. Register runners in `investigate({directory, application, goal, identity, cases, baseline, experiments, student, strategist, budget})`. Supply only training cases with group and changes from the rehearsal. Include program, exact model and tokenizer, sampling, scorer and runner configuration in identity. Each runner receives the metered driver and one case. Pass only the input to the program. Return an original recorded trial. Use a single writer per notebook. Each `next()` grants one experiment its declared allowance. The baseline runs first. The Natlang investigator chooses a remaining name, predicts an outcome and specifies a disproof. A completed study returns null. A failed invocation can consume provider resources even if no complete receipt was written.
+4. `inventory()` shows completed work and the remaining alternatives. Other studies contribute aggregate counts and spend. The current frontier excludes any previously passing check that regressed, then compares cases passed, local calls and strategist calls. `curriculum(name)` returns minimal failing changes per check and simpler passing controls. Let the suite oracle verify any new exercise before calling `campaign.demonstrate`. Keep source siblings together. Store trusted receipts in a private directory. Protect raw recordings separately.
+5. For a manual comparison use `compareTrials(cases, before.rows, after.rows)`. It pairs by case, counts fixes and losses, lists individual changed checks and resamples whole source groups. An interval needs at least two groups. A tiny group count warrants caution. A practice win can justify an experiment in the existing teaching ladder. It grants no promotion.
+6. After one sealed confirmation, `campaign.verifyTransfer(bundle.id)` reports screening, selection and positive confirmed target lift separately. Only the selected bundle digest receives credit. Repeated reads reuse the existing report. Use a fresh target application and source families to claim cross-application transfer.
+
+The confirmation report includes fit wall time, per-case serving calls, physical scoring requests where available, latency, role usage, raw lift and its paired interval. Supply `additionalSpend` with humanMinutes, trainingSeconds and externalCost when known. External cost covers expenses outside the metered model requests. Supply zero only for a known zero. Credited lift requires approval. Lift per thousand reflection tokens excludes judge tokens. Total cost needs provider prices and external cost. Incomplete denominators stay null. Report costs for failed attempts and prior studies alongside the final campaign.

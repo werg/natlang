@@ -324,3 +324,9 @@ and shareable data. Choose user, author or developer. Inside a campaign call `pr
 services, derive inputs with observe and expected values independently with expected. Keep each
 source family in a unique group. If observations collide, remove duplicates or model uncertainty.
 Use a training ID from preview() for replay. Reserve full effect checks for the suite.
+
+### Replay and investigation hosts
+
+Use `experiment`, `playScenario`, `compileAlternatives` and `investigate` from `@natlang/node/optimize`. Bind explicit program, model, scoring and configuration identities. Use trusted sources and a detached JSON snapshot. Keep live effects outside replay. Supply exactly one original observation per registered training case. When replay rejects an edit, restore the receipt or record the new branch. Handle missing and ambiguous references before resolving object privileges. Use `evidenceAt` on an authorized event stream with finite observation times. Use complete quoted words for `bindQuotation` and visible indices for `bindRoles`.
+
+Register the baseline and every runner, pass the supplied metered driver, budget each next experiment and retain its receipt in a single-writer private directory. Unknown selections require a registered experiment name. Rebuild under a new identity for changed source or checks. Recover a damaged receipt from its original copy. Query curriculum only for a completed experiment. Cross-study summaries are hints. Confirmation is separate. Report finite nonnegative external cost, human minutes and training seconds only when measured. Use the approved target report to verify transferred bundles.

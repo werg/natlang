@@ -124,3 +124,9 @@ for a working application with physical objects, private memories and a local mo
 The [three guides](../applications/program-improver/guides) are typed Natlang functions.
 In an active Natlang runtime use `guide('author').advise({goal, evidence})` from
 `@natlang/node/optimize`. The CLI, starter files and model use the same instructions.
+
+### A problem to try
+
+Imagine a visitor asks about a cask. The only loan the listener remembers concerns a cart. Run the same question with a cask, two casks and an empty ledger. A good answer identifies the first, asks which one in the second and admits ignorance in the third. Reverse lender and borrower while keeping the words fixed. Now have a third person carry the cask back while the borrower is away. What can each person say with confidence?
+
+[Greyvale's workshop](../applications/greyvale/README.md) runs this kind of investigation through real transfers and personal memories. Use [the investigation procedure](ADAPTATION.md#find-the-decision-that-changes-the-outcome) to bind references, replay a single decision, audit the words independently and compare alternative programs. Preserve a correct refusal or request for clarification in the scoring contract.

@@ -1,3 +1,4 @@
+import { campaignEconomics, type AdditionalSpend } from './economics.js';
 import { readFileSync } from 'node:fs';
 import { decisionModelConfig } from '../runtime/runtime.js';
 import { wrapDriver } from '../runtime/driver.js';
@@ -89,6 +90,7 @@ export type TeachingOptions = Pick<
   OptimizationOptions,
   'out' | 'seed' | 'signal' | 'judge' | 'judgeIdentity' | 'decisionModel' | 'holdoutReservation'
 > & {
+  additionalSpend?: AdditionalSpend;
   objective?: string;
   student: ModelDriver;
   teacher: ModelDriver;
@@ -201,6 +203,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
   let prepared = base,
     phase: 'open' | 'frozen' | 'approved' | 'published' | 'closed' | 'failed' = 'open',
     busy = false;
+  let fitElapsedMs = 0;
   const history: { step: Step; result: unknown }[] = [],
     trials: Trial[] = [],
     fitted: Student[] = [],
@@ -520,6 +523,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
         signal,
       });
       const trainingMs = Date.now() - t0;
+      fitElapsedMs += trainingMs;
       fitted.push(student);
       if (
         !student.identity?.id ||
@@ -735,6 +739,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
       gateway.check(signal);
       const passed = !!test && !!before && selectionEligible(scored(best, test), policy) && noLoss(before, test);
       const summary = (b: EvaluationBatch | null) => b && { ...evaluationSummary(b, prepared.cases), digest: b.digest };
+      const interval = before && test ? pairedBootstrapCI(before, test, prepared.cases) : null;
       const evidence = {
         passed,
         disposition: passed
@@ -749,7 +754,15 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
         comparisons,
         baselineTest: summary(before),
         test: summary(test),
-        testPairedCI95: before && test ? pairedBootstrapCI(before, test, prepared.cases) : null,
+        testPairedCI95: interval,
+        fitElapsedMs,
+        selectedCandidate: {
+          id: best.id,
+          kind: best.interventionKind,
+          bundleDigest: best.interventionKind === 'skill-transfer' && typeof best.meta?.bundleDigest === 'string'
+            ? best.meta.bundleDigest : null,
+        },
+        economics: campaignEconomics(passed, summary(before), summary(test), interval, gateway.snapshot(), options.additionalSpend),
         pareto: pareto.snapshot(),
         paretoTable: pareto.formatTable(),
         ...(lastCausal ? { causalDigest: fingerprint(lastCausal) } : {}),

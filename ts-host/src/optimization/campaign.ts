@@ -280,6 +280,22 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     return cloneData(confirmedReport);
   }
 
+  /** Reports only independently confirmed transfers. No extra reads of the test split. */
+  function verifyTransfer(bundleId: string) {
+    const bundle = compatible.find((m) => m.bundle.id === bundleId)?.bundle;
+    if (!bundle) throw Error('Choose a compatible registered bundle.');
+    const screened = transferResults.some((r) => r.bundleId === bundleId && r.accepted);
+    const selected = screened && !!confirmedReport && confirmedReport.selectedCandidate.bundleDigest === bundle.digest;
+    const verified = !!(selected && confirmedReport?.passed && (confirmedReport.economics.lift ?? 0) > 0);
+    return {
+      bundleId,
+      screened,
+      selected,
+      verified,
+      evidence: selected && confirmedReport ? cloneData(confirmedReport.economics) : null,
+    };
+  }
+
   async function run(maxRounds = 6) {
     if (confirmedReport) throw Error('Start a new campaign after confirmation.');
     if (!Number.isSafeInteger(maxRounds) || maxRounds < 0) throw Error('Supply a nonnegative round count.');
@@ -462,6 +478,7 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     diagnose,
     probe,
     transfer,
+    verifyTransfer,
     experiment,
     exercises,
     curriculum,

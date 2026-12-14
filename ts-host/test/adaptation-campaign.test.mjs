@@ -705,10 +705,13 @@ test('published typed instructions transfer through the compiler with the origin
   const dest = adapt(suite, { ...opts, skillBundles: [bundle] });
   t.after(() => dest.close());
   const screen = await dest.transfer();
+  assert.equal(dest.verifyTransfer(bundle.id).verified, false);
   assert(screen.accepted);
   assert(screen.candidate);
   assert.equal(dest.usage().rollouts, 8);
   assert.equal((await dest.confirm()).passed, true);
+  assert.equal(dest.verifyTransfer(bundle.id).verified, true);
+  assert.ok(dest.verifyTransfer(bundle.id).evidence.credited > 0);
   bindAdaptation(await dest.publish(), suite.program, suite.suite.executorIdentity);
 });
 

@@ -201,3 +201,5 @@ export function assume(value: unknown, predicate?: string | readonly string[]): 
 /** Host and application helper: one entry point over a crisp and a natural-language implementation (see ./pluggable.ts). */
 export { pluggable } from "./pluggable.js";
 export type { PluggableMode, PluggableImplementations, PluggableOptions } from "./pluggable.js";
+
+export {selectReference,bindRoles,bindQuotation,evidenceAt,type ReferenceResult} from './references.js';

@@ -66,3 +66,9 @@ Call `campaign.confirm()` (or `lesson.examine()`) to freeze candidates, verify z
 - `packageSkillBundle`, `saveSkillBundle`, `listSkillBundles`, `matchSkillBundles`, `screenSkillTransfer` — cross-application typed skill bundles.
 
 See [../natlang-authoring/references/adaptation.md](../natlang-authoring/references/adaptation.md) and [../natlang-authoring/references/tuning.md](../natlang-authoring/references/tuning.md) for suite authoring, identity pinning, and error recovery.
+
+## Investigating an unfamiliar application
+
+Start with `cognition().inventory`, the callable contracts and public diagnostic examples. Then run one real task through `experiment` with named, typed observation, judgment and effect boundaries. Use `inspect` to replay, audit, resume, replace one value or diagnose against a successful reference. A changed final effect and a changed explanation are separate observations. Compare repeated unchanged suffixes. Keep synthetic substitutions out of measured scores.
+
+For stateful failures run `playScenario` through the application's own transitions. Give each actor only their own observations. Register a baseline and named, trusted `compileAlternatives` builds in `investigate`. Bind all relevant identities and the scorer, use a private notebook and give each `next()` its own budget. Read the recorded prediction, disproof, gate losses and local and frontier spend. Use `curriculum(name)` to inspect minimal failures alongside simpler passing controls. Cross-program summaries guide hypotheses. After the ordinary campaign confirmation use `verifyTransfer(bundle.id)` for the actual selected transfer. Report raw paired lift, group count, interval, serving costs and missing denominators. A training score never earns verified capability credit.

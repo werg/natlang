@@ -349,6 +349,10 @@ export const INTRINSICS_GLOBAL_DTS = `${DECLARATIONS}\n${FUNCTIONS.replace(/\n(f
 
 /** Host and application helper `pluggable` (runtime/pluggable.ts): for imports of the package, not for what an eval is shown. */
 const PLUGGABLE_MODULE_DTS = `
+export declare function selectReference<T,V>(candidates: readonly T[],view:(candidate:T)=>V,matches:(value:V,index:number)=>Promise<boolean>):Promise<{kind:"selected";index:number;value:T}|{kind:"missing"|"ambiguous";indices:number[]}>;
+export declare function bindRoles<T,K extends string>(visible:readonly T[],roles:Record<K,number|null>):Record<K,T|null>;
+export declare function bindQuotation(source:string,excerpt:string):{words:string[];start:number}|null;
+export declare function evidenceAt<T,K>(rows:readonly T[],asOf:number,describe:(row:T)=>{key:K;observed:number;source?:string}):{history:T[];latest:Map<K,T>;sources:Map<K,Set<string>>};
 export type PluggableMode = 'crisp' | 'nl' | 'shadow';
 export type PluggableImplementations<A extends unknown[], R> = { crisp: (...args: A) => R | Promise<R>; nl: (...args: A) => R | Promise<R> };
 export type PluggableOptions<R> = { default?: PluggableMode; name?: string; serve?: 'crisp' | 'nl'; same?: (crisp: R, nl: R) => boolean };

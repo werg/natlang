@@ -9,3 +9,7 @@ export * from './skill-bundles.js';
 export * from './campaign.js';
 export * from './guide.js';
 export * from './rehearsal.js';
+export * from './cognition.js';
+export * from './interventions.js';
+export * from './investigation.js';
+export * from './economics.js';

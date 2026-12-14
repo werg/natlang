@@ -171,6 +171,7 @@ export function defineRehearsal<S, I, E>(spec: {
     project: spec.project,
     report,
     replay,
+    training: () => training.map((r) => cloneData(r)),
     preview: () => training.map(({ id, group, changes }) => ({ id, group, changes: [...changes] })),
   };
 }

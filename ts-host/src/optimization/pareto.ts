@@ -134,6 +134,14 @@ export function pairedBootstrapCI(
   options: { samples?: number; seed?: number } = {},
 ): PairedBootstrapCI | null {
   const changes = pairedChanges(baseline, candidate).filter((c) => c.delta !== null);
+  return pairedGroupCI(changes, cases, options);
+}
+export function pairedGroupCI(
+  changes: readonly { caseId: string; delta: number | null }[],
+  cases: readonly EvaluationCase[],
+  options: { samples?: number; seed?: number } = {},
+): PairedBootstrapCI | null {
+  if (changes.some((c) => c.delta === null || !Number.isFinite(c.delta))) return null;
   if (!changes.length) return null;
   const groupOf = new Map(cases.map((c) => [c.id, c.group]));
   const byGroup = new Map<string, number[]>();
