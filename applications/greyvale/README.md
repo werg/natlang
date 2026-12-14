@@ -429,3 +429,33 @@ Five source groups contributed seventeen cases. The paired change was 5.9 percen
 Earlier probes isolated two different failures. Replacing a wrong intention changed Fen's spoken invitation into a promise to wait. Removing a mismatched reference from Nell's input corrected the stored debtor but left an invented merchant in her answer. This is why factual loan replies now draw names and settlement directly from the selected account. The cost is narrower expression for loan testimony. An indirect nickname can still require clarification.
 
 The model answered ten of seventeen standalone cognitive exercises correctly. Failures covered a paraphrased reference, a three-person exchange, an event cutoff, hearsay, an exception, the origin of a report and unnecessary clarification. The public diagnostics and campaign cases have different scoring contracts. Neither establishes transfer to unseen families.
+
+### Would a different fact change the character's mind?
+
+[The public exercises](cognitive-cases.mjs) cover nine language abilities and six decisions at Greykeep.
+A copied report and a second independent witness ought to produce different choices. Swapping the
+two answers on the page ought to preserve the choice. The report checks both requirements and
+replays private speech through the valley's hearing rules. It never advances a save.
+
+Run `npm test` here for offline checks. To measure a configured local model, use the same local
+profile throughout, from this directory. Follow the repository's memory ledger rules on shared hosts.
+Keep separate output directories for different checkpoints.
+
+```bash
+set -e
+out=$(mktemp -d)
+echo "$out"
+node cognitive-probe.mjs > "$out/direct.jsonl"
+for mode in assist actors inline; do
+  node cognitive-probe.mjs "--$mode" > "$out/$mode.jsonl"
+done
+node cognitive-report.mjs "$out"/{direct,assist,actors,inline}.jsonl > "$out/report.json"
+```
+
+The first run measures the shared functions, including direct decision scores with the labels in
+both orders. The second uses names for people and the existing time filter for events. The last
+two use the actor's question with facts either in a separate field or in the question itself.
+A failed call produces a row and a nonzero exit. Keep the failed file. Complete the other modes
+and include the failures in the report. An interrupted or incompatible set cannot be scored.
+These public exercises are for development only. The [training proposal](../../plans/neuralese/COGNITIVE_TRAINING_SPEC.md)
+explains how to check transfer on independent material.

@@ -7,6 +7,7 @@ acting on the owner's recorded answer, moves an entry to "Done" with the date an
 
 | Since | Item | What to review | Status meanwhile |
 | --- | --- | --- | --- |
+| 2026-12-14 | [Cognitive training proposal](neuralese/COGNITIVE_TRAINING_SPEC.md) and [game exercises](../applications/greyvale/DECOMPOSITION.md#public-cognitive-diagnostics) | Paired decisions, source separation and first-cycle training criteria | Public diagnostics implemented. Training proposal only |
 | 2026-12-14 | [Sample-efficient adaptation campaigns](../plans/ADAPTATION_CAMPAIGN_DECOMPOSITION.md) | Bidirectional causal attribution, zero-teacher local probes, unified silo methods, Pareto ledger, `adapt()` strategist, typed skill bundles, and `natlang-adaptation` skill | Implementing on main per owner go-ahead |
 | 2026-12-14 | [Teaching local executors](../applications/program-improver/DECOMPOSITION.md) | Controller choices, replay and publication boundaries | Available through the SDK and CLI |
 | 2026-12-13 | [Greyvale](../applications/greyvale/DECOMPOSITION.md) | Individual actor programs, local command and the shared Vigil | Playable local campaign |

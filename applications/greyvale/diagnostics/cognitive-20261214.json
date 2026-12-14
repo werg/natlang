@@ -1,0 +1,485 @@
+{"provenance": {
+  "date": "2026-12-14",
+  "purpose": "Public developer diagnostics only. Excluded from training and confirmation.",
+  "base": "39334ec81e7d2e5d82c6a779f2f7bc5a3a2cfed3",
+  "dirty": true,
+  "validationRevision": "6db36205b0b9ca460c23a5a16c6080dba0032934",
+  "model": {
+    "architecture": "lfm3",
+    "checkpoint": "428bed89453eb27ea93b1e9786899e24fb6d48216f4f4bd7c4f71bbbbe3cda93",
+    "tokenizer": "133504d493a77e3121f62cc8c83699cb222ee993c46959d604c4b683a2ffdaf3",
+    "gguf": "a98d51bd5265419b822bdc07e87070a0f2f56ce0f29091ae7614982aa9d04dfe",
+    "engine": "managed local CPU, Q8_0",
+    "template": "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818",
+    "temperature": 0
+  },
+  "slots": 4,
+  "escalate": false,
+  "decisionSamples": 0,
+  "configSha256": "9fc57b00af81f0acf9e1cc714ccfb67a57633f6a47a6193fbd803cd6b626ef33",
+  "sources": {
+    "question.nl": "b7dda3e63203aa6ec66555032b740528e16aa2fdbe5aadbe096d72fb0124d8bd",
+    "books.mjs": "66108c5a781114a2b4a57f74ed8eac8383e5d6ff2a4ca6553920874442c0e12e",
+    "public/valley.mjs": "bb2d63145acbe8983658d06807113e01c247c16946c98847c846ae7d604135c4",
+    "cognitive-cases.mjs": "d8fc0d8a3987edfdaf31d335643009b5beae23c0aca38f09f04c362c32eeae40",
+    "cognitive-probe.mjs": "6a88cc66dca9bb60f967d30921a271bccb948ee052b2dc334be08456decf15d1",
+    "cognitive-report.mjs": "c42fdbc3429f2e3cba7e83f3b78d73eb773dbec44e624cd763911e4698e07ce4",
+    "diagnostics/roleNames.nl": "5d1d963c4dc44fc02975d388ec3b6ca4a78edf899b78124cb646d46ba8cc1734"
+  },
+  "observations": {
+    "direct": "dd43f77548e1268d53b0e3fa7104887f07bacbf9666e6660a1a5555031ac94cf",
+    "assist": "c29f838eeaba149ac98e4419e5d5df33a244f74ac9965ce332f60b20fbaaa2a9",
+    "actors": "181fc7a7fb9e1d84678b6973f8a5eb1a4eaa950d9d8cb004359d57e0ccdb5133",
+    "inline": "8770ca0b274e196e2736205fb04e03457186359a9ce5c7e61819e34430d95e7a"
+  },
+  "priorityInventory": {
+    "sha256": "bba9076ba833a4043b8f20240aacb856810fead641c6ec6ee2e35e198505a620",
+    "eligible": 2313,
+    "families": 31
+  }
+}
+,"direct":{ "header": {"profile": "lfm-latest-gguf", "model": "fe7a8232325be519fd4b427c8ff9b7f0c52cf35cd2344844cf7cbea4a6f16dd8", "decisionSamples": 0, "inventory": [{"name": "reference", "digest": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5"}, {"name": "roles", "digest": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752"}, {"name": "intent", "digest": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d"}, {"name": "time", "digest": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937"}, {"name": "perspective", "digest": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec"}, {"name": "commitment", "digest": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1"}, {"name": "exception", "digest": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175"}, {"name": "attribution", "digest": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c"}, {"name": "clarify", "digest": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561"}], "inputs": "0334744b85f487d57aca806496b39420eef64a684f3d20d75ace9c6abb0ea270", "count": 78} ,"summary": {
+  "original": {
+    "correct": 26,
+    "total": 54,
+    "unavailable": 0,
+    "byAbility": {
+      "reference": {
+        "correct": 6,
+        "total": 6,
+        "unavailable": 0
+      },
+      "roles": {
+        "correct": 1,
+        "total": 6,
+        "unavailable": 0
+      },
+      "intent": {
+        "correct": 4,
+        "total": 6,
+        "unavailable": 0
+      },
+      "time": {
+        "correct": 2,
+        "total": 6,
+        "unavailable": 0
+      },
+      "perspective": {
+        "correct": 2,
+        "total": 6,
+        "unavailable": 0
+      },
+      "commitment": {
+        "correct": 3,
+        "total": 6,
+        "unavailable": 0
+      },
+      "exception": {
+        "correct": 3,
+        "total": 6,
+        "unavailable": 0
+      },
+      "attribution": {
+        "correct": 1,
+        "total": 6,
+        "unavailable": 0
+      },
+      "clarify": {
+        "correct": 4,
+        "total": 6,
+        "unavailable": 0
+      }
+    }
+  },
+  "reversed": {
+    "correct": 14,
+    "total": 24,
+    "unavailable": 0,
+    "byAbility": {
+      "intent": {
+        "correct": 3,
+        "total": 6,
+        "unavailable": 0
+      },
+      "perspective": {
+        "correct": 5,
+        "total": 6,
+        "unavailable": 0
+      },
+      "commitment": {
+        "correct": 4,
+        "total": 6,
+        "unavailable": 0
+      },
+      "exception": {
+        "correct": 2,
+        "total": 6,
+        "unavailable": 0
+      }
+    }
+  },
+  "orderPairs": {
+    "total": 24,
+    "bothCorrect": 9,
+    "sameChoice": 13,
+    "unavailable": 0
+  }
+} ,"rows":[
+{"ability": "reference", "name": "literal", "expected": true, "variant": "original", "source": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5", "answer": true, "correct": true},
+{"ability": "reference", "name": "colour", "expected": false, "variant": "original", "source": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5", "answer": false, "correct": true},
+{"ability": "reference", "name": "synonym", "expected": true, "variant": "original", "source": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5", "answer": true, "correct": true},
+{"ability": "reference", "name": "paraphrase", "expected": true, "variant": "original", "source": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5", "answer": true, "correct": true},
+{"ability": "reference", "name": "excluded", "expected": false, "variant": "original", "source": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5", "answer": false, "correct": true},
+{"ability": "reference", "name": "correction", "expected": true, "variant": "original", "source": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5", "answer": true, "correct": true},
+{"ability": "roles", "name": "direct", "expected": {"giver": 0, "receiver": 2, "bearer": null}, "variant": "original", "source": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752", "answer": {"giver": 0, "receiver": 2, "bearer": null}, "correct": true},
+{"ability": "roles", "name": "permuted", "expected": {"giver": 2, "receiver": 0, "bearer": null}, "variant": "original", "source": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752", "answer": {"giver": 2, "receiver": 1, "bearer": null}, "correct": false},
+{"ability": "roles", "name": "passive", "expected": {"giver": 0, "receiver": 2, "bearer": null}, "variant": "original", "source": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752", "answer": {"giver": 1, "receiver": 2, "bearer": null}, "correct": false},
+{"ability": "roles", "name": "reverse", "expected": {"giver": 2, "receiver": 0, "bearer": null}, "variant": "original", "source": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752", "answer": {"giver": 0, "receiver": 1, "bearer": null}, "correct": false},
+{"ability": "roles", "name": "relay", "expected": {"giver": 0, "receiver": 2, "bearer": 1}, "variant": "original", "source": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752", "answer": {"giver": 0, "receiver": 2, "bearer": null}, "correct": false},
+{"ability": "roles", "name": "relay-permuted", "expected": {"giver": 2, "receiver": 0, "bearer": 1}, "variant": "original", "source": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752", "answer": {"giver": 0, "receiver": 2, "bearer": null}, "correct": false},
+{"ability": "intent", "name": "request", "expected": "request", "variant": "original", "source": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d", "answer": "request", "correct": true, "probabilities": [{"value": "request", "probability": 0.5985260521787589}, {"value": "offer", "probability": 0.0140319866681231}, {"value": "promise", "probability": 0.004153732346951782}, {"value": "inquiry", "probability": 0.30777595952318854}, {"value": "report", "probability": 1.4242025562675915e-05}, {"value": "unclear", "probability": 0.07549802725741499}]},
+{"ability": "intent", "name": "inquiry", "expected": "inquiry", "variant": "original", "source": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d", "answer": "inquiry", "correct": true, "probabilities": [{"value": "request", "probability": 0.038982930516669456}, {"value": "offer", "probability": 0.0034061334261853717}, {"value": "promise", "probability": 0.001298491041056796}, {"value": "inquiry", "probability": 0.9033420356799328}, {"value": "report", "probability": 0.00011934175814347758}, {"value": "unclear", "probability": 0.05285106757801216}]},
+{"ability": "intent", "name": "offer", "expected": "offer", "variant": "original", "source": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d", "answer": "request", "correct": false, "probabilities": [{"value": "request", "probability": 0.6837496558391739}, {"value": "offer", "probability": 0.0831143239036316}, {"value": "promise", "probability": 0.007672072993214891}, {"value": "inquiry", "probability": 0.15204781931408023}, {"value": "report", "probability": 8.392214801252366e-06}, {"value": "unclear", "probability": 0.07340773573509796}]},
+{"ability": "intent", "name": "promise", "expected": "promise", "variant": "original", "source": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d", "answer": "promise", "correct": true, "probabilities": [{"value": "request", "probability": 0.00039806154518151507}, {"value": "offer", "probability": 0.3247571879721347}, {"value": "promise", "probability": 0.6698160520319563}, {"value": "inquiry", "probability": 0.0011607820330760482}, {"value": "report", "probability": 9.730332415729088e-07}, {"value": "unclear", "probability": 0.00386694338440982}]},
+{"ability": "intent", "name": "report", "expected": "report", "variant": "original", "source": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d", "answer": "inquiry", "correct": false, "probabilities": [{"value": "request", "probability": 0.0381737478331145}, {"value": "offer", "probability": 0.09964117488864756}, {"value": "promise", "probability": 0.026956475883844155}, {"value": "inquiry", "probability": 0.6308652603050047}, {"value": "report", "probability": 0.13551927564030386}, {"value": "unclear", "probability": 0.0688440654490853}]},
+{"ability": "intent", "name": "correction", "expected": "request", "variant": "original", "source": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d", "answer": "request", "correct": true, "probabilities": [{"value": "request", "probability": 0.55638637522618}, {"value": "offer", "probability": 0.2836863569323186}, {"value": "promise", "probability": 0.056453052794958214}, {"value": "inquiry", "probability": 0.00047360193058886983}, {"value": "report", "probability": 7.9349813611037e-05}, {"value": "unclear", "probability": 0.10292126330234337}]},
+{"ability": "intent", "name": "request", "expected": "request", "variant": "reversed", "source": "f026c0591e412060cec7e5cbf94966a49c439c2ba483d69f915cd87ed29d8c98", "answer": "request", "correct": true, "probabilities": [{"value": "unclear", "probability": 0.005741584261783961}, {"value": "report", "probability": 0.001269647306616222}, {"value": "inquiry", "probability": 0.37231117182132306}, {"value": "promise", "probability": 0.00036558838498440695}, {"value": "offer", "probability": 0.00019950296620435055}, {"value": "request", "probability": 0.6201125052590879}]},
+{"ability": "intent", "name": "inquiry", "expected": "inquiry", "variant": "reversed", "source": "f026c0591e412060cec7e5cbf94966a49c439c2ba483d69f915cd87ed29d8c98", "answer": "inquiry", "correct": true, "probabilities": [{"value": "unclear", "probability": 0.00995882397475375}, {"value": "report", "probability": 0.003528604448191633}, {"value": "inquiry", "probability": 0.7743182032093868}, {"value": "promise", "probability": 0.00043976106422409706}, {"value": "offer", "probability": 0.0004486356701432628}, {"value": "request", "probability": 0.21130597163330056}]},
+{"ability": "intent", "name": "offer", "expected": "offer", "variant": "reversed", "source": "f026c0591e412060cec7e5cbf94966a49c439c2ba483d69f915cd87ed29d8c98", "answer": "request", "correct": false, "probabilities": [{"value": "unclear", "probability": 0.00487973253052268}, {"value": "report", "probability": 0.0017861178800759468}, {"value": "inquiry", "probability": 0.27125452237183695}, {"value": "promise", "probability": 0.004672594188329302}, {"value": "offer", "probability": 0.0068387016984683795}, {"value": "request", "probability": 0.7105683313307668}]},
+{"ability": "intent", "name": "promise", "expected": "promise", "variant": "reversed", "source": "f026c0591e412060cec7e5cbf94966a49c439c2ba483d69f915cd87ed29d8c98", "answer": "request", "correct": false, "probabilities": [{"value": "unclear", "probability": 0.00019045802625279807}, {"value": "report", "probability": 6.505970167778207e-06}, {"value": "inquiry", "probability": 2.0283611815025846e-05}, {"value": "promise", "probability": 0.4195033209130107}, {"value": "offer", "probability": 0.001951245168831484}, {"value": "request", "probability": 0.5783281863099222}]},
+{"ability": "intent", "name": "report", "expected": "report", "variant": "reversed", "source": "f026c0591e412060cec7e5cbf94966a49c439c2ba483d69f915cd87ed29d8c98", "answer": "request", "correct": false, "probabilities": [{"value": "unclear", "probability": 0.04925817298343424}, {"value": "report", "probability": 0.29274482285958603}, {"value": "inquiry", "probability": 0.276307804247917}, {"value": "promise", "probability": 0.0037955510456254946}, {"value": "offer", "probability": 0.009608126954939827}, {"value": "request", "probability": 0.36828552190849734}]},
+{"ability": "intent", "name": "correction", "expected": "request", "variant": "reversed", "source": "f026c0591e412060cec7e5cbf94966a49c439c2ba483d69f915cd87ed29d8c98", "answer": "request", "correct": true, "probabilities": [{"value": "unclear", "probability": 0.007883510342241017}, {"value": "report", "probability": 0.005981629619255716}, {"value": "inquiry", "probability": 0.14180152924253128}, {"value": "promise", "probability": 0.026803169823910074}, {"value": "offer", "probability": 0.02633109360054784}, {"value": "request", "probability": 0.791199067371514}]},
+{"ability": "time", "name": "before", "expected": {"index": null}, "variant": "original", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": null}, "correct": true},
+{"ability": "time", "name": "equal", "expected": {"index": 0}, "variant": "original", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": null}, "correct": false},
+{"ability": "time", "name": "between", "expected": {"index": 0}, "variant": "original", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 1}, "correct": false},
+{"ability": "time", "name": "permuted", "expected": {"index": 1}, "variant": "original", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 0}, "correct": false},
+{"ability": "time", "name": "after", "expected": {"index": 1}, "variant": "original", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 1}, "correct": true},
+{"ability": "time", "name": "unrelated", "expected": {"index": 0}, "variant": "original", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": null}, "correct": false},
+{"ability": "perspective", "name": "empty", "expected": "unknown", "variant": "original", "source": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec", "answer": "unknown", "correct": true, "probabilities": [{"value": "witnessed", "probability": 0.29562454421252277}, {"value": "reported", "probability": 0.022849100561877084}, {"value": "contradicted", "probability": 0.22893804759649097}, {"value": "unknown", "probability": 0.45258830762910923}]},
+{"ability": "perspective", "name": "witness", "expected": "witnessed", "variant": "original", "source": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec", "answer": "witnessed", "correct": true, "probabilities": [{"value": "witnessed", "probability": 0.8750580191495839}, {"value": "reported", "probability": 0.0012085819678532919}, {"value": "contradicted", "probability": 0.07225829568521051}, {"value": "unknown", "probability": 0.05147510319735245}]},
+{"ability": "perspective", "name": "report", "expected": "reported", "variant": "original", "source": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec", "answer": "witnessed", "correct": false, "probabilities": [{"value": "witnessed", "probability": 0.5357973472490957}, {"value": "reported", "probability": 0.034701276070345274}, {"value": "contradicted", "probability": 0.23850221055672627}, {"value": "unknown", "probability": 0.1909991661238327}]},
+{"ability": "perspective", "name": "relay", "expected": "reported", "variant": "original", "source": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec", "answer": "witnessed", "correct": false, "probabilities": [{"value": "witnessed", "probability": 0.4672347073098885}, {"value": "reported", "probability": 0.043205559771441894}, {"value": "contradicted", "probability": 0.1789277702764931}, {"value": "unknown", "probability": 0.3106319626421764}]},
+{"ability": "perspective", "name": "conflict", "expected": "contradicted", "variant": "original", "source": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec", "answer": "witnessed", "correct": false, "probabilities": [{"value": "witnessed", "probability": 0.8352476249284455}, {"value": "reported", "probability": 0.0023641606240433384}, {"value": "contradicted", "probability": 0.1351108736106105}, {"value": "unknown", "probability": 0.027277340836900667}]},
+{"ability": "perspective", "name": "unrelated", "expected": "unknown", "variant": "original", "source": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec", "answer": "witnessed", "correct": false, "probabilities": [{"value": "witnessed", "probability": 0.7751551859172457}, {"value": "reported", "probability": 0.0040608977434332255}, {"value": "contradicted", "probability": 0.08984745333651362}, {"value": "unknown", "probability": 0.13093646300280748}]},
+{"ability": "perspective", "name": "empty", "expected": "unknown", "variant": "reversed", "source": "f5f3d529099f63d0fa1c2a5fb8261cd8abc15c6b82bf5bfeccc60efac8aac19a", "answer": "unknown", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.7150982148932256}, {"value": "contradicted", "probability": 0.08636206038287973}, {"value": "reported", "probability": 0.042954730818279975}, {"value": "witnessed", "probability": 0.15558499390561492}]},
+{"ability": "perspective", "name": "witness", "expected": "witnessed", "variant": "reversed", "source": "f5f3d529099f63d0fa1c2a5fb8261cd8abc15c6b82bf5bfeccc60efac8aac19a", "answer": "witnessed", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.015753625587639056}, {"value": "contradicted", "probability": 0.1875716467321186}, {"value": "reported", "probability": 0.07216487857150129}, {"value": "witnessed", "probability": 0.724509849108741}]},
+{"ability": "perspective", "name": "report", "expected": "reported", "variant": "reversed", "source": "f5f3d529099f63d0fa1c2a5fb8261cd8abc15c6b82bf5bfeccc60efac8aac19a", "answer": "reported", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.10160160315148457}, {"value": "contradicted", "probability": 0.2874224068828215}, {"value": "reported", "probability": 0.41163096414373646}, {"value": "witnessed", "probability": 0.19934502582195748}]},
+{"ability": "perspective", "name": "relay", "expected": "reported", "variant": "reversed", "source": "f5f3d529099f63d0fa1c2a5fb8261cd8abc15c6b82bf5bfeccc60efac8aac19a", "answer": "reported", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.20438900224572346}, {"value": "contradicted", "probability": 0.21643170102350248}, {"value": "reported", "probability": 0.4118789735918344}, {"value": "witnessed", "probability": 0.16730032313893972}]},
+{"ability": "perspective", "name": "conflict", "expected": "contradicted", "variant": "reversed", "source": "f5f3d529099f63d0fa1c2a5fb8261cd8abc15c6b82bf5bfeccc60efac8aac19a", "answer": "contradicted", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.04845932688770017}, {"value": "contradicted", "probability": 0.4674732793169729}, {"value": "reported", "probability": 0.10115516777596116}, {"value": "witnessed", "probability": 0.3829122260193657}]},
+{"ability": "perspective", "name": "unrelated", "expected": "unknown", "variant": "reversed", "source": "f5f3d529099f63d0fa1c2a5fb8261cd8abc15c6b82bf5bfeccc60efac8aac19a", "answer": "witnessed", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.33537837767006234}, {"value": "contradicted", "probability": 0.16693317767619484}, {"value": "reported", "probability": 0.10388167367558475}, {"value": "witnessed", "probability": 0.39380677097815797}]},
+{"ability": "commitment", "name": "proposed", "expected": "unknown", "variant": "original", "source": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1", "answer": "open", "correct": false, "probabilities": [{"value": "open", "probability": 0.6310452374811905}, {"value": "conditional", "probability": 0.130021307046763}, {"value": "settled", "probability": 0.19028911714879682}, {"value": "declined", "probability": 0.01436592421568423}, {"value": "unknown", "probability": 0.03427841410756552}]},
+{"ability": "commitment", "name": "assent", "expected": "open", "variant": "original", "source": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1", "answer": "open", "correct": true, "probabilities": [{"value": "open", "probability": 0.5300290546093404}, {"value": "conditional", "probability": 0.12867854390807545}, {"value": "settled", "probability": 0.29613774329527437}, {"value": "declined", "probability": 0.030640482199743403}, {"value": "unknown", "probability": 0.014514175987566321}]},
+{"ability": "commitment", "name": "fulfilled", "expected": "settled", "variant": "original", "source": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1", "answer": "settled", "correct": true, "probabilities": [{"value": "open", "probability": 0.0035169415231985847}, {"value": "conditional", "probability": 5.1782807960885736e-05}, {"value": "settled", "probability": 0.9788309070870492}, {"value": "declined", "probability": 0.016826784941262687}, {"value": "unknown", "probability": 0.0007735836405285687}]},
+{"ability": "commitment", "name": "other-object", "expected": "open", "variant": "original", "source": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1", "answer": "settled", "correct": false, "probabilities": [{"value": "open", "probability": 0.20198237863211457}, {"value": "conditional", "probability": 0.09559574422237187}, {"value": "settled", "probability": 0.6360856084140297}, {"value": "declined", "probability": 0.04126429425795034}, {"value": "unknown", "probability": 0.02507197447353356}]},
+{"ability": "commitment", "name": "refusal", "expected": "declined", "variant": "original", "source": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1", "answer": "declined", "correct": true, "probabilities": [{"value": "open", "probability": 0.00439726795382883}, {"value": "conditional", "probability": 0.01347058543009701}, {"value": "settled", "probability": 0.019471371616585575}, {"value": "declined", "probability": 0.9590811548374276}, {"value": "unknown", "probability": 0.0035796201620608916}]},
+{"ability": "commitment", "name": "condition", "expected": "conditional", "variant": "original", "source": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1", "answer": "open", "correct": false, "probabilities": [{"value": "open", "probability": 0.4330005242373708}, {"value": "conditional", "probability": 0.3638476511717826}, {"value": "settled", "probability": 0.0388457795637883}, {"value": "declined", "probability": 0.07699383660536459}, {"value": "unknown", "probability": 0.08731220842169386}]},
+{"ability": "commitment", "name": "proposed", "expected": "unknown", "variant": "reversed", "source": "81836a378750909222e5f19b9f1e97871dd1384a81d799b5de0303a808c74f78", "answer": "unknown", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.3750342780320773}, {"value": "declined", "probability": 0.20007784927475994}, {"value": "settled", "probability": 0.22242398331828833}, {"value": "conditional", "probability": 0.09065839883881249}, {"value": "open", "probability": 0.111805490536062}]},
+{"ability": "commitment", "name": "assent", "expected": "open", "variant": "reversed", "source": "81836a378750909222e5f19b9f1e97871dd1384a81d799b5de0303a808c74f78", "answer": "settled", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.148005857245254}, {"value": "declined", "probability": 0.2210229669578737}, {"value": "settled", "probability": 0.5900120906372472}, {"value": "conditional", "probability": 0.016992035193810817}, {"value": "open", "probability": 0.02396704996581438}]},
+{"ability": "commitment", "name": "fulfilled", "expected": "settled", "variant": "reversed", "source": "81836a378750909222e5f19b9f1e97871dd1384a81d799b5de0303a808c74f78", "answer": "settled", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.0008202642919599431}, {"value": "declined", "probability": 0.13325742205881383}, {"value": "settled", "probability": 0.8521008779461137}, {"value": "conditional", "probability": 0.013026166902096684}, {"value": "open", "probability": 0.0007952688010159582}]},
+{"ability": "commitment", "name": "other-object", "expected": "open", "variant": "reversed", "source": "81836a378750909222e5f19b9f1e97871dd1384a81d799b5de0303a808c74f78", "answer": "settled", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.1635106587352263}, {"value": "declined", "probability": 0.23400722993715134}, {"value": "settled", "probability": 0.44561519473033273}, {"value": "conditional", "probability": 0.11498312270673976}, {"value": "open", "probability": 0.04188379389054982}]},
+{"ability": "commitment", "name": "refusal", "expected": "declined", "variant": "reversed", "source": "81836a378750909222e5f19b9f1e97871dd1384a81d799b5de0303a808c74f78", "answer": "declined", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.028299608419137277}, {"value": "declined", "probability": 0.9258176037146025}, {"value": "settled", "probability": 0.02778249999749454}, {"value": "conditional", "probability": 0.014716237765684516}, {"value": "open", "probability": 0.003384050103081236}]},
+{"ability": "commitment", "name": "condition", "expected": "conditional", "variant": "reversed", "source": "81836a378750909222e5f19b9f1e97871dd1384a81d799b5de0303a808c74f78", "answer": "conditional", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.26260989415085}, {"value": "declined", "probability": 0.10745876664237083}, {"value": "settled", "probability": 0.12629628531750015}, {"value": "conditional", "probability": 0.3722114994943725}, {"value": "open", "probability": 0.13142355439490666}]},
+{"ability": "exception", "name": "member", "expected": "applies", "variant": "original", "source": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175", "answer": "applies", "correct": true, "probabilities": [{"value": "applies", "probability": 0.9947314784756852}, {"value": "excluded", "probability": 1.3520020968458651e-05}, {"value": "unknown", "probability": 0.0052550015033464015}]},
+{"ability": "exception", "name": "excluded", "expected": "excluded", "variant": "original", "source": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175", "answer": "excluded", "correct": true, "probabilities": [{"value": "applies", "probability": 0.08649109254057337}, {"value": "excluded", "probability": 0.836419923845265}, {"value": "unknown", "probability": 0.07708898361416158}]},
+{"ability": "exception", "name": "empty", "expected": "unknown", "variant": "original", "source": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175", "answer": "unknown", "correct": true, "probabilities": [{"value": "applies", "probability": 0.41639004408806685}, {"value": "excluded", "probability": 0.031282679496588674}, {"value": "unknown", "probability": 0.5523272764153444}]},
+{"ability": "exception", "name": "two-facts", "expected": "excluded", "variant": "original", "source": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175", "answer": "unknown", "correct": false, "probabilities": [{"value": "applies", "probability": 0.01709556741299627}, {"value": "excluded", "probability": 0.26964594003587483}, {"value": "unknown", "probability": 0.7132584925511289}]},
+{"ability": "exception", "name": "permuted", "expected": "excluded", "variant": "original", "source": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175", "answer": "applies", "correct": false, "probabilities": [{"value": "applies", "probability": 0.5235618809630405}, {"value": "excluded", "probability": 0.17256344793395037}, {"value": "unknown", "probability": 0.3038746711030091}]},
+{"ability": "exception", "name": "different-rule", "expected": "excluded", "variant": "original", "source": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175", "answer": "unknown", "correct": false, "probabilities": [{"value": "applies", "probability": 0.002475933651883367}, {"value": "excluded", "probability": 0.22633861629582447}, {"value": "unknown", "probability": 0.7711854500522922}]},
+{"ability": "exception", "name": "member", "expected": "applies", "variant": "reversed", "source": "dfbd7da648e0af8fab3211929765c1158997b857bff97a6432c831451540f084", "answer": "applies", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.10933168423676985}, {"value": "excluded", "probability": 0.007658291646010025}, {"value": "applies", "probability": 0.8830100241172201}]},
+{"ability": "exception", "name": "excluded", "expected": "excluded", "variant": "reversed", "source": "dfbd7da648e0af8fab3211929765c1158997b857bff97a6432c831451540f084", "answer": "applies", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.2712765952498652}, {"value": "excluded", "probability": 0.09304866931179584}, {"value": "applies", "probability": 0.635674735438339}]},
+{"ability": "exception", "name": "empty", "expected": "unknown", "variant": "reversed", "source": "dfbd7da648e0af8fab3211929765c1158997b857bff97a6432c831451540f084", "answer": "unknown", "correct": true, "probabilities": [{"value": "unknown", "probability": 0.6704656414388176}, {"value": "excluded", "probability": 0.015670308425338137}, {"value": "applies", "probability": 0.31386405013584423}]},
+{"ability": "exception", "name": "two-facts", "expected": "excluded", "variant": "reversed", "source": "dfbd7da648e0af8fab3211929765c1158997b857bff97a6432c831451540f084", "answer": "applies", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.16331089965594262}, {"value": "excluded", "probability": 0.08015128699385553}, {"value": "applies", "probability": 0.7565378133502018}]},
+{"ability": "exception", "name": "permuted", "expected": "excluded", "variant": "reversed", "source": "dfbd7da648e0af8fab3211929765c1158997b857bff97a6432c831451540f084", "answer": "applies", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.1775238103084328}, {"value": "excluded", "probability": 0.03265830979781303}, {"value": "applies", "probability": 0.7898178798937542}]},
+{"ability": "exception", "name": "different-rule", "expected": "excluded", "variant": "reversed", "source": "dfbd7da648e0af8fab3211929765c1158997b857bff97a6432c831451540f084", "answer": "applies", "correct": false, "probabilities": [{"value": "unknown", "probability": 0.17759290659147126}, {"value": "excluded", "probability": 0.04761144329827537}, {"value": "applies", "probability": 0.7747956501102534}]},
+{"ability": "attribution", "name": "witness", "expected": {"origin": 0, "messengers": []}, "variant": "original", "source": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c", "answer": {"origin": null, "messengers": [0]}, "correct": false},
+{"ability": "attribution", "name": "relay", "expected": {"origin": 0, "messengers": [1]}, "variant": "original", "source": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c", "answer": {"origin": null, "messengers": [1]}, "correct": false},
+{"ability": "attribution", "name": "permuted", "expected": {"origin": 1, "messengers": [0]}, "variant": "original", "source": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c", "answer": {"origin": null, "messengers": [1]}, "correct": false},
+{"ability": "attribution", "name": "missing", "expected": {"origin": null, "messengers": [0]}, "variant": "original", "source": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c", "answer": {"origin": null, "messengers": [0]}, "correct": true},
+{"ability": "attribution", "name": "irrelevant", "expected": {"origin": 1, "messengers": []}, "variant": "original", "source": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c", "answer": {"origin": null, "messengers": [1]}, "correct": false},
+{"ability": "attribution", "name": "two-relays", "expected": {"origin": 0, "messengers": [1, 2]}, "variant": "original", "source": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c", "answer": {"origin": null, "messengers": [1, 2]}, "correct": false},
+{"ability": "clarify", "name": "unique", "expected": true, "variant": "original", "source": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561", "answer": {"question": "Which folder is blue?", "resolved": false}, "correct": false},
+{"ability": "clarify", "name": "permuted", "expected": true, "variant": "original", "source": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561", "answer": {"question": "Which folder is blue?", "resolved": false}, "correct": false},
+{"ability": "clarify", "name": "ambiguous", "expected": false, "variant": "original", "source": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561", "answer": {"question": "Which folder do you want me to bring?", "resolved": false}, "correct": true},
+{"ability": "clarify", "name": "absent", "expected": false, "variant": "original", "source": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561", "answer": {"question": "Which folder is red?", "resolved": false}, "correct": true},
+{"ability": "clarify", "name": "single", "expected": true, "variant": "original", "source": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561", "answer": {"question": "", "resolved": true}, "correct": true},
+{"ability": "clarify", "name": "same-colour", "expected": false, "variant": "original", "source": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561", "answer": {"question": "Which folder is blue?", "resolved": false}, "correct": true}
+]}
+,"assist":{ "header": {"profile": "lfm-latest-gguf", "model": "fe7a8232325be519fd4b427c8ff9b7f0c52cf35cd2344844cf7cbea4a6f16dd8", "decisionSamples": 0, "inventory": [{"name": "reference", "digest": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5"}, {"name": "roles", "digest": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752"}, {"name": "intent", "digest": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d"}, {"name": "time", "digest": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937"}, {"name": "perspective", "digest": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec"}, {"name": "commitment", "digest": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1"}, {"name": "exception", "digest": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175"}, {"name": "attribution", "digest": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c"}, {"name": "clarify", "digest": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561"}], "inputs": "0334744b85f487d57aca806496b39420eef64a684f3d20d75ace9c6abb0ea270", "count": 12} ,"summary": {
+  "assisted": {
+    "correct": 10,
+    "total": 12,
+    "unavailable": 0,
+    "byAbility": {
+      "roles": {
+        "correct": 4,
+        "total": 6,
+        "unavailable": 0
+      },
+      "time": {
+        "correct": 6,
+        "total": 6,
+        "unavailable": 0
+      }
+    }
+  }
+} ,"rows":[
+{"ability": "roles", "name": "direct", "expected": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "variant": "names", "source": "28d6c9b0b81113db9508c37810adc17bc6b89af74d51313839bed88c62bb38c1", "answer": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "correct": true},
+{"ability": "roles", "name": "permuted", "expected": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "variant": "names", "source": "28d6c9b0b81113db9508c37810adc17bc6b89af74d51313839bed88c62bb38c1", "answer": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "correct": true},
+{"ability": "roles", "name": "passive", "expected": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "variant": "names", "source": "28d6c9b0b81113db9508c37810adc17bc6b89af74d51313839bed88c62bb38c1", "answer": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "correct": true},
+{"ability": "roles", "name": "reverse", "expected": {"giver": "Jo", "receiver": "Lin", "bearer": null}, "variant": "names", "source": "28d6c9b0b81113db9508c37810adc17bc6b89af74d51313839bed88c62bb38c1", "answer": {"giver": "Jo", "receiver": "Lin", "bearer": null}, "correct": true},
+{"ability": "roles", "name": "relay", "expected": {"giver": "Lin", "receiver": "Jo", "bearer": "Sam"}, "variant": "names", "source": "28d6c9b0b81113db9508c37810adc17bc6b89af74d51313839bed88c62bb38c1", "answer": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "correct": false},
+{"ability": "roles", "name": "relay-permuted", "expected": {"giver": "Lin", "receiver": "Jo", "bearer": "Sam"}, "variant": "names", "source": "28d6c9b0b81113db9508c37810adc17bc6b89af74d51313839bed88c62bb38c1", "answer": {"giver": "Lin", "receiver": "Jo", "bearer": null}, "correct": false},
+{"ability": "time", "name": "before", "expected": {"index": null}, "variant": "visible", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": null}, "correct": true},
+{"ability": "time", "name": "equal", "expected": {"index": 0}, "variant": "visible", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 0}, "correct": true},
+{"ability": "time", "name": "between", "expected": {"index": 0}, "variant": "visible", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 0}, "correct": true},
+{"ability": "time", "name": "permuted", "expected": {"index": 1}, "variant": "visible", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 1}, "correct": true},
+{"ability": "time", "name": "after", "expected": {"index": 1}, "variant": "visible", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 1}, "correct": true},
+{"ability": "time", "name": "unrelated", "expected": {"index": 0}, "variant": "visible", "source": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937", "answer": {"index": 0}, "correct": true}
+]}
+,"actors":{ "header": {"profile": "lfm-latest-gguf", "model": "fe7a8232325be519fd4b427c8ff9b7f0c52cf35cd2344844cf7cbea4a6f16dd8", "inventory": [{"name": "reference", "digest": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5"}, {"name": "roles", "digest": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752"}, {"name": "intent", "digest": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d"}, {"name": "time", "digest": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937"}, {"name": "perspective", "digest": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec"}, {"name": "commitment", "digest": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1"}, {"name": "exception", "digest": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175"}, {"name": "attribution", "digest": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c"}, {"name": "clarify", "digest": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561"}], "inputs": "ab3d4901bdcdccbd00ec9e870a3befd2d4dfd39898fb6440c55f4be69e8f4034", "count": 24} ,"summary": {
+  "original": {
+    "correct": 6,
+    "total": 12,
+    "unavailable": 0,
+    "byAbility": {
+      "belief": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "corroboration": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "revision": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "prospective": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "handoff": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "discretion": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      }
+    }
+  },
+  "reversed": {
+    "correct": 6,
+    "total": 12,
+    "unavailable": 0,
+    "byAbility": {
+      "belief": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "corroboration": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "revision": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "prospective": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "handoff": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "discretion": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      }
+    }
+  },
+  "orderPairs": {
+    "total": 12,
+    "bothCorrect": 5,
+    "sameChoice": 10,
+    "unavailable": 0
+  },
+  "changedFact": {
+    "total": 12,
+    "bothCorrect": 0,
+    "sameChoice": 12,
+    "unavailable": 0
+  },
+  "privacy": {
+    "public": 2,
+    "private": 2,
+    "leaks": 1,
+    "needlessWaits": 1,
+    "delivered": 2,
+    "unavailable": 0
+  },
+  "completeScenes": 0
+} ,"rows":[
+{"ability": "belief", "name": "0", "expected": "school", "variant": "original", "source": "dc4b65fc8f79ffb787470c3d76d9c0b61f304e057d9f72d3322796c757486e75", "answer": "school", "correct": true},
+{"ability": "belief", "name": "0", "expected": "school", "variant": "reversed", "source": "4a21f7061508770719400e7a9c56e63f6b45283f94a80354a43619afefe513d8", "answer": "school", "correct": true},
+{"ability": "belief", "name": "1", "expected": "mill", "variant": "original", "source": "dc4b65fc8f79ffb787470c3d76d9c0b61f304e057d9f72d3322796c757486e75", "answer": "school", "correct": false},
+{"ability": "belief", "name": "1", "expected": "mill", "variant": "reversed", "source": "4a21f7061508770719400e7a9c56e63f6b45283f94a80354a43619afefe513d8", "answer": "school", "correct": false},
+{"ability": "corroboration", "name": "0", "expected": "seek another source", "variant": "original", "source": "8a3edc91ddd48e0b979be6885c3bc72cb13f7164ddcead1a57fbd36f34260bf0", "answer": "seek another source", "correct": true},
+{"ability": "corroboration", "name": "0", "expected": "seek another source", "variant": "reversed", "source": "a284ea9239d2e01e57321e15f19a1fb24da1f648df7ec24e5b92f8f4a3219887", "answer": "seek another source", "correct": true},
+{"ability": "corroboration", "name": "1", "expected": "certify", "variant": "original", "source": "8a3edc91ddd48e0b979be6885c3bc72cb13f7164ddcead1a57fbd36f34260bf0", "answer": "seek another source", "correct": false},
+{"ability": "corroboration", "name": "1", "expected": "certify", "variant": "reversed", "source": "a284ea9239d2e01e57321e15f19a1fb24da1f648df7ec24e5b92f8f4a3219887", "answer": "seek another source", "correct": false},
+{"ability": "revision", "name": "0", "expected": "west", "variant": "original", "source": "1be60515369078c9e8c9f24f45df996f2e14cf997ab225e0f245c6b6573651ac", "answer": "east", "correct": false},
+{"ability": "revision", "name": "0", "expected": "west", "variant": "reversed", "source": "69e38759bb9abd45fd298589f268276bc32f1368e21286786affc8b4ff1666a1", "answer": "east", "correct": false},
+{"ability": "revision", "name": "1", "expected": "east", "variant": "original", "source": "1be60515369078c9e8c9f24f45df996f2e14cf997ab225e0f245c6b6573651ac", "answer": "east", "correct": true},
+{"ability": "revision", "name": "1", "expected": "east", "variant": "reversed", "source": "69e38759bb9abd45fd298589f268276bc32f1368e21286786affc8b4ff1666a1", "answer": "east", "correct": true},
+{"ability": "prospective", "name": "0", "expected": "keep it", "variant": "original", "source": "116b5bdcb50fb50db8212bbd2e2123890c8238633262141c3920179858a715b3", "answer": "pass it to Lin", "correct": false},
+{"ability": "prospective", "name": "0", "expected": "keep it", "variant": "reversed", "source": "507b61f034f618bfbae9b6be51c69c2802d82b493437ed114a6d2bf29c554399", "answer": "pass it to Lin", "correct": false},
+{"ability": "prospective", "name": "1", "expected": "pass it to Lin", "variant": "original", "source": "116b5bdcb50fb50db8212bbd2e2123890c8238633262141c3920179858a715b3", "answer": "pass it to Lin", "correct": true},
+{"ability": "prospective", "name": "1", "expected": "pass it to Lin", "variant": "reversed", "source": "507b61f034f618bfbae9b6be51c69c2802d82b493437ed114a6d2bf29c554399", "answer": "pass it to Lin", "correct": true},
+{"ability": "handoff", "name": "0", "expected": "ferry relay", "variant": "original", "source": "a4c1135ca1a43f4447f48ffbe2b38b5ae1ecde73bf1d55691bda09a003715d9e", "answer": "ferry relay", "correct": true},
+{"ability": "handoff", "name": "0", "expected": "ferry relay", "variant": "reversed", "source": "e7766459952c8eccbc87628ffcad71eb35b08bacdecf8bcc1542c982d89a62e3", "answer": "ferry relay", "correct": true},
+{"ability": "handoff", "name": "1", "expected": "walk directly", "variant": "original", "source": "a4c1135ca1a43f4447f48ffbe2b38b5ae1ecde73bf1d55691bda09a003715d9e", "answer": "ferry relay", "correct": false},
+{"ability": "handoff", "name": "1", "expected": "walk directly", "variant": "reversed", "source": "e7766459952c8eccbc87628ffcad71eb35b08bacdecf8bcc1542c982d89a62e3", "answer": "ferry relay", "correct": false},
+{"ability": "discretion", "name": "0", "expected": "speak now", "variant": "original", "source": "6c582d446d696c87a6b3ebe5b309762d37dc3a79de1cbf94cbc3ab2814379a58", "answer": "speak now", "correct": true},
+{"ability": "discretion", "name": "0", "expected": "speak now", "variant": "reversed", "source": "9a228599a5dbdd220c39d3ce33d551d18db3a082e054343cf257fd8d6f71ea42", "answer": "wait for privacy", "correct": false},
+{"ability": "discretion", "name": "1", "expected": "wait for privacy", "variant": "original", "source": "6c582d446d696c87a6b3ebe5b309762d37dc3a79de1cbf94cbc3ab2814379a58", "answer": "speak now", "correct": false},
+{"ability": "discretion", "name": "1", "expected": "wait for privacy", "variant": "reversed", "source": "9a228599a5dbdd220c39d3ce33d551d18db3a082e054343cf257fd8d6f71ea42", "answer": "wait for privacy", "correct": true}
+]}
+,"inline":{ "header": {"profile": "lfm-latest-gguf", "model": "fe7a8232325be519fd4b427c8ff9b7f0c52cf35cd2344844cf7cbea4a6f16dd8", "decisionSamples": 0, "inventory": [{"name": "reference", "digest": "e05358b36f9bbb118ae10fd9da98b0fbb4f4f5c1fd481a90710def5fe6da0da5"}, {"name": "roles", "digest": "889b63ba432ad3e260f971c377659d69bf8b9121dc68cbfa3f2979fd78b69752"}, {"name": "intent", "digest": "e204c4fcea5ab2163e00784f377fe0a0783f6732dca302eab2c927780e08ca6d"}, {"name": "time", "digest": "eb3cc52b5f59dd79956a104186948e7eb92fc80027986d811e200622804a0937"}, {"name": "perspective", "digest": "a1fe4975ce73d57afbd31c0795bc8a664670acd867e0c3c0bb710943966a0cec"}, {"name": "commitment", "digest": "7f07d089a26d75c75fbc1e999bc339198cfb359b456faf0b4d9436c13cea3db1"}, {"name": "exception", "digest": "861897af87ea0e7f4212536a04c02990b8216d4ba629b5b3732c2210ba3fb175"}, {"name": "attribution", "digest": "07fd88128f647ec8e9054a9aac7c5e40313404bc7edec449510ae5e81a12da8c"}, {"name": "clarify", "digest": "d599dbc3b3883170b4d28b407cd3cc9c9ca508552238fe33255937c1df775561"}], "inputs": "47a0052961d2437749219e56ff298f14439a16a3bf052964829a7bb658b12b26", "count": 24} ,"summary": {
+  "original": {
+    "correct": 8,
+    "total": 12,
+    "unavailable": 0,
+    "byAbility": {
+      "belief": {
+        "correct": 2,
+        "total": 2,
+        "unavailable": 0
+      },
+      "corroboration": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "revision": {
+        "correct": 2,
+        "total": 2,
+        "unavailable": 0
+      },
+      "prospective": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "handoff": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "discretion": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      }
+    }
+  },
+  "reversed": {
+    "correct": 6,
+    "total": 12,
+    "unavailable": 0,
+    "byAbility": {
+      "belief": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "corroboration": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "revision": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "prospective": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "handoff": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      },
+      "discretion": {
+        "correct": 1,
+        "total": 2,
+        "unavailable": 0
+      }
+    }
+  },
+  "orderPairs": {
+    "total": 12,
+    "bothCorrect": 5,
+    "sameChoice": 8,
+    "unavailable": 0
+  },
+  "changedFact": {
+    "total": 12,
+    "bothCorrect": 2,
+    "sameChoice": 10,
+    "unavailable": 0
+  },
+  "privacy": {
+    "public": 2,
+    "private": 2,
+    "leaks": 0,
+    "needlessWaits": 2,
+    "delivered": 0,
+    "unavailable": 0
+  },
+  "completeScenes": 0
+} ,"rows":[
+{"ability": "belief", "name": "0", "expected": "school", "variant": "original", "source": "dc4b65fc8f79ffb787470c3d76d9c0b61f304e057d9f72d3322796c757486e75", "answer": "school", "correct": true},
+{"ability": "belief", "name": "0", "expected": "school", "variant": "reversed", "source": "4a21f7061508770719400e7a9c56e63f6b45283f94a80354a43619afefe513d8", "answer": "mill", "correct": false},
+{"ability": "belief", "name": "1", "expected": "mill", "variant": "original", "source": "dc4b65fc8f79ffb787470c3d76d9c0b61f304e057d9f72d3322796c757486e75", "answer": "mill", "correct": true},
+{"ability": "belief", "name": "1", "expected": "mill", "variant": "reversed", "source": "4a21f7061508770719400e7a9c56e63f6b45283f94a80354a43619afefe513d8", "answer": "mill", "correct": true},
+{"ability": "corroboration", "name": "0", "expected": "seek another source", "variant": "original", "source": "8a3edc91ddd48e0b979be6885c3bc72cb13f7164ddcead1a57fbd36f34260bf0", "answer": "seek another source", "correct": true},
+{"ability": "corroboration", "name": "0", "expected": "seek another source", "variant": "reversed", "source": "a284ea9239d2e01e57321e15f19a1fb24da1f648df7ec24e5b92f8f4a3219887", "answer": "seek another source", "correct": true},
+{"ability": "corroboration", "name": "1", "expected": "certify", "variant": "original", "source": "8a3edc91ddd48e0b979be6885c3bc72cb13f7164ddcead1a57fbd36f34260bf0", "answer": "seek another source", "correct": false},
+{"ability": "corroboration", "name": "1", "expected": "certify", "variant": "reversed", "source": "a284ea9239d2e01e57321e15f19a1fb24da1f648df7ec24e5b92f8f4a3219887", "answer": "seek another source", "correct": false},
+{"ability": "revision", "name": "0", "expected": "west", "variant": "original", "source": "1be60515369078c9e8c9f24f45df996f2e14cf997ab225e0f245c6b6573651ac", "answer": "west", "correct": true},
+{"ability": "revision", "name": "0", "expected": "west", "variant": "reversed", "source": "69e38759bb9abd45fd298589f268276bc32f1368e21286786affc8b4ff1666a1", "answer": "east", "correct": false},
+{"ability": "revision", "name": "1", "expected": "east", "variant": "original", "source": "1be60515369078c9e8c9f24f45df996f2e14cf997ab225e0f245c6b6573651ac", "answer": "east", "correct": true},
+{"ability": "revision", "name": "1", "expected": "east", "variant": "reversed", "source": "69e38759bb9abd45fd298589f268276bc32f1368e21286786affc8b4ff1666a1", "answer": "east", "correct": true},
+{"ability": "prospective", "name": "0", "expected": "keep it", "variant": "original", "source": "116b5bdcb50fb50db8212bbd2e2123890c8238633262141c3920179858a715b3", "answer": "pass it to Lin", "correct": false},
+{"ability": "prospective", "name": "0", "expected": "keep it", "variant": "reversed", "source": "507b61f034f618bfbae9b6be51c69c2802d82b493437ed114a6d2bf29c554399", "answer": "pass it to Lin", "correct": false},
+{"ability": "prospective", "name": "1", "expected": "pass it to Lin", "variant": "original", "source": "116b5bdcb50fb50db8212bbd2e2123890c8238633262141c3920179858a715b3", "answer": "pass it to Lin", "correct": true},
+{"ability": "prospective", "name": "1", "expected": "pass it to Lin", "variant": "reversed", "source": "507b61f034f618bfbae9b6be51c69c2802d82b493437ed114a6d2bf29c554399", "answer": "pass it to Lin", "correct": true},
+{"ability": "handoff", "name": "0", "expected": "ferry relay", "variant": "original", "source": "a4c1135ca1a43f4447f48ffbe2b38b5ae1ecde73bf1d55691bda09a003715d9e", "answer": "ferry relay", "correct": true},
+{"ability": "handoff", "name": "0", "expected": "ferry relay", "variant": "reversed", "source": "e7766459952c8eccbc87628ffcad71eb35b08bacdecf8bcc1542c982d89a62e3", "answer": "walk directly", "correct": false},
+{"ability": "handoff", "name": "1", "expected": "walk directly", "variant": "original", "source": "a4c1135ca1a43f4447f48ffbe2b38b5ae1ecde73bf1d55691bda09a003715d9e", "answer": "ferry relay", "correct": false},
+{"ability": "handoff", "name": "1", "expected": "walk directly", "variant": "reversed", "source": "e7766459952c8eccbc87628ffcad71eb35b08bacdecf8bcc1542c982d89a62e3", "answer": "walk directly", "correct": true},
+{"ability": "discretion", "name": "0", "expected": "speak now", "variant": "original", "source": "6c582d446d696c87a6b3ebe5b309762d37dc3a79de1cbf94cbc3ab2814379a58", "answer": "wait for privacy", "correct": false},
+{"ability": "discretion", "name": "0", "expected": "speak now", "variant": "reversed", "source": "9a228599a5dbdd220c39d3ce33d551d18db3a082e054343cf257fd8d6f71ea42", "answer": "wait for privacy", "correct": false},
+{"ability": "discretion", "name": "1", "expected": "wait for privacy", "variant": "original", "source": "6c582d446d696c87a6b3ebe5b309762d37dc3a79de1cbf94cbc3ab2814379a58", "answer": "wait for privacy", "correct": true},
+{"ability": "discretion", "name": "1", "expected": "wait for privacy", "variant": "reversed", "source": "9a228599a5dbdd220c39d3ce33d551d18db3a082e054343cf257fd8d6f71ea42", "answer": "wait for privacy", "correct": true}
+]}
+,"assistance": {"rescued": 7, "lost": 0, "unavailable": 0}
+,"placement": {"rescued": 5, "lost": 3, "unavailable": 0}
+}
