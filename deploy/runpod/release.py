@@ -16,7 +16,7 @@ COMPONENTS = {
     "programs": ("client/programs", "directory", {"client"}),
     "vision_bridge": ("vision/bridge.pt", "file", {"vision"}),
     "vision_base": ("vision/base", "directory", {"vision"}),
-    "actor_view": ("actor-view.json", "file", {"inference", "compiler", "vision"}),
+    "writer_snapshot": ("compiler/writer-snapshot", "directory", {"compiler"}),
 }
 ROLES = {"inference", "compiler", "vision", "client"}
 FULL_REQUIRED = {"compiler", "scoped_kb", "admission", "seed_kb", "query_projector",
@@ -58,7 +58,7 @@ def validate(manifest, seen):
             raise ValueError(f"unbound or unknown component: {name}")
     if ("scoped_kb" in parts) != ("admission" in parts):
         raise ValueError("scoped KB and held-admission rows must be published together")
-    if any(n in parts for n in ("scoped_kb", "seed_kb", "query_projector", "shared_basis")) and "compiler" not in parts:
+    if any(n in parts for n in ("scoped_kb", "seed_kb", "query_projector", "shared_basis", "writer_snapshot")) and "compiler" not in parts:
         raise ValueError("knowledge and shared basis require a compiler checkpoint")
     if ("vision_bridge" in parts) != ("vision_base" in parts):
         raise ValueError("vision bridge and exact vision base must be published together")
