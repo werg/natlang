@@ -78,10 +78,8 @@ const assets = {
   '/journey.mjs': 'journey.mjs',
   '/scenery.mjs': 'scenery.mjs',
   '/paths.mjs': 'paths.mjs',
-
   '/valley.mjs': 'valley.mjs',
-
-  '/mira.png': 'mira.png',
+  '/mira.webp': 'mira.webp',
 }
 const mime = {
   '.html': 'text/html; charset=utf-8',
@@ -89,6 +87,7 @@ const mime = {
   '.mjs': 'text/javascript',
   '.js': 'text/javascript',
   '.png': 'image/png',
+  '.webp': 'image/webp',
   '.woff2': 'font/woff2',
   '.svg': 'image/svg+xml',
 }

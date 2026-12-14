@@ -24,7 +24,7 @@ export function papers(s, esc, btn) {
             ? '8 crowns · 4 loaves · 1 volunteer'
             : '3 crowns'
       return (
-        '<section class="papers"><img src="/mira.png" alt=""><small>Greykeep　 /　 Lieutenant</small><h2>Mira Vale</h2>' +
+        '<section class="papers"><img src="/mira.webp" alt=""><small>Greykeep　 /　 Lieutenant</small><h2>Mira Vale</h2>' +
         balance(p) +
         '<p>' +
         esc(p.answer || 'A spoken order costs no ink. Recruit or train a hand at the parade yard.') +
