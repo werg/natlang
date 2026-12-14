@@ -19,7 +19,7 @@ import { bindAdaptation } from './adaptation/compatibility.js';
 import type { AdaptationArtifact } from './adaptation/types.js';
 import type { DecisionRequest, ModelTurnOptions, ModelTurnRequest } from './protocol/model.js';
 import { buildProject } from './compiler/node-project.js';
-import { executorIdentityForChoice, loadModelConfiguration, namedModelEnvironment, resolveModelChoice, type LoadedModelConfiguration,
+import { executorIdentityForChoice, loadModelConfiguration, namedModelEnvironment, resolveModelChoice, storedApiKey, type LoadedModelConfiguration,
   type ModelProfile, type ModelSelectionOverrides, type ResolvedModelChoice } from './model/config.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from './model/llama-runtime.js';
 import { createResolvedModelSession, type ManagedModelSession } from './model/local-server.js';
@@ -37,6 +37,8 @@ import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
 import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
+import { endpointFetch } from './model/endpoint-fetch.js';
+import { loadPromptStates } from './model/prompt-states.js';
 import { createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
 
 export type NatlangRuntimeConfiguration = {
@@ -284,6 +286,21 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   const tuned = release ? await tunedServing(root!, program, choice, environment) : {};
   if (tuned.notice) log.write(tuned.notice + '\n');
   const modelEndpoint = choice.kind === 'external' ? choice.endpoint : undefined;
+  const modelHeaders: Record<string, string> = choice.kind === 'external' ? {
+    ...choice.headers,
+    ...(storedApiKey(choice.apiKeyEnv, environment) ? { authorization: 'Bearer ' + storedApiKey(choice.apiKeyEnv, environment) } : {}),
+  } : {};
+  const decisionEndpoint = configuration.decisionHead?.trim() || environment.NATLANG_DECISION_HEAD_URL?.trim() || modelEndpoint;
+  const compilerEndpoint = configuration.compileSiteUrl?.trim() || environment.NATLANG_COMPILE_SITE_URL?.trim() || modelEndpoint;
+  const compilerHeaders = compilerEndpoint === modelEndpoint ? modelHeaders : {
+    ...(environment.NATLANG_COMPILE_SITE_API_KEY ? { authorization: 'Bearer ' + environment.NATLANG_COMPILE_SITE_API_KEY } : {}),
+    ...(environment.NATLANG_COMPILE_SITE_TOKEN ? { 'x-natlang-token': environment.NATLANG_COMPILE_SITE_TOKEN } : {}),
+  };
+  const compilerFetch = compilerEndpoint ? endpointFetch(compilerEndpoint, compilerHeaders) : undefined;
+  // Do not forward the model's credentials to a separately configured decision origin.
+  const decisionFetch = decisionEndpoint && modelEndpoint &&
+    (decisionEndpoint === modelEndpoint || decisionEndpoint === modelEndpoint.replace(/\/$/, '') + '/v1/natlang/decision-head')
+    ? endpointFetch(modelEndpoint, modelHeaders) : undefined;
   let localDecisionHeadGguf: { id: string; path: string } | undefined;
   const loadLocalDecisionHead = (pathOrDir: string): unknown => {
     const abs = resolve(pathOrDir);
@@ -322,6 +339,12 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   try {
     const driver = sessionDriver(session);
     const student = await runtimeModel(choice, driver);
+    const promptStates = environment.NATLANG_NEURALESE_PROMPT_STATES;
+    if (promptStates && promptStates !== 'off') {
+      if (!student.neuralese) throw new Error('learned prompt states require a native Neuralese profile');
+      student.neuralese = { ...student.neuralese,
+        systemPrompts: await loadPromptStates(promptStates, student.neuralese.store) };
+    }
     const decision = await configuredDecisionModel(selection, configuration);
     if (decision) closers.push(decision.close);
     const escalateTo = configuration.escalate === false ? undefined : configuration.escalate ?? selection.profile.escalate;
@@ -334,6 +357,7 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       resolvedDecisionHead = await resolveDecisionHeadFromEnv(environment, {
         ...(configuration.decisionHead ? { source: configuration.decisionHead } : {}),
         ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
+        ...(decisionFetch ? { fetchImpl: decisionFetch } : {}),
         loadLocalFile: loadLocalDecisionHead,
       });
     }
@@ -353,6 +377,7 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
       ...(configuration.compileSiteScopes ? { scopes: configuration.compileSiteScopes } : {}),
       ...(configuration.compileSiteExcludeTasks ? { excludeTasks: configuration.compileSiteExcludeTasks } : {}),
+      ...(compilerFetch ? { fetchImpl: compilerFetch } : {}),
     });
     if (resolvedJit) {
       const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? modelEndpoint ?? '';
