@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { cloneData, fingerprint, immutable } from '../adaptation/identity.js';
 import { AUTHORED_IMPROVER } from '../improvement/authored-source.js';
-import * as host from '../index.js';
+import { formatDiagnostics } from '../compiler/project.js';
+import * as nodeRuntime from '../platform/node.js';
 import type { ModelDriver } from '../runtime/runtime.js';
 import type { BudgetLimits, EvaluationCase } from '../evaluation/types.js';
 import { UsageGateway } from '../evaluation/usage.js';
@@ -15,11 +16,11 @@ export function compileAlternatives(files: Record<string, string>, patches: Reco
   return Object.fromEntries(
     Object.entries(patches).map(([name, patch]) => {
       const sources = { ...files, ...patch };
-      const build = host.compileVirtualProject({ files: sources }, host, {
+      const build = nodeRuntime.compileVirtualProject({ files: sources }, nodeRuntime, {
         target: 'node',
         runtimeSpecifiers: ['@natlang/node'],
       });
-      if (!build.ok) throw Error(name + ' ' + host.formatDiagnostics(build.diagnostics));
+      if (!build.ok) throw Error(name + ' ' + formatDiagnostics(build.diagnostics));
       return [name, { digest: fingerprint(sources), load: build.require }];
     }),
   );
@@ -220,11 +221,11 @@ export function investigate<C extends Practice>(options: {
     if (!available.length) return null;
     const gateway = new UsageGateway(options.budget);
     gateway.reserve('proposals');
-    const runtime = host.createNatlangRuntime({
+    const runtime = nodeRuntime.createNatlangRuntime({
       model: { driver: gateway.driver(options.strategist, 'reflection') },
       calls: false,
     });
-    const select = host.loadVirtualNatlang({ 'investigate.nl': source }, 'investigate.nl');
+    const select = nodeRuntime.loadVirtualNatlang({ 'investigate.nl': source }, 'investigate.nl');
     try {
       const choice = (await runtime.run(() =>
         select(

@@ -1,4 +1,4 @@
-import { guide } from '../optimization/guide.js';
+import { GUIDE_INSTRUCTIONS } from './guide-instructions.js';
 /** Project scaffolding and saved input/output examples. No model calls are needed to create a program. */
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
@@ -354,7 +354,7 @@ export function createFunction(root: string, file: string): string {
 
 function projectGuides(readme: string, agents: string) {
   return {
-    'README.md': readme + '\n## Describe a useful change\n\n' + guide('user').instructions + '\n\nRun `natlang guide developer` to investigate a failure.\n',
-    'AGENTS.md': agents + '\n## Design from outcomes\n\n' + guide('author').instructions + '\n\nUse `natlang guide developer` when a case fails.\n',
+    'README.md': readme + '\n## Describe a useful change\n\n' + GUIDE_INSTRUCTIONS.user + '\n\nRun `natlang guide developer` to investigate a failure.\n',
+    'AGENTS.md': agents + '\n## Design from outcomes\n\n' + GUIDE_INSTRUCTIONS.author + '\n\nUse `natlang guide developer` when a case fails.\n',
   };
 }

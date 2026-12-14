@@ -34,7 +34,7 @@ import { TypeScriptEnvironment } from '../platform/node-environment.js';
 import { NativeToolAgent } from '../native/agent.js';
 import type { GuidanceRun } from '../native/training-guidance.js';
 import { programGuidanceIdentity, type ProgramGuidance } from '../guidance/program.js';
-import { trainingGuidance } from '../node-guidance-writer.js';
+import { trainingGuidance } from '../platform/guidance-writer.js';
 import type { PromptRendering } from '../native/system-prompts.js';
 import { SYSTEM_PROMPT } from '../native/prompt.js';
 import { NodeNativeRuntime } from '../node-runtime.js';
