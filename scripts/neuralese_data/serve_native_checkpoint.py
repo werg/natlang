@@ -145,6 +145,7 @@ def build_parser():
                              'POST /v1/natlang/compile-site and GET /v1/natlang/compile-site/health sharing engine.store')
     parser.add_argument('--t3-kb', type=Path, default=None,
                         help='optional ScopedExperienceKB SQLite DB for co-hosted T3 HKB retrieval')
+    parser.add_argument('--t3-immutable-kb', action='store_true', help='open published read-only KB snapshots without WAL writes')
     parser.add_argument('--t3-kb-index', choices=('ivf', 'exact', 'hnsw'), default='exact',
                         help='scoped experience KB index (large immutable deployments use ivf)')
     parser.add_argument('--t3-writer-snapshot', type=Path, default=None,
@@ -361,6 +362,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         value_dim=cfg_meta.value_dim,
         device=t3_device,
         index=getattr(args, 't3_kb_index', 'exact'),
+        immutable=bool(getattr(args, 't3_immutable_kb', False)),
     )
     seed_kb = load_t3_seed_kb(
         getattr(args, 't3_seed_kb', None),
@@ -368,6 +370,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         key_dim=cfg_meta.key_dim,
         value_dim=cfg_meta.value_dim,
         index=str(getattr(args, 't3_seed_kb_index', 'ivf') or 'ivf'),
+        immutable=bool(getattr(args, 't3_immutable_kb', False)),
     )
     reuse_engine = (args.engine == 'native' and str(t3_device) == str(args.device))
     service = CompiledSiteService.from_t2_state(
