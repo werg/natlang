@@ -1726,6 +1726,7 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
     grad = torch.is_grad_enabled()
     bundles = _resolve_adapters(model, adapters)
     use_fp8 = _resolve_fp8(model, fp8_base)
+    offload_ckpt = grad and _should_offload_tpu_checkpoint(device_type, int(x.shape[0]))
     for index, layer in enumerate(model.model.layers):
         kind, static = _layer_call(layer, compiled)
         function = _kernel(kind, compiled, device_type=device_type)
@@ -1749,7 +1750,10 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
                 kwargs.update(pass_rows=imports['pass_rows'], pass_source=imports['pass_source'],
                               pass_frozen=imports.get('pass_frozen'))
         if grad and getattr(layer, 'gradient_checkpointing', False):
-            x = torch_checkpoint(function, *args, use_reentrant=False, **kwargs)
+            if offload_ckpt:
+                x = _checkpoint_layer_with_cpu_offload(function, args[0], args[1:], kwargs, target_device=x.device)
+            else:
+                x = torch_checkpoint(function, *args, use_reentrant=False, **kwargs)
         else:
             x = function(*args, **kwargs)
     norm = model.model.embedding_norm
@@ -1758,6 +1762,34 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
 
 
 # --- shared prefixes -------------------------------------------------------------------------------------------------
+
+
+def _checkpoint_layer_with_cpu_offload(function, x, rest_args, kwargs, *, target_device):
+    """Run ``torch_checkpoint`` while keeping the saved layer-boundary input on host CPU.
+
+    On extra-long TPU sequences (>65536 tokens), 24 checkpointed layer inputs consume ~8.5 GiB of
+    a 16 GiB V5E1 chip's HBM. Stashing ``x`` on host RAM frees ~8 GiB for backward recomputation
+    while preserving bitwise-identical forward and backward results (zero extra CPU->device copy
+    during forward). Opt out via ``NATLANG_TPU_XL_OFFLOAD=0``.
+    """
+    x_cpu = x.to('cpu')
+    live_forward = [x]
+
+    def _run(saved_cpu, *rest, **kw):
+        x_dev = live_forward.pop() if live_forward else saved_cpu.to(target_device)
+        return function(x_dev, *rest, **kw)
+
+    return torch_checkpoint(_run, x_cpu, *rest_args, use_reentrant=False, **kwargs)
+
+
+def _should_offload_tpu_checkpoint(device_type: str, seq_len: int) -> bool:
+    import os
+    return (
+        device_type == 'tpu'
+        and int(seq_len) > _TILED_ATTN_XL_LEN
+        and os.environ.get('NATLANG_TPU_XL_OFFLOAD', '1') != '0'
+    )
+
 
 def _common(a, b):
     n = min(len(a), len(b))

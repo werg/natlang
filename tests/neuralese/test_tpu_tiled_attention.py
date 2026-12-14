@@ -279,3 +279,36 @@ def test_chunked_conv_matches_conv_layer_forward_and_backward(use_pass_gather):
     assert torch.allclose(xc.grad, xr.grad, atol=1e-4, rtol=1e-4)
     for gc, gr in zip(ac, ar):
         assert torch.allclose(gc.grad, gr.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_xl_tpu_checkpoint_cpu_offload_preserves_forward_and_backward():
+    from natlang_neuralese.train.lfm3_fast import (
+        _checkpoint_layer_with_cpu_offload,
+        _should_offload_tpu_checkpoint,
+    )
+
+    assert not _should_offload_tpu_checkpoint('tpu', 65536)
+    assert _should_offload_tpu_checkpoint('tpu', 90112)
+    assert not _should_offload_tpu_checkpoint('cuda', 90112)
+    assert not _should_offload_tpu_checkpoint('cpu', 90112)
+
+    torch.manual_seed(17)
+    x_ref = torch.randn(16, 32, requires_grad=True)
+    w_ref = torch.randn(32, 32, requires_grad=True)
+    x_off = x_ref.detach().clone().requires_grad_(True)
+    w_off = w_ref.detach().clone().requires_grad_(True)
+
+    def layer(inp, weight, scale=1.0):
+        return torch.tanh(inp @ weight) * scale
+
+    y_ref = layer(layer(x_ref, w_ref, scale=0.5), w_ref, scale=0.5)
+    y_ref.sum().backward()
+
+    h = _checkpoint_layer_with_cpu_offload(layer, x_off, (w_off,), {'scale': 0.5}, target_device=x_off.device)
+    y_off = _checkpoint_layer_with_cpu_offload(layer, h, (w_off,), {'scale': 0.5}, target_device=x_off.device)
+    y_off.sum().backward()
+
+    assert torch.equal(y_off, y_ref)
+    assert torch.equal(x_off.grad, x_ref.grad)
+    assert torch.equal(w_off.grad, w_ref.grad)
+
