@@ -3,6 +3,7 @@ description: Identify the agreement made aloud.
 args:
   question: string
   answer: string
+  custom: string
 returns: '{ agreement:"conversation"|"accept invitation"|"accept request to wait" }'
 readout: json
 ---

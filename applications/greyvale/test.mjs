@@ -1177,6 +1177,7 @@ test('a learned judgement compiles once per edition and the shared knowledge que
     model: {
       driver: chatCompletionModelTurn(async (body) => {
         assert.match(JSON.stringify(body.messages), /private oath/)
+        assert.match(JSON.stringify(body.messages), /Two copies/)
         return {
           choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ choice: 'verify' }) } }],
         }
@@ -1198,13 +1199,16 @@ test('resident dialogue runs the compiled evaluation entry with the actor’s ow
   const { speak, program } = await residentSpeech()
   assert.ok(program)
   const line = { words: 'I baked the loaf.', tone: 'warm', response: 'conversation', trust: 'unchanged' }
+  const { words, ...intent } = line
+  const replies = [words, intent]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
     model: {
       driver: chatCompletionModelTurn(async (body) => {
         assert.match(JSON.stringify(body.messages), /missing rye/)
-        return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(line) } }] }
+        if (replies.length === 2) assert.match(JSON.stringify(body.messages), /Speak as I/)
+        return { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] }
       }),
     },
   })
@@ -1228,7 +1232,8 @@ test('resident dialogue runs the compiled evaluation entry with the actor’s ow
 test('a stray invitation label cannot move a resident who only spoke of bread', async () => {
   const { speak, program } = await residentSpeech()
   const line = { words: 'I baked the loaf.', tone: 'warm', response: 'accept invitation', trust: 'unchanged' }
-  const replies = [line, { agreement: 'conversation' }]
+  const { words, ...intent } = line
+  const replies = [words, intent, { agreement: 'conversation' }]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
@@ -1262,7 +1267,8 @@ test('a spoken agreement to travel survives the second reading', async () => {
     response: 'accept invitation',
     trust: 'unchanged',
   }
-  const replies = [line, { agreement: 'accept invitation' }]
+  const { words, ...intent } = line
+  const replies = [words, intent, { agreement: 'accept invitation' }]
   const runtime = createNatlangRuntime({
     program,
     calls: false,
@@ -1291,4 +1297,20 @@ test('a spoken agreement to travel survives the second reading', async () => {
   )
   assert.deepEqual(result, line)
   assert.equal(replies.length, 0)
+})
+
+import { startKnowledge, closeKnowledge, knowledgeFor } from './knowledge.mjs'
+import { knowledge } from './behaviors/company/language/knowledge.ts'
+test('the installed knowledge service and portable edition agree on every public subject', async () => {
+  try {
+    await startKnowledge()
+    const roles = Object.keys(knowledge)
+    const received = await Promise.all(roles.map(knowledgeFor))
+    assert.deepEqual(received, Object.values(knowledge))
+    assert.equal(await knowledgeFor('decision'), knowledge.ask)
+    assert.doesNotMatch(knowledge.move, /Two copies/)
+    await assert.rejects(knowledgeFor('private oath'), /Unknown knowledge subject/)
+  } finally {
+    closeKnowledge()
+  }
 })

@@ -1,3 +1,4 @@
+import { startKnowledge, closeKnowledge } from './knowledge.mjs'
 import { openMemory } from './memory.mjs'
 import { synthesize, closeSpeech } from './speech.mjs'
 import { advance, field, council, atYard, authorize, envision, respond } from './adventure.mjs'
@@ -16,6 +17,7 @@ const root = import.meta.dirname,
 mkdirSync(save, { recursive: true })
 const port = Number(process.env.PORT || 4173)
 const origin = 'http://127.0.0.1:' + port
+console.log('Public knowledge · ' + (await startKnowledge()))
 const counsel = brain()
 const troops = await ranks()
 const jobs = new Map()
@@ -299,5 +301,6 @@ for (const event of ['SIGINT', 'SIGTERM'])
   process.once(event, async () => {
     server.close(() => memories.close())
     closeSpeech()
+    closeKnowledge()
     await troops.close()
   })

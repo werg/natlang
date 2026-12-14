@@ -3,6 +3,20 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Greyvale shared guidance and dialogue roles
+
+The managed local model consumes explicit text from the scoped Hindsight store.
+A portable edition carries the same public guidance. A speaker now first completes
+a line in character, then interprets the exchange. A proposed change of company
+must also agree with a separate reading of the words heard publicly. This adds
+one model call per ordinary dialogue. The two development conversations remain
+diagnostic only. The tanner identified the buyer, but the guide offered to guard
+a gate instead of honoring his promise. Both replies had the required types.
+
+In the earlier adaptation run the two proposed edits were rejected in the
+initial comparison. The validation and locked scores below are for the original
+instructions. Updated optimizer reports include the stages measured per proposal.
+
 ### 2026-12-14 — Compiled Greyvale dialogue and learned judgements
 
 A live small-model answer about the winter toll also selected an invitation to

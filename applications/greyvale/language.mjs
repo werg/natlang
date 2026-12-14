@@ -1,3 +1,4 @@
+import { knowledgeFor } from './knowledge.mjs'
 import { existsSync } from 'node:fs'
 import { Worker } from 'node:worker_threads'
 import * as host from '@natlang/node'
@@ -61,7 +62,8 @@ function compileEdition(key, source) {
 }
 export function customJudgements() {
   const sites = new Map()
-  return (role, source) => {
+  return async (role, source) => {
+    source += '\n' + (await knowledgeFor(role))
     const key = createHash('sha256').update(role).update('\0').update(source).digest('hex')
     if (!sites.has(key)) {
       const build = compileEdition(key, source).then((product) => {

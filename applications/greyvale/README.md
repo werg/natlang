@@ -290,8 +290,31 @@ The engine saves the event and its data. Each invocation gets a fresh view of th
 Each new edition of a learned judgement compiles on a worker. Readers can reuse
 the program when the source, role and choices match. They supply their own
 observations, oath and memories on every call. Ordinary residents use the same
-compiled dialogue entry in the game and in evaluation. When a reply would change
-who walks with you, a second reading checks the spoken exchange for agreement.
+compiled dialogue entry in the game and in evaluation. One call speaks, the
+next interprets tone, trust and commitment. Proposed movement gets an additional
+check of the public exchange alone.
+
+Greyvale ships a portable edition of its shared public knowledge. Hindsight
+retrieves the guidance for each subject from the Greyvale collection, including
+the limits of a letter as evidence and what a living book can teach. The
+retrieval keys are explicit subjects. The service receives only these keys.
+Campaign memories, learned private lessons and evaluation cases stay outside
+the collection.
+
+To install the local read-only service or revise the shared edition, edit
+`behaviors/company/language/lore.json` and run the following from this directory
+with the checkout's Python environment and configured Hindsight dependency.
+
+```sh
+PYTHONPATH="$(git rev-parse --show-toplevel)/training/neuralese:${PYTHONPATH}" "$NATLANG_PYTHON" compile-lore.py
+```
+
+Restart the game after a build. With `.save/lore.sqlite` installed the server
+starts one local Hindsight process for both model tiers, checks speech guidance
+at startup and caches other subjects on first use. A database mismatch stops the
+affected lookup. Rebuild and restart to bring the editions back into agreement.
+Set `GREYVALE_KNOWLEDGE=portable` to use only the compiled edition. The game
+can use this edition on a machine without Python or live adapter support.
 
 A compatible Natlang site compiler can retrieve shared experience in the
 `group:greyvale` scope. Set `NATLANG_COMPILE_SITE_URL` to a trusted compiler
@@ -300,8 +323,7 @@ for the selected model, or use a profile that advertises the service. Set
 instruction text, which can include a player-authored verse. It gets no live
 argument query or conversation history. The game disables support trace sharing
 and persistence for these lookups. The local model still receives the actor's
-own evidence. A plain local model installation runs the compiled programs
-without shared retrieval. Personal recollections remain in the campaign's SQLite
+own evidence. The local text edition works independently. Personal recollections remain in the campaign's SQLite
 database.
 
 Run `node adapt-voice.mjs` to have Astra propose instruction changes and

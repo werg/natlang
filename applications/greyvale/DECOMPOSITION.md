@@ -165,9 +165,9 @@ speaker chooses the words and judgement. No line of actual campaign dialogue is 
 training case. The live site compiler can retrieve Greyvale guidance by scope when
 configured. Player text and private evidence stay out of shared support records.
 
-A proposed change of company gets a second, small reading of the exchange. A
+A proposed change of company gets a separate reading of the public exchange. A
 typed function identifies what both people agreed to do. The entry applies only
-a matching change. Ordinary talk needs one call. This keeps a stray movement
+a matching change. This keeps a stray movement
 label on a reminiscence from silently sending a villager away.
 
 One background worker runs the Natlang frontend for new book editions, keeping
@@ -180,3 +180,31 @@ suite a separate Natlang judge reads the speaker's situation, the request and
 the reply. It checks meaning and perspective. The fixture keeps the expected
 answer and judgement out of the resident's call. A missing verdict fails the
 case. The earlier word-only scores belong to the first suite.
+
+## Portable shared knowledge
+
+The editor supplies public guidance and assigns subjects to calls. Compile each
+subject through Natlang's scoped Hindsight text retrieval once. Exact subject
+keys keep different lessons separate. No scene, speaker history, game save or
+test conversation enters this build. The compiler emits the retrieved paragraphs
+as a module alongside the dialogue entry so the runtime and evaluation load the
+same revision, even on a machine without Python. Dynamic judgements include their
+subject's paragraphs before hashing the edition. Actor policy stays in Natlang.
+
+On a prepared host the server starts one read-only Hindsight process shared by
+both model tiers. It receives subject names only. Check every answer against
+the compiled edition before caching it. A mismatch or missing requested service
+stops that decision. The portable build is selected on hosts without the local
+database. No gameplay action writes to the shared collection.
+
+The speaker and visitor used to appear beside one another in a flat argument
+object. Give the small model a role, the resident's evidence and then the
+visitor's words as separate inputs. Empty private collections add no claims.
+Preserve the typed meeting on the public entry and pass every nonempty source.
+
+Separate the spoken line from interpretation. The small model has copied a
+speaker's name or a request into an otherwise perfectly typed reply. First
+complete a dialogue as the resident. Then interpret the exchange and the
+resident's private evidence for tone, trust and commitment. Check a proposed
+movement against the public exchange alone. This costs a second small call
+on ordinary speech and a third on movement.
