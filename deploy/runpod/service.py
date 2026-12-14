@@ -55,14 +55,17 @@ def actor_command(root, manifest, sha, local_store, service_role, env):
     if service_role in ("inference", "vision", "native"):
         attach("decision_head", "--decision-head")
         attach("adapter_release", "--adapter-release")
-    if service_role == "compiler":
+    colocated = service_role == "inference" and env.get("NATLANG_COLOCATE_COMPILER", "1") != "0" and "compiler" in parts
+    if service_role == "compiler" or colocated:
         attach("compiler", "--t3-compiler-state", True)
         attach("scoped_kb", "--t3-kb")
         attach("admission", "--t3-kb-admission-rows")
         attach("seed_kb", "--t3-seed-kb")
         attach("query_projector", "--t3-native-query-projector")
         attach("writer_snapshot", "--t3-writer-snapshot")
-        cmd += ["--t3-device", "cpu", "--t3-kb-index", "ivf", "--t3-seed-kb-index", "ivf", "--t3-immutable-kb"]
+        cmd += ["--t3-device", "cuda" if colocated else "cpu", "--t3-kb-index", "ivf", "--t3-seed-kb-index", "ivf", "--t3-immutable-kb"]
+        if colocated:
+            cmd += ["--t3-share-sglang-engine"]
     if service_role == "vision":
         attach("vision_bridge", "--vision-bridge", True)
         attach("vision_base", "--vl-base", True)
@@ -72,16 +75,17 @@ def actor_command(root, manifest, sha, local_store, service_role, env):
 def prepare():
     service_role = role()
     cache = Path(os.environ.get("NATLANG_CACHE_DIR", "/workspace/natlang-cache"))
+    colocate = service_role == "inference" and os.environ.get("NATLANG_COLOCATE_COMPILER", "1") != "0"
     root, manifest, sha = stage(client(), os.environ["NATLANG_R2_BUCKET"],
                                 os.environ["NATLANG_DEPLOY_MANIFEST_KEY"],
-                                os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"], cache, role=service_role)
+                                os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"], cache, role="integrated" if colocate else service_role)
     if manifest["schema"].endswith("/2"):
         source_identity(manifest, json.loads((ROOT / "deploy/runpod/image-source.json").read_text()))
     # R2 owns artifacts. Each process owns only its disposable state and release scratch.
     local_store = tempfile.mkdtemp(prefix="natlang-state-")
     child_env = {**os.environ, "NATLANG_T3_SUPPORT_WRITE": "0", "HF_HUB_OFFLINE": "1"}
     writer = manifest.get("components", {}).get("writer_snapshot")
-    if service_role == "compiler" and writer:
+    if (service_role == "compiler" or colocate) and writer:
         snapshots = Path(local_store) / "hf-hub" / "models--perplexity-ai--pplx-embed-v2-late-0.6b" / "snapshots"
         snapshots.mkdir(parents=True)
         for revision in (root / writer).iterdir():
@@ -89,7 +93,7 @@ def prepare():
                 (snapshots / revision.name).symlink_to(revision.resolve(), target_is_directory=True)
         child_env["HF_HUB_CACHE"] = str(Path(local_store) / "hf-hub")
     return actor_command(root, manifest, sha, local_store, service_role, os.environ), child_env, {
-        "role": service_role, "manifest_sha256": os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"],
+        "role": service_role, "compiler_colocated": colocate and "compiler" in manifest.get("components", {}), "manifest_sha256": os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"],
         "source": manifest.get("source", {}), "components": sorted(manifest.get("components", {})),
         "require_full": bool(manifest.get("require_full")), "checkpoint_sha256": sha}
 
@@ -159,7 +163,7 @@ def ready_for_release(info, release):
         engine = info.get("rl_policy_binding", {}).get("serving_engine", {})
         if not engine.get("shared_basis_slots"):
             return False
-    if service_role == "compiler":
+    if service_role == "compiler" or release.get("compiler_colocated"):
         health = info.get("compile_site") or {}
         if "compiler.compile-site" not in capabilities or not health.get("compilerSha"):
             return False
