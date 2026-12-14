@@ -203,3 +203,9 @@ and perturb and project into adapt. Inspect preview() for training IDs. replay(i
 calls the async entry on each simpler view and compares its projection to target(expected). For an
 unregistered observation, regenerate it from the family. For a missing review, run campaign.probe()
 before campaign.advise(lab) and start a fresh campaign after confirmation.
+
+For a developer review that needs specific evidence, call
+`campaign.probe({describeFailure: (c, value) => ({expected:c.expected, observed:value})})`
+only with shareable training data. Return undefined to omit a case. Return finite JSON to keep a
+selected excerpt in the report and send it to the strategist on `campaign.advise(lab)`. Omit the
+callback for a review based on coverage and failed checks alone.

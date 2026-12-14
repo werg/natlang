@@ -146,9 +146,12 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     return causalReport;
   }
 
-  async function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates' | 'project'>) {
+  async function probe(
+    opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates' | 'project' | 'describeFailure'>,
+  ) {
     probeReport = await lesson.probe({
       caseIds: opts?.caseIds,
+      describeFailure: opts?.describeFailure,
       perturb: opts?.perturb ?? options.perturb,
       project: opts?.project ?? options.project,
       replicates: opts?.replicates ?? options.probeReplicates,
@@ -164,6 +167,7 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       findings: rehearsal
         ? rehearsal.report(probeReport)
         : { baselines: probeReport.baselines, contrasts: probeReport.contrasts },
+      ...(probeReport.reviewEvidence ? { examples: probeReport.reviewEvidence } : {}),
       disagreements: probeReport.selfDisagreements.length,
       usage: gateway.snapshot(),
     };

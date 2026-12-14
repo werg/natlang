@@ -382,6 +382,7 @@ export type SelfDisagreement = {
 
 type ProbeStatus = 'passed' | 'failed' | 'unavailable';
 export type LocalProbeReport = {
+  reviewEvidence?: readonly { baseCaseId: string; label?: string; evidence: unknown }[];
   baselines?: readonly { caseId: string; status: ProbeStatus; failedGates: string[] }[];
   contrasts?: readonly {
     baseCaseId: string;
@@ -400,6 +401,8 @@ export type LocalProbeReport = {
 };
 
 export type ProbeLocalWeaknessesOptions = {
+  /** Opt in to sharing selected JSON from failed training outcomes with the developer guide. */
+  describeFailure?: (c: EvaluationCase, value: unknown) => unknown;
   weights?: import('../evaluation/types.js').EvaluationWeights;
   student: ModelDriver;
   candidate?: Candidate;
@@ -532,6 +535,21 @@ export async function probeLocalWeaknesses(
           ? 'passed'
           : 'failed') as ProbeStatus,
     }));
+  const reviewEvidence: NonNullable<LocalProbeReport['reviewEvidence']>[number][] = [];
+  function describe(baseCaseId: string, c: EvaluationCase, r: EvaluationResult, label?: string) {
+    if (!options.describeFailure || c.split !== 'train' || r.split !== 'train') return;
+    const evidence = options.describeFailure(cloneData(c), cloneData(r.outcome.value ?? null));
+    if (evidence !== undefined)
+      reviewEvidence.push({ baseCaseId, ...(label === undefined ? {} : { label }), evidence: cloneData(evidence) });
+  }
+  if (options.describeFailure) {
+    for (const entry of baselines) {
+      if (entry.status !== 'failed') continue;
+      const c = selectedCases.find((c) => c.id === entry.caseId);
+      const r = baseById.get(entry.caseId);
+      if (c && r) describe(c.id, c, r);
+    }
+  }
   const contrasts: NonNullable<LocalProbeReport['contrasts']>[number][] = [];
   // 3. Metamorphic / invariance perturbations (local student only!)
   const invarianceViolations: InvarianceViolation[] = [];
@@ -542,7 +560,7 @@ export async function probeLocalWeaknesses(
     const oracle = prepared.suite.teaching?.oracle;
     const pertCases: EvaluationCase[] = [];
     const seen = new Set(prepared.cases.map((c) => fingerprint(c.input)));
-    const pertMeta = new Map<string, { base: EvaluationCase; spec: LocalPerturbation }>();
+    const pertMeta = new Map<string, { base: EvaluationCase; spec: LocalPerturbation; fork: EvaluationCase }>();
     for (const tc of selectedCases) {
       const specs = options.perturb(tc);
       for (let i = 0; i < specs.length; i++) {
@@ -564,7 +582,7 @@ export async function probeLocalWeaknesses(
               ? {}
               : { expected: tc.expected }),
         });
-        pertMeta.set(pid, { base: tc, spec });
+        pertMeta.set(pid, { base: tc, spec, fork: pertCases.at(-1)! });
       }
     }
     if (pertCases.length) {
@@ -607,6 +625,7 @@ export async function probeLocalWeaknesses(
             : canonical(bOut ?? null) !== canonical(pOut ?? null);
         record(ok ? 'passed' : 'failed');
         if (!ok) {
+          describe(info.base.id, info.fork, pRow, info.spec.label);
           invarianceViolations.push({
             baseCaseId: info.base.id,
             label: info.spec.label,
@@ -647,6 +666,7 @@ export async function probeLocalWeaknesses(
     schema: 'natlang.local-probe/v1',
     baselines,
     contrasts,
+    ...(options.describeFailure ? { reviewEvidence } : {}),
     frontierCallsSpent: (gateway.ledger.roles?.judge?.modelCalls ?? 0) - judgeBefore,
     studentRolloutsSpent,
     invarianceViolations,

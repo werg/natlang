@@ -421,3 +421,9 @@ The rehearsal host clones finite snapshots, replays named changes, projects a pa
 indexes independent expected outcomes by observation. Only the application knows the lawful transition,
 perspective and scoring rule. The host checks collisions and split membership, counts actually scored contrasts
 and finds inclusion-minimal failures among observed subsets. The existing campaign chooses what to teach.
+
+### Review evidence
+
+During a development probe the host can retain an explicitly selected JSON excerpt from each
+failed training outcome. The application chooses the shareable fields. Only the developer review
+receives these excerpts. Case grading, curriculum admission and action selection remain independent.

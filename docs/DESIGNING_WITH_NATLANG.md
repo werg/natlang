@@ -95,7 +95,20 @@ const advice = await campaign.advise(lab)
 ```
 
 The last call spends strategist budget and sends the report including group and change names.
-Use safe names. The report excludes raw dialogue. Alternatively give `natlang guide developer`
+Use safe names. The default review excludes raw dialogue. If a failed gate leaves several explanations open,
+choose the minimum shareable evidence during probing. For fictional cases you can include the
+expected and observed recipients without exposing the underlying messages.
+
+```js
+await campaign.probe({
+  describeFailure: (c, reply) => ({ expected: c.expected, recipient: reply?.recipient ?? null })
+})
+await campaign.advise(lab)
+```
+
+These excerpts appear in the local probe result and go to the strategist on explicit review.
+Return undefined to omit a case. Use finite JSON and keep personal information out of the excerpts.
+Alternatively give `natlang guide developer`
 a brief with selected development evidence. A minimal failure has no smaller *observed failing*
 subset in its family. Check skipped and unavailable cases before drawing conclusions. A baseline
 passes at full quality with every gate satisfied. Variants check the target and all gates.

@@ -196,6 +196,7 @@ test('probeLocalWeaknesses finds metamorphic role-swap violations and self-disag
     student,
     caseIds: ['train-0', 'train-1'],
     replicates: 3,
+    describeFailure: (c, value) => ({ input: c.input, value }),
     perturb: (tc) =>
       tc.id === 'train-0' ? [{ label: 'role-reversal', input: 'bob lent alice cart', expectSame: false }] : [],
   });
@@ -204,6 +205,8 @@ test('probeLocalWeaknesses finds metamorphic role-swap violations and self-disag
   assert.ok(probe.studentRolloutsSpent > 0);
   assert.equal(probe.invarianceViolations.length, 1);
   assert.equal(probe.invarianceViolations[0].label, 'role-reversal');
+  assert.equal(probe.reviewEvidence.find((e) => e.label === 'role-reversal').evidence.input, 'bob lent alice cart');
+  assert(!JSON.stringify(probe.reviewEvidence).includes('eve lent frank rope'));
   assert.ok(probe.selfDisagreements.some((d) => d.caseId === 'train-1'));
   assert.ok(probe.boundaryInputs.length >= 2);
 });
@@ -611,7 +614,14 @@ test('campaign admission, fitting and strategy share the lesson state and allowa
     return original(x);
   };
   const steps = [
-    { observation: 'one reversal', competingExplanations: [], experiment: 'swap', repair: 'scope', regression: 'ask', confirmation: 'fresh' },
+    {
+      observation: 'one reversal',
+      competingExplanations: [],
+      experiment: 'swap',
+      repair: 'scope',
+      regression: 'ask',
+      confirmation: 'fresh',
+    },
     { move: 'curriculum', exercises: [0], reason: 'isolate a reversal' },
     { move: 'fit', method: 'local', reason: 'learn' },
   ];
@@ -644,6 +654,7 @@ test('campaign admission, fitting and strategy share the lesson state and allowa
   t.after(() => campaign.close());
   assert.throws(() => campaign.exportSkillBundle({}), /Publish/);
   const probe = await campaign.probe();
+  assert.equal(probe.reviewEvidence, undefined);
   assert.equal(probe.boundaryInputs.length, 1);
   assert.deepEqual(calls, ['bob lent alice cart']);
   assert.equal((await campaign.advise()).observation, 'one reversal');
@@ -715,4 +726,35 @@ test('campaign intervals keep case weights and withhold single-family uncertaint
     ),
     null,
   );
+});
+
+test('developer review receives only explicitly selected failure evidence', async (t) => {
+  const suite = await twoStageFixture(t);
+  const messages = [];
+  const campaign = adapt(suite, {
+    student: driver(() => 'wrong'),
+    strategist: driver((message) => {
+      messages.push(message);
+      return {
+        observation: 'one example',
+        competingExplanations: [],
+        experiment: 'swap',
+        repair: 'scope',
+        regression: 'check',
+        confirmation: 'fresh',
+      };
+    }),
+    strategistIdentity: { id: 'teacher', configuration: {} },
+    probeReplicates: 1,
+  });
+  t.after(() => campaign.close());
+  await assert.rejects(campaign.advise(), /probe/);
+  const report = await campaign.probe({
+    describeFailure: (c, reply) => (c.id === 'train-0' ? { note: 'shared excerpt', reply } : undefined),
+  });
+  assert.equal(report.reviewEvidence.length, 1);
+  await campaign.advise();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /shared excerpt/);
+  assert.doesNotMatch(messages[0], /alice lent bob cart|carol lent dave lamp|eve lent frank rope/);
 });

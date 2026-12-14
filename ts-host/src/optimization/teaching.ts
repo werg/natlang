@@ -825,7 +825,9 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
       return report;
     });
   }
-  function probe(opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates' | 'project'>) {
+  function probe(
+    opts?: Pick<ProbeLocalWeaknessesOptions, 'caseIds' | 'perturb' | 'replicates' | 'project' | 'describeFailure'>,
+  ) {
     return exclusive('open', async () => {
       if (!current) await attempt(baseline, original, { label: 'Baseline', interventionKind: 'baseline' });
       const report = await probeLocalWeaknesses(target(current!.student), {
@@ -834,6 +836,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
         candidate: current!.value,
         studentBatch: current!.train,
         caseIds: opts?.caseIds,
+        describeFailure: opts?.describeFailure,
         perturb: opts?.perturb,
         project: opts?.project,
         replicates: opts?.replicates,
