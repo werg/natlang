@@ -39,6 +39,7 @@ import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
 import { endpointFetch } from './model/endpoint-fetch.js';
 import { loadPromptStates } from './model/prompt-states.js';
+import { loadProgramWeights, programWeightsPath } from './adaptation/weights/program-weights.js';
 import { createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
 
 export type NatlangRuntimeConfiguration = {
@@ -339,11 +340,23 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   try {
     const driver = sessionDriver(session);
     const student = await runtimeModel(choice, driver);
+    const publishedOnly = environment.NATLANG_PREPUBLISHED_WEIGHTS === '1';
     const promptStates = environment.NATLANG_NEURALESE_PROMPT_STATES;
     if (promptStates && promptStates !== 'off') {
       if (!student.neuralese) throw new Error('learned prompt states require a native Neuralese profile');
       student.neuralese = { ...student.neuralese,
-        systemPrompts: await loadPromptStates(promptStates, student.neuralese.store) };
+        systemPrompts: await loadPromptStates(promptStates, student.neuralese.store, { publishedOnly }) };
+    }
+    const programWeights = weights ? programWeightsPath(environment) : undefined;
+    if (programWeights) {
+      if (release) throw new Error('choose the active program release or NATLANG_PROGRAM_WEIGHTS, not both');
+      const reader = student.neuralese?.nativeStateConsumer;
+      if (!student.neuralese || !reader) throw new Error('program weights require a native model identity');
+      const binding = await loadProgramWeights(programWeights, { store: student.neuralese.store,
+        executor: { architecture: reader.architecture, checkpoint_sha256: reader.checkpoint_sha256,
+          embedding_weight_sha256: reader.embedding_weight_sha256, tokenizer_fingerprint: reader.tokenizer_fingerprint },
+        nativeState: true, strict: true, publishedOnly });
+      tuned.weights = [binding];
     }
     const decision = await configuredDecisionModel(selection, configuration);
     if (decision) closers.push(decision.close);
