@@ -6,6 +6,7 @@ import re
 import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from release import selected, validate
 
 SHA = re.compile(r"[0-9a-f]{64}")
 ARTIFACT = re.compile(r"(?:nzs1|nnt1)_[a-z2-7]{52}")
@@ -50,14 +51,16 @@ def download(s3, bucket, key, destination, expected=None):
     finally:
         Path(name).unlink(missing_ok=True)
 
-def stage(s3, bucket, key, manifest_sha, cache):
+def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
     """Only trusted, hash-pinned manifests may select executable checkpoints."""
-    cache = Path(cache) / require_sha(manifest_sha)
+    store = Path(cache)
+    cache = store / "releases" / require_sha(manifest_sha)
     cache.mkdir(parents=True, exist_ok=True)
     manifest_path = cache / ".release.json"
-    download(s3, bucket, key, manifest_path, manifest_sha)
+    if not manifest_path.is_file() or digest(manifest_path) != manifest_sha:
+        download(s3, bucket, key, manifest_path, manifest_sha)
     manifest = json.loads(manifest_path.read_text())
-    if manifest.get("schema") != "natlang.runpod.release/1":
+    if manifest.get("schema") not in ("natlang.runpod.release/1", "natlang.runpod.release/2"):
         raise ValueError("unsupported release schema")
     seen = {}
     for entry in manifest["files"]:
@@ -66,19 +69,32 @@ def stage(s3, bucket, key, manifest_sha, cache):
             raise ValueError("duplicate or reserved release path")
         sha = require_sha(entry["sha256"])
         seen[str(path)] = sha
+    checkpoint = str(relative(manifest["checkpoint"]))
+    relative(manifest["base"])
+    validate(manifest, seen)
+    # Refuse path-prefix collisions before any downloads.
+    for name in seen:
+        if any(str(parent) in seen for parent in Path(name).parents):
+            raise ValueError("file and directory path collision")
     def fetch(entry):
         path = cache / relative(entry["path"])
         sha = entry["sha256"]
-        if not path.is_file() or digest(path) != sha:
-            download(s3, bucket, entry["key"], path, sha)
-    # Independent model shards and tokenizer files can hydrate concurrently.
-    # Check all paths before starting any transfers.
+        if path.is_file() and digest(path) == sha:
+            return
+        blob = store / "blobs" / sha
+        if not blob.is_file() or digest(blob) != sha:
+            download(s3, bucket, entry["key"], blob, sha)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".link-")
+        os.close(fd)
+        try:
+            Path(scratch).unlink()
+            os.link(blob, scratch)
+            os.replace(scratch, path)
+        finally:
+            Path(scratch).unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(fetch, manifest["files"]))
-    checkpoint = str(relative(manifest["checkpoint"]))
-    base = str(relative(manifest["base"]))
-    if checkpoint not in seen or not any(p.startswith(base + "/") for p in seen):
-        raise ValueError("release must bind checkpoint and base snapshot")
+        list(pool.map(fetch, (e for e in manifest["files"] if selected(manifest, e["path"], role))))
     return cache, manifest, seen[checkpoint]
 
 def artifact_key(prefix, ident):
