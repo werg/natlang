@@ -18,6 +18,12 @@ That is one way into the game. The larger question is what happens when the thin
 
 ## 0. Review and revisions — 14 December 2026
 
+**Redirection, later on 14 December 2026.** The owner replaced the teaching game with a terrarium. The table is
+seen from above and built by the player. Each machine is an event-driven program that can think at any point,
+remember and rewrite itself. The player gives no rules; the game explains its mechanics. The side view, lessons,
+conventions and taught controllers below are superseded; the design is in
+[the decomposition](../applications/tiny-machines/DECOMPOSITION.md).
+
 The fiction, the refusal of solution flags, private perspectives, the service ledger and the inheritance experiment
 are right and stay. The review found six problems. Where this section and a later one disagree, this section wins;
 the passages it overrides are corrected in place.

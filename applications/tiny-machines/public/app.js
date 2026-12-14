@@ -1,813 +1,705 @@
-// Republic of Tiny Machines: the browser side. Polls /state at 10 Hz, draws the bench every frame, and sends
-// the First Hand's actions to /act. Nothing here decides anything for a machine: it shows recorded state and
-// tells the story of the chapter (title, hints, beats, payoffs, the end card) from it.
-import { createScene } from './scene.js'
-import { makeCrazing } from './figures.js'
-import { renderBook, resetBook, clearEditionCache, who, clock, glyphs, lessonText, sentence } from './notebook.js'
-
+// Republic of Tiny Machines: the browser side. Polls /state, draws the table from above every frame, and sends the
+// Gardener's building and words to /act. Nothing here decides anything for a machine: it shows what the world and
+// the machines' own records hold.
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
-const REACH = 12
-const clip = (s, n) => (s.length > n ? s.slice(0, n - 1).replace(/[\s,;:]+\S*$/, '') + '…' : s)
-const TAP_LONG = 0.28 // seconds: a held tap longer than this is a dash
-const SPEEDS = [1, 2, 4]
+const canvas = $('table')
+const g = canvas.getContext('2d')
 
-const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)').matches
-const saved = JSON.parse(localStorage.getItem('tiny-ui') || '{}')
-
-const store = {
-  state: null, recv: 0, accel: {}, history: {}, events: new Map(), signals: new Map(),
-  hover: null, speaking: false, listener: null, pointing: [], focus: null, speakingNow: new Set(),
-  pattern: '', by: 'sound', hc: !!saved.hc, reduced: saved.reduced ?? prefersReduced,
-  glass: { signal: null, listener: null, needle: null, span: null },
-  book: { id: null, tab: 'now', n: null, diff: true, loaded: null },
-  crazing: makeCrazing(11), fx: [], perk: 0, youTag: true,
-  sincePoll() {
-    if (!this.state || this.state.paused) return 0
-    return Math.min(0.35, (performance.now() - this.recv) / 1000) * this.state.speed
-  },
-  tNow() { return this.state ? this.state.t + this.sincePoll() : 0 },
-  allSignals() { return [...this.signals.values()] },
-  eventList() { return [...this.events.values()] },
-  eventsBetween(a, b) { return this.eventList().filter((e) => e.t >= a && e.t <= b) },
-}
-window.__tiny = store // for the console
-
-const scene = createScene($('bench'), store)
-window.__scene = scene
-
-// What the player has done and seen this chapter: drives the hints and beats. Reset with the chapter.
-let progress = freshProgress()
-function freshProgress() {
-  return { opened: false, spoke: new Set(), met: false, metAt: null, rewrites: 0, rewriteAt: null, inspected: false,
-    tackAt: null, beats: new Set(), dismissed: new Set(), endShown: null, firstLessonAt: null, startedAt: null, handMoved: false, firstSpokeAt: null }
-}
+let st = null // the latest state
+let before = null // the one before, for smooth motion
+let gotAt = 0
+let tool = 'look'
+let selected = null
+let hover = null
+let drag = null
+let detail = null
+let panelTab = 'mind'
+let shownVersion = null
+const fit = { scale: 1, ox: 0, oy: 0, dpr: 1 }
+let staticKey = ''
+let woodLayer = null
 
 // ------------------------------------------------------------------ talking to the server
-let legacy = false // an older server without the click-to-move action: steer from here
-let steerTo = null
 async function act(a) {
   try {
     const r = await fetch('/act', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(a) })
     const j = await r.json()
-    if (j.error && a.kind === 'goto' && /Unknown action/.test(j.error)) { legacy = true; steerTo = a.x; return j }
-    if (j.error) note('hand', j.error, 'warn')
+    if (j.reason || j.error) notice(esc(j.reason ?? j.error), 'warn')
     poll(true)
     return j
   } catch (e) {
-    beat('The bench did not answer.', e.message)
+    notice('The table did not answer.')
   }
 }
-function go(x) {
-  store.youTag = false
-  progress.handMoved = true
-  if (legacy) steerTo = x
-  else act({ kind: 'goto', x })
-}
-setInterval(() => {
-  if (!legacy || steerTo == null || !store.state) return
-  const hand = handBody()
-  const dx = steerTo - hand.x
-  if (Math.abs(dx) < 0.8) { steerTo = null; act({ kind: 'drive', v: 0 }) } else act({ kind: 'drive', v: Math.sign(dx) * Math.min(30, Math.max(4, Math.sqrt(90 * Math.abs(dx)))) })
-}, 120)
-
-let polling = null, seenN = 0, lost = false
+let timer = null
 async function poll(now = false) {
-  if (now) clearTimeout(polling)
+  clearTimeout(timer)
   try {
     const r = await fetch('/state', { cache: 'no-store' })
-    apply(await r.json())
-    if (lost) { lost = false; beat('The bench is back.') }
-  } catch (e) {
-    if (!lost) { lost = true; beat('Lost the bench; trying again…') }
+    const next = await r.json()
+    if (st && next.t < st.t - 1) seenEvent = 0 // a new garden
+    before = st
+    st = next
+    gotAt = performance.now()
+    onState()
+  } catch {}
+  timer = setTimeout(poll, now ? 150 : 150)
+}
+async function pollMachine() {
+  if (!selected) return
+  try {
+    const r = await fetch('/machine/' + selected, { cache: 'no-store' })
+    if (r.ok) { detail = await r.json(); renderPanel() }
+  } catch {}
+}
+setInterval(pollMachine, 1000)
+
+// ------------------------------------------------------------------ geometry
+const W = () => st.w * st.cell
+const H = () => st.h * st.cell
+const colRow = (i) => [i % st.w, Math.floor(i / st.w)]
+const centre = (i) => { const [c, r] = colRow(i); return [(c + 0.5) * st.cell, (r + 0.5) * st.cell] }
+const px = (x, y) => [fit.ox + x * fit.scale, fit.oy + y * fit.scale]
+const mm = (X, Y) => [(X - fit.ox) / fit.scale, (Y - fit.oy) / fit.scale]
+function cellAt(x, y) {
+  const c = Math.floor(x / st.cell), r = Math.floor(y / st.cell)
+  return c >= 0 && r >= 0 && c < st.w && r < st.h ? r * st.w + c : null
+}
+function resize() {
+  fit.dpr = devicePixelRatio || 1
+  canvas.width = innerWidth * fit.dpr
+  canvas.height = innerHeight * fit.dpr
+  staticKey = ''
+}
+addEventListener('resize', resize)
+resize()
+function layout() {
+  const panel = selected ? Math.min(400, innerWidth * 0.4) + 32 : 0
+  const availW = innerWidth - 80 - panel, availH = innerHeight - 56 - 96
+  fit.scale = Math.min(availW / W(), availH / H())
+  fit.ox = 40 + (availW - W() * fit.scale) / 2
+  fit.oy = 56 + (availH - H() * fit.scale) / 2
+}
+
+// ------------------------------------------------------------------ the table: wood and cracks, drawn once
+function rand(seed) { let a = seed >>> 0; return () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } }
+function drawStatic() {
+  const key = `${canvas.width}x${canvas.height}|${fit.scale}|${st.cracks.join(',')}|${st.w}x${st.h}`
+  if (key === staticKey) return
+  staticKey = key
+  woodLayer = document.createElement('canvas')
+  woodLayer.width = canvas.width
+  woodLayer.height = canvas.height
+  const c = woodLayer.getContext('2d')
+  c.scale(fit.dpr, fit.dpr)
+  // the dark room around the table
+  const room = c.createRadialGradient(innerWidth / 2, innerHeight / 2, 100, innerWidth / 2, innerHeight / 2, Math.max(innerWidth, innerHeight) * 0.75)
+  room.addColorStop(0, '#3a2818')
+  room.addColorStop(1, '#140d07')
+  c.fillStyle = room
+  c.fillRect(0, 0, innerWidth, innerHeight)
+  const [x0, y0] = px(0, 0), [x1, y1] = px(W(), H())
+  const pad = 14 * fit.scale
+  // the table's edge and its shadow
+  c.save()
+  c.shadowColor = 'rgba(0,0,0,0.6)'
+  c.shadowBlur = 40
+  c.shadowOffsetY = 14
+  c.fillStyle = '#6e4626'
+  roundRect(c, x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad, 10)
+  c.fill()
+  c.restore()
+  // the top: warm planks with grain
+  const top = c.createLinearGradient(x0, y0, x1, y1)
+  top.addColorStop(0, '#c08a55')
+  top.addColorStop(0.5, '#b37b47')
+  top.addColorStop(1, '#a36d3d')
+  c.fillStyle = top
+  roundRect(c, x0 - pad * 0.6, y0 - pad * 0.6, x1 - x0 + 1.2 * pad, y1 - y0 + 1.2 * pad, 7)
+  c.fill()
+  c.save()
+  roundRect(c, x0 - pad * 0.6, y0 - pad * 0.6, x1 - x0 + 1.2 * pad, y1 - y0 + 1.2 * pad, 7)
+  c.clip()
+  const r = rand(7)
+  const plank = 2.5 * st.cell * fit.scale
+  for (let y = y0 - pad; y < y1 + pad; y += plank) {
+    c.fillStyle = `rgba(${r() < 0.5 ? '255,230,190' : '70,40,15'},${0.04 + r() * 0.05})`
+    c.fillRect(x0 - pad, y, x1 - x0 + 2 * pad, plank)
+    c.strokeStyle = 'rgba(60,32,12,0.35)'
+    c.lineWidth = 1
+    c.beginPath(); c.moveTo(x0 - pad, y); c.lineTo(x1 + pad, y); c.stroke()
+    for (let k = 0; k < 14; k++) {
+      const gy = y + r() * plank
+      c.strokeStyle = `rgba(80,45,18,${0.05 + r() * 0.12})`
+      c.lineWidth = 0.6 + r() * 1.2
+      c.beginPath()
+      let gx = x0 - pad
+      c.moveTo(gx, gy)
+      let yy = gy
+      while (gx < x1 + pad) { gx += 30 + r() * 60; yy += (r() - 0.5) * 3; c.lineTo(gx, yy) }
+      c.stroke()
+    }
+    // a knot now and then
+    if (r() < 0.6) {
+      const kx = x0 + r() * (x1 - x0), ky = y + plank * (0.3 + r() * 0.4)
+      c.fillStyle = 'rgba(70,38,14,0.25)'
+      c.beginPath(); c.ellipse(kx, ky, 9 + r() * 8, 4 + r() * 3, 0, 0, 7); c.fill()
+    }
   }
-  clearTimeout(polling)
-  polling = setTimeout(poll, 100)
-}
-
-function reset() {
-  store.events.clear()
-  store.signals.clear()
-  store.history = {}
-  store.accel = {}
-  store.fx = []
-  store.glass = { signal: null, listener: null, needle: null, span: null }
-  seenN = 0
-  seenLessons.clear()
-  delivered = null
-  clearEditionCache()
-  resetBook()
-  closeTalk()
-  closeBook()
-  for (const el of bubbleEls.values()) el.remove()
-  bubbleEls.clear()
-  $('notes').replaceChildren()
-  progress = freshProgress()
-  store.youTag = true
-  $('end').hidden = true
-}
-
-// The view as an older server sends it lacks the chapter; derive the little that is needed.
-function storyOf(st) {
-  return st.story ?? { goal: 12, started: !st.paused || st.t > 0, outcome: null, delivered: st.ledger.delivered, byWick: st.ledger.byWick, carried: {} }
-}
-
-const seenLessons = new Set()
-let delivered = null
-function apply(st) {
-  const prev = store.state
-  if (prev && st.t < prev.t - 0.5) reset()
-  if (prev && st.t > prev.t) for (const b of st.bodies) {
-    const p = prev.bodies.find((x) => x.id === b.id)
-    if (p) store.accel[b.id] = (b.v - p.v) / (st.t - prev.t)
+  // soft light from the window
+  const light = c.createRadialGradient(x0 + (x1 - x0) * 0.3, y0 + (y1 - y0) * 0.2, 0, x0 + (x1 - x0) * 0.3, y0 + (y1 - y0) * 0.2, (x1 - x0) * 0.9)
+  light.addColorStop(0, 'rgba(255,240,200,0.18)')
+  light.addColorStop(1, 'rgba(40,20,5,0.22)')
+  c.fillStyle = light
+  c.fillRect(x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad)
+  // cracks: dark jagged gaps through the cells, joined to their neighbours
+  const cracks = new Set(st.cracks)
+  const rc = rand(3)
+  const jag = (ax, ay, bx, by, w) => {
+    const n = 6
+    const nx = -(by - ay), ny = bx - ax, len = Math.hypot(nx, ny) || 1
+    const pts = []
+    for (let i = 0; i <= n; i++) {
+      const f = i / n, o = (rc() - 0.5) * w * 0.6
+      pts.push([ax + (bx - ax) * f + (nx / len) * o, ay + (by - ay) * f + (ny / len) * o])
+    }
+    return pts
   }
-  st.story = storyOf(st)
-  store.state = st
-  store.recv = performance.now()
+  const crackPaths = []
+  for (const i of cracks) {
+    const [c0, r0] = colRow(i)
+    for (const [dc, dr] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
+      const j = (r0 + dr) * st.w + (c0 + dc)
+      if (c0 + dc < 0 || c0 + dc >= st.w || !cracks.has(j)) continue
+      crackPaths.push([centre(i), centre(j)])
+    }
+    // the crack runs off the table at its edge
+    if (r0 === 0) crackPaths.push([[centre(i)[0], -10], centre(i)])
+    if (r0 === st.h - 1) crackPaths.push([centre(i), [centre(i)[0], H() + 10]])
+  }
+  for (const [w, colour] of [[19, 'rgba(255,220,170,0.25)'], [16, '#2a170b'], [9, '#120904']]) {
+    c.strokeStyle = colour
+    c.lineWidth = w * fit.scale
+    c.lineCap = 'round'
+    c.lineJoin = 'round'
+    for (const [[ax, ay], [bx, by]] of crackPaths) {
+      const rr = rand(Math.round(ax * 7 + by * 13))
+      const pts = []
+      for (let k = 0; k <= 6; k++) {
+        const f = k / 6, nx = -(by - ay), ny = bx - ax, L = Math.hypot(nx, ny) || 1, o = k === 0 || k === 6 ? 0 : (rr() - 0.5) * 9
+        pts.push(px(ax + (bx - ax) * f + (nx / L) * o, ay + (by - ay) * f + (ny / L) * o))
+      }
+      c.beginPath()
+      c.moveTo(...pts[0])
+      for (const p of pts.slice(1)) c.lineTo(...p)
+      c.stroke()
+    }
+  }
+  void jag
+  c.restore()
+}
+function roundRect(c, x, y, w, h, r) {
+  c.beginPath()
+  c.moveTo(x + r, y)
+  c.arcTo(x + w, y, x + w, y + h, r)
+  c.arcTo(x + w, y + h, x, y + h, r)
+  c.arcTo(x, y + h, x, y, r)
+  c.arcTo(x, y, x + w, y, r)
+  c.closePath()
+}
+
+// ------------------------------------------------------------------ track, places, machines
+const isCrack = (i) => st.cracks.includes(i)
+function isCorner(i) {
+  const ns = st.edges.filter(([a, b]) => a === i || b === i).map(([a, b]) => (a === i ? b : a))
+  return ns.length === 2 && Math.abs(ns[0] - ns[1]) !== 2 && Math.abs(ns[0] - ns[1]) !== 2 * st.w
+}
+function drawTrack() {
+  const s = fit.scale
+  const degree = {}
+  for (const [a, b] of st.edges) { degree[a] = (degree[a] ?? 0) + 1; degree[b] = (degree[b] ?? 0) + 1 }
+  // wide track: sleepers, then brass rails
+  for (const [a, b] of st.edges) {
+    if (isCrack(a) || isCrack(b)) continue
+    const [ax, ay] = centre(a), [bx, by] = centre(b)
+    const dx = Math.sign(bx - ax), dy = Math.sign(by - ay)
+    g.fillStyle = '#6b4526'
+    for (let k = 0; k <= 5; k++) {
+      const f = k / 5
+      const [x, y] = px(ax + (bx - ax) * f, ay + (by - ay) * f)
+      g.save(); g.translate(x, y); g.rotate(Math.atan2(dy, dx))
+      g.fillRect(-1.5 * s, -8 * s, 3 * s, 16 * s)
+      g.restore()
+    }
+    for (const off of [-5, 5]) {
+      const [x0, y0] = px(ax - dy * off, ay + dx * off), [x1, y1] = px(bx - dy * off, by + dx * off)
+      g.strokeStyle = 'rgba(40,22,8,0.5)'; g.lineWidth = 2.6 * s
+      g.beginPath(); g.moveTo(x0 + s * 0.6, y0 + s * 0.8); g.lineTo(x1 + s * 0.6, y1 + s * 0.8); g.stroke()
+      g.strokeStyle = '#c9a24a'; g.lineWidth = 1.7 * s
+      g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke()
+    }
+  }
+  // bridges: pale sticks across the gap
+  for (const [a, b] of st.edges) {
+    if (!(isCrack(a) || isCrack(b))) continue
+    const [ax, ay] = centre(a), [bx, by] = centre(b)
+    const [x0, y0] = px(ax, ay), [x1, y1] = px(bx, by)
+    const ang = Math.atan2(y1 - y0, x1 - x0), len = Math.hypot(x1 - x0, y1 - y0)
+    g.save(); g.translate(x0, y0); g.rotate(ang)
+    g.shadowColor = 'rgba(0,0,0,0.45)'; g.shadowBlur = 8 * s; g.shadowOffsetY = 3 * s
+    g.fillStyle = '#ead6a6'
+    roundRect(g, -6 * s, -6 * s, len + 12 * s, 12 * s, 6 * s); g.fill()
+    g.shadowColor = 'transparent'
+    g.strokeStyle = '#b8955c'; g.lineWidth = 0.8 * s; g.stroke()
+    g.strokeStyle = 'rgba(150,110,60,0.35)'; g.lineWidth = 0.5 * s
+    for (const o of [-2.5, 0.5, 3]) { g.beginPath(); g.moveTo(-3 * s, o * s); g.lineTo(len + 3 * s, o * s + 0.4 * s); g.stroke() }
+    g.restore()
+  }
+  // junction plates, bends and ends
+  for (const [k, d] of Object.entries(degree)) {
+    const i = Number(k)
+    if (isCrack(i)) continue
+    const [x, y] = px(...centre(i))
+    if (d >= 3) {
+      g.fillStyle = '#a8843a'; g.beginPath(); g.arc(x, y, 9 * s, 0, 7); g.fill()
+      g.strokeStyle = '#e2c27a'; g.lineWidth = 1 * s; g.beginPath(); g.arc(x, y, 7 * s, 0, 7); g.stroke()
+      g.fillStyle = '#6b4526'; g.beginPath(); g.arc(x, y, 1.6 * s, 0, 7); g.fill()
+    } else if (d === 1 || isCorner(i)) {
+      // an end or a bend: a small plate where the rails turn
+      g.fillStyle = '#6b4526'; g.beginPath(); g.arc(x, y, 7 * s, 0, 7); g.fill()
+      g.strokeStyle = '#c9a24a'; g.lineWidth = 1.7 * s; g.beginPath(); g.arc(x, y, 5 * s, 0, 7); g.stroke()
+    }
+  }
+}
+
+const FLOWER = ['#e86f8a', '#f2c14e', '#7aa6e8', '#f4f1ea', '#c37ae8']
+function drawPlaces(now) {
+  const s = fit.scale
+  for (const p of st.places) {
+    const [x, y] = px(...centre(p.cell))
+    g.save()
+    g.translate(x, y)
+    if (p.kind === 'well') {
+      g.shadowColor = 'rgba(0,0,0,0.5)'; g.shadowBlur = 8 * s; g.shadowOffsetY = 3 * s
+      const ring = g.createRadialGradient(-4 * s, -4 * s, 2 * s, 0, 0, 15 * s)
+      ring.addColorStop(0, '#f2f2ee'); ring.addColorStop(1, '#8c8f93')
+      g.fillStyle = ring; g.beginPath(); g.arc(0, 0, 15 * s, 0, 7); g.fill()
+      g.shadowColor = 'transparent'
+      // knurls
+      g.strokeStyle = 'rgba(80,80,85,0.5)'; g.lineWidth = 0.6 * s
+      for (let k = 0; k < 28; k++) { const a = (k / 28) * Math.PI * 2; g.beginPath(); g.moveTo(Math.cos(a) * 12.5 * s, Math.sin(a) * 12.5 * s); g.lineTo(Math.cos(a) * 14.8 * s, Math.sin(a) * 14.8 * s); g.stroke() }
+      g.fillStyle = '#4a4d52'; g.beginPath(); g.arc(0, 0, 12 * s, 0, 7); g.fill()
+      const f = Math.sqrt(Math.max(0, p.drops) / p.capacity)
+      const water = g.createRadialGradient(-2 * s, -3 * s, 1, 0, 0, 11.5 * s)
+      water.addColorStop(0, '#9fd3f0'); water.addColorStop(1, '#2c6f9c')
+      g.fillStyle = water; g.beginPath(); g.arc(0, 0, 11.5 * s * Math.max(0.12, f), 0, 7); g.fill()
+      g.strokeStyle = 'rgba(255,255,255,0.45)'; g.lineWidth = 0.8 * s
+      g.beginPath(); g.arc(0, 0, 11.5 * s * Math.max(0.12, f) * (0.55 + 0.1 * Math.sin(now / 700)), -2.4, -1.1); g.stroke()
+    } else if (p.kind === 'pot') {
+      g.shadowColor = 'rgba(0,0,0,0.5)'; g.shadowBlur = 9 * s; g.shadowOffsetY = 4 * s
+      g.fillStyle = '#b85f37'; g.beginPath(); g.arc(0, 0, 16 * s, 0, 7); g.fill()
+      g.shadowColor = 'transparent'
+      g.strokeStyle = '#d98a5f'; g.lineWidth = 1.6 * s; g.beginPath(); g.arc(0, 0, 15 * s, 0, 7); g.stroke()
+      const wet = Math.min(1, p.moisture / st.potCapacity)
+      const soil = `rgb(${Math.round(150 - 85 * wet)},${Math.round(110 - 65 * wet)},${Math.round(72 - 45 * wet)})`
+      g.fillStyle = soil; g.beginPath(); g.arc(0, 0, 12.5 * s, 0, 7); g.fill()
+      // speckles of soil
+      const rr = rand(p.cell)
+      g.fillStyle = 'rgba(0,0,0,0.15)'
+      for (let k = 0; k < 14; k++) { const a = rr() * 7, d = rr() * 11; g.fillRect(Math.cos(a) * d * s, Math.sin(a) * d * s, 0.8 * s, 0.8 * s) }
+      drawPlant(p, s, now)
+      // a thin moisture arc around the rim
+      g.strokeStyle = 'rgba(120,190,240,0.9)'; g.lineWidth = 1.8 * s; g.lineCap = 'round'
+      g.beginPath(); g.arc(0, 0, 18.5 * s, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * wet); g.stroke()
+    } else if (p.kind === 'shed') {
+      g.shadowColor = 'rgba(0,0,0,0.5)'; g.shadowBlur = 10 * s; g.shadowOffsetY = 4 * s
+      g.fillStyle = '#7d5634'; roundRect(g, -16 * s, -14 * s, 32 * s, 28 * s, 2 * s); g.fill()
+      g.shadowColor = 'transparent'
+      g.fillStyle = '#946a42'; g.beginPath(); g.moveTo(-16 * s, -14 * s); g.lineTo(16 * s, -14 * s); g.lineTo(16 * s, 0); g.lineTo(-16 * s, 0); g.fill()
+      g.strokeStyle = 'rgba(40,20,5,0.5)'; g.lineWidth = 0.7 * s
+      for (let k = -12; k <= 12; k += 4) { g.beginPath(); g.moveTo(k * s, -14 * s); g.lineTo(k * s, 14 * s); g.stroke() }
+      g.strokeStyle = '#4a2f18'; g.lineWidth = 1.6 * s; g.beginPath(); g.moveTo(-16 * s, 0); g.lineTo(16 * s, 0); g.stroke()
+    }
+    g.restore()
+    if (hover?.place === p.id || (p.kind === 'pot' && p.moisture === 0 && p.dryFor > 8)) {
+      const [lx, ly] = px(centre(p.cell)[0], centre(p.cell)[1] + 22)
+      label(p.kind === 'pot' && p.moisture === 0 ? `${p.id} · dry` : p.id, lx, ly, p.kind === 'pot' && p.moisture === 0 ? '#8a2f1a' : null)
+    }
+  }
+}
+function drawPlant(p, s, now) {
+  const wilt = p.moisture === 0 && p.dryFor > 10
+  const leaf = wilt ? '#a09040' : '#5f9a3a'
+  const leaf2 = wilt ? '#8a7a35' : '#4c8430'
+  const sway = Math.sin(now / 1300 + p.cell) * 0.06
+  g.save(); g.rotate(sway)
+  if (p.stage === 0) { g.fillStyle = '#e7c36b'; g.beginPath(); g.ellipse(0, 0, 2.2 * s, 1.5 * s, 0.4, 0, 7); g.fill(); g.restore(); return }
+  const leaves = [2, 4, 6, 7][Math.min(3, p.stage - 1)]
+  const len = [5, 7.5, 9.5, 10.5][Math.min(3, p.stage - 1)]
+  for (let k = 0; k < leaves; k++) {
+    const a = (k / leaves) * Math.PI * 2 + p.cell
+    g.save(); g.rotate(a)
+    g.fillStyle = k % 2 ? leaf : leaf2
+    g.beginPath(); g.ellipse(len * 0.55 * s, 0, len * 0.55 * s, len * 0.24 * s, 0, 0, 7); g.fill()
+    g.strokeStyle = 'rgba(255,255,255,0.25)'; g.lineWidth = 0.4 * s; g.beginPath(); g.moveTo(1 * s, 0); g.lineTo(len * s, 0); g.stroke()
+    g.restore()
+  }
+  if (p.stage >= 4) {
+    const colour = FLOWER[p.cell % FLOWER.length]
+    for (let k = 0; k < 5; k++) { g.save(); g.rotate((k / 5) * Math.PI * 2); g.fillStyle = colour; g.beginPath(); g.ellipse(3 * s, 0, 3 * s, 1.9 * s, 0, 0, 7); g.fill(); g.restore() }
+    g.fillStyle = '#f2c14e'; g.beginPath(); g.arc(0, 0, 1.6 * s, 0, 7); g.fill()
+  } else if (p.stage === 3) { g.fillStyle = '#7fae52'; g.beginPath(); g.arc(0, 0, 2.2 * s, 0, 7); g.fill() }
+  g.restore()
+}
+
+const PALETTE = [
+  ['#c9a24a', '#7a5a1c'], ['#ece6da', '#8f97a1'], ['#c26a3d', '#7a3a1c'], ['#3f8a86', '#1f4f4c'], ['#b8463a', '#6e2219'],
+  ['#6f8f3a', '#3d5320'], ['#5d6b80', '#323b49'], ['#8a4f7d', '#4e2a46'],
+]
+function colours(id) {
+  if (id === 'pip') return PALETTE[0]
+  if (id === 'nacre') return PALETTE[1]
+  let h = 0
+  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  return PALETTE[2 + (h % (PALETTE.length - 2))]
+}
+/** A body's place now, between the last two states. */
+function placeOf(b) {
+  const p = before?.bodies.find((x) => x.id === b.id)
+  if (!p || !st || st.paused) return [b.x, b.y]
+  const f = Math.min(1, (performance.now() - gotAt) / 150)
+  if (Math.hypot(b.x - p.x, b.y - p.y) > 30) return [b.x, b.y]
+  return [p.x + (b.x - p.x) * f, p.y + (b.y - p.y) * f]
+}
+function drawMachines(now) {
+  const s = fit.scale
   for (const b of st.bodies) {
-    const h = (store.history[b.id] ??= [])
-    if (!h.length || h.at(-1).t < st.t) h.push({ t: st.t, x: b.x, v: b.v, thinking: b.thinking?.kind ?? null })
-    while (h.length && h[0].t < st.t - 240) h.shift()
+    const [mx, my] = placeOf(b)
+    const [x, y] = px(mx, my)
+    const [body, trim] = colours(b.id)
+    const ang = Math.atan2(b.hy, b.hx)
+    g.save()
+    g.translate(x, y)
+    if (selected === b.id || hover?.body === b.id) {
+      g.strokeStyle = selected === b.id ? 'rgba(255,236,170,0.95)' : 'rgba(255,236,170,0.55)'
+      g.lineWidth = 1.6 * s
+      g.setLineDash([3 * s, 2.5 * s])
+      g.lineDashOffset = -now / 60
+      g.beginPath(); g.arc(0, 0, 13.5 * s, 0, 7); g.stroke()
+      g.setLineDash([])
+    }
+    g.rotate(ang)
+    g.scale(1.25, 1.25)
+    g.shadowColor = 'rgba(0,0,0,0.5)'; g.shadowBlur = 6 * s; g.shadowOffsetY = 2.5 * s
+    // wheels
+    g.fillStyle = '#2a2420'
+    for (const side of [-1, 1]) { roundRect(g, -5.5 * s, side * 6.2 * s - 1.6 * s, 11 * s, 3.2 * s, 1.4 * s); g.fill() }
+    // body
+    g.fillStyle = body
+    roundRect(g, -8 * s, -5.6 * s, 16 * s, 11.2 * s, 4.2 * s); g.fill()
+    g.shadowColor = 'transparent'
+    g.strokeStyle = trim; g.lineWidth = 0.9 * s; g.stroke()
+    // a lamp in front
+    g.fillStyle = b.thinking ? '#ffe9a0' : '#f6efe0'
+    g.beginPath(); g.arc(6.4 * s, 0, 1.5 * s, 0, 7); g.fill()
+    // the cup, seen from above: water by how full it is
+    g.fillStyle = '#e8e4dc'; g.beginPath(); g.arc(-1.8 * s, 0, 4.2 * s, 0, 7); g.fill()
+    g.strokeStyle = '#9aa0a6'; g.lineWidth = 0.6 * s; g.stroke()
+    if (b.drops > 0) {
+      g.fillStyle = '#3d8cc4'
+      g.beginPath(); g.arc(-1.8 * s, 0, 3.6 * s * Math.sqrt(b.drops / b.capacity), 0, 7); g.fill()
+    }
+    g.restore()
+    // thinking: three dots turning above
+    if (b.thinking) {
+      for (let k = 0; k < 3; k++) {
+        const a = now / 400 + (k * Math.PI * 2) / 3
+        g.fillStyle = b.thinking.kind === 'rewrite' ? 'rgba(255,214,120,0.95)' : 'rgba(255,248,230,0.9)'
+        g.beginPath(); g.arc(x + Math.cos(a) * 4 * s, y - 15 * s + Math.sin(a) * 1.6 * s, 1.3 * s, 0, 7); g.fill()
+      }
+    }
+    label(b.name, x, y + 16 * s, null, b.version > 1 ? `v${b.version}` : null)
   }
-  for (const s of st.signals) store.signals.set(s.id, s)
-  const first = !prev
-  const fresh = []
-  for (const e of st.events) if (!store.events.has(e.n)) { store.events.set(e.n, e); if (e.n > seenN) fresh.push(e) }
-  if (store.events.size > 3000) for (const n of [...store.events.keys()].slice(0, 500)) store.events.delete(n)
-  seenN = Math.max(seenN, ...st.events.map((e) => e.n), 0)
-  // Announce only what just happened: a first load or a restart does not replay old news.
-  for (const e of fresh) if (!first && e.t >= st.t - 3) announce(e)
-  for (const l of st.lessons) {
-    const key = `${l.t}|${l.to}|${l.from}`
-    if (seenLessons.has(key)) continue
-    seenLessons.add(key)
-    if (!first) learned(l)
-  }
-  const d = st.story.delivered
-  if (delivered != null && d > delivered) arrived(d - delivered)
-  delivered = d
-  hud()
-  story()
-  if (!$('book').hidden) renderBook(store, $('book'), { onClose: closeBook })
+}
+function label(text, x, y, colour = null, small = null) {
+  g.font = `600 ${Math.max(10, 11 * Math.min(1.2, fit.scale / 1.6))}px ${getComputedStyle(document.body).getPropertyValue('--serif') || 'Georgia'}`
+  const w = g.measureText(text).width + (small ? g.measureText(small).width * 0.85 + 6 : 0)
+  g.fillStyle = 'rgba(246,238,221,0.88)'
+  roundRect(g, x - w / 2 - 5, y - 1, w + 10, 15, 7); g.fill()
+  g.fillStyle = colour ?? '#2b2118'
+  g.textAlign = 'left'; g.textBaseline = 'top'
+  g.fillText(text, x - w / 2, y + 1)
+  if (small) { g.fillStyle = '#8a6a26'; g.font = `600 9px ${'system-ui'}`; g.fillText(small, x - w / 2 + g.measureText(text).width + 14, y + 3) }
 }
 
-// ------------------------------------------------------------------ payoffs: notes anchored in the world
-function note(id, html, cls = '', ms = 5200) {
-  const el = document.createElement('div')
-  el.className = 'note ' + cls
-  el.innerHTML = html
-  el.dataset.id = id
-  el.dataset.until = performance.now() + ms
-  $('notes').append(el)
-  const mine = [...$('notes').children].filter((n) => n.dataset.id === id)
-  if (mine.length > 2) mine[0].remove()
-  return el
-}
-function learned(l) {
-  const st = store.state
-  const from = who(st, l.from)
-  store.fx.push({ kind: 'glow', id: l.to, t0: performance.now(), dur: 2600 })
-  progress.firstLessonAt ??= st.t
-  const words = lessonText(l, 150)
-  note(l.to, `<b>${esc(who(st, l.to))} learned</b> from ${esc(from)}: <span class="say">${esc(words)}</span>`, '', 7500)
-}
-function announce(e) {
-  const st = store.state
-  const N = (id) => esc(who(st, id))
-  if (e.kind === 'install' && e.edition > 1) {
-    progress.rewrites++
-    progress.rewriteAt ??= st.t
-    store.fx.push({ kind: 'gear', id: e.body, t0: performance.now(), dur: 2800 })
-    note(e.body, `<b>${N(e.body)} rewrote its own code</b> (version ${e.edition})${e.summary ? `: <span class="say">${esc(clip(e.summary, 140))}</span>` : ''}`, 'rewrite', 7500)
-  } else if (e.kind === 'controller-failed') note(e.body, `<b>${N(e.body)}’s new code broke.</b> It went back to the version before.`, 'warn', 6000)
-  else if (e.kind === 'refused' && e.body === 'hand') note('hand', esc(e.reason.replace(/^Drive up/, 'Move up')), 'warn', 3600)
-  else if (e.kind === 'tie') note('hand', `Tied the ${esc(e.object === 'silk' ? 'red silk' : 'brass ring')} onto ${N(e.to)}.`, '', 3600)
-  else if (e.kind === 'build') note('hand', e.what === 'notch' ? 'Built a passing notch in the ruler.' : 'Built a wick: water now creeps along the thread to the seedling.', '', 5000)
-  else if (e.kind === 'arrive') {
-    progress.tackAt = st.t
-    beat(`A stranger arrives: ${N(e.body)}.`, 'Nobody taught it anything.', 6500)
-  }
-  if (e.kind === 'say') $('sr-speech').textContent = `${who(st, e.from)} to ${who(st, e.to)}: ${e.text}`
-}
-function arrived(n) {
-  store.fx.push({ kind: 'splash', t0: performance.now(), dur: 900 })
-  store.perk = performance.now()
-  const s = store.state.story
-  if (s.delivered >= s.goal / 2 && s.delivered - n < s.goal / 2) beat('Halfway there.', 'The seedling lifts its leaves.', 4500)
-  popTally = s.delivered
-}
-
-// ------------------------------------------------------------------ story beats: one caption at a time
-let beatTimer = null
-function beat(text, small = '', ms = 5200) {
-  const el = $('beat')
-  el.innerHTML = `${esc(text)}${small ? `<small>${esc(small)}</small>` : ''}`
-  el.classList.remove('gone')
-  clearTimeout(beatTimer)
-  beatTimer = setTimeout(() => el.classList.add('gone'), ms)
-}
-const once = (key, f) => { if (!progress.beats.has(key)) { progress.beats.add(key); f() } }
-
-function story() {
-  const st = store.state
-  const s = st.story
-  const carriers = st.bodies.filter((b) => b.kind === 'carrier')
-  if (s.started && !st.paused) progress.startedAt ??= st.t
-  if (progress.startedAt != null && st.t - progress.startedAt < 8) once('open', () => beat('Pip carries water to the seedling. Nacre heads back to the well for more.', '', 6000))
-  // The meeting: two carriers stopped face to face on the ruler.
-  const [a, b] = [carriers.find((x) => x.id === 'pip'), carriers.find((x) => x.id === 'nacre')]
-  if (!progress.met && a && b && a.on === 'ruler' && b.on === 'ruler' && Math.abs(a.x - b.x) < 45 && Math.abs(a.v) < 3 && Math.abs(b.v) < 3) {
-    progress.met = true
-    progress.metAt = st.t
-    once('meet', () => beat('They meet on the ruler. There is room for one.', 'Neither knows who should go first.', 6500))
-  }
-  if (st.bed.moisture <= 1 && s.started && !s.outcome) once('dry', () => beat('The soil is drying out.', 'The seedling needs a drop every twenty seconds.', 5500))
-  if (s.outcome && progress.endShown !== `${s.outcome}@${s.at}`) {
-    progress.endShown = `${s.outcome}@${s.at}`
-    endCard()
+function drawBuilding() {
+  if (tool === 'look' || !hover?.cell && hover?.cell !== 0) return
+  const s = fit.scale
+  // faint squares while building
+  g.strokeStyle = 'rgba(255,240,210,0.10)'
+  g.lineWidth = 1
+  for (let c = 0; c <= st.w; c++) { const [x0, y0] = px(c * st.cell, 0), [, y1] = px(c * st.cell, H()); g.beginPath(); g.moveTo(x0, y0); g.lineTo(x0, y1); g.stroke() }
+  for (let r = 0; r <= st.h; r++) { const [x0, y0] = px(0, r * st.cell), [x1] = px(W(), r * st.cell); g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y0); g.stroke() }
+  const [c, r] = colRow(hover.cell)
+  const [x, y] = px(c * st.cell, r * st.cell)
+  g.fillStyle = tool === 'remove' ? 'rgba(200,60,40,0.18)' : 'rgba(255,240,200,0.16)'
+  g.fillRect(x, y, st.cell * s, st.cell * s)
+  if (drag?.path.length > 1) {
+    g.strokeStyle = 'rgba(255,236,170,0.85)'; g.lineWidth = 3 * s; g.lineCap = 'round'; g.lineJoin = 'round'
+    g.setLineDash([5 * s, 4 * s])
+    g.beginPath()
+    drag.path.forEach((i, k) => { const [qx, qy] = px(...centre(i)); k ? g.lineTo(qx, qy) : g.moveTo(qx, qy) })
+    g.stroke()
+    g.setLineDash([])
   }
 }
 
-// ------------------------------------------------------------------ hints: one at a time, gone once done
-function currentHint() {
-  const st = store.state
-  if (!st || !$('title').hidden || !$('end').hidden || !$('menu').hidden || !$('help').hidden) return null
-  const s = st.story
-  if (s.outcome) return null
-  const t = st.t
-  const carriers = st.bodies.filter((b) => b.kind === 'carrier')
-  const lessonsTo = (id) => st.lessons.filter((l) => l.to === id).length + (st.minds[id]?.lessons?.length ?? 0)
-  if (!s.started) return { text: 'Start the clock to let the machines work.', at: 'pause' }
-  if (!$('book').hidden) return null
-  const stuck = carriers.find((c) => c.on === 'ruler' && Math.abs(c.v) < 3) ?? carriers[0]
-  if (!progress.opened && (progress.met || t - (progress.startedAt ?? 0) > 16) && stuck) return { text: `Click ${stuck.name} to talk to it.`, at: stuck.id }
-  if (store.speaking) return progress.spoke.size ? null : { text: 'While you type, click Nacre or a cup to point at it.', at: 'talk' }
-  const first = carriers.find((c) => c.id === progress.firstListener)
-  if (first && t - progress.firstSpokeAt < 9 && !lessonsTo(first.id)) return { text: `${first.name} is thinking it over. Its key turns while it thinks.`, at: first.id }
-  const founders = carriers.filter((c) => c.id === 'pip' || c.id === 'nacre')
-  const untaught = founders.find((c) => !progress.spoke.has(c.id) && !lessonsTo(c.id))
-  if (progress.spoke.size && untaught && founders.some((c) => lessonsTo(c.id) || progress.spoke.has(c.id))) return { text: `${untaught.name} needs to know too.`, at: untaught.id }
-  const writing = carriers.find((c) => c.thinking?.kind === 'author')
-  if (!progress.rewrites && writing) return { text: `${writing.name} is rewriting its own code from what it learned.`, at: writing.id }
-  if (progress.rewrites && !progress.inspected && t - progress.rewriteAt < 25) {
-    const c = carriers.find((x) => (st.minds[x.id]?.editions?.length ?? 0) > 1) ?? carriers[0]
-    return { text: `Double-click ${c.name} to read the code it wrote.`, at: c.id }
-  }
-  const tack = carriers.find((c) => c.id === 'tack')
-  if (tack && progress.tackAt != null && t - progress.tackAt > 6 && t - progress.tackAt < 22 && !lessonsTo('tack')) return { text: 'Will they teach Tack? You could, too.', at: 'tack' }
-  return null
-}
-let hintKey = ''
-function placeHint(flow) {
-  const h = currentHint()
-  const el = $('hint')
-  if (!h) { el.hidden = true; hintKey = ''; $('pause').classList.remove('beckon'); return }
-  const key = h.text
-  if (key !== hintKey) { el.querySelector('.hint-text').textContent = h.text; hintKey = key; el.hidden = false }
-  $('pause').classList.toggle('beckon', h.at === 'pause')
-  let target
-  if (h.at === 'pause') { const r = $('pause').getBoundingClientRect(); target = { x: r.left + r.width / 2, y: r.bottom + 4, below: true } }
-  else if (h.at === 'talk') { const r = $('talk').getBoundingClientRect(); target = { x: r.left + r.width / 2, y: r.top - 6, card: true } }
-  else { const a = scene.anchor(h.at); if (!a) { el.hidden = true; return } target = { x: a.x, y: a.top - 30 } }
-  const w = el.offsetWidth, hh = el.offsetHeight
-  let x, y
-  if (target.below) { x = target.x - w + 30; y = target.y + 48 }
-  else if (target.card) { x = target.x - w / 2; y = target.y - hh - 8 }
-  else { x = target.x - w / 2 + 40; y = target.y - hh - 70 }
-  x = Math.max(12, Math.min(innerWidth - w - 12, x))
-  y = Math.max(78, Math.min(innerHeight - hh - 12, y))
-  // above whatever the world is already saying there
-  for (let i = 0, o; i < 12 && flow && (o = flow.overlaps({ x, y, w, h: hh })); i++) y = o.y - hh - 26
-  y = Math.max(78, y)
-  el.style.left = x + 'px'
-  el.style.top = y + 'px'
-  const path = el.querySelector('path')
-  if (target.card) { path.setAttribute('d', ''); return }
-  const sx = target.below ? w - 40 : Math.max(16, Math.min(w - 16, target.x - x)), sy = target.below ? 0 : hh
-  const ex = target.x - x, ey = target.y - y
-  // no arrow through other notes: the hint then simply sits above what it means
-  let crosses = false
-  for (let i = 1; i < 12 && flow && !crosses; i++) {
-    const f = i / 12, px = x + sx + (ex - sx) * f, py = y + sy + (ey - sy) * f
-    crosses = !!flow.overlaps({ x: px - 1, y: py - 1, w: 2, h: 2 })
-  }
-  if (crosses) { path.setAttribute('d', ''); return }
-  const mx = (sx + ex) / 2 + (target.below ? -30 : 30), my = (sy + ey) / 2
-  path.setAttribute('d', `M${sx},${sy + (target.below ? -2 : 4)} Q${mx},${my} ${ex},${ey}`)
-}
-
-// ------------------------------------------------------------------ the HUD: objective tag and clock plaque
-let popTally = null
-function hud() {
-  const st = store.state
-  const s = st.story
-  const goal = s.goal ?? 12
-  const n = s.delivered
-  const sig = `${n}/${goal}/${s.outcome}`
-  if ($('tally').dataset.sig !== sig) {
-    $('tally').dataset.sig = sig
-    const drop = '<svg viewBox="0 0 13 17" aria-hidden="true"><path d="M6.5 1.2C5 4.6 1.6 7.6 1.6 11a4.9 4.9 0 0 0 9.8 0c0-3.4-3.4-6.4-4.9-9.8z"/></svg>'
-    $('tally').innerHTML = Array.from({ length: goal }, (_, i) => `<span class="d${i < n ? ' full' : ''}${popTally && i === Math.min(n, goal) - 1 ? ' pop' : ''}">${drop}</span>`).join('') + `<span class="count">${Math.min(n, goal)} of ${goal}</span>`
-    $('tally').setAttribute('aria-label', `${n} of ${goal} drops delivered to the seedling`)
-    $('goal-text').textContent = s.outcome === 'won' ? 'The seedling is drinking' : s.outcome === 'lost' ? 'The seedling dried out' : 'Get water to the seedling'
-    $('goal').classList.toggle('done', s.outcome === 'won')
-    popTally = null
-  }
-  const pb = $('pause')
-  pb.setAttribute('aria-pressed', String(st.paused))
-  pb.title = st.paused ? 'Start the clock (P)' : 'Stop the clock (P)'
-  pb.querySelector('.sr').textContent = st.paused ? 'Start the clock' : 'Stop the clock'
-  for (const b of document.querySelectorAll('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === st.speed))
-  $('lane').hidden = st.model
-  $('title-lane').hidden = st.model
-}
-
-// ------------------------------------------------------------------ speech bubbles and the shared placer
+// ------------------------------------------------------------------ speech and thought bubbles
 const bubbleEls = new Map()
-const life = (text) => Math.min(12, 3.2 + text.length * 0.055)
-function bubbles(t) {
-  const st = store.state
-  const live = new Map()
-  // The latest line of each speaker, while it lasts.
-  for (const l of st.speech) {
-    if (l.t > t + 0.2 || t - l.t > life(l.text)) continue
-    live.set(l.from, l)
-  }
-  store.speakingNow = new Set(live.keys())
+function bubbles() {
   const keep = new Set()
-  for (const l of live.values()) {
-    const key = `${l.t}|${l.from}|${l.text}`
+  const t = st.t
+  const life = (text) => 5 + text.length * 0.06
+  const latest = new Map()
+  for (const l of st.speech) if (t - l.t < life(l.text) && l.t <= t + 0.5) latest.set(l.from, l)
+  const put = (key, cls, html, x, y) => {
     keep.add(key)
     let el = bubbleEls.get(key)
-    if (!el) {
-      el = document.createElement('div')
-      el.className = 'bubble enter' + (l.from === 'hand' ? ' hand' : '')
-      const text = l.text.length > 220 ? l.text.slice(0, 217).replace(/\s+\S*$/, '') + '…' : l.text
-      const to = l.to && l.to !== 'hand' && l.from !== 'hand' ? ` <span class="to">to ${esc(who(st, l.to))}</span>` : l.from === 'hand' ? ` <span class="to">to ${esc(who(st, l.to))}</span>` : ''
-      el.innerHTML = `<span class="who">${esc(l.from === 'hand' ? 'You' : who(st, l.from))}${to}</span><span class="txt"></span>`
-      el.querySelector('.txt').textContent = text
-      $('bubbles').append(el)
-      bubbleEls.set(key, el)
+    if (!el) { el = document.createElement('div'); el.className = 'bubble ' + cls; el.innerHTML = html; $('bubbles').append(el); bubbleEls.set(key, el) }
+    el.style.left = x + 'px'
+    el.style.top = y + 'px'
+    return el
+  }
+  for (const [from, l] of latest) {
+    const key = `say|${l.t}|${from}`
+    if (from === 'hand') {
+      put(key, 'gardener', `<span class="who">You${l.to ? ` to ${esc(nameOf(l.to))}` : ''}</span>${esc(l.text)}`, innerWidth / 2 - (selected ? 200 : 0), 100)
+      continue
     }
-    el.dataset.from = l.from
-    const age = t - l.t, left = life(l.text) - age
-    el.style.opacity = left < 1 ? Math.max(0, left) : 1
+    const b = st.bodies.find((x) => x.id === from)
+    if (!b) continue
+    const [x, y] = px(...placeOf(b))
+    const el = put(key, '', `<span class="who">${esc(b.name)}${l.to && l.to !== 'hand' ? ` to ${esc(nameOf(l.to))}` : ''}</span>${esc(l.text)}`, x, y - 22 * fit.scale)
+    el.style.opacity = Math.min(1, life(l.text) - (t - l.t))
   }
-  for (const [key, el] of bubbleEls) if (!keep.has(key)) { el.remove(); bubbleEls.delete(key) }
+  for (const b of st.bodies) {
+    // a thought shows for the machine you are looking at or pointing to; the rest just turn their three dots
+    if (!b.thinking?.question || latest.has(b.id) || (b.id !== selected && b.id !== hover?.body)) continue
+    const [x, y] = px(...placeOf(b))
+    const q = b.thinking.question.length > 90 ? b.thinking.question.slice(0, 88) + '…' : b.thinking.question
+    put(`think|${b.id}|${b.thinking.since}`, 'thought', b.thinking.kind === 'rewrite' ? `rewriting my program…` : esc(q), x, y - 22 * fit.scale)
+  }
+  for (const [k, el] of bubbleEls) if (!keep.has(k)) { el.remove(); bubbleEls.delete(k) }
+}
+const nameOf = (id) => (id === 'hand' ? 'you' : st.bodies.find((b) => b.id === id)?.name ?? id)
+
+// ------------------------------------------------------------------ notices from the world's events
+let seenEvent = 0
+function notice(html, cls = '') {
+  const el = document.createElement('div')
+  el.className = 'notice ' + cls
+  el.innerHTML = html
+  $('notices').append(el)
+  while ($('notices').children.length > 4) $('notices').firstChild.remove()
+  setTimeout(() => el.classList.add('gone'), 6500)
+  setTimeout(() => el.remove(), 7500)
+}
+function announce(e) {
+  const N = (id) => `<b>${esc(nameOf(id))}</b>`
+  if (e.kind === 'rewrote') notice(`${N(e.body)} rewrote its program: <i>${esc(e.summary)}</i>`)
+  else if (e.kind === 'rewriting') notice(`${N(e.body)} is rewriting its program…`)
+  else if (e.kind === 'rewrite-failed') notice(`${N(e.body)} tried to rewrite its program, but it would not work.`)
+  else if (e.kind === 'program-failed') notice(`${N(e.body)}’s program stumbled: <i>${esc(e.message.slice(0, 90))}</i>`, 'warn')
+  else if (e.kind === 'arrive') notice(`A new machine rolled out of the shed.`)
+  else if (e.kind === 'named') notice(`The newcomer calls itself ${N(e.body)}.`)
+  else if (e.kind === 'flower') notice(`${esc(e.place)} flowered. You have a new seed.`)
+  else if (e.kind === 'wilt') notice(`${esc(e.place)} is wilting.`, 'warn')
+  else if (e.kind === 'bump') notice(`${N(e.bodies[0])} and ${N(e.bodies[1])} bumped into each other.`)
 }
 
-/** Lay out the talk card, notes and bubbles above their speakers without overlapping one another. */
-function layout() {
-  const placed = []
-  const W = innerWidth
-  const overlaps = (r) => placed.find((p) => r.x < p.x + p.w + 6 && p.x < r.x + r.w + 6 && r.y < p.y + p.h + 6 && p.y < r.y + r.h + 6)
-  const put = (el, ax, bottom, { tail = false, center = true } = {}) => {
-    const w = el.offsetWidth, h = el.offsetHeight
-    const r = { x: Math.max(10, Math.min(W - w - 10, center ? ax - w / 2 : ax)), y: bottom - h, w, h }
-    for (let i = 0, o; i < 12 && (o = overlaps(r)); i++) r.y = o.y - h - 8
-    r.y = Math.max(70, r.y)
-    placed.push(r)
-    el.style.left = r.x + 'px'
-    el.style.top = r.y + 'px'
-    el.style.transform = 'none'
-    if (tail) el.style.setProperty('--tail', Math.max(14, Math.min(w - 14, ax - r.x)) + 'px')
-    return r
-  }
-  const tagTop = (id) => {
-    const a = scene.anchor(id)
-    if (!a) return null
-    const tag = a.tag
-    return { x: a.x, y: Math.min(a.top - 6, tag && !store.speakingNow.has(id) ? tag.y0 - 4 : a.top - 6) }
-  }
-  // Name tags drawn in the scene are obstacles too.
-  for (const b of store.state?.bodies ?? []) {
-    const tag = !store.speakingNow.has(b.id) && scene.anchor(b.id)?.tag
-    if (tag) placed.push({ x: tag.x0, y: tag.y0, w: tag.w, h: tag.h })
-  }
-  // The Hand's own things first: they sit low.
-  const hand = scene.anchor('hand')
-  if (hand && !$('tapper').hidden) put($('tapper'), hand.x, hand.top - 46)
-  if (hand && !$('ring').hidden) { const w = $('ring').offsetWidth; put($('ring'), hand.x, hand.top - 10) ; void w }
-  if (store.speaking && store.listener) {
-    const a = tagTop(store.listener)
-    if (a) put($('talk'), a.x, a.y - 14, { tail: true })
-  }
-  const now = performance.now()
-  for (const el of $('notes').children) {
-    if (now > Number(el.dataset.until) && !el.classList.contains('gone')) { el.classList.add('gone'); setTimeout(() => el.remove(), 700) }
-    const a = el.dataset.id === 'hand' ? (hand && { x: hand.x, y: hand.top - 12 }) : tagTop(el.dataset.id)
-    if (a) put(el, a.x, a.y - 8)
-  }
-  for (const el of bubbleEls.values()) {
-    const a = el.dataset.from === 'hand' ? (hand && { x: hand.x, y: hand.top - 12 }) : tagTop(el.dataset.from)
-    if (a) put(el, a.x, a.y - 10, { tail: true })
-    else el.style.opacity = 0
-  }
-  return { placed, overlaps }
+// ------------------------------------------------------------------ the machine's notebook
+function openPanel(id) {
+  selected = id
+  detail = null
+  shownVersion = null
+  $('panel').hidden = false
+  staticKey = ''
+  sayTo()
+  pollMachine()
+  renderPanel()
 }
+function closePanel() {
+  selected = null
+  $('panel').hidden = true
+  staticKey = ''
+  sayTo()
+}
+function renderPanel() {
+  if (!selected || !st) return
+  const b = st.bodies.find((x) => x.id === selected)
+  if (!b) return closePanel()
+  const d = detail?.id === selected ? detail : null
+  const [body] = colours(b.id)
+  const card = b.card
+  const doing = { goTo: `going to ${b.toward === 'pot' ? 'the driest pot' : b.toward === 'well' ? 'the nearest well' : b.toward}`, backUp: 'backing up', pullOver: 'pulling over', fill: 'filling its cup', pour: 'pouring', wait: 'waiting' }[b.doing] ?? 'doing nothing'
+  const think = b.thinking ? `<div><span class="label">${b.thinking.kind === 'rewrite' ? 'Rewriting its program, because' : 'Thinking'}</span>${esc(b.thinking.question)}</div>` : ''
+  let body2 = ''
+  if (panelTab === 'mind') {
+    const notes = (d?.notes ?? []).slice().reverse()
+    const thoughts = (d?.thoughts ?? []).filter((c) => c.kind === 'think').slice().reverse()
+    body2 = `
+      <div class="now"><div class="label">Now</div>${esc(b.name)} is ${esc(doing)}, carrying ${b.drops} of ${b.capacity} drops.${think}</div>
+      <h3>What it remembers</h3>
+      ${notes.length ? `<ul>${notes.map((n) => `<li><span class="t">${clock(n.t)}</span>${esc(n.note)}</li>`).join('')}</ul>` : '<p class="empty">Nothing yet.</p>'}
+      <h3>Recent thoughts</h3>
+      ${thoughts.length ? `<ul>${thoughts.map((c) => `<li><span class="t">${clock(c.t)}</span><span class="q">${esc(c.question)}</span><br><span class="a">${esc(c.answer)}</span>${odds(c)}</li>`).join('')}</ul>` : '<p class="empty">No thoughts yet.</p>'}
+      ${d?.heard?.length ? `<h3>What it heard</h3><ul>${d.heard.slice().reverse().map((h) => `<li>${esc(h)}</li>`).join('')}</ul>` : ''}`
+  } else {
+    const versions = (d?.programs ?? []).slice().reverse()
+    const v = versions.find((p) => p.n === shownVersion) ?? versions[0]
+    body2 = versions.length ? `
+      ${versions.map((p) => `<div class="version${p === v ? ' on' : ''}" data-n="${p.n}"><span class="n">VERSION ${p.n} · ${clock(p.at)}</span><div>${esc(p.summary)}</div>${p.reason ? `<div class="why">because ${esc(p.reason)}</div>` : ''}</div>`).join('')}
+      <h3>Version ${v.n}</h3><pre>${esc(v.source)}</pre>` : '<p class="empty">Loading…</p>'
+  }
+  $('panel').innerHTML = `
+    <header><span class="swatch" style="background:${body}"></span><div><h2>${esc(b.name)}</h2>
+      ${card ? `<div class="card-line">${esc(card.body)}; ${esc(card.idiom)}</div>` : ''}</div>
+      <button class="close" aria-label="Close">×</button></header>
+    <div class="tabs"><button data-tab="mind" class="${panelTab === 'mind' ? 'on' : ''}">Mind</button><button data-tab="program" class="${panelTab === 'program' ? 'on' : ''}">Program (${b.version})</button></div>
+    <div class="body">${body2}</div>`
+  $('panel').querySelector('.close').onclick = closePanel
+  for (const t of $('panel').querySelectorAll('[data-tab]')) t.onclick = () => { panelTab = t.dataset.tab; renderPanel() }
+  for (const t of $('panel').querySelectorAll('.version')) t.onclick = () => { shownVersion = Number(t.dataset.n); renderPanel() }
+}
+function odds(c) {
+  if (!c.probabilities || !c.options?.length) return ''
+  const p = c.options.map((o) => c.probabilities[o] ?? 0)
+  const top = Math.max(...p)
+  return `<div class="odds" title="${esc(c.options.map((o, i) => `${o}: ${Math.round(p[i] * 100)}%`).join(' · '))}">${p.map((v) => `<span class="${v === top ? 'top' : ''}" style="flex:${Math.max(0.02, v)}"></span>`).join('')}</div>`
+}
+const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
 
-// ------------------------------------------------------------------ talking and pointing
-const PLACES = { well: 'the well', bed: 'the seedling', ruler: 'the ruler', notch: 'the passing notch' }
-function pointName(id) {
-  const st = store.state
-  return PLACES[id] ?? st?.bodies.find((b) => b.id === id)?.name ?? st?.objects.find((o) => o.id === id)?.name ?? id
+// ------------------------------------------------------------------ input
+function pointer(e) {
+  const [x, y] = mm(e.clientX, e.clientY)
+  const body = st.bodies.map((b) => ({ b, d: Math.hypot(placeOf(b)[0] - x, placeOf(b)[1] - y) })).filter((o) => o.d < 14).sort((a, b) => a.d - b.d)[0]?.b
+  const cell = cellAt(x, y)
+  const place = cell != null ? st.places.find((p) => p.cell === cell) : null
+  return { x, y, cell, body: body?.id ?? null, place: place?.id ?? null }
 }
-function openTalk(id) {
-  const st = store.state
-  const b = st?.bodies.find((x) => x.id === id && x.kind === 'carrier')
-  if (!b) return
-  closeTapper()
-  store.speaking = true
-  store.listener = id
-  store.focus = id
-  store.pointing = []
-  progress.opened = true
-  $('talk-to').innerHTML = `Talking to <b>${esc(b.name)}</b>`
-  $('talk-words').placeholder = progress.spoke.size ? `Tell ${b.name} something…` : `Who should go first on the ruler?`
-  chips()
-  $('talk').hidden = false
-  $('talk-words').focus()
-}
-function closeTalk() {
-  if (!store.speaking) return
-  store.speaking = false
-  store.listener = null
-  store.pointing = []
-  if ($('book').hidden) store.focus = null
-  $('talk').hidden = true
-  $('bench').focus()
-}
-function togglePoint(id) {
-  if (store.pointing.includes(id)) store.pointing = store.pointing.filter((p) => p !== id)
-  else if (store.pointing.length < 6) store.pointing.push(id)
-  chips()
-  $('talk-words').focus()
-}
-function chips() {
-  $('chips').innerHTML = store.pointing.map((id) => `<span class="chip">${esc(pointName(id))}<button type="button" data-id="${id}" aria-label="Stop pointing at ${esc(pointName(id))}">×</button></span>`).join('')
-  $('chips').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => togglePoint(b.dataset.id)))
-  document.querySelector('.talk-help').hidden = store.pointing.length > 1
-}
-$('talk').addEventListener('submit', (e) => {
-  e.preventDefault()
-  const words = $('talk-words').value.trim()
-  if (!words) return
-  const to = store.listener
-  act({ kind: 'say', to, words, pointing: store.pointing })
-  progress.spoke.add(to)
-  progress.firstSpokeAt ??= store.state.t
-  progress.firstListener ??= to
-  store.youTag = false
-  $('talk-words').value = ''
-  closeTalk()
-})
-$('talk-close').addEventListener('click', closeTalk)
-$('talk-inspect').addEventListener('click', () => { const id = store.listener; closeTalk(); openBook(id) })
-
-// ------------------------------------------------------------------ the notebook
-function openBook(id, tab = 'now') {
-  const b = store.state?.bodies.find((x) => x.id === id && x.kind === 'carrier')
-  if (!b) return
-  if (store.book.id !== id) store.book = { id, tab, n: null, diff: true, loaded: null }
-  else store.book.tab = tab
-  store.focus = id
-  progress.inspected = true
-  resetBook()
-  $('book').hidden = false
-  document.body.classList.add('book-open')
-  renderBook(store, $('book'), { onClose: closeBook })
-  $('book').querySelector('[aria-selected=true]')?.focus()
-}
-function closeBook() {
-  if ($('book').hidden) return
-  $('book').hidden = true
-  document.body.classList.remove('book-open')
-  if (!store.speaking) store.focus = null
-  $('bench').focus()
-}
-
-// ------------------------------------------------------------------ the First Hand
-const handBody = () => store.state?.bodies.find((b) => b.kind === 'hand')
-const nearObjects = (hand) => store.state.objects.filter((o) => !o.heldBy && !o.tiedTo && Math.abs(o.x - hand.x) <= REACH).sort((a, b) => Math.abs(a.x - hand.x) - Math.abs(b.x - hand.x))
-const tieTarget = (hand) => store.state.bodies.filter((b) => b.kind === 'carrier' && Math.abs(b.x - hand.x) <= REACH + b.width / 2).sort((a, b) => Math.abs(a.x - hand.x) - Math.abs(b.x - hand.x))[0]
-let ringOpen = false
-function ringItems() {
-  const st = store.state
-  const hand = handBody()
-  if (!st || !hand) return []
-  const items = []
-  const held = hand.holding
-  const SHORT = { 'red silk': 'the silk', 'brass ring': 'the ring', 'three wood scraps': 'the wood scraps', 'spool of thread': 'the thread' }
-  // Things in reach are offered once the player has taken hold of the Hand, not on the first look at the bench.
-  if (!held && (progress.handMoved || ringOpen)) for (const o of nearObjects(hand).slice(0, 2)) items.push({ key: 'take:' + o.id, ic: '✋', label: `Take ${SHORT[o.name] ?? o.name}`, kbd: 'E', run: () => act({ kind: 'take', name: o.name }) })
-  if (held) {
-    const obj = { 'red silk': 'silk', 'brass ring': 'ring' }[held]
-    const t = obj && tieTarget(hand)
-    if (t) items.push({ key: 'tie:' + t.id, ic: '➰', label: `Tie it onto ${t.name}`, kbd: 'T', run: () => act({ kind: 'tie', object: obj, target: t.id }) })
-    if (held === 'three wood scraps' && hand.x >= 30 && hand.x <= 210) items.push({ key: 'notch', ic: '⚒', label: 'Build a passing notch here', kbd: 'B', run: () => act({ kind: 'build', what: 'notch' }) })
-    if (held === 'spool of thread') items.push({ key: 'wick', ic: '⚒', label: 'Build a wick to the seedling', kbd: 'B', run: () => act({ kind: 'build', what: 'wick' }) })
-    items.push({ key: 'put', ic: '↓', label: 'Put it down', kbd: 'Q', run: () => act({ kind: 'putDown' }) })
-  }
-  if (ringOpen) items.push({ key: 'signal', ic: '♪', label: 'Tap a signal', kbd: 'Space', run: () => openTapper() })
-  return items
-}
-function renderRing() {
-  const items = $('tapper').hidden ? ringItems() : []
-  const el = $('ring')
-  const sig = items.map((i) => i.key).join()
-  if (el.dataset.sig !== sig) {
-    el.dataset.sig = sig
-    el.innerHTML = items.map((i, n) => `<button data-n="${n}" title="${esc(i.label)} (${i.kbd})"><span class="ic" aria-hidden="true">${i.ic}</span>${esc(i.label)}</button>`).join('')
-    el.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { const it = ringItems()[Number(b.dataset.n)]; it?.run() }))
-  }
-  el.hidden = !items.length || !store.state || !$('end').hidden
-}
-function runRing(prefix) {
-  const it = ringItems().find((i) => i.key.startsWith(prefix))
-  if (it) return it.run()
-  const hand = handBody()
-  if (prefix === 'take') note('hand', hand?.holding ? `Your Hand already holds the ${hand.holding}.` : 'Nothing is within reach. Move your Hand next to it.', 'warn', 3000)
-  else if (prefix === 'tie') note('hand', hand?.holding === 'red silk' || hand?.holding === 'brass ring' ? 'Move your Hand up to a machine to tie it on.' : 'Hold the red silk or the brass ring to tie it on.', 'warn', 3000)
-  else if (prefix === 'notch' || prefix === 'wick') note('hand', hand?.holding === 'three wood scraps' ? 'Build the notch on the ruler, away from its ends.' : 'Carry the wood scraps (a notch) or the thread (a wick) to build.', 'warn', 3400)
-  else if (prefix === 'put') note('hand', 'Your Hand holds nothing.', 'warn', 2400)
-}
-
-// ------------------------------------------------------------------ the signal tapper
-let tapStart = null
-function openTapper() {
-  ringOpen = false
-  $('tapper').hidden = false
-  renderRing()
-}
-function closeTapper() {
-  $('tapper').hidden = true
-  store.pattern = ''
-  showPattern()
-}
-function tapDown() {
-  if (tapStart != null) return
-  if ($('tapper').hidden) openTapper()
-  tapStart = performance.now()
-  $('pad').classList.add('down')
-}
-function tapUp() {
-  if (tapStart == null) return
-  const dur = (performance.now() - tapStart) / 1000
-  tapStart = null
-  $('pad').classList.remove('down')
-  if (store.pattern.length >= 6) return note('hand', 'A signal is at most six pulses.', 'warn', 2400)
-  store.pattern += dur > TAP_LONG ? '-' : '.'
-  showPattern()
-}
-const showPattern = () => { $('pattern').textContent = glyphs(store.pattern) || ' ' }
-function sendSignal() {
-  if (!store.pattern) return note('hand', 'Tap a pattern first: hold the button or Space, short or long.', 'warn', 3000)
-  act({ kind: 'signal', pattern: store.pattern, by: store.by })
-  closeTapper()
-}
-function toggleBy() {
-  store.by = store.by === 'sound' ? 'light' : 'sound'
-  $('by').textContent = store.by === 'sound' ? 'by sound' : 'by lamp'
-  $('by').setAttribute('aria-pressed', String(store.by === 'light'))
-}
-$('pad').addEventListener('pointerdown', (e) => { e.preventDefault(); $('pad').setPointerCapture(e.pointerId); tapDown() })
-$('pad').addEventListener('pointerup', tapUp)
-$('pad').addEventListener('pointercancel', tapUp)
-$('pad').addEventListener('click', (e) => { if (e.detail === 0) { store.pattern += '.'; showPattern() } })
-$('undo').addEventListener('click', () => { store.pattern = store.pattern.slice(0, -1); showPattern() })
-$('by').addEventListener('click', toggleBy)
-$('send').addEventListener('click', sendSignal)
-
-// ------------------------------------------------------------------ title, end card, settings
-document.body.classList.add('titled')
-store.titled = true
-function begin() {
-  document.body.classList.remove('titled')
-  store.titled = false
-  const c = $('title')
-  c.classList.add('leaving')
-  setTimeout(() => { c.hidden = true; c.classList.remove('leaving') }, 500)
-  $('bench').focus()
-}
-$('begin').addEventListener('click', begin)
-
-function endCard() {
-  const st = store.state
-  const s = st.story
-  const won = s.outcome === 'won'
-  const carriers = st.bodies.filter((b) => b.kind === 'carrier')
-  const carried = Object.entries(s.carried ?? {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1])
-  const byMachines = carried.reduce((n, [, k]) => n + k, 0)
-  const split = carried.length ? carried.map(([id, n]) => `${who(st, id)} carried ${n}`).join(', ') : 'the machines carried none'
-  const via = `${split}${s.byWick ? `; ${s.byWick} came along your wick` : ''}`
-  const learnedLines = carriers.map((c) => {
-    const ls = st.lessons.filter((l) => l.to === c.id)
-    const eds = (st.minds[c.id]?.editions ?? []).filter((e) => e.n > 1 && !e.rollback)
-    if (!ls.length && !eds.length) return `<li><b>${esc(c.name)}</b>: nobody taught it anything${c.id === 'tack' ? ', and it never had a lesson to rewrite its code from' : ''}.</li>`
-    const firstFrom = [...new Set(ls.map((l) => who(st, l.from)))]
-    const l = ls[0]
-    const rewrite = eds.length ? ` It rewrote its own code${eds.length > 1 ? ` ${eds.length} times` : ''}: <i>${esc(sentence(eds.at(-1).summary, 120))}</i>` : ls.length ? ' It has not rewritten its code yet.' : ''
-    return `<li><b>${esc(c.name)}</b> learned from ${esc(firstFrom.join(' and '))}${l ? `: <i>${esc(sentence(lessonText(l, 110)))}</i>` : '.'}${rewrite}</li>`
-  }).join('')
-  const founders = st.founders
-  $('end').querySelector('.end-card').innerHTML = `
-    <p class="kicker">Chapter one · The Right of Way</p>
-    <h2>${won ? 'The seedling is drinking' : 'The seedling dried out'}</h2>
-    <p class="lead">${won ? `${s.delivered} drops reached the seedling in ${clock(s.at)}.${s.byWick && !byMachines ? ' Your wick did all of it: the machines never got a cup across.' : ''}` : `Its soil stayed dry for a full minute. ${s.delivered} ${s.delivered === 1 ? 'drop' : 'drops'} arrived in ${clock(s.at)}.`}</p>
-    <div class="compare">
-      <div><b>${s.delivered}</b><span>drops this time (${esc(via)})</span></div>
-      <div><b>${founders ?? '–'}</b><span>the two founders alone, with nobody teaching and no wick</span></div>
-    </div>
-    <h3>Who learned what</h3>
-    <ul>${learnedLines}</ul>
-    ${won ? '' : '<p class="muted">The carriers need to agree who goes first on the ruler, or the water needs another way across.</p>'}
-    <div class="actions"><button class="primary" data-again>${won ? 'Play again' : 'Try again'}</button><button class="quiet" data-watch>Keep watching</button></div>`
-  $('end').hidden = false
-  closeTalk()
-  closeBook()
-  $('end').querySelector('[data-again]').addEventListener('click', restart)
-  $('end').querySelector('[data-watch]').addEventListener('click', () => { $('end').hidden = true; act({ kind: 'pause', paused: false }) })
-  $('end').querySelector('[data-again]').focus()
-}
-function restart() {
-  reset()
-  act({ kind: 'restart', seed: Number($('seed').value) || 1 })
-  menu(false)
-}
-function menu(open = $('menu').hidden) {
-  $('menu').hidden = !open
-  $('menu-btn').setAttribute('aria-expanded', String(open))
-  if (open) { $('help').hidden = true; $('menu').querySelector('button').focus() }
-}
-function help(open = $('help').hidden) {
-  $('help').hidden = !open
-  if (open) { $('menu').hidden = true; $('help-close').focus() }
-}
-function setHC(on) {
-  store.hc = on
-  document.body.classList.toggle('hc', on)
-  $('hc').setAttribute('aria-checked', String(on))
-  persist()
-  resetBook()
-}
-function setRM(on) {
-  store.reduced = on
-  document.body.classList.toggle('rm', on)
-  $('rm').setAttribute('aria-checked', String(on))
-  persist()
-}
-const persist = () => localStorage.setItem('tiny-ui', JSON.stringify({ hc: store.hc, reduced: store.reduced }))
-const togglePause = () => act({ kind: 'pause', paused: !store.state?.paused })
-function stepSpeed(d) {
-  const i = Math.max(0, Math.min(SPEEDS.length - 1, SPEEDS.indexOf(store.state?.speed ?? 1) + d))
-  act({ kind: 'speed', x: SPEEDS[i] })
-}
-$('pause').addEventListener('click', togglePause)
-document.querySelectorAll('[data-speed]').forEach((b) => b.addEventListener('click', () => act({ kind: 'speed', x: Number(b.dataset.speed) })))
-$('menu-btn').addEventListener('click', () => menu())
-$('hc').addEventListener('click', () => setHC(!store.hc))
-$('rm').addEventListener('click', () => setRM(!store.reduced))
-$('keys-btn').addEventListener('click', () => help(true))
-$('help-close').addEventListener('click', () => help(false))
-$('restart').addEventListener('click', restart)
-
-// ------------------------------------------------------------------ the bench: click, drag, point
-const canvas = $('bench')
-const at = (e) => scene.hit(e.clientX, e.clientY)
-let drag = null
 canvas.addEventListener('pointermove', (e) => {
-  const h = at(e)
-  if (drag) {
-    if (Math.abs(e.clientX - drag.x0) > 4) drag.moved = true
-    if (drag.moved && performance.now() - drag.last > 70) { drag.last = performance.now(); go(scene.toWorld(e.clientX)) }
-    return
+  if (!st) return
+  hover = pointer(e)
+  canvas.classList.toggle('hovering', tool === 'look' && !!(hover.body || hover.place))
+  if (drag && hover.cell != null && hover.cell !== drag.path.at(-1)) {
+    // fill in the squares between, one step at a time
+    let [c, r] = colRow(drag.path.at(-1))
+    const [tc, tr] = colRow(hover.cell)
+    while (c !== tc || r !== tr) {
+      if (c !== tc) c += Math.sign(tc - c); else r += Math.sign(tr - r)
+      const i = r * st.w + c
+      const back = drag.path.indexOf(i)
+      if (back >= 0) drag.path.length = back + 1
+      else drag.path.push(i)
+    }
   }
-  store.hover = h && h.kind !== 'signal' && (store.speaking ? h.kind !== 'bench' && h.id !== 'hand' : true) ? { ...h, px: e.clientX } : null
-  canvas.style.cursor = !store.hover ? 'default' : store.hover.kind === 'bench' ? 'pointer' : store.hover.id === 'hand' ? 'grab' : 'pointer'
+  tip()
 })
-canvas.addEventListener('pointerleave', () => { store.hover = null })
+canvas.addEventListener('pointerleave', () => { hover = null; tip() })
 canvas.addEventListener('pointerdown', (e) => {
-  const h = at(e)
-  if (h?.id === 'hand' && !store.speaking) {
-    drag = { x0: e.clientX, moved: false, last: 0 }
+  if (!st) return
+  const h = pointer(e)
+  if (tool === 'look') {
+    if (h.body) openPanel(h.body)
+    else if (!h.place) closePanel()
+  } else if (tool === 'track' && h.cell != null) {
+    drag = { path: [h.cell] }
     canvas.setPointerCapture(e.pointerId)
+  } else if ((tool === 'pot' || tool === 'well') && h.cell != null) {
+    act({ kind: 'place', what: tool, cell: colRow(h.cell) })
+  } else if (tool === 'remove') {
+    if (h.place) return act({ kind: 'unplace', id: h.place })
+    // the nearest piece of track
+    let best = null
+    for (const [a, b] of st.edges) {
+      const [ax, ay] = centre(a), [bx, by] = centre(b)
+      const d = Math.hypot((ax + bx) / 2 - h.x, (ay + by) / 2 - h.y)
+      if (d < 16 && (!best || d < best.d)) best = { a, b, d }
+    }
+    if (best) act({ kind: 'unlay', a: colRow(best.a), b: colRow(best.b) })
   }
 })
-canvas.addEventListener('pointerup', (e) => {
-  if (!drag) return
-  const d = drag
+canvas.addEventListener('pointerup', () => {
+  if (drag && drag.path.length > 1) act({ kind: 'lay', path: drag.path.map(colRow) })
   drag = null
-  if (d.moved) go(scene.toWorld(e.clientX))
-  else { ringOpen = !ringOpen; if (!ringOpen) closeTapper(); renderRing() }
 })
-canvas.addEventListener('click', (e) => {
-  if (!$('menu').hidden) menu(false)
-  if (!$('help').hidden) help(false)
-  const h = at(e)
-  if (!h || h.kind === 'signal' || h.id === 'hand') return
-  if (store.speaking) {
-    if (h.kind === 'bench') return closeTalk()
-    return togglePoint(h.id)
-  }
-  if (h.kind === 'body') return openTalk(h.id)
-  if (!$('book').hidden && h.kind === 'bench') return closeBook()
-  // An object, a place or the bench itself: the Hand goes there.
-  go(h.kind === 'bench' ? scene.toWorld(e.clientX) : h.kind === 'object' ? store.state.objects.find((o) => o.id === h.id)?.x ?? scene.toWorld(e.clientX) : scene.toWorld(e.clientX))
-})
-canvas.addEventListener('dblclick', (e) => {
-  const h = at(e)
-  if (h?.kind === 'body' && h.id !== 'hand') { closeTalk(); openBook(h.id, progress.rewrites ? 'code' : 'now') }
-})
-
-// ------------------------------------------------------------------ keys
-const held = new Set()
-function driveFromKeys() {
-  const slow = held.has('Shift')
-  const v = (held.has('R') ? 1 : 0) - (held.has('L') ? 1 : 0)
-  store.youTag = false
-  progress.handMoved = true
-  steerTo = null
-  act({ kind: 'drive', v: v * (slow ? 10 : 30) })
+function tip() {
+  let el = document.querySelector('.tip')
+  const p = tool === 'look' && hover?.place && !hover.body ? st.places.find((x) => x.id === hover.place) : null
+  if (!p) return el?.remove()
+  if (!el) { el = document.createElement('div'); el.className = 'tip'; $('stage').append(el) }
+  const stages = ['a seed', 'a sprout', 'leafing', 'in bud', 'in flower']
+  el.innerHTML = p.kind === 'well' ? `<b>${p.id}</b> · ${p.drops} of ${p.capacity} drops` : p.kind === 'pot' ? `<b>${p.id}</b> · ${stages[p.stage]} · ${p.moisture} of ${st.potCapacity} drops${p.moisture === 0 ? ' · dry' : ''}` : '<b>The shed</b> · new machines come out of here'
+  const [x, y] = px(...centre(p.cell))
+  el.style.left = x + 'px'
+  el.style.top = y - 12 * fit.scale + 'px'
 }
-const typing = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
-const carrierN = (i) => store.state?.bodies.filter((b) => b.kind === 'carrier')[i]
-document.addEventListener('keydown', (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return
-  if (e.key === 'Escape') {
-    if (!$('help').hidden) return help(false)
-    if (!$('menu').hidden) return menu(false)
-    if (store.speaking) return closeTalk()
-    if (!$('tapper').hidden) return closeTapper()
-    if (!$('book').hidden) return closeBook()
-    ringOpen = false
-    return
-  }
-  if (!$('title').hidden) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); begin() } return }
-  if (typing(document.activeElement)) return
-  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key
-  if (k === 'ArrowLeft' || k === 'a' || k === 'ArrowRight' || k === 'd') {
-    if (document.activeElement?.closest?.('.glass-svg')) return
-    e.preventDefault()
-    if (e.repeat) return
-    held.add(k === 'ArrowLeft' || k === 'a' ? 'L' : 'R')
-    if (e.shiftKey) held.add('Shift')
-    return driveFromKeys()
-  }
-  if (k === ' ') {
-    if (document.activeElement?.tagName === 'BUTTON' && document.activeElement.id !== 'pad') return
-    e.preventDefault()
-    if (!e.repeat) tapDown()
-    return
-  }
-  if (k === 'Enter' && document.activeElement?.tagName === 'BUTTON') return
-  const map = {
-    e: () => runRing('take'), q: () => runRing('put'), t: () => runRing('tie'), b: () => runRing(store.state && handBody()?.holding === 'spool of thread' ? 'wick' : 'notch'),
-    g: sendSignal, l: toggleBy, Backspace: () => { store.pattern = store.pattern.slice(0, -1); showPattern() },
-    p: togglePause, '+': () => stepSpeed(1), '=': () => stepSpeed(1), '-': () => stepSpeed(-1),
-    h: () => setHC(!store.hc), m: () => setRM(!store.reduced), '?': () => help(),
-    i: () => { const id = store.listener ?? store.book.id ?? store.focus ?? 'pip'; closeTalk(); $('book').hidden ? openBook(id) : closeBook() },
-    Enter: () => openTalk(store.book.id ?? store.focus ?? carrierN(0)?.id),
-    '1': () => openTalk(carrierN(0)?.id), '2': () => openTalk(carrierN(1)?.id), '3': () => openTalk(carrierN(2)?.id),
-  }
-  if (map[k]) {
-    e.preventDefault()
-    map[k]()
-  }
-})
-document.addEventListener('keyup', (e) => {
-  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key
-  if (k === ' ' && tapStart != null) return e.preventDefault(), tapUp()
-  if (k === 'Shift' && held.delete('Shift')) return driveFromKeys()
-  if (k === 'ArrowLeft' || k === 'a') { if (held.delete('L')) driveFromKeys() }
-  if (k === 'ArrowRight' || k === 'd') { if (held.delete('R')) driveFromKeys() }
-})
-window.addEventListener('blur', () => {
-  if (held.has('L') || held.has('R')) { held.clear(); driveFromKeys() }
-  if (tapStart != null) tapUp()
-})
-// A mouse click must not leave focus on a button, or Space would press it again instead of tapping.
-document.addEventListener('click', (e) => {
-  const b = e.target.closest?.('button')
-  if (b && e.detail > 0 && !b.closest('#talk') && !b.closest('#book') && !b.closest('.curtain')) b.blur()
-})
-
-// ------------------------------------------------------------------ the frame loop
-let lastBook = 0
-function loop() {
-  scene.frame()
-  if (store.state) {
-    const t = store.tNow()
-    bubbles(t)
-    renderRing()
-    placeHint(layout())
-    if (!$('book').hidden && performance.now() - lastBook > 500) { lastBook = performance.now(); renderBook(store, $('book'), { onClose: closeBook }) }
-  }
-  requestAnimationFrame(loop)
+function setTool(t) {
+  tool = t
+  for (const b of document.querySelectorAll('[data-tool]')) b.classList.toggle('on', b.dataset.tool === t)
+  canvas.className = 'tool-' + t
 }
-addEventListener('resize', () => scene.resize())
-setHC(store.hc)
-setRM(store.reduced)
-scene.resize()
-showPattern()
+for (const b of document.querySelectorAll('[data-tool]')) b.onclick = () => setTool(b.dataset.tool)
+for (const b of document.querySelectorAll('[data-speed]')) b.onclick = () => act({ kind: 'speed', x: Number(b.dataset.speed) })
+$('pause').onclick = () => act({ kind: 'pause', paused: !st.paused })
+function sayTo() {
+  const b = selected && st?.bodies.find((x) => x.id === selected)
+  $('say-to').innerHTML = b ? `To <b>${esc(b.name)}</b>` : 'To everyone'
+}
+$('say').onsubmit = (e) => {
+  e.preventDefault()
+  const words = $('words').value.trim()
+  if (!words) return
+  act({ kind: 'talk', words, to: selected })
+  $('words').value = ''
+}
+addEventListener('keydown', (e) => {
+  if (e.target === $('words')) { if (e.key === 'Escape') $('words').blur(); return }
+  if (e.key >= '1' && e.key <= '5') setTool(['look', 'track', 'pot', 'well', 'remove'][Number(e.key) - 1])
+  else if (e.key === ' ') { e.preventDefault(); act({ kind: 'pause', paused: !st.paused }) }
+  else if (e.key === 'Escape') closePanel()
+  else if (e.key === 'Enter') { e.preventDefault(); $('words').focus() }
+})
+$('begin').onclick = () => { $('welcome').hidden = true; localStorage.setItem('tiny-welcomed', '1') }
+if (localStorage.getItem('tiny-welcomed')) $('welcome').hidden = true
+
+// ------------------------------------------------------------------ each state, each frame
+function onState() {
+  $('seeds').textContent = st.seeds
+  $('flowers').textContent = st.flowerings
+  $('machines').textContent = st.bodies.length
+  $('pause').setAttribute('aria-pressed', String(st.paused))
+  for (const b of document.querySelectorAll('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === st.speed && !st.paused))
+  const fresh = st.events.filter((e) => e.n > seenEvent)
+  if (seenEvent) for (const e of fresh) announce(e)
+  seenEvent = Math.max(seenEvent, ...st.events.map((e) => e.n), 0)
+  if (selected && !detail) pollMachine()
+}
+function frame(now) {
+  requestAnimationFrame(frame)
+  if (!st) return
+  layout()
+  drawStatic()
+  g.setTransform(1, 0, 0, 1, 0, 0)
+  g.drawImage(woodLayer, 0, 0)
+  g.setTransform(fit.dpr, 0, 0, fit.dpr, 0, 0)
+  drawTrack()
+  drawPlaces(now)
+  drawBuilding()
+  drawMachines(now)
+  bubbles()
+  if (selected && now - (renderPanel.last ?? 0) > 500) { renderPanel.last = now; if (!document.querySelector('#panel pre:hover, #panel .body:hover')) renderPanel() }
+}
 poll()
-requestAnimationFrame(loop)
+requestAnimationFrame(frame)

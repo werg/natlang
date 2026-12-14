@@ -3,6 +3,23 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Tiny Machines becomes a terrarium: four pages replace six
+
+The owner redirected the game: no rules from the player, only the game's explanation of its mechanics. The machines
+are event-driven programs that think, remember and rewrite themselves. Six pages (heed, interpret, understand, teach,
+say, lesson) are removed. Four replace them. [Choose](../applications/tiny-machines/mind/choose.nl) is a scored
+decision among the options the machine's own program offers. [Ponder](../applications/tiny-machines/mind/ponder.nl)
+is an open short answer. [Author](../applications/tiny-machines/mind/author.nl) writes a whole program against the
+[contract](../applications/tiny-machines/actor.d.ts). [Newcomer](../applications/tiny-machines/mind/newcomer.nl) names a
+new machine. Every call carries the machine's card, its view in sentences, its notes, what it heard and [the
+mechanics](../applications/tiny-machines/mind/mechanics.md). The model's questions now come from the machines' own
+programs, not from the game. The founders' program asks what to do when blocked, what a heard remark means and how
+to answer; rewritten programs ask whatever their authors chose. Measurement is in the [live
+receipt](../applications/tiny-machines/diagnostics/terrarium-live-20261214.json). With the local model alone, two
+founders stayed jammed for five minutes. Once the founders' program rewrote itself after four jams, the frontier
+authors' turn-taking programs delivered 72 drops in about eleven minutes with no spills. Findings 8 to 10 in the
+[training spec](neuralese/COGNITIVE_TRAINING_SPEC.md#findings-from-a-second-game-the-republic-of-tiny-machines).
+
 ### 2026-12-14 — Emberdeep: hearing standing orders as orders
 
 [Hear](../applications/emberdeep/hold/hear.nl) sorted the overseer's words into dig, build, order or question, and

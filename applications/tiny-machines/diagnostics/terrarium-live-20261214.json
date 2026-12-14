@@ -1,0 +1,1373 @@
+{
+ "what": "Live terrarium run on the development server, fresh garden, seed 1, nine minutes of wall time (one Gardener remark at 300 s).",
+ "code": {
+  "base_revision": "c3892ebf71f658747a23b4f09a5e4959ce67286a",
+  "dirty": true,
+  "note": "the terrarium redirection as committed with this receipt; run 3 used the pull-over fix"
+ },
+ "models": {
+  "think": "natlang shared server, profile lfm-latest-gguf (CUDA build of the managed llama-server), scored decisions and JSON readouts",
+  "author": "frontier tier (gpt-6.3-astra via the Codex CLI)"
+ },
+ "runs": [
+  {
+   "run": 1,
+   "founders_program": "without random backoff or rewrite instinct",
+   "seconds": 300,
+   "delivered": 0,
+   "rewrites": 0,
+   "observation": "Both machines chose \"back up\" on every jam (about 0.55 odds), 30 times each, though each remembered the earlier choices; \"rewrite my program\" stayed below 0.01. Told that only one fits on the bridge, both chose to answer the Gardener and said nonsense."
+  },
+  {
+   "run": 2,
+   "founders_program": "random backoff, rewrite after four jams",
+   "seconds": 360,
+   "delivered": 0,
+   "rewrites": 3,
+   "observation": "Each machine rewrote its program on the frontier tier (about 50 s each) into turn-taking with negotiation; both later stalled because pulling over next to the bridge never completed (a world bug, fixed)."
+  },
+  {
+   "run": 3,
+   "founders_program": "as run 2, with the pull-over fix",
+   "seconds": 827,
+   "delivered": 72,
+   "flowers": 12,
+   "machines": 6,
+   "observation": "Rewrites after the first jams led to turn-taking; water flowed from about 110 s. New machines arrived and named themselves; a newcomer rewrote its program after its own jams. At about 560 s the screenshot script laid a second route with a bridge and planted a pot."
+  }
+ ],
+ "final_state": {
+  "t": 827,
+  "ledger": {
+   "delivered": 72,
+   "bumps": 0,
+   "spilled": 0
+  },
+  "seeds": 13
+ },
+ "machines": {
+  "pip": {
+   "name": "Pip",
+   "programs": [
+    {
+     "n": 1,
+     "at": 0,
+     "summary": "the founders' program: fetch water, carry it to the driest pot, think when stuck",
+     "reason": null
+    },
+    {
+     "n": 2,
+     "at": 90.9,
+     "summary": "When the bridge weather closes in, fuller cups roll first, names settle a tie, and I'll either hold my course or stay clear until the other wheels have passed.",
+     "reason": "I keep getting stuck behind Nacre; whatever I choose, we meet again and nothing is delivered."
+    }
+   ],
+   "notes": [
+    "Nacre blocked me on the bridge; I chose to back up. (3 times)",
+    "I was stuck again and again without delivering any water, so I rewrote my program.",
+    "Nacre blocked me; I chose to back up.",
+    "I rewrote my program (version 2) because I keep getting stuck behind Nacre; whatever I choose, we meet again and nothing is delivered. Now: When the bridge weather closes in, fuller cups roll first, names settle a tie, and I'll either hold my course or stay clear until the other wheels have passed.",
+    "I held my course past Nacre and delivered water to pot1.",
+    "I gave Nacre the road and waited for them to pass.",
+    "Nacre cleared the road; I can carry on.",
+    "I held my course past Nacre and delivered water to pot1.",
+    "I held my course past Quill and delivered water to pot1.",
+    "I held my course past Fennel and delivered water to pot1."
+   ],
+   "thoughts": [
+    {
+     "t": 609.6,
+     "kind": "think",
+     "question": "Fennel said \"Give Pip the turn, stay clear until he passes, and keep your course.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.4561637558052439
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.015217076199253707
+      },
+      {
+       "value": "answer",
+       "probability": 0.364672683786859
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.16394648420864336
+      }
+     ],
+     "ms": 5041
+    },
+    {
+     "t": 639,
+     "kind": "think",
+     "question": "Nacre said \"Your turn. I am moving aside.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.5874159686438274
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.018104863058009582
+      },
+      {
+       "value": "answer",
+       "probability": 0.20293961490139642
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.1915395533967667
+      }
+     ],
+     "ms": 14734
+    },
+    {
+     "t": 639.8,
+     "kind": "think",
+     "question": "Nacre said \"I am clear. Proceed now.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.47708626820337674
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.04788186539973402
+      },
+      {
+       "value": "answer",
+       "probability": 0.32186834039443957
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.1531635260024497
+      }
+     ],
+     "ms": 15253
+    },
+    {
+     "t": 677.1,
+     "kind": "think",
+     "question": "Quill said \"Your turn. I am moving aside. Tell me when you are clear.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.44624195507583464
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.021534556305557683
+      },
+      {
+       "value": "answer",
+       "probability": 0.3907111306780172
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.14151235794059053
+      }
+     ],
+     "ms": 20896
+    },
+    {
+     "t": 677.1,
+     "kind": "think",
+     "question": "Quill said \"I will hold here until you are clear.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.49143002205866987
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.025107069556057154
+      },
+      {
+       "value": "answer",
+       "probability": 0.3403324268738978
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.14313048151137517
+      }
+     ],
+     "ms": 16988
+    },
+    {
+     "t": 680.9,
+     "kind": "think",
+     "question": "Fennel said \"You are ahead. I will follow when you move.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.5403935491038592
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.028384180382561623
+      },
+      {
+       "value": "answer",
+       "probability": 0.2694072677793766
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.1618150027342025
+      }
+     ],
+     "ms": 16934
+    },
+    {
+     "t": 758.6,
+     "kind": "think",
+     "question": "Nacre said \"Your turn. I am moving aside.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.5212105808221439
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.020692153723606187
+      },
+      {
+       "value": "answer",
+       "probability": 0.2673176774666676
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.19077958798758227
+      }
+     ],
+     "ms": 16120
+    },
+    {
+     "t": 759.1,
+     "kind": "think",
+     "question": "Bram said \"Give Fennel the turn, stay clear until he passes, and keep your course.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.44549402270543315
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.017583438373796233
+      },
+      {
+       "value": "answer",
+       "probability": 0.39816967918653035
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.13875285973424023
+      }
+     ],
+     "ms": 14199
+    },
+    {
+     "t": 770.6,
+     "kind": "think",
+     "question": "Nacre said \"I am clear. Proceed now.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.4147979904211356
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.017276716035538726
+      },
+      {
+       "value": "answer",
+       "probability": 0.41763484813898916
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.1502904454043366
+      }
+     ],
+     "ms": 24311
+    },
+    {
+     "t": 781.7,
+     "kind": "think",
+     "question": "What should I answer Nacre about \"I am clear. Proceed now.\"?",
+     "options": null,
+     "answer": "Wait for Quill to pass; he is moving aside and will hold until you are clear.",
+     "probabilities": null,
+     "ms": 11071
+    },
+    {
+     "t": 792.1,
+     "kind": "think",
+     "question": "Quill said \"Your turn. I am moving aside. Tell me when you are clear.\". What does this mean for my work?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "answer",
+      "change how I work"
+     ],
+     "answer": "nothing for me",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.4923413532774979
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.0197701667290439
+      },
+      {
+       "value": "answer",
+       "probability": 0.35116762172108995
+      },
+      {
+       "value": "change how I work",
+       "probability": 0.1367208582723682
+      }
+     ],
+     "ms": 15504
+    }
+   ],
+   "failures": []
+  },
+  "nacre": {
+   "name": "Nacre",
+   "programs": [
+    {
+     "n": 1,
+     "at": 0,
+     "summary": "the founders' program: fetch water, carry it to the driest pot, think when stuck",
+     "reason": null
+    },
+    {
+     "n": 2,
+     "at": 91.5,
+     "summary": "After three failed retreats, I shall give Pip\u2019s six drops precedence over my zero, stay clear until Pip passes, and keep my own course when the count or alphabetical order gives me the turn.",
+     "reason": "I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered."
+    }
+   ],
+   "notes": [
+    "Pip blocked me on the bridge; I chose to back up. (3 times)",
+    "I was stuck again and again without delivering any water, so I rewrote my program.",
+    "Pip blocked me; I chose to back up.",
+    "I rewrote my program (version 2) because I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered. Now: After three failed retreats, I shall give Pip\u2019s six drops precedence over my zero, stay clear until Pip passes, and keep my own course when the count or alphabeti",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "I kept my course for Pip: my cup held 6 drops, theirs 0. Loaded cups go first, then names in order. (2 times)",
+    "Pip still occupied my lane after 21 seconds despite my turn.",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "After 3 encounters I delivered 6 drops to pot1.",
+    "I kept my course for Pip: my cup held 6 drops, theirs 2. Loaded cups go first, then names in order.",
+    "Pip still occupied my lane after 21 seconds despite my turn.",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "After 2 encounters I delivered 1 drops to pot1.",
+    "I kept my course for Pip: my cup held 6 drops, theirs 3. Loaded cups go first, then names in order.",
+    "Pip still occupied my lane after 21 seconds despite my turn.",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "After 2 encounters I delivered 6 drops to pot1.",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "I kept my course for Pip: my cup held 6 drops, theirs 6. Loaded cups go first, then names in order.",
+    "Pip still occupied my lane after 21 seconds despite my turn.",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "I kept my course for Pip: my cup held 6 drops, theirs 2. Loaded cups go first, then names in order.",
+    "I gave Fennel the turn, backed 0 squares and pulled aside. (2 times)",
+    "I kept my course for Pip: my cup held 6 drops, theirs 6. Loaded cups go first, then names in order.",
+    "Pip still occupied my lane after 21 seconds despite my turn.",
+    "I gave Pip the turn, backed 0 squares and pulled aside.",
+    "I kept my course for Quill: my cup held 6 drops, theirs 6. Loaded cups go first, then names in order.",
+    "Quill still occupied my lane after 21 seconds despite my turn.",
+    "I gave Quill the turn, backed 0 squares and pulled aside."
+   ],
+   "thoughts": [
+    {
+     "t": 621.8,
+     "kind": "think",
+     "question": "What precise answer or question should I give Fennel about \"Give Pip the turn, stay clear until he passes, and keep your course.\"?",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 1059
+    },
+    {
+     "t": 665.1,
+     "kind": "think",
+     "question": "Fennel said \"Give Pip the turn, stay clear until he passes, and keep your course.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3074744843264094
+      },
+      {
+       "value": "remember",
+       "probability": 0.1460204633222495
+      },
+      {
+       "value": "answer",
+       "probability": 0.4725629631747345
+      },
+      {
+       "value": "change my work",
+       "probability": 0.07394208917660659
+      }
+     ],
+     "ms": 22386
+    },
+    {
+     "t": 666.4,
+     "kind": "think",
+     "question": "Fennel said \"Give Pip the turn, stay clear until he passes, and keep your course.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.30741551960876423
+      },
+      {
+       "value": "remember",
+       "probability": 0.17602126478843605
+      },
+      {
+       "value": "answer",
+       "probability": 0.44214911305547655
+      },
+      {
+       "value": "change my work",
+       "probability": 0.07441410254732322
+      }
+     ],
+     "ms": 21152
+    },
+    {
+     "t": 681.1,
+     "kind": "think",
+     "question": "What precise answer or question should I give Fennel about \"Give Pip the turn, stay clear until he passes, and keep your course.\"?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 16071
+    },
+    {
+     "t": 681.1,
+     "kind": "think",
+     "question": "What precise answer or question should I give Fennel about \"Give Pip the turn, stay clear until he passes, and keep your course.\"?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 14683
+    },
+    {
+     "t": 695.5,
+     "kind": "think",
+     "question": "Fennel said \"I will go ahead now. Thank you.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.37510060863896516
+      },
+      {
+       "value": "remember",
+       "probability": 0.09840866748809662
+      },
+      {
+       "value": "answer",
+       "probability": 0.45328045497802716
+      },
+      {
+       "value": "change my work",
+       "probability": 0.07321026889491103
+      }
+     ],
+     "ms": 3612
+    },
+    {
+     "t": 696.5,
+     "kind": "think",
+     "question": "What precise answer or question should I give Fennel about \"I will go ahead now. Thank you.\"?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 1050
+    },
+    {
+     "t": 770.6,
+     "kind": "think",
+     "question": "Bram said \"Give Fennel the turn, stay clear until he passes, and keep your course.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.2777914108393802
+      },
+      {
+       "value": "remember",
+       "probability": 0.12461735526593057
+      },
+      {
+       "value": "answer",
+       "probability": 0.5059652385084255
+      },
+      {
+       "value": "change my work",
+       "probability": 0.09162599538626381
+      }
+     ],
+     "ms": 20826
+    },
+    {
+     "t": 780.6,
+     "kind": "think",
+     "question": "What precise answer or question should I give Bram about \"Give Fennel the turn, stay clear until he passes, and keep your course.\"?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 9974
+    },
+    {
+     "t": 799.8,
+     "kind": "think",
+     "question": "Bram said \"Give Fennel the turn, stay clear until he passes, and keep your course.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.34922366415782813
+      },
+      {
+       "value": "remember",
+       "probability": 0.12533203585696667
+      },
+      {
+       "value": "answer",
+       "probability": 0.4293657506938772
+      },
+      {
+       "value": "change my work",
+       "probability": 0.09607854929132789
+      }
+     ],
+     "ms": 20470
+    },
+    {
+     "t": 810.4,
+     "kind": "think",
+     "question": "Pip said \"Wait for Quill to pass; he is moving aside and will hold until you are clear.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.29540067277526605
+      },
+      {
+       "value": "remember",
+       "probability": 0.13665318863444645
+      },
+      {
+       "value": "answer",
+       "probability": 0.4846828761228707
+      },
+      {
+       "value": "change my work",
+       "probability": 0.08326326246741676
+      }
+     ],
+     "ms": 28857
+    },
+    {
+     "t": 810.4,
+     "kind": "think",
+     "question": "Bram said \"Give Fennel the turn, stay clear until he passes, and keep your course.\". Is there a measurement to question or a useful instruction?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer",
+      "change my work"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.34278172881495045
+      },
+      {
+       "value": "remember",
+       "probability": 0.15308399532094885
+      },
+      {
+       "value": "answer",
+       "probability": 0.4143368427675067
+      },
+      {
+       "value": "change my work",
+       "probability": 0.08979743309659399
+      }
+     ],
+     "ms": 29975
+    }
+   ],
+   "failures": []
+  },
+  "m1": {
+   "name": "Quill",
+   "programs": [
+    {
+     "n": 1,
+     "at": 386.4,
+     "summary": "the founders' program: fetch water, carry it to the driest pot, think when stuck",
+     "reason": null
+    },
+    {
+     "n": 2,
+     "at": 520.2,
+     "summary": "I\u2019ll tuck my feather aside for Pip until the wind clears, then keep my course with the water and take a firm turn when it\u2019s mine.",
+     "reason": "I keep getting stuck behind Nacre; whatever I choose, we meet again and nothing is delivered."
+    }
+   ],
+   "notes": [
+    "Pip blocked me; I chose to back up.",
+    "Nacre blocked me; I chose to back up.",
+    "I was stuck again and again without delivering any water, so I rewrote my program.",
+    "Nacre blocked me; I chose to back up. (2 times)",
+    "I rewrote my program (version 2) because I keep getting stuck behind Nacre; whatever I choose, we meet again and nothing is delivered. Now: I\u2019ll tuck my feather aside for Pip until the wind clears, then keep my course with the water and take a firm turn when it\u2019s mine.",
+    "Nacre gave Pip the turn. Backing up and rushing straight back brought us together again."
+   ],
+   "thoughts": [
+    {
+     "t": 615.7,
+     "kind": "think",
+     "question": "Fennel said: Give Pip the turn, stay clear until he passes, and keep your course.. What does this mean for my watering and the current turn?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.24599078223065202
+      },
+      {
+       "value": "remember",
+       "probability": 0.24225257189788585
+      },
+      {
+       "value": "answer",
+       "probability": 0.5117566458714622
+      }
+     ],
+     "ms": 6256
+    },
+    {
+     "t": 617.4,
+     "kind": "think",
+     "question": "What short answer should I give Fennel about Give Pip the turn, stay clear until he passes, and keep your course.? My current turn is unassigned.",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 1697
+    },
+    {
+     "t": 675.8,
+     "kind": "think",
+     "question": "Fennel said: You are ahead. I will follow when you move.. What does this mean for my watering and the current turn?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3017932292037385
+      },
+      {
+       "value": "remember",
+       "probability": 0.22214244860805207
+      },
+      {
+       "value": "answer",
+       "probability": 0.4760643221882094
+      }
+     ],
+     "ms": 19734
+    },
+    {
+     "t": 682.8,
+     "kind": "think",
+     "question": "What short answer should I give Fennel about You are ahead. I will follow when you move.? My current turn is unassigned.",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 6941
+    },
+    {
+     "t": 727.2,
+     "kind": "think",
+     "question": "Bram said: Quill, hold here until you are clear.. What does this mean for my watering and the current turn?",
+     "options": [
+      "nothing for me",
+      "remember",
+      "answer"
+     ],
+     "answer": "answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.2644754851243874
+      },
+      {
+       "value": "remember",
+       "probability": 0.23925624982505828
+      },
+      {
+       "value": "answer",
+       "probability": 0.4962682650505542
+      }
+     ],
+     "ms": 2739
+    },
+    {
+     "t": 730,
+     "kind": "think",
+     "question": "What short answer should I give Bram about Quill, hold here until you are clear.? My current turn is Fennel's.",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 2866
+    }
+   ],
+   "failures": []
+  },
+  "m2": {
+   "name": "Fennel",
+   "programs": [
+    {
+     "n": 1,
+     "at": 539.9,
+     "summary": "the founders' program: fetch water, carry it to the driest pot, think when stuck",
+     "reason": null
+    },
+    {
+     "n": 2,
+     "at": 649.8,
+     "summary": "I'll follow Pip when we're going the same way, take turns when we meet head-on, and watch for the other machine to pass before I come back with my cup.",
+     "reason": "I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered."
+    }
+   ],
+   "notes": [
+    "Pip blocked me; I chose to pull over and let them pass.",
+    "I was stuck again and again without delivering any water, so I rewrote my program.",
+    "Pip blocked me; I chose to pull over and let them pass. (2 times)",
+    "I rewrote my program (version 2) because I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered. Now: I'll follow Pip when we're going the same way, take turns when we meet head-on, and watch for the other machine to pass before I come back with my cup.",
+    "Pip was ahead of me. Pulling over for six seconds brought us together again. I will watch for the way to clear.",
+    "I got water to pot1 after waiting for traffic.",
+    "I made room for Quill and stayed out to watch them pass."
+   ],
+   "thoughts": [
+    {
+     "t": 604.9,
+     "kind": "think",
+     "question": "Quill said to the Gardener: \"Give Pip the turn, stay clear until he passes, and keep your course.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3071261357668391
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.08544801772747254
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.5084641942856998
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.09896165221998852
+      }
+     ],
+     "ms": 15538
+    },
+    {
+     "t": 606.5,
+     "kind": "think",
+     "question": "Pip is in my way, and I have waited 11 s. What do I do?",
+     "options": [
+      "keep waiting",
+      "back up",
+      "pull over and let them pass",
+      "talk to them",
+      "rewrite my program"
+     ],
+     "answer": "pull over and let them pass",
+     "probabilities": [
+      {
+       "value": "keep waiting",
+       "probability": 0.2476157754764397
+      },
+      {
+       "value": "back up",
+       "probability": 0.3346419194159708
+      },
+      {
+       "value": "pull over and let them pass",
+       "probability": 0.40643605655839876
+      },
+      {
+       "value": "talk to them",
+       "probability": 0.002273733455424627
+      },
+      {
+       "value": "rewrite my program",
+       "probability": 0.00903251509376603
+      }
+     ],
+     "ms": 15724
+    },
+    {
+     "t": 609.5,
+     "kind": "think",
+     "question": "What do I answer Quill?",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 4545
+    },
+    {
+     "t": 616.1,
+     "kind": "think",
+     "question": "Nacre said to Pip: \"My turn. Please keep clear until I pass.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3104398808037705
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.12947530232435595
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.4695761566212286
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.09050866025064498
+      }
+     ],
+     "ms": 6738
+    },
+    {
+     "t": 617.5,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 1441
+    },
+    {
+     "t": 626.6,
+     "kind": "think",
+     "question": "Nacre said to Fennel: \"Give Pip the turn, stay clear until he passes, and keep your course.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.29965451558522493
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.09606831359226248
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.5122797267744287
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.09199744404808398
+      }
+     ],
+     "ms": 4741
+    },
+    {
+     "t": 639,
+     "kind": "think",
+     "question": "Nacre said to Pip: \"Your turn. I am moving aside.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3438240601407335
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.1006183000417304
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.4404489909285833
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.1151086488889528
+      }
+     ],
+     "ms": 14734
+    },
+    {
+     "t": 642.7,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 16201
+    },
+    {
+     "t": 645.4,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 6320
+    },
+    {
+     "t": 647,
+     "kind": "think",
+     "question": "Nacre said to Pip: \"I am clear. Proceed now.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.25530839255840615
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.11250596923856555
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.5703442564882175
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.06184138171481079
+      }
+     ],
+     "ms": 22538
+    },
+    {
+     "t": 649.8,
+     "kind": "rewrite",
+     "question": "I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered.",
+     "options": null,
+     "answer": "I'll follow Pip when we're going the same way, take turns when we meet head-on, and watch for the other machine to pass before I come back with my cup.",
+     "probabilities": null,
+     "ms": 54130
+    },
+    {
+     "t": 663.2,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Pip the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 16179
+    }
+   ],
+   "failures": []
+  },
+  "m3": {
+   "name": "Bram",
+   "programs": [
+    {
+     "n": 1,
+     "at": 684,
+     "summary": "the founders' program: fetch water, carry it to the driest pot, think when stuck",
+     "reason": null
+    },
+    {
+     "n": 2,
+     "at": 805,
+     "summary": "I'll follow Pip when we're going the same way, take turns when we meet head-on, and stay aside until the way is clear instead of backing up and getting stuck again.",
+     "reason": "I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered."
+    }
+   ],
+   "notes": [
+    "Pip blocked me; I chose to back up.",
+    "I was stuck again and again without delivering any water, so I rewrote my program.",
+    "Pip blocked me; I chose to back up. (2 times)",
+    "I rewrote my program (version 2) because I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered. Now: I'll follow Pip when we're going the same way, take turns when we meet head-on, and stay aside until the way is clear instead of backing up and getting stuck agai",
+    "Quill was stopped ahead. I made room instead of backing up and returning at once."
+   ],
+   "thoughts": [
+    {
+     "t": 779.4,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 20219
+    },
+    {
+     "t": 780.5,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 9972
+    },
+    {
+     "t": 792.1,
+     "kind": "think",
+     "question": "Nacre said to Quill: \"My turn. Please keep clear until I pass.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.29907346651499545
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.12723713939359466
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.478806045815535
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.09488334827587491
+      }
+     ],
+     "ms": 15194
+    },
+    {
+     "t": 792.1,
+     "kind": "think",
+     "question": "Quill said to Pip: \"Your turn. I am moving aside. Tell me when you are clear.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3249578306205267
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.11051252971240177
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.49172288039781453
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.072806759269257
+      }
+     ],
+     "ms": 15504
+    },
+    {
+     "t": 794.5,
+     "kind": "think",
+     "question": "What do I answer Quill?",
+     "options": null,
+     "answer": "Give Quill the cup, then move ahead.",
+     "probabilities": null,
+     "ms": 15836
+    },
+    {
+     "t": 795.9,
+     "kind": "think",
+     "question": "What do I answer Quill?",
+     "options": null,
+     "answer": "Give Quill the cup, then move ahead.",
+     "probabilities": null,
+     "ms": 17271
+    },
+    {
+     "t": 805,
+     "kind": "rewrite",
+     "question": "I keep getting stuck behind Pip; whatever I choose, we meet again and nothing is delivered.",
+     "options": null,
+     "answer": "I'll follow Pip when we're going the same way, take turns when we meet head-on, and stay aside until the way is clear instead of backing up and getting stuck again.",
+     "probabilities": null,
+     "ms": 60031
+    },
+    {
+     "t": 810.4,
+     "kind": "think",
+     "question": "Nacre said to Bram: \"Give Fennel the turn, stay clear until he passes, and keep your course.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.27507511819500946
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.11367424567153349
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.5243481920529545
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.08690244408050264
+      }
+     ],
+     "ms": 29955
+    },
+    {
+     "t": 817.1,
+     "kind": "think",
+     "question": "What do I answer Nacre?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 25047
+    },
+    {
+     "t": 817.5,
+     "kind": "think",
+     "question": "Pip said to Nacre: \"Wait for Quill to pass; he is moving aside and will hold until you are clear.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3067994757880677
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.08166648519093685
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.5051128049892917
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.10642123403170381
+      }
+     ],
+     "ms": 35957
+    },
+    {
+     "t": 818.7,
+     "kind": "think",
+     "question": "Nacre said to Quill: \"Your turn. I am moving aside.\". What do I make of it?",
+     "options": [
+      "nothing for me",
+      "worth remembering",
+      "I should answer",
+      "I should change how I work"
+     ],
+     "answer": "I should answer",
+     "probabilities": [
+      {
+       "value": "nothing for me",
+       "probability": 0.3384845219315623
+      },
+      {
+       "value": "worth remembering",
+       "probability": 0.0904649177790614
+      },
+      {
+       "value": "I should answer",
+       "probability": 0.47143446633137315
+      },
+      {
+       "value": "I should change how I work",
+       "probability": 0.09961609395800317
+      }
+     ],
+     "ms": 26797
+    },
+    {
+     "t": 821,
+     "kind": "think",
+     "question": "What do I answer Quill?",
+     "options": null,
+     "answer": "Give Fennel the turn, stay clear until he passes, and keep your course.",
+     "probabilities": null,
+     "ms": 28904
+    }
+   ],
+   "failures": []
+  },
+  "m4": {
+   "name": "Quill",
+   "programs": [],
+   "notes": [],
+   "thoughts": [],
+   "failures": []
+  }
+ }
+}

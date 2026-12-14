@@ -1,0 +1,63 @@
+// The founders' program: the life every machine starts with. Carry water from a well to the driest pot. When
+// stuck, think it over; when the same trouble keeps coming back, rewrite. When someone speaks, consider what it
+// means. Each machine may rewrite all of this.
+let stuck = 0 // jams since my last good pour
+me.on('idle', async () => {
+  if (me.look().drops === 0) {
+    const well = await me.goTo('well')
+    if (!well.ok) return
+    const filled = await me.fill()
+    if (!filled.ok && (filled.drops ?? 0) === 0) return
+  }
+  const pot = await me.goTo('pot')
+  if (!pot.ok) return
+  const poured = await me.pour()
+  if (poured.ok) stuck = 0
+  if (!poured.ok && poured.reason !== 'interrupted') {
+    me.remember(`At ${pot.at} I could not pour: ${poured.reason}`)
+    await me.wait(5)
+  }
+})
+
+me.on('blocked', async (e) => {
+  if (e.seconds < 4) return
+  const where = e.onBridge ? ' on the bridge' : ''
+  stuck += 1
+  if (stuck >= 4) {
+    stuck = 0
+    const r = await me.rewrite(`I keep getting stuck behind ${e.by}${where}; whatever I choose, we meet again and nothing is delivered.`)
+    if (!r.ok) me.remember(`I was stuck again and again${where} and tried to rewrite my program, but: ${r.reason}`)
+    return
+  }
+  const choice = await me.think(
+    `${e.by} is in my way${e.coming ? ', coming toward me' : ''}${where}, and I have waited ${e.seconds} s. What do I do?`,
+    ['keep waiting', 'back up', 'pull over and let them pass', 'talk to them', 'rewrite my program'],
+  )
+  me.remember(`${e.by} blocked me${where}; I chose to ${choice}.`)
+  if (choice === 'back up') {
+    await me.backUp()
+    await me.wait(1 + Math.random() * 8) // so that two machines that both backed off do not come back together
+  }
+  else if (choice === 'pull over and let them pass') {
+    await me.pullOver()
+    await me.wait(6)
+  } else if (choice === 'talk to them') me.say(await me.think(`What do I say to ${e.by} so that one of us can get by?`), e.by)
+  else if (choice === 'rewrite my program') await me.rewrite(`I keep getting stuck behind ${e.by}${where}.`)
+})
+
+me.on('hear', async (e) => {
+  if (e.from === me.name) return
+  const take = await me.think(`${e.from} said${e.to ? ` to ${e.to}` : ''}: "${e.words}". What do I make of it?`,
+    ['nothing for me', 'worth remembering', 'I should answer', 'I should change how I work'])
+  if (take === 'worth remembering') me.remember(`${e.from} said: ${e.words}`)
+  else if (take === 'I should answer') me.say(await me.think(`What do I answer ${e.from}?`), e.from)
+  else if (take === 'I should change how I work') {
+    me.remember(`${e.from} said: ${e.words}`)
+    await me.rewrite(`${e.from} said: "${e.words}"`)
+  }
+})
+
+me.on('heard', async (e) => {
+  const meaning = await me.think(`I heard the sound "${e.pattern}"${e.from ? ` from ${e.from}` : ''}. What might it mean?`)
+  me.remember(`The sound "${e.pattern}"${e.from ? ` from ${e.from}` : ''} might mean: ${meaning}`)
+})

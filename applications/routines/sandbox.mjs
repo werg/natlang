@@ -138,3 +138,124 @@ export async function rehearse(body, scenes, { install, accept, prefix } = {}) {
   }
   return problems
 }
+
+const RUNAWAY = 'The program ran too long without waiting for anything. Await an action or an event instead of looping.'
+
+/**
+ * A long-lived actor: an agent-written TypeScript body run once in its own QuickJS context, where it registers
+ * listeners with `me.on(event, handler)` and acts through `me`. It stays alive between events. Values cross the
+ * boundary as JSON. `methods` names the host methods of `me`: 'sync' ones return a value at once; 'async' ones
+ * return a promise the host settles later with `actor.settle(id, value)`. `call(method, args)` runs on the host:
+ * for a sync method it returns the value, for an async one it returns an id. `onError(message, event)` hears an
+ * error thrown by the body or a handler. Each drain of the job queue has a step budget, so a runaway loop is stopped
+ * with an error that says so.
+ */
+export async function createActor(body, { methods, call, onError = () => {}, name = 'life', prefix = 'const me = ctx;', steps = 200000, memoryMB = 16 }) {
+  const js = compile(body, { name, prefix })
+  const vm = await getQuickJS()
+  const rt = vm.newRuntime()
+  rt.setMemoryLimit(memoryMB * 1024 * 1024)
+  let ticks = 0
+  let disposed = false
+  rt.setInterruptHandler(() => ++ticks > steps)
+  const cx = rt.newContext()
+  const host = cx.newFunction('__host', (methodHandle, argsHandle) => {
+    const method = cx.getString(methodHandle)
+    const args = JSON.parse(cx.getString(argsHandle))
+    if (method === '__error') {
+      const runaway = ticks > steps || args.message === 'interrupted'
+      onError(runaway ? RUNAWAY : explain(args.message, false), args.event ?? null)
+      return cx.undefined
+    }
+    let out
+    try {
+      out = { value: call(method, args) ?? null }
+    } catch (error) {
+      out = { error: error.message }
+    }
+    return cx.newString(JSON.stringify(out))
+  })
+  cx.setProp(cx.global, '__host', host)
+  host.dispose()
+  const prelude = `"use strict";
+    const __pending = new Map();
+    const __handlers = {};
+    const __fail = (e, event) => __host('__error', JSON.stringify({ message: e instanceof Error ? e.message : String(e), event }));
+    globalThis.__settle = (id, json) => { const r = __pending.get(id); if (r) { __pending.delete(id); r(JSON.parse(json)); } };
+    globalThis.__emit = (event, json) => {
+      for (const h of __handlers[event] ?? []) Promise.resolve().then(() => h(JSON.parse(json))).catch((e) => __fail(e, event));
+      return (__handlers[event] ?? []).length;
+    };
+    const __call = (method, args) => {
+      const out = JSON.parse(__host(method, JSON.stringify(args)));
+      if (out.error) throw new Error(out.error);
+      return out.value;
+    };
+    const me = { state: {}, on(event, handler) {
+      if (typeof event !== 'string' || typeof handler !== 'function') throw new Error('Use me.on("event", async (e) => { ... }).');
+      (__handlers[event] ??= []).push(handler);
+    } };
+    ${Object.entries(methods).map(([m, kind]) => kind === 'async'
+      ? `me.${m} = (...args) => { const id = __call(${JSON.stringify(m)}, args); return new Promise((r) => __pending.set(id, r)); };`
+      : `me.${m} = (...args) => __call(${JSON.stringify(m)}, args);`).join('\n    ')}
+    globalThis.__listening = () => Object.keys(__handlers);
+    ${js}
+    ${name}(me).catch((e) => __fail(e, 'start'));`
+  function drain() {
+    if (disposed || doomed) return
+    ticks = 0
+    for (let n = 0; !doomed && rt.hasPendingJob(); n++) {
+      const r = rt.executePendingJobs()
+      if (r.error) {
+        const e = cx.dump(r.error)
+        r.error.dispose()
+        onError(ticks > steps ? RUNAWAY : explain(e, false), null)
+        if (ticks > steps) return
+      } else if (r.value?.alive) r.value.dispose()
+      if (n > 10000) return onError('The program kept itself busy without waiting for anything. Await an action or an event.', null)
+    }
+  }
+  // A host callback may ask to dispose this actor while its code is still running (a failing program rolled back
+  // from inside its own error report). Freeing a QuickJS runtime from inside itself aborts the whole module, so
+  // disposal waits until the outermost evaluation has returned.
+  let depth = 0
+  let doomed = false
+  function free() {
+    disposed = true
+    cx.dispose()
+    rt.dispose()
+  }
+  function evaluate(code) {
+    if (disposed || doomed) return null
+    depth++
+    try {
+      ticks = 0
+      const r = cx.evalCode(code)
+      if (r.error) {
+        const e = cx.dump(r.error)
+        r.error.dispose()
+        drain()
+        throw Error(ticks > steps ? RUNAWAY : explain(e, false))
+      }
+      const value = cx.dump(r.value)
+      if (r.value.alive) r.value.dispose()
+      drain()
+      return value
+    } finally {
+      if (--depth === 0 && doomed && !disposed) free()
+    }
+  }
+  evaluate(prelude)
+  return {
+    /** Deliver an event to the listeners registered for it; returns how many there were. */
+    emit: (event, payload) => evaluate(`__emit(${JSON.stringify(event)}, ${JSON.stringify(JSON.stringify(payload ?? null))})`),
+    /** Settle a pending async method call. */
+    settle: (id, value) => evaluate(`__settle(${JSON.stringify(id)}, ${JSON.stringify(JSON.stringify(value ?? null))})`),
+    listening: () => evaluate('__listening()'),
+    dispose() {
+      if (disposed || doomed) return
+      doomed = true
+      if (depth === 0) free()
+    },
+  }
+}

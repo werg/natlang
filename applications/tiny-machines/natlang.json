@@ -2,7 +2,15 @@
   "schema": "natlang.package/v2",
   "name": "tiny-machines",
   "version": "0.1.0",
-  "description": "Republic of Tiny Machines: little machines on a watchmaker's bench learn to share a ruler.",
-  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
-  "targets": { "main": { "entry": "mind/heed.nl" } }
+  "description": "Republic of Tiny Machines: a terrarium of little machines that live by programs they rewrite themselves.",
+  "include": [
+    "mind/*.nl",
+    "mind/*.ts",
+    "package.json"
+  ],
+  "targets": {
+    "main": {
+      "entry": "mind/choose.nl"
+    }
+  }
 }

@@ -1,12 +1,10 @@
 # Republic of Tiny Machines
 
-Little machines on a watchmaker's bench carry water across a wooden ruler to a pea seedling. The ruler has room for
-one. Teach them something, in words and by pointing, and watch them rewrite their own code to follow it. Then watch
-a stranger arrive who was never taught.
+A terrarium on a garden table. Little machines carry water from wells to seedling pots, and each one lives by a
+small program it can rewrite for itself. You are the Gardener: lay track, bridge the cracks, plant pots and dig wells.
+Flowers give you seeds. Say things if you like; the machines hear you and make of it what they will.
 
-The game's specification is [plans/REPUBLIC_OF_TINY_MACHINES_SPEC.md](../../plans/REPUBLIC_OF_TINY_MACHINES_SPEC.md);
-this is its Gate A: one crossing, two minds, one minute. The design, part by part, is in
-[DECOMPOSITION.md](DECOMPOSITION.md).
+The design, part by part, is in [DECOMPOSITION.md](DECOMPOSITION.md).
 
 ## Play
 
@@ -14,33 +12,22 @@ this is its Gate A: one crossing, two minds, one minute. The design, part by par
 node server.mjs            # http://127.0.0.1:4175
 ```
 
-`TINY_PUBLIC=dir` serves the page from another directory, for working on a copy while someone plays.
+- Toolbox, bottom left (keys 1 to 5): Look (click a machine to open its mind), Track (drag across squares; over a
+  crack it becomes a one-lane bridge), Pot (one seed), Well (two seeds), Remove.
+- The line at the bottom speaks: to everyone, or to the machine you are looking at. Enter focuses it.
+- A machine's panel shows what it is doing and thinking, what it remembers, its recent thoughts with the model's
+  odds, and every version of its program, with the reason it wrote each one.
+- Space pauses; the buttons at the top right set the speed.
 
-The chapter opens on a title card and a stopped clock. The objective is on the paper tag at the top left: get 12
-drops to the seedling. The seedling's posture and the hygrometer in its pot are its health; it grows with each drop.
-If its soil stays dry for a minute the chapter is lost. The founders' starting code alone delivers nothing: they
-meet on the ruler and back up forever.
-
-- Click a machine to talk to it. A paper slip opens above it; while you type, click things to point at them (a
-  thread runs from your Hand to each). Its replies appear as speech bubbles.
-- Double-click a machine (or the loupe on the slip, or I) to open its notebook: what it is doing and what it
-  decided, with the model's odds; its own code, every version, with the changes marked; what it learned and from
-  whom; the Listening Glass for the signals it sent and heard; its diary.
-- Click the bench, or drag your Hand, to move it (← → work too). Actions appear beside the Hand when they apply:
-  take, put down, tie onto a machine, build a passing notch (the wood scraps, on the ruler) or a wick (the thread).
-  Click the Hand to tap a signal (or hold Space).
-- The brass plaque at the top right starts and stops the clock, sets the speed, and holds the settings (high
-  contrast, reduced motion, keys, bench number, restart). Press ? for all keys.
-
-Each machine's mind thinks on the local model (natlang's shared server, on the GPU when the machine has one). A
-machine writes new controller code on the frontier tier (`TINY_AUTHOR=local` keeps it local). `TINY_MODEL=off` runs
-the mechanical lane: controllers run, but nobody can think. On a shared machine, start the server through the memory
-ledger with `NATLANG_SHARED_SERVER=attach`, so it uses the machine's standing model server instead of starting one
-inside its own unit.
+The garden is saved in `.save/garden.json` every ten seconds; `TINY_FRESH=1` starts a new one. Each machine thinks on
+the local model (natlang's shared server). A machine writes its new program on the frontier tier (`TINY_AUTHOR=local`
+keeps it local). `TINY_MODEL=off` runs the programs with nobody to think. `TINY_PUBLIC=dir` serves the page from
+another directory. On a shared machine, start the server through the memory ledger with
+`NATLANG_SHARED_SERVER=attach`, so it uses the standing model server.
 
 ## Develop
 
-`node --test test.mjs` checks the mechanics without a model: water conservation, the single-lane ruler, sound delay
-and masking, light direction, verification of controller drafts, rollback of a failing edition, and the minds'
-handling of answers. `natlang check --json` checks the natlang pages in `mind/`. Controller bodies live in
-`controllers/*.tsbody` and are checked against `body.d.ts` by the routines type check.
+`node --test test.mjs` checks, with no model: exact water and no overlaps, the founders' jam at the bridge, water
+reaching the pot once a machine pulls over, the program check, rewriting and rollback, hearing range, pulling over,
+and the actor sandbox. `natlang check --json` checks the pages in `mind/`. Programs are TypeScript against
+`actor.d.ts`; the founders' program is `programs/founder.tsbody`.

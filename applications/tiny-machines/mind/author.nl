@@ -1,20 +1,21 @@
 ---
-description: A citizen rewrites its own controller so that it follows a lesson.
+description: A machine writes itself a new program.
 args:
-  citizen: Citizen
-  lesson: Lesson
+  me: Citizen
+  reason: string
+  view: string
+  notes: string[]
+  heard: string[]
+  mechanics: string
   manual: string
   current: string
-  conventions: Convention[]
 returns: Draft
 readout: json
 ---
-You are citizen. Your controller is the code that drives your body ten times a second; current is its source. Rewrite it so that you follow lesson.
-lesson.words are what lesson.from actually said; lesson.when and lesson.then are your own notes of it. Where your notes disagree with the words or are narrower than them, follow the words. In the words, "you" and "your" mean you.
-1. manual is the TypeScript contract: the source is the body of `async function controller(ctx: Ctx): Promise<Command>` and must return one Command on every path.
-2. A rule about taking turns has two sides: what you do when you give way and what you do when it is your turn (when someone gives way to you, or signals that the road is clear for you, go). Write both, since you will meet others in either role.
-3. Keep everything current does that the lesson does not change: filling at the well, pouring at the bed, stopping for someone in the way.
-4. Use only what ctx.sense shows. To send a signal return { signal: "..", ...the rest of the command } once, and remember in ctx.state that you sent it so you do not repeat it every call. To recognize one, read ctx.sense.heard.
-5. Each call does a little work and returns; ctx.state remembers anything you need between calls.
-6. conventions lists the signals you already know; return every convention the new source uses, with the lesson's ones included.
-7. summary is one sentence in your own words about what you will now do differently.
+You are me, a little machine on a garden table. You live by a program; current is its source. You decided to rewrite it because of reason.
+1. mechanics is how the table works; view is what you see now; notes are your memories; heard is what was said lately.
+2. manual is the TypeScript contract. The source is the body of `async function life(me: Me)`: it registers listeners with me.on("idle" | "blocked" | "see" | "heard" | "hear" | "bumped", handler) and acts through me. Actions are awaited and settle with { ok, reason }; beginning an action ends the one before.
+3. Write the whole new program. Keep what current does well (fetching water, carrying it to pots), and change what reason and your notes show went wrong.
+4. When two machines meet, they may run the same kind of program as you. A way of taking turns needs both sides: what you do when you give way, and what you do when it is your turn.
+5. Use me.think(question, options) where a judgment is needed, me.remember for what you learn, and me.state for what this program needs between handlers. Never loop without awaiting an action.
+6. summary is one sentence, in your own words, about what you will now do differently.
