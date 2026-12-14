@@ -42,7 +42,6 @@ jobs:
           path: sglang
           persist-credentials: false
       - uses: actions/checkout@v4
-        if: inputs.role == 'compiler'
         with:
           repository: werg/hindsight-kb
           ref: ${{ steps.pin.outputs.hindsight }}
