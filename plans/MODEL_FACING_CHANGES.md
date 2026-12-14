@@ -3,6 +3,17 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-14 — Tiny Machines: views in relations, lines from the facts they need
+
+A [Tiny Machines](../applications/tiny-machines/minds.mjs) mind no longer sees its surroundings in millimetres and
+speeds. It reads "Nacre is ahead of me, very close, on the ruler, coming toward me, carrying an empty cup". Rough
+distances are counted in carrier lengths, and exact counts are kept only for drops. Each spoken line gets only the
+facts it needs: the conflict for a proposal, the unknown signal for a question, and the written-down lesson for an
+acknowledgement. [Speech](../applications/tiny-machines/mind/say.nl) is in the first person. Before the change, the 1.7B
+model recited the description it had been given ("Nacre, you are at 198.5 mm, moving 0 mm/s"). Afterwards it made
+proposals ("I propose that you cross the ruler first, while I carry a full cup"). Drops delivered vary widely between
+live runs (3 to 33 with the same code), so these runs measure no service effect.
+
 ### 2026-12-14 — Greyvale exploration
 
 The [Animus](../applications/greyvale/animus/plan.nl) receives a typed private view. Its

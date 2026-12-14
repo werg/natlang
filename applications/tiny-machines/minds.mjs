@@ -37,13 +37,32 @@ export function modelTiers() {
 const authorTier = () => (process.env.TINY_AUTHOR === 'local' ? 'local' : 'frontier')
 
 /** A body's view in a few plain lines, for a mind's functions. */
+// What a machine can tell about its surroundings, in words a small machine would use: relations and rough
+// distances, not millimetres. Exact numbers only where they are naturally counted (drops).
+const LENGTH = 18 // one carrier's length, in mm
+function far(d) {
+  const n = Math.abs(d) / LENGTH
+  return n < 1.2 ? 'touching distance' : n < 3 ? 'very close' : n < 6 ? 'close' : n < 12 ? 'some way off' : 'far off'
+}
+function cup(drops, capacity) {
+  return drops === 0 ? 'an empty cup' : drops >= (capacity ?? 6) ? 'a full cup' : `a cup with ${drops} drop${drops === 1 ? '' : 's'}`
+}
+function place(on) {
+  return on === 'beside the road' ? 'beside the road' : `on the ${on}`
+}
 export function describe(sense, names) {
-  const lines = [`I am on the ${sense.on} at ${sense.x} mm, moving ${sense.speed} mm/s, carrying ${sense.drops} of ${sense.capacity} drops.`]
-  lines.push(`The well is ${Math.abs(sense.well)} mm to my ${sense.well < 0 ? 'left' : 'right'}; the bed is ${Math.abs(sense.bed)} mm to my ${sense.bed < 0 ? 'left' : 'right'}.`)
-  for (const o of sense.seen.slice(0, 3))
-    lines.push(`${o.name} is ${Math.abs(o.dx)} mm to my ${o.dx < 0 ? 'left' : 'right'} on the ${o.on}, moving ${o.speed} mm/s${o.drops === null ? '' : `, carrying ${o.drops} drops`}${o.marks.length ? `, marked with ${o.marks.join(', ')}` : ''}${o.holding ? `, holding a ${o.holding}` : ''}.`)
-  for (const h of sense.heard.slice(0, 3)) lines.push(`I heard "${h.pattern}" ${h.age}s ago${h.from ? ` from ${names[h.from] ?? h.from}` : ''}.`)
-  if (sense.notch) lines.push(`There is a notch in the ruler from ${sense.notch.from} to ${sense.notch.to} mm where one can pull in.`)
+  const heading = sense.drops > 0 ? sense.bed : sense.well
+  const side = (d) => (d < 0 ? 'left' : 'right')
+  const lines = [`I am ${place(sense.on)}, ${Math.abs(sense.speed) < 1 ? 'standing still' : 'moving'}, carrying ${cup(sense.drops, sense.capacity)}.`]
+  lines.push(sense.drops > 0 ? `I am taking it to the bed, ${far(sense.bed)} to my ${side(sense.bed)}.` : `I am going to the well to fill up, ${far(sense.well)} to my ${side(sense.well)}.`)
+  for (const o of sense.seen.slice(0, 3)) {
+    const ahead = Math.sign(o.dx) === Math.sign(heading) ? 'ahead of me' : 'behind me'
+    const motion = Math.abs(o.speed) < 1 ? 'standing still' : Math.sign(o.speed) === -Math.sign(o.dx) ? 'coming toward me' : 'moving away from me'
+    const load = o.drops === null ? '' : `, carrying ${cup(o.drops, 6)}`
+    lines.push(`${o.name} is ${ahead}, ${far(o.dx)}, ${place(o.on)}, ${motion}${load}${o.marks.length ? `, marked with ${o.marks.join(', ')}` : ''}${o.holding ? `, holding a ${o.holding}` : ''}.`)
+  }
+  for (const h of sense.heard.slice(0, 3)) lines.push(`I heard "${h.pattern}" ${h.age < 2 ? 'just now' : `${Math.round(h.age)} s ago`}${h.from ? ` from ${names[h.from] ?? h.from}` : ''}.`)
+  if (sense.notch) lines.push('There is a notch in the ruler where one machine can pull in and let another pass.')
   return lines.join(' ')
 }
 
@@ -118,7 +137,8 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       } else if (choice.startsWith('speak to ')) {
         const other = near.find((o) => choice === `speak to ${o.name}`)
         memory(id).plan = { act: 'wait', until: s.t + 6 }
-        await say(id, other.id, `propose to ${other.name} who should cross the ruler first and what each of you does`, describe(m.sense, names()))
+        const mine = cup(m.sense.drops, m.sense.capacity), theirs = other.drops === null ? 'no cup' : cup(other.drops, 6)
+        await say(id, other.id, `propose which of you crosses the ruler first and what the other does meanwhile`, `${other.name} and I keep meeting on the ruler. I carry ${mine}; ${other.name} carries ${theirs}.`)
       } else if (choice.startsWith('teach ')) {
         const other = near.find((o) => choice === `teach ${o.name}`)
         await teach(id, other.id, m.sense)
@@ -137,7 +157,7 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       if (!meanings.length && m.from && !(memory(id).askedAbout ?? []).includes(m.pattern)) {
         // A sign I have no convention for, from someone I can see: ask them what it means.
         memory(id).askedAbout = [...(memory(id).askedAbout ?? []), m.pattern]
-        await say(id, m.from, `ask what the signal "${m.pattern}" means and what you should do when you hear it`, describe(sense, names()), { asking: true })
+        await say(id, m.from, `ask what the signal "${m.pattern}" means and what you should do when you hear it`, `I heard "${m.pattern}" from ${names()[m.from] ?? 'someone'}. I know no signal like it.`, { asking: true })
       } else if (meanings.length) {
         const sender = m.from ? names()[m.from] : 'someone unseen'
         meaning = (await call(id, 'interpret', { citizen: card(id), pattern: m.pattern, sender, conventions: known, situation: describe(sense, names()), options: [...meanings, 'unknown'] }, { priority: NEAR })).value
@@ -170,7 +190,8 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       const note = await call(id, 'lesson', input, { priority })
       const lesson = { ...note, from: speaker, words: m.words }
       learn(id, lesson)
-      republic.speak(id, m.from, await reply('say in your own words what you will now do'), { answer: false })
+      const understood = await call(id, 'say', { speaker: card(id), listener: speaker, intent: 'tell them what you will now do, in your own words', evidence: `${speaker} said: ${m.words} I wrote down: when ${note.when}, ${note.then}.` }, { priority })
+      republic.speak(id, m.from, understood, { answer: false })
       if (m.offered) {
         const problems = await verify(m.offered)
         if (!problems.length) {
