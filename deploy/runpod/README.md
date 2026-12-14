@@ -1,7 +1,7 @@
 # NatLang Neuralese on Runpod (experimental)
 
-One immutable Linux/amd64 CUDA image runs the pinned NatLang SGLang fork and its
-native protocol front on a dedicated Pod or load-balanced Serverless endpoint.
+One immutable Linux/amd64 CUDA image runs the pinned NatLang SGLang fork, Hindsight KB, semantic compiler and its
+native protocol front on a dedicated Pod or load-balanced Serverless endpoint. The integrated worker is the default.
 This is inference infrastructure, not an instruction to alter any research run.
 Do not deploy a stock LFM checkpoint as a Neuralese-trained model.
 
@@ -35,9 +35,7 @@ multipart publication. There is no need for sticky sessions.
 
 ## Full serving release (v2)
 
-Build both private images from the same committed NatLang revision. The compiler
-image pins Hindsight independently because its Torch constraints differ from
-SGLang's. On a private build machine, after setting the normal image variables:
+Build the integrated GPU image from the same committed NatLang revision and the pinned private SGLang and Hindsight checkouts. Both resolve against the SGLang Torch version; Hindsight's widened compatibility constraint is a candidate, not qualified until its tests pass. A separate CPU image remains optional for scaling. On a private build machine, after setting the normal image variables:
 
 ```bash
 export NATLANG_CPU_BASE='YOUR_UBUNTU_IMAGE@sha256:YOUR_DIGEST'
@@ -66,9 +64,7 @@ Optional components: `writer_snapshot` (required if the learned writer needs
 a PPLX HF snapshot, directory named by exact commit), `programs`,
 `adapter_release`, and the paired `vision_bridge`/`vision_base`. No
 executable flags are taken from the manifest. Use the same manifest key, SHA,
-and R2 state prefix for cooperating services. The compiler downloads KB
-snapshots; inference does not. The shared disk cache deduplicates immutable
-blobs by SHA across releases and locks only the individual download.
+and R2 state prefix for cooperating services. By default SQLite snapshots are published with SHA-256 inventories of 256 KiB ranges. Workers stage the small verified descriptor and the existing SQLite/IVF engine reads only required ranges from R2 using APSW, with bounded local RAM caching. Use `--kb-storage local` to materialize the complete snapshot instead. The held-admission audit and unindexed scans may still fetch substantial portions of a database; benchmark cold and warm queries.
 
 Before starting a client in published-only mode, use a compatible NatLang
 environment to validate and publish its native archives:
@@ -77,8 +73,7 @@ environment to validate and publish its native archives:
 PYTHONPATH="$PWD/training/neuralese" python deploy/runpod/seed_artifacts.py --cache "$CACHE" --apply
 ```
 
-Deploy inference as described below, and deploy a separate compiler pool
-using the pinned CPU image and an explicit available Runpod CPU flavor:
+Deploy inference as described below; it automatically cohosts the compiler when the release includes one. The shared SGLang front provides contextual header-state and ordinary query-state captures; the learned compiler head and query projector execute on GPU. The fixed shared basis is published once at startup. Native-reference-only operations can still load the exact reference model, so memory and numerical parity require qualification. To explicitly split the compiler, set `NATLANG_COLOCATE_COMPILER=0` for inference and deploy the optional CPU pool using the pinned CPU image:
 
 ```bash
 python deploy/runpod/deploy.py serverless --role compiler \
@@ -88,7 +83,7 @@ python deploy/runpod/deploy.py serverless --role compiler \
 # Add --apply to create paid resources.
 ```
 
-For a large, warm knowledge base, a dedicated NVMe CPU machine can instead
+For a large, warm knowledge base, a dedicated NVMe CPU machine (optionally using a full local snapshot) can instead
 run `compose.compiler.yml` and scale the compiler service to multiple
 processes. They use independent immutable SQLite connections and the same
 verified disk cache; the gateway balances requests. This is parallelism
@@ -103,12 +98,11 @@ Configure the client with `client.py`:
 
 ```bash
 python deploy/runpod/client.py --endpoint "$INFERENCE_URL" \
-  --compiler "$COMPILER_URL" --serverless --cache "$CLIENT_CACHE" \
+  --serverless --cache "$CLIENT_CACHE" \
   --config-dir "$CLIENT_CONFIG"
 ```
 
-Use the printed exports in the client shell. Set inference and compiler
-credentials independently (compiler: `NATLANG_COMPILE_SITE_TOKEN` and, for
+Use the printed exports in the client shell. For split deployments pass `--compiler "$COMPILER_URL"` and set inference and compiler credentials independently (compiler: `NATLANG_COMPILE_SITE_TOKEN` and, for
 Runpod, `NATLANG_COMPILE_SITE_API_KEY`). The client checks release identity
 and refuses unpublished prompt states or explicit program weights. Select
 a published program with `--program-weights` when configuring the client.
