@@ -696,7 +696,8 @@ function markers(talking, now) {
     if (words && el.dataset.said !== words.key) {
       el.dataset.said = words.key
       el.querySelector('.said').textContent = words.text
-      el.querySelector('.tone').textContent = words.tone ? '· ' + words.tone : ''
+      el.querySelector('.tone').textContent =
+        words.tone && !['plain', 'neutral', 'speak'].includes(words.tone) ? '· ' + words.tone : ''
     }
     el.setAttribute(
       'aria-label',

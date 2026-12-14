@@ -807,10 +807,19 @@ export function paint(canvas, initial) {
         part(g, 'pole', brass, 0, 0.94, 0, 0.45, 0.16)
         const gem = part(g, 'gem', 0xa0fffb, 0, 1.55, 0, 0.23, 0.44, 0.23, true)
         part(g, 'ring', brass, 0, 1.56, 0, 0.43, 0.59, 0.43)
+        gem.userData.halo = new T.Sprite(
+          new T.SpriteMaterial({ map: dot, transparent: true, blending: T.AdditiveBlending, depthWrite: false }),
+        )
+        gem.userData.halo.position.y = 1.56
+        gem.userData.halo.scale.setScalar(2.4)
+        g.add(gem.userData.halo)
         beacons.set(b.id, gem)
       }
-      const gem = beacons.get(b.id)
-      gem.material.color.set(s.lights.includes(b.id) ? 0xffc749 : 0x8dffee)
+      const gem = beacons.get(b.id),
+        lit = s.lights.includes(b.id)
+      gem.material.color.set(lit ? 0xffc749 : 0x8dffee)
+      gem.userData.halo.material.color.set(lit ? 0xffb340 : 0x6fffe8)
+      gem.userData.halo.material.opacity = (0.22 + 0.6 * night) * (0.85 + 0.15 * Math.sin(t * 2.3))
       gem.rotation.y = t
       gem.position.y = 1.58 + 0.09 * Math.sin(t * 2)
     }
