@@ -1,0 +1,38 @@
+name: Runpod deployment tests
+on:
+  push:
+    branches: [deployment/runpod]
+    paths:
+      - 'deploy/runpod/**'
+      - 'training/neuralese/natlang_neuralese/serve/store.py'
+      - 'scripts/neuralese_data/serve_native_checkpoint.py'
+      - '.github/workflows/runpod-ci.yml'
+  pull_request:
+    paths:
+      - 'deploy/runpod/**'
+      - 'training/neuralese/natlang_neuralese/serve/store.py'
+      - 'scripts/neuralese_data/serve_native_checkpoint.py'
+      - '.github/workflows/runpod-ci.yml'
+permissions:
+  contents: read
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PYTHONPATH: training/neuralese:deploy/runpod
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install boto3 safetensors numpy pytest aiohttp
+      - name: Validate deployment syntax and contracts
+        run: |
+          bash -n deploy/runpod/build.sh
+          python -m compileall -q deploy/runpod scripts/neuralese_data/serve_native_checkpoint.py
+          python -m unittest discover -s deploy/runpod -p 'test_*.py'
