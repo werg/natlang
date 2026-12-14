@@ -33,6 +33,111 @@ This avoids deleting a file during SGLang import. The initial storage backend
 accepts native artifacts up to 5 GB each; larger ones need conditional
 multipart publication. There is no need for sticky sessions.
 
+## Full serving release (v2)
+
+Build both private images from the same committed NatLang revision. The compiler
+image pins Hindsight independently because its Torch constraints differ from
+SGLang's. On a private build machine, after setting the normal image variables:
+
+```bash
+export NATLANG_CPU_BASE='YOUR_UBUNTU_IMAGE@sha256:YOUR_DIGEST'
+export NATLANG_HINDSIGHT_CHECKOUT=/path/to/hindsight-kb
+NATLANG_BUILD_ROLE=compiler NATLANG_IMAGE="$COMPILER_TAG" bash deploy/runpod/build.sh --push
+```
+
+Publish the approved learned components, not substitutes initialized from stock
+weights. A full text-serving release must include all components below.
+
+```bash
+python deploy/runpod/publish_release.py --require-full \
+  --checkpoint "$CHECKPOINT" --base "$BASE_SNAPSHOT" --prefix releases/lfm3 \
+  --component compiler="$T3_CHECKPOINT" \
+  --component scoped_kb="$SCOPED_KB_SNAPSHOT" \
+  --component admission="$HELD_ADMISSION_JSONL" \
+  --component seed_kb="$SEED_KB_SNAPSHOT" \
+  --component query_projector="$PROJECTOR" \
+  --component shared_basis="$SHARED_BASIS" \
+  --component decision_head="$DECISION_RELEASE" \
+  --component prompt_states="$LEARNED_PROMPTS"
+# Add --apply to publish after reviewing the plan.
+```
+
+Optional components: `writer_snapshot` (required if the learned writer needs
+a PPLX HF snapshot, directory named by exact commit), `programs`,
+`adapter_release`, and the paired `vision_bridge`/`vision_base`. No
+executable flags are taken from the manifest. Use the same manifest key, SHA,
+and R2 state prefix for cooperating services. The compiler downloads KB
+snapshots; inference does not. The shared disk cache deduplicates immutable
+blobs by SHA across releases and locks only the individual download.
+
+Before starting a client in published-only mode, use a compatible NatLang
+environment to validate and publish its native archives:
+
+```bash
+PYTHONPATH="$PWD/training/neuralese" python deploy/runpod/seed_artifacts.py --cache "$CACHE" --apply
+```
+
+Deploy inference as described below, and deploy a separate compiler pool
+using the pinned CPU image and an explicit available Runpod CPU flavor:
+
+```bash
+python deploy/runpod/deploy.py serverless --role compiler \
+  --image "$COMPILER_IMAGE" --registry "$REGISTRY" \
+  --cpu-flavor "$CPU_FLAVOR" --vcpus 8 --disk 200 --name natlang-compiler \
+  --min-workers 1 --max-workers 4 --requests-per-worker 1
+# Add --apply to create paid resources.
+```
+
+For a large, warm knowledge base, a dedicated NVMe CPU machine can instead
+run `compose.compiler.yml` and scale the compiler service to multiple
+processes. They use independent immutable SQLite connections and the same
+verified disk cache; the gateway balances requests. This is parallelism
+across queries, not sharding one IVF index across machines. Budget memory
+for each compiler process and measure real query latencies.
+
+The native and vision roles use the native GPU engine rather than assuming
+SGLang implements every native operation. Deploy them as separate endpoints
+when needed. Vision requires the exact trained bridge and vision base.
+
+Configure the client with `client.py`:
+
+```bash
+python deploy/runpod/client.py --endpoint "$INFERENCE_URL" \
+  --compiler "$COMPILER_URL" --serverless --cache "$CLIENT_CACHE" \
+  --config-dir "$CLIENT_CONFIG"
+```
+
+Use the printed exports in the client shell. Set inference and compiler
+credentials independently (compiler: `NATLANG_COMPILE_SITE_TOKEN` and, for
+Runpod, `NATLANG_COMPILE_SITE_API_KEY`). The client checks release identity
+and refuses unpublished prompt states or explicit program weights. Select
+a published program with `--program-weights` when configuring the client.
+
+Knowledge authoring is separate from serving: create coherent SQLite backups
+with `kb_snapshot.py SOURCE DESTINATION`, or use `author_kb.py` in the
+compatible compiler environment to apply reviewed support records to a
+separate writable DB and produce a new snapshot. Publish the new snapshot
+as a new manifest, qualify new replicas, and switch traffic. Live serving
+does not mutate published knowledge files.
+
+Live acceptance (after both endpoints are ready):
+
+```bash
+python deploy/runpod/qualify.py --inference "$INFERENCE_URL" --compiler "$COMPILER_URL"
+```
+
+This checks matching releases and checkpoint, required learned capabilities,
+and an actual compiler-produced adapter and native state consumed by the GPU.
+It is a smoke test, not a quality benchmark. Also run `smoke.py` across fresh
+GPU replicas and the repository's full native conformance tests.
+
+**Qualification boundary:** full release packaging is implemented, but actual
+container builds, live GPU/CPU/R2 acceptance, learned model accuracy, hardware
+sizing and throughput remain to be verified with the approved private assets.
+Per-query IVF sharding, distributed training orchestration, physical artifact
+GC, and lease-aware cache eviction are not implemented. Do not equate release
+manifest completeness with measured feature or performance parity.
+
 ## 1. Build the image privately
 
 Choose a trusted, digest-pinned CUDA 13 development base with Ubuntu 24.04,
