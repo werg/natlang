@@ -10,6 +10,8 @@ from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from artifacts import client, stage
+from release import source_identity
+import json
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "http://127.0.0.1:18097"
@@ -21,27 +23,69 @@ def actor():
     from r2_store import R2Store
     serve_native_checkpoint.main(store_factory=R2Store)
 
+def role():
+    value = os.environ.get("NATLANG_SERVICE_ROLE", "inference")
+    if value not in ("inference", "compiler", "vision"):
+        raise ValueError("invalid serving role")
+    return value
+
+def actor_command(root, manifest, sha, local_store, service_role, env):
+    parts = manifest.get("components", {})
+    engine = "sglang" if service_role == "inference" else "native"
+    cmd = [sys.executable, __file__, "--actor", "--engine", engine,
+           "--checkpoint", str(root / manifest["checkpoint"]), "--checkpoint-sha256", sha,
+           "--base", str(root / manifest["base"]), "--host", "127.0.0.1", "--port", "18097",
+           "--store-dir", str(local_store), "--device", "cpu" if service_role == "compiler" else "cuda",
+           "--threads", env.get("NATLANG_THREADS", "4")]
+    def attach(name, flag, required=False):
+        if name in parts:
+            cmd.extend((flag, str(root / parts[name])))
+        elif required:
+            raise ValueError(f"{service_role} requires {name}")
+    if service_role == "inference":
+        cmd += ["--sglang-python", sys.executable,
+                "--hf-export-dir", str(Path(local_store) / "hf-export"),
+                "--sglang-context", env.get("NATLANG_CONTEXT", "8192"),
+                "--sglang-max-running", env.get("NATLANG_MAX_RUNNING", "8"),
+                "--sglang-kv-gb", env.get("NATLANG_KV_GB", "2"),
+                "--sglang-adapter-slots", env.get("NATLANG_ADAPTER_SLOTS", "4")]
+        if "shared_basis" in parts:
+            attach("shared_basis", "--sglang-shared-basis")
+            cmd += ["--sglang-shared-basis-slots", env.get("NATLANG_SHARED_BASIS_SLOTS", "8")]
+    if service_role in ("inference", "vision"):
+        attach("decision_head", "--decision-head")
+        attach("adapter_release", "--adapter-release")
+    if service_role == "compiler":
+        attach("compiler", "--t3-compiler-state", True)
+        attach("scoped_kb", "--t3-kb")
+        attach("admission", "--t3-kb-admission-rows")
+        attach("seed_kb", "--t3-seed-kb")
+        attach("query_projector", "--t3-native-query-projector")
+        attach("writer_snapshot", "--t3-writer-snapshot")
+        cmd += ["--t3-device", "cpu", "--t3-kb-index", "ivf", "--t3-seed-kb-index", "ivf"]
+    if service_role == "vision":
+        attach("vision_bridge", "--vision-bridge", True)
+        attach("vision_base", "--vl-base", True)
+        cmd += ["--vision-bridge-strict-sha"]
+    return cmd
+
 def prepare():
+    service_role = role()
     cache = Path(os.environ.get("NATLANG_CACHE_DIR", "/workspace/natlang-cache"))
     root, manifest, sha = stage(client(), os.environ["NATLANG_R2_BUCKET"],
                                 os.environ["NATLANG_DEPLOY_MANIFEST_KEY"],
-                                os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"], cache)
-    # Never share the SQLite directory across replicas, including on network volumes.
+                                os.environ["NATLANG_DEPLOY_MANIFEST_SHA256"], cache, role=service_role)
+    if manifest["schema"].endswith("/2"):
+        source_identity(manifest, json.loads((ROOT / "deploy/runpod/image-source.json").read_text()))
+    # R2 owns artifacts. Each process owns only its disposable state and release scratch.
     local_store = tempfile.mkdtemp(prefix="natlang-state-")
-    return [sys.executable, __file__, "--actor", "--engine", "sglang",
-            "--checkpoint", str(root / manifest["checkpoint"]), "--checkpoint-sha256", sha,
-            "--base", str(root / manifest["base"]), "--host", "127.0.0.1", "--port", "18097",
-            "--sglang-python", sys.executable, "--store-dir", local_store,
-            "--hf-export-dir", str(Path(local_store) / "hf-export"),
-            "--sglang-context", os.environ.get("NATLANG_CONTEXT", "8192"),
-            "--sglang-max-running", os.environ.get("NATLANG_MAX_RUNNING", "8"),
-            "--sglang-kv-gb", os.environ.get("NATLANG_KV_GB", "2"),
-            "--sglang-adapter-slots", os.environ.get("NATLANG_ADAPTER_SLOTS", "4")]
+    return actor_command(root, manifest, sha, local_store, service_role, os.environ)
 
 async def supervise(app):
     try:
         command = await asyncio.to_thread(prepare)
-        app["child"] = await asyncio.create_subprocess_exec(*command, start_new_session=True)
+        app["child"] = await asyncio.create_subprocess_exec(*command, start_new_session=True,
+            env={**os.environ, "NATLANG_T3_SUPPORT_WRITE": "0", "HF_HUB_OFFLINE": "1"})
         code = await app["child"].wait()
         app["failed"] = True
         print(f"native actor exited: {code}", flush=True)
@@ -80,6 +124,11 @@ async def ping(request):
         async with request.app["http"].get(UPSTREAM + "/v1/neuralese/info", timeout=ClientTimeout(total=3)) as res:
             info = await res.json()
             if res.status == 200 and info.get("native_state", {}).get("enabled"):
+                if role() == "compiler":
+                    async with request.app["http"].get(UPSTREAM + "/v1/natlang/compile-site/health",
+                                                        timeout=ClientTimeout(total=3)) as health:
+                        if health.status != 200 or not (await health.json()).get("compilerSha"):
+                            return web.Response(status=204)
                 return web.Response(status=200, text="ready")
     except (ClientError, OSError, ValueError, asyncio.TimeoutError):
         pass
@@ -97,6 +146,11 @@ async def proxy(request):
     if request.method not in ("GET", "POST", "PUT") or not request.path.startswith("/v1/") or request.path.rstrip("/") in {
             "/v1/neuralese/rebind-policy", "/v1/neuralese/sentinel"}:
         return web.Response(status=404)
+    if role() == "compiler" and not (request.path.startswith("/v1/natlang/compile-site") or
+            request.path == "/v1/compiler/support/query" or request.path == "/v1/neuralese/info"):
+        return web.Response(status=404)
+    if request.path.endswith(("/support/record", "/reload-kb")):
+        return web.json_response({"error": "immutable knowledge snapshot; publish through the authoring service"}, status=409)
     # Serving releases are immutable; weight replacement and training-controller sentinel stay private.
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() != "content-length"}
     # The native HTTP server expects a known Content-Length. Bound buffering at the gateway.
