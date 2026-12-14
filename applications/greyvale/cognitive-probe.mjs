@@ -4,7 +4,8 @@ import { decide, natlangRuntime, loadVirtualNatlang } from '@natlang/node'
 import { fingerprint } from '@natlang/node/adaptation'
 import { executorIdentityForChoice, loadModelConfiguration } from '@natlang/node/model'
 import { localEnvironment } from './language.mjs'
-import { decisionSource } from './books.mjs'
+import { judgmentCall } from './minds.mjs'
+import { knowledge } from './behaviors/company/language/knowledge.ts'
 import { contrasts, actorCases, correctAnswer } from './cognitive-cases.mjs'
 import { resolve } from 'node:path'
 export function suite(mode) {
@@ -52,9 +53,8 @@ export function suite(mode) {
     }
   } else if (actors) {
     for (const { input, ...row } of actorCases(inline)) {
-      const text = decisionSource(input)
-      const fn = loadVirtualNatlang({ 'question.nl': text }, 'question.nl')
-      cases.push({ ...row, args: [input], fn, scored: false, source: fingerprint(text) })
+      const { fn, args } = judgmentCall(input, knowledge.ask)
+      cases.push({ ...row, args, fn, scored: true, source: fingerprint(readFileSync(new URL('./behaviors/judgment.nl', import.meta.url), 'utf8')) })
     }
   } else
     for (const [ability, rows] of Object.entries(contrasts)) {
@@ -107,7 +107,7 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
         cases.slice(i, i + 4).map(async ({ fn, args, scored, ...row }) => {
           try {
             const result = await engine.runtime.run(() => (scored ? decide(fn, ...args) : fn(...args)))
-            const answer = actors ? result.choice : scored ? result.value : result
+            const answer = scored ? result.value : result
             const correct = correctAnswer(row.ability, answer, row.expected)
             return { ...row, answer, correct, ...(scored ? { probabilities: result.probabilities } : {}) }
           } catch (e) {

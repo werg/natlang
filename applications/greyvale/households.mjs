@@ -1,5 +1,4 @@
-import { centers, point, gap } from './public/paths.mjs'
-import { listen } from './public/valley.mjs'
+import { centers } from './public/paths.mjs'
 
 // A home is cheap geography until somebody actually encounters its occupant.
 const homes = [
@@ -157,35 +156,13 @@ const homes = [
   appearance: { cloak: [0x306653, 0x8e5934, 0x765276, 0x467785, 0x966933][index % 5], elf: id === 'serein' },
 }))
 
-export function awaken(s, unit, source, words) {
-  const locals = (s.locals ??= {})
-  const visitors = [s.player, s.mira, ...s.units, ...Object.values(locals).filter((a) => a.motion)].filter(
-    Boolean,
-  )
-  for (const home of homes) {
-    let a = locals[home.id]
-    const b = a ?? home
-    if (source) {
-      if (a?.awake || !listen(source, b, words, s.t, 0, s.weather)) continue
-    } else if (
-      !a?.motion &&
-      !a?.pending &&
-      !a?.training &&
-      s.journey.pending?.job?.id !== home.id &&
-      !a?.events?.some((t) => t.pending || !t.event.due || t.event.due <= s.t * 4 + s.beat) &&
-      !visitors.some(
-        (v) => v !== a && v.inside === b.inside && gap(point(v), point(b)) <= (v === s.player ? 36 : 10),
-      )
-    ) {
-      if (a) {
-        a.awake = false
-        a.claim = false
-      }
-      continue
-    }
-    if (!a) {
-      a = locals[home.id] = {
-        ...unit(home.id, home.name, home.at, home.oath, 'leaf', 'vale', home.rank, null, { tactics: '' }),
+// Every household lives from the first beat and runs its own routine. Attention only decides
+// how soon their judgments reach a model (minds.mjs), never whether they live.
+export function neighbours(unit, routine) {
+  return Object.fromEntries(
+    homes.map((home) => {
+      const a = {
+        ...unit(home.id, home.name, home.at, home.oath, 'vale', home.rank, null, { routine }),
         ...home,
         home: home.at,
       }
@@ -211,7 +188,7 @@ export function awaken(s, unit, source, words) {
           },
         ]
       }
-    }
-    a.awake = true
-  }
+      return [home.id, a]
+    }),
+  )
 }

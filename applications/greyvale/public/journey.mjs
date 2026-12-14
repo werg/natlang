@@ -2,7 +2,7 @@ import { bonds, invitations, meetingAction } from './bonds.mjs'
 import { papers } from './papers.mjs'
 import { chart } from './chart.mjs'
 import { paint } from './scenery.mjs'
-import { centers, gap } from './paths.mjs'
+import { centers, gap, route, distanceAlong,ground } from './paths.mjs'
 const $ = (q) => document.querySelector(q),
   input = $('#words'),
   modal = $('dialog'),
@@ -104,7 +104,7 @@ function shelf() {
     btn('write', 'Dictate a book') +
     bonds(s, readers, btn, esc) +
     (s.nearbyItems.length
-      ? '<h3>In this room</h3>' +
+      ? (s.player.inside?'<h3>In this room</h3>':'<h3>At your feet</h3>') +
         s.nearbyItems.map((o) => btn('take:' + o.id + ':' + o.version, 'Take ' + o.title)).join('')
       : '') +
     '<h3>Your pack</h3>' +
@@ -144,7 +144,7 @@ function shelf() {
             : '') +
           (b.body ? '<pre>' + esc(b.body) + '</pre>' : '') +
           invitations(s, b, i, readers, btn) +
-          (s.player.inside ? btn('put:' + b.id + ':' + b.version, 'Leave here') : '') +
+          btn('put:' + b.id + ':' + b.version, s.player.inside?'Leave here':'Leave on ground') +
           (readers.length
             ? '<p>Hand it over or address it for delivery. Each bearer can refuse.</p><input id="reader' +
               i +
@@ -250,7 +250,7 @@ $('#help').onclick = () =>
   show(`<h2>The river compact</h2>
 <p>Four days. Two hungry banks. Whoever keeps Crown Bridge sets the toll. Ring six bells for Greykeep or lead after sixteen watches. A tie leaves the river under truce.</p>
 <p>Open your journal to order Captain Alden to the bell. Ask Mira to train a recruit and meet her outside the parade yard to seal the charter. Read the roll there. Carry bread yourself or send it with a friend. Press M to send for a witness. Run the clock to let others act.</p>
-<p>Move with WASD or the arrow keys. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass points to Crown Bridge. A direction or Escape takes control back from the Animus.</p>
+<p>Tap open ground to walk there, or move with WASD or the arrow keys. Mark a place on the field map and ask your Animus to return to it later. Anyone who comes close can take a book you leave outdoors. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass follows your trail, then points to Crown Bridge. A direction or Escape takes control back from the Animus.</p>
 <p><strong>Animus</strong> is a private conversation. Try “Walk to the first light, kindle it, then whisper to Mira.”</p>
 <p><strong>Speak</strong> broadcasts to anyone in earshot. Select a person’s name for a direct conversation. Others can overhear. Mira can wait or follow. Open the field map with M to send a request. Return together to Greykeep for council, training and workshops.</p>
 <p>The campaign clock runs on its own; pause it at the top right. Walking and actions work while it is paused. A cloud of dots above someone means they are still thinking. Stand near a person and choose <strong>Why?</strong> to read what they weighed.</p>
@@ -276,8 +276,34 @@ for (const el of document.querySelectorAll('[data-mode]'))
     setMode(el.dataset.mode)
     input.focus()
   }
+function walkTo(destination) {
+  if(s.end || s.player.inside)return notify(s.end || 'Step outside to walk.')
+  queue=queue.filter(c=>!c.destination)
+  queue.push({destination})
+}
 function fieldMap(id = 'bridge') {
   show(chart(s, id, esc, btn))
+  const svg=$('.chart svg'),form=$('#pinform')
+  if(!form)return
+  form.onsubmit=e=>{
+    e.preventDefault()
+    const name=$('#pinname').value.trim()
+    if (!name)return
+    modal.close()
+    enqueue({op:'mark',name})
+  }
+  svg.onclick=e=>{
+    if(e.target.closest('[data-op]'))return
+    const tap=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse())
+    const spot={x:tap.x,z:tap.y/.79}
+    const box=$('#plotted')
+    try{
+      const path=route(s.player,spot,s.structures)
+      $('.itinerary').setAttribute('points',[s.player,...path].map(q=>q.x+','+q.z*.79).join(' '))
+      box.innerHTML='<small>Open country · elevation '+Math.round(ground(spot.x,spot.z))+' m</small><button type="button">Walk to pin · '+Math.ceil(distanceAlong(s.player,path))+' m</button>'
+      box.querySelector('button').onclick=()=>{modal.close();walkTo(spot)}
+    }catch(error){box.textContent=error.message}
+  }
 }
 $('#map').onclick = $('#campaign').onclick = () => fieldMap()
 $('#clock').onclick = () => {
@@ -294,7 +320,7 @@ $('form').onsubmit = (e) => {
   e.preventDefault()
   const text = input.value.trim()
   if (!text) return
-  if (s.thinking) {
+  if (mode==='animus' ? s.thinking : recipient && s.asking?.includes(recipient)) {
     notify('Wait for the current thought to finish.')
     return
   }
@@ -362,9 +388,11 @@ function run(k) {
     })
     return
   }
-  if (k === 'pilgrim' || k.startsWith('way:')) {
-    const id = k === 'pilgrim' ? s.goal?.id : k.slice(4)
-    if (id) queue.push({ words: 'Walk to ' + id + (k === 'pilgrim' ? ' and kindle it.' : '.') })
+  if(k.startsWith('way:'))return walkTo({id:k.slice(4)})
+  if(k.startsWith('forget:'))return enqueue({op:'forget',id:k.slice(7)})
+  if (k === 'pilgrim') {
+    const id = s.goal?.id
+    if (id) queue.push({ words: 'Walk to ' + id + ' and kindle it.' })
     return
   }
   if (k === 'sound') {
@@ -434,8 +462,11 @@ function render() {
   $('#where').textContent =
     centers[a.at].name + ' · ' + s.weather + ' · ' + ['Dawn', 'Noon', 'Dusk', 'Night'][(s.t - 1) % 4]
   $('#gems').textContent = '◆'.repeat(s.lights.length) + '◇'.repeat(3 - s.lights.length)
+  const destination=s.route[0]
+  const title=[...s.waymarks,...s.people,...s.objects,...Object.values(centers)].find(o=>o.id===destination?.id)?.name
+  $('#quest small').textContent=s.trail.length?(title??'Open country'):'Crown Bridge'
   $('#goal').textContent =
-    s.end ||
+    s.end || (s.trail.length ? Math.ceil(distanceAlong(a,s.trail))+' m · On foot' : '') ||
     (s.claim ? 'Pledged · stay for the bell' : Math.ceil(gap(a, centers.bridge)) + ' m · Six bells to win')
   $('#watch').innerHTML = s.end
     ? ''
@@ -486,11 +517,12 @@ function render() {
       label: 'Give bread · ' + person.name.split(' ')[0],
       action: { op: 'give', id: person.id },
     })
+  for(const item of s.nearbyItems)commands.unshift({label:'Take · '+item.title,action:{op:'take',item:item.id,version:item.version}})
   const asked = focus()
   const context = s.end
     ? esc(s.end)
     : s.route.length
-      ? btn('cancel', '✧ ' + s.route[0].op + ' ' + (s.route[0].id ?? '') + ' · Stop ×')
+      ? btn('cancel', '✧ ' + (title ?? (destination.spot?'Open country':destination.op)) + ' · Stop ×')
       : commands
           .slice(0, 3)
           .map((cmd, i) =>
@@ -627,10 +659,10 @@ function speakers(now) {
 }
 const marks = new Map()
 function markers(talking, now) {
-  const target = centers.bridge
+  const target = s.trail[0] ?? centers.bridge
   $('#arrow').style.transform =
     'rotate(' + (Math.atan2(target.x - s.player.x, s.player.z - target.z) + scene.heading()) + 'rad)'
-  const candidates = [...s.people, ...s.objects.filter((o) => o.kind === 'light' || o.building)]
+  const candidates = [...s.people, ...s.objects.filter((o) => o.kind === 'light' || o.kind==='shrine' || o.building)]
   const shown = new Set(),
     // Keep labels clear of the panels drawn over the valley.
     boxes = ['#quest', '#reports', 'nav', 'header'].flatMap((q) => {
@@ -644,7 +676,7 @@ function markers(talking, now) {
     const dist = gap(o, s.player),
       person = !!o.rank,
       speaking = person && talking.has(o.id)
-    if (dist > (speaking ? 26 : o.kind === 'light' ? 40 : o.building ? 14 : 11)) continue
+    if (dist > (speaking ? 26 : o.kind === 'light' || o.kind==='shrine' ? 40 : o.building ? 14 : 11)) continue
     let p
     if (person) p = scene.over(o.id)
     else p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
@@ -713,7 +745,10 @@ function markers(talking, now) {
 }
 addEventListener('keydown', (e) => {
   if (modal.open) {
-    if (e.key === 'Enter' && e.target.matches('g[data-op]')) run(e.target.dataset.op)
+    if (['Enter',' '].includes(e.key) && e.target.matches('g[data-op]')) {
+      e.preventDefault()
+      run(e.target.dataset.op)
+    }
     return
   }
   if (e.key === 'Escape') {
@@ -723,7 +758,7 @@ addEventListener('keydown', (e) => {
   }
   if (document.activeElement === input || document.activeElement === volume) return
   if (e.code === 'KeyM') return fieldMap()
-  if (e.key === 'Enter') {
+  if (e.key === 'Enter' && !e.target.matches('button')) {
     e.preventDefault()
     setMode('say')
     input.focus()
@@ -734,7 +769,7 @@ addEventListener('keydown', (e) => {
     journal()
     return
   }
-  if (e.code === 'KeyE' && !e.repeat) run(s.route.length ? 'cancel' : '0')
+  if (e.code === 'KeyE' && !e.repeat && (s.route.length || commands.length)) run(s.route.length ? 'cancel' : '0')
   keys.add(e.code)
 })
 addEventListener('keyup', (e) => keys.delete(e.code))
@@ -767,16 +802,18 @@ async function sync(now) {
     joy[1]
   const tick = running && !s.end && now - lastTick >= 5500
   const follow = running ? s.moving : s.companionMoving
+  const pending = s.thinking || s.asking?.length || s.suggesting
+  const walking = s.route.length && (s.route[0].op!=='wait'||tick)
   if (
     !x &&
     !z &&
     !queue.length &&
     !tick &&
-    (!s.route.length || s.thinking) &&
+    !walking &&
     !follow &&
-    (!s.thinking || now - last < 450)
+    (!pending || now - last < 450)
   ) {
-    if (!s.thinking) last = now - 80
+    if (!pending) last = now - 80
     return
   }
   const cmd = queue.shift() ?? {},
@@ -852,7 +889,7 @@ if (!localStorage.getItem('greyvale.welcomed')) {
   show(`<section class="welcome"><small>Greyvale · 1372</small><h2>Welcome, Commander</h2>
 <p>Crown Bridge decides who can afford bread. Ring its bell six times for Greykeep, or lead when sixteen watches have passed.</p>
 <dl>
-<dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>Walk. Drag to look around, scroll to zoom.</dd>
+<dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>Walk or tap the ground. Drag to look around, scroll to zoom.</dd>
 <dt><kbd>E</kbd></dt><dd>Do the first thing offered above your words.</dd>
 <dt><kbd>Enter</kbd></dt><dd>Speak aloud. Click a name above someone to address them.</dd>
 <dt><kbd>Tab</kbd></dt><dd>Your journal: people in sight, your pack, what you heard.</dd>
@@ -864,7 +901,7 @@ ${btn('welcome', 'Into the valley')}</section>`)
   $('[data-op="welcome"]').focus()
 }
 try {
-  scene = paint($('canvas'), s)
+  scene = paint($('canvas'), s,walkTo)
   requestAnimationFrame(frame)
 } catch (e) {
   notify('The valley requires WebGL 2. ' + e.message)

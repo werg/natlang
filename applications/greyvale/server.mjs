@@ -1,15 +1,16 @@
+import { absorb } from './replies.mjs'
 import { startKnowledge, closeKnowledge } from './knowledge.mjs'
 import { openMemory } from './memory.mjs'
 import { synthesize, closeSpeech } from './speech.mjs'
-import { advance, field, council, atYard, authorize, envision, respond } from './adventure.mjs'
+import { advance, field, council, atYard, authorize, envision, outlook } from './adventure.mjs'
 import { initialize } from './life.mjs'
-import { minds, admit, balance, spend, setRate } from './vigil.mjs'
 import { createServer } from 'node:http'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join, extname } from 'node:path'
-import { adventureMind, brain } from './mind.mjs'
 import { embody, fresh, view, chat, tick, seal, rehearse } from './world.mjs'
-import { ranks } from './ranks.mjs'
+import { createMinds, frontierTier, localTier, attend, thinkingInSight, PLAYER, SUGGEST } from './minds.mjs'
+import { residents } from './actors.mjs'
+import { sight } from './public/valley.mjs'
 
 const root = import.meta.dirname,
   save = join(root, '.save'),
@@ -18,18 +19,19 @@ mkdirSync(save, { recursive: true })
 const port = Number(process.env.PORT || 4173)
 const origin = 'http://127.0.0.1:' + port
 console.log('Public knowledge · ' + (await startKnowledge()))
-const counsel = brain()
-const troops = await ranks()
-const jobs = new Map()
+// One scheduler for every model request: the commander's own conversations first, then the people
+// in sight, then suggestions, then the story elsewhere, then everyone else when a slot is spare.
+const minds = createMinds({ tiers: { frontier: frontierTier(), local: localTier } })
 let state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fresh()
 const memories = openMemory(file + '.memory.sqlite')
 memories.restore(state)
 embody(state)
 initialize(state)
-const spirit = adventureMind()
-let work = null,
-  lastWalk = 0
-let busy = false
+// The commander's thoughts in flight, by who answers: 'animus', 'mira' or a person's id.
+const thoughts = new Map()
+let lastWalk = 0,
+  busy = false,
+  suggesting = null
 function saveState(next, bump = true) {
   next.rev = state.rev + Number(bump)
   state = memories.publish(next, (snapshot) => {
@@ -37,37 +39,32 @@ function saveState(next, bump = true) {
     renameSync(file + '.tmp', file)
   })
 }
-function schedule(accepted) {
-  const live = new Set()
-  for (const a of minds(state)) {
-    if (!a.pending || state.end) continue
-    const { key, input } = a.pending
-    live.add(key)
-    if (jobs.has(key) || !accepted.includes(a.id)) continue
-    const job = {}
-    jobs.set(key, job)
-    const run = a.frontier ? counsel : troops.think
-    run(a, input).then(
-      (answer) => {
-        job.answer = answer
-      },
-      (error) => {
-        job.error = error
-      },
-    )
-  }
-  for (const key of jobs.keys()) if (!live.has(key)) jobs.delete(key)
+function think(who, label, run, extra = {}) {
+  const thought = { label, ...extra }
+  thoughts.set(who, thought)
+  run().then(
+    (answer) => (thought.answer = answer),
+    (error) => (thought.error = error),
+  )
 }
-function answers() {
-  const ready = new Map()
-  for (const [key, job] of jobs) {
-    if (job.error) {
-      jobs.delete(key)
-      throw job.error
-    }
-    if (job.answer !== undefined) ready.set(key, job.answer)
+// Suggestions are the frontier model's own idea of what to try next, regenerated when the scene
+// changes. They wait behind everything the commander or the people in sight are doing.
+const sceneKey = s => [s.player.at,s.player.inside,s.t,s.journey.journal.length,council(s)].join('|')
+function suggest() {
+  const s = state, seen = sceneKey(s)
+  if (suggesting || s.end || s.journey.suggestedFor === seen) return
+  const world = { ...outlook(s), council: council(s) }
+  const recent = s.journey.journal.slice(-6).map((l) => l.who + ': ' + l.text)
+  const request = minds.run('suggest', { world, recent }, { tier: 'frontier', priority: SUGGEST })
+  suggesting = request
+  const finish = result => {
+    if(suggesting !== request) return
+    suggesting = null
+    if(sceneKey(state)!==seen)return
+    state.journey.suggestions = (result?.suggestions ?? []).slice(0,4)
+    state.journey.suggestedFor = seen
   }
-  return ready
+  request.then(finish,()=>finish(null))
 }
 const assets = {
   '/': 'adventure.html',
@@ -106,102 +103,117 @@ function asset(url) {
       font[1] + '-latin-' + font[2] + '-normal.woff2',
     )
 }
+// The commander's view: their own observation plus what the people in sight are doing.
 function outside() {
-  return { ...field(state), thinking: state.journey.pending?.label, flames: balance(state.vigil.blue) }
+  const s = state,
+    p = s.player,
+    f = field(s)
+  const people = f.people.map((b) => {
+    const a = residents(s).find((x) => x.id === b.id)
+    const line = a && p.heard.filter((v) => v.speaker === a.name && v.understood).at(-1)
+    return {
+      ...b,
+      thinking: !!(a?.pending || a?.events?.some((t) => t.pending) || thoughts.has(b.id)),
+      said: line ? { text: line.text, tone: line.tone ?? 'plain', beat: line.watch * 4 + (line.beat ?? 0) } : null,
+      claiming: a?.claim ? a.claimFor : null,
+    }
+  })
+  const own = [...thoughts].find(([,t]) => !t.job)
+  return {
+    ...f,
+    people,
+    thinking: own?.[1].label,
+    asking: [...thoughts].filter(([,t])=>t.job).map(([who])=>who),
+    suggesting: !!suggesting,
+    held: !!s.journey.held,
+    suggestions: s.journey.suggestedFor === sceneKey(s) ? (s.journey.suggestions ?? []).filter(c=>
+      c.mode==='say'?f.people.some(b=>b.id===c.to):c.mode==='mira'?f.council:c.mode==='animus') : [],
+    guide: guide(s),
+  }
 }
-// In-flight promises live outside the save. Only committed questions can start a model call.
-function dispatch() {
-  const pending = state.journey.pending
-  if (!pending || work) return
-  const item = {}
-  work = item
-  const run = pending.petition
-    ? (async () => {
-        const draft = memories.attach(structuredClone(state))
-        await chat(draft, pending.petition, counsel)
-        return { chat: draft.chat, draft: draft.draft }
-      })()
-    : pending.job
-      ? pending.job.frontier
-        ? spirit(pending.job.input)
-        : troops.reply(pending.job.input)
-      : envision(state, pending.words, spirit)
-  run.then(
-    (v) => {
-      item.answer = v
-    },
-    (e) => {
-      item.error = e
-    },
-  )
+// The opening steps, then the open game.
+function guide(s) {
+  const j = s.journey,
+    steps = [
+      [() => j.walked || s.player.at !== 'keep' || j.journal.length > 1, 'Walk with WASD or click the ground. Mira is beside you.'],
+      [() => s.chat.length, 'Speak with Mira: ask her what Greykeep needs.'],
+      [() => j.journal.some((l) => l.who === 'Animus'), 'Tell the Animus what to do: it moves your body for you.'],
+      [() => j.lights.length, 'Find a lantern stone and kindle it.'],
+      [() => s.t > 2 || s.player.claim, 'At the bridge, claim the bell before the watch ends.'],
+    ]
+  const step = steps.findIndex(([done]) => !done())
+  if (step < 0) return null
+  return { text: steps[step][1], step: step + 1, total: steps.length }
 }
 async function journey(input, words) {
   const next = memories.attach(structuredClone(state)),
     j = next.journey
-  const completed = work?.answer || work?.error
-  if (completed) {
-    const pending = j.pending
-    delete j.pending
-    if (work.error)
-      j.journal.push({ who: pending.label, text: 'The thought failed. ' + work.error.message.slice(0, 160) })
-    else if (pending.petition) {
-      next.chat = work.answer.chat
-      next.draft = work.answer.draft
-      if (council(next)) j.journal.push({ who: 'Mira', text: next.chat.at(-1).text })
-    } else if (pending.job) respond(next, pending.job, work.answer)
-    else if (j.generation === pending.generation) {
-      const { plan, code, reply } = work.answer
-      Object.assign(j, { plan, code })
-      j.journal.push({ who: 'Animus', text: reply })
-    }
-  }
+  const replies=absorb(next,thoughts)
   if (input.petition) {
     authorize(next, 'chat')
-    if (j.pending) throw Error('Let the current thought finish first.')
-    if (!spend(next.vigil.blue, 2)) throw Error('Let two flames return to the Vigil.')
-    j.pending = { label: 'Mira', petition: input.petition }
-    j.plan = []
-    delete next.player.walk
+    if (replies.waiting('mira')) throw Error('Mira is still thinking.')
+    const petition = input.petition
+    const draft = memories.attach(structuredClone(next))
+    think('mira', 'Mira', async () => {
+      await chat(draft, petition, (room) => minds.run('counsel', room, { tier: 'frontier', priority: PLAYER }))
+      return { chat: draft.chat, draft: draft.draft }
+    })
   } else if (words) {
-    if (j.pending) throw Error('Let the current thought finish first.')
-    if (!spend(next.vigil.blue, 2)) throw Error('The Animus needs two Vigil flames.')
-    const generation = (j.generation = (j.generation ?? 0) + 1)
+    if (replies.waiting('animus')) throw Error('The Animus is still thinking.')
+    j.generation = (j.generation ?? 0) + 1
     j.plan = []
     delete next.player.walk
     j.journal.push({ who: 'Private', text: words })
-    j.pending = { label: 'Animus', words, generation }
+    const snapshot = structuredClone(next)
+    think(
+      'animus',
+      'Animus',
+      () => envision(snapshot, words, (input) => minds.run('plan', input, { tier: 'frontier', priority: PLAYER })),
+      { generation: j.generation },
+    )
   } else {
     const now = performance.now()
-    if (
-      ['say', 'pledge', 'release', 'seminar', 'hearing'].includes(input.action?.op) &&
-      input.action.id &&
-      j.pending
-    )
-      throw Error('Wait for a reply first.')
-    const manual = input.action || input.cancel || input.dx || input.dz
-    if (!manual && !input.tick && !completed && j.pending && !field(next).moving) {
-      dispatch()
-      return outside()
-    }
-    if (manual || !j.pending || !j.plan.length) {
-      const job = await advance(next, {
-        ...input,
-        seconds: Math.min((now - lastWalk) / 1000, Math.max(0, Number(input.seconds) || 0)),
-      })
-      lastWalk = now
-      if (job) j.pending = { label: job.input.name, job }
+    const manual = input.action || input.dx || input.dz || input.destination || input.cancel
+    const action = manual ? input.action : j.plan[0]
+    const pending = ['say','pledge','release','seminar'].includes(action?.op) && replies.waiting(action.id)
+    if(pending && manual) throw Error('Wait for their reply first.')
+    const job = !pending && await advance(next, {
+      ...input,
+      seconds: Math.min((now - lastWalk) / 1000, Math.max(0, Number(input.seconds) || 0)),
+    })
+    lastWalk = now
+    if (job) {
+      const person = residents(next).find((a) => a.id === job.id)
+      think(
+        job.id,
+        job.input.name,
+        () => minds.run('converse', job.input, { tier: person?.frontier ? 'frontier' : 'local', priority: PLAYER }),
+        { job },
+      )
     }
   }
-  if (input.tick && !input.petition && !next.end) {
-    await tick(next, answers(), Math.max(0, 5.5 - (j.walked ?? 0)))
-    j.walked = 0
+  // The beat waits up to two more beats for someone in sight who is still thinking.
+  if (input.tick && !next.end) {
+    if (thinkingInSight(minds) && (j.held ?? 0) < 2) j.held = (j.held ?? 0) + 1
+    else {
+      j.held = 0
+      const answers = new Map([...minds.take()].filter(([, o]) => 'answer' in o).map(([k, o]) => [k, o.answer]))
+      await tick(next, answers, Math.max(0, 5.5 - (j.walked ?? 0)))
+      j.walked = 0
+    }
   }
-  const accepted = admit(next, jobs)
   saveState(next)
-  if (completed) work = null
-  schedule(accepted)
-  dispatch()
+  replies.published()
+  attend(state, minds)
+  suggest()
   return outside()
+}
+// What one person in sight weighed recently: each question, the options and how likely each was.
+function why(id) {
+  const a = residents(state).find((x) => x.id === id)
+  const p = state.player
+  if (!a || a.inside !== p.inside || !sight(p, a, state.t, state.weather)) return null
+  return { name: a.name, thoughts: (a.thoughts ?? []).slice().reverse() }
 }
 const server = createServer(async (req, res) => {
   const send = (v, code = 200) => {
@@ -223,10 +235,14 @@ const server = createServer(async (req, res) => {
       return res.end(audio)
     }
     if (req.url === '/field') return send(outside())
+    if (req.url.startsWith('/why/')) {
+      const found = why(decodeURIComponent(req.url.slice(5)))
+      return found ? send(found) : send({ error: 'They are out of sight.' }, 404)
+    }
     if (req.url === '/roll') {
       if (!atYard(state)) return send({ error: 'Read the roll at the parade yard.' }, 403)
       const { local, books, workshops, chronicle, gold, food, levy } = view(state)
-      return send({ local, books, workshops, chronicle, gold, food, levy, rate: state.vigil.blue.rate })
+      return send({ local, books, workshops, chronicle, gold, food, levy })
     }
     const path = asset(req.url)
     if (!path || !existsSync(path)) return send({}, 404)
@@ -257,16 +273,10 @@ const server = createServer(async (req, res) => {
       const [id, scenario] = setting.split(':')
       return send(await rehearse(state, id, scenario))
     }
-    if (state.journey.pending && action !== 'new') throw Error('Let the ink dry first.')
+    if (thoughts.has('mira') && action !== 'new') throw Error('Let the ink dry first.')
     busy = locked = true
     let next = memories.attach(structuredClone(state))
     switch (action) {
-      case 'rate': {
-        const [side, n] = setting.split(':')
-        if (side !== 'blue') throw Error('Select one of the keeps.')
-        setRate(next.vigil[side], Number(n))
-        break
-      }
       case 'seal':
         seal(next)
         break
@@ -275,24 +285,23 @@ const server = createServer(async (req, res) => {
         break
       case 'new':
         next = fresh()
-
-        work = null
-        jobs.clear()
+        suggesting = null
+        thoughts.clear()
+        minds.clear()
         break
       default:
         throw Error('Unknown action')
     }
-    const accepted = next.end ? [] : admit(next, jobs)
     saveState(next)
-    schedule(accepted)
+    attend(state, minds)
     send(outside())
   } catch (e) {
     console.error(e.message)
     send(
       {
         world: outside(),
-        error: e.message.includes('Astra')
-          ? 'Astra is unavailable. Check your Codex connection.'
+        error: e.message.startsWith('codex-cli-failed')
+          ? 'Astra is unavailable. Check your Codex sign-in.'
           : e.message.slice(0, 240),
       },
       422,
@@ -302,10 +311,15 @@ const server = createServer(async (req, res) => {
   }
 })
 server.listen(port, '127.0.0.1', () => console.log('Greyvale · ' + origin))
-for (const event of ['SIGINT', 'SIGTERM'])
-  process.once(event, async () => {
-    server.close(() => memories.close())
-    closeSpeech()
-    closeKnowledge()
-    await troops.close()
-  })
+let stopping
+async function stop() {
+  if (stopping) return
+  stopping = true
+  server.close()
+  minds.clear()
+  closeSpeech()
+  closeKnowledge()
+  await minds.close()
+  memories.close()
+}
+for (const event of ['SIGINT', 'SIGTERM']) process.once(event, stop)

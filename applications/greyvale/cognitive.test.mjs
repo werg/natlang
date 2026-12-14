@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { createNatlangRuntime, loadVirtualNatlang, chatCompletionModelTurn } from '@natlang/node'
 import { cognition } from '@natlang/node/optimize'
 import { actorCases, contrasts, dilemmas } from './cognitive-cases.mjs'
-import { decisionSource } from './books.mjs'
+import { judgmentCall } from './minds.mjs'
+import { knowledge } from './behaviors/company/language/knowledge.ts'
 
 test('all public abilities have independent controls and both role orderings denote the same parties', () => {
   assert.deepEqual(
@@ -34,7 +35,7 @@ test('actor questions render both witnesses, a changed fact and all choices thro
       driver: chatCompletionModelTurn(async (body) => {
         requests.push(JSON.stringify(body.messages))
         return {
-          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ choice: current }) } }],
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(current) } }],
         }
       }),
     },
@@ -48,8 +49,8 @@ test('actor questions render both witnesses, a changed fact and all choices thro
         const [, , options, common, ...siblings] = dilemmas.find((x) => x[0] === ability)
         assert.notEqual(siblings[0][1], siblings[1][1])
         current = expected
-        const fn = loadVirtualNatlang({ 'question.nl': decisionSource(input) }, 'question.nl')
-        assert.equal((await runtime.run(() => fn(input))).choice, expected)
+        const { fn, args } = judgmentCall(input, knowledge.ask)
+        assert.equal(await runtime.run(() => fn(...args)), expected)
         const request = requests.at(-1)
         for (const evidence of [common, siblings[Number(name)][0], ...options])
           assert.ok(request.includes(evidence), ability + ' lost ' + evidence)

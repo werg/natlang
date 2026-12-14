@@ -1,5 +1,6 @@
+import { seedShrines } from './shrines.mjs'
 import { deadlines } from './compacts.mjs'
-import { awaken } from './households.mjs'
+import { neighbours } from './households.mjs'
 import { recallService, readerFor, rememberFact } from './memory.mjs'
 import { ready as cueReady } from './cognition.mjs'
 import { delivery } from './speech.mjs'
@@ -7,6 +8,8 @@ import {
   reminders,
   resume,
   suspend,
+  inquiry,
+  answered,
   resumeFixtures,
   starter,
   initialize,
@@ -19,11 +22,21 @@ import {
   buildingEvents,
   invoke,
 } from './life.mjs'
-import { reference } from './charter.mjs'
-import { vigil } from './vigil.mjs'
-import { execute, manual, pulse, loopManual, march, carrier, retainer, captain } from './charter.mjs'
-import { hook, syntax, program } from './mind.mjs'
-
+import {
+  reference,
+  execute,
+  manual,
+  pulse,
+  loopManual,
+  march,
+  carrier,
+  retainer,
+  captain,
+  marshal,
+  villager,
+  programFiles,
+} from './charter.mjs'
+import { regard, households } from './regard.mjs'
 import {
   sites as atlas,
   objects,
@@ -44,21 +57,13 @@ import { start, walk } from './motion.mjs'
 import { present, landmarks, reachable } from './public/paths.mjs'
 export { atlas }
 export function embody(s) {
+  seedShrines(s)
   s.player ??= {
-    ...unit(
-      'commander',
-      'Commander',
-      'keep',
-      'Keep Crown Bridge for Greykeep.',
-      'crown',
-      'blue',
-      'Commander',
-      null,
-    ),
+    ...unit('commander', 'Commander', 'keep', 'Keep Crown Bridge for Greykeep.', 'blue', 'Commander', null),
     place: { x: 18, y: 50.5 },
     methods: {},
     pack: library(),
-    tactics: 'return ctx.wait()',
+    routine: 'return ctx.wait()',
     food: 6,
   }
   s.mira ??= {
@@ -67,7 +72,6 @@ export function embody(s) {
       'Mira Vale',
       'keep',
       'You are Mira Vale, the commander’s lieutenant and teacher. Speak plainly, a little wryly. You grew up carrying flour. Crown Bridge names its keeper in four days. Ask Serein of the Elms for the Silver Leaf. Old words sleep in the lantern stones of Greykeep, the Elms and Amber Mill.',
-      'moon',
       'blue',
       'Lieutenant',
       'commander',
@@ -75,9 +79,9 @@ export function embody(s) {
     place: { x: 18.55, y: 50 },
     frontier: true,
     voice: 'Serena',
-    tactics: 'return ctx.wait()',
+    routine: 'return ctx.wait()',
   }
-
+  s.locals ??= neighbours(unit, villager)
   s.journey ??= {
     lights: [],
     journal: [
@@ -88,16 +92,12 @@ export function embody(s) {
     ],
     plan: [],
   }
-  s.vigil.vale ??= vigil().vale
-  wake(s)
 }
 
-export function wake(s, source, words) {
-  awaken(s, unit, source, words)
-}
 export function hear(s, b, a, d) {
   const v = listen(b, a, d, s.t, 0, s.weather)
   if (!v) return
+  v.beat = s.beat
   if (a === s.player && v.understood && b !== a) v.audio = delivery(s, b, d)
   a.heard.push(v)
   if (v.understood) rememberFact(s, a, 'voice', v.text, { person: v.speaker })
@@ -106,14 +106,13 @@ export function hear(s, b, a, d) {
   if (v.direct && v.understood && d.command && b.side === a.side && b.id === a.superior) {
     a.order = d.command
     a.pending = null
-    a.answer = null
     a.replies = []
     a.state.briefed = false
   }
   return v
 }
 const objective =
-  'The household that keeps Crown Bridge sets the bread toll. Ring its bell for six watches, or lead after 16. Ring by using claim on the bridge with the highest total presence. Tied contests give neither side a bell. A claimant carrying the Silver Leaf adds twelve. People on duty consume one ration per watch.'
+  'The household that keeps Crown Bridge sets the bread toll. Ring its bell for six watches, or lead after 16. Ring by using claim on the bridge with the highest total presence. Tied contests give neither side a bell. Villagers stand for whichever household they choose. A claimant carrying the Silver Leaf adds twelve. People on duty consume one ration per watch.'
 const here = (s, x) => s.units.filter((a) => present(a, x))
 const label = (x) => atlas[x][0]
 const check = (v, m) => {
@@ -121,9 +120,7 @@ const check = (v, m) => {
 }
 const today = (t) => ['Dawn', 'Noon', 'Dusk', 'Night'][(t - 1) % 4]
 const bound = (n, m = 10) => Math.max(0, Math.min(m, n))
-const provisions = { tactics: carrier, skill: 2, coat: true }
-const scout = { tactics: march, skill: 2, destination: objectiveSite }
-function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior = 'ash', setup = {}) {
+function unit(id, name, at, oath, side = 'blue', rank = 'Guard', superior = 'ash', setup = {}) {
   return {
     id,
     name,
@@ -132,17 +129,15 @@ function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior
     rank,
     superior,
     oath,
-    tactics: setup.tactics ?? retainer,
+    routine: setup.routine ?? retainer,
     frontier: !!setup.frontier,
     methods: { ...starter },
-    judgments: { ...judgments },
+    judgments: [...judgments],
     events: [],
     memories: {},
     wetness: 0,
     pack: setup.coat ? [{ id: 'coat-' + id, version: 1, kind: 'coat', title: 'Waxed traveling coat' }] : [],
     state: setup.destination ? { lastOrder: '', destination: setup.destination } : {},
-    device: JSON.stringify(glyph),
-    advice: 'food < 3 ? "Find a store or carrier" : "Keep your oath"',
     food: 7,
     morale: 8,
     fatigue: 0,
@@ -157,9 +152,24 @@ function unit(id, name, at, oath, glyph, side = 'blue', rank = 'Guard', superior
     training: false,
   }
 }
+// The opening roster: [id, name, home, oath, side, rank, superior, setup].
+const provisions = { routine: carrier, skill: 2, coat: true }
+const scout = { routine: march, skill: 2, destination: objectiveSite }
+const roster = [
+  ['ash', 'Captain Alden', 'keep', 'Lead Nell and Pip to the bridge. Pass along the commander’s words. Speak with quiet pride.', 'blue', 'Captain', 'commander', { routine: captain, skill: 2 }],
+  ['lark', 'Iona', 'keep', 'Carry bread to bridge. Bring dispatches home to keep. Repeat the trip.', 'blue', 'Courier', 'commander', provisions],
+  ['oak', 'Rowan', 'west', 'Claim the bridge for Greykeep. Trust only familiar voices.', 'blue', 'Scout', 'ash', scout],
+  ['regent', 'Marshal Vey', 'red', 'Command Lio in person. Give him a destination and pursue the bell. You are proud, not omniscient.', 'red', 'General', null, { frontier: true, routine: marshal, skill: 2 }],
+  ['thorn', 'Captain Lio', 'red', 'Lead Eda and Hugh to claim the bell for Redhaven. Heed Vey.', 'red', 'Captain', 'regent', { skill: 2, routine: 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + captain }],
+  ['rose', 'Bea', 'red', 'Carry food and news between the bridge and Redhaven.', 'red', 'Courier', 'regent', provisions],
+  ['nell', 'Nell', 'keep', 'Keep faith with Captain Alden. Be wary of rumors.'],
+  ['pip', 'Pip', 'keep', 'Obey Captain Alden. Remember who shares food.'],
+  ['ed', 'Eda', 'red', 'Follow Captain Lio. Doubt dramatic appeals.', 'red', 'Guard', 'thorn'],
+  ['hugh', 'Hugh', 'red', 'Follow Captain Lio. Be quick to believe news.', 'red', 'Guard', 'thorn'],
+  ['fox', 'Sable', 'east', 'Ring the bell for Redhaven. Bluff about relief on the road.', 'red', 'Scout', 'thorn', scout],
+]
 export function fresh() {
   const s = {
-    vigil: vigil(),
     rev: 0,
     t: 1,
     beat: 0,
@@ -177,111 +187,9 @@ export function fresh() {
     ),
     intel: {},
     books: {},
-    units: [
-      unit(
-        'ash',
-        'Captain Alden',
-        'keep',
-        'Lead Nell and Pip to the bridge. Pass along the commander’s words. Speak with quiet pride.',
-        'tower',
-        'blue',
-        'Captain',
-        'commander',
-        { tactics: captain, skill: 2 },
-      ),
-      unit(
-        'lark',
-        'Iona',
-        'keep',
-        'Carry bread to bridge. Bring dispatches home to keep. Repeat the trip.',
-        'raven',
-        'blue',
-        'Courier',
-        'commander',
-        provisions,
-      ),
-      unit(
-        'oak',
-        'Rowan',
-        'west',
-        'Claim the bridge for Greykeep. Trust only familiar voices.',
-        'stag',
-        'blue',
-        'Scout',
-        'ash',
-        scout,
-      ),
-      unit(
-        'regent',
-        'Marshal Vey',
-        'red',
-        'Command Lio in person. Give him a destination and pursue the bell. You are proud, not omniscient.',
-        'crown',
-        'red',
-        'General',
-        null,
-        { frontier: true, tactics: 'return []', skill: 2 },
-      ),
-      unit(
-        'thorn',
-        'Captain Lio',
-        'red',
-        'Lead Eda and Hugh to claim the bell for Redhaven. Heed Vey.',
-        'star',
-        'red',
-        'Captain',
-        'regent',
-        { skill: 2, tactics: 'if (!ctx.sealed && ctx.watch === 1) return ctx.wait()\n' + captain },
-      ),
-      unit(
-        'rose',
-        'Bea',
-        'red',
-        'Carry food and news between the bridge and Redhaven.',
-        'leaf',
-        'red',
-        'Courier',
-        'regent',
-        provisions,
-      ),
-      unit('nell', 'Nell', 'keep', 'Keep faith with Captain Alden. Be wary of rumors.', 'moon'),
-      unit('pip', 'Pip', 'keep', 'Obey Captain Alden. Remember who shares food.', 'sun'),
-      unit(
-        'ed',
-        'Eda',
-        'red',
-        'Follow Captain Lio. Doubt dramatic appeals.',
-        'pine',
-        'red',
-        'Guard',
-        'thorn',
-      ),
-      unit(
-        'hugh',
-        'Hugh',
-        'red',
-        'Follow Captain Lio. Be quick to believe news.',
-        'tower',
-        'red',
-        'Guard',
-        'thorn',
-      ),
-      {
-        ...unit(
-          'fox',
-          'Sable',
-          'east',
-          'Ring the bell for Redhaven. Bluff about relief on the road.',
-          'raven',
-          'red',
-          'Scout',
-          'thorn',
-          scout,
-        ),
-        state: { lastOrder: '', destination: objectiveSite, call: 'Fresh relief is just around the bend!' },
-      },
-    ],
+    units: roster.map((row) => unit(...row)),
   }
+  s.units.find((a) => a.id === 'fox').state.call = 'Fresh relief is just around the bend!'
   embody(s)
   initialize(s)
   for (const a of s.units.filter((u) => u.side === 'blue')) remember(s, a)
@@ -290,16 +198,7 @@ export function fresh() {
   observe(s, s.player)
   return s
 }
-const facts = (s, a) => ({
-  food: a.food,
-  morale: a.morale,
-  people: 1,
-  fatigue: a.fatigue,
-  skill: a.skill,
-  watch: s.t,
-  foes: here(s, a.at).filter((b) => b.side !== a.side && nearby(a, b)).length,
-  here: a.at,
-})
+const foes = (s, a) => here(s, a.at).filter((b) => b.side !== a.side && b.side !== 'vale' && nearby(a, b)).length
 function publicUnit(s, a) {
   return {
     id: a.id,
@@ -309,7 +208,6 @@ function publicUnit(s, a) {
     rank: a.rank,
     superior: a.superior,
     people: 1,
-    device: hook(a.device, facts(s, a), true),
   }
 }
 function record(s, x, news = [], witness) {
@@ -327,19 +225,17 @@ function record(s, x, news = [], witness) {
   }
 }
 function remember(s, a) {
-  const { oath, advice, device, version, name, id, tactics } = a
+  const { oath, version, name, id, routine } = a
   s.books[id] = {
     id,
     name,
     rank: a.rank,
     superior: a.superior,
-    tactics,
+    routine,
     methods: a.methods,
     oath,
-    advice,
-    device,
     version,
-    files: program(a),
+    files: programFiles(a),
     seen: s.t,
   }
 }
@@ -359,7 +255,10 @@ function local(s) {
     .filter((a) => a.side === 'blue' && !a.inside)
     .map((a) => ({
       ...publicUnit(s, a),
-      ...facts(s, a),
+      food: a.food,
+      morale: a.morale,
+      fatigue: a.fatigue,
+      skill: a.skill,
       thinking: !!a.pending,
       wetness: a.wetness,
       inside: a.inside ?? null,
@@ -427,82 +326,96 @@ export function view(s) {
 function log(s, text) {
   s.chronicle.unshift({ t: s.t, text })
 }
-export async function chat(s, message, think) {
-  check(message.trim(), 'Write to Mira first.')
-  const { books, chat, atlas, intel, chronicle, ...base } = view(s)
-  const input = {
-    manual:
-      manual +
-      ' On receipt inspect ctx.possessions by event.item. Share any object with await object.pass(person,address), where address is an optional {site,reader}. Inside a room use object.put() and ctx.nearbyItems. A method can call await this.resumeIn(beats,progress) to run again with event.progress. Guard calls using ref.grants. To set a timer, await this.remind(beats,text) and handle onTimer via event.text.' +
-      '\nActor events: ' +
-      actorEvents.join(', ') +
-      '. Use event, this and ctx. Return nothing after updating ctx.state, or ctx.play(plan). Workshop events: ' +
-      buildingEvents.join(', ') +
-      '. Use this.state, this.weather, event.visitor and await this.post(text), await this.grind(amount) or await this.dry() for a visitor. Each new workshop gets eight grain. A workshop may ask a private question when judgment is useful.',
-    loopManual,
-    ...base,
-    atlas,
-    intel,
+const workshopManual =
+  manual +
+  ' On receipt inspect ctx.possessions by event.item. Share any object with await object.pass(person,address), where address is an optional {site,reader}. Use object.put() to leave a copy in the current room or on the ground. Anyone within reach can take it through ctx.nearbyItems. A method can call await this.resumeIn(beats,progress) to run again with event.progress. Guard calls using ref.grants. To set a timer, await this.remind(beats,text) and handle onTimer via event.text.' +
+  '\nActor events: ' +
+  actorEvents.join(', ') +
+  '. Use event, this and ctx. Return nothing after updating ctx.state, or ctx.play(plan). Workshop events: ' +
+  buildingEvents.join(', ') +
+  '. Use this.state, this.weather, event.visitor and await this.post(text), await this.grind(amount) or await this.dry() for a visitor. Each new workshop gets eight grain.'
+const charterTerms =
+  'Hire or copy costs 8 crowns, 1 recruit and 4 food. Revise costs 3 crowns. All require a training watch in keep. Orders replace previous orders. Only present people hear you. Routes are ids. Walking an edge takes real time. A handoff needs both parties in one place. Arrivals bring their reports.'
+// What Mira sees in council: the request, the recent conversation and the yard.
+export function room(s, message) {
+  const { books, chat, intel, chronicle, local: present } = view(s)
+  return {
+    request: message,
     history: chat.slice(-10),
-    events: chronicle.slice(0, 8),
-    message,
-    syntax,
-    pupils: base.local.map((a) => ({ ...a, ...books[a.id] })),
-    terms:
-      'Hire or copy costs 8 crowns, 1 recruit and 4 food. Revise costs 3 crowns. All require a training watch in keep. Orders replace previous orders. Only present people hear you. Routes are ids. Walking an edge takes real time. Allow a traveler to reach the next site. A handoff needs both parties in one place. Arrivals bring their reports.',
+    situation: { intel, events: chronicle.slice(0, 8), gold: s.gold, levy: s.levy, food: s.stores.keep, bells: s.bells, watch: s.t, objective },
+    present: present.map(({ id, name, rank, order, ready, food }) => ({ id, name, rank, order, ready, food })),
+    pupils: present.map((a) => ({
+      id: a.id,
+      name: a.name,
+      rank: a.rank,
+      superior: a.superior,
+      oath: books[a.id]?.oath ?? '',
+      routine: books[a.id]?.routine ?? '',
+      methods: books[a.id]?.methods ?? {},
+      lessons: s.units.find((u) => u.id === a.id)?.lessons ?? [],
+    })),
+    workshops: s.fixtures.filter((o) => o.at === 'keep' && o.building).map(({ id, name, methods }) => ({ id, name, methods })),
+    manual: loopManual + ' ' + manual,
+    workshopManual,
+    terms: charterTerms,
   }
-  const p = await think(null, input)
-  const building = p.proposal === 'workshop'
+}
+// Check a proposal the way the world would take it: compile it and rehearse it on a fictional yard.
+async function verify(s, p) {
+  const building = p.kind === 'workshop'
   const changes = {}
-  for (const { name, body, question, options } of p.handlers ?? []) {
+  for (const { event, body, question, options } of p.handlers ?? []) {
     if (question) {
-      check(
-        options?.length >= 2 && options.every((v) => v.trim()),
-        'Supply at least two answers for a personal decision.',
-      )
-      changes[name] =
-        'event.choice=await this.decide(' +
-        [name, question, options].map((x) => JSON.stringify(x)).join(',') +
-        ',event)\n' +
-        body
-    } else changes[name] = body
+      check(options?.length >= 2 && options.every((v) => v.trim()), 'Supply at least two answers for a personal decision.')
+      changes[event] =
+        'event.choice=await this.decide(' + ['verse', question, options].map((x) => JSON.stringify(x)).join(',') + ',event)\n' + body
+    } else changes[event] = body
   }
   p.methods = bodies(changes, building)
   if (building) {
-    const original = s.fixtures.find((o) => o.id === p.pupil && o.at === 'keep')
-    check(!p.pupil || original, 'Choose a local workshop.')
-    check(p.name.trim() && Object.keys(p.methods).length, 'Give the workshop a name and a method.')
+    const original = s.fixtures.find((o) => o.id === p.workshop && o.at === 'keep')
+    check(!p.workshop || original, 'Choose a workshop at Greykeep.')
+    check(p.name?.trim() && Object.keys(p.methods).length, 'Give the workshop a name and a method.')
     p.version = original?.version
     const sample = { name: p.name, grain: 8, methods: p.methods, state: {}, at: 'keep' }
     const trial = fresh()
     for (const name of Object.keys(p.methods))
-      await invoke(
-        trial,
-        sample,
-        name,
-        name === 'onWatch' || name === 'onWeatherChanged' ? null : trial.units[0],
-      )
+      await invoke(trial, sample, name, name === 'onWatch' || name === 'onWeatherChanged' ? null : trial.units[0])
   }
-  if (['hire', 'revise', 'copy'].includes(p.proposal)) {
-    check(p.name.trim() && p.oath.trim(), 'The charter needs a name and oath. Ask for a new draft.')
+  if (['hire', 'revise', 'copy'].includes(p.kind)) {
+    check(p.name?.trim() && p.oath?.trim(), 'The charter needs a name and oath.')
     const target =
       s.units.find((a) => a.id === p.pupil && a.side === 'blue' && present(a, 'keep') && !a.inside) ||
-      unit('pupil', p.name, 'keep', p.oath, 'moon')
-    if (!p.tactics.trim()) p.tactics = target.tactics
-    await plans(scene(s, target), p.tactics)
-    hook(p.device, facts(s, s.units[0]), true)
-    hook(p.advice, facts(s, s.units[0]))
+      unit('pupil', p.name, 'keep', p.oath)
+    if (!p.routine?.trim()) p.routine = target.routine
+    await plans(scene(s, target), p.routine)
+  }
+  if (p.kind === 'order') {
+    const a = here(s, 'keep').find((u) => u.id === p.pupil && u.side === 'blue')
+    check(a && p.words?.trim(), 'Name a ready person present and the words of the order.')
+  }
+}
+// Mira's council drafts; the world checks the draft; one failed check returns to the stage that drafted it.
+export async function chat(s, message, counsel) {
+  check(message.trim(), 'Write to Mira first.')
+  const base = room(s, message)
+  let p = await counsel(base)
+  try {
+    await verify(s, p)
+  } catch (e) {
+    p = await counsel({ ...base, retry: { kind: p.kind, problem: e.message } })
+    await verify(s, p)
   }
   s.chat.push({ from: 'You', text: message }, { from: 'Mira', text: p.reply })
-  s.draft = p.proposal === 'none' ? null : p
+  s.draft = p.kind === 'advice' ? null : { ...p, proposal: p.kind }
 }
 export function seal(s) {
   const p = s.draft
   check(p, 'Speak with Mira first.')
   if (p.proposal === 'workshop') {
     check(s.gold >= 3, 'You need three crowns.')
-    let o = s.fixtures.find((o) => o.at === 'keep' && o.id === p.pupil)
-    check(!p.pupil || (o && o.version === p.version), 'This workshop changed. Request a fresh charter.')
+    let o = s.fixtures.find((o) => o.at === 'keep' && o.id === p.workshop)
+    check(!p.workshop || (o && o.version === p.version), 'This workshop changed. Request a fresh charter.')
     if (!o) {
       s.serial = (s.serial ?? 0) + 1
       o = {
@@ -537,12 +450,10 @@ export function seal(s) {
       listen(s.player, a, order, s.t, 0, s.weather)?.understood,
       'Step closer so they can hear the words.',
     )
-    wake(s, s.player, order)
     for (const listener of residents(s)) hear(s, s.player, listener, order)
     a.replies = []
     a.order = p.words
     a.pending = null
-    a.answer = null
     a.state.briefed = false
     log(s, a.name + ' heard your order · ' + a.order)
   } else {
@@ -557,14 +468,13 @@ export function seal(s) {
         p.name,
         'keep',
         p.oath,
-        'moon',
         'blue',
         'Guard',
         p.superior === 'commander' ? 'commander' : 'ash',
       )
       if (a) {
         u.methods = { ...a.methods }
-        u.judgments = { ...a.judgments }
+        u.judgments = [...a.judgments]
         u.methodVerses = { ...a.methodVerses }
         u.rank = a.rank
         u.superior = a.superior
@@ -580,7 +490,7 @@ export function seal(s) {
     } else a.version++
     for (const name of Object.keys(p.methods)) delete a.methodVerses?.[name]
     Object.assign(a, {
-      tactics: p.tactics,
+      routine: p.routine,
       verse: undefined,
       motion: null,
       walk: undefined,
@@ -588,12 +498,9 @@ export function seal(s) {
       methods: { ...a.methods, ...p.methods },
       events: [],
       name: p.name,
-      device: p.device,
-      advice: p.advice,
       oath: p.oath,
       training: true,
       state: {},
-      answer: null,
       replies: [],
       pending: null,
       order: '',
@@ -621,7 +528,6 @@ export function scene(s, a) {
     if (a.food > 1 && friends.some((b) => b.food < 10)) acts.push('give')
     if (a.side !== 'vale' && canUse('recruit') && s.stores[a.at] >= 3) acts.push('recruit')
   }
-  const f = facts(s, a)
   const visible = cast.filter((b) => local(b) || (!a.inside && !b.inside && sight(a, b, s.t, s.weather)))
   if (!visible.includes(a)) visible.push(a)
   return {
@@ -646,7 +552,6 @@ export function scene(s, a) {
     memories: Object.values(a.memories ?? {}),
     event: { name: 'live', watch: s.t },
     beat: s.beat,
-    answer: a.answer ?? null,
     next: Object.fromEntries(Object.keys(atlas).map((x) => [x, direction(a.at, x)])),
     id: a.id,
     at: a.at,
@@ -657,7 +562,15 @@ export function scene(s, a) {
     training: a.training,
     home: a.home ?? (a.side === 'blue' ? 'keep' : 'red'),
     roads: Object.fromEntries(Object.entries(atlas).map(([k, v]) => [k, v[4]])),
-    ...f,
+    food: a.food,
+    morale: a.morale,
+    fatigue: a.fatigue,
+    skill: a.skill,
+    watch: s.t,
+    here: a.at,
+    foes: foes(s, a),
+    households,
+    regard: a.side === 'vale' ? regard(s, a) : { witnessed: 0, digest: '', promises: [] },
     stock: present(a) ? (s.stores[a.at] ?? 0) : 0,
     steps,
     acts,
@@ -700,12 +613,6 @@ export function scene(s, a) {
       ),
     ),
     bells: s.bells,
-    adviceNow: hook(a.advice, f),
-    device: a.device,
-    advice: a.advice,
-    syntax,
-    rules:
-      'Rest restores resolve and energy. Claim competes for local control, drill raises skill to 4, load fills food up to 10, give transfers up to 4. Recruit spends 3 village food for 1 person. At zero morale you withdraw to the preceding road. Training ends after this watch.',
   }
 }
 export function validate(s, a, d) {
@@ -716,8 +623,6 @@ export function validate(s, a, d) {
     if (d.act === 'give')
       check(v.receivers.includes(d.recipient), 'Choose recipient from ' + v.receivers.join(', '))
   }
-  hook(d.device, facts(s, a), true)
-  hook(d.advice, facts(s, a))
 }
 export async function plans(v, body) {
   return checkPlans(v, await execute(body, v))
@@ -731,21 +636,10 @@ function checkPlans(v, list) {
     )
     for (const k of ['speech', 'lesson', 'command'])
       check(p[k] === undefined || typeof p[k] === 'string', 'Use words for ' + k)
-    if (p.device !== undefined)
-      hook(
-        p.device,
-        {
-          food: v.food,
-          morale: v.morale,
-          people: 1,
-          fatigue: v.fatigue,
-          skill: v.skill,
-          watch: v.watch,
-          foes: v.foes,
-          here: v.here,
-        },
-        true,
-      )
+    check(
+      p.for === undefined || ((p.act ?? 'rest') === 'claim' && households.some((h) => h.id === p.for)),
+      'Claim for blue or red, at the bell.',
+    )
     check(
       p.state === undefined || (p.state && typeof p.state === 'object' && !Array.isArray(p.state)),
       'Use an object for private state.',
@@ -855,81 +749,44 @@ function immediate(a, p) {
 
     approach: p.approach,
     interact: p.interact,
-    advice: a.advice,
-    device: p.device ?? a.device,
+    for: p.for,
     lesson: p.lesson ?? '',
     state: p.state ?? a.state,
     transfers: p.transfers ?? [],
   }
 }
-function issue(s, a, input) {
-  a.pending = { since: s.t * 4 + s.beat, key: a.id + '-' + s.t + '-' + s.beat, input }
-}
+// A routine runs every beat. A private judgment suspends it until the answer arrives; meanwhile
+// the person keeps their place. A broken routine waits and is reported in the yard.
 async function runActor(s, a, answers) {
   if (a.acted) return
+  if (a.training) return s.beat === 3 ? immediate(a, { title: 'Training in the yard' }) : undefined
+  if (!a.routine) return
   if (a.pending) {
     if (!answers.has(a.pending.key)) return
-    const response = answers.get(a.pending.key)
-    const { input } = a.pending
+    const value = answered(s, a, a.pending.input, answers.get(a.pending.key))
+    a.replies = [...(a.replies ?? []).filter((r) => r.key !== a.pending.input.key), { key: a.pending.input.key, value }]
     a.pending = null
-    if (input.inquiry) {
-      check(input.inquiry.options.includes(response), 'The returned choice was outside the charter.')
-      a.answer = { key: input.inquiry.key, value: response }
-      if (input.inquiry.resume)
-        a.replies = [...(a.replies ?? []).filter((r) => r.key !== a.answer.key), a.answer]
-    } else {
-      // A moving recipient or a depleted store can invalidate a delayed intention.
-      const p = input.plans[response.plan]
-      const d = p ? { ...response, ...immediate(a, p), memory: response.memory } : response
-      try {
-        if (p) checkPlans(scene(s, a), [p])
-        validate(s, a, d)
-        return d
-      } catch {
-        a.memory = 'The earlier opportunity passed. ' + response.memory
-      }
-    }
   }
-  if (!a.tactics && !a.training) return
   const v = scene(s, a)
-  if (a.training) {
-    issue(s, a, { ...v, plans: [] })
-    return
-  }
   let turn
   try {
-    turn = await pulse(a.tactics, { ...v, replies: a.replies })
-    if (!turn.resume) a.replies = []
-    a.answer = null
-    if (!turn.state || typeof turn.state !== 'object' || Array.isArray(turn.state))
-      throw Error('Keep private state as an object.')
+    turn = await pulse(a.routine, { ...v, replies: a.replies })
+    if (turn.kind !== 'ask') a.replies = []
     if (turn.list) checkPlans(v, turn.list)
     reminders(s, a, turn)
   } catch (e) {
-    // Ask the actor to reconsider using ordinary actions, preserving its last good state.
     a.replies = []
-    v.charterError = e.message
+    a.fault = e.message
     if (present(a, 'keep') && !a.inside) log(s, a.name + ' · ' + e.message)
-    issue(s, a, { ...v, plans: [] })
+    return
+  }
+  delete a.fault
+  if (turn.kind === 'ask') {
+    a.pending = { since: s.t * 4 + s.beat, key: a.id + '-' + s.t + '-' + s.beat, input: inquiry(s, a, turn) }
     return
   }
   a.state = turn.state
-  if (turn.kind === 'wait') return
   if (turn.kind === 'play') return immediate(a, turn.list[0])
-  if (turn.kind === 'ask') {
-    const { key, question, options, evidence } = turn
-    if (present(a, 'keep') && !a.inside) log(s, a.name + ' paused to consider.')
-    issue(s, a, {
-      rule: Object.hasOwn(a.judgments ?? {}, key) ? a.judgments[key] : undefined,
-      verse: key.startsWith('verse/') ? a.learned?.[key.slice(6)]?.verse : a.verse,
-      inquiry: { key, question, options, evidence, resume: turn.resume },
-      here: a.at,
-      watch: s.t,
-      order: a.order,
-      beliefs: a.beliefs ?? [],
-      lessons: a.lessons,
-    })
-  } else issue(s, a, { ...v, plans: turn.list })
 }
 
 // A reaction can wait on intelligence independently of the recurring method.
@@ -956,7 +813,7 @@ async function react(s, a, answers) {
     const { event } = task
     const method = a.methods[event.name]
     if (!method) continue
-    if (!resume(task, answers)) {
+    if (!resume(s, a, task, answers)) {
       keep.push(task)
       continue
     }
@@ -997,9 +854,7 @@ async function react(s, a, answers) {
 export async function tick(s, answers = new Map(), seconds = 5.5) {
   check(!s.end, 'This campaign is over.')
   initialize(s)
-  wake(s)
   walk(s, seconds)
-  wake(s)
   for (const a of allPeople(s)) observe(s, a)
   await resumeFixtures(s, answers)
   s.travel = []
@@ -1030,6 +885,7 @@ async function settle(s, by) {
       a.food -= n
       b.food += n
       if (n) queue(s, b, 'onGift', { from: a.name, food: n })
+      if (n) rememberFact(s, b, 'gift', a.name + ' gave me ' + n + ' loaves.', { person: a.name })
       if (t.text) {
         write(s, a, b, t.text, t.dispatch)
       }
@@ -1059,7 +915,6 @@ async function settle(s, by) {
     if (d.step !== b.at || d.approach) emit(b, 'footsteps')
     else if (d.act === 'drill' || b.training) emit(b, 'practice')
     else if (d.act === 'load') emit(b, 'loading')
-    if (d.speech || d.command) wake(s, b, d)
     for (const a of residents(s)) hear(s, b, a, d)
     const voice = hear(s, b, commander, d)
     if (voice) {
@@ -1075,12 +930,11 @@ async function settle(s, by) {
       const d = by.get(a)
       if (!d) continue
       a.claim = d.act === 'claim' && d.step === x
+      a.claimFor = a.claim ? (d.for ?? a.side) : null
       a.lastReport = d.report
       a.memory = d.memory
-      if (a.device !== d.device || a.advice !== d.advice || (d.lesson && !a.lessons.includes(d.lesson))) {
-        a.device = d.device
-        a.advice = d.advice
-        if (d.lesson && !a.lessons.includes(d.lesson)) a.lessons.push(d.lesson)
+      if (d.lesson && !a.lessons.includes(d.lesson)) {
+        a.lessons.push(d.lesson)
         a.version++
       }
       if (a.training) {
@@ -1137,7 +991,6 @@ async function settle(s, by) {
           'Levy ' + s.units.length,
           x,
           'Heed ' + a.name + ' and bring news home.',
-          'leaf',
           a.side,
           'Guard',
           a.id,
@@ -1155,6 +1008,7 @@ async function settle(s, by) {
         b.food += n
         a.food -= n
         if (n) queue(s, b, 'onGift', { from: a.name, food: n })
+        if (n) rememberFact(s, b, 'gift', a.name + ' gave me ' + n + ' loaves.', { person: a.name })
         if (!a.inside) events.push(a.name + ' gave ' + n + ' rations to ' + b.name + '.')
       }
     }
@@ -1163,7 +1017,7 @@ async function settle(s, by) {
       : []
     const power = (side) =>
       bands
-        .filter((a) => a.side === side)
+        .filter((a) => (a === commander ? a.side : a.claimFor) === side)
         .reduce(
           (p, a) =>
             p +
@@ -1251,6 +1105,7 @@ async function settle(s, by) {
   for (const a of [...s.units, s.mira, ...Object.values(s.locals ?? {})]) {
     a.acted = false
     a.claim = false
+    a.claimFor = null
   }
   s.player.claim = false
   s.t++
@@ -1275,11 +1130,11 @@ async function settle(s, by) {
 
 // A yard trial uses invented neighbors. A draft can never query the live map.
 export async function rehearse(s, id, scenario) {
-  const code = id === 'draft' ? s.draft?.tactics : s.books[id]?.tactics
+  const code = id === 'draft' ? s.draft?.routine : s.books[id]?.routine
   check(code, 'Choose a charter in the yard.')
   const yard = fresh()
   const a = yard.units[0]
-  a.tactics = code
+  a.routine = code
   a.state = {}
   a.food = 8
   if (scenario === 'hungry') {

@@ -195,12 +195,13 @@ const parcels = hungry.map(b => ({
 `
 export const provision =
   parcels +
-  `return parcels.length ? [{
+  `if (!parcels.length) return ctx.wait()
+return ctx.play({
   title: "Share bread in proportion to need",
   transfers: parcels, speech: "Two for the road. The rest for the hungry.",
   state: { trips: (ctx.state.trips ?? 0) + 1 },
   lesson: "Remember the people who depend on the cart."
-}] : []`
+})`
 // A guest VM has no host bindings, file access, timers or network. A broken actor
 // must not exhaust the server or wedge the campaign while its draft is tested.
 export function compile(body) {
@@ -276,7 +277,7 @@ export async function pulse(body, ctx, method = 'live') {
     if (error) throw Error(error)
     if (ctx.workshop && result?.kind !== 'ask') return { kind: 'effects', state, effects }
     if (method !== 'live' && result === undefined) return { kind: 'wait', state, timers }
-    if (Array.isArray(result)) return { kind: 'offer', list: result, state, timers }
+    if (Array.isArray(result)) throw Error('Return one move as ctx.play(plan), or ctx.wait().')
     if (result?.kind === 'play') return { kind: 'play', list: [result.plan], state, timers }
     if (result?.kind === 'wait') return { kind: 'wait', state, timers }
     if (
@@ -288,7 +289,7 @@ export async function pulse(body, ctx, method = 'live') {
       result.options.every((o) => typeof o === 'string' && o.trim())
     )
       return { ...result, state }
-    throw Error('Return a list of moves, ctx.play, ctx.wait or ctx.ask with at least two choices.')
+    throw Error('Return ctx.play(plan) or ctx.wait(), or ask with at least two choices.')
   } finally {
     sandbox.dispose()
     rt.dispose()
@@ -325,7 +326,7 @@ if(ctx.here!==ctx.state.destination)return ctx.play({
 const bell=ctx.objects.find(o=>o.kind==="bell")
 if(bell?.at===ctx.here&&bell.approach)return ctx.play(await bell.approach())
 if(bell?.use && ctx.fatigue<8)return ctx.play({...await bell.use(),volume:"shout",speech:ctx.state.call || "Ring the bell for "+ctx.name+"!"})
-return []`
+return ctx.wait()`
 }
 export const march = route()
 export const captain =
@@ -338,7 +339,7 @@ export const carrier =
   `if(ctx.motion)return ctx.wait()
 if (ctx.sealed && ctx.state.lastOrder !== ctx.sealed) {
   ctx.state.lastOrder = ctx.sealed
-  return []
+  return ctx.wait()
 }
 if(ctx.here===ctx.home&&ctx.food<6&&ctx.stock){
  const shop=ctx.objects.find(o=>o.at===ctx.home&&o.kind==="granary")
@@ -358,6 +359,44 @@ return ctx.play({title:"Run dispatches",step,transfers:parcels,speech:"I carry t
 export async function execute(body, ctx) {
   return (await pulse(body, ctx)).list ?? []
 }
+// A marshal chooses where the household gathers each watch and tells the captains in person.
+export const marshal = `if(ctx.motion)return ctx.wait()
+if(ctx.state.planned!==ctx.watch){
+ ctx.state.site=await this.decide("muster","Where should our people gather this watch to win the bell?",
+  Object.keys(ctx.roads),{bells:ctx.bells,watch:ctx.watch,voices:ctx.voices.slice(-4),beliefs:ctx.beliefs,memory:ctx.memory})
+ ctx.state.planned=ctx.watch
+ ctx.state.told=[]
+}
+const captains=(await this.look()).filter(b=>b.scope==="local"&&b.superior===ctx.id&&!ctx.state.told.includes(b.id))
+if(captains.length){
+ ctx.state.told.push(...captains.map(b=>b.id))
+ return ctx.play({title:"Muster",command:"Gather at "+ctx.places[ctx.state.site]+".",speech:"Hear me."})
+}
+return ctx.wait()`
+const own = (file) => {
+  const code = readFileSync(new URL(file, import.meta.url), 'utf8')
+  const start = code.indexOf('{', code.indexOf('export async function'))
+  return code.slice(start + 1, code.lastIndexOf('}')).trim()
+}
+export const villager = own('behaviors/neighbour/routine.ts')
+// A person's program as files: what the yard and the Why panel show.
+export const programFiles = (a) => ({
+  ...Object.fromEntries(
+    Object.values(a.learned ?? {}).flatMap((book) => [
+      ['library/' + book.id + '/' + (book.hook ?? 'moves') + '.ts', book.body],
+      ['library/' + book.id + '/verse.md', book.verse],
+    ]),
+  ),
+  ...(a.verse ? { 'verse.md': a.verse } : {}),
+  ...Object.fromEntries(
+    Object.entries(a.methods ?? {}).map(([name, body]) => [
+      name + '.ts',
+      'export async function ' + name + '(this:Actor,ctx:Turn){\nconst event=ctx.event\n' + body + '\n}',
+    ]),
+  ),
+  'routine.ts': 'export async function routine(this:Actor,ctx:Turn){\n' + a.routine + '\n}',
+  'turn.d.ts': contract,
+})
 
 // A retainer without a standing destination waits to hear from their leader.
 export const retainer =

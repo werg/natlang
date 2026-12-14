@@ -1,17 +1,16 @@
-import { pledge, terms, localStanding, atGuild } from './compacts.mjs'
+import { waymark, directWalk, trail } from './exploration.mjs'
+import { pledge, terms, localStanding } from './compacts.mjs'
 import { accounts } from './debts.mjs'
 import { revise } from './cognition.mjs'
 import { readerFor, rememberFact } from './memory.mjs'
 import { move, travel, start, walk, active } from './motion.mjs'
-import { queue, actorEvents, residents as people, cost } from './actors.mjs'
+import { queue, actorEvents, residents as people } from './actors.mjs'
 import { reports, write, contents, transfer, nearbyItems } from './possessions.mjs'
 import { bindBook, learn } from './books.mjs'
-import { centers, point, gap, landmarks, lights } from './public/paths.mjs'
+import { centers, point, gap, landmarks, lights, shrines } from './public/paths.mjs'
 import { sight, levels } from './public/valley.mjs'
-import { hear, observe, wake } from './world.mjs'
+import { hear, observe } from './world.mjs'
 import { interact } from './life.mjs'
-import { pulse } from './charter.mjs'
-import { spend } from './vigil.mjs'
 
 const check = (v, m) => {
   if (!v) throw Error(m)
@@ -95,6 +94,7 @@ function targets(s) {
         ],
       }
     }),
+    ...shrines,
     ...lights.map((o) => ({
       ...o,
       notice: s.journey.lights.includes(o.id) ? sayings[o.id] : undefined,
@@ -111,7 +111,6 @@ export function field(s) {
   return {
     rev: s.rev,
     structures: landmarks(s.fixtures),
-    guild: atGuild(a),
     compacts: (s.compacts ?? []).filter((p) => p.owner === a.id),
     readings: j.readings ?? [],
     nearbyItems: nearbyItems(s, a),
@@ -145,8 +144,9 @@ export function field(s) {
     moving: near.some((b) => active(people(s).find((a) => a.id === b.id))),
     lights: j.lights,
     goal,
-    route: j.plan.map(({ op, id }) => ({ op, id })),
-    code: j.code,
+    waymarks: j.waymarks ?? [],
+    trail: trail(a),
+    route: j.plan.map(({ op, id, spot }) => ({ op, id, spot })),
     loans: accounts(readerFor(s, a), s.t),
     promises: readerFor(s, a)({ source: 'promise', limit: 6 }),
     journal: j.journal.slice(-30),
@@ -154,57 +154,34 @@ export function field(s) {
     sounds: a.sounds.slice(-5),
   }
 }
-const skills = `ctx.world is the field observation. Return an ordered array of {op,id?,text?,volume?,amount?}. go walks to a site, known object or visible person id. For interactions first go to the object id then issue the verb with that same id. Object verbs are listed on each object. order speaks text to a visible direct report by id and volume, subject to hearing. say broadcasts text, or addresses a visible person id. volume is whisper, speak or shout. give hands amount food to a nearby person id. Use pledge with id,item,version to offer a book on a four-watch loan. At the mill this buys a one-crown guarantee. At the yard seminar uses id,item,version,text for a willing reader and imagined scene. Use release with bearer id and compact (bond id) to ask for its return, hearing with Mira id, compact and text at council for a late insured bond. Use say to invite a nearby person to follow you or ask them to wait. They choose whether to agree. rest recovers fatigue in exchange for one food. wait waits one beat. recall returns home after all three lights awaken. Use object ids for the three lights and kindle each once. bind creates a physical book {op:"bind",title,verse,body?,hook?}. For an event method specify hook from ${actorEvents.join(', ')}. It receives ctx.event and may use await this.resumeIn(beats,progress) to revisit it with ctx.event.progress. Without hook it teaches a daily method. verse is a natural language lesson or decision rule. For guides omit body. To teach behavior write body as a string of TypeScript for a recurring async method. The method can use ctx.visible (people with id and name), ctx.superior, ctx.motion, ctx.steps (adjacent site ids including ctx.here), ctx.beliefs, await this.recall({source:'voice'}), await this.believe(topic,claim,'likely',reason), ctx.state, ctx.voices, ctx.wait(), ctx.play(ctx.follow(person)), ctx.play(ctx.circuit(siteIds)), ctx.play(await this.say(words)), await this.decide("verse",question,options,evidence) for a judgement guided by the page. Return ctx.wait() or ctx.play(plan). lend uses the same item and person as hand and marks the item for return to you. hand gives a carried item from ctx.world.player.pack to a nearby person {op:"hand",item:itemId,id:personId,delivery?:{site:siteId,reader:personName}}. write creates a physical letter {op:"write",text,site?,request?}. site attaches one known report. request asks the reader to visit that site id and bring back news. Use "latest" for the newest item. claim at the bell pledges presence for this watch. Inside a room use {op:"put",item:itemId} to leave a possession or {op:"take",item:itemId} for an item in ctx.world.nearbyItems. Example: return ctx.world.objects.filter(o=>o.verbs.includes("kindle")).flatMap(o=>[{op:"go",id:o.id},{op:"kindle",id:o.id}])`
+// How a book's living script is written, for the Animus when it binds one.
+const scripts = `A living script body is TypeScript for a recurring async method over ctx and this. With hook, it runs on that event (${actorEvents.join(', ')}) and reads ctx.event; await this.resumeIn(beats, progress) revisits it with ctx.event.progress. It can use ctx.visible, ctx.superior, ctx.motion, ctx.steps, ctx.beliefs, ctx.state, ctx.voices, await this.recall({source:'voice'}), await this.believe(topic, claim, 'likely', reason), await this.say(words), await this.decide('verse', question, options, evidence) for a judgment guided by the book's verse. Return ctx.wait() or ctx.play(plan), e.g. ctx.play(ctx.follow(person)) or ctx.play(ctx.circuit(siteIds)).`
+const verbs = new Set([
+  'go', 'mark', 'forget', 'say', 'pledge', 'release', 'seminar', 'order', 'give', 'bind', 'hand', 'lend', 'write', 'claim',
+  'take', 'put', 'rest', 'wait', 'recall', 'kindle', 'inspect', 'load', 'enter', 'leave', 'visit',
+])
+// The world the Animus and the suggestions see: the bearer's own observation.
+export function outlook(s) {
+  const { structures, ...observed } = field(s)
+  return { ...observed, sites: Object.values(centers), scripts }
+}
+// The Animus answers with typed steps. The body checks each when it takes it.
 export async function envision(s, words, think) {
-  const { code: previous, structures, ...observed } = field(s)
-  const world = { ...observed, sites: centers }
-  const result = await think({ words, world, skills })
-  const turn = await pulse(result.code, { world, state: {} })
-  check(turn.kind === 'offer', 'The Animus must return a sequence of actions.')
-  for (const p of turn.list) {
-    check(
-      p &&
-        [
-          'go',
-          'say',
-          'pledge',
-          'release',
-          'seminar',
-          'hearing',
-          'order',
-          'give',
-          'bind',
-          'hand',
-          'lend',
-          'write',
-          'claim',
-          'take',
-          'put',
-
-          'rest',
-          'wait',
-          'recall',
-          'kindle',
-          'inspect',
-          'load',
-          'enter',
-          'leave',
-          'visit',
-        ].includes(p.op),
-      'The Animus proposed an unknown action.',
-    )
+  const world = outlook(s)
+  const result = await think({ words, world })
+  for (const p of result.steps) {
+    check(p && verbs.has(p.op), 'The Animus proposed an unknown action.')
     check(!p.id || typeof p.id === 'string', 'Use a named destination.')
     if (p.op === 'go')
       check(
-        Object.hasOwn(centers, p.id) || [...world.people, ...world.objects].some((b) => b.id === p.id),
+        Object.hasOwn(centers, p.id) || [...world.people, ...world.objects, ...world.waymarks].some((b) => b.id === p.id),
         'Choose a known destination.',
       )
     if (p.op === 'say') check(typeof p.text === 'string' && p.text.trim(), 'Supply words for speech.')
   }
-  return { ...result, plan: turn.list }
+  return { reply: result.reply, plan: result.steps }
 }
 function broadcast(s, a, d, listeners) {
-  wake(s, a, d)
   let received
   for (const b of [...people(s), s.player]) {
     const v = hear(s, a, b, d)
@@ -217,7 +194,7 @@ function broadcast(s, a, d, listeners) {
   return received
 }
 function proposal(s, p, person) {
-  return terms(s, person, p, { council: council(s), yard: atYard(s) })
+  return terms(s, person, p, { yard: atYard(s) })
 }
 function conclude(s, job, person, answer) {
   const t = job.input.terms
@@ -236,24 +213,17 @@ function conclude(s, job, person, answer) {
     listeners,
   )
   if (!heard?.understood || !answer.assent) return
-  if (t.act === 'hearing') {
-    const p = s.compacts.find((x) => x.id === t.record.id)
-    p.ruled = true
-    s.gold += 2
-    note(s, 'The river court', 'The mill pays two crowns on ' + p.title + '. The book is still yours.')
-  } else if (t.act === 'release') {
+  if (t.act === 'release') {
     if (transfer(s, person, { method: 'pass', id: t.item, version: t.edition, to: a.id }))
       note(s, 'Pack', t.title + ' is back in your hands.')
   } else if (t.act === 'pledge') {
     const book = transfer(s, a, { method: 'lend', id: t.page.id, version: t.page.version, to: person.id })
     if (!book) return
-    if (t.guild) s.gold--
     pledge(
       s,
       a,
       person,
       book,
-      t.guild,
       listeners.filter((id) => job.listeners?.includes(id)),
     )
     note(
@@ -264,7 +234,7 @@ function conclude(s, job, person, answer) {
         book.title +
         ' by watch ' +
         t.due +
-        (t.guild ? ' · Underwritten for one crown.' : '.'),
+        '.',
     )
   } else {
     const book = a.pack.find((b) => b.id === t.page.id)
@@ -324,17 +294,19 @@ export function respond(s, job, answer) {
   }
 }
 export async function act(s, p) {
-  wake(s)
   const a = s.player,
     j = s.journey
+  if (p.op === 'mark' || p.op === 'forget') {
+    note(s, 'Field map', waymark(s,p))
+    return
+  }
   const target = people(s).find((b) => b.id === p.id)
-  if (['pledge', 'release', 'seminar', 'hearing'].includes(p.op)) {
+  if (['pledge', 'release', 'seminar'].includes(p.op)) {
     const terms = proposal(s, p, target)
     const speech = {
       pledge: 'Will you take ' + terms.page?.title + ' and return it by watch ' + terms.due + '?',
       release: 'Will you return ' + terms.title + ' to me?',
       seminar: 'Try this lesson with me. Imagine this. ' + p.text,
-      hearing: 'Hear my petition. ' + (p.text ?? ''),
     }[p.op]
     const before = target.heard.length
     const listeners = []
@@ -343,7 +315,6 @@ export async function act(s, p) {
     const heard = target.heard.at(-1)
     if (target.heard.length === before || !heard?.direct || !heard.understood || heard.text !== speech)
       return note(s, 'Valley', 'The words were lost.')
-    if (!spend(s.vigil[target.side], cost(target))) return note(s, 'Valley', target.name + ' is preoccupied.')
     return {
       id: target.id,
       frontier: target.frontier,
@@ -380,7 +351,7 @@ export async function act(s, p) {
   if (['hand', 'lend', 'take', 'put'].includes(p.op)) {
     const list = p.op === 'take' ? nearbyItems(s, a) : a.pack
     const item = p.item === 'latest' && p.op !== 'take' ? a.pack.at(-1) : list.find((o) => o.id === p.item)
-    check(item, 'Choose a current item in your pack or room.')
+    check(item, 'Choose a current item in your pack or within reach.')
     const moved = transfer(s, a, {
       method: p.op === 'hand' ? 'pass' : p.op,
       id: item.id,
@@ -388,7 +359,7 @@ export async function act(s, p) {
       to: p.id,
       delivery: p.delivery,
     })
-    check(moved, 'Bring the current item within reach of its recipient or room.')
+    check(moved, 'Check the current item and move within reach.')
     if (p.op === 'hand' || p.op === 'lend')
       note(s, target.name, 'Received ' + item.title + '. Run the clock to let the bearer decide.')
     else note(s, 'Pack', (p.op === 'take' ? 'Took ' : 'Left ') + item.title + '.')
@@ -427,10 +398,6 @@ export async function act(s, p) {
     const voice = target.heard.at(-1)
     if (target.heard.length === before || !voice?.direct || !voice.understood || voice.text !== p.text) {
       note(s, 'Valley', 'No clear answer.')
-      return
-    }
-    if (!spend(s.vigil[target.side], cost(target))) {
-      note(s, 'Valley', target.name + ' is preoccupied.')
       return
     }
     const offering = close(a, target) && target.pack.find((o) => o.presence && !o.loan)
@@ -493,7 +460,7 @@ export async function act(s, p) {
     )
     a.food -= n
     target.food += n
-    rememberFact(s, target, 'note', a.name + ' gave me ' + n + ' loaves.', { person: a.name })
+    rememberFact(s, target, 'gift', a.name + ' gave me ' + n + ' loaves.', { person: a.name })
     queue(s, target, 'onGift', { food: n, from: a.name })
     note(s, 'Gift', target.name + ' received ' + n + ' rations.')
     return
@@ -545,11 +512,15 @@ export async function advance(s, input) {
   const len = Math.hypot(dx, dz),
     seconds = Math.max(0, Math.min(0.25, input.seconds || 0))
   const budget = seconds * (a.fatigue >= 8 ? 3 : 6)
-  if (len || input.cancel || input.action) {
+  const step = input.destination && !len && !input.cancel && !input.action
+    ? directWalk(s, input.destination, buildings, [...targets(s), ...visible(s,a), ...(j.waymarks ?? [])])
+    : null
+  if (step || len || input.cancel || input.action) {
     j.plan = []
     delete a.walk
     j.generation = (j.generation ?? 0) + 1
   }
+  if (step) j.plan.push(step)
   if (input.action) return act(s, input.action)
   if (len && !a.inside) {
     const n = Math.ceil(budget / 0.25)
@@ -557,17 +528,19 @@ export async function advance(s, input) {
   }
   observe(s, a)
   walk(s, seconds, input.running === false)
-  wake(s)
   if (input.running !== false) j.walked = (j.walked ?? 0) + seconds
   const p = j.plan[0]
   if (!p) return
   try {
     if (p.op === 'go') {
-      const goal = Object.hasOwn(centers, p.id)
+      const goal = p.spot ?? (Object.hasOwn(centers, p.id)
         ? centers[p.id]
-        : [...targets(s), ...visible(s, a)].find((b) => b.id === p.id)
+        : [...targets(s), ...visible(s, a), ...(j.waymarks ?? [])].find((b) => b.id === p.id))
       check(goal && !a.inside, 'The destination is no longer available.')
-      if (!budget || !travel(s, a, goal, budget, buildings)) return
+      if (!budget) return
+      const arrived = travel(s,a,goal,budget,buildings)
+      observe(s,a)
+      if (!arrived) return
       delete a.walk
     } else if (p.op === 'wait') {
       p.until ??= s.t * 4 + s.beat + 1

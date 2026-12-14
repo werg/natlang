@@ -168,36 +168,71 @@ export function checkInteraction(v, p) {
       throw Error('Stand within reach of the recipient.')
   }
 }
-export function resume(task, answers) {
+// One request for a private judgment, whoever asks: a routine, an event method or a workshop.
+// The key names the page: a page the person carries, a learned book's verse, or the general page.
+export function inquiry(s, owner, turn, event) {
+  const { key, question, options, evidence } = turn
+  const pages = Array.isArray(owner.judgments) ? owner.judgments : []
+  const rule = pages.includes(key)
+    ? ''
+    : key.startsWith('verse/')
+      ? owner.learned?.[key.slice(6)]?.verse
+      : key === 'verse'
+        ? event
+          ? (owner.methodVerses?.[event.name] ?? owner.verse)
+          : owner.verse
+        : ''
+  return {
+    kind: 'judgment',
+    page: pages.includes(key) ? key : 'judgment',
+    key,
+    rule: rule ?? '',
+    question,
+    options,
+    evidence: JSON.parse(JSON.stringify(evidence ?? null)),
+    person: {
+      name: owner.name,
+      oath: owner.oath ?? '',
+      lessons: owner.lessons ?? [],
+      order: owner.order ?? '',
+      here: owner.at,
+      watch: s.t,
+      beliefs: owner.beliefs ?? [],
+    },
+  }
+}
+// An answer arrives as { value, probabilities }. The person keeps it as a recent thought.
+export function answered(s, owner, input, answer) {
+  const value = answer?.value ?? answer
+  if (!input.options.includes(value)) throw Error('Choose a listed response.')
+  owner.thoughts = [
+    ...(owner.thoughts ?? []),
+    {
+      watch: s.t,
+      question: input.question,
+      chosen: value,
+      options: input.options.map((o) => ({
+        value: o,
+        p: answer?.probabilities?.find((x) => x.value === o)?.probability ?? null,
+      })),
+    },
+  ].slice(-8)
+  return value
+}
+export function resume(s, owner, task, answers) {
   if (!task.pending) return true
   const { key, input } = task.pending
   if (!answers.has(key)) return false
-  const value = answers.get(key)
-  if (!input.inquiry.options.includes(value)) throw Error('Choose a listed response.')
-  task.replies = [
-    ...(task.replies ?? []).filter((r) => r.key !== input.inquiry.key),
-    { key: input.inquiry.key, value },
-  ]
+  const value = answered(s, owner, input, answers.get(key))
+  task.replies = [...(task.replies ?? []).filter((r) => r.key !== input.key), { key: input.key, value }]
   delete task.pending
   return true
 }
 export function suspend(s, task, owner, turn) {
-  const { key, question, options, evidence } = turn
   task.pending = {
     key: task.id + '-' + s.t + '-' + s.beat,
     since: s.t * 4 + s.beat,
-    input: {
-      rule: Object.hasOwn(owner.judgments ?? {}, key) ? owner.judgments[key] : undefined,
-      verse: key.startsWith('verse/')
-        ? owner.learned?.[key.slice(6)]?.verse
-        : (owner.methodVerses?.[task.event.name] ?? owner.verse),
-      inquiry: { key, question, options, evidence, resume: true },
-      here: owner.at,
-      watch: s.t,
-      order: owner.order ?? '',
-      lessons: owner.lessons ?? [],
-      beliefs: owner.beliefs ?? [],
-    },
+    input: inquiry(s, owner, turn, task.event),
   }
 }
 export async function resumeFixtures(s, answers) {
@@ -209,7 +244,7 @@ export async function resumeFixtures(s, answers) {
       const visitor = task.visitor ? cast(s).find((a) => a.id === task.visitor) : undefined
       if (task.visitor && (!visitor || visitor.at !== o.at || (visitor.inside ?? null) !== task.room))
         continue
-      if (!resume(task, answers)) {
+      if (!resume(s, o, task, answers)) {
         o.events.push(task)
         continue
       }

@@ -1,6 +1,6 @@
 import { evidenceAt } from '@natlang/node'
 import { readerFor, rememberFact } from './memory.mjs'
-import { point, gap, centers } from './public/paths.mjs'
+import { point, gap } from './public/paths.mjs'
 import { cast } from './actors.mjs'
 import { sight } from './public/valley.mjs'
 
@@ -31,8 +31,7 @@ export function localStanding(s, a) {
     ...evidenceAt(rows, s.t, (row) => ({ key: row.data.id, observed: row.observed })).latest.values(),
   ].map((row) => row.data)
 }
-export const atGuild = (a) => a.at === 'mill' && gap(point(a), centers.mill) < 14
-export function pledge(s, lender, borrower, item, guild, witnesses = []) {
+export function pledge(s, lender, borrower, item, witnesses = []) {
   const p = {
     id: item.id + '-' + item.version,
     item: item.id,
@@ -43,7 +42,6 @@ export function pledge(s, lender, borrower, item, guild, witnesses = []) {
     borrower: borrower.name,
     due: s.t + 4,
     status: 'open',
-    guild,
   }
   ;(s.compacts ??= []).push(p)
   record(
@@ -90,7 +88,7 @@ export function deadlines(s) {
       if (owner) record(s, p, [owner])
     }
 }
-export function terms(s, target, p, { council, yard }) {
+export function terms(s, target, p, { yard }) {
   const a = s.player
   if (!target || !beside(a, target) || !sight(a, target, s.t, s.weather))
     throw Error('Stand in sight of one another within four paces.')
@@ -104,22 +102,6 @@ export function terms(s, target, p, { council, yard }) {
     version: target.version,
     room: a.inside ?? null,
     site: a.at,
-  }
-  if (p.op === 'hearing') {
-    if (
-      !council ||
-      target !== s.mira ||
-      !compact?.guild ||
-      compact.ruled ||
-      !['overdue', 'late'].includes(compact.status)
-    )
-      throw Error('Bring an overdue mill guarantee to Mira at council.')
-    return {
-      ...common,
-      record: { ...compact },
-      testimony: String(p.text ?? ''),
-      remedy: 'Two crowns from the mill guild, once only.',
-    }
   }
   if (p.op === 'release') {
     if (!held || !['open', 'overdue'].includes(compact?.status))
@@ -141,7 +123,5 @@ export function terms(s, target, p, { council, yard }) {
     return { ...common, page, scene: p.text }
   }
   if (p.op !== 'pledge' || book.loan) throw Error('Offer your own book.')
-  const guild = atGuild(a) && target.at === 'mill'
-  if (guild && s.gold < 1) throw Error('A mill guarantee costs one crown.')
-  return { ...common, page, guild, due: s.t + 4 }
+  return { ...common, page, due: s.t + 4 }
 }

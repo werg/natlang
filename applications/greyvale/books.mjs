@@ -4,7 +4,7 @@ import { compile } from './charter.mjs'
 import { start } from './motion.mjs'
 
 const page = (file) => readFileSync(new URL('./behaviors/' + file, import.meta.url), 'utf8')
-function method(file) {
+export function method(file) {
   const code = page(file).trim()
   return code.slice(code.indexOf('{') + 1, -1).trim()
 }
@@ -13,7 +13,6 @@ const covers = {
   rounds: 'The Long Way Home',
   echo: 'A Little Book of Quiet',
 }
-const template = page('company/verse.nl').split('\n---\n')[0] + '\n---\n'
 export function library() {
   return [
     {
@@ -28,9 +27,7 @@ export function library() {
       id,
       title,
       body: method(id + '/moves.ts'),
-      verse: page(id + '/verse.nl')
-        .slice(template.length)
-        .trim(),
+      verse: page(id + '/verse.md').trim(),
     })),
     {
       id: 'guide',
@@ -73,7 +70,7 @@ export function learn(a, book) {
         (task) => task.event.name !== book.hook || (!task.pending && !task.event.progress),
       )
     } else {
-      a.tactics = book.body
+      a.routine = book.body
       a.verse = book.verse
       a.state = {}
       a.pending = null
@@ -85,18 +82,5 @@ export function learn(a, book) {
   a.version++
 }
 export const reader = method('bearer/receive.ts')
-export const judgments = { 'bearer/read': page('bearer/read.nl'), 'bearer/weigh': page('bearer/weigh.nl') }
-export function judgment(input) {
-  const key = input.inquiry.key
-  if (input.rule) return input.rule
-  if ((key === 'verse' || key.startsWith('verse/')) && input.verse) return template + input.verse
-  return readFileSync(new URL('question.nl', import.meta.url), 'utf8')
-}
-export function decisionSource(input) {
-  const options = input.inquiry.options
-  return judgment(input).replace(
-    /^returns:.*$/m,
-    () =>
-      'returns: ' + JSON.stringify('{ choice: ' + options.map((o) => JSON.stringify(o)).join(' | ') + ' }'),
-  )
-}
+// Judgment pages every person starts with, by name. Other keys use the general judgment page.
+export const judgments = ['bearer/read', 'bearer/weigh']

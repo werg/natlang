@@ -1,5 +1,5 @@
 import * as T from './three.module.min.js'
-import { centers, ground, river, gap, clear } from './paths.mjs'
+import { centers, ground, river, gap, clear, shrines } from './paths.mjs'
 import { sites } from './valley.mjs'
 
 const pi = Math.PI
@@ -284,7 +284,7 @@ function cloud(scene, tint) {
   }
 }
 
-export function paint(canvas, initial) {
+export function paint(canvas, initial, onGround) {
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
   renderer.shadowMap.enabled = true
   renderer.shadowMap.type = T.PCFSoftShadowMap
@@ -320,9 +320,26 @@ export function paint(canvas, initial) {
     dummy.updateMatrix()
     batches.get(key).list.push([dummy.matrix.clone(), new T.Color(color)])
   }
+  // Soften only foreground scenery over the commander. Keep trees in the landscape,
+  // keep their shadows, and leave the visibility simulation alone.
+  const sightline = {value:new T.Vector4()}
+  const scenery = [matte.clone(),glow.clone()]
+  for(const material of scenery)material.onBeforeCompile=shader=>{
+    shader.uniforms.sightline=sightline
+    shader.fragmentShader='uniform vec4 sightline;\n'+shader.fragmentShader.replace('#include <clipping_planes_fragment>',`
+      #include <clipping_planes_fragment>
+      if (1.0 / gl_FragCoord.w < sightline.w - 0.45) {
+        vec2 delta = (gl_FragCoord.xy - sightline.xy) / sightline.z;
+        float coverage = smoothstep(0.65, 1.23, length(delta * vec2(1.34, 1.0)));
+        if (coverage < 1.0) {
+          float grain = fract(52.982 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711,0.00584))));
+          if (grain > coverage) discard;
+        }
+      }`)
+  }
   function flush() {
     for (const { type, light, list } of batches.values()) {
-      const mesh = new T.InstancedMesh(shapes[type], light ? glow : matte, list.length)
+      const mesh = new T.InstancedMesh(shapes[type], scenery[Number(light)], list.length)
       list.forEach(([m, c], i) => {
         mesh.setMatrixAt(i, m)
         mesh.setColorAt(i, c)
@@ -548,6 +565,34 @@ export function paint(canvas, initial) {
       for (const a of [-1, 1]) add('box', trim, x + a, y + 0.25, z, 0.21, 0.6, 0.51)
     }
   }
+  // The old wayside libraries, each built around one suspended piece of coloured glass.
+  const reliquaries=shrines.map(({x,z},index)=>{
+    const y=ground(x,z)
+    const color=[0x88ffee,0xffcb70,0xbda2ff][index]
+    const basalt=0x465059,stone=0x89857a
+    for(const side of [-1,1]){
+      const u=x+side*2.15
+      for(let i=0;i<5;i++)
+        add('box',i%2?stone:basalt,u,y+i*.85+.33,z-1.6,i===0?1.42:.93,1,.96)
+      for(const h of [1.32,3.98])add('box',brass,u,y+h,z-1.6,1.15,.12,1.08)
+      add('box',color,u,y+2.55,z-1.09,.075,1.8,.05,0,0,true)
+      add('stone',stone,u,y+.36,z+1.4,.74,.72,.72)
+      add('pole',brass,u,y+1,z+1.4,.31,.14)
+      add('gem',color,u,y+1.36,z+1.4,.17,.41,.17,0,0,true)
+    }
+    for(let i=0;i<=12;i++){
+      const a=i*pi/12
+      add('box',i===6?brass:basalt,x+2.15*Math.cos(a),y+4.4+2.15*Math.sin(a),z-1.6,.93,.58,1.02,0,a)
+    }
+    const root=group(world,x,y+3.9,z-1.6)
+    const ring=part(root,'ring',brass,0,0,0,1.23,1.23,1.23)
+    const jewel=part(root,'gem',color,0,0,0,.4,.92,.4,true)
+    for(let i=0;i<12;i++){
+      const a=i*pi/6
+      part(ring,'gem',color,Math.cos(a),Math.sin(a),0,.05,.1,.05,true)
+    }
+    return {ring,jewel}
+  })
   for (let i = 0; i < 1150; i++) {
     const c = towns[i % towns.length]
     const x = i < 410 ? c.x + rand() * 74 - 37 : rand() * 492,
@@ -558,7 +603,7 @@ export function paint(canvas, initial) {
       road.some((p) => Math.abs(p.x - x) < 2.6 && Math.abs(p.z - z) < 2.6)
     )
       continue
-    tree(x, z, rand() * 8 + 4, rand() < 0.22)
+    if(!shrines.some(p=>Math.hypot(p.x-x,p.z-z)<9))tree(x, z, rand() * 8 + 4, rand() < 0.22)
   }
   for (let i = 0; i < 66; i++) {
     const angle = (i * 2 * pi) / 66
@@ -675,18 +720,31 @@ export function paint(canvas, initial) {
     zoom = 13,
     pitch = 0.32,
     drag
+  const ray = new T.Raycaster()
   canvas.onpointerdown = (e) => {
-    drag = e
+    if (!e.isPrimary || e.button !== 0) return
+    drag = {x:e.clientX, y:e.clientY, moved:false}
     canvas.setPointerCapture(e.pointerId)
   }
   canvas.onpointermove = (e) => {
-    if (drag) {
-      yaw -= (e.clientX - drag.clientX) * 0.006
-      pitch = Math.max(0.14, Math.min(1.31, pitch + (e.clientY - drag.clientY) * 0.005))
-      drag = e
-    }
+    if (!drag || !e.isPrimary) return
+    const dx=e.clientX-drag.x, dy=e.clientY-drag.y
+    if (!drag.moved && Math.hypot(dx,dy)<6) return
+    yaw -= dx * 0.006
+    pitch = Math.max(0.14, Math.min(1.31, pitch + dy * 0.005))
+    drag={x:e.clientX,y:e.clientY,moved:true}
   }
-  canvas.onpointerup = canvas.onpointercancel = () => (drag = null)
+  canvas.onpointerup = e => {
+    if (!drag || !e.isPrimary) return
+    const tap = !drag.moved && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6
+    drag=null
+    if(!tap || !world.visible) return
+    const bounds=canvas.getBoundingClientRect()
+    ray.setFromCamera({x:2*(e.clientX-bounds.left)/bounds.width-1,y:1-2*(e.clientY-bounds.top)/bounds.height},camera)
+    const hit=ray.intersectObject(earth,false)[0]
+    if(hit)onGround?.({x:hit.point.x,z:hit.point.z})
+  }
+  canvas.onlostpointercapture=canvas.onpointercancel=e=>{if(e.isPrimary)drag=null}
   canvas.onwheel = (e) => {
     e.preventDefault()
     zoom = Math.max(4, Math.min(50, zoom * Math.exp(e.deltaY * 0.001)))
@@ -729,6 +787,47 @@ export function paint(canvas, initial) {
     scene.fog.color.copy(sky.bg)
     scene.fog.density = 0.011 + 0.023 * misty + 0.005 * wet + 0.006 * night
     return night
+  }
+  // The lantern traces the body's actual turns across open ground.
+  const pathLight=new T.InstancedMesh(shapes.gem,new T.MeshBasicMaterial({color:0xbffff1}),96)
+  pathLight.frustumCulled=false
+  world.add(pathLight)
+  const star=group(world,0,0,0)
+  const wheel=part(star,'ring',0xffda84,0,0.12,0,.62,.62,.62,true)
+  wheel.rotation.x=pi/2
+  const shard=part(star,'gem',0xcaffef,0,.7,0,.17,.35,.17,true)
+  const cache=group(world,0,0,0)
+  part(cache,'box',0xbd7444,0,.18,0,.58,.34,.42)
+  part(cache,'box',0xfed48a,0,.19,0,.085,.36,.44,true)
+  part(cache,'box',0xfed48a,0,.19,0,.6,.36,.07,true)
+  function showTrail(s,t,p) {
+    const item=s.nearbyItems.find(o=>Number.isFinite(o.x))
+    cache.visible=!!item
+    if(item)cache.position.set(item.x,ground(item.x,item.z),item.z)
+    const path=s.trail??[],end=path.at(-1)
+    star.visible=!!end
+    pathLight.count=0
+    if(!end)return
+    const surfaceAt=(x,z)=>ground(x,z)+(Math.abs(x-river(z))<9&&Math.abs(z-188)<3.1?.6:.18)
+    star.position.set(end.x,surfaceAt(end.x,end.z),end.z)
+    shard.position.y=.78+.12*Math.sin(3*t)
+    shard.rotation.y=t
+    let a=p,step=.25+((t*1.35)%.95)
+    for(const b of path){
+      const length=gap(a,b)
+      for(;step<length && pathLight.count<96;step+=.95){
+        const x=a.x+(b.x-a.x)*step/length,z=a.z+(b.z-a.z)*step/length
+        dummy.position.set(x,surfaceAt(x,z),z)
+        dummy.rotation.set(0,t,0)
+        dummy.scale.setScalar(.078+.02*Math.sin(t*4-pathLight.count))
+        dummy.updateMatrix()
+        pathLight.setMatrixAt(pathLight.count++,dummy.matrix)
+      }
+      if(pathLight.count>=96)break
+      step-=length
+      a=b
+    }
+    pathLight.instanceMatrix.needsUpdate=true
   }
   function frame(s, t, cues = {}) {
     const dt = Math.min(0.09, t - last)
@@ -787,6 +886,12 @@ export function paint(canvas, initial) {
       m.pose(t, Math.min(d * 3, 1), dt, cues.talking?.has(a.id) ? 1 : 0, m.thinking)
     }
     const p = actorMap.get('commander').root.position
+    showTrail(s,t,p)
+    for(const {ring,jewel} of reliquaries){
+      ring.rotation.z=t*.16
+      jewel.rotation.y=t
+      jewel.position.y=Math.sin(t*1.6)*.17
+    }
     for (const tile of tiles) {
       const b = tile.boundingSphere,
         range = b.center.distanceTo(p) - b.radius
@@ -884,6 +989,8 @@ export function paint(canvas, initial) {
       eye.y = Math.min(eye.y, center.y + radius * 2.7)
     }
     camera.lookAt(center)
+    const range = camera.position.distanceTo(center)
+    sightline.value.set(canvas.width/2, canvas.height/2, canvas.height*camera.projectionMatrix.elements[5]*.99/range, range)
     // Thought clouds keep a readable size from afar; names rise above them smoothly.
     for (const m of actorMap.values()) {
       const c = m.cloud,

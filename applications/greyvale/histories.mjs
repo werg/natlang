@@ -58,7 +58,7 @@ export async function histories() {
                 to: actors[to].id,
               })
               if (!moved) throw Error('The fictional handover could not take place.')
-              if (action === 'lend') pledge(s, actors[owner], actors[reader], moved, false)
+              if (action === 'lend') pledge(s, actors[owner], actors[reader], moved)
               if (action === 'relay') {
                 actors[reader].at = 'mill'
                 actors[reader].place = { x: centers.mill.x / 5, y: centers.mill.z / 4 }

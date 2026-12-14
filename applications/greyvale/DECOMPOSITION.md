@@ -1,158 +1,103 @@
-# Greyvale · the river compact
+# Greyvale · decomposition
 
-The player keeps the western seal. Mira is physically posted at Greykeep. She can draft a charter
-for a person in the yard, speak to people present and read what the couriers actually brought.
-The field belongs to individuals. The opening roster has five people from Greykeep and six from
-Redhaven including its marshal. No captain owns the state of a follower.
+Greyvale is a valley of people who each run their own program. Every decision that interprets
+words, weighs evidence or writes something is a typed Natlang function. Crisp code owns bodies,
+space, sound, possessions, stocks, memory storage, scheduling and the all-or-nothing commit of a beat.
 
-1. **Council.** answer.nl interprets the player's message and the dated command-room projection.
-   Mira writes an oath, move generator, heraldry and advice, chooses a pupil, or offers spoken words.
-   A seal rechecks physical presence and the price. A newly hired or copied actor gets separate state.
-2. **Individual programs.** A charter contains moves.ts, hooks.ts, question.nl and a choose.nl template.
-   At each beat a ready person's TypeScript runs over a copy of their own scene. It can act now,
-   wait and listen, ask a private question with its own evidence and alternatives, or offer moves.
-   The projection refreshes before a suspended program uses its answer. The program can keep a
-   destination, count gifts, assess a rumor or change course without polling a model. A guest has
-   no file or network bindings. The interpreter checks output before admitting transfers.
-3. **Judgment.** question.nl binds the actor's options as the return type. choose.nl sees legal acts
-   and the titles of more elaborate moves. It supplies speech, memory, emblem and a new natural-language
-   lesson. Training calls this same function with only the training action available. Marshal Vey
-   uses watch.nl and can command followers within hearing. The two leaders use Astra. The selected
-   small-model profile handles every other actor. There is no substitute if a model fails.
-4. **Time and information.** The server queues decisions independently. The oldest request in each
-   army has priority. Simulated time continues during inference. A failed call pauses the clock.
-   Each listener gets an acoustic projection before departure. A direct report can adopt a superior's
-   order, a bystander hears a claim. A holder can read a letter and copy one
-   dated report into a new letter. Arrivals bring their own dated evidence. Public bells carry no field detail.
-5. **Exact mechanisms.** JavaScript owns adjacency and shortest routes, inventory and wages,
-   beat order, resolve and contest arithmetic, versioned atomic saves, wall-clock replenishment,
-   runtime transport, validation, map projection and rendering. Arrival order cannot grant a
-   second act in the same watch. Losing a race for a store or contact requires fresh judgment.
-   No semantic policy is delegated to the browser. The browser requests beats while the clock runs.
+## Building blocks
 
-## Living valley
+| Block | What it is | Form |
+| --- | --- | --- |
+| Body | position, room, walking, sight and hearing | crisp (motion.mjs, public/paths.mjs, public/valley.mjs) |
+| Thing | one physical copy with a holder and a version (book, letter, coat, leaf) | crisp (possessions.mjs) |
+| Stock | divisible food, grain and crowns with capacity and conservation | crisp (world.mjs) |
+| Word | an utterance projected separately to each listener | crisp acoustics; the words are Natlang |
+| Memory | a private dated record with a source | crisp SQLite store (memory.mjs) |
+| Belief | a topic, claim, confidence and reason held by one person | crisp record; written by programs and judgments |
+| Promise | a witnessed undertaking (a loan due back, company on the road) | crisp record (compacts.mjs); kept or broken is observed |
+| Regard | what one person has witnessed of a household: bread given, promises kept or broken | derived from that person's own memories, never stored |
 
-1. The actor owns its async method body. It inspects people and fixtures, performs calculations,
-   then may ask question.nl to interpret testimony or choose a destination. Each named await
-   replays on a fresh snapshot with completed answers and the original private state. Only the
-   final proposal commits. Orders invalidate unfinished deliberation.
-2. Mira gets the TypeScript contract for these objects when writing lessons. The guest builds
-   local objects with Promise methods. Methods produce data so the host can validate all effects.
-3. Geometry, slope, ambient noise, intelligibility, and fixture capabilities are exact game
-   rules shared by all characters. A voice is projected separately for each listener before
-   movement. Only understood orders from one's own superior change duty. Trust belongs to the actor.
-4. The walkable scene draws the same height field, fixtures and the commander's own perceptions. Remote
-   stores and eyewitness accounts still require dispatches. Drawing and interpolation are mechanical.
+Nothing else is social state. A court, a guild or a reputation score would be a second copy of
+what witnesses remember.
 
-## Event programs and references
+## People
 
-1. Each person has a recurring method and named event methods. A handler can call a named
-   natural-language decision through question.nl. Per-event continuations, inboxes, private
-   state and proposed effects are data. Ready handlers run even while another question is pending.
-   Physical proposals share one action per watch. Commit checks the current reference and ownership.
-2. Mira writes handler bodies and commissions local workshops through answer.nl. Guest TypeScript
-   runs in the isolated interpreter. Fixture events receive only a copy of their own state, weather,
-   and public event data. Inventory transfers are exact host operations.
-3. Weather, wetness, fatigue, delivery, decay of access with distance and the calendar are exact
-   mechanisms. The person chooses the meaning of an event. Old observations retain no live methods.
-4. The Node host uses TypeScript's checker to enumerate a declared interface's callable members,
-   including inherited signatures, restricted to names granted by the application. This is purely
-   declaration plumbing. The application still enforces access when committing an operation.
+Everyone who acts is a person with the same parts: a recurring routine, named event methods,
+judgment pages, an oath, lessons, a pack and private memory. Residents, soldiers, Mira, Marshal
+Vey and the villagers differ only in their programs, their starting things and their model tier.
 
-Workshop methods can also call question.nl. A visitor-bound decision expires when the visitor
-leaves the relevant room. A new charter invalidates the previous version. The host checks a
-whole batch of proposed effects before changing a workshop's grain, notice or visitor wetness.
-Personal reminders become dated events. A guest receives signatures for its currently granted
-methods from the Node host and executes them on isolated copies of the observation.
+1. **Routine and events** are TypeScript methods run in an isolated interpreter on a copy of the
+   person's own scene. They return one proposed action, wait, or ask a judgment. Each named await
+   replays on a fresh scene with its answer. Effects are data checked at commit. (crisp mechanism,
+   program text is data)
+2. **Judgments** are `.nl` pages with one signature: the person, the guiding rule, the question and
+   the evidence, `returns: string` with `readout: decision`. The program names the options and the
+   host calls `page.among(options)`, so the local model scores exactly those options. A book's verse
+   is the rule for its own decisions. The probabilities are kept as the person's recent thoughts.
+   (function)
+3. **Speech** in reply to a voice is the resident speech program (`behaviors/company/language`):
+   resolve a remembered object, speak, then read the words for any agreement. (function folder)
+4. **Tier** is scenario data. The local profile serves residents; the frontier model serves Mira,
+   Vey, Serein, the Animus and suggestions through the runtime's Codex CLI transport
+   (`codexCliTransport`), one ephemeral read-only session per request.
 
-## Walking the valley
+A routine replays from the top after an answer, so the condition that asks a question must hold
+again on the replay: key it on stable state (what was witnessed, the current order), not on the
+beat. The villager routine asks its allegiance question whenever its regard has changed.
 
-1. The commander and Mira have persistent bodies, positions, hearing, room membership and packs.
-   Travel, reach, acoustics, collisions, weather and ownership are host mechanics. The browser
-   sends directions and renders interpolated poses. The server owns positions and disclosures.
-2. animus.nl interprets a private request as a TypeScript plan over the current observation.
-   The isolated guest computes a list of intentions. The server checks each action when reached,
-   pauses on lost access, and gives manual motion priority. Instructions never become speech.
-3. reply.nl interprets addressed, intelligible words from one person's local perspective.
-   The small model uses voice.nl for ordinary conversation. Astra voices Serein and Mira, who can stay, travel or accompany the
-   player. Her existing council and training programs remain tied to the keep.
-4. Inscribed stones record local evidence on a portable lantern. Rendering, input,
-   path traversal, proximity checks and inventory transitions are exact mechanisms.
+## Attention and inference
 
-## Shared character programs and audible speech
+All people exist from the first beat and run their code every beat; nobody is frozen. One
+scheduler (minds.mjs) holds every model request with a priority:
 
-* Each behavior folder supplies a typed Natlang judgement and a TypeScript method factory. Company weighs invitations, rounds chooses a destination. Each runs on the caller's observations through its own decision queue. Direct conversation can also make a commitment. The library shares source only.
-* Walking consumes a distance budget against a snapshot. Collision, sight, memory of the last visible point, arrival events and validation are exact. Each actor owns its route and can replace it.
-* The speaker chooses words, delivery and emphasis in Natlang. Only understood speech reaches the local voice synthesizer. Playback gain and pacing are mechanical.
+1. the player's own exchange (a reply, Mira, the Animus);
+2. people the player can see or hear;
+3. suggestions for the player;
+4. people elsewhere who are awake to the story (travelling, carrying something, due an event);
+5. everyone else, admitted only when a tier has a free slot and nothing more urgent waits.
 
-## The living bindings
+A beat lasts five and a half seconds. While a person within sight of the player is still
+thinking, the beat may hold for up to two more beats so their answer lands in the moment it
+belongs to. Far-away thinking never holds the clock. Thinking is drawn above the person.
+(crisp policy: it is a scheduling mechanism, not a decision about the story)
 
-A book pairs a natural-language rule of judgement with an executable recurring method. A reader considers the actual pages and the offered errand in a separate Natlang decision. Acceptance copies the pages into personal training. Passing a volume transfers its single physical copy. The title and the assertion of authorship carry no authority. The Animus writes new volumes on request. Ownership, proximity, compilation and version changes are mechanical. Couriers use the same roads and local observations as everyone else.
+## The bell and allegiance
 
-## Possessions and unfinished work
+The bell contest is a scenario rule. Each claimant adds `3·skill + resolve − fatigue (+3 fed)`
+for the household they stand for. Soldiers stand for their own household. A villager stands for
+whichever household their allegiance judgment chooses from their own regard, beliefs and promises;
+the judgment runs only when their memories have changed. Bread, kept loans, broken promises,
+letters and testimony therefore change who walks to the bridge. Items may carry scenario presence
+(the Silver Leaf) that counts only for the claimant who carries it.
 
-1. A single physical pack holds books, letters and clothing. An item exposes operations by kind and ownership. Transfer checks the exact copy, current version, proximity and room. Only deliberate writing creates letters. Rations remain a divisible stock with capacity and conservation rules.
-2. The editable receipt handler uses a typed Natlang judgement over the offered thing, optional destination, duties and sender. Accepting an errand schedules another invocation of that same method. The method walks, looks, waits, passes the thing or reconsiders. The engine knows how to resume any event with private data. It has no courier loop.
-3. Autonomous people including Mira share event processing, action validation, pack operations, motion and the watch clock. The player supplies manual actions. Scenario setup assigns starting methods, equipment, voice and model explicitly. Titles are descriptive. The council, three lights and win conditions remain authored scenario rules.
+## Mira
 
-Rooms have packs too. A visitor sees a cover and must take the copy before opening it.
-Books can teach a named event independently of the daily method. The Borrowed Road
-contains the same receipt method as the starting characters. A change of method cancels
-suspended calls to that method. Other methods keep their state and pending questions.
+`council/` is a Natlang program. `council.ts` orchestrates typed stages:
 
-## Playing the strategy on foot
+| Stage | Form | Why |
+| --- | --- | --- |
+| intent | `intent.nl`, decision among advice, order, hire, copy, revise, workshop | a finite choice |
+| advice | `advise.nl` | conversation only |
+| order | `order.nl` picks a present person and the exact words | narrow input: who is present and what they are doing |
+| charter | `charter.nl` writes a name, oath, routine and event methods | receives the actor manual only here |
+| workshop | `workshop.nl` writes a building's methods | receives the workshop manual only here |
+| verify | crisp: compile every body and rehearse the routine on a fictional yard | exact check; one more attempt carries the problem back |
 
-1. A road choice, approaching a person, a walk to a fixture and a player journey share terrain, speed and arrival checks. Sites label districts. Physical presence gates news, council, resources and scoring. A settlement boundary alone cannot deliver a report.
-2. Each witness observes a dated local record. Letters copy one chosen record from the author's knowledge and retain provenance through handoffs. Handwriting is testimony. The author cannot fabricate an attached snapshot. A typed Natlang judgement in the receipt method decides whether to take a written assignment.
-3. The field chart projects geography, personal observations, letters and council knowledge last acquired in person. It supplies travel and writing controls. No click can change a distant mind. Nearby people can carry a request, undertake it, or refuse.
-4. The player can contribute to the public bell contest in person. Shared stocks obey the same physical capacity and conservation rules for all people. The score and deadline stay visible during the adventure.
+The commander's seal is the acceptance of the verified proposal.
 
-## Remembering what to do next
+## The Animus
 
-* A character's event program names an intention, its perceptible cue and a continuation. Matching a place, visible person, time or idle movement uses that character's current observation. The continuation owns the choice to resume, abandon or ask for help.
-* Recall returns dated, source-labelled observations, testimony and private notes. A program chooses what matters. A memory carries no current object methods. Guest writes are proposals and a suspended judgement replays without duplicating them.
-* Motor control uses short steps, acceleration and braking, a tolerance band for following and smooth turning. This is a game controller inspired by feedback control. It does not fit human movement data.
+`animus/plan.nl` turns a private request into typed steps (`go`, `say`, `kindle`, `hand`, ...).
+The steps are data checked against the field before each one runs; there is no generated code.
+`animus/suggest.nl` proposes three things the player might say or ask next, from the player's
+own field, whenever the scene changes. Binding a book still carries method text, which is the
+book's content.
 
-## Personal knowledge
+## Onboarding
 
-SQLite indexes each actor's own evidence by campaign, owner, source, place, person and time.
-The game binds campaign and actor identity outside the guest. The caller supplies only search
-filters. The guest sees data records without object capabilities. Each decision reads a fixed
-prefix of saved evidence plus its observation's uncommitted records. Only a successful world
-save publishes additions. The JSON snapshot holds a sequence number. If publication stops
-between the SQLite commit and the snapshot rename, records past that number are discarded
-on recovery. Movement and current goals stay in the simulation.
-
-## The bread oath
-
-The four-day contest decides who keeps the crossing and sets the price of passage.
-A household can win by presence alone. The older compact gives a second source of
-influence to the holder of a physical witness seal. Its weight only counts with a
-pledge at the bell. Exploring, listening and carrying things change who can win.
-
-1. Conversation is a typed Natlang judgement over one speaker's character, eyewitness
-   marks, recent evidence and prior convictions. The character chooses what to say,
-   which conviction to revise, how strongly to hold it and whether to part with
-   an offered object. Their words can conceal their private conclusions.
-2. An actor program can also revise a conviction from a semantic decision or exact
-   observation. The engine validates the form, records the previous history through
-   SQLite and carries current convictions into future decisions. Testimony is fallible.
-3. Residents have authored lives and ordinary charters. A proximity check admits them
-   to the existing scheduler. An audible voice, a journey, a due event or an outstanding
-   judgement can keep someone involved. Away from contact idle households live off
-   their own stores, preserving the last state without running background minds.
-4. The engine checks custody, distance, the authority of a holder
-   to offer a possession and physical presence at the close of a watch. The journal and
-   map disclose learned verses and public rules. The elf's motives stay private.
-
-## One walkable campaign
-
-Mira takes petitions at Greykeep within speaking distance. A conversation at the yard
-can propose a charter. The commander reviews it, tries it and seals it in the same scene.
-Field orders must be audible. Only nearby people can receive them. The journal holds
-letters, traveling books and local notes. The field map never opens a second game.
-The seal is transferable like a book. An inscription is one way of persuading a holder.
-A letter carried by a trusted friend may work just as well.
+A short guide in the quest panel follows the first five things a commander does: walk, speak
+with Mira, ask the Animus for something, kindle a lantern stone and claim the bell. Each step is
+derived from the save (server.mjs `guide`). Suggestions fill the empty input.
 
 ## Local language and shared experience
 
@@ -170,10 +115,11 @@ typed function identifies what both people agreed to do. The entry applies only
 a matching change. This keeps a stray movement
 label on a reminiscence from silently sending a villager away.
 
-One background worker runs the Natlang frontend for new book editions, keeping
-type checking off the clock and the web server. The game binds the resulting
-module to its own host. Concurrent readers share a pending build, never a result
-of an actor's judgement. Compilation failures allow a new attempt.
+A book's verse is an argument of the shared judgment page, not a new program, so
+learning a book compiles nothing. In the attested speech edition the host binds
+the quoted name to one remembered loan; the voice then speaks from that fact,
+and an ambiguous or unknown reference becomes a fact asking which one is meant.
+The direct edition's lookup is a scored choice among the remembered titles.
 
 A word match accepted a reversal of buyer and seller. In the second speech
 suite a separate Natlang judge reads the speaker's situation, the request and

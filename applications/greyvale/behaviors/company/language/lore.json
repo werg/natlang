@@ -4,15 +4,11 @@
     "voice": "Speak as I. Address the visitor as you. Keep promises in the plain speech of your trade.",
     "agreement": "An invitation takes two voices. A question about the past leaves each traveller where they stood.",
     "witness": "A letter bears the writer’s word. The bearer may only know the road. Two copies of the same tale are one witness.",
-    "road": "A traveller carries news only as far as their feet have taken them. Voices can carry farther than clear words.",
     "ink": "A living book can teach its reader a craft. Passing the book leaves the lesson with a reader who studied it."
   },
   "subjects": {
     "voice": ["voice"],
     "agreement": ["agreement"],
-    "ask": ["witness", "ink"],
-    "move": ["road"],
-    "marshal": ["road", "witness"],
-    "reply": ["ink", "voice"]
+    "ask": ["witness", "ink"]
   }
 }

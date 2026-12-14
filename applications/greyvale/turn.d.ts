@@ -25,8 +25,9 @@ interface Plan {
   volume?: Volume
   transfers?: { to: string; food: number; text: string; dispatch?: string }[]
   state?: Record<string, unknown>
-  device?: string
   lesson?: string
+  /** With act claim: the household this person stands for at the bell (default their own). */
+  for?: 'blue' | 'red'
 }
 interface Voice {
   watch: number
@@ -83,7 +84,7 @@ interface Cue {
   watch?: number
 }
 interface Episode {
-  source: 'sight' | 'report' | 'letter' | 'voice' | 'note' | 'lesson' | 'belief'
+  source: 'sight' | 'report' | 'letter' | 'voice' | 'note' | 'lesson' | 'belief' | 'gift' | 'promise' | 'compact'
   watch: number
   person?: string | null
   text: string
@@ -123,7 +124,7 @@ interface Turn {
   beliefs: Belief[]
   places: Record<string, string>
   learned?: Record<string, Book>
-  practice(id: string): Promise<ReturnType<Turn['play']> | ReturnType<Turn['wait']> | Plan[]>
+  practice(id: string): Promise<ReturnType<Turn['play']> | ReturnType<Turn['wait']>>
   lessons: string[]
 
   intentions: { goal: string; cue: Cue }[]
@@ -154,9 +155,11 @@ interface Turn {
   superior: string | null
   receipts: unknown[]
   bells: number[]
-  adviceNow: string
   objective: string
-  rules: string
+  /** The households that contend for the bell. */
+  households: { id: 'blue' | 'red'; name: string }[]
+  /** What this person has witnessed of each household (villagers only): bread given, loans kept or broken, promises. */
+  regard: { witnessed: number; digest: string; promises: string[]; [household: string]: unknown }
   receivers: string[]
   elevation: number
   noise: number
@@ -177,10 +180,8 @@ interface Turn {
   steps: string[]
   acts: string[]
   state: Record<string, any>
-  answer: { key: string; value: string } | null
   play(plan: Plan): { kind: 'play'; plan: Plan }
   wait(): { kind: 'wait' }
-  ask(key: string, question: string, options: string[], evidence: unknown): unknown
 }
 interface Reference {
   id: string

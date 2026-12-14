@@ -12,16 +12,20 @@ export function inventory(a) {
     reference('Possession', { ...o, at: a.at, name: o.title }, 'owned', [
       'pass',
       ...(o.loan ? [] : ['lend']),
-      ...(a.inside ? ['put'] : []),
+      'put',
       ...operations[o.kind],
     ]),
   )
 }
-export function nearbyItems(s, a) {
-  const room = a.inside && s.fixtures.find((o) => o.id === a.inside)
-  return (room?.pack ?? []).map(({ id, version, kind, title }) =>
-    reference('Possession', { id, version, kind, title, at: a.at, name: title }, 'inside', ['take']),
-  )
+// A private pin remembers a place. A physical cache belongs to whoever can reach it.
+function containers(s,a) {
+ if(a.inside)return s.fixtures.filter(o=>o.id===a.inside)
+ const here=point(a)
+ return (s.caches??[]).filter(o=>gap(o,here)<=2)
+}
+export function nearbyItems(s,a) {
+ return containers(s,a).flatMap(room=>(room.pack??[]).map(({id,version,kind,title})=>
+  reference('Possession',{id,version,kind,title,at:a.at,name:title,...(a.inside?{}:{x:room.x,z:room.z})},a.inside?'inside':'local',['take'])))
 }
 export function receive(s, a, item, from, delivery) {
   a.pack.push(item)
@@ -90,7 +94,9 @@ export function checkAddress(address) {
 export function transfer(s, a, { method, id, version, to, delivery }) {
   const lend = method === 'lend'
   if (lend) method = 'pass'
-  const room = a.inside && s.fixtures.find((o) => o.id === a.inside)
+  const places=containers(s,a)
+  const room=method==='take'?places.find(o=>o.pack?.some(item=>item.id===id&&item.version===version)):
+   a.inside?places[0]:places.find(o=>gap(o,point(a))<0.05)??{...point(a),name:'A wayside cache',pack:[]}
   const source = method === 'take' ? room : a
   const destination = method === 'put' ? room : method === 'take' ? a : cast(s).find((b) => b.id === to)
   if (!source || !destination || source === destination) return
@@ -106,8 +112,12 @@ export function transfer(s, a, { method, id, version, to, delivery }) {
   }
   source.pack.splice(source.pack.indexOf(item), 1)
   item.version++
-  if (destination === room) (room.pack ??= []).push(item)
+  if (destination === room) {
+    if(!a.inside&&!places.includes(room))(s.caches??=[]).push(room)
+    ;(room.pack ??= []).push(item)
+  }
   else receive(s, destination, item, source.name, method === 'pass' ? delivery : undefined)
+  if(method==='take'&&!a.inside&&!room.pack.length)s.caches.splice(s.caches.indexOf(room),1)
   if (method === 'pass' || method === 'take')
     returned(s, destination, item, method === 'pass' ? source : null)
   return item

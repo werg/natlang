@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { localEnvironment, residentSpeech } from './language.mjs'
 import { training, speechExperiment } from './trials.mjs'
 import { histories } from './histories.mjs'
-import { astra, model } from './mind.mjs'
+import { astra, model } from './minds.mjs'
 const modes = ['direct', 'scoped', 'deliberate', 'attested']
 const path = join(import.meta.dirname, 'behaviors/company/language')
 function compile() {

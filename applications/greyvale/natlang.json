@@ -4,26 +4,17 @@
   "version": "0.1.0",
   "description": "The river compact, a live campaign.",
   "include": [
-    "answer.nl",
-    "animus.nl",
     "behaviors/**/*.nl",
     "behaviors/**/*.ts",
+    "council/*.nl",
+    "council/*.ts",
+    "animus/*.nl",
+    "animus/*.ts",
     "turn.d.ts",
-    "watch.nl",
-    "choose.nl",
-    "question.nl",
     "package.json",
     "README.md"
   ],
   "targets": {
-    "main": {
-      "entry": "answer.nl",
-      "arguments": [
-        {
-          "name": "message",
-          "type": "{ message:string; weather:string; workshops:unknown[]; manual:string; loopManual:string; rev:number; beat:number; t:number; time:string; day:number; sounds:{kind:string;db:number;watch:number}[]; voices:{watch:number; speaker:string; side:string; text:string; db:number; volume:string; understood:boolean; direct:boolean; overheard:boolean}[]; landscape:unknown; sightings:unknown[]; gold:number; levy:number; food:number; travel:unknown[]; bells:number[]; end:string; local:unknown[]; draft:unknown; objective:string; atlas:unknown; intel:unknown; history:unknown[]; events:unknown[]; syntax:string; pupils:unknown[]; terms:string }"
-        }
-      ]
-    }
+    "main": { "entry": "behaviors/judgment.nl" }
   }
 }

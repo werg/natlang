@@ -43,13 +43,17 @@ export async function perform(meeting: Meeting, stage: Stage, mode: Edition) {
       typeof e.settled === 'boolean',
   )
   const titles = records.map((r) => r.title)
-  if (mode === 'attested' && records.length) {
+  // Which remembered loan the visitor means, if any. The attested edition first asks whether this is
+  // a question about an account at all, then binds the quoted name; the others resolve directly.
+  let resolved = -1
+  let unresolved = ''
+  if (records.length && mode === 'attested') {
     const inquiry = await stage('testimony', { question }, () => testimony(question))
     if (inquiry.topic === 'account') {
       const quoted = bindQuotation(question, inquiry.subject)
       const subject =
         quoted?.words.filter((w) => !['the', 'a', 'an', 'my', 'your'].includes(w)).join(' ') ?? ''
-      const resolved = await selectReference(
+      const match = await selectReference(
         records,
         (r) => r.title,
         async (title) => {
@@ -57,47 +61,27 @@ export async function perform(meeting: Meeting, stage: Stage, mode: Edition) {
           return !!bindQuotation(question, name) || !!bindQuotation(title, subject)
         },
       )
-      const record = resolved.kind === 'selected' ? resolved.value : null
-      const lender = record?.lender === speaker ? 'I' : record?.lender
-      const borrower = record?.borrower === speaker ? 'me' : record?.borrower
-      const words = record
-        ? lender +
-          ' lent ' +
-          record.title +
-          ' to ' +
-          borrower +
-          '. ' +
-          (record.settled
-            ? 'It came home. The debt is paid.'
-            : (borrower === 'me' ? 'I owe' : borrower + ' owes') + ' its return.')
-        : resolved.kind === 'ambiguous'
-          ? 'Which one do you mean?'
-          : 'I have no tally for that. Whose mark does it bear?'
-      return {
-        words,
-        debtor: record ? (record.settled ? 'none' : record.borrower) : 'unknown',
-        response: 'conversation' as const,
-        tone: 'plain' as const,
-        trust: 'unchanged' as const,
-      }
+      if (match.kind === 'selected') resolved = match.index
+      else
+        unresolved =
+          match.kind === 'ambiguous'
+            ? 'The visitor could mean more than one loan you remember. Ask which one.'
+            : 'You keep no tally of the object the visitor names. Ask whose mark it bears.'
     }
-  }
-  const resolved =
-    records.length && mode !== 'attested'
-      ? await stage('reference', { question, titles }, async () => {
-          if (mode === 'direct') {
-            const answer = await account(question, titles)
-            const found = records.filter((r) => r.title === answer.item)
-            return found.length === 1 ? records.indexOf(found[0]!) : -1
-          }
-          const match = await selectReference(
-            records,
-            (r) => r.title,
-            (title) => matchesTitle(question, title),
-          )
-          return match.kind === 'selected' ? match.index : -1
-        })
-      : -1
+  } else if (records.length)
+    resolved = await stage('reference', { question, titles }, async () => {
+      if (mode === 'direct') {
+        const item = await account.among([...new Set(titles), 'none'])(question, titles)
+        const found = records.filter((r) => r.title === item)
+        return found.length === 1 ? records.indexOf(found[0]!) : -1
+      }
+      const match = await selectReference(
+        records,
+        (r) => r.title,
+        (title) => matchesTitle(question, title),
+      )
+      return match.kind === 'selected' ? match.index : -1
+    })
   if (!Number.isInteger(resolved) || resolved < -1 || resolved >= records.length)
     throw Error('Choose a remembered object or leave it unresolved.')
   const record = records[resolved]
@@ -121,6 +105,7 @@ export async function perform(meeting: Meeting, stage: Stage, mode: Edition) {
               : record.borrower + ' still owes its return.'),
         ]
       : []),
+    ...(unresolved ? [unresolved] : []),
   ]
   const choice =
     mode === 'deliberate'
