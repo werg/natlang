@@ -161,3 +161,13 @@ death, a newcomer and the first crawlers of a night, dawn banners and a late-gam
 the verdict and the hold's story. The server notices milestones (the first ore, block, ingot, jewel and meal,
 wealth thresholds, every marked rock dug out) and writes them into the chronicle as presentation; the steward's
 morning news leaves them out, so what the models read is unchanged.
+
+## Open (14 December 2026)
+
+- **Rewritten habits can ignore the order.** Bodil was told "always cut gems into jewels at the mason's bench before any
+  other work". His habit note said so, but the code repeated a dig rule and never crafted. Tiny Machines fixed the same
+  pattern with an exact behavioural check of what was taught, plus a code writer that follows the player's words over
+  the citizen's notes. The analogue here is a rehearsal hold with a gem in stock and a built mason's bench, in which
+  the ordered dwarf must craft. Until then, the notebook shows the mismatch to the player.
+- **The goal of 400 worked wealth by day 12 is set from simulation, not live play.** Tune it once someone has played a
+  full game with orders.
