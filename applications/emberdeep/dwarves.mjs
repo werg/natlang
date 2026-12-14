@@ -36,6 +36,8 @@ export function createLives(s, { ask }) {
   async function launch(d, source) {
     const life = { d, source, actor: null, running: false, job: null, ask: null, later: [], acts: 0, started: false, broken: false }
     actors.set(d.id, life)
+    // A fresh program has no question pending (a save may hold one from before).
+    d.pondering = null
     try {
       const actor = await createActor(program(source), {
         methods: METHODS,
