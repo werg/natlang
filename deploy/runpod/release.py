@@ -10,15 +10,15 @@ COMPONENTS = {
     "seed_kb": ("knowledge/seed.sqlite", "file", {"compiler"}),
     "query_projector": ("compiler/query-projector.pt", "file", {"compiler"}),
     "shared_basis": ("compiler/shared-basis.safetensors", "file", {"inference"}),
-    "decision_head": ("decision", "directory", {"inference", "vision"}),
+    "decision_head": ("decision", "directory", {"inference", "vision", "native"}),
     "adapter_release": ("default-adapter", "directory", {"inference", "vision"}),
-    "prompt_states": ("client/prompt-states", "directory", {"client"}),
-    "programs": ("client/programs", "directory", {"client"}),
+    "prompt_states": ("client/prompt-states", "directory", {"client", "inference", "vision", "native"}),
+    "programs": ("client/programs", "directory", {"client", "inference", "vision", "native"}),
     "vision_bridge": ("vision/bridge.pt", "file", {"vision"}),
     "vision_base": ("vision/base", "directory", {"vision"}),
     "writer_snapshot": ("compiler/writer-snapshot", "directory", {"compiler"}),
 }
-ROLES = {"inference", "compiler", "vision", "client"}
+ROLES = {"inference", "compiler", "vision", "native", "client"}
 FULL_REQUIRED = {"compiler", "scoped_kb", "admission", "seed_kb", "query_projector",
                  "shared_basis", "decision_head", "prompt_states"}
 
