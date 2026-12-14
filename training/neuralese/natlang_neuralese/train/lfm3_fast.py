@@ -63,11 +63,12 @@ def bucket_tokens(length: int, buckets: tuple[int, ...] = TOKEN_BUCKETS) -> int:
     return int(length)
 
 
-def static_bucket_tokens(length: int, buckets: tuple[int, ...] = TOKEN_BUCKETS, *, overflow_step: int = 4096) -> int:
+def static_bucket_tokens(length: int, buckets: tuple[int, ...] = TOKEN_BUCKETS, *, overflow_step: int = 32768) -> int:
     """Smallest static bucket >= ``length`` for zero-recompilation TPU/XLA execution.
 
-    Above the largest named bucket, rounds up to the next multiple of ``overflow_step`` so long
-    sequences still share a tiny fixed set of compiled XLA graphs.
+    Above the largest named bucket (65536), rounds up to coarse multiples of ``overflow_step``
+    (default 32768 -> 98304, 131072) so extra-long sequences share a single compiled XLA graph
+    instead of caching a separate multi-GiB backward executable every 4096 tokens in host RAM.
     """
     n = max(1, int(length))
     for b in buckets:

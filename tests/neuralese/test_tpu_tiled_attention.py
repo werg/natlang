@@ -312,3 +312,15 @@ def test_xl_tpu_checkpoint_cpu_offload_preserves_forward_and_backward():
     assert torch.equal(x_off.grad, x_ref.grad)
     assert torch.equal(w_off.grad, w_ref.grad)
 
+
+def test_static_bucket_tokens_collapses_xl_overflow_buckets():
+    from natlang_neuralese.train.lfm3_fast import static_bucket_tokens
+
+    assert static_bucket_tokens(65536) == 65536
+    # All XL sequences in (65536, 98304] share ONE compiled XLA bucket (98304) instead of
+    # spawning 8 separate ~4-6 GiB host-RAM executables every 4096 tokens.
+    for length in (65537, 69632, 77824, 81920, 86016, 90112, 94208, 98304):
+        assert static_bucket_tokens(length) == 98304
+    assert static_bucket_tokens(98305) == 131072
+    assert static_bucket_tokens(131072) == 131072
+

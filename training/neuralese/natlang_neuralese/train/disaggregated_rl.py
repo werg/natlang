@@ -21,6 +21,7 @@ ideal for Colab TPU over an existing SSH ControlMaster tunnel).
 from __future__ import annotations
 
 import collections
+import gc
 import http.client
 import http.server
 import json
@@ -959,8 +960,11 @@ def execute_disaggregated_rl_step(
                         'loss': round(_batch_loss_val, 4),
                         'elapsed_s': round(time.time() - t_pol, 1),
                     }), flush=True)
-            forward_tokens += int(ids_t.shape[0])
-            del ids_t, pos_t, tgt_t, h, h_head, logp_full, policy_full, loss
+            bucket_len = int(ids_t.shape[0])
+            forward_tokens += bucket_len
+            del ids_t, pos_t, tgt_t, h, h_head, logp_full, policy_full, loss, imports_d, inv_t
+            if device.type == 'tpu' and bucket_len > lfm3_fast._TILED_ATTN_XL_LEN:
+                gc.collect()
 
         # 3. Decision option-softmax + optional decision token KL
         decisions_trained = 0
