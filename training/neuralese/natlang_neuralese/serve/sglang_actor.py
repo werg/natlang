@@ -716,6 +716,39 @@ class SglangEngine(Engine):
                 key = prefix + '_seconds_total' + label
                 metrics[key] = metrics.get(key, 0.0) + time.monotonic() - started
 
+    def compiler_query_block(self, ids):
+        """Ephemeral base-policy state for the native query projector.
+
+        Use the existing SGLang capture scheduler with ordinary (not producer)
+        tokens. Never archive a live query in the public artifact namespace.
+        """
+        from ..model.state_block import native_state_metadata
+        from .store import read_native_state_file
+        ids = list(ids)
+        if not ids or not self.sglang_url:
+            raise ValueError('compiler query requires a bound SGLang engine and nonempty tokens')
+        metadata = native_state_metadata(
+            text='', architecture=self.native_identity['architecture'],
+            tokenizer_fingerprint=self.native_identity['tokenizer_fingerprint'],
+            checkpoint_sha256=self.native_identity['checkpoint_sha256'],
+            embedding_weight_sha256=self.native_identity['embedding_weight_sha256'],
+            layer_kinds=self.sglang_export['layer_kinds'])
+        def capture():
+            path = self._sglang_capture(ids, 0, len(ids), metadata)
+            try:
+                stored = read_native_state_file(path)
+                if stored.metadata() != metadata or stored.token_ids.tolist() != ids:
+                    raise ValueError('SGLang query capture does not match the requested base tokens')
+                if stored.positions.tolist() != list(range(len(ids))):
+                    raise ValueError('SGLang query capture has unexpected positions')
+                return stored.load()
+            finally:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+        return self._measure_native_endpoint('compiler_query_sglang', capture)
+
     def native_write_text(self, text, *, value_type=None, adapters=None, context=None):
         effective = getattr(self, 'native_default_adapters', None) if adapters is None else (adapters or None)
         if effective or not self.sglang_url:
