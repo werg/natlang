@@ -266,7 +266,7 @@ class R2Store(TensorStore):
         raise RuntimeError("owner metadata contention; retry request")
 
     def hold(self, owner, block_ids):
-        ids = set(block_ids)
+        ids = sorted(set(block_ids))
         existing = {ident for ident, present in zip(ids, self._io.map(self.contains, ids)) if present}
         if not existing:
             return
@@ -304,8 +304,10 @@ class R2Store(TensorStore):
         # Release holds atomically. Physical GC must be a separate coordinated
         # mark/sweep with an admission barrier; never delete from live workers.
         if owner is not None:
+            ids = sorted(set(referenced))
+            existing = {ident for ident, present in zip(ids, self._io.map(self.contains, ids)) if present}
             def mutate(value):
-                new = sorted(set(referenced) | set(value["pins"]))
+                new = sorted(existing | set(value["pins"]))
                 if new == value["holds"]:
                     return False
                 value["holds"] = new
