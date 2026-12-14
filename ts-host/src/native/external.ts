@@ -37,3 +37,36 @@ export function declarationNamespace(name: string, declarations: string): string
   }
   return `declare namespace ${name} {\n${members.join('\n')}\n}`;
 }
+
+/** Discover public operations on a declared interface without loading any implementation.
+ * Resolve inherited and overloaded methods once, then select grants per observation. */
+export function interfaceMethods(declarations: string, interfaceName: string): (grants: readonly string[]) => Record<string, string> {
+  const name = 'operations.d.ts';
+  const file = ts.createSourceFile(name, declarations, ts.ScriptTarget.Latest, true);
+  const options = { noLib: true, noResolve: true, types: [] as string[], strict: true };
+  const host: ts.CompilerHost = {
+    fileExists: path => path === name, readFile: path => path === name ? declarations : undefined,
+    getSourceFile: path => path === name ? file : undefined, writeFile: () => {},
+    getDefaultLibFileName: () => '', getCurrentDirectory: () => '', getDirectories: () => [],
+    getCanonicalFileName: path => path, useCaseSensitiveFileNames: () => true, getNewLine: () => '\n',
+  };
+  const program = ts.createProgram([name], options, host);
+  const error = program.getSyntacticDiagnostics(file)[0];
+  if (error) throw new TypeError('Fix the interface declaration: ' + ts.flattenDiagnosticMessageText(error.messageText, ' '));
+  const declaration = file.statements.find(s => ts.isInterfaceDeclaration(s) && s.name.text === interfaceName);
+  if (!declaration) throw new TypeError('Declare a top-level interface named ' + interfaceName + '.');
+  const checker = program.getTypeChecker();
+  const methods = new Map<string, string>();
+  for (const member of checker.getTypeAtLocation(declaration).getProperties()) {
+    const signatures = checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(member, declaration)).getCallSignatures();
+    if (!signatures.length) continue;
+    const doc = ts.displayPartsToString(member.getDocumentationComment(checker));
+    methods.set(member.name, [doc, ...signatures.map(sig => member.name +
+      checker.signatureToString(sig, declaration, ts.TypeFormatFlags.NoTruncation))].filter(Boolean).join('\n'));
+  }
+  return grants => Object.fromEntries([...new Set(grants)].map(key => {
+    const signature = methods.get(key);
+    if (!signature) throw new TypeError('Declare callable ' + key + ' on ' + interfaceName + ' before granting it.');
+    return [key, signature];
+  }));
+}

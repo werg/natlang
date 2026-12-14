@@ -3962,3 +3962,11 @@ The four game calls now take typed records. Stringifying entire scenes previousl
 of arguments. Mira receives the guest's async TypeScript declarations. People see only their own
 perceptions, including voice clarity and addressee status. Unintelligible speech has empty text.
 Named decisions replay with fresh observations. The change is local to Greyvale.
+
+### Greyvale object discovery · 2026-12-14
+
+The Node host now offers explicit, grant-filtered method signatures and documentation for a
+declared interface. This is additive. Existing host services keep their existing declarations.
+Greyvale passes scoped references, owned letters, remembered sightings, weather and room state
+to its decision functions. Mira can write named actor and workshop events. Each private question
+uses the existing typed question readout with only that event's evidence and personal context.

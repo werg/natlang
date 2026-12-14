@@ -43,3 +43,18 @@ Redhaven including its marshal. No captain owns the state of a follower.
    movement. Only understood orders from one's own superior change duty. Trust belongs to the actor.
 4. The atlas draws the same height field, fixtures and the commander's own perceptions. Remote
    stores and eyewitness accounts still require dispatches. Drawing and interpolation are mechanical.
+
+## Event programs and references
+
+1. Each person has a recurring method and named event methods. A handler can call a named
+   natural-language decision through question.nl. Per-event continuations, inboxes, private
+   state and proposed effects are data. Ready handlers run even while another question is pending.
+   Physical proposals share one action per watch. Commit checks the current reference and ownership.
+2. Mira writes handler bodies and commissions local workshops through answer.nl. Guest TypeScript
+   runs in the isolated interpreter. Fixture events receive only a copy of their own state, weather,
+   and public event data. Inventory transfers are exact host operations.
+3. Weather, wetness, fatigue, delivery, decay of access with distance and the calendar are exact
+   mechanisms. The person chooses the meaning of an event. Old observations retain no live methods.
+4. The Node host uses TypeScript's checker to enumerate a declared interface's callable members,
+   including inherited signatures, restricted to names granted by the application. This is purely
+   declaration plumbing. The application still enforces access when committing an operation.

@@ -277,3 +277,13 @@ no scorer is available. Graph budgets meter decision requests instead of disabli
 Refinement verdict keys bind the canonical value, relational context, untrusted provenance, normalized predicate,
 judge system prompt, and declared model identity/revision/configuration. Anonymous runtime scorers reuse verdicts only
 for the same scorer within one task.
+
+### Discover methods on scoped Node objects
+
+Use `interfaceMethods(declarations, "Box")` from `@natlang/node` once with a self-contained
+TypeScript declaration string. Call the returned function with an array of granted method names
+to obtain a serializable name-to-signature map including documentation and overloads. Include
+this map in an observation to let a model discover currently available operations. Check grants
+again at invocation. Descriptions alone grant no access. Fix declaration syntax errors in the
+supplied string, declare the requested top-level interface, and grant only callable members
+declared there or on its local bases. External imports and library files are not loaded.

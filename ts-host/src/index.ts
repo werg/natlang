@@ -182,3 +182,4 @@ export type {
   FormatSubagentTraceOptions,
   ChunkyMegachunkBridgeOptions,
 } from './model/index.js';
+export { interfaceMethods } from './native/external.js';
