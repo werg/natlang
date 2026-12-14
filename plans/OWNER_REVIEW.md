@@ -64,3 +64,6 @@ new-row addition and exact sparse-master precision promotion in the optimizer;
 decomposition in
 [REASONING_TOKEN_ROWS_DECOMPOSITION.md](neuralese/shared-state/REASONING_TOKEN_ROWS_DECOMPOSITION.md).
 Separate independent integrated review requested before production adoption.
+
+- 2026-12-14 · [Executable guides and rehearsal](../docs/DESIGNING_WITH_NATLANG.md).
+  See applications/program-improver/DECOMPOSITION.md and the Greyvale workshop.

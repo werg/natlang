@@ -9,6 +9,13 @@ Build an application in which natlang owns semantic judgments and domain-specifi
 
 Start by locating the installed `@natlang/node` / `@natlang/browser` version or the checkout and any existing embedding. Reuse its runtime and model lifecycle. Repository paths in the references are lookup hints relative to a natlang checkout.
 
+## Prove the boundary with an example
+
+Use `natlang guide author` to sketch the view, judgment and commit. Exercise the real entry from a
+cloned snapshot with `defineRehearsal` from `@natlang/node/optimize`. Project the effect the user
+experiences. Verify that swapping the observer changes only what they can learn. Run
+`natlang guide developer` for the diagnostic sequence. See [hosts](references/hosts.md).
+
 ## Choose the boundary
 
 Read [hosts and model drivers](references/hosts.md) for the runtime, compilation, services, and model transport; [frontend applications](references/frontend.md) for browser models, event loops, and generated interfaces; [terminal applications](references/terminal.md) for CLIs, packages, sessions, and event streams; [effects and recovery](references/recovery.md) for native objects, concurrency, and durability; [call records and compilations](references/records.md) for the machine's record of calls, opting values out of it, and compiled cases. Read [refinements](references/refinements.md) for `Is<T, P>` settings, crisp checkers, the `refinement-*` error codes and their recovery. Read [fused pipelines](references/fusion.md) for the `fusion` setting, the qualification certificate and the `fusion_*` trace events. Read [native Neuralese state](references/native-state.md) for native model servers, `Neuralese<T>` values and student prompt rendering. Read [delivery scenarios](references/delivery.md) before claiming an integration complete.

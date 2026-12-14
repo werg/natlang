@@ -27,6 +27,7 @@ function help(): string {
 
 ${tables([
     ['Start', [
+      ['guide [user|author|developer]', 'Read a guide or apply it to a brief.'],
       ['init [DIRECTORY]', 'Create a program with a sample input and examples.'],
       ['check [PROJECT]', 'Type-check a program without calling a model.'],
       ['call FUNCTION.nl [ARG...]', 'Call a natural-language function.'],
@@ -317,6 +318,11 @@ holds it until Ctrl+C, so other natlang commands use it at once instead of start
 login signs in with a provider subscription in the browser (providers that offer one).
 API-key providers read their documented environment variable, such as ANTHROPIC_API_KEY.
 natlang dashboard → Models connects providers (subscription sign-in or API key) from the browser.`,
+  guide: `natlang guide [user|author|developer] [--json]
+natlang guide [user|author|developer] --inputs FILE [--profile NAME | --provider ID --model ID] [--json]
+Read the installed instructions offline. With --inputs, send the supplied JSON
+{"goal":"...","evidence":...} to the selected model for a structured recommendation.
+Evidence is optional. Supply only shareable development observations. The default is author.`,
   doctor: `Check the natlang installation and model configuration:
   natlang doctor [--profile NAME] [--provider ID] [--model ID] [--program DIR] [--store DIR] [--json]
 Prints the model, the runtime, whether the model is reachable, where the cache and runtime live, and

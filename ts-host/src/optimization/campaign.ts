@@ -18,6 +18,7 @@ import {
   type SkillBundleMatch,
   type SkillTransferScreenResult,
 } from './skill-bundles.js';
+import { guide } from './guide.js';
 import { teach, type TeachingMethod, type TeachingOptions } from './teaching.js';
 
 export type CampaignMove =
@@ -153,6 +154,25 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
       replicates: opts?.replicates ?? options.probeReplicates,
     });
     return probeReport;
+  }
+
+  /** Apply the developer guide within the same allowance. Only aggregate diagnostics leave the host by default. */
+  async function advise(rehearsal?: { report(probe: LocalProbeReport): unknown }) {
+    if (confirmedReport) throw Error('Start a new campaign after confirmation.');
+    if (!probeReport) throw Error('Run probe() before requesting a review.');
+    const evidence = {
+      findings: rehearsal
+        ? rehearsal.report(probeReport)
+        : { baselines: probeReport.baselines, contrasts: probeReport.contrasts },
+      disagreements: probeReport.selfDisagreements.length,
+      usage: gateway.snapshot(),
+    };
+    return strategistRuntime.run(() =>
+      guide('developer').advise({
+        goal: options.objective ?? prepared.suite.teaching?.objective ?? '',
+        evidence,
+      }),
+    );
   }
 
   async function transfer(bundleId?: string): Promise<SkillTransferScreenResult | null> {
@@ -293,6 +313,8 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
         ...(probeReport
           ? {
               probe: {
+                contrasts: probeReport.contrasts,
+                baselines: probeReport.baselines,
                 invarianceViolations: probeReport.invarianceViolations.length,
                 selfDisagreements: probeReport.selfDisagreements.length,
                 boundaryInputs: probeReport.boundaryInputs.length,
@@ -432,6 +454,7 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
 
   return {
     directory: lesson.directory,
+    advise,
     diagnose,
     probe,
     transfer,

@@ -355,6 +355,7 @@ export async function diagnoseCausal(
 }
 
 export type LocalPerturbation = {
+  changes?: readonly string[];
   label: string;
   input: unknown;
   /** Default true: expects the same output/observation as the unperturbed input. Set false for role-reversals where output MUST change. */
@@ -379,7 +380,16 @@ export type SelfDisagreement = {
   agreementRate: number;
 };
 
+type ProbeStatus = 'passed' | 'failed' | 'unavailable';
 export type LocalProbeReport = {
+  baselines?: readonly { caseId: string; status: ProbeStatus; failedGates: string[] }[];
+  contrasts?: readonly {
+    baseCaseId: string;
+    label: string;
+    changes: readonly string[];
+    status: ProbeStatus;
+    failedGates: string[];
+  }[];
   schema: 'natlang.local-probe/v1';
   frontierCallsSpent: number;
   studentRolloutsSpent: number;
@@ -485,9 +495,11 @@ export async function probeLocalWeaknesses(
     }
   }
 
+  const available = (row: EvaluationResult) => row.status === 'scored' && row.outcome.kind === 'returned';
+  const failedGates = (row: EvaluationResult) => Object.keys(row.gates).filter((key) => !row.gates[key]);
   const selfDisagreements: SelfDisagreement[] = [];
   for (const tc of selectedCases) {
-    const runs = outputsByCase.get(tc.id) ?? [];
+    const runs = (outputsByCase.get(tc.id) ?? []).filter(available);
     if (runs.length < 2) continue;
     const counts = new Map<string, { value: unknown; count: number }>();
     for (const run of runs) {
@@ -509,6 +521,18 @@ export async function probeLocalWeaknesses(
   }
   selfDisagreements.sort((a, b) => a.agreementRate - b.agreementRate || a.caseId.localeCompare(b.caseId));
 
+  const baselines = baseBatch.results
+    .filter((r) => requestedIds.includes(r.caseId))
+    .map((r) => ({
+      caseId: r.caseId,
+      failedGates: failedGates(r),
+      status: (!available(r)
+        ? 'unavailable'
+        : Object.values(r.gates).every(Boolean) && r.quality === 1
+          ? 'passed'
+          : 'failed') as ProbeStatus,
+    }));
+  const contrasts: NonNullable<LocalProbeReport['contrasts']>[number][] = [];
   // 3. Metamorphic / invariance perturbations (local student only!)
   const invarianceViolations: InvarianceViolation[] = [];
   if (options.perturb) {
@@ -561,6 +585,18 @@ export async function probeLocalWeaknesses(
         if (!info) continue;
         const bRow = baseById.get(info.base.id);
         if (!bRow) continue;
+        const record = (status: ProbeStatus) =>
+          contrasts.push({
+            baseCaseId: info.base.id,
+            label: info.spec.label,
+            changes: info.spec.changes ?? [],
+            failedGates: failedGates(pRow),
+            status,
+          });
+        if (!available(bRow) || !available(pRow)) {
+          record('unavailable');
+          continue;
+        }
         const expectSame = info.spec.expectSame !== false;
         const bOut = project(bRow);
         const pOut = project(pRow);
@@ -569,6 +605,7 @@ export async function probeLocalWeaknesses(
           : expectSame
             ? canonical(bOut ?? null) === canonical(pOut ?? null)
             : canonical(bOut ?? null) !== canonical(pOut ?? null);
+        record(ok ? 'passed' : 'failed');
         if (!ok) {
           invarianceViolations.push({
             baseCaseId: info.base.id,
@@ -608,6 +645,8 @@ export async function probeLocalWeaknesses(
 
   return {
     schema: 'natlang.local-probe/v1',
+    baselines,
+    contrasts,
     frontierCallsSpent: (gateway.ledger.roles?.judge?.modelCalls ?? 0) - judgeBefore,
     studentRolloutsSpent,
     invarianceViolations,

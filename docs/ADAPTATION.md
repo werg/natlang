@@ -186,3 +186,9 @@ for a working example.
    Free-text guidance uses a driver wrapper and needs that same wrapper at
    deployment. The source campaign score measures the complete selected
    program. Confirm each transfer again at its destination.
+
+### Generate the cases from behavior
+
+The [design walkthrough](DESIGNING_WITH_NATLANG.md) shows how to generate related cases from
+snapshots with `defineRehearsal`, replay the simpler subsets of one failure and run the executable
+developer guide within the strategist's allowance. The guides are also available with `natlang guide`.

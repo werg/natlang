@@ -410,3 +410,14 @@ measures candidates and enforces the declared selection rule. Only training data
 enters the lesson. Freezing, one final examination, binding and writing evidence
 are state transitions with mechanical preconditions. Hosts supply external model
 drivers, optional fitting services and the independent scoring fixture.
+
+## From a user's goal to a reproducible experiment
+
+Three typed guides own the interpretation of a brief. The user guide elicits observable success and ambiguity,
+the author guide chooses reusable semantic operations and contrasts, and the developer guide locates the next
+discriminating experiment from evidence. Each body doubles as offline instructions. The host selects an explicit
+audience, loads the same bundled source for execution or reading, and accepts only supplied context.
+The rehearsal host clones finite snapshots, replays named changes, projects a participant's observation, and
+indexes independent expected outcomes by observation. Only the application knows the lawful transition,
+perspective and scoring rule. The host checks collisions and split membership, counts actually scored contrasts
+and finds inclusion-minimal failures among observed subsets. The existing campaign chooses what to teach.

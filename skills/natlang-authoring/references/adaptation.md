@@ -191,3 +191,15 @@ For full local-model adaptation campaigns, install and follow the companion [`na
   - Error `"Decision compilation requires a student driver that supports scored decisions (.decide)."`: supply a scoring-capable student driver or decision backend before compiling a finite decision.
   - Error `"Crisp fast-path rejected by 0-FP verifier: ..."`: tighten the crisp fast-path guard so false positives and errors are zero on both dev and confirmation partitions and coverage meets `minCoverage`.
 - `adapt(prepared, options)` wraps `teach()`, causal attribution, local probing, cross-application typed skill bundles (`packageSkillBundle`, `matchSkillBundles`, `screenSkillTransfer`), two-tier screening, and a live 3-axis Pareto frontier ledger (`quality`, `servingCostMultiplier`, `frontierCallsSpent`, paired 95% group-clustered bootstrap CI) behind the Natlang strategist `adaptCampaign.nl`. Error `"Adaptation method <name> is not registered."`: register the requested method in `options.methods` or via `createBuiltInTeachingMethods`.
+
+### Generate related cases
+
+Use `defineRehearsal({identity,families,observe,expected,target,project})` from `@natlang/node/optimize`.
+A family has a unique group, split, cloneable snapshot and optional axes of named edits, for example
+`axes: {time: {returned: s => { s.returned = true }}}`. Apply edits synchronously to their private fork.
+If a base is illegal, supply a lawful snapshot. If two observations collide, merge equivalent cases
+or allow uncertainty when the observer cannot tell. Pass the returned cases and oracle into the suite,
+and perturb and project into adapt. Inspect preview() for training IDs. replay(id, execute, observe)
+calls the async entry on each simpler view and compares its projection to target(expected). For an
+unregistered observation, regenerate it from the family. For a missing review, run campaign.probe()
+before campaign.advise(lab) and start a fresh campaign after confirmation.

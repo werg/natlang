@@ -4,6 +4,13 @@ Run repeatable automation with ordinary local or hosted models: TypeScript handl
 natural-language functions handle focused judgments, and a configured decision model scores finite choices.
 This guide covers model setup, running and inspecting programs, compiled programs, and the dashboard.
 
+## Describe the result you need
+
+Run `natlang guide user` for questions you can answer before writing code. For a tailored brief,
+save a JSON object with a `goal` and optional `evidence` and run `natlang guide user --inputs brief.json`.
+This sends those fields to the configured model. [See the design walkthrough](DESIGNING_WITH_NATLANG.md)
+for the author and developer views, offline replay and local probing.
+
 ## First result and first edit
 
 Choose an executor and a real decision model first; see [model setup](#model-setup). Then, from the root of a natlang

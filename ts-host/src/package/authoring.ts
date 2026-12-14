@@ -1,3 +1,4 @@
+import { guide } from '../optimization/guide.js';
 /** Project scaffolding and saved input/output examples. No model calls are needed to create a program. */
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
@@ -80,8 +81,7 @@ function inboxProgram(name: string, profile?: string): Record<string, string> {
     'tsconfig.json': json({ compilerOptions: { target: 'ES2023', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, skipLibCheck: true,
       noEmit: true, types: ['node'] }, include: ['*.ts'] }),
     '.gitignore': '.natlang/\nnode_modules/\n*.d.nl.ts\n',
-    'README.md': inboxReadme(name),
-    'AGENTS.md': INBOX_AGENTS,
+    ...projectGuides(inboxReadme(name), INBOX_AGENTS),
     'CLAUDE.md': '@AGENTS.md\n',
   };
 }
@@ -261,8 +261,7 @@ function classifierProgram(name: string, options: { input?: string; profile?: st
     'examples.json': JSON.stringify(custom ? [] : [{ name: 'duplicate charge', function: 'answer.nl', inputs: { [parameter]: input }, expected: 'billing' }], null, 2) + '\n',
     'package.json': JSON.stringify({ name, private: true, type: 'module' }, null, 2) + '\n',
     '.gitignore': '.natlang/\nnode_modules/\n*.d.nl.ts\n',
-    'README.md': programReadme(name, parameter),
-    'AGENTS.md': agentGuide(parameter),
+    ...projectGuides(programReadme(name, parameter), agentGuide(parameter)),
     'CLAUDE.md': '@AGENTS.md\n',
   };
 }
@@ -352,3 +351,10 @@ export function createFunction(root: string, file: string): string {
   return path;
 }
 
+
+function projectGuides(readme: string, agents: string) {
+  return {
+    'README.md': readme + '\n## Describe a useful change\n\n' + guide('user').instructions + '\n\nRun `natlang guide developer` to investigate a failure.\n',
+    'AGENTS.md': agents + '\n## Design from outcomes\n\n' + guide('author').instructions + '\n\nUse `natlang guide developer` when a case fails.\n',
+  };
+}

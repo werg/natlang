@@ -611,6 +611,7 @@ test('campaign admission, fitting and strategy share the lesson state and allowa
     return original(x);
   };
   const steps = [
+    { observation: 'one reversal', competingExplanations: [], experiment: 'swap', repair: 'scope', regression: 'ask', confirmation: 'fresh' },
     { move: 'curriculum', exercises: [0], reason: 'isolate a reversal' },
     { move: 'fit', method: 'local', reason: 'learn' },
   ];
@@ -645,8 +646,9 @@ test('campaign admission, fitting and strategy share the lesson state and allowa
   const probe = await campaign.probe();
   assert.equal(probe.boundaryInputs.length, 1);
   assert.deepEqual(calls, ['bob lent alice cart']);
+  assert.equal((await campaign.advise()).observation, 'one reversal');
   await campaign.run(2);
-  assert.equal(campaign.usage().roles.reflection.modelCalls, 2);
+  assert.equal(campaign.usage().roles.reflection.modelCalls, 3);
   assert.equal(campaign.usage().proposals, 2);
   assert.equal(campaign.usage().rollouts, 3 + 1 + 1 + 4);
   assert.equal(fitted.cases.length, 4);

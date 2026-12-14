@@ -7,3 +7,5 @@ export * from './teaching.js';
 export * from './methods.js';
 export * from './skill-bundles.js';
 export * from './campaign.js';
+export * from './guide.js';
+export * from './rehearsal.js';

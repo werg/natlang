@@ -314,3 +314,13 @@ Use `teach` from `@natlang/node/optimize` with a prepared evaluation suite, stud
 * If an exercise is refused, check that the oracle reproduces declared groups, handles the input and excludes protected siblings. A reusable bank needs an intact digest and a destination oracle.
 * Interventions require training cases. Select a recorded generation from a failed case. A divergent prefix needs a reproducible fixture. Scored decisions still participate in evaluation, but a case using one cannot supply a generated replay.
 * Finish pending operations before the next step. For a closed, exhausted or examined session start a fresh run directory. Keep the final groups sealed when developing further changes.
+
+### Rehearsal and guide integration
+
+Import `guide` and `defineRehearsal` from `@natlang/node/optimize`. Read `guide('author').instructions`
+offline, or use `runtime.run(() => guide('author').advise({goal,evidence}))` with a nonempty goal
+and shareable data. Choose user, author or developer. Inside a campaign call `probe()` before
+`advise(lab)` to use the same strategist budget. Use cloneable snapshots disconnected from live
+services, derive inputs with observe and expected values independently with expected. Keep each
+source family in a unique group. If observations collide, remove duplicates or model uncertainty.
+Use a training ID from preview() for replay. Reserve full effect checks for the suite.

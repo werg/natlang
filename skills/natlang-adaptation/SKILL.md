@@ -9,6 +9,15 @@ Use this skill when a Natlang program works on a frontier model (or partially wo
 
 Keep the core metric in view at every step: **verified unseen local capability installed per unit of frontier intelligence spent, at the lowest serving cost on the Pareto frontier**.
 
+## Discover a failure before teaching
+
+Run `natlang guide developer` for the offline procedure. Use `defineRehearsal` from
+`@natlang/node/optimize` to cross named changes on cloned snapshots and keep siblings together.
+Inspect `lab.preview()` before spending calls. Pass `lab.cases` and `lab.oracle` into the suite and
+`lab.perturb` and `lab.project` into `adapt`. Inspect `lab.report(await campaign.probe())`. Replay
+a minimal failure with `lab.replay(id, execute, observe)`. Use `await campaign.advise(lab)` for a
+budgeted frontier review of failed checks and coverage. The advice has no publication authority.
+
 ## Campaign workflow
 
 ### Phase 1 — Establish the envelope and isolate causal culprits

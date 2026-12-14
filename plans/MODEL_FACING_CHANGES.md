@@ -4057,3 +4057,10 @@ authorship and resumable event methods. The ordinary receipt method asks a typed
 from the bearer's program. Equipment and model assignment are independent of titles.
 Spoken orders stay in hearing and order memory. They no longer create letters. Mira can
 receive and study possessions. Requests for company go through local speech and a reply.
+
+### 2026-12-14 · Executable guides and rehearsal
+
+The same Natlang instructions now serve starter projects, offline readers and model-backed reviews.
+Campaign strategists receive measured changes and failed checks. Failed executions are excluded from
+semantic disagreement. Greyvale exposes local loan events and asks speakers to distinguish an active
+borrower, a settled debt, missing evidence and unrelated subjects. Review the spoken answer separately.

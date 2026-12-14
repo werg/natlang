@@ -8,6 +8,11 @@ Bring any ordinary local or hosted chat model — export `OPENAI_API_KEY`, `ANTH
 
 Read [**natlang, explained**](https://werg.github.io/natlang/) for an illustrated, interactive introduction in eight chapters (source in [`website/`](website/)).
 
+Start with a consequence a user can recognize. Run `natlang guide user` to describe it,
+`natlang guide author` to design the program, or `natlang guide developer` to isolate a failure.
+Each guide is an executable Natlang function. [Try a worked example](docs/DESIGNING_WITH_NATLANG.md)
+that catches a wrong recipient even when the most complicated test passes.
+
 ## Every prompt is a function
 
 With NatLang's drop-in TypeScript loader or bundler plugins, inline semantic functions run directly without a separate build step:

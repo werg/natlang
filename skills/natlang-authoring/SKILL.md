@@ -14,6 +14,16 @@ effects and application state boundaries; the runtime checks function results ag
 `natlang check` and the installed declarations are the authority. If this skill disagrees with them, trust the tool
 and say so.
 
+## Start from a consequence
+
+Run `natlang guide author` offline when designing a workflow. Apply it to a shareable JSON brief
+with `natlang guide author --inputs brief.json --json` if a separate model perspective would help.
+The brief has a nonempty `goal` and optional `evidence`. Run `natlang guide user` to clarify the brief.
+Before editing, name one observable effect, the participant's available evidence, one alternative
+wording that should preserve the effect and one changed fact that should reverse it. Give a recurring
+capability a reusable operation and a rehearsal. Use `natlang guide developer` and
+[adaptation](references/adaptation.md) when a case fails.
+
 ## Choose the owner of composition
 
 For an open-ended goal, give the responsible semantic function the relevant domain operations and reusable semantic

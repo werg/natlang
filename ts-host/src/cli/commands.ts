@@ -1095,6 +1095,24 @@ const jsonDiagnostic = (item: NatlangDiagnostic) => ({ file: item.file, line: it
 export async function runCommand(command: string, words: string[], parsed: Parsed): Promise<number> {
   await defaultProviderModel(parsed);
   const json = parsed.options.has('--json');
+  if (command === 'guide') {
+    acceptOptions(parsed, ['--json', '--inputs', '--profile', '--provider', '--model', '--yes']);
+    noTrailingArguments(parsed);
+    const { audiences, guide } = await import('../optimization/guide.js');
+    const audience = (words[0] ?? 'author') as typeof audiences[number];
+    if (words.length > 1 || !audiences.includes(audience)) throw usageError('choose user, author or developer');
+    const { instructions, advise } = guide(audience);
+    const file = option(parsed, '--inputs');
+    if (!file) output(json ? { audience, instructions } : instructions, json);
+    else {
+      const brief = JSON.parse(readFileSync(existingPath(file, '--inputs'), 'utf8'));
+      if (typeof brief?.goal !== 'string' || !brief.goal.trim()) throw usageError('supply a JSON object with a nonempty goal');
+      parsed.options.set('--no-weights', true);
+      const advice = await withModelRuntime(parsed, runtime => runtime.run(() => advise(brief)), undefined, { calls: false });
+      output(json ? advice : JSON.stringify(advice, null, 2), json);
+    }
+    return 0;
+  }
   if (command === 'init') {
     acceptOptions(parsed, ['--template']); noTrailingArguments(parsed);
     if (words.length > 1) throw usageError('usage: natlang init [DIRECTORY] [--template inbox|classifier]');
@@ -1110,7 +1128,7 @@ export async function runCommand(command: string, words: string[], parsed: Parse
       'Read main.ts first: TypeScript holds the data and exact steps, route.nl and the inline nl are the judgments.\n' :
       '  natlang run                      # answer.nl on the sample input\n  natlang call answer.nl "Your text"\n  natlang dev                      # rerun after each edit\n\n' +
       'Edit answer.nl to change behavior and examples.json to save expectations; natlang test checks them.\n') +
-      'natlang dashboard --open shows results, traces and model settings. AGENTS.md guides coding agents.', false);
+      'natlang dashboard --open shows results, traces and model settings. Read natlang guide author for design and testing.', false);
     return 0;
   }
   if (command === 'dev') {
