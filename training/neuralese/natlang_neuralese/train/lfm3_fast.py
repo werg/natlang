@@ -550,11 +550,15 @@ def _apply_pass_gather(t, gather_idx, frozen_mask):
     return torch.where(frozen_mask.view(-1, *([1] * (out.dim() - 1))), out.detach(), out)
 
 
-def _ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
-         w1_a=None, w1_b=None, w1_s: float = 1.0,
-         w3_a=None, w3_b=None, w3_s: float = 1.0,
-         w2_a=None, w2_b=None, w2_s: float = 1.0,
-         fp8_base='bf16'):
+_FFN_CHUNK_TOKENS = 8192
+_FFN_CHUNK_MIN_LEN = 16384
+
+
+def _ffn_core(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+              w1_a=None, w1_b=None, w1_s: float = 1.0,
+              w3_a=None, w3_b=None, w3_s: float = 1.0,
+              w2_a=None, w2_b=None, w2_s: float = 1.0,
+              fp8_base='bf16'):
     f = _rms(x, ffn_norm, eps)
     gate = factored_linear(f, w1, w1_a, w1_b, w1_s, fp8_base=fp8_base)
     up = factored_linear(f, w3, w3_a, w3_b, w3_s, fp8_base=fp8_base)
@@ -562,6 +566,105 @@ def _ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
     if post_ffn_norm is not None:
         f = _rms(f, post_ffn_norm, eps)
     return x + f
+
+
+class _ChunkedFFN(torch.autograd.Function):
+    """Exact token-chunked SwiGLU FFN for long TPU training sequences (> 16K tokens).
+
+    Saves only ``x`` (already resident) instead of full-sequence ``(T, intermediate)`` gate/up/silu
+    buffers (~3.5 GiB at T=49152), recomputing ``_ffn_core`` in ``8192``-token chunks during
+    backward (~0.5 GiB peak) so long RL chains fit comfortably in 15.75 GiB TPU v5e-1 HBM.
+    """
+
+    @staticmethod
+    def forward(ctx, x, ffn_norm, w1, w3, w2, post_ffn_norm,
+                w1_a, w1_b, w3_a, w3_b, w2_a, w2_b,
+                eps: float, w1_s: float, w3_s: float, w2_s: float, fp8_base: str, chunk_size: int):
+        total = int(x.shape[0])
+        chunks = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                chunks.append(_ffn_core(
+                    x[s:e], ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+                    w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
+                ))
+        ctx.save_for_backward(x, ffn_norm, w1, w3, w2, post_ffn_norm, w1_a, w1_b, w3_a, w3_b, w2_a, w2_b)
+        ctx.meta = (float(eps), float(w1_s), float(w3_s), float(w2_s), str(fp8_base), int(chunk_size))
+        return torch.cat(chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        saved = ctx.saved_tensors
+        x, ffn_norm, w1, w3, w2, post_ffn_norm, w1_a, w1_b, w3_a, w3_b, w2_a, w2_b = saved
+        eps, w1_s, w3_s, w2_s, fp8_base, chunk_size = ctx.meta
+        need = ctx.needs_input_grad[:12]
+        total = int(x.shape[0])
+
+        # Indices 1..11 are parameter tensors shared across chunks; index 0 is per-chunk x.
+        param_slots = [i for i in range(1, 12) if need[i] and saved[i] is not None]
+        param_grads: dict[int, torch.Tensor] = {}
+        dx_chunks: list[torch.Tensor] | None = [] if need[0] else None
+
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                xc = x[s:e].detach().requires_grad_(need[0])
+                p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
+                slot_map = {slot: tensor for slot, tensor in zip(param_slots, p_list)}
+                args = [slot_map.get(i, saved[i]) for i in range(1, 12)]
+                yc = _ffn_core(
+                    xc, args[0], args[1], args[2], args[3], args[4], eps,
+                    args[5], args[6], w1_s, args[7], args[8], w3_s, args[9], args[10], w2_s, fp8_base,
+                )
+                req_inputs = ([xc] if need[0] else []) + p_list
+                if not req_inputs:
+                    continue
+                grads = torch.autograd.grad(yc, req_inputs, grad_out[s:e], allow_unused=True)
+                off = 0
+                if need[0]:
+                    dx_chunks.append(grads[0])
+                    off = 1
+                for slot, g in zip(param_slots, grads[off:]):
+                    if g is None:
+                        continue
+                    if slot in param_grads:
+                        param_grads[slot] = param_grads[slot] + g
+                    else:
+                        param_grads[slot] = g
+
+        dx = torch.cat(dx_chunks, dim=0) if dx_chunks is not None else None
+        out_grads = [dx] + [param_grads.get(i) for i in range(1, 12)]
+        return tuple(out_grads) + (None, None, None, None, None, None)
+
+
+@torch._dynamo.disable
+def _chunked_ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+                 w1_a=None, w1_b=None, w1_s: float = 1.0,
+                 w3_a=None, w3_b=None, w3_s: float = 1.0,
+                 w2_a=None, w2_b=None, w2_s: float = 1.0,
+                 fp8_base='bf16', *, chunk_size: int = _FFN_CHUNK_TOKENS):
+    return _ChunkedFFN.apply(
+        x, ffn_norm, w1, w3, w2, post_ffn_norm,
+        w1_a, w1_b, w3_a, w3_b, w2_a, w2_b,
+        float(eps), float(w1_s), float(w3_s), float(w2_s), str(fp8_base), int(chunk_size),
+    )
+
+
+def _ffn(x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+         w1_a=None, w1_b=None, w1_s: float = 1.0,
+         w3_a=None, w3_b=None, w3_s: float = 1.0,
+         w2_a=None, w2_b=None, w2_s: float = 1.0,
+         fp8_base='bf16'):
+    if x.device.type == 'tpu' and x.shape[0] > _FFN_CHUNK_MIN_LEN and torch.is_grad_enabled():
+        return _chunked_ffn(
+            x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+            w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
+        )
+    return _ffn_core(
+        x, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+        w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
+    )
 
 
 def conv_layer(x, pos, operator_norm, in_proj, conv_weight, out_proj, post_operator_norm,

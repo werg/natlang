@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from natlang_neuralese.train.lfm3_fast import _dense_attend, _sliding_window_attend, _tiled_attend
+from natlang_neuralese.train.lfm3_fast import _chunked_ffn, _dense_attend, _ffn_core, _sliding_window_attend, _tiled_attend
 
 
 @pytest.mark.parametrize('window', [-1, 0, 19, 64])
@@ -108,3 +108,40 @@ def test_sliding_window_attend_matches_dense_forward_and_backward(window, seq_le
     assert torch.allclose(qs.grad, qr.grad, atol=1e-4, rtol=1e-4)
     assert torch.allclose(ks.grad, kr.grad, atol=1e-4, rtol=1e-4)
     assert torch.allclose(vs.grad, vr.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_chunked_ffn_matches_ffn_core_forward_and_backward():
+    torch.manual_seed(42)
+    t_len, d_model, d_ff, rank = 130, 32, 64, 4
+    x0 = torch.randn(t_len, d_model, dtype=torch.float32)
+    ffn_norm = torch.ones(d_model, dtype=torch.float32)
+    w1 = torch.randn(d_ff, d_model) * 0.1
+    w3 = torch.randn(d_ff, d_model) * 0.1
+    w2 = torch.randn(d_model, d_ff) * 0.1
+    go = torch.randn(t_len, d_model)
+
+    def make_adapters():
+        torch.manual_seed(99)
+        return (
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(d_ff, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(d_ff, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_ff) * 0.1).requires_grad_(True),
+            (torch.randn(d_model, rank) * 0.1).requires_grad_(True),
+        )
+
+    xr = x0.clone().requires_grad_(True)
+    ar = make_adapters()
+    yr = _ffn_core(xr, ffn_norm, w1, w3, w2, None, 1e-5, ar[0], ar[1], 1.0, ar[2], ar[3], 1.0, ar[4], ar[5], 1.0, 'bf16')
+    yr.backward(go)
+
+    xc = x0.clone().requires_grad_(True)
+    ac = make_adapters()
+    yc = _chunked_ffn(xc, ffn_norm, w1, w3, w2, None, 1e-5, ac[0], ac[1], 1.0, ac[2], ac[3], 1.0, ac[4], ac[5], 1.0, 'bf16', chunk_size=32)
+    yc.backward(go)
+
+    assert torch.allclose(yc, yr, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(xc.grad, xr.grad, atol=1e-4, rtol=1e-4)
+    for gc, gr in zip(ac, ar):
+        assert torch.allclose(gc.grad, gr.grad, atol=1e-4, rtol=1e-4)
