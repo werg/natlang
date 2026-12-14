@@ -18,9 +18,9 @@ export const fns = Object.fromEntries(
 
 /** The request kinds: each is one natlang call on the tier the scheduler picked. */
 export const kinds = {
-  heed: (tier, i) => decided(tier, fns.heed.among(i.options), [i.citizen, i.question, i.situation, i.conventions, i.options]),
+  heed: (tier, i) => decided(tier, fns.heed.among(i.options), [i.citizen, i.question, i.situation, i.conventions, i.tried, i.options]),
   interpret: (tier, i) => decided(tier, fns.interpret.among(i.options), [i.citizen, i.pattern, i.sender, i.conventions, i.situation]),
-  understand: (tier, i) => decided(tier, fns.understand.among(['lesson', 'question', 'decline']), [i.listener, i.speaker, i.words, i.pointing, i.view, i.lessons, i.conversation, i.offered]),
+  understand: (tier, i) => decided(tier, fns.understand.among(i.takes), [i.listener, i.speaker, i.words, i.pointing, i.view, i.lessons, i.conversation, i.offered, i.takes]),
   lesson: (tier, i) => tier.runtime.run(() => fns.lesson(i.listener, i.speaker, i.words, i.pointing, i.view)),
   author: (tier, i) => tier.runtime.run(() => fns.author(i.citizen, i.lesson, i.manual, i.current, i.conventions)),
   teach: (tier, i) => tier.runtime.run(() => fns.teach(i.teacher, i.pupil, i.lesson, i.method, i.situation)),
@@ -66,9 +66,9 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       delete s.thinking[id]
     }
   }
-  const say = async (id, to, intent, evidence) => {
+  const say = async (id, to, intent, evidence, options = {}) => {
     const line = await call(id, 'say', { speaker: card(id), listener: s.bodies[to]?.name ?? 'the First Hand', intent, evidence }, { priority: NEAR })
-    republic.speak(id, to, line)
+    republic.speak(id, to, line, options)
     return line
   }
   async function author(id, lesson) {
@@ -100,10 +100,16 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       const lessons = memory(id).lessons ?? []
       if (lessons.length) for (const o of near) if (!(memory(id).taught ?? []).includes(o.id)) options.push(`teach ${o.name}`)
       options.push('think of a new way')
-      const d = await call(id, 'heed', { citizen: card(id), question: m.question, situation: describe(m.sense, names()), conventions: known, options })
+      // What I already tried at this meeting: an ask that comes back means it did not get the water moving.
+      const mem = memory(id)
+      if (!mem.tried || mem.tried.edition !== m.edition || s.t - mem.tried.last > 20) mem.tried = { edition: m.edition, last: s.t, list: [] }
+      const tried = mem.tried.list.map((x) => `${x.choice} (${Math.round(s.t - x.at)} s ago; ${s.t - x.at < 2 ? 'just now' : 'I am still stuck'})`)
+      const d = await call(id, 'heed', { citizen: card(id), question: m.question, situation: describe(m.sense, names()), conventions: known, tried, options })
       if (republic.editionOf(id).n !== m.edition) return // the controller changed while I thought: keep it as a memory
       const choice = d.value
       memory(id).lastChoice = { question: m.question, choice, at: +s.t.toFixed(2) }
+      mem.tried.list = [...mem.tried.list, { choice, at: s.t }].slice(-4)
+      mem.tried.last = s.t
       if (['wait', 'back up', 'go ahead'].includes(choice)) memory(id).plan = { act: choice, until: s.t + 4 }
       else if (choice.startsWith('signal ')) {
         const pattern = choice.match(/"([.-]+)"/)[1]
@@ -112,7 +118,7 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       } else if (choice.startsWith('speak to ')) {
         const other = near.find((o) => choice === `speak to ${o.name}`)
         memory(id).plan = { act: 'wait', until: s.t + 6 }
-        await say(id, other.id, `sort out who crosses the ruler first: ${m.question}`, describe(m.sense, names()))
+        await say(id, other.id, `propose to ${other.name} who should cross the ruler first and what each of you does`, describe(m.sense, names()))
       } else if (choice.startsWith('teach ')) {
         const other = near.find((o) => choice === `teach ${o.name}`)
         await teach(id, other.id, m.sense)
@@ -128,7 +134,11 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       if (!s.bodies[id]) return
       const sense = senseOf(s, id)
       let meaning = 'unknown'
-      if (meanings.length) {
+      if (!meanings.length && m.from && !(memory(id).askedAbout ?? []).includes(m.pattern)) {
+        // A sign I have no convention for, from someone I can see: ask them what it means.
+        memory(id).askedAbout = [...(memory(id).askedAbout ?? []), m.pattern]
+        await say(id, m.from, `ask what the signal "${m.pattern}" means and what you should do when you hear it`, describe(sense, names()), { asking: true })
+      } else if (meanings.length) {
         const sender = m.from ? names()[m.from] : 'someone unseen'
         meaning = (await call(id, 'interpret', { citizen: card(id), pattern: m.pattern, sender, conventions: known, situation: describe(sense, names()), options: [...meanings, 'unknown'] }, { priority: NEAR })).value
       }
@@ -144,11 +154,19 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
         lessons: memory(id).lessons ?? [], conversation: s.conversation[[m.from, id].sort().join('|')] ?? [], offered: m.offered ?? '',
       }
       const priority = m.from === 'hand' ? URGENT : NEAR
-      const take = (await call(id, 'understand', input, { priority })).value
+      // A machine that asks says so (its words come from an asking intent); the Hand's question ends in a question mark.
+      const takes = ['lesson', 'question', 'decline', ...(m.from === 'hand' && m.words.trim().endsWith('?') ? ['answer'] : [])]
+      const take = m.asking ? 'answer' : (await call(id, 'understand', { ...input, takes }, { priority })).value
       const depth = (m.depth ?? 0) + 1
       const reply = (intent) => call(id, 'say', { speaker: card(id), listener: speaker, intent, evidence: `${speaker} said: ${m.words}` }, { priority })
-      if (take === 'question') return republic.speak(id, m.from, await reply('ask one short question about the one thing that is unclear'), { depth })
+      if (take === 'question') return republic.speak(id, m.from, await reply('ask one short question about the one thing that is unclear'), { depth, asking: true })
       if (take === 'decline') return republic.speak(id, m.from, await reply('say kindly why you will not do it'), { answer: false })
+      if (take === 'answer') {
+        const known = [...(memory(id).lessons ?? []).map((l) => `${l.when}: ${l.then}${l.signal ? ` (signal "${l.signal}" means ${l.meaning})` : ''}`),
+          ...(memory(id).conventions ?? []).map((c) => `"${c.pattern}" means ${c.meaning}`)]
+        const line = await call(id, 'say', { speaker: card(id), listener: speaker, intent: 'answer the question so they can act on it, naming the signal and when to use it', evidence: `${speaker} asked: ${m.words}. What I know: ${known.join('; ') || 'nothing yet'}` }, { priority })
+        return republic.speak(id, m.from, line, { answer: false })
+      }
       const note = await call(id, 'lesson', input, { priority })
       const lesson = { ...note, from: speaker, words: m.words }
       learn(id, lesson)
@@ -195,7 +213,8 @@ export function createMinds(republic, { scheduler, log = () => {}, slots = { loc
       pump(id)
     }
   }
-  republic.on((m) => post(m.body, m))
+  // Only citizens have minds: the First Hand is the player.
+  republic.on((m) => { if (s.bodies[m.body]?.kind === 'carrier') post(m.body, m) })
   return {
     post,
     scheduler: sched,

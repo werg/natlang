@@ -41,7 +41,7 @@ function view() {
     events: s.events.filter((e) => !QUIET.has(e.kind)).slice(-60),
     minds: Object.fromEntries(Object.keys(s.bodies).filter((id) => s.bodies[id].kind === 'carrier').map((id) => [id, {
       conventions: s.memory[id]?.conventions ?? [], lessons: s.memory[id]?.lessons ?? [], plan: s.memory[id]?.plan ?? null,
-      understood: s.memory[id]?.understood ?? {}, lastChoice: s.memory[id]?.lastChoice ?? null,
+      understood: s.memory[id]?.understood ?? {}, lastChoice: s.memory[id]?.lastChoice ?? null, asked: s.memory[id]?.asked ?? null,
       editions: (s.editions[id] ?? []).map((e) => ({ n: e.n, at: e.at, summary: e.summary, from: e.from, copied: !!e.copied, rollback: e.rollback ?? null })),
       queued: minds?.queued()[id] ?? 0,
     }])),

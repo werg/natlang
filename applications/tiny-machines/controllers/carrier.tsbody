@@ -26,7 +26,8 @@ if (plan && plan.until > s.now) {
 
 // Someone in my way on the single-lane ruler?
 const inWay = s.seen.find(
-  (o) => Math.sign(o.dx) === going && Math.abs(o.dx) < 40 && o.on !== 'notch' && o.on !== 'beside the road' && (o.on === 'ruler' || s.on === 'ruler'),
+  // Only the ruler is one lane wide: on the banks there is room to pass.
+  (o) => Math.sign(o.dx) === going && Math.abs(o.dx) < 40 && o.on === 'ruler',
 )
 if (!inWay) {
   st.blockedSince = undefined

@@ -184,6 +184,25 @@ test('a copied method is installed with its lineage and the teacher conventions'
   assert.deepEqual(r.state.memory.nacre.conventions.map((c) => c.pattern), ['..'])
 })
 
+test('a question a machine asks is answered from its lessons, and the Hand never thinks', async () => {
+  const r = createRepublic({ seed: 4 })
+  const seen = []
+  createMinds(r, {
+    scheduler: stubScheduler({
+      understand: () => assert.fail('a marked question needs no judging'),
+      say: (i) => (seen.push(i), 'Two clicks: the road is clear for your cup.'),
+    }),
+  })
+  r.state.memory.nacre = { lessons: [{ when: 'my cup is empty and a wet cup comes', then: 'back off and click', signal: '..', meaning: 'the road is clear', from: 'the First Hand', words: 'x' }] }
+  r.speak('pip', 'nacre', 'What does ".." mean?', { asking: true })
+  r.signal('..')
+  for (let i = 0; i < 40; i++) await r.advance(3)
+  await new Promise((res) => setTimeout(res, 30))
+  const answer = seen.find((i) => i.speaker.name === 'Nacre')
+  assert.match(answer.evidence, /"\.\." means the road is clear/)
+  assert.ok(seen.every((i) => i.speaker.name !== 'First Hand'), 'the player\'s Hand has no mind')
+})
+
 test('the step is fixed at 30 Hz and time advances exactly', () => {
   const s = fresh(1)
   for (let i = 0; i < 90; i++) step(s)

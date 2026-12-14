@@ -39,9 +39,9 @@ again.
 | A body's perception (`sense`) | crisp | projection of the state from the body's place: who is ahead, what it carries, what was heard |
 | Crossing policy: when to go, yield, back up, signal | resident | the citizen's controller; rewriting it is how a lesson becomes behaviour |
 | Founders' carrier controller (shuttle well ↔ bed, collision reflex, back up when blocked) | resident | the starting edition (`controllers/carrier.ts`); its synchronized backing up is the opening joke |
-| What to do about a controller's question at the passage | fn `mind/heed.nl` (decision) | options are the acts this body can take now: wait, back up, go ahead, signal a known pattern, speak to the other |
+| What to do about a controller's question at the passage | fn `mind/heed.nl` (decision) | options are the acts this body can take now: wait, back up, go ahead, signal a known pattern, speak to the other; it also sees what it already chose at this meeting, since a repeated ask means that choice did not get the water moving |
 | What a heard pattern means | fn `mind/interpret.nl` (decision) | among this listener's own conventions for that pattern, plus "unknown" |
-| How to take words: as a lesson, a question or a refusal | fn `mind/understand.nl` (decision) | scored among three; reused for player words and machine words |
+| How to take words: as a lesson, a question or a refusal | fn `mind/understand.nl` (decision) | scored among the takes the host offers; a machine's question carries an asking mark (it came from an asking intent) and is answered without judging; the Hand's words offer "answer" only when they end in a question mark |
 | Writing the lesson down in the listener's own terms | fn `mind/lesson.nl` (`readout: json`, a flat record of four strings) | one job a small model can finish; the host adds who taught it and the words |
 | The listener's reply or its clarifying question | fn `mind/say.nl` with the intent set by the decision | speech is one function |
 | Writing a controller edition from a lesson | fn `mind/author.nl` (typed: TypeScript source plus a summary) | checked by `../routines/typecheck.mjs` against `body.d.ts` and rehearsed on invented crossings; one retry with the problems |
@@ -60,9 +60,21 @@ A first version had one `understand.nl` return a union (lesson, question or refu
 generating pages (`lesson`, `say`, `teach`, `author`) use `readout: json`: they are pure, need no tools, and the small
 model answers them in one compact turn.
 
+Only citizens have minds; the First Hand is the player, so nothing it hears is routed to a mind.
+
 Machine-to-machine talk ends structurally. A reply that accepts or declines is not forwarded to the other mind. A
 clarifying question is forwarded one level deeper, and an exchange ends after `MAX_DEPTH` (3) levels. Without this,
 two machines thanked each other forever.
+
+## Live results
+
+The scripted opening (`TINY_AUTHOR` unset: frontier authoring, local judgments on the shared GPU server) teaches both
+carriers at 12 s: "A cup with any water in it goes first. When your cup is empty and a cup with water is coming onto
+the ruler, back off the ruler and click twice, '..', so it knows the road is clear." In 200 simulated seconds the
+founders alone deliver 0 drops. With the lesson, both carriers wrote and installed their own editions by about 50 s,
+the empty one backed off and clicked, and 21 drops reached the bed (9 spilled, 4 bumps), with Tack arriving at 90 s.
+Weak spots seen live: the small model's lines sometimes restate its view instead of speaking, and lessons passed
+between machines can be garbled ("the signal is a drop"), which then drives a worse edition.
 
 ## Model tiers
 

@@ -14,8 +14,8 @@ export const CONTROL_EVERY = 3
 export const MAX_DEPTH = 3
 
 export const citizens = {
-  pip: { name: 'Pip', body: 'three wheels and a tilting tray, excellent balance', idiom: 'talks about roads as if they were weather: "Her wheels are dry. Mine are drinking the road."', work: 'carries water from the well to the root bed and would rather arrive without a ripple than early' },
-  nacre: { name: 'Nacre', body: 'porcelain calipers and precise joints, a weak grip', idiom: 'speaks in measurements: "Three teeth short. Four, if you want it to last."', work: 'carries water and questions any measurement nobody explained' },
+  pip: { name: 'Pip', body: 'three wheels and a tilting tray, excellent balance', idiom: 'talks about roads and wheels as if they were weather', work: 'carries water from the well to the root bed and would rather arrive without a ripple than early' },
+  nacre: { name: 'Nacre', body: 'porcelain calipers and precise joints, a weak grip', idiom: 'speaks in measurements and counts things exactly', work: 'carries water and questions any measurement nobody explained' },
   tack: { name: 'Tack', body: 'magnetic feet, a blunt stylus, an unusually good sense of vibration', idiom: 'quiet, and describes things by how they hum', work: 'a newcomer from under the ledger who wants to carry water for the bed' },
 }
 
@@ -123,7 +123,10 @@ export function createRepublic({ seed = 1, log = () => {} } = {}) {
     for (let i = 0; i < steps; i++) {
       if (s.tick % CONTROL_EVERY === 0) await control()
       step(s)
-      for (const ask of s.asks.splice(0)) for (const f of listeners) f({ kind: 'ask', body: ask.body, question: ask.question, sense: ask.sense, edition: editionOf(ask.body).n })
+      for (const ask of s.asks.splice(0)) {
+        ;(s.memory[ask.body] ??= {}).asked = { question: ask.question, t: +s.t.toFixed(2) }
+        for (const f of listeners) f({ kind: 'ask', body: ask.body, question: ask.question, sense: ask.sense, edition: editionOf(ask.body).n })
+      }
       for (const e of s.events.slice(-12)) if (e.kind === 'heard' && e.t > s.t - 0.05 && !e.routed) {
         e.routed = true
         for (const f of listeners) f({ kind: 'heard', body: e.body, pattern: e.pattern, from: e.from, signal: e.signal })
@@ -138,7 +141,7 @@ export function createRepublic({ seed = 1, log = () => {} } = {}) {
   /** Words spoken aloud: everyone near hears them; the addressed listener's mind receives them. */
   // A line reaches the listener's mind unless it is a reply that needs no answer (an acceptance or a refusal);
   // each forwarded answer is one level deeper, and an exchange ends after MAX_DEPTH levels.
-  function speak(from, to, words, { pointing = [], offered = null, conventions = [], depth = 0, answer = true } = {}) {
+  function speak(from, to, words, { pointing = [], offered = null, conventions = [], depth = 0, answer = true, asking = false } = {}) {
     const line = { t: +s.t.toFixed(2), from, to, text: String(words).slice(0, 400), pointing, offered: !!offered }
     s.speech.push(line)
     s.events.push({ n: ++s.serial, t: +s.t.toFixed(3), kind: 'say', from, to, text: line.text })
@@ -146,7 +149,7 @@ export function createRepublic({ seed = 1, log = () => {} } = {}) {
     ;(s.conversation[key] ??= []).push(`${s.bodies[from]?.name ?? from}: ${line.text}`)
     s.conversation[key] = s.conversation[key].slice(-6)
     if (to && s.bodies[to]?.kind === 'carrier' && answer && depth < MAX_DEPTH)
-      for (const f of listeners) f({ kind: 'words', body: to, from, words: line.text, pointing, offered, conventions, depth })
+      for (const f of listeners) f({ kind: 'words', body: to, from, words: line.text, pointing, offered, conventions, depth, asking })
   }
   return {
     state: s,
