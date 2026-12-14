@@ -18,7 +18,7 @@ COMPONENTS = {
     "vision_base": ("vision/base", "directory", {"vision"}),
     "writer_snapshot": ("compiler/writer-snapshot", "directory", {"compiler"}),
 }
-ROLES = {"inference", "compiler", "vision", "native", "client"}
+ROLES = {"inference", "compiler", "vision", "native", "client", "integrated", "author"}
 FULL_REQUIRED = {"compiler", "scoped_kb", "admission", "seed_kb", "query_projector",
                  "shared_basis", "decision_head", "prompt_states"}
 
@@ -91,6 +91,10 @@ def validate(manifest, seen):
 def selected(manifest, path, role):
     if role == "all":
         return True
+    if role == "integrated":
+        return selected(manifest, path, "inference") or selected(manifest, path, "compiler")
+    if role == "author":
+        return selected(manifest, path, "compiler")
     if role not in ROLES:
         raise ValueError("unknown deployment role")
     if role != "client" and (path == manifest["checkpoint"] or path.startswith(manifest["base"] + "/")):
