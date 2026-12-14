@@ -3,8 +3,12 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-venv python3-dev git build-essential cargo rustc pkg-config zstd ca-certificates \
+    python3 python3-venv python3-dev git build-essential curl pkg-config zstd ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# The fork's Rust workspace requires edition 2024 and pins Rust 1.92.
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.92
+ENV PATH=/opt/cargo/bin:$PATH
 RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir uv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONPATH=/opt/natlang/training/neuralese
 WORKDIR /opt/natlang
