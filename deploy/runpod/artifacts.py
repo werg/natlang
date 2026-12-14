@@ -1,5 +1,6 @@
 """Verified boot artifacts and an immutable, private S3/R2 object namespace."""
 import hashlib
+import fcntl
 import json
 import os
 import re
@@ -82,17 +83,22 @@ def stage(s3, bucket, key, manifest_sha, cache, *, role="all"):
         if path.is_file() and digest(path) == sha:
             return
         blob = store / "blobs" / sha
-        if not blob.is_file() or digest(blob) != sha:
-            download(s3, bucket, entry["key"], blob, sha)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".link-")
-        os.close(fd)
-        try:
-            Path(scratch).unlink()
-            os.link(blob, scratch)
-            os.replace(scratch, path)
-        finally:
-            Path(scratch).unlink(missing_ok=True)
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        # Multiple processes on the same NVMe share each immutable object.
+        # Only identical downloads are serialized, not independent shards.
+        with (blob.parent / (sha + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not blob.is_file() or digest(blob) != sha:
+                download(s3, bucket, entry["key"], blob, sha)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".link-")
+            os.close(fd)
+            try:
+                Path(scratch).unlink()
+                os.link(blob, scratch)
+                os.replace(scratch, path)
+            finally:
+                Path(scratch).unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(fetch, (e for e in manifest["files"] if selected(manifest, e["path"], role))))
     return cache, manifest, seen[checkpoint]
