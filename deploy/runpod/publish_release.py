@@ -2,16 +2,21 @@
 import argparse
 import json
 import os
+import subprocess
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
 from artifacts import client, digest, relative
+from release import COMPONENTS, component_files, validate
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--base", type=Path, required=True)
     p.add_argument("--prefix", required=True)
+    p.add_argument("--component", action="append", default=[], metavar="NAME=PATH",
+                   help="repeat for compiler, scoped_kb, admission, seed_kb, query_projector, shared_basis, decision_head, adapter_release, prompt_states, programs, vision_bridge, vision_base")
+    p.add_argument("--require-full", action="store_true", help="refuse incomplete learned text-serving bundles")
     p.add_argument("--apply", action="store_true")
     args = p.parse_args()
     prefix = args.prefix.strip("/")
@@ -20,7 +25,23 @@ def main():
     files = [("checkpoint.pt", args.checkpoint)]
     files += [(str(Path("base") / f.relative_to(args.base)), f)
               for f in sorted(args.base.rglob("*")) if f.is_file() and ".git" not in f.relative_to(args.base).parts]
-    manifest = {"schema": "natlang.runpod.release/1", "checkpoint": "checkpoint.pt", "base": "base", "files": []}
+    root = Path(__file__).resolve().parents[2]
+    source = {"natlang": subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip(),
+              "sglang": json.loads((root/"training/neuralese/sglang-fork.json").read_text())["commit"],
+              "hindsight": json.loads((root/"deploy/runpod/hindsight-pin.json").read_text())["commit"]}
+    parts = {}
+    for value in args.component:
+        name, sep, path = value.partition("=")
+        if not sep or name not in COMPONENTS or name in parts:
+            p.error(f"unknown or duplicate component: {name}")
+        parts[name] = COMPONENTS[name][0]
+        files.extend(component_files(name, path))
+    manifest = {"schema": "natlang.runpod.release/2", "checkpoint": "checkpoint.pt", "base": "base",
+                "files": [], "components": parts, "source": source, "require_full": args.require_full}
+    paths = [name for name, _ in files]
+    if len(set(paths)) != len(paths):
+        p.error("duplicate bundle paths")
+    validate(manifest, set(paths))
     s3 = client() if args.apply else None
     bucket = os.environ.get("NATLANG_R2_BUCKET")
     def publish(item):
