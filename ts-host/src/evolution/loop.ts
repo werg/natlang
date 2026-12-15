@@ -659,6 +659,13 @@ export async function runLivingEvolutionStep(options: {
               provenance: { ...baseProvenance, ...(secondRun.callStoreDir ? { callStoreDir: secondRun.callStoreDir } : {}) },
             });
 
+            const verifierDiag = [
+              initialVerification.summary,
+              initialVerification.stdout ? initialVerification.stdout.slice(-1000) : '',
+              initialVerification.stderr ? initialVerification.stderr.slice(-600) : '',
+            ]
+              .filter(Boolean)
+              .join(' | ');
             options.exporter.recordArchitect({
               domain: task.domain,
               taskId: task.id,
@@ -673,7 +680,7 @@ export async function runLivingEvolutionStep(options: {
               callId: intervention.callId,
               actionKind: intervention.actionKind,
               mountedPackages: bundle.mountedNames,
-              inputSummary: `${initialVerification.summary} | milestones=${first.milestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
+              inputSummary: `${verifierDiag} | milestones=${first.milestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
               decisionSummary: intervention.decisionSummary ?? intervention.note,
               changedFiles: changedFiles.length ? changedFiles : (intervention.changedFiles ?? []),
               fileDiffs,

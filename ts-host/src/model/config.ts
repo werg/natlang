@@ -290,7 +290,15 @@ export function loadModelConfiguration(name?: string, overrides: ModelSelectionO
     ? { endpoint: autoDetected.baseUrl, model: autoDetected.model, ...(autoDetected.apiKeyEnv ? { apiKeyEnv: autoDetected.apiKeyEnv } : {}) }
     : { provider: autoDetected.provider, model: autoDetected.model, ...(autoDetected.apiKeyEnv ? { apiKeyEnv: autoDetected.apiKeyEnv } : {}) };
   const profile: ModelProfile = effectiveModelProfile({ ...configured, ...autoProfile,
-    ...(provider ? { provider, endpoint: undefined, chatCompletionsUrl: undefined, local: undefined, request: undefined, native: undefined } : {}),
+    ...(provider ? {
+      provider,
+      ...(configured.provider !== provider ? { model: undefined } : {}),
+      endpoint: undefined,
+      chatCompletionsUrl: undefined,
+      local: undefined,
+      request: undefined,
+      native: undefined,
+    } : {}),
     ...(endpoint && !provider ? { endpoint, provider: undefined, piOptions: undefined, native: undefined,
       chatCompletionsUrl: undefined, piPayload: undefined, piMode: undefined, modelOptions: undefined, local: undefined } : {}),
     ...(overrides.model ?? environment.NATLANG_MODEL ? { model: overrides.model ?? environment.NATLANG_MODEL } : {}),

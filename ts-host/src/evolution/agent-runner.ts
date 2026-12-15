@@ -74,7 +74,12 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
   let compiledHit = false;
   const calledProcedures = new Set<string>();
   for (const tr of traces) {
-    if (tr.name && tr.name !== 'evolveDomainExecutor' && tr.name !== 'evolveDomainArchitect') {
+    if (
+      tr.name
+      && tr.name !== 'evolveDomainExecutor'
+      && tr.name !== 'evolveDomainArchitect'
+      && !tr.name.startsWith('nl@eval:')
+    ) {
       calledProcedures.add(tr.name);
     }
     for (const ev of tr.events) {

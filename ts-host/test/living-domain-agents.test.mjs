@@ -665,9 +665,9 @@ test('Transactional evolution, paired failed+repaired traces, fail-closed eligib
     // Mounted .nl procedures load only kernel + mounted packages (never unmounted packages!)
     const pyBundle = mountDomainPackages(SWE_DOMAIN_ROOT, ['lang-python'], { domain: 'software-engineering' });
     const loadedProcs = loadMountedDomainProcedures(SWE_DOMAIN_ROOT, pyBundle);
-    assert.ok(loadedProcs.procedureNames.includes('kernel.diagnoseAndPatch'));
-    assert.ok(loadedProcs.procedureNames.includes('lang_python.reproducePytest'));
-    assert.equal(loadedProcs.procedureNames.includes('lang_typescript.checkTypeScript'), false);
+    assert.ok(loadedProcs.procedureNames.some((n) => n.startsWith('kernel.diagnoseAndPatch')));
+    assert.ok(loadedProcs.procedureNames.some((n) => n.startsWith('lang_python.reproducePytest')));
+    assert.equal(loadedProcs.procedureNames.some((n) => n.startsWith('lang_typescript.checkTypeScript')), false);
 
     // Architect with checkDomain() and kb.add() publishes KB entry cleanly on admission
     let archTurns = 0;
