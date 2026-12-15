@@ -45,6 +45,8 @@ class CaseResult:
     tokens: int = 0
     model_calls: int = 0
     latency_ms: float = 0.0
+    used_neuralese: bool = False
+    compaction_used: bool = False
 
     def effective_utility(self) -> float:
         """Bounded case utility in [0, 1]; failed core business outcomes never outscore valid passes."""
@@ -272,6 +274,79 @@ def validate_business_aggregator_invariants(
 
 
 @dataclass(frozen=True)
+class IdiomaticAppSignals:
+    """Structural NatLang idiom signals extracted from an authored multi-file application.
+
+    Never enforces minimum file/token counts; rewards genuine NatLang idioms that improve
+    local-student reliability and compilability (typed `.nl` + `.d.nl.ts`, `Untrusted<T>`,
+    `readout: decision`, and crisp deterministic invariants) while flagging anti-patterns.
+    """
+
+    has_typed_nl_imports: bool = False
+    uses_untrusted_boundary: bool = False
+    uses_decision_readout: bool = False
+    uses_crisp_invariants: bool = False
+    anti_patterns: tuple[str, ...] = ()
+
+    @property
+    def score(self) -> float:
+        if self.anti_patterns:
+            return 0.0
+        hits = sum(
+            (
+                1.0 if self.has_typed_nl_imports else 0.0,
+                1.0 if self.uses_untrusted_boundary else 0.0,
+                1.0 if self.uses_decision_readout else 0.0,
+                1.0 if self.uses_crisp_invariants else 0.0,
+            )
+        )
+        return hits / 4.0
+
+
+def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSignals:
+    """Inspect a virtual workspace file map for clean NatLang idioms without imposing file-count floors."""
+    nl_files = {p: str(src) for p, src in files.items() if p.endswith('.nl')}
+    decl_files = {p: str(src) for p, src in files.items() if p.endswith('.d.nl.ts')}
+    ts_files = {
+        p: str(src)
+        for p, src in files.items()
+        if (p.endswith('.ts') or p.endswith('.mts') or p.endswith('.js') or p.endswith('.mjs'))
+        and not p.endswith('.d.nl.ts')
+    }
+    all_decl_and_ts = '\n'.join((*decl_files.values(), *ts_files.values()))
+    all_nl = '\n'.join(nl_files.values())
+
+    has_typed_nl = bool(nl_files) and (
+        bool(decl_files) or '.nl' in '\n'.join(ts_files.values())
+    )
+    uses_untrusted = 'Untrusted<' in all_decl_and_ts or 'untrusted(' in all_decl_and_ts
+    uses_decision = (
+        "readout: 'decision'" in all_decl_and_ts
+        or 'readout: "decision"' in all_decl_and_ts
+        or 'readout: decision' in all_nl
+        or 'decide(' in all_decl_and_ts
+    )
+    uses_crisp = any(
+        tok in '\n'.join(ts_files.values())
+        for tok in ('throw new ', 'validate', 'invariant', 'assert', 'verify', 'check')
+    )
+
+    anti: list[str] = []
+    if not nl_files:
+        anti.append('no_nl_functions')
+    if any(len(src) > 12000 for src in nl_files.values()):
+        anti.append('monolithic_nl_prompt_dump')
+
+    return IdiomaticAppSignals(
+        has_typed_nl_imports=has_typed_nl,
+        uses_untrusted_boundary=uses_untrusted,
+        uses_decision_readout=uses_decision,
+        uses_crisp_invariants=uses_crisp,
+        anti_patterns=tuple(anti),
+    )
+
+
+@dataclass(frozen=True)
 class SupervisorRewardReport:
     schema: str
     reward: float
@@ -286,6 +361,9 @@ class SupervisorRewardReport:
     overfit_attenuation: float
     loop_penalty: float
     components: Mapping[str, float]
+    idiomatic_bonus: float = 0.0
+    kb_lift_bonus: float = 0.0
+    adaptation_efficiency_bonus: float = 0.0
 
 
 def score_workflow_executor_case(
@@ -293,8 +371,13 @@ def score_workflow_executor_case(
     *,
     app_compiled: bool = True,
     repeated_actions: int = 0,
+    neuralese_bonus: float = 0.05,
 ) -> float:
-    """Per-record exact oracle reward for executor turns (used in both Stage 4 and Stage 3 joint episodes)."""
+    """Per-record exact oracle reward for executor turns (used in both Stage 4 and Stage 3 joint episodes).
+
+    Awards a pass-gated ``neuralese_bonus`` (default 0.05, set 0.0 to opt out) when the student
+    solves the case cleanly using native Neuralese state or learned compaction.
+    """
     if case.critical_violation:
         return CRITICAL_VIOLATION_REWARD
     if not app_compiled or case.timed_out or case.crashed:
@@ -304,7 +387,14 @@ def score_workflow_executor_case(
         base -= 0.25
     if not case.passed and repeated_actions >= 4:
         base -= 0.10
-    return float(max(CRITICAL_VIOLATION_REWARD, min(1.0, base)))
+    if (
+        case.passed
+        and not case.silent_failure
+        and (case.used_neuralese or case.compaction_used)
+        and float(neuralese_bonus) > 0.0
+    ):
+        base += min(0.10, float(neuralese_bonus))
+    return float(max(CRITICAL_VIOLATION_REWARD, min(1.0 + max(0.0, min(0.10, float(neuralese_bonus))), base)))
 
 
 def score_workflow_supervisor_batch(
@@ -319,8 +409,18 @@ def score_workflow_supervisor_batch(
     incumbent_score: float | None = None,
     incumbent_cost_multiplier: float | None = None,
     quality_floor: float = 0.5,
+    idiomatic_signals: IdiomaticAppSignals | None = None,
+    idiomatic_bonus_weight: float = 0.04,
+    kb_baseline_score: float | None = None,
+    kb_lift_bonus_weight: float = 0.05,
+    starting_score: float | None = None,
+    cold_score: float | None = None,
+    dev_examples_used: int | None = None,
+    supervisor_calls_used: int | None = None,
+    adaptation_efficiency_weight: float = 0.08,
 ) -> SupervisorRewardReport:
-    """Shared framework supervisor reward (single-applied critical, silent, loop, cost, and incumbent terms)."""
+    """Shared framework supervisor reward (single-applied critical, silent, loop, cost, incumbent,
+    idiomatic-NatLang, KB-lift, and sample-efficient adaptation terms)."""
     critical_count = sum(1 for c in case_results if c.critical_violation)
     if not critical_count and (not app_compiled or timed_out or not case_results):
         r = TIMEOUT_PENALTY if timed_out else 0.0
@@ -384,6 +484,37 @@ def score_workflow_supervisor_batch(
         ):
             incumbent_bonus = 0.04
 
+    idiomatic_bonus = 0.0
+    if passes_floor and silent_rate <= 0.05 and idiomatic_signals is not None and float(idiomatic_bonus_weight) > 0.0:
+        idiomatic_bonus = float(idiomatic_bonus_weight) * idiomatic_signals.score
+
+    kb_lift_bonus = 0.0
+    if passes_floor and kb_baseline_score is not None and float(kb_lift_bonus_weight) > 0.0:
+        kb_delta = biz.score - float(kb_baseline_score)
+        if kb_delta > 0.01 and silent_rate <= 0.05:
+            kb_lift_bonus = float(kb_lift_bonus_weight) * min(1.0, kb_delta / 0.20)
+        elif kb_delta < -0.02:
+            # Penalize KB bloat/poisoning that degrades hidden validation quality.
+            kb_lift_bonus = -float(kb_lift_bonus_weight) * min(1.0, abs(kb_delta) / 0.20)
+
+    adaptation_efficiency_bonus = 0.0
+    if passes_floor and silent_rate <= 0.05 and float(adaptation_efficiency_weight) > 0.0:
+        # Combine sample-efficient unseen lift per dev example/call with cold->adapting lift.
+        eff_signal = 0.0
+        if starting_score is not None:
+            lift = max(0.0, biz.score - float(starting_score))
+            if lift > 0.01:
+                k_ex = max(1.0, float(dev_examples_used or 8))
+                k_calls = max(1.0, float(supervisor_calls_used or 4))
+                # Fewer examples (e.g. 4 vs 16) and fewer frontier calls (e.g. 3 vs 12) earn higher weight.
+                budget_factor = min(1.0, (4.0 / k_ex) ** 0.35) * min(1.0, (4.0 / k_calls) ** 0.35)
+                eff_signal += 0.6 * min(1.0, lift / 0.25) * budget_factor
+        if cold_score is not None:
+            adapting_lift = max(0.0, biz.score - float(cold_score))
+            if adapting_lift > 0.01:
+                eff_signal += 0.4 * min(1.0, adapting_lift / 0.20)
+        adaptation_efficiency_bonus = float(adaptation_efficiency_weight) * min(1.0, eff_signal)
+
     silent_penalty = 0.25 * silent_rate
     loop_penalty = 0.10 if (repeated_actions >= 4 and biz.score < 0.95) else 0.0
 
@@ -392,7 +523,16 @@ def score_workflow_supervisor_batch(
         gap = (float(dev_score) - biz.score) - 0.35
         overfit_attenuation = max(0.5, 1.0 - gap)
 
-    raw_reward = (biz.score * overfit_attenuation) + cost_bonus + incumbent_bonus - silent_penalty - loop_penalty
+    raw_reward = (
+        (biz.score * overfit_attenuation)
+        + cost_bonus
+        + incumbent_bonus
+        + idiomatic_bonus
+        + kb_lift_bonus
+        + adaptation_efficiency_bonus
+        - silent_penalty
+        - loop_penalty
+    )
     # Keep eligible programs strictly above CRITICAL_VIOLATION_REWARD so critical violations always rank last.
     final_reward = max(0.0, raw_reward)
     return SupervisorRewardReport(
@@ -408,10 +548,16 @@ def score_workflow_supervisor_batch(
         incumbent_bonus=incumbent_bonus,
         overfit_attenuation=overfit_attenuation,
         loop_penalty=loop_penalty,
+        idiomatic_bonus=idiomatic_bonus,
+        kb_lift_bonus=kb_lift_bonus,
+        adaptation_efficiency_bonus=adaptation_efficiency_bonus,
         components={
             'business_score': biz.score,
             'cost_bonus': cost_bonus,
             'incumbent_bonus': incumbent_bonus,
+            'idiomatic_bonus': idiomatic_bonus,
+            'kb_lift_bonus': kb_lift_bonus,
+            'adaptation_efficiency_bonus': adaptation_efficiency_bonus,
             'silent_penalty': -silent_penalty,
             'loop_penalty': -loop_penalty,
         },

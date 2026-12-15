@@ -23,7 +23,19 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
-TRAIN_MINIMUMS = {'dev_pool': 40, 'student_train': 600, 'ctrl_val_pool': 260, 'confirm': 100}
+SPLIT_PROFILES: dict[str, dict[str, int]] = {
+    'train_fast': {'dev_pool': 20, 'student_train': 300, 'ctrl_val_pool': 100, 'confirm': 80},
+    'train_heavy': {'dev_pool': 16, 'student_train': 150, 'ctrl_val_pool': 60, 'confirm': 40},
+    'standing_eval': {'dev_pool': 16, 'student_train': 0, 'ctrl_val_pool': 0, 'confirm': 80},
+    'fresh_confirm': {'dev_pool': 16, 'student_train': 0, 'ctrl_val_pool': 0, 'confirm': 80},
+}
+TRAIN_MINIMUMS = SPLIT_PROFILES['train_fast']
+
+
+def split_minimums_for_profile(profile: str = 'train_fast') -> dict[str, int]:
+    if profile not in SPLIT_PROFILES:
+        raise ValueError(f'Unknown split_profile {profile!r}; expected one of {sorted(SPLIT_PROFILES)}')
+    return dict(SPLIT_PROFILES[profile])
 
 
 def _identity(row):
@@ -80,13 +92,18 @@ def check_split_hygiene(
     max_group_share: float = 0.20,
     max_trigram_overlap: float = 0.80,
     check_text_overlap: bool = True,
+    split_profile: str = 'train_fast',
 ) -> dict[str, Any]:
     """Check 4-way source-group disjointness, group concentration, fuzzy text dedup, and held exclusions."""
+    minimums = split_minimums_for_profile(split_profile)
     errors: list[str] = []
-    for name in TRAIN_MINIMUMS:
-        if not splits.get(name):
-            errors.append(f'missing or empty training workflow split {name}')
-    for name in sorted(set(splits) - TRAIN_MINIMUMS.keys()):
+    for name, floor in minimums.items():
+        rows = splits.get(name) or ()
+        if floor > 0 and not rows:
+            errors.append(f'missing or empty workflow split {name} (profile={split_profile})')
+        elif floor == 0 and rows:
+            errors.append(f'split {name} must be empty for profile={split_profile}, got {len(rows)} cases')
+    for name in sorted(set(splits) - minimums.keys()):
         errors.append(f'unexpected split {name}')
     held_set = {str(x) for x in held_exclusion_ids}
     split_groups: dict[str, set[str]] = {}
@@ -193,10 +210,12 @@ def evaluate_workflow_admission(
     held_exclusion_ids: Sequence[str] = (),
     max_group_share: float = 0.20,
     max_trigram_overlap: float = 0.80,
+    split_profile: str = 'train_fast',
 ) -> dict[str, Any]:
     """Run all 5 automated admission gates + latency tiering (never rejecting on latency)."""
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         raise ValueError('Provide a nonempty workflow_id.')
+    minimums = split_minimums_for_profile(split_profile)
     if not 0 < max_group_share <= 0.20 or not 0 < max_trigram_overlap <= 0.80:
         raise ValueError('Admission thresholds cannot relax the source group and text overlap limits.')
     scores = (dummy_score, heuristic_score, minimal_local_score, frontier_val_score)
@@ -207,9 +226,10 @@ def evaluate_workflow_admission(
         held_exclusion_ids=held_exclusion_ids,
         max_group_share=max_group_share,
         max_trigram_overlap=max_trigram_overlap,
+        split_profile=split_profile,
     )
-    counts = {name: len(splits.get(name, ())) for name in TRAIN_MINIMUMS}
-    for name, minimum in TRAIN_MINIMUMS.items():
+    counts = {name: len(splits.get(name, ())) for name in minimums}
+    for name, minimum in minimums.items():
         if counts[name] < minimum:
             hygiene['errors'].append(f'{name} has {counts[name]} cases, requires at least {minimum}')
     if not hygiene['errors']:
@@ -230,6 +250,7 @@ def evaluate_workflow_admission(
     recommended_stage3_batch = 20 if tier == 'fast' else (12 if tier == 'standard' else 8)
     return {
         'workflowId': workflow_id,
+        'splitProfile': split_profile,
         'counts': counts,
         'admitted': admitted,
         'gates': gates,
@@ -260,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         val_batch_seconds=payload['val_batch_seconds'],
         rubric_calibration_passed=calibration['passed'],
         held_exclusion_ids=payload.get('held_exclusion_ids') or (),
+        split_profile=str(payload.get('split_profile') or 'train_fast'),
     )
     report['calibration'] = calibration
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))

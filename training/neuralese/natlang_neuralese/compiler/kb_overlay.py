@@ -546,3 +546,108 @@ class KBOverlayHTTPServer:
         self._server.server_close()
         self.overlay._release_connection()
         self._thread.join(timeout=2.0)
+
+
+# --------------------------------------------------------------------------- Seesaw KB-RL & Live Writer Bridge
+
+FORBIDDEN_SEESAW_SPLITS = frozenset({'ctrl_val', 'ctrl_val_pool', 'confirm', 'standing_eval', 'fresh_confirm', 'held'})
+
+
+def build_live_writer_encoder(
+    writer_fn: Callable[[str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    *,
+    writer_identity: str,
+) -> tuple[EncodeFn, str]:
+    """Wrap a live Seesaw neural KB writer into an ``EncodeFn`` + validated provenance identity.
+
+    Ensures finite 1-D FP32 ``(key, mu, log_sigma)`` outputs so every supervisor KB curation
+    simultaneously writes Stage-A text and Stage-C variational HKB slots.
+    """
+    ident = str(writer_identity or '').strip()
+    if not ident:
+        raise ValueError('writer_identity must be non-empty for live Seesaw writer provenance')
+
+    def _encode(text: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        key, mu, log_sigma = writer_fn(str(text or ''))
+        k = torch.as_tensor(key, dtype=torch.float32).reshape(-1)
+        m = torch.as_tensor(mu, dtype=torch.float32).reshape(-1)
+        ls = torch.as_tensor(log_sigma, dtype=torch.float32).reshape(-1)
+        if not (torch.isfinite(k).all() and torch.isfinite(m).all() and torch.isfinite(ls).all()):
+            raise ValueError(f'Live Seesaw KB writer {ident!r} produced non-finite tensors')
+        return k, m, ls
+
+    return _encode, ident
+
+
+def export_seesaw_kb_rl_rollout(
+    *,
+    scope: str,
+    record_id: str,
+    group: str,
+    reward: float,
+    z_sample: Sequence[float],
+    old_log_q: float,
+    split: str = 'student_train',
+    query_key: Sequence[float] | None = None,
+    candidate_keys: Sequence[Sequence[float]] | None = None,
+    retrieved_indices: Sequence[int] | None = None,
+    entry_candidate_idx: int | None = None,
+    old_ret_log_p: float | None = None,
+    retrieval_temperature: float = 0.25,
+    workflow_id: str | None = None,
+) -> dict[str, Any]:
+    """Format one execution outcome into the exact JSONL contract consumed by ``train_kb_only_rl.py``.
+
+    Fails closed if ``split`` is a hidden validation or confirmation split so ``ctrl_val_pool`` /
+    ``confirm`` rollouts can never leak into Seesaw KB-RL or T2 writer updates.
+    """
+    norm_split = str(split or '').strip().lower()
+    if norm_split in FORBIDDEN_SEESAW_SPLITS:
+        raise ValueError(
+            f'Refusing to export Seesaw KB-RL rollout from hidden/eval split {split!r}; '
+            'only dev/student_train episodes may train KB posteriors or writers.'
+        )
+    check_scope(scope)
+    if not str(record_id or '').strip() or not str(group or '').strip():
+        raise ValueError('Seesaw KB-RL rollout requires non-empty record_id and group')
+    row: dict[str, Any] = {
+        'scope': str(scope),
+        'record_id': str(record_id),
+        'group': str(group),
+        'reward': float(reward),
+        'z_sample': [float(x) for x in z_sample],
+        'old_log_q': float(old_log_q),
+        'split': norm_split or 'student_train',
+        'retrieval_temperature': float(retrieval_temperature),
+    }
+    if workflow_id:
+        row['workflow_id'] = str(workflow_id)
+    if query_key is not None:
+        row['query_key'] = [float(x) for x in query_key]
+    if candidate_keys is not None:
+        row['candidate_keys'] = [[float(v) for v in k] for k in candidate_keys]
+    if retrieved_indices is not None:
+        row['retrieved_indices'] = [int(i) for i in retrieved_indices]
+    if entry_candidate_idx is not None:
+        row['entry_candidate_idx'] = int(entry_candidate_idx)
+    if old_ret_log_p is not None:
+        row['old_ret_log_p'] = float(old_ret_log_p)
+    return row
+
+
+class SeesawKBRolloutExporter:
+    """Append-only JSONL exporter connecting AI-as-Function execution streams to Seesaw ``train_kb_only_rl.py``."""
+
+    def __init__(self, output_path: Path) -> None:
+        self.output_path = Path(output_path)
+        self._lock = threading.Lock()
+        self.exported_count = 0
+
+    def append(self, **kwargs: Any) -> dict[str, Any]:
+        row = export_seesaw_kb_rl_rollout(**kwargs)
+        with self._lock:
+            self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.output_path.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
+            self.exported_count += 1
+        return row

@@ -938,3 +938,168 @@ def test_joint_rl_per_case_executor_credit_opposite_outcomes_and_hidden_redactio
     assert exec_pass_adv > 0.0 and exec_fail_adv < 0.0
     # 50/50 role gradient weighting on ep1: 4 supervisor tokens vs 16 executor tokens -> sup weight = 4x exec weight!
     assert abs(abs(sup1_adv) * 4 - (abs(exec_pass_adv) * 8 + abs(exec_fail_adv) * 8) * (abs(sup1_adv) / abs(exec_pass_adv)) / 4.0) < 1e-4 or abs(sup1_adv) > abs(exec_pass_adv)
+
+
+def test_admission_complexity_scaled_split_profiles(monkeypatch):
+    from natlang_neuralese.rl import held_eval
+    from ai_as_function_admission import SPLIT_PROFILES
+
+    monkeypatch.setattr(held_eval, 'held_manifests', lambda: [('held-eval', 'fixture')])
+    monkeypatch.setattr(held_eval, 'training_exclusion_ids', lambda cases: set())
+
+    heavy_splits = {
+        name: [{'id': f'{name}-{i}', 'source_group': f'{name}-g{i}', 'text': f'{name} heavy case {i}'}
+               for i in range(count)]
+        for name, count in SPLIT_PROFILES['train_heavy'].items()
+    }
+    heavy_res = evaluate_workflow_admission(
+        workflow_id='stateful-issue-queue',
+        splits=heavy_splits,
+        oracle_deterministic=True,
+        dummy_score=0.0,
+        heuristic_score=0.30,
+        minimal_local_score=0.50,
+        frontier_val_score=0.88,
+        val_batch_seconds=42.0,
+        rubric_calibration_passed=True,
+        split_profile='train_heavy',
+    )
+    assert heavy_res['admitted'] is True
+    assert heavy_res['splitProfile'] == 'train_heavy'
+    assert heavy_res['latencyTier'] == 'heavy'
+
+    standing_splits = {
+        'dev_pool': [{'id': f'dev-{i}', 'source_group': f'dev-g{i}', 'text': f'dev standing {i}'} for i in range(16)],
+        'student_train': [],
+        'ctrl_val_pool': [],
+        'confirm': [{'id': f'cf-{i}', 'source_group': f'cf-g{i}', 'text': f'confirm standing {i}'} for i in range(80)],
+    }
+    standing_res = evaluate_workflow_admission(
+        workflow_id='legal-clause-standing',
+        splits=standing_splits,
+        oracle_deterministic=True,
+        dummy_score=0.05,
+        heuristic_score=0.25,
+        minimal_local_score=0.45,
+        frontier_val_score=0.90,
+        val_batch_seconds=18.0,
+        rubric_calibration_passed=True,
+        split_profile='standing_eval',
+    )
+    assert standing_res['admitted'] is True
+    assert standing_res['splitProfile'] == 'standing_eval'
+
+    # Standing eval must reject non-empty student_train!
+    bad_standing = dict(standing_splits, student_train=[{'id': 'leak', 'source_group': 'leak-g', 'text': 'leak'}])
+    assert check_split_hygiene(bad_standing, split_profile='standing_eval')['ok'] is False
+
+
+def test_neuralese_idiomatic_kb_lift_and_sample_efficient_adaptation_rewards():
+    from natlang_neuralese.rl.workflow_rubric import (
+        IdiomaticAppSignals,
+        extract_idiomatic_app_signals,
+    )
+
+    # 1. Pass-gated Neuralese executor bonus (rewards clean pass; never rewards fail or silent fail)
+    pass_plain = CaseResult(case_id='c1', group='g1', passed=True, used_neuralese=False)
+    pass_ne = CaseResult(case_id='c2', group='g2', passed=True, used_neuralese=True)
+    fail_ne = CaseResult(case_id='c3', group='g3', passed=False, used_neuralese=True)
+    silent_ne = CaseResult(case_id='c4', group='g4', passed=True, silent_failure=True, used_neuralese=True)
+    assert score_workflow_executor_case(pass_ne) == pytest.approx(1.05)
+    assert score_workflow_executor_case(pass_plain) == pytest.approx(1.0)
+    assert score_workflow_executor_case(pass_ne, neuralese_bonus=0.0) == pytest.approx(1.0)
+    assert score_workflow_executor_case(fail_ne) == pytest.approx(0.0)
+    assert score_workflow_executor_case(silent_ne) == pytest.approx(0.75)
+
+    # 2. Idiomatic NatLang structural signals (clean 2-file app scores 1.0; monolithic/no-nl scores 0.0)
+    good_files = {
+        'triage.nl': 'Classify the untrusted ticket and return one label.',
+        'triage.d.nl.ts': 'export declare function triage(x: Untrusted<string>): Promise<"ok" | "escalate">;',
+        'main.ts': 'import { triage } from "./triage.nl"; export function validate(r: string) { const opts = { readout: "decision" }; if (!r) throw new Error("bad"); return [triage, opts]; }',
+    }
+    good_sig = extract_idiomatic_app_signals(good_files)
+    assert good_sig.score == pytest.approx(1.0)
+    assert good_sig.anti_patterns == ()
+    bad_sig = extract_idiomatic_app_signals({'main.ts': 'export const run = () => "hardcoded";'})
+    assert bad_sig.score == 0.0 and 'no_nl_functions' in bad_sig.anti_patterns
+
+    # 3. Sample-efficient adaptation & KB net-lift rewards (strictly pass-gated, zeroed on critical violations)
+    cases = [CaseResult(case_id=f'k{i}', group=f'g{i}', passed=(i < 9)) for i in range(10)]
+    fast_adapt = score_workflow_supervisor_batch(
+        cases,
+        idiomatic_signals=good_sig,
+        kb_baseline_score=0.70,
+        starting_score=0.60,
+        cold_score=0.75,
+        dev_examples_used=4,
+        supervisor_calls_used=3,
+    )
+    slow_adapt = score_workflow_supervisor_batch(
+        cases,
+        idiomatic_signals=good_sig,
+        kb_baseline_score=0.70,
+        starting_score=0.60,
+        cold_score=0.75,
+        dev_examples_used=16,
+        supervisor_calls_used=12,
+    )
+    bloated_kb = score_workflow_supervisor_batch(
+        cases,
+        idiomatic_signals=IdiomaticAppSignals(),
+        kb_baseline_score=0.98,  # KB hurt hidden val
+    )
+    assert fast_adapt.idiomatic_bonus == pytest.approx(0.04)
+    assert fast_adapt.kb_lift_bonus > 0.0
+    assert fast_adapt.adaptation_efficiency_bonus > slow_adapt.adaptation_efficiency_bonus > 0.0
+    assert fast_adapt.reward > slow_adapt.reward
+    assert bloated_kb.kb_lift_bonus < 0.0
+
+
+def test_seesaw_kb_rl_exporter_and_live_writer_adapter(tmp_path):
+    import torch
+    from natlang_neuralese.compiler.kb_overlay import (
+        SeesawKBRolloutExporter,
+        build_live_writer_encoder,
+        export_seesaw_kb_rl_rollout,
+    )
+
+    # Live writer wrapper validates identity & finite tensors
+    enc, ident = build_live_writer_encoder(
+        lambda txt: (torch.ones(8), torch.zeros(16), torch.full((16,), -1.0)),
+        writer_identity='seesaw-pplx-gen2',
+    )
+    k, mu, ls = enc('check currency scale')
+    assert ident == 'seesaw-pplx-gen2' and k.shape == (8,) and mu.shape == (16,) and ls.shape == (16,)
+
+    # Exporter writes exact train_kb_only_rl.py schema and fails closed on hidden splits!
+    out = tmp_path / 'seesaw_kb_rl.jsonl'
+    exporter = SeesawKBRolloutExporter(out)
+    row = exporter.append(
+        scope='fn:edgar.reconcile',
+        record_id='rec-1',
+        group='issuer-acme',
+        reward=1.0,
+        z_sample=[0.1, -0.2, 0.3],
+        old_log_q=-4.5,
+        split='student_train',
+        query_key=[0.5, 0.5],
+        candidate_keys=[[0.5, 0.5], [0.0, 1.0]],
+        retrieved_indices=[0],
+        entry_candidate_idx=0,
+        old_ret_log_p=-0.4,
+        workflow_id='sec-edgar-xbrl-reconcile',
+    )
+    assert row['scope'] == 'fn:edgar.reconcile' and exporter.exported_count == 1
+    assert out.exists() and len(out.read_text(encoding='utf-8').splitlines()) == 1
+
+    for hidden in ('ctrl_val_pool', 'confirm', 'standing_eval', 'fresh_confirm', 'held'):
+        with pytest.raises(ValueError, match='hidden/eval split'):
+            export_seesaw_kb_rl_rollout(
+                scope='fn:edgar.reconcile',
+                record_id='rec-2',
+                group='issuer-beta',
+                reward=1.0,
+                z_sample=[0.1],
+                old_log_q=-1.0,
+                split=hidden,
+            )
