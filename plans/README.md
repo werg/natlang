@@ -13,6 +13,7 @@ old records describe their original runs and must not be rewritten as if those r
 | Work on the language or runtime | [Repository instructions](../AGENTS.md), [language specification](../spec/SPEC.md), and the relevant source/tests |
 | Operate training or research services | [Research operations](../docs/RESEARCH_OPERATIONS.md), the actual launch record, and the data registry |
 | Design training for decisions that depend on evidence | [Cognitive training proposal and Greyvale diagnostics](neuralese/COGNITIVE_TRAINING_SPEC.md) |
+| Acquire real workflows and repeat execution feeds | [AI-as-function data acquisition and reward rubrics](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md) |
 | Understand research decisions | Latest dated entries in [Neuralese decisions](neuralese/DECISIONS.md), followed by their cited evidence |
 | Understand earlier Neuralese scope | [Original Neuralese programme proposal](neuralese/README.md), read as a dated proposal |
 | Find previous defects and measurements | [Engineering findings](neuralese/ENGINEERING_FINDINGS.md) and the associated run receipts |
