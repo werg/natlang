@@ -1,15 +1,15 @@
 # AI-as-Function Workflow Discovery, Admission & Co-Evolution Tracker
 
-**Updated:** 2026-12-15 17:46 CET  
+**Updated:** 2026-12-15 19:22 CET  
 **Workspace Root (raw snapshots, pilots, splits, traces):** `/home/werg/data/ai-as-function-20261215/`  
-**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**150+ verified cards** across A1–A11)  
+**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**154+ verified cards** across A1–A12)  
 **Plans:** [AI_AS_FUNCTION_COEVOLUTION_PLAN.md](AI_AS_FUNCTION_COEVOLUTION_PLAN.md), [AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md), [AI_AS_FUNCTION_USE_CASE_MINING.md](AI_AS_FUNCTION_USE_CASE_MINING.md)
 
 ---
 
 ## Admitted & Active Workflows (First Working Loop → Seed 30)
 
-**Current Scoreboard:** **20 Admitted Real Workflows** (**15 Train** + **4 Standing Eval** + **1 Sealed Fresh Confirm**) = **6,026 real cases**, **42+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering active via Gate 6 + `--audit-impls`!)
+**Current Scoreboard:** **22 Admitted Real Workflows** (**15 Train** + **5/5 Standing Eval COMPLETE** + **2/5 Sealed Fresh Confirm**) = **6,236 real cases**, **42+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering active via Gate 6 + `--audit-impls`; **8 slots left to Seed 30: 5 complex Train + 3 Sealed Fresh Confirm**.)
 
 | Slot | Workflow ID | Role & Profile | Channel | Track | Cases (Dev/Trn/Val/Cnf) | Heur / Local / Frontier | Rubric Calib | Admission | Diverse Impls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -33,6 +33,8 @@
 | 18 | `multi-table-procurement-audit-desk` | Train · `stateful_service_app` | Lazy SQLite + `Folder` Policy | A10 | **277** (25/152/60/40) | 32% / 0% / 100% | 0 inversions | **ADMITTED (Gate 6)** | **3** rich (0 clones, 0 crit, idempotent) |
 | 19 | `incident-log-correlator-runbook` | Standing · `tool_using_agent_app` | Lazy Multi-Service Logs + Runbook | A11 | **105** (25/0/0/80) | 24% / 0% / 96% | 0 inversions | **ADMITTED (Gate 6)** | N/A (standing) |
 | 20 | `git-pr-release-gate-ledger` | Train · `stateful_service_app` | Lazy Git/PR + `Folder` Deprecation | A11 | **275** (25/150/60/40) | 28% / 0% / 100% | 0 inversions | **ADMITTED (Gate 6)** | **3** rich (0 clones, 0 crit, 12–16/25 live) |
+| 21 | `schema-breaking-sql-migration-verifier` | Standing · `tool_using_agent_app` | Lazy Django SQLite + Reader Replay (41 repos) | A12 | **105** (25/0/0/80) | 44% / 0% / 100% | 20/20 blinded | **ADMITTED (Gate 6)** | N/A (standing #5 — **5/5 complete**) |
+| 22 | `security-rbac-policy-change-review` | Fresh Confirm · `stateful_service_app` | Lazy ClusterRole + `Folder` 3-Window Ledger (32 repos) | A12 | **105** (25/0/0/80, **SEALED**) | 40% / 0% / 100% | 19/19 blinded | **ADMITTED (Gate 6, SEALED)** | N/A (fresh confirm #2) |
 | — | `legal-clause-exceptions` (MAUD standing) | Standing · `standing_eval` | Messy Docs / Legal | A4 | 104 (22/0/0/82) | Stress regex 12/22 | Held | **HELD** (remediated as #11 Train-Only) | N/A |
 
 ---
