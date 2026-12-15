@@ -6431,6 +6431,45 @@ def pop_start_serve_command(checkpoint, source_sha, commit, pop_engine, *, prune
     return ['start', '--checkpoint', str(checkpoint), '--policy-id', str(source_sha), *pop_engine]
 
 
+def select_latest_resume_state_dir(state_dir: Path, branch_root: Path, branch_states: int) -> Path:
+    """Return the learner-state directory with the highest ``learner_step`` across ``state_dir`` and branch saves."""
+    candidates: list[tuple[int, Path]] = []
+    search_dirs: list[Path] = [state_dir]
+    if branch_states:
+        search_dirs.extend(sorted(branch_root.glob('state-step-*')))
+    for directory in search_dirs:
+        manifest_path = directory / 'learner_manifest.json'
+        if not manifest_path.is_file():
+            continue
+        try:
+            step_val = int(json.loads(manifest_path.read_text()).get('learner_step', -1))
+        except (OSError, ValueError, TypeError):
+            continue
+        candidates.append((step_val, directory))
+    if not candidates:
+        return state_dir
+    return max(candidates, key=lambda item: (item[0], str(item[1])))[1]
+
+
+def reconcile_disaggregated_resume_plan(
+    local_step: int,
+    remote_completed: int,
+    pending_steps: list[int] | tuple[int, ...],
+) -> tuple[int | None, int | None]:
+    """Plan catch-up and in-flight re-attachment when a disaggregated actor resumes behind the remote learner.
+
+    Returns ``(catchup_step, reattach_step)`` where ``catchup_step`` is a newer completed step to download before
+    publishing, and ``reattach_step`` is an already-submitted next step to wait on rather than re-collecting.
+    """
+    local_i = int(local_step)
+    remote_i = int(remote_completed)
+    pending_set = {int(s) for s in (pending_steps or ())}
+    catchup_step = remote_i if remote_i > local_i else None
+    eff_step = max(local_i, remote_i)
+    reattach_step = (eff_step + 1) if (eff_step + 1) in pending_set else None
+    return catchup_step, reattach_step
+
+
 def train(args):
     import torch
     import behaviour_probe
@@ -6555,7 +6594,7 @@ def train(args):
     from natlang_neuralese.train.lfm3_learner import (
         AdapterSpec, Lfm3Learner, OOMRetryPlan, run_step_with_oom_retry,
     )
-    from natlang_neuralese.train.learner_state import load_learner_state, save_learner_state
+    from natlang_neuralese.train.learner_state import load_adapter_factors, load_learner_state, save_learner_state
     spec = AdapterSpec.for_rl(
         rank=args.lora_rank,
         alpha=args.lora_alpha,
@@ -6564,11 +6603,9 @@ def train(args):
     )
     state_dir = Path(args.state_dir) / 'learner-state'
     branch_root = Path(args.checkpoint_dir or Path(args.state_dir) / 'checkpoints')
-    resume_dir = Path(args.resume_state) if args.resume_state else state_dir
-    if args.resume and not args.resume_state and not (resume_dir / 'learner_manifest.json').exists() and args.branch_states:
-        candidates = sorted(p for p in branch_root.glob('state-step-*') if (p / 'learner_manifest.json').exists())
-        if candidates:
-            resume_dir = candidates[-1]
+    resume_dir = (Path(args.resume_state) if args.resume_state
+                  else (select_latest_resume_state_dir(state_dir, branch_root, args.branch_states)
+                        if args.resume else state_dir))
     if args.resume:
         refuse_legacy_resume(resume_dir, Path(args.state_dir), source_sha)
     disaggregated = bool(getattr(args, 'disaggregated_exchange', None) or getattr(args, 'disaggregated_url', None))
@@ -6582,15 +6619,21 @@ def train(args):
     )
     remote_exchange = None
     remote_http_client = None
+    remote_health = None
     if disaggregated:
         from natlang_neuralese.train.disaggregated_rl import DisaggregatedExchange, DisaggregatedHTTPClient
         if getattr(args, 'disaggregated_url', None):
             remote_http_client = DisaggregatedHTTPClient(args.disaggregated_url)
-            health = remote_http_client.health()
-            log_line(log, {'event': 'disaggregated remote learner connected', 'url': args.disaggregated_url, 'health': health})
+            remote_health = remote_http_client.health()
+            log_line(log, {'event': 'disaggregated remote learner connected', 'url': args.disaggregated_url, 'health': remote_health})
         else:
             remote_exchange = DisaggregatedExchange(args.disaggregated_exchange)
-            log_line(log, {'event': 'disaggregated exchange configured', 'dir': str(remote_exchange.root)})
+            completed_steps = remote_exchange.list_result_steps()
+            remote_health = {
+                'last_completed_step': max(completed_steps, default=0),
+                'pending_steps': remote_exchange.list_pending_steps(),
+            }
+            log_line(log, {'event': 'disaggregated exchange configured', 'dir': str(remote_exchange.root), 'health': remote_health})
     model = learner.model
     special = learner.special_ids
     native_rows = learner.native_rows
@@ -6648,6 +6691,45 @@ def train(args):
                        'base_weights_sha256': manifest.get('base_weights_sha256')})
     existing = [int(d.name[1:]) for d in (work / 'groups').glob('g*') if d.name[1:].isdigit()]
     first_group = max([first_group, *(i + 1 for i in existing)])
+    factors_root = (Path(args.export_factors_dir) if getattr(args, 'export_factors_dir', None)
+                    else work / 'disaggregated-factors')
+    disaggregated_catchup_step = None
+    disaggregated_reattach_step = None
+    if disaggregated and args.resume and remote_health is not None:
+        disaggregated_catchup_step, disaggregated_reattach_step = reconcile_disaggregated_resume_plan(
+            step,
+            int(remote_health.get('last_completed_step', 0)),
+            list(remote_health.get('pending_steps') or ()),
+        )
+        if disaggregated_catchup_step is not None:
+            local_fe_dir = factors_root / f'step-{disaggregated_catchup_step:05d}'
+            if remote_http_client is not None:
+                remote_http_client.download_factors(disaggregated_catchup_step, local_fe_dir)
+            else:
+                res_cu = remote_exchange.load_result(disaggregated_catchup_step, expected_base_sha=source_sha)
+                src_fe = remote_exchange.root / res_cu.factors_relpath
+                if local_fe_dir.exists():
+                    shutil.rmtree(local_fe_dir)
+                shutil.copytree(src_fe, local_fe_dir)
+            load_adapter_factors(local_fe_dir, learner, verify_base_sha=source_sha)
+            old_step = step
+            step = disaggregated_catchup_step
+            consumed_groups.update(existing)
+            log_line(log, {
+                'event': 'disaggregated_resume_catchup',
+                'from_step': old_step,
+                'to_step': step,
+                'retired_existing_groups': len(existing),
+                'factors_dir': str(local_fe_dir),
+            })
+        if disaggregated_reattach_step is not None:
+            consumed_groups.update(existing)
+            log_line(log, {
+                'event': 'disaggregated_resume_reattach_planned',
+                'current_step': step,
+                'pending_step': disaggregated_reattach_step,
+                'retired_existing_groups': len(existing),
+            })
 
     if actor_thread is not None:
         actor_thread.join()
@@ -6868,6 +6950,8 @@ def train(args):
     if args.held_every_hours > 0 and not (work / 'held' / 'step-00000' / 'result.json').exists() \
             and not args.skip_base_held and not args.held_baseline and not args.held_remote:
         collector.paused.set()            # the start policy's held measurement goes first (held() resumes collection)
+    if disaggregated_reattach_step is not None:
+        collector.paused.set()            # wait for the already-in-flight remote step before starting new rollouts
     slots = [threading.Thread(target=collector.slot, args=(index,), daemon=True)
              for index in range(0 if args.replay else args.slots)]
     for thread in slots:
@@ -7302,6 +7386,102 @@ def train(args):
     sd_buffer = sd_buffer_load(sd_buffer_path, step) if args.resume and args.sd_weight > 0 else []
     if sd_buffer:
         log_line(log, {'event': 'sd buffer restored', 'episodes': len(sd_buffer)})
+    def persist_disaggregated_state(step_number: int) -> dict:
+        """Persist actor-side learner state and rollout ledger on every disaggregated step."""
+        t_sv = time.time()
+        ledger_payload = {
+            'cursor': collector.cursor,
+            'priority_cursor': getattr(collector, 'priority_cursor', 0),
+            **({'priority_family_state': collector.priority_family_state()}
+               if callable(getattr(collector, 'priority_family_state', None))
+               and collector.priority_family_state() is not None else {}),
+            'next_group': collector.next_group,
+            'consumed_groups': sorted(consumed_groups),
+            'actor_version': versions_live['actor'],
+        }
+        opt_cfg = {
+            'name': 'adamw', 'lr': args.lr, 'weight_decay': args.weight_decay,
+            'betas': [0.9, 0.99], 'warmup': args.warmup,
+            'marker_lr_scale': float(args.row_lr_scale),
+            'token_override_lr_scale': float(args.token_override_lr_scale),
+        }
+        targets = [state_dir]
+        if args.branch_states:
+            for old in sorted(branch_root.glob('state-step-*'))[:-(args.branch_states - 1) or None]:
+                discard(old)
+            targets.append(branch_root / f'state-step-{step_number:05d}')
+        for target_state_dir in targets:
+            save_learner_state(
+                target_state_dir, learner, optimizer=optimizer, learner_step=step_number,
+                source_checkpoint_id=str(args.checkpoint), base_weights_sha256=source_sha,
+                objective_version='natlang_grpo_v1', trainer_state={'oom_plan': oom_plan.to_dict()},
+                optimizer_config=opt_cfg,
+                batch_cursor={'step': step_number, 'cursor': collector.cursor, 'next_group': collector.next_group},
+                rl_rollout_ledger=ledger_payload,
+                ref_bundles=ref_bundles, ref_rows=ref_rows,
+            )
+        return {'path': str(targets[-1]), 'seconds': round(time.time() - t_sv, 1)}
+
+    if disaggregated and disaggregated_catchup_step is not None:
+        if args.save_every and step % args.save_every == 0 and not (checkpoint_root / f'step-{step:05d}' / 'checkpoint.pt').exists():
+            sync.snapshot()
+            write_native(step)
+        last_state_save_info = persist_disaggregated_state(step)
+
+    if disaggregated and disaggregated_reattach_step is not None and not stop.is_set():
+        timeout_s = float(getattr(args, 'disaggregated_timeout', 0.0))
+        t_re = time.time()
+        try:
+            if remote_http_client is not None:
+                remote_res = remote_http_client.wait_for_result(
+                    disaggregated_reattach_step, expected_base_sha=source_sha, timeout_s=timeout_s, stop_event=stop,
+                )
+            else:
+                remote_res = remote_exchange.wait_for_result(
+                    disaggregated_reattach_step, expected_base_sha=source_sha, timeout_s=timeout_s, stop_event=stop,
+                )
+        except InterruptedError:
+            log_line(log, {'event': 'disaggregated_resume_reattach_interrupted', 'pending_step': disaggregated_reattach_step})
+            remote_res = None
+        if remote_res is not None:
+            if remote_res.skipped_nonfinite:
+                log_line(log, {'event': 'disaggregated_resume_reattach_nonfinite',
+                               'step': disaggregated_reattach_step, 'remote_metrics': remote_res.metrics,
+                               'wait_s': round(time.time() - t_re, 1)})
+            else:
+                local_fe_dir = factors_root / f'step-{disaggregated_reattach_step:05d}'
+                if remote_http_client is not None:
+                    remote_http_client.download_factors(disaggregated_reattach_step, local_fe_dir)
+                else:
+                    src_fe = remote_exchange.root / remote_res.factors_relpath
+                    if local_fe_dir.exists():
+                        shutil.rmtree(local_fe_dir)
+                    shutil.copytree(src_fe, local_fe_dir)
+                load_adapter_factors(local_fe_dir, learner, verify_base_sha=source_sha)
+                step = disaggregated_reattach_step
+                sync.snapshot()
+                save_native = (step % args.save_every == 0 or (args.max_steps and step == args.max_steps)
+                               or step <= args.keep_checkpoints_until)
+                sync.publish(step, on_published, also=(lambda s=step: write_native(s)) if save_native else None,
+                             factors_dir=local_fe_dir)
+                sync.wait()
+                if sync.last and not sync.last.get('ok'):
+                    raise RuntimeError(f"publishing version {sync.last.get('version')} failed twice: {sync.last}")
+                if not getattr(args, 'export_factors_dir', None):
+                    for old_fe in sorted(factors_root.glob('step-*'))[:-2]:
+                        discard(old_fe)
+                last_state_save_info = persist_disaggregated_state(step)
+                log_line(log, {
+                    'event': 'disaggregated_resume_reattached',
+                    'step': step,
+                    'wait_s': round(time.time() - t_re, 1),
+                    'effective_policy_sha256': remote_res.effective_policy_sha256,
+                    'adapter_factors_sha256': remote_res.adapter_factors_sha256,
+                    'remote_metrics': remote_res.metrics,
+                    'state_save': last_state_save_info,
+                })
+            collector.paused.clear()
+
     memetic_history = list(memetic_gap_history(work / 'train.jsonl'))   # [sum, count] of per-group guided gaps
     while not stop.is_set() and (not args.max_steps or step < args.max_steps):
         phase = collections.OrderedDict()
@@ -7593,25 +7773,27 @@ def train(args):
                     'decisions': len(decisions),
                 },
             )
-            timeout_s = float(getattr(args, 'disaggregated_timeout', 3600.0))
-            if remote_http_client is not None:
-                remote_http_client.submit_batch(packet)
-                remote_res = remote_http_client.wait_for_result(
-                    step + 1, expected_base_sha=source_sha, timeout_s=timeout_s
-                )
-            else:
-                remote_exchange.submit_batch(packet)
-                remote_res = remote_exchange.wait_for_result(
-                    step + 1, expected_base_sha=source_sha, timeout_s=timeout_s
-                )
+            timeout_s = float(getattr(args, 'disaggregated_timeout', 0.0))
+            try:
+                if remote_http_client is not None:
+                    remote_http_client.submit_batch(packet)
+                    remote_res = remote_http_client.wait_for_result(
+                        step + 1, expected_base_sha=source_sha, timeout_s=timeout_s, stop_event=stop,
+                    )
+                else:
+                    remote_exchange.submit_batch(packet)
+                    remote_res = remote_exchange.wait_for_result(
+                        step + 1, expected_base_sha=source_sha, timeout_s=timeout_s, stop_event=stop,
+                    )
+            except InterruptedError:
+                log_line(log, {**record, 'event': 'disaggregated_wait_interrupted', 'pending_step': step + 1})
+                break
             phase['disaggregated_learner'] = time.time() - t_dis
             if remote_res.skipped_nonfinite:
                 log_line(log, {**record, 'event': 'disaggregated non-finite gradient: update skipped',
                                'remote_metrics': remote_res.metrics,
                                'phase_s': {k: round(v, 1) for k, v in phase.items()}})
                 continue
-            factors_root = (Path(args.export_factors_dir) if getattr(args, 'export_factors_dir', None)
-                            else work / 'disaggregated-factors')
             local_fe_dir = factors_root / f'step-{step + 1:05d}'
             if remote_http_client is not None:
                 remote_http_client.download_factors(step + 1, local_fe_dir)
@@ -7636,6 +7818,7 @@ def train(args):
             if not getattr(args, 'export_factors_dir', None):
                 for old_fe in sorted(factors_root.glob('step-*'))[:-2]:
                     discard(old_fe)
+            last_state_save_info = persist_disaggregated_state(step)
             if not args.keep_rollouts and args.block_gc_grace >= 0:
                 t_gc = time.time()
                 with collector.lock:
@@ -7648,6 +7831,7 @@ def train(args):
                 effective_policy_sha256=remote_res.effective_policy_sha256,
                 adapter_factors_sha256=remote_res.adapter_factors_sha256,
                 remote_metrics=remote_res.metrics,
+                state_save=last_state_save_info,
                 phase_s={k: round(v, 1) for k, v in phase.items()},
             )
             log_line(log, record)
@@ -8302,8 +8486,8 @@ def build_parser():
                         'GPU 100%% dedicated to SGLang rollouts without --actor-release')
     t.add_argument('--disaggregated-url', default=None,
                    help='HTTP base URL of a remote TPU learner (tpu_rl_learner.py serve --listen ...) over SSH tunnel')
-    t.add_argument('--disaggregated-timeout', type=float, default=3600.0,
-                   help='seconds to wait for a remote TPU learner step result (default 3600)')
+    t.add_argument('--disaggregated-timeout', type=float, default=0.0,
+                   help='seconds to wait for a remote TPU learner step result (0 = unlimited, default)')
     t.add_argument('--actor-port', type=int, default=8460, help='port of the child actor (its SGLang server: +1000)')
     t.add_argument('--actor-arg', action='append', default=[], help='extra serve_native_checkpoint.py argument')
     t.add_argument('--sglang', help='its SGLang server (default: actor port + 1000)')

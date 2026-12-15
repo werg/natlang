@@ -259,6 +259,15 @@ class DisaggregatedExchange:
     def list_pending_steps(self) -> list[int]:
         return [s for s in self.list_batch_steps() if not self.result_manifest_path(s).is_file()]
 
+    def list_result_steps(self) -> list[int]:
+        steps: list[int] = []
+        for path in sorted(self.results_dir.glob('step-*-result.json')):
+            try:
+                steps.append(int(json.loads(path.read_text())['step']))
+            except (OSError, ValueError, KeyError):
+                continue
+        return sorted(set(steps))
+
     def load_batch(self, step: int, *, expected_base_sha: str | None = None) -> RolloutBatchPacket:
         manifest_path = self.batch_manifest_path(step)
         manifest = json.loads(manifest_path.read_text())
@@ -327,15 +336,21 @@ class DisaggregatedExchange:
         step: int,
         *,
         expected_base_sha: str | None = None,
-        timeout_s: float = 3600.0,
+        timeout_s: float = 0.0,
         poll_s: float = 0.5,
+        stop_event: threading.Event | None = None,
     ) -> LearnerStepResult:
-        deadline = time.time() + float(timeout_s)
+        deadline = (time.time() + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
         path = self.result_manifest_path(step)
         while not path.is_file():
-            if time.time() >= deadline:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError(f'stopped waiting for disaggregated learner step {step}')
+            if deadline is not None and time.time() >= deadline:
                 raise TimeoutError(f'timed out waiting {timeout_s:.1f}s for disaggregated learner step {step}')
-            time.sleep(poll_s)
+            if stop_event is not None:
+                stop_event.wait(poll_s)
+            else:
+                time.sleep(poll_s)
         return self.load_result(step, expected_base_sha=expected_base_sha)
 
     def prune_old(self, *, keep: int = 3) -> int:
@@ -1327,12 +1342,15 @@ class DisaggregatedHTTPClient:
         step: int,
         *,
         expected_base_sha: str | None = None,
-        timeout_s: float = 3600.0,
+        timeout_s: float = 0.0,
         poll_s: float = 1.0,
+        stop_event: threading.Event | None = None,
     ) -> LearnerStepResult:
-        deadline = time.time() + float(timeout_s)
+        deadline = (time.time() + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
         url = f'{self.base_url}/v1/rl/result/{int(step)}'
         while True:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError(f'stopped waiting for remote learner step {step}')
             try:
                 with urllib.request.urlopen(url, timeout=60) as resp:
                     if resp.status == 200:
@@ -1348,9 +1366,12 @@ class DisaggregatedHTTPClient:
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError):
                 # Transient learner restart or SSH tunnel blip: keep polling until deadline.
                 pass
-            if time.time() >= deadline:
+            if deadline is not None and time.time() >= deadline:
                 raise TimeoutError(f'timed out waiting {timeout_s:.1f}s for remote learner step {step}')
-            time.sleep(poll_s)
+            if stop_event is not None:
+                stop_event.wait(poll_s)
+            else:
+                time.sleep(poll_s)
 
     def download_factors(self, step: int, dest_dir: str | Path) -> Path:
         """Download and checksum-verify a step's compact FP32 LoRA factor bundle into ``dest_dir``."""

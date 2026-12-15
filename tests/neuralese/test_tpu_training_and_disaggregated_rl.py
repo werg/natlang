@@ -532,3 +532,62 @@ def test_disaggregated_rl_static_vectorized_matches_dynamic_with_passthrough():
         torch.testing.assert_close(ps, pd, atol=1e-5, rtol=1e-5, msg=f'param mismatch on {name}')
 
 
+def test_disaggregated_wait_unlimited_and_stop_event(tmp_path):
+    """timeout_s=0 waits without premature timeout and wakes promptly on stop_event."""
+    import threading
+    from natlang_neuralese.train.disaggregated_rl import (
+        DisaggregatedExchange,
+        DisaggregatedHTTPClient,
+        DisaggregatedHTTPServer,
+    )
+
+    ex = DisaggregatedExchange(tmp_path / 'exchange')
+    assert ex.list_result_steps() == []
+
+    stop_ex = threading.Event()
+    threading.Timer(0.05, stop_ex.set).start()
+    with pytest.raises(InterruptedError):
+        ex.wait_for_result(5, timeout_s=0.0, poll_s=0.01, stop_event=stop_ex)
+
+    srv = DisaggregatedHTTPServer(ex, host='127.0.0.1', port=0, base_checkpoint_sha256='a' * 64, device_label='cpu')
+    srv.start()
+    try:
+        client = DisaggregatedHTTPClient(srv.url)
+        stop_http = threading.Event()
+        threading.Timer(0.05, stop_http.set).start()
+        with pytest.raises(InterruptedError):
+            client.wait_for_result(5, timeout_s=0.0, poll_s=0.01, stop_event=stop_http)
+    finally:
+        srv.stop()
+
+
+def test_grpo_resume_state_selection_and_disaggregated_reconcile(tmp_path):
+    """Resume picks the newest learner_step across state_dir and branches, and plans remote catch-up/re-attach."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location('grpo_mod', Path(__file__).resolve().parents[2] / 'scripts/neuralese_data/grpo.py')
+    grpo = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(grpo)
+
+    state_dir = tmp_path / 'learner-state'
+    branch_root = tmp_path / 'checkpoints'
+    (state_dir).mkdir(parents=True)
+    (state_dir / 'learner_manifest.json').write_text(json.dumps({'learner_step': 3}))
+    b4 = branch_root / 'state-step-00004'
+    b4.mkdir(parents=True)
+    (b4 / 'learner_manifest.json').write_text(json.dumps({'learner_step': 4}))
+    assert grpo.select_latest_resume_state_dir(state_dir, branch_root, branch_states=3) == b4
+    assert grpo.select_latest_resume_state_dir(state_dir, branch_root, branch_states=0) == state_dir
+
+    (state_dir / 'learner_manifest.json').write_text(json.dumps({'learner_step': 5}))
+    assert grpo.select_latest_resume_state_dir(state_dir, branch_root, branch_states=3) == state_dir
+
+    assert grpo.reconcile_disaggregated_resume_plan(3, 4, [5]) == (4, 5)
+    assert grpo.reconcile_disaggregated_resume_plan(3, 5, []) == (5, None)
+    assert grpo.reconcile_disaggregated_resume_plan(4, 4, [5]) == (None, 5)
+    assert grpo.reconcile_disaggregated_resume_plan(4, 4, []) == (None, None)
+
+
+
