@@ -1,15 +1,15 @@
 # AI-as-Function Workflow Discovery, Admission & Co-Evolution Tracker
 
-**Updated:** 2026-12-15 20:09 CET  
+**Updated:** 2026-12-15 20:24 CET  
 **Workspace Root (raw snapshots, pilots, splits, traces):** `/home/werg/data/ai-as-function-20261215/`  
-**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**162+ verified cards** across A1–A14)  
+**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**166+ verified cards** across A1–A15)  
 **Plans:** [AI_AS_FUNCTION_COEVOLUTION_PLAN.md](AI_AS_FUNCTION_COEVOLUTION_PLAN.md), [AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md), [AI_AS_FUNCTION_USE_CASE_MINING.md](AI_AS_FUNCTION_USE_CASE_MINING.md)
 
 ---
 
 ## Admitted & Active Workflows (First Working Loop → Seed 30)
 
-**Current Scoreboard:** **26 Admitted Real Workflows** (**19/20 Train** + **5/5 Standing Eval COMPLETE** + **2/5 Sealed Fresh Confirm**) = **7,336 real cases**, **54+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering active via Gate 6 + `--audit-impls`; **4 slots left to Seed 30: 1 complex Train + 3 Sealed Fresh Confirm**.)
+**Current Scoreboard:** **28 Admitted Real Workflows** (**20/20 Train COMPLETE!** + **5/5 Standing Eval COMPLETE!** + **3/5 Sealed Fresh Confirm**) = **7,716 real cases**, **57+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering active via Gate 6 + `--audit-impls`; **2 slots left to Seed 30: final 2 Sealed Fresh Confirm via Track A16**.)
 
 | Slot | Workflow ID | Role & Profile | Channel | Track | Cases (Dev/Trn/Val/Cnf) | Heur / Local / Frontier | Rubric Calib | Admission | Diverse Impls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -39,6 +39,8 @@
 | 24 | `customs-branch-review` | Train · `tool_using_agent_app` | Lazy USITC 5.5k HTS + CBP CROSS Rulings | A13 | **275** (25/150/60/40) | 24% / 0% / 96% | 20/20 blinded | **ADMITTED (Gate 6)** | **3** rich (4 `.nl`, 0 clones, 0 crit) |
 | 25 | `scientific-claim-evidence-desk` | Train · `multi_stage_pipeline` | Lazy SciFact 5.1k Paper Archive + Pinpoint Rationale | A14 | **275** (25/150/60/40) | 40% / 0% / 84% | 20/20 blinded | **ADMITTED (Gate 6)** | **3** rich (3–4 `.nl`, 0 clones, 0 crit, 6–9/25 live) |
 | 26 | `negotiated-inventory-escrow` | Train · `stateful_service_app` | Bargaining Transcripts + Durable Escrow Ledger (CC BY-NC) | A14 | **275** (25/150/60/40) | 44% / 0% / 96% | 20/20 blinded | **ADMITTED (Gate 6, research)** | **3** rich (3–4 `.nl`, 0 clones, 0 crit, 3–8/25 live) |
+| 27 | `occupational-transition-training-desk` | Train · `tool_using_agent_app` | Lazy O*NET 30.0 (894 jobs, 31k skills, CC BY 4.0) | A15 | **275** (25/150/60/40) | 20% / 0% / 88% | 20/20 blinded | **ADMITTED (Gate 6)** | **3** rich (4 `.nl`, 0 clones, 0 crit, 3–8/25 live — **20/20 Train done**) |
+| 28 | `storm-loss-peril-reconciliation` | Fresh Confirm · `multi_stage_pipeline` | Lazy NOAA 2026 Storm Events (63k records, PD) | A15 | **105** (25/0/0/80, **SEALED**) | 40% / 0% / 84% | 20/20 blinded | **ADMITTED (Gate 6, SEALED)** | N/A (fresh confirm #3) |
 | — | `legal-clause-exceptions` (MAUD standing) | Standing · `standing_eval` | Messy Docs / Legal | A4 | 104 (22/0/0/82) | Stress regex 12/22 | Held | **HELD** (remediated as #11 Train-Only) | N/A |
 
 ---
