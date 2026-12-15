@@ -1,47 +1,47 @@
 # AI-as-Function Workflow Discovery, Admission & Co-Evolution Tracker
 
-**Started:** 2026-12-15  
+**Updated:** 2026-12-15 15:52 CET  
 **Workspace Root (raw snapshots, pilots, splits, traces):** `/home/werg/data/ai-as-function-20261215/`  
-**Append-Only Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl`  
+**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**128+ verified cards** across A1–A8)  
 **Plans:** [AI_AS_FUNCTION_COEVOLUTION_PLAN.md](AI_AS_FUNCTION_COEVOLUTION_PLAN.md), [AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md), [AI_AS_FUNCTION_USE_CASE_MINING.md](AI_AS_FUNCTION_USE_CASE_MINING.md)
 
 ---
 
-## Target Milestones
+## Admitted & Active Workflows (First Working Loop → Seed 30)
 
-1. **First Working Loop:** 6 train + 2 standing eval real workflows (~2,500+ real cases) + live supervisor harness check on the 4 diagnostic suites (`benchmarks/frontier-authored-eval/`).
-2. **Seed 30 Library:** 20 train + 5 standing eval + 5 sealed fresh confirmation workflows (~10,000+ real cases) across all 6 channels.
-3. **Co-Evolution Stages:**
-   - **Stage 1:** 3–5 structurally distinct passing NatLang implementations per train workflow (preserving failed-attempt → investigation → repair traces) + immediate executor feed.
-   - **Stage 2:** Teacher-likelihood segmented warmup distillation into Inkling-2-Mini (`scripts/neuralese_data/tinker_segmented_distill.py`).
-   - **Stage 3:** Joint + heterogeneous E2E RL (`scripts/neuralese_data/tinker_rl_loop.py` with `--joint-selfplay-ratio`, per-case executor rewards, 50/50 gradient balance, hidden-split redaction).
-   - **Stage 4:** Fresh LFM3 executor distillation strictly on `student_train` + 2×2 promotion gate.
+**Current Scoreboard:** **14 Admitted Real Workflows** (**11 Train** + **2 Standing Eval** + **1 Sealed Fresh Confirm**) = **4,719 real cases**, **30+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Track A9 actively running for Standing Eval #3 + Stateful Train #12.)
 
----
-
-## Active Acquisition Wave 1 (First 8 + Creative Discovery)
-
-| Slot | Workflow ID | Role & Profile | Channel | Collector (Astra Medium) | 10-Sample Pilot | Rubric Calib | 5-Gate Admission | Diverse Impls (3–5) | Notes |
+| Slot | Workflow ID | Role & Profile | Channel | Track | Cases (Dev/Trn/Val/Cnf) | Heur / Local / Frontier | Rubric Calib | Admission | Diverse Impls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `entity-variant-matching` | Train · `train_fast` (focused) | Entity Resolution | Track A1 | Launching | Pending | Pending | Pending | WDC/Magellan clean 4-way split, zero contamination against `held_eval.exclusion_ids()` & prior splits |
-| 2 | `movie-credit-reconciliation` | Train · `train_fast` (composed) | Dirty Data / Media | Track A1 | Launching | Pending | Pending | Pending | `sembench-movies` alternate-title & credit reconciliation, canonical IDs stripped |
-| 3 | `sec-edgar-xbrl-reconcile` | Train · `train_heavy` (composed) | Messy Docs / Filings | Track A2 | Launching | Pending | Pending | Pending | Raw HTML 10-K/10-Q tables (XBRL tags stripped) joined to SEC CompanyFacts XBRL ground truth |
-| 4 | `open-data-schema-migration` | Standing · `standing_eval` (composed) | Dirty Data Munging | Track A2 | Launching | Pending | Pending | N/A (standing) | Real public open-data CSV/JSON tables → strict Zod/TS schema + unit conversions |
-| 5 | `github-issue-routing` | Train · `train_fast` (composed) | GitHub Ops | Track A3 | Launching | Pending | Pending | Pending | Real OSS issues + `CODEOWNERS` + policy at filing time corroborated by merged fix PRs |
-| 6 | `stateful-errata-or-queue` | Train · `train_heavy` (stateful app) | Stateful Streams | Track A3 | Launching | Pending | Pending | Pending | Ordered event stream (GitHub issue queue or OpenAlex/arXiv errata/retraction supersession) |
-| 7 | `legal-clause-exceptions` | Standing · `standing_eval` (composed) | Messy Docs / Legal | Track A4 | Launching | Pending | Pending | N/A (standing) | Fresh unseen-issuer legal clauses & exceptions (CUAD / public SEC exhibits) |
-| 8 | `creative-discovery-leads` | Seed 30 Pipeline | Cross-Channel | Track A4 | Launching | Pending | Pending | Pending | Open-ended mining of automation catalogs + unconventional paired public feeds |
+| 1 | `entity-variant-matching` | Train · `train_fast` | Entity Resolution | A1 | **500** (20/300/100/80) | 30–50% / 35% / 89% | 0 inversions | **ADMITTED** | **3** passing (`natlang check` + build) |
+| 2 | `movie-credit-reconciliation` | Train · `train_fast` | Dirty Data / Media | A1 | **500** (20/300/100/80) | 25–40% / 10% / 97% | 0 inversions | **ADMITTED** | **3** passing (`natlang check` + build) |
+| 3 | `sec-edgar-xbrl-reconcile` | Train · `train_heavy` | Messy Docs / Filings | A2 | **307** (20/153/70/64) | 10–40% / 0% / 100% | 14/14 blinded | **ADMITTED** | **3** passing (with repair traces) |
+| 4 | `open-data-schema-migration` | Standing · `standing_eval` | Dirty Data Munging | A2 | **124** (30/0/0/94) | 13% / 0% / 100% | 15/15 blinded | **ADMITTED** | N/A (standing) |
+| 5 | `github-issue-routing` | Train · `train_fast` | GitHub Ops | A3 | **589** (60 repos) | ≤50% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing (with repair traces) |
+| 6 | `stateful-github-queue` | Train · `train_heavy` | Stateful Streams | A3 | **302** (910 link decisions) | ≤50% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing (with repair traces) |
+| 7 | `dependency-license-notice-gate` | Standing · `standing_eval` | Policy / OSS Ops | A5 | **107** (19 injection overlays) | ≤50% / low / ≥80% | 19/19 blinded | **ADMITTED** | N/A (standing) |
+| 8 | `multilingual-affiliation-resolution` | Train · `train_fast` | Entity Resolution | A5 | **505** (101 abstentions) | ≤50% / low / ≥80% | 15/15 blinded | **ADMITTED** | **3** passing |
+| 9 | `citation-import-repair` | Train · `train_fast` | Messy Docs / Munging | A6 | **504** (AnyStyle gold XML) | ≤50% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing |
+| 10 | `clinical-trial-amendment-reconcile` | Train · `train_heavy` | Clinical / Regulatory | A6 | **270** (ClinicalTrials.gov) | ≤50% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing (with repair traces) |
+| 11 | `legal-contract-policy-gate` | Train-Only · `train_heavy` | Remediated CUAD+MAUD | A7 | **351** | 37.5% / low / ≥80% | 0 inversions | **ADMITTED (Train-Only)** | **3** passing |
+| 12 | `supplier-payment-hold-desk` | Train · `train_heavy` | Hybrid Stateful (Ch. 4/6) | A7 | **280** (Chicago POs + fraud) | 40% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing |
+| 13 | `stateful-publication-errata-index` | Train · `train_heavy` | Stateful Crossref Errata | A8 | **270** (20/150/60/40) | 38.3% / 0% / 95% | 20/20 blinded | **ADMITTED (impl repair pending)** | 3 built (17/20, critical-effect repair needed) |
+| 14 | `ghsa-cve-advisory-triage` | Fresh Confirm · `fresh_confirm` | Security Ops (Sep–Dec 2026) | A8 | **110** (26/0/0/84, **SEALED**) | 46% / 0% / 84.6% | 21/21 blinded | **ADMITTED (SEALED)** | N/A (fresh confirm) |
+| — | `ci-log-root-cause` + `stateful-support-reopen` | Standing #3 + Train #12 | Ops / Support Streams | A9 | Running | Running | Running | Running | Running |
+| — | `legal-clause-exceptions` (MAUD standing) | Standing · `standing_eval` | Messy Docs / Legal | A4 | 104 (22/0/0/82) | Stress regex 12/22 | Held | **HELD** (remediated as #11 Train-Only) | N/A |
 
 ---
 
 ## Track B — Live Supervisor Workbench & Diagnostic Harness Check
-
-- **Diagnostic suites (STRICTLY NEVER IN TRAINING):** `benchmarks/frontier-authored-eval/suites/{invoice_triage,incident_triage,catalog_clean,policy_gate}`
-- **Status:** Initializing live supervisor runner check + Codex Astra/Terra head-to-head diagnostic comparison.
+- **Diagnostic Result (`track_b_supervisor/TRACK_B_REPORT.md`):** Live Supervisor Workbench beat frozen Codex `pack-20261213-v1` across all 4 diagnostic suites on local LFM3 (`http://127.0.0.1:33069`): **88% vs 57% cold (+31 pts)**, **87% vs 58% adapting (+29 pts)**, silent failures cut **3× (6–7% vs 20%)**, local calls cut **8.4× (76 vs 640)**, **65% fewer tokens**, **63/63 Stage 2 segments** extracted with 0 schema mismatches.
+- **Pre-Stage-2 Workbench Hardening (Landed on `main`, commit `8ddc8ffa5`):** Fixed all 9 surfaced bugs across `ts-host/src/optimization/` (`live-supervisor.ts`, `supervisor-workbench.ts`, `hot-rebuild.ts`, `methods.ts`), `driver.ts`, `experience-kb.ts`, `kb_overlay.py`, and `benchmarks/frontier-authored-eval/eval_checkpoint.py` (decision metering + `scoreMany` + `injectSystemAddendum`, retrieval-vs-application separation + `.natlang/kb/lessons.json`, per-edit KB savepoints across Layer 1 & Layer 2, unconditional callable export & zero-pass acceptance gate, NodeNext ESM virtual checks, strict tier & pinned cost baseline, scoped trace inspection & causal diagnosis, verified `vm`-sandboxed crisp fast-path compilation, and non-double-counted eval telemetry). **16/16 TS tests + 45/45 Python tests + `check-main.sh --quick` green.**
 
 ---
 
-## Decision & Rejection Log
+## Decision, Contamination & Rejection Log
 
-- **2026-12-15:** Fixed `scripts/ai_as_function_admission.py` to support complexity-scaled split profiles (`train_fast`, `train_heavy`, `standing_eval`, `fresh_confirm`) aligned with `AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md` §2 while preserving backward compatibility.
-- **2026-12-15:** Workspace root placed on local NVMe (`/home/werg/data/ai-as-function-20261215/`, 135 GiB free) rather than `/mnt/external` (70 GiB free) to avoid crowding Wave-19 checkpoints.
+- **2026-12-15 (A1):** Verified zero overlap across 4,596 corpus manifest patterns, 12,387 prior product titles, 105 SemBench titles, and all registered held sets/reservations.
+- **2026-12-15 (A2):** Rejected initial tech-heavy SEC pilot (period-aware parser hit 7/10); requalified across 36 diverse filers including losses and thousand-dollar scales (0% local baseline, 100% Terra, 14/14 blinded concordance).
+- **2026-12-15 (A4 → A7 Remediate-Before-Reject):** Excluded CUAD/ContractNLI from **Eval** splits due to prior training overlap, then remediated CUAD+MAUD as Train-Only multi-document policy reconciliation (`legal-contract-policy-gate`, regex 37.5%) and added Channel 4/6 hybrid real-input + deterministic-ledger workflows (`supplier-payment-hold-desk`, regex 40%).
+- **2026-12-15 (A8):** Admitted `stateful-publication-errata-index` and sealed `ghsa-cve-advisory-triage` (Sep–Dec 2026 GitHub advisories, 0/348 hits across 8,881 manifests); noted that A8's 3 initial NatLang implementations hit 17/20 with critical write violations and need one clean repair pass before Stage 4 export.
+- **2026-12-15 (Ops):** Capped Astra collector units to `CPUQuota=150%`, `5–6 GiB` budget, max 2 concurrent Terra calls, and standardized shared GPU server (`127.0.0.1:33069`) for local baselines so GX10 SoC stays safely below 85 °C.
