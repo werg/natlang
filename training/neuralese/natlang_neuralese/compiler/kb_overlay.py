@@ -145,16 +145,9 @@ class TransactionalKBOverlay:
         if parent_kb is not None and Path(parent_kb.kb.path).exists():
             _copy_sqlite_db(Path(parent_kb.kb.path), self._overlay_path)
 
-        self.overlay_kb = ScopedExperienceKB(
-            self._overlay_path,
-            admission=admission,
-            key_dim=self.key_dim,
-            value_dim=self.value_dim,
-            readonly=False,
-        )
+        self._local = threading.local()
         self._base_generation = self.overlay_kb.kb.generation
         self._changed: set[tuple[str, str]] = set()
-        self._conn_tid = threading.get_ident()
         self._lock = threading.RLock()
         _ensure_writer_provenance_table(self.overlay_kb.kb.conn)
 
@@ -178,22 +171,22 @@ class TransactionalKBOverlay:
     def _assert_open(self) -> None:
         if self._closed:
             raise RuntimeError('TransactionalKBOverlay is already closed')
-        tid = threading.get_ident()
-        if tid != self._conn_tid:
-            # SQLite connections are thread-affine; reopen on the calling thread safely under lock.
-            try:
-                self.overlay_kb.close()
-            except sqlite3.ProgrammingError:
-                pass
-            self.overlay_kb = ScopedExperienceKB(
-                self._overlay_path,
-                admission=self.admission,
-                key_dim=self.key_dim,
-                value_dim=self.value_dim,
-                readonly=False,
+
+    @property
+    def overlay_kb(self) -> ScopedExperienceKB:
+        """Each HTTP worker owns its connection. Direct callers keep their own."""
+        self._assert_open()
+        if not hasattr(self._local, 'kb'):
+            self._local.kb = ScopedExperienceKB(
+                self._overlay_path, admission=self.admission, key_dim=self.key_dim,
+                value_dim=self.value_dim, readonly=False,
             )
-            self._conn_tid = tid
-            _ensure_writer_provenance_table(self.overlay_kb.kb.conn)
+        return self._local.kb
+
+    def _release_connection(self) -> None:
+        if hasattr(self._local, 'kb'):
+            self._local.kb.close()
+            del self._local.kb
 
     def _check_scope_write_policy(self, scope: str) -> str:
         checked = check_scope(scope)
@@ -382,10 +375,8 @@ class TransactionalKBOverlay:
     def reencode_text_lessons(self, new_encode_fn: EncodeFn, new_writer_identity: str) -> dict[str, Any]:
         """Re-encode all stored Stage-A text lessons into a new generation's writer key/value space."""
         self._assert_open()
-        self.encode_fn = new_encode_fn
-        self.writer_identity = str(new_writer_identity)
         rows = self.overlay_kb.kb.conn.execute('SELECT scope, metadata FROM records').fetchall()
-        reencoded = 0
+        pending = []
         for scope, meta_raw in rows:
             meta_obj = json.loads(meta_raw) if isinstance(meta_raw, str) else {}
             inner = meta_obj.get(META) if isinstance(meta_obj, dict) else None
@@ -395,7 +386,13 @@ class TransactionalKBOverlay:
             text = inner.get('text')
             if not rid or not text:
                 continue
+            self._check_scope_write_policy(scope)
             key, mu, log_sigma = new_encode_fn(str(text))
+            for vec, size in ((key, self.key_dim), (mu, self.value_dim), (log_sigma, self.value_dim)):
+                if vec.shape != (size,) or not torch.isfinite(vec).all():
+                    raise ValueError('Invalid lesson encoding. Check writer dimensions and finite values.')
+            pending.append((scope, rid, text, key, mu, log_sigma))
+        for scope, rid, text, key, mu, log_sigma in pending:
             self.overlay_kb.update_entry_payload(
                 str(scope),
                 str(rid),
@@ -404,10 +401,11 @@ class TransactionalKBOverlay:
                 new_key=key,
                 new_text=str(text),
             )
-            self._record_writer_provenance(self.overlay_kb, str(scope), str(rid), self.writer_identity)
+            self._record_writer_provenance(self.overlay_kb, str(scope), str(rid), str(new_writer_identity))
             self._changed.add((str(scope), str(rid)))
-            reencoded += 1
-        return {'reencoded': reencoded, 'writerIdentity': self.writer_identity, 'digest': self.digest}
+        self.encode_fn = new_encode_fn
+        self.writer_identity = str(new_writer_identity)
+        return {'reencoded': len(pending), 'writerIdentity': self.writer_identity, 'digest': self.digest}
 
     def commit(self, *, promote_to_parent: bool = True) -> dict[str, Any]:
         """Publish the exact verified records and auxiliary state in one parent transaction."""
@@ -458,15 +456,11 @@ class TransactionalKBOverlay:
         return {'rolledBack': True, 'discarded': discarded}
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self.overlay_kb.close()
-        except sqlite3.ProgrammingError:
-            pass
-        finally:
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        with self._lock:
+            self._release_connection()
+            if not self._closed:
+                self._closed = True
+                shutil.rmtree(self._tmp_dir)
 
 
 class KBOverlayHTTPServer:
@@ -474,7 +468,7 @@ class KBOverlayHTTPServer:
 
     def __init__(self, overlay: TransactionalKBOverlay, *, host: str = '127.0.0.1', port: int = 0) -> None:
         self.overlay = overlay
-        self._lock = threading.Lock()
+        self._lock = overlay._lock
         owner = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -539,6 +533,8 @@ class KBOverlayHTTPServer:
                             self._send(404, {'error': f'unknown KB route: {self.path}'})
                     except Exception as exc:
                         self._send(400, {'error': str(exc)})
+                    finally:
+                        owner.overlay._release_connection()
 
         self._server = ThreadingHTTPServer((host, int(port)), _Handler)
         self.url = f'http://{host}:{self._server.server_address[1]}'
@@ -548,4 +544,5 @@ class KBOverlayHTTPServer:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+        self.overlay._release_connection()
         self._thread.join(timeout=2.0)

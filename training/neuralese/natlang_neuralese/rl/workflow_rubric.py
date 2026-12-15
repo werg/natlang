@@ -422,16 +422,16 @@ def score_workflow_supervisor_batch(
 
 
 def compute_split_joint_credit_weights(
-    supervisor_token_counts: Sequence[int],
-    executor_token_counts: Sequence[int],
+    supervisor_token_counts: Sequence[float],
+    executor_token_counts: Sequence[float],
     *,
     target_supervisor_share: float = 0.5,
 ) -> tuple[float, float]:
     """Compute per-role scalar loss multipliers so supervisor vs. executor gradient mass stays balanced
     (default 50/50) even when 16–24 validation executor rollouts produce 3–5x more tokens than the supervisor.
     """
-    sup_tok = sum(max(0, int(x)) for x in supervisor_token_counts)
-    exec_tok = sum(max(0, int(x)) for x in executor_token_counts)
+    sup_tok = sum(max(0.0, float(x)) for x in supervisor_token_counts)
+    exec_tok = sum(max(0.0, float(x)) for x in executor_token_counts)
     if sup_tok == 0 and exec_tok == 0:
         return 1.0, 1.0
     if sup_tok == 0:

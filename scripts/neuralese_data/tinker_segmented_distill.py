@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Stage 2 (and Stage 4) Two-Pass Segmented Teacher-Likelihood RL Trainer on Tinker.
+"""Trace audit CLI and masked training helpers for segmented distillation.
+
+Sampling is supplied by the caller. The CLI only audits recorded traces.
 
 Implements ``plans/AI_AS_FUNCTION_COEVOLUTION_PLAN.md`` §5:
   1. **History & repair-turn hygiene (``extract_segments_from_trajectory``):**
@@ -9,7 +11,7 @@ Implements ``plans/AI_AS_FUNCTION_COEVOLUTION_PLAN.md`` §5:
      diagnostics inside ``h_t``, and masks out earlier broken edit turns from the supervised
      action-NLL target so the controller learns how to *recover* rather than how to break syntax.
   2. **On-policy thought sampling & dense teacher-likelihood reward (E-step):**
-     Samples ``K = 4..8`` on-policy thoughts ``r_t^(k)`` from Inkling-2-Mini given ``h_t`` and scores
+     Accepts ``K = 4..8`` on-policy thoughts ``r_t^(k)`` from Inkling-2-Mini given ``h_t`` and scores
      each thought by Inkling's mean per-token log-likelihood of generating the fixed teacher action
      ``a_t*`` immediately after ``r_t^(k)`` via Tinker ``compute_logprobs``, minus excess-length and
      n-gram anti-echo overlap penalties.
@@ -42,15 +44,13 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
         sys.path.insert(0, _p)
 
 
-_THINK_TAG_RE = re.compile(r'<think>.*?</think>', re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r'<think>.*?(?:</think>|$)', re.DOTALL | re.IGNORECASE)
 _BROKEN_TURN_PATTERNS = (
     'syntax error',
     'type error',
     'compile-error',
-    'checkproject',
     '"ok": false',
     '"ok":false',
-    'ts2',
     'no-such-path',
     'rejected',
 )
@@ -85,12 +85,22 @@ class ScoredThought:
 def strip_reasoning_from_message(msg: Mapping[str, Any]) -> dict[str, Any]:
     """Strip frontier reasoning/think blocks so ``h_t`` contains strictly observable history."""
     out = dict(msg)
+    if out.get('role') != 'assistant':
+        return out
+    out.pop('broken_edit_turn', None)
     out.pop('reasoning_content', None)
     out.pop('reasoning', None)
     out.pop('thinking', None)
     content = out.get('content')
+    if isinstance(content, list):
+        out['content'] = [
+            {**block, 'text': _THINK_TAG_RE.sub('', block['text'])}
+            if isinstance(block, Mapping) and isinstance(block.get('text'), str) else block
+            for block in content
+            if not isinstance(block, Mapping) or block.get('type') not in ('thinking', 'reasoning', 'redacted_thinking')
+        ]
     if isinstance(content, str):
-        cleaned = _THINK_TAG_RE.sub('', content).strip()
+        cleaned = _THINK_TAG_RE.sub('', content)
         out['content'] = cleaned if cleaned else (None if out.get('tool_calls') else '')
     return out
 
@@ -98,7 +108,15 @@ def strip_reasoning_from_message(msg: Mapping[str, Any]) -> dict[str, Any]:
 def _turn_triggered_syntax_or_check_error(tool_results_after_turn: Sequence[Mapping[str, Any]]) -> bool:
     for msg in tool_results_after_turn:
         text = str(msg.get('content') or '').lower()
-        if any(pat in text for pat in _BROKEN_TURN_PATTERNS):
+        try:
+            result = json.loads(text)
+        except ValueError:
+            result = None
+        if isinstance(result, dict) and isinstance(result.get('ok'), bool):
+            if not result['ok']:
+                return True
+            continue
+        if re.search(r'\bts[0-9]{4}\b', text) or any(pat in text for pat in _BROKEN_TURN_PATTERNS):
             return True
     return False
 
@@ -115,13 +133,43 @@ def extract_segments_from_trajectory(
     - Marks broken edit turns (whose immediate tool output reports a compile/edit rejection)
       with ``include_action_nll=False`` while marking subsequent recovery turns ``is_repair_turn=True``.
     """
-    val_score = float(episode.get('episode_val_score', episode.get('val_score', 1.0)))
-    if val_score < float(min_val_score):
+    recorded = episode.get('schema') == 'natlang.rollout/1'
+    if episode.get('timed_out') or episode.get('passed') is False or (recorded and episode.get('passed') is not True):
+        return []
+    score = episode.get('episode_val_score', episode.get('val_score', episode.get('reward')))
+    if score is None:
+        return []
+    val_score = float(score)
+    if not math.isfinite(val_score) or val_score < float(min_val_score):
         return []
     messages = list(episode.get('messages') or ())
     tools = tuple(dict(t) for t in (episode.get('tools') or ()))
     episode_id = str(episode.get('episode_id') or episode.get('id') or 'ep')
     workflow_id = str(episode.get('workflow_id') or episode.get('task_id') or 'workflow')
+
+    if recorded:
+        # Recorder snapshots contain the prompt and one target. Concatenating prompts
+        # would duplicate history and leak child observations into the parent.
+        turns = [t for t in episode['turns'] if t.get('invocation_role', 'root') == 'root'
+                 and t.get('actor_role') != 'worker' and not t.get('is_decision_score')]
+        segments = []
+        repair = False
+        for index, turn in enumerate(turns):
+            if turn.get('truncated'):
+                continue
+            target = turn['target']
+            ids = {c['id'] for c in target.get('tool_calls') or () if c.get('id')}
+            replies = [m for m in turns[index+1]['messages'] if m.get('role') == 'tool'
+                       and m.get('tool_call_id') in ids] if index+1 < len(turns) else []
+            broken = bool(target.get('broken_edit_turn') or _turn_triggered_syntax_or_check_error(replies))
+            segments.append(SegmentedTurn(
+                str((episode.get('metadata') or {}).get('episode_key') or episode_id), workflow_id, index,
+                tuple(strip_reasoning_from_message(m) for m in turn['messages']),
+                tuple(dict(t) for t in turn.get('tools') or ()), strip_reasoning_from_message(target),
+                not broken, repair and not broken, val_score,
+            ))
+            repair = broken
+        return segments
 
     segments: list[SegmentedTurn] = []
     prior_had_error = False
@@ -185,11 +233,11 @@ def score_sampled_thought(
     lambda_echo: float = 1.5,
 ) -> ScoredThought:
     """Compute dense teacher-likelihood reward minus length and anti-echo penalties."""
-    if not action_token_logprobs:
-        mean_lp = -10.0
-    else:
-        finite = [float(x) for x in action_token_logprobs if math.isfinite(float(x))]
-        mean_lp = (sum(finite) / len(finite)) if finite else -10.0
+    if not thought_tokens or len(thought_tokens) != len(thought_logprobs):
+        raise ValueError('Require one sampling log probability per thought token')
+    if not action_token_logprobs or not all(math.isfinite(x) for x in (*thought_logprobs, *action_token_logprobs)):
+        raise ValueError('Require finite thought and action log probabilities')
+    mean_lp = sum(action_token_logprobs) / len(action_token_logprobs)
     excess = max(0, len(thought_tokens) - int(max_thought_tokens))
     len_pen = float(lambda_len) * float(excess)
     echo = ngram_echo_overlap(thought_text, action_text, n=4)
@@ -245,27 +293,28 @@ def build_two_pass_masked_arrays(
     """
     p_ids = [int(t) for t in prompt_ids]
     a_ids = [int(t) for t in action_ids]
+    if not p_ids or len(scored_thoughts) != len(advantages):
+        raise ValueError('Require a prompt and one advantage per sampled thought')
     scale = float(repair_boost) if is_repair_turn else 1.0
 
     gspo_specs: list[dict[str, Any]] = []
     for st, adv in zip(scored_thoughts, advantages):
         th_ids = list(st.thought_tokens)
         th_lps = list(st.thought_logprobs)
-        if not th_ids:
-            continue
+        if not th_ids or len(th_ids) != len(th_lps) or not all(math.isfinite(x) for x in (*th_lps, adv, st.reward)):
+            raise ValueError('Invalid or misaligned sampled thought')
         full = p_ids + th_ids
         input_ids = full[:-1]
         target_ids = full[1:]
         n_prompt_targets = max(0, len(p_ids) - 1)
         logprobs = [0.0] * n_prompt_targets + th_lps
         adv_arr = [0.0] * n_prompt_targets + [float(adv) * scale] * len(th_ids)
-        # Align lengths defensively
-        m = min(len(input_ids), len(target_ids), len(logprobs), len(adv_arr))
         gspo_specs.append({
-            'input_ids': input_ids[:m],
-            'target_ids': target_ids[:m],
-            'sampling_logprobs': logprobs[:m],
-            'advantages': adv_arr[:m],
+            'input_ids': input_ids,
+            'target_ids': target_ids,
+            'sampling_logprobs': logprobs,
+            'sequence_ratio_mask': [0.0] * n_prompt_targets + [1.0] * len(th_ids),
+            'advantages': adv_arr,
             'role': 'think_gspo',
         })
 
@@ -281,11 +330,10 @@ def build_two_pass_masked_arrays(
             target_ids = full[1:]
             n_zero = max(0, len(prefix) - 1)
             weights = [0.0] * n_zero + [per_weight] * len(a_ids)
-            m = min(len(input_ids), len(target_ids), len(weights))
             em_nll_specs.append({
-                'input_ids': input_ids[:m],
-                'target_ids': target_ids[:m],
-                'weights': weights[:m],
+                'input_ids': input_ids,
+                'target_ids': target_ids,
+                'weights': weights,
                 'role': 'action_em_nll',
             })
 
@@ -307,6 +355,7 @@ def specs_to_tinker_datums(
                 loss_fn_inputs={
                     'target_tokens': sp['target_ids'],
                     'logprobs': sp['sampling_logprobs'],
+                    'sequence_ratio_mask': sp['sequence_ratio_mask'],
                     'advantages': sp['advantages'],
                 },
             )
@@ -345,13 +394,12 @@ def run_two_pass_tinker_step(
         futs.append(('gspo', training_client.forward_backward(list(gspo_datums), loss_fn=str(rl_loss_fn))))
     if ce_datums:
         futs.append(('ce', training_client.forward_backward(list(ce_datums), loss_fn='cross_entropy')))
-    opt_fut = training_client.optim_step(
-        tinker_mod.AdamParams(learning_rate=float(lr), grad_clip_norm=float(grad_clip_norm))
-    )
     for name, fut in futs:
         res = fut.result()
         metrics[f'{name}_metrics'] = dict(getattr(res, 'metrics', None) or {})
-    opt_fut.result()
+    training_client.optim_step(
+        tinker_mod.AdamParams(learning_rate=float(lr), grad_clip_norm=float(grad_clip_norm))
+    ).result()
     metrics['updated'] = True
     return metrics
 
@@ -374,6 +422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--dry-run-audit', action='store_true', help='Audit extracted segments & repair masks without calling Tinker')
     args = parser.parse_args(argv)
 
+    if not args.dry_run_audit:
+        parser.error('This command only audits traces. Pass --dry-run-audit to inspect them.')
     segs = load_segments_from_jsonl(args.traces, min_val_score=args.min_val_score)
     summary = {
         'segments_total': len(segs),

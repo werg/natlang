@@ -577,6 +577,7 @@ def build_grpo_datums(
     excluded: frozenset[str] = frozenset(),
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     score_timed_out_zero: bool = True,
+    joint_supervisor_share: float = 0.5,
     adv_eps: float = 1e-6,
     min_std: float = DEFAULT_GRPO_MIN_STD,
     min_reward_spread: float = DEFAULT_GRPO_MIN_REWARD_SPREAD,
@@ -665,6 +666,7 @@ def build_grpo_datums(
         passed_flag: bool | None = None if raw_passed is None else (False if is_to else bool(raw_passed))
         gkey = (str(row.get('task_id') or ''), str(row.get('group_id') or '0'))
         groups[gkey].append({
+            'joint_role': row.get('joint_role'),
             'episode_id': str(row.get('episode_id')) if row.get('episode_id') is not None else None,
             'prompt_ids': [int(t) for t in prompt_ids],
             'completion_ids': [int(t) for t in comp_ids],
@@ -743,8 +745,24 @@ def build_grpo_datums(
                 eff = w_think * n_t + n_p
                 ep_renorm[ekey] = (n_tok / eff) if (n_tok > 0 and eff > 0.0) else 0.0
 
+        # Balance only actual trainable mass after filtering and think weighting.
+        # Keep each episode's total weight unchanged.
+        role_mass = defaultdict(lambda: [0.0, 0.0])
+        roles = {'supervisor': 0, 'executor': 1}
+        for ekey, x, mask in zip(item_keys, items, item_masks):
+            if x['joint_role'] in roles:
+                n = len(x['completion_ids'])
+                n_think = sum(mask or ())
+                role_mass[ekey][roles[x['joint_role']]] += (n - n_think + w_think * n_think) * ep_renorm.get(ekey, 1.0)
+        role_weights = {}
+        if role_mass:
+            from natlang_neuralese.rl.workflow_rubric import compute_split_joint_credit_weights
+            for key, (sup, exe) in role_mass.items():
+                role_weights[key] = compute_split_joint_credit_weights([sup], [exe], target_supervisor_share=joint_supervisor_share)
         for ekey, x, tmask in zip(item_keys, items, item_masks):
             adv = (x['reward'] - mean_r) / adv_denom
+            if x['joint_role'] in roles:
+                adv *= role_weights[ekey][roles[x['joint_role']]]
             full_ids = x['prompt_ids'] + x['completion_ids']
             input_ids = full_ids[:-1]
             target_ids = full_ids[1:]

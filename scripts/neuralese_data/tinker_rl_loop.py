@@ -2495,6 +2495,9 @@ def run_task_group(
                 'source_groups': source_groups,
                 'group_id': group_id,
                 'episode_id': ep_key,
+                'joint_role': (('executor' if t.get('invocation_role') == 'child' else 'supervisor')
+                               if joint_selfplay_ratio > 0 and is_joint_selfplay
+                               and rubric_kind in ('program_authoring', 'delegation_steering') else None),
                 'rubric_kind': rubric_score.family,
                 'prompt_ids': t['prompt_ids'],
                 'completion_ids': t['completion_ids'],
@@ -3102,6 +3105,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             datums, stats = build_grpo_datums(
                 all_turns,
+                joint_supervisor_share=args.joint_supervisor_grad_share,
                 excluded=excluded,
                 max_seq_len=DEFAULT_MAX_SEQ_LEN,
                 score_timed_out_zero=True,

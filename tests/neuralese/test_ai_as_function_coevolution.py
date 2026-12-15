@@ -297,6 +297,7 @@ def test_stage2_segmented_distill_repair_masking_anti_echo_and_two_pass():
     )
     assert len(gspo_specs) == 2 and len(ce_specs) == 1
     assert gspo_specs[0]['advantages'][:3] == [0.0, 0.0, 0.0]
+    assert gspo_specs[0]['sequence_ratio_mask'] == [0, 0, 0, 1, 1, 1]
     assert all(a != 0.0 for a in gspo_specs[0]['advantages'][3:])
     assert ce_specs[0]['weights'][:6] == [0.0] * 6  # 4 prompt + 3 thought - 1 shift = 6 zero weights
     assert all(w > 0.0 for w in ce_specs[0]['weights'][6:])
@@ -438,6 +439,10 @@ def test_transactional_kb_overlay_dual_view_reencode_and_http(tmp_path: Path):
                 'text': 'Inspect receiver notes for concealed damage and split invoices.',
                 'taskIds': ['dev-2'],
             })
+            assert ov.overlay_kb.get_entry_variational('fn:triage', 'r1')['log_sigma'].max() < -1
+            before = ov.digest
+            assert ov.record_outcome([('fn:triage', 'r1')], reward=0.5) == 1
+            assert ov.digest != before
             compat_bad = ov.check_writer_compatibility('writer-v2')
             assert compat_bad['compatible'] is False
 
@@ -448,7 +453,116 @@ def test_transactional_kb_overlay_dual_view_reencode_and_http(tmp_path: Path):
             commit_res = _post('/v1/kb/commit', {'promoteToParent': True})
             assert commit_res['committed'] is True
             assert len(parent_kb) == 1
+            assert parent_kb.get_entry_outcome("fn:triage", "r1")[0] == 1
+            assert len(parent_kb.get_experience_views("fn:triage", "r1")) == 2
+            assert parent_kb.kb.conn.execute("SELECT writer_identity FROM experience_writer_provenance").fetchone()[0] == "writer-v2"
         finally:
             srv.close()
     finally:
         parent_kb.close()
+
+
+def test_admission_fails_closed_on_missing_splits_and_evidence(monkeypatch):
+    from ai_as_function_admission import TRAIN_MINIMUMS
+    from natlang_neuralese.rl import held_eval
+    args = dict(workflow_id='jobs', oracle_deterministic=True, dummy_score=0, heuristic_score=0.1,
+                minimal_local_score=0.4, frontier_val_score=0.9, val_batch_seconds=4)
+    assert not evaluate_workflow_admission(splits={}, **args)['admitted']
+    splits = {s: [dict(id=f'{s}{i}', source_group=f'{s}{i}', text=f'{s} {i}') for i in range(n)]
+              for s, n in TRAIN_MINIMUMS.items()}
+    monkeypatch.setattr(held_eval, 'held_manifests', lambda: [('held-eval', 'fixture')])
+    monkeypatch.setattr(held_eval, 'training_exclusion_ids', lambda cases: set())
+    assert not evaluate_workflow_admission(splits=splits, **args)['admitted']
+    args['rubric_calibration_passed'] = True
+    args['oracle_deterministic'] = 'false'
+    assert not evaluate_workflow_admission(splits=splits, **args)['admitted']
+    args['oracle_deterministic'] = True
+    def exclusions(cases):
+        assert cases[0]['curriculum']['split_group'] == 'dev_pool0'
+        return {cases[0]['id']}
+    monkeypatch.setattr(held_eval, 'training_exclusion_ids', exclusions)
+    assert not evaluate_workflow_admission(splits=splits, **args)['admitted']
+    splits['confirm'][0].pop('text')
+    assert not check_split_hygiene(splits)['ok']
+    splits['confirm'] = [dict(id=str(i), source_group='one', text='example') for i in range(10)]
+    assert any('largest source group' in error for error in check_split_hygiene(splits)['errors'])
+
+
+def test_missing_competitors_and_timeout_after_critical_action():
+    assert not check_rubric_rank_agreement({}, {})['passed']
+    scores = {str(i): i / 10 for i in range(7)}
+    tiers = {str(i): i for i in range(7)}
+    flags = dict(rubric_critical={}, blinded_critical={}, held_out_names=['6'])
+    assert check_rubric_rank_agreement(scores, tiers, **flags)['passed']
+    del scores['6']
+    assert not check_rubric_rank_agreement(scores, tiers, **flags)['passed']
+    failed = CaseResult('a', 'g', False, timed_out=True, critical_violation=True, metric_stats={'tp': 10})
+    assert aggregate_cluster_f1([failed]).score == 0
+    assert score_workflow_executor_case(failed) == CRITICAL_VIOLATION_REWARD
+    assert score_workflow_supervisor_batch([failed], timed_out=True).disqualified_critical
+
+
+def test_distillation_handles_actual_recorder_format_and_incomplete_samples():
+    user = {'role': 'user', 'content': '  <think>literal input</think>  '}
+    action = {'role': 'assistant', 'content': '<think>private</think>edit', 'tool_calls': [{'id': 'e'}]}
+    tool = {'role': 'tool', 'tool_call_id': 'e', 'content': '{"ok":false}'}
+    record = dict(schema='natlang.rollout/1', task_id='job', passed=True, reward=0.8, turns=[
+        dict(messages=[user], target=action),
+        dict(messages=[user], target=action, invocation_role='child'),
+        dict(messages=[user, action, tool], target={'role': 'assistant', 'content': 'repair'}),
+    ])
+    broken, repair = extract_segments_from_trajectory(record)
+    assert not broken.include_action_nll and repair.is_repair_turn
+    assert repair.history_messages == (user, broken.teacher_action, tool)
+    assert broken.teacher_action['content'] == 'edit'
+    assert extract_segments_from_trajectory(dict(record, passed=False)) == []
+    assert extract_segments_from_trajectory(dict(record, reward=float('nan'))) == []
+    with pytest.raises(ValueError):
+        score_sampled_thought(thought_tokens=[1], thought_logprobs=[], thought_text='x',
+                              action_token_logprobs=[-0.1], action_text='a')
+    with pytest.raises(ValueError):
+        build_two_pass_masked_arrays(prompt_ids=[1], scored_thoughts=[], advantages=[1], action_ids=[2])
+
+
+def test_joint_weights_reach_actual_training_arrays_after_filtering():
+    from tinker_natlang import build_grpo_datums
+    from types import SimpleNamespace
+    stub = SimpleNamespace(ModelInput=SimpleNamespace(from_ints=list),
+                           TensorData=SimpleNamespace(from_torch=lambda t: t), Datum=SimpleNamespace)
+    rows = [dict(task_id='t', group_id='g', episode_id=ep, reward=reward, joint_role=role,
+                 prompt_ids=[1, 2], completion_ids=[3]*n, sampling_logprobs=[-1.0]*n)
+            for ep, reward in [('a', 1), ('b', 0)]
+            for role, n in [('supervisor', 2), ('executor', 8), ('executor', 99)]]
+    data, stats = build_grpo_datums(rows, joint_supervisor_share=0.3, max_seq_len=20, tinker_mod=stub)
+    assert stats['skipped_too_long'] == 2
+    assert [float(d.loss_fn_inputs['advantages'].sum()) for d in data] == pytest.approx([3, 7, -3, -7])
+
+
+def test_stale_overlay_cannot_overwrite_and_failed_reencoding_is_retryable(tmp_path):
+    hkb = pytest.importorskip('natlang_neuralese.compiler.hkb_bridge')
+    overlay = pytest.importorskip('natlang_neuralese.compiler.kb_overlay')
+    admission = hkb.HeldAdmission(known=frozenset({'dev'}), excluded=frozenset(),
+                                  excluded_source_groups=frozenset())
+    with hkb.ScopedExperienceKB(tmp_path / 'db.sqlite', admission=admission, key_dim=32, value_dim=64) as parent:
+        first = overlay.TransactionalKBOverlay(parent, admission=admission)
+        stale = overlay.TransactionalKBOverlay(parent, admission=admission)
+        try:
+            for branch in [first, stale]:
+                for rid in ['one', 'two']:
+                    branch.curate(action='ADD_NEW', scope='fn:job', lesson_text=rid,
+                                  record_id=rid, task_ids=['dev'])
+            initial = first.digest
+            def encoder(text):
+                if text == 'two':
+                    raise ValueError('invalid encoding')
+                return first.encode_fn(text)
+            with pytest.raises(ValueError, match='invalid encoding'):
+                first.reencode_text_lessons(encoder, 'new')
+            assert first.digest == initial
+            assert first.commit()['applied'] == 2
+            with pytest.raises(RuntimeError, match='Parent KB changed'):
+                stale.commit()
+            assert len(parent) == 2
+        finally:
+            first.close()
+            stale.close()
