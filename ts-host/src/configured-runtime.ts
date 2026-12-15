@@ -36,6 +36,7 @@ import { recordEscalation } from './calls/feedback.js';
 import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
 import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
+import { loadProjectCompiledArtifacts } from './runtime/compiled-artifacts.js';
 import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
 import { endpointFetch, normalizeEndpointBase } from './model/endpoint-fetch.js';
 import { loadPromptStates } from './model/prompt-states.js';
@@ -61,6 +62,8 @@ export type NatlangRuntimeConfiguration = {
   program?: ProgramDescriptor;
   /** false runs the selected model untuned (`--no-weights`). */
   weights?: boolean;
+  /** false skips auto-loading project-local `.natlang/compiled/` artifacts and `.natlang/kb/store.json` (`--no-compiled`). */
+  compiled?: boolean;
   /** A profile to continue a handoff, or false; default: the profile's `escalate`. */
   escalate?: string | false;
   /** An adaptation artifact to bind to the program and executor. */
@@ -422,7 +425,35 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? modelEndpoint ?? '';
       log.write(`natlang: live JIT site compilation enabled (${jitUrl}, compiler=${resolvedJit.compilerSha.slice(0, 12)})\n`);
     }
-    const compiler = resolvedJit ? { ...configuration.runtime?.compiler, jit: resolvedJit } : configuration.runtime?.compiler;
+    let compiler = resolvedJit ? { ...configuration.runtime?.compiler, jit: resolvedJit } : configuration.runtime?.compiler;
+    const compiledEnabled = configuration.compiled !== false
+      && !['0', 'off', 'false'].includes(environment.NATLANG_COMPILED?.trim().toLowerCase() ?? '');
+    if (root && compiledEnabled) {
+      const loaded = loadProjectCompiledArtifacts(root);
+      for (const warning of loaded.warnings) log.write(`natlang: ${warning}\n`);
+      const hasAny = loaded.counts.decisions > 0 || loaded.counts.crispFastPaths > 0 || loaded.counts.kbEntries > 0;
+      if (hasAny) {
+        const mergedDecisions = loaded.compiledDecisions.size
+          ? new Map([...loaded.compiledDecisions, ...(compiler?.compiledDecisions ?? [])])
+          : compiler?.compiledDecisions;
+        const mergedCrisp = loaded.crispFastPaths.size
+          ? new Map([...loaded.crispFastPaths, ...(compiler?.crispFastPaths ?? [])])
+          : compiler?.crispFastPaths;
+        const experienceKb = compiler?.experienceKb ?? loaded.experienceKb;
+        compiler = {
+          ...compiler,
+          ...(mergedDecisions?.size ? { compiledDecisions: mergedDecisions } : {}),
+          ...(mergedCrisp?.size ? { crispFastPaths: mergedCrisp } : {}),
+          ...(experienceKb ? { experienceKb } : {}),
+        };
+        const parts = [
+          ...(loaded.counts.decisions ? [`${loaded.counts.decisions} decision${loaded.counts.decisions === 1 ? '' : 's'}`] : []),
+          ...(loaded.counts.crispFastPaths ? [`${loaded.counts.crispFastPaths} crisp fast path${loaded.counts.crispFastPaths === 1 ? '' : 's'}`] : []),
+          ...(loaded.counts.kbEntries ? [`${loaded.counts.kbEntries} KB lesson${loaded.counts.kbEntries === 1 ? '' : 's'}`] : []),
+        ];
+        log.write(`natlang: loaded project artifacts (${parts.join(', ')}); --no-compiled runs bare\n`);
+      }
+    }
     const envChunkyBridge = configuration.runtime?.chunkyBridge ? undefined : createChunkyMegachunkBridgeFromEnv(environment);
     if (envChunkyBridge) {
       closers.push(() => envChunkyBridge.close());

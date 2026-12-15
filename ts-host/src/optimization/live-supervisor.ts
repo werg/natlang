@@ -34,10 +34,9 @@ import {
   withBoundSkillFiles,
 } from '../skills/node.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
+import { loadCompiledArtifactsFromFiles } from '../runtime/compiled-artifacts.js';
 import {
-  COMPILED_DECISION_SCHEMA,
   scoreCompiledDecision,
-  type CompiledDecisionArtifact,
 } from '../tune/decision-compile.js';
 import { filterExperiencesForSite, inferSiteIdFromRequest, injectSystemAddendum } from './methods.js';
 import {
@@ -296,28 +295,6 @@ function checkEntryCallableExport(
   return null;
 }
 
-function loadCompiledDecisionArtifacts(files: Record<string, string>): Map<string, CompiledDecisionArtifact> {
-  const out = new Map<string, CompiledDecisionArtifact>();
-  for (const [relPath, text] of Object.entries(files)) {
-    if (!relPath.startsWith('.natlang/compiled/decisions/') || !relPath.endsWith('.json')) continue;
-    try {
-      const parsed = JSON.parse(text) as CompiledDecisionArtifact;
-      if (
-        parsed &&
-        parsed.schema === COMPILED_DECISION_SCHEMA &&
-        typeof parsed.siteId === 'string' &&
-        Array.isArray(parsed.labels) &&
-        typeof parsed.temperature === 'number' &&
-        Number.isFinite(parsed.temperature) &&
-        parsed.temperature > 0
-      ) {
-        out.set(parsed.siteId, parsed);
-      }
-    } catch { /* ignore malformed artifact */ }
-  }
-  return out;
-}
-
 /**
  * Compile and validate a real `FolderSnapshot` using BOTH NodeNext ESM CLI compilation (catching
  * TS2835 extensionless relative imports) and `compileVirtualProject`, plus constrained-source checks,
@@ -566,7 +543,8 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
       // Pre-retrieve for the entry site so group-exclusion hygiene is exercised consistently even on crisp apps.
       await retrieveForSite(options.exportName);
 
-      const compiledDecisions = loadCompiledDecisionArtifacts(files);
+      const loadedCompiled = loadCompiledArtifactsFromFiles(files);
+      const compiledDecisions = loadedCompiled.decisionArtifacts;
       const callSiteByInvocationId = new Map<string, { name: string; definitionId: string; siteId: string }>();
       const resolveStableSiteId = (req: { invocation_id?: string; messages?: unknown[] }): string => {
         const inv = req.invocation_id;
@@ -741,6 +719,14 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
       const execRuntime = createNatlangRuntime({
         model: meteredExecutor,
         calls: false,
+        ...(loadedCompiled.compiledDecisions.size || loadedCompiled.crispFastPaths.size
+          ? {
+              compiler: {
+                ...(loadedCompiled.compiledDecisions.size ? { compiledDecisions: loadedCompiled.compiledDecisions } : {}),
+                ...(loadedCompiled.crispFastPaths.size ? { crispFastPaths: loadedCompiled.crispFastPaths } : {}),
+              },
+            }
+          : {}),
         onLive: (event) => {
           if (event.type === 'call_start') {
             const siteId = (event.name && event.name.trim()) || event.definitionId || options.exportName;

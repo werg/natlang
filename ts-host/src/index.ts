@@ -191,3 +191,38 @@ export type {
   ChunkyMegachunkBridgeOptions,
 } from './model/index.js';
 export { interfaceMethods } from './native/external.js';
+export {
+  PROJECT_KB_RELATIVE_PATH,
+  PROJECT_KB_SCHEMA,
+  ProjectKbStore,
+  entryMatchesSite,
+  loadProjectKb,
+  loadProjectKbFromFiles,
+  openProjectKb,
+  projectKbPath,
+  retrieveFromProjectKbEntries,
+} from './memory/project-kb.js';
+export type {
+  GraduateSkillOptions,
+  GraduateSkillResult,
+  ProjectKbCurateRequest,
+  ProjectKbCurateResult,
+  ProjectKbEntry,
+  ProjectKbFile,
+  ProjectKbHistorySnapshot,
+  ProjectKbKind,
+  ProjectKbRetrieveOptions,
+} from './memory/project-kb.js';
+export {
+  CRISP_FAST_PATH_SCHEMA,
+  clearProjectCompiledArtifacts,
+  inspectProjectCompiledArtifacts,
+  instantiateCrispFastPathSource,
+  loadCompiledArtifactsFromFiles,
+  loadProjectCompiledArtifacts,
+} from './runtime/compiled-artifacts.js';
+export type {
+  CompiledCrispManifest,
+  LoadedProjectCompiledArtifacts,
+  ProjectCompiledInspection,
+} from './runtime/compiled-artifacts.js';

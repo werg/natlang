@@ -85,11 +85,32 @@ export async function tuneCommand(argv: readonly string[], io: { out: (text: str
   const value = (name: string) => { const index = argv.indexOf(name); return index >= 0 ? argv[index + 1] : undefined; };
   const valued = new Set(valuedNames.flatMap(name => { const i = argv.indexOf(name); return i >= 0 ? [i, i + 1] : []; }));
   const words = argv.filter((arg, index) => !arg.startsWith('--') && !valued.has(index));
-  const known = new Set(['--incremental', '--watch', '--report', '--rollback', '--families', '--json', '--placement', '--with-teacher', '--calibrate', '--include-confirmation', '--rounds', '--distill', '--full']);
+  const known = new Set(['--incremental', '--watch', '--report', '--rollback', '--families', '--json', '--placement', '--with-teacher', '--calibrate', '--include-confirmation', '--rounds', '--distill', '--full', '--latent-ttt']);
   for (const flag of flags) if (!known.has(flag)) throw new Error(`natlang tune: unknown option ${flag}`);
   const root = resolve(words[0] ?? '.');
   if (!existsSync(root)) throw new Error(`natlang tune: ${root} does not exist`);
   if (flags.has('--rollback')) { const record = rollbackRelease(root); io.out(`active release is now ${record.release.slice(0, 12)}`); return 0; }
+  if (flags.has('--latent-ttt')) {
+    const { settings } = loadTuneSettings(process.env, { student: value('--student'), teacher: value('--teacher') });
+    if (settings.backend !== 'native') {
+      throw new Error('natlang tune --latent-ttt requires the native local compiler backend (tune.backend: "native" and a compiled-site head); use `natlang compile decisions` / `natlang compile crisp` / `natlang kb` on generic models');
+    }
+    const python = process.env.NATLANG_PYTHON || 'python3';
+    const check = spawnSync(python, ['-c', 'import natlang_neuralese.tune.latent_ttt; print("ok")'], { encoding: 'utf8' });
+    if (check.status !== 0) {
+      throw new Error(`natlang tune --latent-ttt could not import natlang_neuralese.tune.latent_ttt using ${python}; set NATLANG_PYTHON to the checkout's training environment`);
+    }
+    const payload = {
+      status: 'ready',
+      tier: '1.5',
+      program: root,
+      backend: settings.backend,
+      module: 'natlang_neuralese.tune.latent_ttt',
+      note: 'Tier-1.5 4K-parameter latent-manifold refinement is available on this native environment; invoke via python -m natlang_neuralese.tune.latent_ttt or compiled-site server.',
+    };
+    io.out(flags.has('--json') ? JSON.stringify(payload, null, 2) : `${payload.note}`);
+    return 0;
+  }
   if (flags.has('--report')) {
     const reports = join(tuneDirectory(root), 'reports');
     const latest = existsSync(reports) ? readdirSync(reports).sort().at(-1) : undefined;

@@ -5,12 +5,16 @@
  * invokes the pluggable `nextOptimization` policy to recommend the next optimization step.
  */
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { currentRelease } from '../adaptation/weights/release.js';
+import { readExamples } from '../calls/examples.js';
 import type { CallStore, CallSummary } from '../calls/store.js';
+import { entryMatchesSite, loadProjectKb } from '../memory/project-kb.js';
 import { machineStoreRoot, openMachineStore } from '../platform/machine-store.js';
 import { decisionDomain } from '../native/decision.js';
 import { parseAliases, parseTypeCached, TypeEnv } from '../native/types.js';
 import { nextOptimization, type FunctionProfile, type OptimizationRecommendation } from '../optimization/policies.js';
+import { inspectProjectCompiledArtifacts, type ProjectCompiledInspection } from '../runtime/compiled-artifacts.js';
 import type { PluggableSetting } from '../runtime/pluggable.js';
 import { usageError } from './args.js';
 
@@ -19,6 +23,7 @@ export type ProfileEntry = FunctionProfile & {
   failureClasses: Record<string, number>;
   escalations: number;
   compiledCalls: number;
+  silentFailures: number;
   recommendation: OptimizationRecommendation;
 };
 
@@ -27,6 +32,8 @@ export type ProfileReport = {
   store: string;
   totalCalls: number;
   functions: ProfileEntry[];
+  artifacts?: ProjectCompiledInspection;
+  tunedRelease?: string | null;
 };
 
 function percentile(sorted: readonly number[], p: number): number | null {
@@ -80,10 +87,21 @@ export async function profileStore(
 ): Promise<ProfileReport> {
   const programDir = options.dir ? resolve(options.dir) : undefined;
   const rows = store.calls({ program: programDir, limit: options.limit ?? 10_000 });
+  const inspected = programDir && existsSync(programDir) ? inspectProjectCompiledArtifacts(programDir) : undefined;
+  const projectKbEntries = programDir && existsSync(programDir) ? (() => { try { return loadProjectKb(programDir)?.entries ?? []; } catch { return []; } })() : [];
+  const labeledExamples = programDir && existsSync(programDir)
+    ? (() => { try { return readExamples(programDir).filter(ex => 'expected' in ex && ex.expected !== undefined && ex.protected !== true); } catch { return []; } })()
+    : [];
+  const tunedRelease = programDir && existsSync(programDir) ? currentRelease(programDir)?.manifest.digest ?? null : undefined;
 
   // An escalate run leaves an `escalation` note on its local call (std/policy.ts); std spans are not stored rows.
   const escalatedCall = (callId: string): boolean => (store.annotations(callId) ?? []).some(row => row.kind === 'escalation' &&
     (row.value as { escalated?: unknown; unavailable?: unknown } | null)?.escalated === true && (row.value as { unavailable?: unknown }).unavailable !== true);
+  const silentFailedCall = (callId: string): boolean => (store.annotations(callId) ?? []).some(row => {
+    if (row.kind !== 'feedback' || !row.value || typeof row.value !== 'object') return false;
+    const verdict = (row.value as { verdict?: unknown }).verdict;
+    return verdict === 'bad' || verdict === 'fix';
+  });
 
   type Bucket = {
     name: string;
@@ -97,6 +115,7 @@ export async function profileStore(
     confidences: number[];
     escalations: number;
     failures: number;
+    silentFailures: number;
     failureClasses: Record<string, number>;
     hasDecisionReadout: boolean;
     finiteReturn: boolean;
@@ -127,6 +146,7 @@ export async function profileStore(
         confidences: [],
         escalations: 0,
         failures: 0,
+        silentFailures: 0,
         failureClasses: {},
         hasDecisionReadout: false,
         finiteReturn: false,
@@ -159,7 +179,13 @@ export async function profileStore(
       bucket.confidences.push(...confs);
     }
     if (escalatedCall(row.call_id) || events.some(event => event.kind === 'decision_escalate')) bucket.escalations++;
+    if (row.outcome === 'done' && silentFailedCall(row.call_id)) bucket.silentFailures++;
   }
+
+  const matchesSite = (siteId: string, bucket: Bucket): boolean => {
+    const stem = bucket.source ? basename(bucket.source, '.nl') : undefined;
+    return siteId === bucket.name || siteId === bucket.definitionId || siteId === bucket.source || (stem !== undefined && siteId === stem);
+  };
 
   const functions: ProfileEntry[] = [];
   for (const bucket of buckets.values()) {
@@ -173,6 +199,13 @@ export async function profileStore(
     const decisionP50 = sortedConfs.length ? round(percentile(sortedConfs, 0.5)!, 4) : null;
     const escalationRate = count ? round(bucket.escalations / count, 4) : 0;
     const failureRate = count ? round(bucket.failures / count, 4) : 0;
+    const silentFailureRate = count ? round(bucket.silentFailures / count, 4) : 0;
+    const hasCompiledDecision = inspected ? inspected.decisions.some(d => matchesSite(d.siteId, bucket)) : undefined;
+    const canCalibrateDecisions = inspected
+      ? labeledExamples.some(ex => matchesSite(ex.function, bucket) || matchesSite(basename(ex.function, '.nl'), bucket))
+      : undefined;
+    const hasCrispFastPath = inspected ? inspected.crispFastPaths.some(c => c.valid && matchesSite(c.siteId, bucket)) : undefined;
+    const kbLessons = inspected ? projectKbEntries.filter(e => entryMatchesSite(e, { siteId: bucket.definitionId, name: bucket.name, source: bucket.source ?? undefined })).length : undefined;
 
     const profile: FunctionProfile = {
       name: bucket.name,
@@ -184,8 +217,14 @@ export async function profileStore(
       decisionP50,
       escalationRate,
       failureRate,
+      ...(bucket.silentFailures > 0 ? { silentFailureRate } : {}),
       hasDecisionReadout: bucket.hasDecisionReadout,
       finiteReturn: bucket.finiteReturn,
+      ...(hasCompiledDecision !== undefined ? { hasCompiledDecision } : {}),
+      ...(canCalibrateDecisions !== undefined ? { canCalibrateDecisions } : {}),
+      ...(hasCrispFastPath !== undefined ? { hasCrispFastPath } : {}),
+      ...(kbLessons !== undefined ? { kbLessons } : {}),
+      ...(tunedRelease !== undefined ? { hasTunedWeights: tunedRelease !== null } : {}),
       ...(bucket.programDir ? { programDir: bucket.programDir } : {}),
       ...(bucket.source !== null ? { source: bucket.source } : {}),
     };
@@ -196,12 +235,20 @@ export async function profileStore(
       failureClasses: bucket.failureClasses,
       escalations: bucket.escalations,
       compiledCalls: bucket.compiledCalls,
+      silentFailures: bucket.silentFailures,
       recommendation,
     });
   }
 
   functions.sort((a, b) => b.calls - a.calls || a.name.localeCompare(b.name));
-  return { program: programDir ?? null, store: store.root, totalCalls, functions };
+  return {
+    program: programDir ?? null,
+    store: store.root,
+    totalCalls,
+    functions,
+    ...(inspected ? { artifacts: inspected } : {}),
+    ...(tunedRelease !== undefined ? { tunedRelease } : {}),
+  };
 }
 
 function formatTable(rows: Record<string, string>[], columns: string[]): string {
@@ -239,6 +286,13 @@ export function renderProfileReport(report: ProfileReport): string {
       lines.push(`  ${fn.source ?? fn.name}: ${fn.recommendation.command ?? fn.recommendation.action}`);
       lines.push(`    ${fn.recommendation.reason}`);
     }
+  }
+  if (report.artifacts) {
+    const a = report.artifacts;
+    lines.push(
+      '',
+      `Project artifacts: ${a.decisions.length} calibrated decision(s), ${a.crispFastPaths.filter(c => c.valid).length} crisp fast path(s), ${a.kb.entryCount} KB lesson(s), tuned weights: ${report.tunedRelease ? report.tunedRelease.slice(0, 12) : 'none'}`,
+    );
   }
   return lines.join('\n');
 }

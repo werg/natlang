@@ -40,9 +40,13 @@ ${tables([
       ['auth login|status|logout', 'Subscription sign-in for hosted model providers.'],
       ['doctor', 'Check the model, runtime and connection.'],
       ['dashboard', 'Open the local dashboard: models, programs, runs and traces.']]],
-    ['Inspect', [
+    ['Inspect & Supervise', [
       ['traces list|show ...', 'The record of natlang calls.'],
-      ['profile [DIR]', 'Per-function call profile and next optimization step.'],
+      ['profile [DIR]', 'Per-function call profile, compiled artifacts, and next optimization step.'],
+      ['diagnose [DIR|SUITE]', 'Local consistency probing and bidirectional teacher/student causal attribution.'],
+      ['kb [list|add|retrieve|...]', 'Manage a project\'s scoped experience knowledge base (with rollback & skill graduation).'],
+      ['compile [status|decisions|crisp]', 'Calibrate decisions, verify 0-FP crisp fast paths, and inspect compiled artifacts.'],
+      ['supervise [DIR|SUITE]', 'Run the compact 5-verb Supervisor Workbench (or --campaign adaptation ladder).'],
       ['inspect SOURCE', 'Explain how a source resolves without running it.'],
       ['skills [install]', 'Show or install the natlang skills for Claude Code and Codex.']]]])}
 
@@ -169,13 +173,50 @@ const ADAPTATION = `Authored-component adaptation (docs/ADAPTATION.md):
   natlang adapt inspect [PROJECT] [--project DIR] [--json]
   natlang adapt export-source ARTIFACT [--project DIR] [--out FILE]
   natlang adapt revalidate ARTIFACT --suite SUITE [--mapping FILE] [--out FILE] [--dry-run|--preflight]
-  natlang eval SUITE [--baseline | --artifact FILE] [--split train|validation|test] [--dry-run|--preflight] [--json]
-  natlang teach SUITE [--objective TEXT] [--out DIR] [--export-training] [--dry-run]
-  natlang optimize SUITE [--strategy gepa|reflection] [--out DIR] [--seed N] [--dry-run|--preflight] [--json]
+  natlang eval DIR|SUITE [--baseline | --artifact FILE] [--split train|validation|test] [--dry-run|--preflight] [--json]
+  natlang teach DIR|SUITE [--objective TEXT] [--teacher PROFILE] [--out DIR] [--export-training] [--dry-run]
+  natlang optimize DIR|SUITE [--strategy gepa|reflection] [--teacher PROFILE] [--out DIR] [--seed N] [--dry-run|--preflight] [--json]
   natlang optimize resume RUN --suite SUITE
 
-A SUITE is a module exporting independent fixtures with expected outcomes; eval scores
-the program (or an adaptation artifact) on one split, optimize searches instructions.`;
+Pass either a project directory (using its examples.json) or a custom evaluation suite module;
+eval scores one split, optimize searches instructions, and teach runs an interactive lesson.`;
+
+const SUPERVISION_HELP = {
+  kb: `Project-local scoped experience knowledge base (docs/SUPERVISING_PROGRAMS.md):
+  natlang kb list [DIR] [--scope SCOPE] [--site SITE] [--json]
+  natlang kb retrieve QUERY [DIR] [--scope SCOPE] [--top-k N] [--json]
+  natlang kb add LESSON [DIR] [--scope fn:SITE|repo:NAME|group:NAME|natlang:global] [--kind repair|success|doc|guidance] [--json]
+  natlang kb curate LESSON [DIR] --action ADD_NEW|MERGE|REPLACE|SKIP [--target RECORD_ID] [--scope SCOPE] [--json]
+  natlang kb remove RECORD_ID [DIR] [--json]
+  natlang kb rollback [DIR] [--json]
+  natlang kb graduate RECORD_ID [DIR] --function FILE.nl --name SKILL_NAME [--description TEXT] [--remove] [--json]
+
+Stores lessons in .natlang/kb/store.json with atomic rollback snapshots; normal runs load
+site-matched lessons automatically (--no-compiled opts out). graduate promotes a proven lesson
+into a readable <fn>/skills/<name>/SKILL.md file.`,
+  compile: `Unified project lowering and compiled-artifact manager (docs/SUPERVISING_PROGRAMS.md):
+  natlang compile [status] [DIR] [--store PATH] [--json]
+  natlang compile decisions [DIR] [--site SITE] [--threshold N] [--store PATH] [--json]
+  natlang compile crisp [DIR] --site SITE --file FASTPATH.ts [--min-coverage N] [--json]
+  natlang compile clear [DIR] [--kind all|decisions|crisp] [--site SITE] [--json]
+
+Persists calibrated single-pass decisions (.natlang/compiled/decisions/) and 0-FP verified
+guarded TypeScript fast paths (.natlang/compiled/crisp/). Ordinary natlang run/call/test loads
+all verified project artifacts automatically (--no-compiled opts out).`,
+  diagnose: `Local probing and bidirectional function-level causal attribution (docs/SUPERVISING_PROGRAMS.md):
+  natlang diagnose [DIR|SUITE] [--profile STUDENT] [--teacher TEACHER] [--decision-model PROFILE] [--replicates N] [--dry-run] [--json]
+
+Without --teacher, runs zero-teacher local consistency probing across replicates to surface
+unstable boundaries. With --teacher, adds bidirectional teacher-down ablation and student-up
+rescue to pinpoint exact culprit functions and separate design/oracle gaps from local-model gaps.`,
+  supervise: `Run the compact 5-verb In-NatLang Supervisor Workbench or Solve-Absorb-Compress campaign:
+  natlang supervise [DIR] [--profile EXECUTOR] [--supervisor PROFILE] [--entry FILE] [--export NAME] [--kb-url URL] [--dry-run] [--json]
+  natlang supervise [DIR|SUITE] --campaign [--profile STUDENT] [--supervisor STRATEGIST] [--objective TEXT] [--out DIR] [--dry-run] [--json]
+
+Default workbench mode runs transactional edits, dev_fit/dev_canary checks, trace/causal inspection,
+canary-guarded KB curation, and artifact-persisting compilation on a project directory, recording
+a byte-identical rollback snapshot on adoption.`,
+};
 
 /** `natlang help TOPIC` and `natlang TOPIC --help`. Every command `natlang help` and `natlang help advanced` list has one. */
 export const HELP_TOPICS: Record<string, string> = {
@@ -194,7 +235,7 @@ target, and AGENTS.md the guide for coding agents. cd into it: natlang check, na
   natlang skills [list] [--json]              Where the natlang-authoring, natlang-integration and natlang-adaptation skills are.
   natlang skills install [--claude] [--codex] [--dir DIR] [--json]
 
-install copies both skill folders, replacing earlier copies, into ~/.claude/skills
+install copies all three skill folders, replacing earlier copies, into ~/.claude/skills
 (--claude), ~/.codex/skills (--codex) or DIR; without a choice, into each of those
 agents that is set up on this machine. Restart or refresh the agent afterwards.`,
   tune: `Tune a program's weights on its own examples (docs/TUNING.md):
@@ -204,7 +245,7 @@ agents that is set up on this machine. Restart or refresh the agent afterwards.`
   natlang tune [PROGRAM] --report [--json]    The latest report, status and active release.
   natlang tune [PROGRAM] --rollback           Reactivate the previous release.
   natlang tune [PROGRAM] --evaluate development|confirmation|protected [--release DIGEST] [--with-teacher]
-  natlang tune [PROGRAM] --rounds|--distill|--placement|--calibrate
+  natlang tune [PROGRAM] --rounds|--distill|--placement|--calibrate|--latent-ttt
   natlang tune --families PROGRAM...           Cross-program family fits.
 
 PROGRAM defaults to the current directory. It trains on the program's examples.json (the file natlang test
@@ -362,6 +403,10 @@ protected item (types.ts, protect: lists) changed; it prints the rollback comman
   eval: ADAPTATION,
   teach: ADAPTATION,
   optimize: ADAPTATION,
+  kb: SUPERVISION_HELP.kb,
+  compile: SUPERVISION_HELP.compile,
+  diagnose: SUPERVISION_HELP.diagnose,
+  supervise: SUPERVISION_HELP.supervise,
 };
 HELP_TOPICS.package = HELP_TOPICS.packages!;
 
@@ -384,6 +429,10 @@ const SEPARATE: Record<string, (argv: string[]) => Promise<number>> = {
   profile: async argv => (await import('./profile.js')).profileCommand(argv.slice(1)),
   compilations: async argv => (await import('./calls.js')).compilationsCommand(argv.slice(1)),
   specialize: async argv => main((await import('./calls.js')).specializeArguments(argv.slice(1))),
+  kb: async argv => (await import('./supervision.js')).kbCommand(argv.slice(1)),
+  compile: async argv => (await import('./supervision.js')).compileCommand(argv.slice(1)),
+  diagnose: async argv => (await import('./supervision.js')).diagnoseCommand(argv.slice(1)),
+  supervise: async argv => (await import('./supervision.js')).superviseCommand(argv.slice(1)),
 };
 
 /** Print an error once, as `natlang: MESSAGE`, and return its exit code. */

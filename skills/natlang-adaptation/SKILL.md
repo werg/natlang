@@ -57,6 +57,22 @@ Track every candidate on one 3-axis Pareto ledger (`quality`, `servingCostMultip
 
 Call `campaign.confirm()` (or `lesson.examine()`) to freeze candidates, verify zero practice regressions and full component coverage, measure on the validation split, and open the locked confirmation test split **once** with paired whole-group 95% bootstrap intervals. Publish only when confirmation passes with zero regressions; after `campaign.publish()`, pass a changed lambda key as `component` to `campaign.exportSkillBundle(...)` for a compiler-bound transfer. A receiving suite needs one matching selected contract. Narrow component selection if ambiguous. Treat free-text guidance as a fresh hypothesis. The reported gain belongs to the source campaign as a whole. Store bundles privately when instructions include examples.
 
+## CLI entry points (project-native over `examples.json` or custom `suite.ts`)
+
+Every project with `examples.json` works directly with zero extra suite boilerplate:
+
+- `natlang profile .` — per-function latency, tokens, failures, silent failures (annotated `bad`/`fix`), active compiled artifacts/KB, and next recommended action.
+- `natlang diagnose [DIR|SUITE] [--profile STUDENT] [--teacher TEACHER] [--replicates N] [--dry-run] [--json]` — zero-teacher local consistency probing, plus bidirectional teacher/student causal attribution when `--teacher` is given.
+- `natlang kb [list|retrieve|add|curate|remove|rollback|graduate] [DIR]` — manage `.natlang/kb/store.json` (auto-loaded per active call site on normal runs; `graduate` promotes a proven lesson to `<fn>/skills/<name>/SKILL.md`).
+- `natlang compile [status|decisions|crisp|clear] [DIR]` — calibrate single-pass decisions (`.natlang/compiled/decisions/`) and verify 0-FP crisp fast paths (`.natlang/compiled/crisp/`) over disjoint `dev_fit`/`dev_canary` partitions; normal `natlang run`/`call`/`test` loads all verified artifacts automatically (`--no-compiled` opts out).
+- `natlang supervise [DIR|SUITE] [--supervisor PROFILE] [--campaign] [--dry-run] [--json]` — run the compact 5-verb Supervisor Workbench (with atomic rollback record on adoption) or `--campaign` for the full `adapt()` strategist.
+- `natlang eval|optimize|teach [DIR|SUITE]` — run independent splits, instruction search, or interactive lessons directly on a project directory or custom suite.
+
+Recovery for common CLI errors:
+- `"no labeled scored decision traces found for this program"`: run `natlang test` on a scoring-capable model so scored `decision_readout` events are recorded in the call store, then rerun `natlang compile decisions`.
+- `"need at least 2 labeled examples for ... spanning at least 2 groups"`: add labeled examples with distinct `group` values in `examples.json` before promoting a crisp fast path.
+- `"crisp fast-path digest mismatch"`: the `.natlang/compiled/crisp/*.ts` file changed after verification; rerun `natlang compile crisp` to re-verify.
+
 ## Executable SDK entry points (`@natlang/node/optimize`)
 
 - `adapt(preparedSuite, options)` — executable Natlang strategist (`adaptCampaign.nl`) over crisp primitives (`diagnose`, `probe`, `transfer`, `experiment`, `pareto`, `paretoTable`, `confirm`, `publish`, `exportSkillBundle`, `run`).

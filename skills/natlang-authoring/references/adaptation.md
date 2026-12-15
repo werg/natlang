@@ -183,7 +183,7 @@ Run again without the dry run in a fresh output directory. If no edit qualifies,
 
 ## Adaptation campaigns, causal attribution and unified methods
 
-For full local-model adaptation campaigns, install and follow the companion [`natlang-adaptation`](../../natlang-adaptation/SKILL.md) skill. `@natlang/node/optimize` exports the composable campaign stack:
+For full local-model adaptation campaigns, install and follow the companion [`natlang-adaptation`](../../natlang-adaptation/SKILL.md) skill. All CLI commands (`natlang eval`, `natlang optimize`, `natlang teach`, `natlang diagnose`, `natlang supervise`) accept either a custom `suite.ts` module or an ordinary project directory using `examples.json`, and `natlang kb` / `natlang compile` manage project-local KB lessons, calibrated decisions, and 0-FP crisp fast paths that ordinary `natlang run`/`call`/`test` auto-load (`--no-compiled` opts out). `@natlang/node/optimize` exports the composable campaign stack:
 
 - `diagnoseCausal(prepared, options)` runs bidirectional function-level attribution (teacher-down ablation + student-up rescue + automatic pair fallback for joint failures) and extracts typed per-function boundary unit cases. Error `"Causal diagnosis requires training cases."`: pass only `train` split case IDs; validation and test cases cannot receive teacher interventions.
 - `probeLocalWeaknesses(prepared, options)` runs zero-teacher-cost local invariance perturbations and multi-sample self-consistency checks. Error `"Local weakness probing requires at least one training case."`: include at least one `train` case.

@@ -166,6 +166,27 @@ export type NatlangLimits = { maxEpisodes?: number; maxDepth?: number; maxAction
 
 export type Services = Record<string, object>;
 
+/** A verified project-local crisp fast path (`.natlang/compiled/crisp/`), falling through on `{ hit: false }`. */
+export type CompiledCrispFastPath = {
+  readonly siteId: string;
+  readonly digest: string;
+  readonly sourceDigest?: string;
+  readonly fn: (...args: unknown[]) => { hit: true; value: unknown } | { hit: false } | Promise<{ hit: true; value: unknown } | { hit: false }>;
+};
+
+/** Scoped per-site Stage-A experience retrieval source (Layer-1 `.natlang/kb/store.json` or bridged KB). */
+export type ExperienceKbSource = {
+  retrieve(query: {
+    siteId: string;
+    name: string;
+    source?: string;
+    queryText: string;
+    scopes?: readonly string[];
+    topK?: number;
+  }): readonly import('../memory/experience-kb.js').RetrievedExperience[]
+    | Promise<readonly import('../memory/experience-kb.js').RetrievedExperience[]>;
+};
+
 export type NatlangRuntimeOptions = {
   /** Join accepted Native operations before invocation completion (default true). */
   settleNativeEffects?: boolean;
@@ -291,6 +312,8 @@ export type NatlangRuntimeOptions = {
    */
   compiler?: {
     compiledDecisions?: ReadonlyMap<string, import('../adaptation/weights/manifest.js').DecisionCalibration>;
+    crispFastPaths?: ReadonlyMap<string, CompiledCrispFastPath>;
+    experienceKb?: ExperienceKbSource;
     branchSearch?: import('../native/branch-search.js').BranchSearchOptions;
     hoistContracts?: boolean;
     jit?: import('./jit.js').JitCompilerConfig;

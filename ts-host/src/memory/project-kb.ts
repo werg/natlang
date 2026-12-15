@@ -1,0 +1,495 @@
+/**
+ * Persistent project-local Layer-1 Experience KB (`.natlang/kb/store.json`).
+ *
+ * Works with any generic local or hosted model (zero Neuralese dependency), enforces
+ * per-site scoping (`natlang:global | group:<domain> | repo:<sha> | fn:<siteId>`),
+ * strict pre-top-k `excludeTasks` and `excludeSourceGroups` hygiene, atomic saves with
+ * rollback history, copy-on-write branching for supervisor proposals, and graduation of
+ * proven lessons into readable function-local `SKILL.md` files.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fingerprint } from '../adaptation/identity.js';
+import type { ExperienceScope, RetrievedExperience } from './experience-kb.js';
+
+export const PROJECT_KB_SCHEMA = 'natlang.project-kb/1' as const;
+export const PROJECT_KB_RELATIVE_PATH = '.natlang/kb/store.json' as const;
+
+export type ProjectKbKind = 'success' | 'repair' | 'doc' | 'guidance';
+
+export type ProjectKbEntry = {
+  recordId: string;
+  scope: ExperienceScope;
+  kind: ProjectKbKind;
+  text: string;
+  taskIds: string[];
+  sourceGroups: string[];
+  weight: number;
+  uses: number;
+  observedLift: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ProjectKbHistorySnapshot = {
+  savedAt: string;
+  reason: string;
+  entries: ProjectKbEntry[];
+};
+
+export type ProjectKbFile = {
+  schema: typeof PROJECT_KB_SCHEMA;
+  updatedAt: string;
+  entries: ProjectKbEntry[];
+  history: ProjectKbHistorySnapshot[];
+};
+
+export type ProjectKbRetrieveOptions = {
+  query: string;
+  scopes?: readonly ExperienceScope[];
+  excludeTasks?: readonly string[];
+  excludeSourceGroups?: readonly string[];
+  topK?: number;
+};
+
+export type ProjectKbCurateRequest = {
+  action: 'SKIP' | 'ADD_NEW' | 'MERGE' | 'REPLACE';
+  scope: ExperienceScope;
+  kind?: ProjectKbKind;
+  text: string;
+  targetRecordId?: string;
+  taskIds?: readonly string[];
+  sourceGroups?: readonly string[];
+  reason?: string;
+};
+
+export type ProjectKbCurateResult = {
+  action: 'SKIP' | 'ADD_NEW' | 'MERGE' | 'REPLACE';
+  recordId: string | null;
+  entryCount: number;
+  digest: string;
+};
+
+export type GraduateSkillOptions = {
+  /** Target `.nl` file relative to project root (e.g., `route.nl` or `triage/classify.nl`). */
+  functionFile: string;
+  /** Skill slug (`a-z0-9-`), written to `<fn-dir>/skills/<skillName>/SKILL.md`. */
+  skillName: string;
+  /** Short discovery description for YAML frontmatter (defaults to first sentence of lesson). */
+  description?: string;
+  /** Remove the graduated lesson from the KB after writing `SKILL.md` (default false). */
+  removeFromKb?: boolean;
+};
+
+export type GraduateSkillResult = {
+  recordId: string;
+  skillPath: string;
+  removedFromKb: boolean;
+};
+
+const MAX_HISTORY_SNAPSHOTS = 30;
+
+function tokenize(text: string): string[] {
+  return String(text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((tok) => tok.length >= 2);
+}
+
+function lexicalSimilarity(query: string, doc: string): number {
+  const qTokens = tokenize(query);
+  const dTokens = tokenize(doc);
+  if (!qTokens.length || !dTokens.length) return 0.1;
+  const qSet = new Set(qTokens);
+  const dSet = new Set(dTokens);
+  let overlap = 0;
+  for (const tok of qSet) {
+    if (dSet.has(tok)) overlap++;
+  }
+  const denom = Math.sqrt(qSet.size * dSet.size);
+  return denom > 0 ? Math.min(1, overlap / denom + 0.05) : 0.1;
+}
+
+function cloneEntries(entries: readonly ProjectKbEntry[]): ProjectKbEntry[] {
+  return entries.map((entry) => ({
+    ...entry,
+    taskIds: [...entry.taskIds],
+    sourceGroups: [...entry.sourceGroups],
+  }));
+}
+
+function isValidScope(scope: unknown): scope is ExperienceScope {
+  if (typeof scope !== 'string') return false;
+  return (
+    scope === 'natlang:global'
+    || scope.startsWith('group:')
+    || scope.startsWith('repo:')
+    || scope.startsWith('fn:')
+  );
+}
+
+function normalizeEntry(raw: unknown): ProjectKbEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.recordId !== 'string' || !obj.recordId.trim()) return null;
+  if (!isValidScope(obj.scope)) return null;
+  if (typeof obj.text !== 'string' || !obj.text.trim()) return null;
+  const kind: ProjectKbKind =
+    obj.kind === 'success' || obj.kind === 'repair' || obj.kind === 'doc' || obj.kind === 'guidance'
+      ? obj.kind
+      : 'repair';
+  const taskIds = Array.isArray(obj.taskIds) ? obj.taskIds.map(String).filter(Boolean) : [];
+  const sourceGroups = Array.isArray(obj.sourceGroups) ? obj.sourceGroups.map(String).filter(Boolean) : [];
+  const weight = typeof obj.weight === 'number' && Number.isFinite(obj.weight) && obj.weight > 0 ? obj.weight : 1;
+  const uses = typeof obj.uses === 'number' && Number.isFinite(obj.uses) && obj.uses >= 0 ? Math.floor(obj.uses) : 0;
+  const observedLift = typeof obj.observedLift === 'number' && Number.isFinite(obj.observedLift) ? obj.observedLift : 0;
+  const now = new Date().toISOString();
+  return {
+    recordId: obj.recordId.trim(),
+    scope: obj.scope,
+    kind,
+    text: obj.text.trim(),
+    taskIds: [...new Set(taskIds)],
+    sourceGroups: [...new Set(sourceGroups)],
+    weight,
+    uses,
+    observedLift,
+    createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
+  };
+}
+
+/** Pure retrieval over in-memory Layer-1 entries, with strict pre-top-k exclusion and scope filtering. */
+export function retrieveFromProjectKbEntries(
+  entries: readonly ProjectKbEntry[],
+  options: ProjectKbRetrieveOptions,
+): RetrievedExperience[] {
+  const scopeSet = options.scopes?.length ? new Set(options.scopes) : null;
+  const excludeTasks = new Set((options.excludeTasks ?? []).map(String));
+  const excludeGroups = new Set((options.excludeSourceGroups ?? []).map(String));
+  const topK = Math.max(1, Math.min(32, Math.floor(options.topK ?? 6)));
+
+  const scored: RetrievedExperience[] = [];
+  for (const entry of entries) {
+    if (scopeSet && !scopeSet.has(entry.scope)) continue;
+    if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
+    if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
+
+    const sim = lexicalSimilarity(options.query, entry.text);
+    const scopeBoost = entry.scope.startsWith('fn:') ? 1.15 : entry.scope.startsWith('repo:') ? 1.05 : 1.0;
+    const liftBoost = entry.uses > 0 ? Math.max(0.5, 1 + entry.observedLift * 0.25) : 1.0;
+    const weight = Math.max(0.05, entry.weight * scopeBoost * liftBoost);
+    scored.push({
+      recordId: entry.recordId,
+      scope: entry.scope,
+      kind: entry.kind,
+      text: entry.text,
+      taskIds: [...entry.taskIds],
+      similarity: Math.round(sim * 10_000) / 10_000,
+      weight: Math.round(weight * 10_000) / 10_000,
+    });
+  }
+
+  scored.sort((a, b) => (b.similarity * b.weight) - (a.similarity * a.weight) || a.recordId.localeCompare(b.recordId));
+  return scored.slice(0, topK);
+}
+
+/** Match whether a `fn:<target>` entry applies to a call site's identifiers. */
+export function entryMatchesSite(
+  entry: Pick<ProjectKbEntry, 'scope'>,
+  site: { siteId?: string; name?: string; source?: string },
+): boolean {
+  if (!entry.scope.startsWith('fn:')) return true;
+  const target = entry.scope.slice(3).trim();
+  if (!target) return false;
+  const candidates = new Set<string>();
+  const add = (value: string | undefined) => {
+    if (!value) return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    candidates.add(trimmed);
+    const noExt = trimmed.replace(/\.nl$/, '');
+    candidates.add(noExt);
+    const base = noExt.split('/').pop();
+    if (base) candidates.add(base);
+  };
+  add(site.siteId);
+  add(site.name);
+  add(site.source);
+  const normTarget = target.replace(/\.nl$/, '');
+  const baseTarget = normTarget.split('/').pop() ?? normTarget;
+  return candidates.has(target) || candidates.has(normTarget) || candidates.has(baseTarget);
+}
+
+export function projectKbPath(projectRoot: string): string {
+  return join(resolve(projectRoot), PROJECT_KB_RELATIVE_PATH);
+}
+
+/** Load parsed KB data from `<projectRoot>/.natlang/kb/store.json`, or undefined if absent. */
+export function loadProjectKb(projectRoot: string): ProjectKbFile | undefined {
+  const filePath = projectKbPath(projectRoot);
+  if (!existsSync(filePath)) return undefined;
+  const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<ProjectKbFile>;
+  if (raw.schema !== PROJECT_KB_SCHEMA || !Array.isArray(raw.entries)) {
+    throw new Error(`Invalid project KB at ${filePath}: expected schema "${PROJECT_KB_SCHEMA}" with an entries array.`);
+  }
+  const entries = raw.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
+  const history: ProjectKbHistorySnapshot[] = Array.isArray(raw.history)
+    ? raw.history
+        .filter((h): h is ProjectKbHistorySnapshot => !!h && typeof h === 'object' && Array.isArray((h as ProjectKbHistorySnapshot).entries))
+        .map((h) => ({
+          savedAt: typeof h.savedAt === 'string' ? h.savedAt : new Date().toISOString(),
+          reason: typeof h.reason === 'string' ? h.reason : 'snapshot',
+          entries: h.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null),
+        }))
+    : [];
+  return {
+    schema: PROJECT_KB_SCHEMA,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    entries,
+    history,
+  };
+}
+
+/** Parse a project KB file from an in-memory map of project files (e.g., virtual folder snapshots). */
+export function loadProjectKbFromFiles(files: Readonly<Record<string, string>>): ProjectKbFile | undefined {
+  const rawText = files[PROJECT_KB_RELATIVE_PATH];
+  if (typeof rawText !== 'string') return undefined;
+  const raw = JSON.parse(rawText) as Partial<ProjectKbFile>;
+  if (raw.schema !== PROJECT_KB_SCHEMA || !Array.isArray(raw.entries)) return undefined;
+  const entries = raw.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
+  return {
+    schema: PROJECT_KB_SCHEMA,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    entries,
+    history: [],
+  };
+}
+
+function writeAtomicJson(filePath: string, data: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  renameSync(tempPath, filePath);
+}
+
+/** Persistent file-backed project KB with atomic saves, history rollback, and skill graduation. */
+export class ProjectKbStore {
+  readonly root: string;
+  readonly path: string;
+  private state: ProjectKbFile;
+
+  constructor(projectRoot: string) {
+    this.root = resolve(projectRoot);
+    this.path = projectKbPath(this.root);
+    this.state = loadProjectKb(this.root) ?? {
+      schema: PROJECT_KB_SCHEMA,
+      updatedAt: new Date().toISOString(),
+      entries: [],
+      history: [],
+    };
+  }
+
+  digest(): string {
+    return fingerprint(this.state.entries);
+  }
+
+  entries(): ProjectKbEntry[] {
+    return cloneEntries(this.state.entries);
+  }
+
+  historyDepth(): number {
+    return this.state.history.length;
+  }
+
+  list(filter: { scope?: ExperienceScope; siteId?: string } = {}): ProjectKbEntry[] {
+    return this.entries().filter((entry) => {
+      if (filter.scope && entry.scope !== filter.scope) return false;
+      if (filter.siteId && !entryMatchesSite(entry, { siteId: filter.siteId })) return false;
+      return true;
+    });
+  }
+
+  retrieve(options: ProjectKbRetrieveOptions): RetrievedExperience[] {
+    return retrieveFromProjectKbEntries(this.state.entries, options);
+  }
+
+  private pushHistory(reason: string): void {
+    this.state.history.push({
+      savedAt: new Date().toISOString(),
+      reason,
+      entries: cloneEntries(this.state.entries),
+    });
+    if (this.state.history.length > MAX_HISTORY_SNAPSHOTS) {
+      this.state.history.splice(0, this.state.history.length - MAX_HISTORY_SNAPSHOTS);
+    }
+  }
+
+  private save(): void {
+    this.state.updatedAt = new Date().toISOString();
+    writeAtomicJson(this.path, this.state);
+  }
+
+  curate(request: ProjectKbCurateRequest): ProjectKbCurateResult {
+    if (!isValidScope(request.scope)) {
+      throw new Error(`Invalid KB scope "${String(request.scope)}"; use natlang:global, group:<name>, repo:<name>, or fn:<site>.`);
+    }
+    const text = String(request.text ?? '').trim();
+    if (request.action === 'SKIP') {
+      return { action: 'SKIP', recordId: null, entryCount: this.state.entries.length, digest: this.digest() };
+    }
+    if (!text) throw new Error(`KB action ${request.action} requires non-empty lesson text.`);
+
+    const now = new Date().toISOString();
+    const kind: ProjectKbKind = request.kind ?? 'repair';
+    const taskIds = [...new Set((request.taskIds ?? []).map(String).filter(Boolean))];
+    const sourceGroups = [...new Set((request.sourceGroups ?? []).map(String).filter(Boolean))];
+
+    this.pushHistory(request.reason ?? `curate:${request.action}`);
+
+    if (request.action === 'MERGE' || request.action === 'REPLACE') {
+      const targetId = request.targetRecordId?.trim();
+      const idx = targetId
+        ? this.state.entries.findIndex((e) => e.recordId === targetId)
+        : this.state.entries.findIndex((e) => e.scope === request.scope && lexicalSimilarity(e.text, text) >= 0.6);
+      if (idx >= 0) {
+        const prev = this.state.entries[idx]!;
+        const mergedText = request.action === 'MERGE' && !prev.text.includes(text) ? `${prev.text}\n${text}` : text;
+        this.state.entries[idx] = {
+          ...prev,
+          scope: request.scope,
+          kind,
+          text: mergedText,
+          taskIds: [...new Set([...prev.taskIds, ...taskIds])],
+          sourceGroups: [...new Set([...prev.sourceGroups, ...sourceGroups])],
+          weight: request.action === 'MERGE' ? Math.min(4, prev.weight + 0.5) : prev.weight,
+          updatedAt: now,
+        };
+        this.save();
+        return {
+          action: request.action,
+          recordId: prev.recordId,
+          entryCount: this.state.entries.length,
+          digest: this.digest(),
+        };
+      }
+      if (targetId) {
+        this.state.history.pop();
+        throw new Error(`KB record "${targetId}" not found; list records with \`natlang kb list\`.`);
+      }
+    }
+
+    const recordId = `kb_${fingerprint({ scope: request.scope, kind, text, idx: this.state.entries.length }).slice(0, 12)}`;
+    const existingIdx = this.state.entries.findIndex((e) => e.recordId === recordId);
+    if (existingIdx >= 0) {
+      const prev = this.state.entries[existingIdx]!;
+      this.state.entries[existingIdx] = {
+        ...prev,
+        taskIds: [...new Set([...prev.taskIds, ...taskIds])],
+        sourceGroups: [...new Set([...prev.sourceGroups, ...sourceGroups])],
+        updatedAt: now,
+      };
+    } else {
+      this.state.entries.push({
+        recordId,
+        scope: request.scope,
+        kind,
+        text,
+        taskIds,
+        sourceGroups,
+        weight: 1,
+        uses: 0,
+        observedLift: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    this.save();
+    return {
+      action: request.action,
+      recordId,
+      entryCount: this.state.entries.length,
+      digest: this.digest(),
+    };
+  }
+
+  remove(recordId: string): { removed: boolean; entryCount: number; digest: string } {
+    const idx = this.state.entries.findIndex((e) => e.recordId === recordId);
+    if (idx < 0) return { removed: false, entryCount: this.state.entries.length, digest: this.digest() };
+    this.pushHistory(`remove:${recordId}`);
+    this.state.entries.splice(idx, 1);
+    this.save();
+    return { removed: true, entryCount: this.state.entries.length, digest: this.digest() };
+  }
+
+  recordOutcome(recordId: string, lift: number): boolean {
+    const entry = this.state.entries.find((e) => e.recordId === recordId);
+    if (!entry) return false;
+    const prevUses = entry.uses;
+    entry.uses = prevUses + 1;
+    entry.observedLift = (entry.observedLift * prevUses + lift) / entry.uses;
+    entry.updatedAt = new Date().toISOString();
+    this.save();
+    return true;
+  }
+
+  rollback(): { rolledBack: boolean; reason?: string; entryCount: number; digest: string } {
+    const prev = this.state.history.pop();
+    if (!prev) return { rolledBack: false, entryCount: this.state.entries.length, digest: this.digest() };
+    this.state.entries = cloneEntries(prev.entries);
+    this.save();
+    return {
+      rolledBack: true,
+      reason: prev.reason,
+      entryCount: this.state.entries.length,
+      digest: this.digest(),
+    };
+  }
+
+  /**
+   * Graduate a proven KB lesson into a readable function-local Markdown skill
+   * (`<fn>/skills/<skillName>/SKILL.md`), which the runtime auto-loads beside the `.nl` function.
+   */
+  graduateToSkill(recordId: string, options: GraduateSkillOptions): GraduateSkillResult {
+    const entry = this.state.entries.find((e) => e.recordId === recordId);
+    if (!entry) throw new Error(`KB record "${recordId}" not found; list records with \`natlang kb list\`.`);
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(options.skillName)) {
+      throw new Error(`Skill name "${options.skillName}" must use lowercase letters, digits, and hyphens (e.g., refund-edge-cases).`);
+    }
+    const fnRel = options.functionFile.replace(/^\/+/, '');
+    if (!fnRel.endsWith('.nl')) {
+      throw new Error(`functionFile "${options.functionFile}" must point to a named .nl function (e.g., route.nl).`);
+    }
+    const fnAbs = resolve(this.root, fnRel);
+    if (!fnAbs.startsWith(`${this.root}/`) && fnAbs !== this.root) {
+      throw new Error(`functionFile "${options.functionFile}" must stay inside the project root.`);
+    }
+    const fnFolder = join(dirname(fnAbs), basename(fnAbs, '.nl'));
+    const skillDir = join(fnFolder, 'skills', options.skillName);
+    const skillPath = join(skillDir, 'SKILL.md');
+    const firstSentence = entry.text.split(/[\n.!?]/).map((s) => s.trim()).find(Boolean) ?? 'Domain procedure graduated from experience KB';
+    const description = (options.description?.trim() || firstSentence).slice(0, 160).replace(/"/g, '\\"');
+    const body = [
+      '---',
+      `name: ${options.skillName}`,
+      `description: "${description}"`,
+      '---',
+      '',
+      `# ${options.skillName}`,
+      '',
+      entry.text.trim(),
+      '',
+    ].join('\n');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(skillPath, body, 'utf8');
+    let removedFromKb = false;
+    if (options.removeFromKb) {
+      removedFromKb = this.remove(recordId).removed;
+    }
+    return { recordId, skillPath, removedFromKb };
+  }
+}
+
+export function openProjectKb(projectRoot: string): ProjectKbStore {
+  return new ProjectKbStore(projectRoot);
+}

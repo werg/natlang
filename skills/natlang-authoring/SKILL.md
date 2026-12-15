@@ -163,10 +163,15 @@ projects with `natlang build` (or `natlang run`) so `nl` is lowered. Inline call
 8. **Change files and code through transactions.** `folder.propose(reducer)`, check `proposal.folder` and
    `proposal.diff`, then `folder.accept(proposal)`; `folder.apply(reducer)` when success is the check. A verifier is
    a service, never a helper the model can edit.
-9. **Close the loop.** `examples.json` holds the cases. `natlang profile` reports call-store latency, tokens,
-   confidence, escalation rate, and the recommended next optimization; `natlang specialize` compiles hot paths to crisp
-   cases, `natlang tune` adapts the local model, and `natlang improve DIR --model MODEL` diagnoses recorded runs,
-   rewrites instructions, gates on dev/confirmation splits, and installs with a rollback record.
+9. **Close the loop.** `examples.json` holds the cases (and automatically backs `natlang eval`, `natlang optimize`,
+   `natlang teach`, `natlang diagnose`, `natlang supervise`, and `natlang tune` with no extra suite boilerplate).
+   `natlang profile .` reports latency, tokens, failures, silent failures, active compiled artifacts, and the
+   recommended next optimization; `natlang diagnose .` probes local stability (add `--teacher PROFILE` for causal
+   attribution); `natlang kb add|list|rollback|graduate` curates scoped lessons (or graduates proven lessons into
+   `<fn>/skills/<name>/SKILL.md`); `natlang compile status|decisions|crisp .` calibrates decisions and verifies 0-FP
+   crisp fast paths (auto-loaded by normal runs; `--no-compiled` opts out); `natlang specialize` mines call-store fast
+   paths; `natlang supervise .` runs the 5-verb Supervisor Workbench; `natlang improve DIR --model MODEL` rewrites
+   instructions under dev/confirmation gates; and `natlang tune` adapts local model weights.
 
 ## How a call executes
 

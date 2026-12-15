@@ -297,6 +297,7 @@ The authoring skill's [composition reference](skills/natlang-authoring/reference
 |---|---|
 | [Getting started with your own models](docs/GETTING_STARTED.md) | Single-model setup, optional CPU decision scorer, JS/TS embedding, profiles, services, and troubleshooting |
 | [Running programs](docs/RUNNING_PROGRAMS.md) | Model roles, profiles, execution, traces, and the dashboard |
+| [Supervising and adapting programs](docs/SUPERVISING_PROGRAMS.md) | Unified loop: `profile`, `diagnose`, `kb`, `compile`, `supervise`, auto-loaded artifacts, and rollback |
 | [Packages and model configuration](NATIVE_PACKAGES.md) | `@natlang/node`, `@natlang/browser`, `@natlang/cli`, providers, and separate decision models |
 | [Language specification](spec/SPEC.md) | Functions, captures, callable folders, iteration, services, and model tools |
 | [TypeScript runtime](ts-host/README.md) | Compiler integration, contexts, and host APIs |

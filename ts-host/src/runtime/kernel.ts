@@ -64,6 +64,7 @@ function extractJitToolNames(events: readonly Record<string, unknown>[]): string
   return names;
 }
 import { isNativeStateId, nativeStateSentinel } from '../native/neuralese.js';
+import { formatStageADemonstrationsWithApplied } from '../memory/experience-kb.js';
 import { readSkillDocument, renderScopeDeclarations, renderSkillListing, scopeBindings } from '../skills/disclosure.js';
 
 export type { CaptureCell };
@@ -885,6 +886,15 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   if (attempt?.strict && !handoff) { capture?.discard(); task.discardGraphCall(callId, frame.parentCallId); throw new Deopt(attempt.declined ?? 'no crisp case of this tier served the call'); }
   // Compiler adapters, native states, calibration and JIT feedback belong to the executor identity.
   const compilerOpts = separateDecision ? undefined : task.runtime.options.compiler;
+  // Project-local verified crisp fast paths (`.natlang/compiled/crisp/`): run before any model turn, falling through on miss/error.
+  const promotedCrisp = !options.manifest?.internal && !task.auditOf && !folder && attempt?.compiled !== false
+    && task.runtime.options.specialization !== 'off'
+    ? lookupSiteArtifact(task.runtime.options.compiler?.crispFastPaths, definition)
+    : undefined;
+  if (promotedCrisp) {
+    const crispHit = await runPromotedCrispFastPath({ task, frame, childFrame, callId, definition, options, inputs, capture, fastPath: promotedCrisp, siblingOrdinal });
+    if (crispHit.served) return crispHit.value;
+  }
   const environment = task.environment();
   let runtime: NativeRuntime | undefined;
   const lexicalServices = unrecordedServices(frame.services ?? task.services);
@@ -896,8 +906,31 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   };
   task.setInvocationEffectObserver(callId, observeEffect);
   const services = recordingServices(checkedServices(task, childFrame, lexicalServices, model, callId, (kind, data) => { runtime?.trace.emit(kind, data); }, frame.signal ?? task.signal) as Record<string, object>, observeEffect, lexicalServices, {task,callId});
+  // Optional project-local Layer-1 Experience KB: inject only site-matched lessons without prompt bloat.
+  let kbAddendum: string | undefined;
+  let kbEventPayload: { retrieved_ids: string[]; applied_ids: string[] } | undefined;
+  if (compilerOpts?.experienceKb && !options.manifest?.internal && !task.auditOf) {
+    try {
+      const queryText = `${definition.name} ${options.instructions ?? definition.body} ${inputs.map(v => typeof v === 'string' ? v.slice(0, 200) : '').join(' ')}`.trim();
+      const retrieved = await compilerOpts.experienceKb.retrieve({
+        siteId: definition.id,
+        name: definition.name,
+        ...(definition.source ? { source: definition.source } : {}),
+        queryText,
+        topK: 4,
+      });
+      if (retrieved.length) {
+        const formatted = formatStageADemonstrationsWithApplied(retrieved, 2400);
+        if (formatted.text) kbAddendum = formatted.text;
+        kbEventPayload = {
+          retrieved_ids: retrieved.map(item => item.recordId),
+          applied_ids: formatted.applied.map(item => item.recordId),
+        };
+      }
+    } catch { /* Experience KB retrieval failure never blocks a call. */ }
+  }
   // A stopping predicate of iterateOn runs under its own addition to the system prompt (runtime/iterate.ts).
-  const addendum = [frame.systemAddendum, attempt?.guidance].filter(Boolean).join('\n\n') || undefined;
+  const addendum = [frame.systemAddendum, attempt?.guidance, kbAddendum].filter(Boolean).join('\n\n') || undefined;
   const callNative = separateDecision ? decisionNative : task.runtime.options.neuralese;
   const nativeReader = !!(callNative?.nativeStateConsumer || callNative?.nativeStateConsumerForCall);
   // Bound stored guidance of this program replaces the view's: the call imports its function's binding, else the
@@ -963,11 +996,12 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     decisionSamples: model.decisionSamples, decisionOpening: model.decisionOpening, requireScoredDecision: !!frame.readout,
     guidance: model.guidance, structuredGrammar: model.structuredGrammar, promptRendering: model.promptRendering,
     ...(() => {
-      const fromOpts = compilerOpts?.compiledDecisions?.get(definition.id) ?? compilerOpts?.compiledDecisions?.get(definition.name);
+      const fromOpts = lookupSiteArtifact(compilerOpts?.compiledDecisions, definition);
       let fromManifest: import('../adaptation/weights/manifest.js').DecisionCalibration | undefined;
       for (const binding of task.weights ?? []) {
         const hit = binding.manifest.decisionCalibration?.[definition.id]
-          ?? binding.manifest.decisionCalibration?.[definition.name];
+          ?? binding.manifest.decisionCalibration?.[definition.name]
+          ?? (definition.source ? binding.manifest.decisionCalibration?.[definition.source] : undefined);
         if (hit) { fromManifest = hit; break; }
       }
       const cal = separateDecision ? model.compiledDecision : fromOpts ?? fromManifest ?? model.compiledDecision;
@@ -1038,6 +1072,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     if (liveCall && event.kind !== 'state' && event.kind !== 'reduction') task.live!({ type: 'trace', ...liveCall, event });
   };
   capture?.watch(() => runtime!.trace.events as Record<string, unknown>[]);
+  if (kbEventPayload) trace.emit('experience_kb', { call_id: callId, ...kbEventPayload });
   try {
     const normalizedInputs = await runtime.materializeSoftStringArguments(definition, inputs, frame.parentCallId);
     const node = await prepareDefinitionNode(definition, normalizedInputs,
@@ -1563,4 +1598,109 @@ async function runCrispCase(input: { task: Frame['task']; frame: Frame; childFra
     return { served: false, note: handoffNote({ error: message, effects: [], files: [], calls: [] }) };
   return { served: false, note: handoffNote({ error: message, files, calls,
     effects: effects.map(effect => ({ effect, args: valueOf(effect.args), result: effect.result ? valueOf(effect.result) : undefined })) }) };
+}
+
+/** Resolve a compiled site artifact by definition ID, source path, name, or normalized filename stem. */
+function lookupSiteArtifact<T>(
+  map: ReadonlyMap<string, T> | undefined,
+  definition: Pick<CallableDefinition, 'id' | 'name' | 'source'>,
+): T | undefined {
+  if (!map || !map.size) return undefined;
+  const direct = map.get(definition.id) ?? (definition.source ? map.get(definition.source) : undefined) ?? map.get(definition.name);
+  if (direct !== undefined) return direct;
+  if (definition.source) {
+    const noExt = definition.source.replace(/\.nl$/, '');
+    const stem = noExt.split('/').pop();
+    const bySource = map.get(noExt) ?? (stem ? map.get(stem) : undefined);
+    if (bySource !== undefined) return bySource;
+  }
+  const nameStem = definition.name.replace(/\.nl$/, '').split('/').pop();
+  return nameStem ? map.get(nameStem) : undefined;
+}
+
+/** Run a promoted project-local crisp fast path (`.natlang/compiled/crisp/`), falling through on miss/error/contract violation. */
+async function runPromotedCrispFastPath(input: {
+  task: Frame['task'];
+  frame: Frame;
+  childFrame: Frame;
+  callId: string;
+  definition: CallableDefinition;
+  options: InvokeOptions;
+  inputs: unknown[];
+  capture?: CallCapture;
+  fastPath: import('./runtime.js').CompiledCrispFastPath;
+  siblingOrdinal: number;
+}): Promise<{ served: true; value: unknown } | { served: false }> {
+  const { task, frame, childFrame, callId, definition, options, inputs, capture, fastPath, siblingOrdinal } = input;
+  let nativeTrace: ReturnType<typeof openCrispTrace> | undefined;
+  try {
+    const raw = await fastPath.fn(...inputs);
+    if (!raw || typeof raw !== 'object' || raw.hit !== true) return { served: false };
+    const dialects = dialectBinding(task.runtime.options.neuralese);
+    const node = definitionNode(definition, inputs, { ...options, dialects });
+    if (node.type.kind !== 'lambda') return { served: false };
+    nativeTrace = openCrispTrace({
+      frame,
+      callId,
+      definition: { id: definition.id, name: definition.name, revision: definition.revision ?? '', source: definition.source },
+      signature: formatType(node.type),
+      arguments: dump(node.args, true),
+      ordinal: siblingOrdinal,
+    });
+    nativeTrace.trace.emit('crisp_fast_path', {
+      call_id: callId,
+      site_id: fastPath.siteId,
+      digest: fastPath.digest,
+      hit: true,
+    });
+    capture?.watch(() => nativeTrace!.trace.events);
+    const env = new TypeEnv(node.types);
+    env.classes = options.classes;
+    env.dialects = dialects;
+    const structural = coerce(raw.value as Value, node.type.returns, env, 'return');
+    if (containsRefinement(node.type.returns, env)) {
+      const failures = await task.refinementChecker().checkValue(structural, node.type.returns, env, {
+        phase: 'return',
+        ...task.refinementJudges(task.model(definition.model), frame),
+        callId,
+        signal: frame.signal ?? task.signal,
+        trace: nativeTrace.trace,
+        emit: (kind, data) => { nativeTrace!.trace.emit(kind, data); },
+      });
+      if (failures.length) return { served: false };
+    }
+    if (definition.ensures?.length) {
+      const gate = ensuresGate(definition, inputs, childFrame, frame, task.model(definition.model), callId, nativeTrace.trace);
+      const ensureFailures = await gate(structural);
+      if (ensureFailures.length) return { served: false };
+    }
+    const value = toHost(structural);
+    const detail = `served by promoted crisp fast path ${fastPath.digest.slice(0, 12)}`;
+    nativeTrace.finish('done');
+    task.record({
+      callId,
+      parentCallId: frame.parentCallId ?? null,
+      taskId: task.id,
+      definitionId: definition.id,
+      name: definition.name,
+      outcome: 'done',
+      detail,
+      events: nativeTrace.trace.events,
+    });
+    if (capture) {
+      capture.executor = { ...capture.executor, kind: 'crisp', case_hash: `crisp:${fastPath.digest.slice(0, 16)}` };
+      capture.finish({
+        outcome: 'done',
+        detail,
+        output: value,
+        hasOutput: true,
+        events: nativeTrace.trace.events,
+        graphChildren: task.graphChildren(callId),
+      });
+    }
+    return { served: true, value };
+  } catch {
+    nativeTrace?.finish('error');
+    return { served: false };
+  }
 }

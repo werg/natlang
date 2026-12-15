@@ -223,13 +223,8 @@ Exit codes: 0 ok; 1 the program is wrong; 2 usage error; 3 the model is unavaila
   run, and their disagreements are recorded.
 - A directory reducer (\`kind: directory-reducer\`) declares \`writes:\` with a record of allowed file paths (or folder
   globs) and their text types so the runtime rejects undeclared or mistyped writes (\`writes-unsatisfied\`).
-- Repeated inputs compile to code: \`natlang specialize\` turns a function's recorded calls into guarded crisp cases
-  that answer without the model, and hands every other input back to it.
-- The program improves from its runs: \`natlang tune\` trains the local model's weights on this program's examples (it
-  needs a native student model; \`natlang doctor\` says whether one is set up). \`natlang improve DIR --model MODEL\`
-  diagnoses failures, escalations, and fixed traces from the call store, rewrites only instructions, checks dev and
-  confirmation splits, and installs with a rollback record (\`--proposal FILE\` checks a patch you wrote; \`natlang
-  improve adopt-call CALL_ID\` checks and installs a single call's \`edit_code\` fix).
+- Repeated inputs compile to code: \`natlang compile status .\` shows active calibrated decisions, verified crisp fast paths, KB lessons, specializations, and weights. \`natlang compile decisions .\` calibrates scored decisions, \`natlang compile crisp . --site SITE --file FAST.ts\` verifies and persists a 0-FP guarded TypeScript fast path, and \`natlang specialize\` mines repeated call-store cases; normal runs load verified artifacts automatically (\`--no-compiled\` opts out).
+- Supervise and improve from runs: \`natlang profile .\` reports latency, tokens, failures, silent failures, and the next optimization step. \`natlang diagnose . [--teacher PROFILE]\` isolates unstable boundaries and culprit functions; \`natlang kb add|list|rollback|graduate\` manages scoped experience lessons; \`natlang supervise .\` runs the compact 5-verb Supervisor Workbench (or \`--campaign\` for the Solve-Absorb-Compress ladder); \`natlang improve DIR --model MODEL\` rewrites instructions under dev/confirmation gates; \`natlang tune\` trains local-model weights on \`examples.json\`.
 
 ## The model
 
@@ -237,8 +232,9 @@ On exit code 3, ask the user before running \`natlang setup --yes\` (a one-time 
 model: \`--provider ID\` (\`natlang models\`) or \`NATLANG_SERVER=URL NATLANG_MODEL=ID\`. \`natlang doctor --json\` reports
 the setup.
 
-The natlang-authoring skill (\`natlang skills install\`) has the full language: composition, transactions over
-folders, Neuralese values, recursion and decisions.
+Install the agent skills (\`natlang skills install\`) for \`natlang-authoring\` (full language, composition, folder
+transactions, decisions), \`natlang-integration\` (Node/browser embedding), and \`natlang-adaptation\` (causal
+attribution, local probes, Solve-Absorb-Compress campaigns).
 `;
 
 /** The one-function program (`natlang init --template classifier`, and the dashboard's Playground instructions). */
@@ -333,7 +329,13 @@ OpenAI-compatible endpoint. \`natlang doctor --json\` reports the setup.
 - Helpers the function may call go in its companion folder, \`answer/\` (\`answer/lookup.ts\`, \`answer/summarize.nl\`).
 - When the instructions are several steps of judgment, number them and name the data each step uses; the executing
   model may be small. Exact steps go in a TypeScript helper instead.
-- Language reference and patterns: the natlang-authoring skill (\`natlang skills install\` adds it to Claude Code or Codex).
+- Supervise, adapt, and compile: \`natlang profile .\` shows metrics and the next optimization step; \`natlang diagnose .\`
+  probes unstable boundaries (add \`--teacher PROFILE\` for causal attribution); \`natlang kb add|list|rollback|graduate\`
+  manages scoped lessons; \`natlang compile status|decisions|crisp .\` manages auto-loaded compiled artifacts (\`--no-compiled\`
+  opts out); \`natlang improve .\`, \`natlang specialize\`, \`natlang supervise .\`, and \`natlang tune .\` adapt instructions,
+  fast paths, and local weights from \`examples.json\`.
+- Agent skills: \`natlang skills install\` installs \`natlang-authoring\`, \`natlang-integration\`, and \`natlang-adaptation\`
+  into Claude Code or Codex.
 `;
 
 /**

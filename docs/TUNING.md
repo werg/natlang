@@ -379,11 +379,12 @@ explicit `withNativeAdapters` scopes. Programs without a release are unaffected.
 
 Implemented: scope compilation, per-call resolution with requested/effective identities and coherent fallback,
 release store with compare-before-activate and rollback, `natlang tune` (collect, split, train, export, validate,
-activate, report, watch), managed llama.cpp and in-page wllama serving with per-request stacks, the joint trainer with nested shared
-bases and free LoRA factors, per-node GGUF export, and soft instruction/skill states. Placement, sweeps, paired evaluation reports and cross-program families are implemented; large sweeps are run by operations. SFT/RL rounds are implemented as library stages: student rollouts on training roots scored by the root
-oracle (`tune/rollouts.ts`, `natlang.tune-rollout/v1`), the trainer's whole-graph policy objective over them, and a
-resumable round scheduler that keeps the best release by development success (`tune/rounds.ts`); the CLI does not run
-them yet. Not yet
+activate, report, watch, `--rounds`, and `--latent-ttt` readiness check for Tier-1.5 4K-parameter latent refinement),
+managed llama.cpp and in-page wllama serving with per-request stacks, the joint trainer with nested shared
+bases and free LoRA factors, per-node GGUF export, and soft instruction/skill states. Placement, sweeps, paired
+evaluation reports and cross-program families are implemented; large sweeps are run by operations. SFT/RL rounds are
+wired through `natlang tune --rounds` (`tune/rollouts.ts`, `tune/rounds.ts`, `natlang.tune-rollout/v1`), keeping the best
+release by development success. Not yet
 implemented: full per-lambda fine-tuning arm. Incremental builds (candidate, shared refit, periodic full refit) are
 implemented; the native-backend soft-state carry-over of untouched bindings has no test yet.
 

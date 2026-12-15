@@ -1,11 +1,11 @@
 import { teach, checkTeaching } from '../optimization/teaching.js';
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { loadEvaluationTarget } from '../evaluation/project-suite.js';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { buildProject } from '../compiler/node-project.js';
 import { formatDiagnostics } from '../compiler/project.js';
 import { bindAdaptation } from '../adaptation/compatibility.js';
 import { canonical, fingerprint } from '../adaptation/identity.js';
-import { loadEvaluationSuite } from '../evaluation/suite.js';
 import { evaluate, preflightEvaluation } from '../evaluation/runner.js';
 import { loadAdaptation, exportAdaptationPatch, revalidateAdaptation } from '../optimization/export-patch.js';
 import { optimize, resumeOptimization } from '../optimization/optimize.js';
@@ -22,7 +22,7 @@ export function checkAdaptationModel(choice: ResolvedModelChoice, environment: N
 export async function adaptationCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv; const words: string[] = [], flags = new Map<string, string | true>();
   const boolean = new Set(['--export-training', '--json', '--baseline', '--dry-run', '--preflight']);
-  const valued = new Set(['--objective', '--project', '--out', '--suite', '--artifact', '--split', '--strategy', '--seed', '--mapping', '--decision-model']);
+  const valued = new Set(['--objective', '--project', '--out', '--suite', '--artifact', '--split', '--strategy', '--seed', '--mapping', '--decision-model', '--profile', '--teacher']);
   try {
   for (let at = 0; at < args.length; at++) {
     const value = args[at]!;
@@ -37,10 +37,10 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
   const action = command === 'adapt' ? words[0] : command;
   const allowed: Record<string, readonly string[]> = {
     inspect: ['--json', '--project'], 'export-source': ['--json', '--project', '--out'],
-    revalidate: ['--json', '--suite', '--mapping', '--out', '--dry-run', '--preflight', '--decision-model'],
-    eval: ['--json', '--baseline', '--artifact', '--split', '--dry-run', '--preflight', '--decision-model'],
-    teach: ['--objective', '--export-training', '--json', '--out', '--seed', '--dry-run', '--preflight', '--decision-model'],
-    optimize: ['--json', '--strategy', '--out', '--seed', '--suite', '--dry-run', '--preflight', '--decision-model'],
+    revalidate: ['--json', '--suite', '--mapping', '--out', '--dry-run', '--preflight', '--decision-model', '--profile'],
+    eval: ['--json', '--baseline', '--artifact', '--split', '--dry-run', '--preflight', '--decision-model', '--profile'],
+    teach: ['--objective', '--export-training', '--json', '--out', '--seed', '--dry-run', '--preflight', '--decision-model', '--profile', '--teacher'],
+    optimize: ['--json', '--strategy', '--out', '--seed', '--suite', '--dry-run', '--preflight', '--decision-model', '--profile', '--teacher'],
   };
   if (!action || !allowed[action] || !['adapt', 'eval', 'optimize', 'teach'].includes(command!)) throw new Error('unknown adaptation command');
   for (const flag of flags.keys()) if (!allowed[action]!.includes(flag)) throw new Error('option is unsupported for ' + action + ': ' + flag);
@@ -75,8 +75,15 @@ export async function adaptationCommand(argv: string[]): Promise<number> {
     }
     const resume = command === 'optimize' && words[0] === 'resume';
     const suitePath = command === 'adapt' ? option('--suite') : resume ? option('--suite') : words[0];
-    if (!suitePath) throw new Error('supply an evaluation suite module; resume requires --suite');
-    const prepared = await loadEvaluationSuite(suitePath);
+    if (!suitePath) throw new Error('supply an evaluation suite module or project directory; resume requires --suite');
+    const isProjectDir = existsSync(resolve(suitePath)) && statSync(resolve(suitePath)).isDirectory();
+    const projectExecutorConfig = isProjectDir ? loadModelConfiguration(option('--profile')) : undefined;
+    const prepared = await loadEvaluationTarget(suitePath, isProjectDir ? {
+      executorProfile: option('--profile'),
+      reflectionProfile: option('--teacher'),
+      decisionProfile: option('--decision-model'),
+      executorIdentity: executorIdentityForChoice(projectExecutorConfig!.choice),
+    } : {});
     if (command === 'teach') {
       checkTeaching(prepared, option('--objective'));
       if (!prepared.suite.models?.reflection) throw new Error('Declare the teaching model in suite.models.reflection.');

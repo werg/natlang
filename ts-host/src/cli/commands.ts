@@ -573,7 +573,7 @@ async function launch(parsed: Parsed, spec: Launch): Promise<number> {
   const declared = spec.package ? (() => { try { return readProgramManifest(spec.root); } catch { return undefined; } })() : undefined;
   const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...compileSiteOptions(parsed), ...(declared?.model ? { programModel: declared.model } : {}),
     programRoot: spec.root, program: inventory.manifest.adaptation!,
-    weights: !parsed.options.has('--no-weights'), escalate: escalateOption(parsed), ...(artifact ? { adaptation: artifact } : {}),
+    weights: !parsed.options.has('--no-weights'), compiled: !parsed.options.has('--no-compiled'), escalate: escalateOption(parsed), ...(artifact ? { adaptation: artifact } : {}),
     ensureRuntime: sessionRuntime(parsed.options.has('--yes')), ensureModel: sessionModel(parsed.options.has('--yes')),
     runtime: { trace: fileTraceSink(traceDirectory), programRoot: spec.root, ...manifest, ...(refinements ? { refinements } : {}),
       onLive: progress.live } });
@@ -613,7 +613,7 @@ async function launch(parsed: Parsed, spec: Launch): Promise<number> {
 
 async function runTarget(parsed: Parsed, value = '.'): Promise<number> {
   acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store',
-    '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url', '--decision-head']);
+    '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--no-compiled', '--compile-site-url', '--decision-head']);
   const path = resolve(value);
   if (existsSync(path) && statSync(path).isFile() && /\.(?:m?ts|m?js)$/.test(path)) {
     const root = projectRoot(path);
@@ -789,7 +789,7 @@ function reportCalls(roots: readonly string[], runtime: NatlangRuntime): void {
 
 async function withModelRuntime<T>(parsed: Parsed, fn: (runtime: NatlangRuntime) => Promise<T>, sourceRoot = projectRoot(process.cwd()),
   options: { calls?: boolean } = {}): Promise<T> {
-  const trace = option(parsed, '--trace'), weights = !parsed.options.has('--no-weights');
+  const trace = option(parsed, '--trace'), weights = !parsed.options.has('--no-weights'), compiled = !parsed.options.has('--no-compiled');
   if (option(parsed, '--adaptation') && parsed.options.has('--no-adaptation')) throw usageError('--adaptation and --no-adaptation are mutually exclusive');
   const artifact = option(parsed, '--adaptation') ? parseAdaptation(readFileSync(existingPath(option(parsed, '--adaptation')!, '--adaptation'), 'utf8')) : null;
   // A tuned project is identified from the working directory, without flags.
@@ -799,8 +799,9 @@ async function withModelRuntime<T>(parsed: Parsed, fn: (runtime: NatlangRuntime)
   if (inventory && !inventory.ok) throw new Error(formatDiagnostics(inventory.diagnostics));
   const progress = progressFor(parsed);
   const manifest = readProgramManifest(sourceRoot);
-  const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...compileSiteOptions(parsed), ...(manifest?.model ? { programModel: manifest.model } : {}), ...(inventory ? { programRoot: process.cwd(), program: inventory.manifest.adaptation } : {}),
-    weights, escalate: escalateOption(parsed), ...(artifact ? { adaptation: artifact } : {}),
+  const hasProgramRoot = existsSync(join(sourceRoot, 'natlang.json'));
+  const natlang = await natlangRuntime({ ...selectionOptions(parsed), ...compileSiteOptions(parsed), ...(manifest?.model ? { programModel: manifest.model } : {}), ...(inventory ? { programRoot: process.cwd(), program: inventory.manifest.adaptation } : hasProgramRoot ? { programRoot: sourceRoot } : {}),
+    weights, compiled, escalate: escalateOption(parsed), ...(artifact ? { adaptation: artifact } : {}),
     ensureRuntime: sessionRuntime(parsed.options.has('--yes')), ensureModel: sessionModel(parsed.options.has('--yes')),
     runtime: { ...(trace ? { trace: fileTraceSink(resolve(trace)) } : {}), onLive: progress.live,
       // Calls of a program's functions are recorded under that program (natlang traces list inside it shows them).
@@ -873,7 +874,7 @@ const pipelineValue = (value: unknown, json = false) =>
 const callRoot = (name: string) => existsSync(resolve(name)) ? projectRoot(resolve(name)) : projectRoot(process.cwd());
 
 async function callCommand(parsed: Parsed, name: string, words: string[] = []): Promise<number> {
-  acceptOptions(parsed, ['--progress', '--inputs', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--lines', '--jsonl', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url', '--decision-head']);
+  acceptOptions(parsed, ['--progress', '--inputs', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--lines', '--jsonl', '--adaptation', '--no-adaptation', '--no-weights', '--no-compiled', '--escalate', '--compile-site-url', '--decision-head']);
   if (words.length || parsed.rest.length) return callWithArguments(parsed, name, [...words, ...parsed.rest]);
   if (parsed.options.has('--lines') && parsed.options.has('--jsonl')) throw usageError('--lines and --jsonl are mutually exclusive');
   if (option(parsed, '--inputs') && (parsed.options.has('--lines') || parsed.options.has('--jsonl')))
@@ -959,7 +960,7 @@ function skillsCommand(parsed: Parsed, action: string): number {
 }
 
 async function applyCommand(parsed: Parsed, name: string, directory: string): Promise<number> {
-  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--escalate', '--compile-site-url', '--decision-head']); noTrailingArguments(parsed);
+  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--json', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--no-compiled', '--escalate', '--compile-site-url', '--decision-head']); noTrailingArguments(parsed);
   const fn = commandCallable(name, option(parsed, '--adaptation') || tunedProject(parsed) ? process.cwd() : undefined), definition = fn[Symbol.for('natlang.callable')]!.definition;
   if (definition.subtype !== 'directory-reducer') throw usageError(`${name} is not a directory reducer`);
   if (definition.params.length) throw usageError(`${name} needs parameters; natlang apply accepts a folder-only reducer`);
@@ -1171,7 +1172,7 @@ export async function runCommand(command: string, words: string[], parsed: Parse
     return 0;
   }
   if (command === 'dev') {
-    acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store', '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--compile-site-url', '--decision-head']);
+    acceptOptions(parsed, ['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state', '--traces', '--store', '--plain', '--no-color', '--yes', '--adaptation', '--no-adaptation', '--no-weights', '--no-compiled', '--compile-site-url', '--decision-head']);
     if (words.length > 1) throw usageError('usage: natlang dev [SOURCE] [OPTIONS] [-- ARGS]');
     const args = [words[0] ?? '.', ...[...parsed.options].flatMap(([key, value]) => value === true ? [key] : [key, value]), ...(parsed.rest.length ? ['--', ...parsed.rest] : [])];
     return (await import('./dev.js')).develop(words[0] ?? '.', args);

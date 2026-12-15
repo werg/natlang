@@ -119,9 +119,17 @@ export type FunctionProfile = {
   /** Optional program directory and definition source for concrete command formatting. */
   programDir?: string;
   source?: string | null;
+  /** Share of completed calls annotated `bad` or `fix` (silent failures with valid types). */
+  silentFailureRate?: number;
+  /** Project-local compiled artifact & KB inventory when profiling a program directory. */
+  hasCompiledDecision?: boolean;
+  canCalibrateDecisions?: boolean;
+  hasCrispFastPath?: boolean;
+  kbLessons?: number;
+  hasTunedWeights?: boolean;
 };
 
-export type OptimizationAction = 'readout-decision' | 'improve' | 'specialize' | 'tune' | 'none';
+export type OptimizationAction = 'readout-decision' | 'diagnose' | 'improve' | 'compile-decisions' | 'specialize' | 'tune' | 'none';
 
 export type OptimizationRecommendation = {
   action: OptimizationAction;
@@ -129,16 +137,18 @@ export type OptimizationRecommendation = {
   reason: string;
 };
 
-const OPTIMIZATION_ACTIONS: readonly OptimizationAction[] = ['readout-decision', 'improve', 'specialize', 'tune', 'none'];
+const OPTIMIZATION_ACTIONS: readonly OptimizationAction[] = ['readout-decision', 'diagnose', 'improve', 'compile-decisions', 'specialize', 'tune', 'none'];
 
 const NEXT_OPTIMIZATION_NL = `---
 description: Choose the next optimization action for a profiled natlang function.
-args: { profile: { name: string, calls: number, p50Ms: number, avgTokens: number, compiledShare: number, decisionP10: number | null, decisionP50: number | null, escalationRate: number, failureRate: number, hasDecisionReadout: boolean, finiteReturn: boolean, programDir?: string, source?: string | null } }
-returns: { action: 'readout-decision' | 'improve' | 'specialize' | 'tune' | 'none', command: string | null, reason: string }
+args: { profile: { name: string, calls: number, p50Ms: number, avgTokens: number, compiledShare: number, decisionP10: number | null, decisionP50: number | null, escalationRate: number, failureRate: number, hasDecisionReadout: boolean, finiteReturn: boolean, programDir?: string, source?: string | null, silentFailureRate?: number, hasCompiledDecision?: boolean, hasCrispFastPath?: boolean, kbLessons?: number, hasTunedWeights?: boolean } }
+returns: { action: 'readout-decision' | 'diagnose' | 'improve' | 'compile-decisions' | 'specialize' | 'tune' | 'none', command: string | null, reason: string }
 ---
 Read the function profile and choose the single best next optimization action:
 - 'readout-decision' when finiteReturn is true and hasDecisionReadout is false.
+- 'diagnose' when silentFailureRate is 0.1 or higher (completed calls marked bad or fixed).
 - 'improve' when failureRate is high (0.1 or higher).
+- 'compile-decisions' when hasDecisionReadout is true, hasCompiledDecision is false, calls is at least 8, and escalationRate is 0.15 or higher or decisionP50 is below 0.8.
 - 'specialize' when calls is high (20 or more) and compiledShare is low (below 0.5).
 - 'tune' when escalationRate is high (0.15 or higher) or decisionP50 is below 0.8.
 - 'none' otherwise.
@@ -164,11 +174,31 @@ export function crispNextOptimization(profile: FunctionProfile): OptimizationRec
       reason: `${profile.name} has a finite return type without readout: decision; scoring the finite domain directly avoids the tool loop and yields calibrated confidence.`,
     };
   }
+  if (profile.calls >= 1 && (profile.silentFailureRate ?? 0) >= 0.1) {
+    return {
+      action: 'diagnose',
+      command: `natlang diagnose ${dir}`,
+      reason: `${profile.name} has a ${((profile.silentFailureRate ?? 0) * 100).toFixed(1)}% silent-failure rate (completed calls marked bad/fix); run causal diagnosis or supervise before tuning.`,
+    };
+  }
   if (profile.calls >= 1 && profile.failureRate >= 0.1) {
     return {
       action: 'improve',
       command: `natlang improve ${dir}`,
       reason: `${profile.name} has a ${(profile.failureRate * 100).toFixed(1)}% failure rate across ${profile.calls} call${profile.calls === 1 ? '' : 's'}.`,
+    };
+  }
+  if (
+    profile.hasDecisionReadout
+    && profile.hasCompiledDecision === false
+    && profile.canCalibrateDecisions === true
+    && profile.calls >= 8
+    && (profile.escalationRate >= 0.15 || (profile.decisionP50 !== null && profile.decisionP50 < 0.8))
+  ) {
+    return {
+      action: 'compile-decisions',
+      command: `natlang compile decisions ${dir} --site ${profile.name}`,
+      reason: `${profile.name} is an uncalibrated decision readout across ${profile.calls} calls; calibrating temperature is faster and cheaper than weight tuning.`,
     };
   }
   if (profile.calls >= 20 && profile.compiledShare < 0.5) {
