@@ -9,6 +9,7 @@
  *  - Optional independent verifier directory mounted `:ro` ONLY during `verify()` (invisible to agent `exec()`).
  */
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
 import { GitWorktreeEnvironment } from './git-worktree.js';
@@ -32,6 +33,8 @@ export type DockerSandboxEnvironmentOptions = {
   containerWorkdir?: string;
   /** Memory limit passed to `docker run --memory` (default `'1g'`). */
   memoryLimit?: string;
+  /** CPU limit passed to `docker run --cpus` (default `'2'`). */
+  cpusLimit?: string;
   /** PID limit passed to `docker run --pids-limit` (default `256`). */
   pidsLimit?: number;
   tempRoot?: string;
@@ -42,9 +45,27 @@ export type DockerSandboxEnvironmentOptions = {
   security?: Partial<SecurityPolicy>;
 };
 
+function forceRemoveContainer(containerName: string): Promise<void> {
+  return new Promise((resolvePromise) => {
+    const killer = spawn('docker', ['rm', '-f', containerName], { stdio: 'ignore' });
+    const guard = setTimeout(() => {
+      killer.kill('SIGKILL');
+      resolvePromise();
+    }, 5_000);
+    killer.on('error', () => {
+      clearTimeout(guard);
+      resolvePromise();
+    });
+    killer.on('close', () => {
+      clearTimeout(guard);
+      resolvePromise();
+    });
+  });
+}
+
 function runDocker(
   args: readonly string[],
-  options: { timeoutMs: number; maxOutputBytes: number },
+  options: { timeoutMs: number; maxOutputBytes: number; containerName: string },
 ): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number; timedOut: boolean }> {
   const started = Date.now();
   return new Promise((resolvePromise) => {
@@ -54,9 +75,20 @@ function runDocker(
     let outBytes = 0;
     let errBytes = 0;
     let timedOut = false;
+    let cleanupPromise: Promise<void> | undefined;
+
+    const ensureRemoved = () => {
+      if (!cleanupPromise) {
+        cleanupPromise = forceRemoveContainer(options.containerName);
+      }
+      return cleanupPromise;
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
+      // Killing the docker CLI client does NOT stop the container in dockerd;
+      // remove the named container first so runaway loops cannot orphan or fill disk.
+      void ensureRemoved();
       child.kill('SIGKILL');
     }, options.timeoutMs);
 
@@ -75,24 +107,33 @@ function runDocker(
 
     child.on('error', (err) => {
       clearTimeout(timer);
-      resolvePromise({
-        exitCode: 127,
-        stdout: Buffer.concat(outChunks).toString('utf8'),
-        stderr: `${Buffer.concat(errChunks).toString('utf8')}\n${err.message}`.trim(),
-        durationMs: Date.now() - started,
-        timedOut,
+      void ensureRemoved().finally(() => {
+        resolvePromise({
+          exitCode: 127,
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: `${Buffer.concat(errChunks).toString('utf8')}\n${err.message}`.trim(),
+          durationMs: Date.now() - started,
+          timedOut,
+        });
       });
     });
 
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolvePromise({
-        exitCode: timedOut ? 124 : (code ?? 1),
-        stdout: Buffer.concat(outChunks).toString('utf8'),
-        stderr: Buffer.concat(errChunks).toString('utf8'),
-        durationMs: Date.now() - started,
-        timedOut,
-      });
+      const finish = () => {
+        resolvePromise({
+          exitCode: timedOut ? 124 : (code ?? 1),
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: Buffer.concat(errChunks).toString('utf8'),
+          durationMs: Date.now() - started,
+          timedOut,
+        });
+      };
+      if (timedOut) {
+        void ensureRemoved().finally(finish);
+      } else {
+        finish();
+      }
     });
   });
 }
@@ -107,7 +148,9 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   private readonly backing: GitWorktreeEnvironment;
   private readonly containerWorkdir: string;
   private readonly memoryLimit: string;
+  private readonly cpusLimit: string;
   private readonly pidsLimit: number;
+  private readonly activeContainers = new Set<string>();
   private readonly verifierCommand?: string;
   private readonly verifierDir?: string;
   private readonly verifierFn?: DockerSandboxEnvironmentOptions['verifierFn'];
@@ -117,6 +160,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     image: string,
     containerWorkdir: string,
     memoryLimit: string,
+    cpusLimit: string,
     pidsLimit: number,
     security: SecurityPolicy,
     options: Pick<DockerSandboxEnvironmentOptions, 'verifierCommand' | 'verifierDir' | 'verifierFn'>,
@@ -127,6 +171,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     this.image = image;
     this.containerWorkdir = containerWorkdir.replace(/\/+$/, '') || '/workspace';
     this.memoryLimit = memoryLimit;
+    this.cpusLimit = cpusLimit;
     this.pidsLimit = pidsLimit;
     this.security = security;
     this.verifierCommand = options.verifierCommand;
@@ -147,6 +192,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       options.image ?? 'python:3.12-slim',
       options.containerWorkdir ?? '/workspace',
       options.memoryLimit ?? '1g',
+      options.cpusLimit ?? '2',
       options.pidsLimit ?? 256,
       security,
       {
@@ -205,7 +251,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
 
   private dockerArgs(
     command: string,
-    options: { cwdRel?: string; includeVerifier: boolean; env?: Record<string, string> },
+    options: { containerName: string; cwdRel?: string; includeVerifier: boolean; env?: Record<string, string> },
   ): string[] {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
     const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
@@ -214,12 +260,18 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       'run',
       '--rm',
       '--init',
+      '--name',
+      options.containerName,
+      '--log-driver',
+      'none',
       '--cap-drop',
       'ALL',
       '--pids-limit',
       String(this.pidsLimit),
       '--memory',
       this.memoryLimit,
+      '--cpus',
+      this.cpusLimit,
       '--user',
       `${uid}:${gid}`,
       '--network',
@@ -269,13 +321,21 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     const cwdRel = options.cwd
       ? resolveWorkspacePath(this.workspaceRoot, this.normalizeContainerPath(options.cwd)).rel
       : undefined;
-    const res = await runDocker(
-      this.dockerArgs(command, { cwdRel, includeVerifier: false, env: options.env }),
-      {
-        timeoutMs: options.timeoutMs ?? this.security.maxCommandTimeoutMs,
-        maxOutputBytes: this.security.maxOutputBytes,
-      },
-    );
+    const containerName = `natlang-sbx-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    this.activeContainers.add(containerName);
+    let res;
+    try {
+      res = await runDocker(
+        this.dockerArgs(command, { containerName, cwdRel, includeVerifier: false, env: options.env }),
+        {
+          timeoutMs: options.timeoutMs ?? this.security.maxCommandTimeoutMs,
+          maxOutputBytes: this.security.maxOutputBytes,
+          containerName,
+        },
+      );
+    } finally {
+      this.activeContainers.delete(containerName);
+    }
     return {
       exitCode: res.exitCode,
       stdout: untrusted(res.stdout, `env:${this.id}:docker:stdout`),
@@ -289,10 +349,18 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     if (this.verifierFn) return await this.verifierFn(this.workspaceRoot);
     const cmd = verifierCommand ?? this.verifierCommand;
     if (!cmd) throw new Error(`No verifierCommand or verifierFn configured for Docker environment "${this.id}".`);
-    const res = await runDocker(this.dockerArgs(cmd, { includeVerifier: true }), {
-      timeoutMs: this.security.maxCommandTimeoutMs,
-      maxOutputBytes: this.security.maxOutputBytes,
-    });
+    const containerName = `natlang-sbx-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    this.activeContainers.add(containerName);
+    let res;
+    try {
+      res = await runDocker(this.dockerArgs(cmd, { containerName, includeVerifier: true }), {
+        timeoutMs: this.security.maxCommandTimeoutMs,
+        maxOutputBytes: this.security.maxOutputBytes,
+        containerName,
+      });
+    } finally {
+      this.activeContainers.delete(containerName);
+    }
     const passed = res.exitCode === 0 && !res.timedOut;
     return {
       passed,
@@ -307,6 +375,9 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   }
 
   async dispose(): Promise<void> {
+    const active = [...this.activeContainers];
+    this.activeContainers.clear();
+    await Promise.all(active.map((name) => forceRemoveContainer(name)));
     await this.backing.dispose();
   }
 

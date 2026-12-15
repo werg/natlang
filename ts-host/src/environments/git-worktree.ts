@@ -47,10 +47,12 @@ function runSubprocess(
 ): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number; timedOut: boolean }> {
   const started = Date.now();
   return new Promise((resolvePromise) => {
+    const useProcessGroup = process.platform !== 'win32';
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: useProcessGroup,
     });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
@@ -60,7 +62,15 @@ function runSubprocess(
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      if (useProcessGroup && typeof child.pid === 'number') {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          child.kill('SIGKILL');
+        }
+      } else {
+        child.kill('SIGKILL');
+      }
     }, options.timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
