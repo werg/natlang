@@ -17,7 +17,9 @@ import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang } from '../runtime/callable.js';
 import { PATH_ONLY, parseNatlang, type ItemRecord } from '../runtime/loader.js';
+import { wrapDriver } from '../runtime/driver.js';
 import { milestone } from '../runtime/milestones.js';
+import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import type { InvocationTrace, ModelDriver, NatlangRuntime, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import type { MountedDomainBundle } from '../package/domain-packages.js';
 import type { DomainArchitectFn, DomainExecutorFn } from './loop.js';
@@ -34,7 +36,25 @@ export type ModelRunnerConfig = {
   maxTurns?: number;
   /** Per-attempt wall-clock cap in seconds (default 60 for live models; prevents runaway recursive child loops). */
   maxSeconds?: number;
+  /** Request exact token-ID RL sampling receipts (`exact_ids: true` -> `x_natlang_rl_capture`) when supported by the server. */
+  rlCapture?: boolean;
+  /** Optional sampling temperature override (e.g. >0 for RL exploration / exact token-ID capture). */
+  temperature?: number;
 };
+
+const GRAPH_EVENT_KINDS = new Set(['model_turn', 'block_write', 'block_read']);
+
+function extractExecutionGraph(traces: readonly InvocationTrace[]): Record<string, unknown>[] {
+  const graph: Record<string, unknown>[] = [];
+  for (const tr of traces) {
+    for (const ev of tr.events) {
+      if (typeof ev.kind === 'string' && GRAPH_EVENT_KINDS.has(ev.kind)) {
+        graph.push(structuredClone(ev as unknown as Record<string, unknown>));
+      }
+    }
+  }
+  return graph;
+}
 
 type AcquiredRuntime = {
   runtime: NatlangRuntime;
@@ -120,7 +140,8 @@ export function loadMountedDomainProcedures(
             : { kind: 'namespace' as const, name: nsName, source: namespaceKey, codebase: {} as Record<string, ItemRecord> };
         nsRecord.codebase[fnName] = record;
         codebase[nsName] = nsRecord;
-        procedureNames.push(`${nsName}.${fnName}`);
+        const desc = parsed.description ? `: ${parsed.description}` : '';
+        procedureNames.push(`${nsName}.${fnName}${desc}`);
       }
       // Also expose at top level if name is unambiguous so the executor can call e.g. `await reproducePytest(...)`.
       if (!(fnName in codebase)) {
@@ -156,14 +177,28 @@ async function acquireRuntime(
     services: Record<string, object>;
     compiler?: NatlangRuntimeOptions['compiler'];
     trace: (tr: InvocationTrace) => void;
+    capturedTurns: Record<string, unknown>[];
   },
 ): Promise<AcquiredRuntime> {
   const callsOption = config.callStoreDir ? openMachineStore(resolve(config.callStoreDir)) : (false as const);
+  const attachCapture = (inner: ModelDriver): ModelDriver =>
+    wrapDriver(inner, {
+      turn: async (request, signal) => {
+        const effReq = {
+          ...request,
+          ...(config.rlCapture ? { exact_ids: true as const } : {}),
+          ...(typeof config.temperature === 'number' ? { temperature: config.temperature } : {}),
+        };
+        const response = await inner(effReq, signal);
+        extra.capturedTurns.push(trajectoryTurn(effReq, response));
+        return response;
+      },
+    });
 
   if (config.driver) {
     const runtime = createNatlangRuntime({
       model: {
-        driver: config.driver,
+        driver: attachCapture(config.driver),
         id: config.modelId ?? 'custom-driver',
         ...(config.maxTurns ? { maxTurns: config.maxTurns } : {}),
       },
@@ -190,6 +225,7 @@ async function acquireRuntime(
     ...(hasExplicitSelector ? { environment: namedModelEnvironment(process.env) } : {}),
     programRoot: extra.programRoot,
     compiled: false, // Domain bundle supplies exact mounted compiled artifacts & scoped KB.
+    wrapDriver: attachCapture,
     runtime: {
       services: extra.services,
       ...(extra.compiler ? { compiler: extra.compiler } : {}),
@@ -206,7 +242,7 @@ async function acquireRuntime(
 }
 
 const EXECUTOR_NL_SOURCE = `---
-description: Solve a domain task inside the resettable sandbox using mounted package playbooks and domain .nl procedures.
+description: Solve a domain task inside the resettable sandbox using env tools, mounted package playbooks, and domain .nl procedures.
 args:
   taskPrompt: string
   domain: string
@@ -216,20 +252,20 @@ args:
   workspaceFiles: string[]
 returns: { summary: string; editedFiles: string[]; capabilitiesUsed: string[] }
 ---
-Solve the task described in \`taskPrompt\` inside the sandbox exposed through the \`env\` service.
+Solve \`taskPrompt\` directly inside the sandbox using the \`env\` service in \`eval\`.
 
-1. Available tools on \`env\`: \`listFiles(dir?)\`, \`readFile(path)\`, \`writeFile(path, content)\`, \`exec(command)\`, \`snapshot(label?)\`, \`restore(snapshotId)\`.
-2. Any mounted domain \`.nl\` procedures listed in \`mountedProcedures\` are callable directly in \`eval\` (e.g. \`await diagnoseAndPatch(...)\` or \`await lang_python.reproducePytest(...)\`).
-3. Call \`milestones.record(name, evidence?)\` whenever you reach key checkpoints (such as "reproduce-failure", "localize-fault", "minimal-patch", "verify-preserved-behavior").
-4. Follow the guidance in \`mountedPlaybooks\`. Keep edits minimal, reproduce before editing when possible, and verify via \`env.exec\` before returning.
-5. Return \`{ summary, editedFiles, capabilitiesUsed }\` listing the files you edited and the capabilities you actually exercised.
+1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\`.
+2. Run required shell commands and make minimal file edits directly with \`await env.exec(command)\` and \`await env.writeFile(path, content)\` (making parent directories as needed).
+3. Follow the guidance in \`mountedPlaybooks\`, and call any procedure in \`mountedProcedures\` only when its description directly matches the subproblem.
+4. Verify your created or edited artifacts directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return \`{ summary, editedFiles, capabilitiesUsed }\`.
 `;
 
 const ARCHITECT_NL_SOURCE = `---
 description: Improve the candidate living domain codebase after a failed executor attempt.
 args:
   taskPrompt: string
-  verifierSummary: string
+  verifierOutput: string
+  executorActions: string
   mountedPackages: string[]
   candidateFiles: string[]
   traceSummary: string
@@ -237,11 +273,11 @@ returns: { actionKind: "shared_package_edit" | "refactor" | "compile" | "retire"
 ---
 You are the Architect maintaining a living domain-expert NatLang codebase.
 
-1. The executor failed on \`taskPrompt\` with verifier output \`verifierSummary\` and trace summary \`traceSummary\`.
-2. Use \`domainFs.listFiles()\`, \`domainFs.readFile(relPath)\`, \`domainFs.writeFile(relPath, content)\`, and \`domainFs.checkDomain()\` to inspect, improve, and type-check the candidate domain codebase (package \`SKILL.md\` playbooks, \`.nl\` procedures, or manifests).
+1. Read \`taskPrompt\`, the exact failure diagnostics in \`verifierOutput\`, the executor's actual \`executorActions\`, and \`traceSummary\` to pinpoint why the local executor failed.
+2. Use \`domainFs.listFiles()\`, \`domainFs.readFile(relPath)\`, \`domainFs.writeFile(relPath, content)\`, and \`domainFs.checkDomain()\` to make a concise, high-signal, reusable improvement inside the candidate domain codebase (for example clarifying a package \`SKILL.md\` playbook, adding a focused \`.nl\` procedure, or refining an existing one).
 3. You may also record concise reusable lessons with \`kb.add({ scope, text, kind?, pkg? })\` (using \`pkg:<name>\` or \`domain:<name>\`) and inspect existing lessons with \`kb.list(pkg?)\`.
-4. Always call \`domainFs.checkDomain()\` after editing any \`.nl\` file to ensure zero syntax or type errors before returning.
-5. Never write one-off hacks targeting a specific task ID or repo name; keep guidance reusable across unfamiliar workspaces.
+4. Call \`domainFs.checkDomain()\` after editing any \`.nl\` file to ensure zero syntax or type errors before returning.
+5. Keep all guidance general and reusable across unfamiliar workspaces in this domain.
 6. Return \`{ actionKind, decisionSummary }\` summarizing the edit.
 `;
 
@@ -253,6 +289,7 @@ You are the Architect maintaining a living domain-expert NatLang codebase.
 export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): DomainExecutorFn {
   return async ({ task, env, bundle, domainRoot }) => {
     const traces: InvocationTrace[] = [];
+    const capturedTurns: Record<string, unknown>[] = [];
     const actions: Array<{ tool: string; args: unknown; ok: boolean }> = [];
     const rawService = env.asNatlangService();
 
@@ -321,6 +358,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       trace: (tr) => {
         traces.push(tr);
       },
+      capturedTurns,
     });
 
     try {
@@ -346,6 +384,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         failureMode = err instanceof Error ? err.message : String(err);
       }
       const stats = summarizeTraces(traces);
+      const trajectory = compactCaptures(capturedTurns) as Record<string, unknown>[];
+      const executionGraph = extractExecutionGraph(traces);
       const exercised = [
         ...new Set([
           ...(Array.isArray(output?.capabilitiesUsed) ? output.capabilitiesUsed.map(String) : []),
@@ -363,6 +403,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         compiledHit: stats.compiledHit,
         exercisedCapabilities: exercised,
         actions,
+        ...(trajectory.length ? { trajectory } : {}),
+        ...(executionGraph.length ? { executionGraph } : {}),
         traceSummary: output?.summary ?? (failureMode ? `executor error: ${failureMode}` : 'executor completed'),
         ...(failureMode ? { failureMode } : {}),
       };
@@ -399,7 +441,8 @@ export function createNatlangDomainArchitect(
 ): DomainArchitectFn {
   const evolveCandidate = defineNatlang(ARCHITECT_NL_SOURCE, { name: 'evolveDomainArchitect' }) as (
     taskPrompt: string,
-    verifierSummary: string,
+    verifierOutput: string,
+    executorActions: string,
     mountedPackages: string[],
     candidateFiles: string[],
     traceSummary: string,
@@ -410,6 +453,7 @@ export function createNatlangDomainArchitect(
 
   return async ({ task, candidateDomainRoot, bundle, initialRun, initialVerification }) => {
     const traces: InvocationTrace[] = [];
+    const capturedTurns: Record<string, unknown>[] = [];
     const safeResolve = (relPath: string): string => {
       const abs = resolve(candidateDomainRoot, relPath);
       const rel = relative(candidateDomainRoot, abs);
@@ -472,10 +516,19 @@ export function createNatlangDomainArchitect(
       trace: (tr) => {
         traces.push(tr);
       },
+      capturedTurns,
     });
 
     try {
       const files = listCandidateFiles(candidateDomainRoot);
+      const verifierOutput = [
+        initialVerification.summary,
+        initialVerification.stdout ? `STDOUT:\n${initialVerification.stdout.slice(-1800)}` : '',
+        initialVerification.stderr ? `STDERR:\n${initialVerification.stderr.slice(-1000)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const executorActions = JSON.stringify((initialRun.actions ?? []).slice(0, 30), null, 2).slice(0, 2000);
       let out:
         | { actionKind: 'shared_package_edit' | 'refactor' | 'compile' | 'retire'; decisionSummary: string }
         | undefined;
@@ -486,7 +539,8 @@ export function createNatlangDomainArchitect(
           () =>
             evolveCandidate(
               task.prompt,
-              initialVerification.summary,
+              verifierOutput,
+              executorActions,
               bundle.mountedNames,
               files,
               initialRun.traceSummary ?? '',
@@ -498,14 +552,19 @@ export function createNatlangDomainArchitect(
         return null;
       }
       const stats = summarizeTraces(traces);
+      const trajectory = compactCaptures(capturedTurns) as Record<string, unknown>[];
+      const executionGraph = extractExecutionGraph(traces);
       return {
         actionKind: out?.actionKind ?? 'shared_package_edit',
         architectModelId: acquired.modelId,
         usedStrongerModel: config.isStrongerModel,
         ...(stats.rootCallId ? { callId: stats.rootCallId } : {}),
+        ...(config.callStoreDir ? { callStoreDir: resolve(config.callStoreDir) } : {}),
         architectTokens: stats.tokens,
         decisionSummary: out?.decisionSummary ?? 'Updated candidate domain codebase',
         note: out?.decisionSummary,
+        ...(trajectory.length ? { trajectory } : {}),
+        ...(executionGraph.length ? { executionGraph } : {}),
       };
     } finally {
       await acquired.close();

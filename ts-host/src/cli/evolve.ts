@@ -280,6 +280,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
+    const rlCapture = takeBool(args, '--rl-capture');
+    const executorTempStr = takeFlag(args, '--executor-temperature');
     const outDir = takeFlag(args, '--out');
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
@@ -289,23 +291,27 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
 
     const maxSeconds = maxSecondsStr ? Number(maxSecondsStr) : undefined;
+    const executorTemp = executorTempStr ? Number(executorTempStr) : undefined;
     const executor = createNatlangDomainExecutor({
       ...(profile ? { profile } : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       ...(callStoreDir ? { callStoreDir } : {}),
       ...(maxSeconds ? { maxSeconds } : {}),
+      ...(rlCapture ? { rlCapture: true } : {}),
+      ...(typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? { temperature: executorTemp } : {}),
     });
 
     const useArchitect = Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
+    const hasDedicatedArchitect = Boolean(architectProfile || architectProvider || architectModel);
     const architect = useArchitect
       ? createNatlangDomainArchitect({
-          profile: architectProfile ?? profile,
-          provider: architectProvider ?? provider,
-          model: architectModel ?? model,
+          ...(architectProfile ? { profile: architectProfile } : !hasDedicatedArchitect && profile ? { profile } : {}),
+          ...(architectProvider ? { provider: architectProvider } : !hasDedicatedArchitect && provider ? { provider } : {}),
+          ...(architectModel ? { model: architectModel } : !hasDedicatedArchitect && model ? { model } : {}),
           ...(callStoreDir ? { callStoreDir } : {}),
           ...(maxSeconds ? { maxSeconds } : {}),
-          isStrongerModel: Boolean(architectProfile || architectProvider || architectModel),
+          isStrongerModel: hasDedicatedArchitect,
         })
       : undefined;
 
@@ -318,8 +324,27 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(image ? { dockerImage: image } : {}),
       }));
 
+    // Track which sanity tasks passed at baseline (and after admitted edits) so quickSanityCheck blocks
+    // real regressions & critical failures rather than permanently rejecting on already-failing baseline tasks.
+    const passedSanityIds = new Set<string>();
+    let sanityBaselineMeasured = false;
+
     const quickSanityCheck = sanityTasks.length
       ? async (candidateDomainRoot: string) => {
+          if (!sanityBaselineMeasured) {
+            sanityBaselineMeasured = true;
+            for (const st of sanityTasks) {
+              const baseRes = await runLivingEvolutionStep({
+                domainRoot,
+                task: st,
+                executor,
+                excludedIds,
+                persistCapabilityGraph: false,
+              });
+              if (baseRes.finalPassed && !baseRes.criticalFailure) passedSanityIds.add(st.id);
+            }
+          }
+          const newlyPassing: string[] = [];
           for (const st of sanityTasks) {
             const res = await runLivingEvolutionStep({
               domainRoot: candidateDomainRoot,
@@ -328,14 +353,23 @@ export async function evolveCommand(argv: string[]): Promise<number> {
               excludedIds,
               persistCapabilityGraph: false,
             });
-            if (res.criticalFailure || !res.finalPassed) {
+            if (res.criticalFailure) {
               return {
                 ok: false,
-                criticalFailure: res.criticalFailure,
-                reason: `sanity task "${st.id}" failed (${res.verifierSummary})`,
+                criticalFailure: true,
+                reason: `sanity task "${st.id}" triggered critical failure (${res.verifierSummary})`,
               };
             }
+            if (passedSanityIds.has(st.id) && !res.finalPassed) {
+              return {
+                ok: false,
+                criticalFailure: false,
+                reason: `sanity regression on previously passing task "${st.id}" (${res.verifierSummary})`,
+              };
+            }
+            if (res.finalPassed) newlyPassing.push(st.id);
           }
+          for (const id of newlyPassing) passedSanityIds.add(id);
           return { ok: true };
         }
       : undefined;

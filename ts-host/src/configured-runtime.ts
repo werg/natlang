@@ -78,6 +78,8 @@ export type NatlangRuntimeConfiguration = {
   escalationExamples?: boolean;
   /** One-line notices (tuned binding, newer checkpoints, escalations, server starts). Default: stderr. */
   log?: NodeJS.WritableStream;
+  /** Optional driver wrapper applied before creating the student runtime (e.g. trajectory/RL turn capture). */
+  wrapDriver?: (driver: ModelDriver) => ModelDriver;
   /** Further runtime options (services, trace, programRoot, refinements, ...). */
   runtime?: Omit<NatlangRuntimeOptions, 'model' | 'models' | 'decisionModel' | 'tiers' | 'weights' | 'neuralese' | 'seed' | 'executorIdentity'
     | 'program' | 'adaptation'>;
@@ -364,7 +366,8 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       await checkRelease(modelEndpointBase, endpointFetch(modelEndpointBase, modelHeaders));
       if (compilerEndpointBase && compilerFetch && !compilerSharesModel) await checkRelease(compilerEndpointBase, compilerFetch);
     }
-    const driver = sessionDriver(session);
+    const rawDriver = sessionDriver(session);
+    const driver = configuration.wrapDriver ? configuration.wrapDriver(rawDriver) : rawDriver;
     const student = await runtimeModel(choice, driver);
     const publishedOnly = environment.NATLANG_PREPUBLISHED_WEIGHTS === '1';
     const promptStates = environment.NATLANG_NEURALESE_PROMPT_STATES;

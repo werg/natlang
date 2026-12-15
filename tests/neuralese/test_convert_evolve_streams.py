@@ -1,0 +1,253 @@
+"""Tests for converting `natlang evolve` 4-channel exports into RL/OPSD/Architect/KB training streams."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+for _p in (str(REPO / 'scripts' / 'neuralese_data'), str(REPO / 'scripts'), str(REPO / 'training' / 'neuralese')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from convert_evolve_streams import convert_evolve_exports  # noqa: E402
+from tinker_segmented_distill import extract_segments_from_trajectory  # noqa: E402
+
+
+def _sample_turn(inv_id: str, prompt_text: str, reply_text: str, *, with_exact_ids: bool = True) -> dict:
+    sampling = (
+        {
+            'prompt': [{'kind': 'tokens', 'token_ids': [1, 10, 20], 'producing': [False, False, False]}],
+            'samples': [
+                {'index': 0, 'token_id': 30, 'logp': -0.2, 'input_role': 'ordinary', 'terminal': False, 'query_own_position': 3},
+                {'index': 1, 'token_id': 31, 'logp': -0.1, 'input_role': 'ordinary', 'terminal': True, 'query_own_position': 4},
+            ],
+            'generated_inputs': [],
+        }
+        if with_exact_ids
+        else None
+    )
+    return {
+        'phase': 'action',
+        'invocation_id': inv_id,
+        'context': [{'role': 'user', 'content': prompt_text}],
+        'tools_offered': [{'type': 'function', 'function': {'name': 'eval', 'parameters': {'type': 'object'}}}],
+        'model_response': {
+            'text': reply_text,
+            'calls': [['eval', {'code': 'return { ok: true }'}]],
+            **({'rl_sampling': sampling} if sampling else {}),
+        },
+        'assistant': {
+            'content': reply_text,
+            'reasoning': 'Inspect error and patch carefully.',
+            'calls': [{'tool': 'eval', 'arguments': {'code': 'return { ok: true }'}, 'call_id': 'c0'}],
+        },
+    }
+
+
+def test_convert_evolve_streams_all_four_channels_and_fail_closed_exclusions(tmp_path: Path):
+    in_dir = tmp_path / 'in'
+    out_dir = tmp_path / 'out'
+    in_dir.mkdir()
+
+    excl = tmp_path / 'exclusions.json'
+    excl.write_text(json.dumps({'excludedIds': ['held-task-99', 'held-group-z']}), encoding='utf-8')
+
+    exec_records = [
+        # Initial failed attempt on trainable task
+        {
+            'schema': 'natlang.train.executor/v1',
+            'timestamp': '2026-12-15T23:00:00Z',
+            'domain': 'software-engineering',
+            'taskId': 'task_00001',
+            'taskFamily': 'system-administration',
+            'sourceGroup': 'grp-a',
+            'split': 'train',
+            'attemptId': 'task_00001:a0',
+            'attemptIndex': 0,
+            'modelId': 'lfm-latest',
+            'callId': 'call-exec-0',
+            'mountedPackages': ['lang-python'],
+            'mountedCapabilities': ['pytest'],
+            'exercisedCapabilities': ['pytest'],
+            'prompt': 'Fix square()',
+            'passed': False,
+            'reward': 0.0,
+            'criticalFailure': False,
+            'strongerModelAssisted': False,
+            'compiledHit': False,
+            'turns': 1,
+            'tokens': 100,
+            'milestones': [{'name': 'reproduce-failure', 'status': 'ok'}],
+            'verifierSummary': 'AssertionError: 10 != 25',
+            'trajectory': [_sample_turn('call-exec-0', 'Fix square', 'Trying addition')],
+            'executionGraph': [{'kind': 'model_turn', 'node': 'call-exec-0#turn1', 'call_id': 'call-exec-0'}],
+        },
+        # Verified passing retry paired with initial failure
+        {
+            'schema': 'natlang.train.executor/v1',
+            'timestamp': '2026-12-15T23:01:00Z',
+            'domain': 'software-engineering',
+            'taskId': 'task_00001',
+            'taskFamily': 'system-administration',
+            'sourceGroup': 'grp-a',
+            'split': 'train',
+            'attemptId': 'task_00001:a1',
+            'attemptIndex': 1,
+            'pairedWithAttemptId': 'task_00001:a0',
+            'modelId': 'lfm-latest',
+            'callId': 'call-exec-1',
+            'mountedPackages': ['lang-python'],
+            'mountedCapabilities': ['pytest'],
+            'exercisedCapabilities': ['pytest'],
+            'prompt': 'Fix square()',
+            'passed': True,
+            'reward': 1.0,
+            'criticalFailure': False,
+            'strongerModelAssisted': True,
+            'compiledHit': False,
+            'turns': 1,
+            'tokens': 90,
+            'milestones': [{'name': 'minimal-patch', 'status': 'ok'}],
+            'verifierSummary': '1 passed',
+            'trajectory': [_sample_turn('call-exec-1', 'Fix square', 'Multiply x * x')],
+            'executionGraph': [{'kind': 'model_turn', 'node': 'call-exec-1#turn1', 'call_id': 'call-exec-1'}],
+        },
+        # Excluded holdout task must be dropped fail-closed!
+        {
+            'schema': 'natlang.train.executor/v1',
+            'timestamp': '2026-12-15T23:02:00Z',
+            'domain': 'software-engineering',
+            'taskId': 'held-task-99',
+            'sourceGroup': 'grp-b',
+            'split': 'train',
+            'attemptId': 'held-task-99:a0',
+            'attemptIndex': 0,
+            'passed': True,
+            'reward': 1.0,
+            'criticalFailure': False,
+            'strongerModelAssisted': False,
+            'compiledHit': False,
+            'turns': 1,
+            'tokens': 50,
+            'milestones': [],
+            'verifierSummary': 'ok',
+            'trajectory': [_sample_turn('call-held', 'secret', 'secret')],
+        },
+    ]
+    (in_dir / 'executor_trajectories.jsonl').write_text(
+        ''.join(json.dumps(r) + '\n' for r in exec_records), encoding='utf-8'
+    )
+
+    arch_records = [
+        {
+            'schema': 'natlang.train.architect/v1',
+            'timestamp': '2026-12-15T23:00:30Z',
+            'domain': 'software-engineering',
+            'taskId': 'task_00001',
+            'taskFamily': 'system-administration',
+            'sourceGroup': 'grp-a',
+            'split': 'train',
+            'attemptId': 'task_00001:arch:1',
+            'failedAttemptId': 'task_00001:a0',
+            'retryAttemptId': 'task_00001:a1',
+            'architectModelId': 'gpt-6.3-astra',
+            'usedStrongerModel': True,
+            'callId': 'call-arch-1',
+            'actionKind': 'shared_package_edit',
+            'mountedPackages': ['lang-python'],
+            'inputSummary': 'AssertionError: 10 != 25',
+            'decisionSummary': 'Add arithmetic verification guidance to lang-python SKILL.md',
+            'changedFiles': ['packages/lang-python/SKILL.md'],
+            'fileDiffs': {'packages/lang-python/SKILL.md': '+Verify operators with unit assertions'},
+            'sanityCheckRan': True,
+            'admitted': True,
+            'reason': 'admitted',
+            'tokens': 250,
+            'beforeScore': 0.0,
+            'afterScore': 1.0,
+            'criticalFailure': False,
+            'trajectory': [_sample_turn('call-arch-1', 'Diagnose failed attempt', 'Updating SKILL.md', with_exact_ids=False)],
+        }
+    ]
+    (in_dir / 'architect_trajectories.jsonl').write_text(
+        ''.join(json.dumps(r) + '\n' for r in arch_records), encoding='utf-8'
+    )
+
+    kb_records = [
+        {
+            'schema': 'natlang.train.kb-curation/v1',
+            'timestamp': '2026-12-15T23:01:30Z',
+            'domain': 'software-engineering',
+            'action': 'ADD',
+            'scope': 'pkg:lang-python',
+            'recordId': 'rec-1',
+            'text': 'Run pytest on failing test before patching',
+            'taskIds': ['task_00001'],
+            'sourceGroups': ['grp-a'],
+        },
+        {
+            'schema': 'natlang.train.kb-curation/v1',
+            'timestamp': '2026-12-15T23:01:31Z',
+            'domain': 'software-engineering',
+            'action': 'ADD',
+            'scope': 'pkg:lang-python',
+            'recordId': 'rec-held',
+            'text': 'Contaminated lesson',
+            'taskIds': ['other'],
+            'sourceGroups': ['held-group-z'],
+        },
+    ]
+    (in_dir / 'kb_curation_episodes.jsonl').write_text(
+        ''.join(json.dumps(r) + '\n' for r in kb_records), encoding='utf-8'
+    )
+
+    adapt_records = [
+        {
+            'schema': 'natlang.train.adaptation/v1',
+            'timestamp': '2026-12-15T23:01:40Z',
+            'domain': 'software-engineering',
+            'taskId': 'task_00001',
+            'sourceGroup': 'grp-a',
+            'split': 'train',
+            'beforeAttemptId': 'task_00001:a0',
+            'afterAttemptId': 'task_00001:a1',
+            'method': 'prompt_refactor',
+            'targetComponent': 'packages/lang-python/SKILL.md',
+            'beforePassed': False,
+            'afterPassed': True,
+            'beforeScore': 0.0,
+            'afterScore': 1.0,
+            'beforeCostTokens': 100,
+            'afterCostTokens': 90,
+            'admitted': True,
+        }
+    ]
+    (in_dir / 'adaptation_episodes.jsonl').write_text(
+        ''.join(json.dumps(r) + '\n' for r in adapt_records), encoding='utf-8'
+    )
+
+    summary = convert_evolve_exports(in_dir=in_dir, out_dir=out_dir, exclusions_path=excl)
+    assert summary['dropped_excluded_or_non_train'] == 2
+    assert summary['counts']['executor_rollouts'] == 2
+    assert summary['counts']['executor_exact_id_turns'] == 2
+    assert summary['counts']['opsd_twins'] == 1
+    assert summary['counts']['paired_verified_repairs'] == 1
+    assert summary['counts']['architect_distill_traces'] == 1
+    assert summary['counts']['kb_curation_rows'] == 1
+    assert summary['counts']['adaptation_meta_rows'] == 1
+
+    # Verify OPSD invariant: failed attempt verified=False, paired retry verified=True, exact token IDs preserved!
+    twin = json.loads((out_dir / 'opsd_twins.jsonl').read_text(encoding='utf-8').splitlines()[0])
+    assert twin['answers_withheld'] is True
+    assert twin['student_turns'][0]['verified'] is False
+    assert twin['student_turns'][0]['prompt_token_ids'] == [1, 10, 20]
+    assert twin['student_turns'][0]['completion_token_ids'] == [30, 31]
+    assert twin['verified_retry_turns'][0]['verified'] is True
+
+    # Verify Architect trace is directly consumable by tinker_segmented_distill.py!
+    arch_ep = json.loads((out_dir / 'architect_distill_traces.jsonl').read_text(encoding='utf-8').splitlines()[0])
+    segs = extract_segments_from_trajectory(arch_ep, min_val_score=0.5)
+    assert len(segs) == 1
+    assert segs[0].episode_val_score == 1.0
+    assert segs[0].teacher_action['tool_calls'][0]['function']['name'] == 'eval'

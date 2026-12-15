@@ -173,6 +173,10 @@ export type ArchitectTrajectoryRecord = {
   beforeScore: number;
   afterScore: number;
   criticalFailure: boolean;
+  /** Canonical compacted `trajectoryTurn` records (context messages, tools, assistant calls, RL captures). */
+  trajectory?: readonly Record<string, unknown>[];
+  /** Whole-episode execution graph nodes (`model_turn`, `block_write`, `block_read`). */
+  executionGraph?: readonly Record<string, unknown>[];
   provenance?: RunProvenance;
 };
 
@@ -207,6 +211,10 @@ export type ExecutorTrajectoryRecord = {
   milestones: MilestoneEvent[];
   verifierSummary: string;
   traceSummary?: string;
+  /** Canonical compacted `trajectoryTurn` records (context messages, tools, assistant calls, exact RL sampling captures). */
+  trajectory?: readonly Record<string, unknown>[];
+  /** Whole-episode execution graph nodes (`model_turn`, `block_write`, `block_read`). */
+  executionGraph?: readonly Record<string, unknown>[];
   provenance?: RunProvenance;
 };
 

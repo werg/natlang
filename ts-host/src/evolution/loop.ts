@@ -88,6 +88,8 @@ export type ExecutorRunOutput = {
   /** Capabilities actually exercised during execution (supplemented by recorded milestones). */
   exercisedCapabilities?: string[];
   actions?: readonly unknown[];
+  trajectory?: readonly Record<string, unknown>[];
+  executionGraph?: readonly Record<string, unknown>[];
   traceSummary?: string;
   failureMode?: string;
 };
@@ -105,11 +107,14 @@ export type ArchitectInterventionResult = {
   architectModelId?: string;
   usedStrongerModel?: boolean;
   callId?: string;
+  callStoreDir?: string;
   diagnosisTokens?: number;
   architectTokens?: number;
   decisionSummary?: string;
   changedFiles?: string[];
   note?: string;
+  trajectory?: readonly Record<string, unknown>[];
+  executionGraph?: readonly Record<string, unknown>[];
 };
 
 export type DomainArchitectFn = (ctx: {
@@ -428,6 +433,8 @@ export async function runLivingEvolutionStep(options: {
         milestones: first.milestones,
         verifierSummary: initialVerification.summary,
         traceSummary: initialRun.traceSummary,
+        ...(initialRun.trajectory?.length ? { trajectory: initialRun.trajectory } : {}),
+        ...(initialRun.executionGraph?.length ? { executionGraph: initialRun.executionGraph } : {}),
         provenance: { ...baseProvenance, ...(initialRun.callStoreDir ? { callStoreDir: initialRun.callStoreDir } : {}) },
       });
     }
@@ -517,7 +524,12 @@ export async function runLivingEvolutionStep(options: {
                 beforeScore: initialScore,
                 afterScore: initialScore,
                 criticalFailure: false,
-                provenance: baseProvenance,
+                ...(intervention.trajectory?.length ? { trajectory: intervention.trajectory } : {}),
+                ...(intervention.executionGraph?.length ? { executionGraph: intervention.executionGraph } : {}),
+                provenance: {
+                  ...baseProvenance,
+                  ...(intervention.callStoreDir ? { callStoreDir: intervention.callStoreDir } : {}),
+                },
               });
             }
           } else {
@@ -572,9 +584,10 @@ export async function runLivingEvolutionStep(options: {
 
           const { changedFiles, deletedFiles, fileDiffs } = preDiff;
 
+          const improved = secondScore > initialScore || (secondPassed && !initialPassed);
           let sanityOk = true;
           let rejectReason = 'admitted';
-          if (!isLocalRepair) {
+          if (!isLocalRepair && !secondCritical && improved) {
             const requireSanity = options.requireSanityCheckForShared ?? true;
             if (options.quickSanityCheck) {
               sanityCheckRan = true;
@@ -587,7 +600,6 @@ export async function runLivingEvolutionStep(options: {
             }
           }
 
-          const improved = secondScore > initialScore || (secondPassed && !initialPassed);
           if (!secondCritical && improved && sanityOk) {
             if (!isLocalRepair && changedFiles.length > 0) {
               publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
@@ -642,6 +654,8 @@ export async function runLivingEvolutionStep(options: {
               milestones: secondMilestones,
               verifierSummary: secondVerification.summary,
               traceSummary: secondRun.traceSummary,
+              ...(secondRun.trajectory?.length ? { trajectory: secondRun.trajectory } : {}),
+              ...(secondRun.executionGraph?.length ? { executionGraph: secondRun.executionGraph } : {}),
               provenance: { ...baseProvenance, ...(secondRun.callStoreDir ? { callStoreDir: secondRun.callStoreDir } : {}) },
             });
 
@@ -670,7 +684,12 @@ export async function runLivingEvolutionStep(options: {
               beforeScore: initialScore,
               afterScore: secondScore,
               criticalFailure: secondCritical,
-              provenance: baseProvenance,
+              ...(intervention.trajectory?.length ? { trajectory: intervention.trajectory } : {}),
+              ...(intervention.executionGraph?.length ? { executionGraph: intervention.executionGraph } : {}),
+              provenance: {
+                ...baseProvenance,
+                ...(intervention.callStoreDir ? { callStoreDir: intervention.callStoreDir } : {}),
+              },
             });
 
             options.exporter.recordAdaptation({
