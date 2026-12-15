@@ -216,7 +216,7 @@ def test_eval_inkling_held_summary_compatible_with_publisher():
     assert summary['mean_completion_tokens'] == 333.3
     assert summary['provider_failures'] == 1
     ok, _ = pub.should_promote_candidate(None, {**summary, 'provider_failures': 0})
-    assert ok
+    assert not ok  # The missing episode still disqualifies this summary.
 
     # Verify runtime imports referenced inside run_held_eval exist.
     from scripts.neuralese_data.tinker_natlang import load_tinker_api_key, load_tinker_renderer_and_tokenizer
@@ -268,3 +268,25 @@ def test_export_from_tinker_prefers_external_path_without_training_client(monkey
     assert '--state-path' not in cmd
 
 
+
+
+def test_confirmation_requires_independent_matched_complete_tasks():
+    ids = list('abcdef')
+    selection = {'sampler_path': 'new', 'evidence': {'groups': ['selection']}}
+    def measured(path, wins):
+        return dict(sampler_path=path, provider_failures=0, episodes=6, passed=wins, evidence=dict(
+            ids=ids, groups=ids, settings={'samples': 1}, cases_sha256='cases', series={'key': 's'},
+            code={'git_commit': 'pin', 'dirty': False}, outcomes=[[k, 0, i < wins] for i, k in enumerate(ids)]))
+    old, new = measured('old', 0), measured('new', 6)
+    check = pub.independent_confirmation
+    assert check(selection, old, new, 'old', 'new')['promote']
+    assert not check(selection, old, measured('new', 5), 'old', 'new')['promote']
+    with pytest.raises(ValueError, match='fresh'):
+        check(selection, old, new, 'old', 'new', ['a'])
+    with pytest.raises(ValueError, match='identity'):
+        check(selection, old, new, 'old', 'other')
+    with pytest.raises(ValueError, match='complete'):
+        check(selection, old, dict(new, provider_failures=1), 'old', 'new')
+    new['evidence']['outcomes'][0][1] = 100
+    with pytest.raises(ValueError, match='seeds'):
+        check(selection, old, new, 'old', 'new')

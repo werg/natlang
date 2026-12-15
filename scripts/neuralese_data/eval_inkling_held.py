@@ -117,6 +117,25 @@ def summarize_scored_rollouts(
     }
 
 
+def paired_evidence(args, tasks, scored):
+    from natlang_neuralese.common.code_provenance import code_provenance
+    from natlang_neuralese.common.hashing import sha256_file_hex
+    from natlang_neuralese.rl.held_eval import _row_groups, series
+
+    cases = [json.loads(line) for line in tasks.read_text().splitlines() if line.strip()]
+    return {
+        'cases_sha256': sha256_file_hex(tasks),
+        'groups': sorted({key for row in cases for key in _row_groups(row) | {row['id']} if key}),
+        'ids': sorted(row['id'] for row in cases),
+        'code': code_provenance(),
+        'series': series(),
+        'settings': {key: getattr(args, key) for key in (
+            'base_model', 'temperature', 'top_p', 'max_tokens', 'case_seconds', 'seed_base',
+            'max_model_requests', 'max_turns', 'samples', 'max_workers', 'sample_timeout_s')},
+        'outcomes': [[r['task_id'], r['seed'], r['outcome'] == 'task_success'] for r in scored],
+    }
+
+
 def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     from natlang_neuralese.common.jsonio import read_jsonl
 
@@ -177,6 +196,8 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
         sampling_client = service_client.create_sampling_client(base_model=args.base_model)
         model_label = args.model_label or args.base_model
 
+    if hasattr(sampling_client, 'result'):
+        sampling_client = sampling_client.result()
     proxy = TinkerSamplingProxy(
         sampling_client,
         renderer,
@@ -303,6 +324,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
         sampler_path=args.state_path or effective_sampler_path,
         elapsed_s=time.monotonic() - t0,
     )
+    summary['evidence'] = paired_evidence(args, cases_path, scored)
     summary_path = out_dir / 'eval_summary.json'
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     print(json.dumps({'event': 'held_eval_done', 'summary_path': str(summary_path), **summary}, indent=2), flush=True)

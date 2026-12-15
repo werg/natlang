@@ -502,6 +502,54 @@ def stage_release_dir(
     return stage_dir
 
 
+def independent_confirmation(selection, incumbent, candidate, incumbent_path, candidate_path, used_groups=()):
+    """Compare paired seeds within tasks, keeping selection and previous confirmation sources out."""
+    from natlang_neuralese.rl.held_eval import binomial_two_sided
+
+    if not incumbent_path or not candidate_path or incumbent_path == candidate_path:
+        raise ValueError('Confirmation requires two distinct checkpoint identities.')
+    if (selection.get('sampler_path') != candidate_path or candidate.get('sampler_path') != candidate_path
+            or incumbent.get('sampler_path') != incumbent_path):
+        raise ValueError('Confirmation checkpoint identity does not match the candidate and incumbent.')
+    a, b = incumbent.get('evidence') or {}, candidate.get('evidence') or {}
+    for key in ('cases_sha256', 'code', 'series', 'settings', 'groups', 'ids'):
+        if not a.get(key) or a[key] != b.get(key):
+            raise ValueError(f'Confirmation measurements require matching {key}.')
+    if (a['code'].get('dirty') or not a['code'].get('git_commit')
+            or a['series'].get('ts_host_dirty') or a['series'].get('scoring_dirty')):
+        raise ValueError('Measure both policies from the same clean checkout.')
+    selection_groups = (selection.get('evidence') or {}).get('groups')
+    if not selection_groups or set(a['groups']).intersection(set(selection_groups) | set(used_groups)):
+        raise ValueError('Require fresh confirmation tasks disjoint from selection and earlier confirmation sources.')
+
+    def outcomes(summary):
+        ev = summary['evidence']
+        values = {(task, seed): passed for task, seed, passed in ev['outcomes']}
+        counts = {}
+        for (task, seed), passed in values.items():
+            if not isinstance(passed, bool):
+                raise ValueError('Confirmation requires boolean pass outcomes.')
+            counts[task] = counts.get(task, 0) + 1
+        if (summary.get('provider_failures') != 0 or len(values) != summary['episodes']
+                or len(values) != len(ev['outcomes']) or sum(values.values()) != summary['passed']
+                or sorted(counts) != ev['ids'] or set(counts.values()) != {ev['settings']['samples']}):
+            raise ValueError('Require complete confirmation results without missing or duplicate samples.')
+        return values
+
+    before, after = outcomes(incumbent), outcomes(candidate)
+    if before.keys() != after.keys():
+        raise ValueError('Confirmation must use the same tasks and seeds.')
+    deltas = {key: 0 for key in a['ids']}
+    for key in before:
+        deltas[key[0]] += after[key] - before[key]
+    wins, losses = sum(d > 0 for d in deltas.values()), sum(d < 0 for d in deltas.values())
+    p = binomial_two_sided(wins, losses)
+    return {'promote': sum(deltas.values()) > 0 and wins > losses and p < 0.05,
+            'tasks_up': wins, 'tasks_down': losses, 'task_sign_p': p,
+            'episodes': len(before), 'before': sum(before.values()), 'after': sum(after.values()),
+            'groups': a['groups'], 'cases_sha256': a['cases_sha256']}
+
+
 def should_promote_candidate(
     current_held: dict[str, Any] | None,
     candidate_held: dict[str, Any],
@@ -511,11 +559,13 @@ def should_promote_candidate(
     cand_fail = int(candidate_held.get('provider_failures') or 0)
     if cand_eps <= 0:
         return False, 'candidate held-out eval has 0 episodes'
-    if cand_fail > max(1, int(0.05 * cand_eps)):
+    if cand_fail or int(candidate_held.get('scored_episodes', cand_eps)) != cand_eps:
         return False, f'candidate has excessive provider failures ({cand_fail}/{cand_eps})'
     if current_held is None:
         return True, 'no prior held-out eval recorded; promoting initial evaluated champion'
 
+    if (cand_eps != current_held.get('episodes') or current_held.get('suite') != candidate_held.get('suite')):
+        return False, 'selection suite or episode count changed; measure both policies again'
     cur_rate = float(current_held.get('pass_rate') or 0.0)
     cand_rate = float(candidate_held.get('pass_rate') or 0.0)
     cur_graded = float(current_held.get('mean_graded') or 0.0)
@@ -640,12 +690,30 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     held_eval = load_json(Path(args.held_eval_json)) if args.held_eval_json else None
 
-    if args.gate_against_current and held_eval is not None:
+    proof = None
+    if (args.gate_against_current or args.push or ledger.get('current_champion')) and not args.card_only:
+        if not held_eval:
+            raise SystemExit('Supply a selection evaluation before promoting a checkpoint.')
         cur = ledger.get('current_champion') or {}
         ok, reason = should_promote_candidate(cur.get('held_eval'), held_eval)
         print(json.dumps({'event': 'champion_gate', 'promote': ok, 'reason': reason}))
         if not ok:
             return 0
+        if cur:
+            if not args.confirmation:
+                raise SystemExit('Evaluate the incumbent and candidate on fresh cases and supply --confirmation.')
+            used = ledger.setdefault('confirmation_groups', [])
+            prior_groups = {group for version in ledger.get('history', [])
+                            for group in ((version.get('held_eval') or {}).get('evidence') or {}).get('groups', [])}
+            proof = independent_confirmation(
+                held_eval, *(load_json(Path(p)) for p in args.confirmation),
+                cur.get('tinker_sampler_path'), args.tinker_sampler_path, set(used) | prior_groups,
+            )
+            print(json.dumps({'event': 'independent_confirmation', **proof}))
+            used.extend(proof['groups'])
+            if not proof['promote']:
+                save_json(ledger_path, ledger)
+                return 0
 
     adapter_info: dict[str, Any] | None = None
     if not args.card_only:
@@ -722,6 +790,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             'tinker_sampler_path': args.tinker_sampler_path or '',
             'tinker_state_path': args.tinker_state_path or '',
             'held_eval': held_eval,
+            'confirmation': proof,
             'unseen_evals': unseen_evals,
             'training_stages': training_stages,
             'notes': args.notes or '',
@@ -793,6 +862,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--unseen-manifest', action='append', help='label|description|/path/to/manifest.jsonl')
     p.add_argument('--rl-stage', action='append', help='stage_name|/path/to/rl-train.jsonl')
     p.add_argument('--card-only', action='store_true', help='Update README.md and champion_manifest.json only')
+    p.add_argument('--confirmation', nargs=2, metavar=('INCUMBENT', 'CANDIDATE'),
+                   help='Paired eval_summary.json files from fresh tasks for the two checkpoints')
     p.add_argument('--gate-against-current', action='store_true', help='Only promote if held-eval beats current champion')
     p.add_argument('--push', action='store_true', help='Upload staged release to Hugging Face Hub')
     p.add_argument('--tag', help='Explicit Hugging Face git tag name')
