@@ -126,3 +126,9 @@ On 20 identical cases, program A gets 18 fully correct, silently misstates one a
 ## 7. First delivery decision
 
 For each of the first two training briefs deliver the 100-case pilot, complexity evidence, two independent expected-outcome reviews, tested rubric calibrated against 5–7 competing solutions plus 1–2 held-out unseen solutions with zero unresolved rank inversions, baseline comparison and demonstrated path to 1,000 cases. Expand only when the feed and scorer both work. The next deliverable is the eight-workflow library with frozen receipts and a replenishment report.
+
+### Checking a training workflow
+
+The [admission command](../scripts/ai_as_function_admission.py) reads a JSON summary with `--spec`. Include `workflow_id`, `splits`, `oracle_deterministic`, `dummy_score`, `heuristic_score`, `minimal_local_score`, `frontier_val_score`, `val_batch_seconds` and `rank_evidence`. Supply case ID, source group and the decision-time text for overlap checking on every row. The four training split names are `dev_pool`, `student_train`, `ctrl_val_pool` and `confirm`. Keep sealed workflows outside this command.
+
+For `rank_evidence`, supply `rubric_scores` and `blinded_tiers` keyed by the same anonymous program names, `held_out_names` for newly evaluated programs and two independent maps of critical violations, `rubric_critical` and `blinded_critical`. Empty maps explicitly declare no critical violations. Higher tiers mean better outcomes. Store the underlying evaluation receipts alongside the summary. The command checks the supplied measurements and the registered exclusions. It does not execute competing programs or certify the provenance of the measurements.

@@ -178,7 +178,8 @@ def test_2x2_generation_gate_catches_masked_executor_regression():
         old_sup_new_exec=EvalCellMetrics(score=0.66, silent_failure_rate=0.05),
         new_sup_old_exec=EvalCellMetrics(score=0.80, silent_failure_rate=0.04),
         new_sup_new_exec=EvalCellMetrics(score=0.76, silent_failure_rate=0.04),
-        held_v3_delta=0.01,
+        held_v3_delta=0.01, fixed_frontier_apps_delta=0.01,
+        executor_lift_ci_low=-0.06, supervisor_lift_ci_low=0.05,
     )
     assert report['promoteSupervisor'] is True
     assert report['promoteExecutor'] is False
@@ -566,3 +567,31 @@ def test_stale_overlay_cannot_overwrite_and_failed_reencoding_is_retryable(tmp_p
         finally:
             first.close()
             stale.close()
+
+
+def test_promotion_requires_paired_evidence_and_checks_combined_outcomes():
+    cells = dict(old_sup_old_exec=EvalCellMetrics(0.7, 0.1), old_sup_new_exec=EvalCellMetrics(0.8, 0.1),
+                 new_sup_old_exec=EvalCellMetrics(0.8, 0.1), new_sup_new_exec=EvalCellMetrics(0.9, 0.2))
+    report = evaluate_2x2_generation_gate(**cells)
+    assert not report['promoteExecutor'] and not report['promoteSupervisor']
+    cells.update(held_v3_delta=0, fixed_frontier_apps_delta=0, executor_lift_ci_low=0.02,
+                 supervisor_lift_ci_low=0.03)
+    report = evaluate_2x2_generation_gate(**cells)
+    assert report['promoteExecutor'] and report['promoteSupervisor']
+    assert not report['promoteTogether']
+    cells['new_sup_new_exec'] = EvalCellMetrics(0.9, 0.05)
+    assert evaluate_2x2_generation_gate(**cells)['promoteTogether']
+    cells['executor_lift_ci_low'] = -0.02
+    assert not evaluate_2x2_generation_gate(**cells)['promoteExecutor']
+
+
+def test_admission_cli_checks_rank_evidence(tmp_path, capsys):
+    from ai_as_function_admission import main
+    path = tmp_path / 'admission.json'
+    payload = dict(workflow_id='jobs', splits={}, oracle_deterministic=True, dummy_score=0,
+                   heuristic_score=0, minimal_local_score=0, frontier_val_score=1,
+                   val_batch_seconds=2, rubric_calibration_passed=True,
+                   rank_evidence=dict(rubric_scores={}, blinded_tiers={}))
+    path.write_text(json.dumps(payload))
+    assert main(['--spec', str(path)]) == 1
+    assert not json.loads(capsys.readouterr().out)['gates']['rubric_rank_calibration']

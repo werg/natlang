@@ -46,7 +46,6 @@ def _registered_exclusions(splits):
     return held_eval.training_exclusion_ids(cases)
 
 
-
 def char_trigrams(text: str) -> set[str]:
     norm = ' '.join(str(text or '').lower().split())
     if len(norm) < 3:
@@ -246,6 +245,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--spec', type=Path, required=True, help='JSON workflow admission summary file')
     args = parser.parse_args(argv)
     payload = json.loads(args.spec.read_text(encoding='utf-8'))
+    from natlang_neuralese.rl.workflow_rubric import check_rubric_rank_agreement
+
+    # A caller's boolean cannot stand in for the actual independent ranking.
+    calibration = check_rubric_rank_agreement(**payload['rank_evidence'])
     report = evaluate_workflow_admission(
         workflow_id=payload['workflow_id'],
         splits=payload['splits'],
@@ -255,10 +258,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         minimal_local_score=payload['minimal_local_score'],
         frontier_val_score=payload['frontier_val_score'],
         val_batch_seconds=payload['val_batch_seconds'],
-        rubric_calibration_passed=payload.get('rubric_calibration_passed', False),
+        rubric_calibration_passed=calibration['passed'],
         held_exclusion_ids=payload.get('held_exclusion_ids') or (),
     )
-    print(json.dumps(report, indent=2, sort_keys=True))
+    report['calibration'] = calibration
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     return 0 if report['admitted'] else 1
 
 

@@ -7,6 +7,18 @@
 
 ---
 
+## Implementation review · 15 December 2026
+
+The current implementation provides components with local tests. Track end-to-end readiness separately.
+
+| Area | Available | Next proof required |
+| --- | --- | --- |
+| Discovery and admission | [Offline search queue](AI_AS_FUNCTION_USE_CASE_MINING.md#prepare-a-search-queue), receipt replay and [training feed checks](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md#checking-a-training-workflow) | Produce reviewed source cards and real paired evidence, then admit a full feed with the registry available. Query counts measure planned work only. |
+| Authoring | [Workbench](../ts-host/src/optimization/supervisor-workbench.ts) accepts checking and execution callbacks, partitions visible groups, caches results and records full runs. | Run a real supervisor through bound tools on an embedded app. Demonstrate a repair, an independently verified saved artifact and rollback of a regressing lesson. |
+| Distillation | [Trace audit and training helpers](../scripts/neuralese_data/tinker_segmented_distill.py) consume recorder snapshots and build masked updates. The command only audits traces. | Connect on-policy sampling and teacher-action likelihood scoring to a live update and verify the resulting checkpoint. |
+| Joint training | [Training loop](../scripts/neuralese_data/tinker_rl_loop.py) routes calls and weights supervisor and child tokens. Children currently inherit the episode reward. | Carry the exact per-record result through the executor call graph. Verify that opposite outcomes within a single app produce distinct credit and that hidden cases never reach student replay. |
+| Promotion | [Scoring helpers](../training/neuralese/natlang_neuralese/rl/workflow_rubric.py) check independent rankings and consume paired confidence bounds for one mode. | Compute the bounds from matched source groups and require both cold and adapting evidence before a swap. No checkpoint is promoted by these helpers alone. |
+
 ## 1. Core Thesis
 
 NatLang's strongest real-world wedge is **AI-as-a-function**: typed natural-language functions, callable folders, services, knowledge bases, and compiled artifacts embedded inside real applications performing **high-volume repeat semantic work** (triage, extraction, matching, policy enforcement, diff/log review, stateful app loops) where semantic judgment must pair with exact bookkeeping and untrusted-input boundaries.

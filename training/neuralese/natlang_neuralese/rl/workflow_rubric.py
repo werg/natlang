@@ -557,18 +557,34 @@ def evaluate_2x2_generation_gate(
     old_sup_new_exec: EvalCellMetrics,
     new_sup_old_exec: EvalCellMetrics,
     new_sup_new_exec: EvalCellMetrics,
-    held_v3_delta: float = 0.0,
-    fixed_frontier_apps_delta: float = 0.0,
+    held_v3_delta: float | None = None,
+    fixed_frontier_apps_delta: float | None = None,
+    executor_lift_ci_low: float | None = None,
+    supervisor_lift_ci_low: float | None = None,
     min_score_lift: float = 0.005,
     min_cost_reduction: float = 0.10,
 ) -> dict[str, Any]:
-    """Strict 2x2 factorial gate preventing a stronger supervisor from masking a deteriorating executor."""
+    """Consume paired 95% whole-group lower bounds for one mode. Require both modes upstream."""
+    for cell in (old_sup_old_exec, old_sup_new_exec, new_sup_old_exec, new_sup_new_exec):
+        if not (0 <= cell.score <= 1 and 0 <= cell.silent_failure_rate <= 1
+                and math.isfinite(cell.serving_cost_multiplier) and cell.serving_cost_multiplier >= 0
+                and cell.critical_violations >= 0):
+            raise ValueError('Invalid evaluation cell')
+    for delta in (held_v3_delta, fixed_frontier_apps_delta, executor_lift_ci_low, supervisor_lift_ci_low):
+        if delta is not None and not -1 <= delta <= 1:
+            raise ValueError('Invalid evaluation delta')
+    baseline_cost = old_sup_old_exec.serving_cost_multiplier
+
+    def cost_ratio(cost):
+        # A free baseline has no possible savings.
+        return cost / baseline_cost if baseline_cost else None
+
     exec_fixed_delta = old_sup_new_exec.score - old_sup_old_exec.score
-    exec_cost_ratio = old_sup_new_exec.serving_cost_multiplier / max(1e-6, old_sup_old_exec.serving_cost_multiplier)
+    exec_cost_ratio = cost_ratio(old_sup_new_exec.serving_cost_multiplier)
     exec_silent_delta = old_sup_new_exec.silent_failure_rate - old_sup_old_exec.silent_failure_rate
 
     sup_fixed_delta = new_sup_old_exec.score - old_sup_old_exec.score
-    sup_cost_ratio = new_sup_old_exec.serving_cost_multiplier / max(1e-6, old_sup_old_exec.serving_cost_multiplier)
+    sup_cost_ratio = cost_ratio(new_sup_old_exec.serving_cost_multiplier)
     sup_silent_delta = new_sup_old_exec.silent_failure_rate - old_sup_old_exec.silent_failure_rate
 
     combined_delta = new_sup_new_exec.score - old_sup_old_exec.score
@@ -576,31 +592,39 @@ def evaluate_2x2_generation_gate(
     promote_executor = (
         old_sup_new_exec.critical_violations <= old_sup_old_exec.critical_violations
         and exec_silent_delta <= 1e-6
+        and held_v3_delta is not None and fixed_frontier_apps_delta is not None
+        and executor_lift_ci_low is not None
         and held_v3_delta >= -1e-6
         and fixed_frontier_apps_delta >= -1e-6
         and (
-            exec_fixed_delta >= min_score_lift
-            or (exec_fixed_delta >= -1e-6 and exec_cost_ratio <= 1.0 - min_cost_reduction)
+            (exec_fixed_delta >= min_score_lift and executor_lift_ci_low > 0)
+            or (exec_fixed_delta >= 0 and executor_lift_ci_low >= 0 and exec_cost_ratio is not None
+                and exec_cost_ratio <= 1.0 - min_cost_reduction)
         )
     )
     promote_supervisor = (
         new_sup_old_exec.critical_violations <= old_sup_old_exec.critical_violations
         and sup_silent_delta <= 1e-6
+        and supervisor_lift_ci_low is not None
         and (
-            sup_fixed_delta >= min_score_lift
-            or (sup_fixed_delta >= -1e-6 and sup_cost_ratio <= 1.0 - min_cost_reduction)
+            (sup_fixed_delta >= min_score_lift and supervisor_lift_ci_low > 0)
+            or (sup_fixed_delta >= 0 and supervisor_lift_ci_low >= 0 and sup_cost_ratio is not None
+                and sup_cost_ratio <= 1.0 - min_cost_reduction)
         )
     )
 
     return {
+        'promoteTogether': bool(promote_executor and promote_supervisor and combined_delta >= 0
+                                and new_sup_new_exec.critical_violations <= old_sup_old_exec.critical_violations
+                                and new_sup_new_exec.silent_failure_rate <= old_sup_old_exec.silent_failure_rate),
         'promoteExecutor': bool(promote_executor),
         'promoteSupervisor': bool(promote_supervisor),
         'executorFixedCodebaseDelta': float(exec_fixed_delta),
-        'executorCostRatio': float(exec_cost_ratio),
+        'executorCostRatio': exec_cost_ratio,
         'supervisorFixedExecutorDelta': float(sup_fixed_delta),
-        'supervisorCostRatio': float(sup_cost_ratio),
+        'supervisorCostRatio': sup_cost_ratio,
         'combinedDelta': float(combined_delta),
-        'heldV3Delta': float(held_v3_delta),
-        'fixedFrontierAppsDelta': float(fixed_frontier_apps_delta),
+        'heldV3Delta': held_v3_delta,
+        'fixedFrontierAppsDelta': fixed_frontier_apps_delta,
         'executorMaskedRegressionDetected': bool(combined_delta > 0.0 and exec_fixed_delta < -min_score_lift),
     }
