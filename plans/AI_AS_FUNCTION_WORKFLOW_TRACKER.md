@@ -1,15 +1,15 @@
 # AI-as-Function Workflow Discovery, Admission & Co-Evolution Tracker
 
-**Updated:** 2026-12-15 15:52 CET  
+**Updated:** 2026-12-15 16:11 CET  
 **Workspace Root (raw snapshots, pilots, splits, traces):** `/home/werg/data/ai-as-function-20261215/`  
-**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**128+ verified cards** across A1–A8)  
+**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**135+ verified cards** across A1–A9)  
 **Plans:** [AI_AS_FUNCTION_COEVOLUTION_PLAN.md](AI_AS_FUNCTION_COEVOLUTION_PLAN.md), [AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md), [AI_AS_FUNCTION_USE_CASE_MINING.md](AI_AS_FUNCTION_USE_CASE_MINING.md)
 
 ---
 
 ## Admitted & Active Workflows (First Working Loop → Seed 30)
 
-**Current Scoreboard:** **14 Admitted Real Workflows** (**11 Train** + **2 Standing Eval** + **1 Sealed Fresh Confirm**) = **4,719 real cases**, **30+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Track A9 actively running for Standing Eval #3 + Stateful Train #12.)
+**Current Scoreboard:** **16 Admitted Real Workflows** (**12 Train** + **3 Standing Eval** + **1 Sealed Fresh Confirm**) = **5,094 real cases**, **33+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**.
 
 | Slot | Workflow ID | Role & Profile | Channel | Track | Cases (Dev/Trn/Val/Cnf) | Heur / Local / Frontier | Rubric Calib | Admission | Diverse Impls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -27,7 +27,8 @@
 | 12 | `supplier-payment-hold-desk` | Train · `train_heavy` | Hybrid Stateful (Ch. 4/6) | A7 | **280** (Chicago POs + fraud) | 40% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing |
 | 13 | `stateful-publication-errata-index` | Train · `train_heavy` | Stateful Crossref Errata | A8 | **270** (20/150/60/40) | 38.3% / 0% / 95% | 20/20 blinded | **ADMITTED (impl repair pending)** | 3 built (17/20, critical-effect repair needed) |
 | 14 | `ghsa-cve-advisory-triage` | Fresh Confirm · `fresh_confirm` | Security Ops (Sep–Dec 2026) | A8 | **110** (26/0/0/84, **SEALED**) | 46% / 0% / 84.6% | 21/21 blinded | **ADMITTED (SEALED)** | N/A (fresh confirm) |
-| — | `ci-log-root-cause` + `stateful-support-reopen` | Standing #3 + Train #12 | Ops / Support Streams | A9 | Running | Running | Running | Running | Running |
+| 15 | `ci-log-root-cause-triage` | Standing · `standing_eval` | OSS CI Ops (58 repos) | A9 | **105** (25/0/0/80) | 28% / 0% / 100% | 26/26 blinded | **ADMITTED** | N/A (standing) |
+| 16 | `stateful-support-inbox-reopen` | Train · `train_heavy` | Stateful Support Streams | A9 | **270** (20/150/60/40) | 36.7% / 0% / 96.7% | 18/18 blinded | **ADMITTED** | **3** passing (post-repair) |
 | — | `legal-clause-exceptions` (MAUD standing) | Standing · `standing_eval` | Messy Docs / Legal | A4 | 104 (22/0/0/82) | Stress regex 12/22 | Held | **HELD** (remediated as #11 Train-Only) | N/A |
 
 ---
