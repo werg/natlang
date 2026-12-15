@@ -28,6 +28,8 @@ export type DockerSandboxEnvironmentOptions = {
   sourceDir: string;
   /** Docker image to run commands inside (default `'python:3.12-slim'`). */
   image?: string;
+  /** Mount point inside the container for the workspace (default `'/workspace'`; Harbor tasks use `'/app'`). */
+  containerWorkdir?: string;
   /** Memory limit passed to `docker run --memory` (default `'1g'`). */
   memoryLimit?: string;
   /** PID limit passed to `docker run --pids-limit` (default `256`). */
@@ -103,6 +105,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   readonly image: string;
 
   private readonly backing: GitWorktreeEnvironment;
+  private readonly containerWorkdir: string;
   private readonly memoryLimit: string;
   private readonly pidsLimit: number;
   private readonly verifierCommand?: string;
@@ -112,6 +115,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   private constructor(
     backing: GitWorktreeEnvironment,
     image: string,
+    containerWorkdir: string,
     memoryLimit: string,
     pidsLimit: number,
     security: SecurityPolicy,
@@ -121,6 +125,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     this.id = backing.id;
     this.workspaceRoot = backing.workspaceRoot;
     this.image = image;
+    this.containerWorkdir = containerWorkdir.replace(/\/+$/, '') || '/workspace';
     this.memoryLimit = memoryLimit;
     this.pidsLimit = pidsLimit;
     this.security = security;
@@ -140,6 +145,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     return new DockerSandboxEnvironment(
       backing,
       options.image ?? 'python:3.12-slim',
+      options.containerWorkdir ?? '/workspace',
       options.memoryLimit ?? '1g',
       options.pidsLimit ?? 256,
       security,
@@ -163,16 +169,38 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     await this.backing.restore(snapshotId);
   }
 
+  /** Translate container-rooted paths (e.g. `/app/foo` when containerWorkdir is `/app`) into workspace-relative paths. */
+  private normalizeContainerPath(pathArg: string | { dir?: string; path?: string } | undefined): string {
+    let raw: string;
+    if (pathArg === undefined) return '.';
+    if (typeof pathArg === 'string') {
+      raw = pathArg;
+    } else if (pathArg && typeof pathArg === 'object') {
+      const picked = pathArg.path ?? pathArg.dir;
+      if (picked === undefined) return '.';
+      if (typeof picked !== 'string') throw new TypeError('Path argument must be a string (e.g. "task_file/input" or "/app/task_file/input").');
+      raw = picked;
+    } else {
+      throw new TypeError('Path argument must be a string (e.g. "task_file/input" or "/app/task_file/input").');
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === this.containerWorkdir || trimmed === `${this.containerWorkdir}/`) return '.';
+    if (trimmed.startsWith(`${this.containerWorkdir}/`)) {
+      return trimmed.slice(this.containerWorkdir.length + 1) || '.';
+    }
+    return trimmed;
+  }
+
   async readFile(relPath: string): Promise<Untrusted<string>> {
-    return this.backing.readFile(relPath);
+    return this.backing.readFile(this.normalizeContainerPath(relPath));
   }
 
   async writeFile(relPath: string, content: string): Promise<void> {
-    return this.backing.writeFile(relPath, content);
+    return this.backing.writeFile(this.normalizeContainerPath(relPath), content);
   }
 
-  async listFiles(relDir?: string): Promise<string[]> {
-    return this.backing.listFiles(relDir);
+  async listFiles(relDir?: string | { dir?: string; path?: string }): Promise<string[]> {
+    return this.backing.listFiles(this.normalizeContainerPath(relDir));
   }
 
   private dockerArgs(
@@ -181,7 +209,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   ): string[] {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
     const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
-    const workdir = options.cwdRel ? `/workspace/${options.cwdRel}` : '/workspace';
+    const workdir = options.cwdRel ? `${this.containerWorkdir}/${options.cwdRel}` : this.containerWorkdir;
     const args = [
       'run',
       '--rm',
@@ -197,7 +225,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       '--network',
       this.security.allowNetwork ? 'bridge' : 'none',
       '-v',
-      `${this.workspaceRoot}:/workspace:rw`,
+      `${this.workspaceRoot}:${this.containerWorkdir}:rw`,
       '-w',
       workdir,
       '-e',
@@ -212,9 +240,9 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
         '-e',
         'NATLANG_VERIFIER_DIR=/verifier',
         '-e',
-        'NATLANG_WORKSPACE=/workspace',
+        `NATLANG_WORKSPACE=${this.containerWorkdir}`,
         '-e',
-        'PYTHONPATH=/workspace',
+        `PYTHONPATH=${this.containerWorkdir}`,
       );
     }
     for (const [k, v] of Object.entries(options.env ?? {})) {
@@ -238,7 +266,9 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       };
     }
 
-    const cwdRel = options.cwd ? resolveWorkspacePath(this.workspaceRoot, options.cwd).rel : undefined;
+    const cwdRel = options.cwd
+      ? resolveWorkspacePath(this.workspaceRoot, this.normalizeContainerPath(options.cwd)).rel
+      : undefined;
     const res = await runDocker(
       this.dockerArgs(command, { cwdRel, includeVerifier: false, env: options.env }),
       {

@@ -71,7 +71,7 @@ export type EnvironmentVerifierResult = {
 export type EnvironmentNatlangService = {
   readFile: (relPath: string) => Promise<Untrusted<string>>;
   writeFile: (relPath: string, content: string) => Promise<{ ok: true; path: string }>;
-  listFiles: (relDir?: string) => Promise<string[]>;
+  listFiles: (relDir?: string | { dir?: string; path?: string }) => Promise<string[]>;
   exec: (command: string, options?: ExecOptions) => Promise<EnvironmentObservation>;
   snapshot: (label?: string) => Promise<string>;
   restore: (snapshotId: string) => Promise<{ ok: true; snapshotId: string }>;
@@ -92,7 +92,7 @@ export interface ResettableEnvironment {
 
   readFile(relPath: string): Promise<Untrusted<string>>;
   writeFile(relPath: string, content: string): Promise<void>;
-  listFiles(relDir?: string): Promise<string[]>;
+  listFiles(relDir?: string | { dir?: string; path?: string }): Promise<string[]>;
   exec(command: string, options?: ExecOptions): Promise<EnvironmentObservation>;
 
   /** Run the independent, read-only verifier outside the agent's writable boundary. */

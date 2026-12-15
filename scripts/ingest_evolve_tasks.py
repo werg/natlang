@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +168,111 @@ def cmd_from_harbor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    repo_id = args.repo
+    staging_root = Path(args.staging_dir).resolve()
+    staging_root.mkdir(parents=True, exist_ok=True)
+    excluded, _ = load_held_exclusions(args.manifest)
+
+    # Also honor dataset's own decontaminated exclusion list when present.
+    try:
+        excl_file = hf_hub_download(repo_id, 'prime-data-excluded-tasks.jsonl', repo_type='dataset')
+        for line in Path(excl_file).read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            for key in ('task_id', 'id', 'name'):
+                if row.get(key):
+                    excluded.add(str(row[key]))
+    except Exception:
+        pass
+
+    task_ids = [f'task_{i:05d}' for i in range(args.offset, args.offset + args.count)]
+    patterns = [f'{tid}/instruction.md' for tid in task_ids]
+    patterns += [f'{tid}/task.toml' for tid in task_ids]
+    patterns += [f'{tid}/environment/task_file/**' for tid in task_ids]
+    patterns += [f'{tid}/tests/**' for tid in task_ids]
+
+    dl_dir = Path(
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type='dataset',
+            allow_patterns=patterns,
+            local_dir=str(staging_root / '_hf_cache'),
+        )
+    )
+
+    tasks: list[dict[str, Any]] = []
+    for idx, tid in enumerate(task_ids):
+        tdir = dl_dir / tid
+        inst = tdir / 'instruction.md'
+        tests_dir = tdir / 'tests'
+        task_file_dir = tdir / 'environment' / 'task_file'
+        if not inst.is_file() or not (tests_dir / 'test_outputs.py').is_file():
+            continue
+
+        meta: dict[str, Any] = {}
+        toml_path = tdir / 'task.toml'
+        if toml_path.is_file():
+            try:
+                meta = tomllib.loads(toml_path.read_text(encoding='utf-8')).get('metadata', {})
+            except Exception:
+                meta = {}
+
+        # Materialize clean workspace (containing task_file/ -> mounted at /app/task_file) and isolated tests/.
+        ws_root = staging_root / 'tasks' / tid / 'workspace'
+        ver_root = staging_root / 'tasks' / tid / 'tests'
+        if ws_root.exists():
+            shutil.rmtree(ws_root)
+        if ver_root.exists():
+            shutil.rmtree(ver_root)
+        (ws_root / 'task_file').mkdir(parents=True, exist_ok=True)
+        if task_file_dir.is_dir():
+            shutil.copytree(task_file_dir, ws_root / 'task_file', dirs_exist_ok=True)
+        shutil.copytree(tests_dir, ver_root)
+
+        source_group = str(meta.get('source_url') or tid)
+        if args.explicit_smoke_splits:
+            if tid in excluded or source_group in excluded:
+                split = 'holdout'
+            elif idx == len(task_ids) - 1:
+                split = 'holdout'
+            elif idx == len(task_ids) - 2:
+                split = 'sanity'
+            else:
+                split = 'train'
+        else:
+            split = assign_group_split(source_group, tid, excluded, args.sanity_ratio, args.holdout_ratio)
+
+        tags = [str(t) for t in (meta.get('tags') or ['linux', 'shell'])]
+        tasks.append(
+            {
+                'id': tid,
+                'domain': args.domain,
+                'taskFamily': str(meta.get('category') or 'system-administration'),
+                'sourceGroup': source_group,
+                'split': split,
+                'prompt': inst.read_text(encoding='utf-8').strip(),
+                'sourceDir': str(ws_root),
+                'verifierDir': str(ver_root),
+                'verifierCommand': 'pytest -q /verifier/test_outputs.py',
+                'sandbox': 'docker',
+                'dockerImage': args.image,
+                'containerWorkdir': '/app',
+                'tags': tags,
+            }
+        )
+
+    out_path = Path(args.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
+    counts = {s: sum(1 for t in tasks if t['split'] == s) for s in ('train', 'sanity', 'holdout')}
+    print(f'Materialized {len(tasks)} tasks from {repo_id} into {out_path} ({counts})')
+    return 0
+
+
 def cmd_from_jsonl(args: argparse.Namespace) -> int:
     in_path = Path(args.input).resolve()
     excluded, _ = load_held_exclusions(args.manifest)
@@ -218,6 +325,20 @@ def main() -> int:
     p_harbor.add_argument('--sanity-ratio', type=float, default=0.1)
     p_harbor.add_argument('--holdout-ratio', type=float, default=0.15)
     p_harbor.set_defaults(func=cmd_from_harbor)
+
+    p_lego = sub.add_parser('from-hf-terminal-lego')
+    p_lego.add_argument('--repo', default='PrimeIntellect/Terminal-Lego-15k')
+    p_lego.add_argument('--staging-dir', required=True)
+    p_lego.add_argument('--out', required=True)
+    p_lego.add_argument('--domain', default='software-engineering')
+    p_lego.add_argument('--image', default='natlang-swe-py312:latest')
+    p_lego.add_argument('--offset', type=int, default=0)
+    p_lego.add_argument('--count', type=int, default=6)
+    p_lego.add_argument('--explicit-smoke-splits', action='store_true')
+    p_lego.add_argument('--manifest', action='append', default=[])
+    p_lego.add_argument('--sanity-ratio', type=float, default=0.1)
+    p_lego.add_argument('--holdout-ratio', type=float, default=0.15)
+    p_lego.set_defaults(func=cmd_from_hf_terminal_lego)
 
     p_jsonl = sub.add_parser('from-jsonl')
     p_jsonl.add_argument('--input', required=True)

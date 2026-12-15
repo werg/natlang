@@ -68,6 +68,7 @@ export type DomainTaskSpec = {
   capabilities?: string[];
   sandbox?: 'git' | 'docker';
   dockerImage?: string;
+  containerWorkdir?: string;
   verifierCommand?: string;
   verifierDir?: string;
   verifierFn?: (workspaceRoot: string) => Promise<EnvironmentVerifierResult> | EnvironmentVerifierResult;
@@ -160,6 +161,7 @@ export async function createTaskEnvironment(task: DomainTaskSpec): Promise<Reset
       id: task.id,
       sourceDir: task.sourceDir,
       image: task.dockerImage,
+      containerWorkdir: task.containerWorkdir,
       verifierCommand: task.verifierCommand,
       verifierDir: task.verifierDir,
       verifierFn: task.verifierFn,
@@ -481,6 +483,44 @@ export async function runLivingEvolutionStep(options: {
           const retryAttemptId = `${task.id}:a1:${Date.now()}`;
           const isLocalRepair = intervention.actionKind === 'local_repair';
 
+          // For shared edits, check whether the Architect actually changed anything before spending retry/sanity tokens.
+          const preDiff = isLocalRepair
+            ? { changedFiles: intervention.changedFiles ?? [], deletedFiles: [], fileDiffs: {} }
+            : computeCandidateDiffs(domainRoot, candidateDomainRoot);
+
+          if (!isLocalRepair && preDiff.changedFiles.length === 0) {
+            costs.totalLearningTokens =
+              costs.initialTokens + costs.diagnosisTokens + costs.architectTokens;
+            costs.servingTokens = costs.initialTokens;
+            if (elig.canExport && options.exporter) {
+              options.exporter.recordArchitect({
+                domain: task.domain,
+                taskId: task.id,
+                taskFamily: task.taskFamily,
+                sourceGroup: task.sourceGroup,
+                split: 'train',
+                attemptId: `${task.id}:arch:${Date.now()}`,
+                failedAttemptId: initialAttemptId,
+                architectModelId: intervention.architectModelId,
+                usedStrongerModel: usedStronger,
+                callId: intervention.callId,
+                actionKind: intervention.actionKind,
+                mountedPackages: bundle.mountedNames,
+                inputSummary: `${initialVerification.summary} | milestones=${first.milestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
+                decisionSummary: intervention.decisionSummary ?? intervention.note,
+                changedFiles: [],
+                fileDiffs: {},
+                sanityCheckRan: false,
+                admitted: false,
+                reason: 'rejected: architect made no changes to candidate domain',
+                tokens: costs.diagnosisTokens + costs.architectTokens,
+                beforeScore: initialScore,
+                afterScore: initialScore,
+                criticalFailure: false,
+                provenance: baseProvenance,
+              });
+            }
+          } else {
           let secondRun: ExecutorRunOutput;
           let secondMilestones: MilestoneEvent[];
           if (isLocalRepair) {
@@ -530,9 +570,7 @@ export async function runLivingEvolutionStep(options: {
           const secondDiff = captureWorkspaceDiff(env.workspaceRoot);
           const secondExercised = deriveExercisedCapabilities(secondRun, secondMilestones);
 
-          const { changedFiles, deletedFiles, fileDiffs } = isLocalRepair
-            ? { changedFiles: intervention.changedFiles ?? [], deletedFiles: [], fileDiffs: {} }
-            : computeCandidateDiffs(domainRoot, candidateDomainRoot);
+          const { changedFiles, deletedFiles, fileDiffs } = preDiff;
 
           let sanityOk = true;
           let rejectReason = 'admitted';
@@ -659,6 +697,7 @@ export async function runLivingEvolutionStep(options: {
               admitted: architectAdmitted,
               provenance: baseProvenance,
             });
+          }
           }
         }
       } finally {

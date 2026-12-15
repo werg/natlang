@@ -256,9 +256,15 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     writeFileSync(abs, content, 'utf8');
   }
 
-  async listFiles(relDir = '.'): Promise<string[]> {
+  async listFiles(relDir: string | { dir?: string; path?: string } = '.'): Promise<string[]> {
     this.assertActive();
-    const { abs } = resolveWorkspacePath(this.workspaceRoot, relDir);
+    const normalized =
+      typeof relDir === 'string'
+        ? relDir
+        : relDir && typeof relDir === 'object'
+          ? (relDir.path ?? relDir.dir ?? '.')
+          : '.';
+    const { abs } = resolveWorkspacePath(this.workspaceRoot, normalized);
     const out: string[] = [];
     const walk = (dir: string) => {
       if (!existsSync(dir)) return;

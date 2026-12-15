@@ -279,6 +279,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const enableArchitect = takeBool(args, '--architect');
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
+    const maxSecondsStr = takeFlag(args, '--max-seconds');
     const outDir = takeFlag(args, '--out');
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
@@ -287,11 +288,13 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     if (!Array.isArray(rawTasks)) throw usageError('--tasks JSON must be an array of task specs');
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
 
+    const maxSeconds = maxSecondsStr ? Number(maxSecondsStr) : undefined;
     const executor = createNatlangDomainExecutor({
       ...(profile ? { profile } : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       ...(callStoreDir ? { callStoreDir } : {}),
+      ...(maxSeconds ? { maxSeconds } : {}),
     });
 
     const useArchitect = Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
@@ -301,6 +304,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           provider: architectProvider ?? provider,
           model: architectModel ?? model,
           ...(callStoreDir ? { callStoreDir } : {}),
+          ...(maxSeconds ? { maxSeconds } : {}),
           isStrongerModel: Boolean(architectProfile || architectProvider || architectModel),
         })
       : undefined;

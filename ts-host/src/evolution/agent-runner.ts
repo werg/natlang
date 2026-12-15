@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
+import { namedModelEnvironment } from '../model/config.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import { openProjectKb } from '../memory/project-kb.js';
 import { openMachineStore } from '../platform/machine-store.js';
@@ -31,6 +32,8 @@ export type ModelRunnerConfig = {
   /** Optional CallStore directory preserving complete turn-by-turn call graphs. */
   callStoreDir?: string;
   maxTurns?: number;
+  /** Per-attempt wall-clock cap in seconds (default 60 for live models; prevents runaway recursive child loops). */
+  maxSeconds?: number;
 };
 
 type AcquiredRuntime = {
@@ -66,11 +69,12 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
       }
     }
   }
+  const rootTrace = traces.find((t) => t.parentCallId === null) ?? traces[traces.length - 1];
   return {
     tokens,
     turns: Math.max(turns, traces.length),
     compiledHit,
-    ...(traces[0]?.callId ? { rootCallId: traces[0].callId } : {}),
+    ...(rootTrace?.callId ? { rootCallId: rootTrace.callId } : {}),
     calledProcedures: [...calledProcedures],
   };
 }
@@ -178,10 +182,12 @@ async function acquireRuntime(
     };
   }
 
+  const hasExplicitSelector = Boolean(config.profile || config.provider || config.model);
   const configured = await natlangRuntime({
     profile: config.profile,
     provider: config.provider,
     model: config.model,
+    ...(hasExplicitSelector ? { environment: namedModelEnvironment(process.env) } : {}),
     programRoot: extra.programRoot,
     compiled: false, // Domain bundle supplies exact mounted compiled artifacts & scoped KB.
     runtime: {
@@ -319,16 +325,26 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     try {
       const workspaceFiles = await env.listFiles();
-      const output = await acquired.runtime.run(() =>
-        solveTask(
-          task.prompt,
-          task.domain,
-          bundle.mountedNames,
-          procedureNames,
-          bundle.combinedSkillText,
-          workspaceFiles.slice(0, 200),
-        ),
-      );
+      let output: { summary: string; editedFiles: string[]; capabilitiesUsed: string[] } | undefined;
+      let failureMode: string | undefined;
+      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
+      const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
+      try {
+        output = await acquired.runtime.run(
+          () =>
+            solveTask(
+              task.prompt,
+              task.domain,
+              bundle.mountedNames,
+              procedureNames,
+              bundle.combinedSkillText,
+              workspaceFiles.slice(0, 200),
+            ),
+          signal ? { signal } : undefined,
+        );
+      } catch (err) {
+        failureMode = err instanceof Error ? err.message : String(err);
+      }
       const stats = summarizeTraces(traces);
       const exercised = [
         ...new Set([
@@ -338,7 +354,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ];
 
       return {
-        output,
+        output: output ?? null,
         modelId: acquired.modelId,
         ...(stats.rootCallId ? { callId: stats.rootCallId } : {}),
         ...(config.callStoreDir ? { callStoreDir: resolve(config.callStoreDir) } : {}),
@@ -347,7 +363,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         compiledHit: stats.compiledHit,
         exercisedCapabilities: exercised,
         actions,
-        traceSummary: output?.summary ?? 'executor completed',
+        traceSummary: output?.summary ?? (failureMode ? `executor error: ${failureMode}` : 'executor completed'),
+        ...(failureMode ? { failureMode } : {}),
       };
     } finally {
       await acquired.close();
@@ -360,10 +377,12 @@ function listCandidateFiles(root: string): string[] {
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.natlang') continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) out.push(relative(root, full).split(sep).join('/'));
+      else if (entry.isFile() && !entry.name.endsWith('.d.nl.ts')) {
+        out.push(relative(root, full).split(sep).join('/'));
+      }
     }
   };
   walk(root);
@@ -457,15 +476,27 @@ export function createNatlangDomainArchitect(
 
     try {
       const files = listCandidateFiles(candidateDomainRoot);
-      const out = await acquired.runtime.run(() =>
-        evolveCandidate(
-          task.prompt,
-          initialVerification.summary,
-          bundle.mountedNames,
-          files,
-          initialRun.traceSummary ?? '',
-        ),
-      );
+      let out:
+        | { actionKind: 'shared_package_edit' | 'refactor' | 'compile' | 'retire'; decisionSummary: string }
+        | undefined;
+      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
+      const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
+      try {
+        out = await acquired.runtime.run(
+          () =>
+            evolveCandidate(
+              task.prompt,
+              initialVerification.summary,
+              bundle.mountedNames,
+              files,
+              initialRun.traceSummary ?? '',
+            ),
+          signal ? { signal } : undefined,
+        );
+      } catch {
+        // If architect quiesces or fails after editing candidate files, return null so candidate is safely discarded.
+        return null;
+      }
       const stats = summarizeTraces(traces);
       return {
         actionKind: out?.actionKind ?? 'shared_package_edit',
