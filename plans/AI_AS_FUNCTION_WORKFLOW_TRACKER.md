@@ -1,15 +1,15 @@
 # AI-as-Function Workflow Discovery, Admission & Co-Evolution Tracker
 
-**Updated:** 2026-12-15 16:11 CET  
+**Updated:** 2026-12-15 17:24 CET  
 **Workspace Root (raw snapshots, pilots, splits, traces):** `/home/werg/data/ai-as-function-20261215/`  
-**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**135+ verified cards** across A1–A9)  
+**Master Discovery Ledger:** `/home/werg/data/ai-as-function-20261215/discovery_ledger.jsonl` (**140+ verified cards** across A1–A10)  
 **Plans:** [AI_AS_FUNCTION_COEVOLUTION_PLAN.md](AI_AS_FUNCTION_COEVOLUTION_PLAN.md), [AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md](AI_AS_FUNCTION_DATA_ACQUISITION_PLAN.md), [AI_AS_FUNCTION_USE_CASE_MINING.md](AI_AS_FUNCTION_USE_CASE_MINING.md)
 
 ---
 
 ## Admitted & Active Workflows (First Working Loop → Seed 30)
 
-**Current Scoreboard:** **16 Admitted Real Workflows** (**12 Train** + **3 Standing Eval** + **1 Sealed Fresh Confirm**) = **5,094 real cases**, **33+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**.
+**Current Scoreboard:** **18 Admitted Real Workflows** (**14 Train** + **3 Standing Eval** + **1 Sealed Fresh Confirm**) = **5,646 real cases**, **39+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering active via Gate 6 + `--audit-impls`!)
 
 | Slot | Workflow ID | Role & Profile | Channel | Track | Cases (Dev/Trn/Val/Cnf) | Heur / Local / Frontier | Rubric Calib | Admission | Diverse Impls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -29,6 +29,8 @@
 | 14 | `ghsa-cve-advisory-triage` | Fresh Confirm · `fresh_confirm` | Security Ops (Sep–Dec 2026) | A8 | **110** (26/0/0/84, **SEALED**) | 46% / 0% / 84.6% | 21/21 blinded | **ADMITTED (SEALED)** | N/A (fresh confirm) |
 | 15 | `ci-log-root-cause-triage` | Standing · `standing_eval` | OSS CI Ops (58 repos) | A9 | **105** (25/0/0/80) | 28% / 0% / 100% | 26/26 blinded | **ADMITTED** | N/A (standing) |
 | 16 | `stateful-support-inbox-reopen` | Train · `train_heavy` | Stateful Support Streams | A9 | **270** (20/150/60/40) | 36.7% / 0% / 96.7% | 18/18 blinded | **ADMITTED** | **3** passing (post-repair) |
+| 17 | `repo-dependency-upgrade-planner` | Train · `tool_using_agent_app` | Lazy OSS Repo Tools (20 repos) | A10 | **275** (25/150/60/40) | 24% / 0% / 100% | 0 inversions | **ADMITTED (Gate 6)** | **3** rich (3–5 `.nl`, 0 clones, 0 crit) |
+| 18 | `multi-table-procurement-audit-desk` | Train · `stateful_service_app` | Lazy SQLite + `Folder` Policy | A10 | **277** (25/152/60/40) | 32% / 0% / 100% | 0 inversions | **ADMITTED (Gate 6)** | **3** rich (0 clones, 0 crit, idempotent) |
 | — | `legal-clause-exceptions` (MAUD standing) | Standing · `standing_eval` | Messy Docs / Legal | A4 | 104 (22/0/0/82) | Stress regex 12/22 | Held | **HELD** (remediated as #11 Train-Only) | N/A |
 
 ---

@@ -1347,9 +1347,19 @@ def test_gate6_architecture_necessity_and_implementation_audit(tmp_path):
     assert good_audit['ok'] is True
     assert good_audit['clonePairs'] == []
 
+    # Real NatLang syntax: companion callable folder + budget:/uses:/ensures: (no YAML tools:/calls:)
+    real_natlang = extract_idiomatic_app_signals({
+        'planner.nl': '---\nbudget: { maxTurns: 6 }\nuses:\n  - repo\nensures:\n  - "result is non-empty"\nargs:\n  req: Untrusted<string>\nreturns: string\n---\nInspect repo via eval and delegate to audit.\n',
+        'planner/audit.nl': '---\nargs:\n  src: Untrusted<string>\nreturns: boolean\nreadout: decision\n---\nCheck whether src is impacted.\n',
+        'main.ts': 'import planner from "./planner.nl"; export function validate(x: string) { if (!x) throw new Error("empty"); return planner(x); }\n',
+    })
+    assert real_natlang.nl_tool_sites == 1
+    assert real_natlang.nl_composition_edges >= 1
+    assert real_natlang.uses_verifier_repair_loop is True
+
     bad_audit = audit_implementations([a1, clone], complexity_tier='tool_using_agent_app')
     assert bad_audit['ok'] is False
-    assert any('collapsed' in e or 'tools:' in e for e in bad_audit['errors'])
+    assert any('collapsed' in e or 'service-using' in e for e in bad_audit['errors'])
 
     # Clone detection catches near-identical sibling implementations
     dup = tmp_path / 'impl_dup'

@@ -67,9 +67,9 @@ To ensure the library trains frontier and Inkling supervisors to author **genuin
    - Every `tool_using_agent_app`, `stateful_service_app`, and `multi_stage_pipeline` workflow must pass Gate 6 (`architecture_necessity`): either `requires_external_tools_or_state: true` (lazy environment physically impossible for a 1-prompt static wrapper) **or** a measured `frontier_val_score - single_prompt_wrapper_score >= 0.15` lift over a flat 1-`.nl` baseline.
 3. **Mandatory Structural & Anti-Clone Audit (`--audit-impls`):**
    - Run `scripts/ai_as_function_admission.py --audit-impls <impl_dirs...> --complexity-tier <tier>` on every training workflow's 3+ authored implementations.
-   - Reject single-`.nl` collapse on complex tiers, require `tools:` on `tool_using_agent_app`, require modular typed services (`>=3` TS modules) or `Folder` memory on `stateful_service_app`, and reject near-clone sibling implementations (`trigram_jaccard >= 0.80`).
+   - Reject single-`.nl` collapse on complex tiers, require real multi-turn/service-using `.nl` functions (`uses:`, `budget:`, or bound runtime services — note NatLang rejects YAML `tools:`/`calls:` keys in frontmatter!) on `tool_using_agent_app`, require modular typed services (`>=3` TS modules) or `Folder` memory on `stateful_service_app`, and reject near-clone sibling implementations (`trigram_jaccard >= 0.80`).
 4. **Authoring & Local-Execution Discipline:**
-   - Every authoring subagent must read `skills/natlang-authoring/SKILL.md` first, construct genuinely distinct architectural topologies across the 3 implementations (e.g., Tool-Driven Investigator + Crisp Verifier, Multi-Stage `readout: decision` + `calls:` + Repair Pipeline, `Folder`/Skill-Backed Stateful Reducer), and verify execution against the shared local LFM3 server (`http://127.0.0.1:33069`) before claiming pass.
+   - Every authoring subagent must read `skills/natlang-authoring/SKILL.md` first, construct genuinely distinct architectural topologies across the 3 implementations (e.g., Service-Driven Investigator + Crisp Verifier/Repair, Companion Callable-Folder Planner + `SKILL.md` + `readout: decision` gates, `Folder`-Backed Stateful Reducer), and verify execution against the shared local LFM3 server (`http://127.0.0.1:33069`) before claiming pass.
 
 ---
 

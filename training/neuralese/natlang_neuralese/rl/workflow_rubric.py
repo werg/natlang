@@ -360,12 +360,49 @@ def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSigna
         for tok in ('throw new ', 'validate', 'invariant', 'assert', 'verify', 'check')
     )
 
-    nl_tool_sites = sum(
-        1 for src in nl_files.values() if re.search(r'^\s*tools\s*:', src, re.M)
+    # Real NatLang syntax: agentic/service-using `.nl` functions declare `uses:`, `budget:`,
+    # or multi-turn eval/return_result against typed runtime services (never YAML `tools:`/`calls:`).
+    # Companion callable folders (`foo/` beside `foo.nl`) implement `.nl -> .nl` delegation.
+    nl_paths = set(nl_files.keys())
+    has_service_binding = bool(
+        re.search(r'\bservices\s*:|\bcreateService\b|\bregisterService\b|\.services\b', all_ts)
+        or 'natlang.json' in files
     )
-    nl_composition_edges = sum(
-        1 for src in nl_files.values() if re.search(r'^\s*calls\s*:', src, re.M)
+
+    def _is_agentic_tool_nl(src: str) -> bool:
+        if re.search(r'^\s*(?:uses|tools)\s*:', src, re.M):
+            return True
+        if re.search(r'^\s*budget\s*:', src, re.M):
+            return True
+        is_single_shot = bool(re.search(r'^\s*readout\s*:\s*(?:decision|json)\b', src, re.M))
+        if not is_single_shot and has_service_binding and re.search(r'\breturn_result\b|\beval\b', src):
+            return True
+        return False
+
+    nl_tool_sites = sum(1 for src in nl_files.values() if _is_agentic_tool_nl(src))
+
+    # Count real `.nl` -> `.nl` / companion-folder delegation edges (`foo/` beside `foo.nl`,
+    # `uses:` referencing another `.nl` stem, or explicit `calls:` in instructions).
+    nl_stems = {p.rsplit('/', 1)[-1][:-3] for p in nl_paths}
+    companion_folders = 0
+    for p in nl_paths:
+        folder_prefix = p[:-3] + '/'
+        if any(other != p and other.startswith(folder_prefix) for other in files):
+            companion_folders += 1
+    explicit_calls = sum(
+        1
+        for p, src in nl_files.items()
+        if re.search(r'^\s*calls\s*:', src, re.M)
+        or (
+            re.search(r'^\s*uses\s*:', src, re.M)
+            and any(
+                stem != p.rsplit('/', 1)[-1][:-3] and re.search(rf'\b{re.escape(stem)}\b', src)
+                for stem in nl_stems
+            )
+        )
     )
+    nl_composition_edges = companion_folders + explicit_calls
+
     uses_folder_memory = bool(
         re.search(r'\bFolder\b|\bfolder\s*\(|FolderHandle|ScopedFolder', all_nl + '\n' + all_ts)
     )
@@ -374,6 +411,7 @@ def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSigna
     )
     uses_verifier_repair_loop = bool(
         re.search(r'\biterateOn\b', all_ts)
+        or re.search(r'^\s*ensures\s*:', all_nl, re.M)
         or (
             uses_crisp
             and bool(re.search(r'\brepair\b|\bretry\b|\bcritic\b|\brefine\b', all_ts + '\n' + all_nl, re.I))

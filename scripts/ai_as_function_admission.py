@@ -304,7 +304,7 @@ def _read_app_source_map(app_dir: Path) -> dict[str, str]:
         rel = p.relative_to(app_dir)
         if any(part in ('node_modules', 'dist', '.natlang', '.git') for part in rel.parts):
             continue
-        if p.suffix in ('.ts', '.mts', '.js', '.mjs', '.nl', '.md'):
+        if p.suffix in ('.ts', '.mts', '.js', '.mjs', '.nl', '.md') or p.name == 'natlang.json':
             files[rel.as_posix()] = p.read_text(encoding='utf-8', errors='ignore')
     return files
 
@@ -345,7 +345,9 @@ def audit_implementations(
                     f'{p.name}: collapsed to single-.nl wrapper ({sig.nl_function_count} .nl, {sig.nl_tool_sites} tool sites) for {complexity_tier}'
                 )
             if complexity_tier == 'tool_using_agent_app' and sig.nl_tool_sites < 1:
-                app_errors.append(f'{p.name}: tool_using_agent_app must declare at least 1 .nl function with tools:')
+                app_errors.append(
+                    f'{p.name}: tool_using_agent_app must include at least 1 multi-turn/service-using .nl function (`uses:`, `budget:`, or bound runtime service)'
+                )
             if complexity_tier == 'stateful_service_app' and not (sig.uses_folder_memory or sig.ts_module_count >= 3):
                 app_errors.append(
                     f'{p.name}: stateful_service_app should decompose into typed service modules (>=3 TS files) or Folder memory'
