@@ -192,7 +192,12 @@ class TransactionalKBOverlay:
 
     def _check_scope_write_policy(self, scope: str) -> str:
         checked = check_scope(scope)
-        if not self.allow_shared_scope_writes and (checked == 'natlang:global' or checked.startswith('group:')):
+        if not self.allow_shared_scope_writes and (
+            checked == 'natlang:global'
+            or checked.startswith('group:')
+            or checked.startswith('domain:')
+            or checked.startswith('pkg:')
+        ):
             raise PermissionError(
                 f'refusing unconfirmed write to shared scope {checked!r} inside ephemeral overlay; '
                 'write to repo:<sha> or fn:<siteId> during dev/RL and promote only after confirmation passes'

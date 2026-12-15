@@ -1,0 +1,35 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-lang-typescript",
+  "version": "0.1.0",
+  "description": "TypeScript/Node debugging, type-check, and minimal patch procedures.",
+  "include": [
+    "SKILL.md",
+    "checkTypeScript.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "reproduce-failure",
+      "verify-preserved-behavior"
+    ],
+    "matches": {
+      "files": [
+        "tsconfig.json",
+        "package.json"
+      ],
+      "extensions": [
+        ".ts",
+        ".tsx",
+        ".mts"
+      ],
+      "tags": [
+        "typescript",
+        "node",
+        "ts"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

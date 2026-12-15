@@ -105,6 +105,10 @@ export function renderTrace(store: CallStore, call: { record?: CallRecord; runni
         lines.push('', `decision: ${json(options?.[chosen])}${probability !== undefined ? ` (p=${probability.toFixed(2)})` : ''} of ${(options ?? []).map(json).join(', ')}`);
       } else if (kind === 'refinement_check') {
         lines.push(indent(`check ${String(event.predicate ?? '')}${event.path ? ` on ${json(event.path)}` : ''}: ${String(event.outcome)}`, '  '));
+      } else if (kind === 'milestone') {
+        const status = String(event.status ?? 'reached');
+        const evidence = event.evidence ? ` ${cut(json(event.evidence), 300, 1, full)}` : '';
+        lines.push(indent(`★ milestone [${status}] ${String(event.name ?? '')}${evidence}`, '  '));
       }
     }
   } else if (record?.approach.evals.length) {
@@ -133,6 +137,105 @@ export function renderTrace(store: CallStore, call: { record?: CallRecord; runni
     lines.push('', record.outcome === 'done' ? `result: ${cut(json(output), 1200, 1, full)}` :
       `outcome: ${record.outcome}${record.detail ? `: ${cut(record.detail, 1200, 12, full)}` : ''}`);
     if (record.executor.case_error) lines.push(`the compiled case stopped (${record.executor.case_error}); the model finished the call`);
+  }
+  return lines.join('\n');
+}
+
+export type FoldedSpan = {
+  callId: string;
+  name: string;
+  source?: string;
+  outcome: string;
+  wallMs: number;
+  modelRequests: number;
+  tokensIn: number;
+  tokensOut: number;
+  actionCount: number;
+  failedActions: number;
+  milestones: Array<{ name: string; status: string }>;
+  detail?: string;
+  children: FoldedSpan[];
+};
+
+/**
+ * Build a compact milestone & span tree for a long-horizon call graph so an Architect
+ * can inspect a 100–300 turn run without blowing its context window.
+ */
+export function buildFoldedTrace(store: CallStore, callId: string, maxDepth = 6): FoldedSpan | null {
+  const build = (id: string, depth: number): FoldedSpan | null => {
+    const record = store.call(id);
+    if (!record) return null;
+    const events = store.events(id) ?? [];
+    let actionCount = 0;
+    let failedActions = 0;
+    const milestones: Array<{ name: string; status: string }> = [];
+    for (const event of events) {
+      if (event.kind === 'action') {
+        actionCount++;
+        if (['error', 'rejected', 'blocked'].includes(String(event.outcome ?? ''))) failedActions++;
+      } else if (event.kind === 'milestone') {
+        milestones.push({ name: String(event.name ?? ''), status: String(event.status ?? 'reached') });
+      }
+    }
+    const children: FoldedSpan[] = [];
+    if (depth < maxDepth) {
+      for (const child of store.children(id)) {
+        const sub = build(child.call_id, depth + 1);
+        if (sub) children.push(sub);
+      }
+    }
+    return {
+      callId: record.call_id,
+      name: record.definition.name,
+      ...(record.definition.source ? { source: record.definition.source } : {}),
+      outcome: record.outcome,
+      wallMs: record.cost.wall_ms,
+      modelRequests: record.cost.model_requests,
+      tokensIn: record.cost.tokens_in,
+      tokensOut: record.cost.tokens_out,
+      actionCount,
+      failedActions,
+      milestones,
+      ...(record.detail ? { detail: record.detail } : {}),
+      children,
+    };
+  };
+  return build(callId, 0);
+}
+
+/** Render a compact tree of spans, milestones, errors, and token costs with optional single-span drill-down. */
+export function renderFoldedTrace(
+  store: CallStore,
+  callId: string,
+  options: { maxDepth?: number; drillDownCallId?: string; milestones?: ReadonlyArray<{ name: string; status: string }> } = {},
+): string {
+  const root = buildFoldedTrace(store, callId, options.maxDepth ?? 6);
+  if (!root) return `call ${callId}: not found`;
+  const lines: string[] = [];
+  if (options.milestones?.length) {
+    lines.push(
+      `milestones: ${options.milestones.map((m) => `${m.status === 'reached' ? '✓' : '✗'} ${m.name}`).join(', ')}`,
+    );
+  }
+  const visit = (span: FoldedSpan, depth: number) => {
+    const pad = '  '.repeat(depth);
+    const msPart = span.milestones.length
+      ? ` | ★ ${span.milestones.map((m) => `${m.name}:${m.status}`).join(', ')}`
+      : '';
+    const errPart = span.failedActions > 0 ? `, ${span.failedActions} failed actions` : '';
+    const failNote = span.detail ? ` — ${cut(span.detail, 160, 1, false)}` : '';
+    lines.push(
+      `${pad}- ${span.name} [${span.outcome}] (${seconds(span.wallMs)}, ${span.modelRequests} req, ` +
+        `${span.tokensIn}+${span.tokensOut} tok, ${span.actionCount} actions${errPart}; ${span.callId})${msPart}${failNote}`,
+    );
+    for (const child of span.children) visit(child, depth + 1);
+  };
+  visit(root, 0);
+  if (options.drillDownCallId) {
+    const target = store.call(options.drillDownCallId);
+    if (target) {
+      lines.push('', `--- drill-down: ${options.drillDownCallId} ---`, renderTrace(store, { record: target }));
+    }
   }
   return lines.join('\n');
 }

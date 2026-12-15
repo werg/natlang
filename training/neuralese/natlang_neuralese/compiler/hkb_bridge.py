@@ -4,7 +4,7 @@ hindsight-kb's store and index.
 Storage, the index (exact, HNSW or IVF), task provenance and retrieval are hindsight-kb's (``kb.sqlite.SQLiteKB``,
 ``kb.provenance``, ``retrieval.Retriever.search_scopes``); this module adds only what the compiler needs on top:
 
-- **Scopes.** ``natlang:global``, ``group:<domain>``, ``repo:<sha>`` and ``fn:<site_id>`` are hindsight-kb record
+- **Scopes.** ``natlang:global``, ``domain:<name>``, ``pkg:<name>``, ``group:<domain>``, ``repo:<sha>`` and ``fn:<site_id>`` are hindsight-kb record
   scopes (its namespaces). A retrieval over several scopes runs each scope's indexed top-k and mixes them in one
   rescoring.
 - **Held admission.** ``HeldAdmission`` resolves the closure training must never take
@@ -40,7 +40,7 @@ from hindsight_kb.kb.provenance import KIND, STRENGTH, TASKS  # noqa: E402
 from hindsight_kb.kb.sqlite import SQLiteKB  # noqa: E402
 from hindsight_kb.retrieval import Retriever  # noqa: E402
 
-SCOPE = re.compile(r'natlang:global|(group|repo|fn):[^\s\x00]+')
+SCOPE = re.compile(r'natlang:global|(domain|pkg|group|repo|fn):[^\s\x00]+')
 KINDS = ('success', 'repair', 'doc', 'guidance')
 EVIDENCE_SOURCES = ('postcondition', 'oracle_verified', 'human_correction', 'matched_repair')
 VERIFICATION_OUTCOMES = ('passed', 'repaired', 'failed_negative')
@@ -49,7 +49,7 @@ META = 'natlang_experience'   # the compiler's own fields inside a hindsight-kb 
 
 def check_scope(scope: str) -> str:
     if not isinstance(scope, str) or not SCOPE.fullmatch(scope):
-        raise ValueError(f'an experience scope is natlang:global, group:<domain>, repo:<sha> or fn:<site_id>, '
+        raise ValueError(f'an experience scope is natlang:global, domain:<name>, pkg:<name>, group:<domain>, repo:<sha> or fn:<site_id>, '
                          f'not {scope!r}')
     return scope
 

@@ -41,6 +41,23 @@ export type NatlangPackageManifest = {
   model?: ProgramModel;
   /** The calls `natlang build --warm` runs ahead of time: their traces are recorded and their prompt prefixes prefilled. */
   warmup?: WarmupCase[];
+  /** Optional metadata for composable domain packages mounted dynamically by living domain superagents. */
+  domainPackage?: DomainPackageMetadata;
+};
+export type DomainPackageMatchRules = {
+  files?: string[];
+  extensions?: string[];
+  tags?: string[];
+  domains?: string[];
+};
+export type DomainPackageMetadata = {
+  domain?: string;
+  provides?: string[];
+  conflicts?: string[];
+  matches?: DomainPackageMatchRules;
+  skill?: string;
+  priority?: number;
+  contextBudgetChars?: number;
 };
 export type ProgramModel = { profile?: string; stock?: string; provider?: string; model?: string; endpoint?: string;
   request?: Record<string, unknown>; contextTokens?: number; parallel?: number; escalate?: string };
@@ -74,7 +91,7 @@ export function parsePackageManifest(value: unknown): NatlangPackageManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('package manifest must be an object');
   const raw = value as Record<string, unknown>;
   const known = new Set(['schema', 'name', 'version', 'description', 'include', 'targets', 'exports', 'dependencies', 'engines',
-    'recording', 'specialization', 'refinements', 'fusion', 'model', 'warmup']);
+    'recording', 'specialization', 'refinements', 'fusion', 'model', 'warmup', 'domainPackage']);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new TypeError(`unknown package manifest field: ${key}`);
   if (raw.schema !== PACKAGE_SCHEMA) throw new TypeError(`package schema must be ${PACKAGE_SCHEMA}`);
   if (typeof raw.name !== 'string' || !PACKAGE_NAME.test(raw.name)) throw new TypeError('invalid package name');
@@ -141,7 +158,9 @@ export function parsePackageManifest(value: unknown): NatlangPackageManifest {
         inputs: fields.inputs as Record<string, unknown> };
     });
   }
-  return { ...(model ? { model } : {}), ...(warmup ? { warmup } : {}), schema: PACKAGE_SCHEMA, name: raw.name, version: raw.version, include,
+  const domainPackage = raw.domainPackage === undefined ? undefined : parseDomainPackageMetadata(raw.domainPackage);
+  return { ...(model ? { model } : {}), ...(warmup ? { warmup } : {}), ...(domainPackage ? { domainPackage } : {}),
+    schema: PACKAGE_SCHEMA, name: raw.name, version: raw.version, include,
     ...(recording ? { recording } : {}),
     ...(refinements ? { refinements } : {}), ...(fusion ? { fusion } : {}),
     ...(raw.specialization !== undefined ? { specialization: raw.specialization as 'off' | 'shadow' | 'on' } : {}),
@@ -176,5 +195,42 @@ function programModel(value: unknown): ProgramModel {
   if (out.provider && out.endpoint) throw new TypeError('model cannot set both provider and endpoint');
   if (out.stock && (out.provider || out.endpoint)) throw new TypeError('model.stock is a local model; it cannot be combined with provider or endpoint');
   if (out.provider && !out.model) throw new TypeError('model.provider needs model.model');
+  return out;
+}
+
+function parseDomainPackageMetadata(value: unknown): DomainPackageMetadata {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('domainPackage must be an object');
+  const raw = value as Record<string, unknown>;
+  const known = new Set(['domain', 'provides', 'conflicts', 'matches', 'skill', 'priority', 'contextBudgetChars']);
+  for (const key of Object.keys(raw)) if (!known.has(key)) throw new TypeError(`unknown domainPackage field: ${key}`);
+  const out: DomainPackageMetadata = {};
+  if (raw.domain !== undefined) out.domain = requireString(raw.domain, 'domainPackage.domain');
+  if (raw.provides !== undefined) out.provides = requireStrings(raw.provides, 'domainPackage.provides');
+  if (raw.conflicts !== undefined) out.conflicts = requireStrings(raw.conflicts, 'domainPackage.conflicts');
+  if (raw.skill !== undefined) out.skill = packagePath(raw.skill, 'domainPackage.skill');
+  if (raw.priority !== undefined) {
+    if (typeof raw.priority !== 'number' || !Number.isFinite(raw.priority)) throw new TypeError('domainPackage.priority must be a finite number');
+    out.priority = raw.priority;
+  }
+  if (raw.contextBudgetChars !== undefined) {
+    if (!Number.isSafeInteger(raw.contextBudgetChars) || (raw.contextBudgetChars as number) < 1) {
+      throw new TypeError('domainPackage.contextBudgetChars must be a positive integer');
+    }
+    out.contextBudgetChars = raw.contextBudgetChars as number;
+  }
+  if (raw.matches !== undefined) {
+    if (!raw.matches || typeof raw.matches !== 'object' || Array.isArray(raw.matches)) {
+      throw new TypeError('domainPackage.matches must be an object');
+    }
+    const m = raw.matches as Record<string, unknown>;
+    const mKnown = new Set(['files', 'extensions', 'tags', 'domains']);
+    for (const key of Object.keys(m)) if (!mKnown.has(key)) throw new TypeError(`unknown domainPackage.matches field: ${key}`);
+    out.matches = {
+      ...(m.files !== undefined ? { files: requireStrings(m.files, 'domainPackage.matches.files') } : {}),
+      ...(m.extensions !== undefined ? { extensions: requireStrings(m.extensions, 'domainPackage.matches.extensions') } : {}),
+      ...(m.tags !== undefined ? { tags: requireStrings(m.tags, 'domainPackage.matches.tags') } : {}),
+      ...(m.domains !== undefined ? { domains: requireStrings(m.domains, 'domainPackage.matches.domains') } : {}),
+    };
+  }
   return out;
 }

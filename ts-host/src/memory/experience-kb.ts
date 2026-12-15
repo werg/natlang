@@ -1,7 +1,7 @@
 /**
  * Experience-KB policies and Stage-A formatting (`plans/NATLANG_COMPILER.md` §7, W4.1).
  *
- * Scopes: `natlang:global` | `group:<domain>` | `repo:<sha>` | `fn:<siteId>`.
+ * Scopes: `natlang:global` | `domain:<domain>` | `pkg:<name>` | `group:<domain>` | `repo:<sha>` | `fn:<siteId>`.
  * The store, its index, held admission and retrieval (with `exclude_tasks` applied before top-k) have one
  * implementation: `ScopedExperienceKB` in `training/neuralese/natlang_neuralese/compiler/hkb_bridge.py` over
  * hindsight-kb. This module holds only the two policies, `whichScopes` and `worthRemembering`, as `pluggable` parts,
@@ -11,9 +11,28 @@ import { pluggable, suppliedNl, type PluggableSetting } from '../runtime/pluggab
 
 export type ExperienceScope =
   | 'natlang:global'
+  | `domain:${string}`
+  | `pkg:${string}`
   | `group:${string}`
   | `repo:${string}`
   | `fn:${string}`;
+
+const EXPERIENCE_SCOPE_RE = /^(?:natlang:global|(?:domain|pkg|group|repo|fn):[^\s\0]+)$/;
+
+/** Validate whether a string is a supported Experience KB scope. */
+export function isExperienceScope(scope: unknown): scope is ExperienceScope {
+  return typeof scope === 'string' && EXPERIENCE_SCOPE_RE.test(scope);
+}
+
+/** True for shared scopes that affect multiple repos/workspaces (`global`, `domain`, `pkg`, `group`). */
+export function isSharedExperienceScope(scope: ExperienceScope): boolean {
+  return (
+    scope === 'natlang:global'
+    || scope.startsWith('domain:')
+    || scope.startsWith('pkg:')
+    || scope.startsWith('group:')
+  );
+}
 
 /** One hit of `ScopedExperienceKB.retrieve` (`RetrievedExperience` there), in camelCase. */
 export interface RetrievedExperience {
@@ -32,16 +51,28 @@ export interface RetrievedExperience {
 export interface ScopeSelectionContext {
   siteId?: string;
   repoSha?: string;
+  domain?: string;
+  packages?: readonly string[];
   taskGroup?: string;
   includeGlobal?: boolean;
 }
 
 export function whichScopesCrisp(ctx: ScopeSelectionContext): ExperienceScope[] {
   const scopes: ExperienceScope[] = [];
-  if (ctx.includeGlobal ?? true) scopes.push('natlang:global');
-  if (ctx.taskGroup) scopes.push(`group:${ctx.taskGroup}`);
-  if (ctx.repoSha) scopes.push(`repo:${ctx.repoSha}`);
-  if (ctx.siteId) scopes.push(`fn:${ctx.siteId}`);
+  const push = (scope: ExperienceScope) => {
+    if (!scopes.includes(scope)) scopes.push(scope);
+  };
+  if (ctx.includeGlobal ?? true) push('natlang:global');
+  if (ctx.domain) push(`domain:${ctx.domain}`);
+  if (ctx.taskGroup) push(`group:${ctx.taskGroup}`);
+  if (ctx.packages?.length) {
+    for (const pkg of ctx.packages) {
+      const trimmed = pkg.trim();
+      if (trimmed) push(`pkg:${trimmed}`);
+    }
+  }
+  if (ctx.repoSha) push(`repo:${ctx.repoSha}`);
+  if (ctx.siteId) push(`fn:${ctx.siteId}`);
   return scopes;
 }
 

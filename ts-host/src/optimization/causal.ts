@@ -35,6 +35,15 @@ export type PairRescueAttribution = {
   rescuedCaseIds: readonly string[];
 };
 
+export type PackageAttribution = {
+  pkg: string;
+  components: readonly string[];
+  coveredFailedCases: number;
+  ablationBreaks: number;
+  studentUpRescues: number;
+  leverageScore: number;
+};
+
 export type CausalDiagnosisReport = {
   schema: 'natlang.causal-diagnosis/v1';
   totalEvaluated: number;
@@ -46,6 +55,8 @@ export type CausalDiagnosisReport = {
   designOrOracleGaps: readonly string[];
   /** Ranked per-component bidirectional attribution. */
   components: readonly ComponentAttribution[];
+  /** Optional package-level bidirectional attribution when `groupByPackage` is provided. */
+  packages?: readonly PackageAttribution[];
   /** Joint rescues for multi-component AND-gate failures where single-component swaps rescued fewer tasks. */
   pairRescues: readonly PairRescueAttribution[];
   /** Suggested top leverage targets in priority order. */
@@ -53,6 +64,15 @@ export type CausalDiagnosisReport = {
   /** Extracted typed per-function unit cases ready for isolated tuning, probing, or verification. */
   boundaryUnitCases: readonly BoundaryUnitCase[];
 };
+
+export type CausalResetPhase =
+  | 'student'
+  | 'teacher'
+  | 'ablation'
+  | 'rescue'
+  | 'pair'
+  | 'package-ablation'
+  | 'package-rescue';
 
 export type DiagnoseCausalOptions = {
   weights?: import('../evaluation/types.js').EvaluationWeights;
@@ -66,6 +86,14 @@ export type DiagnoseCausalOptions = {
   caseIds?: readonly string[];
   /** Maximum number of culprit pairs to test when AND-gate failures are detected (default all unresolved pairs). */
   maxPairChecks?: number;
+  /**
+   * Resettable-world hook invoked before each counterfactual pass (`teacher`, `ablation`, `rescue`, `pair`,
+   * `package-ablation`, `package-rescue`). Ensures stateful sandboxes (containers, git worktrees, DBs) start
+   * from an identical clean snapshot rather than relying on non-counterfactual service replay.
+   */
+  resetWorld?: (caseIds: readonly string[], phase: CausalResetPhase) => Promise<void> | void;
+  /** Optional mapper from component key to mounted package name for package-level causal swaps. */
+  groupByPackage?: (component: string) => string | undefined;
   seed?: number;
   runId?: string;
   signal?: AbortSignal;
@@ -116,16 +144,23 @@ export async function diagnoseCausal(
   const routingHasDecisions =
     typeof options.student.decide === 'function' || typeof options.teacher.decide === 'function';
 
+  const reset = async (ids: readonly string[], phase: CausalResetPhase) => {
+    if (options.resetWorld) await options.resetWorld(ids, phase);
+  };
+
   // 1. Student baseline on requested training cases
-  const studentBatch =
-    options.studentBatch && requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))
-      ? options.studentBatch
-      : await evaluate(prepared, {
-          ...common,
-          driver: options.student,
-          candidate: options.candidate,
-          caseIds: requestedIds,
-        });
+  let studentBatch: EvaluationBatch;
+  if (options.studentBatch && requestedIds.every((id) => options.studentBatch!.results.some((r) => r.caseId === id))) {
+    studentBatch = options.studentBatch;
+  } else {
+    await reset(requestedIds, 'student');
+    studentBatch = await evaluate(prepared, {
+      ...common,
+      driver: options.student,
+      candidate: options.candidate,
+      caseIds: requestedIds,
+    });
+  }
 
   const studentByCase = new Map(studentBatch.results.map((r) => [r.caseId, r]));
   const failedIds = requestedIds.filter((id) => {
@@ -149,6 +184,7 @@ export async function diagnoseCausal(
   }
 
   // 2. Teacher envelope check on student-failing cases (routed via componentRouting as reflection)
+  await reset(failedIds, 'teacher');
   const teacherBatch = await evaluate(prepared, {
     ...common,
     driver: options.student,
@@ -212,6 +248,7 @@ export async function diagnoseCausal(
     if (!coveredFailed.length) continue;
 
     // 3a. Teacher-down ablation: teacher everywhere EXCEPT `component` uses student
+    await reset(coveredFailed, 'ablation');
     const ablationBatch = await evaluate(prepared, {
       ...common,
       driver: options.student,
@@ -258,6 +295,7 @@ export async function diagnoseCausal(
     }
 
     // 3b. Student-up rescue: student everywhere EXCEPT `component` uses teacher
+    await reset(coveredFailed, 'rescue');
     const rescueBatch = await evaluate(prepared, {
       ...common,
       driver: options.student,
@@ -312,6 +350,7 @@ export async function diagnoseCausal(
         const pair: [string, string] = [culprits[i]!.component, culprits[j]!.component];
         checked++;
         const pairSet = new Set<string>(pair);
+        await reset(unresolved, 'pair');
         const pairBatch = await evaluate(prepared, {
           ...common,
           driver: options.student,
@@ -336,6 +375,74 @@ export async function diagnoseCausal(
     pairRescues.sort((a, b) => b.tasksRescued - a.tasksRescued);
   }
 
+  let packageAttributions: PackageAttribution[] | undefined;
+  if (options.groupByPackage) {
+    const byPkg = new Map<string, string[]>();
+    for (const component of coveredComponents) {
+      const pkg = options.groupByPackage(component);
+      if (!pkg) continue;
+      const list = byPkg.get(pkg) ?? [];
+      list.push(component);
+      byPkg.set(pkg, list);
+    }
+    packageAttributions = [];
+    for (const [pkg, comps] of byPkg.entries()) {
+      const compSet = new Set(comps);
+      const coveredFailed = teacherPassingFailedCases.filter((id) => {
+        const tr = teacherByCase.get(id);
+        const sr = studentByCase.get(id);
+        return comps.some((c) => Boolean(tr?.coverage.includes(c) || sr?.coverage.includes(c)));
+      });
+      if (!coveredFailed.length) continue;
+
+      await reset(coveredFailed, 'package-ablation');
+      const pkgAbl = await evaluate(prepared, {
+        ...common,
+        driver: options.student,
+        candidate: options.candidate,
+        caseIds: coveredFailed,
+        routingHasDecisions,
+        componentRouting: (meta) =>
+          meta.component && compSet.has(meta.component)
+            ? { driver: options.student, role: 'executor' }
+            : { driver: options.teacher, role: 'reflection' },
+      });
+      const ablationBreaks = pkgAbl.results.filter((r) => !isVerified(r)).length;
+
+      await reset(coveredFailed, 'package-rescue');
+      const pkgRes = await evaluate(prepared, {
+        ...common,
+        driver: options.student,
+        candidate: options.candidate,
+        caseIds: coveredFailed,
+        routingHasDecisions,
+        componentRouting: (meta) =>
+          meta.component && compSet.has(meta.component)
+            ? { driver: options.teacher, role: 'reflection' }
+            : { driver: options.student, role: 'executor' },
+      });
+      const studentUpRescues = pkgRes.results.filter(isVerified).length;
+      const leverageScore = Number(
+        ((ablationBreaks + studentUpRescues) / Math.max(1, 2 * coveredFailed.length)).toFixed(4),
+      );
+      packageAttributions.push({
+        pkg,
+        components: [...comps].sort(),
+        coveredFailedCases: coveredFailed.length,
+        ablationBreaks,
+        studentUpRescues,
+        leverageScore,
+      });
+    }
+    packageAttributions.sort(
+      (a, b) =>
+        b.leverageScore - a.leverageScore
+        || b.ablationBreaks - a.ablationBreaks
+        || b.studentUpRescues - a.studentUpRescues
+        || a.pkg.localeCompare(b.pkg),
+    );
+  }
+
   const recommendedTargets = attributions
     .filter((a) => a.ablationBreaks > 0 || a.studentUpRescues > 0)
     .map((a) => a.component);
@@ -348,6 +455,7 @@ export async function diagnoseCausal(
     teacherPassingFailedCases,
     designOrOracleGaps,
     components: attributions,
+    ...(packageAttributions ? { packages: packageAttributions } : {}),
     pairRescues,
     recommendedTargets,
     boundaryUnitCases: allBoundaryCases,

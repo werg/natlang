@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "domain-software-engineering",
+  "version": "0.1.0",
+  "description": "Living software maintenance superagent kernel and composable language/platform packages.",
+  "include": [
+    "kernel",
+    "packages"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "reproduce-failure",
+      "localize-fault",
+      "minimal-patch",
+      "verify-preserved-behavior",
+      "recover-workspace"
+    ]
+  }
+}

@@ -47,6 +47,7 @@ ${tables([
       ['kb [list|add|retrieve|...]', 'Manage a project\'s scoped experience knowledge base (with rollback & skill graduation).'],
       ['compile [status|decisions|crisp]', 'Calibrate decisions, verify 0-FP crisp fast paths, and inspect compiled artifacts.'],
       ['supervise [DIR|SUITE]', 'Run the compact 5-verb Supervisor Workbench (or --campaign adaptation ladder).'],
+      ['evolve [inspect|route|...]', 'Inspect, route, consolidate, or run living domain-expert package codebases.'],
       ['inspect SOURCE', 'Explain how a source resolves without running it.'],
       ['skills [install]', 'Show or install the natlang skills for Claude Code and Codex.']]]])}
 
@@ -407,6 +408,11 @@ protected item (types.ts, protect: lists) changed; it prints the rollback comman
   compile: SUPERVISION_HELP.compile,
   diagnose: SUPERVISION_HELP.diagnose,
   supervise: SUPERVISION_HELP.supervise,
+  evolve: `Living domain-expert evolution commands:
+  natlang evolve inspect [DOMAIN_DIR] [--json]
+  natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
+  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--out DIR] [--json]
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--out DIR] [--json]`,
 };
 HELP_TOPICS.package = HELP_TOPICS.packages!;
 
@@ -433,6 +439,7 @@ const SEPARATE: Record<string, (argv: string[]) => Promise<number>> = {
   compile: async argv => (await import('./supervision.js')).compileCommand(argv.slice(1)),
   diagnose: async argv => (await import('./supervision.js')).diagnoseCommand(argv.slice(1)),
   supervise: async argv => (await import('./supervision.js')).superviseCommand(argv.slice(1)),
+  evolve: async argv => (await import('./evolve.js')).evolveCommand(argv.slice(1)),
 };
 
 /** Print an error once, as `natlang: MESSAGE`, and return its exit code. */

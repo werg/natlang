@@ -1,0 +1,6 @@
+# Python Software Maintenance Playbook
+
+1. Reproduce the failing behavior first with a targeted `pytest -q <test_path>::<test_name>` or `python3 -m unittest` command before editing any source file.
+2. Check for virtual environments or editable installs (`python3 -c "import <pkg>; print(<pkg>.__file__)"`) so you edit the code actually being imported.
+3. Keep patches minimal and typed; add or update a focused regression test covering the reported edge case.
+4. Re-run the targeted failing test first, then the surrounding module test suite to verify existing behavior was preserved.

@@ -1,0 +1,24 @@
+export {
+  DEFAULT_SECURITY_POLICY,
+  mergeSecurityPolicy,
+} from './types.js';
+export type {
+  EffectClass,
+  EnvironmentNatlangService,
+  EnvironmentObservation,
+  EnvironmentVerifierResult,
+  ExecOptions,
+  ResettableEnvironment,
+  SecurityPolicy,
+} from './types.js';
+export {
+  EnvironmentSecurityError,
+  assertEffectAllowed,
+  assertWritablePath,
+  checkCommandPolicy,
+  resolveWorkspacePath,
+} from './security.js';
+export { GitWorktreeEnvironment } from './git-worktree.js';
+export type { GitWorktreeEnvironmentOptions } from './git-worktree.js';
+export { DockerSandboxEnvironment } from './docker-sandbox.js';
+export type { DockerSandboxEnvironmentOptions } from './docker-sandbox.js';

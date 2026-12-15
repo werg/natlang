@@ -2,7 +2,7 @@
  * Persistent project-local Layer-1 Experience KB (`.natlang/kb/store.json`).
  *
  * Works with any generic local or hosted model (zero Neuralese dependency), enforces
- * per-site scoping (`natlang:global | group:<domain> | repo:<sha> | fn:<siteId>`),
+ * per-site scoping (`natlang:global | domain:<name> | pkg:<name> | group:<domain> | repo:<sha> | fn:<siteId>`),
  * strict pre-top-k `excludeTasks` and `excludeSourceGroups` hygiene, atomic saves with
  * rollback history, copy-on-write branching for supervisor proposals, and graduation of
  * proven lessons into readable function-local `SKILL.md` files.
@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fingerprint } from '../adaptation/identity.js';
-import type { ExperienceScope, RetrievedExperience } from './experience-kb.js';
+import { isExperienceScope, type ExperienceScope, type RetrievedExperience } from './experience-kb.js';
 
 export const PROJECT_KB_SCHEMA = 'natlang.project-kb/1' as const;
 export const PROJECT_KB_RELATIVE_PATH = '.natlang/kb/store.json' as const;
@@ -121,13 +121,7 @@ function cloneEntries(entries: readonly ProjectKbEntry[]): ProjectKbEntry[] {
 }
 
 function isValidScope(scope: unknown): scope is ExperienceScope {
-  if (typeof scope !== 'string') return false;
-  return (
-    scope === 'natlang:global'
-    || scope.startsWith('group:')
-    || scope.startsWith('repo:')
-    || scope.startsWith('fn:')
-  );
+  return isExperienceScope(scope);
 }
 
 function normalizeEntry(raw: unknown): ProjectKbEntry | null {
@@ -178,7 +172,12 @@ export function retrieveFromProjectKbEntries(
     if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
 
     const sim = lexicalSimilarity(options.query, entry.text);
-    const scopeBoost = entry.scope.startsWith('fn:') ? 1.15 : entry.scope.startsWith('repo:') ? 1.05 : 1.0;
+    const scopeBoost =
+      entry.scope.startsWith('fn:') ? 1.15
+        : entry.scope.startsWith('repo:') ? 1.1
+          : entry.scope.startsWith('pkg:') ? 1.08
+            : entry.scope.startsWith('domain:') ? 1.04
+              : 1.0;
     const liftBoost = entry.uses > 0 ? Math.max(0.5, 1 + entry.observedLift * 0.25) : 1.0;
     const weight = Math.max(0.05, entry.weight * scopeBoost * liftBoost);
     scored.push({
@@ -194,6 +193,23 @@ export function retrieveFromProjectKbEntries(
 
   scored.sort((a, b) => (b.similarity * b.weight) - (a.similarity * a.weight) || a.recordId.localeCompare(b.recordId));
   return scored.slice(0, topK);
+}
+
+/** Match whether a `domain:<d>` or `pkg:<p>` entry applies to the currently mounted domain & packages. */
+export function entryMatchesMountedContext(
+  entry: Pick<ProjectKbEntry, 'scope'>,
+  mounted: { domain?: string; packages?: readonly string[] },
+): boolean {
+  if (entry.scope.startsWith('domain:')) {
+    if (!mounted.domain) return false;
+    return entry.scope.slice('domain:'.length).trim() === mounted.domain.trim();
+  }
+  if (entry.scope.startsWith('pkg:')) {
+    if (!mounted.packages?.length) return false;
+    const pkg = entry.scope.slice('pkg:'.length).trim();
+    return mounted.packages.includes(pkg);
+  }
+  return true;
 }
 
 /** Match whether a `fn:<target>` entry applies to a call site's identifiers. */
@@ -371,7 +387,9 @@ export class ProjectKbStore {
 
   curate(request: ProjectKbCurateRequest): ProjectKbCurateResult {
     if (!isValidScope(request.scope)) {
-      throw new Error(`Invalid KB scope "${String(request.scope)}"; use natlang:global, group:<name>, repo:<name>, or fn:<site>.`);
+      throw new Error(
+        `Invalid KB scope "${String(request.scope)}"; use natlang:global, domain:<name>, pkg:<name>, group:<name>, repo:<name>, or fn:<site>.`,
+      );
     }
     const text = String(request.text ?? '').trim();
     if (request.action === 'SKIP') {

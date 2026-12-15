@@ -1,0 +1,31 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-platform-linux-docker",
+  "version": "0.1.0",
+  "description": "Linux shell, container, and workspace recovery procedures.",
+  "include": [
+    "SKILL.md"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "recover-workspace"
+    ],
+    "matches": {
+      "files": [
+        "Dockerfile",
+        "docker-compose.yml",
+        "Makefile"
+      ],
+      "tags": [
+        "linux",
+        "docker",
+        "cli",
+        "shell",
+        "devops"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 5
+  }
+}

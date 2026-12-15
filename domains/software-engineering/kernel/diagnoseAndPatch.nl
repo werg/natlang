@@ -1,0 +1,21 @@
+---
+title: Diagnose and Plan Minimal Software Patch
+---
+(
+  issueDescription: string,
+  failingOutput: string,
+  relevantFiles: Record<string, string>,
+  mountedPlaybooks: string
+) -> {
+  rootCause: string;
+  targetFiles: string[];
+  patchPlan: string[];
+  verificationCommand: string;
+}
+
+Inspect `issueDescription`, `failingOutput`, and `relevantFiles`, applying any relevant guidance in `mountedPlaybooks`.
+
+1. State the concrete `rootCause` grounded in the observed failure and source code.
+2. Choose the smallest list of `targetFiles` that must change to fix the root cause without breaking existing callers.
+3. Write ordered, concrete steps in `patchPlan` describing the exact minimal change to make.
+4. Provide a single `verificationCommand` that confirms both the reported fix and existing tests pass.

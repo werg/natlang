@@ -226,3 +226,95 @@ export type {
   LoadedProjectCompiledArtifacts,
   ProjectCompiledInspection,
 } from './runtime/compiled-artifacts.js';
+export {
+  MilestoneCollector,
+  activeMilestoneCollector,
+  milestone,
+  withMilestoneCollector,
+} from './runtime/milestones.js';
+export type { MilestoneEvent, MilestoneOptions, MilestoneStatus } from './runtime/milestones.js';
+export {
+  CAPABILITY_GRAPH_RELATIVE_PATH,
+  CAPABILITY_GRAPH_SCHEMA,
+  capabilityGraphPath,
+  createEmptyCapabilityGraph,
+  discoverDomainPackages,
+  loadCapabilityGraph,
+  matchDomainPackages,
+  mountDomainPackages,
+  rankWeakCapabilities,
+  recordCapabilityObservation,
+  saveCapabilityGraph,
+} from './package/domain-packages.js';
+export type {
+  CapabilityContract,
+  CapabilityGraph,
+  CapabilityObservation,
+  DiscoveredDomainPackage,
+  MountDomainPackagesOptions,
+  MountedDomainBundle,
+  MountedPackageConflict,
+  PackageMatchCue,
+  PackageMatchResult,
+  WeakCapabilitySummary,
+} from './package/domain-packages.js';
+export {
+  DEFAULT_SECURITY_POLICY,
+  DockerSandboxEnvironment,
+  EnvironmentSecurityError,
+  GitWorktreeEnvironment,
+  assertEffectAllowed,
+  assertWritablePath,
+  checkCommandPolicy,
+  mergeSecurityPolicy,
+  resolveWorkspacePath,
+} from './environments/index.js';
+export type {
+  DockerSandboxEnvironmentOptions,
+  EffectClass,
+  EnvironmentNatlangService,
+  EnvironmentObservation,
+  EnvironmentVerifierResult,
+  ExecOptions,
+  GitWorktreeEnvironmentOptions,
+  ResettableEnvironment,
+  SecurityPolicy,
+} from './environments/index.js';
+export {
+  RUBRIC_SCHEMA,
+  evaluateRubric,
+  rankRolloutsOrdinal,
+  stressTestRubric,
+} from './rubric/index.js';
+export type {
+  CriterionResult,
+  CriterionVerdict,
+  OrdinalRolloutRank,
+  RubricCriterion,
+  RubricEvaluation,
+  RubricSpec,
+  RubricStressTestFixtures,
+  RubricStressTestReport,
+  RubricSubject,
+} from './rubric/index.js';
+export {
+  FourChannelExporter,
+  consolidateDomainWorkspace,
+  createTaskEnvironment,
+  runLivingEvolutionStep,
+} from './evolution/index.js';
+export type {
+  AdaptationEpisodeRecord,
+  ArchitectInterventionResult,
+  ArchitectTrajectoryRecord,
+  ConsolidationReport,
+  DomainArchitectFn,
+  DomainExecutorFn,
+  DomainTaskSpec,
+  EvolutionSplit,
+  EvolutionStepResult,
+  ExecutorRunOutput,
+  ExecutorTrajectoryRecord,
+  FourChannelExporterOptions,
+  KbCurationEpisodeRecord,
+} from './evolution/index.js';
