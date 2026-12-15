@@ -78,7 +78,14 @@ export { storeRelease, readRelease, readActive, activateRelease, rollbackRelease
   tuneDirectory, tuneJobLock, ACTIVE_SCHEMA, type ActiveRecord, type TuneStatus } from './adaptation/weights/release.js';
 
 export * from './skills/index.js';
-export { directorySkillSource } from './skills/node.js';
+export {
+  directorySkillSource,
+  loadExternalSkillFiles,
+  loadShippedAuthoringSkillFiles,
+  resolveShippedSkillsRoot,
+  SHIPPED_AUTHORING_SKILLS,
+  withBoundSkillFiles,
+} from './skills/node.js';
 
 export type { FolderProposal } from './native/scoped-fs.js';
 

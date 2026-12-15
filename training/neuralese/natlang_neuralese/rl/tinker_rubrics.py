@@ -1216,3 +1216,44 @@ class TrajectoryRecorder:
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
         self.written += 1
         return True
+
+
+# --------------------------------------------------------------------------- Leakage-Free Portability Gap Tracker
+
+
+class PortabilityGapTracker:
+    """Tracks ONLY aggregate scalar ``score(Inkling) - score(LFM3)`` per authored app on ``ctrl_val``.
+
+    Structurally refuses individual ``ctrl_val`` case IDs or trajectories so Stage 4 distillation
+    always harvests trajectories independently on ``student_train`` with zero ``ctrl_val`` leakage.
+    """
+
+    def __init__(self) -> None:
+        self._records: list[dict[str, Any]] = []
+
+    def record_scalar_gap(
+        self,
+        *,
+        workflow_id: str,
+        app_digest: str,
+        inkling_score: float,
+        lfm3_score: float,
+        cases_evaluated: int,
+    ) -> dict[str, Any]:
+        entry = {
+            'workflow_id': str(workflow_id),
+            'app_digest': str(app_digest),
+            'inkling_score': float(inkling_score),
+            'lfm3_score': float(lfm3_score),
+            'portability_gap': float(inkling_score) - float(lfm3_score),
+            'cases_evaluated': int(cases_evaluated),
+            'distillation_source_split': 'student_train_only',
+        }
+        self._records.append(entry)
+        return entry
+
+    def top_gap_apps(self, limit: int = 10, *, min_gap: float = 0.05) -> list[dict[str, Any]]:
+        eligible = [r for r in self._records if r['portability_gap'] >= float(min_gap)]
+        eligible.sort(key=lambda r: r['portability_gap'], reverse=True)
+        return eligible[:max(0, int(limit))]
+

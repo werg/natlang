@@ -40,8 +40,46 @@ export type MemoryProbeMethodOptions = {
     scopes: readonly ExperienceScope[];
     signal?: AbortSignal;
   }) => Promise<readonly RetrievedExperience[]>;
+  /** Optional site resolver for per-function (`fn:<siteId>`) Stage-A lesson filtering in multi-file apps. */
+  resolveSiteId?: (request: ModelTurnRequest) => string | null;
+  /** Optional Stage-C handoff hook to absorb verified Stage-A lessons into ScopedExperienceKB. */
+  absorbToKB?: (entries: readonly RetrievedExperience[]) => Promise<void>;
   maxChars?: number;
 };
+
+/** Infer active NatLang function/site ID from a ModelTurnRequest for per-site `fn:<siteId>` filtering. */
+export function inferSiteIdFromRequest(request: ModelTurnRequest): string | null {
+  const meta = request as unknown as Record<string, unknown>;
+  for (const key of ['site_id', 'siteId', 'component', 'functionName']) {
+    if (typeof meta[key] === 'string' && meta[key]!.trim()) return meta[key]!.trim();
+  }
+  for (const rawMsg of request.messages ?? []) {
+    const msg = rawMsg as Record<string, unknown>;
+    if (typeof msg?.content !== 'string') continue;
+    const match =
+      /(?:^|\n)\s*(?:\/\/\s*)?(?:site|component|function)\s*[:=]\s*([A-Za-z0-9_.:/-]+)/i.exec(msg.content) ??
+      /(?:^|\n)\s*declare\s+function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/.exec(msg.content);
+    if (match?.[1]) return match[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Filter retrieved Stage-A experiences by call site so `fn:<other>` lessons never bloat unrelated
+ * functions in a multi-file application. Non-`fn:` scopes (`natlang:global`, `group:*`, `repo:*`)
+ * pass through to every site; `fn:<site>` entries pass only when `activeSiteId` matches `<site>`.
+ */
+export function filterExperiencesForSite(
+  items: readonly RetrievedExperience[],
+  activeSiteId: string | null,
+): RetrievedExperience[] {
+  return items.filter((entry) => {
+    if (!entry.scope.startsWith('fn:')) return true;
+    if (!activeSiteId) return false;
+    const target = entry.scope.slice(3);
+    return target === activeSiteId || target.endsWith(`:${activeSiteId}`) || activeSiteId.endsWith(`:${target}`);
+  });
+}
 
 /**
  * Reversible Stage-A scoped experience memory probe (`experience-kb.ts` bridge).
@@ -89,10 +127,14 @@ export function createMemoryProbeMethod(options: MemoryProbeMethodOptions): Teac
         }
       }
 
-      const addendum = formatStageADemonstrations(retrieved, maxChars);
-      const digest = fingerprint({ method: 'memory-probe', addendum, count: retrieved.length });
+      const resolveSite = options.resolveSiteId ?? inferSiteIdFromRequest;
+      const digest = fingerprint({ method: 'memory-probe', count: retrieved.length, items: retrieved.map((r) => [r.recordId, r.scope, r.text]) });
       const driver = wrapDriver(options.baseStudent, {
         turn: async (request: ModelTurnRequest, signal?: AbortSignal): Promise<ModelTurn> => {
+          if (!retrieved.length) return options.baseStudent(request, signal);
+          const activeSiteId = resolveSite(request);
+          const scopedItems = filterExperiencesForSite(retrieved, activeSiteId);
+          const addendum = formatStageADemonstrations(scopedItems, maxChars);
           if (!addendum) return options.baseStudent(request, signal);
           const nextReq: ModelTurnRequest = {
             ...request,
@@ -104,16 +146,21 @@ export function createMemoryProbeMethod(options: MemoryProbeMethodOptions): Teac
           return options.baseStudent(nextReq, signal);
         },
       });
+      if (options.absorbToKB && retrieved.length) {
+        await options.absorbToKB(retrieved);
+      }
+      const totalChars = formatStageADemonstrations(retrieved, maxChars).length;
       return {
         driver,
         identity: {
           id: `${options.baseIdentity.id}+memory-probe:${digest.slice(0, 12)}`,
-          configuration: { ...options.baseIdentity.configuration, memoryProbeDigest: digest, memoryItems: retrieved.length },
+          configuration: { ...options.baseIdentity.configuration, memoryProbeDigest: digest, memoryItems: retrieved.length, perSiteFiltered: true },
         },
         meta: {
           probeItems: retrieved.length,
-          probeChars: addendum.length,
+          probeChars: totalChars,
           scopes,
+          perSiteFiltered: true,
           diagnosticRule: 'if-solved-absorb-down-ladder-else-refactor-structure',
         },
       };

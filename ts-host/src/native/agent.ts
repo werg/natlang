@@ -1756,6 +1756,8 @@ export class NativeToolAgent {
       tool('edit_file', 'Replace one exact or uniquely fuzzy span in a file in the current folder.',
         { path: { type: 'string' }, find: { type: 'string' }, replace_with: { type: 'string' }, fuzzy: { type: 'boolean' } },
         ['path', 'find', 'replace_with']),
+      tool('delete_file', 'Remove a file or subfolder in the current folder.',
+        { path: { type: 'string' } }, ['path']),
       tool('diff_files', 'Inspect changes in the current folder.',
         { path: { type: 'string' } }, []),
       tool('bash', 'Run bash over the current folder. Returns exit code, stdout, stderr, changedPaths (files created or rewritten) and, when files were removed or moved away, removedPaths. Use finite for loops; while, until, C-style for and recursive functions are refused.',

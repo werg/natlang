@@ -4209,3 +4209,10 @@ affect personal state only after reach, time, edition and consent checks.
 Each pilot chooses a pickup from a typed list of islands, with remaining passengers after the
 partner’s reservation, available seats after wind and launches before the storm. The radio renders
 that commitment directly. This replaces the garden’s open-ended conversation and program rewriting.
+
+### 2026-12-15 · Direct `delete_file` tool on writable directory reducers
+
+Added `delete_file(path)` directly to the writable directory-reducer file-tool surface (`all` and
+`files`; omitted on read-only folders and unchanged on the pinned `2026-11-22` prompt revision) so
+codebase-authoring and structural-refactoring reducers can remove obsolete files without dropping
+into `eval`. Missing paths return a one-sentence recovery hint pointing to `list_files`.

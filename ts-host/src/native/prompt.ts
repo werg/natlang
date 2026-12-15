@@ -43,16 +43,19 @@ const FILE_TOOL_LINES: Record<string, string> = {
   read_file: '- read_file(path, start_line?, end_line?) reads text. Line numbers are one-based and inclusive.',
   write_file: '- write_file(path, content) creates or replaces a text file.',
   edit_file: '- edit_file(path, find, replace_with, fuzzy?) replaces one exact or uniquely fuzzy span.',
+  delete_file: '- delete_file(path) removes a file or subfolder from the current folder.',
   diff_files: '- diff_files(path?) shows changes made in this trajectory.',
 };
 /** The file tools of a surface, in the order they are offered. */
 export function fileToolNames(surface: FileToolSurface = 'all'): string[] {
-  const files = ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'diff_files'];
+  const files = PREVIOUS
+    ? ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'diff_files']
+    : ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'delete_file', 'diff_files'];
   return surface === 'editor' ? ['editor', 'bash', 'python', 'delegate'] :
     surface === 'files' ? [...files, 'python', 'delegate'] : [...files, 'bash', 'python', 'delegate', 'editor'];
 }
 
-const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'editor', 'bash', 'python']);
+const MUTATING_FILE_TOOLS = new Set(['write_file', 'edit_file', 'delete_file', 'editor', 'bash', 'python']);
 
 /** File tools filtered by the actual write authority of this call's scoped folder. */
 export function scopedFileToolNames(surface: FileToolSurface = 'all', writable = true): string[] {
@@ -64,7 +67,7 @@ export const DIRECTORY_REDUCER_DECLARATION = 'This call is a directory reducer: 
 export function directoryReducerPrompt(surface: FileToolSurface = 'all', allowAdHoc = true, writable = true,
   withheld: readonly string[] = []): string {
   if (PREVIOUS) return REVISION_20261122.directoryReducerPrompt(surface, allowAdHoc, writable, withheld);
-  const order = ['bash', 'python', 'delegate', 'editor', 'list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'diff_files'];
+  const order = ['bash', 'python', 'delegate', 'editor', 'list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'delete_file', 'diff_files'];
   const names = new Set(scopedFileToolNames(surface, writable));
   if (!allowAdHoc) names.delete('delegate');
   for (const name of withheld) names.delete(name);

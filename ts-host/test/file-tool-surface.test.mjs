@@ -17,7 +17,7 @@ test('a directory reducer offers the file tools of its surface, and its prompt n
   assert.match(delegate.parameters.properties.returns.description, /boolean, string, number/);
   assert.match(delegate.parameters.properties.returns.description, /not a prose description/);
   assert.deepEqual(names().filter(name => !['eval', 'read_page', 'read_code', 'edit_code', 'diff_code', 'compact_history', 'return_result'].includes(name)),
-    ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'diff_files', 'bash', 'python', 'delegate', 'editor']);
+    ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'delete_file', 'diff_files', 'bash', 'python', 'delegate', 'editor']);
   assert.deepEqual(names('editor').filter(name => ['editor', 'bash', 'read_file', 'list_files'].includes(name)), ['editor', 'bash']);
   assert.deepEqual(names('files').filter(name => ['editor', 'bash', 'read_file'].includes(name)), ['read_file']);
   assert.equal(DIRECTORY_REDUCER_PROMPT, directoryReducerPrompt('all'));
@@ -34,13 +34,13 @@ test('read-only scoped folders omit mutation tools while writable file and folde
   const readBase = Folder.fromFiles({ 'input.txt': 'evidence' }, 'read');
   const readonlyTx = await readBase.beginFileTransaction('input.txt');
   const readonlyNames = makeAgent(readonlyTx);
-  for (const name of ['write_file', 'edit_file', 'editor', 'bash', 'python']) assert.ok(!readonlyNames.includes(name), `${name} offered for read-only scope`);
+  for (const name of ['write_file', 'edit_file', 'delete_file', 'editor', 'bash', 'python']) assert.ok(!readonlyNames.includes(name), `${name} offered for read-only scope`);
   for (const name of ['list_files', 'search_files', 'read_file', 'diff_files', 'delegate']) assert.ok(readonlyNames.includes(name), `${name} missing from read-only scope`);
 
   const writableBase = Folder.fromFiles({ 'input.txt': 'evidence' }, 'write');
   const writableFileTx = await writableBase.beginFileTransaction('input.txt');
   const writableNames = makeAgent(writableFileTx);
-  for (const name of ['write_file', 'edit_file', 'editor', 'bash', 'python']) assert.ok(writableNames.includes(name), `${name} missing from writable file scope`);
+  for (const name of ['write_file', 'edit_file', 'delete_file', 'editor', 'bash', 'python']) assert.ok(writableNames.includes(name), `${name} missing from writable file scope`);
   const writableFolderTx = await Folder.fromFiles({ 'input.txt': 'evidence' }, 'write').beginTransaction();
   assert.ok(makeAgent(writableFolderTx).includes('write_file'), 'writable Folder retains file mutation tools');
 
@@ -48,7 +48,7 @@ test('read-only scoped folders omit mutation tools while writable file and folde
   const readonlyPrompt = directoryReducerPrompt('all', true, false);
   assert.match(readonlyPrompt, /- read_file\(/);
   assert.match(readonlyPrompt, /- delegate\(/);
-  for (const name of ['write_file', 'edit_file', 'editor', 'bash(', 'python(']) assert.doesNotMatch(readonlyPrompt, new RegExp(name.replace(/[()]/g, '\\$&')));
+  for (const name of ['write_file', 'edit_file', 'delete_file', 'editor', 'bash(', 'python(']) assert.doesNotMatch(readonlyPrompt, new RegExp(name.replace(/[()]/g, '\\$&')));
   assert.match(directoryReducerPrompt('all', true, true), /- write_file\(/);
 });
 

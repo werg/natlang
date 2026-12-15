@@ -152,6 +152,6 @@ test('NATLANG_PROMPT_REVISION=2026-11-22 restores the previous texts and tool or
   const current = run({});
   assert.notEqual(current.out.SYSTEM_PROMPT, previous.SYSTEM_PROMPT);
   assert.deepEqual(current.tools, ['eval', 'compact_history', 'read_code', 'edit_code', 'diff_code', 'list_files', 'search_files',
-    'read_file', 'write_file', 'edit_file', 'diff_files', 'python', 'delegate', 'return_result']);
+    'read_file', 'write_file', 'edit_file', 'delete_file', 'diff_files', 'python', 'delegate', 'return_result']);
   assert.throws(() => run({ NATLANG_PROMPT_REVISION: '2026-01-01' }));
 });

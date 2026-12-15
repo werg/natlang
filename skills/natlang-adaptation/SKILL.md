@@ -62,7 +62,10 @@ Call `campaign.confirm()` (or `lesson.examine()`) to freeze candidates, verify z
 - `adapt(preparedSuite, options)` — executable Natlang strategist (`adaptCampaign.nl`) over crisp primitives (`diagnose`, `probe`, `transfer`, `experiment`, `pareto`, `paretoTable`, `confirm`, `publish`, `exportSkillBundle`, `run`).
 - `diagnoseCausal(preparedSuite, options)` — function-level bidirectional causal attribution and boundary unit-case extraction.
 - `probeLocalWeaknesses(preparedSuite, options)` — zero-teacher-cost local invariance and self-disagreement probing.
-- `createBuiltInTeachingMethods({ memoryProbe, structuralRefactor, nativeTune, decisionCompile, crispPromote })` — unified Solve-Absorb-Compress method ladder.
+- `createBuiltInTeachingMethods({ memoryProbe, structuralRefactor, nativeTune, decisionCompile, crispPromote })` — unified Solve-Absorb-Compress method ladder (`memoryProbe` filters `fn:<siteId>` lessons per active call site so multi-file apps never suffer cross-function prompt bloat).
+- `createSupervisorWorkbench(options)` — compact 5-verb in-NatLang supervisor workbench (`checkProject`, `runDevSuite` with `dev_fit`/`dev_canary` split and content-addressed cache, `inspectTrace`, transactional `kb` overlay client, and `compile` with live 3-axis Pareto diff).
+- `rebuildPreparedSuiteFromFolder(prepared, folder, buildRoot)` — hot-rebuild a `PreparedSuite` across directory-reducer edits while preserving the shared `UsageGateway` and `ParetoLedger`.
+- `compileAndPersistDecisionArtifact(folder, options)` and `verifyAndPersistCrispFastPath(folder, options)` — calibrate finite decisions and verify 0-FP guarded crisp fast paths strictly over disjoint visible `devFit` and `devCanary` traces (never held-out confirmation), persisting artifacts directly into `.natlang/compiled/`.
 - `packageSkillBundle`, `saveSkillBundle`, `listSkillBundles`, `matchSkillBundles`, `screenSkillTransfer` — cross-application typed skill bundles.
 
 See [../natlang-authoring/references/adaptation.md](../natlang-authoring/references/adaptation.md) and [../natlang-authoring/references/tuning.md](../natlang-authoring/references/tuning.md) for suite authoring, identity pinning, and error recovery.

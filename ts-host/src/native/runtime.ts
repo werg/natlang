@@ -252,7 +252,7 @@ export const PLACEHOLDER_ADVICE = 'the value itself: return_result fills in no p
   'value you mean';
 const NATIVE_TOOLS = ['eval', 'read_page', 'compact_history', 'return_result', 'blocked', 'failed',
   'read_code', 'edit_code', 'diff_code',
-  'list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'diff_files', 'bash', 'python', 'delegate', 'editor'];
+  'list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'delete_file', 'diff_files', 'bash', 'python', 'delegate', 'editor'];
 const CODE_TOOLS = ['read_code', 'edit_code', 'diff_code'];
 /** What read_code shows for the built-ins of eval, which have no source in the program. */
 const ITERATION_STATE_GUIDANCE = 'Extra arguments are fixed: iterateOn(step, initialState, 0) passes 0 to every step; it does not supply an iteration index. ' +
@@ -2350,7 +2350,7 @@ export class NativeSession {
         return record({ kind: 'ok', text: this.show(JSON.stringify(value) ?? 'null'), value: value as Value });
       }
       if (name === 'editor') return record(await this.editorTool(args));
-      if (['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'diff_files'].includes(name))
+      if (['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'delete_file', 'diff_files'].includes(name))
         return record(await this.fileTool(name, args));
       return record(this.scopeTool(name, args));
     } catch (error) {
@@ -2891,7 +2891,7 @@ export class NativeSession {
       throw new Reject([{ path, code: 'no-such-path', expected: 'a relative path in the current folder' }]);
     const folder = this.lam.projectTransaction?.folder;
     if (!folder) throw new Reject([{ path, code: 'bad-action', expected: 'a directory reducer folder' }]);
-    if (['read_file', 'write_file', 'edit_file'].includes(name) && !path)
+    if (['read_file', 'write_file', 'edit_file', 'delete_file'].includes(name) && !path)
       throw new Reject([{ path, code: 'no-such-path', expected: 'a file in the current folder' }]);
     const originalBefore = (name === 'write_file' || name === 'edit_file')
       ? await originalFileTextForStubWarning(folder, path)
@@ -2910,6 +2910,11 @@ export class NativeSession {
     } else if (name === 'edit_file') {
       value = await folder.editText(path, String(args.find ?? ''), String(args.replace_with ?? ''), args.fuzzy === true);
       if (originalBefore !== undefined) writtenContent = await folder.readText(path);
+    } else if (name === 'delete_file') {
+      if (!(await folder.exists(path)))
+        throw new Reject([{ path, code: 'no-such-path', expected: 'an existing file or subfolder in the current folder; check list_files first' }]);
+      folder.remove(path);
+      value = { path, removed: true };
     } else value = folder.diffSync(path);
     const stubWarning = writtenContent !== undefined
       ? fileEditStubWarning(path, originalBefore, writtenContent)

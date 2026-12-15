@@ -2159,6 +2159,32 @@ def prepare_memetic_group(
     return None
 
 
+def select_joint_selfplay_mode(
+    group_id: str,
+    *,
+    joint_selfplay_ratio: float,
+    has_worker_endpoint: bool,
+    rubric_kind: str,
+) -> bool:
+    """Deterministically select joint Inkling->Inkling self-play vs. heterogeneous Inkling->LFM3 delegation.
+
+    When ``joint_selfplay_ratio <= 0.0``, preserves legacy routing (only ``delegation_steering`` delegates to
+    ``--worker-endpoint``). When ``joint_selfplay_ratio > 0.0`` (Stage 3 co-evolution), mixes joint self-play
+    and heterogeneous ``--worker-endpoint`` groups across ``program_authoring`` and ``delegation_steering``.
+    """
+    if not has_worker_endpoint:
+        return True
+    ratio = max(0.0, min(1.0, float(joint_selfplay_ratio)))
+    if ratio <= 0.0:
+        return rubric_kind != 'delegation_steering'
+    if rubric_kind not in ('delegation_steering', 'program_authoring'):
+        return True
+    if ratio >= 1.0:
+        return True
+    bucket = int(hashlib.sha256(str(group_id).encode('utf-8')).hexdigest()[:8], 16) / float(0xFFFFFFFF)
+    return bucket < ratio
+
+
 def run_task_group(
     task_row: Mapping[str, Any],
     *,
@@ -2188,6 +2214,7 @@ def run_task_group(
     kb_consumer_model_id: str | None = None,
     confirmation_eval_fn: Callable[..., dict[str, Any]] | None = None,
     kb_lift_eval_fn: Callable[..., dict[str, Any]] | None = None,
+    joint_selfplay_ratio: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Run ``group_size`` real Natlang episodes for one task, dispatch its rubric, and apply pass-only shaping.
 
@@ -2260,7 +2287,13 @@ def run_task_group(
     entries = list(read_jsonl(gdir / 'queue.jsonl'))[:int(group_size)]
     (gdir / 'queue.jsonl').write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in entries), encoding='utf-8')
 
-    delegate_children = (rubric_kind == 'delegation_steering') and bool(proxy.worker_endpoint)
+    is_joint_selfplay = select_joint_selfplay_mode(
+        group_id,
+        joint_selfplay_ratio=joint_selfplay_ratio,
+        has_worker_endpoint=bool(proxy.worker_endpoint),
+        rubric_kind=rubric_kind,
+    )
+    delegate_children = (not is_joint_selfplay) and bool(proxy.worker_endpoint)
     sub_env = {**os.environ, 'NATLANG_MEMETIC_PYTHON': sys.executable}
     if memetic_spec_path is not None:
         prepare_memetic_group(memetic_spec_path, case_seconds=int(case_seconds), env=sub_env)
@@ -2597,6 +2630,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Optional model ID sent to --worker-endpoint for child calls')
     p.add_argument('--worker-fallback-to-inkling', action='store_true', default=False,
                    help='Fall back to Inkling if --worker-endpoint errors on a delegated child call')
+    p.add_argument('--joint-selfplay-ratio', type=float, default=0.0,
+                   help='Fraction [0..1] of program_authoring/delegation groups run as joint Inkling->Inkling self-play (default 0.0; Stage 3 uses 0.5)')
+    p.add_argument('--joint-supervisor-grad-share', type=float, default=0.5,
+                   help='Target gradient mass share for supervisor vs. executor turns in joint self-play episodes (default 0.5)')
     p.add_argument('--kb-consumer-endpoint', default=None,
                    help='Optional local LFM3-1.7B OpenAI-compat URL for live Librarian counterfactual KB evaluation')
     p.add_argument('--kb-consumer-model-id', default=None,
@@ -2625,6 +2662,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--idiomatic-bonus must be >= 0')
     if float(args.budget_exhaustion_penalty) < 0.0:
         p.error('--budget-exhaustion-penalty must be >= 0')
+    if not (0.0 <= float(args.joint_selfplay_ratio) <= 1.0):
+        p.error('--joint-selfplay-ratio must be in [0, 1]')
+    if not (0.05 <= float(args.joint_supervisor_grad_share) <= 0.95):
+        p.error('--joint-supervisor-grad-share must be in [0.05, 0.95]')
     try:
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
     except ValueError as exc:
@@ -2983,6 +3024,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     native_state_endpoint=effective_native_state_endpoint,
                     kb_consumer_endpoint=args.kb_consumer_endpoint or effective_native_state_endpoint,
                     kb_consumer_model_id=args.kb_consumer_model_id,
+                    joint_selfplay_ratio=float(args.joint_selfplay_ratio),
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
