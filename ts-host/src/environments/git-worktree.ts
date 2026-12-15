@@ -165,15 +165,19 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     });
 
     await runGit(workspaceRoot, ['init', '-q']);
-    await runGit(workspaceRoot, ['add', '-A']);
+    // Force-add all copied files (including .gitignore'd fixtures/deps) so reset() restores the exact initial state.
+    await runGit(workspaceRoot, ['add', '-A', '-f']);
     await runGit(workspaceRoot, ['commit', '-q', '--allow-empty', '-m', 'natlang-sandbox-baseline']);
     const baseCommit = await runGit(workspaceRoot, ['rev-parse', 'HEAD']);
     const security = mergeSecurityPolicy(options.security);
-    return new GitWorktreeEnvironment(id, workspaceRoot, baseCommit, security, {
+    const env = new GitWorktreeEnvironment(id, workspaceRoot, baseCommit, security, {
       verifierCommand: options.verifierCommand,
       verifierDir: options.verifierDir,
       verifierFn: options.verifierFn,
     });
+    // Establish canonical initial state before attempt 1 so attempt 1 and every reset() are identical.
+    await env.reset();
+    return env;
   }
 
   private assertActive(): void {
@@ -199,7 +203,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
       GIT_COMMITTER_EMAIL: 'sandbox@natlang.local',
     };
     try {
-      const addRes = await runSubprocess('git', ['add', '-A'], {
+      const addRes = await runSubprocess('git', ['add', '-A', '-f'], {
         cwd: this.workspaceRoot,
         timeoutMs: 30_000,
         maxOutputBytes: 1024 * 1024,

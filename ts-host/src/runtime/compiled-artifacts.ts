@@ -183,7 +183,18 @@ export function instantiateCrispFastPathSource(
   return { ok: false, reason: `module does not export a callable function for "${siteId}"` };
 }
 
-function buildExperienceKbSource(entries: readonly ProjectKbEntry[]): ExperienceKbSource | undefined {
+export type ExperienceKbContextFilter = {
+  domain?: string;
+  activePackages?: readonly string[];
+  repoSha?: string;
+  excludeTasks?: readonly string[];
+  excludeSourceGroups?: readonly string[];
+};
+
+export function buildExperienceKbSource(
+  entries: readonly ProjectKbEntry[],
+  context: ExperienceKbContextFilter = {},
+): ExperienceKbSource | undefined {
   if (!entries.length) return undefined;
   return {
     retrieve(query) {
@@ -195,6 +206,11 @@ function buildExperienceKbSource(entries: readonly ProjectKbEntry[]): Experience
       return retrieveFromProjectKbEntries(eligible, {
         query: query.queryText,
         scopes,
+        domain: context.domain,
+        activePackages: context.activePackages,
+        repoSha: context.repoSha,
+        excludeTasks: context.excludeTasks,
+        excludeSourceGroups: context.excludeSourceGroups,
         topK: query.topK ?? 4,
       });
     },

@@ -1,18 +1,12 @@
 ---
-title: Diagnose and Plan Minimal Software Patch
----
-(
-  issueDescription: string,
-  failingOutput: string,
-  relevantFiles: Record<string, string>,
+description: Diagnose a software failure and plan the smallest clean patch.
+args:
+  issueDescription: string
+  failingOutput: string
+  relevantFiles: Record<string, string>
   mountedPlaybooks: string
-) -> {
-  rootCause: string;
-  targetFiles: string[];
-  patchPlan: string[];
-  verificationCommand: string;
-}
-
+returns: { rootCause: string; targetFiles: string[]; patchPlan: string[]; verificationCommand: string }
+---
 Inspect `issueDescription`, `failingOutput`, and `relevantFiles`, applying any relevant guidance in `mountedPlaybooks`.
 
 1. State the concrete `rootCause` grounded in the observed failure and source code.

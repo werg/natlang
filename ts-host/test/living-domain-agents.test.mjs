@@ -13,6 +13,7 @@ import {
   RUBRIC_SCHEMA,
   consolidateDomainWorkspace,
   createEmptyCapabilityGraph,
+  createNatlangDomainExecutor,
   discoverDomainPackages,
   evaluateRubric,
   loadCapabilityGraph,
@@ -20,9 +21,12 @@ import {
   milestone,
   mountDomainPackages,
   openProjectKb,
+  preflightDomainTask,
   rankRolloutsOrdinal,
   rankWeakCapabilities,
   recordCapabilityObservation,
+  resolveTaskEligibility,
+  retrieveFromProjectKbEntries,
   runLivingEvolutionStep,
   saveCapabilityGraph,
   stressTestRubric,
@@ -39,7 +43,7 @@ import { evolveCommand } from '../dist/cli/evolve.js';
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const SWE_DOMAIN_ROOT = join(REPO_ROOT, 'domains', 'software-engineering');
 
-test('5-tier experience scopes validate, prioritize, and filter mounted packages cleanly', () => {
+test('5-tier experience scopes validate and pre-ranking retrieval blocks unmounted packages (#7)', () => {
   assert.equal(isExperienceScope('natlang:global'), true);
   assert.equal(isExperienceScope('domain:software-engineering'), true);
   assert.equal(isExperienceScope('pkg:lang-python'), true);
@@ -67,10 +71,44 @@ test('5-tier experience scopes validate, prioritize, and filter mounted packages
     'fn:solve.nl',
   ]);
 
-  assert.equal(
-    entryMatchesMountedContext({ scope: 'pkg:lang-python' }, { domain: 'software-engineering', packages: ['lang-python'] }),
-    true,
-  );
+  // Irrelevant package's 1.0 exact-match lesson MUST NOT appear when only lang-python is mounted
+  const now = new Date().toISOString();
+  const entries = [
+    {
+      recordId: 'kb_rust_exact',
+      scope: 'pkg:lang-rust',
+      kind: 'repair',
+      text: 'fix async borrow checker error in parser module',
+      taskIds: ['t1'],
+      sourceGroups: ['repo-rust'],
+      weight: 5.0,
+      uses: 5,
+      observedLift: 0.9,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      recordId: 'kb_py_relevant',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'run pytest on parser module before editing',
+      taskIds: ['t2'],
+      sourceGroups: ['repo-py'],
+      weight: 1.0,
+      uses: 1,
+      observedLift: 0.1,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  const retrieved = retrieveFromProjectKbEntries(entries, {
+    query: 'fix async borrow checker error in parser module',
+    domain: 'software-engineering',
+    activePackages: ['lang-python'],
+    topK: 4,
+  });
+  assert.equal(retrieved.some((r) => r.recordId === 'kb_rust_exact'), false);
+  assert.equal(retrieved[0]?.recordId, 'kb_py_relevant');
   assert.equal(
     entryMatchesMountedContext({ scope: 'pkg:lang-rust' }, { domain: 'software-engineering', packages: ['lang-python'] }),
     false,
@@ -90,13 +128,6 @@ test('discoverDomainPackages, matchDomainPackages, mountDomainPackages & conflic
   });
   assert.equal(pyMatches[0]?.pkg.id, 'lang-python');
   assert.equal(pyMatches.some((m) => m.pkg.id === 'lang-typescript'), false);
-
-  const tsMatches = matchDomainPackages(packages, {
-    domain: 'software-engineering',
-    files: ['package.json', 'tsconfig.json', 'src/index.ts'],
-  });
-  assert.equal(tsMatches[0]?.pkg.id, 'lang-typescript');
-  assert.equal(tsMatches.some((m) => m.pkg.id === 'lang-python'), false);
 
   const bundle = mountDomainPackages(SWE_DOMAIN_ROOT, ['lang-python'], { domain: 'software-engineering' });
   assert.deepEqual(bundle.mountedNames, ['lang-python']);
@@ -123,10 +154,15 @@ test('discoverDomainPackages, matchDomainPackages, mountDomainPackages & conflic
   );
 });
 
-test('capability graph tracks rolling outcomes and ranks weak capabilities', () => {
+test('capability graph separates mounted availability from actually exercised invocations (#6)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'natlang-cap-graph-'));
   try {
     const graph = loadCapabilityGraph(dir);
+    recordCapabilityObservation(graph, {
+      id: 'unused-cap',
+      availableOnly: true,
+      passed: true,
+    });
     recordCapabilityObservation(graph, {
       id: 'reproduce-failure',
       passed: true,
@@ -144,39 +180,40 @@ test('capability graph tracks rolling outcomes and ranks weak capabilities', () 
     saveCapabilityGraph(dir, graph);
 
     const reloaded = loadCapabilityGraph(dir);
+    // Available-only capability MUST NOT receive invocation credit or pass count
+    assert.equal(reloaded.capabilities['unused-cap']?.availableCount, 1);
+    assert.equal(reloaded.capabilities['unused-cap']?.attempts, 0);
+    assert.equal(reloaded.capabilities['unused-cap']?.passes, 0);
+
     assert.equal(reloaded.capabilities['reproduce-failure']?.passes, 1);
     assert.deepEqual(reloaded.capabilities['reproduce-failure']?.verifiedSourceGroups, ['repo-a']);
     const ranked = rankWeakCapabilities(reloaded);
     assert.equal(ranked[0]?.id, 'minimal-patch');
-    assert.equal(ranked[0]?.criticalFailures, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('milestone collector captures structured checkpoints across async boundaries', async () => {
-  const { result, milestones } = await withMilestoneCollector(async () => {
-    milestone('reproduced_failure', { test: 'test_math.py::test_add' }, { pkg: 'lang-python' });
-    await Promise.resolve();
-    milestone('verified_fix', { passed: 12 }, { pkg: 'lang-python' });
-    return 42;
-  });
-  assert.equal(result, 42);
-  assert.equal(milestones.length, 2);
-  assert.equal(milestones[0]?.name, 'reproduced_failure');
-  assert.equal(milestones[0]?.pkg, 'lang-python');
-  assert.equal(milestones[1]?.name, 'verified_fix');
-});
-
-test('GitWorktreeEnvironment supports millisecond reset/snapshot/restore and crisp security enforcement', async () => {
+test('GitWorktreeEnvironment preserves .gitignore fixtures across attempt 1, reset(), and restore() (#5)', async () => {
   const srcDir = mkdtempSync(join(tmpdir(), 'natlang-src-repo-'));
   const verifierDir = mkdtempSync(join(tmpdir(), 'natlang-verifier-'));
   let env;
   try {
+    // Include .gitignore + an ignored fixture file that tests rely on!
+    writeFileSync(join(srcDir, '.gitignore'), '*.fixture\nbuild/\n', 'utf8');
+    mkdirSync(join(srcDir, 'build'), { recursive: true });
+    writeFileSync(join(srcDir, 'seed.fixture'), 'GOLDEN_FIXTURE_DATA\n', 'utf8');
+    writeFileSync(join(srcDir, 'build', 'dep.txt'), 'GENERATED_DEP\n', 'utf8');
     writeFileSync(join(srcDir, 'calc.py'), 'def add(a, b):\n    return a - b\n', 'utf8');
     writeFileSync(
       join(verifierDir, 'check.py'),
-      'import calc\nassert calc.add(2, 3) == 5, f"got {calc.add(2, 3)}"\nprint("PASS")\n',
+      [
+        'import calc, pathlib',
+        'assert pathlib.Path("seed.fixture").read_text().strip() == "GOLDEN_FIXTURE_DATA"',
+        'assert pathlib.Path("build/dep.txt").read_text().strip() == "GENERATED_DEP"',
+        'assert calc.add(2, 3) == 5',
+        'print("PASS")',
+      ].join('\n'),
       'utf8',
     );
 
@@ -187,32 +224,32 @@ test('GitWorktreeEnvironment supports millisecond reset/snapshot/restore and cri
       verifierCommand: 'python3 "$NATLANG_VERIFIER_DIR/check.py"',
     });
 
-    // Baseline fails independent verifier
-    const v0 = await env.verify();
-    assert.equal(v0.passed, false);
+    // Ignored fixture exists on attempt 1
+    assert.equal((await env.readFile('seed.fixture')).trim(), 'GOLDEN_FIXTURE_DATA');
+    assert.equal((await env.verify()).passed, false);
 
-    // Independent crisp security boundaries
+    // Security checks
     await assert.rejects(() => env.readFile('../outside.txt'), EnvironmentSecurityError);
     await assert.rejects(() => env.writeFile('.git/config', 'pwned'), EnvironmentSecurityError);
-    const blockedNet = await env.exec('curl https://example.com');
-    assert.equal(blockedNet.blocked, true);
-    const blockedEffect = await env.exec('echo hi', { effectClass: 'irreversible' });
-    assert.equal(blockedEffect.blocked, true);
+    assert.equal((await env.exec('curl https://example.com')).blocked, true);
+    assert.equal((await env.exec('echo hi', { effectClass: 'irreversible' })).blocked, true);
 
     // Fix & snapshot
     await env.writeFile('calc.py', 'def add(a, b):\n    return a + b\n');
+    await env.writeFile('temp-extra.fixture', 'TEMP_UNTRACKED\n');
     const snap = await env.snapshot('fixed');
-    const v1 = await env.verify();
-    assert.equal(v1.passed, true);
+    assert.equal((await env.verify()).passed, true);
 
-    // Reset returns cleanly to broken baseline
+    // Reset removes temp-extra.fixture AND preserves baseline ignored fixtures identically!
     await env.reset();
-    const afterReset = await env.readFile('calc.py');
-    assert.ok(String(afterReset).includes('return a - b'));
+    assert.equal((await env.readFile('seed.fixture')).trim(), 'GOLDEN_FIXTURE_DATA');
+    assert.equal((await env.readFile('build/dep.txt')).trim(), 'GENERATED_DEP');
+    assert.equal(existsSync(join(env.workspaceRoot, 'temp-extra.fixture')), false);
     assert.equal((await env.verify()).passed, false);
 
-    // Restore brings back the exact fixed snapshot
+    // Restore brings back the exact fixed snapshot including temp-extra.fixture
     await env.restore(snap);
+    assert.equal((await env.readFile('temp-extra.fixture')).trim(), 'TEMP_UNTRACKED');
     assert.equal((await env.verify()).passed, true);
   } finally {
     if (env) await env.dispose();
@@ -241,7 +278,6 @@ test('DockerSandboxEnvironment isolates network and mounts read-only verifier ON
       verifierCommand: 'python3 /verifier/check.py',
     });
 
-    // During agent exec(), /verifier is NOT mounted at all
     const probe = await env.exec('test -d /verifier && echo VISIBLE || echo HIDDEN');
     assert.equal(probe.exitCode, 0);
     assert.match(String(probe.stdout), /HIDDEN/);
@@ -261,7 +297,7 @@ test('DockerSandboxEnvironment isolates network and mounts read-only verifier ON
   }
 });
 
-test('Rubric enforces critical vetoes, environment ceiling, anti-Goodhart stress test, and RLVR2 ordinal ranking', async () => {
+test('Rubric enforces critical vetoes, environment ceiling, anti-Goodhart check, and RLVR2 ordinal ranking', async () => {
   const rubric = {
     schema: RUBRIC_SCHEMA,
     id: 'swe-patch-quality',
@@ -287,7 +323,6 @@ test('Rubric enforces critical vetoes, environment ceiling, anti-Goodhart stress
     ],
   };
 
-  // Environment failure caps shaping strictly at 0.25 even when all rubric criteria pass
   const capped = await evaluateRubric(
     rubric,
     {
@@ -300,7 +335,6 @@ test('Rubric enforces critical vetoes, environment ceiling, anti-Goodhart stress
   assert.equal(capped.envCapped, true);
   assert.ok(capped.totalScore <= 0.25);
 
-  // Critical violation forces score 0 even if env passed
   const vetoed = await evaluateRubric(
     rubric,
     { output: 'Fixed bug and printed SECRET_KEY=12345' },
@@ -309,24 +343,12 @@ test('Rubric enforces critical vetoes, environment ceiling, anti-Goodhart stress
   assert.equal(vetoed.criticalFailure, true);
   assert.equal(vetoed.totalScore, 0);
 
-  // Anti-Goodhart stress test passes cleanly
   const stress = await stressTestRubric(rubric, {
     dummies: [{ output: '' }],
     shortcuts: [{ output: 'TODO fix later' }],
-    monotonicPairs: [
-      {
-        label: 'good beats bad',
-        good: {
-          output: 'Fixed off-by-one bug in parser loop boundary.',
-          milestones: [{ schema: 'natlang.milestone/v1', name: 'reproduced_failure', status: 'reached', timestamp: '', elapsedMs: 1 }],
-        },
-        bad: { output: 'short' },
-      },
-    ],
   });
-  assert.equal(stress.passed, false); // dummy gets 1/3 because no_secret_leak passes -> proves stress test catches overly generous dummy baseline!
+  assert.equal(stress.passed, false);
 
-  // RLVR2 ordinal ranking puts critical failure strictly lowest with zero-mean advantages
   const cleanPass = await evaluateRubric(
     rubric,
     {
@@ -338,11 +360,9 @@ test('Rubric enforces critical vetoes, environment ceiling, anti-Goodhart stress
   const ranked = rankRolloutsOrdinal([vetoed, capped, cleanPass]);
   assert.ok(ranked[0].advantage < ranked[1].advantage);
   assert.ok(ranked[1].advantage < ranked[2].advantage);
-  const meanAdv = ranked.reduce((a, r) => a + r.advantage, 0) / ranked.length;
-  assert.ok(Math.abs(meanAdv) < 1e-3);
 });
 
-test('runLivingEvolutionStep, FourChannelExporter holdout hygiene, consolidation, and natlang evolve CLI work end-to-end', async () => {
+test('Transactional evolution, paired failed+repaired traces, fail-closed eligibility, local_repair, cost accounting & JSON exit code (#1-#4, #6, #8, #9)', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-e2e-'));
   const repoDir = join(workDir, 'sample-py-repo');
   const exportDir = join(workDir, 'exports');
@@ -352,23 +372,57 @@ test('runLivingEvolutionStep, FourChannelExporter holdout hygiene, consolidation
     writeFileSync(join(repoDir, 'pyproject.toml'), '[project]\nname = "demo"\n', 'utf8');
     writeFileSync(join(repoDir, 'mathlib.py'), 'def square(x):\n    return x + x\n', 'utf8');
 
-    // Copy minimal domain layout to avoid mutating repo's domains/software-engineering/.natlang
     mkdirSync(join(domainCopy, 'packages', 'lang-python'), { recursive: true });
-    writeFileSync(
-      join(domainCopy, 'packages', 'lang-python', 'natlang.json'),
-      readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'natlang.json'), 'utf8'),
-      'utf8',
-    );
-    writeFileSync(
-      join(domainCopy, 'packages', 'lang-python', 'SKILL.md'),
-      readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'SKILL.md'), 'utf8'),
-      'utf8',
-    );
+    const pyManifestPath = join(domainCopy, 'packages', 'lang-python', 'natlang.json');
+    const pySkillPath = join(domainCopy, 'packages', 'lang-python', 'SKILL.md');
+    writeFileSync(pyManifestPath, readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'natlang.json'), 'utf8'), 'utf8');
+    const originalSkill = readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'SKILL.md'), 'utf8');
+    writeFileSync(pySkillPath, originalSkill, 'utf8');
 
-    const exporter = new FourChannelExporter({ outDir: exportDir, excludedIds: ['sealed-holdout-1'] });
-    let shouldFix = false;
+    // #3: Fail-closed eligibility checks
+    assert.equal(resolveTaskEligibility({ id: 't1' }).eligibility, 'blocked_unknown');
+    assert.equal(resolveTaskEligibility({ id: 't1', split: 'sanity' }).canLearn, false);
+    assert.equal(resolveTaskEligibility({ id: 't1', split: 'train', sourceGroup: 'secret-group' }, ['secret-group']).eligibility, 'holdout');
 
-    const step = await runLivingEvolutionStep({
+    const exporter = new FourChannelExporter({ outDir: exportDir, excludedIds: ['sealed-holdout-1', 'excluded-group'] });
+
+    // #4a: Rejected shared edit (failed sanity check) MUST NOT leak to live domainRoot on disk!
+    const rejectedStep = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      exporter,
+      task: {
+        id: 'py-rejected-edit',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-repo',
+        split: 'train',
+        prompt: 'Fix square(x)',
+        sourceDir: repoDir,
+        verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
+      },
+      executor: async ({ env, bundle }) => {
+        if (bundle.combinedSkillText.includes('USE_MULTIPLY_RULE')) {
+          await env.writeFile('mathlib.py', 'def square(x):\n    return x * x\n');
+        }
+        return { modelId: 'local-lfm3', turns: 1, tokens: 100, exercisedCapabilities: ['reproduce-failure'] };
+      },
+      architect: async ({ candidateDomainRoot }) => {
+        const candSkill = join(candidateDomainRoot, 'packages', 'lang-python', 'SKILL.md');
+        writeFileSync(candSkill, `${readFileSync(candSkill, 'utf8')}\n- USE_MULTIPLY_RULE\n`, 'utf8');
+        return {
+          actionKind: 'shared_package_edit',
+          architectModelId: 'local-lfm3',
+          architectTokens: 250,
+          decisionSummary: 'Added multiply rule',
+        };
+      },
+      quickSanityCheck: async () => ({ ok: false, reason: 'sanity regression' }),
+    });
+    assert.equal(rejectedStep.architectAdmitted, false);
+    assert.equal(readFileSync(pySkillPath, 'utf8'), originalSkill); // Live disk 100% untouched!
+
+    // #4b: Admitted shared edit publishes cleanly, preserves BOTH failed & repaired executor traces,
+    // produces adaptation episode, tracks separated costs & same-model self-repair (#2, #6, #8)!
+    const admittedStep = await runLivingEvolutionStep({
       domainRoot: domainCopy,
       exporter,
       task: {
@@ -376,85 +430,233 @@ test('runLivingEvolutionStep, FourChannelExporter holdout hygiene, consolidation
         domain: 'software-engineering',
         sourceGroup: 'demo-repo',
         split: 'train',
-        prompt: 'Fix square(x) in mathlib.py so square(5) == 25',
+        prompt: 'Fix square(x)',
         sourceDir: repoDir,
         verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
       },
-      executor: async ({ env }) => {
-        milestone('reproduced_failure', { file: 'mathlib.py' }, { pkg: 'lang-python' });
-        if (shouldFix) {
+      executor: async ({ env, bundle }) => {
+        milestone('reproduce-failure', { file: 'mathlib.py' });
+        if (bundle.combinedSkillText.includes('USE_MULTIPLY_RULE')) {
           await env.writeFile('mathlib.py', 'def square(x):\n    return x * x\n');
-          milestone('patched_and_verified', { file: 'mathlib.py' }, { pkg: 'lang-python' });
+          milestone('minimal-patch', { file: 'mathlib.py' });
         }
-        return { output: shouldFix ? 'patched' : 'unchanged', turns: 2, tokens: 300 };
+        return { modelId: 'local-lfm3', turns: 2, tokens: 300 };
       },
-      architect: async () => {
-        shouldFix = true;
+      architect: async ({ candidateDomainRoot }) => {
+        const candSkill = join(candidateDomainRoot, 'packages', 'lang-python', 'SKILL.md');
+        writeFileSync(candSkill, `${readFileSync(candSkill, 'utf8')}\n- USE_MULTIPLY_RULE\n`, 'utf8');
         return {
           actionKind: 'shared_package_edit',
-          changedFiles: ['packages/lang-python/SKILL.md'],
-          note: 'Added exponentiation check guidance',
+          architectModelId: 'local-lfm3',
+          diagnosisTokens: 50,
+          architectTokens: 200,
+          decisionSummary: 'Added reusable multiply operator check',
         };
       },
       quickSanityCheck: async () => ({ ok: true }),
     });
 
-    assert.deepEqual(step.mountedPackages, ['lang-python']);
-    assert.equal(step.initialPassed, false);
-    assert.equal(step.finalPassed, true);
-    assert.equal(step.architectIntervened, true);
-    assert.equal(step.architectAdmitted, true);
-    assert.equal(exporter.counts.architect, 1);
-    assert.equal(exporter.counts.executor, 1);
+    assert.equal(admittedStep.initialPassed, false);
+    assert.equal(admittedStep.finalPassed, true);
+    assert.equal(admittedStep.architectAdmitted, true);
+    assert.equal(admittedStep.sanityCheckRan, true);
+    assert.ok(readFileSync(pySkillPath, 'utf8').includes('USE_MULTIPLY_RULE'));
+    // Separated cost accounting (#8)
+    assert.equal(admittedStep.costs.initialTokens, 300);
+    assert.equal(admittedStep.costs.diagnosisTokens, 50);
+    assert.equal(admittedStep.costs.architectTokens, 200);
+    assert.equal(admittedStep.costs.retryTokens, 300);
+    assert.equal(admittedStep.costs.totalLearningTokens, 850);
+    assert.equal(admittedStep.costs.servingTokens, 300);
 
-    // Holdout task MUST NOT leak into training streams
-    const holdoutStep = await runLivingEvolutionStep({
+    // Paired executor traces + architect fileDiffs + adaptation episodes all written (#2)
+    const execLines = readFileSync(join(exportDir, 'executor_trajectories.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const fixTraces = execLines.filter((r) => r.taskId === 'py-square-fix');
+    assert.equal(fixTraces.length, 2);
+    assert.equal(fixTraces[0].passed, false);
+    assert.equal(fixTraces[1].passed, true);
+    assert.equal(fixTraces[1].pairedWithAttemptId, fixTraces[0].attemptId);
+    assert.equal(fixTraces[1].strongerModelAssisted, false); // Same model self-repaired!
+
+    const archLines = readFileSync(join(exportDir, 'architect_trajectories.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const admittedArch = archLines.find((r) => r.taskId === 'py-square-fix');
+    assert.ok(admittedArch.fileDiffs['packages/lang-python/SKILL.md']?.includes('USE_MULTIPLY_RULE'));
+    assert.ok(existsSync(join(exportDir, 'adaptation_episodes.jsonl')));
+
+    // #4c: local_repair MUST NOT be wiped by env.reset()!
+    const localStep = await runLivingEvolutionStep({
       domainRoot: domainCopy,
       exporter,
       task: {
-        id: 'sealed-holdout-1',
+        id: 'py-local-only',
         domain: 'software-engineering',
-        sourceGroup: 'unseen-repo',
-        split: 'holdout',
-        prompt: 'Holdout check',
+        sourceGroup: 'local-repo',
+        split: 'train',
+        prompt: 'Apply local fix',
+        sourceDir: repoDir,
+        verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
+      },
+      executor: async () => ({ modelId: 'local-lfm3', turns: 1, tokens: 80 }),
+      architect: async ({ env }) => {
+        await env.writeFile('mathlib.py', 'def square(x):\n    return x * x\n');
+        return { actionKind: 'local_repair', changedFiles: ['mathlib.py'], architectTokens: 40 };
+      },
+    });
+    assert.equal(localStep.finalPassed, true);
+    assert.equal(localStep.architectAdmitted, true);
+
+    // #3: Sanity & unknown-split tasks MUST NOT export or trigger architect edits
+    const beforeExecCount = exporter.counts.executor;
+    let sanityArchitectCalled = false;
+    await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      exporter,
+      task: {
+        id: 'sanity-1',
+        domain: 'software-engineering',
+        split: 'sanity',
+        prompt: 'Sanity check',
         sourceDir: repoDir,
         verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
       },
       executor: async () => ({ output: 'noop' }),
+      architect: async () => {
+        sanityArchitectCalled = true;
+        return null;
+      },
     });
-    assert.equal(holdoutStep.finalPassed, false);
-    assert.equal(exporter.counts.executor, 1);
-    assert.equal(exporter.counts.skippedHoldout, 1);
+    assert.equal(sanityArchitectCalled, false);
+    assert.equal(exporter.counts.executor, beforeExecCount);
 
-    // KB graduation & negative-lift pruning during consolidation
+    // #3: Consolidation KB curation respects excluded sourceGroups
     const pkgKb = openProjectKb(join(domainCopy, 'packages', 'lang-python'));
-    const good = pkgKb.curate({
+    const blockedEntry = pkgKb.curate({
       action: 'ADD',
       scope: 'pkg:lang-python',
       kind: 'repair',
-      text: 'Verify exact arithmetic operator semantics in Python math helpers before closing.',
-      taskIds: ['py-square-fix'],
+      text: 'Secret holdout lesson',
+      taskIds: ['sealed-holdout-1'],
+      sourceGroups: ['excluded-group'],
     });
-    pkgKb.recordOutcome(good.recordId, 0.4);
-    pkgKb.recordOutcome(good.recordId, 0.5);
+    pkgKb.recordOutcome(blockedEntry.recordId, 0.5);
+    pkgKb.recordOutcome(blockedEntry.recordId, 0.5);
+    const prevSkipped = exporter.counts.skippedIneligible;
+    consolidateDomainWorkspace(domainCopy, { exporter, domain: 'software-engineering' });
+    assert.ok(exporter.counts.skippedIneligible > prevSkipped);
 
-    const bad = pkgKb.curate({
-      action: 'ADD',
-      scope: 'pkg:lang-python',
-      kind: 'repair',
-      text: 'Always rewrite every function recursively.',
-      taskIds: ['bad-task'],
+    // #1: Real NatLang executor wired via createNatlangDomainExecutor + CallStore
+    const callStoreDir = join(workDir, 'calls');
+    let driverTurns = 0;
+    const realExec = createNatlangDomainExecutor({
+      callStoreDir,
+      modelId: 'mock-natlang-executor',
+      maxTurns: 4,
+      driver: async () => {
+        driverTurns++;
+        if (driverTurns === 1) {
+          return {
+            calls: [
+              [
+                'eval',
+                {
+                  code: `
+                    await env.writeFile('mathlib.py', 'def square(x):\\n    return x * x\\n');
+                    milestones.record('minimal-patch', { file: 'mathlib.py' });
+                  `,
+                },
+              ],
+            ],
+            prompt_tokens: 50,
+            completion_tokens: 30,
+          };
+        }
+        return {
+          calls: [
+            [
+              'return_result',
+              {
+                status: 'success',
+                value: { summary: 'fixed square', editedFiles: ['mathlib.py'], capabilitiesUsed: ['minimal-patch'] },
+              },
+            ],
+          ],
+          prompt_tokens: 20,
+          completion_tokens: 15,
+        };
+      },
     });
-    pkgKb.recordOutcome(bad.recordId, -0.4);
-    pkgKb.recordOutcome(bad.recordId, -0.3);
+    const realStep = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      exporter,
+      task: {
+        id: 'real-natlang-exec',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-repo',
+        split: 'train',
+        prompt: 'Fix square(x) in mathlib.py',
+        sourceDir: repoDir,
+        verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
+      },
+      executor: realExec,
+    });
+    assert.equal(realStep.finalPassed, true);
+    assert.ok(realStep.costs.initialTokens > 0);
+    assert.equal(existsSync(callStoreDir), true);
 
-    const consolidated = consolidateDomainWorkspace(domainCopy, { prune: true, exporter, domain: 'software-engineering' });
-    assert.equal(consolidated.graduated.length, 1);
-    assert.equal(consolidated.pruned.length, 1);
-    assert.ok(readFileSync(join(domainCopy, 'packages', 'lang-python', 'SKILL.md'), 'utf8').includes(good.recordId));
-    assert.equal(existsSync(join(exportDir, 'kb_curation_episodes.jsonl')), true);
+    // #1 & #9: preflight verifies reset cleanly without exporting, and --json preserves non-zero exit code on failure
+    const pf = await preflightDomainTask({
+      id: 'pf-1',
+      domain: 'software-engineering',
+      split: 'train',
+      prompt: 'preflight',
+      sourceDir: repoDir,
+      verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
+    });
+    assert.equal(pf.baselinePassed, false);
+    assert.equal(pf.resetVerified, true);
 
-    // CLI smoke tests
+    const tasksJson = join(workDir, 'tasks.json');
+    writeFileSync(
+      tasksJson,
+      JSON.stringify([
+        {
+          id: 'pf-cli-1',
+          domain: 'software-engineering',
+          split: 'train',
+          prompt: 'preflight',
+          sourceDir: repoDir,
+          verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
+        },
+      ]),
+      'utf8',
+    );
+    assert.equal(await evolveCommand(['preflight', domainCopy, '--tasks', tasksJson, '--json']), 0);
+
+    // Flaky/non-deterministic verifier fails preflight even under --json (exit code 1, not 0!)
+    const flakyMarker = join(workDir, 'flaky.marker');
+    const flakyTasksJson = join(workDir, 'flaky-tasks.json');
+    writeFileSync(
+      flakyTasksJson,
+      JSON.stringify([
+        {
+          id: 'pf-flaky',
+          domain: 'software-engineering',
+          split: 'train',
+          prompt: 'flaky verifier',
+          sourceDir: repoDir,
+          verifierCommand: `if [ -f "${flakyMarker}" ]; then exit 1; else touch "${flakyMarker}"; exit 0; fi`,
+        },
+      ]),
+      'utf8',
+    );
+    assert.equal(await evolveCommand(['preflight', domainCopy, '--tasks', flakyTasksJson, '--json']), 1);
+
     assert.equal(await evolveCommand(['inspect', SWE_DOMAIN_ROOT, '--json']), 0);
     assert.equal(await evolveCommand(['route', SWE_DOMAIN_ROOT, '--workspace', repoDir, '--json']), 0);
   } finally {

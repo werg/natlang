@@ -1,12 +1,16 @@
 /**
- * `natlang evolve`: inspect, route, consolidate, and run living domain-expert NatLang codebases.
+ * `natlang evolve`: inspect, route, preflight, consolidate, and run living domain-expert NatLang codebases.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { output, usageError } from './args.js';
 import {
   consolidateDomainWorkspace,
+  createNatlangDomainArchitect,
+  createNatlangDomainExecutor,
   FourChannelExporter,
+  loadExclusionIds,
+  preflightDomainTask,
   runLivingEvolutionStep,
   type DomainTaskSpec,
 } from '../evolution/index.js';
@@ -22,8 +26,9 @@ import { inspectProjectCompiledArtifacts } from '../runtime/compiled-artifacts.j
 export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve inspect [DOMAIN_DIR] [--json]
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
-  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--out DIR] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--out DIR] [--json]`;
+  natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
+  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--exclusions FILE] [--out DIR] [--json]
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect-profile NAME] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
   const root = resolve(rootDir);
@@ -70,6 +75,16 @@ function takeBool(args: string[], flag: string): boolean {
   if (idx < 0) return false;
   args.splice(idx, 1);
   return true;
+}
+
+function resolveExclusions(domainRoot: string, explicitPath?: string): Set<string> {
+  const out = new Set<string>();
+  const defaultPath = join(domainRoot, '.natlang', 'exclusions.json');
+  for (const id of loadExclusionIds(defaultPath)) out.add(id);
+  if (explicitPath) {
+    for (const id of loadExclusionIds(explicitPath)) out.add(id);
+  }
+  return out;
 }
 
 export async function evolveCommand(argv: string[]): Promise<number> {
@@ -127,7 +142,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       lines.push('', 'Top capabilities to strengthen next:');
       for (const item of weak.slice(0, 5)) {
         lines.push(
-          `  - ${item.id}: pass=${(item.passRate * 100).toFixed(0)}% (${item.attempts} runs), frontier=${(item.frontierAssistRate * 100).toFixed(0)}%, crit=${item.criticalFailures}, priority=${item.practicePriority}`,
+          `  - ${item.id}: pass=${(item.passRate * 100).toFixed(0)}% (${item.attempts} invoked), frontier=${(item.frontierAssistRate * 100).toFixed(0)}%, crit=${item.criticalFailures}, priority=${item.practicePriority}`,
         );
       }
     }
@@ -175,13 +190,62 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (sub === 'preflight') {
+    const tasksPath = takeFlag(args, '--tasks');
+    if (!tasksPath) throw usageError('natlang evolve preflight requires --tasks FILE.json');
+    const sandbox = takeFlag(args, '--sandbox') as 'git' | 'docker' | undefined;
+    const image = takeFlag(args, '--image');
+    const exclusionsPath = takeFlag(args, '--exclusions');
+    const domainRoot = resolve(args[0] ?? '.');
+    const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
+    const rawTasks = JSON.parse(readFileSync(resolve(tasksPath), 'utf8')) as DomainTaskSpec[];
+    if (!Array.isArray(rawTasks)) throw usageError('--tasks JSON must be an array of task specs');
+
+    const results = [];
+    for (const rawTask of rawTasks) {
+      const task: DomainTaskSpec = {
+        ...rawTask,
+        sourceDir: resolve(rawTask.sourceDir),
+        ...(sandbox ? { sandbox } : {}),
+        ...(image ? { dockerImage: image } : {}),
+      };
+      results.push(await preflightDomainTask(task, { excludedIds }));
+    }
+
+    const resetFailures = results.filter((r) => !r.resetVerified).length;
+    const criticalFailures = results.filter((r) => r.criticalFailure).length;
+    const summary = {
+      mode: 'preflight',
+      domainRoot,
+      total: results.length,
+      baselinePassed: results.filter((r) => r.baselinePassed).length,
+      resetVerified: results.filter((r) => r.resetVerified).length,
+      resetFailures,
+      criticalFailures,
+      results,
+    };
+    const exitCode = resetFailures > 0 || criticalFailures > 0 ? 1 : 0;
+    if (asJson) {
+      output(JSON.stringify(summary, null, 2), false);
+      return exitCode;
+    }
+    output(
+      `Preflight ${summary.total} tasks: ${summary.resetVerified}/${summary.total} deterministic resets, ` +
+        `${summary.baselinePassed} already passing baseline, ${criticalFailures} critical failures (no training records written)`,
+      false,
+    );
+    return exitCode;
+  }
+
   if (sub === 'consolidate') {
     const minUsesStr = takeFlag(args, '--min-uses');
     const minLiftStr = takeFlag(args, '--min-lift');
+    const exclusionsPath = takeFlag(args, '--exclusions');
     const outDir = takeFlag(args, '--out');
     const prune = takeBool(args, '--prune');
     const domainRoot = resolve(args[0] ?? '.');
-    const exporter = outDir ? new FourChannelExporter({ outDir }) : undefined;
+    const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
+    const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
     const report = consolidateDomainWorkspace(domainRoot, {
       ...(minUsesStr ? { minUses: Number(minUsesStr) } : {}),
       ...(minLiftStr ? { minLift: Number(minLiftStr) } : {}),
@@ -206,11 +270,71 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     if (!tasksPath) throw usageError('natlang evolve run requires --tasks FILE.json');
     const sandbox = takeFlag(args, '--sandbox') as 'git' | 'docker' | undefined;
     const image = takeFlag(args, '--image');
+    const profile = takeFlag(args, '--profile');
+    const provider = takeFlag(args, '--provider');
+    const model = takeFlag(args, '--model');
+    const architectProfile = takeFlag(args, '--architect-profile');
+    const architectProvider = takeFlag(args, '--architect-provider');
+    const architectModel = takeFlag(args, '--architect-model');
+    const enableArchitect = takeBool(args, '--architect');
+    const exclusionsPath = takeFlag(args, '--exclusions');
+    const callStoreDir = takeFlag(args, '--call-store');
     const outDir = takeFlag(args, '--out');
     const domainRoot = resolve(args[0] ?? '.');
+    const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
+
     const rawTasks = JSON.parse(readFileSync(resolve(tasksPath), 'utf8')) as DomainTaskSpec[];
     if (!Array.isArray(rawTasks)) throw usageError('--tasks JSON must be an array of task specs');
-    const exporter = outDir ? new FourChannelExporter({ outDir }) : undefined;
+    const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
+
+    const executor = createNatlangDomainExecutor({
+      ...(profile ? { profile } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(callStoreDir ? { callStoreDir } : {}),
+    });
+
+    const useArchitect = Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
+    const architect = useArchitect
+      ? createNatlangDomainArchitect({
+          profile: architectProfile ?? profile,
+          provider: architectProvider ?? provider,
+          model: architectModel ?? model,
+          ...(callStoreDir ? { callStoreDir } : {}),
+          isStrongerModel: Boolean(architectProfile || architectProvider || architectModel),
+        })
+      : undefined;
+
+    const sanityTasks = rawTasks
+      .filter((t) => t.split === 'sanity')
+      .map((t) => ({
+        ...t,
+        sourceDir: resolve(t.sourceDir),
+        ...(sandbox ? { sandbox } : {}),
+        ...(image ? { dockerImage: image } : {}),
+      }));
+
+    const quickSanityCheck = sanityTasks.length
+      ? async (candidateDomainRoot: string) => {
+          for (const st of sanityTasks) {
+            const res = await runLivingEvolutionStep({
+              domainRoot: candidateDomainRoot,
+              task: st,
+              executor,
+              excludedIds,
+              persistCapabilityGraph: false,
+            });
+            if (res.criticalFailure || !res.finalPassed) {
+              return {
+                ok: false,
+                criticalFailure: res.criticalFailure,
+                reason: `sanity task "${st.id}" failed (${res.verifierSummary})`,
+              };
+            }
+          }
+          return { ok: true };
+        }
+      : undefined;
 
     const results = [];
     for (const rawTask of rawTasks) {
@@ -220,34 +344,38 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(sandbox ? { sandbox } : {}),
         ...(image ? { dockerImage: image } : {}),
       };
-      // Dry-verify baseline run (executes verifier directly in resettable sandbox when no custom executor is supplied).
       const step = await runLivingEvolutionStep({
         domainRoot,
         task,
+        executor,
+        architect,
+        quickSanityCheck,
+        excludedIds,
         exporter,
-        executor: async () => ({ output: null, turns: 0, tokens: 0, traceSummary: 'baseline-verifier-check' }),
       });
       results.push(step);
     }
 
+    const criticalFailures = results.filter((r) => r.criticalFailure).length;
     const summary = {
       domainRoot,
       total: results.length,
       passed: results.filter((r) => r.finalPassed).length,
-      criticalFailures: results.filter((r) => r.criticalFailure).length,
+      criticalFailures,
       exported: exporter?.counts ?? null,
       results,
     };
+    const exitCode = criticalFailures > 0 ? 1 : 0;
     if (asJson) {
       output(JSON.stringify(summary, null, 2), false);
-      return 0;
+      return exitCode;
     }
     output(
-      `Evaluated ${summary.total} tasks: ${summary.passed}/${summary.total} passed (${summary.criticalFailures} critical failures)`,
+      `Evaluated ${summary.total} tasks: ${summary.passed}/${summary.total} passed (${criticalFailures} critical failures)`,
       false,
     );
-    return summary.criticalFailures > 0 ? 1 : 0;
+    return exitCode;
   }
 
-  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, consolidate, or run`);
+  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, or run`);
 }

@@ -215,6 +215,7 @@ export type {
 } from './memory/project-kb.js';
 export {
   CRISP_FAST_PATH_SCHEMA,
+  buildExperienceKbSource,
   clearProjectCompiledArtifacts,
   inspectProjectCompiledArtifacts,
   instantiateCrispFastPathSource,
@@ -223,6 +224,7 @@ export {
 } from './runtime/compiled-artifacts.js';
 export type {
   CompiledCrispManifest,
+  ExperienceKbContextFilter,
   LoadedProjectCompiledArtifacts,
   ProjectCompiledInspection,
 } from './runtime/compiled-artifacts.js';
@@ -300,7 +302,12 @@ export type {
 export {
   FourChannelExporter,
   consolidateDomainWorkspace,
+  createNatlangDomainArchitect,
+  createNatlangDomainExecutor,
   createTaskEnvironment,
+  loadExclusionIds,
+  preflightDomainTask,
+  resolveTaskEligibility,
   runLivingEvolutionStep,
 } from './evolution/index.js';
 export type {
@@ -317,4 +324,10 @@ export type {
   ExecutorTrajectoryRecord,
   FourChannelExporterOptions,
   KbCurationEpisodeRecord,
+  ModelRunnerConfig,
+  PreflightTaskResult,
+  RunProvenance,
+  SeparatedLearningCosts,
+  TaskEligibility,
+  TaskEligibilityResult,
 } from './evolution/index.js';

@@ -49,6 +49,12 @@ export type ProjectKbFile = {
 export type ProjectKbRetrieveOptions = {
   query: string;
   scopes?: readonly ExperienceScope[];
+  /** Active domain for filtering `domain:<name>` entries before ranking. */
+  domain?: string;
+  /** Currently mounted package IDs for filtering `pkg:<name>` entries before ranking. */
+  activePackages?: readonly string[];
+  /** Active workspace/repo id for filtering `repo:<sha>` entries when set. */
+  repoSha?: string;
   excludeTasks?: readonly string[];
   excludeSourceGroups?: readonly string[];
   topK?: number;
@@ -167,7 +173,14 @@ export function retrieveFromProjectKbEntries(
 
   const scored: RetrievedExperience[] = [];
   for (const entry of entries) {
-    if (scopeSet && !scopeSet.has(entry.scope)) continue;
+    if (scopeSet) {
+      if (!scopeSet.has(entry.scope)) continue;
+    } else {
+      // Without an explicit scope allowlist, strictly enforce mounted domain/package/repo context
+      // so irrelevant package or domain lessons can never leak into ranking.
+      if (!entryMatchesMountedContext(entry, { domain: options.domain, packages: options.activePackages })) continue;
+      if (options.repoSha && entry.scope.startsWith('repo:') && entry.scope !== `repo:${options.repoSha}`) continue;
+    }
     if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
     if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
 

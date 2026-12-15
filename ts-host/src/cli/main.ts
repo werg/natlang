@@ -411,8 +411,9 @@ protected item (types.ts, protect: lists) changed; it prints the rollback comman
   evolve: `Living domain-expert evolution commands:
   natlang evolve inspect [DOMAIN_DIR] [--json]
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
-  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--out DIR] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--out DIR] [--json]`,
+  natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
+  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--exclusions FILE] [--out DIR] [--json]
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect-profile NAME] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`,
 };
 HELP_TOPICS.package = HELP_TOPICS.packages!;
 

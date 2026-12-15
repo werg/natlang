@@ -1,8 +1,10 @@
 ---
-title: Build Focused Python Reproduction Command
+description: Build a focused Python reproduction command before editing code.
+args:
+  issueDescription: string
+  testFiles: string[]
+returns: { command: string; rationale: string }
 ---
-(issueDescription: string, testFiles: string[]) -> { command: string; rationale: string }
-
 Choose the fastest, most targeted `pytest` or `unittest` command to reproduce `issueDescription` given `testFiles`.
 
 1. Prefer running a single relevant test file from `testFiles` with `-q` over running the full suite.

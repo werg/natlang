@@ -1,4 +1,8 @@
-export { FourChannelExporter } from './exporter.js';
+export {
+  FourChannelExporter,
+  loadExclusionIds,
+  resolveTaskEligibility,
+} from './exporter.js';
 export type {
   AdaptationEpisodeRecord,
   ArchitectTrajectoryRecord,
@@ -6,10 +10,15 @@ export type {
   ExecutorTrajectoryRecord,
   FourChannelExporterOptions,
   KbCurationEpisodeRecord,
+  RunProvenance,
+  SeparatedLearningCosts,
+  TaskEligibility,
+  TaskEligibilityResult,
 } from './exporter.js';
 export {
   consolidateDomainWorkspace,
   createTaskEnvironment,
+  preflightDomainTask,
   runLivingEvolutionStep,
 } from './loop.js';
 export type {
@@ -20,4 +29,10 @@ export type {
   DomainTaskSpec,
   EvolutionStepResult,
   ExecutorRunOutput,
+  PreflightTaskResult,
 } from './loop.js';
+export {
+  createNatlangDomainArchitect,
+  createNatlangDomainExecutor,
+} from './agent-runner.js';
+export type { ModelRunnerConfig } from './agent-runner.js';

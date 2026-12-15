@@ -9,10 +9,12 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import {
+  entryMatchesMountedContext,
   loadProjectKb,
   type ProjectKbEntry,
 } from '../memory/project-kb.js';
 import {
+  buildExperienceKbSource,
   inspectProjectCompiledArtifacts,
   loadProjectCompiledArtifacts,
   type LoadedProjectCompiledArtifacts,
@@ -104,15 +106,20 @@ export type CapabilityContract = {
   implementations: string[];
   /** Environments/domains where this capability applies. */
   environments: string[];
-  /** Rolling empirical counts updated from verified runs. */
+  /** How many tasks had this capability mounted/available. */
+  availableCount?: number;
+  /** How many times this capability was actually invoked/exercised (aliased by `attempts`). */
   attempts: number;
+  /** How many times this capability completed its own milestone/check cleanly. */
+  completedCount?: number;
+  /** How many invoked runs also contributed to an end-to-end verified task pass. */
   passes: number;
   frontierAssists: number;
   criticalFailures: number;
   compiledHits: number;
   totalTurns: number;
   totalTokens: number;
-  /** Independent source groups (e.g. repo names, workbook templates) where this capability passed. */
+  /** Independent source groups (e.g. repo names, workbook templates) where this capability was invoked and passed. */
   verifiedSourceGroups: string[];
   /** Known conflicting capabilities or packages observed to cause regressions when co-mounted. */
   conflicts: string[];
@@ -130,6 +137,10 @@ export type CapabilityGraph = {
 export type CapabilityObservation = {
   id: string;
   goal?: string;
+  /** True when the capability was merely mounted/available but NOT actually invoked in this run. */
+  availableOnly?: boolean;
+  /** True when the capability completed its own milestone/check cleanly (defaults to `passed`). */
+  completed?: boolean;
   passed: boolean;
   frontierAssisted?: boolean;
   criticalFailure?: boolean;
@@ -361,22 +372,19 @@ export function mountDomainPackages(
     compiledWarnings.push(...pkgCompiled.warnings);
   }
 
-  // Merge domain-level KB (filtered to global/domain/mounted pkgs) + mounted package KB entries
+  // Merge domain-level + mounted-package KB strictly filtered by mounted domain/packages before ranking.
+  const mountedContext = {
+    domain: options.domain,
+    packages: [...new Set([...mountedIdSet, ...mountedNameSet])],
+  };
   const domainKb = loadProjectKb(root)?.entries ?? [];
-  const filteredDomainKb = domainKb.filter((entry) => {
-    if (entry.scope.startsWith('pkg:')) {
-      const pkgName = entry.scope.slice('pkg:'.length).trim();
-      return mountedIdSet.has(pkgName) || mountedNameSet.has(pkgName);
-    }
-    if (entry.scope.startsWith('domain:') && options.domain) {
-      return entry.scope.slice('domain:'.length).trim() === options.domain.trim();
-    }
-    return true;
-  });
+  const allCandidateKb = [...domainKb, ...resolvedOrder.flatMap((p) => p.kbEntries)];
   const kbById = new Map<string, ProjectKbEntry>();
-  for (const entry of [...filteredDomainKb, ...resolvedOrder.flatMap((p) => p.kbEntries)]) {
+  for (const entry of allCandidateKb) {
+    if (!entryMatchesMountedContext(entry, mountedContext)) continue;
     kbById.set(`${entry.scope}\0${entry.recordId}`, entry);
   }
+  const mergedKbEntries = [...kbById.values()];
 
   // Build budgeted combined SKILL.md playbooks
   const maxSkillChars = Math.max(500, options.maxSkillChars ?? 12_000);
@@ -402,15 +410,19 @@ export function mountDomainPackages(
     mounted: resolvedOrder,
     mountedNames: resolvedOrder.map((p) => p.id),
     combinedSkillText: skillBlocks.join('\n\n'),
-    kbEntries: [...kbById.values()],
+    kbEntries: mergedKbEntries,
     compiled: {
       compiledDecisions: mergedCompiledDecisions,
       decisionArtifacts: mergedDecisionArtifacts,
       crispFastPaths: mergedCrisp,
+      experienceKb: buildExperienceKbSource(mergedKbEntries, {
+        domain: options.domain,
+        activePackages: mountedContext.packages,
+      }),
       counts: {
         decisions: mergedDecisionArtifacts.size,
         crispFastPaths: mergedCrisp.size,
-        kbEntries: kbById.size,
+        kbEntries: mergedKbEntries.length,
       },
       warnings: [...compiledWarnings, ...warnings],
     },
@@ -471,7 +483,9 @@ export function recordCapabilityObservation(graph: CapabilityGraph, obs: Capabil
     prerequisites: [],
     implementations: [],
     environments: [],
+    availableCount: 0,
     attempts: 0,
+    completedCount: 0,
     passes: 0,
     frontierAssists: 0,
     criticalFailures: 0,
@@ -484,29 +498,35 @@ export function recordCapabilityObservation(graph: CapabilityGraph, obs: Capabil
     updatedAt: now,
   };
 
-  existing.attempts += 1;
-  if (obs.passed) existing.passes += 1;
-  if (obs.frontierAssisted) existing.frontierAssists += 1;
-  if (obs.criticalFailure) existing.criticalFailures += 1;
-  if (obs.compiledHit) existing.compiledHits += 1;
-  if (typeof obs.turns === 'number' && Number.isFinite(obs.turns)) existing.totalTurns += Math.max(0, obs.turns);
-  if (typeof obs.tokens === 'number' && Number.isFinite(obs.tokens)) existing.totalTokens += Math.max(0, obs.tokens);
+  existing.availableCount = (existing.availableCount ?? 0) + 1;
   if (obs.goal && existing.goal === existing.id) existing.goal = obs.goal;
-  if (obs.passed && obs.sourceGroup && !existing.verifiedSourceGroups.includes(obs.sourceGroup)) {
-    existing.verifiedSourceGroups.push(obs.sourceGroup);
-  }
   if (obs.implementation && !existing.implementations.includes(obs.implementation)) {
     existing.implementations.push(obs.implementation);
   }
   if (obs.environment && !existing.environments.includes(obs.environment)) {
     existing.environments.push(obs.environment);
   }
-  if (obs.failureMode && !existing.knownFailureModes.includes(obs.failureMode)) {
-    existing.knownFailureModes.push(obs.failureMode);
-    if (existing.knownFailureModes.length > 20) existing.knownFailureModes.shift();
-  }
   if (obs.conflictWith && !existing.conflicts.includes(obs.conflictWith)) {
     existing.conflicts.push(obs.conflictWith);
+  }
+
+  // Only credit or penalize pass/failure/cost when the capability was actually invoked/exercised.
+  if (!obs.availableOnly) {
+    existing.attempts += 1;
+    if (obs.completed ?? obs.passed) existing.completedCount = (existing.completedCount ?? 0) + 1;
+    if (obs.passed) existing.passes += 1;
+    if (obs.frontierAssisted) existing.frontierAssists += 1;
+    if (obs.criticalFailure) existing.criticalFailures += 1;
+    if (obs.compiledHit) existing.compiledHits += 1;
+    if (typeof obs.turns === 'number' && Number.isFinite(obs.turns)) existing.totalTurns += Math.max(0, obs.turns);
+    if (typeof obs.tokens === 'number' && Number.isFinite(obs.tokens)) existing.totalTokens += Math.max(0, obs.tokens);
+    if (obs.passed && obs.sourceGroup && !existing.verifiedSourceGroups.includes(obs.sourceGroup)) {
+      existing.verifiedSourceGroups.push(obs.sourceGroup);
+    }
+    if (obs.failureMode && !existing.knownFailureModes.includes(obs.failureMode)) {
+      existing.knownFailureModes.push(obs.failureMode);
+      if (existing.knownFailureModes.length > 20) existing.knownFailureModes.shift();
+    }
   }
   existing.updatedAt = now;
   graph.capabilities[obs.id] = existing;
