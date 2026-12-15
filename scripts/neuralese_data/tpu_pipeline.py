@@ -170,11 +170,17 @@ def cmd_acquire(args: argparse.Namespace) -> None:
     existing = next((s for s in sessions if s['name'] == session), None)
     assigned_hw = existing['hardware'] if existing else None
     if existing is None:
+        tier_timeout = int(getattr(args, 'tier_timeout', 120) or 120)
         for tier in order:
             print(json.dumps({'event': 'requesting_colab_tpu', 'session': session, 'tier': tier}), flush=True)
             env = {**os.environ, 'COLAB_CLI_ASSIGN_RETRIES': str(args.retries)}
-            res = subprocess.run([COLAB, '--auth=adc', 'new', '-s', session, '--tpu', tier],
-                                 capture_output=True, text=True, timeout=600, env=env)
+            try:
+                subprocess.run(
+                    [COLAB, '--auth=adc', 'new', '-s', session, '--tpu', tier],
+                    capture_output=True, text=True, timeout=tier_timeout, env=env,
+                )
+            except subprocess.TimeoutExpired:
+                print(json.dumps({'event': 'colab_tpu_tier_timeout', 'session': session, 'tier': tier, 'timeout_s': tier_timeout}), flush=True)
             sessions = _list_colab_sessions()
             got = next((s for s in sessions if s['name'] == session), None)
             if got and got['hardware'].strip().upper() == tier:
@@ -409,6 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument('--remote-port', type=int, default=DEFAULT_REMOTE_PORT)
     a.add_argument('--commit', default=None)
     a.add_argument('--retries', type=int, default=2)
+    a.add_argument('--tier-timeout', type=int, default=120)
     a.add_argument('--rebootstrap', action='store_true')
 
     sm = sub.add_parser('smoke')
