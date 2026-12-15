@@ -9,7 +9,7 @@
 
 ## Admitted & Active Workflows — **SEED 30 COMPLETE (30/30)!**
 
-**Current Scoreboard:** **30 Admitted Real Workflows** (**20/20 Train COMPLETE!** + **5/5 Standing Eval COMPLETE!** + **5/5 Sealed Fresh Confirm COMPLETE!**) = **7,931 real cases**, **57+ diverse passing NatLang implementations**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering enforced via Gate 6 + `--audit-impls`; ready for Track C co-evolution training!)
+**Current Scoreboard:** **30 Admitted Real Workflows** (**20/20 Train COMPLETE — 60/60 apps verified, 0 critical violations!** + **5/5 Standing Eval COMPLETE!** + **5/5 Sealed Fresh Confirm COMPLETE!**) = **7,931 real cases**, **0 held-set collisions**, **0 blinded ranking inversions**. (Wave 4 complex-codebase steering enforced via Gate 6 + `--audit-impls`; ready for Track C co-evolution training!)
 
 | Slot | Workflow ID | Role & Profile | Channel | Track | Cases (Dev/Trn/Val/Cnf) | Heur / Local / Frontier | Rubric Calib | Admission | Diverse Impls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -25,7 +25,7 @@
 | 10 | `clinical-trial-amendment-reconcile` | Train · `train_heavy` | Clinical / Regulatory | A6 | **270** (ClinicalTrials.gov) | ≤50% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing (with repair traces) |
 | 11 | `legal-contract-policy-gate` | Train-Only · `train_heavy` | Remediated CUAD+MAUD | A7 | **351** | 37.5% / low / ≥80% | 0 inversions | **ADMITTED (Train-Only)** | **3** passing |
 | 12 | `supplier-payment-hold-desk` | Train · `train_heavy` | Hybrid Stateful (Ch. 4/6) | A7 | **280** (Chicago POs + fraud) | 40% / low / ≥80% | 0 inversions | **ADMITTED** | **3** passing |
-| 13 | `stateful-publication-errata-index` | Train · `train_heavy` | Stateful Crossref Errata | A8 | **270** (20/150/60/40) | 38.3% / 0% / 95% | 20/20 blinded | **ADMITTED (impl repair pending)** | 3 built (17/20, critical-effect repair needed) |
+| 13 | `stateful-publication-errata-index` | Train · `train_heavy` | Stateful Crossref Errata | A8 | **270** (20/150/60/40) | 38.3% / 0% / 95% | 20/20 blinded | **ADMITTED** | **3** rich (3 `.nl`, 20/20 live, 0 clones, 0 crit) |
 | 14 | `ghsa-cve-advisory-triage` | Fresh Confirm · `fresh_confirm` | Security Ops (Sep–Dec 2026) | A8 | **110** (26/0/0/84, **SEALED**) | 46% / 0% / 84.6% | 21/21 blinded | **ADMITTED (SEALED)** | N/A (fresh confirm) |
 | 15 | `ci-log-root-cause-triage` | Standing · `standing_eval` | OSS CI Ops (58 repos) | A9 | **105** (25/0/0/80) | 28% / 0% / 100% | 26/26 blinded | **ADMITTED** | N/A (standing) |
 | 16 | `stateful-support-inbox-reopen` | Train · `train_heavy` | Stateful Support Streams | A9 | **270** (20/150/60/40) | 36.7% / 0% / 96.7% | 18/18 blinded | **ADMITTED** | **3** passing (post-repair) |
