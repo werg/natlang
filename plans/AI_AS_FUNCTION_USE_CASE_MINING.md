@@ -75,3 +75,15 @@ Move effort toward sources producing new viable matches per reviewer hour. Reser
 Persist the query ledger, evidence cards, cluster decisions, paired-source receipts and ordered handoff as immutable revisions linked to parents. A replay uses frozen decisions to reproduce counts and queue membership. A refresh performs live searches and reports additions, revisions and withdrawals. A reassessment records changed interpretations of frozen evidence separately. Live rankings may change.
 
 Exercise a duplicate across products, a new reply on an old thread, a vendor tutorial, a failed query, a deleted page, a late correction, a misleading proxy and a feed that unlocks two parked jobs. Resume after an interruption and verify one disposition per hit, no duplicate admissions and identical replay. Implement selection policy in typed NatLang stages after writing the decomposition. Use services for retrieval, hashing, exact joins, accounting and persistence. This plan defines the procedure and inputs. It does not start a search service.
+
+### Prepare a search queue
+
+Run the [offline planner](../scripts/ai_as_function_search.py) with a fixed UTC cutoff. Keep the output with the recipe and inputs to reproduce a campaign.
+
+```sh
+python3 scripts/ai_as_function_search.py --cutoff 2026-12-15 > queue.json
+```
+
+The first queue contains 650 candidate queries. The other 350 slots require reviewed evidence. Use the optional `--cards` JSONL input with a stable `id` and available fields from the expansion patterns, such as `job`, `failure`, `input`, `outcome`, `join_key`, `occupation`, `record` and `ecosystem`. Missing terms leave slots open. Keep the card snapshot fixed while resuming a batch.
+
+A scout reviews the candidates for coherence and meaning, executes approved searches and records the result ledger. Supply the optional `--receipts` JSONL with `query_id`, `cutoff` and `status` from that ledger. Only `complete` advances the cursor. Dates apply to dated reports. Catalog and archive scouts also use their independent full-snapshot cursors. The planner makes no network requests and awards no evidence or admissions.
