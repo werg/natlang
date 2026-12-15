@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "products": ["OpenClaw", "Hermes Agent", "Meta Muse", "ChatGPT Dots", "Claude Duet"],
+  "templates": [
+    "\"{product}\" \"I use\" \"every\"",
+    "site:reddit.com \"{product}\" \"what do you use\"",
+    "site:github.com \"{product}\" \"schedule\" workflow",
+    "\"{product}\" \"my\" automation daily blog",
+    "\"{product}\" \"stopped using\" OR \"{product}\" \"keeps missing\"",
+    "\"{product}\" \"when a new\" OR \"{product}\" \"every time\""
+  ],
+  "followup_templates": [
+    "\"{job}\" \"{failure}\" workaround",
+    "\"{input}\" archive historical download",
+    "\"{outcome}\" dataset \"{join_key}\" revisions",
+    "\"{input}\" \"{outcome}\" public API"
+  ],
+  "initial_days": 365,
+  "overlap_days": 7,
+  "results_per_query": 10,
+  "refresh_days": 7,
+  "locale": "en"
+}

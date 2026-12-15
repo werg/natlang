@@ -65,6 +65,10 @@ For the seed library add policy enforcement, consent or eligibility decisions, d
 
 ## 5. Agent harvesting pipeline
 
+**Start every cycle with [stage zero, public use-case discovery](AI_AS_FUNCTION_USE_CASE_MINING.md#stage-zero-of-every-acquisition-cycle).** Run the [versioned query recipe](AI_AS_FUNCTION_SEARCH.json), rank recurring decisions and pair them with real evidence. The first eight briefs are the initial backlog. At every selection review compare these and new source-driven opportunities with the search queue. Record why each selected job beats its alternatives. Pilot calendar maintenance and job alerts alongside the first two source-driven briefs. Target at least one independently qualified search discovery per channel by the 30-workflow milestone. Report gaps without relaxing admission.
+
+Send coordination and adaptation problems in parallel to [games and simulations](AI_AS_FUNCTION_GAMES_AND_SIMULATIONS.md). Bring observed failures back as search terms for real examples. Keep game outcomes separate from feed quotas.
+
 Implement the coordinator as typed NatLang stages with a decomposition first. Use existing services for retrieval, exact joins, hashing, isolated replay and registration. Each stage consumes a frozen artifact and emits a versioned result with evidence or a rejection reason. Resume at the first changed dependency.
 
 1. **Scout** mines real repositories, public decisions and paired raw/structured sources. Produce the user need, source and license provenance, acquisition method, estimated volume, grouping key and ten traceable input/outcome pairs. Reject sources that cannot reconstruct the original input.
