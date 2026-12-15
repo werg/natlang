@@ -694,3 +694,63 @@ def test_parse_trace_dir_telemetry(tmp_path: Path) -> None:
     assert stats["escalated_calls"] == 1
     assert stats["compiled_case_hits"] == 1
     assert stats["natlang_failure_reasons"] == ["type-mismatch"]
+
+
+def test_parse_trace_dir_telemetry_avoids_lifecycle_and_summary_double_counting(tmp_path: Path) -> None:
+    tdir = tmp_path / "traces"
+    tdir.mkdir()
+    # Realistic reasoned decision readout: 4 generation turns (start + end) + 4 decision_request end events
+    # + 1 aggregate decision_readout summary event + 1 declined request + duplicate top-level & usage fields.
+    events = []
+    for turn in range(1, 5):
+        events.append({"kind": "model_request", "phase": "start", "turn": turn})
+        events.append({
+            "kind": "model_request",
+            "phase": "end",
+            "turn": turn,
+            "prompt_tokens": 500,
+            "completion_tokens": 40,
+            "usage": {"prompt_tokens": 500, "completion_tokens": 40},
+        })
+    events.append({"kind": "model_request", "phase": "error", "turn": 5, "error": "transient"})
+    for _ in range(4):
+        events.append({
+            "kind": "decision_request",
+            "phase": "end",
+            "prompt_tokens": 2000,
+            "completion_tokens": None,
+            "physical_requests": 1,
+        })
+    events.append({"kind": "decision_request", "phase": "declined", "error": "decision-unsupported"})
+    # Summary event repeats aggregate tokens across the 4 decision_request events — must NOT be double-counted!
+    events.append({
+        "kind": "decision_readout",
+        "phase": "scored",
+        "prompt_tokens": 8000,
+        "completion_tokens": None,
+        "physical_requests": 4,
+    })
+    (tdir / "reasoned_call.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n",
+        encoding="utf-8",
+    )
+
+    # Instant decision call: 1 decision_request end + 1 decision_readout scored summary.
+    instant_events = [
+        {"kind": "decision_request", "phase": "end", "prompt_tokens": 20041, "completion_tokens": None},
+        {"kind": "decision_readout", "phase": "scored", "prompt_tokens": 20041, "completion_tokens": None},
+    ]
+    (tdir / "instant_call.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in instant_events) + "\n",
+        encoding="utf-8",
+    )
+
+    stats = eval_checkpoint.parse_trace_dir_telemetry(tdir)
+    # 4 chat ends + 4 reasoned decision ends + 1 instant decision end = 9 calls (NOT 15 or 19!)
+    assert stats["chat_calls"] == 4
+    assert stats["decision_calls"] == 5
+    assert stats["model_calls"] == 9
+    # Tokens: 4*500 + 4*2000 + 20041 = 30041 prompt, 4*40 = 160 completion (ZERO double-counting!)
+    assert stats["prompt_tokens"] == 30041
+    assert stats["completion_tokens"] == 160
+    assert stats["total_tokens"] == 30201

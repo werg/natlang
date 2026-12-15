@@ -290,3 +290,132 @@ test('replacement retains exclusion provenance', async () => {
   await kb.curate({ action: 'REPLACE', targetRecordId: 'r', scope, taskIds: ['b'], text: 'second' });
   assert.deepEqual(await kb.retrieve({ scopes: [scope], query: 'second', excludeTasks: ['a'] }), []);
 });
+
+test('local KB savepoints roll back only edits after the savepoint and honor excludeSourceGroups', async () => {
+  const kb = createLocalTransactionalKB();
+  await kb.curate({
+    action: 'ADD_NEW',
+    recordId: 'r1',
+    scope: 'fn:judge',
+    taskIds: ['d1'],
+    sourceGroup: 'grp-alpha',
+    text: 'first verified lesson alpha',
+  });
+  const sp = await kb.savepoint();
+  await kb.curate({
+    action: 'ADD_NEW',
+    recordId: 'r2',
+    scope: 'fn:judge',
+    taskIds: ['d2'],
+    sourceGroup: 'grp-beta',
+    text: 'second speculative lesson beta',
+  });
+  assert.equal((await kb.retrieve({ scopes: ['fn:judge'], query: 'lesson' })).length, 2);
+  // Pre-top-k excludeSourceGroups blocks grp-alpha cleanly.
+  const exclGrp = await kb.retrieve({ scopes: ['fn:judge'], query: 'lesson', excludeSourceGroups: ['grp-alpha'] });
+  assert.deepEqual(exclGrp.map((e) => e.recordId), ['r2']);
+  // Roll back to savepoint -> r2 discarded, r1 intact!
+  const rb = await kb.rollbackToSavepoint(sp.savepoint);
+  assert.equal(rb.rolledBack, true);
+  assert.equal(rb.discarded, 1);
+  const remaining = await kb.retrieve({ scopes: ['fn:judge'], query: 'lesson' });
+  assert.deepEqual(remaining.map((e) => e.recordId), ['r1']);
+});
+
+test('workbench validates tiers strictly, pins baseline cost denominator, scopes inspectTrace, and verifies crisp module source', async () => {
+  const devCases = [
+    { id: 'd1', group: 'g1', input: 1 },
+    { id: 'd2', group: 'g2', input: 2 },
+    { id: 'd3', group: 'g3', input: 3 },
+    { id: 'd4', group: 'g4', input: 4 },
+  ];
+  let tokenBudgetPerCase = 1000;
+  const wb = createSupervisorWorkbench({
+    devCases,
+    executorId: 'lfm3-test',
+    checkFolder: async () => ({ ok: true, diagnostics: [] }),
+    executeDevCase: async ({ testCase }) => ({
+      passed: testCase.id !== 'd2',
+      silentFailure: false,
+      modelCalls: 2,
+      tokens: tokenBudgetPerCase,
+      latencyMs: 10,
+      traces: [{ functionName: testCase.id === 'd1' ? 'fnA' : 'fnB', modelCalls: 2, tokens: tokenBudgetPerCase }],
+    }),
+  });
+  const folder = Folder.fromFiles({ 'index.ts': 'export const v = 1;\n' }, 'write');
+  const snap1 = folder.snapshot();
+
+  // Unknown tier like 'fast' must throw a crisp validation error!
+  await assert.rejects(() => wb.runDevSuite(snap1, { tier: 'fast' }), /Invalid dev suite tier/);
+
+  // Initial screen runs a compact slice rather than all 4 cases.
+  const initScreen = await wb.runDevSuite(snap1, { tier: 'screen' });
+  assert.equal(initScreen.casesRun, 2);
+
+  // First full run pins baselineTokensPerCase = 1000 and records visible_dev provenance.
+  const full1 = await wb.runDevSuite(snap1, { tier: 'full', label: 'base' });
+  assert.equal(full1.splitProvenance, 'visible_dev');
+  assert.equal(full1.baselineTokensPerCase, 1000);
+  assert.equal(full1.servingCostMultiplier, 1.0);
+
+  // Second full run on modified folder with half tokens reports servingCostMultiplier = 0.5 (not 1.0!).
+  tokenBudgetPerCase = 500;
+  folder.writeText('index.ts', 'export const v = 2;\n');
+  const full2 = await wb.runDevSuite(folder.snapshot(), { tier: 'full', label: 'optimized' });
+  assert.equal(full2.baselineTokensPerCase, 1000);
+  assert.equal(full2.servingCostMultiplier, 0.5);
+  assert.equal(wb.compile.paretoDiff().entries[0].meta.splitProvenance, 'visible_dev');
+
+  // Scoped inspectTrace({ caseIds: ['d1'] }) aggregates perFunctionCost ONLY over case d1!
+  const scoped = await wb.inspectTrace(full1.runId, { caseIds: ['d1'] });
+  assert.equal(scoped.cases.length, 1);
+  assert.deepEqual(scoped.failingCaseIds, []);
+  assert.deepEqual(scoped.perFunctionCost, [{ functionName: 'fnA', calls: 2, tokens: 1000, failures: 0 }]);
+
+  // promoteCrisp must reject written sourceCode that disagrees with crispFn!
+  const mismatch = await wb.compile.promoteCrisp(folder, {
+    siteId: 'fastCheck',
+    sourceCode: 'export function fastCheck(x: number) { return { hit: true, value: "WRONG" }; }\n',
+    crispFn: (x) => (x > 0 ? { hit: true, value: 'pos' } : { hit: false }),
+    devFit: [{ id: 'd1', args: [1], expected: 'pos' }],
+    devCanary: [{ id: 'd4', args: [4], expected: 'pos' }],
+  });
+  assert.equal(mismatch.promoted, false);
+  assert.match(mismatch.report.reason, /does not match/i);
+
+  // promoteCrisp must reject uncompilable sourceCode!
+  const badSyntax = await wb.compile.promoteCrisp(folder, {
+    siteId: 'fastCheck',
+    sourceCode: 'export function fastCheck( { broken syntax\n',
+    devFit: [{ id: 'd1', args: [1], expected: 'pos' }],
+    devCanary: [{ id: 'd4', args: [4], expected: 'pos' }],
+  });
+  assert.equal(badSyntax.promoted, false);
+
+  // promoteCrisp must reject 0-coverage sourceCode even when minCoverage: 0!
+  const zeroCov = await wb.compile.promoteCrisp(folder, {
+    siteId: 'fastCheck',
+    sourceCode: 'export function fastCheck(_x: number) { return { hit: false }; }\n',
+    devFit: [{ id: 'd1', args: [1], expected: 'pos' }],
+    devCanary: [{ id: 'd4', args: [4], expected: 'pos' }],
+    minCoverage: 0,
+  });
+  assert.equal(zeroCov.promoted, false);
+
+  // Valid sourceCode verified directly (without crispFn) promotes cleanly and binds artifact digests!
+  const goodCrisp = await wb.compile.promoteCrisp(folder, {
+    siteId: 'fastCheck',
+    sourceCode: 'export function fastCheck(x: number) { return x > 0 ? { hit: true, value: "pos" } : { hit: false }; }\n',
+    devFit: [{ id: 'd1', args: [1], expected: 'pos' }],
+    devCanary: [{ id: 'd4', args: [4], expected: 'pos' }],
+  });
+  assert.equal(goodCrisp.promoted, true);
+  assert.ok(wb.compile.artifacts()[goodCrisp.manifestPath]);
+  assert.ok(wb.compile.artifacts()[goodCrisp.modulePath]);
+  const manifestJson = JSON.parse(await folder.readText(goodCrisp.manifestPath));
+  assert.equal(manifestJson.partitionScope, 'visible-dev-fit-and-canary');
+  assert.equal(manifestJson.devFit.hits, 1);
+  assert.equal(manifestJson.devCanary.hits, 1);
+  assert.equal('confirmation' in manifestJson, false);
+});

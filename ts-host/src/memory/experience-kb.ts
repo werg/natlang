@@ -77,17 +77,27 @@ export function createWorthRememberingPolicy(
   });
 }
 
-/** Format Stage-A retrieved demonstrations (or Stage-B compacted references) for prompt injection. */
-export function formatStageADemonstrations(items: readonly RetrievedExperience[], maxChars = 4000): string {
-  if (!items.length) return '';
+/** Format Stage-A retrieved demonstrations and report the exact subset that fit within `maxChars`. */
+export function formatStageADemonstrationsWithApplied(
+  items: readonly RetrievedExperience[],
+  maxChars = 4000,
+): { text: string; applied: RetrievedExperience[] } {
+  if (!items.length) return { text: '', applied: [] };
   const blocks: string[] = ['[RETRIEVED VERIFIED EXPERIENCE]'];
+  const applied: RetrievedExperience[] = [];
   let used = blocks[0]!.length;
   for (let i = 0; i < items.length; i++) {
     const entry = items[i]!;
     const line = `\n(${i + 1}) [${entry.scope} | ${entry.kind} | w=${entry.weight.toFixed(2)}] ${entry.text}`;
     if (used + line.length > maxChars && i > 0) break;
     blocks.push(line);
+    applied.push(entry);
     used += line.length;
   }
-  return blocks.join('');
+  return { text: blocks.join(''), applied };
+}
+
+/** Format Stage-A retrieved demonstrations (or Stage-B compacted references) for prompt injection. */
+export function formatStageADemonstrations(items: readonly RetrievedExperience[], maxChars = 4000): string {
+  return formatStageADemonstrationsWithApplied(items, maxChars).text;
 }

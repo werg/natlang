@@ -27,7 +27,13 @@ Start directly from public archives, APIs, and uncontaminated benchmark raw sour
 | **Policy-Gated Support & Guardrails** | Written policy rulebooks + deterministic tool/DB simulators + adversarial prompt-injection overlays | Exact DB state diffs, precondition checks, and silent-failure trap detection |
 | **Stateful Multi-File Event Streams** | Public issue tracker histories (reopen/transfer/duplicate), arXiv/OpenAlex errata & retractions, IETF meeting update threads (only where full organizer transition history verifies) | Event-replay final state, emitted notifications, and idempotency checks |
 
-**Fast rejection rule:** Reject any lead immediately if (a) a 10-line regex/SQL lookup solves >50%, (b) decisive evidence wasn't available at decision time, (c) ground truth is just noisy uncorroborated historical behavior, or (d) it overlaps our held-out or prior-training contamination lists in [BENCHMARK_SPEC.md](BENCHMARK_SPEC.md#contamination-what-our-own-models-have-already-seen).
+**Fast rejection rule:** Reject any lead immediately if (a) decisive evidence wasn't available at decision time, (b) ground truth is just noisy uncorroborated historical behavior, or (c) it overlaps our held-out sets (`held_eval.exclusion_ids()`).
+
+### Remediate-Before-Reject & Train-vs-Eval Routing Policy
+Do **not** discard high-demand workflows prematurely when a clean remediation preserves honest ground truth:
+1. **Prior-training exposure excludes from Eval, NOT from Train:** Sources seen in prior general training corpora (e.g., CUAD, ContractNLI, prior WDC slices) are strictly excluded from `standing_eval` and `fresh_confirm`, **but may flow into `train_fast` / `train_heavy` workflows** once verified free of `held_eval.exclusion_ids()` collisions and partitioned by disjoint source groups—embedding them inside multi-file NatLang apps with typed boundaries, KB curation, and stateful invariants teaches different skills than raw QA.
+2. **Heuristic >50% → Remediate task framing before dropping:** When a domain regex solves >50% of an overly narrowed pilot (e.g., pre-sliced short excerpts or clean single-format filers), expand to realistic decision-time inputs (full messy document sections, cross-field/cross-clause interactions, diverse issuers/formats, or an exact downstream policy gate) and re-verify heuristic ≤50% rather than abandoning the domain.
+3. **High-demand enterprise jobs lacking public private ledgers → Hybrid Real-Input + Deterministic Simulator (Channels 4 & 6):** Jobs like supplier payment holds, bank-change verification, inbox reopening, or incident recovery rarely publish private internal DBs online. Combine **real messy public text/filings/threads** with a **written policy rulebook, deterministic SQLite/tool simulator, and adversarial untrusted-input overlays**—preserving 100% realistic language and 100% exact deterministic verification (no LLM-as-judge).
 
 ---
 

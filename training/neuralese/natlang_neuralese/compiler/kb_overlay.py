@@ -148,6 +148,8 @@ class TransactionalKBOverlay:
         self._local = threading.local()
         self._base_generation = self.overlay_kb.kb.generation
         self._changed: set[tuple[str, str]] = set()
+        self._savepoint_seq = 0
+        self._savepoints: dict[str, tuple[int, Path, list[OverlayEditRecord], set[tuple[str, str]]]] = {}
         self._lock = threading.RLock()
         _ensure_writer_provenance_table(self.overlay_kb.kb.conn)
 
@@ -448,10 +450,71 @@ class TransactionalKBOverlay:
         self.close()
         return {'committed': True, 'applied': applied}
 
+    def savepoint(self, name: str | None = None) -> dict[str, Any]:
+        """Capture an isolated per-edit savepoint so a single edit can be rolled back without discarding earlier edits."""
+        self._assert_open()
+        self._savepoint_seq += 1
+        order = self._savepoint_seq
+        sp_name = str(name).strip() if name and str(name).strip() else f'sp-{order}'
+        # Flush and close active connection before backing up SQLite state.
+        _ = self.overlay_kb
+        self._release_connection()
+        sp_path = self._tmp_dir / f'savepoint-{order}.sqlite'
+        _copy_sqlite_db(self._overlay_path, sp_path)
+        self._savepoints[sp_name] = (order, sp_path, list(self._journal), set(self._changed))
+        return {'savepoint': sp_name, 'digest': self.digest}
+
+    def rollback_to_savepoint(self, savepoint: str) -> dict[str, Any]:
+        """Restore overlay state to a named savepoint without discarding earlier uncommitted edits."""
+        self._assert_open()
+        target = self._savepoints.get(str(savepoint))
+        if target is None:
+            raise ValueError(f'Unknown KB savepoint {savepoint!r}')
+        order, sp_path, saved_journal, saved_changed = target
+        discarded = max(0, len(self._journal) - len(saved_journal))
+        self._release_connection()
+        _copy_sqlite_db(sp_path, self._overlay_path)
+        self._journal = list(saved_journal)
+        self._changed = set(saved_changed)
+        for key in list(self._savepoints.keys()):
+            sp_order, path, _, _ = self._savepoints[key]
+            if sp_order >= order:
+                self._savepoints.pop(key, None)
+                if path.exists():
+                    path.unlink()
+        return {'rolledBack': True, 'discarded': discarded, 'digest': self.digest}
+
+    def snapshot_entries(self) -> list[dict[str, Any]]:
+        """Return all stored experience entries currently in the overlay for serving-bundle export."""
+        self._assert_open()
+        rows = self.overlay_kb.kb.conn.execute('SELECT scope, metadata FROM records').fetchall()
+        out: list[dict[str, Any]] = []
+        for scope, meta_raw in rows:
+            meta_obj = json.loads(meta_raw) if isinstance(meta_raw, str) else {}
+            inner = meta_obj.get(META) if isinstance(meta_obj, dict) else None
+            if not isinstance(inner, dict):
+                continue
+            rid = inner.get('record_id')
+            text = inner.get('text')
+            if not rid or not text:
+                continue
+            out.append({
+                'recordId': str(rid),
+                'scope': str(scope),
+                'kind': str(inner.get('kind') or 'repair'),
+                'text': str(text),
+                'taskIds': list(meta_obj.get(TASKS) or ()),
+                'similarity': 1.0,
+                'weight': 1.0,
+            })
+        out.sort(key=lambda item: (item['scope'], item['recordId']))
+        return out
+
     def rollback(self) -> dict[str, Any]:
         """Discard all speculative overlay edits and delete the temporary SQLite copy."""
         discarded = len(self._journal)
         self._journal.clear()
+        self._savepoints.clear()
         self.close()
         return {'rolledBack': True, 'discarded': discarded}
 
@@ -525,6 +588,12 @@ class KBOverlayHTTPServer:
                             self._send(200, {'updated': n, 'digest': owner.overlay.digest})
                         elif self.path == '/v1/kb/compatibility':
                             self._send(200, owner.overlay.check_writer_compatibility(data.get('expectedWriter')))
+                        elif self.path == '/v1/kb/savepoint':
+                            self._send(200, owner.overlay.savepoint(data.get('name')))
+                        elif self.path == '/v1/kb/rollback-savepoint':
+                            self._send(200, owner.overlay.rollback_to_savepoint(str(data.get('savepoint', ''))))
+                        elif self.path == '/v1/kb/entries':
+                            self._send(200, {'entries': owner.overlay.snapshot_entries(), 'digest': owner.overlay.digest})
                         elif self.path == '/v1/kb/commit':
                             self._send(200, owner.overlay.commit(promote_to_parent=bool(data.get('promoteToParent', True))))
                         elif self.path == '/v1/kb/rollback':

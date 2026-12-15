@@ -14,6 +14,40 @@ export function wrapDriver(inner: ModelDriver, wrap: { turn?: ModelDriver; decid
   return wrapped;
 }
 
+/**
+ * Wrap a `DecisionScorer` covering both single `decide(request, signal)` and batched `scoreMany(items, signal)`.
+ * Preserves backend batching when `inner.scoreMany` is present and ensures batched calls never bypass the wrapper.
+ */
+export function wrapDecisionScorer(
+  inner: DecisionScorer,
+  handlers: {
+    score: (
+      request: DecisionRequest,
+      next: (req: DecisionRequest, signal?: AbortSignal) => Promise<DecisionScores>,
+      signal?: AbortSignal,
+    ) => Promise<DecisionScores>;
+    scoreMany?: (
+      items: DecisionRequest[],
+      next: (reqs: DecisionRequest[], signal?: AbortSignal) => Promise<PromiseSettledResult<DecisionScores>[]>,
+      signal?: AbortSignal,
+    ) => Promise<PromiseSettledResult<DecisionScores>[]>;
+  },
+): DecisionScorer {
+  const single = (request: DecisionRequest, signal?: AbortSignal) =>
+    handlers.score(request, (req, sig) => inner(req, sig), signal);
+  const scoreMany: DecisionScorer['scoreMany'] = inner.scoreMany
+    ? handlers.scoreMany
+      ? (items: DecisionRequest[], signal?: AbortSignal) =>
+          handlers.scoreMany!(items, (reqs, sig) => inner.scoreMany!(reqs, sig), signal)
+      : (items: DecisionRequest[], signal?: AbortSignal) =>
+          Promise.allSettled(items.map((item) => single(item, signal)))
+    : handlers.scoreMany
+      ? (items: DecisionRequest[], signal?: AbortSignal) =>
+          handlers.scoreMany!(items, (reqs, sig) => Promise.allSettled(reqs.map((req) => inner(req, sig))), signal)
+      : undefined;
+  return scoreMany ? Object.assign(single, { scoreMany }) : single;
+}
+
 /** One request a worker thread sends its host for the host's driver. */
 export type DriverCall = { kind: 'turn'; request: ModelTurnRequest } | { kind: 'decision'; request: DecisionRequest };
 

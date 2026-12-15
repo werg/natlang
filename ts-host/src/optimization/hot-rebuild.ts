@@ -8,9 +8,12 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+import ts from 'typescript';
 import { fingerprint } from '../adaptation/identity.js';
 import type { ProgramDescriptor } from '../adaptation/types.js';
 import { buildProject } from '../compiler/node-project.js';
+import { checkConstrainedSource } from '../compiler/policy.js';
 import { formatDiagnostics } from '../compiler/project.js';
 import { evaluationProjectFiles } from '../evaluation/project-files.js';
 import type { PreparedSuite } from '../evaluation/types.js';
@@ -191,8 +194,25 @@ export function compileAndPersistDecisionArtifact(
     riskThresholds?: Readonly<Record<string, number>>;
   },
 ): PersistedDecisionCompileResult {
+  if (!options.labels || options.labels.length < 2) {
+    throw new Error('compileAndPersistDecisionArtifact requires at least two decision labels.');
+  }
   if (!options.calibrationSamples.length) {
     throw new Error('compileAndPersistDecisionArtifact requires at least one visible dev calibration sample.');
+  }
+  for (let i = 0; i < options.calibrationSamples.length; i++) {
+    const sample = options.calibrationSamples[i]!;
+    if (!Array.isArray(sample.logits) || sample.logits.length !== options.labels.length) {
+      throw new Error(
+        `Calibration sample ${i} logits length (${sample.logits?.length ?? 0}) must match labels length (${options.labels.length}).`,
+      );
+    }
+    if (sample.logits.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+      throw new Error(`Calibration sample ${i} contains non-finite logits.`);
+    }
+    if (!Number.isInteger(sample.targetIndex) || sample.targetIndex < 0 || sample.targetIndex >= options.labels.length) {
+      throw new Error(`Calibration sample ${i} targetIndex ${sample.targetIndex} is out of range.`);
+    }
   }
   const cal = calibrateTemperature(options.calibrationSamples);
   const artifact: CompiledDecisionArtifact = {
@@ -224,21 +244,83 @@ export type PersistedCrispPromoteResult = {
   promoted: boolean;
   manifestPath?: string;
   modulePath?: string;
+  sourceDigest?: string;
   report: CrispVerificationReport;
   digest: string;
 };
 
+function compileAndLoadCrispModule<A extends unknown[], R>(
+  siteId: string,
+  sourceCode: string,
+): { ok: true; fn: CrispFastPathFn<A, R>; exportName: string } | { ok: false; reason: string } {
+  if (typeof sourceCode !== 'string' || !sourceCode.trim()) {
+    return { ok: false, reason: 'crisp fast-path sourceCode must be non-empty' };
+  }
+  const safeSite = siteId.replace(/[^A-Za-z0-9_.-]/g, '_');
+  const sf = ts.createSourceFile(`${safeSite}.ts`, sourceCode, ts.ScriptTarget.ES2022, true);
+  const constrainedIssues = checkConstrainedSource(sf);
+  if (constrainedIssues.length) {
+    return {
+      ok: false,
+      reason: `written crisp module violates constrained source policy: ${constrainedIssues.map((i) => i.message).join('; ')}`,
+    };
+  }
+  const transpiled = ts.transpileModule(sourceCode, {
+    fileName: `${safeSite}.ts`,
+    reportDiagnostics: true,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      strict: true,
+    },
+  });
+  const errors = (transpiled.diagnostics ?? []).filter((d) => d.category === ts.DiagnosticCategory.Error);
+  if (errors.length) {
+    const msgs = errors.map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' ')).join('; ');
+    return { ok: false, reason: `written crisp module failed TypeScript compilation: ${msgs}` };
+  }
+  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
+  const sandbox = vm.createContext({
+    exports: moduleObj.exports,
+    module: moduleObj,
+  });
+  try {
+    const script = new vm.Script(transpiled.outputText, { filename: `${safeSite}.js` });
+    script.runInContext(sandbox, { timeout: 500 });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `written crisp module failed to initialize: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const exp = moduleObj.exports as Record<string, unknown>;
+  const candidates = [siteId, 'default', 'fastPath'];
+  for (const name of candidates) {
+    if (typeof exp[name] === 'function') {
+      return { ok: true, fn: exp[name] as CrispFastPathFn<A, R>, exportName: name };
+    }
+  }
+  const exportedFns = Object.entries(exp).filter(([, v]) => typeof v === 'function');
+  if (exportedFns.length === 1) {
+    return { ok: true, fn: exportedFns[0]![1] as CrispFastPathFn<A, R>, exportName: exportedFns[0]![0] };
+  }
+  return {
+    ok: false,
+    reason: `written crisp module must export a callable function named "${siteId}" (or default/unique export)`,
+  };
+}
+
 /**
  * Verify a candidate guarded crisp fast-path over strictly visible `devFit` and `devCanary`
- * partitions (never held-out confirmation!) and persist both the TypeScript fast-path module
- * and its 0-FP verification manifest into the committed project folder.
+ * partitions (never held-out confirmation!) by compiling and executing the written TypeScript
+ * module itself, and persist both the module and its 0-FP verification manifest into the folder.
  */
 export async function verifyAndPersistCrispFastPath<A extends unknown[], R>(
   folder: WritableFolderTarget,
   options: {
     siteId: string;
     sourceCode: string;
-    crispFn: CrispFastPathFn<A, R>;
+    crispFn?: CrispFastPathFn<A, R>;
     devFit: readonly CrispTraceCase<A, R>[];
     devCanary: readonly CrispTraceCase<A, R>[];
     minCoverage?: number;
@@ -252,14 +334,80 @@ export async function verifyAndPersistCrispFastPath<A extends unknown[], R>(
       `crisp-promote requires disjoint devFit and devCanary partitions; overlapping caseIds: ${overlap.map((c) => c.id).join(', ')}`,
     );
   }
-  const report = await verifyCrispCandidate(
-    options.crispFn,
+  const sourceDigest = fingerprint(options.sourceCode ?? '');
+  const emptyStats = (n: number) => ({ total: n, hits: 0, correctHits: 0, falsePositives: 0, errors: 0, coverage: 0 });
+  const loaded = compileAndLoadCrispModule<A, R>(options.siteId, options.sourceCode);
+  if (!loaded.ok) {
+    const report: CrispVerificationReport = {
+      promoted: false,
+      reason: loaded.reason,
+      dev: emptyStats(options.devFit.length),
+      confirmation: emptyStats(options.devCanary.length),
+    };
+    return {
+      promoted: false,
+      sourceDigest,
+      report,
+      digest: fingerprint({ siteId: options.siteId, sourceDigest, report }),
+    };
+  }
+
+  // If caller also provided an in-memory crispFn, verify that the written module agrees on every case.
+  if (options.crispFn) {
+    for (const item of [...options.devFit, ...options.devCanary]) {
+      let modRes: unknown;
+      let fnRes: unknown;
+      try {
+        modRes = await loaded.fn(...item.args);
+        fnRes = await options.crispFn(...item.args);
+      } catch (err) {
+        const report: CrispVerificationReport = {
+          promoted: false,
+          reason: `written module source threw while cross-checking case "${item.id}": ${err instanceof Error ? err.message : String(err)}`,
+          dev: emptyStats(options.devFit.length),
+          confirmation: emptyStats(options.devCanary.length),
+        };
+        return {
+          promoted: false,
+          sourceDigest,
+          report,
+          digest: fingerprint({ siteId: options.siteId, sourceDigest, report }),
+        };
+      }
+      if (JSON.stringify(modRes) !== JSON.stringify(fnRes)) {
+        const report: CrispVerificationReport = {
+          promoted: false,
+          reason: `written module source does not match supplied crispFn on case "${item.id}"`,
+          dev: emptyStats(options.devFit.length),
+          confirmation: emptyStats(options.devCanary.length),
+        };
+        return {
+          promoted: false,
+          sourceDigest,
+          report,
+          digest: fingerprint({ siteId: options.siteId, sourceDigest, report }),
+        };
+      }
+    }
+  }
+
+  const effectiveMinCoverage = Math.max(options.minCoverage ?? 0.15, Number.EPSILON);
+  const rawReport = await verifyCrispCandidate(
+    loaded.fn,
     { dev: options.devFit, confirmation: options.devCanary },
-    { minCoverage: options.minCoverage, ensures: options.ensures },
+    { minCoverage: effectiveMinCoverage, ensures: options.ensures },
   );
-  const digest = fingerprint({ siteId: options.siteId, sourceCode: options.sourceCode, report });
+  const report: CrispVerificationReport =
+    rawReport.promoted && (rawReport.dev.hits === 0 || rawReport.confirmation.hits === 0)
+      ? {
+          ...rawReport,
+          promoted: false,
+          reason: `crisp fast-path requires nonzero verified hits on both devFit (${rawReport.dev.hits}) and devCanary (${rawReport.confirmation.hits})`,
+        }
+      : rawReport;
+  const digest = fingerprint({ siteId: options.siteId, sourceDigest, report });
   if (!report.promoted) {
-    return { promoted: false, report, digest };
+    return { promoted: false, sourceDigest, report, digest };
   }
   const safeSite = options.siteId.replace(/[^A-Za-z0-9_.-]/g, '_');
   const modulePath = `.natlang/compiled/crisp/${safeSite}.ts`;
@@ -273,9 +421,18 @@ export async function verifyAndPersistCrispFastPath<A extends unknown[], R>(
         schema: 'natlang.crisp-fast-path/1',
         siteId: options.siteId,
         modulePath,
+        exportName: loaded.exportName,
+        sourceDigest,
         digest,
         partitionScope: 'visible-dev-fit-and-canary',
-        verification: report,
+        devFit: report.dev,
+        devCanary: report.confirmation,
+        verification: {
+          promoted: report.promoted,
+          reason: report.reason,
+          devFit: report.dev,
+          devCanary: report.confirmation,
+        },
       },
       null,
       2,
@@ -285,6 +442,7 @@ export async function verifyAndPersistCrispFastPath<A extends unknown[], R>(
     promoted: true,
     manifestPath,
     modulePath,
+    sourceDigest,
     report,
     digest,
   };

@@ -9,7 +9,7 @@ import {
   type ScopeSelectionContext,
 } from '../memory/experience-kb.js';
 import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest } from '../protocol/model.js';
-import { wrapDriver } from '../runtime/driver.js';
+import { wrapDecisionScorer, wrapDriver } from '../runtime/driver.js';
 import type { ModelDriver } from '../runtime/runtime.js';
 import {
   verifyCrispCandidate,
@@ -47,8 +47,32 @@ export type MemoryProbeMethodOptions = {
   maxChars?: number;
 };
 
-/** Infer active NatLang function/site ID from a ModelTurnRequest for per-site `fn:<siteId>` filtering. */
-export function inferSiteIdFromRequest(request: ModelTurnRequest): string | null {
+/** Inject a Stage-A system addendum cleanly without breaking single-system chat templates or `cache_messages`. */
+export function injectSystemAddendum<T extends { messages: unknown[]; cache_messages?: number }>(
+  request: T,
+  addendum: string,
+): T {
+  if (!addendum) return request;
+  const msgs = request.messages ?? [];
+  const first = msgs[0] as Record<string, unknown> | undefined;
+  if (first && first.role === 'system' && typeof first.content === 'string') {
+    return {
+      ...request,
+      messages: [{ ...first, content: `${addendum}\n\n${first.content}` }, ...msgs.slice(1)],
+    };
+  }
+  const next: T = {
+    ...request,
+    messages: [{ role: 'system', content: addendum }, ...msgs],
+  };
+  if (typeof request.cache_messages === 'number') {
+    next.cache_messages = request.cache_messages + 1;
+  }
+  return next;
+}
+
+/** Infer active NatLang function/site ID from a ModelTurnRequest or DecisionRequest for per-site `fn:<siteId>` filtering. */
+export function inferSiteIdFromRequest(request: { messages?: unknown[] } | ModelTurnRequest | DecisionRequest): string | null {
   const meta = request as unknown as Record<string, unknown>;
   for (const key of ['site_id', 'siteId', 'component', 'functionName']) {
     if (typeof meta[key] === 'string' && meta[key]!.trim()) return meta[key]!.trim();
@@ -129,6 +153,13 @@ export function createMemoryProbeMethod(options: MemoryProbeMethodOptions): Teac
 
       const resolveSite = options.resolveSiteId ?? inferSiteIdFromRequest;
       const digest = fingerprint({ method: 'memory-probe', count: retrieved.length, items: retrieved.map((r) => [r.recordId, r.scope, r.text]) });
+      const prepareDecisionReq = (request: DecisionRequest): DecisionRequest => {
+        if (!retrieved.length) return request;
+        const activeSiteId = resolveSite(request as unknown as ModelTurnRequest);
+        const scopedItems = filterExperiencesForSite(retrieved, activeSiteId);
+        const addendum = formatStageADemonstrations(scopedItems, maxChars);
+        return addendum ? injectSystemAddendum(request, addendum) : request;
+      };
       const driver = wrapDriver(options.baseStudent, {
         turn: async (request: ModelTurnRequest, signal?: AbortSignal): Promise<ModelTurn> => {
           if (!retrieved.length) return options.baseStudent(request, signal);
@@ -136,15 +167,13 @@ export function createMemoryProbeMethod(options: MemoryProbeMethodOptions): Teac
           const scopedItems = filterExperiencesForSite(retrieved, activeSiteId);
           const addendum = formatStageADemonstrations(scopedItems, maxChars);
           if (!addendum) return options.baseStudent(request, signal);
-          const nextReq: ModelTurnRequest = {
-            ...request,
-            messages: [
-              { role: 'system', content: addendum },
-              ...request.messages,
-            ],
-          };
-          return options.baseStudent(nextReq, signal);
+          return options.baseStudent(injectSystemAddendum(request, addendum), signal);
         },
+        decide: (inner) =>
+          wrapDecisionScorer(inner, {
+            score: (request, next, signal) => next(prepareDecisionReq(request), signal),
+            scoreMany: (items, next, signal) => next(items.map(prepareDecisionReq), signal),
+          }),
       });
       if (options.absorbToKB && retrieved.length) {
         await options.absorbToKB(retrieved);
@@ -268,25 +297,49 @@ export function createDecisionCompileMethod(options: DecisionCompileMethodOption
       const metrics = { fastPathSettled: 0, fallbackTriggered: 0 };
       const fallbackDecide = options.fallbackDriver?.decide?.bind(options.fallbackDriver);
 
-      const driver = wrapDriver(options.baseStudent, {
-        decide: (inner) => async (request: DecisionRequest, signal?: AbortSignal): Promise<DecisionScores> => {
-          const raw = await inner(request, signal);
-          if (raw.log_probs.length === artifact.labels.length) {
-            const settlement = scoreCompiledDecision(artifact, raw.log_probs);
-            if (settlement.settled) {
-              metrics.fastPathSettled++;
-              return {
-                ...raw,
-                log_probs: raw.log_probs.map((s) => s / artifact.temperature),
-              };
-            }
-            metrics.fallbackTriggered++;
-            if (fallbackDecide) {
-              return fallbackDecide(request, signal);
-            }
+      const settleScore = async (
+        request: DecisionRequest,
+        raw: DecisionScores,
+        signal?: AbortSignal,
+      ): Promise<DecisionScores> => {
+        if (raw.log_probs.length === artifact.labels.length) {
+          const settlement = scoreCompiledDecision(artifact, raw.log_probs);
+          if (settlement.settled) {
+            metrics.fastPathSettled++;
+            return {
+              ...raw,
+              log_probs: raw.log_probs.map((s) => s / artifact.temperature),
+            };
           }
-          return raw;
-        },
+          metrics.fallbackTriggered++;
+          if (fallbackDecide) {
+            return fallbackDecide(request, signal);
+          }
+        }
+        return raw;
+      };
+
+      const driver = wrapDriver(options.baseStudent, {
+        decide: (inner) =>
+          wrapDecisionScorer(inner, {
+            score: async (request, next, signal) => settleScore(request, await next(request, signal), signal),
+            scoreMany: async (items, next, signal) => {
+              const rawResults = await next(items, signal);
+              return Promise.all(
+                rawResults.map(async (res, idx) => {
+                  if (res.status !== 'fulfilled') return res;
+                  try {
+                    return {
+                      status: 'fulfilled' as const,
+                      value: await settleScore(items[idx]!, res.value, signal),
+                    };
+                  } catch (reason) {
+                    return { status: 'rejected' as const, reason };
+                  }
+                }),
+              );
+            },
+          }),
       });
       return {
         driver,

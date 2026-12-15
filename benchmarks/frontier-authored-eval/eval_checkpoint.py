@@ -53,13 +53,43 @@ from common import (  # noqa: E402
 )
 
 
+def _nonbool_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _extract_event_tokens(ev: dict[str, Any]) -> tuple[int, int, bool]:
+    """Read prompt/completion token counts once per event (top-level first, nested `usage` only as fallback)."""
+    pt = _nonbool_int(ev.get("prompt_tokens"))
+    ct = _nonbool_int(ev.get("completion_tokens"))
+    usage = ev.get("usage")
+    if isinstance(usage, dict):
+        if pt is None:
+            pt = _nonbool_int(usage.get("prompt_tokens"))
+        if ct is None:
+            ct = _nonbool_int(usage.get("completion_tokens"))
+    has_tokens = pt is not None or ct is not None
+    return (pt or 0), (ct or 0), has_tokens
+
+
 def parse_trace_dir_telemetry(trace_dir: Path, before_files: set[str] | None = None) -> dict[str, Any]:
-    """Read NatLang `fileTraceSink` `.jsonl` files created during an invocation."""
+    """Read NatLang `fileTraceSink` `.jsonl` files created during an invocation.
+
+    Counts each completed generation (`model_request` phase=`end`) and each scored readout
+    (`decision_request` phase=`end`, falling back to `decision_readout` phase=`scored` only when
+    legacy traces emit no `decision_request` events) exactly once, avoiding lifecycle/summary
+    double-counting and duplicate top-level vs. nested `usage` summation.
+    """
     stats: dict[str, Any] = {
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
         "model_calls": 0,
+        "chat_calls": 0,
+        "decision_calls": 0,
         "escalated_calls": 0,
         "compiled_case_hits": 0,
         "natlang_failure_reasons": [],
@@ -72,6 +102,7 @@ def parse_trace_dir_telemetry(trace_dir: Path, before_files: set[str] | None = N
     for path in sorted(trace_dir.glob("*.jsonl")):
         if path.name in seen_before:
             continue
+        file_events: list[dict[str, Any]] = []
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -80,29 +111,46 @@ def parse_trace_dir_telemetry(trace_dir: Path, before_files: set[str] | None = N
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(ev, dict):
-                continue
+            if isinstance(ev, dict):
+                file_events.append(ev)
 
-            pt = ev.get("prompt_tokens")
-            ct = ev.get("completion_tokens")
-            if isinstance(pt, int):
+        has_decision_request = any(
+            str(ev.get("kind") or ev.get("type") or ev.get("event") or "") == "decision_request"
+            for ev in file_events
+        )
+
+        for ev in file_events:
+            ev_type = str(ev.get("kind") or ev.get("type") or ev.get("event") or "")
+            phase = ev.get("phase")
+            pt, ct, has_tokens = _extract_event_tokens(ev)
+
+            counted_kind: str | None = None
+            if ev_type == "model_request":
+                if phase is None or phase == "end":
+                    counted_kind = "chat"
+            elif ev_type == "decision_request":
+                if phase is None or phase == "end":
+                    counted_kind = "decision"
+            elif ev_type == "decision_readout":
+                # `decision_readout` phase=`scored` is an aggregate summary of `decision_request` events;
+                # only count it when legacy traces emit no `decision_request` records.
+                if not has_decision_request and phase == "scored":
+                    counted_kind = "decision"
+            else:
+                if phase not in {"start", "summary"} and (
+                    ev_type in {"model_response", "model_turn", "decision_scored"} or has_tokens
+                ):
+                    counted_kind = "decision" if "decision" in ev_type.lower() else "chat"
+
+            if counted_kind is not None:
+                stats["model_calls"] += 1
+                if counted_kind == "decision":
+                    stats["decision_calls"] += 1
+                else:
+                    stats["chat_calls"] += 1
                 stats["prompt_tokens"] += pt
-            if isinstance(ct, int):
                 stats["completion_tokens"] += ct
 
-            # Nested usage dict fallback
-            usage = ev.get("usage")
-            if isinstance(usage, dict):
-                if isinstance(usage.get("prompt_tokens"), int):
-                    stats["prompt_tokens"] += usage["prompt_tokens"]
-                if isinstance(usage.get("completion_tokens"), int):
-                    stats["completion_tokens"] += usage["completion_tokens"]
-
-            ev_type = str(ev.get("type") or ev.get("event") or ev.get("kind") or "")
-            if ev_type in {"model_request", "model_response", "model_turn", "decision_scored"} or (
-                isinstance(pt, int) or isinstance(ct, int)
-            ):
-                stats["model_calls"] += 1
             if "escalat" in ev_type.lower() or ev.get("escalated") is True:
                 stats["escalated_calls"] += 1
             if "compiled_case" in ev_type.lower() or ev.get("served_by_case") is True:
@@ -242,11 +290,18 @@ def run_natlang_item(
         trace_stats = parse_trace_dir_telemetry(trace_dir, before_traces)
         stdout_telemetry = _parse_stdout_telemetry(stdout)
 
-        # Merge stdout telemetry if trace files did not populate tokens/calls
-        prompt_tokens = trace_stats["prompt_tokens"] or int(stdout_telemetry.get("prompt_tokens", 0) or 0)
-        completion_tokens = trace_stats["completion_tokens"] or int(stdout_telemetry.get("completion_tokens", 0) or 0)
-        total_tokens = trace_stats["total_tokens"] or int(stdout_telemetry.get("total_tokens", 0) or (prompt_tokens + completion_tokens))
-        model_calls = trace_stats["model_calls"] or int(stdout_telemetry.get("model_calls", 0) or 0)
+        # Fall back to stdout telemetry only when trace files recorded no model usage/calls.
+        trace_has_usage = trace_stats["model_calls"] > 0 or trace_stats["total_tokens"] > 0
+        if trace_has_usage:
+            prompt_tokens = trace_stats["prompt_tokens"]
+            completion_tokens = trace_stats["completion_tokens"]
+            total_tokens = trace_stats["total_tokens"]
+            model_calls = trace_stats["model_calls"]
+        else:
+            prompt_tokens = int(stdout_telemetry.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(stdout_telemetry.get("completion_tokens", 0) or 0)
+            total_tokens = int(stdout_telemetry.get("total_tokens", 0) or (prompt_tokens + completion_tokens))
+            model_calls = int(stdout_telemetry.get("model_calls", 0) or 0)
         escalated_calls = trace_stats["escalated_calls"] or int(stdout_telemetry.get("escalated_calls", 0) or 0)
         compiled_case_hits = trace_stats["compiled_case_hits"] or int(stdout_telemetry.get("cache_hits", 0) or 0)
 

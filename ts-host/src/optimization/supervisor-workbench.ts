@@ -35,11 +35,22 @@ export type SupervisorDevCase<I = unknown, E = unknown> = {
 export type DevCaseExecutionTrace = {
   functionName: string;
   siteId?: string;
+  callKind?: 'turn' | 'decision' | 'entry';
   inputs?: unknown;
   output?: unknown;
   modelCalls?: number;
   tokens?: number;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
   retrievedKbIds?: readonly string[];
+  appliedKbIds?: readonly string[];
+  decision?: {
+    options: readonly string[];
+    logProbs: readonly number[];
+    probabilities: readonly number[];
+    chosen: number;
+    chosenOption?: string;
+  };
   error?: string;
 };
 
@@ -77,6 +88,7 @@ export type ProjectCheckSummary = {
 export type DevSuiteRunSummary = {
   runId: string;
   tier: 'screen' | 'full' | 'canary';
+  splitProvenance: 'visible_dev';
   sourceDigest: string;
   kbDigest: string;
   compilationDigest: string;
@@ -86,6 +98,7 @@ export type DevSuiteRunSummary = {
   devCanaryPassRate: number | null;
   silentFailureRate: number;
   criticalViolations: number;
+  baselineTokensPerCase: number | null;
   servingCostMultiplier: number;
   meanModelCalls: number;
   meanTokens: number;
@@ -145,6 +158,7 @@ export interface SupervisorKBClient {
     query: string;
     scopes: readonly ExperienceScope[];
     excludeTasks?: readonly string[];
+    excludeSourceGroups?: readonly string[];
     topK?: number;
   }): Promise<readonly (RetrievedExperience & { uses?: number; observedLift?: number | null })[]>;
   curate(req: KBCurateRequest): Promise<KBCurateResult>;
@@ -155,6 +169,9 @@ export interface SupervisorKBClient {
   }): Promise<{ updated: number; digest: string }>;
   commit(options?: { promoteToParent?: boolean }): Promise<{ committed: boolean; applied: number }>;
   rollback(): Promise<{ rolledBack: boolean; discarded: number }>;
+  savepoint?(name?: string): Promise<{ savepoint: string; digest: string }>;
+  rollbackToSavepoint?(savepoint: string): Promise<{ rolledBack: boolean; discarded: number; digest: string }>;
+  snapshotEntries?(): Promise<readonly RetrievedExperience[]>;
 }
 
 /**
@@ -199,21 +216,31 @@ export function createLocalTransactionalKB(options: {
   requireTaskIds?: boolean;
   seedEntries?: readonly RetrievedExperience[];
 } = {}): SupervisorKBClient {
-  type Stored = RetrievedExperience & { uses: number; liftSum: number };
+  type Stored = RetrievedExperience & { uses: number; liftSum: number; sourceGroups?: readonly string[] };
   const allowShared = options.allowSharedScopeWrites ?? false;
   const requireTasks = options.requireTaskIds ?? true;
+  const cloneStored = (v: Stored): Stored => ({
+    ...v,
+    taskIds: [...v.taskIds],
+    ...(v.sourceGroups ? { sourceGroups: [...v.sourceGroups] } : {}),
+  });
+  const cloneMap = (src: Map<string, Stored>): Map<string, Stored> =>
+    new Map<string, Stored>([...src.entries()].map(([k, v]) => [k, cloneStored(v)]));
+
   const initial = new Map<string, Stored>();
   for (const item of options.seedEntries ?? []) {
-    initial.set(`${item.scope}::${item.recordId}`, { ...item, uses: 0, liftSum: 0 });
+    initial.set(`${item.scope}::${item.recordId}`, { ...item, taskIds: [...item.taskIds], uses: 0, liftSum: 0 });
   }
-  let working = new Map<string, Stored>([...initial.entries()].map(([k, v]) => [k, { ...v }]));
+  let working = cloneMap(initial);
   let edits = 0;
+  let savepointSeq = 0;
+  const savepoints = new Map<string, { order: number; entries: Map<string, Stored>; edits: number }>();
 
   const computeDigest = () =>
     fingerprint(
       [...working.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => [k, v.text, v.kind, v.taskIds, v.uses, v.liftSum]),
+        .map(([k, v]) => [k, v.text, v.kind, v.taskIds, v.sourceGroups ?? [], v.uses, v.liftSum]),
     );
 
   const tokensOf = (text: string) => new Set(text.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 2));
@@ -230,16 +257,23 @@ export function createLocalTransactionalKB(options: {
     get digest() {
       return computeDigest();
     },
-    async retrieve({ query, scopes, excludeTasks = [], topK = 8 }) {
+    async retrieve({ query, scopes, excludeTasks = [], excludeSourceGroups = [], topK = 8 }) {
       const scopeSet = new Set<string>(scopes);
       const excluded = new Set(excludeTasks);
+      const excludedGroups = new Set(excludeSourceGroups.filter(Boolean));
       const scored: Array<RetrievedExperience & { uses: number; observedLift: number | null }> = [];
       for (const item of working.values()) {
         if (!scopeSet.has(item.scope)) continue;
         if (item.taskIds.some((id) => excluded.has(id))) continue;
+        if (excludedGroups.size && item.sourceGroups?.some((g) => excludedGroups.has(g))) continue;
         const similarity = sim(query, item.text);
         scored.push({
-          ...item,
+          recordId: item.recordId,
+          scope: item.scope,
+          kind: item.kind,
+          text: item.text,
+          taskIds: [...item.taskIds],
+          ...(item.compactedStateId !== undefined ? { compactedStateId: item.compactedStateId } : {}),
           similarity,
           weight: Math.max(0.1, similarity),
           uses: item.uses,
@@ -262,6 +296,7 @@ export function createLocalTransactionalKB(options: {
       }
       const cleanText = req.text.trim();
       if (!cleanText) throw new Error('KB lesson text must be non-empty.');
+      const cleanGroup = req.sourceGroup?.trim() ? [req.sourceGroup.trim()] : [];
       const rid =
         req.action === 'ADD_NEW'
           ? (req.recordId ?? `kb-${fingerprint({ scope: req.scope, text: cleanText }).slice(0, 12)}`)
@@ -272,10 +307,12 @@ export function createLocalTransactionalKB(options: {
       if (req.action === 'ADD_NEW' && existing) throw new Error('Record already exists. Use MERGE or REPLACE.');
       if (req.action !== 'ADD_NEW' && !existing) throw new Error('Select an existing record in this scope.');
       if (existing) {
+        const mergedGroups = [...new Set([...(existing.sourceGroups ?? []), ...cleanGroup])].sort();
         working.set(key, {
           ...existing,
           text: req.action === 'MERGE' ? `${existing.text}\n${cleanText}` : cleanText,
           taskIds: [...new Set([...existing.taskIds, ...cleanTasks])].sort(),
+          ...(mergedGroups.length ? { sourceGroups: mergedGroups } : {}),
         });
       } else {
         working.set(key, {
@@ -284,6 +321,7 @@ export function createLocalTransactionalKB(options: {
           kind: req.kind ?? 'repair',
           text: cleanText,
           taskIds: cleanTasks,
+          ...(cleanGroup.length ? { sourceGroups: cleanGroup } : {}),
           similarity: 1,
           weight: 1,
           uses: 0,
@@ -305,15 +343,50 @@ export function createLocalTransactionalKB(options: {
       }
       return { updated, digest: computeDigest() };
     },
+    async savepoint(name?: string) {
+      const order = ++savepointSeq;
+      const savepoint = name?.trim() || `sp-${order}`;
+      savepoints.set(savepoint, { order, entries: cloneMap(working), edits });
+      return { savepoint, digest: computeDigest() };
+    },
+    async rollbackToSavepoint(savepoint: string) {
+      const target = savepoints.get(savepoint);
+      if (!target) {
+        throw new Error(`Unknown KB savepoint "${savepoint}".`);
+      }
+      const discarded = Math.max(0, edits - target.edits);
+      working = cloneMap(target.entries);
+      edits = target.edits;
+      for (const [name, sp] of savepoints.entries()) {
+        if (sp.order >= target.order) savepoints.delete(name);
+      }
+      return { rolledBack: true, discarded, digest: computeDigest() };
+    },
+    async snapshotEntries() {
+      return [...working.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, item]) => ({
+          recordId: item.recordId,
+          scope: item.scope,
+          kind: item.kind,
+          text: item.text,
+          taskIds: [...item.taskIds],
+          ...(item.compactedStateId !== undefined ? { compactedStateId: item.compactedStateId } : {}),
+          similarity: item.similarity,
+          weight: item.weight,
+        }));
+    },
     async commit() {
       initial.clear();
-      for (const [k, v] of working.entries()) initial.set(k, { ...v });
+      for (const [k, v] of working.entries()) initial.set(k, cloneStored(v));
+      savepoints.clear();
       const applied = edits;
       edits = 0;
       return { committed: true, applied };
     },
     async rollback() {
-      working = new Map<string, Stored>([...initial.entries()].map(([k, v]) => [k, { ...v }]));
+      working = cloneMap(initial);
+      savepoints.clear();
       const discarded = edits;
       edits = 0;
       return { rolledBack: true, discarded };
@@ -340,10 +413,10 @@ export function createHttpKBOverlayClient(baseUrl: string): SupervisorKBClient {
     get digest() {
       return lastDigest;
     },
-    async retrieve({ query, scopes, excludeTasks = [], topK = 8 }) {
+    async retrieve({ query, scopes, excludeTasks = [], excludeSourceGroups = [], topK = 8 }) {
       const res = await post<{ entries: (RetrievedExperience & { uses?: number; observedLift?: number | null })[] }>(
         '/v1/kb/retrieve',
-        { query, scopes, excludeTasks, topK },
+        { query, scopes, excludeTasks, ...(excludeSourceGroups.length ? { excludeSourceGroups } : {}), topK },
       );
       return res.entries;
     },
@@ -352,6 +425,16 @@ export function createHttpKBOverlayClient(baseUrl: string): SupervisorKBClient {
     },
     recordOutcome({ entries, reward, baselineReward = 0 }) {
       return post<{ updated: number; digest: string }>('/v1/kb/outcome', { entries, reward, baselineReward });
+    },
+    savepoint(name?: string) {
+      return post<{ savepoint: string; digest: string }>('/v1/kb/savepoint', name ? { name } : {});
+    },
+    rollbackToSavepoint(savepoint: string) {
+      return post<{ rolledBack: boolean; discarded: number; digest: string }>('/v1/kb/rollback-savepoint', { savepoint });
+    },
+    async snapshotEntries() {
+      const res = await post<{ entries: RetrievedExperience[] }>('/v1/kb/entries', {});
+      return res.entries;
     },
     commit(options) {
       return post<{ committed: boolean; applied: number }>('/v1/kb/commit', {
@@ -365,8 +448,14 @@ export function createHttpKBOverlayClient(baseUrl: string): SupervisorKBClient {
 }
 
 function diagnosticRecoveryHint(code: string, message: string): string {
+  if (/TS2835|TS2834/i.test(code) || /need explicit file extensions/i.test(message)) {
+    return 'Add explicit .js extensions to relative TypeScript imports (NodeNext ESM requires e.g. "./helper.js").';
+  }
+  if (code === 'missing-export' || code === 'non-callable-export') {
+    return 'Export the required entry function from the configured entry module and re-run checkProject.';
+  }
   if (/while|do\b/i.test(message)) return 'Replace unbounded while/do loops with iterateOn(...) or a bounded array method.';
-  if (/import|module|checked core/i.test(message)) return 'Import only relative project files or declared @natlang/* modules.';
+  if (/import|module|checked core/i.test(message)) return 'Import only relative project files (with .js extensions for .ts files) or declared @natlang/* modules.';
   if (/signature|external entry/i.test(message)) return 'Restore the pinned exported entry function signature required by the host contract.';
   if (/skill/i.test(code) || /SKILL\.md/i.test(message)) return 'Fix the SKILL.md frontmatter (name, description, valid natlang.scope types) and re-check.';
   if (/type|assignable/i.test(message)) return 'Align the TypeScript and .nl frontmatter argument/return types and re-run checkProject.';
@@ -406,6 +495,10 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
   let compilationArtifacts: Record<string, string> = {};
   const lastFailedIds = new Set<string>();
   let runSeq = 0;
+  let pinnedBaselineTokens: number | null =
+    options.baselineTokensPerCase !== undefined && Number.isFinite(options.baselineTokensPerCase) && options.baselineTokensPerCase > 0
+      ? options.baselineTokensPerCase
+      : null;
 
   const compilationDigest = () => fingerprint(compilationArtifacts);
 
@@ -432,6 +525,9 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
     } = {},
   ): Promise<DevSuiteRunSummary> {
     const tier = opts.tier ?? 'full';
+    if (tier !== 'screen' && tier !== 'full' && tier !== 'canary') {
+      throw new Error(`Invalid dev suite tier "${String(tier)}". Choose one of: "screen", "full", "canary".`);
+    }
     const curKbDigest = kb.digest;
     const curCompDigest = compilationDigest();
     let selected = allPartitioned;
@@ -446,11 +542,19 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       }
     } else if (tier === 'canary') {
       selected = allPartitioned.filter((item) => item.partition === 'dev_canary');
-    } else if (tier === 'screen' && lastFailedIds.size > 0) {
-      // Two-tier screening: previously failing cases + dev_canary slice.
-      selected = allPartitioned.filter(
-        (item) => lastFailedIds.has(item.testCase.id) || item.partition === 'dev_canary',
-      );
+    } else if (tier === 'screen') {
+      if (lastFailedIds.size > 0) {
+        // Two-tier screening: previously failing cases + dev_canary slice.
+        selected = allPartitioned.filter(
+          (item) => lastFailedIds.has(item.testCase.id) || item.partition === 'dev_canary',
+        );
+      } else if (devFit.length > 1) {
+        // Initial / all-passing screen: compact slice (1 representative dev_fit case + dev_canary).
+        const sampleFitId = devFit[0]!.id;
+        selected = allPartitioned.filter(
+          (item) => item.testCase.id === sampleFitId || item.partition === 'dev_canary',
+        );
+      }
     }
 
     let cacheHits = 0;
@@ -497,8 +601,15 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
     const criticalViolations = perCase.filter((r) => r.criticalViolation).length;
     const meanModelCalls = perCase.reduce((s, r) => s + r.modelCalls, 0) / n;
     const meanTokens = perCase.reduce((s, r) => s + r.tokens, 0) / n;
-    const baseTokens = options.baselineTokensPerCase ?? (meanTokens > 0 ? meanTokens : 1);
-    const servingCostMultiplier = meanTokens / Math.max(1, baseTokens);
+    if (pinnedBaselineTokens === null && tier === 'full' && selected.length === allPartitioned.length && meanTokens > 0) {
+      pinnedBaselineTokens = meanTokens;
+    }
+    const servingCostMultiplier =
+      pinnedBaselineTokens !== null
+        ? meanTokens / Math.max(1, pinnedBaselineTokens)
+        : meanTokens > 0
+          ? 1
+          : 0;
     const failureTaxonomy: Record<string, number> = {};
     for (const r of perCase) {
       if (!r.passed && r.failureCategory) {
@@ -510,6 +621,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
     const summary: DevSuiteRunSummary = {
       runId,
       tier,
+      splitProvenance: 'visible_dev',
       sourceDigest: folder.digest,
       kbDigest: curKbDigest,
       compilationDigest: curCompDigest,
@@ -519,6 +631,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       devCanaryPassRate,
       silentFailureRate,
       criticalViolations,
+      baselineTokensPerCase: pinnedBaselineTokens,
       servingCostMultiplier,
       meanModelCalls,
       meanTokens,
@@ -533,13 +646,13 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       const evalCases: EvaluationCase[] = perCase.map((r) => ({
         id: r.caseId,
         group: r.group,
-        split: 'train',
+        split: 'validation',
         input: null,
       }));
       const evalResults: EvaluationResult[] = perCase.map((r) => ({
         id: `${runId}:${r.caseId}`,
         caseId: r.caseId,
-        split: 'train',
+        split: 'validation',
         status: 'scored',
         quality: r.passed ? 1 : 0,
         gates: { noCriticalViolation: !r.criticalViolation, noSilentFailure: !r.silentFailure },
@@ -567,7 +680,15 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
         cases: evalCases,
         examplesCount: perCase.length,
         frontierCallsSpent: opts.frontierCallsSpent ?? 0,
-        meta: { silentFailureRate, criticalViolations, servingCostMultiplier },
+        meta: {
+          splitProvenance: 'visible_dev',
+          devFitCount: devFit.length,
+          devCanaryCount: devCanary.length,
+          baselineTokensPerCase: pinnedBaselineTokens,
+          silentFailureRate,
+          criticalViolations,
+          servingCostMultiplier,
+        },
       });
     }
     return summary;
@@ -585,7 +706,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       return opts.onlyFailures === false ? true : !r.passed;
     });
     const fnStats = new Map<string, { calls: number; tokens: number; failures: number }>();
-    for (const row of run.perCase) {
+    for (const row of rows) {
       for (const tr of row.traces ?? []) {
         const cur = fnStats.get(tr.functionName) ?? { calls: 0, tokens: 0, failures: 0 };
         cur.calls += tr.modelCalls ?? 1;
@@ -594,7 +715,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
         fnStats.set(tr.functionName, cur);
       }
     }
-    const failingCaseIds = run.perCase.filter((r) => !r.passed).map((r) => r.caseId);
+    const failingCaseIds = rows.filter((r) => !r.passed).map((r) => r.caseId);
     const causalHint =
       opts.runCausal && options.diagnoseCausal && failingCaseIds.length
         ? await options.diagnoseCausal(failingCaseIds)
@@ -639,7 +760,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       opts: {
         siteId: string;
         sourceCode: string;
-        crispFn: CrispFastPathFn<A, R>;
+        crispFn?: CrispFastPathFn<A, R>;
         devFit: readonly CrispTraceCase<A, R>[];
         devCanary: readonly CrispTraceCase<A, R>[];
         minCoverage?: number;
@@ -654,9 +775,16 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       }
       const res = await verifyAndPersistCrispFastPath(folder, opts);
       if (res.promoted && res.manifestPath) {
-        compilationArtifacts = { ...compilationArtifacts, [res.manifestPath]: res.digest };
+        compilationArtifacts = {
+          ...compilationArtifacts,
+          [res.manifestPath]: res.digest,
+          ...(res.modulePath ? { [res.modulePath]: res.sourceDigest ?? res.digest } : {}),
+        };
       }
       return res;
+    },
+    artifacts(): Readonly<Record<string, string>> {
+      return { ...compilationArtifacts };
     },
     paretoDiff() {
       return {
@@ -688,10 +816,10 @@ Author and adapt a clean multi-file NatLang codebase in this folder that solves 
 
 1. Read relevant authoring and adaptation skills on demand via \`read_code("skills.natlang-authoring")\`, \`read_code("skills.natlang-integration")\`, and \`read_code("skills.natlang-adaptation")\`.
 2. Inspect the workspace files and build a typed NatLang decomposition: exact arithmetic, joins, and policy hard-gates in TypeScript; semantic judgments in \`.nl\` functions with explicit types, \`Untrusted<T>\` boundaries, and \`readout: decision\` where finite.
-3. Verify every edit with \`checkProject\` before running examples. Use \`delete_file\` to remove obsolete files during structural refactors.
-4. Run \`runDevSuite\` (starting with fast screening after edits, then full dev) and inspect failures with \`inspectTrace\` to pinpoint causal functions, silent failures, and high-cost calls.
+3. Verify every edit with \`checkProject\` before running examples (use explicit \`.js\` extensions on relative TypeScript imports for NodeNext ESM). Use \`delete_file\` to remove obsolete files during structural refactors.
+4. Run \`runDevSuite({ tier: 'screen' | 'full' | 'canary', caseIds?, label? }, folder)\` (starting with \`tier: 'screen'\` after edits, then \`tier: 'full'\`) and inspect failures with \`inspectTrace(runId, { onlyFailures?, caseIds?, runCausal? })\` to pinpoint causal functions, silent failures, and high-cost calls.
 5. Follow Solve -> Absorb -> Compress:
-   - Use \`kb\` (\`retrieve\`, \`curate\` via ADD_NEW / MERGE / REPLACE / SKIP) only for generalizable contrastive lessons tagged to \`repo:\` / \`fn:\` scopes, rolling back if \`dev_canary\` regresses.
+   - Use \`kb.retrieve(...)\` and \`kb.curateWithCanaryGuard({ action, scope, text, taskIds, recordId?, targetRecordId?, siteId?, sourceGroup? }, folder)\` (ADD_NEW / MERGE / REPLACE / SKIP) only for generalizable contrastive lessons tagged to \`repo:\` / \`fn:<siteId>\` scopes. Each edit takes a savepoint and rolls back only that edit if \`dev_canary\` regresses; KB edits commit atomically when the proposal is accepted.
    - Use \`compile\` to calibrate finite decisions and promote verified 0-FP guarded crisp fast paths over disjoint \`dev_fit\` + \`dev_canary\` traces.
 6. Return the final summary with measured \`devPassRate\` and \`devCanaryPassRate\` once \`checkProject\` passes and the Pareto tradeoff is strong.
 `;

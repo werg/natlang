@@ -1103,3 +1103,61 @@ def test_seesaw_kb_rl_exporter_and_live_writer_adapter(tmp_path):
                 old_log_q=-1.0,
                 split=hidden,
             )
+
+
+def test_kb_overlay_http_savepoint_preserves_prior_edits(tmp_path):
+    from natlang_neuralese.compiler.hkb_bridge import HeldAdmission, ScopedExperienceKB
+    from natlang_neuralese.compiler.kb_overlay import KBOverlayHTTPServer, TransactionalKBOverlay
+
+    admission = HeldAdmission(
+        known=frozenset({'dev-1', 'dev-2', 'held-1'}),
+        excluded=frozenset({'held-1'}),
+        excluded_source_groups=frozenset({'held-grp'}),
+    )
+    parent = ScopedExperienceKB(tmp_path / 'parent.sqlite', admission=admission, key_dim=16, value_dim=32)
+    overlay = TransactionalKBOverlay(parent, admission=admission, key_dim=16, value_dim=32, work_dir=tmp_path)
+    srv = KBOverlayHTTPServer(overlay)
+
+    def _post(path: str, payload: dict) -> dict:
+        req = urllib.request.Request(
+            f'{srv.url}{path}',
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    try:
+        r1 = _post('/v1/kb/curate', {
+            'action': 'ADD_NEW',
+            'scope': 'fn:judge',
+            'recordId': 'keep-1',
+            'text': 'Keep first verified rule',
+            'taskIds': ['dev-1'],
+        })
+        assert r1['applied'] is True
+
+        sp = _post('/v1/kb/savepoint', {})
+        assert sp['savepoint']
+
+        r2 = _post('/v1/kb/curate', {
+            'action': 'ADD_NEW',
+            'scope': 'fn:judge',
+            'recordId': 'bad-2',
+            'text': 'Bad canary regressing rule',
+            'taskIds': ['dev-2'],
+        })
+        assert r2['applied'] is True
+        assert len(_post('/v1/kb/entries', {})['entries']) == 2
+
+        rb = _post('/v1/kb/rollback-savepoint', {'savepoint': sp['savepoint']})
+        assert rb['rolledBack'] is True
+        assert rb['discarded'] == 1
+
+        entries = _post('/v1/kb/entries', {})['entries']
+        assert [e['recordId'] for e in entries] == ['keep-1']
+    finally:
+        srv.close()
+        overlay.close()
+        parent.close()
