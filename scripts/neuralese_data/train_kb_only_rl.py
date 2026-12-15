@@ -10,6 +10,7 @@ Expected JSONL rollout format (one line per rollout; produced directly by ``PerC
 ``POST /v1/natlang/compile-site`` with ``sample_variational=True`` and optional ``sample_retrieval=True``):
   {
     "scope": "fn:...",
+    "split": "student_train",
     "record_id": "...",
     "group": "task-123",
     "reward": 1.0,
@@ -89,10 +90,14 @@ def run_kb_only_forward_grpo(
     """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on ``(mu, log_sigma, key)``,
     optional Plackett-Luce query RL into ``query_projector`` / ``writer``, counterfactual ``kb.record_outcomes(...)``
     for ``NatlangLibrarian``, and optional Wake-Sleep M-step ``reproduction_step``."""
+    from natlang_neuralese.compiler.kb_overlay import training_split
     excluded = kb.admission.excluded
     for r in rollouts:
+        training_split(r.get('split'))
+        if not math.isfinite(float(r['reward'])):
+            raise ValueError('KB training requires a finite reward.')
         tid = str(r.get('task_id') or r.get('group') or '')
-        if tid and tid in excluded:
+        if any(str(r.get(key) or '') in excluded for key in ('task_id', 'group', 'workflow_id')):
             raise ValueError(f'refusing held rollout task {tid!r} in KB-only RL')
         if train_retrieval and r.get('retrieved_indices') is not None:
             old_ret_log_p = r.get('old_ret_log_p')

@@ -1741,3 +1741,37 @@ def test_segmented_cli_resumes_with_client_and_renders_native_channels(tmp_path,
     monkeypatch.setattr(teacher, 'load_tinker_renderer_and_tokenizer', checked_load)
     monkeypatch.setattr(distill, 'run_segmented_distill_loop', check_render)
     assert distill.main(['--traces', str(traces), '--resume-state', 'offline']) == 0
+
+
+def test_authored_case_verifier_keeps_only_student_captures(tmp_path, monkeypatch):
+    from natlang_neuralese.rl import task_rollouts
+
+    def prepare(ns):
+        case = json.loads(ns.cases.read_text())
+        entry = dict(sample=0, task_id=case['id'], key='one', jobs=str(ns.out / 'jobs'))
+        (ns.out / 'queue.jsonl').write_text(json.dumps(entry) + '\n')
+
+    def score(directory, out, **_):
+        case = json.loads((directory / 'cases.jsonl').read_text())
+        out.write_text(json.dumps(dict(task_id=case['id'], split=case.get('split'), outcome='task_success')) + '\n')
+
+    cleared = []
+    proxy = SimpleNamespace(
+        port=1234, configure_episode=lambda *a, **k: None, get_sampling_client=lambda: (None, 'model'),
+        episode_url=lambda key: key, clear_captures=cleared.append,
+        pop_episode_captures=lambda key: ([{'completion_ids': [1]}], []),
+    )
+    monkeypatch.setattr(task_rollouts, 'prepare', prepare)
+    monkeypatch.setattr(task_rollouts, 'score', score)
+    monkeypatch.setattr(trl.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+    task = dict(id='author', confirmation_cases=[{'id': 'hidden', 'source_groups': ['held']}],
+                student_train_cases=[{'id': 'train', 'split': 'student_train'}])
+    run = trl._default_eval_authored_confirmation_split
+    result = run(task, 'return 1', tmp_path, proxy, 0, collect_student=True)
+    assert len(cleared) == 1 and 'confirm' in cleared[0]
+    assert result['case_outcomes']['hidden']['passed']
+    assert list(result['student_outcomes']) == ['train']
+    assert [t['executor_case_id'] for t in result['student_turns']] == ['train']
+    task['student_train_cases'][0]['source_groups'] = ['held']
+    with pytest.raises(ValueError, match='separate IDs'):
+        run(task, 'return 1', tmp_path, proxy, 1, collect_student=True)

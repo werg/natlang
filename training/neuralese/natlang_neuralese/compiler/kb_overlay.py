@@ -619,7 +619,11 @@ class KBOverlayHTTPServer:
 
 # --------------------------------------------------------------------------- Seesaw KB-RL & Live Writer Bridge
 
-FORBIDDEN_SEESAW_SPLITS = frozenset({'ctrl_val', 'ctrl_val_pool', 'confirm', 'standing_eval', 'fresh_confirm', 'held'})
+def training_split(value: object) -> str:
+    split = str(value or '').strip().lower()
+    if split not in {'student_train', 'dev', 'dev_pool', 'dev_fit'}:
+        raise ValueError(f'Refusing missing, unknown or hidden/eval split {value!r}. Supply the original training split.')
+    return split
 
 
 def build_live_writer_encoder(
@@ -655,8 +659,11 @@ def export_seesaw_kb_rl_rollout(
     group: str,
     reward: float,
     z_sample: Sequence[float],
-    old_log_q: float,
-    split: str = 'student_train',
+    old_log_q: float | None,
+    split: str | None = None,
+    sample_variational: bool = True,
+    query_taps: Sequence[Sequence[float]] | None = None,
+    query_text: str | None = None,
     query_key: Sequence[float] | None = None,
     candidate_keys: Sequence[Sequence[float]] | None = None,
     retrieved_indices: Sequence[int] | None = None,
@@ -670,12 +677,11 @@ def export_seesaw_kb_rl_rollout(
     Fails closed if ``split`` is a hidden validation or confirmation split so ``ctrl_val_pool`` /
     ``confirm`` rollouts can never leak into Seesaw KB-RL or T2 writer updates.
     """
-    norm_split = str(split or '').strip().lower()
-    if norm_split in FORBIDDEN_SEESAW_SPLITS:
-        raise ValueError(
-            f'Refusing to export Seesaw KB-RL rollout from hidden/eval split {split!r}; '
-            'only dev/student_train episodes may train KB posteriors or writers.'
-        )
+    norm_split = training_split(split)
+    if sample_variational and old_log_q is None:
+        raise ValueError('Variational training needs the sampled log probability.')
+    if not sample_variational and old_ret_log_p is None:
+        raise ValueError('Retrieval training needs the sampled retrieval probability.')
     check_scope(scope)
     if not str(record_id or '').strip() or not str(group or '').strip():
         raise ValueError('Seesaw KB-RL rollout requires non-empty record_id and group')
@@ -685,8 +691,11 @@ def export_seesaw_kb_rl_rollout(
         'group': str(group),
         'reward': float(reward),
         'z_sample': [float(x) for x in z_sample],
-        'old_log_q': float(old_log_q),
-        'split': norm_split or 'student_train',
+        'old_log_q': float(old_log_q) if old_log_q is not None else None,
+        'sample_variational': sample_variational,
+        **({'query_text': query_text} if query_text else {}),
+        **({'query_taps': query_taps} if query_taps is not None else {}),
+        'split': norm_split,
         'retrieval_temperature': float(retrieval_temperature),
     }
     if workflow_id:

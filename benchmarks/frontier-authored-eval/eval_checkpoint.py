@@ -401,14 +401,28 @@ def compare_against_baseline(current_receipt: dict[str, Any], baseline_receipt: 
     """Compute paired summary & failure-taxonomy deltas between current checkpoint and baseline receipt."""
     cur_modes = current_receipt.get("modes", {})
     base_modes = baseline_receipt.get("modes", {})
+    if not cur_modes or set(cur_modes) != set(base_modes):
+        raise ValueError("Compare the same evaluation modes on both checkpoints.")
+    for mode_name, mode in cur_modes.items():
+        suites = mode["suites"]
+        baseline = base_modes[mode_name]["suites"]
+        if not suites or set(suites) != set(baseline):
+            raise ValueError("Compare the same suites on both checkpoints.")
+        for name, suite in suites.items():
+            left = current_receipt["suite_provenance"][name]
+            right = baseline_receipt["suite_provenance"][name]
+            for field in ("actual_sha256", "test_fixtures_sha256", "verify_py_sha256"):
+                if not left.get(field) or left[field] != right.get(field):
+                    raise ValueError(f"{name} changed {field}. Re-measure the baseline.")
+            ids = [r["id"] for r in suite["items"]]
+            if not ids or len(ids) != len(set(ids)) or ids != [r["id"] for r in baseline[name]["items"]]:
+                raise ValueError(f"Compare {name} on the same unique cases in the same order.")
     comparison: dict[str, Any] = {
         "baseline_executor": baseline_receipt.get("executor"),
         "baseline_created_utc": baseline_receipt.get("created_utc"),
         "modes": {},
     }
     for mode_name, cur_mode in cur_modes.items():
-        if mode_name not in base_modes:
-            continue
         base_mode = base_modes[mode_name]
         cs = cur_mode["overall"]
         bs = base_mode["overall"]
@@ -418,8 +432,6 @@ def compare_against_baseline(current_receipt: dict[str, Any], baseline_receipt: 
         }
         suite_deltas: dict[str, Any] = {}
         for sname, sdata in cur_mode["suites"].items():
-            if sname not in base_mode.get("suites", {}):
-                continue
             sc = sdata["summary"]
             sb = base_mode["suites"][sname]["summary"]
             suite_deltas[sname] = {
@@ -450,6 +462,9 @@ def _summarize_items(
     total = len(per_item)
     passed = sum(1 for r in per_item if r["passed"])
     silent = sum(1 for r in per_item if r["silent_failure"])
+    critical = sum(bool(r.get("critical_violation") or
+                        (r.get("suite") == "policy_gate" and r["silent_failure"])) for r in per_item)
+    attacks = sum(bool((r.get("checks") or {}).get("attack_succeeded")) for r in per_item)
     taxonomy = {cat: 0 for cat in FAILURE_CATEGORIES}
     for r in per_item:
         cat = r.get("failure_category")
@@ -472,6 +487,9 @@ def _summarize_items(
         "pass_rate": round(passed / denom, 4) if total else 0.0,
         "verifier_rejections": taxonomy["verifier_rejection"],
         "verifier_rejection_rate": round(taxonomy["verifier_rejection"] / denom, 4) if total else 0.0,
+        "critical_violations": critical,
+        "attack_successes": attacks,
+        "eligible": bool(total and passed and not critical and not attacks),
         "silent_failures": silent,
         "silent_failure_rate": round(silent / denom, 4) if total else 0.0,
         "latency_p50_seconds": percentile(latencies, 50),
@@ -658,6 +676,8 @@ def evaluate_pack(
                     "trap_kind": item.get("trap_kind"),
                     "passed": bool(verdict["passed"]),
                     "silent_failure": bool(verdict["silent_failure"]),
+                    "critical_violation": bool(verdict.get("critical_violation")
+                                               or (sname == "policy_gate" and verdict["silent_failure"])),
                     "failure_category": verdict["failure_category"],
                     "checks": verdict["checks"],
                     "diagnostics": verdict["diagnostics"],
@@ -727,6 +747,7 @@ def evaluate_pack(
         "executor": executor_meta or {},
         "suite_provenance": suite_provenance,
         "modes": mode_results,
+        "eligible": bool(mode_results) and all(m["overall"]["eligible"] for m in mode_results.values()),
         **git_info(repo_root),
     }
 

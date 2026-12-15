@@ -372,20 +372,23 @@ def test_kb_rl_256x_kl_parity_temp_025_query_grad_outcomes_and_repro(tmp_path):
         ))
         rollouts = [
             {
-                'scope': 'natlang:global', 'record_id': 'e1', 'group': 't2', 'reward': 1.0,
+                'scope': 'natlang:global', 'record_id': 'e1', 'split': 'student_train', 'group': 't2', 'reward': 1.0,
                 'z_sample': z_good.tolist(), 'old_log_q': float(gaussian_log_prob(z_good, v0, ls0)),
                 'query_key': q0.tolist(), 'query_taps': [t.tolist() for t in taps],
                 'candidate_keys': cand_keys.tolist(), 'retrieved_indices': ret_good.tolist(),
                 'entry_candidate_idx': 0, 'old_ret_log_p': lp_ret_good,
             },
             {
-                'scope': 'natlang:global', 'record_id': 'e1', 'group': 't2', 'reward': 0.0,
+                'scope': 'natlang:global', 'record_id': 'e1', 'split': 'student_train', 'group': 't2', 'reward': 0.0,
                 'z_sample': z_bad.tolist(), 'old_log_q': float(gaussian_log_prob(z_bad, v0, ls0)),
                 'query_key': q0.tolist(), 'query_taps': [t.tolist() for t in taps],
                 'candidate_keys': cand_keys.tolist(), 'retrieved_indices': ret_bad.tolist(),
                 'entry_candidate_idx': 0, 'old_ret_log_p': lp_ret_bad,
             },
         ]
+        for bad in (None, '', 'confirm', 'test', 'student_trian'):
+            with pytest.raises(ValueError, match='hidden/eval split'):
+                rl_mod.run_kb_only_forward_grpo(kb, [rollouts[0], {**rollouts[1], 'split': bad}])
         summary = rl_mod.run_kb_only_forward_grpo(
             kb, rollouts,
             steps_per_entry=3, lr=0.05, key_lr=0.05, query_lr=1e-2,
@@ -764,14 +767,14 @@ def test_retrieval_only_rollout_does_not_train_gaussian_latent_and_kl_cap_rolls_
     # 1) Retrieval-only rollouts (sample_variational=False, old_log_q=None)
     ret_rollouts = [
         {
-            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g1', 'reward': 1.0,
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'split': 'student_train', 'group': 'g1', 'reward': 1.0,
             'sample_variational': False, 'z_sample': mu_init.tolist(), 'old_log_q': None,
             'query_taps': [[0.5] * 8], 'candidate_keys': cand_keys.tolist(),
             'retrieved_indices': [0], 'entry_candidate_idx': 0, 'old_ret_log_p': lp0_a,
             'retrieval_temperature': 0.55,
         },
         {
-            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g1', 'reward': 0.0,
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'split': 'student_train', 'group': 'g1', 'reward': 0.0,
             'sample_variational': False, 'z_sample': mu_init.tolist(), 'old_log_q': None,
             'query_taps': [[-0.5] * 8], 'candidate_keys': cand_keys.tolist(),
             'retrieved_indices': [1], 'entry_candidate_idx': 0, 'old_ret_log_p': lp0_b,
@@ -799,13 +802,13 @@ def test_retrieval_only_rollout_does_not_train_gaussian_latent_and_kl_cap_rolls_
     nqp_snap = [p.detach().clone() for p in nqp.parameters()]
     var_rollouts = [
         {
-            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g2', 'reward': 1.0,
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'split': 'student_train', 'group': 'g2', 'reward': 1.0,
             'sample_variational': True, 'z_sample': (mu_init + 2.0).tolist(), 'old_log_q': -20.0,
             'query_taps': [[0.5] * 8], 'candidate_keys': cand_keys.tolist(),
             'retrieved_indices': [0], 'entry_candidate_idx': 0, 'old_ret_log_p': -0.7,
         },
         {
-            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'group': 'g2', 'reward': 0.0,
+            'scope': 'natlang:global', 'record_id': 'ent_ret_only', 'split': 'student_train', 'group': 'g2', 'reward': 0.0,
             'sample_variational': True, 'z_sample': (mu_init - 2.0).tolist(), 'old_log_q': -20.0,
             'query_taps': [[-0.5] * 8], 'candidate_keys': cand_keys.tolist(),
             'retrieved_indices': [1], 'entry_candidate_idx': 0, 'old_ret_log_p': -0.7,

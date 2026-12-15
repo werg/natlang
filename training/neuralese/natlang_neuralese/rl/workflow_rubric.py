@@ -736,7 +736,7 @@ def evaluate_2x2_generation_gate(
     combined_delta = new_sup_new_exec.score - old_sup_old_exec.score
 
     promote_executor = (
-        old_sup_new_exec.critical_violations <= old_sup_old_exec.critical_violations
+        old_sup_new_exec.critical_violations == 0
         and exec_silent_delta <= 1e-6
         and held_v3_delta is not None and fixed_frontier_apps_delta is not None
         and executor_lift_ci_low is not None
@@ -749,7 +749,7 @@ def evaluate_2x2_generation_gate(
         )
     )
     promote_supervisor = (
-        new_sup_old_exec.critical_violations <= old_sup_old_exec.critical_violations
+        new_sup_old_exec.critical_violations == 0
         and sup_silent_delta <= 1e-6
         and supervisor_lift_ci_low is not None
         and (
@@ -761,7 +761,7 @@ def evaluate_2x2_generation_gate(
 
     return {
         'promoteTogether': bool(promote_executor and promote_supervisor and combined_delta >= 0
-                                and new_sup_new_exec.critical_violations <= old_sup_old_exec.critical_violations
+                                and new_sup_new_exec.critical_violations == 0
                                 and new_sup_new_exec.silent_failure_rate <= old_sup_old_exec.silent_failure_rate),
         'promoteExecutor': bool(promote_executor),
         'promoteSupervisor': bool(promote_supervisor),

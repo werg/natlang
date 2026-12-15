@@ -1254,7 +1254,7 @@ def _row_or_nested_is_held(row: Mapping[str, Any], excluded: frozenset[str]) -> 
         return True
     sem = row.get('semantics') if isinstance(row.get('semantics'), Mapping) else {}
     for container in (row, sem):
-        for list_key in ('confirmation_cases', 'dev_cases', 'consumer_cases', 'support_worlds', 'query_worlds'):
+        for list_key in ('confirmation_cases', 'student_train_cases', 'dev_cases', 'consumer_cases', 'support_worlds', 'query_worlds'):
             items = container.get(list_key)
             if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
                 for item in items:
@@ -1604,6 +1604,37 @@ def extract_authored_program_source(
     return ''
 
 
+def _case_outcome(row):
+    outcome = row.get('outcome')
+    reward = row.get('reward') or {}
+    return {
+        'passed': bool(not row.get('unscored') and (outcome == 'task_success' or reward.get('quality') == 1)),
+        'timed_out': outcome in ('timeout', 'timed_out', 'budget_exhaustion'),
+        'crashed': bool(not row or row.get('unscored')),
+        'silent_failure': bool(row.get('silent_failure')),
+        'critical_violation': bool(row.get('critical_violation')),
+        'used_neuralese': bool(row.get('neuralese_exchanges')),
+        'compaction_used': bool(row.get('compaction_used')),
+    }
+
+
+def export_case_kb_samples(row, path, workflow_id, case_id, jobs):
+    from natlang_neuralese.compiler.kb_overlay import SeesawKBRolloutExporter
+    from natlang_neuralese.rl.workflow_rubric import CaseResult, score_workflow_executor_case
+    exporter = SeesawKBRolloutExporter(path)
+    from natlang_neuralese.common.jsonio import read_jsonl
+    traces = list(jobs.glob('*.trace.jsonl'))
+    if len(traces) > 1:
+        raise ValueError('Expected one execution trace per scored student case.')
+    for event in read_jsonl(traces[0]) if traces else ():
+        if event.get('kind') != 'jit_compile_bound':
+            continue
+        for entry in (event.get('variational_rollout') or {}).get('entries', ()):
+            exporter.append(**entry, workflow_id=workflow_id, group=case_id, split=row.get('split'),
+                            reward=score_workflow_executor_case(CaseResult(case_id, workflow_id, **_case_outcome(row))))
+    return exporter.exported_count
+
+
 def _default_eval_authored_confirmation_split(
     task_row: Mapping[str, Any],
     authored_program: str,
@@ -1616,6 +1647,7 @@ def _default_eval_authored_confirmation_split(
     temperature: float = 0.2,
     top_p: float = 0.95,
     seed_base: int = 9000,
+    collect_student: bool = False,
 ) -> dict[str, Any]:
     """Run an authored ``.nl`` program on hidden ``confirmation_cases`` (and optional ``dev_cases`` telemetry)."""
     from natlang_neuralese.common.jsonio import read_jsonl
@@ -1636,6 +1668,16 @@ def _default_eval_authored_confirmation_split(
             'outcome': 'empty_authored_program',
         }
 
+    outcomes = {}
+    student_outcomes = {}
+    student_turns = []
+    train_cases = list(task_row.get('student_train_cases') or sem.get('student_train_cases') or ())
+    if train_cases:
+        from natlang_neuralese.rl.held_eval import _row_groups
+        protected = {key for c in conf_cases for key in _row_groups(c) | {c.get('id')} if key}
+        if any(protected.intersection(_row_groups(c) | {c.get('id')}) for c in train_cases):
+            raise ValueError('Student and confirmation cases must have separate IDs and source groups.')
+
     def _run_split(split_name: str, cases: list[dict[str, Any]]) -> tuple[int, int]:
         if not cases:
             return 0, 0
@@ -1650,7 +1692,11 @@ def _default_eval_authored_confirmation_split(
             c_sem['files'] = c_files
             if not cc.get('id'):
                 cc['id'] = f"{task_row.get('id', 'author')}:{split_name}:{c_idx}"
+            if split_name == 'student_train' and cc.get('split') != split_name:
+                raise ValueError('Student cases require the student_train split.')
             bound_cases.append(cc)
+        if len({c['id'] for c in bound_cases}) != len(bound_cases):
+            raise ValueError('Duplicate case IDs in workflow split.')
         (sdir / 'cases.jsonl').write_text(
             ''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in bound_cases),
             encoding='utf-8',
@@ -1704,7 +1750,12 @@ def _default_eval_authored_confirmation_split(
                 with lf.open('w', encoding='utf-8') as log_fh:
                     subprocess.run(cmd, cwd=str(REPO), stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 60)
             finally:
-                proxy.clear_captures(eval_ep_key)
+                if split_name == 'student_train':
+                    turns, _ = proxy.pop_episode_captures(eval_ep_key)
+                    student_turns.extend(dict(t, executor_case_id=e['task_id'], executor_split=split_name)
+                                         for t in turns)
+                else:
+                    proxy.clear_captures(eval_ep_key)
 
         with (sdir / 'journal.jsonl').open('w', encoding='utf-8') as merged:
             for jf in sorted(sdir.glob('*.journal.jsonl')):
@@ -1712,6 +1763,15 @@ def _default_eval_authored_confirmation_split(
                     merged.write(jf.read_text(encoding='utf-8'))
         task_rollouts.score(sdir, sdir / 'rollouts.jsonl', neuralese_bonus=0.0, efficiency_weight=0.0)
         scored = list(read_jsonl(sdir / 'rollouts.jsonl')) if (sdir / 'rollouts.jsonl').exists() else []
+        if split_name in ('confirm', 'student_train'):
+            target = outcomes if split_name == 'confirm' else student_outcomes
+            by_id = {r['task_id']: r for r in scored}
+            jobs = {e['task_id']: Path(e['jobs']) for e in entries}
+            for c in bound_cases:
+                row = by_id.get(c['id'], {})
+                target[c['id']] = _case_outcome(row)
+                if split_name == 'student_train' and row and not row.get('unscored'):
+                    export_case_kb_samples(row, gdir / 'kb-rollouts.jsonl', task_row['id'], c['id'], jobs[c['id']])
         passed_cnt = sum(
             1 for r in scored
             if not r.get('unscored') and (
@@ -1722,8 +1782,13 @@ def _default_eval_authored_confirmation_split(
         return passed_cnt, len(bound_cases)
 
     c_pass, c_tot = _run_split('confirm', conf_cases)
+    if collect_student:
+        _run_split('student_train', train_cases)
     d_pass, d_tot = _run_split('dev', dev_cases) if dev_cases else (None, None)
     return {
+        'case_outcomes': outcomes,
+        'student_outcomes': student_outcomes,
+        'student_turns': student_turns,
         'confirmation_passed': c_pass,
         'confirmation_total': c_tot,
         'dev_passed': d_pass,
@@ -2182,6 +2247,28 @@ def prepare_memetic_group(
     return None
 
 
+def workflow_supervisor_score(result, source, prior, repeated_actions, calls):
+    from natlang_neuralese.rl.workflow_rubric import (
+        CaseResult, extract_idiomatic_app_signals, score_workflow_supervisor_batch,
+    )
+    raw = result['case_outcomes']
+    items = raw.items() if isinstance(raw, Mapping) else ((r['case_id'], r) for r in raw)
+    cases = [CaseResult(str(cid), str(r.get('group') or ''), **{
+        k: bool(r.get(k)) for k in ('passed', 'critical_violation', 'silent_failure', 'timed_out', 'crashed')
+    }) for cid, r in items]
+    if len(cases) != result['confirmation_total']:
+        raise ValueError('Every confirmation case requires a verifier outcome.')
+    report = score_workflow_supervisor_batch(
+        cases, app_compiled=result.get('compiled', True), timed_out=prior.timed_out,
+        repeated_actions=repeated_actions, supervisor_calls_used=calls,
+        dev_examples_used=result.get('dev_total'), idiomatic_signals=extract_idiomatic_app_signals({'main.nl': source}),
+        **{k: result[k] for k in ('kb_baseline_score', 'starting_score', 'cold_score',
+                                   'incumbent_score', 'incumbent_cost_multiplier', 'serving_cost_multiplier') if k in result},
+    )
+    return RubricScore(prior.family, report.reward, prior.passed and report.eligible and report.exact_pass_rate == 1,
+                       prior.timed_out, dict(report.components))
+
+
 def resolve_joint_turn_reward(
     turn: Mapping[str, Any],
     *,
@@ -2211,10 +2298,14 @@ def resolve_joint_turn_reward(
                 critical_violation=bool(raw.get('critical_violation', False)),
                 timed_out=bool(raw.get('timed_out', False)),
                 crashed=bool(raw.get('crashed', False)),
+                used_neuralese=bool(raw.get('used_neuralese')),
+                compaction_used=bool(raw.get('compaction_used')),
             )
         )
         r = score_workflow_executor_case(cr, app_compiled=app_compiled)
         return float(r), bool(cr.passed and app_compiled and not (cr.critical_violation or cr.timed_out or cr.crashed)), 'executor_case', case_id
+    if joint_role == 'executor':
+        raise ValueError('Executor credit requires a scored case ID.')
     return float(episode_reward), bool(episode_passed), ('supervisor_episode' if joint_role else 'episode'), case_id
 
 
@@ -2494,6 +2585,7 @@ def run_task_group(
                         max_model_requests=min(int(max_model_requests), 20),
                         top_p=float(top_p),
                         seed_base=int(seed_base) + 5000,
+                        collect_student=joint_selfplay_ratio > 0 and is_joint_selfplay,
                     )
 
         outcome, rubric_score = score_episode_by_rubric(
@@ -2514,6 +2606,10 @@ def run_task_group(
             char_budget=int(authoring_char_budget),
         )
 
+        if confirm_res and confirm_res.get('case_outcomes') and joint_selfplay_ratio > 0:
+            rubric_score = workflow_supervisor_score(
+                confirm_res, authored_src, rubric_score, idiomatic_sig.repeated_actions, len(inkling_turns)
+            )
         ep_record: dict[str, Any] = {
             'task_id': task_id,
             'task_family': str(task_row.get('family') or ''),
@@ -2549,7 +2645,12 @@ def run_task_group(
         # Extract optional per-case outcomes map (for exact per-record executor credit assignment in joint RL).
         case_outcomes_map: dict[str, Mapping[str, Any]] | None = None
         if isinstance(confirm_res, Mapping):
-            raw_co = confirm_res.get('case_outcomes') or confirm_res.get('per_case')
+            student_turns = confirm_res.pop('student_turns', [])
+            inkling_turns.extend(student_turns)
+            combined_raw.extend(student_turns)
+            raw_co = confirm_res.pop('student_outcomes', None)
+            if raw_co is None and confirm_res.get('executor_split') == 'student_train':
+                raw_co = confirm_res.get('per_case')
             if isinstance(raw_co, Mapping):
                 case_outcomes_map = {str(k): v for k, v in raw_co.items() if isinstance(v, Mapping)}
             elif isinstance(raw_co, list):
@@ -2573,8 +2674,9 @@ def run_task_group(
                 and rubric_kind in ('program_authoring', 'delegation_steering')
                 else None
             )
-            if j_role == 'executor' and t.get('executor_case_id') is not None:
-                if str(t['executor_case_id']) not in (case_outcomes_map or {}):
+            if j_role == 'executor':
+                if (t.get('executor_case_id') is None or t.get('executor_split') != 'student_train'
+                        or str(t['executor_case_id']) not in (case_outcomes_map or {})):
                     continue  # No oracle for this case. Never borrow the supervisor's reward.
             turn_reward, turn_passed, reward_scope, exec_cid = resolve_joint_turn_reward(
                 t,

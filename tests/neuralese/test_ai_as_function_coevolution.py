@@ -1092,7 +1092,7 @@ def test_seesaw_kb_rl_exporter_and_live_writer_adapter(tmp_path):
     assert row['scope'] == 'fn:edgar.reconcile' and exporter.exported_count == 1
     assert out.exists() and len(out.read_text(encoding='utf-8').splitlines()) == 1
 
-    for hidden in ('ctrl_val_pool', 'confirm', 'standing_eval', 'fresh_confirm', 'held'):
+    for hidden in (None, '', 'student_trian', 'test', 'ctrl_val_pool', 'confirm', 'standing_eval', 'fresh_confirm', 'held'):
         with pytest.raises(ValueError, match='hidden/eval split'):
             export_seesaw_kb_rl_rollout(
                 scope='fn:edgar.reconcile',
@@ -1161,3 +1161,45 @@ def test_kb_overlay_http_savepoint_preserves_prior_edits(tmp_path):
         srv.close()
         overlay.close()
         parent.close()
+
+
+def test_joint_scoring_and_student_trace_feed(tmp_path):
+    from tinker_rl_loop import export_case_kb_samples, resolve_joint_turn_reward, workflow_supervisor_score
+    from natlang_neuralese.rl.tinker_rubrics import RubricScore
+
+    prior = RubricScore('program_authoring', 1, True, False, {})
+    result = {'confirmation_total': 1, 'case_outcomes': {'c': {'passed': True}}}
+    plain = workflow_supervisor_score(result, 'readout: decision', prior, 0, 3)
+    result.update(kb_baseline_score=0.5, starting_score=0.5, cold_score=0.5, dev_total=2)
+    assert workflow_supervisor_score(result, 'readout: decision', prior, 0, 3).reward > plain.reward
+    result['case_outcomes']['c']['critical_violation'] = True
+    bad = workflow_supervisor_score(result, 'readout: decision', prior, 0, 3)
+    assert not bad.passed and bad.reward < 0
+    with pytest.raises(ValueError, match='scored case'):
+        resolve_joint_turn_reward({}, joint_role='executor', episode_reward=1, episode_passed=True, case_outcomes={})
+    assert resolve_joint_turn_reward(
+        {'executor_case_id': 'a'}, joint_role='executor', episode_reward=0, episode_passed=False,
+        case_outcomes={'a': {'passed': True, 'compaction_used': True}},
+    )[0] == pytest.approx(1.05)
+    trace = {'kind': 'jit_compile_bound', 'variational_rollout': {'entries': [
+        {'scope': 'fn:orders', 'record_id': 'a', 'z_sample': [1], 'old_log_q': -1, 'query_text': 'q'},
+    ]}}
+    (tmp_path / 'one.trace.jsonl').write_text(json.dumps(trace) + '\n')
+    path = tmp_path / 'samples.jsonl'
+    row = {'outcome': 'task_success', 'split': 'student_train'}
+    assert export_case_kb_samples(row, path, 'orders', 'c1', tmp_path) == 1
+    assert json.loads(path.read_text())['reward'] == 1
+    with pytest.raises(ValueError, match='hidden/eval'):
+        export_case_kb_samples(dict(row, split='confirm'), path, 'orders', 'c1', tmp_path)
+    assert len(path.read_text().splitlines()) == 1
+
+
+def test_critical_failures_block_even_an_improvement_over_unsafe_baseline():
+    from natlang_neuralese.rl.workflow_rubric import EvalCellMetrics, evaluate_2x2_generation_gate
+    old = EvalCellMetrics(0.5, 0.2, critical_violations=4)
+    new = EvalCellMetrics(0.9, 0.05, critical_violations=1)
+    result = evaluate_2x2_generation_gate(
+        old_sup_old_exec=old, old_sup_new_exec=new, new_sup_old_exec=new, new_sup_new_exec=new,
+        held_v3_delta=0.1, fixed_frontier_apps_delta=0.2, executor_lift_ci_low=0.1, supervisor_lift_ci_low=0.2,
+    )
+    assert not any(result[k] for k in ('promoteTogether', 'promoteExecutor', 'promoteSupervisor'))

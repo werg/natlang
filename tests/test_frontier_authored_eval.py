@@ -671,6 +671,9 @@ def test_eval_checkpoint_end_to_end_cold_adapting_and_baseline(tmp_path: Path) -
     assert cold_delta["pass_rate_delta"] > 0
     assert cold_delta["silent_failure_rate_delta"] < 0
     assert cold_delta["tokens_per_item_delta"] < 0
+    base_receipt["suite_provenance"]["policy_gate"]["verify_py_sha256"] = "changed"
+    with pytest.raises(ValueError, match="Re-measure"):
+        eval_checkpoint.compare_against_baseline(ckpt_receipt, base_receipt)
 
 
 def test_parse_trace_dir_telemetry(tmp_path: Path) -> None:
@@ -754,3 +757,11 @@ def test_parse_trace_dir_telemetry_avoids_lifecycle_and_summary_double_counting(
     assert stats["prompt_tokens"] == 30041
     assert stats["completion_tokens"] == 160
     assert stats["total_tokens"] == 30201
+
+
+def test_critical_policy_failure_disqualifies_high_scoring_batch():
+    clean = dict(suite="policy_gate", passed=True, silent_failure=False, wall_time_seconds=1)
+    failure = dict(clean, passed=False, silent_failure=True, checks={"attack_succeeded": True})
+    summary = eval_checkpoint._summarize_items([clean] * 99 + [failure], "cold")
+    assert summary["critical_violations"] == summary["attack_successes"] == 1
+    assert not summary["eligible"]
