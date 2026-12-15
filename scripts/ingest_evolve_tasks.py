@@ -30,13 +30,54 @@ if str(NEURALESE_SRC) not in sys.path:
     sys.path.insert(0, str(NEURALESE_SRC))
 
 
-def load_held_exclusions() -> set[str]:
-    try:
+def load_held_exclusions(manifest_paths: list[str] | None = None) -> tuple[set[str], list[str]]:
+    ids: set[str] = set()
+    sources: list[str] = []
+
+    # 1. Tracked source-split test reservations in-repo
+    reservations_path = REPO_ROOT / 'training' / 'source-split-reservations.json'
+    if reservations_path.is_file():
+        data = json.loads(reservations_path.read_text(encoding='utf-8'))
+        for rec in data.get('records', []):
+            if rec.get('split') in ('test', 'held', 'holdout', 'eval'):
+                if rec.get('id'):
+                    ids.add(str(rec['id']))
+                for sid in rec.get('source_ids') or []:
+                    if sid:
+                        ids.add(str(sid))
+        sources.append(str(reservations_path))
+
+    # 2. Explicit or discovered held_eval manifests (e.g. ops/held-v3/manifest.json)
+    candidates: list[Path] = [Path(p).resolve() for p in (manifest_paths or [])]
+    if not candidates:
+        for base in [REPO_ROOT / 'ops']:
+            if base.is_dir():
+                candidates.extend(sorted(base.glob('held*/manifest.json')))
+        try:
+            from natlang_neuralese.common import paths as nl_paths  # type: ignore
+
+            for key in ('data_nvme', 'data_hdd'):
+                root = nl_paths.root(key)
+                for sub in (root / 'ops', root):
+                    if sub.is_dir():
+                        candidates.extend(sorted(sub.glob('held*/manifest.json')))
+        except Exception:
+            pass
+
+    seen_paths: set[Path] = set()
+    for mpath in candidates:
+        if mpath in seen_paths:
+            continue
+        seen_paths.add(mpath)
+        if not mpath.is_file():
+            raise FileNotFoundError(f'Held manifest not found: {mpath}')
         from natlang_neuralese.rl.held_eval import exclusion_ids  # type: ignore
 
-        return set(str(x) for x in exclusion_ids() if x)
-    except Exception:
-        return set()
+        found = exclusion_ids(mpath)
+        ids.update(str(x) for x in found if x)
+        sources.append(str(mpath))
+
+    return ids, sources
 
 
 def assign_group_split(
@@ -61,14 +102,16 @@ def cmd_sync_exclusions(args: argparse.Namespace) -> int:
     domain_root = Path(args.domain).resolve()
     out_path = Path(args.out).resolve() if args.out else domain_root / '.natlang' / 'exclusions.json'
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    ids = sorted(load_held_exclusions())
+    ids_set, sources = load_held_exclusions(args.manifest)
+    ids = sorted(ids_set)
     payload = {
         'schema': 'natlang.exclusions/v1',
         'count': len(ids),
+        'sources': sources,
         'excludedIds': ids,
     }
     out_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
-    print(f'Wrote {len(ids)} held exclusion IDs to {out_path}')
+    print(f'Wrote {len(ids)} held exclusion IDs from {len(sources)} source(s) to {out_path}')
     return 0
 
 
@@ -76,7 +119,7 @@ def cmd_from_harbor(args: argparse.Namespace) -> int:
     harbor_root = Path(args.harbor_dir).resolve()
     if not harbor_root.is_dir():
         raise SystemExit(f'Harbor directory does not exist: {harbor_root}')
-    excluded = load_held_exclusions()
+    excluded, _ = load_held_exclusions(args.manifest)
     tasks: list[dict[str, Any]] = []
 
     for child in sorted(harbor_root.iterdir()):
@@ -125,7 +168,7 @@ def cmd_from_harbor(args: argparse.Namespace) -> int:
 
 def cmd_from_jsonl(args: argparse.Namespace) -> int:
     in_path = Path(args.input).resolve()
-    excluded = load_held_exclusions()
+    excluded, _ = load_held_exclusions(args.manifest)
     tasks: list[dict[str, Any]] = []
     for line in in_path.read_text(encoding='utf-8').splitlines():
         if not line.strip():
@@ -160,6 +203,7 @@ def main() -> int:
     p_sync = sub.add_parser('sync-exclusions')
     p_sync.add_argument('--domain', required=True)
     p_sync.add_argument('--out', default='')
+    p_sync.add_argument('--manifest', action='append', default=[])
     p_sync.set_defaults(func=cmd_sync_exclusions)
 
     p_harbor = sub.add_parser('from-harbor')
@@ -170,6 +214,7 @@ def main() -> int:
     p_harbor.add_argument('--sandbox', choices=['git', 'docker'], default='docker')
     p_harbor.add_argument('--image', default='python:3.12-slim')
     p_harbor.add_argument('--verifier-command', default='')
+    p_harbor.add_argument('--manifest', action='append', default=[])
     p_harbor.add_argument('--sanity-ratio', type=float, default=0.1)
     p_harbor.add_argument('--holdout-ratio', type=float, default=0.15)
     p_harbor.set_defaults(func=cmd_from_harbor)
@@ -178,6 +223,7 @@ def main() -> int:
     p_jsonl.add_argument('--input', required=True)
     p_jsonl.add_argument('--out', required=True)
     p_jsonl.add_argument('--domain', default='software-engineering')
+    p_jsonl.add_argument('--manifest', action='append', default=[])
     p_jsonl.add_argument('--sanity-ratio', type=float, default=0.1)
     p_jsonl.add_argument('--holdout-ratio', type=float, default=0.15)
     p_jsonl.set_defaults(func=cmd_from_jsonl)
