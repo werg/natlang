@@ -306,6 +306,7 @@ export {
   createNatlangDomainExecutor,
   createTaskEnvironment,
   loadExclusionIds,
+  loadMountedDomainProcedures,
   preflightDomainTask,
   resolveTaskEligibility,
   runLivingEvolutionStep,

@@ -34,5 +34,6 @@ export type {
 export {
   createNatlangDomainArchitect,
   createNatlangDomainExecutor,
+  loadMountedDomainProcedures,
 } from './agent-runner.js';
 export type { ModelRunnerConfig } from './agent-runner.js';

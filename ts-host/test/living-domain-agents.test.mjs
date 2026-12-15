@@ -13,10 +13,12 @@ import {
   RUBRIC_SCHEMA,
   consolidateDomainWorkspace,
   createEmptyCapabilityGraph,
+  createNatlangDomainArchitect,
   createNatlangDomainExecutor,
   discoverDomainPackages,
   evaluateRubric,
   loadCapabilityGraph,
+  loadMountedDomainProcedures,
   matchDomainPackages,
   milestone,
   mountDomainPackages,
@@ -659,6 +661,83 @@ test('Transactional evolution, paired failed+repaired traces, fail-closed eligib
 
     assert.equal(await evolveCommand(['inspect', SWE_DOMAIN_ROOT, '--json']), 0);
     assert.equal(await evolveCommand(['route', SWE_DOMAIN_ROOT, '--workspace', repoDir, '--json']), 0);
+
+    // Mounted .nl procedures load only kernel + mounted packages (never unmounted packages!)
+    const pyBundle = mountDomainPackages(SWE_DOMAIN_ROOT, ['lang-python'], { domain: 'software-engineering' });
+    const loadedProcs = loadMountedDomainProcedures(SWE_DOMAIN_ROOT, pyBundle);
+    assert.ok(loadedProcs.procedureNames.includes('kernel.diagnoseAndPatch'));
+    assert.ok(loadedProcs.procedureNames.includes('lang_python.reproducePytest'));
+    assert.equal(loadedProcs.procedureNames.includes('lang_typescript.checkTypeScript'), false);
+
+    // Architect with checkDomain() and kb.add() publishes KB entry cleanly on admission
+    let archTurns = 0;
+    const realArch = createNatlangDomainArchitect({
+      modelId: 'mock-architect',
+      maxTurns: 4,
+      driver: async () => {
+        archTurns++;
+        if (archTurns === 1) {
+          return {
+            calls: [
+              [
+                'eval',
+                {
+                  code: `
+                    const chk = domainFs.checkDomain();
+                    if (!chk.ok) throw new Error('expected clean domain check');
+                    kb.add({ pkg: 'lang-python', text: 'Always check binary operator precedence in Python math helpers.' });
+                  `,
+                },
+              ],
+            ],
+            prompt_tokens: 40,
+            completion_tokens: 25,
+          };
+        }
+        return {
+          calls: [
+            [
+              'return_result',
+              {
+                status: 'success',
+                value: { actionKind: 'shared_package_edit', decisionSummary: 'Added python operator lesson to pkg KB' },
+              },
+            ],
+          ],
+          prompt_tokens: 15,
+          completion_tokens: 10,
+        };
+      },
+    });
+    const archStep = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      exporter,
+      task: {
+        id: 'arch-kb-and-check',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-repo-2',
+        split: 'train',
+        prompt: 'Fix square(x) using KB guidance',
+        sourceDir: repoDir,
+        verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(5) == 25"',
+      },
+      executor: async ({ env, bundle }) => {
+        const hasLesson = bundle.kbEntries.some((e) => e.text.includes('binary operator precedence'));
+        if (hasLesson) {
+          await env.writeFile('mathlib.py', 'def square(x):\n    return x * x\n');
+        }
+        return { modelId: 'local-lfm3', turns: 1, tokens: 60 };
+      },
+      architect: realArch,
+      quickSanityCheck: async () => ({ ok: true }),
+    });
+    assert.equal(archStep.architectAdmitted, true);
+    assert.equal(archStep.finalPassed, true);
+    assert.ok(
+      openProjectKb(join(domainCopy, 'packages', 'lang-python'))
+        .list()
+        .some((e) => e.text.includes('binary operator precedence')),
+    );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
