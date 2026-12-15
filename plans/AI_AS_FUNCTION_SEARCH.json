@@ -1,23 +1,31 @@
 {
-  "version": 1,
-  "products": ["OpenClaw", "Hermes Agent", "Meta Muse", "ChatGPT Dots", "Claude Duet"],
-  "templates": [
-    "\"{product}\" \"I use\" \"every\"",
-    "site:reddit.com \"{product}\" \"what do you use\"",
-    "site:github.com \"{product}\" \"schedule\" workflow",
-    "\"{product}\" \"my\" automation daily blog",
-    "\"{product}\" \"stopped using\" OR \"{product}\" \"keeps missing\"",
-    "\"{product}\" \"when a new\" OR \"{product}\" \"every time\""
-  ],
-  "followup_templates": [
-    "\"{job}\" \"{failure}\" workaround",
-    "\"{input}\" archive historical download",
-    "\"{outcome}\" dataset \"{join_key}\" revisions",
-    "\"{input}\" \"{outcome}\" public API"
+  "version": 2,
+  "targets": {
+    "initial": {"searches": 1000, "documents": 10000, "reports": 2000, "concepts": 300, "viable_feeds": 60, "training_workflows": 20},
+    "scale": {"searches": 20000, "documents": 200000, "reports": 40000, "concepts": 5000, "viable_feeds": 1000, "training_workflows": [300, 500]}
+  },
+  "coverage_targets": {"product": 20, "platform": 15, "occupation": 100, "industry": 50, "activity": 100, "ecosystem": 100, "phrase": 50},
+  "seeds": {
+    "product": ["OpenClaw", "Hermes Agent", "Meta Muse", "ChatGPT Dots", "Claude Duet", "Claude Cowork", "Manus"],
+    "platform": ["n8n", "Zapier", "Make.com", "Power Automate", "GitHub Actions", "IFTTT"],
+    "occupation": ["recruiter", "accountant", "property manager", "librarian", "editor", "dispatcher", "research assistant", "event planner", "buyer", "customer support agent", "project manager", "data analyst", "office manager", "bookkeeper", "software maintainer", "grant administrator", "inventory manager", "travel coordinator", "sales manager", "catalog manager"],
+    "industry": ["logistics", "insurance", "retail", "publishing", "hospitality", "manufacturing", "education", "construction", "agriculture", "telecommunications"],
+    "activity": ["reconciliation", "classification", "data extraction", "scheduling", "duplicate detection", "routing", "prioritization", "record matching", "change tracking", "validation", "reminders", "reporting", "exception handling", "follow-up", "monitoring"],
+    "ecosystem": ["Salesforce", "Shopify", "GitHub", "Zendesk", "Notion", "Google Sheets", "Airtable", "Jira", "Slack", "Outlook"],
+    "phrase": ["every Monday", "I manually", "is there a way to automate", "takes hours", "keeps missing", "each time", "every month", "still using a spreadsheet", "tired of copying", "keep getting duplicates"],
+    "source": ["data.gov", "data.europa.eu", "github.com", "data.gov.uk", "catalog.data.gov", "huggingface.co"],
+    "record": ["job postings", "meeting announcements", "issue history", "product listings", "financial filings", "procurement notices", "permit applications", "service requests", "publication metadata", "transport delays"]
+  },
+  "families": [
+    {"name": "operators", "initial": 100, "patterns": ["\"{product}\" \"{phrase}\"", "site:reddit.com \"{product}\" {activity}", "\"{product}\" {occupation} workflow"]},
+    {"name": "unmet_demand", "initial": 200, "patterns": ["\"{occupation}\" \"{phrase}\"", "\"{occupation}\" {activity} automation", "\"{industry}\" \"{phrase}\""]},
+    {"name": "catalogs", "initial": 150, "patterns": ["\"{platform}\" \"{ecosystem}\" workflow template", "\"{platform}\" {activity} example", "site:github.com \"{platform}\" {industry} workflow", "\"{ecosystem}\" {activity} integration"]},
+    {"name": "data_first", "initial": 200, "patterns": ["site:{source} \"{record}\" dataset", "site:{source} {industry} archive", "\"{record}\" {industry} historical data", "\"{record}\" {activity} benchmark"]},
+    {"name": "expansion", "initial": 350, "patterns": ["\"{job}\" \"{failure}\" workaround", "\"{input}\" archive historical download", "\"{outcome}\" dataset \"{join_key}\" revisions", "\"{input}\" \"{outcome}\" public API", "\"{record}\" \"{occupation}\" manual workflow", "\"{job}\" \"{ecosystem}\" alternative"]}
   ],
   "initial_days": 365,
   "overlap_days": 7,
-  "results_per_query": 10,
+  "results_per_page": 10,
   "refresh_days": 7,
   "locale": "en"
 }

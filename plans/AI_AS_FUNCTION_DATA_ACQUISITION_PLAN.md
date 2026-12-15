@@ -19,7 +19,9 @@ Acquire a recurring job, its real input stream and independent evidence of a goo
 | Seed library | 20 | 5 | 5 | 25,000 |
 | Expanded library | 90 | 15 | 15 | 105,000 |
 
-These are workflow-case totals at the floors below. Publish the distinct underlying count alongside them. Use the first eight for development and harness comparison only. Keep the four existing [authored suites](../benchmarks/frontier-authored-eval/DECOMPOSITION.md) as diagnostics until each has a qualifying real feed. Their fictional fixtures stay out of training. At 30, cover all six channels with five workflows apiece and at least one held-out workflow per channel. At 120, target 20 per channel across at least 12 independently maintained sources.
+The [discovery campaign targets](AI_AS_FUNCTION_USE_CASE_MINING.md#campaign-targets-and-measurement) extend beyond these milestones. Aim for 20 verified training workflows from the first campaign and 300–500 or more at scale, plus independent evaluation workflows. At the 1,000-case floor that longer horizon requires 300,000–500,000 training-workflow cases before adding evaluation workflows. These targets carry no assumed conversion rate.
+
+These are workflow-case totals at the floors below. Publish the distinct underlying count alongside them. Use the first six for training and development and the other two for standing evaluation. Reserve fresh confirmation for separate workflows. Keep the four existing [authored suites](../benchmarks/frontier-authored-eval/DECOMPOSITION.md) as diagnostics until each has a qualifying real feed. Their fictional fixtures stay out of training. At 30, cover all six channels with five workflows apiece and at least one held-out workflow per channel. At 120, target 20 per channel across at least 12 independently maintained sources.
 
 | Feed per workflow | Visible development | Executor training | Supervisor reward | Standing evaluation | Fresh confirmation | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -65,7 +67,9 @@ For the seed library add policy enforcement, consent or eligibility decisions, d
 
 ## 5. Agent harvesting pipeline
 
-**Start every cycle with [stage zero, public use-case discovery](AI_AS_FUNCTION_USE_CASE_MINING.md#stage-zero-of-every-acquisition-cycle).** Run the [versioned query recipe](AI_AS_FUNCTION_SEARCH.json), rank recurring decisions and pair them with real evidence. The first eight briefs are the initial backlog. At every selection review compare these and new source-driven opportunities with the search queue. Record why each selected job beats its alternatives. Pilot calendar maintenance and job alerts alongside the first two source-driven briefs. Target at least one independently qualified search discovery per channel by the 30-workflow milestone. Report gaps without relaxing admission.
+**Start every cycle with [two-way discovery](AI_AS_FUNCTION_USE_CASE_MINING.md#stage-zero-of-every-acquisition-cycle).** Run the [versioned recipe](AI_AS_FUNCTION_SEARCH.json) alongside direct catalog collection. Maintain separate inventories of recurring jobs and real feeds. Match every new or revised entry against the other inventory, including previously blocked leads. Use the first eight briefs as an initial backlog. Pilot calendar maintenance and job alerts alongside the first two source-driven briefs, then admit further pilots continuously. Target at least one independently qualified search discovery per channel by the 30-workflow milestone. Report gaps without relaxing admission.
+
+Review yield every 100 new searches. Rank new matches alongside existing briefs, record the evidence for selection and retain all deferred candidates with the missing evidence and next search. Track both discovery directions through pilot and admission. Reallocate effort using viable matches per reviewer hour while preserving exploration.
 
 Send coordination and adaptation problems in parallel to [games and simulations](AI_AS_FUNCTION_GAMES_AND_SIMULATIONS.md). Bring observed failures back as search terms for real examples. Keep game outcomes separate from feed quotas.
 
