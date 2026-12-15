@@ -47,6 +47,28 @@ test('GitWorktreeEnvironment kills entire child process group on timeout', async
   }
 });
 
+test('GitWorktreeEnvironment.writeFile teaches exact fix when passed an exec result object or [object Object]', async () => {
+  const src = mkdtempSync(join(tmpdir(), 'natlang-gw-writefile-'));
+  writeFileSync(join(src, 'seed.txt'), 'ok\n', 'utf8');
+  const env = await GitWorktreeEnvironment.create({ sourceDir: src });
+  try {
+    await assert.rejects(
+      () => env.writeFile('out.txt', /** @type {any} */ ({ exitCode: 0, stdout: '42\n', stderr: '' })),
+      /pass result\.stdout instead/,
+    );
+    await assert.rejects(
+      () => env.writeFile('out.txt', '[object Object]'),
+      /received "\[object Object\]"/,
+    );
+    await env.writeFile('out.txt', '42\n');
+    const text = await env.readFile('out.txt');
+    assert.equal(text, '42\n');
+  } finally {
+    await env.dispose();
+    rmSync(src, { recursive: true, force: true });
+  }
+});
+
 test('DockerSandboxEnvironment force-removes named container on timeout and disables container json logs', { skip: !hasDocker() }, async () => {
   const images = execFileSync('docker', ['images', '--format', '{{.Repository}}:{{.Tag}}'], {
     encoding: 'utf8',

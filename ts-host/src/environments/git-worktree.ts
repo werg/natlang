@@ -261,6 +261,19 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
 
   async writeFile(relPath: string, content: string): Promise<void> {
     this.assertActive();
+    if (typeof content !== 'string') {
+      if (content && typeof content === 'object' && 'stdout' in content && typeof (content as { stdout?: unknown }).stdout === 'string') {
+        throw new TypeError(
+          'env.writeFile(path, content) requires a string; you passed an env.exec() result object — pass result.stdout instead.',
+        );
+      }
+      throw new TypeError(`env.writeFile(path, content) requires a string (received ${content === null ? 'null' : typeof content}).`);
+    }
+    if (content.trim() === '[object Object]') {
+      throw new TypeError(
+        'env.writeFile(path, content) received "[object Object]"; pass a string field (such as result.stdout from env.exec()) instead of stringifying an object.',
+      );
+    }
     const { abs } = assertWritablePath(this.workspaceRoot, relPath, this.security);
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content, 'utf8');

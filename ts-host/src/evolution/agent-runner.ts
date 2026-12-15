@@ -259,9 +259,9 @@ returns: { summary: string; editedFiles: string[]; capabilitiesUsed: string[] }
 ---
 Solve \`taskPrompt\` directly inside the sandbox using the \`env\` service in \`eval\`.
 
-1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\`.
-2. Run required shell commands and make minimal file edits directly with \`await env.exec(command)\` and \`await env.writeFile(path, content)\` (making parent directories as needed).
-3. Follow the guidance in \`mountedPlaybooks\`, and call any procedure in \`mountedProcedures\` only when its description directly matches the subproblem.
+1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\` — act directly in \`eval\` rather than delegating to new ad-hoc \`nl\` calls.
+2. Run required shell commands and make minimal file edits directly with \`await env.exec(command)\` and \`await env.writeFile(path, content)\` (passing a plain string such as \`res.stdout\`, making parent directories as needed).
+3. Follow the guidance in \`mountedPlaybooks\`, and call a procedure from \`mountedProcedures\` only when its description directly matches a concrete subproblem.
 4. Verify your created or edited artifacts directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return \`{ summary, editedFiles, capabilitiesUsed }\`.
 `;
 
@@ -282,7 +282,7 @@ You are the Architect maintaining a living domain-expert NatLang codebase.
 2. Use \`domainFs.listFiles()\`, \`domainFs.readFile(relPath)\`, \`domainFs.writeFile(relPath, content)\`, and \`domainFs.checkDomain()\` to make a concise, high-signal, reusable improvement inside the candidate domain codebase (for example clarifying a package \`SKILL.md\` playbook, adding a focused \`.nl\` procedure, or refining an existing one).
 3. You may also record concise reusable lessons with \`kb.add({ scope, text, kind?, pkg? })\` (using \`pkg:<name>\` or \`domain:<name>\`) and inspect existing lessons with \`kb.list(pkg?)\`.
 4. Call \`domainFs.checkDomain()\` after editing any \`.nl\` file to ensure zero syntax or type errors before returning.
-5. Keep all guidance general and reusable across unfamiliar workspaces in this domain.
+5. Keep all guidance general, concise, and directly executable for a small local model (keep playbooks short and use self-contained patterns rather than undefined placeholder shell variables that a small model might execute verbatim).
 6. Return \`{ actionKind, decisionSummary }\` summarizing the edit.
 `;
 
@@ -323,13 +323,33 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         return res;
       },
       writeFile: async (relPath: string, content: string) => {
-        const res = await rawService.writeFile(relPath, content);
-        actions.push({ tool: 'env.writeFile', args: { relPath, bytes: content.length }, ok: true });
-        return res;
+        const bytes = typeof content === 'string' ? content.length : -1;
+        try {
+          const res = await rawService.writeFile(relPath, content);
+          actions.push({ tool: 'env.writeFile', args: { relPath, bytes }, ok: true });
+          return res;
+        } catch (err) {
+          actions.push({
+            tool: 'env.writeFile',
+            args: { relPath, bytes, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+            ok: false,
+          });
+          throw err;
+        }
       },
       exec: async (command: string, opts?: Parameters<typeof rawService.exec>[1]) => {
         const res = await rawService.exec(command, opts);
-        actions.push({ tool: 'env.exec', args: { command }, ok: res.exitCode === 0 && !res.blocked });
+        const stderrSnippet = res.stderr ? String(res.stderr).trim().slice(-240) : '';
+        actions.push({
+          tool: 'env.exec',
+          args: {
+            command,
+            exitCode: res.exitCode,
+            ...(stderrSnippet ? { stderr: stderrSnippet } : {}),
+            ...(res.timedOut ? { timedOut: true } : {}),
+          },
+          ok: res.exitCode === 0 && !res.blocked && !res.timedOut,
+        });
         return res;
       },
       snapshot: async (label?: string) => {
