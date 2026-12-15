@@ -266,7 +266,14 @@ def cmd_start_rl_learner(args: argparse.Namespace) -> None:
     remote_run = f'{cfg["work_root"]}/rl-{args.run_name}'
     exchange_remote = f'{remote_run}/exchange'
     state_remote = f'{remote_run}/learner-state'
-    pop_rl_actor.ssh_host(host, shlex.join(['mkdir', '-p', exchange_remote, state_remote]), timeout=60)
+    pop_rl_actor.ssh_host(host, shlex.join(['mkdir', '-p', exchange_remote]), timeout=60)
+
+    if args.restore_state:
+        from natlang_neuralese.train.disaggregated_rl import validate_remote_state
+        state = Path(args.restore_state)
+        validate_remote_state(state, expected_base=ckpt_sha)
+        if pop_rl_actor.sft_state_push_needed(host, remote_run, state):
+            pop_rl_actor.push_learner_state(host, cfg, remote_run, state, run_name=args.run_name)
 
     argv = build_tpu_rl_learner_args(
         exchange_remote=exchange_remote,
@@ -415,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument('--checkpoint-sha256', default=None)
     rl.add_argument('--run-name', required=True)
     rl.add_argument('--local-port', type=int, default=DEFAULT_LOCAL_PORT)
+    rl.add_argument('--restore-state', help='Verified remote-learner-state/step-N directory on the coordinator')
     rl.add_argument('--remote-port', type=int, default=DEFAULT_REMOTE_PORT)
     rl.add_argument('--lora-rank', type=int, default=32)
     rl.add_argument('--lr', type=float, default=1e-4)

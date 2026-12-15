@@ -38,6 +38,7 @@ from natlang_neuralese.common.hashing import sha256_file_hex_cached  # noqa: E40
 from natlang_neuralese.devices import resolve_device  # noqa: E402
 from natlang_neuralese.train.disaggregated_rl import (  # noqa: E402
     DisaggregatedExchange,
+    validate_remote_state,
     DisaggregatedHTTPServer,
     deserialize_batch_bytes,
     execute_disaggregated_rl_step,
@@ -104,7 +105,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
         activation_gib=float(args.activation_gb),
     )
     last_step = 0
+    previous = state_dir.with_name(state_dir.name + '.prev')
+    if args.resume and not state_dir.exists() and previous.is_dir():
+        validate_remote_state(previous, expected_base=source_sha)
+        previous.rename(state_dir)
     if args.resume and (state_dir / 'learner_manifest.json').is_file():
+        validate_remote_state(state_dir, expected_base=source_sha)
         restored = load_learner_state(state_dir, learner, optimizer, verify_base_sha=source_sha)
         last_step = int(restored['manifest'].get('learner_step', 0))
         if restored['ref_bundles'] or restored['ref_rows'] is not None:
@@ -122,6 +128,18 @@ def cmd_serve(args: argparse.Namespace) -> None:
             'effective_policy_sha256': learner.effective_policy_sha256(source_sha),
         }), flush=True)
 
+    committed = max(exchange.list_result_steps(), default=0)
+    if committed and committed == last_step:
+        result = exchange.load_result(committed, expected_base_sha=source_sha)
+        if result.effective_policy_sha256 != restored['manifest']['effective_policy_sha256']:
+            raise RuntimeError('Exchange and restored learner refer to different policies. Restore a matching pair.')
+    if committed > last_step:
+        raise RuntimeError(f'Result {committed} is ahead of learner state {last_step}. Restore the matching state.')
+    if last_step and committed < last_step:
+        exchange.publish_result(
+            last_step, learner, base_checkpoint_sha256=source_sha, metrics=t_state['metrics'],
+            skipped_nonfinite=not t_state['updated'], source_checkpoint_id=str(args.checkpoint),
+        )
     http_server = None
     if args.listen:
         host, _, port_s = args.listen.rpartition(':')
@@ -131,7 +149,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
             host=host,
             port=int(port_s),
             base_checkpoint_sha256=source_sha,
-            device_label=str(device),
+            device_label=str(device), state_dir=state_dir,
         )
         http_server.last_completed_step = last_step
         url = http_server.start()
@@ -170,6 +188,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     time.sleep(args.poll_seconds)
                     continue
                 step = pending[0]
+                if step != last_step + 1:
+                    raise RuntimeError(f'Restore learner step {step - 1} before processing step {step}.')
                 packet = exchange.load_batch(step, expected_base_sha=source_sha)
                 updated, metrics = execute_disaggregated_rl_step(
                     learner,
@@ -180,31 +200,22 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     oom_plan=oom_plan,
                     static_buckets=args.static_buckets,
                 )
+                # The durable state is the commit point. Rebuild a missing receipt on restart.
+                save_learner_state(
+                    state_dir, learner, optimizer=optimizer, learner_step=step,
+                    source_checkpoint_id=str(args.checkpoint), base_weights_sha256=source_sha,
+                    objective_version='natlang_grpo_disaggregated_v1',
+                    trainer_state={'oom_plan': oom_plan.to_dict(), 'metrics': metrics, 'updated': updated},
+                    ref_bundles=ref_bundles, ref_rows=ref_rows,
+                )
                 result = exchange.publish_result(
-                    step,
-                    learner,
-                    base_checkpoint_sha256=source_sha,
-                    metrics=metrics,
-                    skipped_nonfinite=not updated,
-                    source_checkpoint_id=str(args.checkpoint),
+                    step, learner, base_checkpoint_sha256=source_sha, metrics=metrics,
+                    skipped_nonfinite=not updated, source_checkpoint_id=str(args.checkpoint),
                 )
                 last_step = step
                 steps_executed += 1
                 if http_server is not None:
                     http_server.last_completed_step = last_step
-                if args.state_every and (step % args.state_every == 0):
-                    save_learner_state(
-                        state_dir,
-                        learner,
-                        optimizer=optimizer,
-                        learner_step=step,
-                        source_checkpoint_id=str(args.checkpoint),
-                        base_weights_sha256=source_sha,
-                        objective_version='natlang_grpo_disaggregated_v1',
-                        trainer_state={'oom_plan': oom_plan.to_dict()},
-                        ref_bundles=ref_bundles,
-                        ref_rows=ref_rows,
-                    )
                 if args.keep_exchange_steps > 0:
                     exchange.prune_old(keep=args.keep_exchange_steps)
                 record = {
@@ -289,7 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--listen', default=None, help='optional HOST:PORT to expose HTTP transport bridge')
     s.add_argument('--state-dir', default=None)
     s.add_argument('--resume', action='store_true')
-    s.add_argument('--state-every', type=int, default=1)
+    s.add_argument('--state-every', type=int, choices=[1], default=1)
     s.add_argument('--keep-exchange-steps', type=int, default=3)
     s.add_argument('--poll-seconds', type=float, default=0.5)
     s.add_argument('--max-steps', type=int, default=0)

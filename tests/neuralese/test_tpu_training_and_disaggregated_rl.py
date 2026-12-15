@@ -254,7 +254,8 @@ def test_disaggregated_rl_directory_and_http_roundtrip(tmp_path: Path):
 
     exchange = DisaggregatedExchange(tmp_path / 'exchange')
     server = DisaggregatedHTTPServer(
-        exchange, host='127.0.0.1', port=0, base_checkpoint_sha256=base_sha, device_label='cpu-sim-tpu'
+        exchange, host='127.0.0.1', port=0, base_checkpoint_sha256=base_sha, device_label='cpu-sim-tpu',
+        state_dir=tmp_path / 'state'
     )
     url = server.start()
     try:
@@ -330,6 +331,10 @@ def test_disaggregated_rl_directory_and_http_roundtrip(tmp_path: Path):
             },
         )
         client.submit_batch(packet)
+        client.submit_batch(packet)  # Identical HTTP retry.
+        with pytest.raises(ValueError, match='pending'):
+            exchange.submit_batch(RolloutBatchPacket(step=1, base_checkpoint_sha256=base_sha,
+                                                     actor_policy_version=0, chains=[]))
         assert exchange.list_pending_steps() == [1]
 
         # Worker loads batch, executes step, publishes compact FP32 LoRA factors.
@@ -342,14 +347,36 @@ def test_disaggregated_rl_directory_and_http_roundtrip(tmp_path: Path):
         assert metrics['loss_tokens'] > 0
         assert metrics['grad_norm'] > 0.0
 
+        assert metrics['chain_forward_tokens'] + metrics['decision_forward_tokens'] == metrics['forward_tokens']
+        assert 'decision_forward_backward' in metrics['phase_seconds']
+        from natlang_neuralese.train.learner_state import save_learner_state, load_learner_state
+        save_learner_state(tmp_path / 'state', worker_learner, opt, learner_step=1,
+                           base_weights_sha256=base_sha, source_checkpoint_id='test',
+                           objective_version='natlang_grpo_disaggregated_v1',
+                           ref_bundles=ref_bundles, ref_rows=ref_rows, trainer_state={'updated': True})
         pub = exchange.publish_result(1, worker_learner, base_checkpoint_sha256=base_sha, metrics=metrics)
         assert exchange.list_pending_steps() == []
 
         # Coordinator fetches result and downloads compact factors over HTTP.
         got_res = client.wait_for_result(1, expected_base_sha=base_sha, timeout_s=10.0)
         assert got_res.effective_policy_sha256 == pub.effective_policy_sha256
+        backup = tmp_path / 'recovery'
+        client.download_recovery(got_res, backup)
+        restored_opt = coord_learner.build_optimizer(lr=1e-3, betas=(0.9, 0.99), eps=1e-8)
+        restored = load_learner_state(backup / 'step-00001', coord_learner, restored_opt, verify_base_sha=base_sha)
+        assert restored['trainer_state']['updated']
+        assert len(restored_opt.state) == len(opt.state) > 0
+        assert coord_learner.effective_policy_sha256(base_sha) == got_res.effective_policy_sha256
+        with pytest.raises(ValueError, match='already committed'):
+            exchange.submit_batch(packet)
+        (backup / 'step-00001' / 'optimizer_state.pt').write_bytes(b'wrong step')
+        with pytest.raises(ValueError, match='optimizer_state'):
+            client.download_recovery(got_res, backup)
+        (backup / 'step-00001' / 'optimizer_state.pt').unlink()
+        with pytest.raises(ValueError, match='optimizer_state'):
+            client.download_recovery(got_res, backup)
         dl_dir = tmp_path / 'coord-factors-step1'
-        client.download_factors(1, dl_dir)
+        client.download_factors(1, dl_dir, recovery=backup / 'step-00001')
 
         # Coordinator applies factors -> bit-exact effective_policy_sha256 match!
         load_adapter_factors(dl_dir, coord_learner, verify_base_sha=base_sha)
@@ -484,6 +511,9 @@ def test_disaggregated_rl_static_vectorized_matches_dynamic_with_passthrough():
             'behavior_logq': -0.9,
         },
     }]
+    decisions[0]['row'].update(alternatives=[[[15, 16]], []], imports=[(2, 'k_live')],
+                               sources={'k_live': {'ids': dec_prompt, 'start': 4, 'stop': 8}})
+    decisions.append(dict(decisions[0], advantage=-0.25, row=dict(decisions[0]['row'], chosen=1)))
     scales['ep-dec'] = (0.04, 0.3)
 
     pkt = RolloutBatchPacket(
@@ -521,7 +551,11 @@ def test_disaggregated_rl_static_vectorized_matches_dynamic_with_passthrough():
     )
     assert u_dyn is True and u_sta is True
     assert m_sta['loss_tokens'] == m_dyn['loss_tokens']
-    assert m_sta['decisions_trained'] == m_dyn['decisions_trained']
+    assert m_sta['decisions_trained'] == m_dyn['decisions_trained'] == 2
+    assert m_sta['decision_forwards'] == m_dyn['decision_forwards'] == 1
+    assert m_sta['forward_tokens'] - m_sta['padding_tokens'] == m_dyn['forward_tokens']
+    assert m_dyn['padding_tokens'] == 0
+    assert m_dyn['decision_forward_tokens'] == 3 * len(dec_prompt) + 4 + len(dec_prompt)
     assert abs(m_sta['grad_norm'] - m_dyn['grad_norm']) < 1e-4, f'{m_sta} vs {m_dyn}'
     assert abs(m_sta['kl_mean'] - m_dyn['kl_mean']) < 1e-5, f'{m_sta} vs {m_dyn}'
     assert abs(m_sta['rho'] - m_dyn['rho']) < 1e-5, f'{m_sta} vs {m_dyn}'
@@ -584,6 +618,10 @@ def test_grpo_resume_state_selection_and_disaggregated_reconcile(tmp_path):
     (state_dir / 'learner_manifest.json').write_text(json.dumps({'learner_step': 5}))
     assert grpo.select_latest_resume_state_dir(state_dir, branch_root, branch_states=3) == state_dir
 
+    with pytest.raises(ValueError, match='behind'):
+        grpo.reconcile_disaggregated_resume_plan(5, 0, [])
+    with pytest.raises(ValueError, match='Pending'):
+        grpo.reconcile_disaggregated_resume_plan(5, 5, [7])
     assert grpo.reconcile_disaggregated_resume_plan(3, 4, [5]) == (4, 5)
     assert grpo.reconcile_disaggregated_resume_plan(3, 5, []) == (5, None)
     assert grpo.reconcile_disaggregated_resume_plan(4, 4, [5]) == (None, 5)
@@ -591,3 +629,47 @@ def test_grpo_resume_state_selection_and_disaggregated_reconcile(tmp_path):
 
 
 
+
+
+def test_worker_rebuilds_receipt_after_crash_and_consumes_rejected_batch(tmp_path, monkeypatch):
+    import tpu_rl_learner as worker
+
+    sha = 'a' * 64
+    exchange = DisaggregatedExchange(tmp_path)
+    args = worker.build_parser().parse_args([
+        'serve', '--checkpoint', 'test', '--base', 'test', '--exchange-dir', str(tmp_path),
+        '--max-steps', '1', '--resume',
+    ])
+    def init(_):
+        learner = _make_tiny_learner()
+        optimizer = learner.build_optimizer(lr=1e-3, betas=(0.9, 0.99), eps=1e-8)
+        return learner, optimizer, *learner.snapshot_reference(), sha, torch.device('cpu')
+
+    def batch(step):
+        return RolloutBatchPacket(step=step, base_checkpoint_sha256=sha, actor_policy_version=step-1, chains=[])
+
+    steps = []
+    def execute(learner, optimizer, packet, **kwargs):
+        steps.append(packet.step)
+        return False, {'step': packet.step, 'skipped_nonfinite': True}
+
+    def crash(*args, **kwargs):
+        assert (tmp_path / 'learner-state' / 'optimizer_state.pt').exists()
+        raise InterruptedError('after save')
+
+    monkeypatch.setattr(worker, '_init_learner', init)
+    monkeypatch.setattr(worker, 'execute_disaggregated_rl_step', execute)
+    monkeypatch.setattr(worker.signal, 'signal', lambda *args: None)
+    exchange.submit_batch(batch(1))
+    with monkeypatch.context() as m:
+        m.setattr(DisaggregatedExchange, 'publish_result', crash)
+        with pytest.raises(InterruptedError, match='after save'):
+            worker.cmd_serve(args)
+    exchange.submit_batch(batch(2))
+    worker.cmd_serve(args)
+    assert steps == [1, 2]
+    assert exchange.load_result(1).skipped_nonfinite
+    assert exchange.list_pending_steps() == []
+    exchange.submit_batch(batch(4))
+    with pytest.raises(RuntimeError, match='Restore learner step 3'):
+        worker.cmd_serve(args)

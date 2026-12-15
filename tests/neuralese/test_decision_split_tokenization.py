@@ -189,7 +189,7 @@ def test_decision_backward_scores_an_option_as_the_logsumexp_of_its_sequences():
                              probabilities=[1., 0.])
     wanted = torch.autograd.grad(expected, list(model.parameters()))
     total, computed, _ = exp0_sft.decision_backward(model, tiny_forward, [chain], 1., 64, 0.)
-    assert abs(total - float(expected)) < 1e-5 and computed == 5 + 4 + 6 == exp0_sft.decision_tokens(chain)
+    assert abs(total - float(expected.detach())) < 1e-5 and computed == 5 + 4 + 6 == exp0_sft.decision_tokens(chain)
     for parameter, grad in zip(model.parameters(), wanted):
         torch.testing.assert_close(parameter.grad, grad, atol=1e-6, rtol=1e-5)
 

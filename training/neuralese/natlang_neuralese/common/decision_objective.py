@@ -155,15 +155,39 @@ def hidden_distillation_loss(h_student, h_teacher, *, mse_weight: float = 0.1, e
 
 
 
+def decision_forward_key(row):
+    """Only share a forward when tokenizations and imported state producers agree."""
+    import numpy as np
+
+    def tokens(value):
+        if isinstance(value, list) and value and isinstance(value[0], (list, np.ndarray)):
+            return tuple(tokens(seq) for seq in value)
+        return np.asarray(value, dtype=np.int64).tobytes()
+
+    def imports(value):
+        return tuple((int(start), key) for start, key in value.get('imports') or ())
+
+    sources = tuple((key, tokens(src['ids']), src['start'], src['stop'], bool(src.get('frozen')), imports(src))
+                    for key, src in sorted((row.get('sources') or {}).items()))
+    return (tokens(row['prompt']), tuple(tokens(o) for o in row['options']),
+            tuple(tuple(tokens(a) for a in alts) for alts in row.get('alternatives') or ()),
+            imports(row), sources)
+
+
 def option_sequence_scores(sequence_scores, owner, options):
     """Per option the logsumexp of its sequences' log-probabilities (a split-tokenized readout scores an option as all
     the token sequences that write it, ``serve.native_learning.decision_sequences``). ``sequence_scores`` [n] (torch),
     ``owner`` the option index of each sequence, ``options`` the number of options. An option with one sequence keeps
     its score exactly."""
     import torch
-    owner = torch.as_tensor(list(owner), dtype=torch.long, device=sequence_scores.device)
-    if owner.numel() == options and bool((owner == torch.arange(options, device=owner.device)).all()):
+    owner = list(owner)
+    if owner == list(range(options)):
         return sequence_scores
+    if sequence_scores.device.type == 'tpu':
+        # Static slices avoid the TPU scatter backward for alternative tokenizations.
+        return torch.stack([torch.logsumexp(torch.stack([sequence_scores[i] for i, k in enumerate(owner)
+                                                        if k == option]), dim=0) for option in range(options)])
+    owner = torch.as_tensor(owner, dtype=torch.long, device=sequence_scores.device)
     high = torch.full((options,), float('-inf'), dtype=sequence_scores.dtype, device=sequence_scores.device)
     high = high.scatter_reduce(0, owner, sequence_scores.detach(), 'amax')
     mass = torch.zeros_like(high).index_add(0, owner, (sequence_scores - high[owner]).exp())

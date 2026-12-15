@@ -384,3 +384,13 @@ def test_colab_check_accepts_configured_tpu_and_ignored_siblings(env, monkeypatc
     assert out == []
 
 
+
+
+def test_unwatched_training_unit_is_reported(env):
+    machine, config, tmp = env
+    machine.outputs.update({'list-units': (0, 'grpo-live.service loaded active running\n', ''),
+                            'MESSAGE_ID': (0, '', '')})
+    config['experiments'] = []
+    assert [a['key'] for a in checks(config, {}, NOW, tmp, ['units'])] == ['units:unwatched:grpo-live.service']
+    config['experiments'] = [{'name': 'training', 'units': ['grpo-*']}]
+    assert not checks(config, {}, NOW, tmp, ['units'])

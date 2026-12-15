@@ -371,6 +371,14 @@ def journal_failures(cursor, since):
 
 
 def check_units(w):
+    # Training jobs can be started independently of the experiment roster.
+    for unit in w.active_units():
+        if unit_matches(unit, ['grpo-*', 'tinker-inkling-*', 'eval-*-held*']) and not any(
+            unit_matches(unit, exp.get('units', [])) for exp in w.config['experiments']
+        ):
+            w.alert('units', f'unwatched:{unit}', 'warning',
+                    f'Active training or evaluation unit {unit} is absent from the experiment roster.',
+                    {'unit': unit})
     cfg = w.config['storm']
     window = cfg['window_minutes'] * 60
     new, w.state['journal_cursor'] = journal_failures(w.state.get('journal_cursor'), w.now - window)

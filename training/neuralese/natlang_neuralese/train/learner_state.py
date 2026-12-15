@@ -181,6 +181,8 @@ def save_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.O
             'hardware_profile': hardware_profile(learner.device),
             **(extra_meta or {}),
         }
+        if objective_version == 'natlang_grpo_disaggregated_v1':
+            manifest['recovery_sha256'] = {p.name: sha256_file_hex(p) for p in stage.glob('*.pt')}
         # Commit manifest last inside staging, then atomically rotate root -> root.prev, stage -> root.
         write_json_durable(stage / 'learner_manifest.json', manifest)
         prev = root.parent / f'{root.name}.prev'

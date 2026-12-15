@@ -15992,3 +15992,40 @@ The v13 held result contains one unrun sample. On the 1,023 identifiers complete
   - Eliminated 68–79% external HDD I/O stalls by skipping already-trimmed/compacted cold HDD collections in `ei_round_tier.py`, adding `POSIX_FADV_DONTNEED`, PSI stall yielding, `--io-idle`, and `ExecCondition` mutual exclusion to `natlang-drive-tier.service`, and adding `ops_watchdog.py host` bottleneck monitoring (`PSI`, `D`-state, swap thrash, cgroup caps, gateway latency).
 
 
+
+## 2026-12-15 — LFM3 timing, interrupted learner and evaluation audit
+
+The Dec 13 supervised run (wave 19) completed 72 updates in 4,955 seconds.
+Its merged checkpoint ef1992818954eef4cfd3f1dd6da4162aea81e8031602265c9cd86548f5983cef
+started grpo-v19. The Dec 11 forecast about starting directly from the promoted checkpoint was superseded.
+The coordinator reattached on clean pin 00f6a84e55ee9208b6fcf81a2c0315a5ffaffdf6.
+Step 5 produced 1fec9b99b181e0cde4005feb3afe033b0f1a1109dfa1c6422134bd4bc7747b4f.
+The worker recorded 17,821,696 forward positions including padding and decisions,
+3,959,634 loss tokens, 3,632.874 seconds of reference work, 20,636.844 seconds
+of combined policy and decision work and 9.005 seconds of optimization.
+The coordinator waited 30,588.7 seconds after reattachment. These clocks overlap.
+Steps 1–4 took 2.43, 3.02, 2.51 and 3.41 hours of learner time. The records do
+not isolate compilation, retries or padding as causes of the slower fifth update.
+
+The session disappeared at 13:41 CET. Its replacement had no learner or working
+state. The coordinator held weights and an unused optimizer. We stopped the
+stranded collector (grpo-v19-tpu-10) and retained the checkpoints and groups.
+A separate local branch (grpo-v19-local-1797347246) and an independent Inkling
+measurement (review-confirm-1797347270) were stopped when work shifted to code
+only. Neither provides an outcome. The existing step 5 evaluation was left alone.
+Its matched starting-policy baseline remains outstanding. The decision log from
+Dec 11 records the promoted comparison as 642/1024. The older 62.11% figure belongs to a previous policy.
+
+Inkling on the repeatedly used 24-task selection set scored 30/48 at base,
+36/48 at step 640 and 34/48 at step 710. Exact paired task permutation p-values
+against base were 0.2734 and 0.5. Future replacement decisions require a separate
+paired confirmation on fresh groups. No promotion was made here.
+
+Remote updates now commit the learner state before publishing receipts. Each
+completed attempt consumes one exchange number even on rejected gradients.
+Actor-only snapshots are marked explicitly. The coordinator keeps two verified
+remote snapshots under remote-learner-state. On a replacement worker, pass the
+matching step directory to tpu_pipeline.py start-rl-learner --restore-state
+before resuming the coordinator. Old snapshots without recovery hashes cannot
+certify optimizer and random state. Directory exchanges require durable shared
+learner storage. Transfer time is separate from accelerator compute.
