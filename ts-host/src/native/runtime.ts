@@ -747,7 +747,9 @@ export function inferValueType(value: unknown, options: { liveFields?: boolean }
     // An object keyed by data (ids, emails, names) is a dictionary: Record<string, T>, so later evals can add keys.
     // Only a few identifier keys read as a record with fixed fields.
     if (entries.length > 12 || entries.some(([key]) => !/^[A-Za-z_$][\w$]*$/.test(key))) {
-      const types = [...new Set(entries.map(([, item]) => inferValueType(item, options)))];
+      const defined = entries.filter(([, item]) => item !== undefined);
+      if (!defined.length) return 'Record<string, unknown>';
+      const types = [...new Set(defined.map(([, item]) => inferValueType(item, options)))];
       return `Record<string, ${types.length === 1 ? types[0] : types.join(' | ')}>`;
     }
     return `{ ${entries.map(([key, item]) => item === undefined ? `${key}?: unknown` : `${key}: ${inferValueType(item, options)}`).join(', ')} }`;

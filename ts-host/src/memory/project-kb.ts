@@ -14,6 +14,8 @@ import type { ExperienceScope, RetrievedExperience } from './experience-kb.js';
 
 export const PROJECT_KB_SCHEMA = 'natlang.project-kb/1' as const;
 export const PROJECT_KB_RELATIVE_PATH = '.natlang/kb/store.json' as const;
+export const PROJECT_KB_BUNDLE_SCHEMA = 'natlang.kb-serving-bundle/1' as const;
+export const PROJECT_KB_BUNDLE_RELATIVE_PATH = '.natlang/kb/lessons.json' as const;
 
 export type ProjectKbKind = 'success' | 'repair' | 'doc' | 'guidance';
 
@@ -225,45 +227,82 @@ export function projectKbPath(projectRoot: string): string {
   return join(resolve(projectRoot), PROJECT_KB_RELATIVE_PATH);
 }
 
-/** Load parsed KB data from `<projectRoot>/.natlang/kb/store.json`, or undefined if absent. */
-export function loadProjectKb(projectRoot: string): ProjectKbFile | undefined {
-  const filePath = projectKbPath(projectRoot);
-  if (!existsSync(filePath)) return undefined;
-  const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<ProjectKbFile>;
-  if (raw.schema !== PROJECT_KB_SCHEMA || !Array.isArray(raw.entries)) {
-    throw new Error(`Invalid project KB at ${filePath}: expected schema "${PROJECT_KB_SCHEMA}" with an entries array.`);
-  }
-  const entries = raw.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
-  const history: ProjectKbHistorySnapshot[] = Array.isArray(raw.history)
-    ? raw.history
-        .filter((h): h is ProjectKbHistorySnapshot => !!h && typeof h === 'object' && Array.isArray((h as ProjectKbHistorySnapshot).entries))
-        .map((h) => ({
-          savedAt: typeof h.savedAt === 'string' ? h.savedAt : new Date().toISOString(),
-          reason: typeof h.reason === 'string' ? h.reason : 'snapshot',
-          entries: h.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null),
-        }))
-    : [];
-  return {
-    schema: PROJECT_KB_SCHEMA,
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
-    entries,
-    history,
-  };
+function parseServingBundle(raw: unknown): ProjectKbEntry[] | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as { schema?: unknown; entries?: unknown };
+  if (obj.schema !== PROJECT_KB_BUNDLE_SCHEMA || !Array.isArray(obj.entries)) return null;
+  return obj.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
 }
 
-/** Parse a project KB file from an in-memory map of project files (e.g., virtual folder snapshots). */
+/** Load parsed KB data from `<projectRoot>/.natlang/kb/store.json` (or fallback serving bundle `.natlang/kb/lessons.json`), or undefined if absent. */
+export function loadProjectKb(projectRoot: string): ProjectKbFile | undefined {
+  const filePath = projectKbPath(projectRoot);
+  if (existsSync(filePath)) {
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<ProjectKbFile>;
+    if (raw.schema !== PROJECT_KB_SCHEMA || !Array.isArray(raw.entries)) {
+      throw new Error(`Invalid project KB at ${filePath}: expected schema "${PROJECT_KB_SCHEMA}" with an entries array.`);
+    }
+    const entries = raw.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
+    const history: ProjectKbHistorySnapshot[] = Array.isArray(raw.history)
+      ? raw.history
+          .filter((h): h is ProjectKbHistorySnapshot => !!h && typeof h === 'object' && Array.isArray((h as ProjectKbHistorySnapshot).entries))
+          .map((h) => ({
+            savedAt: typeof h.savedAt === 'string' ? h.savedAt : new Date().toISOString(),
+            reason: typeof h.reason === 'string' ? h.reason : 'snapshot',
+            entries: h.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null),
+          }))
+      : [];
+    return {
+      schema: PROJECT_KB_SCHEMA,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+      entries,
+      history,
+    };
+  }
+  const bundlePath = join(resolve(projectRoot), PROJECT_KB_BUNDLE_RELATIVE_PATH);
+  if (existsSync(bundlePath)) {
+    const raw = JSON.parse(readFileSync(bundlePath, 'utf8'));
+    const entries = parseServingBundle(raw);
+    if (entries) {
+      return {
+        schema: PROJECT_KB_SCHEMA,
+        updatedAt: new Date().toISOString(),
+        entries,
+        history: [],
+      };
+    }
+  }
+  return undefined;
+}
+
+/** Parse a project KB file (or serving bundle `.natlang/kb/lessons.json`) from an in-memory map of project files. */
 export function loadProjectKbFromFiles(files: Readonly<Record<string, string>>): ProjectKbFile | undefined {
   const rawText = files[PROJECT_KB_RELATIVE_PATH];
-  if (typeof rawText !== 'string') return undefined;
-  const raw = JSON.parse(rawText) as Partial<ProjectKbFile>;
-  if (raw.schema !== PROJECT_KB_SCHEMA || !Array.isArray(raw.entries)) return undefined;
-  const entries = raw.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
-  return {
-    schema: PROJECT_KB_SCHEMA,
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
-    entries,
-    history: [],
-  };
+  if (typeof rawText === 'string') {
+    const raw = JSON.parse(rawText) as Partial<ProjectKbFile>;
+    if (raw.schema === PROJECT_KB_SCHEMA && Array.isArray(raw.entries)) {
+      const entries = raw.entries.map(normalizeEntry).filter((item): item is ProjectKbEntry => item !== null);
+      return {
+        schema: PROJECT_KB_SCHEMA,
+        updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+        entries,
+        history: [],
+      };
+    }
+  }
+  const bundleText = files[PROJECT_KB_BUNDLE_RELATIVE_PATH];
+  if (typeof bundleText === 'string') {
+    const entries = parseServingBundle(JSON.parse(bundleText));
+    if (entries) {
+      return {
+        schema: PROJECT_KB_SCHEMA,
+        updatedAt: new Date().toISOString(),
+        entries,
+        history: [],
+      };
+    }
+  }
+  return undefined;
 }
 
 function writeAtomicJson(filePath: string, data: unknown): void {

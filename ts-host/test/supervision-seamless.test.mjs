@@ -15,12 +15,15 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   CallStore,
+  Folder,
   createNatlangRuntime,
   defineNatlang,
   inspectProjectCompiledArtifacts,
   loadProjectCompiledArtifacts,
+  loadProjectKb,
   openProjectKb,
 } from '../dist/index.js';
+import { runLiveSupervisorOnApp } from '../dist/optimization/live-supervisor.js';
 import { profileStore, renderProfileReport } from '../dist/cli/profile.js';
 import { loadProjectEvaluationSuite } from '../dist/evaluation/project-suite.js';
 import { CALLS_VERSION } from '../dist/native/call-records.js';
@@ -410,4 +413,170 @@ test('profileStore surfaces silent failures, uncalibrated decisions, and project
     rmSync(storeRoot, { recursive: true, force: true });
     proj.dispose();
   }
+});
+
+test('loadProjectKb and loadProjectCompiledArtifacts auto-load supervisor serving bundle (.natlang/kb/lessons.json)', () => {
+  const proj = makeDemoProject();
+  try {
+    mkdirSync(join(proj.dir, '.natlang', 'kb'), { recursive: true });
+    writeFileSync(
+      join(proj.dir, '.natlang', 'kb', 'lessons.json'),
+      JSON.stringify({
+        schema: 'natlang.kb-serving-bundle/1',
+        kbDigest: 'abc123',
+        entries: [
+          {
+            recordId: 'kb_bundle_1',
+            scope: 'fn:route',
+            kind: 'repair',
+            text: 'Invoices always route to billing.',
+            taskIds: ['dev-1'],
+            similarity: 1,
+            weight: 1.2,
+          },
+        ],
+      }, null, 2) + '\n',
+    );
+    const kb = loadProjectKb(proj.dir);
+    assert.ok(kb);
+    assert.equal(kb.entries.length, 1);
+    assert.equal(kb.entries[0].recordId, 'kb_bundle_1');
+
+    const loaded = loadProjectCompiledArtifacts(proj.dir);
+    assert.equal(loaded.counts.kbEntries, 1);
+    assert.ok(loaded.experienceKb);
+  } finally {
+    proj.dispose();
+  }
+});
+
+test('in-NatLang supervisor agent can inspectProject, scaffoldFunction, graduate KB lessons, and compile decisions/crisp from runId', async () => {
+  const folder = Folder.fromFiles({
+    'package.json': JSON.stringify({ name: 'in-nl-demo', private: true, type: 'module' }, null, 2) + '\n',
+    'route.nl': [
+      '---',
+      'description: Classify ticket.',
+      'args:',
+      '  ticket: string',
+      'returns: "billing" | "technical"',
+      'readout: instant',
+      '---',
+      'Classify ticket as billing or technical.',
+      '',
+    ].join('\n'),
+    'index.ts': [
+      "import route from './route.nl';",
+      'export async function triage(ticket: string): Promise<"billing" | "technical"> {',
+      '  return route(ticket);',
+      '}',
+      '',
+    ].join('\n'),
+  });
+
+  const devCases = [
+    { id: 'fit-1', group: 'g-a', input: 'Duplicate invoice charge', expected: 'billing' },
+    { id: 'fit-2', group: 'g-b', input: 'App crash with 500 error', expected: 'technical' },
+    { id: 'fit-3', group: 'g-c', input: 'Login stack trace error', expected: 'technical' },
+    { id: 'can-1', group: 'g-d', input: 'Need invoice refund', expected: 'billing' },
+  ];
+
+  // Scoring-capable local executor stub (inspects only the user message, not system/KB addenda).
+  const executorDriver = Object.assign(
+    async () => ({
+      text: '',
+      calls: [['return_result', { status: 'success', value: 'billing' }]],
+    }),
+    {
+      decide: async (req) => {
+        const userMsg = [...req.messages].reverse().find((m) => m && m.role === 'user') ?? req.messages.at(-1);
+        const msg = JSON.stringify(userMsg);
+        const isBilling = /invoice|refund|charge/i.test(msg);
+        const log_probs = req.options.map((opt) =>
+          (isBilling && opt.includes('billing')) || (!isBilling && opt.includes('technical')) ? -0.2 : -1.8,
+        );
+        return { log_probs, prompt_tokens: 40, completion_tokens: 2 };
+      },
+    },
+  );
+
+  // Scripted in-NatLang supervisor exercising all new authoring & supervision verbs in eval.
+  let turn = 0;
+  const supervisorDriver = async (req) => {
+    turn++;
+    if (turn === 1) {
+      return {
+        text: '',
+        calls: [[
+          'eval',
+          {
+            code: `
+              const overview = await inspectProject(folder);
+              if (!overview.nlFunctions.some(f => f.source === 'route.nl')) throw new Error('missing route.nl in overview');
+              scaffoldFunction({
+                path: 'explain.nl',
+                description: 'Summarize ticket reason: short',
+                args: { ticket: 'string' },
+                returns: 'string',
+                instructions: 'Give a short explanation of ticket.',
+              }, folder);
+              const checked = await checkProject(folder);
+              if (!checked.ok) throw new Error('checkProject failed: ' + JSON.stringify(checked.diagnostics));
+              const run = await runDevSuite({ tier: 'full', label: 'initial' }, folder);
+              const curated = await kb.curateWithCanaryGuard({
+                action: 'ADD_NEW',
+                scope: 'fn:route',
+                text: 'Any invoice or refund mention is billing.',
+                taskIds: ['fit-1'],
+              }, folder);
+              if (!curated.applied || !curated.recordId) throw new Error('KB curation did not apply: ' + JSON.stringify(curated));
+              const grad = await kb.graduate({
+                recordId: curated.recordId,
+                functionFile: 'route.nl',
+                skillName: 'invoice-rule',
+              }, folder);
+              const cal = await compile.compileDecisionFromRun(run.runId, { siteId: 'route' }, folder);
+              const crisp = await compile.promoteCrispFromRun(run.runId, {
+                siteId: 'triage',
+                sourceCode: 'export function triage(ticket: string) { if (/invoice|refund/i.test(ticket)) return { hit: true as const, value: "billing" as const }; return { hit: false as const }; }\\n',
+                minCoverage: 0.25,
+              }, folder);
+              if (!crisp.promoted) throw new Error('crisp promotion failed: ' + crisp.report.reason);
+              return {
+                summary: 'Inspected, scaffolded, graduated ' + grad.skillPath + ', calibrated T=' + cal.artifact.temperature.toFixed(2),
+                devPassRate: run.passRate,
+                devCanaryPassRate: run.devCanaryPassRate ?? 1,
+              };
+            `,
+            finish: true,
+          },
+        ]],
+      };
+    }
+    throw new Error('Unexpected turn 2; turn 1 eval output: ' + JSON.stringify(req.messages.at(-1)));
+  };
+
+  const result = await runLiveSupervisorOnApp({
+    folder,
+    brief: 'Inspect, scaffold, curate + graduate KB, calibrate decision, and promote crisp fast path.',
+    entry: 'index.ts',
+    exportName: 'triage',
+    devCases,
+    supervisorDriver,
+    executorDriver,
+    scoreCase: ({ testCase, output, error }) => ({
+      passed: !error && output === testCase.expected,
+      silentFailure: !error && output !== testCase.expected,
+    }),
+  });
+
+  assert.equal(result.accepted, true);
+  assert.equal(result.verifiedSuccess, true);
+  assert.match(String(result.value?.summary ?? ''), /graduated route\/skills\/invoice-rule\/SKILL\.md/);
+  const snap = folder.snapshot();
+  const paths = new Set(snap.filePaths());
+  assert.ok(paths.has('explain.nl'), 'scaffoldFunction created explain.nl');
+  assert.ok(paths.has('route/skills/invoice-rule/SKILL.md'), 'kb.graduate created function-local SKILL.md');
+  assert.ok(paths.has('.natlang/compiled/decisions/route.json'), 'compileDecisionFromRun persisted decision artifact');
+  assert.ok(paths.has('.natlang/compiled/crisp/triage.ts'), 'promoteCrispFromRun persisted crisp fast path');
+  assert.ok(paths.has('.natlang/kb/lessons.json'), 'KB serving bundle persisted');
 });

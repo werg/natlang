@@ -173,6 +173,18 @@ projects with `natlang build` (or `natlang run`) so `nl` is lowered. Inline call
    paths; `natlang supervise .` runs the 5-verb Supervisor Workbench; `natlang improve DIR --model MODEL` rewrites
    instructions under dev/confirmation gates; and `natlang tune` adapts local model weights.
 
+## Authoring and improving NatLang codebases from inside NatLang
+
+When a NatLang function itself authors, refactors, or supervises a NatLang codebase:
+
+- **Use a `kind: directory-reducer` function** on a copy-on-write `Folder`. It has transactional `list_files`, `search_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, and `diff_files` tools; declare `writes:` when restricting editable paths, and wrap proposals with `proposeAndVerify` or `branchAndSelect` (built-ins in eval when a folder is in scope) so failed edits roll back cleanly.
+- **Use the Supervisor Workbench (`natlang supervise .` or `runLiveSupervisorOnApp` from `@natlang/node/optimize`)** for end-to-end codebase authoring and adaptation from inside NatLang. It binds `natlang-authoring`, `natlang-integration`, and `natlang-adaptation` via `read_code("skills.<name>")` without polluting the target workspace, and exposes:
+  - `inspectProject()` (all `.nl` functions, signatures, idiom warnings, active compiled artifacts, and KB count in one call) and `scaffoldFunction({ path, description, args, returns, readout?, instructions })`;
+  - `checkProject()` (NodeNext ESM + virtual compile + constrained-source + `SKILL.md` + callable-export checks);
+  - `runDevSuite({ tier: 'screen' | 'full' | 'canary' })` and `inspectTrace(runId, { onlyFailures?, runCausal? })`;
+  - `kb.retrieve(...)`, canary-guarded `kb.curateWithCanaryGuard(...)`, and `kb.graduate({ recordId, functionFile, skillName })`;
+  - one-call `compile.compileDecisionFromRun(runId, { siteId })` and `compile.promoteCrispFromRun(runId, { siteId, sourceCode })`, which persist verified artifacts into `.natlang/compiled/` that ordinary runs auto-load (`--no-compiled` opts out).
+
 ## How a call executes
 
 The model receives the function's signature, types, instructions and inputs, then either answers directly (a text

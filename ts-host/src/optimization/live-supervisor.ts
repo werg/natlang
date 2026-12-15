@@ -35,9 +35,9 @@ import {
 } from '../skills/node.js';
 import { loadSkills, memorySkillSource } from '../skills/registry.js';
 import { loadCompiledArtifactsFromFiles } from '../runtime/compiled-artifacts.js';
-import {
-  scoreCompiledDecision,
-} from '../tune/decision-compile.js';
+import { scoreCompiledDecision } from '../tune/decision-compile.js';
+import type { CrispTraceCase } from '../tune/crisp-promote.js';
+import type { DecisionCalibrationSample } from '../tune/decision-compile.js';
 import { filterExperiencesForSite, inferSiteIdFromRequest, injectSystemAddendum } from './methods.js';
 import {
   createHttpKBOverlayClient,
@@ -766,16 +766,18 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
 
       const scored = await options.scoreCase({ testCase, output, error: runErr });
       const timedOut = scored.timedOut ?? isTimeoutError(runErr);
+      const failureCategory = scored.failureCategory ?? (runErr ? 'timeout_crash' : undefined);
+      const diagnostic = scored.diagnostic ?? runErr?.message;
       const outcome: Omit<DevCaseRunOutcome, 'caseId' | 'group' | 'partition'> = {
         passed: scored.passed,
         silentFailure: scored.silentFailure,
-        criticalViolation: scored.criticalViolation,
+        ...(scored.criticalViolation !== undefined ? { criticalViolation: scored.criticalViolation } : {}),
         timedOut,
         modelCalls,
         tokens,
         latencyMs: Date.now() - started,
-        failureCategory: scored.failureCategory ?? (runErr ? 'timeout_crash' : undefined),
-        diagnostic: scored.diagnostic ?? runErr?.message,
+        ...(failureCategory !== undefined ? { failureCategory } : {}),
+        ...(diagnostic !== undefined ? { diagnostic } : {}),
         traces: traceList,
       };
       latestOutcomesByCase.set(testCase.id, { ...outcome, caseId: testCase.id, group: testCase.group, partition });
@@ -822,10 +824,236 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
     return { ...curated, rolledBack: false, canaryPassRate: after.devCanaryPassRate };
   }
 
+  const devCaseById = new Map(options.devCases.map((c) => [c.id, c]));
+
+  /** One-call structural & idiom map of the current NatLang codebase inside the draft folder. */
+  async function inspectProject(draftFolder?: unknown) {
+    const snap = currentSnap(draftFolder);
+    const files = sourceFiles(snap);
+    const esmFiles: Record<string, string> = files['package.json']
+      ? files
+      : { 'package.json': JSON.stringify({ type: 'module' }), ...files };
+    const built = compileProject({
+      project: '/project',
+      files: virtualProjectFiles(esmFiles, '/project'),
+      target: 'node',
+      constrained: options.constrained !== false,
+      surfaceSpecifiers: ['@natlang/browser', '@natlang/node'],
+      write: false,
+      emit: false,
+      adaptation: false,
+    });
+    const nlFunctions = built.manifest.named.map((fn) => {
+      const rel = fn.source.replace(/^\/project\//, '');
+      const text = files[rel] ?? '';
+      const readoutMatch = /^readout:\s*([^\n#]+)/m.exec(text);
+      const companionPrefix = `${rel.replace(/\.nl$/, '')}/`;
+      const helpers = Object.keys(files).filter((p) => p.startsWith(companionPrefix)).sort();
+      return {
+        source: rel,
+        signature: fn.signature,
+        readout: readoutMatch ? readoutMatch[1]!.trim() : null,
+        helpers,
+      };
+    });
+    const tsModules = Object.keys(files)
+      .filter((p) => !p.startsWith('.natlang/') && /\.m?ts$/.test(p) && !p.endsWith('.d.ts'))
+      .sort();
+    const idiomWarnings = built.diagnostics
+      .filter((d) => d.severity === 'warning')
+      .map((d) => ({
+        file: (d.file ?? '').replace(/^\/project\//, ''),
+        line: d.line ?? 1,
+        code: d.code,
+        message: d.message,
+      }));
+    const compiled = loadCompiledArtifactsFromFiles(files);
+    const kbEntries = wb.kb.snapshotEntries ? await wb.kb.snapshotEntries() : [];
+    return {
+      sourceDigest: snap.digest,
+      entry: `${options.entry}#${options.exportName}`,
+      nlFunctions,
+      tsModules,
+      idiomWarnings,
+      compiled: {
+        decisions: compiled.counts.decisions,
+        crispFastPaths: compiled.counts.crispFastPaths,
+      },
+      kbEntryCount: kbEntries.length,
+    };
+  }
+
+  /** Scaffold a cleanly formatted `.nl` function inside the transactional draft folder. */
+  function scaffoldFunction(
+    spec: {
+      path: string;
+      description: string;
+      args: Record<string, string>;
+      returns: string;
+      readout?: 'decision' | 'instant' | 'json';
+      instructions: string;
+    },
+    draftFolder?: Folder | FolderHandle,
+  ): { path: string; bytes: number } {
+    const cleanPath = String(spec.path ?? '').replace(/^\/+/, '');
+    if (!/^[A-Za-z0-9_/-]+\.nl$/.test(cleanPath) || cleanPath.includes('..')) {
+      throw new Error(`Invalid .nl function path "${spec.path}"; use a relative path ending in .nl (e.g. classify.nl or triage/score.nl).`);
+    }
+    const argLines = Object.entries(spec.args ?? {}).map(([name, type]) => `  ${name}: ${type}`);
+    const quotedDesc = JSON.stringify(String(spec.description ?? '').trim() || 'Perform this semantic judgment.');
+    const lines = [
+      '---',
+      `description: ${quotedDesc}`,
+      ...(argLines.length ? ['args:', ...argLines] : ['args: {}']),
+      `returns: ${String(spec.returns ?? 'string').trim()}`,
+      ...(spec.readout ? [`readout: ${spec.readout}`] : []),
+      '---',
+      String(spec.instructions ?? '').trim(),
+      '',
+    ];
+    const text = lines.join('\n');
+    const target = (draftFolder ?? activeDraftFolder) as { writeText?: (p: string, c: string) => void; folder?: Folder };
+    if (typeof target.writeText === 'function') target.writeText(cleanPath, text);
+    else if (target.folder) target.folder.writeText(cleanPath, text);
+    else throw new TypeError('scaffoldFunction requires a writable draft folder');
+    return { path: cleanPath, bytes: text.length };
+  }
+
+  /** Graduate a proven KB lesson directly into a function-local `<fn>/skills/<skillName>/SKILL.md` file in the draft folder. */
+  async function graduateKbLesson(
+    req: { recordId: string; functionFile: string; skillName: string; description?: string },
+    draftFolder?: Folder | FolderHandle,
+  ): Promise<{ recordId: string; skillPath: string }> {
+    const entries = wb.kb.snapshotEntries ? await wb.kb.snapshotEntries() : [];
+    const found = entries.find((e) => e.recordId === req.recordId);
+    if (!found) {
+      throw new Error(`KB record "${req.recordId}" not found; call kb.retrieve(...) to inspect available lesson IDs.`);
+    }
+    const fnRel = String(req.functionFile ?? '').replace(/^\/+/, '');
+    if (!fnRel.endsWith('.nl') || fnRel.includes('..')) {
+      throw new Error(`functionFile "${req.functionFile}" must be a relative .nl path (e.g., route.nl).`);
+    }
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(req.skillName ?? '')) {
+      throw new Error(`skillName "${req.skillName}" must use lowercase letters, digits, and hyphens.`);
+    }
+    const fnStem = fnRel.slice(0, -3);
+    const skillPath = `${fnStem}/skills/${req.skillName}/SKILL.md`;
+    const firstSentence = found.text.split(/[\n.!?]/).map((s) => s.trim()).find(Boolean) ?? 'Graduated domain procedure';
+    const desc = JSON.stringify((req.description?.trim() || firstSentence).slice(0, 160));
+    const body = `---\nname: ${req.skillName}\ndescription: ${desc}\n---\n\n# ${req.skillName}\n\n${found.text.trim()}\n`;
+    const target = (draftFolder ?? activeDraftFolder) as { writeText?: (p: string, c: string) => void; folder?: Folder };
+    if (typeof target.writeText === 'function') target.writeText(skillPath, body);
+    else if (target.folder) target.folder.writeText(skillPath, body);
+    else throw new TypeError('kb.graduate requires a writable draft folder');
+    return { recordId: found.recordId, skillPath };
+  }
+
+  function extractDecisionLabel(optionText: string): string {
+    const trimmed = optionText.trim();
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === 'string') return parsed;
+      if (parsed && typeof parsed === 'object' && 'value' in parsed) {
+        const val = (parsed as { value: unknown }).value;
+        return typeof val === 'string' ? val : JSON.stringify(val);
+      }
+      return JSON.stringify(parsed);
+    } catch {
+      const valMatch = /"value"\s*:\s*("([^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?)/.exec(trimmed);
+      if (valMatch) {
+        try {
+          const parsed = JSON.parse(valMatch[1]!) as unknown;
+          return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
+        } catch { /* fall through */ }
+      }
+      return trimmed;
+    }
+  }
+
+  /** One-call decision calibration from scored `dev_fit` traces in a completed `runDevSuite` run. */
+  async function compileDecisionFromRun(
+    runId: string,
+    opts: { siteId: string; fastThreshold?: number; riskThresholds?: Readonly<Record<string, number>> },
+    draftFolder?: Folder | FolderHandle,
+  ) {
+    const inspected = await wb.inspectTrace(runId, { onlyFailures: false });
+    const samples: DecisionCalibrationSample[] = [];
+    let labels: string[] | null = null;
+    for (const row of inspected.cases) {
+      if (row.partition !== 'dev_fit') continue;
+      const devCase = devCaseById.get(row.caseId);
+      if (!devCase || devCase.expected === undefined) continue;
+      const expectedStr = typeof devCase.expected === 'string' ? devCase.expected : JSON.stringify(devCase.expected);
+      for (const tr of row.traces) {
+        if (tr.callKind !== 'decision' || !tr.decision) continue;
+        const nameMatch = tr.siteId === opts.siteId || tr.functionName === opts.siteId || tr.functionName.replace(/\.nl$/, '') === opts.siteId;
+        if (!nameMatch) continue;
+        const decOpts = tr.decision.options.map(extractDecisionLabel);
+        if (!labels) labels = decOpts;
+        if (decOpts.length !== labels.length || !decOpts.every((o, i) => o === labels![i])) continue;
+        const targetIndex = labels.findIndex((o) => o === expectedStr || o === JSON.stringify(devCase.expected));
+        if (targetIndex < 0) continue;
+        samples.push({ logits: [...tr.decision.logProbs], targetIndex });
+      }
+    }
+    if (!labels || !samples.length) {
+      throw new Error(`No scored dev_fit decision traces matched site "${opts.siteId}" in run "${runId}"; run runDevSuite({ tier: 'full' }, folder) first.`);
+    }
+    return wb.compile.compileDecision((draftFolder ?? activeDraftFolder) as Folder, {
+      siteId: opts.siteId,
+      labels,
+      calibrationSamples: samples,
+      fastThreshold: opts.fastThreshold,
+      riskThresholds: opts.riskThresholds,
+    });
+  }
+
+  /** One-call 0-FP crisp fast-path promotion over disjoint `dev_fit` and `dev_canary` traces from a `runDevSuite` run. */
+  async function promoteCrispFromRun(
+    runId: string,
+    opts: { siteId: string; sourceCode: string; minCoverage?: number },
+    draftFolder?: Folder | FolderHandle,
+  ) {
+    const inspected = await wb.inspectTrace(runId, { onlyFailures: false });
+    const fitTraces: CrispTraceCase<unknown[], unknown>[] = [];
+    const canaryTraces: CrispTraceCase<unknown[], unknown>[] = [];
+    const isEntry = opts.siteId === options.exportName;
+    for (const row of inspected.cases) {
+      const devCase = devCaseById.get(row.caseId);
+      if (!devCase) continue;
+      let traceItem: CrispTraceCase<unknown[], unknown> | null = null;
+      if (isEntry && devCase.expected !== undefined) {
+        traceItem = { id: row.caseId, args: [devCase.input], expected: devCase.expected };
+      } else if (row.passed) {
+        const hit = row.traces.find(
+          (tr) => (tr.siteId === opts.siteId || tr.functionName === opts.siteId || tr.functionName.replace(/\.nl$/, '') === opts.siteId) && tr.output !== undefined,
+        );
+        if (hit) {
+          const args = Array.isArray(hit.inputs) ? hit.inputs : [hit.inputs ?? devCase.input];
+          traceItem = { id: row.caseId, args, expected: hit.output };
+        }
+      }
+      if (!traceItem) continue;
+      if (row.partition === 'dev_canary') canaryTraces.push(traceItem);
+      else fitTraces.push(traceItem);
+    }
+    if (!fitTraces.length || !canaryTraces.length) {
+      throw new Error(`promoteCrispFromRun needs traces in both dev_fit (${fitTraces.length}) and dev_canary (${canaryTraces.length}) for site "${opts.siteId}"; run runDevSuite({ tier: 'full' }) first.`);
+    }
+    return wb.compile.promoteCrisp((draftFolder ?? activeDraftFolder) as Folder, {
+      siteId: opts.siteId,
+      sourceCode: opts.sourceCode,
+      devFit: fitTraces,
+      devCanary: canaryTraces,
+      minCoverage: opts.minCoverage,
+    });
+  }
+
   const kbService = {
     retrieve: (args: Parameters<SupervisorKBClient['retrieve']>[0]) => wb.kb.retrieve(args),
     curate: (req: KBCurateRequest, draftFolder?: unknown) => curateWithCanaryGuard(req, draftFolder),
     curateWithCanaryGuard,
+    graduate: graduateKbLesson,
     recordOutcome: (args: Parameters<SupervisorKBClient['recordOutcome']>[0]) => wb.kb.recordOutcome(args),
     rollback: () => wb.kb.rollback(),
     commit: async () => ({
@@ -838,6 +1066,8 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
 
   const workbenchBindings = withBoundSkillFiles(
     {
+      inspectProject,
+      scaffoldFunction,
       checkProject: (draftFolder?: unknown) => wb.checkProject(currentSnap(draftFolder)),
       runDevSuite: (
         opts?: { tier?: 'screen' | 'full' | 'canary'; caseIds?: readonly string[]; label?: string },
@@ -853,10 +1083,12 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
           opts: Parameters<typeof wb.compile.compileDecision>[1],
           draftFolder?: Folder | FolderHandle,
         ) => wb.compile.compileDecision((draftFolder ?? activeDraftFolder) as Folder, opts),
+        compileDecisionFromRun,
         promoteCrisp: (
           opts: Parameters<typeof wb.compile.promoteCrisp>[1],
           draftFolder?: Folder | FolderHandle,
         ) => wb.compile.promoteCrisp((draftFolder ?? activeDraftFolder) as Folder, opts),
+        promoteCrispFromRun,
         artifacts: () => wb.compile.artifacts(),
         paretoDiff: () => wb.compile.paretoDiff(),
       },

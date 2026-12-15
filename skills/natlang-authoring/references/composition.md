@@ -572,23 +572,28 @@ and `returns: R`; the builtin `view(value, instructions?)` is one ([language](la
 
 ## From judgment to code: the ladder
 
-A function starts as instructions and moves toward code as evidence accumulates, with the function staying the
-specification:
+A function starts as instructions and moves down the Solve -> Absorb -> Compress ladder as evidence accumulates, with the function staying the specification and verified project-local artifacts auto-loaded by ordinary runs (`--no-compiled` opts out):
 
 1. **A scored decision.** `readout: decision` on a finite result: reasons, then scores every choice with calibrated
-   probabilities through `decide` (`readout: instant` skips reasoning on latency-critical hot paths).
-2. **Compiled cases.** Every call is recorded (`natlang traces`). `natlang specialize --definition NAME` compiles a
-   function's recorded calls into guarded crisp TypeScript cases; the runtime loads them by itself, starts a new case
-   in shadow, promotes it on evidence, and hands any input no case admits (or a case that fails) back to the model.
-   `natlang compilations list`, `show` and `why CALL` explain what served a call
-   ([`examples/specialization`](https://github.com/werg/natlang/tree/main/examples/specialization)).
-3. **Escalation.** Below a confidence floor or risk floor, `escalate` (from `@natlang/node/std`) asks a stronger model
-   and records each disagreement on the local call. Save hard cases with `natlang traces fix CALL_ID --expected JSON`
-   and inspect call-store metrics with `natlang profile`.
-4. **Tuning.** `natlang tune` trains the local model's weights on the program's `examples.json` and activates a
-   release; `--rollback` returns to the previous one ([tuning](tuning.md)).
-5. **Improvement.** `natlang improve DIR --model MODEL` diagnoses failures, escalations, disagreements, and fixed
-   traces from the call store, rewrites only instructions (front matter byte-identical), checks the change on
-   deterministic `support`/`dev`/`confirmation` splits, and installs accepted changes with a byte-identical rollback
-   record (`--proposal FILE` checks a patch you wrote; `natlang improve adopt-call CALL_ID` checks and installs a single
-   call's `edit_code` fix; see [neuralese](neuralese.md) and [adaptation](adaptation.md)).
+   probabilities through `decide` (`readout: instant` skips reasoning on latency-critical hot paths). Calibrate
+   temperature directly from recorded runs with `natlang compile decisions .` (or `compile.compileDecisionFromRun` inside
+   the Supervisor Workbench), persisting `.natlang/compiled/decisions/`.
+2. **Causal diagnosis & scoped experience.** `natlang profile .` surfaces latency, tokens, failures, silent failures
+   (calls marked `bad`/`fix`), and active artifacts. Run `natlang diagnose . [--teacher PROFILE]` to probe local
+   stability and isolate culprit functions. Test site-scoped contrastive lessons with `natlang kb add ... --scope fn:SITE`
+   (reversible via `natlang kb rollback`), and graduate proven lessons into readable `<fn>/skills/<name>/SKILL.md` files
+   with `natlang kb graduate`.
+3. **Verified crisp fast paths & compiled cases.** Promote predictable deterministic slices with
+   `natlang compile crisp . --site SITE --file FAST.ts` (strict 0-FP verification over disjoint `dev_fit`/`dev_canary`
+   partitions, persisted to `.natlang/compiled/crisp/` with automatic fallback to the model on miss, error, or contract
+   failure), or mine repeated call-store approaches with `natlang specialize --definition NAME` (`natlang compilations
+   list|show|why`; [`examples/specialization`](https://github.com/werg/natlang/tree/main/examples/specialization)).
+4. **Escalation.** Below a confidence floor or risk floor, `escalate` (from `@natlang/node/std`) asks a stronger model
+   and records each disagreement on the local call. Save hard cases with `natlang traces fix CALL_ID --expected JSON`.
+5. **Supervision & improvement.** `natlang supervise .` runs the compact 5-verb In-NatLang Supervisor Workbench (or
+   `--campaign` for the `adapt()` strategist) directly over `examples.json`; `natlang improve DIR --model MODEL`
+   diagnoses recorded failures and rewrites instructions under dev/confirmation gates with a byte-identical rollback
+   record (`--proposal FILE` checks a patch you wrote; `natlang improve adopt-call CALL_ID` installs a single call's
+   `edit_code` fix; see [neuralese](neuralese.md) and [adaptation](adaptation.md)).
+6. **Tuning.** `natlang tune .` trains hierarchical local-model weight adapters and composable soft states on
+   `examples.json` and activates a release; `--rollback` returns to the previous one ([tuning](tuning.md)).

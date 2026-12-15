@@ -296,7 +296,28 @@ function collectDecisionCalibrationFromStore(
           && (Array.isArray(ev.log_probs) || Array.isArray(ev.probabilities)),
       );
       if (!scored) continue;
-      const options = (scored.options as unknown[]).map((opt) => (typeof opt === 'string' ? opt : JSON.stringify(opt)));
+      const extractOptionLabel = (rawOpt: unknown): string => {
+        const text = typeof rawOpt === 'string' ? rawOpt.trim() : JSON.stringify(rawOpt);
+        try {
+          const parsed = JSON.parse(text) as unknown;
+          if (typeof parsed === 'string') return parsed;
+          if (parsed && typeof parsed === 'object' && 'value' in parsed) {
+            const val = (parsed as { value: unknown }).value;
+            return typeof val === 'string' ? val : JSON.stringify(val);
+          }
+          return JSON.stringify(parsed);
+        } catch {
+          const valMatch = /"value"\s*:\s*("([^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?)/.exec(text);
+          if (valMatch) {
+            try {
+              const parsed = JSON.parse(valMatch[1]!) as unknown;
+              return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
+            } catch { /* fall through */ }
+          }
+          return text;
+        }
+      };
+      const options = (scored.options as unknown[]).map(extractOptionLabel);
       if (options.length < 2) continue;
 
       // Determine ground-truth label from feedback annotation first, else matching saved example.

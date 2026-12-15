@@ -34,9 +34,33 @@ without a file needs no model. No guide edits the project.
 4. **Save an example for each boundary.** A polite paraphrase preserves intent. Changing
    a checkout to a check-in changes the reminder. Change the bearer alone and it should
    still go to the borrower. Confirm the recipient at the point of delivery.
-5. Run `natlang check --json`, `natlang test` and inspect the failing call with
-   `natlang traces list` and `natlang traces show CALL_ID`. A valid result type alone
-   cannot tell you whether the right person received the message.
+5. Run `natlang check --json`, `natlang test`, and inspect failing calls with
+   `natlang traces list` and `natlang traces show CALL_ID`. Lock in corrections with
+   `natlang traces fix CALL_ID --expected JSON`. A valid result type alone cannot tell you
+   whether the right person received the message.
+6. Supervise and compile as examples accumulate ([supervising guide](SUPERVISING_PROGRAMS.md)):
+   run `natlang profile .` for latency, token, failure, silent-failure, and artifact metrics;
+   `natlang diagnose . [--teacher PROFILE]` to probe local stability and isolate culprit functions;
+   `natlang kb add|list|rollback|graduate` to test scoped contrastive lessons and graduate proven ones
+   to `<fn>/skills/<name>/SKILL.md`; `natlang compile decisions|crisp .` to persist auto-loaded
+   calibrated decisions and 0-FP TypeScript fast paths; and `natlang supervise .` to run the
+   in-NatLang Supervisor Workbench directly on the project directory.
+
+### Authoring and improving NatLang codebases from inside NatLang
+
+NatLang agents can also build, refactor, and supervise NatLang codebases directly inside the runtime:
+
+- **Transactional folder edits:** A `kind: directory-reducer` function receives `list_files`,
+  `search_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, and `diff_files` over a
+  copy-on-write `Folder`. Pair it with `proposeAndVerify` or `branchAndSelect` (from `@natlang/node/std`)
+  so unverified edits never land.
+- **In-NatLang Supervisor Workbench (`runLiveSupervisorOnApp` / `natlang supervise`):** Binds the
+  shipped `natlang-authoring`, `natlang-integration`, and `natlang-adaptation` skills on demand via
+  `read_code("skills.<name>")` alongside ergonomic workbench verbs: `inspectProject()` (functions,
+  signatures, idiom warnings, compiled artifacts), `scaffoldFunction(...)`, `checkProject()`,
+  `runDevSuite(...)` (`dev_fit`/`dev_canary`), `inspectTrace(...)` (including causal swaps),
+  `kb.curateWithCanaryGuard(...)` + `kb.graduate(...)`, and one-call `compile.compileDecisionFromRun(...)`
+  / `compile.promoteCrispFromRun(...)` with automatic rollback on regression.
 
 ## For the developer investigating a failure
 
