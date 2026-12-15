@@ -112,6 +112,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
         t_state = restored.get('trainer_state') or {}
         if t_state.get('oom_plan'):
             oom_plan = OOMRetryPlan.from_dict(t_state['oom_plan'])
+            if args.pack_tokens > 0:
+                oom_plan.pack_tokens = int(args.pack_tokens)
         print(json.dumps({
             'event': 'tpu_rl_learner_resumed',
             'state_dir': str(state_dir),

@@ -287,7 +287,9 @@ def test_xl_tpu_checkpoint_cpu_offload_preserves_forward_and_backward():
         _should_offload_tpu_checkpoint,
     )
 
-    assert not _should_offload_tpu_checkpoint('tpu', 65536)
+    assert not _should_offload_tpu_checkpoint('tpu', 32768)
+    assert _should_offload_tpu_checkpoint('tpu', 49152)
+    assert _should_offload_tpu_checkpoint('tpu', 65536)
     assert _should_offload_tpu_checkpoint('tpu', 90112)
     assert not _should_offload_tpu_checkpoint('cuda', 90112)
     assert not _should_offload_tpu_checkpoint('cpu', 90112)
@@ -323,4 +325,103 @@ def test_static_bucket_tokens_collapses_xl_overflow_buckets():
         assert static_bucket_tokens(length) == 98304
     assert static_bucket_tokens(98305) == 131072
     assert static_bucket_tokens(131072) == 131072
+
+
+@pytest.mark.parametrize('use_pass_gather', [False, True])
+def test_chunked_attention_rms_rope_matches_attention_layer(use_pass_gather):
+    from natlang_neuralese.train.lfm3_fast import (
+        _attend,
+        _chunked_attn_out,
+        _chunked_attn_qkv,
+        _chunked_rms,
+        _chunked_rope,
+        _rms,
+        attention_layer,
+    )
+
+    torch.manual_seed(707 + int(use_pass_gather))
+    t_len, d_model, d_ff, h_q, h_kv, head_dim, rank = 130, 32, 64, 4, 2, 8, 4
+    kv_dim = h_kv * head_dim
+    x0 = torch.randn(t_len, d_model, dtype=torch.float32)
+    pos = torch.cat([torch.arange(70), torch.arange(60)])
+    doc = torch.cat([torch.zeros(70, dtype=torch.long), torch.ones(60, dtype=torch.long)])
+    angles = torch.randn(t_len, head_dim)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+
+    op_norm = torch.ones(d_model)
+    wq = torch.randn(d_model, d_model) * 0.1
+    wk = torch.randn(kv_dim, d_model) * 0.1
+    wv = torch.randn(kv_dim, d_model) * 0.1
+    wo = torch.randn(d_model, d_model) * 0.1
+    wg = torch.randn(h_q, d_model) * 0.1
+    q_norm = torch.ones(head_dim)
+    k_norm = torch.ones(head_dim)
+    post_op_norm = torch.ones(d_model)
+    ffn_norm = torch.ones(d_model)
+    w1 = torch.randn(d_ff, d_model) * 0.1
+    w3 = torch.randn(d_ff, d_model) * 0.1
+    w2 = torch.randn(d_model, d_ff) * 0.1
+    go = torch.randn(t_len, d_model)
+
+    pass_gather = None
+    pass_frozen = None
+    if use_pass_gather:
+        pass_gather = torch.arange(t_len, dtype=torch.long)
+        pass_gather[80:92] = torch.arange(10, 22, dtype=torch.long)
+        pass_frozen = torch.zeros(t_len, dtype=torch.bool)
+        pass_frozen[80:86] = True
+
+    def make_adapters():
+        torch.manual_seed(456)
+        return (
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(d_model, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(kv_dim, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(kv_dim, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(d_model, rank) * 0.1).requires_grad_(True),
+            (torch.randn(rank, d_model) * 0.1).requires_grad_(True),
+            (torch.randn(h_q, rank) * 0.1).requires_grad_(True),
+        )
+
+    xr = x0.clone().requires_grad_(True)
+    ar = make_adapters()
+    yr = attention_layer(
+        xr, cos, sin, None, 0, doc, pos, op_norm, wq, wk, wv, wo, wg, q_norm, k_norm,
+        post_op_norm, ffn_norm, w1, w3, w2, None, 1e-5, head_dim, -1,
+        q_a=ar[0], q_b=ar[1], q_s=1.0, k_a=ar[2], k_b=ar[3], k_s=1.0,
+        v_a=ar[4], v_b=ar[5], v_s=1.0, o_a=ar[6], o_b=ar[7], o_s=1.0,
+        g_a=ar[8], g_b=ar[9], g_s=1.0,
+        pass_gather=pass_gather, pass_frozen_full=pass_frozen,
+    )
+    out_r = _rms(yr, op_norm, 1e-5)
+    out_r.backward(go)
+
+    xc = x0.clone().requires_grad_(True)
+    ac = make_adapters()
+    q, k, v = _chunked_attn_qkv(
+        xc, op_norm, wq, wk, wv, q_norm, k_norm, 1e-5, head_dim,
+        ac[0], ac[1], 1.0, ac[2], ac[3], 1.0, ac[4], ac[5], 1.0, 'bf16', chunk_size=32,
+    )
+    if pass_gather is not None:
+        k = _apply_pass_gather(k, pass_gather, pass_frozen)
+        v = _apply_pass_gather(v, pass_gather, pass_frozen)
+    q = _chunked_rope(q, cos, sin, chunk_size=32)
+    k = _chunked_rope(k, cos, sin, chunk_size=32)
+    o = _attend(q, k, v, (None, 0, doc, pos), -1, None)
+    y_attn = _chunked_attn_out(
+        xc, o, op_norm, wg, wo, post_op_norm, 1e-5,
+        ac[8], ac[9], 1.0, ac[6], ac[7], 1.0, 'bf16', chunk_size=32,
+    )
+    yc = _chunked_ffn(xc + y_attn, ffn_norm, w1, w3, w2, None, 1e-5, fp8_base='bf16', chunk_size=32)
+    out_c = _chunked_rms(yc, op_norm, 1e-5, chunk_size=32)
+    out_c.backward(go)
+
+    assert torch.allclose(out_c, out_r, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(xc.grad, xr.grad, atol=1e-4, rtol=1e-4)
+    for gc, gr in zip(ac, ar):
+        assert torch.allclose(gc.grad, gr.grad, atol=1e-4, rtol=1e-4)
+
 

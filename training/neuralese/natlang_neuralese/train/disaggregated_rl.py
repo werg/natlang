@@ -960,10 +960,14 @@ def execute_disaggregated_rl_step(
                 loss.backward()
             if device.type == 'tpu':
                 synchronize_device(device)
-                # Force a tiny host readback so TorchTPU's async MaterializationWorker actually
-                # drains per microbatch (keeping host RAM flat and surfacing any HBM OOM on
-                # batch 1 instead of silently queuing hundreds of failed tasks).
+                # Force a tiny host readback of BOTH forward loss AND one accumulated parameter
+                # gradient so TorchTPU's async MaterializationWorker surfaces any backward HBM OOM
+                # immediately on batch 1 instead of silently poisoning p.grad for the rest of the step.
                 _batch_loss_val = float(loss.detach().cpu().item())
+                if loss.requires_grad and (bi <= 15 or int(ids_t.shape[0]) > 32768 or bi % 25 == 0 or bi == n_batches):
+                    _probe_p = next((p for p in learner.trainable_parameters() if p.grad is not None), None)
+                    if _probe_p is not None:
+                        _ = float(_probe_p.grad.detach().reshape(-1)[0].cpu().item())
                 if bi <= 10 or (bi <= 50 and bi % 10 == 0) or bi % 50 == 0 or bi == n_batches:
                     print(json.dumps({
                         'event': 'tpu_rl_phase',
@@ -1091,6 +1095,9 @@ def execute_disaggregated_rl_step(
                     synchronize_device(device)
                     _dec_term_val = float(term.detach().cpu().item())
                     if decisions_trained <= 5 or decisions_trained % 50 == 0 or decisions_trained == len(decisions):
+                        _probe_p = next((p for p in learner.trainable_parameters() if p.grad is not None), None)
+                        if _probe_p is not None:
+                            _ = float(_probe_p.grad.detach().reshape(-1)[0].cpu().item())
                         print(json.dumps({
                             'event': 'tpu_rl_phase',
                             'step': int(packet.step),

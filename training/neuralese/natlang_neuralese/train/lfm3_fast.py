@@ -1028,6 +1028,259 @@ def conv_layer(x, pos, operator_norm, in_proj, conv_weight, out_proj, post_opera
                 w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base)
 
 
+class _ChunkedRMS(torch.autograd.Function):
+    """Exact token-chunked RMSNorm for long TPU sequences (avoids 2.9 GiB FP32 buffers at T=98304)."""
+
+    @staticmethod
+    def forward(ctx, x, weight, eps: float, chunk_size: int):
+        total = int(x.shape[0])
+        out_chunks = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                out_chunks.append(_rms(x[s:e], weight, eps))
+        ctx.save_for_backward(x, weight)
+        ctx.meta = (float(eps), int(chunk_size))
+        return torch.cat(out_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, weight = ctx.saved_tensors
+        eps, chunk_size = ctx.meta
+        need_x, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        total = int(x.shape[0])
+        dx_chunks: list[torch.Tensor] | None = [] if need_x else None
+        dw: torch.Tensor | None = None
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                xc = x[s:e].detach().requires_grad_(need_x)
+                wc = weight.detach().requires_grad_(need_w) if need_w else weight
+                yc = _rms(xc, wc, eps)
+                req = ([xc] if need_x else []) + ([wc] if need_w else [])
+                if not req:
+                    continue
+                grads = torch.autograd.grad(yc, req, grad_out[s:e], allow_unused=True)
+                off = 0
+                if need_x:
+                    dx_chunks.append(grads[0])
+                    off = 1
+                if need_w and grads[off] is not None:
+                    dw = grads[off] if dw is None else (dw + grads[off])
+        dx = torch.cat(dx_chunks, dim=0) if dx_chunks is not None else None
+        return dx, dw, None, None
+
+
+@torch._dynamo.disable
+def _chunked_rms(x, weight, eps: float, *, chunk_size: int = _CONV_CHUNK_TOKENS):
+    return _ChunkedRMS.apply(x, weight, float(eps), int(chunk_size))
+
+
+class _ChunkedRope(torch.autograd.Function):
+    """Exact token-chunked FP32 RoPE for long TPU sequences (avoids 1.2 GiB FP32 buffers at T=98304)."""
+
+    @staticmethod
+    def forward(ctx, x, cos, sin, chunk_size: int):
+        total = int(x.shape[0])
+        out_chunks = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                out_chunks.append(_rope(x[s:e], cos[s:e], sin[s:e]))
+        ctx.save_for_backward(cos, sin)
+        ctx.meta = (int(chunk_size), x.dtype)
+        return torch.cat(out_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        cos, sin = ctx.saved_tensors
+        chunk_size, dtype = ctx.meta
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        total = int(grad_out.shape[0])
+        dx_chunks = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                dy = grad_out[s:e].float()
+                dx = dy * cos[s:e, None].float() - _rotate_half(dy * sin[s:e, None].float())
+                dx_chunks.append(dx.to(dtype))
+        return torch.cat(dx_chunks, dim=0), None, None, None
+
+
+@torch._dynamo.disable
+def _chunked_rope(x, cos, sin, *, chunk_size: int = _CONV_CHUNK_TOKENS):
+    return _ChunkedRope.apply(x, cos, sin, int(chunk_size))
+
+
+def _attn_qkv_core(x, operator_norm, wq, wk, wv, q_norm, k_norm, eps: float, head_dim: int,
+                   q_a, q_b, q_s: float, k_a, k_b, k_s: float, v_a, v_b, v_s: float, fp8_base: str):
+    n = int(x.shape[0])
+    h = _rms(x, operator_norm, eps)
+    q = _rms(factored_linear(h, wq, q_a, q_b, q_s, fp8_base=fp8_base).view(n, -1, head_dim), q_norm, eps)
+    k = _rms(factored_linear(h, wk, k_a, k_b, k_s, fp8_base=fp8_base).view(n, -1, head_dim), k_norm, eps)
+    v = factored_linear(h, wv, v_a, v_b, v_s, fp8_base=fp8_base).view(n, -1, head_dim)
+    return q, k, v
+
+
+class _ChunkedAttnQKV(torch.autograd.Function):
+    """Exact token-chunked RMSNorm + QKV projections + QK-norm for long TPU sequences."""
+
+    @staticmethod
+    def forward(ctx, x, operator_norm, wq, wk, wv, q_norm, k_norm,
+                q_a, q_b, k_a, k_b, v_a, v_b,
+                eps: float, head_dim: int, q_s: float, k_s: float, v_s: float, fp8_base: str, chunk_size: int):
+        total = int(x.shape[0])
+        q_chunks, k_chunks, v_chunks = [], [], []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                qc, kc, vc = _attn_qkv_core(
+                    x[s:e], operator_norm, wq, wk, wv, q_norm, k_norm, eps, head_dim,
+                    q_a, q_b, q_s, k_a, k_b, k_s, v_a, v_b, v_s, fp8_base,
+                )
+                q_chunks.append(qc)
+                k_chunks.append(kc)
+                v_chunks.append(vc)
+        ctx.save_for_backward(x, operator_norm, wq, wk, wv, q_norm, k_norm, q_a, q_b, k_a, k_b, v_a, v_b)
+        ctx.meta = (float(eps), int(head_dim), float(q_s), float(k_s), float(v_s), str(fp8_base), int(chunk_size))
+        return torch.cat(q_chunks, dim=0), torch.cat(k_chunks, dim=0), torch.cat(v_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_q, grad_k, grad_v):
+        saved = ctx.saved_tensors
+        x = saved[0]
+        eps, head_dim, q_s, k_s, v_s, fp8_base, chunk_size = ctx.meta
+        need = ctx.needs_input_grad[:13]
+        total = int(x.shape[0])
+        param_slots = [i for i in range(1, 13) if need[i] and saved[i] is not None]
+        param_grads: dict[int, torch.Tensor] = {}
+        dx_chunks: list[torch.Tensor] | None = [] if need[0] else None
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                xc = x[s:e].detach().requires_grad_(need[0])
+                p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
+                slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
+                args = [slot_map.get(i, saved[i]) for i in range(1, 13)]
+                qc, kc, vc = _attn_qkv_core(
+                    xc, args[0], args[1], args[2], args[3], args[4], args[5], eps, head_dim,
+                    args[6], args[7], q_s, args[8], args[9], k_s, args[10], args[11], v_s, fp8_base,
+                )
+                req = ([xc] if need[0] else []) + p_list
+                if not req:
+                    continue
+                grads = torch.autograd.grad((qc, kc, vc), req, (grad_q[s:e], grad_k[s:e], grad_v[s:e]), allow_unused=True)
+                off = 0
+                if need[0]:
+                    dx_chunks.append(grads[0])
+                    off = 1
+                for slot, g in zip(param_slots, grads[off:]):
+                    if g is None:
+                        continue
+                    param_grads[slot] = g if slot not in param_grads else (param_grads[slot] + g)
+        dx = torch.cat(dx_chunks, dim=0) if dx_chunks is not None else None
+        out_grads = [dx] + [param_grads.get(i) for i in range(1, 13)]
+        return tuple(out_grads) + (None, None, None, None, None, None, None)
+
+
+def _attn_out_core(x, o, operator_norm, wg, wo, post_operator_norm, eps: float,
+                   g_a, g_b, g_s: float, o_a, o_b, o_s: float, fp8_base: str):
+    n = int(x.shape[0])
+    h = _rms(x, operator_norm, eps)
+    oc = (o * torch.sigmoid(factored_linear(h, wg, g_a, g_b, g_s, fp8_base=fp8_base))[..., None]).reshape(n, -1)
+    y = factored_linear(oc, wo, o_a, o_b, o_s, fp8_base=fp8_base)
+    if post_operator_norm is not None:
+        y = _rms(y, post_operator_norm, eps)
+    return y
+
+
+class _ChunkedAttnOut(torch.autograd.Function):
+    """Exact token-chunked head-gate + output projection + post-norm for long TPU sequences."""
+
+    @staticmethod
+    def forward(ctx, x, o, operator_norm, wg, wo, post_operator_norm,
+                g_a, g_b, o_a, o_b,
+                eps: float, g_s: float, o_s: float, fp8_base: str, chunk_size: int):
+        total = int(x.shape[0])
+        y_chunks = []
+        with torch.no_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                y_chunks.append(_attn_out_core(
+                    x[s:e], o[s:e], operator_norm, wg, wo, post_operator_norm, eps,
+                    g_a, g_b, g_s, o_a, o_b, o_s, fp8_base,
+                ))
+        ctx.save_for_backward(x, o, operator_norm, wg, wo, post_operator_norm, g_a, g_b, o_a, o_b)
+        ctx.meta = (float(eps), float(g_s), float(o_s), str(fp8_base), int(chunk_size))
+        return torch.cat(y_chunks, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_y):
+        saved = ctx.saved_tensors
+        x, o = saved[0], saved[1]
+        eps, g_s, o_s, fp8_base, chunk_size = ctx.meta
+        need = ctx.needs_input_grad[:10]
+        total = int(x.shape[0])
+        param_slots = [i for i in range(2, 10) if need[i] and saved[i] is not None]
+        param_grads: dict[int, torch.Tensor] = {}
+        dx_chunks: list[torch.Tensor] | None = [] if need[0] else None
+        do_chunks: list[torch.Tensor] | None = [] if need[1] else None
+        with torch.enable_grad():
+            for s in range(0, total, chunk_size):
+                e = min(total, s + chunk_size)
+                xc = x[s:e].detach().requires_grad_(need[0])
+                oc = o[s:e].detach().requires_grad_(need[1])
+                p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
+                slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
+                args = [slot_map.get(i, saved[i]) for i in range(2, 10)]
+                yc = _attn_out_core(
+                    xc, oc, args[0], args[1], args[2], args[3], eps,
+                    args[4], args[5], g_s, args[6], args[7], o_s, fp8_base,
+                )
+                req = ([xc] if need[0] else []) + ([oc] if need[1] else []) + p_list
+                if not req:
+                    continue
+                grads = torch.autograd.grad(yc, req, grad_y[s:e], allow_unused=True)
+                off = 0
+                if need[0]:
+                    dx_chunks.append(grads[off])
+                    off += 1
+                if need[1]:
+                    do_chunks.append(grads[off])
+                    off += 1
+                for slot, g in zip(param_slots, grads[off:]):
+                    if g is None:
+                        continue
+                    param_grads[slot] = g if slot not in param_grads else (param_grads[slot] + g)
+        dx = torch.cat(dx_chunks, dim=0) if dx_chunks is not None else None
+        do = torch.cat(do_chunks, dim=0) if do_chunks is not None else None
+        out_grads = [dx, do] + [param_grads.get(i) for i in range(2, 10)]
+        return tuple(out_grads) + (None, None, None, None, None)
+
+
+@torch._dynamo.disable
+def _chunked_attn_qkv(x, operator_norm, wq, wk, wv, q_norm, k_norm, eps: float, head_dim: int,
+                      q_a, q_b, q_s: float, k_a, k_b, k_s: float, v_a, v_b, v_s: float, fp8_base: str,
+                      *, chunk_size: int = _CONV_CHUNK_TOKENS):
+    return _ChunkedAttnQKV.apply(
+        x, operator_norm, wq, wk, wv, q_norm, k_norm,
+        q_a, q_b, k_a, k_b, v_a, v_b,
+        float(eps), int(head_dim), float(q_s), float(k_s), float(v_s), str(fp8_base), int(chunk_size),
+    )
+
+
+@torch._dynamo.disable
+def _chunked_attn_out(x, o, operator_norm, wg, wo, post_operator_norm, eps: float,
+                      g_a, g_b, g_s: float, o_a, o_b, o_s: float, fp8_base: str,
+                      *, chunk_size: int = _CONV_CHUNK_TOKENS):
+    return _ChunkedAttnOut.apply(
+        x, o, operator_norm, wg, wo, post_operator_norm,
+        g_a, g_b, o_a, o_b,
+        float(eps), float(g_s), float(o_s), str(fp8_base), int(chunk_size),
+    )
+
+
 def attention_layer(x, cos, sin, cu, max_len: int, doc, pos, operator_norm, wq, wk, wv, wo, wg, q_norm, k_norm,
                     post_operator_norm, ffn_norm, w1, w3, w2, post_ffn_norm, eps: float, head_dim: int, window: int,
                     q_a=None, q_b=None, q_s: float = 1.0,
@@ -1044,10 +1297,19 @@ def attention_layer(x, cos, sin, cu, max_len: int, doc, pos, operator_norm, wq, 
     """`Lfm3DecoderLayer` with `Lfm3Attention` on (T, D): QK-norm, fp32 RoPE, flash attention, sigmoid head gate,
     with explicit flat LoRA factor leaves."""
     length = x.shape[0]
-    h = _rms(x, operator_norm, eps)
-    q = _rms(factored_linear(h, wq, q_a, q_b, q_s, fp8_base=fp8_base).view(length, -1, head_dim), q_norm, eps)
-    k = _rms(factored_linear(h, wk, k_a, k_b, k_s, fp8_base=fp8_base).view(length, -1, head_dim), k_norm, eps)
-    v = factored_linear(h, wv, v_a, v_b, v_s, fp8_base=fp8_base).view(length, -1, head_dim)
+    use_chunked = x.device.type == 'tpu' and length > _CONV_CHUNK_MIN_LEN and torch.is_grad_enabled()
+    if use_chunked:
+        attn_chunk = _long_tpu_chunk_size(int(length), _CONV_CHUNK_TOKENS)
+        q, k, v = _chunked_attn_qkv(
+            x, operator_norm, wq, wk, wv, q_norm, k_norm, eps, head_dim,
+            q_a, q_b, q_s, k_a, k_b, k_s, v_a, v_b, v_s, fp8_base,
+            chunk_size=attn_chunk,
+        )
+    else:
+        h = _rms(x, operator_norm, eps)
+        q = _rms(factored_linear(h, wq, q_a, q_b, q_s, fp8_base=fp8_base).view(length, -1, head_dim), q_norm, eps)
+        k = _rms(factored_linear(h, wk, k_a, k_b, k_s, fp8_base=fp8_base).view(length, -1, head_dim), k_norm, eps)
+        v = factored_linear(h, wv, v_a, v_b, v_s, fp8_base=fp8_base).view(length, -1, head_dim)
     if import_rows is not None:
         k = k.index_put((import_rows,), import_k)
         v = v.index_put((import_rows,), import_v)
@@ -1057,12 +1319,23 @@ def attention_layer(x, cos, sin, cu, max_len: int, doc, pos, operator_norm, wq, 
     elif pass_rows is not None:
         k = k.index_put((pass_rows,), _passed(k, pass_source, pass_frozen))
         v = v.index_put((pass_rows,), _passed(v, pass_source, pass_frozen))
-    q, k = _rope(q, cos, sin), _rope(k, cos, sin)
+    if use_chunked:
+        q = _chunked_rope(q, cos, sin, chunk_size=attn_chunk)
+        k = _chunked_rope(k, cos, sin, chunk_size=attn_chunk)
+    else:
+        q, k = _rope(q, cos, sin), _rope(k, cos, sin)
     o = _attend(q, k, v, (cu, max_len, doc, pos), window, tree_mask)
-    o = (o * torch.sigmoid(factored_linear(h, wg, g_a, g_b, g_s, fp8_base=fp8_base))[..., None]).reshape(length, -1)
-    y = factored_linear(o, wo, o_a, o_b, o_s, fp8_base=fp8_base)
-    if post_operator_norm is not None:
-        y = _rms(y, post_operator_norm, eps)
+    if use_chunked:
+        y = _chunked_attn_out(
+            x, o, operator_norm, wg, wo, post_operator_norm, eps,
+            g_a, g_b, g_s, o_a, o_b, o_s, fp8_base,
+            chunk_size=attn_chunk,
+        )
+    else:
+        o = (o * torch.sigmoid(factored_linear(h, wg, g_a, g_b, g_s, fp8_base=fp8_base))[..., None]).reshape(length, -1)
+        y = factored_linear(o, wo, o_a, o_b, o_s, fp8_base=fp8_base)
+        if post_operator_norm is not None:
+            y = _rms(y, post_operator_norm, eps)
     return _ffn(x + y, ffn_norm, w1, w3, w2, post_ffn_norm, eps,
                 w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base)
 
@@ -1758,7 +2031,11 @@ def hidden(model, ids, lengths=None, imports=None, pasts=None, parents=None, *,
         else:
             x = function(*args, **kwargs)
     norm = model.model.embedding_norm
-    out = _rms(x, norm.weight, norm.variance_epsilon)
+    if device_type == 'tpu' and grad and int(x.shape[0]) > _FFN_CHUNK_MIN_LEN:
+        out = _chunked_rms(x, norm.weight, norm.variance_epsilon,
+                           chunk_size=_long_tpu_chunk_size(int(x.shape[0]), _CONV_CHUNK_TOKENS))
+    else:
+        out = _rms(x, norm.weight, norm.variance_epsilon)
     return out[:orig_total] if (pad_len > 0 and not keep_padded) else out
 
 
@@ -1787,7 +2064,7 @@ def _should_offload_tpu_checkpoint(device_type: str, seq_len: int) -> bool:
     import os
     return (
         device_type == 'tpu'
-        and int(seq_len) > _TILED_ATTN_XL_LEN
+        and int(seq_len) >= 49152
         and os.environ.get('NATLANG_TPU_XL_OFFLOAD', '1') != '0'
     )
 
