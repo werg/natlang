@@ -559,6 +559,7 @@ def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_pa
                 }]
                 worker = [{
                     'turn_index': 1, 'actor_role': 'worker', 'invocation_role': 'child',
+                    'executor_case_id': 'hidden-a', 'executor_split': 'ctrl_val_pool',
                     'prompt_tokens': 10, 'completion_tokens': 5,
                     'messages': [{'role': 'user', 'content': 'patch file'}], 'tools': None,
                     'assistant_message': {'role': 'assistant', 'content': 'patched'},
@@ -643,7 +644,7 @@ def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_pa
     assert del_eps[0]['worker_completion_tokens'] == 5
     assert del_eps[0]['rubric_score'].components['offload_share'] == pytest.approx(5.0 / 7.0)
     assert del_eps[0]['rubric_score'].components['worker_delegation'] > 0.0
-    assert len(del_eps[0]['turns']) == 2  # Both Inkling + worker turns archived for distillation
+    assert len(del_eps[0]['turns']) == 2  # Both calls count toward usage before redaction
     ep0_grpo_turns = [t for t in del_turns if t['episode_id'] == del_eps[0]['full_episode_key']]
     assert len(ep0_grpo_turns) == 1  # ONLY Inkling turn in GRPO datums!
 
@@ -667,7 +668,8 @@ def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_pa
                 'total_tokens': ep['total_tokens'],
             },
             idiomatic_signals=ep['idiomatic_signals'],
-            metadata={'group_id': ep['group_id'], 'outcome': ep['outcome']},
+            metadata={'group_id': ep['group_id'], 'outcome': ep['outcome'],
+                      'confirmation_result': {'confirmation_total': 1, 'case_outcomes': {'hidden-a': {}}}},
         )
     saved = [json.loads(line) for line in rec_path.read_text(encoding='utf-8').splitlines()]
     assert len(saved) == 6
@@ -679,7 +681,10 @@ def test_run_task_group_repo_swe_shaping_delegation_and_rollout_recording(tmp_pa
     assert saved[2]['passed'] is False  # Mid-training failures archived too!
     assert saved[3]['rubric_kind'] == 'delegation_steering'
     assert saved[3]['usage']['worker_calls'] == 1
-    assert [t['actor_role'] for t in saved[3]['turns']] == ['inkling', 'worker']
+    assert [t['actor_role'] for t in saved[3]['turns']] == ['inkling']
+    assert saved[3]['metadata']['redacted_hidden_executor_turns'] == 1
+    assert saved[3]['metadata']['confirmation_result'] == {'confirmation_total': 1}
+    assert 'hidden-a' not in rec_path.read_text()
 
 
 def test_sampling_proxy_rejects_missing_or_nonfinite_logprobs(monkeypatch):
@@ -1701,3 +1706,38 @@ def test_load_persisted_remote_checkpoints_restores_prior_session_lists(tmp_path
     assert milestones == ['tinker://run1/sampler_weights/rl-step-000460']
 
 
+
+
+def test_segmented_cli_resumes_with_client_and_renders_native_channels(tmp_path, monkeypatch):
+    import tinker_segmented_distill as distill
+    import score_decision_teacher as teacher
+    pytest.importorskip('tml_renderers')
+    sdk = pytest.importorskip('tinker')
+    traces = tmp_path / 'traces.jsonl'
+    traces.write_text(json.dumps({'reward': 1, 'messages': [
+        {'role': 'user', 'content': 'hello'}, {'role': 'assistant', 'content': 'ok'},
+    ]}))
+    client = SimpleNamespace(save_weights_for_sampler=lambda name: _FakeFuture(SimpleNamespace(path=name)))
+    service = SimpleNamespace(
+        create_training_client_from_state_with_optimizer=lambda path: _FakeFuture(client),
+        create_sampling_client=lambda model_path: _FakeFuture(None),
+    )
+    monkeypatch.setattr(sdk, 'ServiceClient', lambda **kwargs: service)
+    monkeypatch.setattr(teacher, 'load_tinker_api_key', lambda: 'offline')
+    load = teacher.load_tinker_renderer_and_tokenizer
+
+    def checked_load(tc, model):
+        assert tc is client and model == teacher.TINKER_FREE_MODEL
+        return load(tc, model)
+
+    def check_render(segments, *, renderer, tokenizer, **kwargs):
+        prompt, action, _ = distill.render_segment_prompt_and_action(segments[0], renderer=renderer, tokenizer=tokenizer)
+        special = tokenizer.encode_special
+        assert prompt[-2:] == [special('message_model'), special('content_thinking')]
+        assert action[:2] == [special('message_model'), special('content_text')]
+        assert tokenizer.decode(action[2:-2]) == 'ok'
+        return []
+
+    monkeypatch.setattr(teacher, 'load_tinker_renderer_and_tokenizer', checked_load)
+    monkeypatch.setattr(distill, 'run_segmented_distill_loop', check_render)
+    assert distill.main(['--traces', str(traces), '--resume-state', 'offline']) == 0

@@ -226,7 +226,8 @@ def verify_pilot_join(
 ) -> dict[str, Any]:
     """Run the 4-point lead qualification check on ~10 real joined samples before full feed extraction."""
     errors: list[str] = []
-    held = {str(x) for x in held_exclusion_ids}
+    held = {str(x).strip() for x in held_exclusion_ids}
+    seen: set[str] = set()
     forbidden = {str(k).lower() for k in forbidden_input_keys}
     groups: set[str] = set()
     heuristic_hits = 0
@@ -235,8 +236,13 @@ def verify_pilot_join(
         errors.append(f'need at least {min_samples} joined samples, got {len(samples)}')
 
     for idx, row in enumerate(samples):
-        cid = str(row.get('id') or f'sample-{idx}')
-        grp = str(row.get('source_group') or row.get('group') or '')
+        cid = str(row['id']).strip() if row.get('id') is not None else ''
+        if not cid:
+            errors.append(f'sample at index {idx} is missing id')
+        elif cid in seen:
+            errors.append(f'duplicate sample id {cid!r}')
+        seen.add(cid)
+        grp = str(row.get('source_group') or row.get('group') or '').strip()
         if cid in held or (grp and grp in held):
             errors.append(f'sample {cid!r} collides with held exclusions')
         if grp:
@@ -247,7 +253,15 @@ def verify_pilot_join(
         if not isinstance(inp, Mapping) or not inp:
             errors.append(f'sample {cid!r} must provide a non-empty decision-time input dict')
         else:
-            leaked = [k for k in inp.keys() if str(k).lower() in forbidden]
+            leaked = []
+            pending = [inp]
+            while pending:
+                value = pending.pop()
+                if isinstance(value, Mapping):
+                    leaked.extend(k for k in value if str(k).strip().lower() in forbidden)
+                    pending.extend(value.values())
+                elif isinstance(value, list):
+                    pending.extend(value)
             if leaked:
                 errors.append(f'sample {cid!r} leaks outcome keys in input: {leaked}')
         if 'expected' not in row:
@@ -256,8 +270,8 @@ def verify_pilot_join(
             try:
                 if heuristic_fn(inp if isinstance(inp, Mapping) else {}) == row['expected']:
                     heuristic_hits += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                errors.append(f'heuristic failed on sample {cid!r}: {exc}')
 
     if len(groups) < int(min_source_groups):
         errors.append(f'need at least {min_source_groups} independent source groups, got {len(groups)}')

@@ -84,7 +84,7 @@ export type LiveSupervisorOptions<I = unknown, E = unknown> = {
   reducerSource?: string;
   /** Whether to check constrained TypeScript subset (default true). */
   constrained?: boolean;
-  /** Accept the proposal into `folder` when final `checkProject` passes (default true). */
+  /** Accept the proposal into `folder` when the project checks pass and no critical violations remain (default true). */
   acceptIfValid?: boolean;
 };
 
@@ -191,6 +191,12 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
       ? await loadShippedAuthoringSkillFiles(options.skillNames ?? SHIPPED_AUTHORING_SKILLS, options.skillsRoot)
       : {};
 
+  const caseIdsByGroup = new Map<string, string[]>();
+  for (const { id, group } of options.devCases) {
+    const ids = caseIdsByGroup.get(group) ?? [];
+    ids.push(id);
+    caseIdsByGroup.set(group, ids);
+  }
   let kbRollbacks = 0;
 
   const wb = createSupervisorWorkbench<I, E>({
@@ -224,11 +230,11 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
         };
       }
 
-      // Retrieve Stage-A KB lessons excluding this exact dev case ID (pre-top-k hygiene).
+      // Retrieve Stage-A KB lessons excluding the entire source group (pre-top-k hygiene).
       const retrieved: readonly RetrievedExperience[] = await kb.retrieve({
         query: JSON.stringify(testCase.input).slice(0, 500),
         scopes: kbScopes,
-        excludeTasks: [testCase.id],
+        excludeTasks: caseIdsByGroup.get(testCase.group) ?? [testCase.id],
         topK: 6,
       });
 
@@ -308,14 +314,18 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
       const curated = await wb.kb.curate(req);
       if (!curated.applied) return { ...curated, rolledBack: false };
       const after = await wb.runDevSuite(snap, { tier: 'canary' });
-      if ((after.devCanaryPassRate ?? 0) < (before.devCanaryPassRate ?? 0)) {
+      if (
+        (after.devCanaryPassRate ?? 0) < (before.devCanaryPassRate ?? 0) ||
+        after.criticalViolations > before.criticalViolations ||
+        after.silentFailureRate > before.silentFailureRate
+      ) {
         await wb.kb.rollback();
         kbRollbacks++;
         return {
           action: req.action,
           applied: false,
           rolledBack: true,
-          reason: `dev_canary regressed from ${before.devCanaryPassRate} to ${after.devCanaryPassRate}`,
+          reason: `dev_canary regressed in pass rate, critical violations or silent failures`,
           digest: wb.kb.digest,
         };
       }
@@ -364,7 +374,7 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
   const finalCheck = await wb.checkProject(proposal.folder);
   const finalDevRun = finalCheck.ok ? await wb.runDevSuite(proposal.folder, { tier: 'full', label: 'final' }) : null;
   let accepted = false;
-  if (finalCheck.ok && options.acceptIfValid !== false) {
+  if (finalCheck.ok && finalDevRun?.criticalViolations === 0 && options.acceptIfValid !== false) {
     await options.folder.accept(proposal);
     accepted = true;
   }

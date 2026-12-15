@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Trace audit CLI and masked training helpers for segmented distillation.
 
-Sampling is supplied by the caller. The CLI only audits recorded traces.
+The CLI trains on Tinker unless --dry-run-audit is supplied.
 
 Implements ``plans/AI_AS_FUNCTION_COEVOLUTION_PLAN.md`` §5:
   1. **History & repair-turn hygiene (``extract_segments_from_trajectory``):**
@@ -411,7 +411,10 @@ def render_segment_prompt_and_action(
     tokenizer: Any,
 ) -> tuple[list[int], list[int], str]:
     """Render ``h_t`` -> ``prompt_ids`` and encode fixed teacher action ``a_t*`` -> ``(action_ids, action_text)``."""
+    action_text = json.dumps(segment.teacher_action, ensure_ascii=False, sort_keys=True)
     if renderer is not None:
+        from tml_renderers import chat, tinker as tr_tinker
+        from tinker_natlang import _normalize_message_for_renderer, _normalize_target_message
         from tinker_rl_loop import render_oai_request_to_inkling
 
         _, prompt_ids, _ = render_oai_request_to_inkling(
@@ -419,6 +422,16 @@ def render_segment_prompt_and_action(
             segment.tools or None,
             renderer,
         )
+        messages = [_normalize_message_for_renderer(m) for m in segment.history_messages]
+        messages.append(_normalize_target_message(segment.teacher_action))
+        full = chat.MessageList.from_openai_chat_dicts(messages, tools=list(segment.tools) or None)
+        example = renderer.render_for_sft(full)[-1]
+        model_input, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(example)
+        ids = [int(t) for chunk in model_input.chunks for t in chunk.tokens]
+        if ids[:len(prompt_ids)] != prompt_ids:
+            raise ValueError('Teacher action does not extend the rendered prompt')
+        action_ids = ids[len(prompt_ids):]
+        prompt_ids.extend(int(tokenizer.encode_special(k)) for k in ('message_model', 'content_thinking'))
     else:
         prompt_text = json.dumps(
             {'messages': list(segment.history_messages), 'tools': list(segment.tools)},
@@ -426,9 +439,7 @@ def render_segment_prompt_and_action(
             sort_keys=True,
         )
         prompt_ids = [int(t) for t in tokenizer.encode(prompt_text)]
-
-    action_text = json.dumps(segment.teacher_action, ensure_ascii=False, sort_keys=True)
-    action_ids = [int(t) for t in tokenizer.encode(action_text)]
+        action_ids = [int(t) for t in tokenizer.encode(action_text)]
     return prompt_ids, action_ids, action_text
 
 
@@ -454,20 +465,22 @@ def sample_and_score_segment(
     if not prompt_ids or not action_ids:
         return prompt_ids, action_ids, []
 
+    end_token = int(tokenizer.encode_special('end_message')) if renderer is not None else None
+    stops = [end_token] if end_token is not None else list(stop_sequences)
     sp_cls = getattr(tinker_mod, 'SamplingParams', None)
     sampling_params = (
         sp_cls(
             max_tokens=int(max_thought_tokens),
             temperature=float(temperature),
             top_p=float(top_p),
-            stop=list(stop_sequences),
+            stop=stops,
         )
         if sp_cls is not None
         else {
             'max_tokens': int(max_thought_tokens),
             'temperature': float(temperature),
             'top_p': float(top_p),
-            'stop': list(stop_sequences),
+            'stop': stops,
         }
     )
     sample_fut = sampling_client.sample(
@@ -481,7 +494,9 @@ def sample_and_score_segment(
     lp_futs: list[tuple[list[int], list[float], str, Any]] = []
     for seq in sequences:
         th_toks = [int(t) for t in (getattr(seq, 'tokens', None) or ())]
-        th_lps = [float(lp) for lp in (getattr(seq, 'logprobs', None) or ())]
+        if end_token is not None and (not th_toks or th_toks[-1] != end_token):
+            continue
+        th_lps = [float(lp) for lp in (getattr(seq, 'logprobs', None) or ()) if lp is not None and math.isfinite(lp)]
         if not th_toks or len(th_lps) != len(th_toks):
             continue
         th_text = tokenizer.decode(th_toks) if hasattr(tokenizer, 'decode') else ''
@@ -493,8 +508,11 @@ def sample_and_score_segment(
     n_act = len(action_ids)
     for th_toks, th_lps, th_text, fut in lp_futs:
         raw_lps = fut.result() if hasattr(fut, 'result') else fut
-        lp_list = [float(x) for x in raw_lps if x is not None] if raw_lps is not None else []
-        action_lps = lp_list[-n_act:] if len(lp_list) >= n_act else lp_list
+        if raw_lps is None or len(raw_lps) != len(prompt_ids) + len(th_toks) + n_act:
+            continue
+        action_lps = [float(x) for x in raw_lps[-n_act:] if x is not None and math.isfinite(x)]
+        if len(action_lps) != n_act:
+            continue
         scored.append(
             score_sampled_thought(
                 thought_tokens=th_toks,
@@ -687,12 +705,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     api_key = load_tinker_api_key()
     model_id = str(args.model or TINKER_FREE_MODEL)
-    renderer, tokenizer = load_tinker_renderer_and_tokenizer(model_id)
     sc = tinker.ServiceClient(api_key=api_key)
     if args.resume_state:
-        tc = sc.create_training_client_from_state(args.resume_state).result()
+        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
     else:
         tc = sc.create_lora_training_client(base_model=model_id).result()
+    renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, model_id)
+    if renderer is None:
+        raise ValueError('Live segmented distillation requires an Inkling renderer')
     init_sampler_path = tc.save_weights_for_sampler('seg-step-000000').result().path
     sampler = sc.create_sampling_client(model_path=init_sampler_path).result()
     hist = run_segmented_distill_loop(

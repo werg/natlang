@@ -528,6 +528,10 @@ class _ProxyHttpError(Exception):
         self.payload = dict(payload)
 
 
+def _executor_tags(source: Mapping[str, Any]) -> dict[str, str]:
+    return {k: str(source[k]) for k in ('executor_case_id', 'executor_split') if source.get(k) is not None}
+
+
 class TinkerSamplingProxy:
     """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode.
 
@@ -663,6 +667,8 @@ class TinkerSamplingProxy:
     ) -> dict[str, Any]:
         assert self.worker_endpoint is not None
         fwd = dict(body)
+        for key in _executor_tags(body):
+            fwd.pop(key)
         fwd['stream'] = False
         fwd.pop('stream_options', None)
         if self.worker_model_id:
@@ -676,6 +682,7 @@ class TinkerSamplingProxy:
             msg = dict(choice0.get('message') or {'role': 'assistant', 'content': ''})
             usage = resp.get('usage') if isinstance(resp.get('usage'), Mapping) else {}
             worker_rec = {
+                **_executor_tags(body),
                 'turn_index': turn_index,
                 'actor_role': 'worker',
                 'invocation_role': 'child',
@@ -695,6 +702,7 @@ class TinkerSamplingProxy:
             return resp
         except Exception as exc:
             worker_rec = {
+                **_executor_tags(body),
                 'turn_index': turn_index,
                 'actor_role': 'worker',
                 'invocation_role': 'child',
@@ -822,6 +830,7 @@ class TinkerSamplingProxy:
                     native_capture['reasoning'] = reasoning
                 turn_rec = {
                     'turn_index': turn_index, 'actor_role': 'inkling', 'invocation_role': inv_role,
+                    **_executor_tags(body), **_executor_tags(item),
                     'is_decision_score': True, 'prompt_ids': prompt_ids, 'completion_ids': [],
                     'sampling_logprobs': [], 'prompt_tokens': physical_prompt_tokens,
                     'context_tokens': len(prompt_ids), 'model_requests': completed_requests,
@@ -829,6 +838,8 @@ class TinkerSamplingProxy:
                     'assistant_message': assistant_msg, 'truncated': False, 'decision': dec_meta,
                     'native_decision_capture': native_capture,
                 }
+                if 'executor_split' in body and 'executor_split' in item and body['executor_split'] != item['executor_split']:
+                    turn_rec['executor_split'] = 'conflicting'
                 with self._lock:
                     self._captures.setdefault(episode_key, []).append(turn_rec)
                 res_entry: dict[str, Any] = {
@@ -1036,10 +1047,7 @@ class TinkerSamplingProxy:
             'assistant_message': assistant_msg,
             'truncated': finish_reason == 'length',
         }
-        if body.get('executor_case_id') is not None:
-            turn_rec['executor_case_id'] = str(body['executor_case_id'])
-        if body.get('executor_split') is not None:
-            turn_rec['executor_split'] = str(body['executor_split'])
+        turn_rec.update(_executor_tags(body))
         decision_meta = extract_decision_turn_metadata(messages, tools, assistant_msg, scored=False)
         if decision_meta is not None:
             turn_rec['decision'] = decision_meta
@@ -2014,6 +2022,7 @@ def run_librarian_kb_group(
         c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_ids') or ())) for t in inkling_turns)
         rec_turns = [
             {
+                **_executor_tags(t),
                 'messages': t['messages'],
                 'tools': t.get('tools'),
                 'target': t['assistant_message'],
@@ -2173,24 +2182,6 @@ def prepare_memetic_group(
     return None
 
 
-_HIDDEN_REPLAY_SPLITS = frozenset({'ctrl_val', 'ctrl_val_pool', 'confirm', 'confirmation', 'sealed'})
-
-
-def redact_hidden_turns_for_replay(
-    turns: Sequence[Mapping[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
-    """Strip hidden ``ctrl_val`` / ``confirm`` executor turns before archiving to student replay JSONL."""
-    kept: list[dict[str, Any]] = []
-    redacted = 0
-    for t in turns:
-        sp = str(t.get('executor_split') or '').strip().lower()
-        if sp in _HIDDEN_REPLAY_SPLITS:
-            redacted += 1
-            continue
-        kept.append(dict(t))
-    return kept, redacted
-
-
 def resolve_joint_turn_reward(
     turn: Mapping[str, Any],
     *,
@@ -2223,7 +2214,7 @@ def resolve_joint_turn_reward(
             )
         )
         r = score_workflow_executor_case(cr, app_compiled=app_compiled)
-        return float(r), bool(cr.passed and app_compiled and not cr.critical_violation), 'executor_case', case_id
+        return float(r), bool(cr.passed and app_compiled and not (cr.critical_violation or cr.timed_out or cr.crashed)), 'executor_case', case_id
     return float(episode_reward), bool(episode_passed), ('supervisor_episode' if joint_role else 'episode'), case_id
 
 
@@ -2436,6 +2427,7 @@ def run_task_group(
         )
         rec_turns = [
             {
+                **_executor_tags(t),
                 'messages': t['messages'],
                 'tools': t.get('tools'),
                 'target': t['assistant_message'],
@@ -2568,6 +2560,9 @@ def run_task_group(
                 }
         app_compiled_ok = bool(confirm_res.get('compiled', True)) if isinstance(confirm_res, Mapping) else True
 
+        truncated_cases = {
+            str(t['executor_case_id']) for t in combined_raw if t.get('truncated') and t.get('executor_case_id') is not None
+        }
         # Only Inkling sampled turns enter Tinker's GRPO batch (worker LFM3 and scored-only decision turns have no Tinker logprobs).
         for t in inkling_turns:
             if t.get('is_decision_score') or not t.get('completion_ids'):
@@ -2578,6 +2573,9 @@ def run_task_group(
                 and rubric_kind in ('program_authoring', 'delegation_steering')
                 else None
             )
+            if j_role == 'executor' and t.get('executor_case_id') is not None:
+                if str(t['executor_case_id']) not in (case_outcomes_map or {}):
+                    continue  # No oracle for this case. Never borrow the supervisor's reward.
             turn_reward, turn_passed, reward_scope, exec_cid = resolve_joint_turn_reward(
                 t,
                 joint_role=j_role,
@@ -2600,8 +2598,9 @@ def run_task_group(
                 'sampling_logprobs': t['sampling_logprobs'],
                 'reward': float(turn_reward),
                 'passed': bool(turn_passed),
-                'timed_out': bool(rubric_score.timed_out),
-                'truncated': any_trunc,
+                'timed_out': (bool(case_outcomes_map[exec_cid].get('timed_out'))
+                              if reward_scope == 'executor_case' else bool(rubric_score.timed_out)),
+                'truncated': exec_cid in truncated_cases if reward_scope == 'executor_case' else any_trunc,
             })
 
     # Apply pass-only concise & idiomatic Natlang shaping and budget-exhaustion penalty at group level, then sync back into grpo_turns.
@@ -3190,12 +3189,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     meta['counterfactual_details'] = ep['counterfactual_details']
                 if ep.get('librarian_action') is not None:
                     meta['librarian_action'] = ep['librarian_action']
-                safe_turns, redacted_hidden = redact_hidden_turns_for_replay(ep['turns'])
-                if redacted_hidden > 0:
-                    meta['redacted_hidden_executor_turns'] = int(redacted_hidden)
                 recorder.record_episode(
                     task_id=ep['task_id'],
-                    turns=safe_turns,
+                    turns=ep['turns'],
                     score=sc_obj,
                     step=step,
                     checkpoint_path=cur_sampler_path,

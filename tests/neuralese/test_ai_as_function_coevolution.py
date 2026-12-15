@@ -666,10 +666,13 @@ def test_open_ended_discovery_fetch_ledger_match_and_pilot(tmp_path: Path):
     assert ok['qualified'] is True
 
     # Rejects leaked expected/label field in decision-time input!
-    leaky = [dict(good_samples[0], input={'raw': 'doc 0', 'label': True})] + good_samples[1:]
+    leaky = [dict(good_samples[0], input={'docs': [{'raw': 'doc 0', 'label': True}]})] + good_samples[1:]
     bad = verify_pilot_join(leaky)
     assert bad['qualified'] is False
     assert any('leaks outcome keys' in e for e in bad['errors'])
+    for invalid_id in (' ', ' s1 '):
+        assert not verify_pilot_join([dict(good_samples[0], id=invalid_id), *good_samples[1:]])['qualified']
+    assert not verify_pilot_join(good_samples, heuristic_fn=lambda inp: inp['missing'])['qualified']
 
 
 # --------------------------------------------------------------------------- 6. Live Segmented Distillation Loop
@@ -743,6 +746,7 @@ def test_live_segmented_distill_sampling_and_two_pass_loop(tmp_path: Path):
                     (),
                     {
                         'sequences': [
+                            _Seq([9001], [-0.1]),
                             _Seq([91, 92, 93, 94], [-0.4, -0.4, -0.3, -0.3]),
                             _Seq([81, 82, 83, 84], [-0.6, -0.6, -0.5, -0.5]),
                         ]
@@ -752,6 +756,8 @@ def test_live_segmented_distill_sampling_and_two_pass_loop(tmp_path: Path):
 
         def compute_logprobs(self, model_input):
             # Give much higher action likelihood to the non-echo thought starting with token 91.
+            if 9001 in model_input.ints:
+                return _Fut([-0.1] * (len(model_input.ints) - 1) + [None])
             good = 91 in model_input.ints
             val = -0.2 if good else -1.4
             return _Fut([val] * len(model_input.ints))
@@ -824,7 +830,8 @@ def test_live_segmented_distill_sampling_and_two_pass_loop(tmp_path: Path):
 def test_joint_rl_per_case_executor_credit_opposite_outcomes_and_hidden_redaction():
     import torch
     from tinker_natlang import build_grpo_datums
-    from tinker_rl_loop import redact_hidden_turns_for_replay, resolve_joint_turn_reward
+    from natlang_neuralese.rl.tinker_rubrics import redact_hidden_turns_for_replay
+    from tinker_rl_loop import resolve_joint_turn_reward
 
     case_outcomes = {
         'val-pass': {'case_id': 'val-pass', 'group': 'g1', 'passed': True},
@@ -846,6 +853,12 @@ def test_joint_rl_per_case_executor_credit_opposite_outcomes_and_hidden_redactio
     )
     assert r_pass == 1.0 and p_pass is True and sc_pass == 'executor_case' and cid_pass == 'val-pass'
     assert r_fail < 0.0 and p_fail is False and sc_fail == 'executor_case' and cid_fail == 'val-fail'
+
+    for failure in ('timed_out', 'crashed'):
+        assert resolve_joint_turn_reward(
+            {'executor_case_id': 'bad'}, joint_role='executor', episode_reward=1, episode_passed=True,
+            case_outcomes={'bad': {'passed': True, failure: True}},
+        )[:2] == (0.0, False)
 
     # Hidden ctrl_val / confirm executor turns MUST be stripped before student replay recording!
     safe_turns, redacted = redact_hidden_turns_for_replay([

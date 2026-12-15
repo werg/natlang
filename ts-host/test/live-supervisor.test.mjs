@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Folder } from '../dist/index.js';
-import { runLiveSupervisorOnApp } from '../dist/optimization/index.js';
+import { createLocalTransactionalKB, runLiveSupervisorOnApp } from '../dist/optimization/index.js';
 
 test('live supervisor runs on a real multi-file app: repairs broken code, deletes obsolete file, rolls back regressing KB edit, persists compiled artifacts, and commits', async () => {
   // Real multi-file app starting with a broken TypeScript syntax/constrained loop bug + an obsolete file.
@@ -151,4 +151,28 @@ test('live supervisor runs on a real multi-file app: repairs broken code, delete
   assert.equal(res.finalDevRun?.passRate, 1.0);
   assert.equal(await appFolder.exists('obsolete.ts'), false);
   assert.equal(await appFolder.exists('.natlang/compiled/decisions/classifyOrder.json'), true);
+});
+
+test('live supervisor excludes sibling lessons and rejects a compiling app with a critical violation', async () => {
+  const local = createLocalTransactionalKB();
+  const exclusions = [];
+  const driver = async () => ({
+    calls: [['return_result', { status: 'success', value: { summary: 'done', devPassRate: 1, devCanaryPassRate: 1 } }]],
+  });
+  const result = await runLiveSupervisorOnApp({
+    folder: Folder.fromFiles({ 'index.ts': 'export function classify(x: number): number { return x; }' }, 'write'),
+    brief: 'Classify numbers.',
+    entry: 'index.ts',
+    exportName: 'classify',
+    skillNames: [],
+    devCases: ['a', 'b', 'c'].map((id) => ({ id, group: id === 'c' ? 'other' : 'same', input: 1, expected: 1 })),
+    kb: { ...local, retrieve: (args) => { exclusions.push(args.excludeTasks); return local.retrieve(args); } },
+    supervisorDriver: driver,
+    executorDriver: driver,
+    scoreCase: ({ testCase }) => ({ passed: true, silentFailure: false, criticalViolation: testCase.id === 'a' }),
+  });
+  assert.equal(result.finalCheck.ok, true);
+  assert.equal(result.finalDevRun.criticalViolations, 1);
+  assert.equal(result.accepted, false);
+  assert.deepEqual(exclusions.filter((ids) => ids.includes('a')), [['a', 'b'], ['a', 'b']]);
 });

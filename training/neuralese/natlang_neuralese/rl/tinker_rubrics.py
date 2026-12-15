@@ -1112,6 +1112,19 @@ def score_episode_by_rubric(
 # --------------------------------------------------------------------------- Trajectory Recorder (feeds LFM3-1.7B EI/SFT)
 
 
+def redact_hidden_turns_for_replay(
+    turns: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Only explicitly replayable splits may contribute case-tagged examples."""
+    public = {'dev', 'dev_pool', 'dev_fit', 'dev_canary', 'student_train'}
+    kept = [
+        dict(t) for t in turns
+        if ('executor_case_id' not in t and 'executor_split' not in t)
+        or str(t.get('executor_split') or '').strip().lower() in public
+    ]
+    return kept, len(turns) - len(kept)
+
+
 class TrajectoryRecorder:
     """Append-only ``natlang.rollout/1`` archive capturing Inkling episodes (even mid-training!) for ``LFM3-1.7B``.
 
@@ -1161,7 +1174,17 @@ class TrajectoryRecorder:
         if not math.isfinite(score.reward):
             raise ValueError(f'Non-finite rubric reward for {task_id}: {score.reward}')
 
-        turn_dicts = [dict(t) for t in turns]
+        turn_dicts, redacted = redact_hidden_turns_for_replay(turns)
+        meta = dict(metadata or {})
+        if redacted:
+            meta['redacted_hidden_executor_turns'] = redacted
+        confirmation = meta.pop('confirmation_result', None)
+        if isinstance(confirmation, Mapping):
+            fields = ('confirmation_passed', 'confirmation_total', 'dev_passed', 'dev_total',
+                      'program_chars', 'char_budget', 'compiled', 'timed_out', 'truncated')
+            meta['confirmation_result'] = {
+                k: confirmation[k] for k in fields if isinstance(confirmation.get(k), int)
+            }
         if usage is not None:
             usage_rec = dict(usage)
         else:
@@ -1205,7 +1228,7 @@ class TrajectoryRecorder:
             'timed_out': bool(score.timed_out),
             'usage': usage_rec,
             'turns': turn_dicts,
-            'metadata': dict(metadata or {}),
+            'metadata': meta,
         }
         if source_groups is not None:
             record['source_groups'] = [str(g) for g in source_groups]
