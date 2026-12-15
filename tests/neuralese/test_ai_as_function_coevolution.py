@@ -1203,3 +1203,159 @@ def test_critical_failures_block_even_an_improvement_over_unsafe_baseline():
         held_v3_delta=0.1, fixed_frontier_apps_delta=0.2, executor_lift_ci_low=0.1, supervisor_lift_ci_low=0.2,
     )
     assert not any(result[k] for k in ('promoteTogether', 'promoteExecutor', 'promoteSupervisor'))
+
+
+def test_gate6_architecture_necessity_and_implementation_audit(tmp_path):
+    from ai_as_function_admission import audit_implementations, evaluate_workflow_admission
+    from natlang_neuralese.rl.workflow_rubric import extract_idiomatic_app_signals
+
+    def _make_splits():
+        vocab = {
+            'dev': 'amber cobalt quartz',
+            'trn': 'birch maple cedar',
+            'val': 'delta sigma omega',
+            'cnf': 'frost glacier tundra',
+        }
+        def _rows(prefix: str, n: int) -> list[dict]:
+            tag = vocab[prefix]
+            return [
+                {'id': f'{prefix}-{i}', 'source_group': f'{prefix}-grp-{i % 10}', 'text': f'{tag} record-{prefix}-{i} value-{i * 97 + 13}'}
+                for i in range(n)
+            ]
+        return {
+            'dev_pool': _rows('dev', 20),
+            'student_train': _rows('trn', 150),
+            'ctrl_val_pool': _rows('val', 60),
+            'confirm': _rows('cnf', 40),
+        }
+
+    splits = _make_splits()
+    # Complex pipeline with small lift over 1-prompt wrapper MUST FAIL Gate 6!
+    collapsed = evaluate_workflow_admission(
+        workflow_id='weak-pipeline',
+        splits=splits,
+        oracle_deterministic=True,
+        dummy_score=0.10,
+        heuristic_score=0.35,
+        minimal_local_score=0.20,
+        frontier_val_score=0.90,
+        val_batch_seconds=25.0,
+        rubric_calibration_passed=True,
+        split_profile='train_heavy',
+        complexity_tier='multi_stage_pipeline',
+        single_prompt_wrapper_score=0.82,  # Only +0.08 lift < 0.15!
+    )
+    assert collapsed['admitted'] is False
+    assert collapsed['gates']['architecture_necessity'] is False
+
+    # Complex pipeline with >=0.15 lift over 1-prompt wrapper PASSES Gate 6!
+    strong_pipeline = evaluate_workflow_admission(
+        workflow_id='strong-pipeline',
+        splits=splits,
+        oracle_deterministic=True,
+        dummy_score=0.10,
+        heuristic_score=0.35,
+        minimal_local_score=0.20,
+        frontier_val_score=0.92,
+        val_batch_seconds=25.0,
+        rubric_calibration_passed=True,
+        split_profile='train_heavy',
+        complexity_tier='multi_stage_pipeline',
+        single_prompt_wrapper_score=0.62,  # +0.30 lift >= 0.15!
+    )
+    assert strong_pipeline['admitted'] is True
+    assert strong_pipeline['gates']['architecture_necessity'] is True
+
+    # Lazy tool-using environment passes Gate 6 via requires_external_tools_or_state=True
+    tool_app = evaluate_workflow_admission(
+        workflow_id='repo-upgrade-planner',
+        splits=splits,
+        oracle_deterministic=True,
+        dummy_score=0.05,
+        heuristic_score=0.20,
+        minimal_local_score=0.15,
+        frontier_val_score=0.88,
+        val_batch_seconds=45.0,
+        rubric_calibration_passed=True,
+        split_profile='train_heavy',
+        complexity_tier='tool_using_agent_app',
+        requires_external_tools_or_state=True,
+    )
+    assert tool_app['admitted'] is True
+    assert tool_app['complexityTier'] == 'tool_using_agent_app'
+
+    # Implementation auditor rejects near-clones & single-.nl collapse on complex tiers,
+    # and accepts genuinely distinct, rich multi-file tool/Folder/skill/verifier-repair apps.
+    a1 = tmp_path / 'impl_investigator'
+    a2 = tmp_path / 'impl_pipeline'
+    clone = tmp_path / 'impl_clone'
+    for d in (a1, a2, clone):
+        d.mkdir()
+
+    (a1 / 'investigate.nl').write_text(
+        '---\nargs:\n  alert: Untrusted<string>\ntools:\n  - queryLedger\n  - readPolicy\ncalls:\n  - verifyHold\nskills:\n  - audit\nreturns: { action: string }\n---\nInvestigate the ledger with tools and verify policy.\n'
+    )
+    (a1 / 'verifyHold.nl').write_text(
+        '---\nargs:\n  summary: string\nreturns: boolean\nreadout: decision\n---\nDecide whether to hold.\n'
+    )
+    (a1 / 'SKILL.md').write_text('# Audit Skill\nCross-check vendor aliases.\n')
+    (a1 / 'ledger.ts').write_text('export function queryLedger(id: string) { return id; }\n')
+    (a1 / 'verifier.ts').write_text('export function verifyInvariants(x: unknown) { if (!x) throw new Error("bad"); return true; }\n')
+    (a1 / 'main.ts').write_text(
+        'import type { Folder, Untrusted } from "@natlang/node";\nimport investigate from "./investigate.nl";\nimport { verifyInvariants } from "./verifier.js";\nexport async function run(x: Untrusted<string>, mem: Folder) { const out = await investigate(x); verifyInvariants(out); return { out, mem }; }\n'
+    )
+
+    (a2 / 'plan.nl').write_text(
+        '---\nargs:\n  caseText: Untrusted<string>\ntools:\n  - searchOrders\nreturns: { steps: string[] }\n---\nBuild an investigation plan over split orders.\n'
+    )
+    (a2 / 'repair.nl').write_text(
+        '---\nargs:\n  draft: string\n  reason: string\nreturns: { fixed: string }\n---\nRepair the failed verification draft.\n'
+    )
+    (a2 / 'orders.ts').write_text('export class OrderStore { find(k: string) { return [k]; } }\n')
+    (a2 / 'checks.ts').write_text('export function checkTotals(n: number) { if (n < 0) throw new Error("neg"); }\n')
+    (a2 / 'index.ts').write_text(
+        'import plan from "./plan.nl";\nimport repair from "./repair.nl";\nimport { checkTotals } from "./checks.js";\nexport async function solve(input: Untrusted<string>) { const p = await plan(input); checkTotals(p.steps.length); return await repair(JSON.stringify(p), "verify"); }\n'
+    )
+
+    # Single-.nl clone of a1 (missing tools: on tool_using_agent_app + near-identical clone check)
+    (clone / 'route.nl').write_text('---\nargs:\n  x: Untrusted<string>\nreturns: boolean\nreadout: decision\n---\nClassify.\n')
+    (clone / 'main.ts').write_text('import route from "./route.nl"; export const run = (x: any) => route(x);\n')
+
+    rich_sig = extract_idiomatic_app_signals({
+        'investigate.nl': (a1 / 'investigate.nl').read_text(),
+        'verifyHold.nl': (a1 / 'verifyHold.nl').read_text(),
+        'SKILL.md': (a1 / 'SKILL.md').read_text(),
+        'ledger.ts': (a1 / 'ledger.ts').read_text(),
+        'verifier.ts': (a1 / 'verifier.ts').read_text(),
+        'main.ts': (a1 / 'main.ts').read_text(),
+    })
+    assert rich_sig.nl_tool_sites == 1
+    assert rich_sig.nl_composition_edges == 1
+    assert rich_sig.uses_folder_memory is True
+    assert rich_sig.uses_skills is True
+    assert rich_sig.architecture_richness == pytest.approx(1.0)
+
+    # Auto-generated .d.nl.ts Folder boilerplate must NOT falsely set uses_folder_memory=True
+    boilerplate_sig = extract_idiomatic_app_signals({
+        'route.nl': '---\nargs:\n  x: Untrusted<string>\nreturns: boolean\nreadout: decision\n---\nDecide.\n',
+        'route.d.nl.ts': 'import type { NatlangFunction, Folder as FolderStore, FolderHandle, Untrusted } from "@natlang/node";\n',
+        'main.ts': 'import route from "./route.nl"; export const run = (x: any) => route(x);\n',
+    })
+    assert boilerplate_sig.uses_folder_memory is False
+
+    good_audit = audit_implementations([a1, a2], complexity_tier='tool_using_agent_app')
+    assert good_audit['ok'] is True
+    assert good_audit['clonePairs'] == []
+
+    bad_audit = audit_implementations([a1, clone], complexity_tier='tool_using_agent_app')
+    assert bad_audit['ok'] is False
+    assert any('collapsed' in e or 'tools:' in e for e in bad_audit['errors'])
+
+    # Clone detection catches near-identical sibling implementations
+    dup = tmp_path / 'impl_dup'
+    dup.mkdir()
+    for f in a1.iterdir():
+        (dup / f.name).write_text(f.read_text())
+    clone_audit = audit_implementations([a1, dup], complexity_tier='tool_using_agent_app')
+    assert clone_audit['ok'] is False
+    assert len(clone_audit['clonePairs']) == 1

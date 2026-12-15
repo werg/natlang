@@ -275,17 +275,26 @@ def validate_business_aggregator_invariants(
 
 @dataclass(frozen=True)
 class IdiomaticAppSignals:
-    """Structural NatLang idiom signals extracted from an authored multi-file application.
+    """Structural NatLang idiom and architectural richness signals extracted from an authored app.
 
-    Never enforces minimum file/token counts; rewards genuine NatLang idioms that improve
-    local-student reliability and compilability (typed `.nl` + `.d.nl.ts`, `Untrusted<T>`,
-    `readout: decision`, and crisp deterministic invariants) while flagging anti-patterns.
+    Never enforces arbitrary file/token floors on simple tasks; rewards genuine NatLang idioms
+    that improve local-student reliability and compilability (typed `.nl` + `.d.nl.ts`,
+    `Untrusted<T>`, `readout: decision`, crisp invariants) and exposes compositional richness
+    metrics (`.nl` tools/services, `.nl -> .nl` calls, `Folder` memory, `SKILL.md` skills,
+    and verifier-repair loops) for complex-codebase auditing and anti-wrapper admission.
     """
 
     has_typed_nl_imports: bool = False
     uses_untrusted_boundary: bool = False
     uses_decision_readout: bool = False
     uses_crisp_invariants: bool = False
+    nl_function_count: int = 0
+    ts_module_count: int = 0
+    nl_tool_sites: int = 0
+    nl_composition_edges: int = 0
+    uses_folder_memory: bool = False
+    uses_skills: bool = False
+    uses_verifier_repair_loop: bool = False
     anti_patterns: tuple[str, ...] = ()
 
     @property
@@ -302,9 +311,28 @@ class IdiomaticAppSignals:
         )
         return hits / 4.0
 
+    @property
+    def architecture_richness(self) -> float:
+        """Compositional architecture richness in [0, 1] for multi-stage / tool-using / stateful apps."""
+        if self.anti_patterns:
+            return 0.0
+        signals = (
+            1.0 if self.nl_function_count >= 2 else 0.0,
+            1.0 if self.ts_module_count >= 3 else 0.0,
+            1.0 if self.nl_tool_sites >= 1 else 0.0,
+            1.0 if self.nl_composition_edges >= 1 else 0.0,
+            1.0 if self.uses_folder_memory else 0.0,
+            1.0 if self.uses_skills else 0.0,
+            1.0 if self.uses_verifier_repair_loop else 0.0,
+        )
+        # Reaches 1.0 once an app genuinely uses >=4 distinct compositional NatLang mechanisms.
+        return min(1.0, sum(signals) / 4.0)
+
 
 def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSignals:
-    """Inspect a virtual workspace file map for clean NatLang idioms without imposing file-count floors."""
+    """Inspect a virtual workspace file map for clean NatLang idioms and architectural richness."""
+    import re
+
     nl_files = {p: str(src) for p, src in files.items() if p.endswith('.nl')}
     decl_files = {p: str(src) for p, src in files.items() if p.endswith('.d.nl.ts')}
     ts_files = {
@@ -312,13 +340,14 @@ def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSigna
         for p, src in files.items()
         if (p.endswith('.ts') or p.endswith('.mts') or p.endswith('.js') or p.endswith('.mjs'))
         and not p.endswith('.d.nl.ts')
+        and not p.endswith('.d.ts')
     }
-    all_decl_and_ts = '\n'.join((*decl_files.values(), *ts_files.values()))
+    md_files = {p: str(src) for p, src in files.items() if p.endswith('.md')}
+    all_ts = '\n'.join(ts_files.values())
+    all_decl_and_ts = '\n'.join((*decl_files.values(), all_ts))
     all_nl = '\n'.join(nl_files.values())
 
-    has_typed_nl = bool(nl_files) and (
-        bool(decl_files) or '.nl' in '\n'.join(ts_files.values())
-    )
+    has_typed_nl = bool(nl_files) and (bool(decl_files) or '.nl' in all_ts)
     uses_untrusted = 'Untrusted<' in all_decl_and_ts or 'untrusted(' in all_decl_and_ts
     uses_decision = (
         "readout: 'decision'" in all_decl_and_ts
@@ -327,8 +356,29 @@ def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSigna
         or 'decide(' in all_decl_and_ts
     )
     uses_crisp = any(
-        tok in '\n'.join(ts_files.values())
+        tok in all_ts
         for tok in ('throw new ', 'validate', 'invariant', 'assert', 'verify', 'check')
+    )
+
+    nl_tool_sites = sum(
+        1 for src in nl_files.values() if re.search(r'^\s*tools\s*:', src, re.M)
+    )
+    nl_composition_edges = sum(
+        1 for src in nl_files.values() if re.search(r'^\s*calls\s*:', src, re.M)
+    )
+    uses_folder_memory = bool(
+        re.search(r'\bFolder\b|\bfolder\s*\(|FolderHandle|ScopedFolder', all_nl + '\n' + all_ts)
+    )
+    uses_skills = any(p.endswith('SKILL.md') for p in md_files) or bool(
+        re.search(r'^\s*skills\s*:', all_nl, re.M)
+    )
+    uses_verifier_repair_loop = bool(
+        re.search(r'\biterateOn\b', all_ts)
+        or (
+            uses_crisp
+            and bool(re.search(r'\brepair\b|\bretry\b|\bcritic\b|\brefine\b', all_ts + '\n' + all_nl, re.I))
+            and len(nl_files) >= 2
+        )
     )
 
     anti: list[str] = []
@@ -342,6 +392,13 @@ def extract_idiomatic_app_signals(files: Mapping[str, str]) -> IdiomaticAppSigna
         uses_untrusted_boundary=uses_untrusted,
         uses_decision_readout=uses_decision,
         uses_crisp_invariants=uses_crisp,
+        nl_function_count=len(nl_files),
+        ts_module_count=len(ts_files),
+        nl_tool_sites=nl_tool_sites,
+        nl_composition_edges=nl_composition_edges,
+        uses_folder_memory=uses_folder_memory,
+        uses_skills=uses_skills,
+        uses_verifier_repair_loop=uses_verifier_repair_loop,
         anti_patterns=tuple(anti),
     )
 

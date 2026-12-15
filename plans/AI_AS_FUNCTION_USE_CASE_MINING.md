@@ -52,6 +52,27 @@ Feed real failure patterns discovered in our own NatLang applications and the 4 
 
 ---
 
+### Architectural Complexity Quota & Anti-Wrapper Steering (Post-Wave-3 Audit)
+
+An audit of the first 30 authored NatLang apps across Tracks A1–A9 showed an average of 50 TS LOC and 1.47 `.nl` files (60% single-`.nl` wrappers; 0/30 using `.nl` `tools:`, `calls:`, `Folder` memory, or `SKILL.md`), because pre-bundled single-JSON inputs allow a flat 1-prompt wrapper to score well without genuine modular decomposition.
+
+To ensure the library trains frontier and Inkling supervisors to author **genuinely complex, idiomatic multi-file NatLang codebases**, enforce the following Seed 30+ steering policy:
+
+1. **Portfolio Complexity Quota (Simple-Function Cap Already Full):**
+   - `simple_function` (single-step static JSON classification/matching): **≤ 25% of training portfolio** — **cap reached after Waves 1–3; do not add more simple 1-shot workflows.**
+   - `tool_using_agent_app` (lazy repo/SQLite/log/catalog environments exposed only via typed `tools:` services that cannot fit in one prompt): **≥ 35% of training portfolio.**
+   - `stateful_service_app` (multi-turn/multi-event transactional apps with live mutable SQLite/filesystem state, `Folder`/KB policy evolution, and idempotent effect services): **≥ 25% of training portfolio.**
+   - `multi_stage_pipeline` (heterogeneous extract → normalize → cross-check → crisp invariant verifier → semantic critic/repair loop → commit): **≥ 15% of training portfolio.**
+2. **Gate 6 — Anti-Wrapper Architectural Necessity (`scripts/ai_as_function_admission.py`):**
+   - Every `tool_using_agent_app`, `stateful_service_app`, and `multi_stage_pipeline` workflow must pass Gate 6 (`architecture_necessity`): either `requires_external_tools_or_state: true` (lazy environment physically impossible for a 1-prompt static wrapper) **or** a measured `frontier_val_score - single_prompt_wrapper_score >= 0.15` lift over a flat 1-`.nl` baseline.
+3. **Mandatory Structural & Anti-Clone Audit (`--audit-impls`):**
+   - Run `scripts/ai_as_function_admission.py --audit-impls <impl_dirs...> --complexity-tier <tier>` on every training workflow's 3+ authored implementations.
+   - Reject single-`.nl` collapse on complex tiers, require `tools:` on `tool_using_agent_app`, require modular typed services (`>=3` TS modules) or `Folder` memory on `stateful_service_app`, and reject near-clone sibling implementations (`trigram_jaccard >= 0.80`).
+4. **Authoring & Local-Execution Discipline:**
+   - Every authoring subagent must read `skills/natlang-authoring/SKILL.md` first, construct genuinely distinct architectural topologies across the 3 implementations (e.g., Tool-Driven Investigator + Crisp Verifier, Multi-Stage `readout: decision` + `calls:` + Repair Pipeline, `Folder`/Skill-Backed Stateful Reducer), and verify execution against the shared local LFM3 server (`http://127.0.0.1:33069`) before claiming pass.
+
+---
+
 ## Minimal Lead Qualification Checklist (Before Writing an Extractor)
 
 Before investing in a full workflow package, confirm 4 facts on **10 real sample cases**:

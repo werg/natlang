@@ -196,6 +196,15 @@ def check_split_hygiene(
     }
 
 
+# Complexity tiers classifying whether a workflow genuinely demands a rich multi-file NatLang codebase.
+COMPLEXITY_TIERS: tuple[str, ...] = (
+    'simple_function',
+    'multi_stage_pipeline',
+    'tool_using_agent_app',
+    'stateful_service_app',
+)
+
+
 def evaluate_workflow_admission(
     *,
     workflow_id: str,
@@ -211,16 +220,26 @@ def evaluate_workflow_admission(
     max_group_share: float = 0.20,
     max_trigram_overlap: float = 0.80,
     split_profile: str = 'train_fast',
+    complexity_tier: str = 'simple_function',
+    single_prompt_wrapper_score: float | None = None,
+    requires_external_tools_or_state: bool = False,
+    min_architecture_lift: float = 0.15,
 ) -> dict[str, Any]:
-    """Run all 5 automated admission gates + latency tiering (never rejecting on latency)."""
+    """Run all automated admission gates (including Gate 6 anti-wrapper architectural necessity)."""
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         raise ValueError('Provide a nonempty workflow_id.')
+    if complexity_tier not in COMPLEXITY_TIERS:
+        raise ValueError(f'Unknown complexity_tier {complexity_tier!r}; expected one of {COMPLEXITY_TIERS}')
     minimums = split_minimums_for_profile(split_profile)
     if not 0 < max_group_share <= 0.20 or not 0 < max_trigram_overlap <= 0.80:
         raise ValueError('Admission thresholds cannot relax the source group and text overlap limits.')
     scores = (dummy_score, heuristic_score, minimal_local_score, frontier_val_score)
     if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in scores):
         raise ValueError('All baseline scores must be numbers in [0, 1].')
+    if single_prompt_wrapper_score is not None and (
+        type(single_prompt_wrapper_score) not in (int, float) or not 0 <= single_prompt_wrapper_score <= 1
+    ):
+        raise ValueError('single_prompt_wrapper_score must be a number in [0, 1] when provided.')
     hygiene = check_split_hygiene(
         splits,
         held_exclusion_ids=held_exclusion_ids,
@@ -237,6 +256,16 @@ def evaluate_workflow_admission(
         if collisions:
             hygiene['errors'].append(f'held registry collisions: {sorted(collisions)[:5]}')
     hygiene['ok'] = not hygiene['errors']
+
+    if complexity_tier == 'simple_function':
+        architecture_necessity = True
+    else:
+        has_lift = (
+            single_prompt_wrapper_score is not None
+            and (float(frontier_val_score) - float(single_prompt_wrapper_score)) >= float(min_architecture_lift)
+        )
+        architecture_necessity = bool(requires_external_tools_or_state) or has_lift
+
     gates = {
         'oracle_determinism_and_dummy': oracle_deterministic is True and float(dummy_score) <= 0.25,
         'heuristic_ceiling_le_50': float(heuristic_score) <= 0.50,
@@ -244,6 +273,7 @@ def evaluate_workflow_admission(
         'frontier_ceiling_ge_80': float(frontier_val_score) >= 0.80,
         'zero_leakage_and_hygiene': bool(hygiene['ok']),
         'rubric_rank_calibration': rubric_calibration_passed is True,
+        'architecture_necessity': architecture_necessity,
     }
     admitted = all(gates.values())
     tier = classify_latency_tier(val_batch_seconds)
@@ -251,6 +281,11 @@ def evaluate_workflow_admission(
     return {
         'workflowId': workflow_id,
         'splitProfile': split_profile,
+        'complexityTier': complexity_tier,
+        'singlePromptWrapperScore': (
+            None if single_prompt_wrapper_score is None else float(single_prompt_wrapper_score)
+        ),
+        'requiresExternalToolsOrState': bool(requires_external_tools_or_state),
         'counts': counts,
         'admitted': admitted,
         'gates': gates,
@@ -261,10 +296,114 @@ def evaluate_workflow_admission(
     }
 
 
+def _read_app_source_map(app_dir: Path) -> dict[str, str]:
+    files: dict[str, str] = {}
+    for p in sorted(app_dir.rglob('*')):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(app_dir)
+        if any(part in ('node_modules', 'dist', '.natlang', '.git') for part in rel.parts):
+            continue
+        if p.suffix in ('.ts', '.mts', '.js', '.mjs', '.nl', '.md'):
+            files[rel.as_posix()] = p.read_text(encoding='utf-8', errors='ignore')
+    return files
+
+
+def audit_implementations(
+    impl_dirs: Sequence[Path],
+    *,
+    complexity_tier: str = 'simple_function',
+    max_clone_similarity: float = 0.80,
+) -> dict[str, Any]:
+    """Audit authored NatLang implementations for structural richness and anti-clone diversity."""
+    if complexity_tier not in COMPLEXITY_TIERS:
+        raise ValueError(f'Unknown complexity_tier {complexity_tier!r}; expected one of {COMPLEXITY_TIERS}')
+    from natlang_neuralese.rl.workflow_rubric import extract_idiomatic_app_signals
+
+    apps: list[dict[str, Any]] = []
+    corpora: list[tuple[str, str]] = []
+    errors: list[str] = []
+
+    for d in impl_dirs:
+        p = Path(d)
+        if not p.is_dir():
+            errors.append(f'implementation directory missing: {p}')
+            continue
+        files = _read_app_source_map(p)
+        sig = extract_idiomatic_app_signals(files)
+        code_text = '\n'.join(
+            src
+            for name, src in sorted(files.items())
+            if not name.endswith('.d.nl.ts') and not name.endswith('.d.ts')
+        )
+        loc = sum(len(src.splitlines()) for name, src in files.items() if not name.endswith('.d.nl.ts') and not name.endswith('.d.ts'))
+        corpora.append((p.name, code_text))
+        app_errors: list[str] = list(sig.anti_patterns)
+        if complexity_tier != 'simple_function':
+            if sig.nl_function_count < 2 and sig.nl_tool_sites < 1:
+                app_errors.append(
+                    f'{p.name}: collapsed to single-.nl wrapper ({sig.nl_function_count} .nl, {sig.nl_tool_sites} tool sites) for {complexity_tier}'
+                )
+            if complexity_tier == 'tool_using_agent_app' and sig.nl_tool_sites < 1:
+                app_errors.append(f'{p.name}: tool_using_agent_app must declare at least 1 .nl function with tools:')
+            if complexity_tier == 'stateful_service_app' and not (sig.uses_folder_memory or sig.ts_module_count >= 3):
+                app_errors.append(
+                    f'{p.name}: stateful_service_app should decompose into typed service modules (>=3 TS files) or Folder memory'
+                )
+        apps.append(
+            {
+                'name': p.name,
+                'path': str(p),
+                'loc': loc,
+                'idiomScore': sig.score,
+                'architectureRichness': sig.architecture_richness,
+                'nlFunctions': sig.nl_function_count,
+                'tsModules': sig.ts_module_count,
+                'nlToolSites': sig.nl_tool_sites,
+                'nlCompositionEdges': sig.nl_composition_edges,
+                'usesFolderMemory': sig.uses_folder_memory,
+                'usesSkills': sig.uses_skills,
+                'usesVerifierRepairLoop': sig.uses_verifier_repair_loop,
+                'errors': app_errors,
+            }
+        )
+        errors.extend(app_errors)
+
+    max_pair_sim = 0.0
+    clone_pairs: list[dict[str, Any]] = []
+    for i in range(len(corpora)):
+        for j in range(i + 1, len(corpora)):
+            sim = trigram_jaccard(corpora[i][1], corpora[j][1])
+            max_pair_sim = max(max_pair_sim, sim)
+            if sim >= max_clone_similarity:
+                clone_pairs.append({'left': corpora[i][0], 'right': corpora[j][0], 'similarity': round(sim, 4)})
+                errors.append(
+                    f'near-clone implementations {corpora[i][0]} and {corpora[j][0]} (trigram Jaccard={sim:.3f} >= {max_clone_similarity})'
+                )
+
+    return {
+        'ok': len(errors) == 0 and len(apps) > 0,
+        'complexityTier': complexity_tier,
+        'implementationCount': len(apps),
+        'maxPairwiseSimilarity': round(max_pair_sim, 4),
+        'clonePairs': clone_pairs,
+        'apps': apps,
+        'errors': errors,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Verify AI-as-Function workflow splits and 5 admission gates.')
-    parser.add_argument('--spec', type=Path, required=True, help='JSON workflow admission summary file')
+    parser = argparse.ArgumentParser(description='Verify AI-as-Function workflow splits, admission gates, and implementation richness.')
+    parser.add_argument('--spec', type=Path, default=None, help='JSON workflow admission summary file')
+    parser.add_argument('--audit-impls', type=Path, nargs='+', default=None, help='Audit authored NatLang app directories for richness & diversity')
+    parser.add_argument('--complexity-tier', default='simple_function', choices=COMPLEXITY_TIERS)
     args = parser.parse_args(argv)
+    if args.audit_impls:
+        audit = audit_implementations(args.audit_impls, complexity_tier=args.complexity_tier)
+        print(json.dumps(audit, indent=2, sort_keys=True, allow_nan=False))
+        return 0 if audit['ok'] else 1
+    if args.spec is None:
+        parser.error('Provide --spec or --audit-impls')
     payload = json.loads(args.spec.read_text(encoding='utf-8'))
     from natlang_neuralese.rl.workflow_rubric import check_rubric_rank_agreement
 
@@ -282,6 +421,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         rubric_calibration_passed=calibration['passed'],
         held_exclusion_ids=payload.get('held_exclusion_ids') or (),
         split_profile=str(payload.get('split_profile') or 'train_fast'),
+        complexity_tier=str(payload.get('complexity_tier') or 'simple_function'),
+        single_prompt_wrapper_score=payload.get('single_prompt_wrapper_score'),
+        requires_external_tools_or_state=bool(payload.get('requires_external_tools_or_state', False)),
     )
     report['calibration'] = calibration
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
