@@ -15,3 +15,4 @@ export * from './investigation.js';
 export * from './economics.js';
 export * from './hot-rebuild.js';
 export * from './supervisor-workbench.js';
+export * from './live-supervisor.js';

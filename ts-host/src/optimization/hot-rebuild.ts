@@ -15,7 +15,22 @@ import { formatDiagnostics } from '../compiler/project.js';
 import { evaluationProjectFiles } from '../evaluation/project-files.js';
 import type { PreparedSuite } from '../evaluation/types.js';
 import { sourceFiles } from '../improvement/host.js';
-import type { Folder, FolderSnapshot } from '../native/scoped-fs.js';
+import type { Folder, FolderHandle, FolderSnapshot } from '../native/scoped-fs.js';
+
+export type WritableFolderTarget = Folder | FolderHandle;
+
+function writeToFolderTarget(target: WritableFolderTarget, path: string, content: string): void {
+  const asFolder = target as { writeText?: (p: string, c: string) => void; folder?: Folder };
+  if (typeof asFolder.writeText === 'function') {
+    asFolder.writeText(path, content);
+    return;
+  }
+  if (asFolder.folder && typeof asFolder.folder.writeText === 'function') {
+    asFolder.folder.writeText(path, content);
+    return;
+  }
+  throw new TypeError('compile target must be a writable Folder or FolderHandle');
+}
 import {
   verifyCrispCandidate,
   type CrispFastPathFn,
@@ -167,7 +182,7 @@ export type PersistedDecisionCompileResult = {
  * directly into the project folder under `.natlang/compiled/decisions/<site>.json`.
  */
 export function compileAndPersistDecisionArtifact(
-  folder: Folder,
+  folder: WritableFolderTarget,
   options: {
     siteId: string;
     labels: readonly string[];
@@ -197,7 +212,7 @@ export function compileAndPersistDecisionArtifact(
   };
   const safeSite = options.siteId.replace(/[^A-Za-z0-9_.-]/g, '_');
   const artifactPath = `.natlang/compiled/decisions/${safeSite}.json`;
-  folder.writeText(artifactPath, `${JSON.stringify(artifact, null, 2)}\n`);
+  writeToFolderTarget(folder, artifactPath, `${JSON.stringify(artifact, null, 2)}\n`);
   return {
     artifactPath,
     artifact,
@@ -219,7 +234,7 @@ export type PersistedCrispPromoteResult = {
  * and its 0-FP verification manifest into the committed project folder.
  */
 export async function verifyAndPersistCrispFastPath<A extends unknown[], R>(
-  folder: Folder,
+  folder: WritableFolderTarget,
   options: {
     siteId: string;
     sourceCode: string;
@@ -249,8 +264,9 @@ export async function verifyAndPersistCrispFastPath<A extends unknown[], R>(
   const safeSite = options.siteId.replace(/[^A-Za-z0-9_.-]/g, '_');
   const modulePath = `.natlang/compiled/crisp/${safeSite}.ts`;
   const manifestPath = `.natlang/compiled/crisp/${safeSite}.json`;
-  folder.writeText(modulePath, options.sourceCode);
-  folder.writeText(
+  writeToFolderTarget(folder, modulePath, options.sourceCode);
+  writeToFolderTarget(
+    folder,
     manifestPath,
     `${JSON.stringify(
       {

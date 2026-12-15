@@ -20,6 +20,7 @@ import {
   verifyAndPersistCrispFastPath,
   type PersistedCrispPromoteResult,
   type PersistedDecisionCompileResult,
+  type WritableFolderTarget,
 } from './hot-rebuild.js';
 import { ParetoLedger, type InterventionKind } from './pareto.js';
 
@@ -620,7 +621,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
 
   const compile = {
     compileDecision(
-      folder: Folder,
+      folder: WritableFolderTarget,
       opts: {
         siteId: string;
         labels: readonly string[];
@@ -634,7 +635,7 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       return res;
     },
     async promoteCrisp<A extends unknown[], R>(
-      folder: Folder,
+      folder: WritableFolderTarget,
       opts: {
         siteId: string;
         sourceCode: string;

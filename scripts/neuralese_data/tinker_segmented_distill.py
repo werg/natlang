@@ -404,6 +404,242 @@ def run_two_pass_tinker_step(
     return metrics
 
 
+def render_segment_prompt_and_action(
+    segment: SegmentedTurn,
+    *,
+    renderer: Any | None,
+    tokenizer: Any,
+) -> tuple[list[int], list[int], str]:
+    """Render ``h_t`` -> ``prompt_ids`` and encode fixed teacher action ``a_t*`` -> ``(action_ids, action_text)``."""
+    if renderer is not None:
+        from tinker_rl_loop import render_oai_request_to_inkling
+
+        _, prompt_ids, _ = render_oai_request_to_inkling(
+            segment.history_messages,
+            segment.tools or None,
+            renderer,
+        )
+    else:
+        prompt_text = json.dumps(
+            {'messages': list(segment.history_messages), 'tools': list(segment.tools)},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        prompt_ids = [int(t) for t in tokenizer.encode(prompt_text)]
+
+    action_text = json.dumps(segment.teacher_action, ensure_ascii=False, sort_keys=True)
+    action_ids = [int(t) for t in tokenizer.encode(action_text)]
+    return prompt_ids, action_ids, action_text
+
+
+def sample_and_score_segment(
+    segment: SegmentedTurn,
+    *,
+    sampling_client: Any,
+    tinker_mod: Any,
+    renderer: Any | None,
+    tokenizer: Any,
+    k_samples: int = 4,
+    max_thought_tokens: int = 768,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    stop_sequences: Sequence[str] = ('</think>',),
+    lambda_len: float = 0.002,
+    lambda_echo: float = 1.5,
+) -> tuple[list[int], list[int], list[ScoredThought]]:
+    """Live E-step for one segment ``(h_t, a_t*)``: sample ``K`` on-policy thoughts and score via ``compute_logprobs``."""
+    prompt_ids, action_ids, action_text = render_segment_prompt_and_action(
+        segment, renderer=renderer, tokenizer=tokenizer
+    )
+    if not prompt_ids or not action_ids:
+        return prompt_ids, action_ids, []
+
+    sp_cls = getattr(tinker_mod, 'SamplingParams', None)
+    sampling_params = (
+        sp_cls(
+            max_tokens=int(max_thought_tokens),
+            temperature=float(temperature),
+            top_p=float(top_p),
+            stop=list(stop_sequences),
+        )
+        if sp_cls is not None
+        else {
+            'max_tokens': int(max_thought_tokens),
+            'temperature': float(temperature),
+            'top_p': float(top_p),
+            'stop': list(stop_sequences),
+        }
+    )
+    sample_fut = sampling_client.sample(
+        prompt=tinker_mod.ModelInput.from_ints(prompt_ids),
+        num_samples=max(2, int(k_samples)),
+        sampling_params=sampling_params,
+    )
+    sample_res = sample_fut.result() if hasattr(sample_fut, 'result') else sample_fut
+    sequences = list(getattr(sample_res, 'sequences', None) or ())
+
+    lp_futs: list[tuple[list[int], list[float], str, Any]] = []
+    for seq in sequences:
+        th_toks = [int(t) for t in (getattr(seq, 'tokens', None) or ())]
+        th_lps = [float(lp) for lp in (getattr(seq, 'logprobs', None) or ())]
+        if not th_toks or len(th_lps) != len(th_toks):
+            continue
+        th_text = tokenizer.decode(th_toks) if hasattr(tokenizer, 'decode') else ''
+        full_ids = prompt_ids + th_toks + action_ids
+        fut = sampling_client.compute_logprobs(tinker_mod.ModelInput.from_ints(full_ids))
+        lp_futs.append((th_toks, th_lps, th_text, fut))
+
+    scored: list[ScoredThought] = []
+    n_act = len(action_ids)
+    for th_toks, th_lps, th_text, fut in lp_futs:
+        raw_lps = fut.result() if hasattr(fut, 'result') else fut
+        lp_list = [float(x) for x in raw_lps if x is not None] if raw_lps is not None else []
+        action_lps = lp_list[-n_act:] if len(lp_list) >= n_act else lp_list
+        scored.append(
+            score_sampled_thought(
+                thought_tokens=th_toks,
+                thought_logprobs=th_lps,
+                thought_text=th_text,
+                action_token_logprobs=action_lps,
+                action_text=action_text,
+                max_thought_tokens=max_thought_tokens,
+                lambda_len=lambda_len,
+                lambda_echo=lambda_echo,
+            )
+        )
+    return prompt_ids, action_ids, scored
+
+
+def run_segmented_distill_loop(
+    segments: Sequence[SegmentedTurn],
+    *,
+    training_client: Any,
+    sampling_client: Any,
+    service_client: Any,
+    tinker_mod: Any,
+    renderer: Any | None,
+    tokenizer: Any,
+    work_dir: Path,
+    steps: int = 20,
+    batch_segments: int = 8,
+    k_samples: int = 4,
+    max_thought_tokens: int = 768,
+    min_action_tokens: int = 8,
+    min_spread: float = 0.03,
+    top_k_em: int = 2,
+    action_nll_weight: float = 0.35,
+    lambda_len: float = 0.002,
+    lambda_echo: float = 1.5,
+    lr: float = 5e-5,
+    grad_clip_norm: float = 1.0,
+    rl_loss_fn: str = 'gspo',
+    save_every: int = 10,
+) -> list[dict[str, Any]]:
+    """Run live Stage 2 segmented teacher-likelihood RL over ``segments`` with sampler refresh & telemetry."""
+    if not segments:
+        return []
+    work_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = work_dir / 'segmented_distill_metrics.jsonl'
+    cur_sampler = sampling_client
+    history: list[dict[str, Any]] = []
+    cursor = 0
+    n_seg = len(segments)
+
+    for step in range(1, int(steps) + 1):
+        batch: list[SegmentedTurn] = []
+        for _ in range(max(1, int(batch_segments))):
+            batch.append(segments[cursor % n_seg])
+            cursor += 1
+
+        all_gspo_specs: list[dict[str, Any]] = []
+        all_ce_specs: list[dict[str, Any]] = []
+        kept_count = 0
+        repair_kept = 0
+        rewards_all: list[float] = []
+        act_lps_all: list[float] = []
+        echo_all: list[float] = []
+
+        for seg in batch:
+            prompt_ids, action_ids, scored = sample_and_score_segment(
+                seg,
+                sampling_client=cur_sampler,
+                tinker_mod=tinker_mod,
+                renderer=renderer,
+                tokenizer=tokenizer,
+                k_samples=k_samples,
+                max_thought_tokens=max_thought_tokens,
+                lambda_len=lambda_len,
+                lambda_echo=lambda_echo,
+            )
+            advs, kept = filter_and_normalize_thought_group(
+                scored,
+                action_token_count=len(action_ids),
+                min_action_tokens=min_action_tokens,
+                min_spread=min_spread,
+            )
+            if not kept:
+                continue
+            kept_count += 1
+            if seg.is_repair_turn:
+                repair_kept += 1
+            rewards_all.extend(s.reward for s in scored)
+            act_lps_all.extend(s.mean_action_logprob for s in scored)
+            echo_all.extend(s.echo_overlap for s in scored)
+            g_specs, c_specs = build_two_pass_masked_arrays(
+                prompt_ids=prompt_ids,
+                scored_thoughts=scored,
+                advantages=advs,
+                action_ids=action_ids,
+                include_action_nll=seg.include_action_nll,
+                top_k_em=top_k_em,
+                action_nll_weight=action_nll_weight,
+                is_repair_turn=seg.is_repair_turn,
+            )
+            all_gspo_specs.extend(g_specs)
+            all_ce_specs.extend(c_specs)
+
+        gspo_datums, ce_datums = specs_to_tinker_datums(all_gspo_specs, all_ce_specs, tinker_mod)
+        step_res = run_two_pass_tinker_step(
+            training_client,
+            gspo_datums,
+            ce_datums,
+            tinker_mod=tinker_mod,
+            lr=lr,
+            grad_clip_norm=grad_clip_norm,
+            rl_loss_fn=rl_loss_fn,
+        )
+
+        sampler_path = None
+        state_path = None
+        if step_res['updated']:
+            s_fut = training_client.save_weights_for_sampler(f'seg-step-{step:06d}')
+            sampler_path = (s_fut.result() if hasattr(s_fut, 'result') else s_fut).path
+            c_fut = service_client.create_sampling_client(model_path=sampler_path)
+            cur_sampler = c_fut.result() if hasattr(c_fut, 'result') else c_fut
+            if int(save_every) > 0 and step % int(save_every) == 0:
+                st_fut = training_client.save_state(f'seg-state-{step:06d}')
+                state_path = (st_fut.result() if hasattr(st_fut, 'result') else st_fut).path
+
+        row = {
+            'step': step,
+            'batch_segments': len(batch),
+            'kept_segments': kept_count,
+            'repair_segments_kept': repair_kept,
+            'gspo_datums': step_res['gspo_datums'],
+            'ce_datums': step_res['ce_datums'],
+            'updated': step_res['updated'],
+            'mean_reward': (sum(rewards_all) / len(rewards_all)) if rewards_all else 0.0,
+            'mean_action_logprob': (sum(act_lps_all) / len(act_lps_all)) if act_lps_all else 0.0,
+            'mean_echo_overlap': (sum(echo_all) / len(echo_all)) if echo_all else 0.0,
+            'sampler_path': sampler_path,
+            'state_path': state_path,
+        }
+        with metrics_path.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(row, sort_keys=True) + '\n')
+        history.append(row)
+    return history
+
+
 def load_segments_from_jsonl(path: Path, *, min_val_score: float = 0.0) -> list[SegmentedTurn]:
     segments: list[SegmentedTurn] = []
     with path.open('r', encoding='utf-8') as fh:
@@ -420,10 +656,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--traces', type=Path, required=True, help='JSONL of winning multi-turn teacher traces')
     parser.add_argument('--min-val-score', type=float, default=0.5, help='Minimum episode val score to admit')
     parser.add_argument('--dry-run-audit', action='store_true', help='Audit extracted segments & repair masks without calling Tinker')
+    parser.add_argument('--work', type=Path, default=Path('/tmp/tinker-segmented-distill'), help='Output work directory')
+    parser.add_argument('--model', default=None, help='Tinker model identifier (defaults to TINKER_FREE_MODEL)')
+    parser.add_argument('--resume-state', default=None, help='Optional Tinker training state path to warm-start from')
+    parser.add_argument('--steps', type=int, default=20)
+    parser.add_argument('--batch-segments', type=int, default=8)
+    parser.add_argument('--k-samples', type=int, default=4)
+    parser.add_argument('--max-thought-tokens', type=int, default=768)
+    parser.add_argument('--min-action-tokens', type=int, default=8)
+    parser.add_argument('--min-spread', type=float, default=0.03)
+    parser.add_argument('--action-nll-weight', type=float, default=0.35)
+    parser.add_argument('--lambda-echo', type=float, default=1.5)
+    parser.add_argument('--lr', type=float, default=5e-5)
+    parser.add_argument('--save-every', type=int, default=10)
     args = parser.parse_args(argv)
 
-    if not args.dry_run_audit:
-        parser.error('This command only audits traces. Pass --dry-run-audit to inspect them.')
     segs = load_segments_from_jsonl(args.traces, min_val_score=args.min_val_score)
     summary = {
         'segments_total': len(segs),
@@ -431,7 +678,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         'broken_edits_masked': sum(1 for s in segs if not s.include_action_nll),
         'repair_turns': sum(1 for s in segs if s.is_repair_turn),
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    if args.dry_run_audit:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+
+    import tinker
+    from score_decision_teacher import TINKER_FREE_MODEL, load_tinker_api_key, load_tinker_renderer_and_tokenizer
+
+    api_key = load_tinker_api_key()
+    model_id = str(args.model or TINKER_FREE_MODEL)
+    renderer, tokenizer = load_tinker_renderer_and_tokenizer(model_id)
+    sc = tinker.ServiceClient(api_key=api_key)
+    if args.resume_state:
+        tc = sc.create_training_client_from_state(args.resume_state).result()
+    else:
+        tc = sc.create_lora_training_client(base_model=model_id).result()
+    init_sampler_path = tc.save_weights_for_sampler('seg-step-000000').result().path
+    sampler = sc.create_sampling_client(model_path=init_sampler_path).result()
+    hist = run_segmented_distill_loop(
+        segs,
+        training_client=tc,
+        sampling_client=sampler,
+        service_client=sc,
+        tinker_mod=tinker,
+        renderer=renderer,
+        tokenizer=tokenizer,
+        work_dir=args.work,
+        steps=int(args.steps),
+        batch_segments=int(args.batch_segments),
+        k_samples=int(args.k_samples),
+        max_thought_tokens=int(args.max_thought_tokens),
+        min_action_tokens=int(args.min_action_tokens),
+        min_spread=float(args.min_spread),
+        action_nll_weight=float(args.action_nll_weight),
+        lambda_echo=float(args.lambda_echo),
+        lr=float(args.lr),
+        save_every=int(args.save_every),
+    )
+    print(json.dumps({'audit': summary, 'steps_completed': len(hist), 'last': hist[-1] if hist else None}, indent=2, sort_keys=True))
     return 0
 
 

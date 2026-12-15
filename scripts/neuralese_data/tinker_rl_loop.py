@@ -1036,6 +1036,10 @@ class TinkerSamplingProxy:
             'assistant_message': assistant_msg,
             'truncated': finish_reason == 'length',
         }
+        if body.get('executor_case_id') is not None:
+            turn_rec['executor_case_id'] = str(body['executor_case_id'])
+        if body.get('executor_split') is not None:
+            turn_rec['executor_split'] = str(body['executor_split'])
         decision_meta = extract_decision_turn_metadata(messages, tools, assistant_msg, scored=False)
         if decision_meta is not None:
             turn_rec['decision'] = decision_meta
@@ -1177,13 +1181,23 @@ class TinkerSamplingProxy:
                         self._send_raw(status, ctype, payload)
                         return
                     body = json.loads(raw.decode('utf-8'))
-                    # Path: /ep/<episode_key>/v1/chat/completions, /ep/<episode_key>/v1/natlang/score, etc.
+                    # Path: /ep/<episode_key>/v1/chat/completions or /ep/<episode_key>/case/<case_id>/v1/chat/completions
                     path_only = self.path.split('?')[0].rstrip('/')
                     parts = [p for p in path_only.split('/') if p]
                     if len(parts) >= 2 and parts[0] == 'ep':
                         ep_key = parts[1]
+                        if len(parts) >= 4 and parts[2] == 'case':
+                            body.setdefault('executor_case_id', parts[3])
+                            body.setdefault('invocation_role', 'child')
                     else:
                         ep_key = 'default'
+                    hdr_case = self.headers.get('X-Natlang-Case-Id')
+                    hdr_split = self.headers.get('X-Natlang-Split')
+                    if hdr_case:
+                        body.setdefault('executor_case_id', str(hdr_case).strip())
+                        body.setdefault('invocation_role', 'child')
+                    if hdr_split:
+                        body.setdefault('executor_split', str(hdr_split).strip())
                     if path_only.endswith('/natlang/score') or path_only.endswith('/neuralese/decide_many') or (
                         'items' in body and 'messages' not in body
                     ):
@@ -2159,6 +2173,60 @@ def prepare_memetic_group(
     return None
 
 
+_HIDDEN_REPLAY_SPLITS = frozenset({'ctrl_val', 'ctrl_val_pool', 'confirm', 'confirmation', 'sealed'})
+
+
+def redact_hidden_turns_for_replay(
+    turns: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Strip hidden ``ctrl_val`` / ``confirm`` executor turns before archiving to student replay JSONL."""
+    kept: list[dict[str, Any]] = []
+    redacted = 0
+    for t in turns:
+        sp = str(t.get('executor_split') or '').strip().lower()
+        if sp in _HIDDEN_REPLAY_SPLITS:
+            redacted += 1
+            continue
+        kept.append(dict(t))
+    return kept, redacted
+
+
+def resolve_joint_turn_reward(
+    turn: Mapping[str, Any],
+    *,
+    joint_role: str | None,
+    episode_reward: float,
+    episode_passed: bool,
+    case_outcomes: Mapping[str, Mapping[str, Any]] | None,
+    app_compiled: bool = True,
+) -> tuple[float, bool, str, str | None]:
+    """Assign individual per-case oracle reward to joint executor turns when case outcomes are available.
+
+    Returns ``(reward, passed, reward_scope, executor_case_id)``.
+    """
+    case_id = str(turn.get('executor_case_id')) if turn.get('executor_case_id') is not None else None
+    if joint_role == 'executor' and case_id and case_outcomes and case_id in case_outcomes:
+        from natlang_neuralese.rl.workflow_rubric import CaseResult, score_workflow_executor_case
+
+        raw = case_outcomes[case_id]
+        cr = (
+            raw
+            if isinstance(raw, CaseResult)
+            else CaseResult(
+                case_id=case_id,
+                group=str(raw.get('group') or ''),
+                passed=bool(raw.get('passed', False)),
+                silent_failure=bool(raw.get('silent_failure', False)),
+                critical_violation=bool(raw.get('critical_violation', False)),
+                timed_out=bool(raw.get('timed_out', False)),
+                crashed=bool(raw.get('crashed', False)),
+            )
+        )
+        r = score_workflow_executor_case(cr, app_compiled=app_compiled)
+        return float(r), bool(cr.passed and app_compiled and not cr.critical_violation), 'executor_case', case_id
+    return float(episode_reward), bool(episode_passed), ('supervisor_episode' if joint_role else 'episode'), case_id
+
+
 def select_joint_selfplay_mode(
     group_id: str,
     *,
@@ -2486,24 +2554,52 @@ def run_task_group(
             ep_record['confirmation_result'] = confirm_res
         episodes_out.append(ep_record)
 
+        # Extract optional per-case outcomes map (for exact per-record executor credit assignment in joint RL).
+        case_outcomes_map: dict[str, Mapping[str, Any]] | None = None
+        if isinstance(confirm_res, Mapping):
+            raw_co = confirm_res.get('case_outcomes') or confirm_res.get('per_case')
+            if isinstance(raw_co, Mapping):
+                case_outcomes_map = {str(k): v for k, v in raw_co.items() if isinstance(v, Mapping)}
+            elif isinstance(raw_co, list):
+                case_outcomes_map = {
+                    str(item.get('case_id') or item.get('id')): item
+                    for item in raw_co
+                    if isinstance(item, Mapping) and (item.get('case_id') or item.get('id'))
+                }
+        app_compiled_ok = bool(confirm_res.get('compiled', True)) if isinstance(confirm_res, Mapping) else True
+
         # Only Inkling sampled turns enter Tinker's GRPO batch (worker LFM3 and scored-only decision turns have no Tinker logprobs).
         for t in inkling_turns:
             if t.get('is_decision_score') or not t.get('completion_ids'):
                 continue
+            j_role = (
+                ('executor' if (t.get('invocation_role') == 'child' or t.get('executor_case_id') is not None) else 'supervisor')
+                if joint_selfplay_ratio > 0 and is_joint_selfplay
+                and rubric_kind in ('program_authoring', 'delegation_steering')
+                else None
+            )
+            turn_reward, turn_passed, reward_scope, exec_cid = resolve_joint_turn_reward(
+                t,
+                joint_role=j_role,
+                episode_reward=float(rubric_score.reward),
+                episode_passed=bool(rubric_score.passed),
+                case_outcomes=case_outcomes_map,
+                app_compiled=app_compiled_ok,
+            )
             grpo_turns.append({
                 'task_id': task_id,
                 'source_groups': source_groups,
                 'group_id': group_id,
                 'episode_id': ep_key,
-                'joint_role': (('executor' if t.get('invocation_role') == 'child' else 'supervisor')
-                               if joint_selfplay_ratio > 0 and is_joint_selfplay
-                               and rubric_kind in ('program_authoring', 'delegation_steering') else None),
+                'joint_role': j_role,
+                'reward_scope': reward_scope,
+                'executor_case_id': exec_cid,
                 'rubric_kind': rubric_score.family,
                 'prompt_ids': t['prompt_ids'],
                 'completion_ids': t['completion_ids'],
                 'sampling_logprobs': t['sampling_logprobs'],
-                'reward': float(rubric_score.reward),
-                'passed': bool(rubric_score.passed),
+                'reward': float(turn_reward),
+                'passed': bool(turn_passed),
                 'timed_out': bool(rubric_score.timed_out),
                 'truncated': any_trunc,
             })
@@ -2518,6 +2614,9 @@ def run_task_group(
     )
     reward_by_ep = {ep['full_episode_key']: float(ep['reward']) for ep in episodes_out}
     for gt in grpo_turns:
+        # Preserve individual per-case oracle rewards on joint executor turns!
+        if gt.get('reward_scope') == 'executor_case':
+            continue
         eid = gt['episode_id']
         if eid in reward_by_ep:
             gt['reward'] = reward_by_ep[eid]
@@ -3091,9 +3190,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     meta['counterfactual_details'] = ep['counterfactual_details']
                 if ep.get('librarian_action') is not None:
                     meta['librarian_action'] = ep['librarian_action']
+                safe_turns, redacted_hidden = redact_hidden_turns_for_replay(ep['turns'])
+                if redacted_hidden > 0:
+                    meta['redacted_hidden_executor_turns'] = int(redacted_hidden)
                 recorder.record_episode(
                     task_id=ep['task_id'],
-                    turns=ep['turns'],
+                    turns=safe_turns,
                     score=sc_obj,
                     step=step,
                     checkpoint_path=cur_sampler_path,

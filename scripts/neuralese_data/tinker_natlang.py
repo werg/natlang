@@ -667,6 +667,8 @@ def build_grpo_datums(
         gkey = (str(row.get('task_id') or ''), str(row.get('group_id') or '0'))
         groups[gkey].append({
             'joint_role': row.get('joint_role'),
+            'reward_scope': row.get('reward_scope'),
+            'executor_case_id': str(row.get('executor_case_id')) if row.get('executor_case_id') is not None else None,
             'episode_id': str(row.get('episode_id')) if row.get('episode_id') is not None else None,
             'prompt_ids': [int(t) for t in prompt_ids],
             'completion_ids': [int(t) for t in comp_ids],
@@ -680,37 +682,52 @@ def build_grpo_datums(
     all_rewards: list[float] = []
 
     for items in groups.values():
-        # Compute group mean/std at episode granularity when episode_id is present (so multi-turn episodes aren't
-        # over-counted in the group baseline).
+        # Split episode-level (supervisor / standard) baselines from per-case executor baselines in joint episodes
+        # so opposite executor outcomes (e.g. case A pass=1.0 vs case B fail=0.0) inside one app get distinct credit!
         ep_rewards: dict[str, float] = {}
         ep_passed: dict[str, bool | None] = {}
+        exec_case_rewards: dict[tuple[str, str], float] = {}
+        exec_case_passed: dict[tuple[str, str], bool | None] = {}
         for idx_i, x in enumerate(items):
             ekey = x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
-            if ekey not in ep_rewards:
-                ep_rewards[ekey] = x['reward']
-                ep_passed[ekey] = x['passed']
-        rewards = list(ep_rewards.values())
-        all_rewards.extend(rewards)
-        if len(rewards) < 2:
+            if x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None:
+                ckey = (ekey, str(x['executor_case_id']))
+                if ckey not in exec_case_rewards:
+                    exec_case_rewards[ckey] = x['reward']
+                    exec_case_passed[ckey] = x['passed']
+            else:
+                if ekey not in ep_rewards:
+                    ep_rewards[ekey] = x['reward']
+                    ep_passed[ekey] = x['passed']
+
+        def _stats_for(r_map: Mapping[Any, float], p_map: Mapping[Any, bool | None]) -> tuple[bool, float, float]:
+            vals = list(r_map.values())
+            if len(vals) < 2:
+                return False, 0.0, 1.0
+            sp = max(vals) - min(vals)
+            if sp < eff_min_spread:
+                return False, 0.0, 1.0
+            pvals = list(p_map.values())
+            all_p = all(p is True for p in pvals) if all(p is not None for p in pvals) else all(r >= 1.0 for r in vals)
+            if all_p and eff_all_pass_spread > 0.0 and sp < eff_all_pass_spread:
+                return False, 0.0, 1.0
+            mu = sum(vals) / len(vals)
+            sd = math.sqrt(sum((r - mu) ** 2 for r in vals) / len(vals))
+            if sd <= float(adv_eps):
+                return False, 0.0, 1.0
+            return True, mu, max(sd, eff_min_std, float(adv_eps))
+
+        all_rewards.extend(ep_rewards.values())
+        all_rewards.extend(exec_case_rewards.values())
+        ep_valid, ep_mean, ep_denom = _stats_for(ep_rewards, ep_passed)
+        exec_valid, exec_mean, exec_denom = _stats_for(exec_case_rewards, exec_case_passed)
+        if not ep_valid and not exec_valid:
+            rewards = list(ep_rewards.values()) + list(exec_case_rewards.values())
+            if len(rewards) >= 2 and (max(rewards) - min(rewards)) < eff_min_spread:
+                stats['skipped_small_spread'] = int(stats['skipped_small_spread']) + 1
+            elif len(rewards) >= 2:
+                stats['skipped_all_pass_small_spread'] = int(stats['skipped_all_pass_small_spread']) + 1
             continue
-        reward_spread = max(rewards) - min(rewards)
-        if reward_spread < eff_min_spread:
-            stats['skipped_small_spread'] = int(stats['skipped_small_spread']) + 1
-            continue
-        passed_vals = list(ep_passed.values())
-        if all(p is not None for p in passed_vals):
-            is_all_pass = all(p is True for p in passed_vals)
-        else:
-            is_all_pass = all(r >= 1.0 for r in rewards)
-        if is_all_pass and eff_all_pass_spread > 0.0 and reward_spread < eff_all_pass_spread:
-            stats['skipped_all_pass_small_spread'] = int(stats['skipped_all_pass_small_spread']) + 1
-            continue
-        mean_r = sum(rewards) / len(rewards)
-        var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
-        std_r = math.sqrt(var_r)
-        if std_r <= float(adv_eps):
-            continue
-        adv_denom = max(std_r, eff_min_std, float(adv_eps))
         stats['groups_with_spread'] = int(stats['groups_with_spread']) + 1
         item_keys = [
             x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
@@ -750,6 +767,9 @@ def build_grpo_datums(
         role_mass = defaultdict(lambda: [0.0, 0.0])
         roles = {'supervisor': 0, 'executor': 1}
         for ekey, x, mask in zip(item_keys, items, item_masks):
+            is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
+            if (is_exec_case and not exec_valid) or ((not is_exec_case) and not ep_valid):
+                continue
             if x['joint_role'] in roles:
                 n = len(x['completion_ids'])
                 n_think = sum(mask or ())
@@ -760,8 +780,16 @@ def build_grpo_datums(
             for key, (sup, exe) in role_mass.items():
                 role_weights[key] = compute_split_joint_credit_weights([sup], [exe], target_supervisor_share=joint_supervisor_share)
         for ekey, x, tmask in zip(item_keys, items, item_masks):
-            adv = (x['reward'] - mean_r) / adv_denom
-            if x['joint_role'] in roles:
+            is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
+            if is_exec_case:
+                if not exec_valid:
+                    continue
+                adv = (x['reward'] - exec_mean) / exec_denom
+            else:
+                if not ep_valid:
+                    continue
+                adv = (x['reward'] - ep_mean) / ep_denom
+            if x['joint_role'] in roles and ekey in role_weights:
                 adv *= role_weights[ekey][roles[x['joint_role']]]
             full_ids = x['prompt_ids'] + x['completion_ids']
             input_ids = full_ids[:-1]

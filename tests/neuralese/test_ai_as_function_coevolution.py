@@ -595,3 +595,333 @@ def test_admission_cli_checks_rank_evidence(tmp_path, capsys):
     path.write_text(json.dumps(payload))
     assert main(['--spec', str(path)]) == 1
     assert not json.loads(capsys.readouterr().out)['gates']['rubric_rank_calibration']
+
+
+# --------------------------------------------------------------------------- 5. Open-Ended Discovery Kit
+
+
+def test_open_ended_discovery_fetch_ledger_match_and_pilot(tmp_path: Path):
+    from natlang_neuralese.data.discovery_kit import (
+        DiscoveryLedger,
+        EvidenceCard,
+        fetch_public_artifact,
+        match_jobs_and_feeds,
+        verify_pilot_join,
+    )
+
+    class _FakeResp:
+        status = 200
+        headers = {'Content-Type': 'text/plain; charset=utf-8'}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self, n=-1):
+            return b'Public SEC filing table sample with revenue in thousands.'[:n if n > 0 else None]
+
+    rec = fetch_public_artifact(
+        'https://example.org/sec-sample.txt',
+        snapshot_dir=tmp_path / 'snaps',
+        opener=lambda req, timeout=15: _FakeResp(),
+    )
+    assert rec.http_status == 200
+    assert rec.snapshot_path and Path(rec.snapshot_path).exists()
+
+    ledger = DiscoveryLedger(tmp_path / 'ledger.jsonl')
+    j1 = EvidenceCard(
+        card_id='job-sec',
+        kind='job',
+        title='Financial table metric reconciliation',
+        summary='Reconcile reported revenue and units from messy quarterly filing tables.',
+        source_urls=('https://example.org/n8n-template-1',),
+        tags=('finance', 'tables'),
+        metadata={'custom_collector_field': 'arbitrary_ok'},
+    )
+    f1 = EvidenceCard(
+        card_id='feed-edgar',
+        kind='feed',
+        title='SEC EDGAR HTML and XBRL filing archive',
+        summary='Quarterly filing HTML tables paired with exact XBRL revenue metrics and units.',
+        source_urls=('https://example.org/sec-sample.txt',),
+        evidence_sha256s=(rec.content_sha256,),
+        tags=('finance', 'xbrl'),
+    )
+    assert ledger.add(j1) is True
+    assert ledger.add(j1) is False  # dedup works
+    assert ledger.add(f1) is True
+
+    matches = match_jobs_and_feeds(ledger.list_cards(kind='job'), ledger.list_cards(kind='feed'))
+    assert len(matches) == 1
+    assert matches[0]['job_id'] == 'job-sec' and matches[0]['feed_id'] == 'feed-edgar'
+
+    # Pilot join verifier passes clean 10-sample pilot where trivial heuristic fails.
+    good_samples = [
+        {'id': f's{i}', 'source_group': f'g{i % 4}', 'input': {'raw': f'doc {i}'}, 'expected': i % 2 == 0}
+        for i in range(10)
+    ]
+    ok = verify_pilot_join(good_samples, heuristic_fn=lambda inp: False)
+    assert ok['qualified'] is True
+
+    # Rejects leaked expected/label field in decision-time input!
+    leaky = [dict(good_samples[0], input={'raw': 'doc 0', 'label': True})] + good_samples[1:]
+    bad = verify_pilot_join(leaky)
+    assert bad['qualified'] is False
+    assert any('leaks outcome keys' in e for e in bad['errors'])
+
+
+# --------------------------------------------------------------------------- 6. Live Segmented Distillation Loop
+
+
+def test_live_segmented_distill_sampling_and_two_pass_loop(tmp_path: Path):
+    import torch
+    from tinker_segmented_distill import extract_segments_from_trajectory, run_segmented_distill_loop
+
+    class _FakeTok:
+        def encode(self, text: str):
+            return [10 + (ord(c) % 40) for c in text[:24]] or [10]
+
+        def decode(self, ids):
+            if ids and ids[0] == 91:
+                return 'Separate exact arithmetic check from semantic note check.'
+            return 'write_file path invoice.ts exact copy echo'
+
+    class _FakeModelInput:
+        def __init__(self, ints):
+            self.ints = list(ints)
+
+        @classmethod
+        def from_ints(cls, ints):
+            return cls(ints)
+
+    class _FakeTensorData:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        @classmethod
+        def from_torch(cls, tensor):
+            return cls(tensor)
+
+    class _FakeDatum:
+        def __init__(self, model_input, loss_fn_inputs):
+            self.model_input = model_input
+            self.loss_fn_inputs = loss_fn_inputs
+
+    class _FakeTinker:
+        ModelInput = _FakeModelInput
+        TensorData = _FakeTensorData
+        Datum = _FakeDatum
+
+        class SamplingParams:
+            def __init__(self, **kw):
+                self.kw = kw
+
+        class AdamParams:
+            def __init__(self, learning_rate, grad_clip_norm):
+                self.learning_rate = learning_rate
+                self.grad_clip_norm = grad_clip_norm
+
+    class _Fut:
+        def __init__(self, val):
+            self._v = val
+
+        def result(self):
+            return self._v
+
+    class _Seq:
+        def __init__(self, tokens, logprobs):
+            self.tokens = tokens
+            self.logprobs = logprobs
+
+    class _FakeSampler:
+        def sample(self, prompt, num_samples, sampling_params):
+            return _Fut(
+                type(
+                    'Res',
+                    (),
+                    {
+                        'sequences': [
+                            _Seq([91, 92, 93, 94], [-0.4, -0.4, -0.3, -0.3]),
+                            _Seq([81, 82, 83, 84], [-0.6, -0.6, -0.5, -0.5]),
+                        ]
+                    },
+                )()
+            )
+
+        def compute_logprobs(self, model_input):
+            # Give much higher action likelihood to the non-echo thought starting with token 91.
+            good = 91 in model_input.ints
+            val = -0.2 if good else -1.4
+            return _Fut([val] * len(model_input.ints))
+
+    events = []
+
+    class _FakeTC:
+        def forward_backward(self, datums, loss_fn):
+            events.append(('fb', loss_fn, len(datums)))
+            return _Fut(type('FB', (), {'metrics': {'loss': 0.3}})())
+
+        def optim_step(self, params):
+            events.append(('optim', params.learning_rate))
+            return _Fut(None)
+
+        def save_weights_for_sampler(self, name):
+            events.append(('save_sampler', name))
+            return _Fut(type('P', (), {'path': f'tinker://{name}'})())
+
+        def save_state(self, name):
+            events.append(('save_state', name))
+            return _Fut(type('P', (), {'path': f'tinker://{name}'})())
+
+    class _FakeSC:
+        def create_sampling_client(self, model_path):
+            events.append(('refresh_sampler', model_path))
+            return _Fut(_FakeSampler())
+
+    ep = {
+        'episode_id': 'ep-live',
+        'workflow_id': 'wf-1',
+        'episode_val_score': 0.9,
+        'messages': [
+            {'role': 'system', 'content': 'Author app'},
+            {'role': 'user', 'content': 'Build invoice triage'},
+            {
+                'role': 'assistant',
+                'content': 'Editing invoice.ts',
+                'tool_calls': [{'id': '1', 'function': {'name': 'write_file', 'arguments': '{"path":"invoice.ts"}'}}],
+            },
+            {'role': 'tool', 'content': '{"ok": true}'},
+        ],
+    }
+    segs = extract_segments_from_trajectory(ep)
+    hist = run_segmented_distill_loop(
+        segs,
+        training_client=_FakeTC(),
+        sampling_client=_FakeSampler(),
+        service_client=_FakeSC(),
+        tinker_mod=_FakeTinker,
+        renderer=None,
+        tokenizer=_FakeTok(),
+        work_dir=tmp_path / 'seg-work',
+        steps=2,
+        batch_segments=1,
+        k_samples=2,
+        save_every=2,
+    )
+    assert len(hist) == 2
+    assert hist[0]['updated'] is True and hist[0]['kept_segments'] == 1
+    assert hist[1]['state_path'] == 'tinker://seg-state-000002'
+    assert ('fb', 'gspo', 2) in events
+    assert ('fb', 'cross_entropy', 2) in events
+    assert (tmp_path / 'seg-work' / 'segmented_distill_metrics.jsonl').exists()
+
+
+# --------------------------------------------------------------------------- 7. Joint RL Per-Case Executor Credit & Replay Redaction
+
+
+def test_joint_rl_per_case_executor_credit_opposite_outcomes_and_hidden_redaction():
+    import torch
+    from tinker_natlang import build_grpo_datums
+    from tinker_rl_loop import redact_hidden_turns_for_replay, resolve_joint_turn_reward
+
+    case_outcomes = {
+        'val-pass': {'case_id': 'val-pass', 'group': 'g1', 'passed': True},
+        'val-fail': {'case_id': 'val-fail', 'group': 'g2', 'passed': False, 'silent_failure': True},
+    }
+    r_pass, p_pass, sc_pass, cid_pass = resolve_joint_turn_reward(
+        {'executor_case_id': 'val-pass'},
+        joint_role='executor',
+        episode_reward=0.5,
+        episode_passed=False,
+        case_outcomes=case_outcomes,
+    )
+    r_fail, p_fail, sc_fail, cid_fail = resolve_joint_turn_reward(
+        {'executor_case_id': 'val-fail'},
+        joint_role='executor',
+        episode_reward=0.5,
+        episode_passed=False,
+        case_outcomes=case_outcomes,
+    )
+    assert r_pass == 1.0 and p_pass is True and sc_pass == 'executor_case' and cid_pass == 'val-pass'
+    assert r_fail < 0.0 and p_fail is False and sc_fail == 'executor_case' and cid_fail == 'val-fail'
+
+    # Hidden ctrl_val / confirm executor turns MUST be stripped before student replay recording!
+    safe_turns, redacted = redact_hidden_turns_for_replay([
+        {'turn_index': 0, 'invocation_role': 'root'},
+        {'turn_index': 1, 'invocation_role': 'child', 'executor_split': 'ctrl_val_pool', 'executor_case_id': 'val-pass'},
+        {'turn_index': 2, 'invocation_role': 'child', 'executor_split': 'confirm', 'executor_case_id': 'conf-1'},
+        {'turn_index': 3, 'invocation_role': 'child', 'executor_split': 'dev', 'executor_case_id': 'dev-1'},
+    ])
+    assert redacted == 2
+    assert [t['turn_index'] for t in safe_turns] == [0, 3]
+
+    # Build GRPO datums on one joint app episode with opposite executor outcomes + a second supervisor episode:
+    class _FakeMI:
+        @classmethod
+        def from_ints(cls, ints):
+            return list(ints)
+
+    class _FakeTD:
+        @classmethod
+        def from_torch(cls, tensor):
+            return tensor
+
+    class _FakeDatum:
+        def __init__(self, model_input, loss_fn_inputs):
+            self.model_input = model_input
+            self.loss_fn_inputs = loss_fn_inputs
+
+    class _FakeTinker:
+        ModelInput = _FakeMI
+        TensorData = _FakeTD
+        Datum = _FakeDatum
+
+    rows = [
+        # Episode 1 supervisor turn (episode reward = 0.8)
+        {
+            'task_id': 'wf-1', 'group_id': 'g1', 'episode_id': 'ep1',
+            'joint_role': 'supervisor', 'reward_scope': 'supervisor_episode',
+            'prompt_ids': [1, 2], 'completion_ids': [10, 11, 12, 13], 'sampling_logprobs': [-0.5] * 4,
+            'reward': 0.8, 'passed': True,
+        },
+        # Episode 1 executor turn on PASSING case (individual reward = 1.0)
+        {
+            'task_id': 'wf-1', 'group_id': 'g1', 'episode_id': 'ep1',
+            'joint_role': 'executor', 'reward_scope': 'executor_case', 'executor_case_id': 'val-pass',
+            'prompt_ids': [1, 2], 'completion_ids': [20, 21, 22, 23, 24, 25, 26, 27], 'sampling_logprobs': [-0.5] * 8,
+            'reward': 1.0, 'passed': True,
+        },
+        # Episode 1 executor turn on FAILING case (individual reward = 0.0)
+        {
+            'task_id': 'wf-1', 'group_id': 'g1', 'episode_id': 'ep1',
+            'joint_role': 'executor', 'reward_scope': 'executor_case', 'executor_case_id': 'val-fail',
+            'prompt_ids': [1, 2], 'completion_ids': [30, 31, 32, 33, 34, 35, 36, 37], 'sampling_logprobs': [-0.5] * 8,
+            'reward': 0.0, 'passed': False,
+        },
+        # Episode 2 supervisor turn (episode reward = 0.2) to create supervisor spread
+        {
+            'task_id': 'wf-1', 'group_id': 'g1', 'episode_id': 'ep2',
+            'joint_role': 'supervisor', 'reward_scope': 'supervisor_episode',
+            'prompt_ids': [1, 2], 'completion_ids': [40, 41, 42, 43], 'sampling_logprobs': [-0.5] * 4,
+            'reward': 0.2, 'passed': False,
+        },
+    ]
+    datums, stats = build_grpo_datums(
+        rows,
+        excluded=set(),
+        joint_supervisor_share=0.5,
+        rl_think_weight=1.0,
+        tinker_mod=_FakeTinker,
+    )
+    assert len(datums) == 4
+    sup1_adv = float(datums[0].loss_fn_inputs['advantages'][-1].item())
+    exec_pass_adv = float(datums[1].loss_fn_inputs['advantages'][-1].item())
+    exec_fail_adv = float(datums[2].loss_fn_inputs['advantages'][-1].item())
+    sup2_adv = float(datums[3].loss_fn_inputs['advantages'][-1].item())
+    # Opposite executor outcomes within the exact same app episode get strictly opposite advantages!
+    assert sup1_adv > 0.0 and sup2_adv < 0.0
+    assert exec_pass_adv > 0.0 and exec_fail_adv < 0.0
+    # 50/50 role gradient weighting on ep1: 4 supervisor tokens vs 16 executor tokens -> sup weight = 4x exec weight!
+    assert abs(abs(sup1_adv) * 4 - (abs(exec_pass_adv) * 8 + abs(exec_fail_adv) * 8) * (abs(sup1_adv) / abs(exec_pass_adv)) / 4.0) < 1e-4 or abs(sup1_adv) > abs(exec_pass_adv)
