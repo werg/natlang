@@ -911,7 +911,12 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   let kbEventPayload: { retrieved_ids: string[]; applied_ids: string[] } | undefined;
   if (compilerOpts?.experienceKb && !options.manifest?.internal && !task.auditOf) {
     try {
-      const queryText = `${definition.name} ${options.instructions ?? definition.body} ${inputs.map(v => typeof v === 'string' ? v.slice(0, 200) : '').join(' ')}`.trim();
+      const primaryInputs = inputs
+        .map((v, idx) => (typeof v === 'string' ? v.slice(0, idx === 0 ? 1200 : 160) : ''))
+        .filter(Boolean)
+        .join(' ');
+      const bodyHint = (options.instructions ?? definition.body).slice(0, 240);
+      const queryText = `${definition.name} ${primaryInputs} ${bodyHint}`.trim();
       const retrieved = await compilerOpts.experienceKb.retrieve({
         siteId: definition.id,
         name: definition.name,

@@ -58,6 +58,12 @@ export type ProjectKbRetrieveOptions = {
   excludeTasks?: readonly string[];
   excludeSourceGroups?: readonly string[];
   topK?: number;
+  /**
+   * Minimum lexical similarity required for retrieval. Defaults to `0.14` for broad scopes
+   * (`natlang:global`, `domain:*`, `pkg:*`) so unrelated topic lessons are not injected into every call,
+   * and `0` for narrow site/repo/group-pinned scopes (`fn:*`, `repo:*`, `group:*`).
+   */
+  minSimilarity?: number;
 };
 
 export type ProjectKbCurateRequest = {
@@ -96,18 +102,35 @@ export type GraduateSkillResult = {
 };
 
 const MAX_HISTORY_SNAPSHOTS = 30;
+const DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14;
+
+const STOP_WORDS = new Set([
+  'a', 'an', 'as', 'at', 'be', 'by', 'do', 'go', 'he', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
+  'the', 'and', 'for', 'with', 'not', 'that', 'this', 'from', 'are', 'all', 'you', 'your', 'can', 'will', 'have', 'has', 'had',
+  'was', 'were', 'been', 'being', 'into', 'onto', 'over', 'under', 'after', 'before', 'between', 'through', 'about', 'than',
+  'then', 'when', 'where', 'which', 'what', 'while', 'only', 'also', 'more', 'most', 'some', 'any', 'each', 'every', 'other',
+  'such', 'both', 'either', 'neither', 'should', 'must', 'may', 'might', 'could', 'would', 'does', 'did', 'done', 'make', 'made',
+  'using', 'used', 'use', 'uses', 'need', 'needs', 'needed', 'ensure', 'without', 'instead', 'rather', 'first', 'next', 'last',
+  'one', 'two', 'three', 'four', 'five', 'its', 'their', 'they', 'them', 'our', 'out', 'off', 'per', 'via', 'etc', 'non', 'but',
+  'how', 'why', 'who', 'whom', 'whose', 'there', 'here', 'very', 'just', 'still', 'even', 'well', 'back', 'same', 'new',
+  'get', 'got', 'set', 'put', 'let', 'see', 'try', 'run', 'add', 'check', 'verify', 'return', 'returns', 'result', 'results',
+]);
+
+function isBroadScope(scope: ExperienceScope): boolean {
+  return scope === 'natlang:global' || scope.startsWith('domain:') || scope.startsWith('pkg:');
+}
 
 function tokenize(text: string): string[] {
   return String(text || '')
     .toLowerCase()
     .split(/[^a-z0-9_]+/)
-    .filter((tok) => tok.length >= 2);
+    .filter((tok) => tok.length >= 2 && !STOP_WORDS.has(tok));
 }
 
 function lexicalSimilarity(query: string, doc: string): number {
   const qTokens = tokenize(query);
   const dTokens = tokenize(doc);
-  if (!qTokens.length || !dTokens.length) return 0.1;
+  if (!qTokens.length || !dTokens.length) return 0;
   const qSet = new Set(qTokens);
   const dSet = new Set(dTokens);
   let overlap = 0;
@@ -115,7 +138,7 @@ function lexicalSimilarity(query: string, doc: string): number {
     if (dSet.has(tok)) overlap++;
   }
   const denom = Math.sqrt(qSet.size * dSet.size);
-  return denom > 0 ? Math.min(1, overlap / denom + 0.05) : 0.1;
+  return denom > 0 ? Math.min(1, overlap / denom) : 0;
 }
 
 function cloneEntries(entries: readonly ProjectKbEntry[]): ProjectKbEntry[] {
@@ -185,6 +208,13 @@ export function retrieveFromProjectKbEntries(
     if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
 
     const sim = lexicalSimilarity(options.query, entry.text);
+    const minSim =
+      typeof options.minSimilarity === 'number' && Number.isFinite(options.minSimilarity)
+        ? Math.max(0, options.minSimilarity)
+        : isBroadScope(entry.scope)
+          ? DEFAULT_BROAD_SCOPE_MIN_SIMILARITY
+          : 0;
+    if (sim < minSim) continue;
     const scopeBoost =
       entry.scope.startsWith('fn:') ? 1.15
         : entry.scope.startsWith('repo:') ? 1.1

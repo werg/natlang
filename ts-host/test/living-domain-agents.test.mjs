@@ -115,6 +115,52 @@ test('5-tier experience scopes validate and pre-ranking retrieval blocks unmount
     entryMatchesMountedContext({ scope: 'pkg:lang-rust' }, { domain: 'software-engineering', packages: ['lang-python'] }),
     false,
   );
+
+  // Broad-scope (pkg:/domain:/global) entries must clear similarity gating so unrelated topic lessons
+  // never pollute unrelated tasks, while site-pinned fn: lessons remain eligible.
+  const topicEntries = [
+    {
+      recordId: 'kb_apache',
+      scope: 'pkg:platform-linux-docker',
+      kind: 'lesson',
+      text: 'Apache HTTP-to-HTTPS VirtualHost Redirect permanent and .htaccess RewriteCond RewriteRule configuration.',
+      taskIds: ['t_apache'],
+      sourceGroups: ['so-apache'],
+      weight: 1.0,
+      uses: 0,
+      observedLift: 0,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      recordId: 'kb_site_pinned',
+      scope: 'fn:route',
+      kind: 'repair',
+      text: '500 errors belong to technical.',
+      taskIds: ['t_route'],
+      sourceGroups: ['route-group'],
+      weight: 1.0,
+      uses: 0,
+      observedLift: 0,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  const unrelatedHits = retrieveFromProjectKbEntries(topicEntries, {
+    query: 'Find all files in /app/task_file/input not owned by user testuser using find -not -user',
+    domain: 'software-engineering',
+    activePackages: ['platform-linux-docker'],
+    topK: 4,
+  });
+  assert.equal(unrelatedHits.some((r) => r.recordId === 'kb_apache'), false);
+  assert.equal(unrelatedHits.some((r) => r.recordId === 'kb_site_pinned'), true);
+  const apacheHits = retrieveFromProjectKbEntries(topicEntries, {
+    query: 'Configure Apache VirtualHost and .htaccess RewriteRule to redirect HTTP to HTTPS',
+    domain: 'software-engineering',
+    activePackages: ['platform-linux-docker'],
+    topK: 4,
+  });
+  assert.equal(apacheHits[0]?.recordId, 'kb_apache');
 });
 
 test('discoverDomainPackages, matchDomainPackages, mountDomainPackages & conflict detection on flagship SWE domain', () => {

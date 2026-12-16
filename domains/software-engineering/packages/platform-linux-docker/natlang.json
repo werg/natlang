@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "description": "Linux shell, container, and workspace recovery procedures.",
   "include": [
-    "SKILL.md"
+    "SKILL.md",
+    "recoverArtifactExecution.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",
