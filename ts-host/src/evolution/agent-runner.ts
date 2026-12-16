@@ -279,14 +279,14 @@ args:
   mountedProcedures: string[]
   mountedPlaybooks: string
   workspaceFiles: string[]
-returns: { summary: string; editedFiles: string[]; capabilitiesUsed: string[] }
+returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
 Solve \`taskPrompt\` inside the sandbox using \`env\` and the mounted domain library (\`mountedProcedures\`) in \`eval\`.
 
 1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\`.
 2. Reuse matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` directly in \`eval\` whenever they match the subtask (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand).
-3. Run required shell commands and make minimal file edits with \`await env.exec(command)\`, \`await env.writeFile(path, content)\` (plain string), \`await env.chmod(path, mode)\`, and \`await env.mkdir(dir)\`.
-4. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return \`{ summary, editedFiles, capabilitiesUsed }\`.
+3. Run required shell commands and make minimal file edits with \`await env.exec(command)\`, \`await env.writeFile(path, content)\` (string or array of lines; shebang scripts starting with \`#!\` are automatically made executable), \`await env.chmod(path, '755')\`, and \`await env.mkdir(dir)\`.
+4. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return a concise summary string (or \`{ summary }\`).
 `;
 
 const ARCHITECT_NL_SOURCE = `---
@@ -359,15 +359,32 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       mountedProcedures: string[],
       mountedPlaybooks: string,
       workspaceFiles: string[],
-    ) => Promise<{ summary: string; editedFiles: string[]; capabilitiesUsed: string[] }>;
+    ) => Promise<string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }>;
+
+    // No-progress loop breaker: stop 100-turn identical read/list/failing-exec spin loops on the 3rd repeat.
+    const repeatCounts = new Map<string, number>();
+    const resetLoopTracker = () => repeatCounts.clear();
+    const recordRepeat = (key: string, toolLabel: string): void => {
+      const next = (repeatCounts.get(key) ?? 0) + 1;
+      repeatCounts.set(key, next);
+      if (next >= 3) {
+        throw new Error(
+          `Loop detected: you already ran ${toolLabel} ${next} times with no workspace changes; write/edit the required artifact, change your command, or return your summary now.`,
+        );
+      }
+    };
 
     const auditedEnvService = {
       listFiles: async (relDir?: string | { dir?: string; path?: string }) => {
+        const key = `listFiles:${JSON.stringify(relDir ?? '.')}`;
+        recordRepeat(key, `env.listFiles(${JSON.stringify(relDir ?? '.')})`);
         const res = await rawService.listFiles(relDir);
         actions.push({ tool: 'env.listFiles', args: { relDir }, ok: true });
         return res;
       },
       readFile: async (relPath: string) => {
+        const key = `readFile:${relPath}`;
+        recordRepeat(key, `env.readFile(${JSON.stringify(relPath)})`);
         try {
           const res = await rawService.readFile(relPath);
           actions.push({ tool: 'env.readFile', args: { relPath }, ok: true });
@@ -384,6 +401,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...(rawService.chmod
         ? {
             chmod: async (relPath: string, mode: number | string) => {
+              resetLoopTracker();
               try {
                 const res = await rawService.chmod!(relPath, mode);
                 actions.push({ tool: 'env.chmod', args: { relPath, mode }, ok: true });
@@ -402,6 +420,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...(rawService.mkdir
         ? {
             mkdir: async (relPath: string) => {
+              resetLoopTracker();
               const res = await rawService.mkdir!(relPath);
               actions.push({ tool: 'env.mkdir', args: { relPath }, ok: true });
               return res;
@@ -417,16 +436,19 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             },
           }
         : {}),
-      writeFile: async (relPath: string, content: string) => {
-        const bytes = typeof content === 'string' ? content.length : -1;
+      writeFile: async (relPath: Parameters<typeof rawService.writeFile>[0], content?: string | string[]) => {
+        resetLoopTracker();
+        const normPath = typeof relPath === 'string' ? relPath : String(relPath?.path ?? relPath?.relPath ?? relPath?.file ?? '');
+        const rawText = content ?? (typeof relPath === 'object' && relPath ? (relPath.content ?? relPath.text) : undefined);
+        const bytes = typeof rawText === 'string' ? rawText.length : Array.isArray(rawText) ? rawText.join('\n').length : -1;
         try {
           const res = await rawService.writeFile(relPath, content);
-          actions.push({ tool: 'env.writeFile', args: { relPath, bytes }, ok: true });
+          actions.push({ tool: 'env.writeFile', args: { relPath: normPath, bytes }, ok: true });
           return res;
         } catch (err) {
           actions.push({
             tool: 'env.writeFile',
-            args: { relPath, bytes, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+            args: { relPath: normPath, bytes, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
             ok: false,
           });
           throw err;
@@ -434,7 +456,24 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       exec: async (command: string, opts?: Parameters<typeof rawService.exec>[1]) => {
         const res = await rawService.exec(command, opts);
-        const stderrSnippet = res.stderr ? String(res.stderr).trim().slice(-240) : '';
+        let stderrText = res.stderr ? String(res.stderr).trim() : '';
+        // Teach immediately when an unset shell variable (${outDir}, $dest) expands to empty path in bash.
+        const STANDARD_SHELL_VARS = new Set([
+          'PATH', 'HOME', 'USER', 'PWD', 'OLDPWD', 'SHELL', 'TERM', 'TMPDIR', 'LANG', 'LC_ALL',
+          'IFS', 'RANDOM', 'LINENO', 'SECONDS', 'PPID', 'UID', 'EUID', 'HOSTNAME',
+        ]);
+        if (res.exitCode !== 0 && /no such file|not found/i.test(stderrText)) {
+          const varMatches = [...command.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)];
+          const unsetVar = varMatches
+            .map((m) => m[1])
+            .find((name) => name && !STANDARD_SHELL_VARS.has(name) && !new RegExp(`\\b${name}=`).test(command));
+          if (unsetVar) {
+            stderrText = `${stderrText}\n[Hint: shell variable $${unsetVar} is unset in this command and expanded to empty string; use the concrete literal path or assign ${unsetVar}=... in the same command.]`;
+            (res as { stderr?: string }).stderr = stderrText;
+          }
+        }
+        const ok = res.exitCode === 0 && !res.blocked && !res.timedOut;
+        const stderrSnippet = stderrText.slice(-240);
         actions.push({
           tool: 'env.exec',
           args: {
@@ -443,8 +482,22 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             ...(stderrSnippet ? { stderr: stderrSnippet } : {}),
             ...(res.timedOut ? { timedOut: true } : {}),
           },
-          ok: res.exitCode === 0 && !res.blocked && !res.timedOut,
+          ok,
         });
+        const trimmedCmd = command.trim();
+        if (!ok) {
+          recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`);
+        } else {
+          const firstToken = trimmedCmd.split(/\s+/)[0]?.replace(/^.*\//, '') ?? '';
+          const isReadOnlyInspect = /^(ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[)$/.test(
+            firstToken,
+          ) && !/[>|&;]/.test(trimmedCmd);
+          if (isReadOnlyInspect) {
+            recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`);
+          } else {
+            resetLoopTracker();
+          }
+        }
         return res;
       },
       snapshot: async (label?: string) => {
@@ -483,12 +536,12 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     try {
       const workspaceFiles = await env.listFiles();
-      let output: { summary: string; editedFiles: string[]; capabilitiesUsed: string[] } | undefined;
+      let rawOutput: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] } | undefined;
       let failureMode: string | undefined;
       const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
       const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
       try {
-        output = await acquired.runtime.run(
+        rawOutput = await acquired.runtime.run(
           () =>
             solveTask(
               task.prompt,
@@ -503,6 +556,23 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       } catch (err) {
         failureMode = err instanceof Error ? err.message : String(err);
       }
+      const writtenFiles = [
+        ...new Set(
+          actions
+            .filter((a) => a.tool === 'env.writeFile' && a.ok && typeof (a.args as { relPath?: unknown })?.relPath === 'string')
+            .map((a) => String((a.args as { relPath: string }).relPath)),
+        ),
+      ];
+      const output =
+        typeof rawOutput === 'string'
+          ? { summary: rawOutput, editedFiles: writtenFiles, capabilitiesUsed: [] as string[] }
+          : rawOutput
+            ? {
+                summary: rawOutput.summary,
+                editedFiles: Array.isArray(rawOutput.editedFiles) ? rawOutput.editedFiles : writtenFiles,
+                capabilitiesUsed: Array.isArray(rawOutput.capabilitiesUsed) ? rawOutput.capabilitiesUsed : [],
+              }
+            : undefined;
       const stats = summarizeTraces(traces);
       const trajectory = compactCaptures(capturedTurns) as Record<string, unknown>[];
       const executionGraph = extractExecutionGraph(traces);

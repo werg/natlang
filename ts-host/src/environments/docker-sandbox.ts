@@ -22,6 +22,7 @@ import {
   type ExecOptions,
   type ResettableEnvironment,
   type SecurityPolicy,
+  type WriteFileInput,
 } from './types.js';
 
 export type DockerSandboxEnvironmentOptions = {
@@ -241,7 +242,14 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     return this.backing.readFile(this.normalizeContainerPath(relPath));
   }
 
-  async writeFile(relPath: string, content: string): Promise<void> {
+  async writeFile(relPath: WriteFileInput, content?: string | string[]): Promise<void> {
+    if (relPath && typeof relPath === 'object') {
+      const target = String(relPath.path ?? relPath.relPath ?? relPath.file ?? '');
+      return this.backing.writeFile(
+        { ...relPath, path: this.normalizeContainerPath(target) },
+        content,
+      );
+    }
     return this.backing.writeFile(this.normalizeContainerPath(relPath), content);
   }
 
@@ -398,7 +406,8 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       readFile: (relPath) => this.readFile(relPath),
       writeFile: async (relPath, content) => {
         await this.writeFile(relPath, content);
-        return { ok: true, path: relPath };
+        const outPath = typeof relPath === 'string' ? relPath : String(relPath.path ?? relPath.relPath ?? relPath.file ?? '');
+        return { ok: true, path: outPath };
       },
       listFiles: (relDir) => this.listFiles(relDir),
       chmod: async (relPath, mode) => {

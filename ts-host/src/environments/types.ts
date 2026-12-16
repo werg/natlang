@@ -68,9 +68,11 @@ export type EnvironmentVerifierResult = {
 };
 
 /** NatLang-facing host service exposed to `.nl` functions inside `runtime.services`. */
+export type WriteFileInput = string | { path?: string; relPath?: string; file?: string; content?: string | string[]; text?: string | string[] };
+
 export type EnvironmentNatlangService = {
   readFile: (relPath: string) => Promise<Untrusted<string>>;
-  writeFile: (relPath: string, content: string) => Promise<{ ok: true; path: string }>;
+  writeFile: (relPath: WriteFileInput, content?: string | string[]) => Promise<{ ok: true; path: string }>;
   listFiles: (relDir?: string | { dir?: string; path?: string }) => Promise<string[]>;
   chmod?: (relPath: string, mode: number | string) => Promise<{ ok: true; path: string; mode: number }>;
   mkdir?: (relPath: string) => Promise<{ ok: true; path: string }>;

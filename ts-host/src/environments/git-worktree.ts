@@ -23,6 +23,7 @@ import {
   type ExecOptions,
   type ResettableEnvironment,
   type SecurityPolicy,
+  type WriteFileInput,
 } from './types.js';
 
 export type GitWorktreeEnvironmentOptions = {
@@ -305,24 +306,46 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     return existsSync(abs);
   }
 
-  async writeFile(relPath: string, content: string): Promise<void> {
+  async writeFile(relPath: WriteFileInput, content?: string | string[]): Promise<void> {
     this.assertActive();
-    if (typeof content !== 'string') {
-      if (content && typeof content === 'object' && 'stdout' in content && typeof (content as { stdout?: unknown }).stdout === 'string') {
+    let targetPath: string;
+    let rawContent: unknown = content;
+    if (relPath && typeof relPath === 'object') {
+      targetPath = String(relPath.path ?? relPath.relPath ?? relPath.file ?? '').trim();
+      if (!targetPath) {
+        throw new TypeError('env.writeFile({ path, content }) requires a non-empty path.');
+      }
+      if (rawContent === undefined) {
+        rawContent = relPath.content ?? relPath.text;
+      }
+    } else {
+      targetPath = String(relPath ?? '');
+    }
+    if (Array.isArray(rawContent) && rawContent.every((x) => typeof x === 'string')) {
+      rawContent = rawContent.join('\n');
+    }
+    if (typeof rawContent !== 'string') {
+      if (rawContent && typeof rawContent === 'object' && 'stdout' in rawContent && typeof (rawContent as { stdout?: unknown }).stdout === 'string') {
         throw new TypeError(
           'env.writeFile(path, content) requires a string; you passed an env.exec() result object — pass result.stdout instead.',
         );
       }
-      throw new TypeError(`env.writeFile(path, content) requires a string (received ${content === null ? 'null' : typeof content}).`);
+      throw new TypeError(
+        `env.writeFile(path, content) requires a string or string[] (received ${rawContent === null ? 'null' : typeof rawContent}); pass both path and content as env.writeFile(path, text).`,
+      );
     }
-    if (content.trim() === '[object Object]') {
+    if (rawContent.trim() === '[object Object]') {
       throw new TypeError(
         'env.writeFile(path, content) received "[object Object]"; pass a string field (such as result.stdout from env.exec()) instead of stringifying an object.',
       );
     }
-    const { abs } = assertWritablePath(this.workspaceRoot, relPath, this.security);
+    const { abs } = assertWritablePath(this.workspaceRoot, targetPath, this.security);
     mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, content, 'utf8');
+    writeFileSync(abs, rawContent, 'utf8');
+    // Auto-set executable mode on shebang scripts so small models aren't blocked by chmod/octal-literal friction.
+    if (rawContent.startsWith('#!')) {
+      chmodSync(abs, 0o755);
+    }
   }
 
   async listFiles(relDir: string | { dir?: string; path?: string } = '.'): Promise<string[]> {
@@ -429,7 +452,8 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
       readFile: (relPath) => this.readFile(relPath),
       writeFile: async (relPath, content) => {
         await this.writeFile(relPath, content);
-        return { ok: true, path: relPath };
+        const outPath = typeof relPath === 'string' ? relPath : String(relPath.path ?? relPath.relPath ?? relPath.file ?? '');
+        return { ok: true, path: outPath };
       },
       listFiles: (relDir) => this.listFiles(relDir),
       chmod: async (relPath, mode) => {

@@ -145,3 +145,26 @@ test('checkEvalFields teaches template-literal escaping when bash/cmake ${var} t
   assert.match(unbound.message, /template literal/);
   assert.match(unbound.message, /\\\$\{keep\}/);
 });
+
+test('GitWorktreeEnvironment.writeFile accepts object/string[] forms and auto-chmods shebang scripts', async () => {
+  const src = mkdtempSync(join(tmpdir(), 'natlang-gw-shebang-'));
+  writeFileSync(join(src, 'seed.txt'), 'ok\n', 'utf8');
+  const env = await GitWorktreeEnvironment.create({ sourceDir: src });
+  try {
+    const svc = env.asNatlangService();
+    const r1 = await svc.writeFile({ path: 'bin/deploy.sh', content: ['#!/usr/bin/env bash', 'echo deployed', ''] });
+    assert.deepEqual(r1, { ok: true, path: 'bin/deploy.sh' });
+    assert.equal(await svc.readFile('bin/deploy.sh'), '#!/usr/bin/env bash\necho deployed\n');
+    // Shebang scripts are automatically executable (0o755) without needing a separate chmod call.
+    assert.equal(statSync(join(env.workspaceRoot, 'bin/deploy.sh')).mode & 0o777, 0o755);
+
+    const r2 = await svc.writeFile('notes.txt', ['line1', 'line2']);
+    assert.deepEqual(r2, { ok: true, path: 'notes.txt' });
+    assert.equal(await svc.readFile('notes.txt'), 'line1\nline2');
+    // Plain non-shebang files do not get execute bits added.
+    assert.equal(statSync(join(env.workspaceRoot, 'notes.txt')).mode & 0o111, 0);
+  } finally {
+    await env.dispose();
+    rmSync(src, { recursive: true, force: true });
+  }
+});

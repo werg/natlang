@@ -1016,3 +1016,78 @@ test('runArchitecturalConsolidation refactors flat KB entries into a new sub-pac
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Executor accepts plain string return, breaks identical no-progress loops, and hints on unset shell variables', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-ergo-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'seed.txt'), 'hello\n', 'utf8');
+
+  try {
+    let callIdx = 0;
+    const seenToolResults = [];
+    const executor = createNatlangDomainExecutor({
+      modelId: 'mock-ergo-student',
+      driver: async ({ messages }) => {
+        const lastMsg = messages[messages.length - 1];
+        if (lastMsg) seenToolResults.push(JSON.stringify(lastMsg));
+        callIdx += 1;
+        if (callIdx === 1) {
+          // Trigger unset shell variable hint (${outDir}/missing.txt)
+          return {
+            calls: [['eval', { code: `const r = await env.exec('cat \${outDir}/missing.txt'); return r.stderr;` }]],
+            prompt_tokens: 10,
+            completion_tokens: 10,
+          };
+        }
+        if (callIdx === 2) {
+          // Trigger loop breaker on 3rd identical listFiles with no writeFile
+          return {
+            calls: [['eval', { code: `await env.listFiles(); await env.listFiles(); await env.listFiles();` }]],
+            prompt_tokens: 10,
+            completion_tokens: 10,
+          };
+        }
+        // Recover by writing an auto-executable shebang script via object form and returning a plain string!
+        return {
+          calls: [
+            [
+              'eval',
+              {
+                code: `await env.writeFile({ path: 'run.sh', content: ['#!/bin/sh', 'echo OK'] });
+await env.listFiles();
+return 'created executable run.sh';`,
+                finish: true,
+              },
+            ],
+          ],
+          prompt_tokens: 10,
+          completion_tokens: 10,
+        };
+      },
+    });
+
+    const step = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      task: {
+        id: 'ergo-loop-and-string-return',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-ergo',
+        split: 'train',
+        prompt: 'Create executable run.sh that prints OK',
+        sourceDir: repoDir,
+        verifierCommand: 'test -x run.sh && test "$(./run.sh)" = "OK"',
+      },
+      executor,
+    });
+
+    assert.equal(step.finalPassed, true);
+    const allFeedback = seenToolResults.join('\n');
+    assert.match(allFeedback, /shell variable \$outDir is unset/);
+    assert.match(allFeedback, /Loop detected: you already ran env\.listFiles/);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
