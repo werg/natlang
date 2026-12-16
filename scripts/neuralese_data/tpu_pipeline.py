@@ -160,6 +160,50 @@ def _list_colab_sessions() -> list[dict]:
     return parse_sessions(res.stdout)
 
 
+def adopt_colab_assignment(endpoint: str, session_name: str) -> bool:
+    """Adopt an active unnamed `[?]` Colab TPU assignment into colab-cli's StateStore instead of killing it."""
+    colab_path = Path(COLAB)
+    if not colab_path.is_file():
+        return False
+    first_line = colab_path.read_text(encoding='utf-8', errors='replace').splitlines()[0].strip()
+    colab_py = first_line[2:].strip() if first_line.startswith('#!') else sys.executable
+    script = (
+        "import sys\n"
+        "from datetime import datetime, timedelta, timezone\n"
+        "from colab_cli.auth import AuthProvider, get_credentials\n"
+        "from colab_cli.client import Client\n"
+        "from colab_cli.common import Prod\n"
+        "from colab_cli.state import SessionState, StateStore\n"
+        "endpoint, name = sys.argv[1], sys.argv[2]\n"
+        "creds = get_credentials(provider=AuthProvider.ADC)\n"
+        "c = Client(Prod, creds)\n"
+        "store = StateStore()\n"
+        "for a in c.list_assignments():\n"
+        "    if a.endpoint != endpoint:\n"
+        "        continue\n"
+        "    proxy = getattr(a, 'runtime_proxy_info', None)\n"
+        "    if not proxy or not getattr(proxy, 'token', None) or not getattr(proxy, 'url', None):\n"
+        "        proxy = c.refresh_connection(a.endpoint)\n"
+        "    expires = None\n"
+        "    if getattr(proxy, 'token_expires_in_seconds', None):\n"
+        "        expires = datetime.now(timezone.utc) + timedelta(seconds=int(proxy.token_expires_in_seconds))\n"
+        "    store.add(SessionState(\n"
+        "        name=name,\n"
+        "        token=proxy.token,\n"
+        "        url=proxy.url,\n"
+        "        endpoint=a.endpoint,\n"
+        "        token_expires_at=expires,\n"
+        "        variant=str(getattr(a.variant, 'value', a.variant) or 'TPU'),\n"
+        "        accelerator=str(getattr(a.accelerator, 'value', a.accelerator) or 'V6E1'),\n"
+        "        machine_shape=str(getattr(a.machine_shape, 'value', a.machine_shape) or 'STANDARD'),\n"
+        "    ))\n"
+        "    print('ADOPTED_OK')\n"
+        "    break\n"
+    )
+    res = subprocess.run([colab_py, '-c', script, endpoint, session_name], capture_output=True, text=True, timeout=60)
+    return res.returncode == 0 and 'ADOPTED_OK' in res.stdout
+
+
 def cmd_acquire(args: argparse.Namespace) -> None:
     session = args.session
     alias = args.alias
@@ -170,15 +214,19 @@ def cmd_acquire(args: argparse.Namespace) -> None:
     existing = next((s for s in sessions if s['name'] == session), None)
     assigned_hw = existing['hardware'] if existing else None
     if existing is None:
-        tier_timeout = int(getattr(args, 'tier_timeout', 300) or 300)
+        tier_timeout = int(getattr(args, 'tier_timeout', 360) or 360)
         for tier in order:
             before_endpoints = {s['endpoint'] for s in _list_colab_sessions() if s.get('endpoint')}
             print(json.dumps({'event': 'requesting_colab_tpu', 'session': session, 'tier': tier}), flush=True)
-            env = {**os.environ, 'COLAB_CLI_ASSIGN_RETRIES': str(args.retries)}
+            env = {
+                **os.environ,
+                'COLAB_CLI_ASSIGN_RETRIES': str(args.retries),
+                'COLAB_CLI_REQUEST_TIMEOUT': str(max(360, tier_timeout)),
+            }
             try:
                 subprocess.run(
                     [COLAB, '--auth=adc', 'new', '-s', session, '--tpu', tier],
-                    capture_output=True, text=True, timeout=tier_timeout, env=env,
+                    capture_output=True, text=True, timeout=max(360, tier_timeout), env=env,
                 )
             except subprocess.TimeoutExpired:
                 print(json.dumps({'event': 'colab_tpu_tier_timeout', 'session': session, 'tier': tier, 'timeout_s': tier_timeout}), flush=True)
@@ -189,12 +237,20 @@ def cmd_acquire(args: argparse.Namespace) -> None:
                 break
             if got:
                 subprocess.run([COLAB, '--auth=adc', 'stop', '-s', session], capture_output=True, timeout=300)
-            # Clean up any newly allocated unnamed ([?]) endpoint left behind if colab new timed out mid-provision.
+            # If Google provisioned the requested TPU tier right around a client read timeout,
+            # ADOPT the live unnamed `[?]` assignment into colab-cli's StateStore instead of killing it!
+            adopted = False
             for s in sessions:
                 ep = s.get('endpoint')
-                if s.get('name') == '?' and ep and ep not in before_endpoints:
-                    print(json.dumps({'event': 'stopping_orphaned_colab_tpu', 'endpoint': ep, 'hardware': s.get('hardware')}), flush=True)
-                    subprocess.run([COLAB, '--auth=adc', 'stop', '-s', ep], capture_output=True, timeout=120)
+                hw = str(s.get('hardware') or '').strip().upper()
+                if s.get('name') == '?' and ep and ep not in before_endpoints and hw == tier:
+                    if adopt_colab_assignment(ep, session):
+                        print(json.dumps({'event': 'adopted_unnamed_colab_tpu', 'session': session, 'endpoint': ep, 'hardware': hw}), flush=True)
+                        assigned_hw = hw
+                        adopted = True
+                        break
+            if adopted:
+                break
         if not assigned_hw:
             raise SystemExit(f'Could not acquire any TPU tier from {order}')
 
