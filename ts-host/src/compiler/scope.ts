@@ -1099,7 +1099,7 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
               `as in ${binding.kind === 'function' ? 'const' : binding.kind} ${name}Result = ${binding.initializer};` :
               `such as ${name}Result.`) :
         captureNames.includes(name) ?
-          `${name} is already a variable of the enclosing code, captured by this call; use it directly instead of declaring it again.` :
+          `${name} is already a variable of the enclosing code, captured by this call; use it directly, or give a value of your own another name, such as ${name}Value.` :
         opaqueNames.includes(name) ?
           `${name} is already a built-in of this scope; use it directly, and give a value of your own another name, such as ${name}Value.` :
           `${name} is already defined in this scope; use it directly instead of declaring it again.`;

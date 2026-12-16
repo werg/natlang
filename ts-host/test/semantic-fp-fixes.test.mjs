@@ -305,3 +305,22 @@ test('an intersection of a refinement and its own base is that refinement', () =
   assert.deepEqual(collectObligations({ reply: 'hi' }, type, env).map(item => `${item.path}:${item.predicate}`).sort(),
     [`return/reply:${POLITE}`, 'return/reply:short']);
 });
+
+test('captured outer variables named inputs or folder take precedence over eval built-ins without duplicate binding errors', async () => {
+  const compiled = compileVirtualProject({ files: { 'main.ts': `
+    import { nl } from '@natlang/node';
+    export const run = (inputs: string, item: string) =>
+      nl<(item: string) => string>\`Combine inputs and item.\`(item);
+  ` } }, runtimeNamespace, { target: 'node' });
+  assert.equal(compiled.ok, true, JSON.stringify(compiled.diagnostics));
+  const fn = compiled.require('main.ts').run;
+  let turn = 0;
+  const driver = async () => {
+    turn += 1;
+    if (turn === 1) return { calls: [['eval', { code: '`${inputs}:${item}`', finish: true }]] };
+    return { calls: [['return_result', { status: 'success', value: 'fallback' }]] };
+  };
+  const runtime = createNatlangRuntime({ model: { driver }, seed: { mode: 'backend' }, calls: false });
+  const result = await runtime.run(() => fn('outer-in', 'arg-1'));
+  assert.equal(result, 'outer-in:arg-1');
+});

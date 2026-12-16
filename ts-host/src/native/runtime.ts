@@ -3095,11 +3095,19 @@ export class NativeSession {
     const localBindings = localNames.map(name => ({ name, mutable: this.scopeLocalMutability.get(name) ?? true,
       annotation: this.lam.letTypes[name] && this.lam.letTypes[name]!.kind !== 'host' ? formatType(this.lam.letTypes[name]!) : undefined }));
     const callableNames = Object.keys(this.lam.codebase);
+    const captureCells = this.lam.captures ?? {};
+    // Inputs, locals, and folder callables shadow outer captures with the same name.
+    const activeCaptureCells = Object.fromEntries(Object.entries(captureCells).filter(([name]) =>
+      !inputNames.includes(name) && !localNames.includes(name) && !callableNames.includes(name)));
+    const captureRead = Object.fromEntries(Object.entries(activeCaptureCells).map(([name, cell]) => [name, cell.get()]));
+    const serviceNames = Object.keys(this.availableServices()).filter(name => !inputNames.includes(name) &&
+      !localNames.includes(name) && !callableNames.includes(name) && !Object.hasOwn(activeCaptureCells, name));
+    const taken = (name: string) => inputNames.includes(name) || Object.hasOwn(this.lam.let, name) ||
+      callableNames.includes(name) || serviceNames.includes(name) || Object.hasOwn(activeCaptureCells, name);
     const opaqueNames: string[] = [];
-    if (this.lam.projectTransaction) opaqueNames.push('folder');
+    if (this.lam.projectTransaction && !taken('folder')) opaqueNames.push('folder');
     // Calls with formal parameters expose their frozen arguments through `read_inputs()` and `inputs`.
-    // With no formal parameters there is no caller input object to inspect, so keep both names available for locals.
-    const taken = (name: string) => inputNames.includes(name) || Object.hasOwn(this.lam.let, name);
+    // With no formal parameters (or when another scope binding owns the name) keep both names for the scope.
     const hasCallInputs = inputNames.length > 0;
     const inputsBinding = hasCallInputs && !taken('read_inputs'), inputsObject = hasCallInputs && !taken('inputs');
     if (inputsBinding) opaqueNames.push('read_inputs');
@@ -3115,27 +3123,19 @@ export class NativeSession {
     const finishers = ['return_result'].filter(name => !taken(name) && !declaredHere(name));
     opaqueNames.push(...finishers);
     let requested: { tool: string; args: Record<string, unknown> } | undefined;
-    const captureCells = this.lam.captures ?? {};
-    const captureRead = Object.fromEntries(Object.entries(captureCells).map(([name, cell]) => [name, cell.get()]));
-    const serviceNames = Object.keys(this.availableServices()).filter(name => !inputNames.includes(name) &&
-      !callableNames.includes(name) && !Object.hasOwn(captureCells, name));
     // `read_code` is normally a native tool. Give eval the same pure lookup for code/docs so code can
     // inspect a declaration without leaving TypeScript. Existing scope names and real program callables win.
-    const readCodeBinding = !taken('read_code') && !declaredHere('read_code') &&
-      !callableNames.includes('read_code') && !serviceNames.includes('read_code') && !Object.hasOwn(captureCells, 'read_code');
+    const readCodeBinding = !taken('read_code') && !declaredHere('read_code');
     if (readCodeBinding) opaqueNames.push('read_code');
     // `search_code(query)` is offered in eval whenever this call's scope has a codebase, unless the name is taken.
-    const searchCodeBinding = callableNames.length > 0 && !taken('search_code') && !declaredHere('search_code') &&
-      !callableNames.includes('search_code') && !serviceNames.includes('search_code') && !Object.hasOwn(captureCells, 'search_code');
+    const searchCodeBinding = callableNames.length > 0 && !taken('search_code') && !declaredHere('search_code');
     if (searchCodeBinding) opaqueNames.push('search_code');
     // decide(fn, ...args) calls a function with a finite result type and returns its answer with the probability of
     // every allowed value (runtime.decide in eval), unless the name is taken.
-    const decideBinding = !taken('decide') && !callableNames.includes('decide') && !serviceNames.includes('decide') &&
-      !Object.hasOwn(captureCells, 'decide');
+    const decideBinding = !taken('decide');
     if (decideBinding) opaqueNames.push('decide');
     // refine(value, predicate) / assume(value, predicate): the refinement helpers (Is<T, P>), unless the name is taken.
-    const refinementBinding = (name: string) => !taken(name) && !declaredHere(name) && !callableNames.includes(name) &&
-      !serviceNames.includes(name) && !Object.hasOwn(captureCells, name);
+    const refinementBinding = (name: string) => !taken(name) && !declaredHere(name);
     const refineBinding = refinementBinding('refine'), assumeBinding = refinementBinding('assume');
     // NatlangContext: the runtime's context value, so eval can bind a function to another context
     // (`fn.in(NatlangContext.empty().with({ policy }))`), unless the name is taken. Packages export it as `Context`;
@@ -3149,8 +3149,7 @@ export class NativeSession {
     if (natlangImageBinding) opaqueNames.push('NatlangImage');
     // transcript: this call's earlier tool calls and their outputs, read-only, unless the name is taken (an input, a
     // local, a function of the call's folder, a service or a capture: theirs wins, as for read_code and decide).
-    const transcriptBinding = !taken('transcript') && !callableNames.includes('transcript') && !serviceNames.includes('transcript') &&
-      !Object.hasOwn(captureCells, 'transcript');
+    const transcriptBinding = !taken('transcript');
     if (transcriptBinding) opaqueNames.push('transcript');
     const savedHelpers = [...this.persistentScopeHelpers.values()].filter(helper =>
       hexDigest(helper.source) === helper.sourceHash && Number.isSafeInteger(helper.declarationSpan.start) &&
@@ -3158,7 +3157,7 @@ export class NativeSession {
       !declaredHere(helper.name) && !inputNames.includes(helper.name) && !localNames.includes(helper.name) &&
       !callableNames.includes(helper.name) && !serviceNames.includes(helper.name) && !opaqueNames.includes(helper.name) &&
       !stdNames.includes(helper.name) &&
-      !Object.hasOwn(captureCells, helper.name));
+      !Object.hasOwn(activeCaptureCells, helper.name));
     const savedHelperNames = savedHelpers.map(helper => helper.name);
     const visibleTypes = { ...this.lam.typesSrc, ...Object.fromEntries(Object.keys(this.localTypes).map(name => [name, ''])) };
     const currentTypes = evalTypeDeclarations(code);
@@ -3180,7 +3179,7 @@ export class NativeSession {
     const compiled = compileScopeSnippet(code, { inputBindings: inputNames, boundValues, localBindings, helperBindings: callableNames,
       persistentHelpers: savedHelpers, persistentHelperNames: savedHelperNames, persistentTypeNames,
       opaqueBindings: [...opaqueNames, ...stdNames], ...(stdLibrary ? { stdBindings: stdNames } : {}),
-      captureBindings: Object.values(captureCells).map(cell => ({ name: cell.name, mutable: cell.mutable })),
+      captureBindings: Object.values(activeCaptureCells).map(cell => ({ name: cell.name, mutable: cell.mutable })),
       serviceBindings: serviceNames, analyze: source => hooks.analyze(this, source, [...opaqueNames, ...savedHelperNames]), neuralese: this.holdsNeuralese(),
       ...(hooks.checkFields ? { checkFields: (source: string) => hooks.checkFields!(this, source, [...opaqueNames, ...savedHelperNames]) } : {}),
       guardPrefix: `eval:${this.runtime.options.runId}`, ...this.runtime.environment.scopeCapabilities });
