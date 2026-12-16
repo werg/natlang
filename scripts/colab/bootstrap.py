@@ -104,7 +104,16 @@ TPU_NO_DEPS_REQUIREMENTS = (
 )
 
 
-TPU_ENV_PREFIXES = ('TPU_', 'PJRT_', 'XRT_', 'COLAB_IMAGE_TYPE', 'LIBTPU_')
+TPU_ENV_PREFIXES = (
+    'TPU_',
+    'PJRT_',
+    'XRT_',
+    'VBAR_',
+    'SLICE_BUILDER_',
+    'TBE_',
+    'COLAB_IMAGE_TYPE',
+    'LIBTPU_',
+)
 
 
 def _tpu_runtime_env(proc_environ: Path = Path('/proc/1/environ')) -> dict[str, str]:

@@ -212,11 +212,17 @@ def test_bootstrap_env_script_exports_tpu_container_vars(tmp_path):
 
     fake_proc = tmp_path / 'environ'
     fake_proc.write_bytes(
-        b'PATH=/usr/bin\0TPU_SKIP_MDS_QUERY=1\0PJRT_DEVICE=TPU\0XRT_TPU_CONFIG=localservice;0;localhost:51011\0UNRELATED=foo\0'
+        b'PATH=/usr/bin\0TPU_SKIP_MDS_QUERY=1\0PJRT_DEVICE=TPU\0'
+        b'VBAR_CONTROL_SERVICE_URL=172.28.0.1:8353\0SLICE_BUILDER_WORKER_IPS=127.0.0.1\0'
+        b'TBE_RUNTIME_ADDR=172.28.0.1:8011\0'
+        b'XRT_TPU_CONFIG=localservice;0;localhost:51011\0UNRELATED=foo\0'
     )
     found = bootstrap._tpu_runtime_env(fake_proc)
     assert found['TPU_SKIP_MDS_QUERY'] == '1'
     assert found['PJRT_DEVICE'] == 'TPU'
+    assert found['VBAR_CONTROL_SERVICE_URL'] == '172.28.0.1:8353'
+    assert found['SLICE_BUILDER_WORKER_IPS'] == '127.0.0.1'
+    assert found['TBE_RUNTIME_ADDR'] == '172.28.0.1:8011'
     assert found['XRT_TPU_CONFIG'] == 'localservice;0;localhost:51011'
     assert 'UNRELATED' not in found
 
@@ -225,6 +231,9 @@ def test_bootstrap_env_script_exports_tpu_container_vars(tmp_path):
     )
     assert 'export NATLANG_STATIC_BUCKETS=1' in script
     assert 'export TPU_SKIP_MDS_QUERY=1' in script
+    assert 'export VBAR_CONTROL_SERVICE_URL=172.28.0.1:8353' in script
+    assert 'export SLICE_BUILDER_WORKER_IPS=127.0.0.1' in script
+    assert 'export TBE_RUNTIME_ADDR=172.28.0.1:8011' in script
     assert "export XRT_TPU_CONFIG='localservice;0;localhost:51011'" in script
     assert 'CUDA_MPS_PIPE_DIRECTORY' not in script
 
