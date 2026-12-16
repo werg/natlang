@@ -324,6 +324,16 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(image ? { dockerImage: image } : {}),
       }));
 
+    const sanityExecutor = createNatlangDomainExecutor({
+      ...(profile ? { profile } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(maxSeconds ? { maxSeconds } : {}),
+      // Sanity regression gating must be deterministic (greedy T=0) so stochastic RL exploration
+      // temperature on the training executor does not falsely veto valid playbook evolutions.
+      temperature: 0,
+    });
+
     // Track which sanity tasks passed at baseline (and after admitted edits) so quickSanityCheck blocks
     // real regressions & critical failures rather than permanently rejecting on already-failing baseline tasks.
     const passedSanityIds = new Set<string>();
@@ -337,7 +347,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
               const baseRes = await runLivingEvolutionStep({
                 domainRoot,
                 task: st,
-                executor,
+                executor: sanityExecutor,
                 excludedIds,
                 persistCapabilityGraph: false,
               });
@@ -345,11 +355,16 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             }
           }
           const newlyPassing: string[] = [];
-          for (const st of sanityTasks) {
+          // Check previously passing tasks first so deterministic regressions fail fast.
+          const orderedSanity = [
+            ...sanityTasks.filter((st) => passedSanityIds.has(st.id)),
+            ...sanityTasks.filter((st) => !passedSanityIds.has(st.id)),
+          ];
+          for (const st of orderedSanity) {
             const res = await runLivingEvolutionStep({
               domainRoot: candidateDomainRoot,
               task: st,
-              executor,
+              executor: sanityExecutor,
               excludedIds,
               persistCapabilityGraph: false,
             });
